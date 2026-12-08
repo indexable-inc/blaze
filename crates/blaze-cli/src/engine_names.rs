@@ -18,7 +18,8 @@ use blaze_drive::cells::Cell;
 use blaze_drive::{Input, Key, Kind, Locate, Name, Part, TaskFailure, Why};
 use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, Task as EngineTask};
 use blaze_ids::ContentId;
-use blaze_own::{BTreeMap, FrameLists, Heap4, Share, SharedAlloc, Vec};
+use blaze_own::{BTreeMap, Heap4, Share, SharedAlloc, Vec};
+use std::alloc::Global;
 use blaze_scope::crate_env::EnvLent;
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::{CrateInput, SourceTexts};
@@ -118,17 +119,29 @@ struct NamePlan {
 /// Precomputed crate dependency DAG for `Stage::Names`: longest-path wave depths, bottom-up
 /// critical-path priorities, transitive proc-macro usage, forward/reverse CSR adjacency, and
 /// topological order.
-pub(crate) struct NamesDag<'f> {
-    entries: Vec<NamePlan, &'f Frame>,
+pub(crate) struct NamesDag {
+    entries: Vec<NamePlan, Global>,
     /// Direct dependencies of crate `at` (deduplicated, sorted by crate index).
-    deps: FrameLists<'f, u32>,
+    deps: NameEdges,
     /// Direct dependents of crate `g` (deduplicated, sorted by crate index).
-    dependents: FrameLists<'f, u32>,
+    dependents: NameEdges,
     /// Crate indices in topological order (`deps` before `dependents`).
-    topo: Vec<u32, &'f Frame>,
+    topo: Vec<u32, Global>,
 }
 
-impl<'f> NamesDag<'f> {
+struct NameEdges {
+    offsets: Vec<usize, Global>,
+    items: Vec<u32, Global>,
+}
+
+impl NameEdges {
+    fn get(&self, at: usize) -> Option<&[u32]> {
+        let pair = self.offsets.get(at..at.checked_add(2)?)?;
+        self.items.get(pair[0]..pair[1])
+    }
+}
+
+impl NamesDag {
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -163,19 +176,21 @@ pub(crate) fn build_names_dag<'a, I>(
     edges_of_crate: impl Fn(usize) -> I,
     is_proc_macro: impl Fn(usize) -> bool,
     frame: &'a Frame,
-) -> Result<NamesDag<'a>, usize>
+) -> Result<NamesDag, usize>
 where
     I: IntoIterator<Item = usize>,
 {
-    let arena = frame.arena();
-    let mut deps: FrameLists<'a, u32> = FrameLists::with_capacity_in(&arena, count, count.saturating_mul(4));
+    let mut deps = NameEdges {
+        offsets: Vec::with_capacity_in(count.saturating_add(1), Global),
+        items: Vec::with_capacity_in(count.saturating_mul(4), Global),
+    };
     let mut in_deg: Vec<u32, &'a Frame> = Vec::from_elem_in(0, count, frame);
     let mut rev_deg: Vec<u32, &'a Frame> = Vec::from_elem_in(0, count, frame);
     let mut row_buf: Vec<u32, &'a Frame> = Vec::new_in(frame);
     let mut total_edges = 0usize;
     for at in 0..count {
+        deps.offsets.push(deps.items.len());
         if !allowed(at) {
-            deps.push_slice(&arena, &[]);
             continue;
         }
         row_buf.clear();
@@ -186,7 +201,7 @@ where
         }
         row_buf.sort_unstable();
         row_buf.dedup();
-        deps.push_slice(&arena, &row_buf);
+        deps.items.extend_from_slice(&row_buf);
         if let Some(slot) = in_deg.get_mut(at) {
             *slot = u32::try_from(row_buf.len()).unwrap_or(u32::MAX);
         }
@@ -199,9 +214,10 @@ where
         }
         total_edges = total_edges.saturating_add(row_buf.len());
     }
+    deps.offsets.push(deps.items.len());
 
     // Build reverse CSR `dependents` in two linear passes (strictly sorted per row, zero per-row Vecs).
-    let mut offsets: Vec<usize, &'a Frame> = Vec::with_capacity_in(count.saturating_add(1), frame);
+    let mut offsets = Vec::with_capacity_in(count.saturating_add(1), Global);
     let mut acc = 0usize;
     offsets.push(0);
     for &deg in rev_deg.iter() {
@@ -212,7 +228,7 @@ where
     if let Some(starts) = offsets.get(0..count) {
         cursor.extend_from_slice(starts);
     }
-    let mut flat: Vec<u32, &'a Frame> = Vec::from_elem_in(0, total_edges, frame);
+    let mut flat = Vec::from_elem_in(0, total_edges, Global);
     for at in 0..count {
         let Ok(at_u32) = u32::try_from(at) else { continue };
         for &g_u32 in deps.get(at).unwrap_or(&[]) {
@@ -225,20 +241,15 @@ where
             }
         }
     }
-    let mut dependents: FrameLists<'a, u32> = FrameLists::with_capacity_in(&arena, count, total_edges);
-    for g in 0..count {
-        let start = offsets.get(g).copied().unwrap_or(0);
-        let end = offsets.get(g.saturating_add(1)).copied().unwrap_or(start);
-        dependents.push_slice(&arena, flat.get(start..end).unwrap_or(&[]));
-    }
+    let dependents = NameEdges { offsets, items: flat };
 
     // Kahn topological sort + longest-path depth relaxation + transitive proc-macro usage in O(V + E).
     let mut rem = in_deg;
-    let mut topo: Vec<u32, &'a Frame> = Vec::with_capacity_in(count, frame);
-    let mut entries: Vec<NamePlan, &'a Frame> = Vec::from_elem_in(
+    let mut topo = Vec::with_capacity_in(count, Global);
+    let mut entries = Vec::from_elem_in(
         NamePlan { depth: 0, has_readers: false, uses_proc_macro: false, prio: 0 },
         count,
-        frame,
+        Global,
     );
     for g in 0..count {
         if let Some(entry) = entries.get_mut(g) {
@@ -310,9 +321,9 @@ enum Admission {
 
 /// A missing entry is pending. Both drivers keep this table through the request,
 /// including entries whose resolution failed and therefore has no stored record.
-struct Admissions<'f>(BTreeMap<Name, Admission, &'f Frame>);
+struct Admissions(BTreeMap<Name, Admission, Global>);
 
-impl Admissions<'_> {
+impl Admissions {
     fn admit(&mut self, task: Name) -> Result<(), EngineCheckError> {
         use blaze_own::btree::Entry;
         match self.0.entry(task) {
@@ -340,10 +351,10 @@ impl Admissions<'_> {
 pub(crate) struct NamesStage<'f> {
     pub(crate) names: Option<Names<'f>>,
     crate_names: Vec<Name, &'f Frame>,
-    plan: core::cell::OnceCell<NamesDag<'f>>,
-    admissions: Admissions<'f>,
+    plan: core::cell::OnceCell<NamesDag>,
+    admissions: Admissions,
     /// Only the current wave's wire headers, until the store puts them.
-    heads: Vec<(Name, Key, SVec<'static, u8>), &'f Frame>,
+    heads: Vec<(Name, Key, SVec<'static, u8>), Global>,
     failed_out: ContentId,
     /// Each crate entered so far, by name: its key and out, `None` when it failed.
     made: Vec<(Name, Option<(Key, ContentId)>), &'f Frame>,
@@ -358,14 +369,14 @@ pub(crate) struct NamesStage<'f> {
     oracle_missed: Vec<Name, &'f Frame>,
     /// What each crate whose names answered this command said of the files found (D161), sorted
     /// by its task's name: read once by engine_check.rs `serve_found`, after the last names phase.
-    found: Vec<FoundBy, &'f Frame>,
+    found: Vec<FoundBy, Global>,
     /// Goldilocks 3-grain `ModBloom` filters accumulated for `CrateScope` tasks reading
     /// dependency `InterfaceCell::ModExports` cells, sorted and unioned on [`NamesStage::reader_blooms`].
-    reader_blooms: Vec<(CellId, Name, blaze_engine::ModBloom), &'f Frame>,
+    reader_blooms: Vec<(CellId, Name, blaze_engine::ModBloom), Global>,
     /// Pending `BSD1` semantic dependency-prefix CAS puts for entered member `CrateScope` tasks,
     /// flushed in [`NamesStage::put_semantic_deps`] rather than `made.extras.records` so
     /// `CrateScope`'s `index_beside` matches `engine_answer_rows::scope_owned_keys_into` (rule 21).
-    semantic_deps_pending: Vec<(Key, Vec<u8, std::alloc::Global>), &'f Frame>,
+    semantic_deps_pending: Vec<(Key, Vec<u8, Global>), Global>,
     /// Keys of `BSD1` records already flushed by [`NamesStage::put_semantic_deps`] this request,
     /// pinned under the answer root so CAS GC retains them across incremental runs.
     semantic_deps_keys: Vec<Key, &'f Frame>,
@@ -592,7 +603,29 @@ impl<'f> NamesStage<'f> {
         let list = names.list();
         let mut crate_names = Vec::with_capacity_in(blaze_world::crate_list::CrateGraph::len(list), frame);
         crate_names.extend((0..blaze_world::crate_list::CrateGraph::len(list)).map(|r| blaze_drive::key::crate_scope_name(&list.key(r))));
-        NamesStage { names: Some(names), crate_names, plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(frame)), heads: Vec::new_in(frame), failed_out: work::failed_out(), made: Vec::new_in(frame), results: Vec::new_in(frame), memory: crate::engine_memory::NamesMemory::new(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(frame), reader_blooms: Vec::new_in(frame), semantic_deps_pending: Vec::new_in(frame), semantic_deps_keys: Vec::new_in(frame) }
+        NamesStage { names: Some(names), crate_names, plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(Global)), heads: Vec::new_in(Global), failed_out: work::failed_out(), made: Vec::new_in(frame), results: Vec::new_in(frame), memory: crate::engine_memory::NamesMemory::new(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(Global), reader_blooms: Vec::new_in(Global), semantic_deps_pending: Vec::new_in(Global), semantic_deps_keys: Vec::new_in(frame) }
+    }
+
+    pub(crate) fn release_construction(&mut self) {
+        drop(self.plan.take());
+        self.admissions.0 = BTreeMap::new_in(Global);
+        self.heads = Vec::new_in(Global);
+        self.found = Vec::new_in(Global);
+        debug_assert!(self.semantic_deps_pending.is_empty());
+        self.semantic_deps_pending = Vec::new_in(Global);
+        if let Some(names) = self.names.as_mut() {
+            names.release_construction();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn construction_live(&self) -> bool {
+        self.plan.get().is_some()
+            || !self.admissions.0.is_empty()
+            || self.heads.capacity() != 0
+            || self.found.capacity() != 0
+            || self.semantic_deps_pending.capacity() != 0
+            || self.names.as_ref().is_some_and(|names| names.made().is_some())
     }
 
     /// Goldilocks 3-grain `ModBloom` filters accumulated for `CrateScope` tasks reading
@@ -694,7 +727,7 @@ impl<'f> NamesStage<'f> {
         }
     }
 
-    pub(crate) fn dag(&self) -> Option<&NamesDag<'f>> {
+    pub(crate) fn dag(&self) -> Option<&NamesDag> {
         self.plan.get()
     }
 
@@ -756,12 +789,14 @@ impl<'f> NamesStage<'f> {
         // Planned from the crate list: no world is made to plan (names.rs `made_or_make`).
         let list = names.list();
         let count = blaze_world::crate_list::CrateGraph::len(list);
+        let scratch = Frame::new(Tag::Nameres)
+            .map_err(|_| CliError::Text { what: "the names planner's scratch frame could not be reserved" })?;
         let dag = build_names_dag(
             count,
             |at| scoped.is_none_or(|s| s.allows(at)),
             |at| edges_listed(list, at),
             |at| blaze_world::crate_list::CrateGraph::proc_macro(list, at),
-            *self.crate_names.allocator(),
+            &scratch,
         )
         .map_err(|stuck| EngineCheckError::Cycle { krate: blaze_drive::key::crate_scope_name(&list.key(stuck)) })?;
         let mut planned = SVec::new_in(alloc);
@@ -2093,7 +2128,10 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
             Ok(made) => made,
             Err(why) => return Err(EngineCheckError::NamesWorld(why).into()),
         };
-        let world = made.world();
+        // SAFETY: the driver drains both queues before releasing Names construction. Jobs'
+        // column views stay in this queue and its joined workers, while results own their data.
+        #[allow(unsafe_code)]
+        let world = unsafe { made.world_for_queue() };
         let at = names.crate_at(name.subject).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::WorldCrates, key: name })?;
         let runner = if stage.dag().is_none_or(|dag| dag.uses_proc_macro(at)) {
             NamesStage::runner(cx, names, made, handles, frame)
@@ -2416,6 +2454,9 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         }
         self.uncommitted_snap = None;
         self.uncommitted_mapped.clear();
+        self.mapped.clear();
+        self.columns = None;
+        self.shared_prepares = None;
         match error {
             Some(err) => Err(err),
             None => Ok(()),

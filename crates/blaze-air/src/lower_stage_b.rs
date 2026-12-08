@@ -1,13 +1,15 @@
 //! Lower checked Rust AIR to verified, target-layout LIR.
 #![blaze::sans_io]
 
+use core::alloc::Allocator;
+
 use crate::tys::{
     AggregateKind, AirBodyView, AirTy, BinOp, Block as AirBlock, BlockKind as AirBlockKind, Callee, CalleeId,
     CastKind, ConstKind, Local, LocalKind, Operand, PlaceId, PortableTy, PortableTys, Proj, Range,
     Span, StmtKind, SuspendKind, UnOp, Unwind, Value, VerifiedAirBody,
 };
 use blaze_format::SpanRef;
-use blaze_lir::builder::{MemAttrs, Param, To, Variadic};
+use blaze_lir::builder::{FuncSink, LirSink, MemAttrs, Param, Sink, To, Variadic};
 use blaze_lir::coroutine::{self, Shape, StateLayout};
 use blaze_lir::coroutine_machine::{self, MachineShape};
 use blaze_lir::func::{Conv, LirTablesView, RefId, RefKind, SlotId, SlotKind};
@@ -208,9 +210,9 @@ pub trait StageBLowerCx {
     }
 
     /// Emit the target's inline assembly descriptor with the evaluated register inputs.
-    fn inline_asm(
+    fn inline_asm<A: Allocator + Clone, S: Sink<A>>(
         &mut self,
-        _builder: &mut Builder<Alloc<'_>>,
+        _builder: &mut Builder<A, S>,
         asm: StageBAsm<'_>,
     ) -> Result<(), StageBError> {
         Err(StageBError::Unsupported { statement: asm.statement, operation: "inline assembly" })
@@ -225,6 +227,8 @@ pub struct StageBStats {
     pub shared_witness_calls: u32,
     pub specialized_calls: u32,
     pub suspends: u32,
+    pub verified_func_materializations: u32,
+    pub func_sink_op_block_allocs: u32,
 }
 
 #[derive(Debug)]
@@ -251,13 +255,13 @@ impl core::fmt::Display for StageBError {
 impl core::error::Error for StageBError {}
 
 /// A sealed machine-level function and, for a coroutine, its drop glue and state layout.
-pub struct VerifiedStageB<'a> {
-    func: VerifiedFunc<Alloc<'a>>,
-    coroutine: Option<(VerifiedFunc<Alloc<'a>>, StateLayout<Alloc<'a>>)>,
+pub struct VerifiedStageB<A: Allocator> {
+    func: VerifiedFunc<A>,
+    coroutine: Option<(VerifiedFunc<A>, StateLayout<A>)>,
     stats: StageBStats,
 }
 
-impl<'a> VerifiedStageB<'a> {
+impl<A: Allocator> VerifiedStageB<A> {
     pub fn verified(&self) -> Verified<'_> {
         self.func.verified()
     }
@@ -270,12 +274,16 @@ impl<'a> VerifiedStageB<'a> {
         self.coroutine.as_ref().map(|(glue, _)| glue.verified())
     }
 
-    pub fn state_layout(&self) -> Option<&StateLayout<Alloc<'a>>> {
+    pub fn state_layout(&self) -> Option<&StateLayout<A>> {
         self.coroutine.as_ref().map(|(_, layout)| layout)
     }
 
     pub fn stats(&self) -> StageBStats {
         self.stats
+    }
+
+    pub fn into_parts(self) -> (VerifiedFunc<A>, Option<(VerifiedFunc<A>, StateLayout<A>)>) {
+        (self.func, self.coroutine)
     }
 }
 
@@ -321,9 +329,23 @@ pub fn lower_stage_a_to_b<'a>(
     body: &VerifiedAirBody<'_>,
     cx: &mut impl StageBLowerCx,
     opts: StageBOpts,
-) -> Result<VerifiedStageB<'a>, StageBError>
+) -> Result<VerifiedStageB<Alloc<'a>>, StageBError>
 using alloc: Alloc<'a> {
-    let PreparedStageB { func, coroutine, stats } = emit_stage_a(body, cx, opts)?;
+    lower_stage_a_to_b_with_allocator(body, cx, opts, alloc, alloc)
+}
+
+pub fn lower_stage_a_to_b_with_allocator<A: Allocator + Copy>(
+    body: &VerifiedAirBody<'_>,
+    cx: &mut impl StageBLowerCx,
+    opts: StageBOpts,
+    output: A,
+    scratch: Alloc<'_>,
+) -> Result<VerifiedStageB<A>, StageBError> {
+    let PreparedStageB { builder, coroutine, mut stats } = with alloc = scratch {
+        emit_stage_a(body, cx, opts, Builder::with_sink(opts.ptr_bits, output, FuncSink::new_in(output)))
+    }?;
+    let func = finish_verified(builder)?;
+    stats.verified_func_materializations += 1;
     if let Some((shape, plan)) = coroutine {
         let (poll, drop, layout) = if let Some(machine) = plan.do_machine {
             let machine = coroutine_machine::split_machine(func.view(), MachineShape {
@@ -332,10 +354,10 @@ using alloc: Alloc<'a> {
                 prefix_align: shape.prefix_align,
                 unresumed: shape.unresumed,
                 grace_max_steps: machine.grace_max_steps,
-            }, alloc).map_err(StageBError::Machine)?;
+            }, output).map_err(StageBError::Machine)?;
             (machine.step, machine.on_cancel, machine.layout)
         } else {
-            let split = coroutine::split(func.view(), shape, alloc).map_err(StageBError::Coroutine)?;
+            let split = coroutine::split(func.view(), shape, output).map_err(StageBError::Coroutine)?;
             (split.poll, split.drop, split.layout)
         };
         if let Some((offset, ty)) = plan.expected_tag {
@@ -345,6 +367,7 @@ using alloc: Alloc<'a> {
         }
         let func = VerifiedFunc::new(poll).map_err(StageBError::Verify)?;
         let glue = VerifiedFunc::new(drop).map_err(StageBError::Verify)?;
+        stats.verified_func_materializations += 2;
         seal(&func)?;
         seal(&glue)?;
         Ok(VerifiedStageB { func, coroutine: Some((glue, layout)), stats })
@@ -354,18 +377,19 @@ using alloc: Alloc<'a> {
     }
 }
 
-struct PreparedStageB<'a> {
-    func: VerifiedFunc<Alloc<'a>>,
+struct PreparedStageB<A: Allocator + Clone, S: Sink<A>> {
+    builder: Builder<A, S>,
     coroutine: Option<(Shape, CoroutinePlan)>,
     stats: StageBStats,
 }
 
-fn emit_stage_a<'a>(
+fn emit_stage_a<A: Allocator + Clone, S: Sink<A>>(
     body: &VerifiedAirBody<'_>,
     cx: &mut impl StageBLowerCx,
     opts: StageBOpts,
-) -> Result<PreparedStageB<'a>, StageBError>
-using alloc: Alloc<'a> {
+    mut builder: Builder<A, S>,
+) -> Result<PreparedStageB<A, S>, StageBError>
+using alloc: Alloc<'_> {
     if !matches!(opts.ptr_bits, 32 | 64) {
         return Err(StageBError::Unsupported { statement: 0, operation: "pointer width" });
     }
@@ -403,7 +427,6 @@ using alloc: Alloc<'a> {
     let plan = opts.coroutine_ty.map(|ty| cx.coroutine_layout(ty, tys)).transpose()?;
     let has_landing = view.blocks.iter().any(|block| block.kind != AirBlockKind::Normal);
     let mut blocks = scratch(Vec::with_capacity(view.blocks.len()), alloc);
-    let mut builder = Builder::new_in(opts.ptr_bits, alloc);
     for block in view.blocks {
         let kind = match block.kind {
             AirBlockKind::Normal => BlockKind::Normal,
@@ -431,7 +454,8 @@ using alloc: Alloc<'a> {
         statement: 0,
     };
     lower.emit(has_landing)?;
-    let stats = lower.stats;
+    let mut stats = lower.stats;
+    stats.func_sink_op_block_allocs = lower.builder.sink().allocated_op_block_columns();
     let coroutine_shape = match plan {
         Some(plan) => Some((Shape {
             state_param: plan.state_param,
@@ -441,8 +465,34 @@ using alloc: Alloc<'a> {
         }, plan)),
         None => None,
     };
-    let func = lower.builder.finish_verified().map_err(StageBError::Build)?;
-    Ok(PreparedStageB { func, coroutine: coroutine_shape, stats })
+    Ok(PreparedStageB { builder: lower.builder, coroutine: coroutine_shape, stats })
+}
+
+fn finish_verified<A: Allocator + Clone>(
+    builder: Builder<A, FuncSink<A>>,
+) -> Result<VerifiedFunc<A>, StageBError> {
+    let func = builder.finish_sink().map_err(StageBError::Build)?;
+    VerifiedFunc::new(func).map_err(|error| StageBError::Build(BuildError::Verify(error)))
+}
+
+/// Drive a code sink from Stage A without allocating a columnar LIR function.
+/// The consumer checks the machine-level constraints it requires.
+pub fn lower_stage_a_to_sink_in<'a, S: LirSink<Alloc<'a>> + Sink<Alloc<'a>, State = S>>(
+    body: &VerifiedAirBody<'_>,
+    cx: &mut impl StageBLowerCx,
+    opts: StageBOpts,
+    sink: S,
+    alloc: Alloc<'a>,
+) -> Result<(S::Out, StageBStats), StageBError> {
+    if opts.coroutine_ty.is_some() || body.view().statements.iter().any(|row| {
+        matches!(row.kind, StmtKind::Suspend { .. } | StmtKind::Cancelled)
+    }) {
+        return Err(StageBError::CoroutineLayout);
+    }
+    let PreparedStageB { builder, stats, .. } = with alloc = alloc {
+        emit_stage_a(body, cx, opts, Builder::with_sink(opts.ptr_bits, alloc, sink))
+    }?;
+    Ok((builder.finish_sink().map_err(StageBError::Build)?, stats))
 }
 
 /// Explicit allocator entry for callers that already own the Stage B output arena.
@@ -451,19 +501,22 @@ pub fn lower_stage_a_to_b_in<'a>(
     cx: &mut impl StageBLowerCx,
     opts: StageBOpts,
     alloc: Alloc<'a>,
-) -> Result<VerifiedStageB<'a>, StageBError> {
+) -> Result<VerifiedStageB<Alloc<'a>>, StageBError> {
     with alloc = alloc { lower_stage_a_to_b(body, cx, opts) }
 }
 
 /// Lower a .do body for a caller that supplies the machine splitter's state budget.
-pub fn lower_do_machine_to_lir_in<'a>(
+pub fn lower_do_machine_to_lir_with_allocator<A: Allocator + Copy>(
     body: &VerifiedAirBody<'_>,
     cx: &mut impl StageBLowerCx,
     opts: StageBOpts,
-    alloc: Alloc<'a>,
-) -> Result<(VerifiedFunc<Alloc<'a>>, MachineShape), StageBError> {
-    with alloc = alloc {
-        let PreparedStageB { func, coroutine, .. } = emit_stage_a(body, cx, opts)?;
+    output: A,
+    scratch: Alloc<'_>,
+) -> Result<(VerifiedFunc<A>, MachineShape), StageBError> {
+    with alloc = scratch {
+        let PreparedStageB { builder, coroutine, .. } =
+            emit_stage_a(body, cx, opts, Builder::with_sink(opts.ptr_bits, output, FuncSink::new_in(output)))?;
+        let func = finish_verified(builder)?;
         let (shape, plan) = coroutine.ok_or(StageBError::CoroutineLayout)?;
         let machine = plan.do_machine.ok_or(StageBError::CoroutineLayout)?;
         Ok((func, MachineShape {
@@ -476,7 +529,7 @@ pub fn lower_do_machine_to_lir_in<'a>(
     }
 }
 
-fn seal(func: &VerifiedFunc<Alloc<'_>>) -> Result<(), StageBError> {
+fn seal(func: &VerifiedFunc<impl Allocator>) -> Result<(), StageBError> {
     // AIR uses 0x80 for source operations. LIR is a separate opcode space:
     // only its pre-split coroutine operations need an additional stage check.
     if let Some(statement) = func.view().ops.iter().position(|&op| {
@@ -490,11 +543,11 @@ fn seal(func: &VerifiedFunc<Alloc<'_>>) -> Result<(), StageBError> {
     Ok(())
 }
 
-struct Lower<'a, 'b, 'alloc, C> {
+struct Lower<'a, 'b, A: Allocator + Clone, C, S: Sink<A>> {
     view: AirBodyView<'b>,
     tys: &'b PortableTys,
     cx: &'a mut C,
-    builder: Builder<Alloc<'alloc>>,
+    builder: Builder<A, S>,
     locals: &'a mut [LocalState],
     blocks: &'a [Blocks],
     stats: StageBStats,
@@ -518,7 +571,7 @@ const ZST: Ssa = Ssa(u32::MAX);
 const DO_STATUS_ASK: u128 = 0;
 const DO_STATUS_DONE: u128 = 1;
 
-impl<C: StageBLowerCx> Lower<'_, '_, '_, C> {
+impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> {
     fn unsupported(&self, operation: &'static str) -> StageBError {
         StageBError::Unsupported { statement: self.statement, operation }
     }
@@ -613,7 +666,7 @@ impl<C: StageBLowerCx> Lower<'_, '_, '_, C> {
                 if block.entry != block.body {
                     return Err(StageBError::CoroutineLayout);
                 }
-                self.unresumed_lir = Some(Block(self.builder.func().blocks() as u32));
+                self.unresumed_lir = Some(self.builder.next_block_ordinal());
             }
             self.builder.begin(block.entry);
             if block.entry != block.body {

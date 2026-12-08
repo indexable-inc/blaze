@@ -954,6 +954,47 @@ impl FramesHeld {
     }
 }
 
+#[derive(Default)]
+struct ScratchUse {
+    peak: usize,
+    committed: usize,
+    trims: u64,
+    refusal: Option<(usize, usize)>,
+}
+
+/// Sample the item before its guard clears the cursor and typed refusal, including on unwind.
+struct BodyScratch<'a> {
+    frame: Result<blaze_mem::frame::ResetGuard<'a>, &'a Frame>,
+    usage: &'a mut ScratchUse,
+}
+
+impl<'a> BodyScratch<'a> {
+    fn new(frame: &'a mut Frame, keep: usize, planted: bool, usage: &'a mut ScratchUse) -> Self {
+        let frame = if planted { Err(&*frame) } else { Ok(frame.reset_guard(keep)) };
+        Self { frame, usage }
+    }
+
+    fn frame(&self) -> &Frame {
+        match &self.frame {
+            Ok(guard) => guard.frame(),
+            Err(frame) => frame,
+        }
+    }
+}
+
+impl Drop for BodyScratch<'_> {
+    fn drop(&mut self) {
+        let frame = self.frame();
+        let (peak, committed) = (frame.peak(), frame.committed());
+        let refusal = frame.take_refusal().map(|full| (full.used, frame.reserved()));
+        let trimmed = self.frame.as_ref().is_ok_and(|guard| committed > guard.keep_committed());
+        self.usage.peak = self.usage.peak.max(peak);
+        self.usage.committed = self.usage.committed.max(committed);
+        self.usage.trims += u64::from(trimmed);
+        self.usage.refusal = refusal;
+    }
+}
+
 /// One body's memory as its task ends (lane BD3; rule 16): what it leaves in the request's
 /// arena (its row, to the request's end) and what its check took in its scratch (freed as it
 /// ends), each counted from a list's length or capacity as it stood: adds only, no walk.
@@ -8071,6 +8112,7 @@ impl<'f> BodiesStage<'f> {
             wholes.push(*one);
             false
         });
+        ones.sort_unstable_by_key(|one| (one.group, core::cmp::Reverse(predicted(one.costs, 0, one.items.len())), one.file, one.task.planned.name));
         // Build dynamic LPT work-stealing items: macro-expansion slices first (each alone for
         // `join_slices`), then individual items for every body >= `SINGLE_BODY_BYTES`, and tiny
         // same-group batches (<= `TINY_BATCH_MAX` bodies and <= `TINY_BATCH_BYTES`) for trivial
@@ -8180,11 +8222,8 @@ impl<'f> BodiesStage<'f> {
             }
             self.seeds.add(&tally);
         } else if !runs.is_empty() {
-            // Group-affinity LPT work stealing: partition runs by member `group`, sort each
-            // group's runs descending by predicted cost (tie-break by original run index `at`),
-            // and sort per-group queues by `Reverse(total_cost)` so workers stick to one warm
-            // stretch per member crate until that group drains, while idle workers join the
-            // heaviest active group whenever `workers > active_groups`.
+            // Sort each group's runs by descending cost, keeping the result slots independent
+            // of dispatch. Seed workers by the heaviest run in each crate, then by total work.
             let mut keyed: SVec<'p, (u32, u64, usize)> = SVec::with_capacity_in(runs.len(), at_phase);
             for (at, &run) in runs.iter().enumerate() {
                 let group = run.first().map_or(0, |one| one.group);
@@ -8194,9 +8233,9 @@ impl<'f> BodiesStage<'f> {
             keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
             let mut group_runs_buf: SVec<'p, usize> = SVec::with_capacity_in(runs.len(), at_phase);
             let mut group_suffix_buf: SVec<'p, u64> = SVec::with_capacity_in(runs.len().saturating_mul(2), at_phase);
-            let mut group_ranges: SVec<'p, (u32, u64, usize, usize, usize, usize)> = SVec::new_in(at_phase);
+            let mut group_ranges = SVec::new_in(at_phase);
             let mut pos = 0usize;
-            while let Some(&(group, _, _)) = keyed.get(pos) {
+            while let Some(&(group, heaviest, _)) = keyed.get(pos) {
                 let mut end = pos + 1;
                 while keyed.get(end).is_some_and(|entry| entry.0 == group) {
                     end += 1;
@@ -8216,18 +8255,18 @@ impl<'f> BodiesStage<'f> {
                     }
                     group_suffix_buf.push(0);
                 }
-                group_ranges.push((group, total_cost, r_start, group_runs_buf.len(), s_start, group_suffix_buf.len()));
+                group_ranges.push((group, heaviest, total_cost, r_start..group_runs_buf.len(), s_start..group_suffix_buf.len()));
                 pos = end;
             }
-            group_ranges.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            group_ranges.sort_unstable_by_key(|(group, heaviest, total, _, _)| (core::cmp::Reverse((*heaviest, *total)), *group));
             let runs_buf_slice = group_runs_buf.as_slice();
             let suffix_buf_slice = group_suffix_buf.as_slice();
             let mut group_queues: SVec<'p, GroupQueue<'_>> = SVec::with_capacity_in(group_ranges.len(), at_phase);
-            for &(group, _, r_start, r_end, s_start, s_end) in group_ranges.iter() {
+            for (group, _, _, runs, costs) in group_ranges {
                 group_queues.push(GroupQueue {
                     group,
-                    runs: runs_buf_slice.get(r_start..r_end).unwrap_or(&[]),
-                    suffix_cost: suffix_buf_slice.get(s_start..s_end).unwrap_or(&[]),
+                    runs: &runs_buf_slice[runs],
+                    suffix_cost: &suffix_buf_slice[costs],
                     cursor: CachePadded::new(AtomicUsize::new(0)),
                     active_workers: CachePadded::new(AtomicUsize::new(0)),
                 });
@@ -10431,6 +10470,39 @@ struct GroupQueue<'q> {
     active_workers: CachePadded<AtomicUsize>,
 }
 
+impl GroupQueue<'_> {
+    fn next_cost(&self, slot: usize) -> Option<u64> {
+        self.runs.get(slot)?;
+        Some(self.suffix_cost[slot] - self.suffix_cost[slot + 1])
+    }
+
+    fn claim(&self, slot: usize) -> Option<usize> {
+        let &at = self.runs.get(slot)?;
+        self.cursor.compare_exchange(slot, slot + 1, Ordering::Relaxed, Ordering::Relaxed).ok()?;
+        Some(at)
+    }
+}
+
+/// The biggest current queue head. Equal costs keep the deterministic group order.
+fn heaviest_run(queues: &[GroupQueue<'_>], minimum: u64) -> Option<(usize, usize)> {
+    let mut best = None;
+    let mut cost = minimum;
+    for (idx, q) in queues.iter().enumerate() {
+        // The queues are sorted by their initial maximum. Their remaining maxima only fall.
+        if q.next_cost(0).is_none_or(|initial| initial < cost || (best.is_some() && initial == cost)) {
+            break;
+        }
+        let slot = q.cursor.load(Ordering::Relaxed);
+        if let Some(next) = q.next_cost(slot)
+            && (next > cost || (best.is_none() && next == cost))
+        {
+            best = Some((idx, slot));
+            cost = next;
+        }
+    }
+    best
+}
+
 fn try_claim_unclaimed(queues: &[GroupQueue<'_>], idx: usize) -> Option<(usize, usize)> {
     let q = queues.get(idx)?;
     if q.cursor.load(Ordering::Relaxed) >= q.runs.len() {
@@ -10448,13 +10520,17 @@ fn try_claim_unclaimed(queues: &[GroupQueue<'_>], idx: usize) -> Option<(usize, 
     }
 }
 
-/// Claims one run from the best group queue for a stealing worker:
-/// 1. Startup affinity (`preferred`, if unclaimed) so workers spread across the heaviest crates.
-/// 2. Any remaining unclaimed non-empty group in descending total-cost order (so small crates
-///    each run on one warm stretch instead of fragmenting across workers).
-/// 3. Otherwise, join the active group with the largest remaining predicted cost per worker
-///    (`rem_cost / (active_workers + 1)`) so large crates saturate all cores.
+/// Claim long runs globally before spending a worker on crate affinity. For shorter runs,
+/// spread out across unclaimed crates first, then help the busiest active crate.
 fn claim_group_work(queues: &[GroupQueue<'_>], preferred: Option<usize>) -> Option<(usize, usize)> {
+    while let Some((idx, slot)) = heaviest_run(queues, SLICE_BYTES) {
+        let q = &queues[idx];
+        q.active_workers.fetch_add(1, Ordering::Relaxed);
+        if let Some(at) = q.claim(slot) {
+            return Some((idx, at));
+        }
+        q.active_workers.fetch_sub(1, Ordering::Relaxed);
+    }
     if let Some(idx) = preferred
         && let Some(claimed) = try_claim_unclaimed(queues, idx)
     {
@@ -10497,13 +10573,8 @@ fn claim_group_work(queues: &[GroupQueue<'_>], preferred: Option<usize>) -> Opti
 }
 
 fn steal_any_run(queues: &[GroupQueue<'_>]) -> Option<usize> {
-    for q in queues {
-        let cur = q.cursor.load(Ordering::Relaxed);
-        if cur >= q.runs.len() {
-            continue;
-        }
-        let slot = q.cursor.fetch_add(1, Ordering::Relaxed);
-        if let Some(&at) = q.runs.get(slot) {
+    while let Some((idx, slot)) = heaviest_run(queues, 0) {
+        if let Some(at) = queues[idx].claim(slot) {
             return Some(at);
         }
     }
@@ -10525,6 +10596,7 @@ enum StretchDriver<'d, 'a, 'b, 'f> {
         group: u32,
         runs: &'d [&'d [One<'f>]],
         queue: &'d GroupQueue<'d>,
+        queues: &'d [GroupQueue<'d>],
         current: Option<(ItemDone<'a, 'b, 'f>, usize)>,
         worker_items: &'d mut SVec<'b, ItemDone<'a, 'b, 'f>>,
         worker_setup: &'d mut StretchSetup,
@@ -10634,7 +10706,7 @@ impl<'d, 'a, 'b, 'f> StretchDriver<'d, 'a, 'b, 'f> {
                 *at += 1;
                 Some((one, out, ran, run_out))
             }
-            StretchDriver::Stealing { runs, queue, current, worker_items, pending, .. } => {
+            StretchDriver::Stealing { runs, queue, queues, current, worker_items, pending, .. } => {
                 loop {
                     let needs_next = match current.as_ref() {
                         None => true,
@@ -10651,8 +10723,19 @@ impl<'d, 'a, 'b, 'f> StretchDriver<'d, 'a, 'b, 'f> {
                         if shared.board.stopping().is_some() {
                             return None;
                         }
-                        let slot = queue.cursor.fetch_add(1, Ordering::Relaxed);
-                        let &next_at = queue.runs.get(slot)?;
+                        let next_at = loop {
+                            let slot = queue.cursor.load(Ordering::Relaxed);
+                            queue.next_cost(slot)?;
+                            if let Some((idx, head)) = heaviest_run(queues, SLICE_BYTES)
+                                && (!core::ptr::eq(*queue, &queues[idx]) || slot != head)
+                            {
+                                // Yield the warm stretch while a heavier run is still waiting.
+                                return None;
+                            }
+                            if let Some(at) = queue.claim(slot) {
+                                break at;
+                            }
+                        };
                         let next_run = *runs.get(next_at)?;
                         *current = Some((ItemDone::new(next_at, next_run.len(), clock, alloc, at_phase), 0));
                         continue;
@@ -10807,24 +10890,22 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
             worker.items.push(item);
             continue;
         }
-        stretch.reset();
-        if stretch.committed() > caps.stretch_keep {
-            stretch.trim(caps.stretch_keep);
-        }
+        let stretch_cycle = stretch.reset_guard(caps.stretch_keep.min(STRETCH_KEEP));
         let mut driver = StretchDriver::Stealing {
             group: queue.group,
             runs,
             queue,
+            queues,
             current: Some((item, offset)),
             worker_items: &mut worker.items,
             worker_setup: &mut worker.setup,
             pending: None,
         };
         let _ = freeze_scratch.with_resettable_alloc(|freeze_alloc, freeze_reset| {
-            let stretch: &Frame = &stretch;
-            run_stretch_with(cx, shared, &mut driver, stretch, &mut scratch, &binding_keys, freeze_alloc, freeze_reset, clock, &mut worker.tally, &mut body_mem.local, alloc, at_phase)
+            run_stretch_with(cx, shared, &mut driver, &stretch_cycle, &mut scratch, &binding_keys, freeze_alloc, freeze_reset, clock, &mut worker.tally, &mut body_mem.local, alloc, at_phase)
         });
-        worker.frames.stretch_committed_most = worker.frames.stretch_committed_most.max(u64::try_from(stretch.committed()).unwrap_or(u64::MAX));
+        worker.frames.stretch_committed_most = worker.frames.stretch_committed_most.max(stretch_cycle.committed() as u64);
+        drop(stretch_cycle);
         if let StretchDriver::Stealing { pending: carry, .. } = driver {
             pending = carry;
         }
@@ -10902,16 +10983,13 @@ fn run_bodies_with_frames<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
             refuse::<R>(rest, "not checked: the command was stopped by a signal before this body began (engine_status.rs)", None, out, ran, run_out, alloc);
             return;
         }
-        stretch.reset();
-        if stretch.committed() > caps.stretch_keep {
-            stretch.trim(caps.stretch_keep);
-        }
+        let stretch_cycle = stretch.reset_guard(caps.stretch_keep.min(STRETCH_KEEP));
         let mut driver = StretchDriver::Fixed { run: rest, at: 0, out, ran, run_out };
         let took = freeze_scratch.with_resettable_alloc(|freeze_alloc, freeze_reset| {
-            let stretch: &Frame = &*stretch;
-            run_stretch_with(cx, shared, &mut driver, stretch, scratch, &binding_keys, freeze_alloc, freeze_reset, clock, tally, &mut body_mem.local, alloc, at_phase)
+            run_stretch_with(cx, shared, &mut driver, &stretch_cycle, scratch, &binding_keys, freeze_alloc, freeze_reset, clock, tally, &mut body_mem.local, alloc, at_phase)
         });
-        run_out.frames.stretch_committed_most = run_out.frames.stretch_committed_most.max(u64::try_from(stretch.committed()).unwrap_or(u64::MAX));
+        run_out.frames.stretch_committed_most = run_out.frames.stretch_committed_most.max(stretch_cycle.committed() as u64);
+        drop(stretch_cycle);
         at += took.max(1);
     }
     run_out.frames.scratch_committed_most = run_out.frames.scratch_committed_most.max(u64::try_from(scratch.committed()).unwrap_or(u64::MAX));
@@ -11775,27 +11853,19 @@ where
         None
     };
     let mut taken = 0usize;
+    let scratch_keep = caps.scratch_keep.min(16 << 20);
+    let Ok(mut item_scratch) = Frame::with_reserve(BODY_SCRATCH, bstd::mem::Tag::Diagnostics) else {
+        return driver.refuse_current::<R>("the per-function scratch frame could not be reserved (engine_bodies.rs `BODY_SCRATCH`)", scope, local_mem, clock, alloc);
+    };
     while let Some((one, out, ran, run_out)) = driver.next_body(taken, frame.used(), shared, clock, alloc, at_phase) {
         taken += 1;
-        // The body's scratch starts empty (rule 11): the last body's findings and words were
-        // copied out as it ended. Kept only under the plant (the answers must not change).
-        run_out.frames.scratch_committed_most = run_out.frames.scratch_committed_most.max(u64::try_from(scratch.committed()).unwrap_or(u64::MAX));
-        if !shared.keep_scratch {
-            scratch.reset();
-            // A reset keeps every block the last body grew it to: past `scratch_keep` (at least
-            // one hot 2 MiB chunk so consecutive bodies never thrash on high core counts) excess
-            // blocks go back now, so a large body's high-water is not held through the run's rest.
-            let scratch_keep = caps.scratch_keep.max(2 << 20);
-            if scratch.committed() > scratch_keep {
-                scratch.trim(scratch_keep);
-                run_out.frames.scratch_trims += 1;
-            }
-        }
+        let mut entry_use = ScratchUse::default();
+        let entry = BodyScratch::new(scratch, scratch_keep, shared.keep_scratch, &mut entry_use);
         #[cfg(test)]
         let small = shared.plants.fault.is_some_and(|(item, _)| item == one.label).then(|| {
             Frame::with_reserve(8 << 20, bstd::mem::Tag::Diagnostics).expect("the planted body's reservation")
         });
-        let sc: &Frame = scratch;
+        let sc = entry.frame();
         #[cfg(test)]
         let sc = small.as_ref().unwrap_or(sc);
         // The scratch as the allocator the check works in (rule 11; lane BD3): its recorder,
@@ -11827,19 +11897,8 @@ where
         let name = one.task.planned.name;
         let (made_before, hits_before) = ids.counts();
         let mut body_tally = crate::engine_seeds::SeedTally::default();
-        let mut recording = Some(Recorder::with_shared_bindings(RecorderOpts { alloc: w }, &binding_keys));
         let frozen_seen = crate::engine_scope_reads::FrozenCrateBitset::new(frozen_scope.len_u32(), w);
         let impl_widener = core::cell::RefCell::new(ImplBucketWidener::new(own_tables, w));
-        if let Some(active) = recording.as_ref() {
-            active.clear_mod_blooms();
-            if !one.items.is_empty()
-                && let Some(preplaced) = preplaced_front.as_deref()
-            {
-                active.seed_preplaced(preplaced);
-                active.mark_front_seeded();
-                frozen_seen.copy_from(&preplaced_frozen);
-            }
-        }
         // Keep the include log until publication: a frame can fill after the last include
         // and before the row's reads have been copied out.
         let data_at = opened.sources.0.data.borrow().len();
@@ -11849,8 +11908,8 @@ where
         let unserved_at = opened.load.unserved_len();
         // A refused large allocation need not increase the peak, and an ordinary panic can
         // happen arbitrarily close to the limit. Read the typed refusal at its source.
-        let frame_limit = |what: &'static str, heads: Option<&StretchStore<'_>>| {
-            let scratch_full = sc.take_refusal().map(|full| full.used);
+        let frame_limit = |what: &'static str, heads: Option<&StretchStore<'_>>, item_full: Option<(usize, usize)>| {
+            let scratch_full = item_full.or_else(|| sc.take_refusal().map(|full| (full.used, sc.reserved())));
             let heads_full = heads.and_then(StretchStore::take_exhaustion);
             let freeze_full = freeze_exhausted.take();
             // A shared stretch has space left by its preceding bodies. No source cell
@@ -11861,17 +11920,18 @@ where
                     Some((used, reserved)) => Some((used, reserved, what, Stands::OwedNextRequest)),
                     None => match freeze_full {
                         Some((used, reserved)) => Some((used, reserved, what, Stands::OwedNextRequest)),
-                        None => scratch_full.map(|used| (used, sc.reserved(), what, Stands::ByReads)),
+                        None => scratch_full.map(|(used, reserved)| (used, reserved, what, Stands::ByReads)),
                     },
                 },
             }
         };
+        let mut item_use = ScratchUse::default();
         let gather = || {
             #[cfg(test)]
             if mem.fault == Some(BodyFault::WidenPanic) {
                 // Above half full, but the frame still grants allocations. The ordinary
                 // panic in widening must be reported as Panicked even at this high water.
-                sc.alloc_layout(core::alloc::Layout::array::<u8>(sc.reserved() / 2).expect("small test scratch"));
+                sc.alloc_layout(core::alloc::Layout::array::<u8>(4 << 20).expect("small test scratch"));
             }
             // Each body the task checks (one; or each an expansion at its entry wrote), merged into
             // the task's one result: its reads the union, its verdict the digest of theirs.
@@ -11880,7 +11940,8 @@ where
             let emitted_frozen = crate::engine_scope_reads::FrozenCrateBitset::new(frozen_scope.len_u32(), w);
             let mut structural_modules: blaze_own::AVec<'_, ItemKey> = blaze_own::AVec::new_in(w);
             let mut entry_consts = (one.items.len() > 1).then(|| DistinctIds::new_in(w));
-            let mut encoding = blaze_own::AString::new_in(w);
+            let mut raw_blooms = Vec::new_in(sc);
+            let mut semantic_deps = Vec::new_in(sc);
             let offered_before = evaluated.tally().offered;
             // One item's verdict digest: the task's out as it is (more items: the merged digest).
             let mut single: Option<ContentId> = None;
@@ -11909,6 +11970,17 @@ where
             // 0), and its crate's edition: what its findings' ranges are said as tokens of.
             let item_text = opened.records.file_now(0, one.place.file).and_then(|text| text.get(one.place.item.to_usize())).zip(NamesSource::edition_of(opened.records, 0));
             for (at, item) in one.items.iter().enumerate() {
+                let cycle = BodyScratch::new(&mut item_scratch, scratch_keep, shared.keep_scratch, &mut item_use);
+                let body_sc = cycle.frame();
+                let body_erased = blaze_own::Erased::new(body_sc);
+                let body_alloc = body_erased.handle();
+                let mut encoding = blaze_own::AString::new_in(body_alloc);
+                let mut active = Recorder::with_shared_bindings(RecorderOpts { alloc: body_alloc }, binding_keys);
+                if let Some(preplaced) = preplaced_front.as_deref() {
+                    active.seed_preplaced(preplaced);
+                    active.mark_front_seeded();
+                    frozen_seen.copy_from(&preplaced_frozen);
+                }
                 if d189_held.as_ref().and_then(|hb| hb.held_body(*item)).is_some() {
                     d189_held_bodies = d189_held_bodies.saturating_add(1);
                 }
@@ -11921,8 +11993,7 @@ where
                     let keyer = BodyReadKeyer::new(shared.grains, &frozen_scope, &frozen_seen, shared.plants.fine_buckets, &mut ids)
                         .with_interface_own(interface_own)
                         .with_impl_widener(&impl_widener);
-                    let active = recording.as_mut().expect("the entry owns its recorder");
-                    let mut check = || check_body_item(tables, &asked, &body_frame, w, active, Some(&keyer), &mut encoding, stretch_store.as_mut());
+                    let mut check = || check_body_item(tables, &asked, &body_frame, body_alloc, &mut active, Some(&keyer), &mut encoding, stretch_store.as_mut());
                     #[cfg(test)]
                     let checked = if shared.plants.check_only_guard {
                         match work::unwinding(check) {
@@ -11952,8 +12023,8 @@ where
                     let key = blaze_typeck::ItemKey(u128::from_be_bytes(shared.reads.cell(&data).0[..16].try_into().expect("a digest prefix")));
                     let keys = blaze_ladder::front2::keys::Keys::new();
                     let error = blaze_ladder::front2::tables::head::fact_cell(opened.records, &keys, key).expect_err("no head for the data digest");
-                    let shown = blaze_ladder::front2::item_shown::FactDefinition::of(opened.records, key, None, w);
-                    let active = recording.insert(Recorder::with_shared_bindings(RecorderOpts { alloc: w }, &binding_keys));
+                    let shown = blaze_ladder::front2::item_shown::FactDefinition::of(opened.records, key, None, body_alloc);
+                    active = Recorder::with_shared_bindings(RecorderOpts { alloc: body_alloc }, binding_keys);
                     for &key in &body.reads {
                         active.read(key);
                     }
@@ -11961,6 +12032,8 @@ where
                 });
                 match result {
                     Ok(body) => {
+                        active.collect_semantic_deps(own_prefix, &mut semantic_deps);
+                        raw_blooms.extend_from_slice(&active.mod_blooms());
                         mem.recorded += body.read_tally.kept;
                         mem.body_offers += body.read_tally.offered;
                         mem.offered += body.read_tally.offered;
@@ -12074,13 +12147,13 @@ where
                             let local;
                             let written = if let Some(name) = &line.within {
                                 let outer = written.map_or(one.label, |place| place.label);
-                                local = bstd::mem::format_in!(sc, "{outer}::{name}");
+                                local = bstd::mem::format_in!(body_sc, "{outer}::{name}");
                                 let words = written.map_or("a local function, shown at the item's start: ", |place| place.words);
                                 Some(Unplaced { label: local.as_str(), words })
                             } else {
                                 written
                             };
-                            match found_of(line, written, item_text, sc) {
+                            match found_of(line, written, item_text, body_sc) {
                                 Ok(Some(one_found)) => {
                                     // A macro-written free item in a block (e.g. `const` from a
                                     // macro inside a fn body) is checked both via `each_from`
@@ -12090,7 +12163,7 @@ where
                                     let dup_block = written.is_some_and(|u| {
                                         u.words == crate::body_types::covered::BLOCK_UNPLACED
                                             && u.label.rsplit("::").next().is_some_and(|name| {
-                                                let tag = bstd::mem::format_in!(sc, "::{name}`, ");
+                                                let tag = bstd::mem::format_in!(body_sc, "::{name}`, ");
                                                 found.iter().any(|prev| {
                                                     prev.rule == one_found.rule
                                                         && prev.at == one_found.at
@@ -12103,7 +12176,7 @@ where
                                     let dup_exact = one.items.len() > 1
                                         && found.iter().any(|prev| prev.rule == one_found.rule && prev.at == one_found.at && prev.message == one_found.message);
                                     if !dup_block && !dup_exact {
-                                        found.push(one_found);
+                                        found.push(BodyFinding { message: sc.alloc_slice_copy(one_found.message), ..one_found });
                                     } else {
                                         findings = findings.saturating_sub(1);
                                     }
@@ -12141,15 +12214,15 @@ where
                         failed |= body.failed;
                         if one.items.len() == 1 && one.part.is_none() {
                             single = Some(body.out);
-                        } else {
-                            recording.as_mut().expect("the entry owns its recorder").reuse_item_buffer(body.reads);
                         }
                     }
                     Err(mut error) => {
-                        if let Some(what) = recording.as_ref().and_then(Recorder::allocating) {
+                        if let Some(what) = active.allocating() {
                             mem.allocating = what;
                         }
-                        if let Some(limit) = frame_limit(mem.allocating, stretch_store.as_ref()) {
+                        mem.unfinished_reads(&active);
+                        let item_full = body_sc.take_refusal().map(|full| (full.used, body_sc.reserved()));
+                        if let Some(limit) = frame_limit(mem.allocating, stretch_store.as_ref(), item_full) {
                             // A fallible write can return TaskError instead of unwinding.
                             return Err(limit);
                         }
@@ -12161,8 +12234,7 @@ where
                         // If that conversion stopped, even the unvisited suffix can have
                         // affected the answer. Only a stop during setup has a complete prefix.
                         scope_required = !matches!(error, TaskError::NotABody { .. } | TaskError::Lang(_));
-                        if let Some(active) = recording.take() {
-                            mem.unfinished_reads(&active);
+                        {
                             // A head-seed refusal is itself a complete prefix.  The body has
                             // read exactly the cells up to the failed head, so retain that
                             // prefix instead of widening to the whole scope.  A recorder that
@@ -12201,8 +12273,6 @@ where
                                     Err(_) => scope_required = true,
                                 }
                             }
-                        } else {
-                            scope_required = true;
                         }
                         said = Some(Said::Task(error));
                         break;
@@ -12449,9 +12519,6 @@ where
                 // Its locals keep the entry's class: a call of one is refused naming it, not
                 // as a fn the table holds nothing for.
                 // Not checked whole: no typed record of it is put.
-                if let Some(active) = recording.as_ref() {
-                    active.clear_mod_blooms();
-                }
                 return Ok(BodyResult { done, note, found: Vec::new_in(sc), locals, typed: Vec::new_in(sc), mod_blooms: Vec::new_in(sc), semantic_deps: Vec::new_in(sc), untyped_clean: 0, d189_held_bodies, checked: false, stands });
             }
             // Rule 25: the lines record's bytes a function of the findings alone.
@@ -12527,19 +12594,7 @@ where
             // Pillar #4 `ModBloom`: extract per-module 128-bit Bloom masks accumulated during
             // this body's check into `(InterfaceCell::{ModNames, ModExports}, ModBloom)` entries
             // and reset the recorder's bloom accumulator before the next body in the stretch.
-            let mut semantic_deps: Vec<[u8; 8], &Frame> = Vec::new_in(sc);
-            let mod_blooms = match recording.as_ref() {
-                Some(active) => {
-                    active.collect_semantic_deps(own_prefix, &mut semantic_deps);
-                    let collected = {
-                        let raw = active.mod_blooms();
-                        collect_mod_blooms(opened.records, own_prefix, &raw, &structural_modules, Some(&frozen_scope), sc)
-                    };
-                    active.clear_mod_blooms();
-                    collected
-                }
-                None => Vec::new_in(sc),
-            };
+            let mod_blooms = collect_mod_blooms(opened.records, own_prefix, &raw_blooms, &structural_modules, Some(&frozen_scope), sc);
             Ok(BodyResult { done, note: said.map(|said| (said, None)), found, locals, typed, mod_blooms, semantic_deps, untyped_clean, d189_held_bodies, checked: true, stands: data_stands(Stands::ByReads, data_unnamed) })
         };
         #[cfg(test)]
@@ -12555,12 +12610,6 @@ where
         // No body has published anything yet. On unwind discard the entire stretch, including
         // its evaluator, freezer and data-file log: they may hold prefixes of this body's work.
         // The next body starts with reset scratch and newly opened stretch records.
-        if let Some(active) = recording {
-            if let Some(what) = active.allocating() {
-                mem.allocating = what;
-            }
-            mem.unfinished_reads(&active);
-        }
         // A frame refusal still did this work. Use the same entry-wide counts on the
         // stage's reads line and on the named body, including the last unfinished item.
         body_tally.reads.offered = mem.body_offers;
@@ -12570,12 +12619,12 @@ where
         body_tally.reads.covered = mem.asks.covered;
         body_tally.reads.by_kind = mem.asks.by_kind;
         let outcome = match outcome {
-            Ok(Ok(body)) => match frame_limit(mem.allocating, stretch_store.as_ref()) {
+            Ok(Ok(body)) => match frame_limit(mem.allocating, stretch_store.as_ref(), item_use.refusal) {
                 None => Ok(body),
                 limit => Err(limit),
             },
             Ok(Err(limit)) => Err(Some(limit)),
-            Err(work::Panicked) => Err(frame_limit(mem.allocating, stretch_store.as_ref())),
+            Err(work::Panicked) => Err(frame_limit(mem.allocating, stretch_store.as_ref(), item_use.refusal)),
         };
         let stopped = outcome.is_err();
         let result = match outcome {
@@ -12586,7 +12635,7 @@ where
             Err(exhaustion) => {
                 tally.reads.add(body_tally.reads);
                 mem = BodyMem {
-                    scratch: sc.peak() as u64,
+                    scratch: sc.peak().max(item_use.peak) as u64,
                     after: 0, whole: 0, names: 0, heads: 0, buckets: 0, other: 0,
                     ..mem
                 };
@@ -12726,7 +12775,7 @@ where
         let (made_now, hits_now) = ids.counts();
         mem.ids_made = made_now - made_before;
         mem.memo_hits = hits_now - hits_before;
-        mem.scratch = mem.scratch.max(sc.used() as u64);
+        mem.scratch = mem.scratch.max(sc.peak().saturating_add(item_use.peak) as u64);
         mem.count_done(&result.done);
         run_out.scratch_most = run_out.scratch_most.max(mem.scratch);
         if let Some(ss) = stretch_store.as_ref() {
@@ -12736,8 +12785,18 @@ where
         let bytes = frame.used().saturating_sub(at_start) as u64;
         ran.push(Ran { name, label: one.label, ns, bytes, chain: one.place.chain, note: None, found: FindingRange::default(), file: one.file, stretch });
         out.push(result.done, result.stands);
+        drop(result.found);
+        drop(result.locals);
+        drop(result.typed);
+        drop(result.mod_blooms);
+        drop(result.semantic_deps);
+        drop(impl_widener);
+        drop(frozen_seen);
         local_mem.record(&mem, one.task.planned.name, one.path(shared.outlined), one.label);
         running.end(shared.board.now(clock));
+        drop(entry);
+        run_out.frames.scratch_committed_most = run_out.frames.scratch_committed_most.max(entry_use.committed.saturating_add(item_use.committed) as u64);
+        run_out.frames.scratch_trims += entry_use.trims + item_use.trims;
         if driver.after_body(stopped, clock) {
             break;
         }

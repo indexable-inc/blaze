@@ -175,7 +175,7 @@ impl<'o, 'a> Assembled<'o, 'a> {
     }
 
     /// The outline of the whole file, copied out: equal to the whole file's walk.
-    pub fn to_outline(&self, alloc: Alloc<'a>) -> Outline<'a> {
+    pub fn to_outline<'b>(&self, alloc: Alloc<'b>) -> Outline<'b> {
         let count =
             |len: usize| u32::try_from(len).expect("an outline's entries are counted in u32");
         let mut out = Outline {

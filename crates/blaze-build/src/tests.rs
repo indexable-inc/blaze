@@ -1193,9 +1193,110 @@ fn checked_body_streams_through_the_air_stage_b_entry() {
     let air = blaze_own::LinearGuard::new(air, |air| blaze_own::DropWith::drop_with(air, alloc));
     let stage = crate::build_air_stage_b(&air, &mut subst, &adts, None, alloc, Global)
         .expect("the AIR literal lowers to verified Stage B");
-    let built = crate::air_stage_b::build_from_stage_b(stage.lir.verified(), stage.refs, alloc, Global)
-        .expect("Stage B streams into the function sink");
+    let (func, coroutine) = stage.lir.into_parts();
+    assert!(coroutine.is_none());
+    let built = crate::air_stage_b::build_from_stage_b(func, stage.refs, Global);
     assert_eq!(one(&built, &[]), 42);
+}
+
+#[test]
+fn cold_air_preplans_generated_references_and_streams_the_same_record() {
+    use blaze_air::sink_bridge::{DirectIselOpts, select_stage_b_cold_direct_isel};
+    use blaze_emit::opt::CallMode;
+    use blaze_tier::record::{encode, seal};
+    use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RoutinePlaces};
+
+    struct Resolved<'a>(&'a [Instance]);
+
+    impl Names for Resolved<'_> {
+        fn name(&self, outside: Outside) -> Option<Named<'_>> {
+            let Outside::Func(place) = outside else { return None };
+            match self.0.get(place as usize)?.item {
+                PANIC_CONST => Some(Named::C("fixture_panic")),
+                DROP_IN_PLACE => Some(Named::C("fixture_drop")),
+                _ => None,
+            }
+        }
+
+        fn routines(&self) -> RoutinePlaces {
+            RoutinePlaces::NONE
+        }
+    }
+
+    // Neither target is an explicit AIR call: division generates a panic
+    // target, and dropping the local generates a monomorphic drop target.
+    let alloc = blaze_own::testing::heap().alloc();
+    let owner = ItemKey(1);
+    let mut world = TestWorld::new();
+    g_world(&mut world);
+    world.func(owner.0, "main", &[], I32);
+    let mut body = BodyBuf::new();
+    let local = body.bind("g");
+    let init = g_lit(&mut body, 1);
+    let lhs = body.int(84, None);
+    let rhs = body.int(2, None);
+    let value = body.bin(BinOp::Div, lhs, rhs);
+    let root = body.block(
+        &[Stmt::Let { pat: local, ty: None, init: Some(init), else_: None }],
+        Some(value),
+    );
+    let view = body.view(owner, root);
+    let mut infer = InferCtx::new_in(alloc);
+    let Outcome::Done(checked) =
+        blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc)
+            .expect("type checking")
+    else {
+        panic!("fixture needs additional facts");
+    };
+    let sig = world.sig(owner).expect("fixture signature");
+    let mut ground = PortableTys::new_in(alloc);
+    let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+    let adts = TestAdts { world: &world, body: &body };
+    let lower = |subst: &mut Subst<'_, '_>| {
+        crate::lower_checked_to_air(&view, &checked, &sig, subst, &adts, alloc)
+            .expect("typed source lowers to AIR")
+    };
+
+    let air = lower(&mut subst);
+    let crate::ColdAirStageB::Direct(prepared) =
+        crate::prepare_air_stage_b_cold(air, &mut subst, &adts, alloc).expect("prepare cold AIR")
+    else {
+        panic!("forward-only scalar calls must be cold-stream eligible");
+    };
+    assert_eq!(prepared.refs().len(), 2);
+    assert!(prepared.refs().iter().any(|reference| reference.item == PANIC_CONST));
+    assert!(prepared.refs().iter().any(|reference| reference.item == DROP_IN_PLACE));
+
+    let names = Resolved(prepared.refs());
+    let opts = DirectIselOpts::new(
+        Machine { arch: Arch::Arm64, os: Os::MacOs, features: 0 },
+        CallMode::GotSlot,
+    );
+    let streamed = prepared.select(&names, opts, alloc).expect("select prepared AIR");
+    let materialized_air = guard(lower(&mut subst), alloc);
+    let stage = crate::build_air_stage_b(&materialized_air.0, &mut subst, &adts, None, alloc, alloc)
+        .expect("materialize reference AIR");
+    assert_eq!(prepared.refs(), stage.refs.as_slice());
+    let replayed = select_stage_b_cold_direct_isel(&stage.lir, &names, opts, alloc)
+        .expect("select verified LIR");
+    let stage_stats = stage.lir.stats();
+    let used_no_columns =
+        |verified_funcs, op_block_columns| verified_funcs == 0 && op_block_columns == 0;
+    assert!(used_no_columns(
+        streamed.stats.verified_func_materializations,
+        streamed.stats.func_sink_op_block_allocs,
+    ));
+    assert!(!used_no_columns(
+        stage_stats.verified_func_materializations,
+        stage_stats.func_sink_op_block_allocs,
+    ));
+    assert_eq!(streamed.stats.lir_op_allocs, 0);
+    assert_eq!(streamed.emitted.code.as_slice(), replayed.emitted.code.as_slice());
+    let mut direct_bytes = blaze_own::Vec::new_in(alloc);
+    let mut replayed_bytes = blaze_own::Vec::new_in(alloc);
+    encode(&seal(streamed.emitted).expect("streamed record"), &mut direct_bytes);
+    encode(&seal(replayed.emitted).expect("replayed record"), &mut replayed_bytes);
+    assert_eq!(direct_bytes.as_slice(), replayed_bytes.as_slice());
 }
 
 /// `let mut i = 0; let mut acc = 0; while i < 6 { acc = acc + 7; i += 1; }

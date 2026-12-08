@@ -19,7 +19,9 @@
 
 #![feature(macro_attr, allocator_api, alloc_error_hook, register_tool)]
 #![register_tool(blaze)]
-#![forbid(unsafe_code)]
+// Names owns borrowed world columns across a scoped pool join. Its lifetime
+// extensions are checked at the construction and dispatch boundaries.
+#![deny(unsafe_code)]
 
 mod bin_shelf;
 mod body_types;

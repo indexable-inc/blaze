@@ -387,13 +387,11 @@ struct MadeSizes {
     code: CodeSize,
 }
 
-/// Allocator-erased borrowed view of a [`blaze_build::Built<A>`], allowing `resolve_and_emit_phase`
-/// and [`MadeSizes::of`] to read either a per-function bump-frame `Built<Alloc<'f>>` or a
-/// cross-instance coroutine-stash `Built<Global>` uniformly without cloning or allocating.
+/// A borrowed function and reference directory for phase 2. A cold AIR plan, an owned
+/// per-function LIR body, and a stashed coroutine body all resolve names through this view.
 #[derive(Clone, Copy)]
-struct BuiltRef<'b> {
-    func: blaze_lir::Verified<'b>,
-    stage_b: Option<&'b blaze_air::lower_stage_b::VerifiedStageB<'b>>,
+struct BuiltRef<'b, 'f> {
+    body: CodeBody<'b, 'f>,
     refs: &'b [Instance],
     statics: &'b [ItemKey],
     thread_locals: &'b [ItemKey],
@@ -402,11 +400,10 @@ struct BuiltRef<'b> {
     copy_insts: u64,
 }
 
-impl<'b> BuiltRef<'b> {
+impl<'b, 'f> BuiltRef<'b, 'f> {
     fn of<A: core::alloc::Allocator>(built: &'b blaze_build::Built<A>) -> Self {
         Self {
-            func: built.func.verified(),
-            stage_b: None,
+            body: CodeBody::Lir(built.func.verified()),
             refs: &built.refs,
             statics: &built.statics,
             thread_locals: &built.thread_locals,
@@ -416,11 +413,10 @@ impl<'b> BuiltRef<'b> {
         }
     }
 
-    fn of_air(built: &'b blaze_build::AirStageB<'b, Alloc<'b>>) -> Self {
+    fn of_air(body: CodeBody<'b, 'f>, refs: &'b [Instance]) -> Self {
         Self {
-            func: built.lir.verified(),
-            stage_b: Some(&built.lir),
-            refs: &built.refs,
+            body,
+            refs,
             statics: &[],
             thread_locals: &[],
             vtables: &[],
@@ -452,17 +448,25 @@ impl Drop for ResetOnDrop<'_> {
 impl MadeSizes {
     /// The sizes of `built` and its entry `made`. The entry is read (`EntryView::read`) only
     /// when it is at least [`MAKE_REPORT_BYTES`] long: its code is no longer than it.
-    fn of(function: Named, built: BuiltRef<'_>, made: &[u8]) -> MadeSizes {
-        let view = built.func.view();
+    fn of(function: Named, built: BuiltRef<'_, '_>, made: &[u8]) -> MadeSizes {
+        let (blocks, insts, slot_rows) = match built.body {
+            CodeBody::PreparedAir(air) => {
+                let plan = air.plan();
+                (u64::from(plan.blocks()), u64::from(plan.insts()), plan.slots())
+            }
+            CodeBody::Lir(func) => {
+                let view = func.view();
+                (view.blocks() as u64, view.len() as u64, view.slots)
+            }
+        };
         let mut slots = [SlotSum::default(); 3];
-        for s in view.slots.iter() {
+        for s in slot_rows {
             use blaze_lir::func::SlotKind;
             if let Some(at) = SlotKind::from_byte(s.kind).and_then(|k| SlotKind::ALL.iter().position(|&x| x == k)) {
                 slots[at].count += 1;
                 slots[at].bytes += u64::from(s.size);
             }
         }
-        let insts = view.len() as u64;
         let frame_estimate = slots.iter().map(|s| s.bytes).sum::<u64>() + 8 * insts;
         let entry_bytes = made.len() as u64;
         let code = if entry_bytes < MAKE_REPORT_BYTES || made.starts_with(crate::body_ids::LIR_STUB_MAGIC) {
@@ -473,7 +477,7 @@ impl MadeSizes {
                 Err(why) => CodeSize::Unread(std::format!("{why}").into_boxed_str()),
             }
         };
-        MadeSizes { function, blocks: view.blocks() as u64, insts, copy_insts: built.copy_insts, slots, frame_estimate, entry_bytes, code }
+        MadeSizes { function, blocks, insts, copy_insts: built.copy_insts, slots, frame_estimate, entry_bytes, code }
     }
 
     /// Whether a make of these sizes, `took` long, is reported.
@@ -904,14 +908,15 @@ pub struct MakerState {
     fn_frame: blaze_mem::Frame,
 }
 
-/// Outcome of Phase 1 (LIR construction) before reference resolution and emission.
+/// Outcome of phase 1 before reference resolution and emission.
 struct BuiltPhase<'f> {
     own: Option<OwnBuilt<'f>>,
     from_coroutine: Option<(usize, usize)>,
 }
 
 enum OwnBuilt<'f> {
-    Air(blaze_build::AirStageB<'f, Alloc<'f>>),
+    PreparedAir(blaze_build::PreparedAirStageB<'f>),
+    Air(blaze_build::AirStageB<Alloc<'f>>),
     Generated(blaze_build::Built<Alloc<'f>>),
 }
 
@@ -1777,6 +1782,8 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         )?
     };
     let mut owners = 0usize;
+    let stream_cold_air = core.work.isa.arch == blaze_emit::Arch::Arm64
+        && matches!(sink, BuildSink::Entry { lir_capture: None, .. });
     let built_phase = run_build_phase1(
         program,
         typing,
@@ -1787,6 +1794,7 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         build_i,
         build_instance,
         witness_trampoline.as_ref(),
+        stream_cold_air,
         &mut owners,
         &mut pull_owners,
     )?;
@@ -2051,7 +2059,7 @@ fn prepare_instance_build<P: FrontEnd, T: Typing<P>>(
     Ok((build_i, build_instance))
 }
 
-/// Phase 1 loop: lays out coroutine states and builds LIR ONCE into an owned
+/// Phase 1 loop: lays out coroutine states and prepares cold AIR or builds LIR into an owned
 /// [`BuiltPhase`] inside `fn_alloc`. Any missing fact (`Missing` /
 /// `OpaqueOwnerUnchecked` / `NoTrait` / `Check` / `PullConstants`) retries only Phase 1.
 #[inline(never)]
@@ -2066,6 +2074,7 @@ fn run_build_phase1<'f, P: FrontEnd, T: Typing<P>>(
     build_i: usize,
     build_instance: Instance,
     witness_trampoline: Option<&WitnessTrampolinePlan>,
+    stream_cold_air: bool,
     owners: &mut usize,
     pull_owners: &mut usize,
 ) -> Result<BuiltPhase<'f>, RunError> {
@@ -2074,10 +2083,23 @@ fn run_build_phase1<'f, P: FrontEnd, T: Typing<P>>(
         let MakerCore { checked, tables, work, .. } = &mut *core;
         let t = tables.take().ok_or_else(|| tables_gone(tabled))?;
         let bodies = Bodies { checked: &checked[..], closures: t.closures, coroutines: t.coroutines, const_at: t.const_at, overflow: work.overflow, ub: work.ub, panic: work.panic, alloc: fn_alloc };
-        let step = build_lir_phase(&*program, &bodies, work, build_i, build_instance, witness_trampoline, fn_alloc);
+        let step = build_lir_phase(
+            &*program, &bodies, work, build_i, build_instance, witness_trampoline, stream_cold_air,
+            fn_alloc,
+        );
         *tables = Some(Tables { closures: bodies.closures, coroutines: bodies.coroutines, const_at: bodies.const_at });
         match step {
-            Ok(Phase1::Built(built)) => return Ok(built),
+            Ok(Phase1::Built(built)) => {
+                if let Some(OwnBuilt::Air(air)) = built.own.as_ref() {
+                    let stats = air.lir.stats();
+                    let counters = &mut work.direct_isel_stats;
+                    counters.verified_func_materializations = counters.verified_func_materializations
+                        .saturating_add(u64::from(stats.verified_func_materializations));
+                    counters.func_sink_op_block_allocs = counters.func_sink_op_block_allocs
+                        .saturating_add(u64::from(stats.func_sink_op_block_allocs));
+                }
+                return Ok(built);
+            }
             Ok(Phase1::Check(owner)) => {
                 *owners += 1;
                 if *owners > MOST_HELD_COROUTINES {
@@ -2127,7 +2149,7 @@ fn run_build_phase1<'f, P: FrontEnd, T: Typing<P>>(
     }
 }
 
-/// Phase 2 loop: resolves all call refs and vtables over the ALREADY-BUILT LIR, batch-collecting
+/// Phase 2 loop: resolves all call refs and vtables from phase 1, batch-collecting
 /// all missing impls/ADTs/object tables/head rows in one sweep per round without ever re-running
 /// `blaze_build::build`, and using `program.head_row` (not `core.ensure`) for untabled callees.
 #[inline(never)]
@@ -3740,6 +3762,7 @@ fn verify_rows<'n>(program: &mut RecordsProgram<'n>, core: &mut MakerCore, i: us
 /// in `work.reads`. Returns an owned [`BuiltPhase`] so Phase 2 can retry
 /// reference/vtable resolution without ever rebuilding LIR.
 #[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "per-function front-end context, build policy, and allocator")]
 fn build_lir_phase<'f, P: FrontEnd>(
     program: &P,
     bodies: &Bodies<'_>,
@@ -3747,6 +3770,7 @@ fn build_lir_phase<'f, P: FrontEnd>(
     i: usize,
     instance: Instance,
     witness_trampoline: Option<&WitnessTrampolinePlan>,
+    stream_cold_air: bool,
     fn_alloc: Alloc<'f>,
 ) -> Result<Phase1<'f>, RunError> {
     let function = program.function(i);
@@ -4013,12 +4037,14 @@ fn build_lir_phase<'f, P: FrontEnd>(
             } else if blaze_build::has_do_exprs(view) {
                 build_do_machine_instance(view, done, &program.sig(i), function.text, &mut subst, &adts, g)
             } else {
-                let lowered = build_regular_air(view, done, &program.sig(i), &mut subst, &adts, g)
-                    .map_err(|error| build_refusal(program, name(), checked.map(|(body, _)| body), error))?;
+                let lowered = build_regular_air(
+                    view, done, &program.sig(i), &mut subst, &adts, stream_cold_air, g,
+                )
+                .map_err(|error| build_refusal(program, name(), checked.map(|(body, _)| body), error))?;
                 if let (Some(c), Some(from)) = (work.clock, built_from) {
                     work.times.build += c.now().saturating_sub(from);
                 }
-                return Ok(Phase1::Built(BuiltPhase { own: Some(OwnBuilt::Air(lowered)), from_coroutine }));
+                return Ok(Phase1::Built(BuiltPhase { own: Some(lowered), from_coroutine }));
             }
         } else {
             Err(BuildError::Malformed { what: "a row with no body built as other than a ctor or its shim" })
@@ -4037,13 +4063,20 @@ fn build_regular_air<'a>(
     sig: &blaze_typeck::FnSig<'_>,
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
+    stream_cold_air: bool,
     alloc: Alloc<'a>,
-) -> Result<blaze_build::AirStageB<'a, Alloc<'a>>, BuildError> {
+) -> Result<OwnBuilt<'a>, BuildError> {
     use blaze_own::{DropWith, LinearGuard};
 
     let air = blaze_build::lower_checked_to_air(view, checked, sig, subst, adts, alloc)?;
+    if stream_cold_air {
+        return match blaze_build::prepare_air_stage_b_cold(air, subst, adts, alloc)? {
+            blaze_build::ColdAirStageB::Direct(prepared) => Ok(OwnBuilt::PreparedAir(prepared)),
+            blaze_build::ColdAirStageB::Materialized(lir) => Ok(OwnBuilt::Air(lir)),
+        };
+    }
     let air = LinearGuard::new(air, |air| air.drop_with(alloc));
-    blaze_build::build_air_stage_b(&air, subst, adts, None, alloc, alloc)
+    blaze_build::build_air_stage_b(&air, subst, adts, None, alloc, alloc).map(OwnBuilt::Air)
 }
 
 /// Parses a decimal `u32` literal (allowing `_` separators) with zero allocation.
@@ -4178,7 +4211,10 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
     let built_phase = built_slot.as_ref().ok_or_else(twice)?;
     let from_coroutine = built_phase.from_coroutine;
     let built = match (&built_phase.own, from_coroutine) {
-        (Some(OwnBuilt::Air(b)), _) => BuiltRef::of_air(b),
+        (Some(OwnBuilt::PreparedAir(b)), _) => {
+            BuiltRef::of_air(CodeBody::PreparedAir(b), b.refs())
+        }
+        (Some(OwnBuilt::Air(b)), _) => BuiltRef::of_air(CodeBody::Lir(b.lir.verified()), &b.refs),
         (Some(OwnBuilt::Generated(b)), _) => BuiltRef::of(b),
         (None, Some((at, part))) => BuiltRef::of(work.stash[at].parts[part].as_ref().ok_or_else(twice)?),
         (None, None) => return Err(twice()),
@@ -4312,7 +4348,12 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
     }
     // Absorb Phase 2's clean read log into `work.reads` (which applies `work.reads.plant`).
     work.reads.absorb(&work.ref_reads);
-    let build_owned_lir = |out_alloc: blaze_own::SharedAlloc<'static>| -> Result<BuiltLir<blaze_own::SharedAlloc<'static>>, RunError> {
+    let lir = || built.body.lir().ok_or_else(|| RunError::Build {
+        function: name(),
+        error: BuildError::Malformed { what: "a cold streaming AIR body selected for LIR capture" },
+        range: None,
+    });
+    let build_owned_lir = |func: blaze_lir::Verified<'_>, out_alloc: blaze_own::SharedAlloc<'static>| -> Result<BuiltLir<blaze_own::SharedAlloc<'static>>, RunError> {
         let mut c_text: blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>> = blaze_own::Vec::new_in(out_alloc);
         let mut push_c = |s: &str| -> Result<(u32, u32), RunError> {
             let start = u32::try_from(c_text.len()).map_err(|_| RunError::CodeRecord {
@@ -4356,7 +4397,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
         let mut lir_traps: blaze_own::Vec<blaze_code::record::TrapSource, blaze_own::SharedAlloc<'static>> = blaze_own::Vec::with_capacity_in(built.traps.len(), out_alloc);
         lir_traps.extend_from_slice(built.traps);
         Ok(BuiltLir {
-            func: built.func.view().to_func_in(out_alloc),
+            func: func.view().to_func_in(out_alloc),
             funcs: lir_funcs,
             statics: lir_statics,
             c_statics: lir_c_statics,
@@ -4369,6 +4410,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
     };
     match sink {
         BuildSink::Lir { alloc, out, declared } => {
+            let func = lir()?;
             let out_alloc = *alloc;
             if let Some(dst) = declared.as_deref_mut() {
                 for n in 0..reach.rows.len() {
@@ -4422,7 +4464,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
                 work.times.last = Some(MadeSizes::of(name(), built, &[]));
             }
             **out = Some(BuiltLir {
-                func: built.func.view().to_func_in(out_alloc),
+                func: func.view().to_func_in(out_alloc),
                 funcs: lir_funcs,
                 statics: lir_statics,
                 c_statics: lir_c_statics,
@@ -4443,7 +4485,8 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
             // monomorphic devirtualized body via `BuildSink::Lir` instead of optimizing the
             // 2-instruction trampoline!
             if !skip_lir_capture && let Some(cap) = lir_capture.as_mut() {
-                let built_owned = build_owned_lir(cap.shared);
+                let func = lir()?;
+                let built_owned = build_owned_lir(func, cap.shared);
                 match (cap.mode, built_owned) {
                     (EmitMode::LirOnly, Err(err)) => return Err(err),
                     (EmitMode::Full, Err(_)) => {}
@@ -4476,7 +4519,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
                                     }),
                                 });
                             }
-                            let mut direct_calls = extract_lir_direct_calls(built.func.view(), &funcs, fn_alloc);
+                            let mut direct_calls = extract_lir_direct_calls(func.view(), &funcs, fn_alloc);
                             let mut declared: AVec<'f, Declared<'_>> = blaze_own::Vec::with_capacity_in(reach.rows.len(), fn_alloc);
                             for n in 0..reach.rows.len() {
                                 let (decl_tabled, decl_name) = reach.row(n);
@@ -4528,7 +4571,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
                     }
                 }
             }
-            let routines = if func_needs_soft_float(&built.func.view()) {
+            let routines = if built.body.lir().is_some_and(|func| func_needs_soft_float(&func.view())) {
                 let bound = get_or_init_routines(&work.routines, program, &work.ground, work.alloc).map_err(|_| RunError::OneBody {
                     key: instance.item,
                     why: "a compiler_builtins soft-float routine's instance name did not encode (front2/builtins_shim.rs `Bound::new`)",
@@ -4553,9 +4596,11 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
                 work.times.lower_breakdown.resolve_refs += c.now().saturating_sub(from);
             }
             let emitted_from = work.clock.map(|c| c.now());
-            let body = built.stage_b.map_or(CodeBody::Lir(built.func), CodeBody::Air);
-            let (made, direct_attempt) = make_body_entry_with_vtables(body, &names, &mut carried, routines, &mut declared, &read_list, built.traps, work.isa, fn_alloc)
-                .map_err(|error| RunError::CodeRecord { function: name(), error })?;
+            let (made, direct_attempt) = make_body_entry_with_vtables(
+                built.body, &names, &mut carried, routines, &mut declared, &read_list, built.traps,
+                work.isa, fn_alloc,
+            )
+            .map_err(|error| RunError::CodeRecord { function: name(), error })?;
             if work.isa.arch == blaze_emit::Arch::Arm64 {
                 work.direct_isel_stats.record(direct_attempt);
             }
@@ -11226,7 +11271,9 @@ pub extern "C" fn main() -> i32 {
             run_instance_loop,
         };
         use crate::body_ids::Walk;
-        use crate::code_records::{EntryView, InstanceNames, try_emit_direct_fast_isel_a64};
+        use crate::code_records::{
+            DirectIselCounters, EntryView, InstanceNames, try_emit_direct_fast_isel_a64,
+        };
         use crate::crates::{Inputs, Toolchain};
         use crate::front2::keys::checker_of;
         use crate::front2::program::lazy::LazyProgram;
@@ -11356,6 +11403,15 @@ pub extern "C" fn main() -> i32 {
         let mut typing = SecondCheck;
         let mut checks = CheckCount::default();
 
+        let no_lir_materialization = |before: DirectIselCounters, after: DirectIselCounters| {
+            after.verified_func_materializations == before.verified_func_materializations
+                && after.func_sink_op_block_allocs == before.func_sink_op_block_allocs
+        };
+        let assert_air_streamed = |before: DirectIselCounters, after: DirectIselCounters| {
+            assert_eq!(after.air_direct_stream_hits, before.air_direct_stream_hits + 1);
+            assert!(no_lir_materialization(before, after), "{before:?} -> {after:?}");
+        };
+
         // 1. Live cold JIT Walk: compile every reachable function via `make_instance` (`BuildSink::Entry`).
         let mut walk = Walk::new_in(alloc);
         let mut main_name = blaze_own::Vec::new_in(alloc);
@@ -11365,6 +11421,7 @@ pub extern "C" fn main() -> i32 {
         let mut row = 0usize;
         let mut saw_wide = false;
         let mut saw_loop = false;
+        let mut streamed_arith = blaze_own::Vec::new_in(alloc);
         while row < walk.len() {
             let tabled = walk.tabled(row);
             let mut name_copy = blaze_own::Vec::new_in(alloc);
@@ -11378,13 +11435,21 @@ pub extern "C" fn main() -> i32 {
                 saw_wide = true;
                 assert_eq!(after.hits, before.hits + 1, "wide_i128 must hit direct isel");
                 assert_eq!(after.unsupported, before.unsupported, "wide_i128 must emit directly");
+                assert_air_streamed(before, after);
             }
             if tabled == loop_key {
                 saw_loop = true;
                 assert_eq!(after.unsupported, before.unsupported + 1, "sum_loop must refuse the JIT back-edge");
                 assert_eq!(after.hits, before.hits, "sum_loop must take the fallback route");
+                assert_eq!(after.air_direct_stream_hits, before.air_direct_stream_hits);
+                assert_eq!(after.verified_func_materializations, before.verified_func_materializations + 1);
+                assert!(after.func_sink_op_block_allocs > before.func_sink_op_block_allocs);
             }
             let view = EntryView::read(entry.as_slice()).unwrap_or_else(|e| panic!("EntryView row {row}: {e:?}"));
+            if tabled == arith_key {
+                assert_air_streamed(before, after);
+                streamed_arith.extend_from_slice(view.record.bytes());
+            }
             let mut declared: blaze_own::Vec<(ItemKey, blaze_own::Vec<u8, _>), _> = blaze_own::Vec::new_in(alloc);
             view.each_declared(
                 |d| {
@@ -11415,14 +11480,21 @@ pub extern "C" fn main() -> i32 {
             "expected a clean fallthrough for the sum_loop JIT back-edge, got {stats:?}"
         );
 
-        // 2. Native Apple Silicon bit-identical execution vs FuncSink/misel_fast on real Rust MIR->LIR!
+        // 2. Force the same function through the LIR capture route to exercise the
+        // materialization oracle, then compare the direct selector's bzcode10 bytes.
         let mut build_fn_lir = |key: ItemKey| {
             let mut fn_name = blaze_own::Vec::new_in(alloc);
             encode_instance(key, List::EMPTY, PTys::EMPTY, alloc, &mut fn_name).expect("encode fn");
             let mut out: Option<BuiltLir<Alloc<'static>>> = None;
             let mut sink = BuildSink::Lir { alloc, out: &mut out, declared: None };
+            let before = state.direct_isel_stats();
             run_instance_loop(&mut lazy, &mut typing, &mut state.core, alloc, &mut checks, key, fn_name.as_slice(), &mut sink)
                 .unwrap_or_else(|e| panic!("build_lir: {e}"));
+            let after = state.direct_isel_stats();
+            assert!(!no_lir_materialization(before, after), "capture bypassed the materialization control");
+            assert_eq!(after.air_direct_stream_hits, before.air_direct_stream_hits);
+            assert_eq!(after.verified_func_materializations, before.verified_func_materializations + 1);
+            assert!(after.func_sink_op_block_allocs > before.func_sink_op_block_allocs);
             out.expect("BuiltLir produced")
         };
 
@@ -11433,15 +11505,20 @@ pub extern "C" fn main() -> i32 {
         let machine = blaze_tier::Machine {
             arch: blaze_tier::Arch::Arm64,
             os: blaze_tier::Os::MacOs,
-            features: blaze_tier::Machine::LSE | blaze_tier::Machine::DOTPROD | blaze_tier::Machine::CRC32,
+            features: blaze_tier::Machine::LSE | blaze_tier::Machine::DOTPROD
+                | blaze_tier::Machine::CRC32 | blaze_tier::Machine::SHA2,
         };
 
         let vf_arith = blaze_lir::VerifiedFunc::new(lir_arith.func).expect("verify arith");
         let (dir_arith, _, _) = try_emit_direct_fast_isel_a64(
-            CodeBody::Lir(vf_arith.verified()), &empty_names, &lir_arith.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, alloc,
+            vf_arith.verified(), &empty_names, &lir_arith.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, alloc,
         )
         .expect("direct arith ok")
         .expect("arith_mix must hit DirectFastIselSink");
+        let mut materialized_arith = blaze_own::Vec::new_in(alloc);
+        let sealed = blaze_tier::record::seal(dir_arith).expect("seal arith");
+        blaze_tier::record::encode(&sealed, &mut materialized_arith);
+        assert_eq!(streamed_arith.as_slice(), materialized_arith.as_slice());
         let (ref_arith, _, _) = blaze_emit::emit_opt_record_measured(
             vf_arith.verified(), &empty_names, &blaze_emit::RoutinePlaces::NONE, isa, &lir_arith.traps, alloc,
         )
@@ -11449,7 +11526,7 @@ pub extern "C" fn main() -> i32 {
 
         let vf_struct = blaze_lir::VerifiedFunc::new(lir_struct.func).expect("verify struct");
         let (dir_struct, _, _) = try_emit_direct_fast_isel_a64(
-            CodeBody::Lir(vf_struct.verified()), &empty_names, &lir_struct.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, alloc,
+            vf_struct.verified(), &empty_names, &lir_struct.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, alloc,
         )
         .expect("direct struct ok")
         .expect("struct_fold must hit DirectFastIselSink");
@@ -11460,7 +11537,7 @@ pub extern "C" fn main() -> i32 {
 
         let vf_float = blaze_lir::VerifiedFunc::new(lir_float.func).expect("verify float");
         let (dir_float, _, _) = try_emit_direct_fast_isel_a64(
-            CodeBody::Lir(vf_float.verified()), &empty_names, &lir_float.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, alloc,
+            vf_float.verified(), &empty_names, &lir_float.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, alloc,
         )
         .expect("direct float ok")
         .expect("float_blend must hit DirectFastIselSink");
@@ -11472,7 +11549,8 @@ pub extern "C" fn main() -> i32 {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         #[expect(unsafe_code, reason = "native ARM64 JIT equivalence check between DirectFastIselSink and FuncSink/misel_fast")]
         unsafe {
-            let e_dir_a = blaze_launch_rt::exec::Executable::new(&dir_arith.code, 0).expect("map dir arith");
+            let arith_code = blaze_tier::record::read(&streamed_arith).expect("read streamed arith");
+            let e_dir_a = blaze_launch_rt::exec::Executable::new(arith_code.code(), 0).expect("map streamed arith");
             let e_ref_a = blaze_launch_rt::exec::Executable::new(&ref_arith.code, 0).expect("map ref arith");
             let f_dir_a: extern "C" fn(i64, i64, i64) -> i64 = e_dir_a.as_fn();
             let f_ref_a: extern "C" fn(i64, i64, i64) -> i64 = e_ref_a.as_fn();

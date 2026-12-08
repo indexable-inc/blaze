@@ -13,6 +13,7 @@ mod digest;
 mod flags;
 #[cfg(test)]
 mod names_digest;
+mod parallel;
 mod walk;
 
 use core::fmt;
@@ -33,6 +34,7 @@ pub use crate::{BpTree, BpTreeBuilder, BpTreeError, BpTreeView};
 pub use assembly::Assembled;
 pub use blaze_ids::ContentId;
 pub use chain::{CHAIN_DOMAIN, chain_at, chain_digest, head_of, item_chain};
+pub use parallel::{outline_parallel, outline_parallel_with_ranges};
 pub use parser::{Extensions, SyntaxKind};
 pub(crate) use walk::rows::copy_rendered_tokens;
 pub(crate) use walk::rows::project;
@@ -287,7 +289,7 @@ pub use digest::{ByBytes, ByTokens, Feed};
 pub use crate::{
     Compress, OneByOne, PART_DOMAIN, Part, Resplit, SideBySide, Speculated, chunk_starts,
     common_prefix, common_suffix, join, part_digest, part_digests, resplit, speculate,
-    split_top_level,
+    split_top_level, split_top_level_par,
 };
 
 /// What [`outline`] gives: plain data in the allocator `'a` names, the working form of a file's
@@ -324,6 +326,15 @@ impl Outline<'_> {
     /// Copy every column at its exact length into the caller's allocator. The names resolver
     /// uses this to move a file worker's result into the owning crate's frame.
     pub fn copy_in<'b>(&self, alloc: Alloc<'b>) -> Outline<'b> {
+        let mut out = self.copy_rows_in(alloc);
+        out.topology = Some(match &self.topology {
+            Some(topology) => topology.copy_in(alloc),
+            None => BpTree::from_items(&out.items, alloc),
+        });
+        out
+    }
+
+    fn copy_rows_in<'b>(&self, alloc: Alloc<'b>) -> Outline<'b> {
         fn exact<'b, T: Copy>(from: &[T], alloc: Alloc<'b>) -> AVec<'b, T> {
             let mut to = AVec::with_capacity_in(from.len(), alloc);
             to.extend_from_slice(from);
@@ -331,10 +342,7 @@ impl Outline<'_> {
         }
         Outline {
             items: exact(&self.items, alloc),
-            topology: Some(match &self.topology {
-                Some(topology) => topology.copy_in(alloc),
-                None => BpTree::from_items(&self.items, alloc),
-            }),
+            topology: None,
             attrs: exact(&self.attrs, alloc),
             file_attrs: self.file_attrs,
             errors: exact(&self.errors, alloc),

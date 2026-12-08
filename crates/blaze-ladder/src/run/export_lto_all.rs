@@ -6601,7 +6601,7 @@ where
                 }
             }
             match item.direct_isel {
-                Some(DirectIselAttempt::Hit) => {
+                Some(DirectIselAttempt::Hit | DirectIselAttempt::AirStreamHit) => {
                     times.direct_isel_hits = times.direct_isel_hits.saturating_add(1);
                 }
                 Some(DirectIselAttempt::Unsupported) => {
@@ -8565,7 +8565,7 @@ fn absorb_dag_scc_outputs<'w, 'wa, 'a, 'id, C: ExportLtoCache>(
                         }
                     }
                     match item.direct_isel {
-                        Some(DirectIselAttempt::Hit) => {
+                        Some(DirectIselAttempt::Hit | DirectIselAttempt::AirStreamHit) => {
                             times.direct_isel_hits = times.direct_isel_hits.saturating_add(1);
                         }
                         Some(DirectIselAttempt::Unsupported) => {

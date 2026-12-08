@@ -19,6 +19,8 @@ use blaze_own::{AVec, Alloc, Vec};
 use blaze_surface::Range;
 use core::simd::{Simd, cmp::SimdPartialEq};
 
+use crate::parallel::{OutlinePar, SharedResult};
+
 /// The domain of [`Part::digest`]: a part's bytes, alone.
 pub const PART_DOMAIN: &str = "blaze v2 file part 1";
 
@@ -125,6 +127,46 @@ pub fn split_top_level<'a>(text: &str, alloc: Alloc<'a>) -> AVec<'a, Range> {
     });
     parts.push(Range::new(start, offset(text.len())));
     parts
+}
+
+/// [`split_top_level`] with speculative scans scheduled by the caller. The
+/// calling thread verifies and reconciles the results in source order.
+pub fn split_top_level_par<'a>(
+    text: &str,
+    chunks: usize,
+    par: &impl OutlinePar,
+    alloc: Alloc<'a>,
+) -> AVec<'a, Range> {
+    struct Job<'a> {
+        start: u32,
+        until: u32,
+        scan: Option<SharedResult<Speculated<'a>>>,
+    }
+
+    let end = offset(text.len());
+    let shared = par.shared_alloc();
+    let starts = chunk_starts(text, chunks, shared.local());
+    if starts.len() == 1 {
+        return split_top_level(text, alloc);
+    }
+    let mut jobs = Vec::from_iter_in(
+        starts.iter().enumerate().map(|(i, &start)| Job {
+            start,
+            until: starts.get(i + 1).copied().unwrap_or(end),
+            scan: None,
+        }),
+        shared.local(),
+    );
+    par.for_each_mut(&mut jobs, |job, _| {
+        let scan = speculate(text, job.start, job.until, shared.local());
+        // SAFETY: the scan owns only offsets and its vector uses the shared allocator.
+        job.scan = Some(unsafe { SharedResult::new(scan) });
+    });
+    let scans = Vec::from_iter_in(
+        jobs.into_iter().map(|job| job.scan.expect("scan job completed").into_inner()),
+        shared.local(),
+    );
+    join(text, &scans, alloc).0
 }
 
 /// The parts from `from` to `to` with cuts `cuts` between.
@@ -408,10 +450,14 @@ pub fn common_suffix(a: &[u8], b: &[u8]) -> usize {
 /// guess costs time, never the answer: [`join`] checks each.
 pub fn chunk_starts<'a>(text: &str, chunks: usize, alloc: Alloc<'a>) -> AVec<'a, u32> {
     let bytes = text.as_bytes();
-    let mut starts: AVec<'a, u32> = Vec::with_capacity_in(chunks.max(1), alloc);
+    let chunks = chunks.clamp(1, bytes.len().max(1));
+    let mut starts: AVec<'a, u32> = Vec::new_in(alloc);
     starts.push(0);
     for share in 1..chunks {
         let mut at = bytes.len() / chunks * share;
+        if at < wide(*starts.last().expect("0 is first")) {
+            continue;
+        }
         let found = loop {
             let Some(line) = blaze_memchr::memchr(b'\n', &bytes[at..]) else { break None };
             at += line + 1;
@@ -426,8 +472,8 @@ pub fn chunk_starts<'a>(text: &str, chunks: usize, alloc: Alloc<'a>) -> AVec<'a,
             }
         };
         match found {
-            Some(at) if offset(at) > *starts.last().expect("0 is first") => starts.push(offset(at)),
-            _ => {}
+            Some(at) => starts.push(offset(at)),
+            None => break,
         }
     }
     starts

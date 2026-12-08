@@ -494,6 +494,20 @@ pub(crate) fn outline<C: Compress, F: Feed>(
     extensions: parser::Extensions,
     scratch: &mut OutlineScratch<'_>,
 ) {
+    let _ = outline_source_part::<C, F>(text, edition, bodies, extensions, true, scratch);
+}
+
+/// Read a source fragment with the file grammar. A script prelude recognized
+/// at a nonzero offset would change the tokens seen by the whole-file lexer.
+/// Returns the end of the last parser token, excluding trailing trivia.
+pub(crate) fn outline_source_part<C: Compress, F: Feed>(
+    text: &str,
+    edition: Edition,
+    bodies: Bodies,
+    extensions: parser::Extensions,
+    file_start: bool,
+    scratch: &mut OutlineScratch<'_>,
+) -> Option<u32> {
     assert!(
         u32::try_from(text.len()).is_ok(),
         "a source file of {} bytes: an outline's ranges are u32 pairs",
@@ -502,6 +516,9 @@ pub(crate) fn outline<C: Compress, F: Feed>(
     scratch.empty();
     let OutlineScratch { out, working } = scratch;
     let lexed = LexedStr::new(edition, text);
+    if !file_start && !lexed.is_empty() && matches!(lexed.kind(0), SHEBANG | FRONTMATTER) {
+        return None;
+    }
     working.columns.fill(&lexed, edition);
     let Columns { words, ranges } = &working.columns;
     out.extensions = extensions;
@@ -510,6 +527,7 @@ pub(crate) fn outline<C: Compress, F: Feed>(
         ((), parser::source_file_into(tokens, bodies == Bodies::Skipped, rows))
     });
     finish::<C, F>(text, edition, input, Some(&lexed), out, &mut working.digest);
+    Some(ranges.last().map_or(0, |range| range.end))
 }
 
 /// The outline of `text` from `tokens`, its tokens as its writer handed them over

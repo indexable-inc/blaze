@@ -749,13 +749,17 @@ pub struct Operands<'a> {
 }
 
 impl<'a> Operands<'a> {
+    pub(crate) fn from_words(words: &'a [u32], tys: &'a [u16], ty: Ty) -> Self {
+        Self { words, at: 0, tys, ty }
+    }
+
     pub(crate) fn of(view: View<'a>, inst: usize) -> Operands<'a> {
         let words: &'a [u32] = match view.op(inst).info().layout {
             Layout::None => &[],
             Layout::Data(_) => core::slice::from_ref(&view.data[inst]),
             Layout::Extra(_) => &view.extra[view.data[inst] as usize..],
         };
-        Operands { words, at: 0, tys: view.tys, ty: Ty(view.tys[inst]) }
+        Self::from_words(words, view.tys, Ty(view.tys[inst]))
     }
 
     /// How many words have been read.

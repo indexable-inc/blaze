@@ -2042,12 +2042,15 @@ impl<'f> ScriptsStage<'f> {
                     return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
                 }
             };
+            let keep = |text| work::held_str(text, queue.jobs);
+            let mut features = Vec::with_capacity_in(module.features.len(), queue.jobs);
+            features.extend(module.features.iter().map(|&text| keep(text)));
             let wanted = crate::script_modules::Wanted {
                 script_unit: module.script_unit,
-                ran_as: module.ran_as, package: module.package, version: module.version,
-                features: module.features,
-                files: module.files,
-                deps,
+                ran_as: module.ran_as, package: keep(module.package), version: keep(module.version),
+                features: features.into_bump_slice(),
+                files: module.files.map(keep),
+                deps: deps.map(keep),
                 expected_probes,
             };
             let compile = queue.ensure_compile_inputs(
@@ -2201,7 +2204,7 @@ impl<'s> NamesReadiness<'s> {
 
     /// Decrements `deps_left` of direct dependents of every crate finished since the last admit,
     /// in O(out_degree). Returns immediately with zero engine scans when no dependent reaches 0.
-    fn pre_cascade(&mut self, dag: &crate::engine_names::NamesDag<'_>) {
+    fn pre_cascade(&mut self, dag: &crate::engine_names::NamesDag) {
         if !self.initialized || self.just_finished.is_empty() {
             return;
         }
@@ -2242,7 +2245,7 @@ impl<'s> NamesReadiness<'s> {
         arena: &Arena<'s>,
         names: &NamesStage<'_>,
         scripts: &ScriptsStage<'_>,
-        dag: &crate::engine_names::NamesDag<'_>,
+        dag: &crate::engine_names::NamesDag,
         unsettled_fn: &dyn Fn(Name) -> bool,
         script_reads: &mut ScriptReady<'_>,
     ) {

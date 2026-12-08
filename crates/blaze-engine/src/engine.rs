@@ -112,7 +112,7 @@
 //!    lint units), with the outline's result: the outline is filed at once as its phase's merge
 //!    files it (keyed from its text, a planned row, never an inline one, so its row is the
 //!    bytes a file the walk found would have), its cells move, and every other task is a
-//!    candidate of its phase, which must still be ahead ([`EngineError::FiledLate`]). The file's
+//!    candidate of its phase, which must still be ahead for that file ([`EngineError::FiledLate`]). The file's
 //!    tasks of the last answer it no longer plans are retired, as for a changed file. A file
 //!    already planned or merged this request is [`EngineError::FiledTwice`]. Both drivers call
 //!    it: the phase path between phases (as [`Engine::grow`]), the ready path when a task's Need
@@ -1166,7 +1166,7 @@ pub enum EngineError {
     /// `by` grew `count` tasks, past [`GROWN_CAP`] (rule 18).
     GrownTooMany { by: Name, count: u32 },
     /// A file found while the request ran ([`Engine::plan_file`], invariant 14) plans `name` into
-    /// `phase`, which is not after `passed`, the last phase the request took: only the file's
+    /// `phase`, which is not after `passed`, the phase already admitted: only the file's
     /// own outline is filed at once; every other task of it must still be ahead.
     FiledLate { file: Name, name: Name, phase: Phase, passed: Phase },
     /// [`Engine::plan_file`] of a file this request already plans or merged: a file's plan is
@@ -1250,7 +1250,7 @@ impl fmt::Display for EngineError {
             }
             EngineError::FiledLate { file, name, phase, passed } => write!(
                 f,
-                "the file {file:?}, found while the request ran, plans {name:?} into {phase:?}, which is not after {passed:?}: a found file's tasks but its outline must still be ahead (engine.rs invariant 14, `plan_file`)"
+                "the file {file:?}, found while the request ran, plans {name:?} into {phase:?}, which is not after its admission boundary {passed:?} (engine.rs invariant 14, `plan_file`)"
             ),
             EngineError::FiledTwice { file } => write!(f, "the file {file:?} was planned twice in one request: a found file's plan is given once (engine.rs invariant 14, `plan_file`)"),
             EngineError::FiledForeign { file, name } => {
@@ -1453,9 +1453,10 @@ pub struct Engine<'a, S: Scope, L = Answer<'a>, R = Paired<'a>> {
     merged_from: usize,
     causes: SVec<'a, Entered>,
     report: Report,
-    /// The last phase taken from the candidates, entered or not: nothing grows into it or
-    /// before it (invariant 11).
+    /// The highest phase taken, used for general task growth (invariant 11).
     passed: Option<Phase>,
+    /// Downstream admission seals a file's plan even after the batch has been filed.
+    file_passed: SMap<'a, Name, Phase>,
     /// The growers that grew this request: each grows once.
     grew: SSet<'a, Name>,
     /// Made records that lost a reader: retired at finish unless one is left then
@@ -1522,6 +1523,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             causes: Vec::new_in(alloc),
             report: Report::default(),
             passed: None,
+            file_passed: BTreeMap::new_in(alloc),
             grew: BTreeSet::new_in(alloc),
             orphans: BTreeSet::new_in(alloc),
             ready: false,
@@ -1625,6 +1627,20 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         self.select(stage, true, &mut |_, name, unsettled| ready(name, unsettled))
     }
 
+    /// Forward-wake consumers whose producer edges the driver has sealed. Prefer a ready
+    /// body over another head batch so an unrelated head wave cannot hold up the body.
+    pub fn next_consumer_phase(
+        &mut self,
+        ready: &mut dyn FnMut(Stage, Name, &dyn Fn(Name) -> bool) -> bool,
+    ) -> Result<Option<Phase>, EngineError> {
+        for stage in [Stage::Bodies, Stage::Heads] {
+            if let Some(phase) = self.next_phase_in(stage, &mut |name, unsettled| ready(stage, name, unsettled))? {
+                return Ok(Some(phase));
+            }
+        }
+        Ok(None)
+    }
+
     fn unsettled(&self, name: Name) -> bool {
         self.in_flight(name) || self.pending.values().any(|names| names.contains(&name))
     }
@@ -1722,6 +1738,12 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         }
         if self.tasks.is_empty() {
             return Ok(false);
+        }
+        if phase.stage >= Stage::Heads {
+            for task in self.tasks.iter() {
+                let passed = self.file_passed.entry(task.planned.file).or_insert(phase);
+                *passed = (*passed).max(phase);
+            }
         }
         self.report.phases += 1;
         self.report.entered += self.tasks.len() as u32;
@@ -2173,8 +2195,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
 
     /// Plans `file`, found while the request ran (invariant 14): `planned` is its whole plan, one
     /// task of it named `file` (its outline, of the outlines' stage) whose result is `outline`;
-    /// every other task of a phase after the last one taken. Called with no phase open, as
-    /// [`Engine::grow`] is. The outline is filed now unless its row stands under today's key;
+    /// every other task of a phase still ahead for the file. Called between batches. Batches
+    /// saved by the driver may still be running for other files. The outline is filed now unless its row stands under today's key;
     /// each other task whose row is not under today's key is a candidate of its phase.
     ///
     /// `outline` is `None` for a file this request already plans (the walk took it from the last
@@ -2182,7 +2204,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// or was merged under `planned`'s key ([`EngineError::FiledUnplanned`] if not), and only the
     /// rest of its plan is given again, the tasks it no longer plans retired.
     pub fn plan_file(&mut self, file: Name, outline: Option<Done<'a>>, planned: &[Planned]) -> Result<(), EngineError> {
-        if self.open.is_some() || !self.saved.is_empty() {
+        if self.open.is_some()
+            || self.saved.values().any(|tasks| tasks.values().any(|(task, _)| task.planned.file == file))
+        {
             return Err(EngineError::OutOfTurn);
         }
         if outline.is_some() && (self.planned.contains_key(&file) || self.view.row_now(file).is_some_and(|row| row.serial == self.serial)) {
@@ -2208,10 +2232,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             if one.file != file {
                 return Err(EngineError::FiledForeign { file, name: one.name });
             }
-            if one.name != file
-                && let Some(passed) = self.passed
-                && one.phase <= passed
-            {
+            let passed = if one.phase.stage < Stage::Heads { self.passed } else { self.file_passed.get(&file).copied() };
+            if one.name != file && let Some(passed) = passed && one.phase <= passed {
                 return Err(EngineError::FiledLate { file, name: one.name, phase: one.phase, passed });
             }
             names.push(one.name);
@@ -2230,7 +2252,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.view.unowe(*name);
             self.planned.remove(name);
             self.report.retired += u32::from(self.view.row(*name)?.is_some());
-            self.remove_row(*name, self.passed)?;
+            self.remove_row(*name, Some(own.phase))?;
         }
         for one in planned.iter() {
             self.planned.insert(one.name, *one);

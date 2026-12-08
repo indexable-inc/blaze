@@ -67,6 +67,19 @@ use super::mra::mra_fast::{allocate_mfunc_fast_with_traffic, allocate_mfunc_tpde
 const NONE_U32: u32 = u32::MAX;
 const MOST_SLOT_ALIGN: u8 = 12;
 
+/// Operations excluded by cold scalar tier policy before instruction selection.
+pub fn cold_direct_op(op: Op) -> bool {
+    !matches!(
+        op,
+        Op::TargetIntrinsic | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer
+            | Op::DynAlloca | Op::Asm | Op::AsmBr | Op::Invoke | Op::InvokeIndirect | Op::Resume
+            | Op::Suspend | Op::Cancelled | Op::Swizzle | Op::MaskedLoad | Op::MaskedStore
+            | Op::Gather | Op::Scatter | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
+            | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin
+            | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
+    )
+}
+
 #[inline]
 fn to_idx(v: u32) -> usize {
     usize::try_from(v).unwrap_or(usize::MAX)
@@ -143,6 +156,9 @@ pub struct DirectIselStats {
     pub lir_ops_streamed: u32,
     /// Always `0`: `DirectFastIselSink` allocates zero LIR op/flag/ty/data/extra/attr/loc `Vec`s.
     pub lir_op_allocs: u32,
+    /// Producer-side counts when the sink is driven by Stage A AIR.
+    pub verified_func_materializations: u32,
+    pub func_sink_op_block_allocs: u32,
     pub slot_fixups_patched: u32,
     pub spills: u32,
     pub reloads: u32,
@@ -3850,6 +3866,8 @@ impl<'a> DirectFastIselSink<'a> {
                 mverify_runs,
                 lir_ops_streamed: self.lir_ops_streamed,
                 lir_op_allocs: 0,
+                verified_func_materializations: 0,
+                func_sink_op_block_allocs: 0,
                 slot_fixups_patched,
                 spills: traffic.spills,
                 reloads: traffic.reloads,

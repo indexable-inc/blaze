@@ -1846,10 +1846,16 @@ struct ReadySegment {
 }
 
 /// What a write of a segment is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommitScope {
+    All,
+    PayloadsOnly,
+}
+
 enum Why<A: Allocator + Clone> {
     /// A commit's segments are written one after another, one for each namespace with
     /// records, then flipped at once: `rest` still to write, `done` written.
-    Commit { started_ns: u64, roots: Vec<RootEdit, A>, rest: Vec<NextCommit<A>, A>, done: Vec<ReadySegment, A> },
+    Commit { scope: CommitScope, started_ns: u64, roots: Vec<RootEdit, A>, rest: Vec<NextCommit<A>, A>, done: Vec<ReadySegment, A> },
     Compact { candidates: Vec<u64, A>, mode: SliceMode, stats: Sliced },
 }
 
@@ -2417,7 +2423,7 @@ use proof::Synced;
 
 /// What a flip adds to the generation it builds on.
 enum Change<A: Allocator + Clone> {
-    Commit { segs: Vec<ReadySegment, A>, started_ns: u64, roots: Vec<RootEdit, A> },
+    Commit { scope: CommitScope, segs: Vec<ReadySegment, A>, started_ns: u64, roots: Vec<RootEdit, A> },
     /// Only what an open found (segments checked or lost): [`Plain::pending_stamps`].
     Stamp,
     Compact { seg: Option<(Segment, FileName)>, candidates: Vec<u64, A>, orphans: Vec<(u64, bool), A>, evict: Option<EvictPlan<A>>, mode: SliceMode, stats: Sliced },
@@ -3688,12 +3694,18 @@ impl<A: Allocator + Clone> Plain<A> {
     /// work (held records, root edits, open stamps, acknowledged loss marks, or a folded
     /// compaction slice).
     pub fn needs_commit(&self) -> bool {
-        self.holds_uncommitted() || !self.roots_pending.is_empty() || self.pending_stamps() || self.folding.is_some() || !self.clearable.is_empty()
+        self.holds_uncommitted()
+            || !self.roots_pending.is_empty()
+            || !self.roots_relied.is_empty()
+            || (self.released && self.leased)
+            || self.pending_stamps()
+            || self.folding.is_some()
+            || !self.clearable.is_empty()
     }
 
     /// Whether any root edits (`Set` / `Unset`) or fresh-shortcut relied roots are currently
-    /// staged for the next commit transaction (used by callers to suppress mid-transaction
-    /// auto-flushes that would split an answer's fate-group root updates across two flips).
+    /// staged for the next commit transaction. Intermediate flushes use the payload scope
+    /// while these edits are pending, preserving the answer's fate group.
     pub fn has_pending_roots(&self) -> bool {
         self.roots_pending
             .iter()
@@ -3772,12 +3784,13 @@ impl<A: Allocator + Clone> Plain<A> {
     /// `Phase::StagingSidecar` before acquiring `self.flip`.
     fn prepare_staged_sidecar(&mut self, change: &Change<A>) -> Option<(StagedSidecar, Effect)> {
         let compact_sidecar = matches!(change, Change::Compact { .. });
+        let payloads_only = matches!(change, Change::Commit { scope: CommitScope::PayloadsOnly, .. });
         let mut proj_segs: blaze_own::Vec<Segment, Kept> =
             blaze_own::Vec::with_capacity_in(self.manifest.segments.len().saturating_add(4), SIDECAR_ALLOC);
         let mut proj_roots: blaze_own::Vec<ContentId, Kept> =
             blaze_own::Vec::with_capacity_in(self.manifest.roots.len().saturating_add(4), SIDECAR_ALLOC);
 
-        let folded = if matches!(change, Change::Commit { .. }) { self.folding.as_ref() } else { None };
+        let folded = if matches!(change, Change::Commit { scope: CommitScope::All, .. }) { self.folding.as_ref() } else { None };
         let (drop_candidates, add_slice_seg, evict_plan): (&[u64], Option<Segment>, Option<&EvictPlan<A>>) = match change {
             Change::Compact { seg, candidates, evict, .. } => (candidates.as_slice(), seg.as_ref().map(|(s, _)| *s), evict.as_ref()),
             Change::Commit { .. } => match folded {
@@ -3788,7 +3801,7 @@ impl<A: Allocator + Clone> Plain<A> {
         };
 
         for seg in self.manifest.segments.iter() {
-            if !seg.local || self.dropped.contains(&seg.id) || drop_candidates.contains(&seg.id) {
+            if !seg.local || (!payloads_only && self.dropped.contains(&seg.id)) || drop_candidates.contains(&seg.id) {
                 continue;
             }
             proj_segs.push(*seg);
@@ -3819,7 +3832,7 @@ impl<A: Allocator + Clone> Plain<A> {
             false
         };
         for root in self.manifest.roots.iter() {
-            if root.expires_ns <= self.now_ns || root_removed(&root.name) {
+            if (!payloads_only && root.expires_ns <= self.now_ns) || root_removed(&root.name) {
                 continue;
             }
             proj_roots.push(root.key);
@@ -5559,6 +5572,18 @@ impl<A: Allocator + Clone> Plain<A> {
         par: &P,
         effects: &mut EffectList,
     ) -> Result<(), StoreError> {
+        self.commit_scoped_par(CommitScope::All, batches, records, now_ns, par, effects)
+    }
+
+    pub(super) fn commit_scoped_par<P: Par>(
+        &mut self,
+        scope: CommitScope,
+        batches: &[&Batch],
+        records: &[LentRecord<'_>],
+        now_ns: u64,
+        par: &P,
+        effects: &mut EffectList,
+    ) -> Result<(), StoreError> {
         let streamed = self.stream_commits || (batches.is_empty() && records.is_empty());
         if !self.ready() {
             return Err(StoreError::Busy { phase: self.what() });
@@ -5567,7 +5592,7 @@ impl<A: Allocator + Clone> Plain<A> {
         // store; plain record/phase/pointer commits only require Sidecar-matching segments to be
         // mapped and verified (`Plain::map_for_commit` or `Plain::map_all`).
         assert!(
-            self.eager || !self.needs_whole_for_commit(),
+            scope == CommitScope::PayloadsOnly || self.eager || !self.needs_whole_for_commit(),
             "Plain::commit with Liveness::Reached root-set edits needs a whole store: Plain::map_all first"
         );
         if !self.eager && (self.holds_uncommitted() || batches.iter().any(|it| !it.is_empty()) || !records.is_empty()) {
@@ -5618,7 +5643,8 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         // Fast path: nothing to lay out, no pending roots/stamps/folded slice — skip batch
         // replacement and layout allocations completely.
-        if batches.iter().all(|it| it.is_empty()) && records.is_empty() && !self.needs_commit() {
+        let has_metadata = scope == CommitScope::All && self.needs_commit();
+        if batches.iter().all(|it| it.is_empty()) && records.is_empty() && !self.holds_uncommitted() && !has_metadata {
             self.committed = Some(Ok(self.empty_committed()));
             return Ok(());
         }
@@ -5709,64 +5735,69 @@ impl<A: Allocator + Clone> Plain<A> {
         self.carry_probe_segs.clear();
         self.union_rounds = 0;
         self.materialize_rounds = 0;
-        self.reused_now_ns = self.root_map_now_ns.take().map_or(now_ns, |t| t.min(now_ns));
-        // The roots this commit's records were put with: one set after it started is the next's.
-        let empty_roots = self.alloc_vec();
-        let mut roots = core::mem::replace(&mut self.roots_pending, empty_roots);
-        let empty_relied = self.alloc_vec();
-        let relied = core::mem::replace(&mut self.roots_relied, empty_relied);
-        for edit in relied {
-            if let RootEdit::EnsureFresh { ref name, .. } = edit
-                && !roots.iter().any(|it| matches!(it, RootEdit::Set { name: n, .. } | RootEdit::Unset(n) if n == name))
-            {
-                roots.push(edit);
+        let mut roots = self.alloc_vec();
+        self.touches.clear();
+        if scope == CommitScope::All {
+            if self.released && self.leased {
+                self.release_lease();
             }
-        }
-        // The segments of records this commit's roots name but did not write, dead in this
-        // view: computed here, before the lock; the flip marks them touched.
-        let new_root_sidecars = match self.cfg.liveness {
-            Liveness::Everything => {
-                self.touches = self.alloc_vec();
-                blaze_own::Vec::new_in(SIDECAR_ALLOC)
+            self.reused_now_ns = self.root_map_now_ns.take().map_or(now_ns, |t| t.min(now_ns));
+            // The roots this commit's records were put with: one set after it started is the next's.
+            core::mem::swap(&mut self.roots_pending, &mut roots);
+            let empty_relied = self.alloc_vec();
+            let relied = core::mem::replace(&mut self.roots_relied, empty_relied);
+            for edit in relied {
+                if let RootEdit::EnsureFresh { ref name, .. } = edit
+                    && !roots.iter().any(|it| matches!(it, RootEdit::Set { name: n, .. } | RootEdit::Unset(n) if n == name))
+                {
+                    roots.push(edit);
+                }
             }
-            Liveness::Reached => match self.reused_par(&roots, now_ns, par) {
-                Ok((touches, sidecars)) => {
-                    self.touches = touches;
-                    sidecars
+            // Find segments these roots reuse before taking the lock. The flip marks them touched.
+            if self.cfg.liveness == Liveness::Reached {
+                match self.reused_par(&roots, now_ns, par) {
+                    Ok((touches, sidecars)) => {
+                        self.touches = touches;
+                        for (digest, rec) in sidecars {
+                            self.record_pending_sidecar(digest, rec);
+                        }
+                    }
+                    Err(why) => {
+                        self.restore_root_edits(roots);
+                        self.sealed_back();
+                        return Err(why);
+                    }
                 }
-                Err(why) => {
-                    self.restore_root_edits(roots);
-                    self.sealed_back();
-                    return Err(why);
-                }
-            },
-        };
-        self.replaced_index_hints.clear();
-        for (digest, rec) in new_root_sidecars {
-            self.record_pending_sidecar(digest, rec);
+            }
+            self.replaced_index_hints.clear();
+            self.stage_commit_root_sidecars(&roots, batches, records, par);
         }
-        self.stage_commit_root_sidecars(&roots, batches, records, par);
-        if self.cfg.liveness == Liveness::Reached && !nexts.is_empty() && !self.released {
+        if self.cfg.liveness == Liveness::Reached
+            && !nexts.is_empty()
+            && (scope == CommitScope::PayloadsOnly || !self.released)
+        {
             // Records no root names yet: this process's lease keeps them, and every segment
             // newer than the generation it opened on, until its answer roots them.
             roots.push(RootEdit::Lease { since: self.opened_generation + 1, opened_ns: self.opened_ns });
         }
         let mut rest = nexts.into_iter();
         match rest.next() {
-            None if roots.is_empty() && !self.pending_stamps() && self.folding.is_none() && self.clearable.is_empty() => {
+            None if roots.is_empty()
+                && (scope == CommitScope::PayloadsOnly || (!self.pending_stamps() && self.folding.is_none() && self.clearable.is_empty())) =>
+            {
                 self.committed = Some(Ok(self.empty_committed()));
                 self.sealed.clear();
             }
             None => {
                 let segs = self.alloc_vec();
-                self.start_flip(Change::Commit { segs, started_ns: now_ns, roots }, effects);
+                self.start_flip(Change::Commit { scope, segs, started_ns: now_ns, roots }, effects);
             }
             Some(first) => {
                 let mut left = self.alloc_vec();
                 left.reserve(rest.len());
                 left.extend(rest);
                 let done = self.alloc_vec();
-                self.write_segment_par(first, Why::Commit { started_ns: now_ns, roots, rest: left, done }, batches, records, par, effects);
+                self.write_segment_par(first, Why::Commit { scope, started_ns: now_ns, roots, rest: left, done }, batches, records, par, effects);
             }
         }
         Ok(())
@@ -9260,6 +9291,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// found, and what is retired past its grace.
     fn build(&mut self, base: Base, fresh: bool, now_ns: u64, effects: &mut Vec<Effect>) {
         let Phase::Flipping(mut flip) = core::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!("a build is a flip's") };
+        let payloads_only = matches!(flip.change, Change::Commit { scope: CommitScope::PayloadsOnly, .. });
         let base_gen = base.manifest.generation;
         // Preserve the unmodified on-disk `(slot, manifest)` for in-place refresh if a compaction
         // slice aborts or an indexed-root union commit sees a concurrent update (avoids dropping /
@@ -9278,7 +9310,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 m.retired.push(Retired { id, log, since_ns: now_ns, lost: None });
             }
         };
-        for seg in m.segments.iter_mut() {
+        for seg in m.segments.iter_mut().filter(|_| !payloads_only) {
             if self.checked.contains(&seg.id) && self.plant() != Plant::ForgetCheck {
                 // Not sealed by the check: a segment only an open's check proved is checked
                 // again at the next boot, which finds a byte that rotted on the disk since
@@ -9287,11 +9319,12 @@ impl<A: Allocator + Clone> Plain<A> {
                 seg.boot = self.cfg.boot;
             }
         }
-        for id in &self.dropped {
+        for id in self.dropped.iter().filter(|_| !payloads_only) {
             m.retain_segments(|it| it.id != *id);
             retire(&mut m, *id, false);
         }
-        if !self.dropped.is_empty()
+        if !payloads_only
+            && !self.dropped.is_empty()
             && !self.keeps_holed_root()
             && self.plant() != Plant::PoisonOnDanglingRoot
             && !m.roots.is_empty()
@@ -9300,8 +9333,6 @@ impl<A: Allocator + Clone> Plain<A> {
             self.prune_holed_roots_in(&mut m);
         }
         let current_log = base.slot.map(|it| it.log);
-        let empty_orphans = self.alloc_vec();
-        let orphans: Vec<(u64, bool), A> = core::mem::replace(&mut self.orphans, empty_orphans);
         let adopt_orphans = |m: &mut Manifest, list: &[(u64, bool)]| {
             for &(id, log) in list {
                 let named = if log { Some(id) == current_log } else { m.segments.iter().any(|it| it.id == id) };
@@ -9310,7 +9341,11 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
             }
         };
-        adopt_orphans(&mut m, &orphans);
+        if !payloads_only {
+            let empty_orphans = self.alloc_vec();
+            let orphans = core::mem::replace(&mut self.orphans, empty_orphans);
+            adopt_orphans(&mut m, &orphans);
+        }
         let mut refused = None;
         let mut aborted = false;
         let mut carry = false;
@@ -9450,11 +9485,11 @@ impl<A: Allocator + Clone> Plain<A> {
             false
         };
         // The slice [`Plain::fold_slice`] parked rides this commit's flip.
-        let mut folded = if matches!(flip.change, Change::Commit { .. }) { self.folding.take() } else { None };
+        let mut folded = if matches!(flip.change, Change::Commit { scope: CommitScope::All, .. }) { self.folding.take() } else { None };
         // Unlinked before the slot lands ([`Plant::UnlinkEarly`]).
         let mut early = self.alloc_vec();
         match &mut flip.change {
-            Change::Commit { segs, started_ns, roots } => {
+            Change::Commit { segs, started_ns, roots, .. } => {
                 let has_root_sets = roots.iter().any(|edit| matches!(edit, RootEdit::Set { renew_only: false, .. }));
                 let renew_drops_plant = self.plant() == Plant::RenewDropsEvictedRoot;
                 let missing_relied = !renew_drops_plant
@@ -9862,19 +9897,21 @@ impl<A: Allocator + Clone> Plain<A> {
         // What expired by the clock this flip passes in, or whose owning PID on this boot was
         // proven dead by [`Plain::reclaim_dead_leases`], goes now: a fate group's members
         // together, at the group's latest expiry ([`share_fate_expiry`]).
-        if self.plant() != Plant::FateSplit {
-            share_fate_expiry(&mut m.roots, &self.alloc);
+        if !payloads_only {
+            if self.plant() != Plant::FateSplit {
+                share_fate_expiry(&mut m.roots, &self.alloc);
+            }
+            m.roots.retain(|it| it.expires_ns > now_ns);
+            let ghosts_most = m.roots.len().saturating_sub(m.roots.len().div_ceil(10)).max(1);
+            let ghosts_old = m.root_ghosts.len().saturating_sub(ghosts_most);
+            drop(m.root_ghosts.drain(..ghosts_old));
+            if self.plant() != Plant::LeaseNeverExpires {
+                let reclaimed = &self.reclaimed_leases;
+                let ignore_dead = self.plant() == Plant::IgnoreDeadPid;
+                m.leases.retain(|it| it.expires_ns > now_ns && (ignore_dead || !reclaimed.contains(&it.holder)));
+            }
         }
-        m.roots.retain(|it| it.expires_ns > now_ns);
-        let ghosts_most = m.roots.len().saturating_sub(m.roots.len().div_ceil(10)).max(1);
-        let ghosts_old = m.root_ghosts.len().saturating_sub(ghosts_most);
-        drop(m.root_ghosts.drain(..ghosts_old));
-        if self.plant() != Plant::LeaseNeverExpires {
-            let reclaimed = &self.reclaimed_leases;
-            let ignore_dead = self.plant() == Plant::IgnoreDeadPid;
-            m.leases.retain(|it| it.expires_ns > now_ns && (ignore_dead || !reclaimed.contains(&it.holder)));
-        }
-        if refused.is_some() || carry || carry_probe_retry || map_all_retry || union_retry || materialize {
+        if !payloads_only && (refused.is_some() || carry || carry_probe_retry || map_all_retry || union_retry || materialize) {
             // Not flipped: the slice waits for the next commit (or the carry's flip), unchanged.
             self.folding = folded.take();
         }
@@ -9896,22 +9933,22 @@ impl<A: Allocator + Clone> Plain<A> {
         // Marks of losses whose report this process handed to its caller are cleared (rows
         // another process cleared already, or that a commit named again, need nothing); a
         // mark not yet written stays clearable for the flip after the one that writes it.
-        let clearable = core::mem::replace(&mut self.clearable, Vec::new_in(self.alloc.clone()));
-        for id in clearable {
-            if self.marks.iter().any(|(it, _)| *it == id) {
-                self.clearable.push(id);
-                continue;
+        if !payloads_only {
+            let clearable = core::mem::replace(&mut self.clearable, Vec::new_in(self.alloc.clone()));
+            for id in clearable {
+                if self.marks.iter().any(|(it, _)| *it == id) {
+                    self.clearable.push(id);
+                    continue;
+                }
+                if let Some(row) = m.retired.iter_mut().find(|it| it.id == id && !it.log) {
+                    row.lost = None;
+                }
             }
-            if let Some(row) = m.retired.iter_mut().find(|it| it.id == id && !it.log) {
-                row.lost = None;
-            }
-        }
-        // The losses this open found are marked in the rows this same manifest retires them
-        // with: on disk with the retirement, so a failure or a crash anywhere after the slot
-        // lands leaves them for the next open to report.
-        for (id, mark) in core::mem::replace(&mut self.marks, Vec::new_in(self.alloc.clone())) {
-            if let Some(row) = m.retired.iter_mut().find(|it| it.id == id && !it.log) {
-                row.lost = if self.plant() == Plant::ClearMarkAtOnce { None } else { Some(mark) };
+            // Persist each loss report with the retirement that caused it.
+            for (id, mark) in core::mem::replace(&mut self.marks, Vec::new_in(self.alloc.clone())) {
+                if let Some(row) = m.retired.iter_mut().find(|it| it.id == id && !it.log) {
+                    row.lost = if self.plant() == Plant::ClearMarkAtOnce { None } else { Some(mark) };
+                }
             }
         }
         // Files retired past their grace go now: out of the list and unlinked after the slot
@@ -9935,6 +9972,9 @@ impl<A: Allocator + Clone> Plain<A> {
             removals.push(file.share());
         }
         m.retired.retain(|it| {
+            if payloads_only {
+                return true;
+            }
             let deadline = it.since_ns.saturating_add(GRACE_NS);
             let held = oldest_open.is_some_and(|opened| opened < deadline);
             let keep = it.lost.is_some() || deadline > now_ns || held;
@@ -10022,7 +10062,9 @@ impl<A: Allocator + Clone> Plain<A> {
             }
         }
         // The folded slice's outcome, for [`Plain::flipped`].
-        self.folding = folded;
+        if !payloads_only {
+            self.folding = folded;
+        }
         self.phase = Phase::Flipping(flip);
     }
 
@@ -10100,7 +10142,7 @@ impl<A: Allocator + Clone> Plain<A> {
         if let Some(why) = flip.refused {
             self.pending_sidecar.clear();
             let roots = match flip.change {
-                Change::Commit { roots, .. } => roots,
+                Change::Commit { scope: CommitScope::All, roots, .. } => roots,
                 _ => Vec::new_in(self.alloc.clone()),
             };
             // A row no open would read is a bug of this blaze, not of the change: the store
@@ -10148,12 +10190,12 @@ impl<A: Allocator + Clone> Plain<A> {
             return;
         }
         if flip.materialize {
-            let Change::Commit { segs, started_ns, roots } = flip.change else { unreachable!("only a commit materializes") };
-            self.materialize_already_named(segs, started_ns, roots, effects);
+            let Change::Commit { scope, segs, started_ns, roots } = flip.change else { unreachable!("only a commit materializes") };
+            self.materialize_already_named(scope, segs, started_ns, roots, effects);
             return;
         }
         if flip.carry {
-            let Change::Commit { segs, started_ns, roots } = flip.change else { unreachable!("only a commit carries") };
+            let Change::Commit { segs, started_ns, roots, .. } = flip.change else { unreachable!("only a commit carries") };
             self.carry(segs, started_ns, roots, effects);
             return;
         }
@@ -10272,11 +10314,12 @@ impl<A: Allocator + Clone> Plain<A> {
             return;
         }
         let (slot, manifest) = flip.next.expect("built");
+        let payloads_only = matches!(flip.change, Change::Commit { scope: CommitScope::PayloadsOnly, .. });
         let then = match flip.change {
-            Change::Commit { segs, .. } => {
+            Change::Commit { scope, segs, .. } => {
                 self.committing.clear();
                 self.committing.extend(segs.iter().map(|it| it.seg.id));
-                if let Some(slice) = self.folding.take() {
+                if scope == CommitScope::All && let Some(slice) = self.folding.take() {
                     self.sliced = Some(Sliced { removed: flip.removals.len() as u32, segments: if slice.stats.aborted { 0 } else { slice.stats.segments }, ..slice.stats });
                 }
                 Then::Commit
@@ -10291,9 +10334,11 @@ impl<A: Allocator + Clone> Plain<A> {
         let compact_only = matches!(then, Then::Compact(stats) if !stats.aborted)
             && manifest.generation == prev_gen.saturating_add(1)
             && self.dropped.is_empty();
-        self.checked.clear();
-        self.dropped.clear();
-        self.torn_stamp = false;
+        if !payloads_only {
+            self.checked.clear();
+            self.dropped.clear();
+            self.torn_stamp = false;
+        }
         self.slot = Some(slot);
         self.manifest = manifest;
         if !compact_only {
@@ -10373,7 +10418,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// Re-materializes every `already_named` (`written == false`) segment in `segs` onto disk
     /// from its still-valid open mapping in `self.maps`, outside the flip lock, then retries
     /// the commit's flip once every segment has `written == true`.
-    fn materialize_already_named(&mut self, segs: SegDoneVec<A>, started_ns: u64, roots: RootEditVec<A>, effects: &mut EffectList) {
+    fn materialize_already_named(&mut self, scope: CommitScope, segs: SegDoneVec<A>, started_ns: u64, mut roots: RootEditVec<A>, effects: &mut EffectList) {
         self.materialize_rounds = self.materialize_rounds.saturating_add(1);
         let mut done: SegDoneVec<A> = Vec::with_capacity_in(segs.len(), self.alloc.clone());
         let mut rest: Vec<NextCommit<A>, A> = Vec::with_capacity_in(segs.len(), self.alloc.clone());
@@ -10383,6 +10428,9 @@ impl<A: Allocator + Clone> Plain<A> {
                 continue;
             }
             let Some(&map) = self.by_id.get(&item.seg.id) else {
+                if scope == CommitScope::PayloadsOnly {
+                    roots.clear();
+                }
                 return self.commit_refused(
                     StoreError::Unfinished { what: "materializing an already_named segment whose open mapping is missing" },
                     roots,
@@ -10392,11 +10440,11 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         let next_started = if done.is_empty() { self.now_ns } else { started_ns };
         if rest.is_empty() {
-            self.start_flip(Change::Commit { segs: done, started_ns: next_started, roots }, effects);
+            self.start_flip(Change::Commit { scope, segs: done, started_ns: next_started, roots }, effects);
             return;
         }
         let first = rest.remove(0);
-        self.write_segment(first, Why::Commit { started_ns: next_started, roots, rest, done }, &[], &[], effects);
+        self.write_segment(first, Why::Commit { scope, started_ns: next_started, roots, rest, done }, &[], &[], effects);
     }
 
     /// One round of a commit carrying forward the records its roots name whose segment a
@@ -10466,11 +10514,11 @@ impl<A: Allocator + Clone> Plain<A> {
             }
         }
         if rest.is_empty() {
-            self.start_flip(Change::Commit { segs, started_ns, roots }, effects);
+            self.start_flip(Change::Commit { scope: CommitScope::All, segs, started_ns, roots }, effects);
             return;
         }
         let first = rest.remove(0);
-        self.write_segment(first, Why::Commit { started_ns, roots, rest, done: segs }, &[], &[], effects);
+        self.write_segment(first, Why::Commit { scope: CommitScope::All, started_ns, roots, rest, done: segs }, &[], &[], effects);
     }
 
     /// Refreshes any [`RootEdit::Set`] carrying monotonic [`PendingUnion`] metadata against the
@@ -10553,7 +10601,7 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         self.stage_commit_root_sidecars(&roots, &[&out], &[], par);
         if out.is_empty() {
-            self.start_flip(Change::Commit { segs, started_ns, roots }, effects);
+            self.start_flip(Change::Commit { scope: CommitScope::All, segs, started_ns, roots }, effects);
             return;
         }
         self.write_extra_commit_batches([out], segs, started_ns, roots, effects);
@@ -11042,7 +11090,7 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             Then::RetryUnion => {
                 self.all_mapped_par(par);
-                if let Some(Change::Commit { segs, started_ns, roots }) = self.retry_commit.take() {
+                if let Some(Change::Commit { segs, started_ns, roots, .. }) = self.retry_commit.take() {
                     self.retry_union_commit(segs, started_ns, roots, par, effects);
                     return;
                 }
@@ -12059,7 +12107,7 @@ impl<A: Allocator + Clone> Plain<A> {
     fn segment_written(&mut self, synced: Synced<A>, why: Why<A>, batches: &[&Batch], records: &[LentRecord<'_>], effects: &mut EffectList) {
         let (writing, written) = synced.into_ready();
         match why {
-            Why::Commit { started_ns, roots, mut rest, mut done } => {
+            Why::Commit { scope, started_ns, roots, mut rest, mut done } => {
                 let (file, staged) = match writing.rename_to {
                     Some(canonical) => (canonical, Some(writing.file)),
                     None => (writing.file, None),
@@ -12067,10 +12115,10 @@ impl<A: Allocator + Clone> Plain<A> {
                 done.push(ReadySegment { seg: writing.seg, file, written, staged });
                 if !rest.is_empty() {
                     let next = rest.remove(0);
-                    self.write_segment(next, Why::Commit { started_ns, roots, rest, done }, batches, records, effects);
+                    self.write_segment(next, Why::Commit { scope, started_ns, roots, rest, done }, batches, records, effects);
                     return;
                 }
-                self.start_flip(Change::Commit { segs: done, started_ns, roots }, effects);
+                self.start_flip(Change::Commit { scope, segs: done, started_ns, roots }, effects);
             }
             Why::Compact { candidates, mode, stats } => {
                 let empty_orphans = self.alloc_vec();

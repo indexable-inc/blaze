@@ -183,12 +183,11 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
             what: "an AIR coroutine whose split state differs from its pre-laid state",
         });
     }
-    let drop_glue = lowered
-        .lir
-        .drop_glue()
+    let (resume, coroutine) = lowered.lir.into_parts();
+    let (drop_glue, _) = coroutine
         .ok_or(BuildError::Malformed { what: "Stage B returned no coroutine drop entry" })?;
-    let drop = build_from_stage_b(drop_glue, lowered.refs.clone(), scratch, alloc)?;
-    let resume = build_from_stage_b(lowered.lir.verified(), lowered.refs, scratch, alloc)?;
+    let drop = build_from_stage_b(drop_glue, lowered.refs.clone(), alloc);
+    let resume = build_from_stage_b(resume, lowered.refs, alloc);
     let poll = build_poll_entry(coro_ty, poll_ty, items, subst, adts, alloc)?;
     Ok(BuiltCoroutine { poll, resume, drop, state, niche })
 }

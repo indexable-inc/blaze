@@ -33,6 +33,7 @@ use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, Key, Kind, Name, Tool};
 use blaze_id::ContentId;
 use blaze_own::Vec;
+use blaze_sim::{Broke, Config, Tape, check, control};
 
 use crate::engine::{Answer, Buffer, CellId, Done, Edit, Engine, EngineError, Everything, Finished, Phase, Plant, Planned, Pool, SVec, Stage, Stands, Task, Tools, View};
 use crate::last::LastAnswer;
@@ -369,4 +370,148 @@ fn a_found_file_no_names_read_is_dropped() {
     assert!(!rows.contains_key(&B) && !rows.contains_key(&BB), "no row of the dropped file: {:?}", rows.keys().collect::<StdVec<_>>());
     assert!(plan_of(&dropped.answer, B).is_none_or(|plan| plan.is_empty()), "no plan of the dropped file");
     assert!(dropped.entered.contains(&C), "the names were entered: {:?}", dropped.entered);
+}
+
+const B_ROOT: Name = Name::new(Kind::FileItems, ContentId([117; 32]));
+const B_NAMES: Name = Name::new(Kind::CrateScope, ContentId([118; 32]));
+const A_HEAD: Name = Name::new(Kind::Signature, ContentId([119; 32]));
+const A_SECOND_HEAD: Name = Name::new(Kind::Signature, ContentId([120; 32]));
+const B_HEAD: Name = Name::new(Kind::Signature, ContentId([121; 32]));
+const FOUND_HEAD: Name = Name::new(Kind::Signature, ContentId([122; 32]));
+const GLOBAL_BARRIER: &str = "the independent branch could not finish while B was held";
+
+fn producer(name: Name) -> Option<Name> {
+    match name {
+        C => Some(A),
+        B_NAMES => Some(B_ROOT),
+        A_HEAD | A_SECOND_HEAD => Some(C),
+        B_HEAD => Some(B_NAMES),
+        AB => Some(A_HEAD),
+        FOUND_HEAD => Some(B),
+        BB => Some(FOUND_HEAD),
+        _ => None,
+    }
+}
+
+fn file_shuffled(
+    engine: &mut Engine<'static, Everything>,
+    phase: Phase,
+    tasks: &mut [Task],
+    tape: &Tape,
+) {
+    tape.shuffle(tasks, "worker completions");
+    let mut buffer = Buffer::new_in(alloc());
+    for task in tasks {
+        let name = task.planned.name;
+        let mut done = TEXTS.outline(name);
+        if let Some(input) = producer(name) {
+            let cell = whole(input);
+            let seen = engine.view().cell(&cell);
+            assert_ne!(seen, key::ABSENT, "the admitted task {name:?} read an unfinished producer");
+            done.reads.push((cell, seen));
+            done.out = key::digest("forward wake simulation", &seen.0);
+            done.defines[0].1 = done.out;
+        }
+        buffer.push(done, Stands::ByReads);
+        engine.merge_tasks(phase, core::slice::from_mut(&mut buffer)).expect("file one completion");
+    }
+}
+
+fn forward_wake(tape: &Tape, hold: Stage, barrier: bool, literal: bool) -> Result<Key, Broke> {
+    let [outline_a, names_a, body_a] = TEXTS.plan_a();
+    let plan_a = [
+        outline_a, names_a, body_a,
+        TEXTS.planned(A_HEAD, Stage::Heads, A),
+        TEXTS.planned(A_SECOND_HEAD, Stage::Heads, A),
+    ];
+    let plan_root = [
+        TEXTS.planned(B_ROOT, Stage::Outlines, B_ROOT),
+        TEXTS.planned(B_NAMES, Stage::Names, B_ROOT),
+        TEXTS.planned(B_HEAD, Stage::Heads, B_ROOT),
+    ];
+    let [outline_b, body_b] = TEXTS.plan_b();
+    let found = [outline_b, TEXTS.planned(FOUND_HEAD, Stage::Heads, B), body_b];
+    let files: [(Name, &[Planned]); 3] = [(A, &plan_a), (B_ROOT, &plan_root), (B, &found)];
+    let files = if literal { &files[..] } else { &files[..2] };
+    let mut engine = Engine::new_in(TOOLS, Answer::new_in(alloc()), &Edit { files }, Everything, Plant::None, alloc()).expect("edit");
+    let outlines = engine.next_phase_in(Stage::Outlines, &mut |_, _| true).expect("outlines").expect("outline batch");
+    let mut tasks = StdVec::from(engine.tasks());
+    file_shuffled(&mut engine, outlines, &mut tasks, tape);
+    let names = engine.next_phase_in(Stage::Names, &mut |_, _| true).expect("names").expect("Names batch");
+    let mut tasks = StdVec::from(engine.tasks());
+    let (held_phase, mut held) = if hold == Stage::Names {
+        let at = tasks.iter().position(|task| task.planned.name == B_NAMES).expect("B's Names entered");
+        let held = tasks.swap_remove(at);
+        file_shuffled(&mut engine, names, &mut tasks, tape);
+        (names, [held])
+    } else {
+        file_shuffled(&mut engine, names, &mut tasks, tape);
+        let heads = engine.next_phase_in(Stage::Heads, &mut |name, _| name == B_HEAD).expect("B's Head").expect("B's Head entered");
+        (heads, [engine.tasks()[0]])
+    };
+
+    for expected in [Stage::Heads, Stage::Bodies] {
+        let batch = engine.next_consumer_phase(&mut |stage, name, unsettled| {
+            let in_a = matches!(name, A_HEAD | A_SECOND_HEAD | AB);
+            let global = barrier && (unsettled(B_NAMES) || (stage == Stage::Bodies && unsettled(B_HEAD)));
+            in_a && !global && producer(name).is_some_and(|input| !unsettled(input))
+        }).expect("independent batch");
+        let Some(phase) = batch else { return Err(Broke::oracle(GLOBAL_BARRIER)) };
+        assert_eq!(phase.stage, expected);
+        assert_eq!(engine.tasks().len(), if expected == Stage::Heads { 2 } else { 1 });
+        assert_eq!(engine.view().cell(&whole(held[0].planned.name)), key::ABSENT);
+        let mut tasks = StdVec::from(engine.tasks());
+        file_shuffled(&mut engine, phase, &mut tasks, tape);
+    }
+    assert_ne!(engine.view().cell(&whole(AB)), key::ABSENT);
+    assert_eq!(engine.view().cell(&whole(held[0].planned.name)), key::ABSENT);
+    assert!(matches!(
+        engine.plan_file(A, None, &[outline_a, body_a]),
+        Err(EngineError::FiledLate { file: A, name: AB, .. })
+    ));
+
+    if hold == Stage::Names {
+        file_shuffled(&mut engine, held_phase, &mut held, tape);
+    }
+    if !literal {
+        engine.plan_file(B, Some(TEXTS.outline(B)), &found).expect("B's discovered plan after A's body");
+        assert!(matches!(
+            engine.plan_file(B, Some(TEXTS.outline(B)), &found),
+            Err(EngineError::FiledTwice { file: B })
+        ));
+    }
+    if hold == Stage::Heads {
+        file_shuffled(&mut engine, held_phase, &mut held, tape);
+    }
+
+    while let Some(phase) = engine.next_consumer_phase(&mut |_, name, unsettled| {
+        producer(name).is_some_and(|input| !unsettled(input))
+    }).expect("remaining consumers") {
+        let mut tasks = StdVec::from(engine.tasks());
+        file_shuffled(&mut engine, phase, &mut tasks, tape);
+    }
+    let finished = engine.finish().expect("settled answer");
+    assert!(finished.entered.contains(&BB));
+    Ok(stored(finished).1)
+}
+
+#[test]
+fn independent_heads_and_bodies_finish_during_held_names_or_head() {
+    check(Config::cases(64), |tape| {
+        for hold in [Stage::Names, Stage::Heads] {
+            let late = forward_wake(tape, hold, false, false)?;
+            let literal = forward_wake(tape, hold, false, true)?;
+            assert_eq!(late, literal, "late discovery changed the answer's bytes");
+        }
+        Ok::<(), Broke>(())
+    });
+}
+
+#[test]
+fn global_phase_barrier_is_caught() {
+    for hold in [Stage::Names, Stage::Heads] {
+        control(Config::cases(16), false, true, GLOBAL_BARRIER, |tape, barrier| {
+            forward_wake(tape, hold, barrier, false).map(|_| ())
+        });
+    }
 }

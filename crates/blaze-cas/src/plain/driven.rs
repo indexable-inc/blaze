@@ -22,7 +22,7 @@ use blaze_keyed::{
 };
 
 use super::{
-    core::{Batch, CommitDurability, CommitRootMap, Committed, Found, GcPlan, Got, LentRecord, Liveness, PidCheck, PidLiveness, Plain, PlainConfig, Probe, Probes, PutError, Renewed, Report, Scrubbed, Sliced, TAGS},
+    core::{Batch, CommitDurability, CommitRootMap, CommitScope, Committed, Found, GcPlan, Got, LentRecord, Liveness, PidCheck, PidLiveness, Plain, PlainConfig, Probe, Probes, PutError, Renewed, Report, Scrubbed, Sliced, TAGS},
     format::{self, Segment},
     par::{Par, Serial},
     settings::Settings,
@@ -824,6 +824,10 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     /// Parallel twin of [`Driven::commit_records`]: runs `TwoValues` verification, BLAKE3 segment
     /// sealing, Ribbon construction, and targeted prior-boot segment verification through `par`.
     pub fn commit_records_par<P: Par>(&mut self, batches: &[&Batch], records: &[LentRecord<'_>], par: &P) -> Result<Committed<A>, StoreError> {
+        self.commit_scoped_par(CommitScope::All, batches, records, par)
+    }
+
+    pub(super) fn commit_scoped_par<P: Par>(&mut self, scope: CommitScope, batches: &[&Batch], records: &[LentRecord<'_>], par: &P) -> Result<Committed<A>, StoreError> {
         // After the answer: only map/verify segments that can conflict with the batch or pending
         // roots being committed (Ribbon-filtered), unless `Plant::CommitMapsAll` or emergency
         // auto-tier-merge requires a whole store.
@@ -841,7 +845,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             // detached `blaze gc --background`. Foreground commits only fold a synchronous slice
             // at the emergency safety ceiling (`Plain::AUTO_TIER_MERGE_FG` = 128) so interactive
             // `blaze check`/`test` commits never stall on multi-hundred-MB tier merges.
-            if allow_auto && !self.core.slice_parked() && self.core.needs_auto_tier_merge() {
+            if scope == CommitScope::All && allow_auto && !self.core.slice_parked() && self.core.needs_auto_tier_merge() {
                 self.map_all_par(par)?;
                 let now = self.driver.wall_ns();
                 if self.core.fold_tiered_slice(now, &mut self.effects)? {
@@ -852,11 +856,11 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
                 self.map_for_commit_par(batches, records, par)?;
             }
         }
-        if !self.core.whole() {
+        if scope == CommitScope::All && !self.core.whole() {
             self.map_for_commit_roots_par(par)?;
         }
         let now = self.driver.wall_ns();
-        self.core.commit_records_par(batches, records, now, par, &mut self.effects)?;
+        self.core.commit_scoped_par(scope, batches, records, now, par, &mut self.effects)?;
         // Stamp write start after pre-write CPU/mmap work (`lay_out_plan_par`, `reused_par`) and
         // right before submitting the first segment file effects to the driver.
         self.core.stamp_commit_write_start(self.driver.wall_ns());

@@ -30,7 +30,7 @@ use blaze_mem::Kept;
 use blaze_own::Arc;
 
 use super::arena::{Arena, ArenaCaps, ArenaMemError, ArenaView, RunEntry, Visibility};
-use super::core::{Batch, CommitDurability, Committed, GcPlan, LentRecord, Named, POINTER_LEN, PidCheck, Probes, PutPath, ReadProbeHit, Renewed, Report, Sliced};
+use super::core::{Batch, CommitDurability, CommitScope, Committed, GcPlan, LentRecord, Named, POINTER_LEN, PidCheck, Probes, PutPath, ReadProbeHit, Renewed, Report, Sliced};
 use super::driven::{Driven, HeadIdentity};
 use super::format::record_crc;
 use super::par::{Par, Serial};
@@ -1208,14 +1208,27 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
     /// Parallel twin of [`Lent::commit`]: runs `TwoValues` verification, BLAKE3 segment sealing,
     /// Ribbon construction, and targeted prior-boot segment checks through `par`.
     pub fn commit_par<P: Par>(&self, par: &P) -> Result<Committed<A>, LentError> {
+        self.commit_scoped_par(CommitScope::All, par)
+    }
+
+    /// Flushes the pending payloads to immutable segments under the command's lease.
+    /// Staged root edits and cleanup stay pending for the final commit.
+    pub fn flush_payloads_par<P: Par>(&self, par: &P) -> Result<Committed<A>, LentError> {
+        self.commit_scoped_par(CommitScope::PayloadsOnly, par)
+    }
+
+    fn commit_scoped_par<P: Par>(&self, scope: CommitScope, par: &P) -> Result<Committed<A>, LentError> {
         let mut inner = self.inner.borrow_mut();
         let inner = &mut *inner;
         if self.plant == LentPlant::RootFirst {
             inner.store.commit_with_par(&[], par).map_err(stopped("committing the roots first (planted)"))?;
         }
         let upto = inner.order.len();
-        if self.plant == LentPlant::None && inner.committed == upto && !inner.store.core().needs_commit() {
-            let committed = inner.store.commit_records_par(&[], &[], par).map_err(stopped("committing nothing"))?;
+        if self.plant == LentPlant::None
+            && inner.committed == upto
+            && (scope == CommitScope::PayloadsOnly || !inner.store.core().needs_commit())
+        {
+            let committed = inner.store.commit_scoped_par(scope, &[], &[], par).map_err(stopped("committing nothing"))?;
             inner.counts.commits += 1;
             return Ok(committed);
         }
@@ -1227,7 +1240,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         // copied into its namespace's batch first, as before. The same segments either way
         // (arena_tests.rs `the_two_visibilities_write_the_same_segments`).
         let (committed, batch_bytes) = if matches!(self.visibility, Visibility::InArena { .. }) {
-            (self.commit_shared_par(inner, upto, par)?, 0)
+            (self.commit_shared_par(inner, upto, scope, par)?, 0)
         } else {
             let mut writes: Vec<Namespace, &A> = Vec::with_capacity_in(inner.store.core().writes().len(), &self.alloc);
             writes.extend_from_slice(inner.store.core().writes());
@@ -1253,7 +1266,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             }
             let mut refs: Vec<&Batch, &A> = Vec::with_capacity_in(batches.len(), &self.alloc);
             refs.extend(batches.iter().filter(|batch| !batch.is_empty()));
-            (inner.store.commit_with_par(&refs, par).map_err(stopped("committing"))?, batch_bytes)
+            (inner.store.commit_scoped_par(scope, &refs, &[], par).map_err(stopped("committing"))?, batch_bytes)
         };
         inner.committed = upto;
         inner.uncommitted_bytes = 0;
@@ -1304,7 +1317,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
     /// into the segment's piece. The list of records is in the handed allocator.
     /// (`LentPlant::PointerFirst`, planted: the pointers committed alone first, as the batch
     /// path's control does.)
-    fn commit_shared_par<P: Par>(&self, inner: &mut Inner<D, A>, upto: usize, par: &P) -> Result<Committed<A>, LentError> {
+    fn commit_shared_par<P: Par>(&self, inner: &mut Inner<D, A>, upto: usize, scope: CommitScope, par: &P) -> Result<Committed<A>, LentError> {
         let Inner { store, shared, puts, order, committed, .. } = inner;
         let from = (*committed).min(upto);
         let mut records: Vec<LentRecord<'_>, &A> = Vec::new_in(&self.alloc);
@@ -1328,7 +1341,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             records.retain(|it| it.tag != ReservedTag::Pointer.tag());
             store.commit_records_par(&[], &first, par).map_err(stopped("committing the pointers first (planted)"))?;
         }
-        store.commit_records_par(&[], &records, par).map_err(stopped("committing"))
+        store.commit_scoped_par(scope, &[], &records, par).map_err(stopped("committing"))
     }
 
     /// `Visibility::InArena`: seal a run per slab from the puts since the last take and

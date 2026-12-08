@@ -52,7 +52,7 @@ use blaze_drive::{Key, Kind, Name, Tool};
 use blaze_ids::{ContentId, Hasher};
 use blaze_ladder::front2::heads::Want;
 use blaze_ladder::front2::tables::head::{WANT_BYTES, want_bytes};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, Vec};
 use blaze_scope::expansion_records::{Entry, ExpansionRecordsError};
 
 use crate::engine_tasks::Outlined;
@@ -418,21 +418,21 @@ fn want_of(b: &[u8], at: usize) -> Result<Want, ListingRefused> {
     })
 }
 
-fn put_name(into: &mut AVec<'_, u8>, name: Name) {
+fn put_name(into: &mut Vec<u8, impl core::alloc::Allocator>, name: Name) {
     into.push(name.kind as u8);
     into.extend_from_slice(&name.subject.0);
 }
 
-fn put_text(into: &mut AVec<'_, u8>, text: &str) {
+fn put_text(into: &mut Vec<u8, impl core::alloc::Allocator>, text: &str) {
     into.extend_from_slice(&u32::try_from(text.len()).unwrap_or(u32::MAX).to_le_bytes());
     into.extend_from_slice(text.as_bytes());
 }
 
-fn put_count(into: &mut AVec<'_, u8>, n: usize) {
+fn put_count(into: &mut Vec<u8, impl core::alloc::Allocator>, n: usize) {
     into.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
 }
 
-fn put_rows(rows: &Rows<'_, '_>, into: &mut AVec<'_, u8>) {
+fn put_rows(rows: &Rows<'_, '_>, into: &mut Vec<u8, impl core::alloc::Allocator>) {
     put_count(into, rows.heads.len());
     for one in rows.heads.iter() {
         put_name(into, one.entry);
@@ -473,14 +473,14 @@ fn put_rows(rows: &Rows<'_, '_>, into: &mut AVec<'_, u8>) {
 }
 
 /// A file's part as bytes, after what `into` holds.
-pub(crate) fn encode_part(rows: &Rows<'_, '_>, into: &mut AVec<'_, u8>) {
+pub(crate) fn encode_part(rows: &Rows<'_, '_>, into: &mut Vec<u8, impl core::alloc::Allocator>) {
     into.extend_from_slice(&PART_MAGIC);
     into.extend_from_slice(&VERSION.to_le_bytes());
     put_rows(rows, into);
 }
 
 /// A crate's join as bytes, after what `into` holds.
-pub(crate) fn encode_join(joined: &Joined<'_, '_>, into: &mut AVec<'_, u8>) {
+pub(crate) fn encode_join(joined: &Joined<'_, '_>, into: &mut Vec<u8, impl core::alloc::Allocator>) {
     into.extend_from_slice(&JOIN_MAGIC);
     into.extend_from_slice(&VERSION.to_le_bytes());
     put_rows(&joined.rows, into);
