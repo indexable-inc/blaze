@@ -49,6 +49,22 @@ Typed JSON fields (rule 42, unknown fields refused) / equivalent CLI flags:
     baseline        optional previous JSON report to diff and use for scheduling (CLI: --baseline)
     rustc_repos_dir optional checkout directory (default "<root>/rustc-suites"; CLI: --rustc-repos-dir)
     only            array of names or exact name@version selectors (CLI: repeat --only)
+    iteration       "frontier" | "cluster" | "repros-only" | "full-sweep" (default "full-sweep";
+                    CLI: --frontier, --failed-only, --cluster <id>, --repros-only, --full-sweep)
+    cluster         cluster ID, required for cluster iteration
+    top             select the top N registry crates, 1..=5000 (CLI: --top)
+    sync_mirror     populate missing archives in this directory (CLI: --sync-mirror)
+    mirror          consult this archive and top-list cache first (CLI: --mirror)
+    ledger          JSONL history (default "<root>/ledger.jsonl" for iteration runs; CLI: --ledger)
+    target_layer    "l0" | "l1" | "l2" | "l3" | "l4" (default from kind; CLI: --target-layer)
+    max_ms_per_kloc, min_anomaly_ms, max_rss_mb_per_kloc, min_anomaly_rss_mb, timeout_ms
+                    anomaly thresholds and per-crate deadline (CLI: same names with hyphens)
+    shrink          minimize the highest blast-radius clusters (CLI: --shrink)
+    shrink_top      number of clusters to minimize (default 5; CLI: --shrink-top)
+    repro_dir       source reproducer directory (default "tests/corpus_regressions"; CLI: --repro-dir)
+    require_valid_rust  require syntax and, with ref_rustc, reference acceptance (default true;
+                        CLI: --require-valid-rust | --no-require-valid-rust)
+    ref_rustc       optional reference compiler executable (CLI: --ref-rustc)
 "#;
 
 use std::{
@@ -72,6 +88,20 @@ use blaze_script::{
     input::{self, Fields, Input, InputError},
     json, read_text_lossy, run_within, utc_now,
 };
+
+#[path = "corpus/ledger.rs"]
+mod ledger;
+#[path = "corpus/mirror.rs"]
+mod mirror;
+#[path = "corpus/perses.rs"]
+mod perses;
+#[path = "corpus/scheduler.rs"]
+mod scheduler;
+#[path = "corpus/driver.rs"]
+mod driver;
+#[cfg(test)]
+#[path = "corpus/tests.rs"]
+mod harness_tests;
 
 const SCRIPT: &str = "corpus";
 const USER_AGENT: &str = "blaze-corpus/0.1 (https://github.com/indexable-inc/blaze)";
@@ -243,6 +273,7 @@ impl Status {
 /// Canonical typed configuration shared by both the JSON ADT front end and thin CLI flag adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Args {
+    harness: driver::HarnessOptions,
     suite: Option<Suite>,
     shared_store: bool,
     blaze_home: Option<PathBuf>,
@@ -274,6 +305,7 @@ struct Args {
 impl Default for Args {
     fn default() -> Args {
         Args {
+            harness: driver::HarnessOptions::default(),
             suite: None,
             shared_store: false,
             blaze_home: None,
@@ -333,6 +365,23 @@ impl Args {
 
 impl Input for Args {
     const FIELDS: &'static [&'static str] = &[
+        "iteration",
+        "cluster",
+        "top",
+        "sync_mirror",
+        "mirror",
+        "ledger",
+        "target_layer",
+        "max_ms_per_kloc",
+        "min_anomaly_ms",
+        "max_rss_mb_per_kloc",
+        "min_anomaly_rss_mb",
+        "timeout_ms",
+        "shrink",
+        "shrink_top",
+        "repro_dir",
+        "require_valid_rust",
+        "ref_rustc",
         "suite",
         "shared_store",
         "blaze_home",
@@ -368,6 +417,7 @@ impl Input for Args {
         let default_source = default_source(suite, list_raw.is_some()).as_str();
         let source_raw =
             f.one_of("source", &["harness", "top", "local-cache", "list"], Some(default_source))?;
+        let harness = driver::HarnessOptions::from_fields(f)?;
         let source = Source::parse(&source_raw)
             .ok_or_else(|| InputError(format!("{} is invalid: {source_raw}", f.at("source"))))?;
 
@@ -384,6 +434,7 @@ impl Input for Args {
             }
         };
 
+        let (source, limit) = harness.top.map_or((source, limit), |top| (Source::Top, Some(top)));
         let list = list_raw
             .map(|s| {
                 if s.trim().is_empty() {
@@ -443,9 +494,11 @@ impl Input for Args {
         let offline = f.bool("offline", Some(false))?;
         let warm_toolchain = f.bool("warm_toolchain", Some(true))?;
 
+        let default_shared = suite.is_some() || harness.prefers_shared_store();
         Ok(Args {
+            harness,
             suite,
-            shared_store: f.bool("shared_store", Some(suite.is_some()))?,
+            shared_store: f.bool("shared_store", Some(default_shared))?,
             blaze_home: optional_input_path(f, "blaze_home")?,
             flagship_manifest: input_path(
                 f.str("flagship_manifest", Some(DEFAULT_FLAGSHIP_MANIFEST))?,
@@ -593,6 +646,10 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
             *idx += 1;
             argv.get(*idx).cloned().ok_or_else(|| format!("missing value for {name}"))
         };
+        if args.harness.read_flag(flag, &mut i, &next_val)? {
+            i += 1;
+            continue;
+        }
         match flag {
             "--suite" => args.suite = Some(Suite::parse(&next_val(&mut i, flag)?)?),
             "--shared-store" => shared_store = Some(true),
@@ -746,10 +803,15 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
     if !source_set {
         args.source = default_source(args.suite, args.list.is_some());
     }
+    if let Some(top) = args.harness.top {
+        args.source = Source::Top;
+        args.limit = Some(top);
+    }
     if !jobs_set {
         args.jobs = suite_jobs(args.suite);
     }
-    args.shared_store = shared_store.unwrap_or(args.suite.is_some());
+    args.shared_store =
+        shared_store.unwrap_or(args.suite.is_some() || args.harness.prefers_shared_store());
     args.root = validate_tmpfs_root(&args.root)?;
     if args.source == Source::List && args.list.is_none() {
         return Err("--list <path> is required when --source list is selected".to_owned());
@@ -865,6 +927,10 @@ struct CrateSpec {
 }
 
 impl CrateSpec {
+    fn id(&self) -> String {
+        format!("{}@{}", self.name, self.version)
+    }
+
     fn registry(name: String, version: String, tarball: Option<PathBuf>) -> Self {
         Self {
             estimated_weight: estimate_crate_weight(&name),
@@ -2768,6 +2834,7 @@ fn prepare_crate_workspace(
     mode: Mode,
     offline: bool,
     index: &SparseIndexCache,
+    mirror_dir: Option<&Path>,
 ) -> Result<PathBuf, String> {
     if work_dir.exists() {
         remove_tree_writable(work_dir)
@@ -2794,9 +2861,7 @@ fn prepare_crate_workspace(
             std::fs::write(work_dir.join("Cargo.toml"), manifest)
                 .map_err(|e| format!("failed to write Cargo.toml: {e}"))?;
             let ident = crate_ident(&spec.name);
-            let lib_rs = format!(
-                "#![allow(unused_imports)]\nextern crate {ident} as _corpus_target;\npub fn _corpus_probe() {{}}\n"
-            );
+            let lib_rs = format!("extern crate {ident} as _;\npub fn _corpus_probe() {{}}\n");
             std::fs::write(src_dir.join("lib.rs"), lib_rs)
                 .map_err(|e| format!("failed to write src/lib.rs: {e}"))?;
             let lock = resolve_cargo_lock(spec, false, Some("blaze-corpus-probe"), index)?;
@@ -2805,7 +2870,8 @@ fn prepare_crate_workspace(
             Ok(work_dir.to_path_buf())
         }
         Mode::Unpack | Mode::Auto => {
-            let tarball_path = match &spec.tarball {
+            let mirrored = mirror_dir.and_then(|dir| mirror::find_tarball(dir, &spec.name, &spec.version));
+            let tarball_path = match mirrored.as_ref().or(spec.tarball.as_ref()) {
                 Some(cached) => std::path::absolute(cached)
                     .map_err(|e| format!("resolve cached tarball {}: {e}", cached.display()))?,
                 None => {
@@ -3462,7 +3528,8 @@ fn run_one_crate(
     index: &SparseIndexCache,
     slot: usize,
     repos_dir: &Path,
-) -> CrateResult {
+    measure: bool,
+) -> (CrateResult, driver::RunMetrics) {
     let safe_dir_name = format!("item-{slot}");
     let crate_work = work_root.join(&safe_dir_name);
     let log_stem = logs_dir.join(&safe_dir_name);
@@ -3475,7 +3542,9 @@ fn run_one_crate(
         }
         Some(project) => prepare_rustc_project(project, &crate_work),
         None => {
-            prepare_crate_workspace(spec, &crate_work, args.kind, args.mode, args.offline, index)
+            prepare_crate_workspace(
+                spec, &crate_work, args.kind, args.mode, args.offline, index, args.harness.mirror_dir(),
+            )
                 .map(|dir| (dir, None))
         }
     };
@@ -3493,7 +3562,7 @@ fn run_one_crate(
                 Status::CompileErr
             };
             let signature = normalize_signature(status, -1, &first_error, args.timeout_secs);
-            return CrateResult {
+            return (CrateResult {
                 name: spec.name.clone(),
                 version: spec.version.clone(),
                 status,
@@ -3503,13 +3572,13 @@ fn run_one_crate(
                 rss_bytes: 0,
                 first_error,
                 signature,
-            };
+            }, driver::RunMetrics::default());
         }
     };
 
     if directives.as_ref().is_some_and(|ui| ui.skip) {
         cleanup_crate_workspace(&crate_work);
-        return CrateResult {
+        return (CrateResult {
             name: spec.name.clone(),
             version: spec.version.clone(),
             status: Status::SkippedPlatform,
@@ -3519,14 +3588,12 @@ fn run_one_crate(
             rss_bytes: 0,
             first_error: String::new(),
             signature: String::new(),
-        };
+        }, driver::RunMetrics::default());
     }
 
     let mut argv = vec![
         args.blaze.clone(),
-        if args.suite == Some(Suite::RustcSuites) { Kind::Check } else { args.kind }
-            .as_str()
-            .to_owned(),
+        driver::blaze_subcommand(args).to_owned(),
         "--workers".to_owned(),
         args.blaze_workers.to_string(),
     ];
@@ -3543,8 +3610,14 @@ fn run_one_crate(
                 .map(|(key, value)| (key.as_str(), value.clone())),
         );
     }
-    let limit = Duration::from_secs(args.timeout_secs);
+    let limit = Duration::from_millis(args.harness.budgets.timeout_ms);
+    let loc = if measure { ledger::count_crate_rust_loc(&project_dir) } else { 0 };
     let (ended, combined) = run_crate_check(&argv, &project_dir, &env, &log_stem, limit);
+    let profile = if measure {
+        driver::read_profile(&project_dir)
+    } else {
+        ledger::ProfileMetrics::default()
+    };
     let mut warm_ms = None;
     let mut warm_failure = None;
     if matches!(&spec.project, Some(Project::Perf(_)))
@@ -3566,7 +3639,7 @@ fn run_one_crate(
 
     cleanup_crate_workspace(&crate_work);
 
-    match ended {
+    let result = match ended {
         Ok(outcome) => {
             let wall_ms = ended_wall_ms(outcome, args.timeout_secs);
             let rss_bytes = match outcome {
@@ -3580,10 +3653,10 @@ fn run_one_crate(
             } else if matches!(outcome, Ended::TimedOut { .. }) {
                 let tail = extract_first_error(&combined);
                 if tail.is_empty() {
-                    format!("timed out after {}s", args.timeout_secs)
+                    format!("timed out after {} ms", args.harness.budgets.timeout_ms)
                 } else {
                     truncate_chars(
-                        &format!("timed out after {}s (last: {tail})", args.timeout_secs),
+                        &format!("timed out after {} ms (last: {tail})", args.harness.budgets.timeout_ms),
                         MAX_FIRST_ERROR_CHARS,
                     )
                 }
@@ -3637,7 +3710,8 @@ fn run_one_crate(
                 signature,
             }
         }
-    }
+    };
+    (result, driver::RunMetrics { profile, loc, diagnostics: combined })
 }
 
 fn cleanup_crate_workspace(path: &Path) {
@@ -4331,12 +4405,16 @@ fn query_blaze_version(blaze_bin: &str) -> Result<String, String> {
 
 fn run_corpus(mut args: Args) {
     let run_started = Instant::now();
+    args.harness.apply_legacy_timeout(args.timeout_secs);
     if args.blaze.contains('/') {
         args.blaze = std::path::absolute(&args.blaze)
             .unwrap_or_else(|e| fail(SCRIPT, &format!("resolve {}: {e}", args.blaze)))
             .into_os_string()
             .into_string()
             .unwrap_or_else(|_| fail(SCRIPT, "resolved Blaze executable path is not UTF-8"));
+    }
+    if matches!(args.harness.iteration, Some(ledger::IterationMode::ReprosOnly)) {
+        args.shared_store = true;
     }
     let args = &args;
     let blaze_version = query_blaze_version(&args.blaze).unwrap_or_else(|e| fail(SCRIPT, &e));
@@ -4393,6 +4471,18 @@ fn run_corpus(mut args: Args) {
         cargo_for_child,
         args.fuel_limit,
     );
+    if matches!(args.harness.iteration, Some(ledger::IterationMode::ReprosOnly)) {
+        let repro_plan = ledger::CorpusLedger::new().plan_iteration(
+            &[],
+            &ledger::IterationMode::ReprosOnly,
+            driver::effective_target_layer(args),
+            &scheduler::DepGraph::new(),
+            Some(args.harness.repro_dir.as_path()),
+        );
+        driver::run_repro_files(&repro_plan.repro_files, args, &child_env, &logs_dir)
+            .unwrap_or_else(|e| fail(SCRIPT, &e));
+        return;
+    }
     let baseline = args.baseline.as_deref().map(|path| {
         let text = std::fs::read_to_string(path)
             .unwrap_or_else(|e| fail(SCRIPT, &format!("read baseline {}: {e}", path.display())));
@@ -4406,6 +4496,40 @@ fn run_corpus(mut args: Args) {
         Ok(_) => fail(SCRIPT, "corpus selection is empty"),
         Err(e) => fail(SCRIPT, &e),
     };
+    if let Some(dir) = &args.harness.sync_mirror {
+        let stats = mirror::sync_mirror(dir, &specs, args.offline, &logs_dir)
+            .unwrap_or_else(|e| fail(SCRIPT, &e));
+        write_stderr(&format!("{SCRIPT}: mirror {} {stats:?}\n", dir.display()));
+    }
+    if args.harness.uses_dag_pipeline(&root) {
+        let initial_bytes = dir_size_bytes(&root);
+        let state = Mutex::new(RunnerState {
+            checkpoint_path: args.checkpoint_path(&root),
+            root: root.clone(),
+            max_tmpfs_bytes: args.max_tmpfs_gib.saturating_mul(GIB_BYTES),
+            shared_store: args.shared_store,
+            peak_tmpfs_bytes: initial_bytes,
+            gc_runs: 0,
+            completed_since_check: 0,
+            halted_reason: None,
+        });
+        let halted = AtomicBool::new(false);
+        driver::run_dag_iteration(
+            &specs,
+            args,
+            &blaze_version,
+            &root,
+            &work_root,
+            &logs_dir,
+            &repos_dir,
+            &child_env,
+            &sparse_index,
+            &state,
+            &halted,
+            run_started,
+        );
+        return;
+    }
 
     let checkpoint_path = args.checkpoint_path(&root);
     let checkpoint_enabled = args.only.is_empty() || args.checkpoint.is_some();
@@ -4573,7 +4697,7 @@ fn run_corpus(mut args: Args) {
                             let Some(spec) = pending_ref.get(idx) else {
                                 break;
                             };
-                            let res = run_one_crate(
+                            let (res, _) = run_one_crate(
                                 spec,
                                 args,
                                 work_root_ref,
@@ -4582,6 +4706,7 @@ fn run_corpus(mut args: Args) {
                                 sparse_index_ref,
                                 idx,
                                 repos_dir_ref,
+                                false,
                             );
                             if checkpoint_enabled {
                                 let guard = state_ref
@@ -4775,6 +4900,13 @@ fn load_suite_specs(
     }
     let mut specs = match args.source {
         Source::Harness => load_harness_crates(&args.harness_path, discovery_limit),
+        Source::Top if args.harness.mirror_dir().is_some() => {
+            mirror::load_or_fetch_top_list(
+                args.harness.mirror_dir().ok_or("mirror directory is required")?,
+                limit.unwrap_or(DEFAULT_TOP_LIMIT),
+                args.offline,
+            )
+        }
         Source::Top if args.offline => {
             let cache = args
                 .list
