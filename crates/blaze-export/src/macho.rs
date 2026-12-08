@@ -479,6 +479,12 @@ pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
         slots.push(entry?);
     }
     LinearGuard::dismiss(encoded).free();
+    if plant::on(Plant::CorruptRelocAddend)
+        && let Some((_, word)) = slots.iter_mut().find(|(_, word)| *word >> 63 == 0)
+    {
+        let target_mask = (1 << 36) - 1;
+        *word = (*word & !target_mask) | (word.wrapping_add(8) & target_mask);
+    }
 
     let mut blob = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     // `dyld_chained_fixups_header`, its offsets filled below.

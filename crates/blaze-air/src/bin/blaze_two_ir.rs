@@ -8,6 +8,7 @@
 use std::path::Path;
 
 use blaze_air::{AirFunc, AirToSink, StageB, compile};
+use blaze_air::opt::StageBPassToggles;
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 use blaze_air::native::DirectAArch64Sink;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -98,7 +99,9 @@ fn check_body_edit(path: &Path, text: &str, file: &ZirFile) -> Result<(), String
     Ok(())
 }
 
-fn smoke(root: &Path, leaf: &Leaf, requested: Option<&Path>) -> Result<bool, String>
+fn smoke(
+    root: &Path, leaf: &Leaf, requested: Option<&Path>, pass_toggles: Option<StageBPassToggles>,
+) -> Result<bool, String>
     using alloc: Alloc<'_>
 {
     let directory = root.join("crates").join(leaf.name);
@@ -189,6 +192,11 @@ fn smoke(root: &Path, leaf: &Leaf, requested: Option<&Path>) -> Result<bool, Str
             if !reference {
                 continue;
             }
+            if let Some(toggles) = pass_toggles {
+                blaze_air::sink_bridge::optimize_stage_b_with_toggles(
+                    &proof, blaze_tier::Arch::Arm64, toggles, alloc,
+                ).map_err(|why| format!("{}::{name}: optimize Stage B: {why}", leaf.name))?;
+            }
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             let native = {
                 let native = NativeFunction::new(&proof, alloc)
@@ -264,12 +272,15 @@ fn main() -> Result<(), String> {
         .find(|path| path.join("crates/blaze-air/Cargo.toml").is_file())
         .ok_or_else(|| format!("locate workspace above {}", cwd.display()))?;
     let mut args = std::env::args_os().skip(1);
-    let requested = match args.next() {
-        Some(mode) if mode == "--corpus" || mode == "--rung3" => {
-            if args.next().is_some() {
-                return Err(format!("expected no arguments after {}", mode.to_string_lossy()));
+    let mut requested = None;
+    let mut verify_each_pass: Option<&str> = None;
+    let mut opt_disable: Option<String> = None;
+    while let Some(arg) = args.next() {
+        if arg == "--corpus" || arg == "--rung3" {
+            if requested.is_some() || verify_each_pass.is_some() || opt_disable.is_some() || args.next().is_some() {
+                return Err(format!("expected no arguments alongside {}", arg.to_string_lossy()));
             }
-            let names = if mode == "--rung3" {
+            let names = if arg == "--rung3" {
                 corpus::RUNG3_CRATES
             } else {
                 &["blaze-cas", "blaze-std", "blaze-core"]
@@ -296,17 +307,27 @@ fn main() -> Result<(), String> {
             }
             return result.map(|_| ()).map_err(|why| why.message);
         }
-        Some(path) => Some(
-            root.join(path).canonicalize().map_err(|why| format!("locate requested source: {why}"))?,
-        ),
-        None => None,
-    };
-    if args.next().is_some() {
-        return Err("expected at most one source file".to_owned());
+        if arg == "--verify-each-pass" {
+            verify_each_pass = Some("1");
+            continue;
+        }
+        if let Some(list) = arg.to_str().and_then(|s| s.strip_prefix("--opt-disable=")) {
+            opt_disable = Some(list.to_owned());
+            continue;
+        }
+        if requested.is_some() {
+            return Err("expected at most one source file".to_owned());
+        }
+        requested = Some(
+            root.join(arg).canonicalize().map_err(|why| format!("locate requested source: {why}"))?,
+        );
     }
+    let pass_toggles = (verify_each_pass.is_some() || opt_disable.is_some()).then(|| {
+        StageBPassToggles::from_env_values(verify_each_pass, opt_disable.as_deref())
+    });
     let mut found = false;
     for leaf in LEAVES {
-        found |= with alloc = alloc { smoke(root, leaf, requested.as_deref()) }?;
+        found |= with alloc = alloc { smoke(root, leaf, requested.as_deref(), pass_toggles) }?;
     }
     if let Some(path) = requested {
         if !found {

@@ -144,6 +144,41 @@ impl fmt::Display for StageBOptError {
 
 impl core::error::Error for StageBOptError {}
 
+pub const ENV_VERIFY_EACH_PASS: &str = "BLAZE_VERIFY_EACH_PASS";
+pub const ENV_OPT_DISABLE: &str = "BLAZE_OPT_DISABLE";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StageBPassToggles {
+    pub verify_each_pass: bool,
+    pub disable_pgo_inline: bool,
+    pub disable_egraph_bce: bool,
+    pub disable_autovec: bool,
+    pub disable_cold_outline: bool,
+}
+
+impl StageBPassToggles {
+    /// Decode caller-supplied environment values. Pass names are comma or whitespace separated.
+    pub fn from_env_values(verify_each_pass: Option<&str>, opt_disable: Option<&str>) -> Self {
+        let mut toggles = Self {
+            verify_each_pass: verify_each_pass.is_some_and(|value| {
+                let value = value.trim();
+                ["1", "true", "yes", "on"].iter().any(|enabled| value.eq_ignore_ascii_case(enabled))
+            }),
+            ..Self::default()
+        };
+        for name in opt_disable.unwrap_or_default().split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+            match name {
+                "pgo_inline" | "pgo-inline" => toggles.disable_pgo_inline = true,
+                "egraph_bce" | "egraph-bce" => toggles.disable_egraph_bce = true,
+                "autovec" | "cpu_autovec" | "cpu-autovec" => toggles.disable_autovec = true,
+                "cold_outline" | "cold-outline" => toggles.disable_cold_outline = true,
+                _ => {}
+            }
+        }
+        toggles
+    }
+}
+
 /// Runs the default Stage B `-O3` CPU optimization pipeline for `arch`.
 pub fn optimize_stage_b_default<'a>(
     view: View<'_>,
@@ -152,6 +187,16 @@ pub fn optimize_stage_b_default<'a>(
 ) -> Result<StageBOptOutput<'a>, StageBOptError> {
     let config = StageBOptConfig::for_arch(arch, OptLevel::O3);
     optimize_stage_b_pipeline(view, &config, alloc)
+}
+
+/// Run the pipeline with caller-controlled pass selection and verification.
+pub fn optimize_stage_b_pipeline_with_toggles<'a, D: LoopDependenceOracle, C: CalleeProvider>(
+    view: View<'_>,
+    config: &StageBOptConfig<'_, D, C>,
+    toggles: StageBPassToggles,
+    alloc: Alloc<'a>,
+) -> Result<StageBOptOutput<'a>, StageBOptError> {
+    optimize_stage_b_observed(view, config, toggles, alloc, |_, _| Ok(()))
 }
 
 /// Runs the full Stage B CPU optimization pipeline (`-O0`..`-O3`) on verified LIR `view`.
@@ -167,6 +212,21 @@ pub fn optimize_stage_b_pipeline<'a, D: LoopDependenceOracle, C: CalleeProvider>
     config: &StageBOptConfig<'_, D, C>,
     alloc: Alloc<'a>,
 ) -> Result<StageBOptOutput<'a>, StageBOptError> {
+    optimize_stage_b_pipeline_with_toggles(view, config, StageBPassToggles::default(), alloc)
+}
+
+pub(crate) fn optimize_stage_b_observed<'a, D, C, E>(
+    view: View<'_>,
+    config: &StageBOptConfig<'_, D, C>,
+    toggles: StageBPassToggles,
+    alloc: Alloc<'a>,
+    mut observe: impl for<'v> FnMut(&'static str, View<'v>) -> Result<(), E>,
+) -> Result<StageBOptOutput<'a>, E>
+where
+    D: LoopDependenceOracle,
+    C: CalleeProvider,
+    E: From<StageBOptError>,
+{
     verify_in(view, alloc).map_err(|error| StageBOptError::Verify {
         pass: "stage_b_pipeline_entry",
         error,
@@ -183,9 +243,16 @@ pub fn optimize_stage_b_pipeline<'a, D: LoopDependenceOracle, C: CalleeProvider>
     let mut stats = StageBOptStats::default();
     let mut current: Func<Alloc<'a>> = view.to_func_in(alloc);
     let mut cfg_mutated = false;
+    let mut checkpoint = |pass: &'static str, view: View<'_>| -> Result<(), E> {
+        if toggles.verify_each_pass {
+            verify_in(view, alloc).map_err(|error| StageBOptError::Verify { pass, error })?;
+            observe(pass, view)?;
+        }
+        Ok(())
+    };
 
     // Pass 1: PGO-guided hot inlining at -O2 / -O3.
-    if config.opt_level >= OptLevel::O2 {
+    if config.opt_level >= OptLevel::O2 && !toggles.disable_pgo_inline {
         let inlined = pgo_inline_outline::inline_hot_calls(
             current.view(),
             config.pgo_profile,
@@ -198,24 +265,28 @@ pub fn optimize_stage_b_pipeline<'a, D: LoopDependenceOracle, C: CalleeProvider>
             current = inlined.func;
             cfg_mutated = true;
         }
+        checkpoint("pgo_inline", current.view())?;
     }
 
     // Pass 2: Bounded E-Graph algebraic simplifier + colored branch-fact BCE + Treewidth DP DAG extraction.
-    let eg = egraph_bce::optimize_egraph_and_bce(current.view(), config.egraph_fuel, alloc)?;
-    stats.egraph_rewrites_applied = eg.stats.egraph_rewrites_applied;
-    stats.bce_checks_eliminated = eg.stats.bce_checks_eliminated;
-    stats.colored_branch_facts_used = eg.stats.colored_branch_facts_used;
-    stats.treewidth_dp_extractions = eg.stats.treewidth_dp_extractions;
-    stats.treewidth_dp_cost_saved = eg.stats.treewidth_dp_cost_saved;
-    stats.treewidth_dp_fallbacks = eg.stats.treewidth_dp_fallbacks;
-    if eg.changed {
-        current = eg.func;
-        cfg_mutated = true;
+    if !toggles.disable_egraph_bce {
+        let eg = egraph_bce::optimize_egraph_and_bce(current.view(), config.egraph_fuel, alloc)?;
+        stats.egraph_rewrites_applied = eg.stats.egraph_rewrites_applied;
+        stats.bce_checks_eliminated = eg.stats.bce_checks_eliminated;
+        stats.colored_branch_facts_used = eg.stats.colored_branch_facts_used;
+        stats.treewidth_dp_extractions = eg.stats.treewidth_dp_extractions;
+        stats.treewidth_dp_cost_saved = eg.stats.treewidth_dp_cost_saved;
+        stats.treewidth_dp_fallbacks = eg.stats.treewidth_dp_fallbacks;
+        if eg.changed {
+            current = eg.func;
+            cfg_mutated = true;
+        }
+        checkpoint("egraph_bce", current.view())?;
     }
 
     // Pass 3: Inner-loop & straight-line SLP CPU auto-vectorizer at -O2 / -O3.
     let mut cold_tail_start = None;
-    if config.opt_level >= OptLevel::O2 {
+    if config.opt_level >= OptLevel::O2 && !toggles.disable_autovec {
         let vec_out = cpu_autovec::vectorize_stage_b(
             current.view(),
             config.simd_width,
@@ -229,9 +300,12 @@ pub fn optimize_stage_b_pipeline<'a, D: LoopDependenceOracle, C: CalleeProvider>
             current = vec_out.func;
             cfg_mutated = true;
         }
+        checkpoint("autovec", current.view())?;
+    }
 
-        // Pass 4: Cold/panic basic-block outlining for hot-path L1i density.
-        // Avoid querying stale block/branch profile indices after earlier CFG rewrites.
+    // Pass 4: Cold/panic basic-block outlining for hot-path L1i density.
+    // Avoid querying stale block/branch profile indices after earlier CFG rewrites.
+    if config.opt_level >= OptLevel::O2 && !toggles.disable_cold_outline {
         let outline_profile = if cfg_mutated {
             PgoProfileView::default()
         } else {
@@ -249,6 +323,7 @@ pub fn optimize_stage_b_pipeline<'a, D: LoopDependenceOracle, C: CalleeProvider>
         if outlined.changed {
             current = outlined.func;
         }
+        checkpoint("cold_outline", current.view())?;
     }
 
     verify_in(current.view(), alloc).map_err(|error| StageBOptError::Verify {

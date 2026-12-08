@@ -21,7 +21,9 @@ name = "corpus"
 path = "src/bin/corpus.rs"
 
 [dependencies]
+blaze-blake3.workspace = true
 blaze-cli-spec.workspace = true
+blaze-export.workspace = true
 blaze-script.workspace = true
 # `lint_ratchet` & `dups`: unified per-crate ratchets and duplicate/vocab scanning over `blaze-lint`.
 blaze-lint.workspace = true

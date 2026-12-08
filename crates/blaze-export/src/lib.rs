@@ -14,6 +14,7 @@
 //! | [`sign`] | the ad-hoc code signature (one code directory of SHA-256 page hashes) |
 //! | [`elf`] | the ELF writer: PIE, `PT_INTERP`, the dynamic section, RELA, `PT_GNU_RELRO`, `PT_GNU_STACK`, a build id of the content |
 //! | [`check`] | readers that check a written file against the formats' structures (bounds, alignment, fixups, page hashes) |
+//! | [`linker_diff`] | structural inspection and comparison of Mach-O and ELF binaries |
 //! | [`export`] | the one entry ([`export::export`]) and the command's report ([`export::Exported::report`]) |
 //!
 //! Sans-IO: records in, bytes out into a vector the caller passes; the command writes the file
@@ -36,6 +37,7 @@ pub mod error;
 pub mod export;
 pub mod input;
 pub mod layout;
+pub mod linker_diff;
 pub mod macho;
 pub mod native_dylib;
 pub mod native_so;

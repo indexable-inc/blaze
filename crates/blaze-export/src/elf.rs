@@ -1038,6 +1038,11 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             cur_rela += 24;
         }
     }
+    if relative != 0 && plant::on(Plant::CorruptRelocAddend) {
+        let addend_at = rela_start_usize + 16;
+        let addend = bytes::get64(&meta, addend_at);
+        bytes::set64(&mut meta, addend_at, addend.wrapping_add(8));
+    }
     if prog_bind_total > 0 {
         let mut done = LinearGuard::new(Vec::<Option<Result<(), ExportError>>>::from_elem(None, num_fblocks), move |v| v.drop_with(alloc));
         let bind_bytes = prog_bind_total * 24;
