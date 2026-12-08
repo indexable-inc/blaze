@@ -3328,12 +3328,19 @@ pub(crate) fn pin_jit_cert_roots(
         lent.root_for(answer_dst.as_str(), &[blaze_cas::Key(cert)], blaze_cas::plain::ROOT_LIFE_NS)
             .map_err(crate::store::PlaceError::from)?;
     }
+    // Pin the bare `jit.<16-hex(cert)>` fate-group head root alongside `.answer` and `.reach*`
+    // so `blaze-cas` `fate_head` groups the entire pinned cert answer as one atomic eviction unit
+    // and S3-FIFO/LRU can never evict individual `.reach.<shard>` roots out from under `.answer`.
+    lent.root_for(prefix.as_str(), &[blaze_cas::Key(cert)], blaze_cas::plain::ROOT_LIFE_NS)
+        .map_err(crate::store::PlaceError::from)?;
     Ok(())
 }
 
-/// Renews `jit.<16-hex(cert)>.{answer,reach*}` root leases in O(1) at exit of `open_pinned_standing`.
+/// Renews `jit.<16-hex(cert)>` and `jit.<16-hex(cert)>.{answer,reach*}` root leases in O(1) at
+/// exit of `open_pinned_standing`.
 fn renew_jit_cert_roots(lent: &crate::store::CommandLent, cert: blaze_ids::ContentId, frame: &Frame) {
     let prefix = jit_cert_root_prefix(cert, frame);
+    let _ = lent.renew_root(prefix.as_str(), blaze_cas::plain::ROOT_LIFE_NS);
     let answer_name = bstd::mem::format_in!(frame, "{}.{}", prefix.as_str(), crate::engine_answer::ANSWER_ROOT);
     let _ = lent.renew_root(answer_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS);
     let reach_name = bstd::mem::format_in!(frame, "{}.{}", prefix.as_str(), crate::engine_answer::REACH_ROOT);
@@ -4771,188 +4778,269 @@ fn check_and_open<R>(
             }
         };
         let skip_lints = matches!(mode, OpenMode::Start { .. });
-        let mut opts = opts();
-        opts.scope = check_scope;
-        opts.skip_lints = skip_lints;
-        let toolchain = opts.toolchain;
         let command_probes = crate::scripts::SharedCommandProbes::new();
-        let checked = check_live(cx, fs, host, rng, args, net, root, opts, unsafe_policy, &mut shown, phases, out, err, live, Some(&lazy_sdk), Some(&command_probes), Some(&mut reused_store), crate::store::StoreTeardown::Drop)?;
-        crate::check_cancelled()?;
-        let errors = shown.counts.errors;
-        // Reuse the already-open store from `check_live` (committed by `finish_store_for_check`
-        // whenever puts occurred, 0-commit no-op on certified runs) so `Standing` never
-        // double-opens `~/.blaze` or re-reads store manifests.
-        let opened = match reused_store {
-            Some(opened) => opened,
-            None => crate::store::open_for_command(cx, fs, host, rng, place.home_root(), place.max_store_bytes, root, place.checkout, phases.clock(), err, heap)?,
-        };
-        let erased = blaze_own::Erased::new(frame);
-        let mut store = crate::store::CommandStore::new(cx, &opened.lent, false, opened.open_ns, None, phases.clock().clone(), err, erased.handle())?;
-        let request_mem = crate::engine_phase_mem::RequestMem::new()?;
-        let alloc = request_mem.shared();
-        let answer_root = if checked.used_whole_root {
-            crate::engine_answer::root_name_for_target(place.checkout, place.target, frame)
-        } else {
-            crate::engine_answer::scoped_root_name_for_target(place.checkout, check_scope, place.target, frame)
-        };
-        let pointer = match crate::engine_answer::load_pointer(cx, &mut store, &answer_root)? {
-            Some(Ok(pointer)) => Some(pointer),
-            Some(Err(why)) if require_graph => return Err(EngineCheckError::StartNoAnswer { why: Some(why) }.into()),
-            None if require_graph => return Err(EngineCheckError::StartNoAnswer { why: None }.into()),
-            _ => None,
-        };
-        let stood_root = match &pointer {
-            Some(pointer) => match crate::engine_answer::open_root(cx, &mut store, pointer.root, alloc)? {
-                Ok(stood_root) => Some(stood_root),
-                Err(why) if require_graph => return Err(EngineCheckError::StartNoAnswer { why: Some(why) }.into()),
-                Err(_) => None,
-            },
-            None => None,
-        };
-        let snapshot = if stood_root.is_some() {
-            crate::store::Store::map_all(&mut store, cx)?;
-            Some(store.snapshot_in(alloc)?)
-        } else {
-            None
-        };
-        let stored = match (&pointer, &stood_root, &snapshot) {
-            (Some(pointer), Some(stood_root), Some(snapshot)) => {
-                Some(crate::engine_answer::Stored::new(stood_root, snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc))
-            }
-            _ => None,
-        };
-        let rows = stored.as_ref().map(|s| s.answer());
-        let impl_shelf = stored.as_ref().map(|s| crate::engine_shelf_pages::StoredShelf::new(s, heap));
-        // A row's input: its record (the page header's) and its out (the row's), `None` for a
-        // row that failed or has no record. A refused page is kept and stops the command after
-        // the start (rule 3), never read as "no row".
-        let refused: core::cell::Cell<Option<(Name, blaze_engine::last::LastError)>> = core::cell::Cell::new(None);
-        let input = |name: Name| -> Option<blaze_drive::Input> {
-            let records: &dyn crate::engine_run_answer::Records = stored.as_ref()?;
-            let rows_ref = rows.as_ref()?;
-            let at = match records.record(name) {
-                Ok(at) => at?,
-                Err(why) => {
-                    refused.set(Some((name, blaze_engine::last::LastError::Pages(why))));
-                    return None;
+        #[cfg(test)]
+        let allow_stale_fallback = crate::engine_answer::base_plant() != crate::engine_answer::BasePlant::NoStaleFallback;
+        #[cfg(not(test))]
+        let allow_stale_fallback = true;
+        let mut start_recovery = StoredRecovery::Normal;
+        let mut start_prior: Option<crate::engine_answer::Unreadable> = None;
+        let mut start_recoveries: u32 = 0;
+        let mut start_first_missing: Option<crate::engine_answer::UnreadableKind> = None;
+        loop {
+            let mut attempt_opts = opts();
+            attempt_opts.scope = check_scope;
+            attempt_opts.skip_lints = skip_lints;
+            let toolchain = attempt_opts.toolchain;
+            let opts_fresh = attempt_opts.fresh;
+            let opts_driver = attempt_opts.driver;
+            let checked = check_live_from(
+                cx,
+                fs,
+                host,
+                rng,
+                args,
+                net,
+                root,
+                attempt_opts,
+                unsafe_policy,
+                &mut shown,
+                phases,
+                out,
+                err,
+                live,
+                Some(&lazy_sdk),
+                Some(&command_probes),
+                Some(&mut reused_store),
+                crate::store::StoreTeardown::Drop,
+                start_recovery,
+                start_prior.take(),
+            )?;
+            crate::check_cancelled()?;
+            if start_recoveries > 0 {
+                let line = phases.base.get_or_insert(BaseLine::NONE);
+                line.recoveries = line.recoveries.saturating_add(start_recoveries);
+                if line.first_missing.is_none() {
+                    line.first_missing = start_first_missing;
                 }
+            }
+            let errors = shown.counts.errors;
+            // Reuse the already-open store from `check_live` (committed by `finish_store_for_check`
+            // whenever puts occurred, 0-commit no-op on certified runs) so `Standing` never
+            // double-opens `~/.blaze` or re-reads store manifests.
+            let opened = match reused_store.take() {
+                Some(opened) => opened,
+                None => crate::store::open_for_command(cx, fs, host, rng, place.home_root(), place.max_store_bytes, root, place.checkout, phases.clock(), err, heap)?,
             };
-            match rows_ref.row_facts(name) {
-                Ok(Some(row)) if !row.failed => Some(blaze_drive::Input { name, at, out: row.out }),
-                Ok(_) => None,
-                Err(why) => {
-                    refused.set(Some((name, why)));
+            let erased = blaze_own::Erased::new(frame);
+            let mut store = crate::store::CommandStore::new(cx, &opened.lent, false, opened.open_ns, None, phases.clock().clone(), err, erased.handle())?;
+            let request_mem = crate::engine_phase_mem::RequestMem::new()?;
+            let alloc = request_mem.shared();
+            let answer_root = if checked.used_whole_root {
+                crate::engine_answer::root_name_for_target(place.checkout, place.target, frame)
+            } else {
+                crate::engine_answer::scoped_root_name_for_target(place.checkout, check_scope, place.target, frame)
+            };
+            let mut start_err: Option<(CliError, Option<blaze_drive::Key>)> = None;
+            let pointer = match crate::engine_answer::load_pointer(cx, &mut store, &answer_root)? {
+                Some(Ok(pointer)) => Some(pointer),
+                Some(Err(why)) if require_graph => {
+                    start_err = Some((EngineCheckError::StartNoAnswer { why: Some(why) }.into(), None));
                     None
                 }
+                None if require_graph => {
+                    start_err = Some((EngineCheckError::StartNoAnswer { why: None }.into(), None));
+                    None
+                }
+                _ => None,
+            };
+            let stood_root = match (&start_err, &pointer) {
+                (None, Some(pointer)) => match crate::engine_answer::open_root(cx, &mut store, pointer.root, alloc)? {
+                    Ok(stood_root) => Some(stood_root),
+                    Err(why) if require_graph => {
+                        start_err = Some((EngineCheckError::StartNoAnswer { why: Some(why) }.into(), Some(pointer.key)));
+                        None
+                    }
+                    Err(_) => None,
+                },
+                _ => None,
+            };
+            let snapshot = if start_err.is_none() && stood_root.is_some() {
+                crate::store::Store::map_all(&mut store, cx)?;
+                Some(store.snapshot_in(alloc)?)
+            } else {
+                None
+            };
+            let stored = match (&pointer, &stood_root, &snapshot) {
+                (Some(pointer), Some(stood_root), Some(snapshot)) => {
+                    Some(crate::engine_answer::Stored::new(stood_root, snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc))
+                }
+                _ => None,
+            };
+            let rows = stored.as_ref().map(|s| s.answer());
+            let impl_shelf = stored.as_ref().map(|s| crate::engine_shelf_pages::StoredShelf::new(s, heap));
+            // A row's input: its record (the page header's) and its out (the row's), `None` for a
+            // row that failed or has no record. A refused page is kept and stops the command after
+            // the start (rule 3), never read as "no row".
+            let refused: core::cell::Cell<Option<(Name, blaze_engine::last::LastError)>> = core::cell::Cell::new(None);
+            let input = |name: Name| -> Option<blaze_drive::Input> {
+                let records: &dyn crate::engine_run_answer::Records = stored.as_ref()?;
+                let rows_ref = rows.as_ref()?;
+                let at = match records.record(name) {
+                    Ok(at) => at?,
+                    Err(why) => {
+                        refused.set(Some((name, blaze_engine::last::LastError::Pages(why))));
+                        return None;
+                    }
+                };
+                match rows_ref.row_facts(name) {
+                    Ok(Some(row)) if !row.failed => Some(blaze_drive::Input { name, at, out: row.out }),
+                    Ok(_) => None,
+                    Err(why) => {
+                        refused.set(Some((name, why)));
+                        None
+                    }
+                }
+            };
+            let graph = if start_err.is_none() { input(Name::unit_graph()) } else { None };
+            if start_err.is_none() && require_graph && let Some((name, why)) = refused.get() {
+                start_err = Some((EngineCheckError::StartPage { name, why }.into(), pointer.as_ref().map(|p| p.key)));
             }
-        };
-        let graph = input(Name::unit_graph());
-        if require_graph && let Some((name, why)) = refused.get() {
-            return Err(EngineCheckError::StartPage { name, why }.into());
-        }
-        if defer_all_packages && selected_packages.is_none() && let Some(graph) = graph {
-            selected_packages = all_member_packages_from_graph(cx, &mut store, graph, frame)?;
-        }
-        let sdk_resolver = |cx: &Cx, home_dir: Option<&Dir<ReadWrite>>, wall_ns: u64| {
-            lazy_sdk.resolve_on_demand(cx, home_dir, wall_ns)
-        };
-        let linux_sysroot_resolver = || lazy_sdk.resolve_linux_sysroot();
-        let standing = match (pointer.as_ref(), rows.as_ref(), stored.as_ref(), impl_shelf.as_ref(), graph) {
-            (Some(pointer), Some(rows_ref), Some(stored_ref), Some(impl_shelf_ref), Some(graph)) if refused.get().is_none() => {
-                let records: &dyn crate::engine_run_answer::Records = stored_ref;
-                let impl_shelf_dyn: &dyn blaze_ladder::front2::buckets::ShelfSource = impl_shelf_ref;
-                Some(Standing {
-                    root: pointer.root.0,
-                    answer_root: Some(frame.alloc_str(answer_root.as_str())),
-                    store: &mut store,
-                    lent: &opened.lent,
-                    rows: rows_ref,
-                    records,
-                    graph,
-                    names: &input,
-                    errors,
-                    failures: checked.failures,
-                    status: checked.status,
-                    checkout: root,
-                    place,
-                    toolchain,
-                    tools: crate::home::tools(producers, crate::lints::Lints::NONE.rules),
-                    producers,
-                    workers,
-                    err,
-                    heap,
-                    frame,
-                    native: crate::engine_native::NativeAsk {
-            producer: producers.get::<blaze_ids::producer::Native>(),
-            home: place.home,
-            words: frame,
-            fs: fs.clone(),
-            shelf_mode: place.shelf_mode,
-            tls: blaze_proc_macro::clang_shelf::TlsCertPlaces {
-                cert_file: place.cert_file,
-                cert_dir: place.cert_dir,
-            },
-        },
-                    member,
-                    scope: if checked.used_whole_root && matches!(check_scope, CheckScope::Export { .. }) { CheckScope::Whole } else { check_scope },
-                    picked,
-                    test_packages: selected_packages,
-                    sdk_resolver: &sdk_resolver,
-                    linux_sysroot_resolver: &linux_sysroot_resolver,
-                    home_dir: Some(opened.home.dir()),
-                    env_secret: opened.env_secret,
-                    probes: &command_probes,
-                    impl_shelf: impl_shelf_dyn,
-                    target: place.target,
-                    is_remote,
-                    lazy_dep_bodies: is_lazy_dep_bodies(check_scope, skip_lints) && !checked.used_whole_root,
-                    defer_target_bodies: matches!(check_scope, CheckScope::Export { .. }) && !checked.used_whole_root,
-                    eager_target_bodies_skipped: checked.eager_target_bodies_skipped,
-                })
+            // If opening the stored answer or reading `UnitGraph`'s page hit a missing/evicted
+            // page before `then` started, recover cleanly via `StoredRecovery` (`SkipOwn -> Fresh`)
+            // and rebuild the stored answer instead of bricking the command on a stale cache.
+            if let Some((err, bad_pointer)) = start_err {
+                let can_recover = !opts_fresh
+                    && start_recovery != StoredRecovery::Fresh
+                    && opts_driver != Some(crate::engine_ready_edit::Driver::Ready)
+                    && shown.counts.errors == 0
+                    && shown.counts.failures == 0
+                    && shown.counts.warnings == 0
+                    && shown.listed.is_empty();
+                if can_recover
+                    && let Some((next, unreadable)) = start_recovery.after_missing(&err, bad_pointer.map(|k| (k, false)), allow_stale_fallback)
+                {
+                    bstd::error::ignored(err, Ignore::Recovered);
+                    drop(rows);
+                    drop(impl_shelf);
+                    drop(stored);
+                    drop(snapshot);
+                    drop(stood_root);
+                    drop(pointer);
+                    drop(store);
+                    drop(opened);
+                    start_recoveries += 1;
+                    start_first_missing.get_or_insert(unreadable.kind());
+                    start_recovery = next;
+                    start_prior = Some(unreadable);
+                    continue;
+                }
+                return Err(err);
             }
-            _ => None,
-        };
-        let ci_ctx = CiContext {
-            checkout: root,
-            shown: &shown,
-            checked: &checked,
-            standing,
-            fixes_applied,
-            files_fixed,
-            frame,
-            member,
-        };
-        let started = then(ci_ctx, phases, rng);
-        if let Some(fault) = impl_shelf.as_ref().and_then(|s| s.fault()) {
-            if let Err(later) = started {
-                bstd::error::ignored(later, Ignore::UnderStartPage);
+            if defer_all_packages && selected_packages.is_none() && let Some(graph) = graph {
+                selected_packages = all_member_packages_from_graph(cx, &mut store, graph, frame)?;
             }
-            return Err(EngineCheckError::StoredShelf(fault).into());
-        }
-        if require_graph && let Some((name, why)) = refused.get() {
-            if let Err(later) = started {
-                bstd::error::ignored(later, Ignore::UnderStartPage);
+            let sdk_resolver = |cx: &Cx, home_dir: Option<&Dir<ReadWrite>>, wall_ns: u64| {
+                lazy_sdk.resolve_on_demand(cx, home_dir, wall_ns)
+            };
+            let linux_sysroot_resolver = || lazy_sdk.resolve_linux_sysroot();
+            let standing = match (pointer.as_ref(), rows.as_ref(), stored.as_ref(), impl_shelf.as_ref(), graph) {
+                (Some(pointer), Some(rows_ref), Some(stored_ref), Some(impl_shelf_ref), Some(graph)) if refused.get().is_none() => {
+                    let records: &dyn crate::engine_run_answer::Records = stored_ref;
+                    let impl_shelf_dyn: &dyn blaze_ladder::front2::buckets::ShelfSource = impl_shelf_ref;
+                    Some(Standing {
+                        root: pointer.root.0,
+                        answer_root: Some(frame.alloc_str(answer_root.as_str())),
+                        store: &mut store,
+                        lent: &opened.lent,
+                        rows: rows_ref,
+                        records,
+                        graph,
+                        names: &input,
+                        errors,
+                        failures: checked.failures,
+                        status: checked.status,
+                        checkout: root,
+                        place,
+                        toolchain,
+                        tools: crate::home::tools(producers, crate::lints::Lints::NONE.rules),
+                        producers,
+                        workers,
+                        err,
+                        heap,
+                        frame,
+                        native: crate::engine_native::NativeAsk {
+                            producer: producers.get::<blaze_ids::producer::Native>(),
+                            home: place.home,
+                            words: frame,
+                            fs: fs.clone(),
+                            shelf_mode: place.shelf_mode,
+                            tls: blaze_proc_macro::clang_shelf::TlsCertPlaces {
+                                cert_file: place.cert_file,
+                                cert_dir: place.cert_dir,
+                            },
+                        },
+                        member,
+                        scope: if checked.used_whole_root && matches!(check_scope, CheckScope::Export { .. }) { CheckScope::Whole } else { check_scope },
+                        picked,
+                        test_packages: selected_packages,
+                        sdk_resolver: &sdk_resolver,
+                        linux_sysroot_resolver: &linux_sysroot_resolver,
+                        home_dir: Some(opened.home.dir()),
+                        env_secret: opened.env_secret,
+                        probes: &command_probes,
+                        impl_shelf: impl_shelf_dyn,
+                        target: place.target,
+                        is_remote,
+                        lazy_dep_bodies: is_lazy_dep_bodies(check_scope, skip_lints) && !checked.used_whole_root,
+                        defer_target_bodies: matches!(check_scope, CheckScope::Export { .. }) && !checked.used_whole_root,
+                        eager_target_bodies_skipped: checked.eager_target_bodies_skipped,
+                    })
+                }
+                _ => None,
+            };
+            let ci_ctx = CiContext {
+                checkout: root,
+                shown: &shown,
+                checked: &checked,
+                standing,
+                fixes_applied,
+                files_fixed,
+                frame,
+                member,
+            };
+            let started = then(ci_ctx, phases, rng);
+            if let Some(fault) = impl_shelf.as_ref().and_then(|s| s.fault()) {
+                if let Err(later) = started {
+                    bstd::error::ignored(later, Ignore::UnderStartPage);
+                }
+                return Err(EngineCheckError::StoredShelf(fault).into());
             }
-            return Err(EngineCheckError::StartPage { name, why }.into());
+            if require_graph && let Some((name, why)) = refused.get() {
+                if let Err(later) = started {
+                    bstd::error::ignored(later, Ignore::UnderStartPage);
+                }
+                return Err(EngineCheckError::StartPage { name, why }.into());
+            }
+            let started = started?;
+            // The store's one commit, after the start: the run tables and the native image it put.
+            crate::store::Store::after_answer(&mut store, cx, &mut blaze_drive::profile::Profile::default())?;
+            drop(rows);
+            drop(impl_shelf);
+            drop(stored);
+            drop(snapshot);
+            drop(store);
+            crate::store::after_answer_printed_with(
+                cx,
+                opened.lent,
+                &opened.home,
+                false,
+                crate::store::StoreTeardown::ForgetForExit,
+                phases.clock(),
+                err,
+            )?;
+            return Ok(started);
         }
-        let started = started?;
-        // The store's one commit, after the start: the run tables and the native image it put.
-        crate::store::Store::after_answer(&mut store, cx, &mut blaze_drive::profile::Profile::default())?;
-        drop(rows);
-        drop(impl_shelf);
-        drop(stored);
-        drop(snapshot);
-        drop(store);
-        crate::store::after_answer_printed_with(
-            cx,
-            opened.lent,
-            &opened.home,
-            false,
-            crate::store::StoreTeardown::ForgetForExit,
-            phases.clock(),
-            err,
-        )?;
-        Ok(started)
     })
 }
 
@@ -5279,13 +5367,32 @@ fn missing_stored_record(error: &CliError) -> Option<crate::engine_answer::Unrea
     {
         return None;
     }
+    #[cfg(test)]
+    if IGNORE_STORED_START_PAGE_MISSING.get()
+        && matches!(error, CliError::EngineCheck(EngineCheckError::StartPage { .. } | EngineCheckError::StartNoAnswer { .. }))
+    {
+        return None;
+    }
     match error {
-        CliError::EngineCheck(EngineCheckError::Engine(EngineError::Last {
-            error: blaze_engine::last::LastError::Pages(missing @ blaze_engine::pages::PagesError::Missing { .. }),
-        })) => Some(crate::engine_answer::Unreadable::Pages(*missing)),
-        CliError::EngineCheck(EngineCheckError::Engine(EngineError::Last {
-            error: blaze_engine::last::LastError::Pages(reach @ blaze_engine::pages::PagesError::Reach { .. }),
-        })) => Some(crate::engine_answer::Unreadable::Pages(*reach)),
+        CliError::EngineCheck(
+            EngineCheckError::Engine(EngineError::Last {
+                error: blaze_engine::last::LastError::Pages(missing @ blaze_engine::pages::PagesError::Missing { .. }),
+            })
+            | EngineCheckError::StartPage {
+                why: blaze_engine::last::LastError::Pages(missing @ blaze_engine::pages::PagesError::Missing { .. }),
+                ..
+            },
+        ) => Some(crate::engine_answer::Unreadable::Pages(*missing)),
+        CliError::EngineCheck(
+            EngineCheckError::Engine(EngineError::Last {
+                error: blaze_engine::last::LastError::Pages(reach @ blaze_engine::pages::PagesError::Reach { .. }),
+            })
+            | EngineCheckError::StartPage {
+                why: blaze_engine::last::LastError::Pages(reach @ blaze_engine::pages::PagesError::Reach { .. }),
+                ..
+            },
+        ) => Some(crate::engine_answer::Unreadable::Pages(*reach)),
+        CliError::EngineCheck(EngineCheckError::StartNoAnswer { why: Some(why) }) if why.is_hole() => Some(*why),
         CliError::EngineCheck(
             EngineCheckError::StoredHeadMissing { key, .. }
             | EngineCheckError::MissingAnswerPayload { key, .. }
@@ -5300,6 +5407,7 @@ fn missing_stored_record(error: &CliError) -> Option<crate::engine_answer::Unrea
 #[cfg(test)]
 std::thread_local! {
     pub(crate) static IGNORE_STORED_HEAD_MISSING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    pub(crate) static IGNORE_STORED_START_PAGE_MISSING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 /// How [`checking`] recovers when a prior stored answer's lazy page or standing outline is missing.
@@ -5542,8 +5650,55 @@ fn check_live<'f, 's: 'f>(
     live: Option<&(dyn blaze_screen::Watch + Sync)>,
     lazy_sdk: Option<&LazySdk<'s>>,
     shared_probes: Option<&crate::scripts::SharedCommandProbes>,
+    reuse_store: Option<&mut Option<crate::store::Opened>>,
+    teardown: crate::store::StoreTeardown,
+) -> Result<Checked, CliError> {
+    check_live_from(
+        cx,
+        fs,
+        host,
+        rng,
+        args,
+        net,
+        root,
+        opts,
+        unsafe_policy,
+        shown,
+        phases,
+        out,
+        err,
+        live,
+        lazy_sdk,
+        shared_probes,
+        reuse_store,
+        teardown,
+        StoredRecovery::Normal,
+        None,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "the command's edge: each argument one specific capability")]
+fn check_live_from<'f, 's: 'f>(
+    cx: &'f Cx,
+    fs: &bstd::fs::Fs,
+    host: &bstd::host::Host,
+    rng: &mut bstd::rng::Rng,
+    args: Option<&bstd::args::Args>,
+    net: Option<&bstd::net::Net>,
+    root: &Dir<ReadWrite>,
+    opts: Opts<'f>,
+    unsafe_policy: crate::names::UnsafePolicy,
+    shown: &mut print::Shown<'f>,
+    phases: &mut Phases,
+    out: &Out,
+    err: &Out,
+    live: Option<&(dyn blaze_screen::Watch + Sync)>,
+    lazy_sdk: Option<&LazySdk<'s>>,
+    shared_probes: Option<&crate::scripts::SharedCommandProbes>,
     mut reuse_store: Option<&mut Option<crate::store::Opened>>,
     teardown: crate::store::StoreTeardown,
+    initial_recovery: StoredRecovery,
+    initial_unreadable: Option<crate::engine_answer::Unreadable>,
 ) -> Result<Checked, CliError> {
     #[cfg(test)]
     stack_probe::at("check");
@@ -5563,8 +5718,8 @@ fn check_live<'f, 's: 'f>(
     let allow_stale_fallback = crate::engine_answer::base_plant() != crate::engine_answer::BasePlant::NoStaleFallback;
     #[cfg(not(test))]
     let allow_stale_fallback = true;
-    let mut recovery = StoredRecovery::Normal;
-    let mut prior_unreadable: Option<crate::engine_answer::Unreadable> = None;
+    let mut recovery = initial_recovery;
+    let mut prior_unreadable = initial_unreadable;
     // THE RECOVERY, decided here once (rule 78), by the contract of `missing_stored_record`: a
     // check whose base names a record no longer in the store, before it printed anything,
     // starts again from another base (`SkipOwn`) and then from none (`Fresh`): at most two
