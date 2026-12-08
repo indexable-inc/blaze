@@ -43,9 +43,10 @@ use blaze_sim::{
 
 use super::{
     core::{
-        Batch, INDEX_CHUNK, Liveness, LockStep, MERGE_BUFFER, Plain, PlainConfig, Plant,
-        ROOT_LIFE_NS, TAGS, TierPlant, Tiers,
+        Batch, EffectList, INDEX_CHUNK, LEASE_NS, LentRecord, Liveness, LockStep, MERGE_BUFFER, PidCheck, PidLiveness,
+        Plain, PlainConfig, Plant, ROOT_LIFE_NS, TAGS, TierPlant, Tiers,
     },
+    format::record_crc,
     Temperature, test_root,
 };
 use crate::Key;
@@ -221,6 +222,23 @@ blaze_sim::plants! {
     }
 }
 
+blaze_sim::plants! {
+    enum CommitKeysRecheckPlant breaks RecoveryBroken {
+        None,
+        IgnoreCommitKeys => RecoveryBroken::Store {
+            why: StoreError::SweptUnder { segment: 0, .. },
+            ..
+        },
+    }
+}
+
+blaze_sim::plants! {
+    enum PhaseReliedPlant breaks RecoveryBroken {
+        None,
+        DropReliedReads => RecoveryBroken::RecordMismatch { .. },
+    }
+}
+
 blaze_sim::points! {
     enum GcRecoveryPoint {
         Rollover,
@@ -271,7 +289,18 @@ fn recover_gc<'f>(
 fn run_gc_until(
     sim: &mut Sim,
     store: &mut Plain<&Frame>,
-    fx: &mut Vec<Effect>,
+    fx: &mut EffectList,
+    at: impl Fn(&Effect) -> bool,
+) -> RecoveryResult<()> {
+    run_until_with(sim, store, fx, &[], &[], at)
+}
+
+fn run_until_with(
+    sim: &mut Sim,
+    store: &mut Plain<&Frame>,
+    fx: &mut EffectList,
+    batches: &[&Batch],
+    records: &[LentRecord<'_>],
     at: impl Fn(&Effect) -> bool,
 ) -> RecoveryResult<()> {
     let mut done = Vec::new_in(Global);
@@ -287,8 +316,9 @@ fn run_gc_until(
             break;
         }
         sim.poll(&mut done, Deadline::after(sim.now(), Duration::from_secs(1)));
+        let wall = sim.wall_ns();
         for completion in done.drain(..) {
-            store.complete(completion, sim.wall_ns(), fx);
+            store.complete_with_par(completion, wall, batches, records, &super::par::Serial, fx);
         }
     }
     Err(bad_history("storage effect boundary was never reached"))
@@ -679,11 +709,27 @@ fn eof_gc_oracle_catches_segment_loss_and_index_following_plants() {
 fn settle<E, A: core::alloc::Allocator + Clone>(
     sim: &mut Sim,
     store: &mut Plain<A>,
-    effects: &mut Vec<Effect>,
+    effects: &mut EffectList,
     doing: &'static str,
     map_err: impl Fn(&'static str, StoreError) -> Broken<E>,
     stuck: impl Fn(&'static str) -> Broken<E>,
 ) -> Result<(), Broken<E>> {
+    settle_with_mapped(sim, store, effects, &[], &[], doing, map_err, stuck)
+}
+
+fn settle_with_mapped<E, A>(
+    sim: &mut Sim,
+    store: &mut Plain<A>,
+    effects: &mut EffectList,
+    batches: &[&Batch],
+    records: &[LentRecord<'_>],
+    doing: &'static str,
+    map_err: impl Fn(&'static str, StoreError) -> Broken<E>,
+    stuck: impl Fn(&'static str) -> Broken<E>,
+) -> Result<(), Broken<E>>
+where
+    A: core::alloc::Allocator + Clone,
+{
     let mut done: Vec<Completion> = Vec::new_in(Global);
     for _ in 0..200_000u32 {
         sim.submit(effects);
@@ -696,7 +742,7 @@ fn settle<E, A: core::alloc::Allocator + Clone>(
         sim.poll(&mut done, Deadline::after(sim.now(), Duration::from_secs(1)));
         let wall = sim.wall_ns();
         for completion in done.drain(..) {
-            store.complete(completion, wall, effects);
+            store.complete_with_par(completion, wall, batches, records, &super::par::Serial, effects);
         }
     }
     Err(stuck(doing))
@@ -1537,4 +1583,357 @@ fn missing_leaf_recheck_refuses_concurrent_root_replacement_and_removal() {
 #[test]
 fn the_oracle_catches_missing_leaf_recheck_falling_through() {
     blaze_sim::controls(SimConfig::cases(4), run_missing_leaf_recheck);
+}
+
+fn run_commit_keys_recheck(tape: &Tape, control: CommitKeysRecheckPlant) -> RecoveryResult<()> {
+    let use_lent = tape.coin("commit via LentRecord instead of Batch");
+    let indexed = tape.coin("indexed root");
+    let replace = tape.coin("concurrent writer replaces rather than removes prior root");
+    let frame = test_root();
+    let mut sim = Sim::new(tape.next_u64("commit keys recheck seed"), Faults::default());
+    let d = "commit-keys-recheck";
+    let cap = 16 << 10;
+
+    let prior_leaf = key_of("commit keys leaf", 0);
+    let fresh_leaf = key_of("commit keys leaf", 1);
+    let replacement_leaf = key_of("commit keys leaf", 2);
+    let prior_bytes = payload_of(10, 192);
+    let fresh_bytes = payload_of(11, 256);
+    let replacement_bytes = payload_of(12, 192);
+
+    // Seed an initial live root so a concurrent root update forces `recheck_roots_against_manifest`.
+    let mut initial = recover_gc(&mut sim, d, 1, 1, Plant::None, cap, &frame)?;
+    initial
+        .put(prior_leaf, Namespace::LOCAL, TAG, &prior_bytes)
+        .map_err(|why| recovery_error("put prior leaf", why.into_store(TAG)))?;
+    let prior_root = initial
+        .root("prior", &[prior_leaf])
+        .map_err(|why| recovery_error("root prior", why))?;
+    initial.release_lease();
+    commit_rec(&mut sim, &mut initial, "commit prior root")?;
+    drop(initial);
+
+    let plant = match control {
+        CommitKeysRecheckPlant::None => Plant::None,
+        CommitKeysRecheckPlant::IgnoreCommitKeys => Plant::RecheckIgnoresCommitKeys,
+    };
+    let mut writer = recover_gc(&mut sim, d, 2, 1, plant, cap, &frame)?;
+    if writer.root_named("prior") != Some(prior_root) {
+        return Err(bad_history("writer did not see prior root"));
+    }
+    let leaves = [prior_leaf, fresh_leaf];
+    if indexed {
+        let index = writer
+            .index(&leaves)
+            .map_err(|why| recovery_error("index new answer", why))?;
+        writer
+            .root_through("answer", &[index], ROOT_LIFE_NS)
+            .map_err(|why| recovery_error("root_through answer", why))?;
+    } else {
+        writer
+            .root_for("answer", &leaves, ROOT_LIFE_NS)
+            .map_err(|why| recovery_error("root_for answer", why))?;
+    }
+    writer.release_lease();
+
+    let mut batch = Batch::new(Namespace::LOCAL);
+    let mut lent_records = blaze_own::Vec::new_in(&frame);
+    if use_lent {
+        lent_records.push(LentRecord {
+            key: fresh_leaf,
+            namespace: Namespace::LOCAL,
+            tag: TAG,
+            bytes: fresh_bytes.as_slice(),
+            crc: record_crc(&fresh_leaf.0, TAG, fresh_bytes.as_slice()),
+        });
+    } else {
+        batch
+            .put(fresh_leaf, TAG, fresh_bytes.as_slice())
+            .map_err(|why| recovery_error("batch put fresh leaf", why.into_store(TAG)))?;
+    }
+    let batch_refs: [&Batch; 1] = [&batch];
+    let batches_slice: &[&Batch] = if use_lent { &[] } else { &batch_refs };
+    let records_slice: &[LentRecord<'_>] = if use_lent { lent_records.as_slice() } else { &[] };
+
+    let mut fx: EffectList = Default::default();
+    writer
+        .commit_records(batches_slice, records_slice, sim.wall_ns(), &mut fx)
+        .map_err(|why| recovery_error("start writer commit_records", why))?;
+    // Park writer right before acquiring the flip lock so another process edits `prior`
+    // concurrently and forces `recheck_roots_against_manifest`.
+    run_until_with(&mut sim, &mut writer, &mut fx, batches_slice, records_slice, |e| {
+        matches!(e, Effect::Lock { .. })
+    })?;
+
+    let mut other = recover_gc(&mut sim, d, 3, 1, Plant::None, cap, &frame)?;
+    if replace {
+        other
+            .put(replacement_leaf, Namespace::LOCAL, TAG, &replacement_bytes)
+            .map_err(|why| recovery_error("put replacement", why.into_store(TAG)))?;
+        other
+            .root("prior", &[replacement_leaf])
+            .map_err(|why| recovery_error("replace prior", why))?;
+    } else {
+        other.unroot("prior");
+    }
+    other.release_lease();
+    commit_rec(&mut sim, &mut other, "concurrently update prior root")?;
+    drop(other);
+
+    settle_with_mapped(&mut sim, &mut writer, &mut fx, batches_slice, records_slice, "finish writer commit", recovery_error, bad_history)?;
+    match writer.take_committed() {
+        Some(Ok(_)) => {}
+        Some(Err(why)) => return Err(recovery_error("writer commit under concurrent root edit", why)),
+        None => return Err(bad_history("writer produced no commit outcome")),
+    }
+    drop(writer);
+
+    let reader = recover_gc(&mut sim, d, 4, 2, Plant::None, cap, &frame)?;
+    if reader.root_named("answer").is_none() {
+        return Err(Broken::Oracle(RecoveryBroken::HealthyRootLost {
+            step: "after concurrent commit",
+            root: "answer".into(),
+        }));
+    }
+    if reader.get(&fresh_leaf).map(|g| g.bytes) != Some(fresh_bytes.as_slice()) {
+        return Err(Broken::Oracle(RecoveryBroken::RecordMismatch {
+            step: "read fresh leaf after concurrent commit",
+            id: 1,
+        }));
+    }
+    if reader.get(&prior_leaf).map(|g| g.bytes) != Some(prior_bytes.as_slice()) {
+        return Err(Broken::Oracle(RecoveryBroken::RecordMismatch {
+            step: "read prior leaf after concurrent commit",
+            id: 0,
+        }));
+    }
+    tape.reached(match (use_lent, indexed) {
+        (true, true) => "lent_indexed_concurrent_root_edit_ok",
+        (true, false) => "lent_direct_concurrent_root_edit_ok",
+        (false, true) => "batch_indexed_concurrent_root_edit_ok",
+        (false, false) => "batch_direct_concurrent_root_edit_ok",
+    });
+    Ok(())
+}
+
+/// The invariant: records committed via external `LentRecord`s or `Batch`es (direct or indexed
+/// roots) never spuriously fail with `StoreError::SweptUnder { segment: 0 }` when a concurrent
+/// writer or background GC edits or removes an unrelated root before the flip lock.
+#[test]
+fn lent_record_and_batch_commits_survive_concurrent_root_edits_without_segment_zero_swept_under() {
+    blaze_sim::check(
+        SimConfig::cases(12).must_reach(&[
+            "lent_indexed_concurrent_root_edit_ok",
+            "lent_direct_concurrent_root_edit_ok",
+            "batch_indexed_concurrent_root_edit_ok",
+            "batch_direct_concurrent_root_edit_ok",
+        ]),
+        |tape| run_commit_keys_recheck(tape, CommitKeysRecheckPlant::None),
+    );
+}
+
+/// Control (rule 23, rule 43): proves the oracle catches `Plant::RecheckIgnoresCommitKeys`
+/// (the pre-fix `b152fef0c` bug producing `StoreError::SweptUnder { segment: 0 }`).
+#[test]
+fn the_oracle_catches_recheck_ignoring_commit_keys() {
+    blaze_sim::controls(SimConfig::cases(6), run_commit_keys_recheck);
+}
+
+struct DeadPid(u32);
+
+impl PidCheck for DeadPid {
+    fn check_pid(&self, pid: u32) -> PidLiveness {
+        if pid == self.0 { PidLiveness::Dead } else { PidLiveness::Alive }
+    }
+}
+
+fn run_phase_commit_relied_cratescope(tape: &Tape, control: PhaseReliedPlant) -> RecoveryResult<()> {
+    let rely_via_skip_same = tape.coin("rely via SkipSame/Put::Same instead of find_read hit");
+    let double_phase = tape.coin("run two mid-command phase commits");
+    let frame = test_root();
+    let mut sim = Sim::new(tape.next_u64("phase commit relied cratescope seed"), Faults::default());
+    let d = "phase-relied-cratescope";
+    let cap = 16 << 10;
+
+    let scope_key = key_of("phase relied cratescope", 1);
+    let child_key = key_of("phase relied expansion child", 2);
+    let body_key_1 = key_of("phase relied body", 3);
+    let body_key_2 = key_of("phase relied body", 4);
+    let scope_bytes = payload_of(21, 320);
+    let child_bytes = payload_of(22, 256);
+    let body_bytes_1 = payload_of(23, 256);
+    let body_bytes_2 = payload_of(24, 256);
+
+    // Process 1 (simulating a killed/timed-out check) writes CrateScope + owned child in an
+    // unrooted phase-committed segment under PID 4242, then crashes before rooting its answer.
+    let mut killed = recover_gc(&mut sim, d, 1, 1, Plant::None, cap, &frame)?;
+    killed.set_pid(4242);
+    killed
+        .put(scope_key, Namespace::LOCAL, TAG, &scope_bytes)
+        .map_err(|why| recovery_error("killed put scope", why.into_store(TAG)))?;
+    killed
+        .put(child_key, Namespace::LOCAL, ReservedTag::Expansion.tag(), &child_bytes)
+        .map_err(|why| recovery_error("killed put child", why.into_store(ReservedTag::Expansion.tag())))?;
+    commit_rec(&mut sim, &mut killed, "killed phase commit")?;
+    drop(killed);
+
+    // Process 2 opens the store before GC sweeps Process 1's unrooted segment.
+    let plant = match control {
+        PhaseReliedPlant::None => Plant::None,
+        PhaseReliedPlant::DropReliedReads => Plant::PhaseCommitDropsReliedReads,
+    };
+    let mut active = recover_gc(&mut sim, d, 2, 1, plant, cap, &frame)?;
+    active.set_pid(5353);
+
+    // Process 2 relies on `scope_key` and `child_key` during Stage::Names — either via a cache
+    // hit (`find_read`) or via deduplicated `Put::Same` (`put` returning `Put::Same`), while NOT
+    // yet releasing its lease or setting its final answer roots.
+    let mut fx: EffectList = Default::default();
+    if rely_via_skip_same {
+        let put_scope = active
+            .put(scope_key, Namespace::LOCAL, TAG, &scope_bytes)
+            .map_err(|why| recovery_error("active put scope same", why.into_store(TAG)))?;
+        let put_child = active
+            .put(child_key, Namespace::LOCAL, ReservedTag::Expansion.tag(), &child_bytes)
+            .map_err(|why| recovery_error("active put child same", why.into_store(ReservedTag::Expansion.tag())))?;
+        if put_scope != blaze_keyed::store::Put::Same || put_child != blaze_keyed::store::Put::Same {
+            return Err(bad_history("active process did not deduplicate scope and child as Put::Same"));
+        }
+    } else {
+        let hit_scope = active
+            .find_read(&scope_key, sim.wall_ns(), &mut fx)
+            .map_err(|why| recovery_error("active find_read scope", why))?;
+        let hit_child = active
+            .find_read(&child_key, sim.wall_ns(), &mut fx)
+            .map_err(|why| recovery_error("active find_read child", why))?;
+        if !matches!(hit_scope, super::core::Probe::Hit(_)) || !matches!(hit_child, super::core::Probe::Hit(_)) {
+            return Err(bad_history("active process did not hit unrooted scope and child"));
+        }
+    }
+
+    // Concurrent background GC reclaims killed PID 4242's lease and sweeps the unrooted segment.
+    let mut gc = recover_gc(&mut sim, d, 3, 1, Plant::None, cap, &frame)?;
+    let reclaimed = gc.reclaim_dead_leases(&DeadPid(4242));
+    if reclaimed == 0 {
+        return Err(bad_history("gc did not reclaim killed process lease"));
+    }
+    fx.clear();
+    let mut swept = false;
+    for _ in 0..8 {
+        if !gc.compact(&mut fx) {
+            return Err(bad_history("gc compact could not start"));
+        }
+        settle(&mut sim, &mut gc, &mut fx, "gc sweep dead phase segment", recovery_error, bad_history)?;
+        if let Some(sliced) = gc.take_sliced()
+            && sliced.dropped > 0
+        {
+            swept = true;
+            break;
+        }
+    }
+    if !swept || gc.get(&scope_key).is_some() || gc.get(&child_key).is_some() {
+        return Err(bad_history("gc did not sweep the unrooted dead segment"));
+    }
+    drop(gc);
+
+    // Process 2 now performs a mid-command phase commit (`!released`, adopting the post-GC
+    // manifest!). It MUST carry forward its relied-on `scope_key` and `child_key` into a leased
+    // segment so they remain readable for `save_edit` / `verify_encoded_records`.
+    active
+        .put(body_key_1, Namespace::LOCAL, TAG, &body_bytes_1)
+        .map_err(|why| recovery_error("active put body 1", why.into_store(TAG)))?;
+    commit_rec(&mut sim, &mut active, "active mid-command phase commit 1")?;
+
+    if double_phase {
+        // Another GC pass while Process 2 is still running must keep the carried records under
+        // Process 2's live lease!
+        let mut gc2 = recover_gc(&mut sim, d, 4, 1, Plant::None, cap, &frame)?;
+        fx.clear();
+        if gc2.compact(&mut fx) {
+            settle(&mut sim, &mut gc2, &mut fx, "gc2 during active lease", recovery_error, bad_history)?;
+            drop(gc2.take_sliced());
+        }
+        drop(gc2);
+        active
+            .put(body_key_2, Namespace::LOCAL, TAG, &body_bytes_2)
+            .map_err(|why| recovery_error("active put body 2", why.into_store(TAG)))?;
+        commit_rec(&mut sim, &mut active, "active mid-command phase commit 2")?;
+    }
+
+    // Simulate `save_edit` -> `verify_encoded_records`: BOTH `CrateScope` and its owned child MUST
+    // still be present in `active`'s store view!
+    if active.get(&scope_key).map(|g| g.bytes) != Some(scope_bytes.as_slice()) {
+        return Err(Broken::Oracle(RecoveryBroken::RecordMismatch {
+            step: "verify_encoded_records CrateScope after mid-command phase commit",
+            id: 1,
+        }));
+    }
+    if active.get(&child_key).map(|g| g.bytes) != Some(child_bytes.as_slice()) {
+        return Err(Broken::Oracle(RecoveryBroken::RecordMismatch {
+            step: "verify_encoded_records owned expansion child after mid-command phase commit",
+            id: 2,
+        }));
+    }
+
+    // Final root commit + lease release.
+    let idx = active
+        .index(&[scope_key, child_key, body_key_1])
+        .map_err(|why| recovery_error("index final answer", why))?;
+    active
+        .root_through("answer.reach", &[idx], ROOT_LIFE_NS)
+        .map_err(|why| recovery_error("root final answer", why))?;
+    active.release_lease();
+    commit_rec(&mut sim, &mut active, "active final root commit")?;
+    drop(active);
+
+    // Advance past LEASE_NS and run GC: rooted CrateScope + child must survive intact!
+    sim.advance(Duration::from_nanos(LEASE_NS));
+    let mut gc3 = recover_gc(&mut sim, d, 5, 1, Plant::None, cap, &frame)?;
+    fx.clear();
+    if gc3.compact(&mut fx) {
+        settle(&mut sim, &mut gc3, &mut fx, "post-commit gc", recovery_error, bad_history)?;
+        drop(gc3.take_sliced());
+    }
+    if gc3.get(&scope_key).map(|g| g.bytes) != Some(scope_bytes.as_slice()) {
+        return Err(Broken::Oracle(RecoveryBroken::RecordMismatch {
+            step: "reopened CrateScope after final commit + GC",
+            id: 1,
+        }));
+    }
+    if gc3.get(&child_key).map(|g| g.bytes) != Some(child_bytes.as_slice()) {
+        return Err(Broken::Oracle(RecoveryBroken::RecordMismatch {
+            step: "reopened owned child after final commit + GC",
+            id: 2,
+        }));
+    }
+    tape.reached(match (rely_via_skip_same, double_phase) {
+        (true, true) => "phase_relied_put_same_double_ok",
+        (true, false) => "phase_relied_put_same_single_ok",
+        (false, true) => "phase_relied_read_double_ok",
+        (false, false) => "phase_relied_read_single_ok",
+    });
+    Ok(())
+}
+
+/// The invariant: immutable `LOCAL` records (`CrateScope` and its owned expansion/sidecar
+/// children) relied on via `find_read` or `Put::Same`/`SkipSame` by a running command survive
+/// mid-command phase commits even when concurrent GC sweeps their pre-existing unrooted segment.
+#[test]
+fn phase_commit_carries_relied_cratescope_and_owned_child_across_concurrent_gc() {
+    blaze_sim::check(
+        SimConfig::cases(12).must_reach(&[
+            "phase_relied_put_same_double_ok",
+            "phase_relied_put_same_single_ok",
+            "phase_relied_read_double_ok",
+            "phase_relied_read_single_ok",
+        ]),
+        |tape| run_phase_commit_relied_cratescope(tape, PhaseReliedPlant::None),
+    );
+}
+
+/// Control (rule 23, rule 43): proves the oracle catches `Plant::PhaseCommitDropsReliedReads`
+/// (the pre-fix bug where `CrateScope` / owned child records vanish after a phase commit).
+#[test]
+fn the_oracle_catches_phase_commit_dropping_relied_reads() {
+    blaze_sim::controls(SimConfig::cases(6), run_phase_commit_relied_cratescope);
 }

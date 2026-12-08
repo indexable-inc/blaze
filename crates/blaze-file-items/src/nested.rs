@@ -1849,6 +1849,20 @@ struct BlockState {
     /// Depth inside turbofish or field-type generic arguments (`::<A, B>`, `Foo<A, B>`) in a
     /// `comma_entries` block.
     angle_depth: u32,
+    /// True after a top-level `=>` in a `match` body (`comma_entries && !is_adt_body`), so brace
+    /// groups in the pattern or guard (`#[cfg(..)] Kind::Chan { a, b } => { ... }`) keep the
+    /// arm's outer `#[cfg(..)]` attributes intact until the arm body itself finishes.
+    seen_fat_arrow: bool,
+}
+
+fn block_state(states: &[BlockState], id: u32) -> Option<&BlockState> {
+    let Ok(idx) = usize::try_from(id) else { return None };
+    states.get(idx)
+}
+
+fn block_state_mut(states: &mut [BlockState], id: u32) -> Option<&mut BlockState> {
+    let Ok(idx) = usize::try_from(id) else { return None };
+    states.get_mut(idx)
 }
 
 /// Per-open-group expression header state, parallel to `stack`, used to distinguish `match`
@@ -2210,6 +2224,7 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                         in_field_type: false,
                         in_closure_params: false,
                         angle_depth: 0,
+                        seen_fat_arrow: false,
                     });
                     out.blocks.push(Block { parent, attrs, elem_attrs, open: offset(start), close: 0 });
                     Open::Brace(id)
@@ -2222,8 +2237,11 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
             let keeps = matches!(open, Open::Other { stmt: true });
             // A statement starting with a group (`#[cfg(x)] (a, m!());`): under way, under the
             // outer attributes before it.
-            if let (true, false, Some(b), Open::Other { .. }) = (fresh, keeps, block, open) {
-                blocks_state[b as usize].attrs = outer_attrs(text, stmt_start, attrs_end);
+            if let (true, false, Some(b), Open::Other { .. }) = (fresh, keeps, block, open)
+                && let Some(st) = block_state_mut(&mut blocks_state, b)
+            {
+                st.attrs = outer_attrs(text, stmt_start, attrs_end);
+                st.seen_fat_arrow = false;
             }
             if !keeps && block.is_none() {
                 if let Some(top) = heads.last_mut() {
@@ -2263,7 +2281,18 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                 }
                 Some(Open::Brace(b)) => {
                     out.blocks[b as usize].close = offset(at);
-                    fresh = matches!(stack.last(), Some(Open::Brace(_)));
+                    fresh = match stack.last() {
+                        Some(Open::Brace(parent)) => {
+                            if let Some(st) = block_state(&blocks_state, *parent)
+                                && st.comma_entries
+                            {
+                                !st.is_adt_body && st.seen_fat_arrow
+                            } else {
+                                true
+                            }
+                        }
+                        _ => false,
+                    };
                     stmt_start = None;
                 }
                 Some(Open::Other { stmt: true }) => {
@@ -2520,6 +2549,9 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                 TokenKind::Lt if was_sep == 2 || st.angle_depth > 0 || (st.is_adt_body && st.in_field_type) => {
                     st.angle_depth += 1;
                 }
+                TokenKind::Gt if was_eq && !st.is_adt_body => {
+                    st.seen_fat_arrow = true;
+                }
                 TokenKind::Gt if !was_eq && !was_minus && st.angle_depth > 0 => {
                     st.angle_depth -= 1;
                 }
@@ -2532,6 +2564,7 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                 st.attrs = None;
                 st.in_closure_params = false;
                 st.angle_depth = 0;
+                st.seen_fat_arrow = false;
                 if let Some(top) = heads.last_mut() {
                     *top = GroupHead::default();
                 }
@@ -2545,12 +2578,15 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
             // turbofish ends the current arm/field so its outer attributes (`#[cfg(..)]`) do not
             // leak onto the next arm/field and the next arm/field's own `#[cfg(..)]` is read.
             TokenKind::Comma
-                if blocks_state[block as usize].comma_entries
-                    && !blocks_state[block as usize].in_closure_params
-                    && blocks_state[block as usize].angle_depth == 0 =>
+                if block_state(&blocks_state, block).is_some_and(|st| {
+                    st.comma_entries && !st.in_closure_params && st.angle_depth == 0
+                }) =>
             {
-                blocks_state[block as usize].attrs = None;
-                blocks_state[block as usize].in_field_type = false;
+                if let Some(st) = block_state_mut(&mut blocks_state, block) {
+                    st.attrs = None;
+                    st.in_field_type = false;
+                    st.seen_fat_arrow = false;
+                }
                 if let Some(top) = heads.last_mut() {
                     *top = GroupHead::default();
                 }
@@ -2561,6 +2597,9 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                 call_start = None;
             }
             TokenKind::Pound if fresh && lead == Lead::None => {
+                if let Some(st) = block_state_mut(&mut blocks_state, block) {
+                    st.seen_fat_arrow = false;
+                }
                 stmt_start.get_or_insert(offset(start));
                 after_pound = true;
                 inner_attr = false;
@@ -2645,8 +2684,15 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                 };
                 if next == Lead::None {
                     // An expression or a `let`: the statement is under way, under the outer
-                    // attributes written before it.
-                    blocks_state[block as usize].attrs = outer_attrs(text, stmt_start, attrs_end);
+                    // attributes written before it. `else` continues the preceding `if`
+                    // statement/arm so it preserves the existing outer `#[cfg(..)]` and
+                    // `seen_fat_arrow` state when it has no new attributes of its own.
+                    if (word != "else" || stmt_start.is_some())
+                        && let Some(st) = block_state_mut(&mut blocks_state, block)
+                    {
+                        st.attrs = outer_attrs(text, stmt_start, attrs_end);
+                        st.seen_fat_arrow = false;
+                    }
                     fresh = false;
                     stmt_start = None;
                     let is_path = lead == Lead::None && !not_a_macro(word);
@@ -2664,8 +2710,11 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                 lead = next;
             }
             TokenKind::Ident | TokenKind::RawIdent => {
-                if fresh {
-                    blocks_state[block as usize].attrs = outer_attrs(text, stmt_start, attrs_end);
+                if fresh
+                    && let Some(st) = block_state_mut(&mut blocks_state, block)
+                {
+                    st.attrs = outer_attrs(text, stmt_start, attrs_end);
+                    st.seen_fat_arrow = false;
                 }
                 after_ident = !not_a_macro(&text[start..at]);
                 // A word after `::` or `$` goes on the path; any other starts one: a call in an
@@ -2693,8 +2742,11 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                 if text[start..].starts_with("::") && (path_start.is_some() || (fresh && lead == Lead::None) || (!fresh && !was_ident)) =>
             {
                 sep = 1;
-                if fresh {
-                    blocks_state[block as usize].attrs = outer_attrs(text, stmt_start, attrs_end);
+                if fresh
+                    && let Some(st) = block_state_mut(&mut blocks_state, block)
+                {
+                    st.attrs = outer_attrs(text, stmt_start, attrs_end);
+                    st.seen_fat_arrow = false;
                 }
                 if path_start.is_none() {
                     call_start = Some(stmt_start.take().unwrap_or(offset(start)));
@@ -2716,8 +2768,11 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
             // word starts no path: only `$crate` survives into an expansion's text. In an
             // expression too (`let x = $crate::m!()`), as the library's `crate::m!()` is.
             TokenKind::Dollar if (!fresh || lead == Lead::None) && dollar_crate(&text[at..]) => {
-                if fresh {
-                    blocks_state[block as usize].attrs = outer_attrs(text, stmt_start, attrs_end);
+                if fresh
+                    && let Some(st) = block_state_mut(&mut blocks_state, block)
+                {
+                    st.attrs = outer_attrs(text, stmt_start, attrs_end);
+                    st.seen_fat_arrow = false;
                 }
                 call_start = Some(stmt_start.take().unwrap_or(offset(start)));
                 path_start = Some(offset(start));
@@ -2729,8 +2784,11 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
             _ => {
                 // A statement starting with an operator or a literal (`#[cfg(x)] *p = m!();`):
                 // under way, under the outer attributes before it.
-                if fresh {
-                    blocks_state[block as usize].attrs = outer_attrs(text, stmt_start, attrs_end);
+                if fresh
+                    && let Some(st) = block_state_mut(&mut blocks_state, block)
+                {
+                    st.attrs = outer_attrs(text, stmt_start, attrs_end);
+                    st.seen_fat_arrow = false;
                 }
                 after_dollar = kind == TokenKind::Dollar;
                 fresh = false;
@@ -5217,5 +5275,73 @@ fn h() {
             textual_effect_rules("($name:ident) => { #[::core::prelude::v1::test] fn $name() {} };"),
             TextualEffect::Never,
         );
+    }
+
+    /// hyper@1.13.1 `src/body/incoming.rs:167-190`: `#[cfg(..)] Kind::Chan { len, rx } => { ready!(...) }`
+    /// followed by `#[cfg(..)] Kind::H2 { data_done, .. } => { ready!(...) }` without a comma.
+    /// Closing the struct-pattern `{ ... }` BEFORE `=>` must NOT clear the arm's `#[cfg(..)]`
+    /// attributes before the arm body `{ ... }` opens; closing the arm body AFTER `=>` MUST
+    /// end the arm so the next arm's `#[cfg(..)]` is read cleanly.
+    #[test]
+    fn match_arm_struct_pattern_preserves_cfg_attrs_on_arm_body_and_call() {
+        let text = r#"fn poll_frame(&mut self) {
+            match &mut self.kind {
+                Kind::Empty => (),
+                #[cfg(feature = "http1")]
+                Kind::Chan { content_length: len, rx } => {
+                    if let Some(chunk) = ready!(rx.poll_next()) {
+                        drop((len, chunk));
+                    }
+                }
+                #[cfg(feature = "http2")]
+                Kind::H2 { data_done } => {
+                    match ready!(data_done) {
+                        _ => (),
+                    }
+                }
+                #[cfg(feature = "inline_expr")]
+                Kind::Inline { a } => inline_ready!(a),
+                Kind::Live => live_call!(),
+            }
+        }"#;
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let nested = scan(text, alloc);
+        assert_eq!(nested.end, NestedEnd::Whole);
+
+        let slice_of = |r: super::Range| {
+            let s = usize::try_from(r.start).unwrap_or(usize::MAX);
+            let e = usize::try_from(r.end).unwrap_or(usize::MAX);
+            text.get(s..e).unwrap_or("")
+        };
+        let call_by_name = |name: &str| {
+            nested
+                .calls
+                .iter()
+                .copied()
+                .find(|c| slice_of(c.path) == name)
+        };
+
+        // Both `ready!` calls live inside arm-body blocks carrying their arm's `#[cfg(..)]`.
+        let mut ready_calls = nested
+            .calls
+            .iter()
+            .copied()
+            .filter(|c| slice_of(c.path) == "ready");
+        let c0 = ready_calls.next().expect("first ready call");
+        let c1 = ready_calls.next().expect("second ready call");
+        assert!(ready_calls.next().is_none(), "expected exactly 2 `ready!` calls");
+        let blk0 = nested.blocks.get(usize::try_from(c0.block).unwrap_or(usize::MAX)).expect("http1 block");
+        let blk1 = nested.blocks.get(usize::try_from(c1.block).unwrap_or(usize::MAX)).expect("http2 block");
+        assert_eq!(slice_of(blk0.attrs), "#[cfg(feature = \"http1\")]");
+        assert_eq!(slice_of(blk1.attrs), "#[cfg(feature = \"http2\")]");
+
+        // Expression-bodied arm after a struct pattern keeps `#[cfg(..)]` on the call itself.
+        let inline_call = call_by_name("inline_ready").expect("inline_ready call");
+        assert_eq!(slice_of(inline_call.attrs), "#[cfg(feature = \"inline_expr\")]");
+
+        // Following un-gated arm must NOT inherit the previous arm's `#[cfg(..)]`.
+        let live_call = call_by_name("live_call").expect("live_call call");
+        assert_eq!(slice_of(live_call.attrs), "");
     }
 }

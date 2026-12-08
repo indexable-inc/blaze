@@ -33,6 +33,7 @@ Typed JSON fields (rule 42, unknown fields refused) / equivalent CLI flags:
     root            tmpfs root strictly under /tmp/ or /dev/shm/ (default "/tmp/blaze-corpus-run"; CLI: --root)
     jobs            concurrent crate workers 1..=64 (default 8; CLI: --jobs)
     blaze_workers   --workers per blaze subprocess 1..=64 (default 2; CLI: --blaze-workers)
+    store_shards    number of sharded BLAZE_HOME stores 1..=64 (default 1; CLI: --store-shards)
     timeout_secs    hard per-crate timeout in seconds 1..=3600 (default 60; CLI: --timeout-secs)
     max_tmpfs_gib   tmpfs budget ceiling in GiB 1..=120 before gc/halt (default 32; CLI: --max-tmpfs-gib)
     checkpoint      resumable JSONL checkpoint path (default "<root>/checkpoint.jsonl"; CLI: --checkpoint)
@@ -81,6 +82,8 @@ const DEFAULT_JOBS: usize = 8;
 const MAX_JOBS: usize = 64;
 const DEFAULT_BLAZE_WORKERS: usize = 2;
 const MAX_BLAZE_WORKERS: usize = 64;
+const DEFAULT_STORE_SHARDS: usize = 1;
+const MAX_STORE_SHARDS: usize = MAX_JOBS;
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const MAX_TIMEOUT_SECS: u64 = 3600;
 const DEFAULT_MAX_TMPFS_GIB: u64 = 32;
@@ -246,6 +249,7 @@ struct Args {
     root: PathBuf,
     jobs: usize,
     blaze_workers: usize,
+    store_shards: usize,
     timeout_secs: u64,
     max_tmpfs_gib: u64,
     checkpoint: Option<PathBuf>,
@@ -268,6 +272,7 @@ impl Default for Args {
             root: PathBuf::from(DEFAULT_ROOT),
             jobs: DEFAULT_JOBS,
             blaze_workers: DEFAULT_BLAZE_WORKERS,
+            store_shards: DEFAULT_STORE_SHARDS,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             max_tmpfs_gib: DEFAULT_MAX_TMPFS_GIB,
             checkpoint: None,
@@ -307,6 +312,7 @@ impl Input for Args {
         "root",
         "jobs",
         "blaze_workers",
+        "store_shards",
         "timeout_secs",
         "max_tmpfs_gib",
         "checkpoint",
@@ -375,6 +381,8 @@ impl Input for Args {
         let jobs = parse_bounded_usize(f, "jobs", DEFAULT_JOBS, 1, MAX_JOBS)?;
         let blaze_workers =
             parse_bounded_usize(f, "blaze_workers", DEFAULT_BLAZE_WORKERS, 1, MAX_BLAZE_WORKERS)?;
+        let store_shards =
+            parse_bounded_usize(f, "store_shards", DEFAULT_STORE_SHARDS, 1, MAX_STORE_SHARDS)?;
         let timeout_secs =
             parse_bounded_u64(f, "timeout_secs", DEFAULT_TIMEOUT_SECS, 1, MAX_TIMEOUT_SECS)?;
         let max_tmpfs_gib =
@@ -415,6 +423,7 @@ impl Input for Args {
             root,
             jobs,
             blaze_workers,
+            store_shards,
             timeout_secs,
             max_tmpfs_gib,
             checkpoint,
@@ -556,6 +565,20 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
                     ));
                 }
                 args.blaze_workers = n;
+            }
+            "--store-shards" => {
+                let v = next_val(&mut i, "--store-shards")?;
+                let n: usize = v.parse().map_err(|_| {
+                    format!(
+                        "--store-shards must be an integer in 1..={MAX_STORE_SHARDS}, not {v:?}"
+                    )
+                })?;
+                if !(1..=MAX_STORE_SHARDS).contains(&n) {
+                    return Err(format!(
+                        "--store-shards must be in 1..={MAX_STORE_SHARDS}, not {n}"
+                    ));
+                }
+                args.store_shards = n;
             }
             "--timeout-secs" => {
                 let v = next_val(&mut i, "--timeout-secs")?;
@@ -921,28 +944,119 @@ fn dir_size_bytes(root: &Path) -> u64 {
     total
 }
 
-/// Recursively copies files (never symlinks) up to `MAX_COPY_DEPTH`.
-fn copy_tree_no_symlinks(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
-    if depth > MAX_COPY_DEPTH {
-        return Err(format!("copy depth exceeded {MAX_COPY_DEPTH} at {}", src.display()));
+/// Validates that a symlink at `link_path` (inside `src_root`) points to a non-empty relative
+/// target that resolves strictly inside `src_root` without escaping via `..` or absolute paths.
+fn validate_relative_symlink_within(
+    src_root: &Path,
+    link_path: &Path,
+    target: &Path,
+) -> Result<(), String> {
+    if target.as_os_str().is_empty() {
+        return Err(format!(
+            "refusing empty symlink target at {}",
+            link_path.display()
+        ));
     }
-    std::fs::create_dir_all(dst)
-        .map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
-    let entries = std::fs::read_dir(src)
-        .map_err(|e| format!("failed to read {}: {e}", src.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("dir entry error in {}: {e}", src.display()))?;
-        let sp = entry.path();
-        let dp = dst.join(entry.file_name());
-        let meta = std::fs::symlink_metadata(&sp)
-            .map_err(|e| format!("stat failed on {}: {e}", sp.display()))?;
-        if meta.file_type().is_symlink() {
-            continue;
+    if target.is_absolute() {
+        return Err(format!(
+            "refusing absolute symlink {} -> {}",
+            link_path.display(),
+            target.display()
+        ));
+    }
+    let rel_link = link_path.strip_prefix(src_root).map_err(|_| {
+        format!(
+            "symlink {} is outside source root {}",
+            link_path.display(),
+            src_root.display()
+        )
+    })?;
+    let mut resolved: Vec<&std::ffi::OsStr> = Vec::new();
+    if let Some(parent) = rel_link.parent() {
+        for comp in parent.components() {
+            if let Component::Normal(part) = comp {
+                resolved.push(part);
+            }
         }
-        if meta.is_dir() {
-            copy_tree_no_symlinks(&sp, &dp, depth + 1)?;
-        } else if meta.is_file() {
-            if !dp.exists() {
+    }
+    for comp in target.components() {
+        match comp {
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "refusing absolute symlink {} -> {}",
+                    link_path.display(),
+                    target.display()
+                ));
+            }
+            Component::CurDir => {}
+            Component::Normal(part) => resolved.push(part),
+            Component::ParentDir => {
+                if resolved.pop().is_none() {
+                    return Err(format!(
+                        "refusing escaping symlink {} -> {} (escapes {})",
+                        link_path.display(),
+                        target.display(),
+                        src_root.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_symlink(target: &Path, link_path: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link_path)
+}
+
+#[cfg(not(unix))]
+fn create_symlink(target: &Path, link_path: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "symlinks are unsupported on this platform ({} -> {})",
+            link_path.display(),
+            target.display()
+        ),
+    ))
+}
+
+/// Iteratively copies files and safe relative symlinks (e.g. `clang -> clang-23`, `ld.lld -> lld`,
+/// `libclang.so -> libclang.so.23.1`) up to `MAX_COPY_DEPTH`, strictly refusing absolute or
+/// escaping symlinks.
+fn copy_tree_safe_symlinks(src_root: &Path, dst_root: &Path) -> Result<(), String> {
+    let mut stack: Vec<(PathBuf, PathBuf, usize)> = vec![(src_root.to_path_buf(), dst_root.to_path_buf(), 0)];
+    while let Some((src, dst, depth)) = stack.pop() {
+        if depth > MAX_COPY_DEPTH {
+            return Err(format!("copy depth exceeded {MAX_COPY_DEPTH} at {}", src.display()));
+        }
+        std::fs::create_dir_all(&dst)
+            .map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
+        let entries = std::fs::read_dir(&src)
+            .map_err(|e| format!("failed to read {}: {e}", src.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("dir entry error in {}: {e}", src.display()))?;
+            let sp = entry.path();
+            let dp = dst.join(entry.file_name());
+            let meta = std::fs::symlink_metadata(&sp)
+                .map_err(|e| format!("stat failed on {}: {e}", sp.display()))?;
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&sp)
+                    .map_err(|e| format!("read_link failed on {}: {e}", sp.display()))?;
+                validate_relative_symlink_within(src_root, &sp, &target)?;
+                if std::fs::symlink_metadata(&dp).is_err() {
+                    create_symlink(&target, &dp).map_err(|e| {
+                        format!(
+                            "failed to create symlink {} -> {}: {e}",
+                            dp.display(),
+                            target.display()
+                        )
+                    })?;
+                }
+            } else if meta.is_dir() {
+                stack.push((sp, dp, depth + 1));
+            } else if meta.is_file() && std::fs::symlink_metadata(&dp).is_err() {
                 std::fs::copy(&sp, &dp).map_err(|e| {
                     format!("failed to copy {} -> {}: {e}", sp.display(), dp.display())
                 })?;
@@ -952,19 +1066,31 @@ fn copy_tree_no_symlinks(src: &Path, dst: &Path, depth: usize) -> Result<(), Str
     Ok(())
 }
 
-/// Seeds `<isolated_home>/.blaze/toolchain` (and `v2/toolchain` copy) strictly inside `tmpfs`
-/// from either the `blaze` binary's sibling `../toolchain` or the host's read-only `$HOME/.blaze/toolchain`.
-fn seed_tmpfs_blaze_home(
+/// Returns `true` when `path` already lives inside an allowed `tmpfs` mount (`/tmp` or `/dev/shm`).
+fn is_tmpfs_path(path: &Path) -> bool {
+    ALLOWED_TMPFS_PREFIXES.iter().any(|prefix| path.starts_with(Path::new(prefix)))
+}
+
+/// Returns the isolated home directory path for shard `shard_idx` out of `shard_count`.
+fn shard_home_path(root: &Path, shard_idx: usize, shard_count: usize) -> PathBuf {
+    if shard_count <= 1 {
+        root.join("home")
+    } else {
+        root.join(format!("home-shard-{shard_idx}"))
+    }
+}
+
+/// Resolves the shared read-only toolchain shelf for this corpus run.
+///
+/// If the host toolchain already resides in `tmpfs` (e.g. `/tmp/w17-live/toolchain`), returns it
+/// directly with zero copy overhead. Otherwise copies it once into `<root>/toolchain` preserving
+/// safe relative symlinks (such as `clang/bin/clang -> clang-23` and `ld.lld -> lld`) so all
+/// worker shards share one read-only `tmpfs` shelf.
+fn prepare_shared_toolchain_source(
     blaze_bin: &str,
     host: &HostEnv,
-    isolated_home: &Path,
-) -> Result<(), String> {
-    let blaze_home = isolated_home.join(blaze_paths::ROOT);
-    let dst_toolchain = blaze_home.join(blaze_paths::home::names::TOOLCHAIN);
-    std::fs::create_dir_all(&blaze_home)
-        .map_err(|e| format!("failed to create {}: {e}", blaze_home.display()))?;
-
-    // Check sibling `../toolchain` beside the explicit `--blaze` binary first.
+    root: &Path,
+) -> Result<PathBuf, String> {
     let mut candidates = Vec::new();
     let bin_path = Path::new(blaze_bin);
     if bin_path.is_file()
@@ -979,47 +1105,50 @@ fn seed_tmpfs_blaze_home(
             .join(blaze_paths::home::names::TOOLCHAIN),
     );
 
-    let mut seeded = false;
     for src in candidates {
-        if src.is_dir() {
-            // Skip copying gigantic `clang` subdirs unless already small; copy all manifest & pack files.
-            std::fs::create_dir_all(&dst_toolchain)
-                .map_err(|e| format!("failed to create {}: {e}", dst_toolchain.display()))?;
-            let entries = std::fs::read_dir(&src)
-                .map_err(|e| format!("failed to read {}: {e}", src.display()))?;
-            for entry in entries {
-                let entry =
-                    entry.map_err(|e| format!("dir entry error in {}: {e}", src.display()))?;
-                let sp = entry.path();
-                let name = entry.file_name();
-                let dp = dst_toolchain.join(&name);
-                let meta = std::fs::symlink_metadata(&sp)
-                    .map_err(|e| format!("stat failed on {}: {e}", sp.display()))?;
-                if meta.file_type().is_symlink() {
-                    continue;
-                }
-                if meta.is_file() {
-                    if !dp.exists() {
-                        std::fs::copy(&sp, &dp).map_err(|e| {
-                            format!("failed to copy {} -> {}: {e}", sp.display(), dp.display())
-                        })?;
-                    }
-                } else if meta.is_dir() && name == "clang" {
-                    // Copy clang shelf only if present and not yet copied.
-                    if !dp.exists() {
-                        copy_tree_no_symlinks(&sp, &dp, 0)?;
-                    }
-                }
-            }
-            seeded = true;
-            break;
+        if !src.is_dir() {
+            continue;
         }
+        let real_src = std::fs::canonicalize(&src).unwrap_or(src);
+        if cfg!(unix) && is_tmpfs_path(&real_src) {
+            return Ok(real_src);
+        }
+        let shared_tc = root.join(blaze_paths::home::names::TOOLCHAIN);
+        if !shared_tc.is_dir() {
+            copy_tree_safe_symlinks(&real_src, &shared_tc)?;
+        }
+        return Ok(shared_tc);
     }
-    if !seeded {
-        return Err(format!(
-            "no toolchain shelf found beside `{blaze_bin}` or at {}",
-            host.user_home.join(blaze_paths::home::TOOLCHAIN).display()
-        ));
+
+    Err(format!(
+        "no toolchain shelf found beside `{blaze_bin}` or at {}",
+        host.user_home.join(blaze_paths::home::TOOLCHAIN).display()
+    ))
+}
+
+/// Seeds `<isolated_home>/.blaze/toolchain` by symlinking directly to `toolchain_source` on Unix
+/// (zero copy overhead per shard; all relative `clang/` symlinks stay intact), or copying safely
+/// on non-Unix platforms.
+fn seed_tmpfs_blaze_home(toolchain_source: &Path, isolated_home: &Path) -> Result<(), String> {
+    let blaze_home = isolated_home.join(blaze_paths::ROOT);
+    let dst_toolchain = blaze_home.join(blaze_paths::home::names::TOOLCHAIN);
+    std::fs::create_dir_all(&blaze_home)
+        .map_err(|e| format!("failed to create {}: {e}", blaze_home.display()))?;
+
+    if std::fs::symlink_metadata(&dst_toolchain).is_ok() {
+        return Ok(());
+    }
+
+    if cfg!(unix) {
+        create_symlink(toolchain_source, &dst_toolchain).map_err(|e| {
+            format!(
+                "failed to symlink toolchain {} -> {}: {e}",
+                dst_toolchain.display(),
+                toolchain_source.display()
+            )
+        })?;
+    } else {
+        copy_tree_safe_symlinks(toolchain_source, &dst_toolchain)?;
     }
     Ok(())
 }
@@ -1559,6 +1688,24 @@ fn is_generic_summary_error(line: &str) -> bool {
         || (t.contains("errors: blaze ") && !t.starts_with("error["))
 }
 
+/// Non-fatal advisory warnings emitted by Blaze (such as code-db merkle indexing warnings) that
+/// must never mask a crate's actual compile/refusal error.
+fn is_non_fatal_warning_line(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("blaze: could not index disk read")
+        || t.contains("blaze-code-db merkle error:")
+        || t.starts_with("warning:")
+        || t.starts_with("warning[")
+}
+
+/// High-signal Blaze compiler diagnostic lines that do not start with `error[`/`error:`.
+fn is_blaze_failure_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    (line.starts_with("note:") && lower.contains("refused"))
+        || line.contains("Head could not be frozen")
+        || line.contains("MacroModule")
+}
+
 /// Extracts the highest-signal single error line from combined `stderr` + `stdout`.
 fn extract_first_error(combined: &str) -> String {
     let clean = strip_ansi(combined);
@@ -1567,12 +1714,17 @@ fn extract_first_error(combined: &str) -> String {
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
+    let signal_lines: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| !is_non_fatal_warning_line(l))
+        .collect();
 
     // Priority 1: panics, ICEs, fatal aborts.
-    for (idx, line) in lines.iter().enumerate() {
+    for (idx, line) in signal_lines.iter().enumerate() {
         if is_panic_or_crash_line(line) {
             if line.contains("panicked at")
-                && let Some(next) = lines.get(idx + 1)
+                && let Some(next) = signal_lines.get(idx + 1)
                 && !next.starts_with("note:")
                 && !next.starts_with("stack backtrace:")
             {
@@ -1587,7 +1739,7 @@ fn extract_first_error(combined: &str) -> String {
 
     // Priority 2: specific `error[E...]:` or `error:` lines (excluding generic summary footers).
     let mut fallback_error: Option<&str> = None;
-    for line in &lines {
+    for line in &signal_lines {
         if line.starts_with("error[") || line.starts_with("error:") {
             if !is_generic_summary_error(line) {
                 return truncate_chars(&collapse_whitespace(line), MAX_FIRST_ERROR_CHARS);
@@ -1598,8 +1750,16 @@ fn extract_first_error(combined: &str) -> String {
         }
     }
 
-    // Priority 3: Blaze-specific refusals / failures / failed lines.
-    for line in &lines {
+    // Priority 3: high-signal Blaze compiler refusals & front-end diagnostics
+    // (`note: ... refused`, `Head could not be frozen`, `MacroModule`).
+    for line in &signal_lines {
+        if is_blaze_failure_line(line) {
+            return truncate_chars(&collapse_whitespace(line), MAX_FIRST_ERROR_CHARS);
+        }
+    }
+
+    // Priority 4: broader failure lines.
+    for line in &signal_lines {
         let lower = line.to_ascii_lowercase();
         if lower.contains("unsupported")
             || lower.contains("not implemented")
@@ -1618,13 +1778,14 @@ fn extract_first_error(combined: &str) -> String {
     }
 
     // Fallback: skip the `blaze <ver>` banner line if present.
-    for line in &lines {
+    for line in &signal_lines {
         if !line.starts_with("blaze ") {
             return truncate_chars(&collapse_whitespace(line), MAX_FIRST_ERROR_CHARS);
         }
     }
-    lines
+    signal_lines
         .first()
+        .or_else(|| lines.first())
         .map(|l| truncate_chars(&collapse_whitespace(l), MAX_FIRST_ERROR_CHARS))
         .unwrap_or_default()
 }
@@ -3415,12 +3576,13 @@ struct RunnerState {
     halted_reason: Option<String>,
 }
 
-/// Checks current tmpfs usage; if above `max_tmpfs_bytes`, runs `blaze gc` once and halts if still over budget.
+/// Checks current tmpfs usage; if above `max_tmpfs_bytes`, runs `blaze gc` once across all store
+/// shards and halts if still over budget.
 fn check_tmpfs_budget(
     state: &Mutex<RunnerState>,
     halted: &AtomicBool,
     blaze_bin: &str,
-    env: &[(&str, OsString)],
+    shard_envs: &[Vec<(&str, OsString)>],
     logs_dir: &Path,
     force: bool,
 ) {
@@ -3441,14 +3603,25 @@ fn check_tmpfs_budget(
     }
 
     write_stderr(&format!(
-        "{SCRIPT}: tmpfs usage {} reached limit {}; running `blaze gc`...\n",
+        "{SCRIPT}: tmpfs usage {} reached limit {}; running `blaze gc` across {} shard(s)...\n",
         format_mib_gib(used),
-        format_mib_gib(guard.max_tmpfs_bytes)
+        format_mib_gib(guard.max_tmpfs_bytes),
+        shard_envs.len()
     ));
     let argv = vec![blaze_bin.to_owned(), "gc".to_owned()];
-    let gc_log = logs_dir.join("gc");
-    if let Err(err) = child::run_logged(&argv, &guard.root, env, &gc_log, GC_TIMEOUT) {
-        write_stderr(&format!("{SCRIPT}: warning: `blaze gc` failed: {err}\n"));
+    for (shard_idx, env) in shard_envs.iter().enumerate() {
+        let gc_log = logs_dir.join(format!("gc-shard-{shard_idx}"));
+        if let Err(err) = child::run_logged(&argv, &guard.root, env, &gc_log, GC_TIMEOUT) {
+            write_stderr(&format!(
+                "{SCRIPT}: warning: `blaze gc` (shard {shard_idx}) failed: {err}\n"
+            ));
+        }
+        for ext in ["out", "err"] {
+            let p = gc_log.with_extension(ext);
+            if p.exists() && std::fs::remove_file(&p).is_err() {
+                // Best-effort log cleanup.
+            }
+        }
     }
     guard.gc_runs += 1;
 
@@ -3684,6 +3857,7 @@ struct ReportMeta {
     mode: Mode,
     jobs: usize,
     blaze_workers: usize,
+    store_shards: usize,
     timeout_secs: u64,
     total_target: usize,
     resumed_count: usize,
@@ -3735,12 +3909,13 @@ fn render_pareto_report(results: &[CrateResult], meta: &ReportMeta) -> String {
     push_line(
         &mut out,
         format_args!(
-            "- **Host:** `{}-{}` ({} logical cores) · **Jobs:** {} × `--workers {}` · **Timeout:** {}s",
+            "- **Host:** `{}-{}` ({} logical cores) · **Jobs:** {} × `--workers {}` · **Store Shards:** {} · **Timeout:** {}s",
             std::env::consts::OS,
             std::env::consts::ARCH,
             host_cores(),
             meta.jobs,
             meta.blaze_workers,
+            meta.store_shards,
             meta.timeout_secs
         ),
     );
@@ -3873,6 +4048,64 @@ fn query_blaze_version(blaze_bin: &str) -> String {
     }
 }
 
+fn warm_one_shard(
+    blaze_bin: &str,
+    warm_workers: usize,
+    work_root: &Path,
+    logs_dir: &Path,
+    shard_idx: usize,
+    child_env: &[(&str, OsString)],
+) -> Result<u64, String> {
+    let warm_log = logs_dir.join(format!("warm-toolchain-shard-{shard_idx}"));
+    let warm_dir = work_root.join(format!("_warmup-shard-{shard_idx}"));
+    let warm_src = warm_dir.join("src");
+    let setup_ok = std::fs::create_dir_all(&warm_src).is_ok()
+        && std::fs::write(
+            warm_dir.join("Cargo.toml"),
+            "[package]\nname = \"blaze-corpus-warmup\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+        )
+        .is_ok()
+        && std::fs::write(warm_dir.join("build.rs"), "fn main() {}\n").is_ok()
+        && std::fs::write(warm_src.join("lib.rs"), "pub fn _warm() -> usize { 0 }\n").is_ok();
+    let result = if setup_ok {
+        let warm_argv = vec![
+            blaze_bin.to_owned(),
+            "check".to_owned(),
+            "--workers".to_owned(),
+            warm_workers.to_string(),
+        ];
+        match child::run_logged(&warm_argv, &warm_dir, child_env, &warm_log, WARM_TIMEOUT) {
+            Ok(Ended::Exited(m)) if m.status == 0 => Ok(m.wall_ns),
+            Ok(other) => {
+                let err_tail =
+                    read_text_lossy(&warm_log.with_extension("err")).unwrap_or_default();
+                Err(format!(
+                    "ended with {other:?} ({})",
+                    extract_first_error(&err_tail)
+                ))
+            }
+            Err(e) => Err(format!("failed to run: {e}")),
+        }
+    } else {
+        Err(format!("failed to prepare warmup dir {}", warm_dir.display()))
+    };
+    if warm_dir.exists()
+        && let Err(e) = remove_tree_writable(&warm_dir)
+    {
+        write_stderr(&format!(
+            "{SCRIPT}: warning: failed to remove {}: {e}\n",
+            warm_dir.display()
+        ));
+    }
+    for ext in ["out", "err"] {
+        let p = warm_log.with_extension(ext);
+        if p.exists() && std::fs::remove_file(&p).is_err() {
+            // Best-effort log cleanup.
+        }
+    }
+    result
+}
+
 fn run_corpus(args: &Args) {
     let root = match validate_tmpfs_root(&args.root) {
         Ok(p) => p,
@@ -3887,21 +4120,21 @@ fn run_corpus(args: &Args) {
         Err(e) => fail(SCRIPT, &e),
     };
 
-    let isolated_home = root.join("home");
     let cargo_home = root.join("cargo-home");
     let work_root = root.join("work");
     let logs_dir = root.join("logs");
     let sparse_index_dir = root.join("sparse-index");
-    for dir in [&root, &isolated_home, &cargo_home, &work_root, &logs_dir, &sparse_index_dir] {
+    for dir in [&root, &cargo_home, &work_root, &logs_dir, &sparse_index_dir] {
         if let Err(e) = std::fs::create_dir_all(dir) {
             fail(SCRIPT, &format!("failed to create {}: {e}", dir.display()));
         }
     }
     let sparse_index = SparseIndexCache::new(sparse_index_dir, args.offline);
 
-    if let Err(e) = seed_tmpfs_blaze_home(&args.blaze, &host, &isolated_home) {
-        fail(SCRIPT, &e);
-    }
+    let toolchain_source = match prepare_shared_toolchain_source(&args.blaze, &host, &root) {
+        Ok(p) => p,
+        Err(e) => fail(SCRIPT, &e),
+    };
 
     let specs = match args.source {
         Source::Harness => load_harness_crates(&args.harness_path, args.effective_limit()),
@@ -3940,11 +4173,28 @@ fn run_corpus(args: &Args) {
         }
     }
 
+    let worker_count = args.jobs.clamp(1, pending.len().max(1));
+    let shard_count = if pending.is_empty() {
+        1
+    } else {
+        args.store_shards.min(worker_count).max(1)
+    };
+    let mut shard_envs: Vec<Vec<(&'static str, OsString)>> = Vec::with_capacity(shard_count);
+    for shard_idx in 0..shard_count {
+        let shard_home = shard_home_path(&root, shard_idx, shard_count);
+        if let Err(e) = std::fs::create_dir_all(&shard_home) {
+            fail(SCRIPT, &format!("failed to create {}: {e}", shard_home.display()));
+        }
+        if let Err(e) = seed_tmpfs_blaze_home(&toolchain_source, &shard_home) {
+            fail(SCRIPT, &e);
+        }
+        shard_envs.push(host.child_env(&shard_home, &cargo_home));
+    }
+
     let blaze_version = query_blaze_version(&args.blaze);
-    let child_env = host.child_env(&isolated_home, &cargo_home);
 
     write_stderr(&format!(
-        "{SCRIPT}: {blaze_version} · source={} kind={} mode={} · {} total ({} resumed, {} pending) · jobs={}×workers={} · root={}\n",
+        "{SCRIPT}: {blaze_version} · source={} kind={} mode={} · {} total ({} resumed, {} pending) · jobs={}×workers={} · shards={} · root={}\n",
         args.source.as_str(),
         args.kind.as_str(),
         args.mode.as_str(),
@@ -3953,76 +4203,84 @@ fn run_corpus(args: &Args) {
         pending.len(),
         args.jobs,
         args.blaze_workers,
+        shard_count,
         root.display()
     ));
 
     let run_started = Instant::now();
 
-    // Warm stdlib/toolchain records AND native build-script sysroot once sequentially before
+    // Warm stdlib/toolchain records AND native build-script sysroot once per shard before
     // fanning out N workers by checking a tiny 3-line probe crate with a 1-line `build.rs`.
-    // This populates both `core`/`alloc`/`std` Names+Heads and `native-sysroot-v1` once so
+    // This populates both `core`/`alloc`/`std` Names+Heads and `native-sysroot-v1` so
     // concurrent crates (including those with `build.rs` like syn/getrandom/libc/serde) never
     // race cold-compiling stdlib or native sysroots under per-crate timeouts.
     if args.warm_toolchain && !pending.is_empty() {
-        let warm_workers = args
+        let total_warm_budget = args
             .jobs
             .saturating_mul(args.blaze_workers)
             .clamp(8, host_cores().min(32));
-        let warm_log = logs_dir.join("warm-toolchain");
-        let warm_dir = work_root.join("_warmup");
-        let warm_src = warm_dir.join("src");
-        let setup_ok = std::fs::create_dir_all(&warm_src).is_ok()
-            && std::fs::write(
-                warm_dir.join("Cargo.toml"),
-                "[package]\nname = \"blaze-corpus-warmup\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
-            )
-            .is_ok()
-            && std::fs::write(warm_dir.join("build.rs"), "fn main() {}\n").is_ok()
-            && std::fs::write(warm_src.join("lib.rs"), "pub fn _warm() -> usize { 0 }\n").is_ok();
-        if setup_ok {
-            let warm_argv = vec![
-                args.blaze.clone(),
-                "check".to_owned(),
-                "--workers".to_owned(),
-                warm_workers.to_string(),
-            ];
-            write_stderr(&format!(
-                "{SCRIPT}: warming stdlib + build-script sysroot once in tmpfs (--workers {warm_workers})...\n"
-            ));
-            match child::run_logged(&warm_argv, &warm_dir, &child_env, &warm_log, WARM_TIMEOUT) {
-                Ok(Ended::Exited(m)) if m.status == 0 => {
-                    write_stderr(&format!(
-                        "{SCRIPT}: warmup ok in {}.{:01}s\n",
-                        m.wall_ns / 1_000_000_000,
-                        (m.wall_ns % 1_000_000_000) / 100_000_000
-                    ));
-                }
-                Ok(other) => {
-                    let err_tail = read_text_lossy(&warm_log.with_extension("err")).unwrap_or_default();
-                    write_stderr(&format!(
-                        "{SCRIPT}: warning: warmup ended with {other:?} ({})\n",
-                        extract_first_error(&err_tail)
-                    ));
-                }
-                Err(e) => {
-                    write_stderr(&format!(
-                        "{SCRIPT}: warning: warmup failed to run: {e}\n"
-                    ));
+        let warm_workers = (total_warm_budget / shard_count).max(2);
+        write_stderr(&format!(
+            "{SCRIPT}: warming stdlib + build-script sysroot across {shard_count} shard(s) in tmpfs (--workers {warm_workers} each)...\n"
+        ));
+        if shard_count == 1 {
+            if let Some(env0) = shard_envs.first() {
+                match warm_one_shard(&args.blaze, warm_workers, &work_root, &logs_dir, 0, env0) {
+                    Ok(wall_ns) => {
+                        write_stderr(&format!(
+                            "{SCRIPT}: warmup ok in {}.{:01}s\n",
+                            wall_ns / 1_000_000_000,
+                            (wall_ns % 1_000_000_000) / 100_000_000
+                        ));
+                    }
+                    Err(msg) => {
+                        write_stderr(&format!("{SCRIPT}: warning: warmup {msg}\n"));
+                    }
                 }
             }
-        }
-        if warm_dir.exists()
-            && let Err(e) = remove_tree_writable(&warm_dir)
-        {
-            write_stderr(&format!(
-                "{SCRIPT}: warning: failed to remove {}: {e}\n",
-                warm_dir.display()
-            ));
-        }
-        for ext in ["out", "err"] {
-            let p = warm_log.with_extension(ext);
-            if p.exists() && std::fs::remove_file(&p).is_err() {
-                // Best-effort log cleanup.
+        } else {
+            let warm_msgs: Mutex<Vec<String>> = Mutex::new(Vec::with_capacity(shard_count));
+            std::thread::scope(|scope| {
+                for (shard_idx, shard_env) in shard_envs.iter().enumerate() {
+                    let blaze_ref = args.blaze.as_str();
+                    let work_root_ref = &work_root;
+                    let logs_dir_ref = &logs_dir;
+                    let warm_msgs_ref = &warm_msgs;
+                    let spawn_res = std::thread::Builder::new()
+                        .name(format!("corpus-warm-{shard_idx}"))
+                        .spawn_scoped(scope, move || {
+                            let msg = match warm_one_shard(
+                                blaze_ref,
+                                warm_workers,
+                                work_root_ref,
+                                logs_dir_ref,
+                                shard_idx,
+                                shard_env,
+                            ) {
+                                Ok(wall_ns) => format!(
+                                    "{SCRIPT}: warmup shard {shard_idx} ok in {}.{:01}s\n",
+                                    wall_ns / 1_000_000_000,
+                                    (wall_ns % 1_000_000_000) / 100_000_000
+                                ),
+                                Err(err) => {
+                                    format!("{SCRIPT}: warning: warmup shard {shard_idx} {err}\n")
+                                }
+                            };
+                            let mut guard = warm_msgs_ref
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.push(msg);
+                        });
+                    if let Err(e) = spawn_res {
+                        fail(SCRIPT, &format!("failed to spawn warmup shard {shard_idx}: {e}"));
+                    }
+                }
+            });
+            let msgs = warm_msgs
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for msg in msgs {
+                write_stderr(&msg);
             }
         }
     }
@@ -4047,7 +4305,6 @@ fn run_corpus(args: &Args) {
     let progress_buf: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let active_workers = AtomicUsize::new(0);
 
-    let worker_count = args.jobs.clamp(1, pending.len().max(1));
     if !pending.is_empty() {
         std::thread::scope(|scope| {
             for worker_id in 0..worker_count {
@@ -4055,7 +4312,10 @@ fn run_corpus(args: &Args) {
                 let pending_ref = &pending;
                 let work_root_ref = &work_root;
                 let logs_dir_ref = &logs_dir;
-                let child_env_ref = &child_env;
+                let shard_envs_ref = shard_envs.as_slice();
+                let worker_env_ref = shard_envs_ref
+                    .get(worker_id % shard_envs_ref.len())
+                    .map_or(&[][..], Vec::as_slice);
                 let sparse_index_ref = &sparse_index;
                 let state_ref = &state;
                 let halted_ref = &halted;
@@ -4080,7 +4340,7 @@ fn run_corpus(args: &Args) {
                                 args,
                                 work_root_ref,
                                 logs_dir_ref,
-                                child_env_ref,
+                                worker_env_ref,
                                 sparse_index_ref,
                             );
                             let (done_n, summary_line) = {
@@ -4120,7 +4380,7 @@ fn run_corpus(args: &Args) {
                                 state_ref,
                                 halted_ref,
                                 &args.blaze,
-                                child_env_ref,
+                                shard_envs_ref,
                                 logs_dir_ref,
                                 false,
                             );
@@ -4197,7 +4457,7 @@ fn run_corpus(args: &Args) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     // Final exact tmpfs peak measurement.
-    check_tmpfs_budget(&state, &halted, &args.blaze, &child_env, &logs_dir, true);
+    check_tmpfs_budget(&state, &halted, &args.blaze, &shard_envs, &logs_dir, true);
 
     let (peak_tmpfs_bytes, gc_runs, halted_reason) = {
         let guard = state
@@ -4224,6 +4484,7 @@ fn run_corpus(args: &Args) {
         mode: args.mode,
         jobs: args.jobs,
         blaze_workers: args.blaze_workers,
+        store_shards: shard_count,
         timeout_secs: args.timeout_secs,
         total_target,
         resumed_count: resumed_results.len(),
@@ -4571,6 +4832,7 @@ mod tests {
             mode: Mode::Wrapper,
             jobs: 8,
             blaze_workers: 2,
+            store_shards: 1,
             timeout_secs: 60,
             total_target: 2,
             resumed_count: 0,
@@ -4842,5 +5104,161 @@ fn bare_unit_test() {}
             format_progress_summary(250, 1000, &counts_with_crash, 512 * MIB_BYTES),
             "[250/1000] ok=198 err=34 timeout=18 crash=2 skip=1 tmpfs=512.0MiB"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_safe_symlinks_preserves_clang_relative_symlinks_and_refuses_escapes() {
+        let tmp = TempDir::new("blaze-corpus-unit-clang-sym-").expect("tempdir");
+        let src_tc = tmp.path().join("src-toolchain");
+        let clang_bin = src_tc.join("clang/abc123/bin");
+        let clang_lib = src_tc.join("clang/abc123/lib");
+        std::fs::create_dir_all(&clang_bin).expect("mkdir clang bin");
+        std::fs::create_dir_all(&clang_lib).expect("mkdir clang lib");
+        std::fs::write(clang_bin.join("clang-23"), b"fake-clang-23").expect("write clang-23");
+        std::fs::write(clang_bin.join("lld"), b"fake-lld").expect("write lld");
+        std::fs::write(clang_lib.join("libclang.so.23.1.4"), b"fake-libclang")
+            .expect("write libclang");
+
+        create_symlink(Path::new("clang-23"), &clang_bin.join("clang")).expect("link clang");
+        create_symlink(Path::new("clang"), &clang_bin.join("clang++")).expect("link clang++");
+        create_symlink(Path::new("lld"), &clang_bin.join("ld.lld")).expect("link ld.lld");
+        create_symlink(
+            Path::new("libclang.so.23.1.4"),
+            &clang_lib.join("libclang.so.23.1"),
+        )
+        .expect("link libclang.so.23.1");
+        create_symlink(
+            Path::new("libclang.so.23.1"),
+            &clang_lib.join("libclang.so"),
+        )
+        .expect("link libclang.so");
+        create_symlink(Path::new("../bin/clang-23"), &clang_lib.join("parent-ok"))
+            .expect("link parent-ok");
+
+        let dst_tc = tmp.path().join("dst-toolchain");
+        copy_tree_safe_symlinks(&src_tc, &dst_tc).expect("copy safe symlinks");
+
+        let dst_clang = dst_tc.join("clang/abc123/bin/clang");
+        let dst_clangxx = dst_tc.join("clang/abc123/bin/clang++");
+        let dst_lld = dst_tc.join("clang/abc123/bin/ld.lld");
+        let dst_lib = dst_tc.join("clang/abc123/lib/libclang.so");
+        let dst_parent_ok = dst_tc.join("clang/abc123/lib/parent-ok");
+        assert!(std::fs::symlink_metadata(&dst_clang).expect("stat clang").file_type().is_symlink());
+        assert_eq!(std::fs::read_link(&dst_clang).expect("read_link clang"), Path::new("clang-23"));
+        assert_eq!(std::fs::read_link(&dst_clangxx).expect("read_link clang++"), Path::new("clang"));
+        assert_eq!(std::fs::read_link(&dst_lld).expect("read_link ld.lld"), Path::new("lld"));
+        assert_eq!(
+            std::fs::read_link(&dst_lib).expect("read_link libclang.so"),
+            Path::new("libclang.so.23.1")
+        );
+        assert_eq!(std::fs::read(&dst_clangxx).expect("follow clang++"), b"fake-clang-23");
+        assert_eq!(std::fs::read(&dst_lld).expect("follow ld.lld"), b"fake-lld");
+        assert_eq!(std::fs::read(&dst_lib).expect("follow libclang.so"), b"fake-libclang");
+        assert_eq!(std::fs::read(&dst_parent_ok).expect("follow parent-ok"), b"fake-clang-23");
+
+        // Seeding a shard home symlinks `toolchain/` directly with zero copy overhead.
+        let shard0 = shard_home_path(tmp.path(), 0, 2);
+        let shard1 = shard_home_path(tmp.path(), 1, 2);
+        seed_tmpfs_blaze_home(&dst_tc, &shard0).expect("seed shard 0");
+        seed_tmpfs_blaze_home(&dst_tc, &shard1).expect("seed shard 1");
+        let s0_tc = shard0.join(blaze_paths::home::TOOLCHAIN);
+        let s1_tc = shard1.join(blaze_paths::home::TOOLCHAIN);
+        assert!(std::fs::symlink_metadata(&s0_tc).expect("stat s0 tc").file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&s1_tc).expect("stat s1 tc").file_type().is_symlink());
+        assert_eq!(
+            std::fs::read(s0_tc.join("clang/abc123/bin/clang")).expect("read via shard0"),
+            b"fake-clang-23"
+        );
+        assert_eq!(
+            std::fs::read(s1_tc.join("clang/abc123/bin/ld.lld")).expect("read via shard1"),
+            b"fake-lld"
+        );
+
+        // Escaping relative symlink MUST be refused.
+        let esc_src = tmp.path().join("esc-src");
+        std::fs::create_dir_all(esc_src.join("clang/bin")).expect("mkdir esc");
+        create_symlink(
+            Path::new("../../../etc/passwd"),
+            &esc_src.join("clang/bin/escape"),
+        )
+        .expect("create escaping link");
+        let esc_err = copy_tree_safe_symlinks(&esc_src, &tmp.path().join("esc-dst"))
+            .expect_err("escaping symlink must be refused");
+        assert!(esc_err.contains("escaping symlink"), "unexpected err: {esc_err}");
+
+        // Absolute symlink MUST be refused.
+        let abs_src = tmp.path().join("abs-src");
+        std::fs::create_dir_all(abs_src.join("clang/bin")).expect("mkdir abs");
+        create_symlink(Path::new("/etc/passwd"), &abs_src.join("clang/bin/abs"))
+            .expect("create absolute link");
+        let abs_err = copy_tree_safe_symlinks(&abs_src, &tmp.path().join("abs-dst"))
+            .expect_err("absolute symlink must be refused");
+        assert!(abs_err.contains("absolute symlink"), "unexpected err: {abs_err}");
+    }
+
+    #[test]
+    fn extract_first_error_ignores_merkle_index_warnings_and_prefers_real_errors() {
+        let merkle_warn = "blaze: could not index disk read src/lib.rs: blaze-code-db merkle error: duplicate ItemKey 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef in module tree";
+
+        // 1. Real `error[E...]` wins over leading merkle warning.
+        let with_e_code = format!(
+            "blaze 0.2-dev (src-abc, nightly)\n{merkle_warn}\nerror[E0433]: failed to resolve: use of undeclared crate `mio`\n"
+        );
+        let first1 = extract_first_error(&with_e_code);
+        assert!(first1.starts_with("error[E0433]:"), "got: {first1}");
+        assert!(!first1.contains("merkle error"), "got: {first1}");
+
+        // 2. `note: ... refused` wins over leading merkle warning and generic summary.
+        let with_refused = format!(
+            "{merkle_warn}\nnote: `src/lib.rs`: body `foo`: refused: unsupported inline asm\nerror: check failed\n"
+        );
+        let first2 = extract_first_error(&with_refused);
+        assert!(first2.contains("refused: unsupported inline asm"), "got: {first2}");
+        let sig2 = normalize_signature(Status::CompileErr, 1, &first2, 60);
+        assert_eq!(sig2, "refused: unsupported inline asm");
+
+        // 3. `Head could not be frozen` wins over merkle warning.
+        let with_head = format!(
+            "{merkle_warn}\nHead could not be frozen for crate `serde_derive`\n"
+        );
+        let first3 = extract_first_error(&with_head);
+        assert!(first3.contains("Head could not be frozen"), "got: {first3}");
+        assert!(!first3.contains("merkle error"), "got: {first3}");
+
+        // 4. `MacroModule` failure wins over merkle warning.
+        let with_macro = format!(
+            "{merkle_warn}\nMacroModule expansion refused for `syn::derive`\n"
+        );
+        let first4 = extract_first_error(&with_macro);
+        assert!(first4.contains("MacroModule"), "got: {first4}");
+        assert!(!first4.contains("merkle error"), "got: {first4}");
+    }
+
+    #[test]
+    fn store_shards_cli_json_and_home_paths() {
+        let cli = parse_cli_flags(&[
+            "--jobs".to_owned(),
+            "8".to_owned(),
+            "--store-shards".to_owned(),
+            "4".to_owned(),
+        ])
+        .expect("parse --store-shards 4");
+        assert_eq!(cli.store_shards, 4);
+        assert!(parse_cli_flags(&["--store-shards".to_owned(), "0".to_owned()]).is_err());
+        assert!(parse_cli_flags(&["--store-shards".to_owned(), "65".to_owned()]).is_err());
+
+        let jval = json::parse(r#"{"store_shards": 4, "jobs": 8}"#).expect("json");
+        let parsed = input::of::<Args>(&jval, "").expect("parse json store_shards");
+        assert_eq!(parsed.store_shards, 4);
+
+        #[expect(
+            blaze::tmp_path,
+            reason = "unit test verifies shard home path naming under /tmp"
+        )]
+        let root = Path::new("/tmp/blaze-corpus-shard-unit");
+        assert_eq!(shard_home_path(root, 0, 1), root.join("home"));
+        assert_eq!(shard_home_path(root, 0, 4), root.join("home-shard-0"));
+        assert_eq!(shard_home_path(root, 3, 4), root.join("home-shard-3"));
     }
 }

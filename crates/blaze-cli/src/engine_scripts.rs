@@ -890,6 +890,14 @@ pub(crate) fn classify_dep_probe_tags<'f>(
     planned
 }
 
+/// Whether an unscoped workspace has any proc-macro `MacroModule` task to classify for
+/// dependency build-script probes: standalone proc-macro crates (e.g. `thiserror-impl`,
+/// `serde_derive`) appear in `list.macros()` (`UnitKind::ProcMacro` in the unit graph) even when
+/// no target-side crate row has `list.proc_macro(at) == true` (matching `engine_check.rs`).
+pub(crate) fn has_unscoped_proc_macros(list: &blaze_world::crate_list::CrateList<'_>) -> bool {
+    list.macros().next().is_some() || (0..list.len()).any(|at| list.proc_macro(at))
+}
+
 /// Computes deterministic dependency-probe tables for every proc-macro and build-script unit in
 /// `scoped` (or the whole workspace when `scoped` is `None`) whose host-unit closure executes
 /// dependency build scripts (shared between both `ready_preflight` and phase setup in
@@ -918,10 +926,7 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
     let scoped_sets = scoped.map(|s| scoped_module_sets(world, s, frame));
     let has_proc_macros = match &scoped_sets {
         Some(sets) => !sets.macro_modules.is_empty(),
-        None => {
-            let list = world.list();
-            (0..list.len()).any(|at| list.proc_macro(at))
-        }
+        None => has_unscoped_proc_macros(world.list()),
     };
     let has_scripts = world.script_module_subjects().any(|s| {
         scoped_sets.as_ref().is_none_or(|sets| sets.script_modules.binary_search(&s).is_ok())
@@ -2957,5 +2962,48 @@ mod readiness_tests {
                 "stage {stage:?} stalled with {pending} pending task(s) and no runnable producer. First stuck task {task:?}"
             ));
         }
+    }
+
+    #[test]
+    fn standalone_proc_macro_in_list_macros_enables_dep_probe_planning() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let standalone_subject = crate::macros::subject_of("thiserror-impl", "2.0.21");
+        let encode_empty_with_macros = |macros: &[[u8; 32]]| -> blaze_own::AVec<'_, u8> {
+            let mut out = blaze_own::AVec::new_in(alloc);
+            out.extend_from_slice(b"BZCL");
+            out.extend_from_slice(&blaze_world::crate_list::VERSION.to_le_bytes());
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(&0u32.to_le_bytes()); // n (crate rows)
+            out.extend_from_slice(&0u32.to_le_bytes()); // d (deps)
+            out.extend_from_slice(&0u32.to_le_bytes()); // h (string heap)
+            for _ in 0..5 {
+                out.extend_from_slice(&blaze_world::crate_list::NONE.to_le_bytes());
+            }
+            for _ in 0..5 {
+                out.extend_from_slice(&0u32.to_le_bytes()); // t, c, m, u, q
+            }
+            let p = u32::try_from(macros.len()).expect("macro count fits u32");
+            out.extend_from_slice(&p.to_le_bytes()); // p (macros)
+            for subject in macros {
+                out.extend_from_slice(subject);
+            }
+            out
+        };
+
+        let bytes_with = encode_empty_with_macros(&[standalone_subject.0]);
+        let list_with = blaze_world::crate_list::CrateList::open(&bytes_with).expect("open list_with");
+        bstd::test::assert_eq!(list_with.len(), 0, "standalone proc-macro has no target row in CrateList");
+        assert!(
+            has_unscoped_proc_macros(&list_with),
+            "standalone proc-macro in list.macros() must trigger dep-probe planning"
+        );
+
+        let bytes_empty = encode_empty_with_macros(&[]);
+        let list_empty = blaze_world::crate_list::CrateList::open(&bytes_empty).expect("open list_empty");
+        assert!(
+            !has_unscoped_proc_macros(&list_empty),
+            "workspace with no proc-macros must skip dep-probe planning"
+        );
     }
 }

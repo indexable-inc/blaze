@@ -1642,10 +1642,17 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
     // so another doctest command cannot remove a fixture that a nested command is still using.
     let mut lock = None;
 
-    // Check if root Cargo.lock exists so we can copy it into each ephemeral doctest crate.
+    // Check if the active workspace's Cargo.lock exists so we can copy it into each ephemeral doctest crate.
+    let active_lock = match located.manifest.or(flags.manifest_path) {
+        Some(mp) => {
+            let start_dir = crate::units::manifest_start_dir(mp, frame)?;
+            crate::units::lock_path_for(start_dir, frame)
+        }
+        None => "Cargo.lock",
+    };
     let root_lock_bytes: Option<std::vec::Vec<u8>> = {
         let mut buf = bstd::mem::Bytes::new_in(frame, "doctest lockfile");
-        match root.read_all(cx, &Path::new("Cargo.lock")?, &mut buf) {
+        match root.read_all(cx, &Path::new(active_lock)?, &mut buf) {
             Ok(_) => Some(buf.as_slice().to_vec()),
             Err(_) => None,
         }
