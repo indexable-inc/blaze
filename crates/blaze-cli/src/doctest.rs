@@ -1552,9 +1552,10 @@ pub(crate) fn run_doctests_for_checkout(
     flags: &Flags<'_>,
     selected_packages: &[&str],
     doc_only: bool,
+    test_selection: Option<crate::test_args::TestSelectionMode>,
 ) -> Result<DoctestSummary, CliError> {
     run_doctests_for_checkout_with_toolchain(
-        cx, fs, env, net, host, clock, rng, out, err, phases, heap, flags, selected_packages, doc_only, blaze_toolchain::PINNED,
+        cx, fs, env, net, host, clock, rng, out, err, phases, heap, flags, selected_packages, doc_only, test_selection, blaze_toolchain::PINNED,
     )
 }
 
@@ -1574,6 +1575,7 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
     flags: &Flags<'_>,
     selected_packages: &[&str],
     doc_only: bool,
+    test_selection: Option<crate::test_args::TestSelectionMode>,
     toolchain: blaze_toolchain::ToolchainId,
 ) -> Result<DoctestSummary, CliError> {
     let frame = cx.frame();
@@ -1609,13 +1611,14 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
         return Ok(DoctestSummary::default());
     }
 
-    let test_args = match crate::test_args::parse(flags.program.as_slice(), alloc) {
+    let mut test_args = match crate::test_args::parse(flags.program.as_slice(), alloc) {
         Ok(args) => args,
         Err(error) => {
             err.line(cx, format_args!("blaze test: {error}")).map_err(CliError::Out)?;
             return Err(CliError::TestArgs);
         }
     };
+    test_args.apply_selection(test_selection)?;
 
     let mut summary = DoctestSummary { total, ..DoctestSummary::default() };
 
@@ -1914,7 +1917,7 @@ fn execute_single_doctest(
         argv.push("--".to_owned());
         argv.push("--format".to_owned());
         argv.push("json".to_owned());
-        if test_args.run_all {
+        if test_args.run_all() {
             argv.push("--run-all".to_owned());
         }
         if test_args.nocapture {

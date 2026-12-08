@@ -518,6 +518,14 @@ impl<'h> SuiteCache<'h> {
         self.warm_order.len()
     }
 
+    /// Returns the pure compiled `CodeRecord` bytes for `item` when already cached in this suite.
+    pub(crate) fn cached_pure_code_for_item(&self, item: ItemKey) -> Option<&[u8]> {
+        self.pubs
+            .values()
+            .find(|entry| entry.tabled == Some(item) && entry.purity.is_ok())
+            .map(|entry| entry.bytes.as_slice())
+    }
+
     /// Roots a test's root instances into the shared walk (idempotent for already-rooted symbols).
     /// Returns the first root's symbol (the test function itself for harnessed tests), or zero.
     pub(crate) fn root_test(&mut self, roots: &Roots<'_>) -> Result<[u8; 32], ParentError> {

@@ -74,6 +74,7 @@ pub struct Phases {
     /// `blaze run`'s closing count of code records (run_parent.rs `Tally`), on every run that
     /// started its program: the proof a repeat made nothing (its error-stream line is quiet then).
     pub(crate) code_records: Option<crate::run_parent::RunTally>,
+    pub(crate) test_stats: Option<crate::jit_test_runner::TestExecutionStats>,
     /// `blaze run`'s parent's reads for its names records (run_names.rs `NamesRead`): the crates'
     /// records read in place, the bytes copied (0), the trees opened at their first read.
     pub(crate) run_names: Option<crate::run_names::NamesRead>,
@@ -200,6 +201,7 @@ impl Phases {
             worlds: 0,
             records: byte_rows::Records::new(),
             code_records: None,
+            test_stats: None,
             run_names: None,
             export: None,
             top_compile: None,
@@ -232,6 +234,7 @@ impl Phases {
         self.worlds = 0;
         self.records = byte_rows::Records::new();
         self.code_records = None;
+        self.test_stats = None;
         self.run_names = None;
         self.export = None;
         self.top_compile = None;
@@ -420,6 +423,9 @@ impl Phases {
     /// Prints `blaze run` / `blaze jit-exec` runtime JIT statistics and bounded top-10 compiled
     /// function tables to `err` when `--stats` is active.
     pub(crate) fn write_run_stats(&self, cx: &bstd::Cx, err: &bstd::out::Out) -> Result<(), crate::CliError> {
+        if let Some(stats) = self.test_stats {
+            err.line(cx, format_args!("{stats}"))?;
+        }
         if let Some(tally) = self.code_records {
             err.line(
                 cx,
@@ -523,6 +529,9 @@ impl fmt::Display for Phases {
             write!(f, "{}", h.scope_bytes)?;
         }
         write!(f, "{}", self.records)?;
+        if let Some(stats) = self.test_stats {
+            writeln!(f, "{stats}")?;
+        }
         if let Some(tally) = self.code_records {
             writeln!(f, "run          {}", tally.codes)?;
             writeln!(f, "run          {}", tally.start)?;

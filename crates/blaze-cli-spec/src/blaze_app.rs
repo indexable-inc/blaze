@@ -692,6 +692,8 @@ const NO_REFLECT_PATCHES: FlagSpec<'static> = FlagSpec {
 
 const TEST_FLAGS: &[FlagSpec<'static>] = &[
     NO_REFLECT_PATCHES,
+    FlagSpec { long: "affected", help: "Run only tests transitively affected by changed items (default smart mode)", .. },
+    FlagSpec { long: "all", help: "Force rerun of all selected tests regardless of affected cone or cached passes", .. },
     FlagSpec { long: "lib", help: "Test only this package's library unit tests", .. },
     FlagSpec { long: "doc", help: "Test only this package's library documentation", .. },
     FlagSpec { long: "fail-fast", help: "Stop starting new tests after the first failure", .. },
@@ -2214,6 +2216,23 @@ mod tests {
     };
 
     use super::{BLAZE_APP, find_subcommand, render_usage, to_cli_spec_in};
+
+    #[test]
+    fn affected_selection_flags_are_test_only() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (flag, name) in [("--affected", "affected"), ("--all", "all")] {
+            let Ok(ParseOutcome::Matched(test)) = parse_in(&BLAZE_APP, &["test", flag], alloc) else {
+                panic!("expected blaze test {flag} to parse");
+            };
+            assert!(test.flag(name));
+            for command in ["check", "run"] {
+                assert!(matches!(
+                    parse_in(&BLAZE_APP, &[command, flag], alloc),
+                    Err(CliError::UnknownFlag { flag: rejected, .. }) if rejected == name
+                ));
+            }
+        }
+    }
 
     #[test]
     fn build_requires_jit_or_aot_experimental_flags_and_removes_legacy_flags() {

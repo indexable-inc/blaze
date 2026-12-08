@@ -141,6 +141,8 @@ blaze-toolchain.workspace = true
 blaze-scope.workspace = true
 # `blaze test`'s plan, head, postings, results and report (test_args.rs, test_loop.rs).
 blaze-run.workspace = true
+blaze-launch-rt.workspace = true
+blaze-sfi-verify.workspace = true
 blaze-id.workspace = true
 blaze-expand.workspace = true
 # The lock's units (`plan`) and the machine that fetches them (fetch.rs). The plan is needed

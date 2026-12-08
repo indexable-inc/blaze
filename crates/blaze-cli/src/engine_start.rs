@@ -334,6 +334,11 @@ pub(crate) fn command(
     let mut packages = blaze_own::Vec::new_in(cx.frame());
     // `-p` picks from the engine's unit graph for `run` and `test` alike (R3).
     let mut flags = crate::parse_flags_in(args, cx.frame(), |name| packages.push(name))?;
+    let test_selection = if command == Command::Test {
+        crate::test_args::parse_pre_dash_selection(args, cx.frame())?
+    } else {
+        None
+    };
     if flags.fix.is_some() {
         return Err(CliError::Usage("--fix is `blaze check`'s"));
     }
@@ -680,7 +685,7 @@ pub(crate) fn command(
                             if doc_only {
                                 Ok(if standing.errors == 0 { Status::OK } else { Status::FAILED })
                             } else {
-                                run_tests(cx, standing, &pkgs, select.bin, &launch, clock, rng, phases, watch, flags.verbose, flags.test_fail_fast)
+                                run_tests(cx, standing, &pkgs, select.bin, &launch, clock, rng, phases, watch, flags.verbose, flags.test_fail_fast, test_selection)
                             }
                         }
                         Err(e) => Err(e),
@@ -694,10 +699,11 @@ pub(crate) fn command(
                 let said_as = if command == Command::Run { "run" } else { "test" };
                 return Err(first_of(cx, err, said_as, why, started));
             }
-            if command == Command::Run && flags.stats
+            if matches!(command, Command::Run | Command::Test) && flags.stats
                 && let Err(why) = phases.write_run_stats(cx, err)
             {
-                return Err(first_of(cx, err, "run", why, started));
+                let said_as = if command == Command::Run { "run" } else { "test" };
+                return Err(first_of(cx, err, said_as, why, started));
             }
             started
         })
@@ -706,7 +712,7 @@ pub(crate) fn command(
     if include_doctests && check_errors == 0 && !check_blocked {
         let pkg_refs: std::vec::Vec<&str> = doctest_pkgs.iter().map(std::string::String::as_str).collect();
         let doc_summary = crate::doctest::run_doctests_for_checkout(
-            cx, fs, env, net, host, clock, rng, out, err, phases, heap, &flags, pkg_refs.as_slice(), doc_only,
+            cx, fs, env, net, host, clock, rng, out, err, phases, heap, &flags, pkg_refs.as_slice(), doc_only, test_selection,
         )?;
         if !doc_summary.ok() {
             return Ok(Status::FAILED);
@@ -3074,8 +3080,9 @@ pub(crate) fn run_tests(
     watch: &dyn blaze_screen::Watch,
     verbose: bool,
     cli_fail_fast: Option<blaze_run::plan::FailFast>,
+    test_selection: Option<crate::test_args::TestSelectionMode>,
 ) -> Result<Status, CliError> {
-    let status = run_tests_status(cx, standing, packages, bin, launch, clock, rng, phases, watch, verbose, cli_fail_fast)?;
+    let status = run_tests_status(cx, standing, packages, bin, launch, clock, rng, phases, watch, verbose, cli_fail_fast, test_selection)?;
     Ok(if status.passed() { Status::OK } else { Status::FAILED })
 }
 
@@ -3120,6 +3127,7 @@ pub(crate) fn run_tests_status(
     watch: &dyn blaze_screen::Watch,
     verbose: bool,
     cli_fail_fast: Option<blaze_run::plan::FailFast>,
+    test_selection: Option<crate::test_args::TestSelectionMode>,
 ) -> Result<crate::test_loop::Status, CliError> {
     let (frame, heap) = (standing.frame, standing.heap);
     let erased = blaze_own::Erased::new(frame);
@@ -3227,6 +3235,7 @@ pub(crate) fn run_tests_status(
             return Err(CliError::TestArgs);
         }
     };
+    args.apply_selection(test_selection)?;
     let processes_env = crate::env_var(launch.env, "BLAZE_TEST_PROCESSES")?;
     let timeout_env = crate::env_var(launch.env, "BLAZE_TEST_TIMEOUT")?;
     let _process_mode = match crate::test_args::apply_env(&mut args, processes_env, timeout_env, cli_fail_fast) {
@@ -3574,6 +3583,7 @@ pub(crate) fn run_tests_status(
                     .with_grants_wire(test_grants_wire.as_deref())
                     .with_backing_heads(backing_heads)
                     .with_nocapture(args.nocapture)
+                    .with_explicit_process_mode(args.explicit_process_mode)
                     .run(
                         cx, launch.fs, launch.env, launch.host, clock, rng, launch.out, launch.err,
                         runnable.as_slice(), bin_suites.as_slice(), &ids, typed, certificate, config, launch.args, lent, root, procs, heap, watch, frame,
@@ -3599,6 +3609,9 @@ pub(crate) fn run_tests_status(
     });
     if let Some(why) = seen.refused() {
         return Err(CliError::RunNames(run_names::RunNamesError::Trees { why }));
+    }
+    if !args.list {
+        phases.test_stats = Some(status.execution);
     }
     Ok(status)
 }

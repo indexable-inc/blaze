@@ -236,7 +236,7 @@ fn request(tape: &Tape, world: &mut World, plant: Plant) -> Result<Seen, Broke> 
         not_run: with alloc = g { Scratch::new() },
         flaky: with alloc = g { Scratch::new() },
         text: with alloc = g { Scratch::new() },
-        status: Status { passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors: 0, matched_none: false },
+        status: Status { execution: Default::default(), passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors: 0, matched_none: false },
     };
     let mut status = None;
     {
@@ -411,7 +411,7 @@ fn request(tape: &Tape, world: &mut World, plant: Plant) -> Result<Seen, Broke> 
         world.head = head;
     }
     world.postings = new_postings.or(postings);
-    seen.status = status.unwrap_or(Status { passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors: 0, matched_none: false });
+    seen.status = status.unwrap_or(Status { execution: Default::default(), passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors: 0, matched_none: false });
     Ok(seen)
 }
 
