@@ -105,11 +105,14 @@ archive_target() {
 
 build_and_stage_target() {
   local TARGET=$1 SRC="target/release/$1" NAME="blaze-v$BLAZE_RELEASE-$1"
-  local target_args
+  local launcher="$PWD/target/release/aarch64-unknown-linux-gnu/blaze" target_args
   target_flags "$TARGET"
   bounded 12000 blaze build --aot-experimental "${target_args[@]}" -p blaze-cli --bin blaze -o "$SRC/blaze" "${remote[@]}"
   chmod 755 "$SRC/blaze"
-  bounded 3600 blaze build --aot-experimental "${target_args[@]}" -p blaze-launcher --bin blaze-launcher -o "$SRC/blaze-launcher" "${remote[@]}"
+  # Use the freshly built ARM64 blaze (f7s4, with BodyIds::crate_fact fixes) to build
+  # blaze-launcher for every target; aarch64-unknown-linux-gnu always runs first in RELEASE_TARGETS.
+  [[ -x "$launcher" ]] || die "missing freshly built ARM64 blaze at $launcher (aarch64-unknown-linux-gnu must build first)"
+  bounded 3600 "$launcher" build --aot-experimental "${target_args[@]}" -p blaze-launcher --bin blaze-launcher -o "$SRC/blaze-launcher" "${remote[@]}"
   verify_binary "$TARGET" "$SRC/blaze"
   verify_binary "$TARGET" "$SRC/blaze-launcher"
 
@@ -150,15 +153,11 @@ case "$1" in
     read -r -a targets_arr <<< "$RELEASE_TARGETS"
     (( ${#targets_arr[@]} > 0 )) || die "no release targets selected"
     bounded 600 blaze warm-toolchain --target aarch64-unknown-linux-gnu --stats
-    # Warm and commit shared check records in layered packages so each process exits and releases
-    # RSS well below ix-cpu-32's ~24 GB commit ceiling on cold PINNED flips.
-    bounded 1200 blaze check -p blaze-fact-shim "${remote[@]}"
-    bounded 1200 blaze check -p blaze-launcher "${remote[@]}"
-    bounded 1800 blaze check -p blaze-build -p blaze-emit "${remote[@]}"
-    bounded 1800 blaze check -p blaze-cli "${remote[@]}"
-    # Run one blaze build at a time at full 32 cores (one process already saturates ~28.5/32 cores;
-    # 3 concurrent blaze AOT processes triple RAM and OOM-kill Runner.Worker), overlapping only
-    # lightweight background xz/sha256 archiving across targets.
+    # Go straight into sequential target AOT builds (pre-fanout `blaze check` had 0% cross-`-p`
+    # reuse under 0.20261205.0, wasted ~45m, and blew ix-cpu-32's ~26 GB RSS commit ceiling).
+    # Cap workers at 16 so per-worker frame RSS stays well below the VM commit limit, while
+    # overlapping lightweight background xz/sha256 archiving across targets.
+    export BLAZE_CORES=16
     archive_pids=()
     archive_names=()
     for idx in "${!targets_arr[@]}"; do
