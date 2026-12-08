@@ -155,6 +155,7 @@ case "$1" in
     bounded 1200 blaze check -p blaze-fact-shim "${remote[@]}"
     bounded 1200 blaze check -p blaze-launcher "${remote[@]}"
     bounded 1800 blaze check -p blaze-build -p blaze-emit "${remote[@]}"
+    bounded 1800 blaze check -p blaze-ladder -p blaze-lint "${remote[@]}"
     bounded 1800 blaze check -p blaze-cli "${remote[@]}"
     # Run one blaze build at a time at full 32 cores (one process already saturates ~28.5/32 cores;
     # 3 concurrent blaze AOT processes triple RAM and OOM-kill Runner.Worker), overlapping only
