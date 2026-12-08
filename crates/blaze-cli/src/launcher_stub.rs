@@ -7,7 +7,9 @@
 
 use core::fmt::{self, Write as _};
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::{AString, AVec, Alloc, String};
+#[cfg(test)]
+use blaze_own::Vec;
 
 /// Stub configuration slot constants shared with `blaze-launcher` (owned by `blaze_launch`).
 pub(crate) use blaze_launch::{
@@ -37,55 +39,11 @@ impl fmt::Display for ReadFileError {
     }
 }
 
-/// Reads an entire file at `path` via safe `blaze_sys::posix::io` calls (`openat` + `read`),
-/// retrying only `EINTR` (shared by `test_bins.rs` and `engine_export.rs`, Rule 30).
-#[cfg(unix)]
+/// Reads an entire file at `path` via [`crate::source_io::read_host_file_bytes`] (single
+/// read-only `SealedRoMap` over `blaze_sys::bulk_io` across Linux, macOS, and Windows; shared
+/// by `test_bins.rs`, `build/jit.rs`, and `build/bundle.rs`, Rule 30).
 pub(crate) fn read_file_bytes<'a>(path: &str, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ReadFileError> {
-    use blaze_sys::Errno;
-    use blaze_sys::posix::io::{CWD, OpenFlags, openat, read};
-
-    let bytes = path.as_bytes();
-    let mut buf = [0u8; 4096];
-    if bytes.len() >= buf.len() || bytes.contains(&0) {
-        return Err(ReadFileError::InvalidPath);
-    }
-    if let Some(dst) = buf.get_mut(..bytes.len()) {
-        dst.copy_from_slice(bytes);
-    }
-    let Some(with_nul) = buf.get(..=bytes.len()) else {
-        return Err(ReadFileError::InvalidPath);
-    };
-    let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(with_nul) else {
-        return Err(ReadFileError::InvalidPath);
-    };
-    let fd = openat(CWD, blaze_sys::Path::new(cstr), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0)
-        .map_err(ReadFileError::Os)?;
-    let mut out = Vec::new_in(alloc);
-    let mut chunk = [0u8; 64 * 1024];
-    loop {
-        match read(fd.fd(), &mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if let Some(slice) = chunk.get(..n) {
-                    out.extend_from_slice(slice);
-                }
-            }
-            Err(Errno::Intr) => continue,
-            Err(errno) => return Err(ReadFileError::Os(errno)),
-        }
-    }
-    Ok(out)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn read_file_bytes<'a>(path: &str, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ReadFileError> {
-    if path.is_empty() || path.as_bytes().contains(&0) {
-        return Err(ReadFileError::InvalidPath);
-    }
-    let data = std::fs::read(path).map_err(|_| ReadFileError::Os(blaze_sys::Errno::Io))?;
-    let mut out = Vec::with_capacity_in(data.len(), alloc);
-    out.extend_from_slice(&data);
-    Ok(out)
+    crate::source_io::read_host_file_bytes(path, alloc)
 }
 
 /// Locates the unique unpatched `EMBEDDED_STUB_SLOT` inside `blaze-launcher`'s binary bytes.

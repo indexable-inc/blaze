@@ -30,7 +30,6 @@ use bstd::path::Path;
 use crate::CliError;
 use crate::pkg_selector::{
     MAX_MANIFEST_BYTES, MAX_WORKSPACE_MEMBERS, detect_changed_files, load_workspace_graph,
-    read_utf8_bounded,
 };
 use crate::source_tree::{Lookup, SourceTree, active_source_tree};
 
@@ -174,6 +173,7 @@ pub(crate) fn command(
                 };
 
                 let mut total_bytes = 0usize;
+                let mut source_loader = crate::source_io::WorkspaceSourceLoader::open(cx, &root);
                 for pkg in graph.packages.as_slice() {
                     if !should_scan(pkg.name.as_str()) {
                         continue;
@@ -207,6 +207,7 @@ pub(crate) fn command(
                     walk_package_sources(
                         cx,
                         &root,
+                        &mut source_loader,
                         pkg.name.as_str(),
                         pkg.dir.as_str(),
                         &graph,
@@ -338,6 +339,7 @@ pub(crate) fn should_skip_dir(name: &str) -> bool {
 fn walk_package_sources(
     cx: &Cx,
     root: &Dir<ReadWrite>,
+    loader: &mut crate::source_io::WorkspaceSourceLoader<'_>,
     pkg_name: &str,
     pkg_dir: &str,
     graph: &WorkspaceGraph<Alloc<'static>>,
@@ -349,6 +351,47 @@ fn walk_package_sources(
     let mut stack: OwnVec<(OwnString<Alloc<'static>>, usize), Alloc<'static>> =
         OwnVec::new_in(alloc);
     stack.push((OwnString::from_str_in(pkg_dir, alloc), 0));
+
+    const STREAM_BATCH_FILES: usize = 64;
+    let mut candidate_paths: OwnVec<OwnString<Alloc<'static>>, Alloc<'static>> =
+        OwnVec::with_capacity_in(STREAM_BATCH_FILES, alloc);
+
+    let flush_batch = |candidates: &mut OwnVec<OwnString<Alloc<'static>>, Alloc<'static>>,
+                       loader: &mut crate::source_io::WorkspaceSourceLoader<'_>,
+                       read_buf: &mut Bytes<'_>,
+                       out: &mut OwnVec<LoadedFile, Alloc<'static>>,
+                       total_bytes: &mut usize| {
+        if candidates.is_empty() || out.len() >= MAX_FILES || *total_bytes >= MAX_TOTAL_BYTES {
+            candidates.clear();
+            return;
+        }
+        let mut path_refs: OwnVec<&str, Alloc<'static>> =
+            OwnVec::with_capacity_in(candidates.len(), alloc);
+        for path in candidates.as_slice() {
+            path_refs.push(path.as_str());
+        }
+        loader.read_batch_utf8_lenient(
+            cx,
+            path_refs.as_slice(),
+            MAX_SINGLE_FILE_BYTES,
+            MAX_TOTAL_BYTES,
+            total_bytes,
+            read_buf,
+            Ignore::SourceWalkIo,
+            |idx, text| {
+                if out.len() < MAX_FILES
+                    && let Some(file_rel) = candidates.as_slice().get(idx)
+                {
+                    out.push(LoadedFile {
+                        krate: OwnString::from_str_in(pkg_name, alloc),
+                        path: OwnString::from_str_in(file_rel.as_str(), alloc),
+                        text: OwnString::from_str_in(text, alloc),
+                    });
+                }
+            },
+        );
+        candidates.clear();
+    };
 
     while let Some((cur_dir, depth)) = stack.pop() {
         if out.len() >= MAX_FILES || *total_bytes >= MAX_TOTAL_BYTES || depth >= MAX_WALK_DEPTH {
@@ -402,33 +445,17 @@ fn walk_package_sources(
                     if !name.ends_with(".rs") {
                         continue;
                     }
-                    let file_rel = join_rel(cur_dir.as_str(), name, alloc);
-                    let remaining = MAX_TOTAL_BYTES.saturating_sub(*total_bytes);
-                    let cap = remaining.min(MAX_SINGLE_FILE_BYTES);
-                    if cap == 0 {
-                        break;
-                    }
-                    if let Some(text) = read_utf8_bounded(
-                        cx,
-                        root,
-                        file_rel.as_str(),
-                        cap,
-                        read_buf,
-                        alloc,
-                        Ignore::SourceWalkIo,
-                    ) {
-                        *total_bytes = total_bytes.saturating_add(text.len());
-                        out.push(LoadedFile {
-                            krate: OwnString::from_str_in(pkg_name, alloc),
-                            path: file_rel,
-                            text,
-                        });
+                    candidate_paths.push(join_rel(cur_dir.as_str(), name, alloc));
+                    if candidate_paths.len() >= STREAM_BATCH_FILES {
+                        flush_batch(&mut candidate_paths, loader, read_buf, out, total_bytes);
                     }
                 }
                 _ => {}
             }
         }
     }
+
+    flush_batch(&mut candidate_paths, loader, read_buf, out, total_bytes);
 }
 
 fn join_rel(dir: &str, leaf: &str, alloc: Alloc<'static>) -> OwnString<Alloc<'static>> {

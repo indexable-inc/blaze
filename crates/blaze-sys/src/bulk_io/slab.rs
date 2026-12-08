@@ -1,0 +1,399 @@
+//! Fixed, 2 MiB-aligned hugepage slab pool allocated once per worker and reused across tasks.
+//!
+//! Eliminates per-file `mmap`/`munmap` churn and cross-core TLB shootdowns across Linux, macOS,
+//! and Windows using exclusively existing `blaze-sys` VM primitives.
+
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use super::{BulkError, BulkOp, FixedSlabPoolOpts, SLAB_ALIGN, SlabBacking};
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+use super::SlabPolicy;
+
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+use crate::linux::{Advice, MapFlags, Prot, madvise, mmap, munmap};
+#[cfg(target_os = "macos")]
+use crate::posix::io::{MapFlags, Prot, mmap, munmap};
+#[cfg(windows)]
+use crate::windows::memory::{
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+};
+
+/// Monotonic slab identifier distinguishing recycled virtual addresses across `io_uring` buffer
+/// registrations (`IORING_REGISTER_BUFFERS`).
+static NEXT_SLAB_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Rounds `value` up to a multiple of `align` (a power of two), returning `None` on overflow.
+#[blaze::noalloc]
+#[blaze::nopanic]
+const fn align_up(value: usize, align: usize) -> Option<usize> {
+    let mask = align.wrapping_sub(1);
+    match value.checked_add(mask) {
+        Some(added) => Some(added & !mask),
+        None => None,
+    }
+}
+
+/// Reusable upfront 2 MiB-aligned slab pool partitioned into `slot_count` fixed slots of
+/// `slot_bytes` each.
+pub struct FixedSlabPool {
+    id: u64,
+    base: NonNull<u8>,
+    /// Original OS reservation base on Windows (`VirtualFree(MEM_RELEASE)` requires the exact base).
+    #[cfg(windows)]
+    reserve_base: NonNull<core::ffi::c_void>,
+    slot_bytes: usize,
+    slot_count: usize,
+    total_len: usize,
+    backing: SlabBacking,
+}
+
+// SAFETY: `FixedSlabPool` uniquely owns its anonymous virtual memory region; all mutable access
+// goes through `&mut self`.
+unsafe impl Send for FixedSlabPool {}
+
+impl FixedSlabPool {
+    /// Allocates a fresh 2 MiB-aligned slab pool once with `opts`.
+    #[blaze::noalloc]
+    pub fn try_new(opts: FixedSlabPoolOpts) -> Result<Self, BulkError> {
+        if opts.slot_bytes == 0 || opts.slot_count == 0 {
+            return Err(BulkError::InvalidArg {
+                op: BulkOp::SlabAlloc,
+                what: "slot_bytes and slot_count must be non-zero",
+            });
+        }
+        let raw_bytes = opts.slot_bytes.checked_mul(opts.slot_count).ok_or(BulkError::InvalidArg {
+            op: BulkOp::SlabAlloc,
+            what: "slab pool byte length overflows usize",
+        })?;
+        let total_len = align_up(raw_bytes, SLAB_ALIGN).ok_or(BulkError::InvalidArg {
+            op: BulkOp::SlabAlloc,
+            what: "aligned slab pool length overflows usize",
+        })?;
+        if total_len > isize::MAX as usize {
+            return Err(BulkError::InvalidArg {
+                op: BulkOp::SlabAlloc,
+                what: "slab pool exceeds isize::MAX",
+            });
+        }
+
+        let id = NEXT_SLAB_ID.fetch_add(1, Ordering::Relaxed);
+
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            let (base, backing) = alloc_linux(total_len, opts.policy)?;
+            Ok(Self {
+                id,
+                base,
+                slot_bytes: opts.slot_bytes,
+                slot_count: opts.slot_count,
+                total_len,
+                backing,
+            })
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = opts.policy;
+            let base = alloc_aligned_unix(total_len)?;
+            Ok(Self {
+                id,
+                base,
+                slot_bytes: opts.slot_bytes,
+                slot_count: opts.slot_count,
+                total_len,
+                backing: SlabBacking::AlignedAnon2M,
+            })
+        }
+
+        #[cfg(windows)]
+        {
+            let _ = opts.policy;
+            let (reserve_base, base) = alloc_windows(total_len)?;
+            Ok(Self {
+                id,
+                base,
+                reserve_base,
+                slot_bytes: opts.slot_bytes,
+                slot_count: opts.slot_count,
+                total_len,
+                backing: SlabBacking::VirtualAlloc2M,
+            })
+        }
+
+        #[cfg(not(any(
+            target_os = "macos",
+            windows,
+            all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+        )))]
+        {
+            let _ = (id, total_len);
+            Err(BulkError::UnsupportedTarget { op: BulkOp::SlabAlloc })
+        }
+    }
+
+    /// Monotonic identity of this pool allocation (distinguishes recycled virtual addresses).
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Logical byte capacity of each slot.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn slot_bytes(&self) -> usize {
+        self.slot_bytes
+    }
+
+    /// Number of fixed slots in this pool.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn slot_count(&self) -> usize {
+        self.slot_count
+    }
+
+    /// Total mapped VM byte length (always a multiple of [`SLAB_ALIGN`]).
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn total_bytes(&self) -> usize {
+        self.total_len
+    }
+
+    /// OS VM backing selected when this pool was created.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn backing(&self) -> SlabBacking {
+        self.backing
+    }
+
+    /// Base pointer of slot 0 (guaranteed 2 MiB aligned).
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn as_ptr(&self) -> *const u8 {
+        self.base.as_ptr()
+    }
+
+    /// Returns `true` when the slab base pointer is aligned to [`SLAB_ALIGN`] (2 MiB).
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn is_2mib_aligned(&self) -> bool {
+        (self.base.as_ptr() as usize).is_multiple_of(SLAB_ALIGN)
+    }
+
+    /// Borrows slot `slot_index` as an immutable byte slice.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn slot_slice(&self, slot_index: usize) -> Result<&[u8], BulkError> {
+        if slot_index >= self.slot_count {
+            return Err(BulkError::SlotOutOfRange {
+                slot: slot_index,
+                slot_count: self.slot_count,
+            });
+        }
+        let offset = slot_index.wrapping_mul(self.slot_bytes);
+        // SAFETY: `slot_index < self.slot_count` and `slot_count * slot_bytes <= total_len <= isize::MAX`.
+        // The anonymous VM mapping is zero-initialized by the OS and exclusively owned by `self`.
+        Ok(unsafe { core::slice::from_raw_parts(self.base.as_ptr().add(offset), self.slot_bytes) })
+    }
+
+    /// Borrows slot `slot_index` as a mutable byte slice.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn slot_slice_mut(&mut self, slot_index: usize) -> Result<&mut [u8], BulkError> {
+        if slot_index >= self.slot_count {
+            return Err(BulkError::SlotOutOfRange {
+                slot: slot_index,
+                slot_count: self.slot_count,
+            });
+        }
+        let offset = slot_index.wrapping_mul(self.slot_bytes);
+        // SAFETY: `slot_index < self.slot_count`, `slot_count * slot_bytes <= total_len <= isize::MAX`,
+        // and `&mut self` guarantees exclusive access to the mapping.
+        Ok(unsafe {
+            core::slice::from_raw_parts_mut(self.base.as_ptr().add(offset), self.slot_bytes)
+        })
+    }
+
+    /// Copies `data` into slot `slot_index` starting at `offset`.
+    #[blaze::noalloc]
+    pub fn write_slot(
+        &mut self,
+        slot_index: usize,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<(), BulkError> {
+        let slot = self.slot_slice_mut(slot_index)?;
+        let end = offset.checked_add(data.len()).ok_or(BulkError::InvalidArg {
+            op: BulkOp::WriteFixed,
+            what: "slot write offset overflows usize",
+        })?;
+        let Some(dst) = slot.get_mut(offset..end) else {
+            return Err(BulkError::BufferTooSmall { needed: end, capacity: slot.len() });
+        };
+        dst.copy_from_slice(data);
+        Ok(())
+    }
+
+    /// Fills `out` with `[base_addr, slot_bytes]` iovec pairs for `IORING_REGISTER_BUFFERS`,
+    /// returning the number of slots written (`min(self.slot_count, out.len())`).
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn as_iovecs(&self, out: &mut [[usize; 2]]) -> usize {
+        let count = self.slot_count.min(out.len());
+        let base_addr = self.base.as_ptr() as usize;
+        let mut idx = 0usize;
+        while idx < count {
+            if let Some(entry) = out.get_mut(idx) {
+                *entry = [base_addr.wrapping_add(idx.wrapping_mul(self.slot_bytes)), self.slot_bytes];
+            }
+            idx = idx.wrapping_add(1);
+        }
+        count
+    }
+
+    /// Raw mutable pointer to slot `slot_index` (for `io_uring` fixed-buffer SQEs).
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub(super) fn slot_ptr(&self, slot_index: usize) -> Result<*mut u8, BulkError> {
+        if slot_index >= self.slot_count {
+            return Err(BulkError::SlotOutOfRange {
+                slot: slot_index,
+                slot_count: self.slot_count,
+            });
+        }
+        let offset = slot_index.wrapping_mul(self.slot_bytes);
+        // SAFETY: `offset < total_len <= isize::MAX` inside our owned mapping.
+        Ok(unsafe { self.base.as_ptr().add(offset) })
+    }
+}
+
+impl Drop for FixedSlabPool {
+    fn drop(&mut self) {
+        #[cfg(any(
+            target_os = "macos",
+            all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+        ))]
+        {
+            // SAFETY: `self` uniquely owns `[self.base, self.base + self.total_len)` and no
+            // borrows can outlive `Drop`.
+            let _ = unsafe { munmap(self.base, self.total_len) };
+        }
+        #[cfg(windows)]
+        {
+            // SAFETY: `self.reserve_base` is the exact base returned by `VirtualAlloc(MEM_RESERVE)`.
+            let _ = unsafe { VirtualFree(self.reserve_base.as_ptr(), 0, MEM_RELEASE) };
+        }
+    }
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
+#[blaze::noalloc]
+fn alloc_aligned_unix(total_len: usize) -> Result<NonNull<u8>, BulkError> {
+    let over_len = total_len.checked_add(SLAB_ALIGN).ok_or(BulkError::InvalidArg {
+        op: BulkOp::SlabAlloc,
+        what: "over-allocated slab length overflows usize",
+    })?;
+    // SAFETY: anonymous private mapping at a kernel-chosen address; nothing aliases it.
+    let raw = unsafe {
+        mmap(
+            None,
+            over_len,
+            Prot::READ | Prot::WRITE,
+            MapFlags::PRIVATE | MapFlags::ANONYMOUS,
+            None,
+            0,
+        )
+    }
+    .map_err(|errno| BulkError::Os { op: BulkOp::SlabAlloc, errno })?;
+
+    let raw_addr = raw.as_ptr() as usize;
+    let aligned_addr = align_up(raw_addr, SLAB_ALIGN).ok_or(BulkError::InvalidArg {
+        op: BulkOp::SlabAlloc,
+        what: "aligned address overflow",
+    })?;
+    let leading = aligned_addr.wrapping_sub(raw_addr);
+    let trailing = over_len.wrapping_sub(leading).wrapping_sub(total_len);
+
+    if leading > 0 {
+        // SAFETY: `[raw, raw + leading)` is our unaligned prefix and never exposed.
+        let _ = unsafe { munmap(raw, leading) };
+    }
+    // SAFETY: `aligned_addr` lies within `[raw_addr, raw_addr + over_len)` and is non-zero.
+    let aligned = unsafe { NonNull::new_unchecked(raw.as_ptr().add(leading)) };
+    if trailing > 0 {
+        // SAFETY: `[aligned + total_len, raw + over_len)` is our unaligned suffix and never exposed.
+        let tail = unsafe { NonNull::new_unchecked(aligned.as_ptr().add(total_len)) };
+        let _ = unsafe { munmap(tail, trailing) };
+    }
+    Ok(aligned)
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[blaze::noalloc]
+fn alloc_linux(total_len: usize, policy: SlabPolicy) -> Result<(NonNull<u8>, SlabBacking), BulkError> {
+    if matches!(policy, SlabPolicy::HugePagePreferred | SlabPolicy::StrictHugetlb) {
+        let flags = MapFlags::PRIVATE
+            | MapFlags::ANONYMOUS
+            | MapFlags::HUGETLB
+            | MapFlags::HUGE_2MB;
+        // SAFETY: anonymous 2 MiB hugetlb mapping at a kernel-chosen address; nothing aliases it.
+        match unsafe { mmap(None, total_len, Prot::READ | Prot::WRITE, flags, None, 0) } {
+            Ok(ptr) => return Ok((ptr, SlabBacking::Hugetlb2M)),
+            Err(errno) if matches!(policy, SlabPolicy::StrictHugetlb) => {
+                return Err(BulkError::Os { op: BulkOp::SlabAlloc, errno });
+            }
+            Err(_) => {}
+        }
+    }
+
+    let aligned = alloc_aligned_unix(total_len)?;
+    if matches!(policy, SlabPolicy::HugePagePreferred | SlabPolicy::TransparentHugePage) {
+        // SAFETY: `aligned..aligned + total_len` is our freshly mapped 2 MiB-aligned anonymous region.
+        if unsafe { madvise(aligned, total_len, Advice::HugePage) }.is_ok() {
+            return Ok((aligned, SlabBacking::TransparentHugePage2M));
+        }
+    }
+    Ok((aligned, SlabBacking::AlignedAnon2M))
+}
+
+#[cfg(windows)]
+#[blaze::noalloc]
+fn alloc_windows(
+    total_len: usize,
+) -> Result<(NonNull<core::ffi::c_void>, NonNull<u8>), BulkError> {
+    let reserve_len = total_len.checked_add(SLAB_ALIGN).ok_or(BulkError::InvalidArg {
+        op: BulkOp::SlabAlloc,
+        what: "Windows reservation length overflows usize",
+    })?;
+    // SAFETY: null base creates a fresh uncommitted virtual reservation owned exclusively by us.
+    let raw = unsafe { VirtualAlloc(core::ptr::null(), reserve_len, MEM_RESERVE, PAGE_NOACCESS) };
+    let Some(reserve_base) = NonNull::new(raw) else {
+        let errno = crate::windows::WinError::last().to_errno();
+        return Err(BulkError::Os { op: BulkOp::SlabAlloc, errno });
+    };
+    let raw_addr = reserve_base.as_ptr() as usize;
+    let aligned_addr = align_up(raw_addr, SLAB_ALIGN).ok_or_else(|| {
+        // SAFETY: `reserve_base` was just returned by `VirtualAlloc(MEM_RESERVE)`.
+        let _ = unsafe { VirtualFree(reserve_base.as_ptr(), 0, MEM_RELEASE) };
+        BulkError::InvalidArg { op: BulkOp::SlabAlloc, what: "aligned Windows base overflow" }
+    })?;
+    let leading = aligned_addr.wrapping_sub(raw_addr);
+    // SAFETY: `[aligned, aligned + total_len)` lies strictly inside our `reserve_len` reservation.
+    let aligned_ptr = unsafe { reserve_base.as_ptr().cast::<u8>().add(leading) };
+    // SAFETY: committing a sub-range of our exclusive reservation with `PAGE_READWRITE`.
+    let committed = unsafe {
+        VirtualAlloc(aligned_ptr.cast(), total_len, MEM_COMMIT, PAGE_READWRITE)
+    };
+    let Some(committed_base) = NonNull::new(committed) else {
+        let errno = crate::windows::WinError::last().to_errno();
+        // SAFETY: release our entire reservation on commit failure.
+        let _ = unsafe { VirtualFree(reserve_base.as_ptr(), 0, MEM_RELEASE) };
+        return Err(BulkError::Os { op: BulkOp::SlabAlloc, errno });
+    };
+    Ok((reserve_base, committed_base.cast::<u8>()))
+}

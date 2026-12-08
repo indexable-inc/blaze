@@ -1804,6 +1804,23 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         &self.io
     }
 
+    /// Returns a pinned OS directory anchor for [`crate::io::bulk`] when this directory belongs
+    /// to a real native Unix OS world, or `None` in simulated/hosted worlds.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn native_bulk_anchor(&self) -> Option<crate::io::bulk::NativeDirAnchor<'_>> {
+        let root_dir = self.io.native_root_dir()?;
+        let fd = root_dir.opened_fd()?;
+        let prefix = self.base.name().map(blaze_core::FileName::as_str);
+        Some(crate::io::bulk::NativeDirAnchor::new(root_dir, fd, prefix))
+    }
+
+    /// Returns a pinned OS directory anchor for [`crate::io::bulk`] (always `None` on non-Unix
+    /// targets where `Dir` holds no pinned directory descriptor).
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub fn native_bulk_anchor(&self) -> Option<crate::io::bulk::NativeDirAnchor<'_>> {
+        None
+    }
+
     /// The world it is in: for a capability made from a directory ([`crate::local::Local`]).
     #[blaze::nopanic]
     #[blaze::noalloc]

@@ -121,6 +121,7 @@ mod start_list;
 /// A head as a drive task (D114): its name, source and out.
 mod signature;
 mod single_file;
+mod source_io;
 mod source_tree;
 mod store;
 mod sweep;
