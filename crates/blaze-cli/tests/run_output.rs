@@ -221,6 +221,73 @@ fn export_no_core_c_main_runs_standalone() {
 }
 
 #[test]
+fn build_three_targets_reuses_outlines_and_matches_solo_artifacts() {
+    const TARGETS: [&str; 3] = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"];
+    const FILES: usize = 2;
+    let base = fresh_home("build_three_targets", true);
+    let solo = fresh_home("build_three_targets_solo", true);
+    let home = base.join("home");
+    let solo_home = solo.join("home");
+    let dir = base.join("checkout");
+    write_file(
+        &dir.join("Cargo.toml"),
+        "[package]\nname = \"target-identity\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[profile.dev]\noverflow-checks = false\n",
+    );
+    write_file(
+        &dir.join("src/main.rs"),
+        r#"#![feature(no_core, lang_items)]
+#![no_core]
+#![no_main]
+#[lang = "sized"] trait Sized {}
+#[lang = "copy"] trait Copy {}
+mod identity;
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 { identity::code() }
+"#,
+    );
+    write_file(
+        &dir.join("src/identity.rs"),
+        r#"#[cfg(target_arch = "x86_64")]
+pub fn code() -> i32 { 13 }
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+pub fn code() -> i32 { 17 }
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub fn code() -> i32 { 19 }
+"#,
+    );
+    let mut batched = blaze_cmd(&dir, &home);
+    batched.args(["build", "--aot-experimental", "--out-dir", "multi", "--stats"]);
+    for target in TARGETS {
+        batched.args(["--target", target]);
+    }
+    let output = run_with_deadline(batched, "multi-target build", secs(240));
+    let stderr = utf8(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{}\n{stderr}", utf8(&output.stdout));
+    let profile = std::fs::read_to_string(dir.join(".blaze/profile.txt")).expect("multi-target profile");
+    for (key, value) in [
+        ("multi_target_count", TARGETS.len()),
+        ("multi_target_source_reads", FILES),
+        ("multi_target_shared_zir_hits", (TARGETS.len() - 1) * FILES),
+    ] {
+        let expected = format!("{key}={value}");
+        assert!(stderr.split_whitespace().any(|field| field == expected), "{expected} missing from {stderr}");
+        assert!(profile.split_whitespace().any(|field| field == expected), "{expected} missing from {profile}");
+    }
+
+    for target in TARGETS {
+        let mut single = blaze_cmd(&dir, &solo_home);
+        single.args(["build", "--aot-experimental", "--target", target, "-o", "solo/bin"]);
+        let output = run_with_deadline(single, target, secs(120));
+        assert_eq!(output.status.code(), Some(0), "{target}: {}\n{}", utf8(&output.stdout), utf8(&output.stderr));
+        let batch_bytes = std::fs::read(dir.join("multi").join(target).join("target-identity")).expect("multi-target artifact");
+        let solo_bytes = std::fs::read(dir.join("solo/bin")).expect("solo artifact");
+        assert!(batch_bytes == solo_bytes, "multi-target and solo {target} artifacts differ");
+    }
+    cleanup(&base);
+    cleanup(&solo);
+}
+
+#[test]
 fn export_std_rust_binary_runs_standalone() {
     let base = fresh_home("export_std_main", true);
     let home = base.join("home");

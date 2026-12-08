@@ -905,7 +905,7 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
             // of its own, so it is erased into one here, on this stack, for this task. What the
             // record keeps is copied into `into` below.
             let erased = blaze_own::Erased::new(scratch);
-            let outline = blaze_zir::file_items::outline(text, edition, erased.handle());
+            let outline = crate::multi_target::outline(text, edition, erased.handle());
             let mut parts = Vec::new_in(held);
             let mut paths = Vec::new_in(held);
             let mut path_bytes = Vec::new_in(held);

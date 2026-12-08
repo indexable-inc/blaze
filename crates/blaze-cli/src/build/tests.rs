@@ -3691,7 +3691,7 @@ fn export_completeness_fixture(extra: &str, succeeds: bool) -> bstd::test::List<
     let result = crate::engine_check::with_test_toolchain(toolchain, || {
         check_for_start(
             &cx, None, &fs, env.as_ref(), None, &host, &mut rng, &out, &err,
-            &mut phases, heap, &flags, true, crate::engine_check::StartScope::Export(flags.select), None,
+            &mut phases, heap, &flags, true, crate::engine_check::StartScope::Export(flags.select), None, None,
             |mut standing, phases, _| {
                 assert!(standing.defer_target_bodies);
                 assert!(standing.eager_target_bodies_skipped > 0);

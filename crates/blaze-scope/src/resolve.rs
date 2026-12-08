@@ -335,7 +335,16 @@ impl<'a> SharedOutline<'a> {
     }
 
     pub fn into_frame<'b>(self, alloc: Alloc<'b>) -> Outline<'b> {
+        self.copy_into(alloc)
+    }
+
+    /// Copies the immutable outline without consuming its shared owner.
+    pub fn copy_into<'b>(&self, alloc: Alloc<'b>) -> Outline<'b> {
         self.0.copy_in(alloc)
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.0.retained_bytes()
     }
 }
 

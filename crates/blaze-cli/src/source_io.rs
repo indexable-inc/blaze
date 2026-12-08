@@ -15,12 +15,7 @@
 
 use blaze_own::{AVec, Alloc, Vec as OwnVec};
 use bstd::Cx;
-use bstd::fs::{Dir, ReadWrite};
-#[cfg(any(
-    target_os = "macos",
-    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
-use bstd::fs::FsError;
+use bstd::fs::{Dir, FsError, ReadWrite};
 use bstd::io::bulk::{
     AtomicBulkStats, BulkError, BulkStats, FixedSlabPool, FixedSlabPoolOpts, SlabPolicy,
     read_host_file_chunked,
@@ -29,9 +24,7 @@ use bstd::io::bulk::{
     target_os = "macos",
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
 ))]
-use bstd::io::bulk::{
-    AnchoredBulkReader, BatchReadOutcome, BatchReadReq, BulkReader, NativeDirAnchor,
-};
+use bstd::io::bulk::{AnchoredBulkReader, BatchReadOutcome, BatchReadReq, BulkReader};
 use bstd::mem::Bytes;
 use bstd::path::Path;
 
@@ -66,9 +59,8 @@ pub(crate) fn record_bulk_stats(delta: BulkStats) {
     target_os = "macos",
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
 ))]
-struct NativeLoader<'a> {
-    root: &'a Dir<ReadWrite>,
-    anchor: NativeDirAnchor<'a>,
+struct NativeLoader {
+    root: Dir<ReadWrite>,
     reader: AnchoredBulkReader,
     pool: FixedSlabPool,
     recorded_stats: BulkStats,
@@ -78,7 +70,11 @@ struct NativeLoader<'a> {
     target_os = "macos",
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
 ))]
-impl NativeLoader<'_> {
+impl NativeLoader {
+    fn prefix(&self) -> Option<&str> {
+        self.root.name().name().map(blaze_core::FileName::as_str)
+    }
+
     fn flush_stats(&mut self) {
         let now = self.reader.stats();
         let delta = BulkStats {
@@ -94,27 +90,27 @@ impl NativeLoader<'_> {
     }
 }
 
-enum LoaderBackend<'a> {
+enum LoaderBackend {
     #[cfg(any(
         target_os = "macos",
         all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
     ))]
-    Native(NativeLoader<'a>),
-    Dir(&'a Dir<ReadWrite>),
+    Native(NativeLoader),
+    Dir(Dir<ReadWrite>),
 }
 
 /// Reusable workspace batch source reader holding one 2 MiB-aligned [`FixedSlabPool`] across
 /// all batches (zero per-file `mmap`/`munmap` churn).
-pub(crate) struct WorkspaceSourceLoader<'a> {
-    backend: LoaderBackend<'a>,
+pub(crate) struct WorkspaceSourceLoader {
+    backend: LoaderBackend,
 }
 
-impl<'a> WorkspaceSourceLoader<'a> {
+impl WorkspaceSourceLoader {
     /// Opens a reusable batch source loader anchored on `root`.
     ///
     /// Selects native zero-LCD bulk I/O once upfront when running on a real Unix OS world, and
     /// `bstd::fs::Dir` on simulated worlds or targets without a pinned root descriptor.
-    pub(crate) fn open(cx: &Cx, root: &'a Dir<ReadWrite>) -> Self {
+    pub(crate) fn open(cx: &Cx, root: &Dir<ReadWrite>) -> Self {
         #[cfg(any(
             target_os = "macos",
             all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
@@ -130,8 +126,7 @@ impl<'a> WorkspaceSourceLoader<'a> {
         {
             return Self {
                 backend: LoaderBackend::Native(NativeLoader {
-                    root,
-                    anchor,
+                    root: root.clone(),
                     reader,
                     pool,
                     recorded_stats: BulkStats::default(),
@@ -139,7 +134,57 @@ impl<'a> WorkspaceSourceLoader<'a> {
             };
         }
         let _ = cx;
-        Self { backend: LoaderBackend::Dir(root) }
+        Self { backend: LoaderBackend::Dir(root.clone()) }
+    }
+
+    /// Reads one discovered source file as bytes. Large files go directly through the
+    /// directory reader, so the fixed slab never reads a prefix it will have to discard.
+    pub(crate) fn read_source_bytes(
+        &mut self,
+        cx: &Cx,
+        path: &Path,
+        len: u64,
+        into: &mut Bytes<'_>,
+    ) -> Result<usize, FsError> {
+        match &mut self.backend {
+            #[cfg(any(
+                target_os = "macos",
+                all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+            ))]
+            LoaderBackend::Native(native) => {
+                if len > native.pool.slot_bytes() as u64 {
+                    return native.root.read_all(cx, path, into);
+                }
+                let mut joined = [0; 4096];
+                let request = join_into_buf(native.prefix(), path.as_str(), &mut joined)
+                    .ok_or_else(|| bulk_fs_error(BulkError::InvalidPath { index: 0 }, path.as_str()))?;
+                let max_bytes = native.pool.slot_bytes();
+                let result = native.reader.read_file_into_slot(request, 0, max_bytes, &mut native.pool);
+                native.flush_stats();
+                let got = result.map_err(|error| bulk_fs_error(error, path.as_str()))?;
+                if got.truncated || got.bytes_read as u64 != len {
+                    return Err(FsError { op: bstd::fs::FsOp::Read, path: native.root.name().clone(), kind: bstd::fs::FsKind::Moved { stated: len, read: got.bytes_read as u64 } });
+                }
+                let slot = native.pool.slot_slice(0).map_err(|error| bulk_fs_error(error, path.as_str()))?;
+                into.try_extend(&slot[..got.bytes_read]).map_err(|error| FsError { op: bstd::fs::FsOp::Read, path: native.root.name().clone(), kind: bstd::fs::FsKind::Stopped(error) })?;
+                Ok(got.bytes_read)
+            }
+            LoaderBackend::Dir(root) => {
+                let _ = len;
+                root.read_all(cx, path, into)
+            }
+        }
+    }
+
+    pub(crate) fn root_name(&self) -> &blaze_core::DirName {
+        match &self.backend {
+            #[cfg(any(
+                target_os = "macos",
+                all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+            ))]
+            LoaderBackend::Native(native) => native.root.name(),
+            LoaderBackend::Dir(root) => root.name(),
+        }
     }
 
     /// Batch-reads UTF-8 files listed in `rel_paths` in exact input order, skipping absent,
@@ -362,7 +407,7 @@ fn join_into_buf<'b>(prefix: Option<&str>, rel: &str, buf: &'b mut [u8; 4096]) -
 ))]
 fn read_native_batch_lenient<W: bstd::error::Why>(
     cx: &Cx,
-    native: &mut NativeLoader<'_>,
+    native: &mut NativeLoader,
     rel_paths: &[&str],
     max_file_bytes: usize,
     max_total_bytes: usize,
@@ -373,7 +418,6 @@ fn read_native_batch_lenient<W: bstd::error::Why>(
 ) {
     let slot_count = native.pool.slot_count().min(SOURCE_SLAB_SLOTS);
     let slot_bytes = native.pool.slot_bytes();
-    let prefix = native.anchor.prefix();
 
     let mut pos = 0usize;
     while pos < rel_paths.len() && *total_bytes < max_total_bytes {
@@ -386,7 +430,7 @@ fn read_native_batch_lenient<W: bstd::error::Why>(
 
         for local in 0..chunk_len {
             let abs_idx = pos.wrapping_add(local);
-            if let Some(joined) = join_into_buf(prefix, rel_paths[abs_idx], &mut path_bufs[local]) {
+            if let Some(joined) = join_into_buf(native.prefix(), rel_paths[abs_idx], &mut path_bufs[local]) {
                 path_lens[local] = joined.len();
                 valid_idx[valid_count] = local;
                 valid_count = valid_count.wrapping_add(1);
@@ -426,7 +470,7 @@ fn read_native_batch_lenient<W: bstd::error::Why>(
             // Never silently drop the chunk if the ring rejected the batch: complete via Dir.
             read_dir_slice_lenient(
                 cx,
-                native.root,
+                &native.root,
                 pos,
                 &rel_paths[pos..chunk_end],
                 max_file_bytes,
@@ -469,7 +513,7 @@ fn read_native_batch_lenient<W: bstd::error::Why>(
                     // than `SealedRoMap` so concurrent edits cannot SIGBUS.
                     read_dir_slice_lenient(
                         cx,
-                        native.root,
+                        &native.root,
                         abs_idx,
                         &rel_paths[abs_idx..=abs_idx],
                         cap,
@@ -493,7 +537,7 @@ fn read_native_batch_lenient<W: bstd::error::Why>(
 ))]
 fn read_native_batch_strict(
     cx: &Cx,
-    native: &mut NativeLoader<'_>,
+    native: &mut NativeLoader,
     rel_paths: &[Path],
     max_file_bytes: usize,
     read_buf: &mut Bytes<'_>,
@@ -501,7 +545,6 @@ fn read_native_batch_strict(
 ) -> Result<(), crate::CliError> {
     let slot_count = native.pool.slot_count().min(SOURCE_SLAB_SLOTS);
     let slot_bytes = native.pool.slot_bytes();
-    let prefix = native.anchor.prefix();
 
     let mut pos = 0usize;
     while pos < rel_paths.len() {
@@ -513,7 +556,7 @@ fn read_native_batch_strict(
 
         for local in 0..chunk_len {
             let abs_idx = pos.wrapping_add(local);
-            let joined = join_into_buf(prefix, rel_paths[abs_idx].as_str(), &mut path_bufs[local])
+            let joined = join_into_buf(native.prefix(), rel_paths[abs_idx].as_str(), &mut path_bufs[local])
                 .ok_or(crate::CliError::Text {
                     what: "`blaze codemod`: source path exceeds OS path limit",
                 })?;
@@ -560,7 +603,7 @@ fn read_native_batch_strict(
                 Ok(BatchReadOutcome { truncated: true, .. }) => {
                     // Oversized mutable workspace file (> 256 KiB): stat & read via `Dir` with
                     // strict byte cap so concurrent editor truncation cannot SIGBUS.
-                    read_strict_via_dir(cx, native.root, &rel_paths[abs_idx], max_file_bytes, read_buf)?;
+                    read_strict_via_dir(cx, &native.root, &rel_paths[abs_idx], max_file_bytes, read_buf)?;
                     let text = core::str::from_utf8(read_buf.as_slice()).map_err(|_| {
                         crate::CliError::Text {
                             what: "`blaze codemod`: `.rs` source file is not valid UTF-8",
@@ -581,17 +624,25 @@ fn read_native_batch_strict(
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
 ))]
 fn bulk_err_to_cli(err: BulkError, rel: &str) -> crate::CliError {
+    crate::CliError::Fs(bulk_fs_error(err, rel))
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
+fn bulk_fs_error(err: BulkError, rel: &str) -> FsError {
     let kind = match err {
         BulkError::Os { errno: blaze_sys::Errno::NoEnt, .. } => bstd::fs::FsKind::NotFound,
         BulkError::Os { errno: blaze_sys::Errno::IsDir, .. } => bstd::fs::FsKind::IsADirectory,
         BulkError::Os { errno: blaze_sys::Errno::NotDir, .. } => bstd::fs::FsKind::NotADirectory,
         other => bstd::fs::FsKind::Driver(std::format!("{rel}: {other}")),
     };
-    crate::CliError::Fs(FsError {
+    FsError {
         op: bstd::fs::FsOp::Read,
         path: blaze_core::DirName::Root,
         kind,
-    })
+    }
 }
 
 /// Reads an entire host binary file (such as `blaze-launcher`) into an owned buffer through a

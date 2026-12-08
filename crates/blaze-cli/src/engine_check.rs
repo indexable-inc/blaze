@@ -894,9 +894,65 @@ fn serve(
 ) -> Result<Status, CliError> {
     let request = request_frame()?;
     let mut raw_packages: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::new_in(&request);
-    let flags = crate::parse_flags_in(args, &request, |pkg| raw_packages.push(pkg))?;
+    let mut flags = crate::parse_flags_in(args, &request, |pkg| raw_packages.push(pkg))?;
     let check_packages: &[&str] = raw_packages.into_bump_slice();
-    let status = edge(cx, fs, env, net, host, out, err, phases, heap, &flags, why, &request, |edge, phases| {
+    if flags.multi_target_count() > 1 {
+        let mut session = crate::multi_target::Session::new(flags.multi_target_count(), heap, clock);
+        let result: Result<Status, CliError> = (|| {
+            for index in 0..flags.targets().len() {
+                if index > 0 {
+                    phases.reset();
+                }
+                flags.active_target = Some(flags.targets()[index]);
+                let _target = session.enter_target(index);
+                let frame = request_frame()?;
+                let status = serve_target(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, why, toolchain, &flags, check_packages, &frame, Some(&mut session.store))?;
+                if status != Status::OK {
+                    return Ok(status);
+                }
+            }
+            Ok(Status::OK)
+        })();
+        let finished = session.finish(cx, phases, err);
+        let status = result?;
+        finished?;
+        if flags.stats {
+            phases.write_multi_target_stats(cx, err)?;
+        }
+        return Ok(status);
+    }
+    let status = serve_target(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, why, toolchain, &flags, check_packages, &request, None)?;
+    if !cfg!(test) && !cx.is_simulated() && why.is_none() && flags.fix.is_none() {
+        // The one-shot native command exits immediately. Leave its frame to the kernel.
+        core::mem::forget(request);
+    }
+    Ok(status)
+}
+
+#[expect(clippy::too_many_arguments, reason = "one target's check with the same capabilities as the command edge")]
+fn serve_target(
+    cx: &Cx,
+    args: &bstd::args::Args,
+    fs: &bstd::fs::Fs,
+    env: Option<&bstd::env::Env>,
+    net: Option<&bstd::net::Net>,
+    host: &bstd::host::Host,
+    clock: &bstd::clock::Clock,
+    rng: &mut bstd::rng::Rng,
+    out: &Out,
+    err: &Out,
+    phases: &mut Phases,
+    heap: &'static blaze_own::Heap,
+    why: Option<WhyMode<'_>>,
+    toolchain: blaze_toolchain::ToolchainId,
+    flags: &crate::Flags<'_>,
+    check_packages: &[&str],
+    request: &Frame,
+    shared_store: Option<&mut Option<crate::store::Opened>>,
+) -> Result<Status, CliError> {
+    let multi = shared_store.is_some();
+    let teardown = if multi { crate::store::StoreTeardown::Drop } else { crate::store::StoreTeardown::ForgetForExit };
+    edge(cx, fs, env, net, host, out, err, phases, heap, flags, why, request, |edge, phases| {
         let Edge { root, opts, mut shown, err, caps, view, shown_root, frame, lazy_sdk, member, unsafe_policy, .. } = edge;
         let Some(why_mode) = why else {
             let check_scope = if !check_packages.is_empty() {
@@ -950,7 +1006,7 @@ fn serve(
                     let ran = crate::run_line::watched(cx, err, clock, line, |watch, bg| {
                         watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Checking));
                         let live = line.live.then_some(bg);
-                        let res = check_live(cx, fs, host, rng, Some(args), net, root, scoped_opts(), unsafe_policy, &mut shown, phases, out, err, live, Some(&lazy_sdk), None, None, crate::store::StoreTeardown::ForgetForExit);
+                        let res = check_live(cx, fs, host, rng, Some(args), net, root, scoped_opts(), unsafe_policy, &mut shown, phases, out, err, live, Some(&lazy_sdk), None, shared_store, teardown);
                         watch.see(blaze_screen::Step::Says);
                         res
                     }).map_err(CliError::RunLine)??;
@@ -966,7 +1022,8 @@ fn serve(
                     if selectors.is_empty() {
                         selectors.push("all");
                     }
-                    let mut ask = |mut shown| check_live(cx, fs, host, rng, Some(args), net, root, scoped_opts(), unsafe_policy, &mut shown, phases, out, err, None, Some(&lazy_sdk), None, None, crate::store::StoreTeardown::Drop).map(|checked| (checked, shown));
+                    let mut shared_store = shared_store;
+                    let mut ask = |mut shown| check_live(cx, fs, host, rng, Some(args), net, root, scoped_opts(), unsafe_policy, &mut shown, phases, out, err, None, Some(&lazy_sdk), None, shared_store.as_deref_mut(), crate::store::StoreTeardown::Drop).map(|checked| (checked, shown));
                     match crate::fix_then_check::<crate::fix::Atomic, Checked>(cx, root, &selectors, (caps, view, shown_root), frame, out, &mut ask)? {
                         crate::Fixed::Refused => None,
                         crate::Fixed::Checked(checked, _) => Some(checked),
@@ -978,7 +1035,7 @@ fn serve(
                 err.line(cx, format_args!("{}", stats_line(&checked, phases.in_main(), frame)))?;
             }
             let status = checked.status;
-            if !cfg!(test) && !cx.is_simulated() && flags.fix.is_none() {
+            if !multi && !cfg!(test) && !cx.is_simulated() && flags.fix.is_none() {
                 core::mem::forget(checked);
             }
             return Ok(status);
@@ -1007,14 +1064,7 @@ fn serve(
                 crate::engine_why::explain(cx, fs, host, rng, root, &opts(), target, phases, out, err)
             }
         }
-    })?;
-    if !cfg!(test) && !cx.is_simulated() && why.is_none() && flags.fix.is_none() {
-        // One-shot native CLI `blaze check`: all commits, profile writes, and output writes are
-        // complete (`bstd::rt::run_on` flushes stdout/stderr right after `main` returns and exits
-        // via `exit_now`). Skip unmapping the 64 GiB request frame reservation.
-        core::mem::forget(request);
-    }
-    Ok(status)
+    })
 }
 
 /// The request's frame, never the command's fixed 64 MiB one (tempo panicked at 95.7 s,
@@ -3109,12 +3159,14 @@ pub(crate) fn check_for_start<R>(
     quiet_when_clean: bool,
     scope: StartScope<'_>,
     live: Option<&(dyn blaze_screen::Watch + Sync)>,
+    shared_store: Option<&mut Option<crate::store::Opened>>,
     start: impl for<'r, 'm> FnOnce(Standing<'r, 'm>, &mut Phases, &mut bstd::rng::Rng) -> Result<R, CliError>,
 ) -> Result<R, CliError> {
     check_and_open(
         cx, args, fs, env, net, host, rng, out, err, phases, heap, flags,
         OpenMode::Start { quiet_when_clean, scope },
         live,
+        shared_store,
         |ci, phases, rng| {
             let standing = ci.standing.ok_or(EngineCheckError::StartNoGraph)?;
             start(standing, phases, rng)
@@ -3145,6 +3197,7 @@ pub(crate) fn check_for_ci<R>(
     check_and_open(
         cx, args, fs, env, net, host, rng, out, err, phases, heap, flags,
         OpenMode::Ci { apply_fixes },
+        None,
         None,
         then,
     )
@@ -4653,6 +4706,7 @@ fn check_and_open<R>(
     flags: &crate::Flags<'_>,
     mode: OpenMode<'_>,
     live: Option<&(dyn blaze_screen::Watch + Sync)>,
+    shared_store: Option<&mut Option<crate::store::Opened>>,
     then: impl for<'r, 'm, 'f> FnOnce(CiContext<'r, 'm, 'f>, &mut Phases, &mut bstd::rng::Rng) -> Result<R, CliError>,
 ) -> Result<R, CliError> {
     let request = request_frame()?;
@@ -4662,7 +4716,9 @@ fn check_and_open<R>(
         let mut files_fixed: u32 = 0;
         // One store open shared across pre-check warm selection, `check_live`, and `Standing`
         // (eliminating the second `open_for_command` on every `blaze run`/`test`/`ci`/`export`).
-        let mut reused_store: Option<crate::store::Opened> = None;
+        let keep_store = shared_store.is_some();
+        let mut local_store = None;
+        let reused_store = shared_store.unwrap_or(&mut local_store);
         let (require_graph, check_scope, picked, mut selected_packages, defer_all_packages) = match mode {
             OpenMode::Start { quiet_when_clean, scope: StartScope::Bin(sel) | StartScope::Export(sel) } => {
                 shown.quiet_when_clean = quiet_when_clean;
@@ -4670,10 +4726,11 @@ fn check_and_open<R>(
                 let (select, _) = expand_select(cx, root, raw_select, frame, heap.alloc())?;
                 let mut resolved = None;
                 if !opts().fresh && select.test_packages.len() <= 1 {
-                    let opened = crate::store::open_for_command(cx, fs, host, rng, place.home_root(), place.max_store_bytes, root, place.checkout, phases.clock(), err, heap)?;
-                    phases.mark_cx(cx, "store open", frame);
-                    resolved = try_bin_selection_from_stored(cx, root, &opened, place.checkout, select, phases.clock(), heap, frame)?;
-                    reused_store = Some(opened);
+                    if reused_store.is_none() {
+                        *reused_store = Some(crate::store::open_for_command(cx, fs, host, rng, place.home_root(), place.max_store_bytes, root, place.checkout, phases.clock(), err, heap)?);
+                        phases.mark_cx(cx, "store open", frame);
+                    }
+                    resolved = try_bin_selection_from_stored(cx, root, reused_store.as_ref().expect("opened store"), place.checkout, select, phases.clock(), heap, frame)?;
                 }
                 let picked = match resolved {
                     Some(picked) => picked,
@@ -4711,7 +4768,7 @@ fn check_and_open<R>(
                         let opened = crate::store::open_for_command(cx, fs, host, rng, place.home_root(), place.max_store_bytes, root, place.checkout, phases.clock(), err, heap)?;
                         phases.mark_cx(cx, "store open", frame);
                         resolved = try_test_target_selection_from_stored(cx, root, &opened, place.checkout, select, target_filter, phases.clock(), heap, frame)?;
-                        reused_store = Some(opened);
+                        *reused_store = Some(opened);
                     }
                     match resolved {
                         Some((scope, pkgs)) => (scope, Some(pkgs), false),
@@ -4744,7 +4801,7 @@ fn check_and_open<R>(
                                 let opened = crate::store::open_for_command(cx, fs, host, rng, place.home_root(), place.max_store_bytes, root, place.checkout, phases.clock(), err, heap)?;
                                 phases.mark_cx(cx, "store open", frame);
                                 resolved = try_test_selection_from_stored(cx, root, &opened, place.checkout, select, other, phases.clock(), heap, frame)?;
-                                reused_store = Some(opened);
+                                *reused_store = Some(opened);
                             }
                             match resolved {
                                 Some((scope, pkgs)) => (scope, Some(pkgs), false),
@@ -4771,7 +4828,7 @@ fn check_and_open<R>(
                     let mut first = print::Shown::new(caps, blaze_report::frame::plain::View::Agent, shown_root, frame);
                     first.quiet = true;
                     first.output_only = false;
-                    let _ = check_live(cx, fs, host, rng, args, net, root, opts(), unsafe_policy, &mut first, phases, out, err, None, Some(&lazy_sdk), None, Some(&mut reused_store), crate::store::StoreTeardown::Drop)?;
+                    let _ = check_live(cx, fs, host, rng, args, net, root, opts(), unsafe_policy, &mut first, phases, out, err, None, Some(&mut *reused_store), crate::store::StoreTeardown::Drop)?;
                     if first.listed.iter().any(|l| l.fix.is_some())
                         && let Ok(applied) = crate::fix::apply(cx, root, &crate::fix::Atomic, &first.listed, &["all"], frame)?
                     {
@@ -4819,7 +4876,7 @@ fn check_and_open<R>(
                 live,
                 Some(&lazy_sdk),
                 Some(&command_probes),
-                Some(&mut reused_store),
+                Some(&mut *reused_store),
                 crate::store::StoreTeardown::Drop,
                 start_recovery,
                 start_prior.take(),
@@ -4836,10 +4893,10 @@ fn check_and_open<R>(
             // Reuse the already-open store from `check_live` (committed by `finish_store_for_check`
             // whenever puts occurred, 0-commit no-op on certified runs) so `Standing` never
             // double-opens `~/.blaze` or re-reads store manifests.
-            let opened = match reused_store.take() {
-                Some(opened) => opened,
-                None => crate::store::open_for_command(cx, fs, host, rng, place.home_root(), place.max_store_bytes, root, place.checkout, phases.clock(), err, heap)?,
-            };
+            if reused_store.is_none() {
+                *reused_store = Some(crate::store::open_for_command(cx, fs, host, rng, place.home_root(), place.max_store_bytes, root, place.checkout, phases.clock(), err, heap)?);
+            }
+            let opened = reused_store.as_ref().expect("opened store");
             let erased = blaze_own::Erased::new(frame);
             let mut store = crate::store::CommandStore::new(cx, &opened.lent, false, opened.open_ns, None, phases.clock().clone(), err, erased.handle())?;
             let request_mem = crate::engine_phase_mem::RequestMem::new()?;
@@ -4939,7 +4996,9 @@ fn check_and_open<R>(
                     drop(stood_root);
                     drop(pointer);
                     drop(store);
-                    drop(opened);
+                    if !keep_store {
+                        drop(reused_store.take());
+                    }
                     start_recoveries += 1;
                     start_first_missing.get_or_insert(unreadable.kind());
                     start_recovery = next;
@@ -5045,15 +5104,18 @@ fn check_and_open<R>(
             drop(stored);
             drop(snapshot);
             drop(store);
-            crate::store::after_answer_printed_with(
-                cx,
-                opened.lent,
-                &opened.home,
-                false,
-                crate::store::StoreTeardown::ForgetForExit,
-                phases.clock(),
-                err,
-            )?;
+            if !keep_store {
+                let opened = reused_store.take().expect("opened store");
+                crate::store::after_answer_printed_with(
+                    cx,
+                    opened.lent,
+                    &opened.home,
+                    false,
+                    crate::store::StoreTeardown::ForgetForExit,
+                    phases.clock(),
+                    err,
+                )?;
+            }
             return Ok(started);
         }
     })

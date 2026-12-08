@@ -91,6 +91,26 @@ use walk_cache::{
 /// and delta-link buffers live on resettable scratch frames or `Heap`/`SharedAlloc`.
 const EXPORT_FRAME_RESERVE: usize = 16 << 30;
 
+/// A specified executable path, or a binary name under the requested output directory.
+/// Omitting both output flags keeps the existing single-target binary path.
+pub(crate) fn output_path_in<'f>(
+    flags: &crate::Flags<'_>,
+    target: TargetTriple,
+    bin: &str,
+    frame: &'f Frame,
+) -> Option<&'f str> {
+    if let Some(path) = flags.output {
+        return Some(frame.alloc_str(path));
+    }
+    if flags.multi_target_count() > 1 {
+        let dir = flags.out_dir.unwrap_or("target/blaze").trim_end_matches('/');
+        let triple = target.as_str();
+        return Some(bstd::mem::format_in!(frame, "{dir}/{triple}/{bin}").into_bump_str());
+    }
+    let dir = flags.out_dir?.trim_end_matches('/');
+    Some(bstd::mem::format_in!(frame, "{dir}/{bin}").into_bump_str())
+}
+
 /// Validates CLI flags specific to `blaze export`.
 fn check_export_flags(flags: &crate::Flags<'_>) -> Result<(), CliError> {
     if flags.fix.is_some() {
@@ -199,13 +219,16 @@ pub(crate) fn command(
     heap: &'static blaze_own::Heap,
 ) -> Result<Status, CliError> {
     let mut packages = Vec::new_in(cx.frame());
-    let flags = crate::parse_flags(args, |name| packages.push(name))?;
+    let mut flags = crate::parse_flags(args, |name| packages.push(name))?;
     check_export_flags(&flags)?;
     let target = flags.target_triple()?;
-    if flags.bundle && (flags.aot_experimental || !target.is_host() || !cfg!(unix)) {
+    if flags.bundle && (flags.aot_experimental || !target.is_host() || flags.multi_target_count() > 1 || !cfg!(unix)) {
         return Err(CliError::Usage("--bundle requires the Unix host launcher and cannot be combined with --aot-experimental"));
     }
     let mode = select_build_mode(target, flags.jit, flags.aot_experimental, flags.release)?;
+    for &target in flags.targets().iter().skip(1) {
+        select_build_mode(target, flags.jit, flags.aot_experimental, flags.release)?;
+    }
     if !flags.quiet {
         crate::print_blaze_version(cx, out)?;
         if flags.aot_experimental {
@@ -222,9 +245,59 @@ pub(crate) fn command(
         }
     }
     let select = run_package::Select { test_packages: packages.as_slice(), ..flags.select };
+    if flags.multi_target_count() == 1 {
+        return build_target(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, &flags, select, target, mode, None);
+    }
+
+    let mut session = crate::multi_target::Session::new(flags.multi_target_count(), heap, clock);
+    let result: Result<Status, CliError> = (|| {
+        for index in 0..flags.targets().len() {
+            if index > 0 {
+                phases.reset();
+            }
+            let target = flags.targets()[index];
+            flags.active_target = Some(target);
+            let mode = select_build_mode(target, flags.jit, flags.aot_experimental, flags.release)?;
+            let _target = session.enter_target(index);
+            let status = build_target(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, &flags, select, target, mode, Some(&mut session.store))?;
+            if status != Status::OK {
+                return Ok(status);
+            }
+        }
+        Ok(Status::OK)
+    })();
+    let finished = session.finish(cx, phases, err);
+    let status = result?;
+    finished?;
+    if flags.stats {
+        phases.write_multi_target_stats(cx, err)?;
+    }
+    Ok(status)
+}
+
+#[expect(clippy::too_many_arguments, reason = "one target's build with the same capabilities as the command edge")]
+fn build_target(
+    cx: &Cx,
+    args: &bstd::args::Args,
+    fs: &Fs,
+    env: Option<&bstd::env::Env>,
+    net: Option<&bstd::net::Net>,
+    host: &bstd::host::Host,
+    clock: &bstd::clock::Clock,
+    rng: &mut bstd::rng::Rng,
+    out: &Out,
+    err: &Out,
+    phases: &mut Phases,
+    heap: &'static blaze_own::Heap,
+    flags: &crate::Flags<'_>,
+    select: run_package::Select<'_>,
+    target: TargetTriple,
+    mode: BuildMode,
+    shared_store: Option<&mut Option<crate::store::Opened>>,
+) -> Result<Status, CliError> {
     let started_ns = phases.now();
     let stats = flags.stats;
-    let output_flag = flags.output;
+    let multi = shared_store.is_some();
     let view = flags.view.unwrap_or(blaze_report::frame::plain::View::Person);
     let status_every = flags.status_every.map(|s| core::time::Duration::from_secs(u64::from(s.get())));
     let line = crate::run_line::LineOpts::from_env(env, err, flags.color, blaze_screen::Command::Build, view, status_every.is_some())?;
@@ -246,7 +319,7 @@ pub(crate) fn command(
             BuildMode::JitOnCall => crate::engine_check::StartScope::Bin(select),
             BuildMode::StandaloneAot => crate::engine_check::StartScope::Export(select),
         };
-        check_for_start(cx, Some(args), fs, env, net, host, rng, err, err, phases, heap, &flags, true, scope, bg_live, |standing, phases, _rng| {
+        check_for_start(cx, Some(args), fs, env, net, host, rng, err, err, phases, heap, flags, true, scope, bg_live, shared_store, |standing, phases, _rng| {
             let (root, frame) = (standing.checkout, standing.frame);
             if let Some(status) = crate::engine_check::check_blocks_start(standing.errors, standing.failures, standing.status, true) {
                 write_start_profile(cx, root, phases, frame)?;
@@ -259,14 +332,27 @@ pub(crate) fn command(
                 None => run_package::pick(cx, root, select, frame)?,
             };
             crate::check_cancelled()?;
-            let picked_target = bstd::mem::format_in!(frame, "{} ({profile_tag})", picked.bin);
+            let picked_target = if multi {
+                bstd::mem::format_in!(frame, "{} ({profile_tag}, {})", picked.bin, target.as_str())
+            } else {
+                bstd::mem::format_in!(frame, "{} ({profile_tag})", picked.bin)
+            };
             watch.see(blaze_screen::Step::Target(picked_target.as_str()));
+            let output_flag = output_path_in(flags, target, picked.bin, frame);
+            let bundle_dir = flags.emit_stream_bundle.map(|dir| {
+                if multi {
+                    bstd::mem::format_in!(frame, "{}/{}", dir.trim_end_matches('/'), target.as_str()).into_bump_str()
+                } else {
+                    dir
+                }
+            });
             match mode {
                 BuildMode::JitOnCall => {
                     let summary = build_jit_program(cx, standing, &picked, fs, host, output_flag, flags.compile_all, flags.bundle, flags.pgo_profile, phases, watch)?;
-                    if let Some(bundle_dir) = flags.emit_stream_bundle {
+                    if let Some(bundle_dir) = bundle_dir {
                         emit_built_stream_bundle(cx, fs, bundle_dir, &picked, target, summary.output, flags.quiet, out, frame, heap)?;
                     }
+                    phases.multi_target = crate::multi_target::active_stats();
                     write_start_profile(cx, root, phases, frame)?;
                     watch.see(blaze_screen::Step::Says);
                     let wall_ns = phases.since(started_ns);
@@ -275,9 +361,10 @@ pub(crate) fn command(
                 }
                 BuildMode::StandaloneAot => {
                     let summary = export_program(cx, standing, &picked, fs, output_flag, target, flags.opt_all, flags.pgo_profile, started_ns, phases, bg)?;
-                    if let Some(bundle_dir) = flags.emit_stream_bundle {
+                    if let Some(bundle_dir) = bundle_dir {
                         emit_built_stream_bundle(cx, fs, bundle_dir, &picked, target, summary.output, flags.quiet, out, frame, heap)?;
                     }
+                    phases.multi_target = crate::multi_target::active_stats();
                     write_start_profile(cx, root, phases, frame)?;
                     watch.see(blaze_screen::Step::Says);
                     let wall_ns = phases.since(started_ns);

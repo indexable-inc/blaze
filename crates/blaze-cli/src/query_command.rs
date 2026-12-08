@@ -339,7 +339,7 @@ pub(crate) fn should_skip_dir(name: &str) -> bool {
 fn walk_package_sources(
     cx: &Cx,
     root: &Dir<ReadWrite>,
-    loader: &mut crate::source_io::WorkspaceSourceLoader<'_>,
+    loader: &mut crate::source_io::WorkspaceSourceLoader,
     pkg_name: &str,
     pkg_dir: &str,
     graph: &WorkspaceGraph<Alloc<'static>>,
@@ -357,7 +357,7 @@ fn walk_package_sources(
         OwnVec::with_capacity_in(STREAM_BATCH_FILES, alloc);
 
     let flush_batch = |candidates: &mut OwnVec<OwnString<Alloc<'static>>, Alloc<'static>>,
-                       loader: &mut crate::source_io::WorkspaceSourceLoader<'_>,
+                       loader: &mut crate::source_io::WorkspaceSourceLoader,
                        read_buf: &mut Bytes<'_>,
                        out: &mut OwnVec<LoadedFile, Alloc<'static>>,
                        total_bytes: &mut usize| {

@@ -324,6 +324,20 @@ pub struct Outline<'a> {
 }
 
 impl Outline<'_> {
+    /// Storage kept by the outline's owned columns and topology.
+    pub fn retained_bytes(&self) -> usize {
+        fn bytes<T>(column: &AVec<'_, T>) -> usize {
+            column.capacity().saturating_mul(core::mem::size_of::<T>())
+        }
+        bytes(&self.items)
+            .saturating_add(bytes(&self.attrs))
+            .saturating_add(bytes(&self.errors))
+            .saturating_add(bytes(&self.messages))
+            .saturating_add(bytes(&self.keys))
+            .saturating_add(bytes(&self.names))
+            .saturating_add(self.topology.as_ref().map_or(0, |tree| tree.as_bytes().len()))
+    }
+
     /// Copy every column at its exact length into the caller's allocator. The names resolver
     /// uses this to move a file worker's result into the owning crate's frame.
     pub fn copy_in<'b>(&self, alloc: Alloc<'b>) -> Outline<'b> {

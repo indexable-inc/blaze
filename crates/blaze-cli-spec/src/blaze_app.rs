@@ -94,6 +94,16 @@ const TARGET_TRIPLE_VALUES: &[PossibleValue<'static>] = &[
     PossibleValue { name: "native", help: "Host target triple alias", hidden: true },
 ];
 
+const TARGET_TRIPLES: OptSpec<'static> = OptSpec {
+    long: "target",
+    value_name: "TRIPLE",
+    multiple: true,
+    value_delimiter: Some(','),
+    help: "Target triple (repeat or separate with commas; defaults to host)",
+    possible_values: TARGET_TRIPLE_VALUES,
+    ..
+};
+
 const TARGET_COMPLETERS: &[ValueCompleter<'static>] = &[
     ValueCompleter::Prefixed { prefix: "github:", kind: "github-repo" },
     ValueCompleter::Dynamic { kind: "run-target" },
@@ -193,13 +203,7 @@ const CHECK_OPTS: &[OptSpec<'static>] = &[
         completers: WORKSPACE_PACKAGE_COMPLETERS,
         ..
     },
-    OptSpec {
-        long: "target",
-        value_name: "TRIPLE",
-        help: "Target triple to check for (defaults to host)",
-        possible_values: TARGET_TRIPLE_VALUES,
-        ..
-    },
+    TARGET_TRIPLES,
     OptSpec {
         long: "color",
         value_name: "WHEN",
@@ -367,19 +371,21 @@ const BUILD_OPTS: &[OptSpec<'static>] = &[
         completers: GRANT_SHORTHAND_COMPLETERS,
         ..
     },
-    OptSpec {
-        long: "target",
-        value_name: "TRIPLE",
-        help: "Target triple to build for (defaults to host)",
-        possible_values: TARGET_TRIPLE_VALUES,
-        ..
-    },
+    TARGET_TRIPLES,
     OptSpec {
         long: "output",
         short: Some('o'),
         value_name: "PATH",
         help: "Destination executable path",
         value_hint: ValueHint::FilePath,
+        ..
+    },
+    OptSpec { long: "out", hidden: true, value_name: "PATH", value_hint: ValueHint::FilePath, .. },
+    OptSpec {
+        long: "out-dir",
+        value_name: "DIR",
+        help: "Destination directory (multiple targets use DIR/<target>/<bin>; default: target/blaze)",
+        value_hint: ValueHint::DirPath,
         ..
     },
     OptSpec {

@@ -590,7 +590,7 @@ pub(crate) fn command(
         status_out.checking(checking_label.as_str());
         watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Checking));
         let bg_live = if line.live { Some(bg) } else { None };
-        check_for_start(cx, Some(args), fs, env, net, host, rng, words, err, phases, heap, &flags, command == Command::Run, start_scope, bg_live, |standing, phases, rng| {
+        check_for_start(cx, Some(args), fs, env, net, host, rng, words, err, phases, heap, &flags, command == Command::Run, start_scope, bg_live, None, |standing, phases, rng| {
             let (root, frame) = (standing.checkout, standing.frame);
             crate::check_cancelled()?;
             check_errors = standing.errors;
@@ -4476,6 +4476,7 @@ mod tests {
                     &flags,
                     true,
                     crate::engine_check::StartScope::Bin(select),
+                    None,
                     None,
                     |mut standing, phases, _rng| {
                         let lazy_flag = standing.lazy_dep_bodies;

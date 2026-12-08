@@ -91,6 +91,8 @@ pub struct Phases {
     /// Which stored answer the check started from, why its own was not, and the recoveries
     /// after a record of it went missing (engine_check.rs `BaseLine`).
     pub(crate) base: Option<crate::engine_check::BaseLine>,
+    /// Cumulative source reuse across the targets of one build or check.
+    pub(crate) multi_target: Option<crate::multi_target::MultiTargetStats>,
     /// The command's own frame, by what took its bytes ([`Phases::mark_in`], [`Phases::took`]).
     held: Held,
     /// What each phase used on this thread (D169), beside `rows`: the meter's difference of
@@ -208,6 +210,7 @@ impl Phases {
             cleanup: None,
             published: None,
             base: None,
+            multi_target: None,
             held: Held { phase_at: 0, kind_at: 0, kind_since: None, phases: [0; MOST], kinds: [("", 0, 0, 0); MOST_KINDS], len: 0, seen: (0, 0) },
             used: [Ok(blaze_meter::Used::ZERO); MOST],
             meter: blaze_meter::Meter::now(),
@@ -241,6 +244,7 @@ impl Phases {
         self.cleanup = None;
         self.published = None;
         self.base = None;
+        self.multi_target = None;
         self.held = Held { phase_at: 0, kind_at: 0, kind_since: None, phases: [0; MOST], kinds: [("", 0, 0, 0); MOST_KINDS], len: 0, seen: (0, 0) };
         self.meter = blaze_meter::Meter::now();
         self.waits_at = blaze_meter::Waited::ZERO;
@@ -458,6 +462,13 @@ impl Phases {
         }
         Ok(())
     }
+
+    pub(crate) fn write_multi_target_stats(&self, cx: &bstd::Cx, err: &bstd::out::Out) -> Result<(), crate::CliError> {
+        if let Some(stats) = self.multi_target.filter(|stats| stats.multi_target_count > 1) {
+            err.line(cx, format_args!("{stats}"))?;
+        }
+        Ok(())
+    }
 }
 
 fn nanos(d: core::time::Duration) -> u64 {
@@ -466,6 +477,9 @@ fn nanos(d: core::time::Duration) -> u64 {
 
 impl fmt::Display for Phases {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(stats) = crate::multi_target::active_stats().or(self.multi_target) {
+            writeln!(f, "{stats}")?;
+        }
         match self.before_runtime {
             Some(ns) => write!(f, "phases       process start to runtime start {ns} · runtime start to main {}", self.before_main)?,
             None => write!(f, "phases       process start unknown · runtime start to main {}", self.before_main)?,
