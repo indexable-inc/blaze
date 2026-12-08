@@ -1401,7 +1401,7 @@ fn edge_at<'l, R>(
     let darwin_sysroot_env = var("BLAZE_SYSROOT_AARCH64_APPLE_DARWIN")?;
     let target_sysroot_var = blaze_build_script::toolchain::pinned_sysroot_env_var(target.as_str(), heap.alloc());
     let target_sysroot_env = var(target_sysroot_var.as_str())?;
-    let producers = crate::producers::table(host.build_id()?.as_bytes());
+    let producers = crate::producers::table_with_reflect_patches(host.build_id()?.as_bytes(), flags.reflect_patches());
     let tools = tools_with_request_policy(
         crate::engine_store::tools(&crate::home::tools(&producers, crate::lints::Lints::NONE.rules)),
         unsafe_policy,
@@ -1546,6 +1546,7 @@ fn edge_at<'l, R>(
         origin: origin.as_ref(),
         remote_cas,
         names_oracle: flags.names_oracle,
+        reflect_patches: flags.reflect_patches(),
         driver: flags.driver,
         ready_plant: crate::engine_ready_edit::CommitPlant::None,
         scope: CheckScope::Whole,
@@ -1603,6 +1604,7 @@ pub(crate) const fn check_blocks_start(errors: u32, failures: u32, status: Statu
 /// gate is the call: nothing here refuses a body; the parent refuses a body that is not
 /// `Clean` when it is called (run_parent.rs `ParentError::NotChecked`).
 pub(crate) struct Standing<'r, 'm> {
+    pub(crate) reflect_patches: blaze_proc_macro::hook::ComptimePatch,
     /// The answer's root: the certificate of the start list and of the run tables.
     pub(crate) root: blaze_ids::ContentId,
     /// The checkout's answer root name in the CAS store (used by `build --jit` to pin
@@ -3376,6 +3378,7 @@ pub(crate) fn open_pinned_standing<R>(
     store_home: &str,
     manifest_cargo_home: Option<&str>,
     manifest_sdk_root: Option<&str>,
+    reflect_patches: blaze_proc_macro::hook::ComptimePatch,
     cert: blaze_ids::ContentId,
     toolchain: blaze_toolchain::ToolchainId,
     scope: CheckScope<'_>,
@@ -3388,7 +3391,7 @@ pub(crate) fn open_pinned_standing<R>(
     let root = open_abs_dir(cx, fs, checkout_abs)?;
     let cores = u32::try_from(host.cores().get()).unwrap_or(u32::MAX);
     let workers = NonZeroU32::new(cores).unwrap_or(NonZeroU32::MIN);
-    let producers = crate::producers::table(host.build_id()?.as_bytes());
+    let producers = crate::producers::table_with_reflect_patches(host.build_id()?.as_bytes(), reflect_patches);
     let cargo_home_buf = match manifest_cargo_home {
         Some(c) => Some(bstd::mem::format_in!(frame, "{c}")),
         None => Some(bstd::mem::format_in!(frame, "{}/.cargo", store_home.trim_end_matches('/'))),
@@ -3549,6 +3552,7 @@ pub(crate) fn open_pinned_standing<R>(
         frame,
     )?;
     let standing = Standing {
+        reflect_patches,
         root: cert,
         answer_root: None,
         store: &mut store,
@@ -4955,6 +4959,7 @@ fn check_and_open<R>(
                     let records: &dyn crate::engine_run_answer::Records = stored_ref;
                     let impl_shelf_dyn: &dyn blaze_ladder::front2::buckets::ShelfSource = impl_shelf_ref;
                     Some(Standing {
+                        reflect_patches: flags.reflect_patches(),
                         root: pointer.root.0,
                         answer_root: Some(frame.alloc_str(answer_root.as_str())),
                         store: &mut store,
@@ -5015,6 +5020,9 @@ fn check_and_open<R>(
                 frame,
                 member,
             };
+            if flags.stats && matches!(mode, OpenMode::Start { .. }) {
+                err.line(cx, format_args!("blaze: {}", print::reflect_patch_stats_line(checked.reflect_patches)))?;
+            }
             let started = then(ci_ctx, phases, rng);
             if let Some(fault) = impl_shelf.as_ref().and_then(|s| s.fault()) {
                 if let Err(later) = started {
@@ -5052,18 +5060,19 @@ fn check_and_open<R>(
 
 /// `--stats`'s line on stderr, from what the check counted: "blaze: E of T task(s) entered, P
 /// record(s) put, G page(s) written, certificate stood|missed; M ms in main;
-/// .blaze/profile.txt". The profile holds the rest.
+/// .blaze/profile.txt", with the reflect patch counters.
 pub(crate) fn stats_line<'f>(checked: &Checked, in_main_ns: u64, frame: &'f Frame) -> bstd::mem::String<&'f Frame> {
     let certificate = if checked.certified { "stood" } else { "missed" };
     let ms = in_main_ns / 1_000_000;
     let micros = (in_main_ns / 1_000) % 1_000;
     bstd::mem::format_in!(
         frame,
-        "blaze: {} of {} task(s) entered, {} record(s) put, {} page(s) written, certificate {certificate}; {ms}.{micros:03} ms in main; {}",
+        "blaze: {} of {} task(s) entered, {} record(s) put, {} page(s) written, certificate {certificate}; {ms}.{micros:03} ms in main; {}; {}",
         checked.entered,
         checked.tasks,
         checked.puts,
         checked.pages_written,
+        print::reflect_patch_stats_line(checked.reflect_patches),
         print::PROFILE,
     )
 }
@@ -5195,6 +5204,7 @@ pub(crate) struct Opts<'f> {
     /// decided twice and compared, answered in full (as `fresh`) so every crate is entered; a
     /// disagreement fails the command. The command's default is `Off`.
     pub(crate) names_oracle: crate::engine_names::NamesOracle,
+    pub(crate) reflect_patches: blaze_proc_macro::hook::ComptimePatch,
     /// `--driver=ready|phases` (engine_ready_edit.rs `Driver`, D187): the driver forced, or
     /// `None` (the command's default): chosen once by engine_ready_edit.rs `choose_driver`.
     /// Under `Some(Ready)` an edit the ready path cannot serve stops the request, naming why
@@ -5308,6 +5318,7 @@ pub(crate) struct Checked {
     pub(crate) phase_mem: crate::engine_phase_mem::PhaseLedger,
     /// `--names-oracle`'s sums (engine_names.rs `OracleTotals`); `None` without it.
     pub(crate) names_oracle: Option<crate::engine_names::OracleTotals>,
+    pub(crate) reflect_patches: blaze_proc_macro::comptime_patch::ComptimePatchStats,
     /// The stored answer this request wrote and what it read of the last (the world test's
     /// oracle compares two drivers' by it, engine_ready_edit_tests.rs); `None`: no answer was
     /// written (the certificate stood).
@@ -5945,6 +5956,7 @@ fn open_stored<'a>(
 }
 
 struct CheckedSetup<'f, 'h> {
+    elided_macros: std::vec::Vec<ContentId, std::alloc::Global>,
     laid: Option<blaze_own::Box<crate::units::Laid<'f>, blaze_own::Alloc<'static>>>,
     standing_lock: Option<crate::fetch::Lockfile<'f>>,
     standing_members: Option<Vec<crate::graph::CheckoutDir, &'f Frame>>,
@@ -6100,7 +6112,7 @@ fn checking<'f, 's: 'f>(
 ) -> Result<BoxedChecked, CliError> {
     #[cfg(test)]
     stack_probe::at("checking");
-    let &Opts { tools, producers, workers, toolchain, heap, place, fresh, heads_from, head_units, head_jobs, head_sources, frame, scope_reads, unreadable: planted_unreadable, body_locals, status: _, origin, remote_cas, names_oracle, driver, ready_plant, scope: check_scope, skip_lints } = opts;
+    let &Opts { tools, producers, workers, toolchain, heap, place, fresh, heads_from, head_units, head_jobs, head_sources, frame, scope_reads, unreadable: planted_unreadable, body_locals, status: _, origin, remote_cas, names_oracle, reflect_patches, driver, ready_plant, scope: check_scope, skip_lints } = opts;
     // The oracle compares every crate's names, so every crate is entered: no stored answer read.
     let fresh = fresh || recovery == StoredRecovery::Fresh || names_oracle.on();
     let erased = blaze_own::Erased::new(frame);
@@ -6950,6 +6962,19 @@ fn checking<'f, 's: 'f>(
             discovered.plan.files_read = setup.rows_read;
             discovered.plan.files_total = setup.slots;
             let ReadySetup { rows, names, graph, outlined, deferred, slots, files: file_counts, skipped, places: file_places, rows_read: _, lint_texts, resplit_sidecars } = setup;
+            // An edit may change another crate's eligibility for a synthetic module. Replan
+            // those module parts before admitting any readers of the previous answer.
+            if cfg!(feature = "sandbox") && !scripts.has_runner()
+                && reflect_patches == blaze_proc_macro::hook::ComptimePatch::On
+            {
+                let list = names.list();
+                if let Some(at) = (0..list.len()).find(|&at| {
+                    list.proc_macro(at) && blaze_proc_macro::comptime_patch::is_patched_crate(list.package(at))
+                }) {
+                    let subject = crate::macros::subject_of(list.package(at), list.version(at));
+                    return Ok(Err(ReadyRefused::Kind { name: Name::new(Kind::MacroModule, subject) }));
+                }
+            }
             let scoped = ScopedUnits::of(check_scope, names.list(), heap.alloc());
             if let Some(lazy) = lazy_sdk {
                 let has_scoped_macro_or_script = {
@@ -6978,6 +7003,7 @@ fn checking<'f, 's: 'f>(
                 scoped.as_ref(),
                 command_probes.with_env(&env),
                 scripts.has_runner(),
+                &[],
                 frame,
             )?;
             if !ready_dep_probes.proc_macros.is_empty() || !ready_dep_probes.script_modules.is_empty() {
@@ -6991,6 +7017,7 @@ fn checking<'f, 's: 'f>(
                     &mut store,
                     last_stored,
                     graph_source,
+                    reflect_patches,
                     &ready_dep_probes,
                 )? {
                     return Ok(Err(ReadyRefused::Kind { name: stale_module }));
@@ -7074,6 +7101,7 @@ fn checking<'f, 's: 'f>(
             phases.mark_cx(cx, "ready wake (the entering names from the stored pages, admitted, their tasks)", frame);
             Ok(Ok(blaze_own::Box::new_in(
                 CheckedSetup {
+                    elided_macros: std::vec::Vec::new_in(std::alloc::Global),
                     laid: None,
                     standing_lock: None,
                     standing_members: None,
@@ -7374,6 +7402,22 @@ fn checking<'f, 's: 'f>(
                 sweep::opened(slot, *probed, &mut rows);
             }
             phases.mark_cx(cx, "plan (files found and outlined)", frame);
+            let elided_macros = if cfg!(feature = "sandbox") && !scripts.has_runner()
+                && reflect_patches == blaze_proc_macro::hook::ComptimePatch::On
+                && let Some(lockfile) = lock_for_closures
+                && let Some(names) = discovered.names.as_ref()
+                && (0..names.list().len()).any(|at| {
+                    names.list().proc_macro(at)
+                        && blaze_proc_macro::comptime_patch::is_patched_crate(names.list().package(at))
+                })
+            {
+                let world = names
+                    .made_or_make(cx, root, &mut store, &env, crate::names::NeededBy::ReflectElision)?
+                    .map_err(EngineCheckError::NamesWorld)?;
+                crate::macros::plan_elision(cx, root, world, &outlined, lockfile.lock, reflect_patches, heap.alloc())
+            } else {
+                std::vec::Vec::new_in(std::alloc::Global)
+            };
             let names = discovered.names.take().map(|mut world| {
                 world.set_unsafe_policy(unsafe_policy);
                 if let Some(home) = place.home {
@@ -7415,6 +7459,8 @@ fn checking<'f, 's: 'f>(
                         scoped.as_ref(),
                         command_probes.with_env(&env),
                         scripts.has_runner(),
+                        reflect_patches,
+                        &elided_macros,
                         frame,
                     )?,
                     _ => crate::engine_scripts::PlannedDepProbes::empty(frame),
@@ -7522,6 +7568,7 @@ fn checking<'f, 's: 'f>(
             planned.sort_unstable_by_key(|one| (one.file, one.name));
             Ok(blaze_own::Box::new_in(
                 CheckedSetup {
+                    elided_macros,
                     laid: laid_here.map(|laid| blaze_own::Box::new_in(laid, heap.alloc())),
                     standing_lock,
                     standing_members,
@@ -7551,6 +7598,7 @@ fn checking<'f, 's: 'f>(
         })?,
     };
     let setup = &mut *setup;
+    let elided_macros = setup.elided_macros.as_slice();
     let laid_now: Option<&crate::units::Laid<'_>> = setup.laid.as_deref();
     let ready_woken = setup.ready_woken.take();
     let rows = &mut setup.rows;
@@ -7945,6 +7993,8 @@ fn checking<'f, 's: 'f>(
     let members = crate::names::member_dirs(laid_now).or(setup.standing_members.as_deref());
     let lock_now = laid_now.and_then(|laid| laid.lock.as_ref()).or(setup.standing_lock.as_ref());
     let side = lock_now.map(|lockfile| crate::proc_runner::MacroSide {
+        reflect_patches,
+        elided_macros,
         lock: lockfile,
         place: crate::macros::Place { home: env.home, checkout: env.checkout, members, rows: &rows },
         probes: command_probes.with_env(&env),
@@ -7962,6 +8012,8 @@ fn checking<'f, 's: 'f>(
         producers,
         probes: command_probes.with_env(&env),
         side: side.as_ref(),
+        reflect_patches,
+        elided_macros,
         outlined: &outlined,
         workers,
         board,
@@ -8123,10 +8175,13 @@ fn checking<'f, 's: 'f>(
         // The macro modules this command loaded: compiled now, or taken from their compiled records
         // (blaze-proc-macro host.rs, "Compiled records"): the profile's `macro modules` line.
         let mut macro_modules = None;
+        let mut reflect_patch_stats = blaze_proc_macro::comptime_patch::ComptimePatchStats::default();
         if let Some(procs) = names.as_ref().and_then(|stage| stage.names.as_ref()).and_then(|world| world.procs()) {
             procs.keep().map_err(CliError::ProcAnswers)?;
             macro_modules = Some(procs.module_loads());
+            reflect_patch_stats = procs.reflect_patch_stats();
         }
+        reflect_patch_stats.elided_crates = reflect_patch_stats.elided_crates.max(elided_macros.len() as u64);
         let finishing = clock.now();
         // The engine's answer: the phase path's finished now, the ready path's by its drive.
         let (mut finished, driver_line) = match drove {
@@ -8415,7 +8470,7 @@ fn checking<'f, 's: 'f>(
         {
             remote_cas.finish_green(cx, opened.home.dir(), &opened.lent, opened.lent.wall_ns() / 1_000_000)?;
         }
-        Ok(blaze_own::Box::new_in((finished.causes, report, request_gen, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, macro_modules, (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, leaf_set_changed, store_mapped_all), heap.alloc()))
+        Ok(blaze_own::Box::new_in((finished.causes, report, request_gen, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, (macro_modules, reflect_patch_stats), (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, leaf_set_changed, store_mapped_all), heap.alloc()))
     })?;
     // The whole cleanup line: this profile is written after the commit (store.rs).
     #[cfg(test)]
@@ -8423,7 +8478,7 @@ fn checking<'f, 's: 'f>(
     let cleanup = finish_store_for_check(cx, opened, reuse_store, teardown, phases.clock(), err)?;
     phases.mark_cx(cx, "store committed", frame);
     own_frame(|| -> Result<BoxedChecked, CliError> {
-        let (causes, report, request_gen, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, macro_modules, (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, _leaf_set_changed, _store_mapped_all) = blaze_own::Box::into_inner(answered);
+        let (causes, report, request_gen, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, (macro_modules, reflect_patch_stats), (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, _leaf_set_changed, _store_mapped_all) = blaze_own::Box::into_inner(answered);
         #[cfg(test)]
         let (undefined_reads, head_rows, lint_rows) = audited;
         #[cfg(not(test))]
@@ -8505,6 +8560,7 @@ fn checking<'f, 's: 'f>(
                     let _ = writeln!(text, "macro modules: none (no proc-macro runner this command)");
                 }
             }
+            let _ = writeln!(text, "{}", print::reflect_patch_stats_line(reflect_patch_stats));
             let _ = writeln!(text, "tail heap (bytes): engine finished {heap_engine}, lines made {heap_lines_made}, answer printed {heap_printed}, answer stored {heap_stored}");
         }
         // Written in place, never synced, as `check`'s profile (print.rs `profile`).
@@ -8583,6 +8639,7 @@ fn checking<'f, 's: 'f>(
             seeds: blaze_own::Box::into_inner(seed_counts),
             phase_mem: blaze_own::Box::into_inner(phase_mem),
             names_oracle: oracle,
+            reflect_patches: reflect_patch_stats,
             stored: stored_keys,
             members_stood: bodies.members_stood(),
             member_rows: bodies.member_row_counts(),
@@ -9209,7 +9266,9 @@ fn certificate_checked(
     ignore: CheckoutIgnore,
 ) -> Result<BoxedChecked, CliError> {
     let tail = tally.tail.line(tally.listed, frame);
-    let text = bstd::mem::format_in!(frame, "certificate stood: nothing the stored answer read moved; no task entered, no page read (the lines record alone), nothing written but the roots renewed (and the journal's checkpoint when due)\n{sweep_counts}\n{journal_counts}\n{cleanup}\n{tail}\n{phases}");
+    let reflect_patches = blaze_proc_macro::comptime_patch::ComptimePatchStats::default();
+    let patch_stats = print::reflect_patch_stats_line(reflect_patches);
+    let text = bstd::mem::format_in!(frame, "certificate stood: nothing the stored answer read moved; no task entered, no page read (the lines record alone), nothing written but the roots renewed (and the journal's checkpoint when due)\n{sweep_counts}\n{journal_counts}\n{cleanup}\n{tail}\n{phases}\n{patch_stats}\n");
     if ignore == CheckoutIgnore::Ensure {
         crate::print::ensure_checkout_ignore(cx, root)?;
     }
@@ -9258,6 +9317,7 @@ fn certificate_checked(
         phase_mem: crate::engine_phase_mem::PhaseLedger::new(),
         // Never under `--names-oracle`: it answers in full, so no certificate stands.
         names_oracle: None,
+        reflect_patches,
         // No answer written: the roots renewed alone.
         stored: None,
         // No Bodies phase: no member set up.
@@ -17140,6 +17200,7 @@ mod r4_tests {
             origin: None,
             remote_cas: None,
             names_oracle: crate::engine_names::NamesOracle::Off,
+            reflect_patches: blaze_proc_macro::hook::ComptimePatch::On,
             driver,
             ready_plant: crate::engine_ready_edit::CommitPlant::None,
             scope,

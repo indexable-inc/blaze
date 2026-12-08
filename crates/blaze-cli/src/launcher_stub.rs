@@ -1133,7 +1133,7 @@ impl JitScopeKind {
 }
 
 /// Current schema version of `mode=jit-exec` manifests embedded in default `blaze build` binaries.
-pub(crate) const JIT_MANIFEST_VERSION: u32 = 1;
+pub(crate) const JIT_MANIFEST_VERSION: u32 = 2;
 
 /// Sans-IO self-describing boot manifest embedded inside `blaze-launcher`'s `EMBEDDED_STUB_SLOT`
 /// for default JIT-on-call `blaze build` executables.
@@ -1154,6 +1154,7 @@ pub(crate) struct JitBuildManifest<'a> {
     pub root: AString<'a>,
     pub edition: AString<'a>,
     pub scope_kind: JitScopeKind,
+    pub reflect_patches: blaze_proc_macro::hook::ComptimePatch,
     pub toolchain: [u8; 32],
     pub pgo_key: [u8; 32],
     /// Digest of the template `blaze-launcher` binary so no-op rebuild detection invalidates if
@@ -1180,6 +1181,7 @@ pub(crate) enum FieldWhy {
     NotUtf8,
     /// `scope_kind` is neither `whole` nor `bin`.
     NotAScope,
+    NotAPatchMode,
 }
 
 impl fmt::Display for FieldWhy {
@@ -1188,6 +1190,7 @@ impl fmt::Display for FieldWhy {
             FieldWhy::Hex(why) => why.fmt(f),
             FieldWhy::NotUtf8 => f.write_str("hex-decoded bytes are not valid UTF-8"),
             FieldWhy::NotAScope => f.write_str("expected `whole` or `bin`"),
+            FieldWhy::NotAPatchMode => f.write_str("expected `on` or `off`"),
         }
     }
 }
@@ -1263,6 +1266,11 @@ impl<'a> JitBuildManifest<'a> {
         blaze_hex::encode_append(self.edition.as_bytes(), out);
         out.push('\n');
         let _ = writeln!(out, "scope_kind={}", self.scope_kind.as_str());
+        let patch_mode = match self.reflect_patches {
+            blaze_proc_macro::hook::ComptimePatch::On => "on",
+            blaze_proc_macro::hook::ComptimePatch::Off => "off",
+        };
+        let _ = writeln!(out, "reflect_patches={patch_mode}");
         out.push_str("toolchain=");
         blaze_hex::encode_append(&self.toolchain, out);
         out.push('\n');
@@ -1322,6 +1330,11 @@ impl<'a> JitBuildManifest<'a> {
             why: FieldWhy::NotAScope,
         })?;
         let toolchain = dec_32("toolchain")?;
+        let reflect_patches = match req("reflect_patches")? {
+            "on" => blaze_proc_macro::hook::ComptimePatch::On,
+            "off" => blaze_proc_macro::hook::ComptimePatch::Off,
+            _ => return Err(JitManifestError::InvalidField { field: "reflect_patches", why: FieldWhy::NotAPatchMode }),
+        };
         let pgo_key = dec_32("pgo_key")?;
         let launcher_digest = dec_32("launcher_digest")?;
 
@@ -1338,6 +1351,7 @@ impl<'a> JitBuildManifest<'a> {
             root,
             edition,
             scope_kind,
+            reflect_patches,
             toolchain,
             pgo_key,
             launcher_digest,
@@ -1401,6 +1415,7 @@ mod tests {
             root: String::from_str_in("src/main.rs", alloc),
             edition: String::from_str_in("2024", alloc),
             scope_kind: JitScopeKind::Bin,
+            reflect_patches: blaze_proc_macro::hook::ComptimePatch::Off,
             toolchain: [0x22; 32],
             pgo_key: [0x33; 32],
             launcher_digest: [0x44; 32],
@@ -1430,10 +1445,15 @@ mod tests {
         assert_eq!(read_patched_slot(fake.as_slice()), Some(encoded.as_bytes()));
 
         // Refusal checks (Rule 3).
-        let bad_ver = encoded.as_str().replace("version=1", "version=99");
+        let bad_ver = encoded.as_str().replace(&format!("version={JIT_MANIFEST_VERSION}"), "version=99");
         assert_eq!(JitBuildManifest::decode(bad_ver.as_bytes(), alloc), Err(JitManifestError::BadVersion));
         let bad_mode = encoded.as_str().replace("mode=jit-exec", "mode=run");
         assert_eq!(JitBuildManifest::decode(bad_mode.as_bytes(), alloc), Err(JitManifestError::BadMode));
+        let bad_patch_mode = encoded.as_str().replace("reflect_patches=off", "reflect_patches=invalid");
+        assert_eq!(
+            JitBuildManifest::decode(bad_patch_mode.as_bytes(), alloc),
+            Err(JitManifestError::InvalidField { field: "reflect_patches", why: FieldWhy::NotAPatchMode })
+        );
     }
 
     #[test]

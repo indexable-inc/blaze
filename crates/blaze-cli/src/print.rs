@@ -1180,6 +1180,16 @@ pub fn closing(
 /// entries, so `blaze clean` knows it.
 pub(crate) const PROFILE: &str = crate::clean::CheckoutEntry::Profile.path();
 
+pub(crate) fn reflect_patch_stats_line(stats: blaze_proc_macro::comptime_patch::ComptimePatchStats) -> impl core::fmt::Display {
+    core::fmt::from_fn(move |f| {
+        write!(
+            f,
+            "reflect_patch_hits={} reflect_patch_elided_crates={} reflect_patch_declined={}",
+            stats.hits, stats.elided_crates, stats.declined,
+        )
+    })
+}
+
 /// The checkout's state is blaze-owned. Keep it out of the checkout's status from the first
 /// command, including commands that only leave a failed profile. This is a checkout-local rule
 /// on purpose: a served script must not inherit the machine's global ignore files.

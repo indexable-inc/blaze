@@ -183,7 +183,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
     let env = &facts.fetch_env;
     let sdk = standing.sdk_for_procs();
     let probes = standing.probes_for_procs();
-    let inputs = RunProcs { cx, root, snapshot: found.snapshot(), graph: standing.graph, env, sdk, probes, scripts_producer: standing.producers.get::<blaze_ids::producer::Scripts>(), frame };
+    let inputs = RunProcs { cx, root, snapshot: found.snapshot(), graph: standing.graph, env, sdk, probes, scripts_producer: standing.producers.get::<blaze_ids::producer::Scripts>(), frame, names: standing.names, reflect_patches: standing.reflect_patches };
     let maker_procs = crate::job_texts::MadeOnce::new(|| inputs.make());
     let procs = crate::job_texts::Procs::ByNeed(&maker_procs);
 
@@ -432,7 +432,7 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
     let env = &facts.fetch_env;
     let sdk = standing.sdk_for_procs();
     let probes = standing.probes_for_procs();
-    let inputs = RunProcs { cx, root, snapshot: found.snapshot(), graph: standing.graph, env, sdk, probes, scripts_producer: standing.producers.get::<blaze_ids::producer::Scripts>(), frame };
+    let inputs = RunProcs { cx, root, snapshot: found.snapshot(), graph: standing.graph, env, sdk, probes, scripts_producer: standing.producers.get::<blaze_ids::producer::Scripts>(), frame, names: standing.names, reflect_patches: standing.reflect_patches };
     let maker_procs = crate::job_texts::MadeOnce::new(|| inputs.make());
     let procs = crate::job_texts::Procs::ByNeed(&maker_procs);
 
@@ -1261,6 +1261,7 @@ pub(super) fn build_jit_program<'f>(
             root: String::from_str_in(picked.root, alloc),
             edition: String::from_str_in(picked.edition, alloc),
             scope_kind,
+            reflect_patches: standing.reflect_patches,
             toolchain: standing.toolchain.0,
             pgo_key: pgo_key.0.0,
             launcher_digest: geom.launcher_digest,
@@ -1365,6 +1366,7 @@ pub(super) fn build_jit_program<'f>(
             root: String::from_str_in(picked.root, alloc),
             edition: String::from_str_in(picked.edition, alloc),
             scope_kind,
+            reflect_patches: standing.reflect_patches,
             toolchain: standing.toolchain.0,
             pgo_key: pgo_key.0.0,
             launcher_digest,

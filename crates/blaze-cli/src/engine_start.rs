@@ -181,6 +181,8 @@ pub(crate) fn abort_dependency<'b>(
 /// read only through the committed snapshot). COST: none until the first call; then one
 /// units layout, one names world and one runner, once a command.
 pub(crate) struct RunProcs<'n, 'e> {
+    pub(crate) reflect_patches: blaze_proc_macro::hook::ComptimePatch,
+    pub(crate) names: &'n dyn Fn(blaze_drive::Name) -> Option<blaze_drive::Input>,
     pub(crate) cx: &'n Cx,
     pub(crate) root: &'n bstd::fs::Dir<bstd::fs::ReadWrite>,
     pub(crate) snapshot: &'n crate::store::StoreSnapshot,
@@ -250,7 +252,25 @@ impl<'n> RunProcs<'n, '_> {
                 })?;
         }
         let resolved_sdk = self.sdk.resolve(cx);
+        let mut elided_macros = std::vec::Vec::new_in(std::alloc::Global);
+        if self.reflect_patches == blaze_proc_macro::hook::ComptimePatch::On {
+            for unit in world.graph().units.iter().filter(|unit| {
+                matches!(unit.kind, blaze_unit_graph::UnitKind::ProcMacro)
+                    && blaze_proc_macro::comptime_patch::is_patched_crate(unit.name.as_str())
+            }) {
+                let name = blaze_drive::Name::new(blaze_drive::Kind::MacroModule, crate::macros::subject(unit));
+                if (self.names)(name).is_some_and(|input| {
+                    input.out == crate::macros::elided_module_out(unit.name.as_str(), unit.version.as_str())
+                }) {
+                    elided_macros.push(name.subject);
+                }
+            }
+            elided_macros.sort_unstable();
+            elided_macros.dedup();
+        }
         let side = crate::proc_runner::MacroSide {
+            reflect_patches: self.reflect_patches,
+            elided_macros: elided_macros.as_slice(),
             lock: lockfile,
             place: crate::macros::Place { home: env.home, checkout: env.checkout, members, rows: &rows },
             probes: self.probes.with_env(env).with_sdk(resolved_sdk).with_checked_snapshot(),
@@ -418,6 +438,7 @@ pub(crate) fn command(
     let prebuilt_home_root = crate::store::HomeRoot::from_env(env)?;
     let mut configured_peers: blaze_own::Vec<crate::prebuilt_run::ConfiguredSwarmPeer, &bstd::mem::Frame> =
         blaze_own::Vec::new_in(cx.frame());
+    let from_source = flags.prebuilt_policy == blaze_fetch::attested::PrebuiltPolicy::FromSource;
     let mut prebuilt_resolved_early = false;
     // How `blaze run` draws a refused or missing prebuilt on stderr (prebuilt_run.rs `render_unattested`).
     let prebuilt_caps = crate::print::report_caps(env, err, flags.color)?;
@@ -443,7 +464,7 @@ pub(crate) fn command(
                 Ok(())
             })?;
         }
-        if flags.dir.is_some_and(blaze_fetch::github::is_remote_spec) {
+        if !from_source && flags.dir.is_some_and(blaze_fetch::github::is_remote_spec) {
             let mut transport = crate::prebuilt_run::HttpStreamTransport::new(clock, heap);
             let early_store = if let Some(home_root) = prebuilt_home_root {
                 let home = crate::store::Home::of(cx, fs, Some(home_root))?;
@@ -582,7 +603,7 @@ pub(crate) fn command(
             let started = match command {
                 Command::Run => {
                     let mut prebuilt_status: Option<Status> = None;
-                    if standing.is_remote && !prebuilt_resolved_early {
+                    if standing.is_remote && !from_source && !prebuilt_resolved_early {
                         let resolved_sha = standing
                             .place
                             .served
@@ -2787,7 +2808,7 @@ fn run_program_with(
     // The runner, made at a body's first proc-macro call ([`RunProcs`]; C9).
     let sdk = standing.sdk_for_procs();
     let probes = standing.probes_for_procs();
-    let inputs = RunProcs { cx, root, snapshot: found.snapshot(), graph: standing.graph, env, sdk, probes, scripts_producer: standing.producers.get::<blaze_ids::producer::Scripts>(), frame };
+    let inputs = RunProcs { cx, root, snapshot: found.snapshot(), graph: standing.graph, env, sdk, probes, scripts_producer: standing.producers.get::<blaze_ids::producer::Scripts>(), frame, names: standing.names, reflect_patches: standing.reflect_patches };
     let maker = crate::job_texts::MadeOnce::new(|| inputs.make());
     let procs = crate::job_texts::Procs::ByNeed(&maker);
     let scope_records = crate::front_load::ScopeRecords::new(found.snapshot(), blaze_world::crate_list::CrateGraph::len(list), heap);
@@ -3433,7 +3454,7 @@ pub(crate) fn run_tests_status(
                 // ([`RunProcs`]; C9). Before `runnable` and `bin_suites`, whose names records borrow it.
                 let sdk = standing.sdk_for_procs();
                 let probes = standing.probes_for_procs();
-                let inputs = inventory.suites.first().map(|(found, _)| RunProcs { cx, root, snapshot: found.snapshot(), graph: standing.graph, env: &facts.fetch_env, sdk, probes, scripts_producer: standing.producers.get::<blaze_ids::producer::Scripts>(), frame });
+                let inputs = inventory.suites.first().map(|(found, _)| RunProcs { cx, root, snapshot: found.snapshot(), graph: standing.graph, env: &facts.fetch_env, sdk, probes, scripts_producer: standing.producers.get::<blaze_ids::producer::Scripts>(), frame, names: standing.names, reflect_patches: standing.reflect_patches });
                 let maker = crate::job_texts::MadeOnce::new(|| match &inputs {
                     Some(inputs) => inputs.make(),
                     None => Err("no proc-macro runner: this command has no test suite (engine_start.rs `run_tests`)"),

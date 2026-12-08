@@ -143,6 +143,7 @@ const DIR_POSITIONAL: &[PositionalSpec<'static>] = &[PositionalSpec {
 // ---------------------------------------------------------------------------
 
 const CHECK_FLAGS: &[FlagSpec<'static>] = &[
+    NO_REFLECT_PATCHES,
     FlagSpec {
         long: "verify",
         help: "Run in-process CIC formal verification on #[blaze::theorem] and requires/ensures contracts after check",
@@ -277,6 +278,7 @@ const CHECK_CMD: CommandSpec<'static> = CommandSpec {
 };
 
 const BUILD_FLAGS: &[FlagSpec<'static>] = &[
+    NO_REFLECT_PATCHES,
     FlagSpec {
         long: "bundle",
         help: "Embed all reachable JIT code in a self-contained executable",
@@ -464,6 +466,7 @@ const BUILD_CMD: CommandSpec<'static> = CommandSpec {
 };
 
 const RUN_FLAGS: &[FlagSpec<'static>] = &[
+    NO_REFLECT_PATCHES,
     FlagSpec {
         long: "quiet",
         short: Some('q'),
@@ -681,7 +684,14 @@ const RUN_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
+const NO_REFLECT_PATCHES: FlagSpec<'static> = FlagSpec {
+    long: "no-reflect-patches",
+    help: "Disable built-in #[blaze::reflect] comptime patches and compile real proc-macro crates",
+    ..
+};
+
 const TEST_FLAGS: &[FlagSpec<'static>] = &[
+    NO_REFLECT_PATCHES,
     FlagSpec { long: "lib", help: "Test only this package's library unit tests", .. },
     FlagSpec { long: "doc", help: "Test only this package's library documentation", .. },
     FlagSpec { long: "fail-fast", help: "Stop starting new tests after the first failure", .. },

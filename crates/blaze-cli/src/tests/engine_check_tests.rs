@@ -67,6 +67,7 @@ pub(super) fn opts(io: &Io, workers: u32, fresh: bool) -> engine_check::Opts<'st
         origin: None,
         remote_cas: None,
         names_oracle: crate::engine_names::NamesOracle::Off,
+        reflect_patches: blaze_proc_macro::hook::ComptimePatch::On,
         driver: Some(crate::engine_ready_edit::Driver::Phases),
         ready_plant: crate::engine_ready_edit::CommitPlant::None,
         scope: crate::engine_check::CheckScope::Whole,
