@@ -45,6 +45,7 @@ pub mod mfunc;
 pub mod misel;
 pub mod mopt;
 pub mod mra;
+mod mra_chordal;
 pub mod msched;
 mod release_opts;
 mod sfi_meter;
