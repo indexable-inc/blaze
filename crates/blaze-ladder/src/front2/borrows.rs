@@ -2208,10 +2208,19 @@ fn gather_selected_impls_and_traits<'n, 'a, S: NamesSource<'n>>(
         let (self_shape, tc_shape) = match tys.node(ih.self_ty) {
             Ok(tc::PNode::Adt(k, _)) => (Some(blaze_typeck::borrow_air::SelfShape::Adt(k)), Some(tc::Shape::Adt(k))),
             Ok(tc::PNode::Ref(m, _)) => (Some(blaze_typeck::borrow_air::SelfShape::Ref(m)), Some(tc::Shape::Ref(m))),
+            Ok(tc::PNode::Ptr(m, _)) => (Some(blaze_typeck::borrow_air::SelfShape::Ptr(m)), Some(tc::Shape::Ptr(m))),
             Ok(tc::PNode::Tuple(l)) => {
                 let n = tys.list(l).ok().and_then(|ks| u32::try_from(ks.len()).ok());
                 (n.map(blaze_typeck::borrow_air::SelfShape::Tuple), n.map(tc::Shape::Tuple))
             }
+            Ok(tc::PNode::Bool) => (Some(blaze_typeck::borrow_air::SelfShape::Bool), Some(tc::Shape::Bool)),
+            Ok(tc::PNode::Char) => (Some(blaze_typeck::borrow_air::SelfShape::Char), Some(tc::Shape::Char)),
+            Ok(tc::PNode::Int(i)) => (Some(blaze_typeck::borrow_air::SelfShape::Int(i)), Some(tc::Shape::Int(i))),
+            Ok(tc::PNode::Uint(u)) => (Some(blaze_typeck::borrow_air::SelfShape::Uint(u)), Some(tc::Shape::Uint(u))),
+            Ok(tc::PNode::Float(f)) => (Some(blaze_typeck::borrow_air::SelfShape::Float(f)), Some(tc::Shape::Float(f))),
+            Ok(tc::PNode::Str) => (Some(blaze_typeck::borrow_air::SelfShape::Str), Some(tc::Shape::Str)),
+            Ok(tc::PNode::Slice(_)) => (Some(blaze_typeck::borrow_air::SelfShape::Slice), Some(tc::Shape::Slice)),
+            Ok(tc::PNode::Array(..)) => (Some(blaze_typeck::borrow_air::SelfShape::Array), Some(tc::Shape::Array)),
             _ => (None, None),
         };
         if let (Some(self_shape), Some(tc_shape)) = (self_shape, tc_shape) {

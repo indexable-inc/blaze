@@ -32,13 +32,19 @@ struct Top100World {
     inst_copy: Option<InstCopy<'static>>,
     inst_drop: Option<bool>,
     field_counts: AVec<'static, (ItemKey, u32)>,
+    variant_field_counts: AVec<'static, (ItemKey, u32, u32)>,
     assoc_items: AVec<'static, (ItemKey, Name, ItemKey)>,
     implied_params: AVec<'static, (u32, Region)>,
     implied_regions: AVec<'static, (Region, Region)>,
     give_implied: bool,
     variances: AVec<'static, (ItemKey, &'static [Variance])>,
     c_variadics: AVec<'static, ItemKey>,
-    oti: Option<crate::OwnerTraitImpl>,
+    oti: Option<crate::lower::OwnerTraitImpl>,
+    fn_traits: AVec<'static, ItemKey>,
+    owner_trait_impls: AVec<'static, crate::lower::OwnerTraitImpl>,
+    trait_lts: AVec<'static, (ItemKey, u32)>,
+    alias_lts: AVec<'static, (ItemKey, Name, u32)>,
+    drop_args: AVec<'static, (ItemKey, &'static [bool])>,
 }
 
 impl Default for Top100World {
@@ -51,6 +57,7 @@ impl Default for Top100World {
             inst_copy: None,
             inst_drop: None,
             field_counts: AVec::new_in(a),
+            variant_field_counts: AVec::new_in(a),
             assoc_items: AVec::new_in(a),
             implied_params: AVec::new_in(a),
             implied_regions: AVec::new_in(a),
@@ -58,6 +65,11 @@ impl Default for Top100World {
             variances: AVec::new_in(a),
             c_variadics: AVec::new_in(a),
             oti: None,
+            fn_traits: AVec::new_in(a),
+            owner_trait_impls: AVec::new_in(a),
+            trait_lts: AVec::new_in(a),
+            alias_lts: AVec::new_in(a),
+            drop_args: AVec::new_in(a),
         }
     }
 }
@@ -102,14 +114,17 @@ impl Facts for Top100World {
     fn call_bounds(&self, _: ItemKey) -> Option<CallBounds<'_>> {
         None
     }
-    fn trait_lifetimes(&self, _: ItemKey) -> Option<u32> {
-        None
+    fn trait_lifetimes(&self, trait_: ItemKey) -> Option<u32> {
+        self.trait_lts.iter().find(|&&(t, _)| t == trait_).map(|&(_, n)| n)
     }
-    fn alias_lifetimes(&self, _: ItemKey, _: Name) -> Option<u32> {
-        None
+    fn alias_lifetimes(&self, trait_: ItemKey, name: Name) -> Option<u32> {
+        self.alias_lts.iter().find(|&&(t, n, _)| t == trait_ && n == name).map(|&(_, _, c)| c)
     }
     fn ties(&self, _: ItemKey) -> Option<Ties<'_>> {
         None
+    }
+    fn is_fn_trait(&self, trait_: ItemKey) -> bool {
+        self.fn_traits.contains(&trait_)
     }
     fn field(&self, _: ItemKey, _: u32, _: Name) -> Option<u32> {
         None
@@ -124,6 +139,9 @@ impl Facts for Top100World {
         None
     }
     fn field_count(&self, adt: ItemKey, variant: u32) -> Option<u32> {
+        if let Some(&(_, _, n)) = self.variant_field_counts.iter().find(|&&(k, v, _)| k == adt && v == variant) {
+            return Some(n);
+        }
         if variant != 0 {
             return None;
         }
@@ -145,6 +163,9 @@ impl Facts for Top100World {
     fn copy_args(&self, adt: ItemKey) -> Option<&[bool]> {
         if self.copy_args_none.contains(&adt) { None } else { Some(&[]) }
     }
+    fn drop_args(&self, adt: ItemKey) -> Option<&[bool]> {
+        self.drop_args.iter().find(|&&(k, _)| k == adt).map(|&(_, d)| d)
+    }
     fn inst_is_copy(&self, _: PTy) -> Option<InstCopy<'_>> {
         self.inst_copy
     }
@@ -157,8 +178,10 @@ impl Facts for Top100World {
     fn param_copy(&self, _: u32) -> bool {
         false
     }
-    fn owner_trait_impl(&self, trait_: ItemKey) -> Option<crate::OwnerTraitImpl> {
-        self.oti.filter(|o| o.trait_ == trait_)
+    fn owner_trait_impl(&self, trait_: ItemKey) -> Option<crate::lower::OwnerTraitImpl> {
+        self.oti
+            .filter(|o| o.trait_ == trait_)
+            .or_else(|| self.owner_trait_impls.iter().copied().find(|oti| oti.trait_ == trait_))
     }
 }
 
@@ -171,6 +194,34 @@ fn assign_expr(b: &mut Bb, dummy: blaze_typeck::PatId, lhs: blaze_typeck::ExprId
     let at = b.local(dummy);
     b.exprs[at.ix()] = blaze_typeck::Expr::Assign { lhs, rhs };
     at
+}
+
+fn add_fn_traits(fx: &mut Fx) -> (ItemKey, ItemKey, ItemKey) {
+    let sized = fx.tr("Sized", 1, Default::default(), &[]);
+    fx.lang(LangItem::Sized, sized);
+    let (p0, p1) = (fx.param(0), fx.param(1));
+    let rust_call = blaze_typeck::FnPtrHeader { abi: blaze_typeck::Abi::RustCall, safety: blaze_typeck::Safety::Safe, c_variadic: false };
+
+    let fn_once = fx.tr("FnOnce", 2, Default::default(), &["Output"]);
+    fx.lang(LangItem::FnOnce, fn_once);
+    let out = fx.alias(fn_once, "Output", &[p0, p1]);
+    let call_once = fx.trait_fn(fn_once, "call_once", true, &[p0, p1], out);
+    fx.set_header(call_once, rust_call);
+
+    let sup = fx.bound(fn_once, &[p0, p1]);
+    let fn_mut = fx.tr("FnMut", 2, [sup].into_iter().collect(), &[]);
+    fx.lang(LangItem::FnMut, fn_mut);
+    let m_self = fx.r(Mutbl::Mut, p0);
+    let call_mut = fx.trait_fn(fn_mut, "call_mut", true, &[m_self, p1], out);
+    fx.set_header(call_mut, rust_call);
+
+    let sup = fx.bound(fn_mut, &[p0, p1]);
+    let fn_ = fx.tr("Fn", 2, [sup].into_iter().collect(), &[]);
+    fx.lang(LangItem::Fn, fn_);
+    let r_self = fx.r(Mutbl::Not, p0);
+    let call = fx.trait_fn(fn_, "call", true, &[r_self, p1], out);
+    fx.set_header(call, rust_call);
+    (fn_, fn_mut, fn_once)
 }
 
 /// 1. `[Unified/DerefTarget]` (`futures-core`, `futures-task`, `futures-sink`, `futures-io`,
@@ -1079,7 +1130,7 @@ fn loose_generic_row_at_call_does_not_shadow_owner_trait_impl() {
         const CO: [Variance; 1] = [Variance::Co];
         world.variances.push((tc_k, &CO));
         if matches!(case, Case::WithOtiOk | Case::WithOtiBadLifetime) {
-            world.oti = Some(crate::OwnerTraitImpl {
+            world.oti = Some(crate::lower::OwnerTraitImpl {
                 imp: imp_tc,
                 trait_: iter_tr,
                 generics: 1,
@@ -1098,7 +1149,7 @@ fn loose_generic_row_at_call_does_not_shadow_owner_trait_impl() {
         let call = b.call(pf, &[lx]);
         let root = b.block(&[], Some(call));
         let view = b.view(caller, root);
-        let mut c = crate::region_fixture::checked(&fx, &view);
+        let mut c = region_fixture::checked(&fx, &view);
 
         // Inject the exact `Keyed::Unknown` non-`Impl` row at `call`: `<<T as HasComb>::Comb as Iter>::Item`
         // (`Selected::Generic`) alongside `<TC<T> as Iter>::Item` (removing any auto-filed Impl row).
@@ -1115,7 +1166,7 @@ fn loose_generic_row_at_call_does_not_shadow_owner_trait_impl() {
             selected: Selected::Generic,
         });
         c.selected.sort_by_key(|r| (r.expr, r.name.is_none()));
-        crate::region_fixture::lower(&fx, &view, &mut c, &world, &decls, crate::Plant::None)
+        region_fixture::lower(&fx, &view, &mut c, &world, &decls, Plant::None)
     }
 
     let ok = run_case(Case::WithOtiOk).expect("POSITIVE: loose Generic row on alias must not shadow owner_trait_impl");
@@ -1211,7 +1262,7 @@ fn param_env_exproj_lays_visitor_value_regions_for_serde() {
         let lc = b.local(pc);
         let root = b.block(&[], Some(lc));
         let view = b.view(caller, root);
-        let mut c = crate::region_fixture::checked(&fx, &view);
+        let mut c = region_fixture::checked(&fx, &view);
 
         // Record `Selected::ParamEnv { clause: 0 }` at `root` (exact `serde` signature selection).
         c.selected.retain(|r| !(r.expr == root && r.trait_ == visitor_tr));
@@ -1227,7 +1278,7 @@ fn param_env_exproj_lays_visitor_value_regions_for_serde() {
             selected: Selected::ParamEnv { clause: 0 },
         });
         c.selected.sort_by_key(|r| (r.expr, r.name.is_none()));
-        crate::region_fixture::lower(&fx, &view, &mut c, &world, &decls, crate::Plant::None)
+        region_fixture::lower(&fx, &view, &mut c, &world, &decls, Plant::None)
     }
 
     let ok = run_case(Case::MatchingDeOk).expect("POSITIVE: ParamEnv ExProj Visitor<'de, Value = Content<'de>> must lay 'de cleanly");
@@ -1296,7 +1347,7 @@ fn selected_rows_other_param_proj_eq_and_opaque_end_to_end() {
         let call = b.call(f, &[le]);
         let root = b.block(&[], Some(call));
         let view = b.view(caller_ok, root);
-        let c = crate::region_fixture::checked(&fx, &view);
+        let c = region_fixture::checked(&fx, &view);
         assert!(c.diags.is_empty(), "Part A POSITIVE diags: {:?}", c.diags);
         let rows = c.call_selections(call);
         assert!(
@@ -1314,7 +1365,7 @@ fn selected_rows_other_param_proj_eq_and_opaque_end_to_end() {
         let call2 = b2.call(f2, &[le2]);
         let root2 = b2.block(&[], Some(call2));
         let view2 = b2.view(caller_equated, root2);
-        let c2 = crate::region_fixture::checked(&fx, &view2);
+        let c2 = region_fixture::checked(&fx, &view2);
         assert!(c2.diags.is_empty(), "Part A NEGATIVE diags: {:?}", c2.diags);
         let rows2 = c2.call_selections(call2);
         assert!(
@@ -1371,7 +1422,7 @@ fn selected_rows_other_param_proj_eq_and_opaque_end_to_end() {
         let call = b.call(ext, &[op_val]);
         let root = b.block(&[], Some(call));
         let view = b.view(caller_ok, root);
-        let c = crate::region_fixture::checked(&fx, &view);
+        let c = region_fixture::checked(&fx, &view);
         assert!(c.diags.is_empty(), "Part B POSITIVE diags: {:?}", c.diags);
         let rows = c.call_selections(call);
         assert!(
@@ -1382,7 +1433,7 @@ fn selected_rows_other_param_proj_eq_and_opaque_end_to_end() {
         // Negative control: caller clause `Opaque(k): IntoIter` keeps `Selected::OpaqueBound`
         // (via `any_clause_may_match` -> `source_not_ground`) instead of bypassing to `Selected::Impl`.
         let view2 = b.view(caller_same_opaque, root);
-        let c2 = crate::region_fixture::checked(&fx, &view2);
+        let c2 = region_fixture::checked(&fx, &view2);
         assert!(c2.diags.is_empty(), "Part B NEGATIVE diags: {:?}", c2.diags);
         let rows2 = c2.call_selections(call);
         assert!(
@@ -1390,4 +1441,582 @@ fn selected_rows_other_param_proj_eq_and_opaque_end_to_end() {
             "Part B NEGATIVE CONTROL: expected Selected::OpaqueBound, got {rows2:?}"
         );
     }
+}
+
+/// 10. Mutable empty-slice indexing promotion (`regex-automata@0.4.19` `src/dfa/sparse.rs:1746`
+/// `(&mut [][..], state)`):
+/// - POSITIVE: `fn ok() -> &'static mut [u8] { &mut [][..] }` promotes `Expr::Index`, borrows
+///   `'static` storage in `index_done`, and passes borrowck with 0 errors.
+/// - NEGATIVE (soundness control): `fn bad() -> &'static mut [u8] { &mut [1u8][..] }` MUST NOT
+///   promote and MUST fail borrowck (returning reference to local temporary).
+#[test]
+fn mut_empty_slice_index_promotion_and_non_empty_negative() {
+    fn run_case(empty: bool) -> Result<Run, Refusal> {
+        let mut fx = Fx::new();
+        let sized = fx.tr("Sized", 1, Default::default(), &[]);
+        fx.lang(LangItem::Sized, sized);
+        let copy = fx.tr("Copy", 1, Default::default(), &[]);
+        fx.lang(LangItem::Copy, copy);
+        let freeze = fx.tr("Freeze", 1, Default::default(), &[]);
+        fx.auto(freeze);
+        fx.lang(LangItem::Freeze, freeze);
+        let rf_adt = fx.strukt("RangeFull", 0, &[]);
+        let rf_ty = fx.adt(rf_adt, &[]);
+        fx.lang(LangItem::RangeFull, rf_adt);
+        let index_tr = fx.tr("Index", 2, Default::default(), &["Output"]);
+        fx.lang(LangItem::Index, index_tr);
+        let p0 = fx.param(0);
+        let p1 = fx.param(1);
+        let index_sup = fx.bound(index_tr, &[p0, p1]);
+        let index_mut = fx.tr("IndexMut", 2, [index_sup].into_iter().collect(), &[]);
+        fx.lang(LangItem::IndexMut, index_mut);
+        let u8_ = fx.u8();
+        let slice_u8 = fx.ty(PNode::Slice(u8_));
+        let mut_slice_u8 = fx.r(Mutbl::Mut, slice_u8);
+        fx.imp("impl Index<RangeFull> for [u8]", 0, slice_u8, Some((index_tr, &[rf_ty])), &[("Output", slice_u8)], Default::default());
+        fx.imp("impl IndexMut<RangeFull> for [u8]", 0, slice_u8, Some((index_mut, &[rf_ty])), &[], Default::default());
+        let caller = fx.func("empty_slice_mut", 0, &[], mut_slice_u8, Default::default());
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.func(caller, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: mut_slice_u8, slots: &[Region::Static] });
+
+        let mut b = Bb::new();
+        let arr = if empty {
+            b.array(&[])
+        } else {
+            let one = b.int_valued(None, 1);
+            b.array(&[one])
+        };
+        let rf = b.struct_lit(&["RangeFull"], &[], None);
+        let idx = b.index(arr, rf);
+        let r = b.borrow(Mutbl::Mut, idx);
+        let root = b.block(&[], Some(r));
+        let world = Top100World::default();
+        run_world(&fx, &b, caller, root, &world, &decls)
+    }
+
+    let ok = run_case(true).expect("POSITIVE: `&mut [][..]` as `&'static mut [u8]` must lower cleanly");
+    assert!(ok.lines.is_empty(), "POSITIVE `&mut [][..]`: expected 0 borrow errors, got {:?}", ok.lines);
+
+    let bad = run_case(false).expect("NEGATIVE: `&mut [1u8][..]` lowers cleanly so borrowck rejects it");
+    assert!(
+        !bad.lines.is_empty(),
+        "NEGATIVE: `&mut [1u8][..]` as `&'static mut [u8]` MUST fail borrowck as returning ref to local"
+    );
+}
+
+/// 11. `CalleeValueUnknown` fixes for `winnow@1.0.5` (`src/binary/mod.rs` direct `match` over
+/// `FnDef` leaves + `src/combinator/expression.rs` multi-arm `match` returning tuple with enum
+/// variant `fn(..)` fields):
+/// - POSITIVE 1: `(match flag { true => f1, false => f2 })(&mut s)` passes cleanly.
+/// - NEGATIVE 1: `(match flag { true => f1, false => need_static })(&mut local_s)` fails borrowck.
+/// - POSITIVE 2: `let (_p, f) = match op { Infix::Left(p, g) => (p, g), Infix::Right(p, g) => (p, g) }; f(&mut s)` passes cleanly.
+/// - NEGATIVE 2: multi-arm `match` whose arms disagree (`for<'a> fn(&'a mut S)` vs `fn(&'static mut S)`)
+///   MUST refuse (`CalleeValueUnknown`).
+#[test]
+fn winnow_direct_match_fndef_and_multi_arm_enum_callable_soundness() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        DirectMatchOk,
+        DirectMatchBadStatic,
+        EnumMatchTupleOk,
+        EnumMatchTupleDisagree,
+    }
+
+    fn run_case(case: Case) -> Result<Run, Refusal> {
+        let mut fx = Fx::new();
+        let s_k = fx.strukt("S", 0, &[]);
+        let st = fx.adt(s_k, &[]);
+        let rms = fx.r(Mutbl::Mut, st);
+        let unit = fx.unit();
+        let u8_ = fx.u8();
+        let bool_ = fx.ty(PNode::Bool);
+        let fn_list = fx.list(&[rms, unit]);
+        let fn_ty = fx.ty(PNode::FnPtr(fn_list, blaze_typeck::FnPtrHeader::RUST));
+        let (infix_k, _) = fx.enum_("Infix", 0, &[("Left", &[u8_, fn_ty]), ("Right", &[u8_, fn_ty])]);
+        let infix_ty = fx.adt(infix_k, &[]);
+        let mk = fx.func("mk", 0, &[], st, Default::default());
+        let f1 = fx.func("f1", 0, &[rms], unit, Default::default());
+        let f2 = fx.func("f2", 0, &[rms], unit, Default::default());
+        let need_static = fx.func("need_static", 0, &[rms], unit, Default::default());
+        let caller = match case {
+            Case::DirectMatchOk | Case::DirectMatchBadStatic => fx.func("caller", 0, &[bool_], unit, Default::default()),
+            Case::EnumMatchTupleOk | Case::EnumMatchTupleDisagree => fx.func("caller", 0, &[infix_ty], unit, Default::default()),
+        };
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.adt(s_k, 0);
+        decls.adt(infix_k, 0);
+        decls.func(mk, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: st, slots: &[] });
+        decls.func(f1, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[rms], output: unit, slots: &[P0] });
+        decls.func(f2, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[rms], output: unit, slots: &[P0] });
+        decls.func(need_static, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[rms], output: unit, slots: &[Region::Static] });
+        let bound0 = Region::Late { binder: 0, var: 0 };
+        decls.field(infix_k, 0, 1, fn_ty, &[bound0]);
+        let right_slot = if matches!(case, Case::EnumMatchTupleDisagree) { Region::Static } else { bound0 };
+        decls.field(infix_k, 1, 1, fn_ty, &[right_slot]);
+        match case {
+            Case::DirectMatchOk | Case::DirectMatchBadStatic => {
+                decls.func(caller, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[bool_], output: unit, slots: &[] });
+            }
+            Case::EnumMatchTupleOk | Case::EnumMatchTupleDisagree => {
+                decls.func(caller, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[infix_ty], output: unit, slots: &[] });
+            }
+        }
+
+        let mut world = Top100World::default();
+        world.inst_drop = Some(false);
+        world.adts.push((s_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
+        world.adts.push((infix_k, AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: true, is_box: false }));
+        world.variant_field_counts.push((infix_k, 0, 2));
+        world.variant_field_counts.push((infix_k, 1, 2));
+
+        let mut b = Bb::new();
+        let root = match case {
+            Case::DirectMatchOk | Case::DirectMatchBadStatic => {
+                let pflag = b.param("flag");
+                let pmk = b.path(&["mk"]);
+                let call_mk = b.call(pmk, &[]);
+                let ps = b.bind_mut("s");
+                let st_s = b.let_(ps, None, call_mk);
+                let lflag = b.local(pflag);
+                let pf1 = b.path(&["f1"]);
+                let pf2 = b.path(&[if matches!(case, Case::DirectMatchOk) { "f2" } else { "need_static" }]);
+                let pat_t = b.lit_pat(blaze_typeck::Lit::Bool(true));
+                let pat_f = b.wild();
+                let m = b.match_(lflag, &[(pat_t, pf1), (pat_f, pf2)]);
+                let ls = b.local(ps);
+                let bor = b.borrow(Mutbl::Mut, ls);
+                let call = b.call(m, &[bor]);
+                let st_call = b.semi(call);
+                b.block(&[st_s, st_call], None)
+            }
+            Case::EnumMatchTupleOk | Case::EnumMatchTupleDisagree => {
+                let pop = b.param("op");
+                let pmk = b.path(&["mk"]);
+                let call_mk = b.call(pmk, &[]);
+                let ps = b.bind_mut("s");
+                let st_s = b.let_(ps, None, call_mk);
+                let lop = b.local(pop);
+                let pp1 = b.bind("p1");
+                let pg1 = b.bind("g1");
+                let left_p = b.variant_pat(&["Infix", "Left"], &[pp1, pg1]);
+                let lp1 = b.local(pp1);
+                let lg1 = b.local(pg1);
+                let tup1 = b.tuple(&[lp1, lg1]);
+                let pp2 = b.bind("p2");
+                let pg2 = b.bind("g2");
+                let right_p = b.variant_pat(&["Infix", "Right"], &[pp2, pg2]);
+                let lp2 = b.local(pp2);
+                let lg2 = b.local(pg2);
+                let tup2 = b.tuple(&[lp2, lg2]);
+                let m = b.match_(lop, &[(left_p, tup1), (right_p, tup2)]);
+                let pp_out = b.bind("p_out");
+                let pf_out = b.bind("f_out");
+                let pat_tup = b.tuple_pat(&[pp_out, pf_out]);
+                let st_let = b.let_(pat_tup, None, m);
+                let lf = b.local(pf_out);
+                let ls = b.local(ps);
+                let bor = b.borrow(Mutbl::Mut, ls);
+                let call = b.call(lf, &[bor]);
+                let st_call = b.semi(call);
+                b.block(&[st_s, st_let, st_call], None)
+            }
+        };
+        run_world(&fx, &b, caller, root, &world, &decls)
+    }
+
+    let ok1 = run_case(Case::DirectMatchOk).expect("POSITIVE 1: direct match over FnDef leaves lowers cleanly");
+    assert!(ok1.lines.is_empty(), "POSITIVE 1 direct match: {:?}", ok1.lines);
+
+    let bad1 = run_case(Case::DirectMatchBadStatic).expect("NEGATIVE 1: lowers so borrowck enforces static arm");
+    assert!(!bad1.lines.is_empty(), "NEGATIVE 1: static arm in direct match MUST fail borrowck on local &mut s");
+
+    let ok2 = run_case(Case::EnumMatchTupleOk).expect("POSITIVE 2: multi-arm match tuple enum field lowers cleanly");
+    assert!(ok2.lines.is_empty(), "POSITIVE 2 enum match tuple: {:?}", ok2.lines);
+
+    let bad2 = run_case(Case::EnumMatchTupleDisagree);
+    assert!(
+        matches!(bad2, Err(Refusal { form: Form::CalleeValueUnknown, .. })),
+        "NEGATIVE 2: disagreeing enum arms must refuse CalleeValueUnknown, got {bad2:?}"
+    );
+}
+
+/// 12. `CalleeValueUnknown` fix for `prettyplease/src/attr.rs` (`let mut space = Self::nbsp as fn(&mut Self);
+/// space(self); space = Self::space;`):
+/// - POSITIVE: directly reassigned `mut` fn-pointer local where initializer and all assignments
+///   are `FnDef`s passes cleanly.
+/// - NEGATIVE 1: if any assignment stores a `&'static mut S` fn, calling with `&mut local_s`
+///   MUST fail borrowck.
+/// - NEGATIVE 2: if the local is mutably borrowed (`&mut space`), MUST refuse `CalleeValueUnknown`.
+#[test]
+fn prettyplease_reassigned_mut_fndef_local_soundness() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        Ok,
+        BadStaticReassign,
+        BadMutBorrowed,
+    }
+
+    fn run_case(case: Case) -> Result<Run, Refusal> {
+        let mut fx = Fx::new();
+        let s_k = fx.strukt("S", 0, &[]);
+        let st = fx.adt(s_k, &[]);
+        let rms = fx.r(Mutbl::Mut, st);
+        let unit = fx.unit();
+        let fn_list = fx.list(&[rms, unit]);
+        let fn_ty = fx.ty(PNode::FnPtr(fn_list, blaze_typeck::FnPtrHeader::RUST));
+        let mk = fx.func("mk", 0, &[], st, Default::default());
+        let f1 = fx.func("f1", 0, &[rms], unit, Default::default());
+        let f2 = fx.func("f2", 0, &[rms], unit, Default::default());
+        let need_static = fx.func("need_static", 0, &[rms], unit, Default::default());
+        let caller = fx.func("caller", 0, &[], unit, Default::default());
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.adt(s_k, 0);
+        decls.func(mk, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: st, slots: &[] });
+        decls.func(f1, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[rms], output: unit, slots: &[P0] });
+        decls.func(f2, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[rms], output: unit, slots: &[P0] });
+        decls.func(need_static, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[rms], output: unit, slots: &[Region::Static] });
+        decls.func(caller, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: unit, slots: &[] });
+
+        let mut world = Top100World::default();
+        world.inst_drop = Some(false);
+        world.adts.push((s_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
+
+        let mut b = Bb::new();
+        let pmk = b.path(&["mk"]);
+        let call_mk = b.call(pmk, &[]);
+        let ps = b.bind_mut("s");
+        let st_s = b.let_(ps, None, call_mk);
+        let pspace = b.bind_mut("space");
+        let pf1 = b.path(&["f1"]);
+        let st_space = b.let_(pspace, Some(fn_ty), pf1);
+        let root = match case {
+            Case::Ok | Case::BadStaticReassign => {
+                let lhs = b.local(pspace);
+                let rhs = b.path(&[if matches!(case, Case::Ok) { "f2" } else { "need_static" }]);
+                let asgn = assign_expr(&mut b, pspace, lhs, rhs);
+                let st_asgn = b.semi(asgn);
+                let lspace = b.local(pspace);
+                let ls = b.local(ps);
+                let bor = b.borrow(Mutbl::Mut, ls);
+                let call = b.call(lspace, &[bor]);
+                let st_call = b.semi(call);
+                b.block(&[st_s, st_space, st_asgn, st_call], None)
+            }
+            Case::BadMutBorrowed => {
+                let lspace0 = b.local(pspace);
+                let mb = b.borrow(Mutbl::Mut, lspace0);
+                let pr = b.bind("r");
+                let st_r = b.let_(pr, None, mb);
+                let lspace = b.local(pspace);
+                let ls = b.local(ps);
+                let bor = b.borrow(Mutbl::Mut, ls);
+                let call = b.call(lspace, &[bor]);
+                let st_call = b.semi(call);
+                b.block(&[st_s, st_space, st_r, st_call], None)
+            }
+        };
+        let mut view = b.view(caller, root);
+        view.types = fx.t.view();
+        region_fixture::run(&fx, &view, &world, &decls, Plant::None)
+    }
+
+    let ok = run_case(Case::Ok).expect("POSITIVE: directly reassigned mut FnDef local lowers cleanly");
+    assert!(ok.lines.is_empty(), "POSITIVE reassigned mut FnDef: {:?}", ok.lines);
+
+    let bad_static = run_case(Case::BadStaticReassign).expect("NEGATIVE 1: lowers so borrowck enforces static reassignment");
+    assert!(!bad_static.lines.is_empty(), "NEGATIVE 1: reassigned &'static mut S fn MUST fail borrowck");
+
+    let bad_borrow = run_case(Case::BadMutBorrowed);
+    assert!(
+        matches!(bad_borrow, Err(Refusal { form: Form::CalleeValueUnknown, .. })),
+        "NEGATIVE 2: mutably borrowed fn-ptr local MUST refuse CalleeValueUnknown, got {bad_borrow:?}"
+    );
+}
+
+/// 13. `CalleeValueUnknown` fix for `grim` (`let m: Box<dyn Fn(&mut Doc)> = ...; m(&mut doc)`)
+/// and `backtrace/src/backtrace/libunwind.rs` (`arg.cast::<&mut dyn FnMut(&Frame) -> bool>()`):
+/// - POSITIVE 1: `WRITTEN_CALLABLE` with `WrittenRegion::Late(0)` on `let m: Box<dyn Fn(&mut S)>`
+///   lowers cleanly and passes borrowck.
+/// - NEGATIVE 1 (soundness): `WRITTEN_CALLABLE` with `WrittenRegion::Static` on
+///   `let m: Box<dyn Fn(&'static mut S)>` enforces `'static` and catches `&mut local_s`.
+/// - NEGATIVE 2 (soundness): `WrittenRegion::Named` refuses `CalleeValueUnknown`.
+/// - NEGATIVE 3 (soundness): missing `WRITTEN_CALLABLE` record refuses `CalleeValueUnknown`
+///   rather than silently assuming higher-ranked.
+#[test]
+fn written_callable_box_dyn_and_turbofish_cast_soundness() {
+    use blaze_typeck::{ClosureParamRegion, WrittenRegion};
+
+    #[derive(Clone, Copy)]
+    enum Case {
+        BoxDynHrOk,
+        BoxDynStaticBad,
+        BoxDynNamedRefuses,
+        BoxDynMissingRefuses,
+    }
+
+    fn run_case(case: Case) -> Result<Run, Refusal> {
+        let mut fx = Fx::new();
+        let s_k = fx.strukt("S", 0, &[]);
+        let st = fx.adt(s_k, &[]);
+        let rms = fx.r(Mutbl::Mut, st);
+        let unit = fx.unit();
+        let (fn_tr, fn_mut, fn_once) = add_fn_traits(&mut fx);
+        let tup = fx.tuple(&[rms]);
+        let tup_l = fx.list(&[tup]);
+        let ex_fn = fx.ty(PNode::ExTrait(fn_tr, tup_l));
+        let ex_out = fx.ty(PNode::ExProj { trait_: fn_once, name: Name::of("Output"), args: tup_l, term: unit });
+        let dyn_preds = fx.list(&[ex_fn, ex_out]);
+        let dyn_fn = fx.ty(PNode::Dynamic(dyn_preds));
+        let box_k = fx.strukt("MyBox", 1, &[]);
+        let box_dyn = fx.adt(box_k, &[dyn_fn]);
+        let deref_tr = fx.tr("Deref", 1, Default::default(), &["Target"]);
+        fx.lang(LangItem::Deref, deref_tr);
+        let p0 = fx.param(0);
+        let box_p0 = fx.adt(box_k, &[p0]);
+        let box_deref = fx.imp("impl<T> Deref for MyBox<T>", 1, box_p0, Some((deref_tr, &[])), &[("Target", p0)], Default::default());
+        fx.imp("impl FnOnce<(&mut S,)> for MyBox<dyn Fn(&mut S)>", 0, box_dyn, Some((fn_once, &[tup])), &[("Output", unit)], Default::default());
+        fx.imp("impl FnMut<(&mut S,)> for MyBox<dyn Fn(&mut S)>", 0, box_dyn, Some((fn_mut, &[tup])), &[], Default::default());
+        fx.imp("impl Fn<(&mut S,)> for MyBox<dyn Fn(&mut S)>", 0, box_dyn, Some((fn_tr, &[tup])), &[], Default::default());
+        let mk = fx.func("mk", 0, &[], st, Default::default());
+        let ptr_k = fx.strukt("RawArg", 0, &[]);
+        let ptr_t = fx.adt(ptr_k, &[]);
+        let cast_fn = fx.func("cast", 1, &[ptr_t], p0, Default::default());
+        let caller = fx.func("caller", 0, &[ptr_t], unit, Default::default());
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.adt(s_k, 0);
+        decls.adt(box_k, 0);
+        decls.adt(ptr_k, 0);
+        decls.trait_(fn_tr, 0);
+        decls.trait_(fn_mut, 0);
+        decls.trait_(fn_once, 0);
+        decls.alias(fn_once, "Output", 0);
+        decls.trait_(deref_tr, 0);
+        decls.alias(deref_tr, "Target", 0);
+        decls.imp(box_deref, ImplHead { lifetimes: 0, outlives: &[], self_ty: box_p0, self_slots: &[], trait_ref: Some((deref_tr, &[], &[])) });
+        decls.impl_assoc(box_deref, "Target", p0, &[]);
+        decls.func(mk, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: st, slots: &[] });
+        // `cast` returns `MyBox<dyn Fn(&mut S)>` with no declared callable root in its generic signature (opaque `T`).
+        decls.func(cast_fn, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[ptr_t], output: p0, slots: &[] });
+        decls.func(caller, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[ptr_t], output: unit, slots: &[] });
+
+        let mut world = Top100World::default();
+        world.inst_drop = Some(false);
+        world.adts.push((s_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
+        world.adts.push((box_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: true }));
+        world.drop_args.push((box_k, &[false]));
+        world.deref_impls.push((box_k, box_deref));
+        world.fn_traits.extend_from_slice(&[fn_tr, fn_mut, fn_once]);
+
+        let mut b = Bb::new();
+        let parg = b.param("arg");
+        let pmk = b.path(&["mk"]);
+        let call_mk = b.call(pmk, &[]);
+        let ps = b.bind_mut("s");
+        let st_s = b.let_(ps, None, call_mk);
+        let larg = b.local(parg);
+        let pcast = b.path_args("cast", &[box_dyn]);
+        let cast_call = b.call(pcast, &[larg]);
+        let pm = b.bind("m");
+        let st_m = b.let_(pm, Some(box_dyn), cast_call);
+        let lm = b.local(pm);
+        let ls = b.local(ps);
+        let bor = b.borrow(Mutbl::Mut, ls);
+        let call_m = b.call(lm, &[bor]);
+        let st_call = b.semi(call_m);
+        let root = b.block(&[st_s, st_m, st_call], None);
+
+        let mut view = b.view(caller, root);
+        view.types = fx.t.view();
+        let in0 = ClosureParamRegion::push_step(ClosureParamRegion::ROOT, 0).expect("in0");
+        let written_hr = [ClosureParamRegion { closure: cast_call, param: ClosureParamRegion::WRITTEN_CALLABLE, path: in0, own: 0, kind: WrittenRegion::Late(0) }];
+        let written_static = [ClosureParamRegion { closure: cast_call, param: ClosureParamRegion::WRITTEN_CALLABLE, path: in0, own: 0, kind: WrittenRegion::Static }];
+        let written_named = [ClosureParamRegion { closure: cast_call, param: ClosureParamRegion::WRITTEN_CALLABLE, path: in0, own: 0, kind: WrittenRegion::Named }];
+        view.closure_param_regions = match case {
+            Case::BoxDynHrOk => &written_hr,
+            Case::BoxDynStaticBad => &written_static,
+            Case::BoxDynNamedRefuses => &written_named,
+            Case::BoxDynMissingRefuses => &[],
+        };
+        region_fixture::run(&fx, &view, &world, &decls, Plant::None)
+    }
+
+    let ok = run_case(Case::BoxDynHrOk).expect("POSITIVE: WRITTEN_CALLABLE Late(0) on Box<dyn Fn(&mut S)> lowers cleanly");
+    assert!(ok.lines.is_empty(), "POSITIVE Box<dyn Fn>: {:?}", ok.lines);
+
+    let bad_static = run_case(Case::BoxDynStaticBad).expect("NEGATIVE 1: lowers so borrowck enforces &'static mut S");
+    assert!(!bad_static.lines.is_empty(), "NEGATIVE 1: Box<dyn Fn(&'static mut S)> MUST reject &mut local_s");
+
+    let bad_named = run_case(Case::BoxDynNamedRefuses);
+    assert!(
+        matches!(bad_named, Err(Refusal { form: Form::CalleeValueUnknown, .. })),
+        "NEGATIVE 2: WrittenRegion::Named MUST refuse CalleeValueUnknown, got {bad_named:?}"
+    );
+
+    let bad_missing = run_case(Case::BoxDynMissingRefuses);
+    assert!(
+        matches!(bad_missing, Err(Refusal { form: Form::CalleeValueUnknown, .. })),
+        "NEGATIVE 3: missing WRITTEN_CALLABLE record MUST refuse CalleeValueUnknown, got {bad_missing:?}"
+    );
+}
+
+/// 14. `CalleeValueUnknown` fixes for `cexpr` (`impl Fn(I) -> IResult<I, O>` opaque with generic
+/// type args) and `yoke` (`unsafe impl<'a> Yokeable<'a> for u8 { type Output = Self; fn transform_mut<F> }`
+/// primitive `SelfShape::Uint(U8)`):
+/// - POSITIVE 1 (`cexpr`): opaque `impl Fn(Param(0)) -> Param(0)` instantiated at `[&S]` relates
+///   input `&S` to output `&S` cleanly.
+/// - NEGATIVE 1 (`cexpr` soundness): mutating `s` while `r = op(&s)` is live MUST fail borrowck.
+/// - POSITIVE 2 (`yoke`): `transform_mut<F: for<'b> FnOnce(&'b mut <u8 as Yokeable<'a>>::Output)>`
+///   normalizes `Self::Output` via `SelfShape::Uint(U8)` and passes cleanly.
+#[test]
+fn opaque_fn_generic_type_args_and_primitive_self_shape_soundness() {
+    // Part A: `cexpr` opaque `impl Fn(I) -> I` instantiated at `I = &S`.
+    let run_opaque = |mutate_while_borrowed: bool| -> Result<Run, Refusal> {
+        let mut fx = Fx::new();
+        let s_k = fx.strukt("S", 0, &[]);
+        let st = fx.adt(s_k, &[]);
+        let rs = fx.r(Mutbl::Not, st);
+        let rms = fx.r(Mutbl::Mut, st);
+        let unit = fx.unit();
+        let (fn_tr, fn_mut, fn_once) = add_fn_traits(&mut fx);
+        let p0 = fx.param(0);
+        let op_k = fx.opaque_key("ParserOpaque");
+        let p0_l = fx.list(&[p0]);
+        let op_head = fx.ty(PNode::Opaque(op_k, p0_l));
+        let tup_p0 = fx.tuple(&[p0]);
+        let op_fn_bound = fx.bound(fn_tr, &[op_head, tup_p0]);
+        let op_out_bound = fx.proj(fn_once, &[op_head, tup_p0], "Output", p0);
+        fx.set_opaque_bounds(op_k, [op_fn_bound, op_out_bound].into_iter().collect());
+        let rs_l = fx.list(&[rs]);
+        let op_rs = fx.ty(PNode::Opaque(op_k, rs_l));
+        let mk = fx.func("mk", 0, &[], st, Default::default());
+        let mk_parser = fx.func("mk_parser", 1, &[], op_head, Default::default());
+        let use_s = fx.func("use_s", 0, &[rs], unit, Default::default());
+        let mut_s = fx.func("mut_s", 0, &[rms], unit, Default::default());
+        let caller = fx.func("caller", 0, &[], unit, Default::default());
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.adt(s_k, 0);
+        decls.trait_(fn_tr, 0);
+        decls.trait_(fn_mut, 0);
+        decls.trait_(fn_once, 0);
+        decls.alias(fn_once, "Output", 0);
+        decls.opaque(op_k, 0);
+        let op_args_l = fx.list(&[op_head, tup_p0]);
+        let ex_fn = fx.ty(PNode::ExTrait(fn_tr, op_args_l));
+        let ex_out = fx.ty(PNode::ExProj { trait_: fn_once, name: Name::of("Output"), args: op_args_l, term: p0 });
+        decls.opaque_clause(op_k, 0, 0, 0, ex_fn, &[]);
+        decls.opaque_clause(op_k, 0, 1, 0, ex_out, &[]);
+        decls.func(mk, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: st, slots: &[] });
+        decls.func(mk_parser, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: op_head, slots: &[] });
+        decls.func(use_s, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[rs], output: unit, slots: &[P0] });
+        decls.func(mut_s, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[rms], output: unit, slots: &[P0] });
+        decls.func(caller, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: unit, slots: &[] });
+
+        let mut world = Top100World::default();
+        world.inst_drop = Some(false);
+        world.adts.push((s_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
+        world.fn_traits.extend_from_slice(&[fn_tr, fn_mut, fn_once]);
+
+        let mut b = Bb::new();
+        let pmk = b.path(&["mk"]);
+        let call_mk = b.call(pmk, &[]);
+        let ps = b.bind_mut("s");
+        let st_s = b.let_(ps, None, call_mk);
+        let pmp = b.path_args("mk_parser", &[rs]);
+        let call_mp = b.call(pmp, &[]);
+        let pop = b.bind("op");
+        let st_op = b.let_(pop, Some(op_rs), call_mp);
+        let lop = b.local(pop);
+        let ls = b.local(ps);
+        let bor_s = b.borrow(Mutbl::Not, ls);
+        let call_op = b.call(lop, &[bor_s]);
+        let pr = b.bind("r");
+        let st_r = b.let_(pr, None, call_op);
+        let puse = b.path(&["use_s"]);
+        let lr = b.local(pr);
+        let call_use = b.call(puse, &[lr]);
+        let st_use = b.semi(call_use);
+        let root = if mutate_while_borrowed {
+            let pmut = b.path(&["mut_s"]);
+            let ls2 = b.local(ps);
+            let bor_mut = b.borrow(Mutbl::Mut, ls2);
+            let call_mut = b.call(pmut, &[bor_mut]);
+            let st_mut = b.semi(call_mut);
+            b.block(&[st_s, st_op, st_r, st_mut, st_use], None)
+        } else {
+            b.block(&[st_s, st_op, st_r, st_use], None)
+        };
+        let mut view = b.view(caller, root);
+        view.types = fx.t.view();
+        region_fixture::run(&fx, &view, &world, &decls, Plant::None)
+    };
+
+    let op_ok = run_opaque(false).expect("POSITIVE 1: opaque impl Fn(I) -> I with I=&S lowers cleanly");
+    assert!(op_ok.lines.is_empty(), "POSITIVE 1 opaque Fn(I) -> I: {:?}", op_ok.lines);
+
+    let op_bad = run_opaque(true).expect("NEGATIVE 1: lowers so borrowck catches mutation while opaque return is live");
+    assert!(!op_bad.lines.is_empty(), "NEGATIVE 1: mutating s while r = op(&s) is live MUST fail borrowck");
+
+    // Part B: `yoke` `impl<'a> Yokeable<'a> for u8 { type Output = Self; fn transform_mut<F>(&'a mut self, f: F) where F: for<'b> FnOnce(&'b mut Self::Output) { f(self) } }`.
+    let mut fx = Fx::new();
+    let u8_ = fx.u8();
+    let rm_u8 = fx.r(Mutbl::Mut, u8_);
+    let unit = fx.unit();
+    let yoke_tr = fx.tr("Yokeable", 1, Default::default(), &["Output"]);
+    let (fn_tr, fn_mut, fn_once_tr) = add_fn_traits(&mut fx);
+    let p0 = fx.param(0);
+    let self_out = fx.alias(yoke_tr, "Output", &[u8_]);
+    let rm_self_out = fx.r(Mutbl::Mut, self_out);
+    let tup_out = fx.tuple(&[rm_self_out]);
+    let yoke_imp = fx.imp("impl Yokeable for u8", 0, u8_, Some((yoke_tr, &[])), &[("Output", u8_)], Default::default());
+    let f_bound = fx.bound(fn_once_tr, &[p0, tup_out]);
+    let f_out_bound = fx.proj(fn_once_tr, &[p0, tup_out], "Output", unit);
+    let transform_mut = fx.func("transform_mut", 1, &[rm_u8, p0], unit, [f_bound, f_out_bound].into_iter().collect());
+    fx.finish();
+
+    let mut decls = Decls::new();
+    decls.trait_(yoke_tr, 1);
+    decls.alias(yoke_tr, "Output", 1);
+    decls.trait_(fn_tr, 0);
+    decls.trait_(fn_mut, 0);
+    decls.trait_(fn_once_tr, 0);
+    decls.alias(fn_once_tr, "Output", 0);
+    decls.imp(yoke_imp, ImplHead { lifetimes: 1, outlives: &[], self_ty: u8_, self_slots: &[], trait_ref: Some((yoke_tr, &[], &[P0])) });
+    decls.impl_assoc(yoke_imp, "Output", u8_, &[]);
+    decls.func(transform_mut, FnHead { lifetimes: 1, late: &[], outlives: &[], inputs: &[rm_u8, p0], output: unit, slots: &[P0] });
+    let fn_once_l = fx.list(&[p0, tup_out]);
+    let ex_fn_once = fx.ty(PNode::ExTrait(fn_once_tr, fn_once_l));
+    decls.clause(transform_mut, 0, 1, ex_fn_once, &[Region::Late { binder: 0, var: 0 }, P0]);
+
+    let mut world = Top100World::default();
+    world.fn_traits.extend_from_slice(&[fn_tr, fn_mut, fn_once_tr]);
+    world.trait_lts.push((yoke_tr, 1));
+    world.alias_lts.push((yoke_tr, Name::of("Output"), 1));
+    world.owner_trait_impls.push(crate::lower::OwnerTraitImpl {
+        imp: yoke_imp,
+        trait_: yoke_tr,
+        generics: 0,
+        self_shape: crate::SelfShape::Uint(blaze_typeck::UintTy::U8),
+        is_enclosing: true,
+    });
+
+    let mut b = Bb::new();
+    let pself = b.param("self_val");
+    let pf = b.param("f");
+    let lf = b.local(pf);
+    let lself = b.local(pself);
+    let call_f = b.call(lf, &[lself]);
+    let st = b.semi(call_f);
+    let root = b.block(&[st], None);
+    let yoke_ok = run_world(&fx, &b, transform_mut, root, &world, &decls).expect("POSITIVE 2: yoke primitive SelfShape::Uint(U8) lowers cleanly");
+    assert!(yoke_ok.lines.is_empty(), "POSITIVE 2 yoke transform_mut: {:?}", yoke_ok.lines);
 }

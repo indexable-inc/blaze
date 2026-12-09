@@ -690,13 +690,30 @@ enum WantCallable {
 enum TraceCallableFrame<'r> {
     AfterReceiver {
         args: List,
+        tidx: Option<u32>,
         depth: u8,
     },
     AfterArg {
         args: List,
+        tidx: Option<u32>,
         next_idx: usize,
         depth: u8,
         found: Option<(PTy, &'r [Region], bool)>,
+    },
+    AfterMatchArm {
+        arms: List,
+        tidx: Option<u32>,
+        next_idx: usize,
+        depth: u8,
+        found: Option<(PTy, &'r [Region], bool)>,
+    },
+    AfterIfElse {
+        else_expr: ExprId,
+        tidx: Option<u32>,
+        depth: u8,
+    },
+    JoinIfElse {
+        then_res: (PTy, &'r [Region], bool),
     },
 }
 
@@ -4985,7 +5002,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         Some(st) => match (oti.self_shape, heads.node(st)) {
                             (SelfShape::Adt(k), Ok(PNode::Adt(a, _))) => k == a,
                             (SelfShape::Ref(m), Ok(PNode::Ref(n, _))) => m == n,
-                            (SelfShape::Tuple(n), Ok(PNode::Tuple(l))) => heads.kids(st).ok().is_some_and(|ks| ks.len() == n),
+                            (SelfShape::Ptr(m), Ok(PNode::Ptr(n, _))) => m == n,
+                            (SelfShape::Tuple(n), Ok(PNode::Tuple(_))) => heads.kids(st).ok().is_some_and(|ks| ks.len() == n),
+                            (SelfShape::Bool, Ok(PNode::Bool)) => true,
+                            (SelfShape::Char, Ok(PNode::Char)) => true,
+                            (SelfShape::Int(i), Ok(PNode::Int(j))) => i == j,
+                            (SelfShape::Uint(u), Ok(PNode::Uint(v))) => u == v,
+                            (SelfShape::Float(f), Ok(PNode::Float(g))) => f == g,
+                            (SelfShape::Str, Ok(PNode::Str)) => true,
+                            (SelfShape::Slice, Ok(PNode::Slice(_))) => true,
+                            (SelfShape::Array, Ok(PNode::Array(..))) => true,
                             _ => false,
                         },
                     };
@@ -5173,7 +5199,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     #[expect(clippy::too_many_arguments, reason = "one signature projection laid through owner ExProj")]
     fn lay_through_owner_exproj(
         &self,
-        heads: &blaze_borrow::Columns<'_>,
+        heads: &crate::Columns<'_>,
         trait_: ItemKey,
         name: Name,
         d: PTy,
@@ -5182,7 +5208,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         out: &mut Vec<Option<Region>, A>,
         e: ExprId,
     ) -> Result<bool, Refusal> {
-        use blaze_borrow::{Kids, RegionTypes};
+        use crate::{Kids, RegionTypes};
         let Ok(owner_clauses) = self.facts.regions().clauses(self.body.owner) else {
             return Ok(false);
         };
@@ -5202,7 +5228,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     return false;
                 }
                 let (Ok(nx), Ok(ny)) = (heads.node(x), heads.node(y)) else { return false };
-                if !blaze_borrow::head_eq(nx, ny) {
+                if !crate::head_eq(nx, ny) {
                     return false;
                 }
                 let (Ok(kx), Ok(ky)) = (heads.kids(x), heads.kids(y)) else { return false };
@@ -8364,11 +8390,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         let idx = self.pop(e)?;
         let base = self.pop(e)?;
         let ty = TyD::of(self.expr_ty(e)?);
-        let static_base = if !m
-            && let Expr::Index { base: be, .. } = self.expr(e)?
-        {
+        let static_base = if let Expr::Index { base: be, .. } = self.expr(e)? {
             self.ck.promoted.binary_search_by_key(&e.0, |x| x.0).is_ok()
-                || (matches!(base.at, At::Const)
+                || (!m
+                    && matches!(base.at, At::Const)
                     && (self.is_immutable_static(be)?
                         || matches!(self.expr(be)?, Expr::Array { elems } if elems.len == 0)
                         || self.const_init_freeze_no_drop(base.ty, e)?))
@@ -9271,8 +9296,17 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             self.stats.calls_by_signature += 1;
             return Ok(());
         }
-        // An immutable local fn pointer initialized from a bounded tree of `FnDef` leaves (e.g.
-        // `let fun = const { if ... { f1 } else { f2 } }; fun(self)` in `core::iter::Filter::next_chunk`).
+        // A callable whose whole region signature was recorded on a `let` type annotation
+        // (`let m: Box<dyn Fn(&mut Doc)> = ...; m(&mut doc)`) or single-type-arg method turbofish
+        // (`let cb = unsafe { &mut *arg.cast::<&mut dyn FnMut(&Frame) -> bool>() }; cb(&cx)`).
+        if let Some(&v0) = vs.first()
+            && self.call_through_written_callable(c, v0, args, dest, dest_ty, e)?
+        {
+            self.stats.calls_by_signature += 1;
+            return Ok(());
+        }
+        // A callable initialized from a bounded tree of `FnDef` and `Closure` leaves (including
+        // direct `match`/`if`, `Box::new(..)`, tuples, and directly reassigned `mut` fn-pointer locals).
         if self.call_through_fndef_local(c, args, dest, dest_ty, e)? {
             return Ok(());
         }
@@ -9585,7 +9619,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         let Some((args_tup, args_slots)) = args_match else {
             return Ok(false);
         };
-        self.call_through_laid_fn(args_tup, args_slots, out_match, true, &[], args, dest, dest_ty, e)
+        self.call_through_laid_fn(args_tup, args_slots, out_match, true, &[], &[], args, dest, dest_ty, e)
     }
 
     /// Relates a `ClosureFnPointer` coercion (`|..| ..` -> `fn(..) -> ..`) slot-by-slot using
@@ -9663,7 +9697,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 _ => break,
             }
         }
-        let PNode::Opaque(op_key, _) = self.node(t, e)? else { return Ok(false) };
+        let PNode::Opaque(op_key, op_args_list) = self.node(t, e)? else { return Ok(false) };
         let Ok(clauses) = facts.regions().clauses(op_key) else { return Ok(false) };
         let arity = crate::lower::one_call::FactsArity { facts };
         let heads = crate::Columns::new(facts.region_tys().unwrap_or(self.tys), &arity, &arity);
@@ -9717,12 +9751,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
         }
         let Some((args_tup, args_slots)) = args_match else { return Ok(false) };
+        let op_lts_res = facts.regions().opaque_captures(op_key);
         // Seed any captured `Region::Param(i)` from the opaque place's own lifetime slots.
         let mut seed: Vec<(Region, Origin), A> = Vec::new_in(self.alloc);
         let needs_param = args_slots.iter().any(|r| matches!(r, Region::Param(_)))
             || out_match.is_some_and(|(_, os)| os.iter().any(|r| matches!(r, Region::Param(_))));
         if needs_param {
-            let Ok(op_lts) = facts.regions().opaque_captures(op_key) else { return Ok(false) };
+            let Ok(op_lts) = op_lts_res else { return Ok(false) };
             let At::Place(cp) = callee_val.at else { return Ok(false) };
             let pi = self.info(cp);
             if !pi.exact || peel_skip.checked_add(op_lts).is_none_or(|end| end > pi.len) {
@@ -9736,7 +9771,39 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 seed.push((Region::Param(i), orig));
             }
         }
-        self.call_through_laid_fn(args_tup, args_slots, out_match, false, &seed, args, dest, dest_ty, e)
+        // Extract the opaque's caller type arguments (e.g. `I`, `O`, `F` in `impl Fn(I) -> IResult<I, O>`)
+        // along with their exact origin slices inside `callee_val`'s place (if present).
+        let mut type_args: Vec<(PTy, Option<(u32, u32)>), A> = Vec::new_in(self.alloc);
+        let op_arg_tys = self.list(op_args_list, e)?;
+        if !op_arg_tys.is_empty() {
+            let place_cursor = match (op_lts_res, callee_val.at) {
+                (Ok(op_lts), At::Place(cp)) => {
+                    let pi = self.info(cp);
+                    if pi.exact {
+                        peel_skip.checked_add(op_lts).map(|off| (pi, off))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let mut cursor = place_cursor.map_or(0, |(_, off)| off);
+            for &arg_ty in op_arg_tys.iter() {
+                let arg_n = self.npos(arg_ty, e)?;
+                let span = if let Some((pi, _)) = place_cursor
+                    && let Some(end) = cursor.checked_add(arg_n)
+                    && end <= pi.len
+                    && let Some(start) = pi.start.checked_add(cursor)
+                {
+                    cursor = end;
+                    Some((start, arg_n))
+                } else {
+                    None
+                };
+                type_args.push((arg_ty, span));
+            }
+        }
+        self.call_through_laid_fn(args_tup, args_slots, out_match, false, &seed, &type_args, args, dest, dest_ty, e)
     }
 
     /// Calls a value whose declared type (after peeling `&`/`&mut`/smart pointers) is `dyn Fn*`.
@@ -9801,13 +9868,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         let Some((args_tup, args_slots)) = args_match else {
             return Ok(false);
         };
-        self.call_through_laid_fn(args_tup, args_slots, out_match, owner_numbered, seed, args, dest, dest_ty, e)
+        self.call_through_laid_fn(args_tup, args_slots, out_match, owner_numbered, seed, &[], args, dest, dest_ty, e)
     }
 
     /// Relates a call through an `Fn*` callable whose laid `ArgsTuple` and optional `Output`
     /// columns are known (either in the body owner's region numbering when `owner_numbered`, or
     /// with every free `Region::Param(_)` mapped in `seed` from the callee place's own origins).
-    #[expect(clippy::too_many_arguments, reason = "laid callable signature, numbering/seed, call operands, destination and site")]
+    #[expect(clippy::too_many_arguments, reason = "laid callable signature, numbering/seed/type args, call operands, destination and site")]
     fn call_through_laid_fn(
         &mut self,
         args_tup: PTy,
@@ -9815,12 +9882,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         out_match: Option<(PTy, &[Region])>,
         owner_numbered: bool,
         seed: &[(Region, Origin)],
+        type_args: &[(PTy, Option<(u32, u32)>)],
         args: &[Val],
         dest: Place,
         dest_ty: TyD,
         e: ExprId,
     ) -> Result<bool, Refusal> {
-        if R::ONE && self.call_value_one(args_tup, args_slots, out_match, owner_numbered, seed, args, dest, dest_ty, e)? {
+        if R::ONE && self.call_value_one(args_tup, args_slots, out_match, owner_numbered, seed, type_args, args, dest, dest_ty, e)? {
             return Ok(true);
         }
         let mut ends: Vec<u32, A> = Vec::new_in(self.alloc);
@@ -10069,14 +10137,22 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         const MAX_DEPTH: u8 = 16;
         const MAX_STEPS: usize = 128;
 
+        let roots_agree = |a: (PTy, &'b [Region], bool), b: (PTy, &'b [Region], bool)| -> bool {
+            a.2 == b.2
+                && match want {
+                    WantCallable::Dyn(_) => a.1 == b.1,
+                    WantCallable::FnPtr(..) => fn_ptr_slots_alpha_eq(a.1, b.1, self.alloc),
+                }
+        };
+
         let facts: &'b F = self.facts;
         let mut frames: Vec<TraceCallableFrame<'b>, A> = Vec::new_in(self.alloc);
-        let mut active: Option<(ExprId, u8)> = Some((start, 0));
+        let mut active: Option<(ExprId, Option<u32>, u8)> = Some((start, None, 0));
         let mut last_result: Option<(PTy, &'b [Region], bool)> = None;
         let mut steps = 0usize;
 
         loop {
-            if let Some((mut cur, depth)) = active.take() {
+            if let Some((mut cur, mut tidx, depth)) = active.take() {
                 if depth >= MAX_DEPTH || steps >= MAX_STEPS {
                     last_result = None;
                 } else {
@@ -10091,9 +10167,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             Expr::Paren(i)
                             | Expr::Unary { op: UnOp::Deref, operand: i }
                             | Expr::Ref { operand: i, .. }
-                    | Expr::OutRef { operand: i }
+                            | Expr::OutRef { operand: i }
                             | Expr::Cast { operand: i, .. }
                             | Expr::Block { tail: Some(i), .. } => cur = i,
+                            Expr::Tuple { elems } => {
+                                let Some(k) = tidx else { break };
+                                let Some(es) = self.body.expr_lists.get(elems.range()) else { break };
+                                let Some(&el) = usize::try_from(k).ok().and_then(|idx| es.get(idx)) else { break };
+                                tidx = None;
+                                cur = el;
+                            }
                             Expr::Call { callee: call_callee, args: call_args } => {
                                 if let Some((callee, _)) = self.callee_of(cur)
                                     && let Ok(sig) = facts.sig(callee)
@@ -10138,8 +10221,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                 // Try tracing through the receiver first; if that yields no callable root
                                 // (e.g. `["hash", ...].into_iter().zip(entries)` where the callable array is
                                 // in `args[0]`), try each argument and accept only when a unique one matches.
-                                frames.push(TraceCallableFrame::AfterReceiver { args: call_args, depth: depth.saturating_add(1) });
-                                active = Some((receiver, depth.saturating_add(1)));
+                                frames.push(TraceCallableFrame::AfterReceiver {
+                                    args: call_args,
+                                    tidx,
+                                    depth: depth.saturating_add(1),
+                                });
+                                active = Some((receiver, tidx, depth.saturating_add(1)));
                                 pushed_child = true;
                                 break;
                             }
@@ -10163,7 +10250,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                     Expr::TupleField { index, .. } => Some(index),
                                     _ => None,
                                 };
-                                if let Some(fi) = field_idx
+                                if tidx.is_none()
+                                    && let Some(fi) = field_idx
                                     && let Some(adt) = self.peel_field_adt(base, e)?
                                     && let Ok(col) = facts.regions().field(adt, 0, fi)
                                     && let Some((ty, sl)) = self.extract_callable_from_head(col.ty(), col.as_slice(), heads, want, e)?
@@ -10171,32 +10259,69 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                     result = Some((ty, sl, false));
                                     break;
                                 }
+                                if let Expr::TupleField { index, .. } = self.expr(cur)? {
+                                    if tidx.is_some() {
+                                        break;
+                                    }
+                                    tidx = Some(index);
+                                }
                                 cur = base;
+                            }
+                            Expr::If { then, else_: Some(el), .. } => {
+                                let then_live = !self.expr_ty(then).is_ok_and(|t| matches!(self.node(t, e), Ok(PNode::Never)));
+                                let else_live = !self.expr_ty(el).is_ok_and(|t| matches!(self.node(t, e), Ok(PNode::Never)));
+                                match (then_live, else_live) {
+                                    (false, false) => break,
+                                    (true, false) => cur = then,
+                                    (false, true) => cur = el,
+                                    (true, true) => {
+                                        frames.push(TraceCallableFrame::AfterIfElse {
+                                            else_expr: el,
+                                            tidx,
+                                            depth: depth.saturating_add(1),
+                                        });
+                                        active = Some((then, tidx, depth.saturating_add(1)));
+                                        pushed_child = true;
+                                        break;
+                                    }
+                                }
                             }
                             Expr::Match { scrutinee, arms } => {
                                 let Some(arm_list) = self.body.arms.get(arms.range()) else { break };
-                                let mut live_arm: Option<&blaze_typeck::Arm> = None;
-                                let mut multiple = false;
-                                for arm in arm_list.iter() {
+                                let mut first_live: Option<usize> = None;
+                                let mut second_live: Option<usize> = None;
+                                for (ai, arm) in arm_list.iter().enumerate() {
                                     if let Ok(bt) = self.expr_ty(arm.body)
                                         && matches!(self.node(bt, e), Ok(PNode::Never))
                                     {
                                         continue;
                                     }
-                                    if live_arm.is_some() {
-                                        multiple = true;
+                                    if first_live.is_none() {
+                                        first_live = Some(ai);
+                                    } else {
+                                        second_live = Some(ai);
                                         break;
                                     }
-                                    live_arm = Some(arm);
                                 }
-                                if multiple {
+                                let Some(first_idx) = first_live else { break };
+                                let Some(arm) = arm_list.get(first_idx) else { break };
+                                if let Some(next_idx) = second_live {
+                                    frames.push(TraceCallableFrame::AfterMatchArm {
+                                        arms,
+                                        tidx,
+                                        next_idx,
+                                        depth: depth.saturating_add(1),
+                                        found: None,
+                                    });
+                                    active = Some((arm.body, tidx, depth.saturating_add(1)));
+                                    pushed_child = true;
                                     break;
                                 }
-                                let Some(arm) = live_arm else { break };
                                 // `?` desugaring (`match Try::branch(x) { Continue(v) => v, Break(r) => return .. }`):
                                 // unwrap directly to `x` when `scrutinee` is `Try::branch(x)` (its declared
                                 // output carries no callable of its own and `x`'s ADT args contain `v`'s type).
-                                if let Expr::Local(v) = self.expr(arm.body)?
+                                if tidx.is_none()
+                                    && let Expr::Local(v) = self.expr(arm.body)?
                                     && self.pat_contains(arm.pat, v)?
                                     && let Expr::Call { args, .. } = self.expr(scrutinee)?
                                     && let Some(&[only]) = self.body.expr_lists.get(args.range())
@@ -10221,14 +10346,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                 cur = arm.body;
                             }
                             Expr::Local(p) => {
-                                if let Some((adt, variant, field)) = self.pat_field_source(p)?
+                                if tidx.is_none()
+                                    && let Some((adt, variant, field)) = self.pat_field_source(p)?
                                     && let Ok(col) = facts.regions().field(adt, variant, field)
                                     && let Some((ty, sl)) = self.extract_callable_from_head(col.ty(), col.as_slice(), heads, want, e)?
                                 {
                                     result = Some((ty, sl, false));
                                     break;
                                 }
-                                if let Some(param) = self.body.params.iter().position(|x| *x == p)
+                                if tidx.is_none()
+                                    && let Some(param) = self.body.params.iter().position(|x| *x == p)
                                     && let Ok(param32) = u32::try_from(param)
                                     && let Ok(own_sig) = facts.sig(self.body.owner)
                                     && let Some(in_slots) = own_sig.input(param32)
@@ -10238,14 +10365,19 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                     result = Some((ty, sl, true));
                                     break;
                                 }
-                                if let Some(i) = self.local_binding_init(p)? {
+                                if let Some((i, pat_tidx)) = self.local_binding_init_with_tuple(p)? {
+                                    if tidx.is_some() && pat_tidx.is_some() {
+                                        break;
+                                    }
+                                    tidx = tidx.or(pat_tidx);
                                     cur = i;
                                     continue;
                                 }
                                 // Parameter of a closure passed to a fn/method call whose declared signature
                                 // or `Fn*` clause gives the parameter's callable type (e.g.
                                 // `written(|put| ours.write(id, &mut |s| put(s)))`).
-                                if self.in_nested
+                                if tidx.is_none()
+                                    && self.in_nested
                                     && let Some((ty, sl)) = self.closure_param_callee_sig(p, want, heads, e)?
                                 {
                                     result = Some((ty, sl, false));
@@ -10253,8 +10385,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                 }
                                 // Parameter of a closure passed to a method call (e.g. `opt.and_then(|d| d(x))`).
                                 if self.in_nested
-                                    && let Some(next) = self.closure_param_call_receiver(p)?
+                                    && let Some((next, pat_tidx)) = self.closure_param_call_receiver_for_leaves(p)?
                                 {
+                                    if tidx.is_some() && pat_tidx.is_some() {
+                                        break;
+                                    }
+                                    tidx = tidx.or(pat_tidx);
                                     cur = next;
                                     continue;
                                 }
@@ -10274,24 +10410,24 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 return Ok(last_result);
             };
             match frame {
-                TraceCallableFrame::AfterReceiver { args, depth } => {
+                TraceCallableFrame::AfterReceiver { args, tidx, depth } => {
                     if last_result.is_some() {
                         continue;
                     }
                     if let Some(alist) = self.body.expr_lists.get(args.range())
                         && let Some(&first_arg) = alist.first()
                     {
-                        frames.push(TraceCallableFrame::AfterArg { args, next_idx: 1, depth, found: None });
-                        active = Some((first_arg, depth));
+                        frames.push(TraceCallableFrame::AfterArg { args, tidx, next_idx: 1, depth, found: None });
+                        active = Some((first_arg, tidx, depth));
                     } else {
                         last_result = None;
                     }
                 }
-                TraceCallableFrame::AfterArg { args, next_idx, depth, mut found } => {
+                TraceCallableFrame::AfterArg { args, tidx, next_idx, depth, mut found } => {
                     if let Some(cand) = last_result {
                         match found {
                             None => found = Some(cand),
-                            Some((_, prev_sl, _)) if fn_ptr_slots_alpha_eq(prev_sl, cand.1, self.alloc) => {}
+                            Some(prev) if roots_agree(prev, cand) => {}
                             Some(_) => {
                                 last_result = None;
                                 continue;
@@ -10301,11 +10437,59 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     if let Some(alist) = self.body.expr_lists.get(args.range())
                         && let Some(&next_arg) = alist.get(next_idx)
                     {
-                        frames.push(TraceCallableFrame::AfterArg { args, next_idx: next_idx + 1, depth, found });
-                        active = Some((next_arg, depth));
+                        frames.push(TraceCallableFrame::AfterArg { args, tidx, next_idx: next_idx + 1, depth, found });
+                        active = Some((next_arg, tidx, depth));
                     } else {
                         last_result = found;
                     }
+                }
+                TraceCallableFrame::AfterMatchArm { arms, tidx, next_idx, depth, mut found } => {
+                    // Every live arm of a `match` MUST resolve and agree on its callable signature.
+                    let Some(cand) = last_result else {
+                        last_result = None;
+                        continue;
+                    };
+                    match found {
+                        None => found = Some(cand),
+                        Some(prev) if roots_agree(prev, cand) => {}
+                        Some(_) => {
+                            last_result = None;
+                            continue;
+                        }
+                    }
+                    let Some(arm_list) = self.body.arms.get(arms.range()) else {
+                        last_result = None;
+                        continue;
+                    };
+                    let mut scan = next_idx;
+                    let mut next_live: Option<(usize, ExprId)> = None;
+                    while let Some(arm) = arm_list.get(scan) {
+                        if !self.expr_ty(arm.body).is_ok_and(|t| matches!(self.node(t, e), Ok(PNode::Never))) {
+                            next_live = Some((scan, arm.body));
+                            break;
+                        }
+                        scan += 1;
+                    }
+                    if let Some((idx, body_e)) = next_live {
+                        frames.push(TraceCallableFrame::AfterMatchArm { arms, tidx, next_idx: idx + 1, depth, found });
+                        active = Some((body_e, tidx, depth));
+                    } else {
+                        last_result = found;
+                    }
+                }
+                TraceCallableFrame::AfterIfElse { else_expr, tidx, depth } => {
+                    let Some(then_res) = last_result else {
+                        last_result = None;
+                        continue;
+                    };
+                    frames.push(TraceCallableFrame::JoinIfElse { then_res });
+                    active = Some((else_expr, tidx, depth));
+                }
+                TraceCallableFrame::JoinIfElse { then_res } => {
+                    last_result = match last_result {
+                        Some(else_res) if roots_agree(then_res, else_res) => Some(then_res),
+                        _ => None,
+                    };
                 }
             }
         }
@@ -10417,15 +10601,53 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         Ok(found)
     }
 
+    /// Whether local binding `p` is never mutably borrowed or compound-assigned anywhere in the
+    /// body, so every value it can ever hold comes from its unique initializer and its direct
+    /// `p = rhs` assignments.
+    fn local_has_only_direct_assigns(&self, p: PatId) -> bool {
+        if let Some(&Pat::Bind { ann, .. }) = self.body.pats.get(p.ix())
+            && ann.by_ref == Some(Mutbl::Mut)
+        {
+            return false;
+        }
+        let mut has_assign = false;
+        for expr in self.body.exprs.iter() {
+            match *expr {
+                Expr::Assign { lhs, .. }
+                    if matches!(self.body.exprs.get(lhs.ix()), Some(&Expr::Local(q)) if q == p) =>
+                {
+                    has_assign = true;
+                }
+                Expr::AssignOp { lhs, .. }
+                    if matches!(self.body.exprs.get(lhs.ix()), Some(&Expr::Local(q)) if q == p) =>
+                {
+                    return false;
+                }
+                Expr::Ref { mutbl: Mutbl::Mut, operand }
+                | Expr::RawRef { mutbl: Mutbl::Mut, operand }
+                | Expr::OutRef { operand }
+                    if matches!(self.body.exprs.get(operand.ix()), Some(&Expr::Local(q)) if q == p) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        if has_assign && self.ck.captures.column::<1>().iter().any(|&q| q == p) {
+            return false;
+        }
+        true
+    }
+
     /// Returns the unique initializer/scrutinee expression that introduces binding `p` (via
-    /// `let`, `let ... else`, `if let`, `while let`, or `match`), refusing if `p` is ever
-    /// reassigned, mutably borrowed via `&mut p`, or given an explicit `let` type annotation
-    /// that could coerce its region signature.
-    fn local_binding_init(&self, p: PatId) -> Result<Option<ExprId>, Refusal> {
+    /// `let`, `let ... else`, `if let`, `while let`, or `match`) along with its tuple index if
+    /// bound inside a `Pat::Tuple`, refusing if `p` is ever reassigned, mutably borrowed via
+    /// `&mut p`, or given an explicit `let` type annotation that could coerce its region signature.
+    fn local_binding_init_with_tuple(&self, p: PatId) -> Result<Option<(ExprId, Option<u32>)>, Refusal> {
         if !self.local_is_immutable(p) {
             return Ok(None);
         }
-        let mut found: Option<ExprId> = None;
+        let mut found: Option<(ExprId, PatId)> = None;
         for stmt in self.body.stmts.iter() {
             if let blaze_typeck::Stmt::Let { pat, ty, init: Some(i), .. } = *stmt
                 && self.pat_contains(pat, p)?
@@ -10433,7 +10655,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 if ty.is_some() || found.is_some() {
                     return Ok(None);
                 }
-                found = Some(i);
+                found = Some((i, pat));
             }
         }
         for expr in self.body.exprs.iter() {
@@ -10442,7 +10664,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     if found.is_some() {
                         return Ok(None);
                     }
-                    found = Some(init);
+                    found = Some((init, pat));
                 }
                 Expr::Match { scrutinee, arms } => {
                     for arm in self.body.arms.get(arms.range()).unwrap_or(&[]) {
@@ -10450,14 +10672,15 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             if found.is_some() {
                                 return Ok(None);
                             }
-                            found = Some(scrutinee);
+                            found = Some((scrutinee, arm.pat));
                         }
                     }
                 }
                 _ => {}
             }
         }
-        Ok(found)
+        let Some((init, root_pat)) = found else { return Ok(None) };
+        Ok(Some((init, self.pat_tuple_index(root_pat, p)?)))
     }
 
     fn expr_lang(&self, id: ExprId) -> Option<blaze_typeck::LangItem> {
@@ -10684,38 +10907,6 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             _ => Ok(None),
         }
-    }
-
-    /// If `p` is bound in a parameter pattern of a closure expression `ce` passed as an argument
-    /// to a method call `recv.method(..., ce, ...)`, returns `Some(recv)`.
-    fn closure_param_call_receiver(&self, p: PatId) -> Result<Option<ExprId>, Refusal> {
-        let mut closure_expr: Option<ExprId> = None;
-        for (i, expr) in self.body.exprs.iter().enumerate() {
-            let Expr::Closure { params, .. } = *expr else { continue };
-            let Some(plist) = self.body.pat_lists.get(params.range()) else { continue };
-            let mut matched = false;
-            for &param_pat in plist {
-                if self.pat_contains(param_pat, p)? {
-                    matched = true;
-                    break;
-                }
-            }
-            if matched {
-                let Ok(idx) = u32::try_from(i) else { return Ok(None) };
-                closure_expr = Some(ExprId(idx));
-                break;
-            }
-        }
-        let Some(ce) = closure_expr else { return Ok(None) };
-        for expr in self.body.exprs.iter() {
-            if let Expr::MethodCall { receiver, args, .. } = *expr
-                && let Some(alist) = self.body.expr_lists.get(args.range())
-                && alist.contains(&ce)
-            {
-                return Ok(Some(receiver));
-            }
-        }
-        Ok(None)
     }
 
     /// Peels `&`/`&mut` and zero-lifetime smart-pointer wrappers (`Box`, `Arc`, `Rc`) off a
@@ -10950,16 +11141,271 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         Ok(None)
     }
 
-    /// If local binding `p` was introduced by `let p = callee(..);` where `callee` is a known
-    /// item key, return that callee so a callable returned by it (e.g. `take_hook()`)
-    /// can read its declared output region column even when captured into a nested closure.
-    /// An immutable local fn pointer initialized from a bounded tree of `FnDef` and non-capturing
-    /// `Closure` leaves (including through `const { if ... }`, `match`, arrays/slices of tuples,
-    /// `for`-loops, and element-preserving iterator adapters such as `.iter().find_map(...)`):
-    /// enforces the call contract of EVERY leaf, which is sound because the runtime target is one
-    /// of them.
+    /// Resolves a callable expression `c` whose whole region signature was recorded on a `let`
+    /// type annotation (`let m: Box<dyn Fn(&mut Doc)> = ...; m(&mut doc)`) or single-type-arg
+    /// method turbofish (`let cb = unsafe { &mut *arg.cast::<&mut dyn FnMut(&Frame) -> bool>() };
+    /// cb(&cx)`) under `ClosureParamRegion::WRITTEN_CALLABLE`. Every input and output lifetime
+    /// slot MUST be explicitly matched in the whole record (`Static` -> `Region::Static`,
+    /// `Late(id)` -> shared `Region::Late`), refusing `Named`, `Elided`, `Inferred`, missing
+    /// slots, unbound output slots, or stray unconsumed entries.
+    fn call_through_written_callable(
+        &mut self,
+        c: ExprId,
+        callee_val: Val,
+        args: &[Val],
+        dest: Place,
+        dest_ty: TyD,
+        e: ExprId,
+    ) -> Result<bool, Refusal> {
+        if dest_ty.wrap.is_some() || args.iter().any(|v| v.ty.wrap.is_some()) {
+            return Ok(false);
+        }
+        let param_slot = blaze_typeck::ClosureParamRegion::WRITTEN_CALLABLE;
+        let has_record = |expr: ExprId| -> bool {
+            self.body.closure_param_regions.iter().any(|r| r.closure == expr && r.param == param_slot)
+        };
+        let mut cur = c;
+        let mut found_expr: Option<ExprId> = None;
+        let mut visited_locals: Vec<PatId, A> = Vec::new_in(self.alloc);
+        for _ in 0..24 {
+            if has_record(cur) {
+                found_expr = Some(cur);
+                break;
+            }
+            match self.expr(cur)? {
+                Expr::Paren(inner)
+                | Expr::Unary { op: UnOp::Deref, operand: inner }
+                | Expr::Ref { operand: inner, .. }
+                | Expr::OutRef { operand: inner }
+                | Expr::Cast { operand: inner, .. }
+                | Expr::Block { tail: Some(inner), .. } => cur = inner,
+                Expr::Local(p) => {
+                    if !self.local_is_immutable(p) || visited_locals.scan_for(&p).is_some() {
+                        break;
+                    }
+                    visited_locals.push(p);
+                    let mut init: Option<ExprId> = None;
+                    let mut multi = false;
+                    let direct_pat = |mut pat: PatId| -> bool {
+                        for _ in 0..8 {
+                            if pat == p {
+                                return true;
+                            }
+                            match self.body.pats.get(pat.ix()) {
+                                Some(&Pat::Ref { inner, .. }) => pat = inner,
+                                _ => return false,
+                            }
+                        }
+                        false
+                    };
+                    for stmt in self.body.stmts.iter() {
+                        if let blaze_typeck::Stmt::Let { pat, init: Some(i), .. } = *stmt
+                            && direct_pat(pat)
+                        {
+                            if init.is_some() {
+                                multi = true;
+                                break;
+                            }
+                            init = Some(i);
+                        }
+                    }
+                    if multi {
+                        break;
+                    }
+                    if let Some(i) = init {
+                        cur = i;
+                        continue;
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let Some(we) = found_expr else { return Ok(false) };
+        let facts: &'b F = self.facts;
+        let mut kid_tys: Vec<PTy, A> = Vec::new_in(self.alloc);
+        if let Some((fp_ty, _)) = self.peel_body_fn_ptr(callee_val.ty, e)?
+            && let Ok(PNode::FnPtr(fn_list, _)) = self.node(fp_ty, e)
+        {
+            let fn_kids = self.list(fn_list, e)?;
+            if fn_kids.len() != args.len() + 1 {
+                return Ok(false);
+            }
+            kid_tys.extend_from_slice(fn_kids);
+        } else if let Some(dyn_ty) = self.peel_body_dyn(callee_val.ty.ty, e)?
+            && let Ok(PNode::Dynamic(preds)) = self.node(dyn_ty, e)
+        {
+            let mut in_kids: Option<&[PTy]> = None;
+            let mut out_ty: Option<PTy> = None;
+            let out_name = Name::of("Output");
+            for &pred in self.list(preds, e)? {
+                match self.node(pred, e)? {
+                    PNode::ExTrait(tr, al) if facts.is_fn_trait(tr) => {
+                        let [tup] = self.list(al, e)? else { return Ok(false) };
+                        let PNode::Tuple(tk) = self.node(*tup, e)? else { return Ok(false) };
+                        let ks = self.list(tk, e)?;
+                        if ks.len() != args.len() || in_kids.is_some() {
+                            return Ok(false);
+                        }
+                        in_kids = Some(ks);
+                    }
+                    PNode::ExProj { trait_: tr, name, term, .. } if facts.is_fn_trait(tr) && name == out_name => {
+                        if out_ty.is_some() {
+                            return Ok(false);
+                        }
+                        out_ty = Some(term);
+                    }
+                    _ => {}
+                }
+            }
+            let Some(ks) = in_kids else { return Ok(false) };
+            kid_tys.extend_from_slice(ks);
+            if let Some(ot) = out_ty {
+                kid_tys.push(ot);
+            } else if self.npos_d(dest_ty, e)? != 0 {
+                return Ok(false);
+            }
+        } else {
+            return Ok(false);
+        }
+        let mut total_entries = 0usize;
+        for r in self.body.closure_param_regions.iter() {
+            if r.closure == we && r.param == param_slot {
+                if !matches!(r.kind, blaze_typeck::WrittenRegion::Static | blaze_typeck::WrittenRegion::Late(_)) {
+                    return Ok(false);
+                }
+                total_entries += 1;
+            }
+        }
+        let mut regions: Vec<Region, A> = Vec::new_in(self.alloc);
+        let mut ends: Vec<u32, A> = Vec::new_in(self.alloc);
+        let mut late_map: Vec<(u32, u32), A> = Vec::new_in(self.alloc);
+        let mut next_var = 0u32;
+        let mut matched_entries = 0usize;
+        let mut stack: Vec<(PTy, u64), A> = Vec::new_in(self.alloc);
+        for (kid_idx, &kid_ty) in kid_tys.iter().enumerate() {
+            let is_output = kid_idx == args.len();
+            let Ok(kid_u32) = u32::try_from(kid_idx) else { return Ok(false) };
+            let Some(kid_path) = blaze_typeck::ClosureParamRegion::push_step(blaze_typeck::ClosureParamRegion::ROOT, kid_u32) else {
+                return Ok(false);
+            };
+            let start_len = regions.len();
+            stack.clear();
+            stack.push((kid_ty, kid_path));
+            let mut steps = 0u32;
+            while let Some((ty, path)) = stack.pop() {
+                steps += 1;
+                if steps > MOST_POSITIONS {
+                    return Ok(false);
+                }
+                let mut emit_slot = |own: u32| -> bool {
+                    let mut found_kind: Option<blaze_typeck::WrittenRegion> = None;
+                    for r in self.body.closure_param_regions.iter() {
+                        if r.closure == we && r.param == param_slot && r.path == path && r.own == own {
+                            if found_kind.is_some() {
+                                return false;
+                            }
+                            found_kind = Some(r.kind);
+                            matched_entries += 1;
+                        }
+                    }
+                    match found_kind {
+                        Some(blaze_typeck::WrittenRegion::Static) => {
+                            regions.push(Region::Static);
+                            true
+                        }
+                        Some(blaze_typeck::WrittenRegion::Late(id)) => {
+                            if let Some(&(_, mapped)) = late_map.iter().find(|&&(k, _)| k == id) {
+                                regions.push(Region::Late { binder: 0, var: mapped });
+                                true
+                            } else if is_output {
+                                false
+                            } else {
+                                let mapped = next_var;
+                                next_var += 1;
+                                late_map.push((id, mapped));
+                                regions.push(Region::Late { binder: 0, var: mapped });
+                                true
+                            }
+                        }
+                        _ => false,
+                    }
+                };
+                match self.node(ty, e)? {
+                    PNode::Ref(_, inner) => {
+                        if !emit_slot(0) {
+                            return Ok(false);
+                        }
+                        let Some(next) = blaze_typeck::ClosureParamRegion::push_step(path, 0) else { return Ok(false) };
+                        stack.push((inner, next));
+                    }
+                    PNode::Ptr(_, inner) | PNode::Slice(inner) | PNode::Array(inner, _) | PNode::Pat(inner, _) => {
+                        let Some(next) = blaze_typeck::ClosureParamRegion::push_step(path, 0) else { return Ok(false) };
+                        stack.push((inner, next));
+                    }
+                    PNode::Tuple(l) => {
+                        for (ci, &child) in self.list(l, e)?.iter().enumerate().rev() {
+                            let Ok(ci_u32) = u32::try_from(ci) else { return Ok(false) };
+                            let Some(next) = blaze_typeck::ClosureParamRegion::push_step(path, ci_u32) else { return Ok(false) };
+                            stack.push((child, next));
+                        }
+                    }
+                    PNode::Adt(k, l) => {
+                        let Some(adt) = facts.adt(k) else { return Ok(false) };
+                        for own in 0..adt.lifetimes {
+                            if !emit_slot(own) {
+                                return Ok(false);
+                            }
+                        }
+                        for (ci, &child) in self.list(l, e)?.iter().enumerate().rev() {
+                            let Ok(ci_u32) = u32::try_from(ci) else { return Ok(false) };
+                            let Some(next) = blaze_typeck::ClosureParamRegion::push_step(path, ci_u32) else { return Ok(false) };
+                            stack.push((child, next));
+                        }
+                    }
+                    PNode::Bool
+                    | PNode::Char
+                    | PNode::Int(_)
+                    | PNode::Uint(_)
+                    | PNode::Float(_)
+                    | PNode::Str
+                    | PNode::Never
+                    | PNode::Param(_)
+                    | PNode::ConstValue { .. }
+                    | PNode::ConstParam(_)
+                    | PNode::Infer
+                    | PNode::Error
+                    | PNode::FnDef(..) => {}
+                    _ => return Ok(false),
+                }
+            }
+            let emitted = regions.len() - start_len;
+            if is_output {
+                if usize::try_from(self.npos_d(dest_ty, e)?).ok() != Some(emitted) {
+                    return Ok(false);
+                }
+            } else {
+                let Some(arg_val) = args.get(kid_idx) else { return Ok(false) };
+                if usize::try_from(self.npos_d(arg_val.ty, e)?).ok() != Some(emitted) {
+                    return Ok(false);
+                }
+                let Ok(end_u32) = u32::try_from(regions.len()) else { return Ok(false) };
+                ends.push(end_u32);
+            }
+        }
+        if matched_entries != total_entries {
+            return Ok(false);
+        }
+        let laid = Laid { regions: &regions, ends: &ends, bounds: &[] };
+        self.call_laid(laid, &[], args, dest, dest_ty, e)
+    }
+
+    /// Resolves a callable expression `c` whose runtime target is a bounded tree of `FnDef` and
+    /// `Closure` leaves (including direct `match`/`if`, `const { if ... }`, `Box::new(..)`,
+    /// arrays/slices of tuples, `for`-loops, element-preserving iterator adapters, and directly
+    /// reassigned `mut` fn-pointer locals): enforces the call contract of EVERY leaf, which is
+    /// sound because the runtime target is one of them.
     fn call_through_fndef_local(&mut self, c: ExprId, args: &[Val], dest: Place, dest_ty: TyD, e: ExprId) -> Result<bool, Refusal> {
-        let Expr::Local(p) = self.expr(c)? else { return Ok(false) };
         if dest_ty.wrap.is_some() || args.iter().any(|v| v.ty.wrap.is_some()) {
             return Ok(false);
         }
@@ -10972,9 +11418,6 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     .is_ok_and(|ps| ps.iter().any(|&p| matches!(self.node(p, c), Ok(PNode::ExTrait(tr, _)) if self.facts.is_fn_trait(tr))))
             });
         if c_fp.is_none() && !is_dyn_fn {
-            return Ok(false);
-        }
-        if !self.local_is_immutable(p) {
             return Ok(false);
         }
         #[derive(Clone, Copy)]
@@ -11077,6 +11520,22 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             }
                             _ => {}
                         }
+                        // Unwrap zero-lifetime smart-pointer constructors (`Box::new(f)`,
+                        // `Arc::new(f)`, `Rc::new(f)`) whose sole argument is a callable leaf.
+                        if tidx.is_none()
+                            && let Ok(cur_ty) = self.expr_ty(cur)
+                            && let Ok(PNode::Adt(k, l)) = self.node(cur_ty, cur)
+                            && self.facts.adt(k).is_some_and(|a| a.lifetimes == 0)
+                            && self.list(l, cur).is_ok_and(|al| !al.is_empty() && al.len() <= 2)
+                            && let Ok(arg_ty) = self.expr_ty(only)
+                            && matches!(
+                                self.node(arg_ty, only),
+                                Ok(PNode::FnDef(..) | PNode::Closure { .. } | PNode::FnPtr(..) | PNode::Dynamic(_))
+                            )
+                        {
+                            stack.push((only, None));
+                            continue;
+                        }
                     }
                     return Ok(false);
                 }
@@ -11096,7 +11555,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     stack.push((receiver, tidx));
                 }
                 Expr::Local(q) => {
-                    if !self.local_is_immutable(q) || visited_locals.scan_for(&q).is_some() {
+                    if !self.local_has_only_direct_assigns(q) || visited_locals.scan_for(&q).is_some() {
                         return Ok(false);
                     }
                     visited_locals.push(q);
@@ -11106,6 +11565,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             (a, b) => a.or(b),
                         };
                         stack.push((init, next_tidx));
+                        for expr in self.body.exprs.iter() {
+                            if let Expr::Assign { lhs, rhs } = *expr
+                                && matches!(self.body.exprs.get(lhs.ix()), Some(&Expr::Local(target)) if target == q)
+                            {
+                                if next_tidx.is_some() {
+                                    return Ok(false);
+                                }
+                                stack.push((rhs, None));
+                            }
+                        }
                     } else if self.in_nested
                         && let Some((recv, pat_tidx)) = self.closure_param_call_receiver_for_leaves(q)?
                     {
@@ -11124,7 +11593,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         if leaves.is_empty() {
             return Ok(false);
         }
-        // Validate every non-capturing closure leaf before emitting any call constraints.
+        // Validate every closure leaf before emitting any call constraints.
         let mut ends: Vec<u32, A> = Vec::new_in(self.alloc);
         let mut in_total = 0u32;
         for v in args.iter() {
@@ -11140,7 +11609,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 let Ok(row) = usize::try_from(ordinal) else { return Ok(false) };
                 let Some(&ce) = self.ck.closures.column::<0>().get(row) else { return Ok(false) };
                 let has_captures = self.ck.captures.column::<0>().iter().any(|&c| c == ce);
-                if has_captures {
+                if has_captures && !self.facts.closure_requirements(ce).is_empty() {
                     return Ok(false);
                 }
                 if self.sig_slots(row, e, &mut sslots).is_err() || sslots.len() != total_slots {
@@ -11154,7 +11623,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     return Ok(false);
                 }
                 if out_slice.iter().any(|s| matches!(s, crate::lower::closure::SigSlot::Owner(_)))
-                    && self.sig_needs(row, e)?
+                    && (has_captures || self.sig_needs(row, e)?)
                 {
                     return Ok(false);
                 }

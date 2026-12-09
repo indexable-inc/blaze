@@ -2044,6 +2044,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         out_match: Option<(PTy, &[Region])>,
         owner_numbered: bool,
         seed: &[(Region, Origin)],
+        type_args: &[(PTy, Option<(u32, u32)>)],
         args: &[Val],
         dest: Place,
         dest_ty: TyD,
@@ -2082,6 +2083,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         sc.clear();
         let res = (|| -> Result<bool, Refusal> {
             if <R::Grain as Grain>::SLOTS {
+                for &(ty, _) in type_args.iter() {
+                    self.body_slots(ty, &mut sc.bodies, e)?;
+                }
                 for v in args.iter() {
                     self.body_slots(v.ty.ty, &mut sc.bodies, e)?;
                 }
@@ -2089,6 +2093,21 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             }
             let caller = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &sc.bodies);
             let owner = self.body.owner;
+            for &(ty, span_opt) in type_args.iter() {
+                let at = span_opt.map(|(start, len)| PInfo {
+                    start,
+                    len,
+                    exact: true,
+                    deref: 0,
+                    union_field: 0,
+                    parent: u32::MAX,
+                    local: u32::MAX,
+                });
+                let Ok(a) = self.value_slots(TyD::of(ty), at, &caller, &mut sc.col, &mut sc.seen, owner, e) else {
+                    return Ok(false);
+                };
+                sc.types.push(a);
+            }
             for v in args.iter() {
                 let at = match v.at {
                     At::Place(p) => Some(self.info(p)),
@@ -2157,7 +2176,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             };
             let mut sink = Sink { b: &mut self.b, static_, dyn_ph: &mut self.dyn_bound_placeholders, drop_next: false };
             let mut cx = Cx { types: &caller, sig_types: &heads, selected: &sel, owner: &who, origins: &sc.col, out: &mut sink };
-            let generics = GenericArgs { lifetimes, types: &[] };
+            let generics = GenericArgs { lifetimes, types: &sc.types };
             let call_res = if out_match.is_some() {
                 crate::call_in(&mut cx, callee, generics, &sc.args, dest_arg, &mut sc.borrow)
             } else {
