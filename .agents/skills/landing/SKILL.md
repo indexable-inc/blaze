@@ -47,37 +47,41 @@ message subagents (`invoke_subagent` / `send_message`). Delegate ALL reading, re
 editing, building, checking, testing, and PR landing to subagents so the root coordinator's context
 stays tiny and it remains immediately responsive to incoming user requests at all times. Keep
 delegation purposeful (an agent costs its whole context, so write crisp interface-first briefs with
-owned paths, contracts, and checks, and never start an idle fleet just to summarise). **DAG Task
-Queue (`agents/tasks.json` + pure-Blaze `blaze run -q -p scripts --bin tasks` / live Git-attested
-task coordinator):** Record EVERY user request and multi-step work item in the acyclic task DAG
-(`deps` and `touches` path prefixes) via `blaze run -q -p scripts --bin tasks -- '{"command": "add",
-...}'` (or the live Git-attested task coordinator once deployed) and admin-merge queue updates
-immediately. Pop maximally parallel, mutually file-disjoint ready tasks (`{"command": "ready"}` /
-`{"command": "pop", ...}`, automatically respecting active `in_progress` file locks), stage each
-lane's clean commit (`{"command": "stage", ...}`) after fast crate-local unit tests with zero
-redundant cold full-workspace builds, and mark merged items complete (`{"command": "done", ...}`) to
-Kahn-forward-wake the next parallel wave. **No option-picking or deferred-execution stalls:** Never
-pause to present a menu of options, ask which fix to pursue, or serialize independent work whenever
-multiple actionable gaps surface across disjoint areas — across (1) user criticism or design-review
-feedback, (2) benchmark, profile, or dogfooding gaps, and (3) follow-up fixes, PR/CI findings, or
-sibling-class sweeps. Briefly note any tradeoff, immediately launch ALL best long-term SOTA fixes in
-parallel subagents across disjoint paths/branches, verify once, and admin-merge unprompted (stopping
-only for truly irreversible or security/billing-boundary decisions). **Always use one unified merge
-train:** Parallel lanes work on disjoint branches and keep clean per-lane commits. Fold every ready
-disjoint branch into the same train on `origin/main`. Never run separate verification, rebase, or PR
-trains for parallel lanes. One integrator uses one warm store to build the combined tree once and
-run one check, test, and exact-tree Rule-68 `blaze-smoke 2` pass for the ready batch. If a branch
-fails, drop only that branch, verify the remaining exact tree on the same train, and land the rest
-together in one batch PR. Refresh installed binaries, mark the merged tasks done, and clean up their
-branches and worktrees. Coupled coding lanes are write-only. **Pause-and-resume lane coordination
-(`HOLD` at zero CPU):** When a P0 blocker or local `blaze` binary upgrade needs 100% CPU or a clean
-store, message parallel lanes to `HOLD` at zero CPU. Keep their worktrees intact and wake them in
-small batches once unblocked. There is no cap on the number of lanes: what limits them is disjoint
-files. A lane that finds itself appending to a list every other lane appends to has found a
-duplicated fact: say so, and the list becomes one declaration. Do not give one lane a numbered list
-of pieces that do not depend on each other, and do not stage intermediate piecemeal waves when the
-full ideal end-state can be written in one parallel sweep. When you say a piece is "queued", "next"
-or "when a lane frees up", and nothing it needs is missing, start it instead.
+owned paths, contracts, and checks, and never start an idle fleet just to summarise). **Zero-queue
+disjoint dispatch:** Never treat an active checkout or running build as a single serial lock —
+whenever a known bug, seam, or follow-up sits in disjoint files (or an isolated temporary worktree
+removed immediately on merge), dispatch a zero-CPU coding worker in that **same turn** rather than
+queuing it behind the active worker. There is no cap on lanes beyond disjoint files; if you are
+about to say a ready piece is "queued", "next", or "when a lane frees up", start it immediately
+instead. **DAG Task Queue (`agents/tasks.json` + pure-Blaze `blaze run -q -p scripts --bin tasks` /
+live Git-attested task coordinator):** Record EVERY user request and multi-step work item in the
+acyclic task DAG (`deps` and `touches` path prefixes) via `blaze run -q -p scripts --bin tasks --
+'{"command": "add", ...}'` (or the live Git-attested task coordinator once deployed) and admin-merge
+queue updates immediately. Pop maximally parallel, mutually file-disjoint ready tasks (`{"command":
+"ready"}` / `{"command": "pop", ...}`, automatically respecting active `in_progress` file locks),
+stage each lane's clean commit (`{"command": "stage", ...}`) after fast crate-local unit tests with
+zero redundant cold full-workspace builds, and mark merged items complete (`{"command": "done",
+...}`) to Kahn-forward-wake the next parallel wave. **No option-picking or deferred-execution
+stalls:** Never pause to present a menu of options, ask which fix to pursue, or serialize
+independent work whenever multiple actionable gaps surface across disjoint areas — across (1) user
+criticism or design-review feedback, (2) benchmark, profile, or dogfooding gaps, and (3) follow-up
+fixes, PR/CI findings, or sibling-class sweeps. Briefly note any tradeoff, immediately launch ALL
+best long-term SOTA fixes in parallel subagents across disjoint paths/branches, verify once, and
+admin-merge unprompted (stopping only for truly irreversible or security/billing-boundary
+decisions). **Always use one unified merge train:** Parallel lanes work on disjoint branches and
+keep clean per-lane commits. Fold every ready disjoint branch into the same train on `origin/main`.
+Never run separate verification, rebase, or PR trains for parallel lanes. One integrator uses one
+warm store to build the combined tree once and run one check, test, and exact-tree Rule-68
+`blaze-smoke 2` pass for the ready batch. If a branch fails, drop only that branch, verify the
+remaining exact tree on the same train, and land the rest together in one batch PR. Refresh
+installed binaries, mark the merged tasks done, and clean up their branches and worktrees. Coupled
+coding lanes are write-only. **Pause-and-resume lane coordination (`HOLD` at zero CPU):** When a P0
+blocker or local `blaze` binary upgrade needs 100% CPU or a clean store, message parallel lanes to
+`HOLD` at zero CPU. Keep their worktrees intact and wake them in small batches once unblocked. A
+lane that finds itself appending to a list every other lane appends to has found a duplicated fact:
+say so, and the list becomes one declaration. Do not give one lane a numbered list of pieces that do
+not depend on each other, and do not stage intermediate piecemeal waves when the full ideal
+end-state can be written in one parallel sweep.
 
 See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run).
 

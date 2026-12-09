@@ -181,6 +181,9 @@ An error names the item it is about (the function or instance with its path, the
 the file and line, worked out from the item-relative position when it is printed:
 `item-relative-positions`) and the rule that refused it, in the message itself. "a template made
 against 6 references is given 7" is unfinished until it says which function and which template.
+**Lossless union errors (`ErrA | ErrB`):** never swallow underlying causes via lossy `map_err(|_|
+Generic)` — preserve causal provenance with structural union errors (`ErrA | ErrB` /
+`bstd::define_union!`) or attached causes (`own-the-language`, `one-concept-one-home`).
 
 ## panics-fail-one-job (rule 20)
 
