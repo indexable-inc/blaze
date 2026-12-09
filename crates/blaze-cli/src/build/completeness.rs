@@ -220,7 +220,7 @@ fn report_verdicts<'n>(
         emit_line(cx, err, show_with(|out| _ = out.str("  type check gap: ").put_display(gap)), alloc)?;
     }
     if let Some(why) = &borrows.refused {
-        emit_line(cx, err, show_with(|out| _ = out.str("  borrow check refused: ").str(why.text())), alloc)?;
+        emit_line(cx, err, show_with(|out| _ = out.str("  borrow check refused: ").put_display(why)), alloc)?;
     }
     Ok(())
 }

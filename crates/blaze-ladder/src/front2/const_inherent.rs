@@ -575,7 +575,11 @@ fn is_fill_nested(error: &super::check::CheckFail) -> bool {
 /// The associated constant `name` of `adt`: first an inherent impl's constant, then (if no
 /// inherent constant and no enum variant of that name exists) a uniquely applicable in-scope
 /// trait's associated constant on `adt`. `None` when none applies or its type is not primitive.
-fn find<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, e: Entry) -> Result<Option<FoundConst>, InherentFail> {
+fn find<'n, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    e: Entry,
+    eval_const: &mut dyn FnMut(&mut Records<'_, 'n, S>, LibKey) -> Result<(), ConstFail>,
+) -> Result<Option<FoundConst>, InherentFail> {
     if let Some(lib) = e.lib {
         // Filed in the key map, as a qualified leaf's type is (const_qpath.rs `eval_one`), so
         // the inherent fill finds the type's crate.
@@ -599,6 +603,20 @@ fn find<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, e: Entry) -> Result<
             return Err(InherentFail::Two { adt: e.adt, a: one.item, b: other.item });
         }
         let constant = one.item;
+        // `Store::impl_` defers any associated constant whose head hits `Why::NeedConst` while
+        // any constant of the same impl is `State::Running` — including this constant itself when
+        // its own type names an external constant (e.g. `impl Stage { pub const ALL: [Stage;
+        // STAGES] = ... }` needing module const `STAGES`). Resolve those waits now before
+        // treating `fn_gaps` as a refusal.
+        if !r.store.fns.contains_key(&constant)
+            && matches!(r.store.fn_gaps.get(&constant), Some(super::types::Why::NeedConst(c, _)) if *c != e.need)
+        {
+            let mut deferred_err = None;
+            remake_waiting_inner(r, e.need, Some((constant, &mut deferred_err)), eval_const);
+            if let Some(error) = deferred_err {
+                return Err(InherentFail::Eval { constant, error });
+            }
+        }
         // A row refused alone (its impl's head made without it: heads.rs `Store::impl_`) is that
         // refusal, by its words, never "no signature row".
         if !r.store.fns.contains_key(&constant)
@@ -733,6 +751,15 @@ fn remake_waiting<'n, S: NamesSource<'n>>(
     need: LibKey,
     eval_const: &mut dyn FnMut(&mut Records<'_, 'n, S>, LibKey) -> Result<(), ConstFail>,
 ) {
+    remake_waiting_inner(r, need, None, eval_const);
+}
+
+fn remake_waiting_inner<'n, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    need: LibKey,
+    mut propagate_target: Option<(ItemKey, &mut Option<ConstFail>)>,
+    eval_const: &mut dyn FnMut(&mut Records<'_, 'n, S>, LibKey) -> Result<(), ConstFail>,
+) {
     use super::types::Why;
     let due = r.store.take_const_waits(need);
     for (mk, w) in due {
@@ -758,6 +785,14 @@ fn remake_waiting<'n, S: NamesSource<'n>>(
                     match eval_const(r, c) {
                         Ok(()) => continue,
                         Err(err) => {
+                            if let Some((target, out_err)) = propagate_target.as_mut()
+                                && *target == mk
+                                && (err.infra_head_error().is_some() || super::const_open::needed_first(&err).is_some())
+                            {
+                                r.store.record_remake_refusal(mk, w, Why::NeedConst(c, range));
+                                **out_err = Some(err);
+                                break;
+                            }
                             let why = Why::ConstPath(std::format!("{err}").into_boxed_str(), range);
                             r.store.record_remake_refusal(mk, w, why);
                             break;
@@ -819,7 +854,7 @@ pub fn eval_asked<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
         r.store.maps.inherents.borrow_mut().set(e.need, State::Running);
         let active_before = r.store.active_consts_len();
         r.store.push_active_const(e.need);
-        let out = match find(r, e) {
+        let out = match find(r, e, &mut |r, need_c| super::check::eval_len(r, need_c)) {
             Ok(Some(FoundConst::Inherent { constant, ty })) => match r.consts.take() {
                 Some((consts, prepared)) => {
                     let got = consts.value(r, prepared, constant).map(int_of);
@@ -878,7 +913,7 @@ pub fn first<'n, S: NamesSource<'n>>(consts: &mut Consts<'n>, r: &mut Records<'_
         return Some(Ok(()));
     }
     r.store.maps.inherents.borrow_mut().set(c, State::Running);
-    let out = match find(r, e) {
+    let out = match find(r, e, &mut |r, need_c| consts.eval_const_need(r, prepared, need_c)) {
         Ok(Some(FoundConst::Inherent { constant, ty })) => match consts.eval_const_key(r, prepared, constant).map(int_of) {
             Ok(Some(bits)) => Ok(Some((bits, ty))),
             Ok(None) => Err(InherentFail::NotInteger { constant }),
@@ -1220,5 +1255,52 @@ pub fn use_bad(b: Bad) -> [u8; 1] { b.0 }
         assert_eq!(&k_tr.0.0[..8], &adt.0.to_be_bytes()[..8], "need_key must keep adt crate prefix");
         assert_ne!(k_a, k_b, "different modules must produce distinct need keys");
         assert_ne!(k_a, k_tr, "enclosing trait impl must produce distinct need key");
+    }
+
+    #[test]
+    fn issue_2919_inherent_array_const_typed_by_module_const_in_struct_field_len() {
+        const APP: &str = "#![no_std]
+pub enum Stage {
+    Units,
+    Scripts,
+    Outlines,
+    Names,
+    Heads,
+    Bodies,
+    Lints,
+}
+impl Stage {
+    pub const ALL: [Stage; STAGES] = [
+        Stage::Units,
+        Stage::Scripts,
+        Stage::Outlines,
+        Stage::Names,
+        Stage::Heads,
+        Stage::Bodies,
+        Stage::Lints,
+    ];
+}
+pub const STAGES: usize = 7;
+pub struct Accounts {
+    pub jobs: [u32; Stage::ALL.len()],
+}
+pub fn ok(a: Accounts) -> [u32; 7] { a.jobs }
+pub fn wrong(a: Accounts) -> [u32; 6] { a.jobs }
+";
+        let (names, _sized, frame) = world_of(APP);
+        let mut world = ProjectWorld::from_records(names, frame, &[1], a()).expect("project world");
+        let ok = world.check(BodyRef::Free(find_fn(names, "ok")), a());
+        assert!(
+            ok.refused.is_none() && ok.gaps.is_empty() && ok.diagnostics.is_empty(),
+            "`ok` should check cleanly when `Stage::ALL` is typed by module const `STAGES`: {:?}",
+            (&ok.refused, &ok.gaps, &ok.diagnostics)
+        );
+        let wrong = world.check(BodyRef::Free(find_fn(names, "wrong")), a());
+        assert!(wrong.refused.is_none(), "`wrong` was refused: {:?}", wrong.refused);
+        assert!(
+            wrong.diagnostics.iter().any(|d| d.code == "E0308"),
+            "expected E0308 for `wrong`, got {:?}",
+            wrong.diagnostics
+        );
     }
 }
