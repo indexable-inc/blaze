@@ -871,11 +871,32 @@ pub const fn lint_fix_box(rule: &str) -> Option<FixBox<'static>> {
             code_lines: &["#[expect(blaze::alloc_in_loop, reason = \"cold path\")]"],
         },
     ];
+    const CHAINED_STR_MATCH_OPTIONS: [FixOption<'static>; 2] = [
+        FixOption {
+            label: "Replace chained string `if`/`else if` with compile-time DFA `match`",
+            file_hint: "",
+            command: "",
+            code_lines: &[
+                "match name {",
+                "    re\".*\\.tar\\.gz\" => ...,",
+                "    re\".*\\.gz\" => ...,",
+                "    _ => ...,",
+                "}",
+            ],
+        },
+        FixOption {
+            label: "Silence intentionally dynamic or cold string chain",
+            file_hint: "",
+            command: "",
+            code_lines: &["#[expect(blaze::chained_str_match, reason = \"...\")]"],
+        },
+    ];
     match rule.as_bytes() {
         b"shared-lock" => Some(FixBox { title: "fix", options: &SHARED_LOCK_OPTIONS }),
         b"prefer-expect-over-allow" => Some(FixBox { title: "fix", options: &PREFER_EXPECT_OPTIONS }),
         b"collect-then-iter" => Some(FixBox { title: "fix", options: &COLLECT_THEN_ITER_OPTIONS }),
         b"alloc-in-loop" => Some(FixBox { title: "fix", options: &ALLOC_IN_LOOP_OPTIONS }),
+        b"chained-str-match" => Some(FixBox { title: "fix", options: &CHAINED_STR_MATCH_OPTIONS }),
         _ => edition_fix_box(rule),
     }
 }

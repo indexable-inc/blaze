@@ -148,6 +148,51 @@ fn blaze_edition_inferred_enum_variants_lower_to_zir() {
 }
 
 #[test]
+fn regex_patterns_lower_to_zir_and_round_trip() {
+    use body::{Pat, PatId};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let extensions = parser::BlazeEdition::Blaze2026_11.default_extensions();
+    let src = r##"fn route(path: &str) -> u32 {
+        match path {
+            re".*\.tar\.gz" => 1,
+            re"/v(?<ver>[0-9]+)" => 2,
+            re#"/quoted/"x""# => 3,
+            _ => 0,
+        }
+    }"##;
+
+    let lowered = body::lower_body_with_extensions(
+        src,
+        body::Edition::E2024,
+        extensions,
+        &mut TestCfg,
+        &mut body::NoModule,
+        alloc,
+    )
+    .expect("regex match body lowers");
+    let view = lowered.view();
+    assert!(view.diags.is_empty(), "unexpected diagnostics: {:?}", view.diags);
+
+    let mut regex_pats = (0..view.pats.len()).filter_map(|i| {
+        match view.pat(PatId(i as u32)).expect("pat row") {
+            Pat::Regex { pattern, hashes } => {
+                // Verify encode/decode round-trip on the decoded form directly.
+                let encoded = Pat::Regex { pattern, hashes }.encode();
+                assert_eq!(Pat::decode(encoded), Ok(Pat::Regex { pattern, hashes }));
+                Some((view.name_text(pattern).expect("regex pattern text"), hashes))
+            }
+            _ => None,
+        }
+    });
+
+    assert_eq!(regex_pats.next(), Some((r".*\.tar\.gz", 0)));
+    assert_eq!(regex_pats.next(), Some((r"/v(?<ver>[0-9]+)", 0)));
+    assert_eq!(regex_pats.next(), Some((r#"/quoted/"x""#, 1)));
+    assert_eq!(regex_pats.next(), None);
+}
+
+#[test]
 fn typed_comptime_string_signatures_and_bodies_lower() {
     use body::{Param, TypeId, TypeRef, head, machine::sig};
 

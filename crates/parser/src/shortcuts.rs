@@ -197,6 +197,7 @@ impl LexedStr<'_> {
                         (kind, contextual.unwrap_or(SyntaxKind::IDENT))
                     }
                     SyntaxKind::LAZY_BODY => (SyntaxKind::L_CURLY, SyntaxKind::LAZY_BODY),
+                    SyntaxKind::REGEX_STRING => (SyntaxKind::STRING, SyntaxKind::REGEX_STRING),
                     _ => (kind, SyntaxKind::EOF),
                 };
                 // A float is never empty, and a UTF-8 continuation byte is never `.`.

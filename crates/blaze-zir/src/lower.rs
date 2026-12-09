@@ -566,7 +566,7 @@ fn tag(kind: K) -> ZirTag {
         K::WHERE_CLAUSE => ZirTag::Where,
         K::TUPLE_PAT | K::TUPLE_STRUCT_PAT | K::RECORD_PAT | K::SLICE_PAT | K::OR_PAT |
         K::REF_PAT | K::WILDCARD_PAT | K::REST_PAT | K::PATH_PAT | K::RANGE_PAT |
-        K::LITERAL_PAT | K::PAREN_PAT => ZirTag::Pattern,
+        K::LITERAL_PAT | K::REGEX_PAT | K::PAREN_PAT => ZirTag::Pattern,
         K::CONST | K::STATIC | K::TYPE_ALIAS | K::EXTERN_BLOCK | K::EXTERN_CRATE |
         K::MACRO_DEF | K::MACRO_RULES | K::VARIANT | K::RECORD_FIELD | K::TUPLE_FIELD => ZirTag::Item,
         _ => ZirTag::Syntax,

@@ -779,6 +779,25 @@ fn duplicate_container_is_registered_and_opt_in() {
 }
 
 #[test]
+fn chained_str_match_is_registered_and_strict_enabled() {
+    let rule = Rule::ChainedStrMatch;
+    let template = Template::ChainedStrMatch;
+    assert_eq!(rule.id(), 108);
+    assert_eq!(template as u16, 1108);
+    assert_eq!(template.rule(), rule);
+    assert_eq!(rule.name(), "chained-str-match");
+    assert_eq!(rule.lint(), Some("chained_str_match"));
+    assert_eq!(Rule::from_name("chained-str-match"), Some(rule));
+    assert_eq!(Rule::from_lint("chained_str_match"), Some(rule));
+    assert!(Step::Strict.rules().runs(rule));
+    assert_eq!(Step::Strict.levels().of(rule), Level::Advice);
+
+    let marks = RootMarks::read("#![deny(blaze::chained_str_match)]\n");
+    assert!(marks.rules(Step::Rust.rules()).runs(rule));
+    assert_eq!(marks.levels(Step::Rust.levels()).of(rule), Level::Error);
+}
+
+#[test]
 fn process_static() {
     let rule = Rule::ProcessStatic;
     let only = RuleSet::only(&[rule]);

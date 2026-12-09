@@ -583,3 +583,47 @@ fn the_oracle_catches_ignored_case_flag() {
         },
     );
 }
+
+#[test]
+fn named_captures_full_match_and_non_regular_rejections() {
+    let h = heap();
+    let a = h.alloc();
+    let lim = RegexLimits::USUAL;
+    let steps = lim.most_steps;
+
+    let re = Regex::compile_with_options(
+        r"/v(?<ver>[0-9]+)/(?<rest>.*)",
+        lim,
+        super::ParseOptions::DOT_ALL,
+        a,
+    )
+    .expect("compile named captures");
+    assert_eq!(re.named_captures().len(), 2);
+    assert_eq!(re.capture_index("ver"), Some(1));
+    assert_eq!(re.capture_index("rest"), Some(2));
+    assert_eq!(re.capture_index("missing"), None);
+
+    let caps = re
+        .captures_full("/v2/users/42", steps, a)
+        .expect("captures_full")
+        .expect("matched");
+    assert_eq!(caps.group_str("/v2/users/42", 1), Some("2"));
+    assert_eq!(caps.group_str("/v2/users/42", 2), Some("users/42"));
+
+    assert!(!re.is_full_match("prefix/v2/users/42", steps, a).expect("is_full_match"));
+
+    // Reject non-regular backreferences and lookaround cleanly.
+    let backref = Regex::compile(r"(a)\1", lim, a).expect_err("backref must fail");
+    assert_eq!(backref.kind, RegexErrorKind::BackreferenceNotRegular);
+
+    for pat in ["(?=a)", "(?!a)", "(?<=a)", "(?<!a)"] {
+        let err = Regex::compile(pat, lim, a).expect_err("lookaround must fail");
+        assert_eq!(err.kind, RegexErrorKind::LookaroundNotRegular, "pat={pat}");
+    }
+
+    let dup = Regex::compile(r"(?<x>a)(?<x>b)", lim, a).expect_err("duplicate capture name");
+    assert_eq!(dup.kind, RegexErrorKind::DuplicateCaptureName);
+
+    let bad = Regex::compile(r"(?<1bad>a)", lim, a).expect_err("invalid capture name");
+    assert_eq!(bad.kind, RegexErrorKind::InvalidCaptureName);
+}

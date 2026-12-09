@@ -1935,6 +1935,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                 }
                 tc::Pat::Struct { path, fields: List { start, len: fields.len }, rest }
             }
+            Pat::Regex { .. } => return self.refuse("a regex pattern", r),
         })
     }
 

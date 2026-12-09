@@ -34,7 +34,12 @@ pub(crate) fn literal<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker>
         return None;
     }
     let m = p.start();
-    p.bump_any();
+    if p.at_regex_string() {
+        p.error("regex pattern literals (`re\"...\"`) are only valid in pattern position under a Blaze edition");
+        p.bump_remap(REGEX_STRING);
+    } else {
+        p.bump_any();
+    }
     Some(m.complete(p, LITERAL))
 }
 

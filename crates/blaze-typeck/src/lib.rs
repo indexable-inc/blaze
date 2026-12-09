@@ -57,6 +57,8 @@ mod portable;
 pub mod regions;
 /// What a head says of its lifetimes and how a reader asks for them (D148, piece L2).
 pub mod region_facts;
+/// Compile-time `re"..."` DFA exhaustiveness/shadowing prover and single-pass multi-arm matcher.
+pub mod regex_dfa;
 /// A kept check's read list asked again of today's world (read-addressed.md, "End state").
 mod replay;
 mod rules;

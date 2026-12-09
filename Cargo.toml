@@ -451,6 +451,7 @@ blaze-queue = { path = "crates/blaze-queue" }
 blaze-radix = { path = "crates/blaze-radix" }
 blaze-reclaim = { path = "crates/blaze-reclaim" }
 blaze-record = { path = "crates/blaze-record" }
+blaze-regex = { path = "crates/blaze-regex" }
 blaze-remote = { path = "crates/blaze-remote" }
 blaze-repl = { path = "crates/blaze-repl" }
 blaze-report = { path = "crates/blaze-report" }

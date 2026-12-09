@@ -134,6 +134,7 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::prefer_expect_over_allow",
             "blaze::wildcard_in_ir_match",
             "blaze::swallowed_error_cause",
+            "blaze::chained_str_match",
         ],
     ),
     (
@@ -366,6 +367,7 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::capability_shadowed",
             "blaze::query_option",
             "blaze::freestanding_bound",
+            "blaze::duplicate_container",
         ],
     ),
     // The cross-configuration reachability lints (docs/plan/design/conditions.md), also in

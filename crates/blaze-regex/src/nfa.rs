@@ -233,6 +233,153 @@ impl<A: Allocator> Nfa<A> {
         Ok(matched)
     }
 
+    /// Anchored full-string match (`0..text.len()`): seeds a single start thread at byte 0 and
+    /// accepts `Inst::Match` only at `pos == text.len()`.
+    pub(crate) fn match_full<S: Allocator>(
+        &self,
+        text: &str,
+        vm: &mut PikeVmScratch<S>,
+        remaining_steps: &mut usize,
+        max_steps: usize,
+    ) -> Result<bool, RegexError> {
+        vm.reset_search();
+        for slot in vm.work_slots.as_mut_slice() {
+            *slot = None;
+        }
+        self.epsilon_closure(
+            self.start,
+            text,
+            0,
+            &mut vm.curr,
+            &mut vm.work_slots,
+            &mut vm.eps_stack,
+            remaining_steps,
+            max_steps,
+        )?;
+
+        let mut pos = 0usize;
+        let mut matched = false;
+
+        loop {
+            charge_step(remaining_steps, max_steps, pos)?;
+
+            let next_char_info = text.get(pos..).and_then(|s| s.chars().next());
+            let next_pos = match next_char_info {
+                Some(ch) => pos.saturating_add(ch.len_utf8()),
+                None => pos,
+            };
+
+            vm.next.clear_for_step();
+
+            let curr_count = vm.curr.states.len();
+            let slots_per_thread = vm.curr.slots_per_thread;
+
+            for thread_idx in 0..curr_count {
+                charge_step(remaining_steps, max_steps, pos)?;
+                let Some(state_id) = vm.curr.states.get(thread_idx).copied() else {
+                    break;
+                };
+                let Some(inst) = self.state(state_id) else {
+                    continue;
+                };
+                match inst {
+                    Inst::Match => {
+                        if next_char_info.is_none() {
+                            matched = true;
+                            if slots_per_thread > 0 {
+                                copy_thread_slots(
+                                    vm.best_slots.as_mut_slice(),
+                                    vm.curr.slots.as_slice(),
+                                    thread_idx,
+                                    slots_per_thread,
+                                );
+                            }
+                            break;
+                        }
+                    }
+                    Inst::Char { ch: expected, case_insensitive, next } => {
+                        if let Some(actual) = next_char_info
+                            && char_matches(expected, actual, case_insensitive)
+                        {
+                            copy_thread_slots(
+                                vm.work_slots.as_mut_slice(),
+                                vm.curr.slots.as_slice(),
+                                thread_idx,
+                                slots_per_thread,
+                            );
+                            self.epsilon_closure(
+                                next,
+                                text,
+                                next_pos,
+                                &mut vm.next,
+                                &mut vm.work_slots,
+                                &mut vm.eps_stack,
+                                remaining_steps,
+                                max_steps,
+                            )?;
+                        }
+                    }
+                    Inst::AnyChar { dot_all, next } => {
+                        if let Some(actual) = next_char_info
+                            && (dot_all || actual != '\n')
+                        {
+                            copy_thread_slots(
+                                vm.work_slots.as_mut_slice(),
+                                vm.curr.slots.as_slice(),
+                                thread_idx,
+                                slots_per_thread,
+                            );
+                            self.epsilon_closure(
+                                next,
+                                text,
+                                next_pos,
+                                &mut vm.next,
+                                &mut vm.work_slots,
+                                &mut vm.eps_stack,
+                                remaining_steps,
+                                max_steps,
+                            )?;
+                        }
+                    }
+                    Inst::Class { range_start, range_len, negated, next } => {
+                        if let Some(actual) = next_char_info
+                            && self.class_matches(range_start, range_len, negated, actual)
+                        {
+                            copy_thread_slots(
+                                vm.work_slots.as_mut_slice(),
+                                vm.curr.slots.as_slice(),
+                                thread_idx,
+                                slots_per_thread,
+                            );
+                            self.epsilon_closure(
+                                next,
+                                text,
+                                next_pos,
+                                &mut vm.next,
+                                &mut vm.work_slots,
+                                &mut vm.eps_stack,
+                                remaining_steps,
+                                max_steps,
+                            )?;
+                        }
+                    }
+                    Inst::Anchor { .. } | Inst::Split { .. } | Inst::Save { .. } => {}
+                }
+            }
+
+            if next_char_info.is_none() {
+                break;
+            }
+            core::mem::swap(&mut vm.curr, &mut vm.next);
+            if vm.curr.states.is_empty() {
+                break;
+            }
+            pos = next_pos;
+        }
+
+        Ok(matched)
+    }
+
     #[inline]
     fn state(&self, id: StateId) -> Option<Inst> {
         let idx = usize::try_from(id.0).ok()?;
@@ -540,7 +687,16 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
         .try_push(CompileFrame::Emit { node: ast.root, next: save_end })
         .map_err(|r| RegexError::alloc(r.why))?;
 
+    // Guard against adversarial nested empty repeats like `(?:){1000}{1000}{1000}` that visit
+    // exponentially many compile frames without allocating NFA states.
+    let max_compile_steps = limits.most_states.saturating_mul(16).max(1_024);
+    let mut compile_steps = 0usize;
+
     while let Some(frame) = frames.pop() {
+        compile_steps = compile_steps.saturating_add(1);
+        if compile_steps > max_compile_steps {
+            return Err(RegexError::new(0, RegexErrorKind::TooManyStates { limit: limits.most_states }));
+        }
         match frame {
             CompileFrame::Emit { node, next } => {
                 let Some(ast_node) = node_at(&ast.nodes, node) else {

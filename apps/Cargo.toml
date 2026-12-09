@@ -314,6 +314,7 @@ blaze-pg = { path = "../crates/blaze-pg" }
 blaze-pqc = { path = "../crates/blaze-pqc" }
 blaze-phf = { path = "../crates/blaze-phf", version = "0.0.0" }
 blaze-preview = { path = "../crates/blaze-preview" }
+blaze-regex = { path = "../crates/blaze-regex" }
 blaze-script = { path = "../crates/blaze-script" }
 blaze-semver = { path = "../crates/blaze-semver" }
 blaze-sh = { path = "../crates/blaze-sh" }

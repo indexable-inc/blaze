@@ -36,6 +36,7 @@ blaze-machine.workspace = true
 blaze-formal.workspace = true
 blaze-lint-defs.workspace = true
 blaze-phf.workspace = true
+blaze-regex.workspace = true
 edition.workspace = true
 
 [features]
