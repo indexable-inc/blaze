@@ -34,13 +34,17 @@ use blaze_surface::{Namespace, PathKind};
 
 const EDITION: &str = "blaze-2026.11";
 
+fn open_test_toolchain() -> Toolchain {
+    let home = std::env::var("HOME").expect("HOME is set");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
+    Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))
+}
+
 /// Each fn of `fns` in the crate `text`, lowered and checked in order over one store: its
 /// name and its outcome ("clean", the diagnostics, or the failure as printed). The harness of
 /// tests/front2_items.rs.
 fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
-    let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
-    let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
+    let tc = open_test_toolchain();
     let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
@@ -270,4 +274,132 @@ fn main() {}
     }
     let outcome = |n: &str| got.iter().find(|(m, _)| m == n).map(|(_, o)| o.as_str()).unwrap_or("");
     assert_ne!(outcome("t"), "clean", "{}", lines.join("\n"));
+}
+
+/// Reproduces #2919 (`Stage::ALL` / `Accounts` `NeedConst` in `release.yaml` 48006523220):
+/// an inherent array constant (`Stage::ALL: [Stage; STAGES]`) whose type names a module-level
+/// constant (`STAGES`) is used inside `Accounts`'s field array length (`[Option<u32>;
+/// Stage::ALL.len()]`). When `Stage::ALL` is `State::Running`, `Store::impl_` defers it onto
+/// itself with `Why::NeedConst(STAGES)`; `const_inherent::find` must resolve that wait before
+/// treating `fn_gaps` as a refusal.
+#[test]
+fn issue_2919_inherent_array_const_typed_by_module_const_in_struct_field_len() {
+    const TEXT: &str = "
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage { Units, Scripts, Outlines, Names, Heads, Bodies, Lints }
+impl Stage {
+    pub const ALL: [Stage; STAGES] = [
+        Stage::Units, Stage::Scripts, Stage::Outlines, Stage::Names,
+        Stage::Heads, Stage::Bodies, Stage::Lints,
+    ];
+}
+pub const STAGES: usize = 7;
+#[derive(Clone, Copy, Debug)]
+pub struct Accounts {
+    jobs: [Option<u32>; Stage::ALL.len()],
+    most: [u32; Stage::ALL.len()],
+}
+fn ok(a: Accounts) -> ([Option<u32>; 7], [u32; 7]) { (a.jobs, a.most) }
+fn wrong(a: Accounts) -> [u32; 6] { a.most }
+fn main() {}
+";
+    let got = check_fns(TEXT, &["ok", "wrong"]);
+    let outcome = |n: &str| got.iter().find(|(m, _)| m == n).map(|(_, o)| o.as_str()).unwrap_or("");
+    assert!(outcome("ok") == "clean", "{got:?}");
+    assert!(outcome("wrong").contains("E0308"), "{got:?}");
+}
+
+/// Reproduces #2919 (`take_strings` in `release.yaml` 48006523220): Lane A checks a body calling
+/// `unwrap_or_else(std::sync::PoisonError::into_inner)`, where `PoisonError::into_inner` is a
+/// `PNode::FnDef` member fn argument rather than a direct callee in `checked.callees`. When Lane B
+/// reuses that `Checked` record in a fresh `ProjectWorld` whose `store` already has
+/// `Mutex::lock` / `Result::unwrap_or_else` / `String::from_utf8_lossy` materialized (via an
+/// earlier body) but has never materialized `impl<T> PoisonError<T>`, `check_borrows_from_checked`
+/// must return `None` (falling back to `check_borrows`) instead of leaving `PoisonError::into_inner`
+/// unmade and refusing borrow checking with `BorrowRefused::Lower`.
+#[test]
+fn issue_2919_take_strings_checked_record_reuse_unmaterialized_poison_into_inner() {
+    use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
+
+    const TEXT: &str = r#"
+use std::sync::{Arc, Mutex};
+
+struct CapturePair {
+    out_buf: Arc<Mutex<Vec<u8>>>,
+    err_buf: Arc<Mutex<Vec<u8>>>,
+}
+
+impl CapturePair {
+    fn warm_callees(&self) -> String {
+        let s = match self.out_buf.lock() {
+            Ok(g) => String::from_utf8_lossy(&g).into_owned(),
+            Err(_) => String::new(),
+        };
+        Ok::<String, ()>(s).unwrap_or_else(|()| String::new())
+    }
+
+    fn take_strings(&self) -> (String, String) {
+        let out_g = self.out_buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let out_s = String::from_utf8_lossy(&out_g).into_owned();
+        let err_g = self.err_buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let err_s = String::from_utf8_lossy(&err_g).into_owned();
+        (out_s, err_s)
+    }
+}
+
+fn main() {}
+"#;
+    let tc = open_test_toolchain();
+    let files = [("/reuse-ts/src/main.rs".to_string(), TEXT.to_string())];
+    let edition = edition::PackageEdition::of_manifest(EDITION).expect("known edition");
+    let user = UserCrate {
+        name: "reuse_ts",
+        dir: "/reuse-ts/",
+        root: "/reuse-ts/src/main.rs",
+        files: &files,
+        edition,
+        panic: blaze_build::Panic::Unwind,
+    };
+    let inputs = Inputs::new(&user, &tc).expect("inputs");
+    let crates = inputs.crates();
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve_crates");
+    let sources = [SourceFile { path: "src/main.rs", text: TEXT }];
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let alloc = blaze_own::testing::heap().alloc();
+
+    let mut producer = ProjectWorld::new(&names, &frame, &sources, alloc).expect("producer");
+    let bodies = producer.bodies(alloc);
+    let find_member = |want: &str| {
+        bodies
+            .iter()
+            .find_map(|&(body, _)| matches!(body, BodyRef::Member { name, .. } if name == want).then_some(body))
+            .unwrap_or_else(|| panic!("missing member `{want}`"))
+    };
+    let warm_body = find_member("warm_callees");
+    let target_body = find_member("take_strings");
+
+    let (full, full_borrows) = producer.check_borrows(target_body, alloc);
+    assert!(full.is_clean() && full_borrows.is_clean(), "producer must be clean: {full:?} {full_borrows:?}");
+    let bytes = full.typed.as_ref().expect("typed").as_ref().expect("clean bytes");
+    let checked = blaze_typeck::checked_record::decode(bytes, alloc).expect("decode checked");
+
+    let mut consumer = ProjectWorld::new(&names, &frame, &sources, alloc).expect("consumer");
+    let (w_types, w_borrows) = consumer.check_borrows(warm_body, alloc);
+    assert!(w_types.is_clean() && w_borrows.is_clean(), "warm_callees must be clean: {w_types:?} {w_borrows:?}");
+
+    let reused = consumer.check_borrows_from_checked(target_body, &checked, alloc);
+    assert!(
+        reused.is_none(),
+        "unmaterialized PoisonError::into_inner FnDef must return None so completeness falls back to check_borrows"
+    );
+    let (types, borrows) = consumer.check_borrows(target_body, alloc);
+    assert!(
+        types.is_clean() && borrows.is_clean(),
+        "reused take_strings must check cleanly without BorrowRefused::Lower: types={types:?} borrows={borrows:?}"
+    );
+    // Once materialized by the full check, a second reuse succeeds directly on the fast path.
+    let (types2, borrows2) = consumer
+        .check_borrows_from_checked(target_body, &checked, alloc)
+        .expect("reuse succeeds once PoisonError::into_inner is materialized");
+    assert!(types2.is_clean() && borrows2.is_clean(), "warm reuse must be clean: {types2:?} {borrows2:?}");
 }

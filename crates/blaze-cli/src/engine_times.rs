@@ -32,7 +32,7 @@ use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_drive::Name;
-use blaze_engine::{Phase, SVec, Stage};
+use blaze_engine::{Phase, STAGES, SVec, Stage};
 use blaze_own::SharedAlloc;
 
 /// How many of a phase's slowest tasks the profile names.
@@ -272,11 +272,11 @@ impl<'a> Times<'a> {
         let names = self.account_stage(Stage::Names, &self.names, &self.scripts, phases);
         let scripts = self.account_stage(Stage::Scripts, &self.scripts, &self.names, phases);
         let path = self.names_path();
-        let mut jobs = [None; Stage::ALL.len()];
+        let mut jobs = [None; STAGES];
         for (slot, stage) in jobs.iter_mut().zip(Stage::ALL) {
             *slot = self.stage_jobs(stage, workers);
         }
-        let mut most = [0u32; Stage::ALL.len()];
+        let mut most = [0u32; STAGES];
         for (slot, stage) in most.iter_mut().zip(Stage::ALL) {
             let own = match stage {
                 Stage::Names => &self.names[..],
@@ -908,9 +908,9 @@ pub(crate) struct Accounts {
     /// The Names stage's critical path and timeline.
     path: Option<NamesPath>,
     /// Each stage's jobs by barrier step ([`Times::job`]), by `Stage::ALL`'s order.
-    jobs: [Option<StageJobs>; Stage::ALL.len()],
+    jobs: [Option<StageJobs>; STAGES],
     /// The most tasks of a Scripts or Names stage that ran at one instant, by `Stage::ALL`.
-    most: [u32; Stage::ALL.len()],
+    most: [u32; STAGES],
 }
 
 /// One phase's time, in nanoseconds.
@@ -1087,7 +1087,7 @@ pub(crate) fn write<W: core::fmt::Write>(times: &[PhaseTime], accounts: &Account
     }
     let _ = writeln!(text, "engine stage times (stage: phases, wall ms, task ms summed, merge ms, put ms, tasks timed)");
     // Each stage's wall, task sum and largest task, for its floor line below.
-    let mut floors: [(u64, u64, Option<(Name, u64)>); Stage::ALL.len()] = [(0, 0, None); Stage::ALL.len()];
+    let mut floors: [(u64, u64, Option<(Name, u64)>); STAGES] = [(0, 0, None); STAGES];
     for (index, stage) in Stage::ALL.into_iter().enumerate() {
         let mut phases = 0u32;
         let mut bounds: Option<Interval> = None;

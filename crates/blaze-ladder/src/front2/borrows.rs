@@ -5059,6 +5059,104 @@ fn main() {}
         }
     }
 
+    /// Reproduces #2919 (`take_strings` in `release.yaml` 48006523220): Lane A checks a body that
+    /// passes an inherent member fn item (`Poison::into_inner`) as a `PNode::FnDef` argument to an
+    /// already-materialized callee (`apply`). When Lane B reuses that `Checked` record in a fresh
+    /// `ProjectWorld` whose `r.store` already has `apply` (so `checked.callees` passes) but has
+    /// never materialized `impl<T> Poison<T>`, `check_borrows_from_checked` must return `None` (so
+    /// completeness falls back to `check_borrows`) instead of leaving `Poison::into_inner` unmade
+    /// and refusing borrow checking with `BorrowRefused::Lower`.
+    #[test]
+    fn issue_2919_checked_record_reuse_handles_unmaterialized_member_fn_item_arg() {
+        const PRELUDE: &str = include_str!("../../../blaze-cli/tests/ladder/front2/x0-async-01/src/prelude.rs");
+        const SRC: &str = r#"
+#![feature(no_core, lang_items, intrinsics, rustc_attrs, unboxed_closures, arbitrary_self_types)]
+#![no_core]
+mod prelude;
+use prelude::*;
+
+struct Poison<T>(T);
+impl<T> Poison<T> {
+    fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+fn apply<T, F: FnOnce(Poison<T>) -> T>(p: Poison<T>, f: F) -> T {
+    f(p)
+}
+
+fn warm_apply(x: u8) -> u8 {
+    apply(Poison(x), |p: Poison<u8>| p.0)
+}
+
+fn take_via_fn_item<'a>(x: &'a u8) -> &'a u8 {
+    apply(Poison(x), Poison::into_inner)
+}
+
+fn main() {}
+"#;
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let tc = Toolchain::none(alloc);
+        let sources = [
+            SourceFile { path: "src/main.rs", text: SRC },
+            SourceFile { path: "src/prelude.rs", text: PRELUDE },
+        ];
+        let files = sources.each_ref().map(|source| (blaze_own::format_in!(alloc, "/reuse_fndef/{}", source.path).as_str().into(), source.text.into()));
+        let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+        let user = UserCrate { name: "reuse_fndef", dir: "/reuse_fndef/", root: "/reuse_fndef/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let mut producer = ProjectWorld::new(&names, &frame, &sources, alloc).expect("producer");
+        let bodies = producer.bodies(alloc);
+        let find_body = |want: &str| {
+            bodies
+                .iter()
+                .find_map(|&(body, _)| {
+                    let found = match body {
+                        BodyRef::Free(key) => names.item_text(key).and_then(|item| item.name) == Some(want),
+                        BodyRef::Member { name: member, .. } => member == want,
+                    };
+                    found.then_some(body)
+                })
+                .unwrap_or_else(|| panic!("missing {want}"))
+        };
+
+        let warm_body = find_body("warm_apply");
+        let target_body = find_body("take_via_fn_item");
+
+        let (full, full_borrows) = producer.check_borrows(target_body, alloc);
+        assert!(full.is_clean() && full_borrows.is_clean(), "producer check must be clean: {full:?} {full_borrows:?}");
+        let bytes = full.typed.as_ref().expect("type check finished").as_ref().expect("canonical clean types");
+        let checked = blaze_typeck::checked_record::decode(bytes, alloc).expect("decoded types");
+
+        // Fresh consumer world: warm `apply` via `warm_apply` (which never touches `Poison::into_inner`),
+        // mirroring Lane B in `completeness.rs` where `Result::unwrap_or_else` is already materialized
+        // while `PoisonError::into_inner` is not.
+        let mut consumer = ProjectWorld::new(&names, &frame, &sources, alloc).expect("consumer");
+        let (w_types, w_borrows) = consumer.check_borrows(warm_body, alloc);
+        assert!(w_types.is_clean() && w_borrows.is_clean(), "warm_apply must be clean: {w_types:?} {w_borrows:?}");
+
+        let reused = consumer.check_borrows_from_checked(target_body, &checked, alloc);
+        assert!(
+            reused.is_none(),
+            "unmaterialized Poison::into_inner FnDef must return None so completeness falls back to check_borrows"
+        );
+        let (types, borrows) = consumer.check_borrows(target_body, alloc);
+        assert!(
+            types.is_clean() && borrows.is_clean(),
+            "reuse + fallback for unmaterialized FnDef member must be clean (no BorrowRefused::Lower): types={types:?} borrows={borrows:?}"
+        );
+        let (types2, borrows2) = consumer
+            .check_borrows_from_checked(target_body, &checked, alloc)
+            .expect("reuse succeeds once Poison::into_inner is materialized");
+        assert!(types2.is_clean() && borrows2.is_clean(), "warm reuse must be clean: {types2:?} {borrows2:?}");
+    }
+
     const SOURCE: &str = r#"
 fn f<'a, 'b>(y: &'b u8, x: &'a u8) -> &'a u8 {
     let _ = y;
