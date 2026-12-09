@@ -393,3 +393,56 @@ trait Foo
 impl@a<T> Foo for T where const yes(T)
 impl@b<T> Foo for T where const no(T)
 overlap @a @b => may_overlap
+
+# ---- scoped behavioral trait impls (U16 Rules 1 & 5) ----
+
+case scoped_impl_foreign_behavioral_trait_bypasses_orphan = coherence.rs orphan_check ImplFlags::SCOPED
+extern trait ForeignOrd
+extern struct ForeignStr
+# Global impl of foreign trait for foreign type still fails orphan check (plain Rust unchanged).
+impl@global ForeignOrd for ForeignStr
+# Scoped behavioral impl bypasses orphan rules.
+scoped_impl impl@scoped ForeignOrd for ForeignStr
+orphan @global => not_local
+orphan @scoped => ok
+
+case scoped_impl_never_selected_globally = trait_goals.rs step_impl ImplFlags::SCOPED
+extern trait ForeignOrd
+extern struct ForeignStr
+# A scoped impl alone passes orphan check and is NEVER selected by ambient global trait lookup!
+scoped_impl impl@scoped ForeignOrd for ForeignStr
+orphan @scoped => ok
+goal ForeignStr: ForeignOrd => no
+
+case scoped_impl_coherent_supertrait_refused = coherence.rs orphan_check coherent supertrait
+extern coherent trait CoherentBase
+extern trait SubOfCoherent: CoherentBase
+extern struct ForeignTy
+scoped_impl impl@sub SubOfCoherent for ForeignTy
+orphan @sub => coherent_not_scopable
+
+case scoped_impl_strategy_struct_passes_orphan = coherence.rs orphan_check strategy witness struct
+extern trait OrdStrategy<T>
+extern struct ForeignStr
+struct CaseInsensitive
+impl@strat OrdStrategy<ForeignStr> for CaseInsensitive
+orphan @strat => ok
+goal CaseInsensitive: OrdStrategy<ForeignStr> => yes
+
+case scoped_impl_intrinsic_and_coherent_traits_refused = coherence.rs orphan_check CoherentTraitNotScopable
+extern coherent trait CoherentMarker
+extern struct ForeignTy
+scoped_impl impl@a Drop for ForeignTy
+scoped_impl impl@b Copy for ForeignTy
+scoped_impl impl@c Send for ForeignTy
+scoped_impl impl@d Sync for ForeignTy
+scoped_impl impl@e Unpin for ForeignTy
+scoped_impl impl@f Sized for ForeignTy
+scoped_impl impl@g CoherentMarker for ForeignTy
+orphan @a => coherent_not_scopable
+orphan @b => coherent_not_scopable
+orphan @c => coherent_not_scopable
+orphan @d => coherent_not_scopable
+orphan @e => coherent_not_scopable
+orphan @f => coherent_not_scopable
+orphan @g => coherent_not_scopable

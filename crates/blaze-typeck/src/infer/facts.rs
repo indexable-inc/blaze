@@ -2010,10 +2010,27 @@ impl<'a> FactCache<'a> {
             (crate::world::TraitFlags::FUNDAMENTAL, STraitFlags::FUNDAMENTAL),
             (crate::world::TraitFlags::COINDUCTIVE, STraitFlags::COINDUCTIVE),
             (crate::world::TraitFlags::CONST, STraitFlags::CONST),
+            (crate::world::TraitFlags::COHERENT, STraitFlags::COHERENT),
+            (crate::world::TraitFlags::DROP_WITH, STraitFlags::COHERENT),
         ] {
             if f.has(b) {
                 flags |= s;
             }
+        }
+        if matches!(
+            t.lang,
+            Some(
+                LangItem::Copy
+                    | LangItem::Drop
+                    | LangItem::DropWith
+                    | LangItem::Send
+                    | LangItem::Sync
+                    | LangItem::Sized
+                    | LangItem::Unpin
+                    | LangItem::Freeze
+            )
+        ) {
+            flags |= STraitFlags::COHERENT;
         }
         // The rule's verdict (`crate::dyn_compat`), three ways: compatible, not (a refusal), or
         // a gap the world could not decide. A gap is no "not": it sets `DYN_UNDECIDED`, and a

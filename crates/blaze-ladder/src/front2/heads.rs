@@ -6432,6 +6432,9 @@ impl<'n> Store<'n> {
             if is_blaze_attr(path, "drop_with") {
                 flags |= tc::TraitFlags::DROP_WITH;
             }
+            if is_blaze_attr(path, "coherent") {
+                flags |= tc::TraitFlags::COHERENT;
+            }
         }
         let alloc = self.tys.alloc();
         let mut ps = blaze_own::Vec::new_in(alloc);

@@ -1210,6 +1210,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if c != call {
                 continue;
             }
+            if matches!(pass, UsingPassMode::CanonicalDefault { .. }) {
+                continue;
+            }
             if bound.get(binding.ix()).copied().unwrap_or(true) {
                 continue;
             }
@@ -1222,7 +1225,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 | UsingPassMode::Reborrow { mutbl: Mutbl::Mut } => (1u8, false),
                 UsingPassMode::Borrow { mutbl: Mutbl::Not }
                 | UsingPassMode::Reborrow { mutbl: Mutbl::Not }
-                | UsingPassMode::Convert { .. } => (0u8, false),
+                | UsingPassMode::Convert { .. }
+                | UsingPassMode::Unsize { .. } => (0u8, false),
+                UsingPassMode::CanonicalDefault { .. } => continue,
             };
             let kind = if is_move || moved {
                 CaptureKind::ByValue

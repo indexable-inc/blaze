@@ -8905,6 +8905,33 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             let using_args_slice = self.ck.call_using_args_of(e);
             if !using_args_slice.is_empty() {
                 for &arg in using_args_slice {
+                    if let UsingPassMode::CanonicalDefault { by_ref, .. } = arg.pass {
+                        // Rule 3: zero-sized canonical default witness synthesized at the call
+                        // site — borrows no user local binding; when passed by `&Witness`, borrow
+                        // the synthesized temporary so borrowck tracks its lifetime accurately.
+                        let target_d = TyD::of(arg.target_ty);
+                        if by_ref
+                            && let PNode::Ref(_, pointee) = self.node(arg.target_ty, e)?
+                            && !matches!(self.node(pointee, e)?, PNode::Dynamic(_))
+                        {
+                            let wt_ty = TyD::of(pointee);
+                            let wt = self.temp(wt_ty, e)?;
+                            self.name_local(wt, Identity::Temp(e, Role::Result));
+                            let wp = self.place_of(wt);
+                            self.b.assign(wp, Operand::Const, self.span(e));
+                            let tmp = self.temp(target_d, e)?;
+                            self.name_local(tmp, Identity::Temp(e, Role::Borrow));
+                            self.borrow(wp, wt_ty, BorrowKind::Shared, tmp, e)?;
+                            sc.vs.push(Val { at: At::Place(self.place_of(tmp)), ty: target_d });
+                        } else {
+                            let tmp = self.temp(target_d, e)?;
+                            self.name_local(tmp, Identity::Temp(e, Role::Result));
+                            let tp = self.place_of(tmp);
+                            self.b.assign(tp, Operand::Const, self.span(e));
+                            sc.vs.push(Val { at: At::Place(tp), ty: target_d });
+                        }
+                        continue;
+                    }
                     let (pl, lt) = self.binding_place(arg.binding, e)?;
                     match arg.pass {
                         UsingPassMode::CopyLocal => {
@@ -8980,6 +9007,42 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             }
                             sc.vs.push(Val { at: At::Place(rp), ty: target_d });
                         }
+                        UsingPassMode::Unsize { reborrow } => {
+                            let (src_place, src_ty) = if reborrow {
+                                let inner_ty = match self.node(lt.ty, e)? {
+                                    PNode::Ref(_, inner) => TyD::of(inner),
+                                    _ => return self.refuse(Form::Malformed, e),
+                                };
+                                let dp = self.deref(
+                                    Val { at: At::Place(pl), ty: lt },
+                                    inner_ty,
+                                    false,
+                                    None,
+                                    false,
+                                    e,
+                                )?;
+                                (dp, inner_ty)
+                            } else {
+                                (pl, lt)
+                            };
+                            let bt_ty = TyD { wrap: Some(Mutbl::Not), ty: src_ty.ty };
+                            let bt = self.temp(bt_ty, e)?;
+                            self.name_local(bt, Identity::Temp(e, Role::Borrow));
+                            self.borrow(src_place, src_ty, BorrowKind::Shared, bt, e)?;
+                            let target_d = TyD::of(arg.target_ty);
+                            let rt = self.temp(target_d, e)?;
+                            self.name_local(rt, Identity::Temp(e, Role::Result));
+                            let (bp, rp) = (self.place_of(bt), self.place_of(rt));
+                            self.b.aggregate(rp, &[Operand::Copy(bp)], self.span(e));
+                            if matches!(
+                                self.unsize_to_object(bp, bt_ty, rp, target_d, e)?,
+                                UnsizeDone::Fallback
+                            ) {
+                                self.unify(&[bp, rp]);
+                            }
+                            sc.vs.push(Val { at: At::Place(rp), ty: target_d });
+                        }
+                        UsingPassMode::CanonicalDefault { .. } => {}
                     }
                 }
             }

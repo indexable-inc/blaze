@@ -834,11 +834,14 @@ using alloc: Alloc<'a> {
         }
         let mut using = Vec::new_in(self.backing);
         for row in self.checked.call_using_args_of(expr) {
-            let place = self.binding(row.binding)?;
             let target = self.check_type(row.target_ty)?;
             let operand = match row.pass {
-                UsingPassMode::CopyLocal => self.consume(place)?,
+                UsingPassMode::CopyLocal => {
+                    let place = self.binding(row.binding)?;
+                    self.consume(place)?
+                }
                 UsingPassMode::Borrow { mutbl } | UsingPassMode::Reborrow { mutbl } => {
+                    let place = self.binding(row.binding)?;
                     let place = if matches!(row.pass, UsingPassMode::Reborrow { .. }) {
                         let PNode::Ref(_, pointee) =
                             self.node(self.air.0.places[place.index()].ty)?
@@ -856,6 +859,37 @@ using alloc: Alloc<'a> {
                     self.borrow(tmp, place, Self::borrow_kind(mutbl), self.span(expr))?;
                     self.consume(tmp)?
                 }
+                UsingPassMode::Unsize { reborrow } => {
+                    let place = self.binding(row.binding)?;
+                    let source = if reborrow {
+                        let PNode::Ref(_, pointee) =
+                            self.node(self.air.0.places[place.index()].ty)?
+                        else {
+                            return Err(malformed(
+                                "an implicit scoped-trait unsize reborrow of a non-reference",
+                            ));
+                        };
+                        let pointee = self.air_type(pointee)?;
+                        self.project(place, Proj::Deref, pointee)?
+                    } else {
+                        place
+                    };
+                    let source_ground =
+                        self.ground_types[self.air.0.places[source.index()].ty.index()];
+                    let ref_ground = self
+                        .subst
+                        .ground
+                        .intern(PNode::Ref(Mutbl::Not, source_ground))
+                        .map_err(|_| malformed("scoped-trait unsize reference type"))?;
+                    let ref_ty = self.air_type(ref_ground)?;
+                    let tmp = self.temp(ref_ty, expr)?;
+                    self.borrow(tmp, source, BorrowKind::Shared, self.span(expr))?;
+                    let ref_op = self.consume(tmp)?;
+                    self.cast_value(expr, ref_op, target, CastKind::Unsize)?
+                }
+                UsingPassMode::CanonicalDefault { witness_adt, by_ref } => {
+                    self.lower_canonical_default_using(expr, target, witness_adt, by_ref)?
+                }
                 UsingPassMode::Convert { .. } => {
                     return Err(self.unsupported(expr, "a converted implicit capability argument"));
                 }
@@ -870,6 +904,75 @@ using alloc: Alloc<'a> {
         }
         args.extend_from_slice(&using);
         self.emit_tail_call(callee, &args, expr)
+    }
+
+    /// Synthesizes a zero-sized canonical default behavioral-trait witness at a call site
+    /// (`UsingPassMode::CanonicalDefault`), passing 0 bytes at runtime when passed by value
+    /// (`CallPass::Ignore` in Stage B) or borrowing/unsizing a temporary ZST witness when passed
+    /// by `&O` / `&dyn Trait`.
+    fn lower_canonical_default_using(
+        &mut self,
+        expr: ExprId,
+        target: AirTy,
+        witness_adt: ItemKey,
+        by_ref: bool,
+    ) -> Result<Operand, BuildError> using alloc: Alloc<'a> {
+        let span = self.span(expr);
+        if !by_ref {
+            let tmp = self.synthesize_zst_using(expr, target)?;
+            return self.consume(tmp);
+        }
+        let PNode::Ref(_, pointee) = self.node(target)? else {
+            return Err(malformed(
+                "a by-ref canonical default capability with non-reference target",
+            ));
+        };
+        let pointee_air = self.air_type(pointee)?;
+        if matches!(self.node(pointee_air)?, PNode::Dynamic(_)) {
+            let witness_node = if witness_adt == ItemKey(0) {
+                PNode::Tuple(List::EMPTY)
+            } else {
+                PNode::Adt(witness_adt, List::EMPTY)
+            };
+            let witness_ground = self
+                .subst
+                .ground
+                .intern(witness_node)
+                .map_err(|_| malformed("canonical default witness type"))?;
+            let witness_air = self.air_type(witness_ground)?;
+            let witness_place = self.synthesize_zst_using(expr, witness_air)?;
+            let ref_ground = self
+                .subst
+                .ground
+                .intern(PNode::Ref(Mutbl::Not, witness_ground))
+                .map_err(|_| malformed("canonical default witness reference type"))?;
+            let ref_air = self.air_type(ref_ground)?;
+            let ref_tmp = self.temp(ref_air, expr)?;
+            self.borrow(ref_tmp, witness_place, BorrowKind::Shared, span)?;
+            let ref_op = self.consume(ref_tmp)?;
+            self.cast_value(expr, ref_op, target, CastKind::Unsize)
+        } else {
+            let witness_place = self.synthesize_zst_using(expr, pointee_air)?;
+            let ref_tmp = self.temp(target, expr)?;
+            self.borrow(ref_tmp, witness_place, BorrowKind::Shared, span)?;
+            self.consume(ref_tmp)
+        }
+    }
+
+    fn synthesize_zst_using(&mut self, expr: ExprId, ty: AirTy) -> Result<PlaceId, BuildError>
+    using alloc: Alloc<'a>
+    {
+        let kind = match self.node(ty)? {
+            PNode::Tuple(_) => AggregateKind::Tuple,
+            _ => AggregateKind::Adt(0),
+        };
+        let tmp = self.temp(ty, expr)?;
+        self.assign(
+            tmp,
+            Value::Aggregate { kind, ty, operands: Range::EMPTY },
+            self.span(expr),
+        )?;
+        Ok(tmp)
     }
 
     fn lower_become(&mut self, value: ExprId) -> Result<(), BuildError> using alloc: Alloc<'a> {

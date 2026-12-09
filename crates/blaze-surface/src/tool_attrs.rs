@@ -80,7 +80,7 @@ const fn known(name: &'static str, planned: Stage) -> KnownAttr {
 /// and syscall policy, 2026-11-28), and `coarse_key`, `item_query`, and `pure` (item-grained key
 /// boundary and effect checking, 2026-11-29). A stage that starts to check one, or the verdict
 /// that removes one, changes its `state` here and nowhere else.
-pub const KNOWN: [KnownAttr; 74] = {
+pub const KNOWN: [KnownAttr; 76] = {
     use Stage::*;
     [
         known("answers_request", Effects),
@@ -105,6 +105,9 @@ pub const KNOWN: [KnownAttr; 74] = {
         // forbidden directly or transitively in `#[blaze::item_query]` parameters
         // (`blaze-typeck` rules/capability.rs, `TypeAttrs::COARSE_KEY`).
         KnownAttr { name: "coarse_key", state: State::Checked(Ownership), planned: Ownership },
+        // Globally coherent trait (`#[blaze::coherent]` on traits): never overridable via `with`
+        // scoped trait instances or `#[blaze::scoped_impl]` (Rule 1).
+        KnownAttr { name: "coherent", state: State::Checked(Traits), planned: Traits },
         // `linear`, `consumes`, `holds` and `must_handle` (linear.md, errors-must-be-handled.md
         // phase 2): checked by the borrow check's linearity pass (front2 borrow_linear.rs over
         // borrow lowering linear.rs), read from `AdtRow::linear` and `FnQualifiers::consumes`.
@@ -193,6 +196,9 @@ pub const KNOWN: [KnownAttr; 74] = {
         KnownAttr { name: "reflect", state: State::Checked(Comptime), planned: Comptime },
         known("renders_positions", Effects),
         known("sans_io", Effects),
+        // Scoped behavioral trait impl (`#[blaze::scoped_impl]` on impls): bypasses global orphan
+        // rules for non-intrinsic/non-coherent traits and is never selected globally (only via `with`).
+        KnownAttr { name: "scoped_impl", state: State::Checked(Traits), planned: Traits },
         known("sealed", Traits),
         known("simd", Codegen),
         // Structure-of-Arrays layout (`#[blaze::soa]` on structs): backed directly by
