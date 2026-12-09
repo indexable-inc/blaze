@@ -131,7 +131,7 @@ impl<'a> Dep<'a> {
         }
     }
 
-    pub(crate) fn macro_effect(self, key: ItemKey) -> Option<blaze_file_items::nested::MacroEffect> {
+    pub(crate) fn macro_effect(self, key: ItemKey) -> Option<blaze_zir::nested::MacroEffect> {
         match self {
             Dep::InPlace(r) => r.macro_effect(key),
             Dep::Whole(_) | Dep::Record(_) | Dep::Lazy(_) => None,
@@ -726,7 +726,7 @@ fn write_part<'b>(
     scopes: &[Option<RecordBytes<'b>>],
     reaches: &[CrateItemKey],
     keeps: &dyn Fn(&ItemKey) -> bool,
-    macro_effects: &[(ItemKey, blaze_file_items::nested::MacroEffect)],
+    macro_effects: &[(ItemKey, blaze_zir::nested::MacroEffect)],
     alloc: Alloc<'b>,
 ) -> Result<RecordBytes<'b>, BuildError> {
     let mut rows = AVec::with_capacity_in(modules.len(), alloc);
@@ -1457,7 +1457,7 @@ impl<P: Par> Par for OfMembers<'_, P> {
         self.par.map(n, f, out);
     }
 
-    fn outline_files<'a>(&self, krate: &'a str, files: &[(&'a str, &'a str)], edition: blaze_surface::Edition, alloc: Alloc<'a>, out: &mut AVec<'a, blaze_file_items::Outline<'a>>) -> Result<(), NamesError<'a>> {
+    fn outline_files<'a>(&self, krate: &'a str, files: &[(&'a str, &'a str)], edition: blaze_surface::Edition, alloc: Alloc<'a>, out: &mut AVec<'a, blaze_zir::file_items::Outline<'a>>) -> Result<(), NamesError<'a>> {
         self.par.outline_files(krate, files, edition, alloc, out)
     }
 
@@ -1514,7 +1514,7 @@ impl<P: Par> Par for Strategy<'_, P> {
         self.par.map(n, f, out);
     }
 
-    fn outline_files<'a>(&self, krate: &'a str, files: &[(&'a str, &'a str)], edition: blaze_surface::Edition, alloc: Alloc<'a>, out: &mut AVec<'a, blaze_file_items::Outline<'a>>) -> Result<(), NamesError<'a>> {
+    fn outline_files<'a>(&self, krate: &'a str, files: &[(&'a str, &'a str)], edition: blaze_surface::Edition, alloc: Alloc<'a>, out: &mut AVec<'a, blaze_zir::file_items::Outline<'a>>) -> Result<(), NamesError<'a>> {
         self.par.outline_files(krate, files, edition, alloc, out)
     }
 
@@ -1652,7 +1652,7 @@ pub fn block_scopes_bodies_side<'a, 'o: 'a, S: SourceTexts<'a>, P: Par>(
             match crate::body_scope::body_scope_scratch(&tree, &body_deps, input, source, *held, sources, prepares, &hook, bump) {
                 Ok(scope) => scopes.push(scope),
                 Err(refusal) => {
-                    let nested = blaze_file_items::nested::scan(held.src.text, alloc);
+                    let nested = blaze_zir::nested::scan(held.src.text, alloc);
                     refused_blocks.extend(crate::blocks::block_modules(c.key, held.src.key, &nested, alloc).iter().flatten().copied());
                     if !nested.head_calls.is_empty() {
                         refused_blocks.push(crate::blocks::head_call_module(c.key, held.src.key));

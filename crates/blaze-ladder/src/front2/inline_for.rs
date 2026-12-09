@@ -11,8 +11,8 @@
 
 use blaze_hash::cap::{Map, Set};
 use blaze_ids::Hasher;
-use blaze_lower::scoped::Prepares;
-use blaze_lower::typeck::{InlineForKind, InlineForSite, TypeckBody};
+use blaze_scope::body_macros::Prepares;
+use blaze_typeck::zir::{InlineForKind, InlineForSite, TypeckBody};
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, Rc, Vec as OwnVec};
 use blaze_typeck::{
@@ -923,7 +923,7 @@ fn head_spelling<'n, S: NamesSource<'n>>(
                     let mut names = Covariant::new(Map::with_capacity(view.names.len()), alloc);
                     for i in 0..view.names.len() {
                         let Ok(i) = u32::try_from(i) else { break };
-                        let name = tc::Name(view.name(blaze_lower::form::NameIdx(i))
+                        let name = tc::Name(view.name(blaze_zir::body::form::NameIdx(i))
                             .map_err(|_| EnumRenderError::SpellVariantNames)?);
                         if let Ok(text) = spell.get(name) {
                             names.insert(name, Covariant::new(String::from_str(text), alloc));
@@ -931,9 +931,9 @@ fn head_spelling<'n, S: NamesSource<'n>>(
                     }
                     let mut tags = Covariant::new(Vec::new(), alloc);
                     if is_enum {
-                        for &v_node in view.rows(view.list(blaze_lower::head::FIELDS)).unwrap_or(&[]) {
+                        for &v_node in view.rows(view.list(blaze_zir::body::head::FIELDS)).unwrap_or(&[]) {
                             let mut tag = None;
-                            if let Ok(variant) = blaze_lower::Variant::decode(v_node)
+                            if let Ok(variant) = blaze_zir::body::Variant::decode(v_node)
                                 && let Ok(attrs) = view.rows(variant.attrs)
                             {
                                 for &attr_node in attrs {
@@ -2032,7 +2032,7 @@ fn write_field_access(
 
 /// Formats one unrolled `inline for` expansion into `out`.
 fn render_unrolled<'a>(
-    view: &blaze_lower::View<'_>,
+    view: &blaze_zir::body::ZirBodyView<'_>,
     site: InlineForSite,
     ref_mutbl: Option<Mutbl>,
     fields: &[FieldSpec<'a>],
@@ -2049,7 +2049,7 @@ fn render_unrolled<'a>(
             return Some(out);
         }
         let two_tuple = match view.pat(site.pat).ok()? {
-            blaze_lower::Pat::Tuple { elems, rest: None } if elems.len == 2 => {
+            blaze_zir::body::Pat::Tuple { elems, rest: None } if elems.len == 2 => {
                 let ids = view.ids(elems).ok()?;
                 let p0 = tc::PatId(*ids.first()?);
                 let p1 = tc::PatId(*ids.get(1)?);
@@ -2124,8 +2124,8 @@ impl ZipRenderError {
 }
 
 /// Parses a `zip_fields` loop pattern as `(a, b)` or `(name, a, b)`.
-fn parse_zip_pat<'v>(view: &blaze_lower::View<'v>, pat: tc::PatId) -> Result<ZipPat<'v>, ZipRenderError> {
-    let Ok(blaze_lower::Pat::Tuple { elems, rest: None }) = view.pat(pat) else {
+fn parse_zip_pat<'v>(view: &blaze_zir::body::ZirBodyView<'v>, pat: tc::PatId) -> Result<ZipPat<'v>, ZipRenderError> {
+    let Ok(blaze_zir::body::Pat::Tuple { elems, rest: None }) = view.pat(pat) else {
         return Err(ZipRenderError::BadPat);
     };
     let Ok(ids) = view.ids(elems) else {
@@ -2215,13 +2215,13 @@ enum VariantsPat<'s, 'a> {
 
 /// Checks whether a pattern node is a plain wildcard `_` (so omitted payload/value slots avoid
 /// moving non-Copy fields or requiring a fieldless enum).
-fn pat_is_wild(view: &blaze_lower::View<'_>, pat: tc::PatId) -> bool {
-    matches!(view.pat(pat), Ok(blaze_lower::Pat::Wild))
+fn pat_is_wild(view: &blaze_zir::body::ZirBodyView<'_>, pat: tc::PatId) -> bool {
+    matches!(view.pat(pat), Ok(blaze_zir::body::Pat::Wild))
 }
 
 /// Slices a tuple pattern element's source text.
 fn slice_pat_elem<'v>(
-    view: &blaze_lower::View<'v>,
+    view: &blaze_zir::body::ZirBodyView<'v>,
     id: u32,
 ) -> Result<(tc::PatId, &'v str), EnumRenderError> {
     let pid = tc::PatId(id);
@@ -2236,8 +2236,8 @@ fn slice_pat_elem<'v>(
 /// Parses a `Pat::Record` for either value-level enum reflection (`allow_payload = true`) or
 /// `variants::<E>()` (`allow_payload = false`).
 fn parse_enum_record_pat<'v, 'a>(
-    view: &blaze_lower::View<'v>,
-    fields: blaze_lower::List,
+    view: &blaze_zir::body::ZirBodyView<'v>,
+    fields: blaze_zir::body::List,
     allow_payload: bool,
     alloc: Alloc<'a>,
 ) -> Result<Covariant<'a, Vec<EnumRecordBind<'v>>>, EnumRenderError> {
@@ -2245,7 +2245,7 @@ fn parse_enum_record_pat<'v, 'a>(
         let rows = view.rows(fields).map_err(|_| EnumRenderError::ReadRecordPat)?;
         let mut binds: Covariant<'a, Vec<EnumRecordBind<'v>>> = Covariant::new(Vec::with_capacity(rows.len()), alloc);
         for &row in rows {
-            let fp = blaze_lower::FieldPat::decode(row)
+            let fp = blaze_zir::body::FieldPat::decode(row)
                 .map_err(|_| EnumRenderError::DecodeRecordField)?;
             let field_name = view
                 .name_text(fp.name)
@@ -2282,7 +2282,7 @@ fn parse_enum_record_pat<'v, 'a>(
 /// `(name, lower, snake, index, last)` into `EnumRecordBind` entries, omitting wildcard `_`
 /// payload/value slots so non-Copy or payload enums work cleanly without `#![blaze::records]`.
 fn parse_enum_tuple_pat<'v, 'a>(
-    view: &blaze_lower::View<'v>,
+    view: &blaze_zir::body::ZirBodyView<'v>,
     ids: &[u32],
     last_kind: EnumFieldKind,
     alloc: Alloc<'a>,
@@ -2314,13 +2314,13 @@ fn parse_enum_tuple_pat<'v, 'a>(
 
 /// Parses the loop pattern of a value-level `inline for pat in enum_val { body }`.
 fn parse_enum_value_pat<'v, 'a>(
-    view: &blaze_lower::View<'v>,
+    view: &blaze_zir::body::ZirBodyView<'v>,
     pat: tc::PatId,
     alloc: Alloc<'a>,
 ) -> Result<EnumValuePat<'v, 'a>, EnumRenderError> {
     match view.pat(pat).map_err(|_| EnumRenderError::ReadEnumPat)? {
-        blaze_lower::Pat::Wild => Ok(EnumValuePat::Wild),
-        blaze_lower::Pat::Tuple { elems, rest: None } => {
+        blaze_zir::body::Pat::Wild => Ok(EnumValuePat::Wild),
+        blaze_zir::body::Pat::Tuple { elems, rest: None } => {
             let ids = view.ids(elems).map_err(|_| EnumRenderError::ReadTupleElems)?;
             if let Some(binds) = parse_enum_tuple_pat(view, ids, EnumFieldKind::Payload, alloc)? {
                 return Ok(EnumValuePat::Fields(binds));
@@ -2332,7 +2332,7 @@ fn parse_enum_value_pat<'v, 'a>(
                 .ok_or(EnumRenderError::SlicePat)?;
             Ok(EnumValuePat::Descriptor(pat_src))
         }
-        blaze_lower::Pat::Record { fields, .. } => {
+        blaze_zir::body::Pat::Record { fields, .. } => {
             Ok(EnumValuePat::Fields(parse_enum_record_pat(view, fields, true, alloc)?))
         }
         _ => {
@@ -2348,13 +2348,13 @@ fn parse_enum_value_pat<'v, 'a>(
 
 /// Parses the loop pattern of `inline for pat in variants::<E>() { body }`.
 fn parse_variants_pat<'v, 'a>(
-    view: &blaze_lower::View<'v>,
+    view: &blaze_zir::body::ZirBodyView<'v>,
     pat: tc::PatId,
     alloc: Alloc<'a>,
 ) -> Result<VariantsPat<'v, 'a>, EnumRenderError> {
     match view.pat(pat).map_err(|_| EnumRenderError::ReadEnumPat)? {
-        blaze_lower::Pat::Wild => Ok(VariantsPat::Wild),
-        blaze_lower::Pat::Tuple { elems, rest: None } => {
+        blaze_zir::body::Pat::Wild => Ok(VariantsPat::Wild),
+        blaze_zir::body::Pat::Tuple { elems, rest: None } => {
             let ids = view.ids(elems).map_err(|_| EnumRenderError::ReadTupleElems)?;
             if let Some(binds) = parse_enum_tuple_pat(view, ids, EnumFieldKind::Value, alloc)? {
                 return Ok(VariantsPat::Fields(binds));
@@ -2366,7 +2366,7 @@ fn parse_variants_pat<'v, 'a>(
                 .ok_or(EnumRenderError::SlicePat)?;
             Ok(VariantsPat::Descriptor(pat_src))
         }
-        blaze_lower::Pat::Record { fields, .. } => {
+        blaze_zir::body::Pat::Record { fields, .. } => {
             Ok(VariantsPat::Fields(parse_enum_record_pat(view, fields, false, alloc)?))
         }
         _ => {
@@ -2494,7 +2494,7 @@ fn write_enum_payload_expr(
 
 /// Formats one value-level `inline for pat in enum_val { body }` into an exhaustive `match`.
 fn render_enum_unrolled<'a>(
-    view: &blaze_lower::View<'_>,
+    view: &blaze_zir::body::ZirBodyView<'_>,
     site: InlineForSite,
     prefix: &EnumPrefix<'_>,
     variants: &[EnumVariantSpec<'a>],
@@ -2600,9 +2600,9 @@ fn render_enum_unrolled<'a>(
 
 /// Formats one type-level `inline for pat in variants::<E>() { body }` into straight-line blocks.
 fn render_variants_unrolled<'a>(
-    view: &blaze_lower::View<'_>,
+    view: &blaze_zir::body::ZirBodyView<'_>,
     site: InlineForSite,
-    ty_arg: blaze_lower::TypeId,
+    ty_arg: blaze_zir::body::TypeId,
     variants: &[EnumVariantSpec<'a>],
     alloc: Alloc<'a>,
 ) -> Result<Covariant<'a, String>, EnumRenderError> {
@@ -2715,20 +2715,20 @@ enum FieldsMetaPat<'v, 'a> {
 
 #[derive(Debug)]
 enum FieldsMetaError {
-    ReadPattern(blaze_lower::BadRow),
-    PatternRange(blaze_lower::BadRow),
-    PatternText(blaze_lower::TextAt),
-    RecordRows(blaze_lower::BadRow),
-    DecodeField(blaze_lower::BadRow),
-    FieldName(blaze_lower::TextAt),
-    BindingRange(blaze_lower::BadRow),
-    BindingText(blaze_lower::TextAt),
+    ReadPattern(blaze_zir::body::BadRow),
+    PatternRange(blaze_zir::body::BadRow),
+    PatternText(blaze_zir::body::TextAt),
+    RecordRows(blaze_zir::body::BadRow),
+    DecodeField(blaze_zir::body::BadRow),
+    FieldName(blaze_zir::body::TextAt),
+    BindingRange(blaze_zir::body::BadRow),
+    BindingText(blaze_zir::body::TextAt),
     UnknownField,
-    TupleElements(blaze_lower::BadRow),
+    TupleElements(blaze_zir::body::BadRow),
     TupleElement(EnumRenderError),
-    BodyRange(blaze_lower::BadRow),
-    BodySite(blaze_lower::TextAt),
-    BodyText(blaze_lower::TextAt),
+    BodyRange(blaze_zir::body::BadRow),
+    BodySite(blaze_zir::body::TextAt),
+    BodyText(blaze_zir::body::TextAt),
 }
 
 impl FieldsMetaError {
@@ -2754,7 +2754,7 @@ impl FieldsMetaError {
 /// Parses the loop pattern of `for const pat in fields_of::<T>() { body }` /
 /// `inline for pat in fields::<T>() { body }`.
 fn parse_fields_meta_pat<'v, 'a>(
-    view: &blaze_lower::View<'v>,
+    view: &blaze_zir::body::ZirBodyView<'v>,
     pat: tc::PatId,
     alloc: Alloc<'a>,
 ) -> Result<FieldsMetaPat<'v, 'a>, FieldsMetaError> {
@@ -2764,16 +2764,16 @@ fn parse_fields_meta_pat<'v, 'a>(
             view.text_at(range).map_err(FieldsMetaError::PatternText)
         };
         match view.pat(pat).map_err(FieldsMetaError::ReadPattern)? {
-            blaze_lower::Pat::Wild => Ok(FieldsMetaPat::Wild),
-            blaze_lower::Pat::Bind { .. } => {
+            blaze_zir::body::Pat::Wild => Ok(FieldsMetaPat::Wild),
+            blaze_zir::body::Pat::Bind { .. } => {
                 let pat_src = pattern_text()?;
                 Ok(FieldsMetaPat::Descriptor { pat_src, bound_pat: Some(pat) })
             }
-            blaze_lower::Pat::Record { fields, .. } => {
+            blaze_zir::body::Pat::Record { fields, .. } => {
                 let rows = view.rows(fields).map_err(FieldsMetaError::RecordRows)?;
                 let mut binds: Covariant<'a, Vec<TypeFieldBind<'v>>> = Covariant::new(Vec::with_capacity(rows.len()), alloc);
                 for &row in rows {
-                    let fp = blaze_lower::FieldPat::decode(row)
+                    let fp = blaze_zir::body::FieldPat::decode(row)
                         .map_err(FieldsMetaError::DecodeField)?;
                     let field_key = view
                         .name_text(fp.name)
@@ -2791,7 +2791,7 @@ fn parse_fields_meta_pat<'v, 'a>(
                 }
                 Ok(FieldsMetaPat::Fields(binds))
             }
-            blaze_lower::Pat::Tuple { elems, rest: None } => {
+            blaze_zir::body::Pat::Tuple { elems, rest: None } => {
                 let ids = view.ids(elems).map_err(FieldsMetaError::TupleElements)?;
                 let spec: &[TypeFieldKind] = match ids.len() {
                     2 => &[TypeFieldKind::Name, TypeFieldKind::Offset],
@@ -2820,11 +2820,11 @@ fn parse_fields_meta_pat<'v, 'a>(
     }
 }
 
-fn refers_to_pat(view: &blaze_lower::View<'_>, mut expr: tc::ExprId, expected: tc::PatId) -> bool {
+fn refers_to_pat(view: &blaze_zir::body::ZirBodyView<'_>, mut expr: tc::ExprId, expected: tc::PatId) -> bool {
     loop {
         match view.expr(expr) {
-            Ok(blaze_lower::Expr::Paren(inner)) => expr = inner,
-            Ok(blaze_lower::Expr::Local { pat, .. }) => return pat == expected,
+            Ok(blaze_zir::body::Expr::Paren(inner)) => expr = inner,
+            Ok(blaze_zir::body::Expr::Local { pat, .. }) => return pat == expected,
             _ => return false,
         }
     }
@@ -2834,8 +2834,8 @@ fn refers_to_pat(view: &blaze_lower::View<'_>, mut expr: tc::ExprId, expected: t
 /// another binding, a call, or a destructuring pattern. Keep all its metadata in that case.
 /// For direct uses, also collect the suffix spans that need rewriting to concrete fields.
 fn descriptor_uses<'a>(
-    view: &blaze_lower::View<'_>,
-    body_sr: blaze_lower::Range,
+    view: &blaze_zir::body::ZirBodyView<'_>,
+    body_sr: blaze_zir::body::Range,
     bound_pat: tc::PatId,
     alloc: Alloc<'a>,
 ) -> (NeedMeta, Covariant<'a, Vec<(usize, usize)>>) {
@@ -2848,11 +2848,11 @@ fn descriptor_uses<'a>(
             let Ok(id_u32) = u32::try_from(raw_id) else { break };
             let expr_id = tc::ExprId(id_u32);
             let (base, field) = match view.expr(expr_id) {
-                Ok(blaze_lower::Expr::Local { pat, .. }) if pat == bound_pat => {
+                Ok(blaze_zir::body::Expr::Local { pat, .. }) if pat == bound_pat => {
                     uses += 1;
                     continue;
                 }
-                Ok(blaze_lower::Expr::Field { base, name }) if refers_to_pat(view, base, bound_pat) => {
+                Ok(blaze_zir::body::Expr::Field { base, name }) if refers_to_pat(view, base, bound_pat) => {
                     if let Ok(text) = view.name_text(name)
                         && let Some(kind) = TypeFieldKind::of(text)
                     {
@@ -2861,7 +2861,7 @@ fn descriptor_uses<'a>(
                     }
                     continue;
                 }
-                Ok(blaze_lower::Expr::ReflectedField { base, field }) => (base, field),
+                Ok(blaze_zir::body::Expr::ReflectedField { base, field }) => (base, field),
                 _ => continue,
             };
             if !refers_to_pat(view, field, bound_pat) {
@@ -2969,7 +2969,7 @@ struct FieldsMetaSite<'v, 'a> {
 }
 
 fn fields_meta_site<'v, 'a>(
-    view: &blaze_lower::View<'v>,
+    view: &blaze_zir::body::ZirBodyView<'v>,
     site: InlineForSite,
     alloc: Alloc<'a>,
 ) -> Result<FieldsMetaSite<'v, 'a>, FieldsMetaError> {
@@ -2983,7 +2983,7 @@ fn fields_meta_site<'v, 'a>(
     let (need, reflected_spans) = match &pat {
         FieldsMetaPat::Descriptor { bound_pat: Some(bound_pat), .. } => {
             let (mut need, spans) = descriptor_uses(view, body_sr, *bound_pat, alloc);
-            if matches!(view.pat(*bound_pat), Ok(blaze_lower::Pat::Bind { sub: Some(_), .. })) {
+            if matches!(view.pat(*bound_pat), Ok(blaze_zir::body::Pat::Bind { sub: Some(_), .. })) {
                 need = NeedMeta::ALL;
             }
             (need, spans)
@@ -3006,9 +3006,9 @@ fn fields_meta_site<'v, 'a>(
 }
 
 fn render_fields_unrolled<'a>(
-    view: &blaze_lower::View<'_>,
+    view: &blaze_zir::body::ZirBodyView<'_>,
     meta: &FieldsMetaSite<'_, 'a>,
-    ty_arg: blaze_lower::TypeId,
+    ty_arg: blaze_zir::body::TypeId,
     fields: &[FieldSpec<'a>],
     alloc: Alloc<'a>,
 ) -> Result<Covariant<'a, String>, &'static str> {
@@ -3105,7 +3105,7 @@ fn render_fields_unrolled<'a>(
 
 /// Formats one unrolled `inline for pat in zip_fields(lhs, rhs) { body }` expansion into `out`.
 fn render_zip_unrolled<'a>(
-    view: &blaze_lower::View<'_>,
+    view: &blaze_zir::body::ZirBodyView<'_>,
     site: InlineForSite,
     lhs: tc::ExprId,
     rhs: tc::ExprId,
@@ -3640,7 +3640,7 @@ const fn ref_prefix(mutbl: Option<Mutbl>) -> &'static str {
 /// Formats a single-iterable `inline for` as a strict definition-time type-check block binding
 /// the field pattern to a rigid synthetic field type parameter `__BlazeForField{synth_idx}`.
 fn render_for_fields_single<'a>(
-    view: &blaze_lower::View<'_>,
+    view: &blaze_zir::body::ZirBodyView<'_>,
     site: InlineForSite,
     ref_mutbl: Option<Mutbl>,
     synth_idx: usize,
@@ -3650,7 +3650,7 @@ fn render_for_fields_single<'a>(
         let iter_src = view.text_at(view.expr_range(site.iter).ok()?).ok()?;
         let body_src = view.text_at(view.expr_range(site.body).ok()?).ok()?;
         let two_tuple = match view.pat(site.pat).ok()? {
-            blaze_lower::Pat::Tuple { elems, rest: None } if elems.len == 2 => {
+            blaze_zir::body::Pat::Tuple { elems, rest: None } if elems.len == 2 => {
                 let ids = view.ids(elems).ok()?;
                 let p0 = tc::PatId(*ids.first()?);
                 let p1 = tc::PatId(*ids.get(1)?);
@@ -3692,7 +3692,7 @@ fn render_for_fields_single<'a>(
 /// `__BlazeForField{synth_idx}` (with their respective `&` / `&mut` / by-value wrappers).
 #[expect(clippy::too_many_arguments, reason = "mirrors render_zip_unrolled parameters")]
 fn render_for_fields_zip<'a>(
-    view: &blaze_lower::View<'_>,
+    view: &blaze_zir::body::ZirBodyView<'_>,
     site: InlineForSite,
     lhs: tc::ExprId,
     rhs: tc::ExprId,
@@ -4901,9 +4901,9 @@ mod tests {
     use super::*;
     use crate::refusal::SourceFile;
     use crate::run::{NewFront, RunError, run};
-    use blaze_lower::typeck::{Refused, Types, no_const_arg, to_typeck};
-    use blaze_lower::{
-        Cfg, CfgAnswer, ConstIdx, Edition, ExprId, NoModule, TypeId, View, lower_body,
+    use blaze_typeck::zir::{Refused, Types, no_const_arg, to_typeck};
+    use blaze_zir::body::{
+        Cfg, CfgAnswer, ConstIdx, Edition, ExprId, NoModule, TypeId, ZirBodyView, lower_body,
     };
 
     pub(super) enum Work {
@@ -4934,15 +4934,15 @@ mod tests {
     struct DummyTypes;
 
     impl Types for DummyTypes {
-        fn ty(&mut self, _view: &View<'_>, _t: TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
+        fn ty(&mut self, _view: &ZirBodyView<'_>, _t: TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
             tys.intern(PNode::Infer).map_err(Refused::Check)
         }
 
-        fn repeat_len(&mut self, _view: &View<'_>, _len: ExprId) -> Result<u64, Refused> {
+        fn repeat_len(&mut self, _view: &ZirBodyView<'_>, _len: ExprId) -> Result<u64, Refused> {
             Ok(0)
         }
 
-        fn const_arg(&mut self, view: &View<'_>, c: ConstIdx, _tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
+        fn const_arg(&mut self, view: &ZirBodyView<'_>, c: ConstIdx, _tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
             Err(no_const_arg(view, c))
         }
     }
@@ -5553,7 +5553,7 @@ pub extern \"C\" fn main() -> i32 {
 }";
         let mut cfg = NoCfg;
         let mut values = NoModule;
-        let Ok(lowered) = blaze_lower::lower_body_with_extensions(
+        let Ok(lowered) = blaze_zir::body::lower_body_with_extensions(
             src,
             Edition::E2024,
             parser::Extensions::RECORDS,
@@ -5997,7 +5997,7 @@ pub extern \"C\" fn main() -> i32 {
 }";
         let mut cfg = NoCfg;
         let mut values = NoModule;
-        let Ok(lowered) = blaze_lower::lower_body_with_extensions(
+        let Ok(lowered) = blaze_zir::body::lower_body_with_extensions(
             src,
             Edition::E2024,
             parser::Extensions::RECORDS,

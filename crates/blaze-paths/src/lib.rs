@@ -249,14 +249,18 @@ pub mod home {
 
     /// Relative entry names inside `$HOME/.blaze`.
     pub mod names {
+        pub const BIN: &str = "bin";
         pub const BINS: &str = "bins";
         pub const BINS_CURRENT: &str = "current";
+        pub const BINS_GENERATIONS: &str = "generations.jsonl";
+        pub const BINS_META: &str = "meta.json";
         pub const BINS_PREVIOUS: &str = "previous";
         pub const BUILD_SCRIPT: &str = "build-script";
         pub const BUILD_SCRIPT_MODULES: &str = "modules";
         pub const C_CACHE: &str = "c-cache";
         pub const COMPLETIONS: &str = "completions";
         pub const ENV_SECRET: &str = "env-secret";
+        pub const AUTH_JSON: &str = "auth.json";
         pub const JOURNAL: &str = "journal";
         pub const NATIVE_SYSROOT: &str = "native-sysroot-v1";
         pub const NATIVE_WORK: &str = "native-work";
@@ -282,8 +286,10 @@ pub mod home {
         pub const STORE: &ConstPath = &ROOT.join(names::STORE);
         pub const TOOLCHAIN: &ConstPath = &ROOT.join(names::TOOLCHAIN);
         pub const SOURCES: &ConstPath = &ROOT.join(names::SOURCES);
+        pub const BIN: &ConstPath = &ROOT.join(names::BIN);
         pub const BINS: &ConstPath = &ROOT.join(names::BINS);
         pub const BINS_CURRENT: &ConstPath = &BINS.join(names::BINS_CURRENT);
+        pub const BINS_GENERATIONS: &ConstPath = &BINS.join(names::BINS_GENERATIONS);
         pub const BINS_PREVIOUS: &ConstPath = &BINS.join(names::BINS_PREVIOUS);
         pub const JOURNAL: &ConstPath = &ROOT.join(names::JOURNAL);
         pub const BUILD_SCRIPT: &ConstPath = &ROOT.join(names::BUILD_SCRIPT);
@@ -300,6 +306,7 @@ pub mod home {
         pub const C_CACHE: &ConstPath = &ROOT.join(names::C_CACHE);
         pub const COMPLETIONS: &ConstPath = &ROOT.join(names::COMPLETIONS);
         pub const ENV_SECRET: &ConstPath = &ROOT.join(names::ENV_SECRET);
+        pub const AUTH_JSON: &ConstPath = &ROOT.join(names::AUTH_JSON);
         pub const V2: &ConstPath = &ROOT.join(names::V2);
         pub const V2_LIVE: &ConstPath = &V2.join(names::V2_LIVE);
     }
@@ -308,8 +315,10 @@ pub mod home {
     pub const STORE: &str = paths::STORE.as_str();
     pub const TOOLCHAIN: &str = paths::TOOLCHAIN.as_str();
     pub const SOURCES: &str = paths::SOURCES.as_str();
+    pub const BIN: &str = paths::BIN.as_str();
     pub const BINS: &str = paths::BINS.as_str();
     pub const BINS_CURRENT: &str = paths::BINS_CURRENT.as_str();
+    pub const BINS_GENERATIONS: &str = paths::BINS_GENERATIONS.as_str();
     pub const BINS_PREVIOUS: &str = paths::BINS_PREVIOUS.as_str();
     pub const JOURNAL: &str = paths::JOURNAL.as_str();
     pub const BUILD_SCRIPT: &str = paths::BUILD_SCRIPT.as_str();
@@ -326,6 +335,7 @@ pub mod home {
     pub const C_CACHE: &str = paths::C_CACHE.as_str();
     pub const COMPLETIONS: &str = paths::COMPLETIONS.as_str();
     pub const ENV_SECRET: &str = paths::ENV_SECRET.as_str();
+    pub const AUTH_JSON: &str = paths::AUTH_JSON.as_str();
     pub const V2: &str = paths::V2.as_str();
     pub const V2_LIVE: &str = paths::V2_LIVE.as_str();
 }
@@ -412,6 +422,13 @@ mod tests {
         assert_eq!(ROOT, ".blaze");
         assert_eq!(checkout::CAUSAL, ".blaze/causal.parquet");
         assert_eq!(checkout::PROFILE, ".blaze/profile.txt");
+        assert_eq!(home::BIN, ".blaze/bin");
+        assert_eq!(home::paths::BIN.file_name(), "bin");
+        assert_eq!(home::paths::BIN.parent(), Some(*ROOT_PATH));
+        assert_eq!(home::BINS_GENERATIONS, ".blaze/bins/generations.jsonl");
+        assert_eq!(home::paths::BINS_GENERATIONS.file_name(), "generations.jsonl");
+        assert_eq!(home::paths::BINS_GENERATIONS.parent(), Some(*home::paths::BINS));
+        assert_eq!(home::names::BINS_META, "meta.json");
         assert_eq!(home::BINS_CURRENT, ".blaze/bins/current");
         assert_eq!(home::paths::BINS_CURRENT.file_name(), "current");
         assert_eq!(home::paths::BINS_CURRENT.parent().expect("parent").as_str(), ".blaze/bins");

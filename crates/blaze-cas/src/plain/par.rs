@@ -1,5 +1,5 @@
 //! Sans-IO parallelism seam for the plain store's pure CPU-bound passes (segment sealing,
-//! segment digest verification, and cache-line blocked Bloom filter construction).
+//! segment digest verification, and Ribbon filter construction).
 //!
 //! Nothing here spawns OS threads, reads clocks, or performs IO: callers at the driver edge
 //! (e.g. `blaze-cli`) supply a concrete [`Par`] backed by the command's worker pool, while

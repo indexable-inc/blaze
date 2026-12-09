@@ -14,7 +14,7 @@
 //! "later used" ranges are both a whole tracing macro call (c2300wave72 borrow-notes.txt): the
 //! old rule not applied to tracing's blocks. This test pins the rule in ONE crate, so in each
 //! edition (the cross-crate case, a 2018 macro's block in a 2024 body, needs the front end's
-//! per-expression edition, blaze-lower typeck.rs `expr_editions`). Each body comes with and
+//! per-expression edition, blaze-typeck zir/mod.rs `expr_editions`). Each body comes with and
 //! without the closure call, to tell the closure's signature from the temporary scope.
 //! NOT YET RUN: written by a write-only lane (2026-11-20). Every verdict printed first.
 
@@ -130,7 +130,7 @@ fn a_block_tails_temporaries_die_by_edition() {
 /// The block's value in a place context (`&`, `&mut`, a receiver's autoref, a field read) is a
 /// temporary of the enclosing statement (the Reference, "Temporary scopes"), dropped BEFORE the
 /// tail's temporaries it borrows (rustc `as_temp` schedules its drop after evaluating into it;
-/// blaze-flow-lower lib.rs `settle_dest`). 2021: each clean (tracing's `dispatch(&valueset!(..))`,
+/// blaze-borrow lower/mod.rs `settle_dest`). 2021: each clean (tracing's `dispatch(&valueset!(..))`,
 /// tempo's largest false group). TWIN, 2024: the tail's temporaries die at the block's `}`
 /// while the `ValueSet` is used: each found (E0716).
 /// A `match`'s value likewise drops before its scrutinee's temporaries, which live to the

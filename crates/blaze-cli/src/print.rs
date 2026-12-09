@@ -196,7 +196,7 @@ pub fn area_of(finding: &Print<'_>) -> Area {
 /// its bytes from that start (the finding's own `start..end`, or its token place's bytes today:
 /// [`Place::Tokens`]), `grammar` the file's outline when it is Rust, `read` the text's digest.
 #[expect(clippy::too_many_arguments, reason = "one finding's facts, each a different one")]
-fn placed_in<'f>(path: &'f str, text: &str, read: blaze_ids::ContentId, grammar: Option<&blaze_file_items::Outline<'_>>, place: u32, range: (u32, u32), message: &'f [u8], finding: &Print<'_>, frame: &'f Frame, scratch: &Frame) -> Result<Listed<'f>, CliError> {
+fn placed_in<'f>(path: &'f str, text: &str, read: blaze_ids::ContentId, grammar: Option<&blaze_zir::file_items::Outline<'_>>, place: u32, range: (u32, u32), message: &'f [u8], finding: &Print<'_>, frame: &'f Frame, scratch: &Frame) -> Result<Listed<'f>, CliError> {
     let area = area_of(finding);
     let code = code_of(area, finding.rule);
     let start = place.saturating_add(range.0).min(text.len() as u32);
@@ -362,7 +362,7 @@ fn lex_each_place() -> bool {
 struct OfEdition<'o, 'v> {
     /// The file's outline in this edition; none when it is `fix::ITEM_GRAMMAR`'s and the file
     /// has its `grammar`, which is that outline.
-    outline: Option<blaze_file_items::Outline<'o>>,
+    outline: Option<blaze_zir::file_items::Outline<'o>>,
     /// Each item's (chain, order in the outline, start), sorted: made when the file holds more
     /// than one finding, so an item's chain is hashed once a file, not once a finding. The first
     /// of a chain in the outline's order is what `work::item_by_chain` finds.
@@ -374,7 +374,7 @@ struct OfEdition<'o, 'v> {
 
 /// The start today of the item whose chain is `chain` in `outline` (`work::item_by_chain`),
 /// from the file's chain table when `many` findings ask, made once.
-fn item_start<'v>(outline: &blaze_file_items::Outline<'_>, chains: &mut Option<Vec<(u64, u32, u32), &'v Frame>>, text: &str, chain: u64, many: bool, file: &'v Frame) -> Option<u32> {
+fn item_start<'v>(outline: &blaze_zir::file_items::Outline<'_>, chains: &mut Option<Vec<(u64, u32, u32), &'v Frame>>, text: &str, chain: u64, many: bool, file: &'v Frame) -> Option<u32> {
     if !many {
         return crate::work::item_by_chain(outline, text, chain);
     }
@@ -539,7 +539,7 @@ pub enum Place {
     Chain(u64, blaze_surface::Edition),
     /// A body's finding by its tokens (lane K1, rule 71): the item found by its chain in the
     /// outline of this edition, then the place's tokens made bytes of the item's text as it is
-    /// now (blaze-file-items `place_bytes`), so a comment edit above the finding inside its
+    /// now (blaze-zir `place_bytes`), so a comment edit above the finding inside its
     /// body moves the printed line with no body entered.
     Tokens(u64, blaze_surface::Edition, parser::token_key::TokenPlace),
     /// A lint unit's finding (lints.rs): its range a range of the unit's OWN text (each child one
@@ -635,7 +635,7 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
             let erased = blaze_own::Erased::new(file);
             // The outline every id of the file is made from: one grammar for every file
             // (fix.rs `ITEM_GRAMMAR`), so an id is a function of the text alone.
-            let grammar = path.ends_with(".rs").then(|| blaze_file_items::outline(text, crate::fix::ITEM_GRAMMAR, erased.handle()));
+            let grammar = path.ends_with(".rs").then(|| blaze_zir::file_items::outline(text, crate::fix::ITEM_GRAMMAR, erased.handle()));
             // The outline a chain is looked up in is its crate's edition's, and a token place is
             // made bytes from the file's tokens in that edition: each made once for each edition
             // the file's findings name (one, but for a file two crates share), in the file's frame.
@@ -654,7 +654,7 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
                     Place::Chain(chain, edition) | Place::Tokens(chain, edition, _) => {
                         // That edition's facts of the file, made the first time a finding asks.
                         let slot = of_edition[usize::from(edition.byte())].get_or_insert_with(|| OfEdition {
-                            outline: (edition != crate::fix::ITEM_GRAMMAR || grammar.is_none()).then(|| blaze_file_items::outline(text, edition, erased.handle())),
+                            outline: (edition != crate::fix::ITEM_GRAMMAR || grammar.is_none()).then(|| blaze_zir::file_items::outline(text, edition, erased.handle())),
                             chains: None,
                             tokens: None,
                         });
@@ -700,7 +700,7 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
                     // A lint unit's own range, given its children's lengths from today's outline.
                     Place::Own(chain, edition) => {
                         let slot = of_edition[usize::from(edition.byte())].get_or_insert_with(|| OfEdition {
-                            outline: (edition != crate::fix::ITEM_GRAMMAR || grammar.is_none()).then(|| blaze_file_items::outline(text, edition, erased.handle())),
+                            outline: (edition != crate::fix::ITEM_GRAMMAR || grammar.is_none()).then(|| blaze_zir::file_items::outline(text, edition, erased.handle())),
                             chains: None,
                             tokens: None,
                         });
@@ -1179,6 +1179,16 @@ pub fn closing(
 /// The check's profile under the checkout, named from clean.rs's one list of a checkout's
 /// entries, so `blaze clean` knows it.
 pub(crate) const PROFILE: &str = crate::clean::CheckoutEntry::Profile.path();
+
+pub(crate) fn reflect_patch_stats_line(stats: blaze_proc_macro::comptime_patch::ComptimePatchStats) -> impl core::fmt::Display {
+    core::fmt::from_fn(move |f| {
+        write!(
+            f,
+            "reflect_patch_hits={} reflect_patch_elided_crates={} reflect_patch_declined={}",
+            stats.hits, stats.elided_crates, stats.declined,
+        )
+    })
+}
 
 /// The checkout's state is blaze-owned. Keep it out of the checkout's status from the first
 /// command, including commands that only leave a failed profile. This is a checkout-local rule

@@ -2,7 +2,7 @@
 //! [--no-outline] [--no-types] [--all-exprs] [--no-coercions] [--no-defaults] [--no-try]
 //! [--no-bindings] [--edition <ed>]`:
 //!
-//! LLM-first file and slice viewer combining `blaze-file-items` outlines, `front2` semantic inlay
+//! LLM-first file and slice viewer combining `blaze-zir` outlines, `front2` semantic inlay
 //! hints, and workspace-aware LSP-style inline hover documentation.
 //!
 //! All filesystem reads go strictly through `bstd::fs::Fs` / `bstd::fs::Dir` (zero `std::fs` or

@@ -673,7 +673,7 @@ impl<'n> BodySource<'n> for Tables<'_, 'n> {
     }
 
     /// WHOLE, as [`BodySource::own_file`].
-    fn with_outline(self, file: u32, alloc: Alloc<'_>, each: &mut dyn FnMut(&str, &blaze_file_items::Outline<'_>)) -> bool {
+    fn with_outline(self, file: u32, alloc: Alloc<'_>, each: &mut dyn FnMut(&str, &blaze_zir::file_items::Outline<'_>)) -> bool {
         self.whole(0, Section::Items);
         BodySource::with_outline(self.records, file, alloc, each)
     }

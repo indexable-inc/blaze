@@ -1470,6 +1470,7 @@ fn sweep_bin_shelf(cx: &Cx, blaze_dir: &Dir<ReadWrite>, home_abs: Option<&str>, 
         let retained = match crate::bin_shelf::list_retained_hashes(
             std::path::Path::new(home_str),
             crate::bin_shelf::DEFAULT_KEEP_RECENT,
+            cx.frame().arena().alloc(),
         ) {
             Ok(list) => list,
             Err(_) => {

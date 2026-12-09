@@ -189,6 +189,32 @@ fn a_false_guard_goes_on_to_the_next_alternative_of_its_arm() {
     assert_eq!(guards_answer(crate::Planted::Nothing), 212_412_212, "runs 2, value 12, runs 4, log 1221, runs 2");
 }
 
+/// Flat or-patterns may exceed the nested-combination limit, in guards and `if let`.
+#[test]
+fn seventy_flat_alternatives_reach_the_last_in_guarded_match_and_if_let() {
+    let mut w = TestWorld::new();
+    w.func(1, "main", &[], U32);
+    for if_let in [false, true] {
+        let mut b = BodyBuf::new();
+        let alts: [PatId; 70] = core::array::from_fn(|n| b.pat_int(n as u128));
+        let pat = or(&mut b, &alts);
+        let scrutinee = b.int(69, SU32);
+        let taken = b.int(42, SU32);
+        let root = if if_let {
+            let cond = b.e(Expr::Let { pat, init: scrutinee });
+            let then = b.block(&[], Some(taken));
+            let zero = b.int(0, SU32);
+            let else_ = b.block(&[], Some(zero));
+            b.e(Expr::If { cond, then, else_: Some(else_) })
+        } else {
+            let guard = b.e(Expr::Lit(Lit::Bool(true)));
+            guarded(&mut b, scrutinee, pat, guard, taken)
+        };
+        let built = build(&w, &b, root).unwrap_or_else(|e| panic!("if_let={if_let}: {e}"));
+        assert_eq!(one(&built, &[]), 42, "if_let={if_let}");
+    }
+}
+
 /// The control (rule 8): with the bug planted (a false guard leaves its arm: the walk before
 /// matches/alts.rs) the same body gives runs 1, value 0, runs 1, log 12, runs 1.
 #[test]

@@ -493,7 +493,7 @@ fn depth_limits_enforced_iteratively_without_stack_overflow() {
 #[test]
 fn benchmark_50_ci_diagnostics_at_least_40_percent_smaller_than_compact_json() {
     let a = heap();
-    let packages = ["blaze-typeck", "blaze-solve", "blaze-lower", "blaze-emit", "blaze-cli"];
+    let packages = ["blaze-typeck", "blaze-solve", "blaze-zir", "blaze-emit", "blaze-cli"];
     let files = [
         "src/infer.rs",
         "src/canonical.rs",

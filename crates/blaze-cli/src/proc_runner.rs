@@ -40,6 +40,8 @@ use blaze_own::Alloc;
 /// closure of a module identity is walked over) and the macro crates' place (the home holding the module
 /// store, the checkout, the members' folders and their `MacroFiles` rows).
 pub(crate) struct MacroSide<'s, 'p, 'r> {
+    pub reflect_patches: blaze_proc_macro::hook::ComptimePatch,
+    pub elided_macros: &'s [blaze_ids::ContentId],
     pub lock: &'s crate::fetch::Lockfile<'s>,
     pub place: crate::macros::Place<'p, 'r>,
     /// Shared lazy command-level probe/pin handle so proc-macro module lookup matches
@@ -141,7 +143,7 @@ mod with_sandbox {
     struct LazyCallers {
         slots: &'static [bstd::sync::PublishOnce<Result<CallerPkg, CallerError>>],
         list: CrateList<'static>,
-        placed: &'static [(blaze_manifest::lock::LockId, blaze_world::Place<'static>)],
+        placed: blaze_own::Vec<(blaze_manifest::lock::LockId, blaze_world::Place<'static>), blaze_own::SharedAlloc<'static>>,
         package_of: &'static [Option<blaze_manifest::lock::LockId>],
         checkout: &'static str,
         heap: &'static blaze_own::Heap,
@@ -171,7 +173,7 @@ mod with_sandbox {
                 blaze_world::Origin::Toolchain(_) => None,
             }));
             let checkout: &'static str = &*blaze_own::Box::leak_static(blaze_own::AString::from_str_in(checkout, g).into_boxed_str());
-            Ok(LazyCallers { slots: slots.leak_static(), list, placed: names.placed(), package_of: package_of.leak_static(), checkout, heap })
+            Ok(LazyCallers { slots: slots.leak_static(), list, placed: names.proc_places(heap.shared()), package_of: package_of.leak_static(), checkout, heap })
         }
 
         fn keep_err(&self, words: &str) -> CallerError {
@@ -206,7 +208,7 @@ mod with_sandbox {
             };
             let files = if CrateGraph::toolchain(&self.list, krate) {
                 sandbox_files(PackageAt::Toolchain).map_err(|e| fail(format_args!("{e}")))?
-            } else if let Some(place) = self.package_of.get(krate).copied().flatten().and_then(|pkg_id| crate::proc_callers::placed_of(self.placed, pkg_id)) {
+            } else if let Some(place) = self.package_of.get(krate).copied().flatten().and_then(|pkg_id| crate::proc_callers::placed_of(&self.placed, pkg_id)) {
                 crate::proc_callers::shown(place, self.checkout, self.heap.shared()).map_err(|e| fail(format_args!("{e}")))?
             } else if self.list.member(krate) {
                 let dir = self.list.shown_from(krate).strip_prefix("/0/").unwrap_or("").trim_end_matches('/');
@@ -341,6 +343,10 @@ mod with_sandbox {
         pub(crate) fn module_loads(&self) -> blaze_proc_macro::host::ModuleLoads {
             self.procs.module_loads()
         }
+
+        pub(crate) fn reflect_patch_stats(&self) -> blaze_proc_macro::comptime_patch::ComptimePatchStats {
+            self.procs.comptime_patch_stats()
+        }
     }
 
     /// Owned test fixture backing [`ProcRunner`] instances for unit tests with zero `Box::leak`:
@@ -410,7 +416,7 @@ mod with_sandbox {
             let callers = LazyCallers {
                 slots: &[],
                 list,
-                placed: &[],
+                placed: blaze_own::Vec::new_in(self.heap.shared()),
                 package_of: &[],
                 checkout: "",
                 heap: self.heap,
@@ -437,14 +443,11 @@ mod with_sandbox {
         let records = blaze_proc_macro::record::DirStore::expansions_under(&fs_root, expansions_str)
             .map_err(|e| MakeError::Store(blaze_proc_macro::record::home_why_str(&e.why).into()))?;
         let records: &'static blaze_proc_macro::record::DirStore = std::boxed::Box::leak(std::boxed::Box::new_in(records, Global));
-        // The comptime patch is on for every command: no environment variable turns it off
-        // (rule 75). A flag that does would be read with the command's options and handed in
-        // through `side`, the one place this runner is told its choices.
         let mut procs = ProcMacros::new(blaze_proc_macro::hook::ProcMacrosOpts {
             runtime,
             store: records,
             limits: blaze_proc_macro::host::Limits::STANDARD,
-            comptime_patch: blaze_proc_macro::hook::ComptimePatch::On,
+            comptime_patch: side.reflect_patches,
         });
         let world = names.world();
         let graph = names.graph();
@@ -459,6 +462,24 @@ mod with_sandbox {
             }
             let unit_id = unit;
             let unit = &graph.units[unit.0 as usize];
+            if side.reflect_patches == blaze_proc_macro::hook::ComptimePatch::On
+                && side.elided_macros.binary_search(&crate::macros::subject(unit)).is_ok()
+            {
+                let name = unit.name.as_str();
+                let version = unit.version.as_str();
+                let key = crate::macros::elided_crate_key(name, version);
+                if !crate_names.iter().any(|(registered, _)| *registered == key) {
+                    if !procs.add_elided_crate(key, name, version) {
+                        return Err(MakeError::Module {
+                            krate: std::format!("{name} {version}"),
+                            why: "planned reflect patch has no synthetic exports".into(),
+                        });
+                    }
+                    crate_names.push((key, blaze_own::String::from_str_in(name, side.heap.shared())));
+                }
+                keys.push((at, key));
+                continue;
+            }
             let identity = identify(side.lock.lock, &locked, &folders, graph, unit, compiler_id.as_str(), |id| Ok(side.place.member_files(id)), side.heap.alloc()).map_err(|e| MakeError::Store(e.to_string()))?;
             // No identity: the `MacroModule` task's failure names the crate; it gets no key.
             let Ok(identity) = identity else { continue };
@@ -542,6 +563,12 @@ mod without_sandbox {
         }
 
         pub(crate) fn module_loads(&self) -> blaze_proc_macro::host::ModuleLoads {
+            match self {
+                ProcRunner::Never(never, _) => match *never {},
+            }
+        }
+
+        pub(crate) fn reflect_patch_stats(&self) -> blaze_proc_macro::comptime_patch::ComptimePatchStats {
             match self {
                 ProcRunner::Never(never, _) => match *never {},
             }

@@ -307,7 +307,7 @@ fn binding_ors_consts_floats_and_strings_match_by_value() {
     let (n2, k2) = (plain(&mut b, "n"), b.pat_int(1));
     let alt2 = tuple_pat(&mut b, &[n2, k2]);
     let o = or(&mut b, &[alt1, alt2]);
-    // A use of `n` resolves to its first binding (blaze-lower machine.rs `activate`).
+    // A use of `n` resolves to its first binding (blaze-zir body/machine.rs `activate`).
     let n_e = b.local(n1);
     let w0 = b.pat(Pat::Wild);
     let nine = b.int(9, None);

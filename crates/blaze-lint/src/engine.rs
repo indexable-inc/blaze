@@ -10,6 +10,7 @@ use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
 use blaze_memchr::{memchr, memrchr};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_zir::{Edition, RangeU32, SyntaxKind, ZirView, word_kind};
 
 use crate::sequences::{
     ArgOf, BANG, BAR, BRACE, CLOSE, Cut, DOT, DOTDOT, Guard, LT, NE, NO_WORD, OPEN, OTHER,
@@ -467,6 +468,27 @@ pub(crate) fn run_with_wave1<'a>(
     out: &mut Findings<'a>,
     wave1: &mut crate::wave1::Stream<'_, '_>,
 ) -> Result<PassDone, LintError> using alloc: Alloc<'_> {
+    run(rules, unit, scratch, out, wave1, None)
+}
+
+pub(crate) fn run_with_zir<'a>(
+    rules: &RuleSet,
+    unit: &Unit<'_>,
+    scratch: &mut Scratch<'a>,
+    out: &mut Findings<'a>,
+    tokens: ZirTokens<'_>,
+) -> Result<PassDone, LintError> using alloc: Alloc<'_> {
+    run(rules, unit, scratch, out, &mut crate::wave1::Stream::disabled(), Some(tokens))
+}
+
+fn run<'a>(
+    rules: &RuleSet,
+    unit: &Unit<'_>,
+    scratch: &mut Scratch<'a>,
+    out: &mut Findings<'a>,
+    wave1: &mut crate::wave1::Stream<'_, '_>,
+    tokens: Option<ZirTokens<'_>>,
+) -> Result<PassDone, LintError> using alloc: Alloc<'_> {
     if u32::try_from(unit.text.len()).is_err() {
         return Err(LintError::TooLong { len: unit.text.len() });
     }
@@ -531,7 +553,7 @@ pub(crate) fn run_with_wave1<'a>(
         battery_reported: 0,
         battery_bound: unit.scope.battery_bound,
     };
-    pass.lex(unit.holes)?;
+    pass.lex(unit.holes, tokens)?;
     match wave1.active.waves() {
         (false, false) => pass.walk::<false, false>(false, wave1),
         (true, false) => pass.walk::<true, false>(false, wave1),
@@ -613,7 +635,7 @@ pub(crate) fn run_file_imports<'a>(
         battery_reported: 0,
         battery_bound: scope.battery_bound,
     };
-    pass.lex(&[])?;
+    pass.lex(&[], None)?;
     pass.walk::<false, false>(true, &mut crate::wave1::Stream::disabled());
     let from = count(out.list.len())?;
     pass.emit(out)?;
@@ -716,6 +738,29 @@ struct LexState {
     loop_group_depth: u32,
 }
 
+pub(crate) struct ZirTokens<'t> {
+    words: &'t [u32],
+    ranges: &'t [RangeU32],
+    edition: Edition,
+    base: u32,
+}
+
+impl<'t> ZirTokens<'t> {
+    pub(crate) fn new(view: ZirView<'t>, unit: usize, base: u32) -> Result<Self, LintError> {
+        let bad = LintError::BadZirUnit { unit };
+        let range = match unit.checked_sub(1) {
+            None => 0..view.raw_tokens.len(),
+            Some(item) => view.item_tokens.get(item).ok_or(bad)?.as_range(),
+        };
+        Ok(Self {
+            words: view.raw_tokens.get(range.clone()).ok_or(bad)?,
+            ranges: view.token_ranges.get(range).ok_or(bad)?,
+            edition: view.edition,
+            base,
+        })
+    }
+}
+
 impl LexState {
     const fn new() -> LexState {
         LexState {
@@ -744,7 +789,7 @@ impl LexState {
 impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     // ---- the lex ------------------------------------------------------------------------
 
-    fn lex(&mut self, holes: &[Span]) -> Result<(), LintError> using alloc: Alloc<'_> {
+    fn lex(&mut self, holes: &[Span], mut tokens: Option<ZirTokens<'_>>) -> Result<(), LintError> using alloc: Alloc<'_> {
         let len = self.text.len();
         let mut at = 0usize;
         let mut st = LexState::new();
@@ -758,7 +803,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             if !fits {
                 return Err(LintError::BadHole { index, hole: *hole });
             }
-            self.lex_run(at, start, &mut st);
+            self.read_run(at, start, &mut st, tokens.as_mut());
             self.toks.push(Tok::new(hole.start, hole.end, K::Hole, NO_WORD, 0));
             self.match_pos.push(NO_MATCH_POS);
             st.prev_dot = 0;
@@ -771,8 +816,75 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             st.prev_end = hole.end;
             at = end;
         }
-        self.lex_run(at, len, &mut st);
+        self.read_run(at, len, &mut st, tokens.as_mut());
         Ok(())
+    }
+
+    fn read_run(&mut self, from: usize, to: usize, st: &mut LexState, tokens: Option<&mut ZirTokens<'_>>) using alloc: Alloc<'_> {
+        match tokens {
+            Some(tokens) => self.read_zir_run(from, to, st, tokens),
+            None => self.lex_run(from, to, st),
+        }
+    }
+
+    fn read_zir_run(&mut self, from: usize, to: usize, st: &mut LexState, tokens: &mut ZirTokens<'_>) using alloc: Alloc<'_> {
+        if from >= to {
+            return;
+        }
+        let file_start = tokens.base + from as u32;
+        let file_end = tokens.base + to as u32;
+        let skipped = if tokens.ranges.first().is_some_and(|range| range.start < file_start) {
+            tokens.ranges.partition_point(|range| range.start < file_start)
+        } else {
+            0
+        };
+        let mut consumed = skipped;
+        let mut at = from;
+        for (&word, range) in tokens.words[skipped..].iter().zip(&tokens.ranges[skipped..]) {
+            if range.end > file_end {
+                break;
+            }
+            let start = range.start - tokens.base;
+            let end = range.end - tokens.base;
+            self.read_zir_trivia(at, start as usize, st);
+            let kind = word_kind(word);
+            match kind {
+                SyntaxKind::INNER_DOC_COMMENT | SyntaxKind::OUTER_DOC_COMMENT | SyntaxKind::COMMENT => {
+                    self.read_zir_trivia(start as usize, end as usize, st);
+                }
+                // These parser tokens group source that the lint lexer reads one lexeme at a time.
+                SyntaxKind::FRONTMATTER | SyntaxKind::SHEBANG => self.lex_run(start as usize, end as usize, st),
+                _ => {
+                    let text = &self.bytes[start as usize..end as usize];
+                    let k = match kind {
+                        SyntaxKind::IDENT if text.starts_with(b"r#") || text.starts_with(b"k#") => K::Raw,
+                        SyntaxKind::IDENT | SyntaxKind::UNDERSCORE => K::Ident,
+                        SyntaxKind::LIFETIME_IDENT => K::Life,
+                        SyntaxKind::INT_NUMBER => K::Int,
+                        SyntaxKind::FLOAT_NUMBER => K::Float,
+                        _ if kind.is_literal() => K::Lit,
+                        _ if kind.is_keyword(tokens.edition) => K::Ident,
+                        _ if kind.is_punct() && text.len() == 1 => K::P(text[0]),
+                        _ => K::Other,
+                    };
+                    self.push_token(k, start, end, st);
+                }
+            }
+            at = end as usize;
+            consumed += 1;
+        }
+        tokens.words = &tokens.words[consumed..];
+        tokens.ranges = &tokens.ranges[consumed..];
+        self.read_zir_trivia(at, to, st);
+    }
+
+    // Whitespace and ordinary comments aren't included in the packed parser words. Only the
+    // alloc-comments rule needs tokens from those gaps. The lexer distinguishes line comments
+    // from `//` inside a block comment, and visits only gaps containing a comment opener.
+    fn read_zir_trivia(&mut self, from: usize, to: usize, st: &mut LexState) using alloc: Alloc<'_> {
+        if self.rules.runs(Rule::Allocs) && memchr(b'/', &self.bytes[from..to]).is_some() {
+            self.lex_run(from, to, st);
+        }
     }
 
     fn lex_run(&mut self, from: usize, to: usize, st: &mut LexState) using alloc: Alloc<'_> {
@@ -836,282 +948,287 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 TokenKind::Percent => K::P(b'%'),
                 _ => K::Other,
             };
-            // The one probe per identifier: its number in the rules' word table, or none.
-            let mut trig = 0u64;
-            let word = match k {
-                K::Ident => {
-                    let at = start as usize;
-                    let len = (end - start) as usize;
-                    let w = lookup_word_in(self.bytes, at, len);
-                    if w != NO_WORD {
-                        trig = WORD_TRIGGERS[w as usize];
-                        self.saw |= trig;
-                        if (trig & SAW_VEC) != 0 {
-                            self.vec_count = self.vec_count.saturating_add(1);
-                        }
+            self.push_token(k, start, end, st);
+        }
+    }
+
+    #[inline]
+    fn push_token(&mut self, k: K, start: u32, end: u32, st: &mut LexState) using alloc: Alloc<'_> {
+        // The one probe per identifier: its number in the rules' word table, or none.
+        let mut trig = 0u64;
+        let word = match k {
+            K::Ident => {
+                let at = start as usize;
+                let len = (end - start) as usize;
+                let w = lookup_word_in(self.bytes, at, len);
+                if w != NO_WORD {
+                    trig = WORD_TRIGGERS[w as usize];
+                    self.saw |= trig;
+                    if (trig & SAW_VEC) != 0 {
+                        self.vec_count = self.vec_count.saturating_add(1);
                     }
-                    w
                 }
-                K::Int | K::Float => {
-                    if (self.saw & SAW_FMT_MAGIC) == 0 {
-                        let raw = &self.text[start as usize..end as usize];
-                        if crate::rules::fmt_idiom::is_magic_number_token(k, raw) {
-                            self.saw |= SAW_FMT_MAGIC;
-                        }
+                w
+            }
+            K::Int | K::Float => {
+                if (self.saw & SAW_FMT_MAGIC) == 0 {
+                    let raw = &self.text[start as usize..end as usize];
+                    if crate::rules::fmt_idiom::is_magic_number_token(k, raw) {
+                        self.saw |= SAW_FMT_MAGIC;
                     }
-                    NO_WORD
                 }
-                K::P(b'.') => {
-                    self.saw |= SAW_SEQ;
-                    NO_WORD
-                }
+                NO_WORD
+            }
+            K::P(b'.') => {
+                self.saw |= SAW_SEQ;
+                NO_WORD
+            }
+            K::P(b'#') => {
+                self.saw |= SAW_HASH;
+                NO_WORD
+            }
+            K::P(b'&') => {
+                self.saw |= SAW_AMP;
+                NO_WORD
+            }
+            K::Lit => {
+                self.saw |= SAW_LIT;
+                NO_WORD
+            }
+            _ => NO_WORD,
+        };
+
+        // Compute O(1) context flags (`TF_*`) packed directly into `Tok::wf`.
+        let mut flags = 0u16;
+        if st.prev_dot == 1 && k != K::P(b'.') {
+            flags |= TF_AFTER_DOT;
+        }
+        if st.prev_colon == 2 && k != K::P(b':') {
+            flags |= TF_AFTER_COLONS;
+        }
+        if st.prev_decl_intro {
+            flags |= TF_DECL_NAME;
+        }
+        if st.prev_let && word == W_MUT {
+            self.saw_let_mut = true;
+        }
+
+        // Track attribute bracket nesting `#[...]` / `#![...]`.
+        let in_attr = if st.attr_bracket_depth > 0 {
+            flags |= TF_IN_ATTR;
+            if k == K::P(b'[') {
+                st.attr_bracket_depth += 1;
+            } else if k == K::P(b']') {
+                st.attr_bracket_depth -= 1;
+            } else if word == W_ALLOW || word == W_EXPECT {
+                self.saw_allow_attr = true;
+            }
+            true
+        } else {
+            match k {
                 K::P(b'#') => {
-                    self.saw |= SAW_HASH;
-                    NO_WORD
+                    st.attr_pending = 1;
+                    false
                 }
-                K::P(b'&') => {
-                    self.saw |= SAW_AMP;
-                    NO_WORD
+                K::P(b'!') if st.attr_pending == 1 => {
+                    st.attr_pending = 2;
+                    false
                 }
-                K::Lit => {
-                    self.saw |= SAW_LIT;
-                    NO_WORD
+                K::P(b'[') if st.attr_pending != 0 => {
+                    st.attr_pending = 0;
+                    st.attr_bracket_depth = 1;
+                    flags |= TF_IN_ATTR;
+                    true
                 }
-                _ => NO_WORD,
-            };
+                _ => {
+                    st.attr_pending = 0;
+                    false
+                }
+            }
+        };
 
-            // Compute O(1) context flags (`TF_*`) packed directly into `Tok::wf`.
-            let mut flags = 0u16;
-            if st.prev_dot == 1 && k != K::P(b'.') {
-                flags |= TF_AFTER_DOT;
+        // Resolve 1-token lookahead for `fn name` vs `fn(...)` and `for<'a>` / `for const`.
+        if !in_attr {
+            if st.after_fn {
+                st.after_fn = false;
+                if matches!(k, K::Ident | K::Raw) {
+                    st.pending_item = true;
+                    st.item_group_depth = 0;
+                }
             }
-            if st.prev_colon == 2 && k != K::P(b':') {
-                flags |= TF_AFTER_COLONS;
+            if st.after_for {
+                st.after_for = false;
+                if k != K::P(b'<') && word != W_CONST {
+                    st.pending_loop_brace = true;
+                    st.in_while_cond = false;
+                    st.loop_group_depth = 0;
+                }
             }
-            if st.prev_decl_intro {
-                flags |= TF_DECL_NAME;
-            }
-            if st.prev_let && word == W_MUT {
-                self.saw_let_mut = true;
+            if st.after_loop {
+                st.after_loop = false;
+                if k == K::P(b'{') {
+                    st.pending_loop_brace = true;
+                    st.in_while_cond = false;
+                    st.loop_group_depth = 0;
+                }
             }
 
-            // Track attribute bracket nesting `#[...]` / `#![...]`.
-            let in_attr = if st.attr_bracket_depth > 0 {
-                flags |= TF_IN_ATTR;
-                if k == K::P(b'[') {
-                    st.attr_bracket_depth += 1;
-                } else if k == K::P(b']') {
-                    st.attr_bracket_depth -= 1;
-                } else if word == W_ALLOW || word == W_EXPECT {
-                    self.saw_allow_attr = true;
-                }
-                true
-            } else {
-                match k {
-                    K::P(b'#') => {
-                        st.attr_pending = 1;
-                        false
-                    }
-                    K::P(b'!') if st.attr_pending == 1 => {
-                        st.attr_pending = 2;
-                        false
-                    }
-                    K::P(b'[') if st.attr_pending != 0 => {
-                        st.attr_pending = 0;
-                        st.attr_bracket_depth = 1;
-                        flags |= TF_IN_ATTR;
-                        true
-                    }
-                    _ => {
-                        st.attr_pending = 0;
-                        false
-                    }
-                }
-            };
+            if st.in_impl_header && st.impl_group_depth == 0 {
+                flags |= TF_IN_IMPL_HDR;
+            }
 
-            // Resolve 1-token lookahead for `fn name` vs `fn(...)` and `for<'a>` / `for const`.
-            if !in_attr {
-                if st.after_fn {
-                    st.after_fn = false;
-                    if matches!(k, K::Ident | K::Raw) {
-                        st.pending_item = true;
-                        st.item_group_depth = 0;
+            match k {
+                K::P(b'(' | b'[') => {
+                    if st.pending_item {
+                        st.item_group_depth = st.item_group_depth.saturating_add(1);
+                    }
+                    if st.in_impl_header {
+                        st.impl_group_depth = st.impl_group_depth.saturating_add(1);
+                    }
+                    if st.pending_loop_brace {
+                        st.loop_group_depth = st.loop_group_depth.saturating_add(1);
                     }
                 }
-                if st.after_for {
-                    st.after_for = false;
-                    if k != K::P(b'<') && word != W_CONST {
-                        st.pending_loop_brace = true;
+                K::P(b')' | b']') => {
+                    if st.pending_item {
+                        st.item_group_depth = st.item_group_depth.saturating_sub(1);
+                    }
+                    if st.in_impl_header {
+                        st.impl_group_depth = st.impl_group_depth.saturating_sub(1);
+                    }
+                    if st.pending_loop_brace {
+                        st.loop_group_depth = st.loop_group_depth.saturating_sub(1);
+                    }
+                }
+                K::P(b';') => {
+                    if st.pending_item && st.item_group_depth == 0 {
+                        st.pending_item = false;
+                    }
+                    if st.in_impl_header && st.impl_group_depth == 0 {
+                        st.in_impl_header = false;
+                    }
+                    if st.pending_loop_brace && st.loop_group_depth == 0 {
+                        st.pending_loop_brace = false;
                         st.in_while_cond = false;
-                        st.loop_group_depth = 0;
                     }
                 }
-                if st.after_loop {
-                    st.after_loop = false;
-                    if k == K::P(b'{') {
-                        st.pending_loop_brace = true;
+                K::P(b'{') => {
+                    let blk = if st.pending_item && st.item_group_depth == 0 {
+                        let saved = st.loop_depth;
+                        st.loop_depth = 0;
+                        st.pending_item = false;
+                        st.in_impl_header = false;
+                        st.pending_loop_brace = false;
                         st.in_while_cond = false;
-                        st.loop_group_depth = 0;
-                    }
-                }
-
-                if st.in_impl_header && st.impl_group_depth == 0 {
-                    flags |= TF_IN_IMPL_HDR;
-                }
-
-                match k {
-                    K::P(b'(' | b'[') => {
-                        if st.pending_item {
-                            st.item_group_depth = st.item_group_depth.saturating_add(1);
-                        }
-                        if st.in_impl_header {
-                            st.impl_group_depth = st.impl_group_depth.saturating_add(1);
-                        }
-                        if st.pending_loop_brace {
-                            st.loop_group_depth = st.loop_group_depth.saturating_add(1);
-                        }
-                    }
-                    K::P(b')' | b']') => {
-                        if st.pending_item {
-                            st.item_group_depth = st.item_group_depth.saturating_sub(1);
-                        }
-                        if st.in_impl_header {
-                            st.impl_group_depth = st.impl_group_depth.saturating_sub(1);
-                        }
-                        if st.pending_loop_brace {
-                            st.loop_group_depth = st.loop_group_depth.saturating_sub(1);
-                        }
-                    }
-                    K::P(b';') => {
-                        if st.pending_item && st.item_group_depth == 0 {
-                            st.pending_item = false;
-                        }
+                        LexBlock::ItemBoundary(saved)
+                    } else if st.pending_loop_brace && st.loop_group_depth == 0 {
+                        st.pending_loop_brace = false;
+                        st.in_while_cond = false;
+                        st.loop_depth = st.loop_depth.saturating_add(1);
+                        LexBlock::LoopBody
+                    } else {
                         if st.in_impl_header && st.impl_group_depth == 0 {
                             st.in_impl_header = false;
                         }
-                        if st.pending_loop_brace && st.loop_group_depth == 0 {
-                            st.pending_loop_brace = false;
-                            st.in_while_cond = false;
-                        }
-                    }
-                    K::P(b'{') => {
-                        let blk = if st.pending_item && st.item_group_depth == 0 {
-                            let saved = st.loop_depth;
-                            st.loop_depth = 0;
-                            st.pending_item = false;
-                            st.in_impl_header = false;
-                            st.pending_loop_brace = false;
-                            st.in_while_cond = false;
-                            LexBlock::ItemBoundary(saved)
-                        } else if st.pending_loop_brace && st.loop_group_depth == 0 {
-                            st.pending_loop_brace = false;
-                            st.in_while_cond = false;
-                            st.loop_depth = st.loop_depth.saturating_add(1);
-                            LexBlock::LoopBody
-                        } else {
-                            if st.in_impl_header && st.impl_group_depth == 0 {
-                                st.in_impl_header = false;
-                            }
-                            LexBlock::Normal
-                        };
-                        self.lex_blocks.push(blk);
-                    }
-                    K::P(b'}') => {
-                        if let Some(blk) = self.lex_blocks.pop() {
-                            match blk {
-                                LexBlock::LoopBody => {
-                                    st.loop_depth = st.loop_depth.saturating_sub(1);
-                                }
-                                LexBlock::ItemBoundary(saved) => {
-                                    st.loop_depth = saved;
-                                }
-                                LexBlock::Normal => {}
-                            }
-                        }
-                    }
-                    K::Ident if (flags & TF_AFTER_DOT) == 0 => match word {
-                        W_FN => {
-                            st.after_fn = true;
-                        }
-                        W_IMPL => {
-                            st.pending_item = true;
-                            st.item_group_depth = 0;
-                            st.in_impl_header = true;
-                            st.impl_group_depth = 0;
-                        }
-                        W_TRAIT | W_MOD => {
-                            st.pending_item = true;
-                            st.item_group_depth = 0;
-                        }
-                        W_FOR => {
-                            if st.in_impl_header && st.impl_group_depth == 0 {
-                                st.in_impl_header = false;
-                            } else {
-                                st.after_for = true;
-                            }
-                        }
-                        W_WHILE => {
-                            st.pending_loop_brace = true;
-                            st.in_while_cond = true;
-                            st.loop_group_depth = 0;
-                        }
-                        W_LOOP => {
-                            st.after_loop = true;
-                        }
-                        _ => {}
-                    },
-                    _ => {}
-                }
-
-                if st.loop_depth > 0 || st.in_while_cond {
-                    flags |= TF_IN_LOOP;
-                    if trig != 0 {
-                        self.saw_in_loop |= trig;
-                    }
-                }
-            }
-
-            // Record O(1) delimiter match positions (`(` `[` `{` <-> `)` `]` `}`).
-            let tok_idx = self.toks.len();
-            self.toks.push(Tok::new(start, end, k, word, flags));
-            self.match_pos.push(NO_MATCH_POS);
-            match k {
-                K::P(b'(' | b'[' | b'{') => {
-                    self.delim_stack.push(tok_idx as u32);
-                }
-                K::P(close_ch @ (b')' | b']' | b'}')) => {
-                    let want_open = match close_ch {
-                        b')' => b'(',
-                        b']' => b'[',
-                        _ => b'{',
+                        LexBlock::Normal
                     };
-                    if let Some(&open) = self.delim_stack.last()
-                        && self.toks[open as usize].k == K::P(want_open)
-                    {
-                        self.delim_stack.pop();
-                        self.match_pos[open as usize] = tok_idx as u32;
-                        self.match_pos[tok_idx] = open;
+                    self.lex_blocks.push(blk);
+                }
+                K::P(b'}') => {
+                    if let Some(blk) = self.lex_blocks.pop() {
+                        match blk {
+                            LexBlock::LoopBody => {
+                                st.loop_depth = st.loop_depth.saturating_sub(1);
+                            }
+                            LexBlock::ItemBoundary(saved) => {
+                                st.loop_depth = saved;
+                            }
+                            LexBlock::Normal => {}
+                        }
                     }
                 }
+                K::Ident if (flags & TF_AFTER_DOT) == 0 => match word {
+                    W_FN => {
+                        st.after_fn = true;
+                    }
+                    W_IMPL => {
+                        st.pending_item = true;
+                        st.item_group_depth = 0;
+                        st.in_impl_header = true;
+                        st.impl_group_depth = 0;
+                    }
+                    W_TRAIT | W_MOD => {
+                        st.pending_item = true;
+                        st.item_group_depth = 0;
+                    }
+                    W_FOR => {
+                        if st.in_impl_header && st.impl_group_depth == 0 {
+                            st.in_impl_header = false;
+                        } else {
+                            st.after_for = true;
+                        }
+                    }
+                    W_WHILE => {
+                        st.pending_loop_brace = true;
+                        st.in_while_cond = true;
+                        st.loop_group_depth = 0;
+                    }
+                    W_LOOP => {
+                        st.after_loop = true;
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
 
-            // Update 1-token lookbehind state for the next token.
-            st.prev_dot = if k == K::P(b'.') {
-                if st.prev_dot >= 1 && st.prev_end == start { 2 } else { 1 }
-            } else {
-                0
-            };
-            st.prev_colon = if k == K::P(b':') {
-                if st.prev_colon == 1 && st.prev_end == start { 2 } else { 1 }
-            } else {
-                0
-            };
-            st.prev_decl_intro =
-                word != NO_WORD && (WORD_CLASS[word as usize] & WC_DECL_INTRO) != 0;
-            st.prev_let = word == W_LET;
-            st.prev_end = end;
+            if st.loop_depth > 0 || st.in_while_cond {
+                flags |= TF_IN_LOOP;
+                if trig != 0 {
+                    self.saw_in_loop |= trig;
+                }
+            }
         }
+
+        // Record O(1) delimiter match positions (`(` `[` `{` <-> `)` `]` `}`).
+        let tok_idx = self.toks.len();
+        self.toks.push(Tok::new(start, end, k, word, flags));
+        self.match_pos.push(NO_MATCH_POS);
+        match k {
+            K::P(b'(' | b'[' | b'{') => {
+                self.delim_stack.push(tok_idx as u32);
+            }
+            K::P(close_ch @ (b')' | b']' | b'}')) => {
+                let want_open = match close_ch {
+                    b')' => b'(',
+                    b']' => b'[',
+                    _ => b'{',
+                };
+                if let Some(&open) = self.delim_stack.last()
+                    && self.toks[open as usize].k == K::P(want_open)
+                {
+                    self.delim_stack.pop();
+                    self.match_pos[open as usize] = tok_idx as u32;
+                    self.match_pos[tok_idx] = open;
+                }
+            }
+            _ => {}
+        }
+
+        // Update 1-token lookbehind state for the next token.
+        st.prev_dot = if k == K::P(b'.') {
+            if st.prev_dot >= 1 && st.prev_end == start { 2 } else { 1 }
+        } else {
+            0
+        };
+        st.prev_colon = if k == K::P(b':') {
+            if st.prev_colon == 1 && st.prev_end == start { 2 } else { 1 }
+        } else {
+            0
+        };
+        st.prev_decl_intro =
+            word != NO_WORD && (WORD_CLASS[word as usize] & WC_DECL_INTRO) != 0;
+        st.prev_let = word == W_LET;
+        st.prev_end = end;
     }
 
     /// Runs `alloc_comment` on each `//` line comment inside a gap already verified by

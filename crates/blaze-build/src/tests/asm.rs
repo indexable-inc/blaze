@@ -10,10 +10,10 @@
 //! prints the one output's constraint as `=&r` (P11, an `out` is early-clobber).
 //!
 //! A wrong fix fails here: a walk that keeps the placeholder as text, drops the output
-//! (no result type, no store to `t`), types the result other than `i64`, or loses the options.
+//! (the return does not use it), types the result other than `i64`, or loses the options.
 //!
 //! `quanta_cntvct` prints
-//! `asm "mrs {0}, cntvct_el0": one out(reg) output of i64, options [nomem nostack], stored to t`.
+//! `asm "mrs {0}, cntvct_el0": one out(reg) output of i64, options [nomem nostack], returned via t`.
 
 use blaze_code::record::Symbol;
 use blaze_emit::{Isa, Named, Names, Os, Outside, emit_record};
@@ -98,18 +98,17 @@ fn quanta_cntvct() {
     assert!(asm_operands.values().is_empty(), "no inputs:\n{text}");
     let block = "asm a0 = options [nomem nostack] clobbers \"\" pieces [\"mrs \", {0}, \", cntvct_el0\"] operands [out class \"reg\" 0]";
     assert!(text.contains(block), "the block is not `{block}`:\n{text}");
-    // The output is written to `t`: after the `asm`, a store of its result through the
-    // address of the slot the tail `t` is loaded from. `store` is value, pointer, offset;
-    // `load` is pointer, offset; `slot_addr` holds its slot.
-    let slot_of = |ptr: Value| (view.op(ptr.index()) == Op::SlotAddr).then(|| view.operands(ptr.index()).slot());
-    let tail = (asms[0] + 1..view.ops.len()).rev().find(|&i| view.op(i) == Op::Load).unwrap_or_else(|| panic!("no load of `t` after the `asm`:\n{text}"));
-    let t_slot = slot_of(view.operands(tail).value()).unwrap_or_else(|| panic!("the tail `t` is not loaded from a slot:\n{text}"));
-    let stored = (asms[0] + 1..tail).any(|i| {
-        let mut o = view.operands(i);
-        view.op(i) == Op::Store && o.value() == Value(asms[0] as u32) && slot_of(o.value()) == Some(t_slot)
-    });
-    assert!(stored, "the output is not stored to `t`:\n{text}");
-    println!("asm \"mrs {{0}}, cntvct_el0\": one out(reg) output of i64, options [nomem nostack], stored to t");
+    // The jump carries the new SSA value of `t`, and the return reads that parameter.
+    let jump = asms[0] + 1;
+    assert_eq!(view.op(jump), Op::Jump, "{text}");
+    let target = view.operands(jump).target();
+    let output = Value(asms[0] as u32);
+    let argument = target.args.iter().position(|arg| arg == output)
+        .unwrap_or_else(|| panic!("the jump does not carry the asm result:\n{text}"));
+    let param = view.params(target.block).nth(argument).expect("one parameter per jump argument");
+    let ret = view.terminator(target.block);
+    assert_eq!(view.op(ret), Op::Return, "{text}");
+    assert!(view.operands(ret).values().iter().eq([Value(param as u32)]), "{text}");
 }
 
 /// x86-64's `asm!` builds as AArch64's does (the walk keeps register and class names as
@@ -223,6 +222,7 @@ fn naked_asm_with_params_and_sym_checks_builds_and_emits_bare_code() {
         .unwrap_or_else(|e| panic!("naked_asm! with params & sym failed: {e}"));
     let view = built.func.view();
     let text = blaze_lir::print(view);
+    assert_ne!(view.head.attrs & blaze_lir::func::FnAttrs::NAKED, 0, "{text}");
     assert!(
         !(0..view.ops.len()).any(|i| matches!(view.op(i), Op::SlotAddr | Op::Store)),
         "naked fn must not emit parameter slot_addr/store:\n{text}"

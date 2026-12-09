@@ -25,7 +25,7 @@
 //! could be resolved as either a type or const argument, it is always resolved as a type").
 
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::{View, form as lf};
+use blaze_zir::body::{ZirBodyView, form as lf};
 use blaze_surface::Range;
 use blaze_typeck::{List, Name, PNode, PTy, PortableTys};
 
@@ -47,7 +47,7 @@ impl<'b, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> {
     /// argument, or a one-name argument naming a const parameter in scope, made as a constant
     /// of the type the associated type declares for that position ([`Builder::gat_const_want`]).
     #[expect(clippy::too_many_arguments, reason = "the bound's trait reference, where it is written, and the out list")]
-    pub(super) fn gat_bounds(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, seg: &lf::Segment, key: LibKey, args: List, r: Range, shown: &str, out: &mut dyn FnMut(lf::Bound, PTy)) -> Result<(), Why> {
+    pub(super) fn gat_bounds(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, seg: &lf::Segment, key: LibKey, args: List, r: Range, shown: &str, out: &mut dyn FnMut(lf::Bound, PTy)) -> Result<(), Why> {
         if seg.return_notation || seg.parenthesized || !seg.has_args {
             return Ok(());
         }

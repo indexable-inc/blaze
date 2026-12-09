@@ -467,17 +467,20 @@ impl<'a, S: Schedule> Pool<'a> for Workers<'_, S> {
         scope.narrow_workers(self.workers, Class::Foreground);
         let mut runs = Vec::new_in(frame);
         let active_source_tree = crate::source_tree::active_source_tree();
+        let shared_inputs = crate::multi_target::active();
         for (buffer, log) in buffers.iter_mut().zip(self.logs.iter_mut()).take(claimers) {
             let clock = self.clock.clone();
             let board = self.board;
             let claims = &claims;
             let worker_tree = active_source_tree.clone();
+            let worker_inputs = shared_inputs.clone();
             // PHASE-MEM-DEBT(Outlines): a claimer's tasks share its frame, not reset per task (a
             // frame resets by `&mut`, and `cx.frame()` is shared): the Outlines work writes
             // nothing to it today (engine_tasks.rs `Tasks::work` publishes into the buffer's
             // allocator), so it holds nothing; a task that scratches must get its own frame.
             runs.push(scope.may_overlap("engine run", TASK_FRAME, move |cx: &Cx| {
                 let _tree_guard = crate::source_tree::ActiveSourceTreeGuard::enter(worker_tree);
+                let _input_guard = crate::multi_target::Binding::enter(worker_inputs);
                 'claims: while let Some((chunk, range)) = claims.claim() {
                     let (done, made, owed) = (buffer.done.len(), buffer.made.len(), buffer.owed.len());
                     let mut ran = 0;

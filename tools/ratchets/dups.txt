@@ -13,11 +13,6 @@ blaze-ask	4
 blaze-audit	4
 blaze-base-tools	4
 blaze-blake3	7
-blaze-body	21
-blaze-body-build	16
-blaze-body-eval	9
-blaze-body-flow	4
-blaze-body-lower	21
 blaze-borrow	9
 blaze-bstd-convert	10
 blaze-build	60
@@ -38,7 +33,6 @@ blaze-causal	9
 blaze-cbor	4
 blaze-cert	75
 blaze-check	37
-blaze-cir	30
 blaze-cli	334
 blaze-cli-spec	9
 blaze-code	16
@@ -65,10 +59,8 @@ blaze-env	26
 blaze-expand	41
 blaze-export	44
 blaze-fetch	74
-blaze-file-items	23
 blaze-fixed	1
 blaze-flow	29
-blaze-flow-lower	28
 blaze-fmt	56
 blaze-formal	3
 blaze-format	18
@@ -81,7 +73,6 @@ blaze-h1	1
 blaze-h2	3
 blaze-hash	92
 blaze-hex	2
-blaze-hlir	35
 blaze-html	1
 blaze-http	24
 blaze-hw-probe	2
@@ -102,7 +93,6 @@ blaze-lex	7
 blaze-lint	51
 blaze-lint-defs	6
 blaze-lir	354
-blaze-lower	37
 blaze-machine	3
 blaze-manifest	13
 blaze-math	6

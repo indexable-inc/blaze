@@ -1,11 +1,11 @@
 //! The move and borrow check of one body, PRINTED: the flow `blaze check` lowers it to
 //! (blaze-flow `Flow::print`: every statement with the `subset`s added at it, `from: into`),
 //! then the check's findings, one per line. The same path as [`super::borrows`]'s
-//! `check_borrows` (the type check's `Checked` record, [`gather_facts`], blaze-flow-lower
+//! `check_borrows` (the type check's `Checked` record, [`gather_facts`], blaze-borrow
 //! `lower`, blaze-flow `check`), for diagnosing a finding from the flow before changing
 //! anything (flow.md, "For a successor"; piece BR4). Not used by the command.
 
-use blaze_flow_lower::lower;
+use blaze_borrow::lower::lower;
 use blaze_own::Alloc;
 use core::fmt::Write;
 
@@ -23,7 +23,7 @@ pub enum NotPrinted {
     /// The body's type table could not be viewed.
     TypeTable,
     /// The lowering refused a form, by name.
-    Lower(blaze_flow_lower::Refusal),
+    Lower(blaze_borrow::lower::Refusal),
     /// The checker passed its bound.
     Bound(blaze_flow::Bound<blaze_typeck::ItemKey>),
     /// The writer `out` failed.

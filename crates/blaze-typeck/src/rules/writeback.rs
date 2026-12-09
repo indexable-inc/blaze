@@ -1148,7 +1148,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut promoted: Vec<ExprId, Alloc<'a>> = Vec::with_capacity_in(self.promoted.len(), alloc);
         promoted.extend_from_slice(&self.promoted);
         // The future each `.await` holds while suspended (rules/async_fmt.rs `expr_await`):
-        // what the flow lowering's `.await` holds across its suspension (blaze-flow-lower
+        // what the flow lowering's `.await` holds across its suspension (borrow lowering
         // coroutine.rs). A future not wholly known adds no finding here (the body's own
         // diagnostics say why) and no row: the lowering refuses that `.await` by name.
         let mut awaited: Vec<(ExprId, PTy), Alloc<'a>> = Vec::with_capacity_in(self.awaited.len(), alloc);

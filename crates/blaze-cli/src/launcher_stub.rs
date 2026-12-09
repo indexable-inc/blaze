@@ -7,7 +7,9 @@
 
 use core::fmt::{self, Write as _};
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::{AString, AVec, Alloc, String};
+#[cfg(test)]
+use blaze_own::Vec;
 
 /// Stub configuration slot constants shared with `blaze-launcher` (owned by `blaze_launch`).
 pub(crate) use blaze_launch::{
@@ -37,55 +39,11 @@ impl fmt::Display for ReadFileError {
     }
 }
 
-/// Reads an entire file at `path` via safe `blaze_sys::posix::io` calls (`openat` + `read`),
-/// retrying only `EINTR` (shared by `test_bins.rs` and `engine_export.rs`, Rule 30).
-#[cfg(unix)]
+/// Reads an entire file at `path` via [`crate::source_io::read_host_file_bytes`] (single
+/// read-only `SealedRoMap` over `blaze_sys::bulk_io` across Linux, macOS, and Windows; shared
+/// by `test_bins.rs`, `build/jit.rs`, and `build/bundle.rs`, Rule 30).
 pub(crate) fn read_file_bytes<'a>(path: &str, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ReadFileError> {
-    use blaze_sys::Errno;
-    use blaze_sys::posix::io::{CWD, OpenFlags, openat, read};
-
-    let bytes = path.as_bytes();
-    let mut buf = [0u8; 4096];
-    if bytes.len() >= buf.len() || bytes.contains(&0) {
-        return Err(ReadFileError::InvalidPath);
-    }
-    if let Some(dst) = buf.get_mut(..bytes.len()) {
-        dst.copy_from_slice(bytes);
-    }
-    let Some(with_nul) = buf.get(..=bytes.len()) else {
-        return Err(ReadFileError::InvalidPath);
-    };
-    let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(with_nul) else {
-        return Err(ReadFileError::InvalidPath);
-    };
-    let fd = openat(CWD, blaze_sys::Path::new(cstr), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0)
-        .map_err(ReadFileError::Os)?;
-    let mut out = Vec::new_in(alloc);
-    let mut chunk = [0u8; 64 * 1024];
-    loop {
-        match read(fd.fd(), &mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if let Some(slice) = chunk.get(..n) {
-                    out.extend_from_slice(slice);
-                }
-            }
-            Err(Errno::Intr) => continue,
-            Err(errno) => return Err(ReadFileError::Os(errno)),
-        }
-    }
-    Ok(out)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn read_file_bytes<'a>(path: &str, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ReadFileError> {
-    if path.is_empty() || path.as_bytes().contains(&0) {
-        return Err(ReadFileError::InvalidPath);
-    }
-    let data = std::fs::read(path).map_err(|_| ReadFileError::Os(blaze_sys::Errno::Io))?;
-    let mut out = Vec::with_capacity_in(data.len(), alloc);
-    out.extend_from_slice(&data);
-    Ok(out)
+    crate::source_io::read_host_file_bytes(path, alloc)
 }
 
 /// Locates the unique unpatched `EMBEDDED_STUB_SLOT` inside `blaze-launcher`'s binary bytes.
@@ -997,7 +955,28 @@ pub(crate) fn clone_and_patch_launcher(
             with_cstr_path(tmp.as_str(), |to| blaze_sys::posix::proc::clone_file(from, to))
         });
         match res {
-            Ok(Ok(Ok(()))) => true,
+            Ok(Ok(Ok(()))) => {
+                // `clonefile` preserves read-only `0o555` mode from promoted `blaze self`
+                // generation binaries; make the staged clone writable before `O_RDWR`.
+                match with_cstr_path(tmp.as_str(), |p| openat(CWD, p, OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0)) {
+                    Ok(Ok(ro)) => {
+                        if let Err(errno) = change_mode(ro.fd(), 0o755) {
+                            drop(ro);
+                            cleanup(tmp.as_str());
+                            return Err(ClonePatchError::Chmod(errno));
+                        }
+                    }
+                    Ok(Err(errno)) => {
+                        cleanup(tmp.as_str());
+                        return Err(ClonePatchError::Open(errno));
+                    }
+                    Err(_) => {
+                        cleanup(tmp.as_str());
+                        return Err(ClonePatchError::InvalidPath);
+                    }
+                }
+                true
+            }
             Ok(Ok(Err(Errno::XDev | Errno::NotSup | Errno::OpNotSupp))) => {
                 copy_file_streaming(launcher_path, tmp.as_str())?;
                 false
@@ -1133,7 +1112,7 @@ impl JitScopeKind {
 }
 
 /// Current schema version of `mode=jit-exec` manifests embedded in default `blaze build` binaries.
-pub(crate) const JIT_MANIFEST_VERSION: u32 = 1;
+pub(crate) const JIT_MANIFEST_VERSION: u32 = 2;
 
 /// Sans-IO self-describing boot manifest embedded inside `blaze-launcher`'s `EMBEDDED_STUB_SLOT`
 /// for default JIT-on-call `blaze build` executables.
@@ -1154,6 +1133,7 @@ pub(crate) struct JitBuildManifest<'a> {
     pub root: AString<'a>,
     pub edition: AString<'a>,
     pub scope_kind: JitScopeKind,
+    pub reflect_patches: blaze_proc_macro::hook::ComptimePatch,
     pub toolchain: [u8; 32],
     pub pgo_key: [u8; 32],
     /// Digest of the template `blaze-launcher` binary so no-op rebuild detection invalidates if
@@ -1180,6 +1160,7 @@ pub(crate) enum FieldWhy {
     NotUtf8,
     /// `scope_kind` is neither `whole` nor `bin`.
     NotAScope,
+    NotAPatchMode,
 }
 
 impl fmt::Display for FieldWhy {
@@ -1188,6 +1169,7 @@ impl fmt::Display for FieldWhy {
             FieldWhy::Hex(why) => why.fmt(f),
             FieldWhy::NotUtf8 => f.write_str("hex-decoded bytes are not valid UTF-8"),
             FieldWhy::NotAScope => f.write_str("expected `whole` or `bin`"),
+            FieldWhy::NotAPatchMode => f.write_str("expected `on` or `off`"),
         }
     }
 }
@@ -1263,6 +1245,11 @@ impl<'a> JitBuildManifest<'a> {
         blaze_hex::encode_append(self.edition.as_bytes(), out);
         out.push('\n');
         let _ = writeln!(out, "scope_kind={}", self.scope_kind.as_str());
+        let patch_mode = match self.reflect_patches {
+            blaze_proc_macro::hook::ComptimePatch::On => "on",
+            blaze_proc_macro::hook::ComptimePatch::Off => "off",
+        };
+        let _ = writeln!(out, "reflect_patches={patch_mode}");
         out.push_str("toolchain=");
         blaze_hex::encode_append(&self.toolchain, out);
         out.push('\n');
@@ -1322,6 +1309,11 @@ impl<'a> JitBuildManifest<'a> {
             why: FieldWhy::NotAScope,
         })?;
         let toolchain = dec_32("toolchain")?;
+        let reflect_patches = match req("reflect_patches")? {
+            "on" => blaze_proc_macro::hook::ComptimePatch::On,
+            "off" => blaze_proc_macro::hook::ComptimePatch::Off,
+            _ => return Err(JitManifestError::InvalidField { field: "reflect_patches", why: FieldWhy::NotAPatchMode }),
+        };
         let pgo_key = dec_32("pgo_key")?;
         let launcher_digest = dec_32("launcher_digest")?;
 
@@ -1338,6 +1330,7 @@ impl<'a> JitBuildManifest<'a> {
             root,
             edition,
             scope_kind,
+            reflect_patches,
             toolchain,
             pgo_key,
             launcher_digest,
@@ -1401,6 +1394,7 @@ mod tests {
             root: String::from_str_in("src/main.rs", alloc),
             edition: String::from_str_in("2024", alloc),
             scope_kind: JitScopeKind::Bin,
+            reflect_patches: blaze_proc_macro::hook::ComptimePatch::Off,
             toolchain: [0x22; 32],
             pgo_key: [0x33; 32],
             launcher_digest: [0x44; 32],
@@ -1430,10 +1424,15 @@ mod tests {
         assert_eq!(read_patched_slot(fake.as_slice()), Some(encoded.as_bytes()));
 
         // Refusal checks (Rule 3).
-        let bad_ver = encoded.as_str().replace("version=1", "version=99");
+        let bad_ver = encoded.as_str().replace(&format!("version={JIT_MANIFEST_VERSION}"), "version=99");
         assert_eq!(JitBuildManifest::decode(bad_ver.as_bytes(), alloc), Err(JitManifestError::BadVersion));
         let bad_mode = encoded.as_str().replace("mode=jit-exec", "mode=run");
         assert_eq!(JitBuildManifest::decode(bad_mode.as_bytes(), alloc), Err(JitManifestError::BadMode));
+        let bad_patch_mode = encoded.as_str().replace("reflect_patches=off", "reflect_patches=invalid");
+        assert_eq!(
+            JitBuildManifest::decode(bad_patch_mode.as_bytes(), alloc),
+            Err(JitManifestError::InvalidField { field: "reflect_patches", why: FieldWhy::NotAPatchMode })
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! per await point, where each variant stores the data needed to resume from its corresponding
 //! point" ("Async blocks"): its auto traits are its interior's, its captures and every value held
 //! across an `.await` (blaze-solve structural.rs: `Coroutine(_, [output, interior])` asks the
-//! interior). Which values are held across an `.await` is the flow's answer (blaze-flow-lower
+//! interior). Which values are held across an `.await` is the flow's answer (borrow lowering
 //! `interior`, P2), and the flow runs after the check, on the check's record.
 //!
 //! The record keeps the candidate types for flow. A saved reference may need `T: Sync`
@@ -125,7 +125,7 @@ pub fn check_deferring<'a, W: World, C: TypeCtx>(
 }
 
 /// Decides each stalled goal of `checked` on the exact interiors: `exact` holds, per async
-/// block of the body lowered as its own flow, its exact interior (blaze-flow-lower
+/// block of the body lowered as its own flow, its exact interior (borrow lowering
 /// `interior`), both of `types`, a table holding `checked.types` as its prefix (the table
 /// `interior` extended). Returns the findings of the goals that fail there, in row order: each
 /// row's own E0277. A goal that holds adds nothing.

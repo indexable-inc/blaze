@@ -3,7 +3,7 @@
 //! (rule 23: the provider turned off, the effect gone). Edition 2024: Rust's std, so `Box` is
 //! the `owned_box` lang item with `Box::from_raw`.
 //!
-//! - ASYNC BLOCK REQUIREMENTS (blaze-flow-lower coroutine.rs `LoweredAsync::externals`,
+//! - ASYNC BLOCK REQUIREMENTS (blaze-borrow coroutine.rs `LoweredAsync::externals`,
 //!   borrows_nested.rs `nested_inner_first`): the NLL RFC, "Closures" (the creator proves the
 //!   relations among the nested body's external regions it needs), applied to async blocks by
 //!   the Reference, "Async blocks" ("Async blocks capture variables from their environment
@@ -25,7 +25,7 @@
 //!   - CONTROL `NoClosureRequirements` (no externals given, so nothing is mapped): every one of
 //!     the five is refused `NestedOutlives` (the form before this piece), so `astore_ok` and
 //!     `astatic_ok` are no longer clean.
-//! - BOX MOVE (lane B11's owed proof, class H: blaze-flow-lower lib.rs `deref`,
+//! - BOX MOVE (lane B11's owed proof, class H: blaze-borrow lower/mod.rs `deref`,
 //!   `Task::DerefDone`): the Reference, "Moved and copied types" and "Dereference expression":
 //!   `*b` for `b: Box<T>` is a place the value may be moved out of (the box's lang item: a move
 //!   out of `*Box` is allowed, unlike out of `*&T`). `unbox_raw` moves out of `*unsafe {

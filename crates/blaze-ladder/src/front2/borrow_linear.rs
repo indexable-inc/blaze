@@ -1,5 +1,5 @@
 //! The linearity check's driver (linear.md, errors-must-be-handled.md phase 2): what the check
-//! in blaze-flow-lower linear.rs asks, answered from the head records, and its findings filed
+//! in blaze-borrow linear.rs asks, answered from the head records, and its findings filed
 //! into the body's borrow verdict as `linear` and `must_handle` findings, so a finding refuses
 //! the item exactly as a borrow error does.
 //!
@@ -38,7 +38,7 @@
 
 use core::fmt::Write as _;
 
-use blaze_flow_lower::linear::{
+use blaze_borrow::lower::linear::{
     Callee, DropWithCandidate, HOLDS_LINEAR, HOLDS_MUST_HANDLE, Holds, LinearAdt, LinearFacts,
     LinearFinding, LinearKind, LinearOutcome, Mark, NotChecked, check_linear,
 };
@@ -297,7 +297,6 @@ impl<'a> LinearView<'a, '_> {
                             continue;
                         }
                         let fty = drop_with::copy_ty_into_portable(
-                            None,
                             self.store_tys,
                             raw_fty,
                             subst_args.0.as_slice(),
@@ -373,12 +372,12 @@ impl LinearFacts for LinearView<'_, '_> {
             return None;
         }
         let mut work_tys = tc::PortableTys::new_in(self.alloc);
-        let root_ty = drop_with::copy_ty_into_portable(None, tys, self_ty, &[], &mut work_tys, self.alloc, 0)?;
+        let root_ty = drop_with::copy_ty_into_portable(tys, self_ty, &[], &mut work_tys, self.alloc, 0)?;
         let mut work_cands = with alloc = self.alloc {
             guard(Vec::with_capacity(candidates.len()), alloc)
         };
         for c in candidates {
-            if let Some(bt) = drop_with::copy_ty_into_portable(None, tys, c.base_ty, &[], &mut work_tys, self.alloc, 0) {
+            if let Some(bt) = drop_with::copy_ty_into_portable(tys, c.base_ty, &[], &mut work_tys, self.alloc, 0) {
                 with alloc = self.alloc {
                     work_cands.0.push(CandidateBinding {
                         local: c.local,

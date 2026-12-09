@@ -19,11 +19,6 @@ blaze-base-tools	4	0	0	0	0	0	0	0	0	0
 blaze-base64	3	0	0	1	0	0	0	0	0	0
 blaze-bitflags	2	0	0	3	0	0	0	0	0	0
 blaze-blake3	11	5	0	44	0	0	0	0	0	0
-blaze-body-build	0	0	1	0	0	0	0	0	0	0
-blaze-body-drops	1	0	6	19	0	0	0	0	0	0
-blaze-body-eval	6	0	0	1	0	0	0	0	0	0
-blaze-body-flow	6	1	0	7	0	0	0	0	0	0
-blaze-body-lower	13	0	0	24	0	0	0	0	0	0
 blaze-bstd-convert	14	0	0	8	8	0	0	2	0	0
 blaze-build	143	2	0	412	0	0	6	3	0	0
 blaze-build-script	161	0	0	117	3	0	0	0	0	0
@@ -62,9 +57,7 @@ blaze-engine	17	0	4	240	0	2	1	0	0	0
 blaze-expand	40	8	0	80	0	0	0	0	0	0
 blaze-export	60	7	0	4	22	12	2	2	0	0
 blaze-fetch	105	0	9	103	0	0	0	0	0	0
-blaze-file-items	52	5	0	88	6	0	0	0	0	0
 blaze-flow	70	0	0	56	0	4	0	0	0	0
-blaze-flow-lower	315	0	0	94	2	0	0	0	0	0
 blaze-fmt	4	1	0	25	2	0	0	0	0	1
 blaze-format	6	0	0	33	0	0	0	0	0	0
 blaze-format-core	15	0	0	45	0	0	0	0	0	0
@@ -96,7 +89,6 @@ blaze-lex	13	0	0	24	2	0	1	0	0	0
 blaze-lint	1	0	1	0	0	0	0	0	0	0
 blaze-lint-defs	12	0	2	32	0	0	0	0	0	1
 blaze-lir	20	0	12	109	0	0	0	0	0	0
-blaze-lower	179	2	0	174	0	0	4	0	0	0
 blaze-manifest	48	1	0	49	7	0	0	0	0	0
 blaze-math	1	0	0	0	0	0	0	0	0	0
 blaze-mem	71	3	0	242	3	3	45	0	0	0

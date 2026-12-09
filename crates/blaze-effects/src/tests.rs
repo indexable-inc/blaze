@@ -1,9 +1,4 @@
-//! The summary and its checks on bodies in blaze-body's text form, with facts by type handle.
-//! Each case names the line whose removal (or the table row whose change) flips it.
-//!
-//! Types: t0 `()`, t1 `u32`, t2 `&Cell<u32>`, t3 `Cell<u32>`, t4 `*const Cell<u32>`,
-//! t5 `*mut u32`, t6 `&mut Cell<u32>`, t7 a closure capturing a `&Cell<u32>`, t8 `&t7`,
-//! t9 a closure capturing nothing, t10 `&t9`, t11 `&u32`, t12 `&AtomicU32`, t13 `AtomicU32`.
+//! The summary and its checks over verified AIR fixtures.
 //!
 //! Items: k10 `Cell::set` as its body is after inlining `UnsafeCell::get` (the shared pointer
 //! made mutable: the one primitive); k20 a `static X: AtomicU32`; k21 a `static Y: u32`; k40 a
@@ -11,13 +6,18 @@
 
 use core::convert::Infallible;
 
-use blaze_body::body::{ItemKey, Mutbl, PTy};
-use blaze_body::{Callee, parse, verify};
-use blaze_own::Alloc;
+use blaze_air::tys::{
+    AirBody, AirBodyBuilder, AirBodyView, AirTy, AssertKind, BinOp, Block, BlockDecl, BlockKind, BorrowKind,
+    Callee, CalleeId, CastKind, ClosureKind, ConstDecl, ConstId, ConstKind, ItemId, LoanDecl,
+    Local, LocalDecl, LocalKind, Operand, Place, PlaceId, PortableTy, PortableTys, Proj, Range,
+    RefEntry, Span, Statement, StmtKind, SuspendKind, SwitchCase, Unwind, Value, ref_kind,
+};
+use blaze_ids::Fingerprint;
+use blaze_own::{Alloc, DropWith};
 use blaze_ty::effect_ty::{EffectError, EffectSet};
 
-use crate::check::{Declared, Judged, check_bound_args, check_declared, chain, judge};
-use crate::facts::{Answer, EffectFacts, RowFrom, Shape, StaticKind, Target, Unseen};
+use crate::check::{Declared, Judged, chain, check_bound_args, check_declared, judge};
+use crate::facts::{Answer, DropStyle, EffectFacts, RowFrom, Shape, StaticKind, Target, Unseen};
 use crate::scan::{Cause, Op, ScanError, scan};
 use crate::solve::{Known, Solver, Source};
 
@@ -25,297 +25,379 @@ fn alloc() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
-const fn r(mutbl: Mutbl, to: u32) -> Shape {
-    Shape::Ref { mutbl, pointee: PTy(to) }
-}
+const UNIT: AirTy = AirTy(0);
+const WORD: AirTy = AirTy(1);
+const CELL: AirTy = AirTy(2);
+const SHARED_CELL: AirTy = AirTy(3);
+const CONST_CELL_PTR: AirTy = AirTy(4);
+const MUT_WORD_PTR: AirTy = AirTy(5);
+const EXCL_CELL: AirTy = AirTy(6);
+const CAPTURING: AirTy = AirTy(7);
+const SHARED_CAPTURING: AirTy = AirTy(8);
+const NONCAPTURING: AirTy = AirTy(9);
+const SHARED_NONCAPTURING: AirTy = AirTy(10);
+const SHARED_WORD: AirTy = AirTy(11);
+const ATOMIC: AirTy = AirTy(12);
+const SHARED_ATOMIC: AirTy = AirTy(13);
+const BOOL: AirTy = AirTy(14);
 
-const SHAPES: [Shape; 14] = [
-    Shape::Scalar,
-    Shape::Scalar,
-    r(Mutbl::Not, 3),
-    Shape::Other,
-    Shape::Ptr { mutbl: Mutbl::Not, pointee: PTy(3) },
-    Shape::Ptr { mutbl: Mutbl::Mut, pointee: PTy(1) },
-    r(Mutbl::Mut, 3),
-    Shape::Other,
-    r(Mutbl::Not, 7),
-    Shape::Other,
-    r(Mutbl::Not, 9),
-    r(Mutbl::Not, 1),
-    r(Mutbl::Not, 13),
-    Shape::Other,
+const KEYS: &[u128] = &[
+    0x03, 0x04, 0x10, 0x11, 0x12, 0x18, 0x19, 0x1a, 0x1b, 0x20, 0x21, 0x30, 0x31, 0x40, 0x50, 0x60,
+    0x61, 0x72, 0x99,
 ];
 
-/// `Cell::set(&self, v)`: `*UnsafeCell::get(&self.value) = v`, `get` being
-/// `self as *const UnsafeCell<T> as *const T as *mut T`. Removing the `cast` line makes it pure.
-const CELL_SET: &str = "\
-local _0: t0 return
-local _1: t2 arg 0
-local _2: t1 arg 1
-local _3: t4 temp e0 value
-local _4: t5 temp e1 value
-bb0:
-  _3 = raw const _1.* @0..4
-  _4 = cast ptr_to_ptr(copy _3) as t5 @5..9
-  _4.* = copy _2 @10..14
-  return
-";
-
-/// `fn bump(c: &Cell<u32>) { c.set(1) }`.
-const BUMP: &str = "\
-local _0: t0 return
-local _1: t2 arg 0
-const c0 = scalar 0x1: t1
-bb0:
-  call fn k10<0,0>(copy _1, const c0) -> _0 then bb1 unwind continue @0..12
-bb1:
-  return
-";
-
-/// `fn outer(c: &Cell<u32>) { bump(c) }`: two levels above the primitive.
-const OUTER: &str = "\
-local _0: t0 return
-local _1: t2 arg 0
-bb0:
-  call fn k11<0,0>(copy _1) -> _0 then bb1 unwind continue @0..8
-bb1:
-  return
-";
-
-/// `fn on_mine(c: &mut Cell<u32>) { (&*c).set(1) }`: the cell is the caller's to hand over
-/// exclusively, so mutating it is no `state` (the root's judgement by the `&mut` parameter).
-const ON_MINE: &str = "\
-local _0: t0 return
-local _1: t6 arg 0
-local _2: t2 temp e0 borrow
-const c0 = scalar 0x1: t1
-origin 'o0
-bb0:
-  _2 = borrow shared _1.* L0 'o0 @0..3
-  call fn k10<0,0>(copy _2, const c0) -> _0 then bb1 unwind continue @4..16
-bb1:
-  return
-";
-
-/// `fn local() { let c = Cell::new(0); c.set(1) }`: a cell of its own.
-const LOCAL_CELL: &str = "\
-local _0: t0 return
-local _1: t3 temp e0 value
-local _2: t2 temp e1 borrow
-const c0 = scalar 0x1: t1
-origin 'o0
-bb0:
-  _2 = borrow shared _1 L0 'o0 @0..3
-  call fn k10<0,0>(copy _2, const c0) -> _0 then bb1 unwind continue @4..16
-bb1:
-  return
-";
-
-/// `fn add(a: u32, b: u32) -> u32 { a.wrapping_add(b) }`.
-const ADD: &str = "\
-local _0: t1 return
-local _1: t1 arg 0
-local _2: t1 arg 1
-bb0:
-  _0 = add(copy _1, copy _2) @0..5
-  return
-";
-
-/// `fn read() -> u32 { X.load(Relaxed) }` with `X: AtomicU32` (k20), the load not even
-/// reached: taking the address of an interior-mutable static is `state`.
-const READ_ATOMIC: &str = "\
-local _0: t1 return
-local _1: t12 temp e0 value
-const c0 = static k20: t12
-bb0:
-  _1 = const c0 @0..1
-  return
-";
-
-/// `fn read() -> u32 { Y }` with `Y: u32` (k21): a frozen static, no `state`.
-const READ_FROZEN: &str = "\
-local _0: t1 return
-local _1: t11 temp e0 value
-const c0 = static k21: t11
-bb0:
-  _1 = const c0 @0..1
-  _0 = copy _1.* @2..3
-  return
-";
-
-/// `fn make() { __rust_alloc(8, 8) }`.
-const MAKE: &str = "\
-local _0: t0 return
-const c0 = scalar 0x8: t1
-bb0:
-  call fn k50<0,0>(const c0, const c0) -> _0 then bb1 unwind continue @0..9
-bb1:
-  return
-";
-
-/// `fn f() { g() }`, k18.
-const F: &str = "\
-local _0: t0 return
-bb0:
-  call fn k19<0,0>() -> _0 then bb1 unwind continue @0..3
-bb1:
-  return
-";
-
-/// `fn g() { f() }`, k19.
-const G: &str = "\
-local _0: t0 return
-bb0:
-  call fn k18<0,0>() -> _0 then bb1 unwind continue @0..3
-bb1:
-  return
-";
-
-/// `fn f2() { g2() }`, k1a.
-const F2: &str = "\
-local _0: t0 return
-bb0:
-  call fn k1b<0,0>() -> _0 then bb1 unwind continue @0..4
-bb1:
-  return
-";
-
-/// `fn g2() { X; f2() }`, k1b: one of the pair reads the atomic. Removing the `const c0` row
-/// line (`_1 = const c0`) makes both pure again.
-const G2: &str = "\
-local _0: t0 return
-local _1: t12 temp e0 value
-const c0 = static k20: t12
-bb0:
-  _1 = const c0 @0..1
-  call fn k1a<0,0>() -> _0 then bb1 unwind continue @2..6
-bb1:
-  return
-";
-
-/// The closure `|| c.set(1)` (k30), its environment `&{closure}` holding the `&Cell<u32>`.
-/// Removing the `call` line makes it pure.
-const CAPTURING: &str = "\
-local _0: t0 return
-local _1: t8 arg 0
-local _2: t2 temp e0 value
-const c0 = scalar 0x1: t1
-bb0:
-  _2 = copy _1.*.0:t2 @0..1
-  call fn k10<0,0>(copy _2, const c0) -> _0 then bb1 unwind continue @2..10
-bb1:
-  return
-";
-
-/// The closure `|| 7` (k31).
-const NO_CAPTURE: &str = "\
-local _0: t1 return
-local _1: t10 arg 0
-const c0 = scalar 0x7: t1
-bb0:
-  _0 = const c0 @0..1
-  return
-";
-
-/// `fn use_memo(c: &Cell<u32>) { MEMO.get_or_compute(|| c.set(1)) }` (k32).
-const PASS_CAPTURING: &str = "\
-local _0: t0 return
-local _1: t2 arg 0
-local _2: t7 temp e0 value
-bb0:
-  _2 = closure t7 (copy _1) @0..9
-  call fn k40<0,0>(move _2) -> _0 then bb1 unwind continue @10..30
-bb1:
-  return
-";
-
-/// `fn use_memo() { MEMO.get_or_compute(|| 7) }` (k33).
-const PASS_NO_CAPTURE: &str = "\
-local _0: t0 return
-local _1: t9 temp e0 value
-bb0:
-  _1 = closure t9 () @0..4
-  call fn k40<0,0>(move _1) -> _0 then bb1 unwind continue @5..25
-bb1:
-  return
-";
-
-/// The world: bodies by key, statics, rows of foreign functions, bounds of parameters, and the
-/// closure types' bodies.
+/// The world: bodies by key, statics, foreign functions, and callable bounds.
 struct World {
-    bodies: &'static [(u128, &'static str)],
-    /// Keys whose body is known to exist but whose record is not made yet: asked, they are a need.
+    /// Keys whose body is known to exist but whose record is still pending.
     pending: &'static [u128],
 }
 
-/// `fn gpu_leaf() { gpu_barrier() }`: device + convergent intrinsic leaf.
-const GPU_LEAF: &str = "\
-local _0: t0 return
-bb0:
-  call fn k60<0,0>() -> _0 then bb1 unwind continue @0..13
-bb1:
-  return
-";
+const WORLD: World = World { pending: &[] };
 
-/// `fn gpu_caller() { gpu_leaf() }`: convergent propagates up the call graph.
-const GPU_CALLER: &str = "\
-local _0: t0 return
-bb0:
-  call fn k61<0,0>() -> _0 then bb1 unwind continue @0..10
-bb1:
-  return
-";
+fn item(key: u128) -> ItemId {
+    ItemId(u32::try_from(KEYS.binary_search(&key).expect("fixture item")).expect("fixture item id"))
+}
 
-/// `fn gpu_alloc_bad() { gpu_leaf(); __rust_alloc() }`: device body calling host alloc.
-const GPU_ALLOC_BAD: &str = "\
-local _0: t0 return
-bb0:
-  call fn k61<0,0>() -> _0 then bb1 unwind continue @0..10
-bb1:
-  call fn k50<0,0>() -> _0 then bb2 unwind continue @12..24
-bb2:
-  return
-";
+fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
+    let mut tys = PortableTys::new();
+    for ty in [
+        PortableTy::Unit,
+        PortableTy::U32,
+        PortableTy::Adt { item: item(0x03), args: Range::EMPTY },
+        PortableTy::SharedRef(CELL),
+        PortableTy::RawConst(CELL),
+        PortableTy::RawMut(WORD),
+        PortableTy::MutRef(CELL),
+        PortableTy::Closure { item: item(0x30), ordinal: 0, args: Range::EMPTY },
+        PortableTy::SharedRef(CAPTURING),
+        PortableTy::Closure { item: item(0x31), ordinal: 0, args: Range::EMPTY },
+        PortableTy::SharedRef(NONCAPTURING),
+        PortableTy::SharedRef(WORD),
+        PortableTy::Adt { item: item(0x04), args: Range::EMPTY },
+        PortableTy::SharedRef(ATOMIC),
+        PortableTy::Bool,
+    ] {
+        tys.push(ty);
+    }
+    let mut f = Fixture { body: AirBodyBuilder::new(tys), block_start: 0 };
+    for &key in KEYS {
+        let kind = match key {
+            0x03 | 0x04 => ref_kind::ADT,
+            0x20 | 0x21 => ref_kind::STATIC,
+            0x30 | 0x31 => ref_kind::CLOSURE_OWNER,
+            0x60 => ref_kind::INTRINSIC,
+            _ => ref_kind::FN,
+        };
+        f.body.refs.push(RefEntry::new(Fingerprint(key), Range::EMPTY, 0, kind, 0));
+    }
+    let ret_ty = if matches!(inst, 0x14 | 0x15 | 0x16 | 0x31) { WORD } else { UNIT };
+    let ret = f.local(ret_ty, LocalKind::Return);
+    match inst {
+        // Cell::set mutates through a writable pointer made from a shared reference.
+        0x10 => {
+            let this = f.local(SHARED_CELL, LocalKind::Param(0));
+            let value = f.local(WORD, LocalKind::Param(1));
+            let raw = f.local(CONST_CELL_PTR, LocalKind::Temp(0));
+            let writable = f.local(MUT_WORD_PTR, LocalKind::Temp(1));
+            let data = f.project(this, Proj::Deref, CELL);
+            f.assign(raw, Value::RawAddress { place: data, mutable: false }, (0, 4));
+            f.assign(
+                writable,
+                Value::Cast {
+                    kind: CastKind::PtrToPtr,
+                    operand: Operand::Copy(raw),
+                    ty: MUT_WORD_PTR,
+                },
+                (5, 9),
+            );
+            let dst = f.project(writable, Proj::Deref, WORD);
+            f.stmt(StmtKind::StorePlace { place: dst, value: Operand::Copy(value) }, (10, 14));
+        }
+        // Shared cell, shared reborrow of an exclusive cell, or a wholly local cell.
+        0x11 | 0x13 | 0x34 => {
+            let cell = match inst {
+                0x11 => f.local(SHARED_CELL, LocalKind::Param(0)),
+                0x34 => {
+                    let exclusive = f.local(EXCL_CELL, LocalKind::Param(0));
+                    let place = f.project(exclusive, Proj::Deref, CELL);
+                    f.borrow_shared(place, SHARED_CELL)
+                }
+                _ => {
+                    let place = f.local(CELL, LocalKind::Temp(0));
+                    f.borrow_shared(place, SHARED_CELL)
+                }
+            };
+            let one = f.constant(WORD, ConstKind::Scalar { bits: 1 });
+            f.call(0x10, &[Operand::Copy(cell), one], (4, 16));
+        }
+        0x12 => {
+            let cell = f.local(SHARED_CELL, LocalKind::Param(0));
+            f.call(0x11, &[Operand::Copy(cell)], (0, 8));
+        }
+        0x14 => {
+            let a = f.local(WORD, LocalKind::Param(0));
+            let b = f.local(WORD, LocalKind::Param(1));
+            f.assign(
+                ret,
+                Value::Binary { op: BinOp::Add, lhs: Operand::Copy(a), rhs: Operand::Copy(b) },
+                (0, 5),
+            );
+        }
+        0x15 | 0x16 | 0x1b => {
+            let (ty, key) = if inst == 0x16 { (SHARED_WORD, 0x21) } else { (SHARED_ATOMIC, 0x20) };
+            let ptr = f.local(ty, LocalKind::Temp(0));
+            let addr = f.constant(ty, ConstKind::StaticAddr(item(key)));
+            f.assign(ptr, Value::Use(addr), (0, 1));
+            if inst == 0x16 {
+                let value = f.project(ptr, Proj::Deref, WORD);
+                f.stmt(StmtKind::LoadPlace { dest: ret, place: value }, (2, 3));
+            } else if inst == 0x1b {
+                f.call(0x1a, &[], (2, 6));
+            }
+        }
+        0x17 => {
+            let size = f.constant(WORD, ConstKind::Scalar { bits: 8 });
+            f.call(0x50, &[size, size], (0, 9));
+        }
+        0x18 => f.call(0x19, &[], (0, 3)),
+        0x19 => f.call(0x18, &[], (0, 3)),
+        0x1a => f.call(0x1b, &[], (0, 4)),
+        0x30 => {
+            let env = f.local(SHARED_CAPTURING, LocalKind::Param(0));
+            let closure = f.project(env, Proj::Deref, CAPTURING);
+            let field = f.project(closure, Proj::Field(0), SHARED_CELL);
+            let cell = f.local(SHARED_CELL, LocalKind::Temp(0));
+            f.assign(cell, Value::Use(Operand::Copy(field)), (0, 1));
+            let one = f.constant(WORD, ConstKind::Scalar { bits: 1 });
+            f.call(0x10, &[Operand::Copy(cell), one], (2, 10));
+        }
+        0x31 => {
+            f.local(SHARED_NONCAPTURING, LocalKind::Param(0));
+            let seven = f.constant(WORD, ConstKind::Scalar { bits: 7 });
+            f.assign(ret, Value::Use(seven), (0, 1));
+        }
+        0x32 | 0x33 => {
+            let (ty, owner, captures) = if inst == 0x32 {
+                let cell = f.local(SHARED_CELL, LocalKind::Param(0));
+                (CAPTURING, 0x30, f.operands(&[Operand::Copy(cell)]))
+            } else {
+                (NONCAPTURING, 0x31, Range::EMPTY)
+            };
+            let dest = f.local(ty, LocalKind::Temp(0));
+            let callee = f.callee(owner);
+            f.stmt(StmtKind::MakeClosure { dest, callee, captures, kind: ClosureKind::Fn }, (0, 4));
+            f.call(0x40, &[Operand::Move(dest)], (5, 25));
+        }
+        0x61 => f.call(0x60, &[], (0, 13)),
+        0x62 => f.call(0x61, &[], (0, 10)),
+        0x63 => {
+            f.call(0x61, &[], (0, 10));
+            f.call(0x50, &[], (12, 24));
+        }
+        0x70 => f.call(0x99, &[], (0, 8)),
+        0x71 | 0x73 => {
+            let context = f.local(SHARED_CELL, LocalKind::Param(0));
+            let place = f.local(CELL, LocalKind::Param(1));
+            let is_bump_alloc = inst == 0x73;
+            f.stmt(
+                StmtKind::DropWith {
+                    place,
+                    ctx: f.body.places[context.index()].local,
+                    is_bump_alloc,
+                    needs_drop: !is_bump_alloc,
+                    next: Block(1),
+                    unwind: Unwind::Continue,
+                },
+                (0, 10),
+            );
+        }
+        0x72 => {
+            f.local(EXCL_CELL, LocalKind::Param(0));
+            let ctx = f.local(SHARED_CELL, LocalKind::Param(1));
+            let one = f.constant(WORD, ConstKind::Scalar { bits: 1 });
+            f.call(0x10, &[Operand::Copy(ctx), one], (0, 10));
+        }
+        0x74 => {
+            let zero = f.constant(WORD, ConstKind::Scalar { bits: 0 });
+            f.body.cases.push(SwitchCase { value: 0, target: Block(1) });
+            let cases = Range { start: 0, end: 1 };
+            f.stmt(StmtKind::SwitchInt { on: zero, cases, otherwise: Block(0) }, (0, 10));
+        }
+        0x75 => {
+            let one = f.constant(WORD, ConstKind::Scalar { bits: 1 });
+            let dest = f.local(WORD, LocalKind::Temp(0));
+            let kind = SuspendKind::Do { operand: one, dest };
+            f.stmt(StmtKind::Suspend { kind, resume: Block(1), drop: Block(2) }, (0, 10));
+            f.stmt(StmtKind::Return, (0, 0));
+            f.stmt(StmtKind::Cancelled, (0, 0));
+        }
+        0x76 | 0x77 => {
+            let input = f.local(BOOL, LocalKind::Param(0));
+            let cond = f.local(BOOL, LocalKind::Temp(0));
+            let value = if inst == 0x76 {
+                f.constant(BOOL, ConstKind::Scalar { bits: 1 })
+            } else {
+                Operand::Copy(input)
+            };
+            f.assign(cond, Value::Use(value), (0, 1));
+            f.stmt(StmtKind::Assert {
+                cond: Operand::Copy(cond),
+                expected: true,
+                kind: AssertKind::User,
+                msg: Range::EMPTY,
+                next: Block(1),
+                unwind: Unwind::Unreachable,
+            }, (1, 2));
+            f.stmt(StmtKind::DropPlace {
+                place: cond,
+                next: Block(2),
+                unwind: Unwind::Unreachable,
+            }, (2, 3));
+        }
+        _ => panic!("no body k{inst:x}"),
+    }
+    if inst != 0x75 {
+        f.stmt(StmtKind::Return, (0, 0));
+    }
+    let Fixture { body, .. } = f;
+    body.finish()
+}
 
-const BODIES: &[(u128, &str)] = &[
-    (0x10, CELL_SET),
-    (0x11, BUMP),
-    (0x12, OUTER),
-    (0x13, LOCAL_CELL),
-    (0x14, ADD),
-    (0x15, READ_ATOMIC),
-    (0x16, READ_FROZEN),
-    (0x17, MAKE),
-    (0x18, F),
-    (0x19, G),
-    (0x1a, F2),
-    (0x1b, G2),
-    (0x30, CAPTURING),
-    (0x31, NO_CAPTURE),
-    (0x32, PASS_CAPTURING),
-    (0x33, PASS_NO_CAPTURE),
-    (0x34, ON_MINE),
-    (0x61, GPU_LEAF),
-    (0x62, GPU_CALLER),
-    (0x63, GPU_ALLOC_BAD),
-];
+#[blaze::linear]
+struct Fixture {
+    body: AirBodyBuilder,
+    block_start: u32,
+}
 
-const WORLD: World = World { bodies: BODIES, pending: &[] };
+impl Fixture {
+    fn local(&mut self, ty: AirTy, kind: LocalKind) -> PlaceId using alloc: Alloc<'_> {
+        let local = Local(u32::try_from(self.body.locals.len()).expect("fixture locals"));
+        let place = PlaceId(u32::try_from(self.body.places.len()).expect("fixture places"));
+        self.body.locals.push(LocalDecl {
+            ty,
+            kind,
+            mutable: true,
+            drop_context: None,
+            region_alloc: false,
+        });
+        self.body.places.push(Place { local, ty, parent: None, projection: None });
+        place
+    }
 
-impl EffectFacts for World {
+    fn project(&mut self, base: PlaceId, projection: Proj, ty: AirTy) -> PlaceId using alloc: Alloc<'_>
+    {
+        let place = PlaceId(u32::try_from(self.body.places.len()).expect("fixture places"));
+        let local = self.body.places[base.index()].local;
+        self.body.places.push(Place {
+            local,
+            ty,
+            parent: Some(base),
+            projection: Some(projection),
+        });
+        place
+    }
+
+    fn constant(&mut self, ty: AirTy, kind: ConstKind) -> Operand using alloc: Alloc<'_> {
+        let id = ConstId(u32::try_from(self.body.consts.len()).expect("fixture constants"));
+        self.body.consts.push(ConstDecl { ty, kind });
+        Operand::Const(id)
+    }
+
+    fn operands(&mut self, ops: &[Operand]) -> Range using alloc: Alloc<'_> {
+        let start = u32::try_from(self.body.operands.len()).expect("fixture operands");
+        self.body.operands.extend_from_slice(ops);
+        Range { start, end: u32::try_from(self.body.operands.len()).expect("fixture operands") }
+    }
+
+    fn callee(&mut self, key: u128) -> CalleeId using alloc: Alloc<'_> {
+        let id = CalleeId(u32::try_from(self.body.callees.len()).expect("fixture callees"));
+        let item = item(key);
+        let args = Range::EMPTY;
+        let callee = if key == 0x60 {
+            Callee::Intrinsic { item, args }
+        } else {
+            Callee::FnItem { item, args }
+        };
+        self.body.callees.push(callee);
+        id
+    }
+
+    fn call(&mut self, key: u128, args: &[Operand], span: (u32, u32)) using alloc: Alloc<'_>
+    {
+        let callee = self.callee(key);
+        let args = self.operands(args);
+        let next = Some(Block(u32::try_from(self.body.blocks.len() + 1).expect("fixture blocks")));
+        let dest = Some(PlaceId(0));
+        let unwind = Unwind::Continue;
+        let stmt = if key == 0x60 {
+            StmtKind::Intrinsic { callee, args, dest, next, unwind }
+        } else {
+            StmtKind::CallPoly {
+                callee,
+                witness_args: Range::EMPTY,
+                using_args: Range::EMPTY,
+                args,
+                dest,
+                next,
+                unwind,
+            }
+        };
+        self.stmt(stmt, span);
+    }
+
+    fn borrow_shared(&mut self, place: PlaceId, ty: AirTy) -> PlaceId using alloc: Alloc<'_> {
+        let dest = self.local(ty, LocalKind::Temp(1));
+        let statement = u32::try_from(self.body.statements.len()).expect("fixture statements");
+        let loan = u32::try_from(self.body.loans.len()).expect("fixture loans");
+        let kind = BorrowKind::Shared;
+        let origin = self.body.origins;
+        self.body.origins += 1;
+        self.body.loans.push(LoanDecl { place, kind, origin, statement });
+        self.stmt(StmtKind::BorrowPlace { dest, place, kind, loan }, (0, 3));
+        dest
+    }
+
+    fn assign(&mut self, dest: PlaceId, value: Value, span: (u32, u32)) using alloc: Alloc<'_>
+    {
+        self.stmt(StmtKind::Assign { dest, value }, span);
+    }
+
+    fn stmt(&mut self, kind: StmtKind, (lo, hi): (u32, u32)) using alloc: Alloc<'_>
+    {
+        self.body.statements.push(Statement { kind, span: Span { lo, hi } });
+        if kind.is_terminator() {
+            let end = u32::try_from(self.body.statements.len()).expect("fixture statements");
+            self.body.blocks.push(BlockDecl {
+                stmts: Range { start: self.block_start, end },
+                kind: BlockKind::Normal,
+            });
+            self.block_start = end;
+        }
+    }
+}
+
+struct Facts<'a> {
+    body: AirBodyView<'a>,
+}
+
+impl EffectFacts for Facts<'_> {
     type Inst = u128;
     type Need = u128;
     type Error = Infallible;
 
-    fn shape(&self, ty: PTy) -> Result<Answer<Shape, u128>, Infallible> {
-        match SHAPES.get(usize::try_from(ty.0).unwrap_or(usize::MAX)) {
-            Some(s) => Ok(Answer::Have(*s)),
-            None => panic!("no shape for t{}", ty.0),
-        }
+    fn shape(&self, ty: AirTy) -> Result<Answer<Shape, u128>, Infallible> {
+        Ok(Answer::Have(match self.body.tys.get(ty).expect("fixture type") {
+            PortableTy::Unit | PortableTy::U32 => Shape::Scalar,
+            PortableTy::SharedRef(pointee) => Shape::Ref { mutable: false, pointee },
+            PortableTy::MutRef(pointee) => Shape::Ref { mutable: true, pointee },
+            PortableTy::RawConst(pointee) => Shape::Ptr { mutable: false, pointee },
+            PortableTy::RawMut(pointee) => Shape::Ptr { mutable: true, pointee },
+            _ => Shape::Other,
+        }))
     }
 
-    fn static_kind(&self, key: ItemKey) -> Result<Answer<StaticKind, u128>, Infallible> {
-        Ok(Answer::Have(match key.0 {
+    fn static_kind(&self, item: ItemId) -> Result<Answer<StaticKind, u128>, Infallible> {
+        Ok(Answer::Have(match self.body.refs[item.index()].fingerprint().0 {
             0x20 => StaticKind::Interior,
             0x21 => StaticKind::Frozen,
             k => panic!("no static k{k:x}"),
@@ -323,44 +405,80 @@ impl EffectFacts for World {
     }
 
     fn callee(&self, callee: Callee) -> Result<Answer<Target<u128>, u128>, Infallible> {
-        let key = match callee {
-            Callee::FnItem { key, .. } | Callee::Method { key, .. } => key.0,
-            Callee::Intrinsic { .. } => return Ok(Answer::Have(Target::Row { row: EffectSet::PURE, from: RowFrom::Intrinsic })),
-            Callee::Value(_) => panic!("a value callee is asked through `callable`"),
+        let item = match callee {
+            Callee::FnItem { item, .. }
+            | Callee::Method { item, .. }
+            | Callee::Intrinsic { item, .. } => item,
+            Callee::Value(_) | Callee::WitnessMethod { .. } => {
+                panic!("unexpected fixture callee {callee:?}")
+            }
         };
-        Ok(Answer::Have(match key {
+        Ok(Answer::Have(match self.body.refs[item.index()].fingerprint().0 {
             0x40 => Target::Row { row: EffectSet::ALLOC, from: RowFrom::Trusted },
             0x50 => Target::Row { row: EffectSet::ALLOC, from: RowFrom::Foreign },
             0x60 => Target::Row {
                 row: crate::facts::intrinsic_effect_row("gpu_barrier").expect("gpu_barrier row"),
                 from: RowFrom::Intrinsic,
             },
-            k if self.bodies.iter().any(|(b, _)| *b == k) || self.pending.contains(&k) => Target::Body(k),
-            _ => Target::Unseen(Unseen::Foreign),
+            0x99 => Target::Unseen(Unseen::Foreign),
+            key => Target::Body(key),
         }))
     }
 
-    fn callable(&self, ty: PTy) -> Result<Answer<Target<u128>, u128>, Infallible> {
-        Ok(Answer::Have(match ty.0 {
-            7 => Target::Body(0x30),
-            9 => Target::Body(0x31),
+    fn callable(&self, ty: AirTy) -> Result<Answer<Target<u128>, u128>, Infallible> {
+        Ok(Answer::Have(match self.body.tys.get(ty).expect("fixture type") {
+            PortableTy::Closure { item, .. } => {
+                Target::Body(self.body.refs[item.index()].fingerprint().0)
+            }
             _ => Target::Unseen(Unseen::FnPtr),
         }))
     }
 
-    fn drop_glue(&self, _ty: PTy) -> Result<Answer<Option<Target<u128>>, u128>, Infallible> {
-        Ok(Answer::Have(None))
+    fn drop_glue(
+        &self,
+        ty: AirTy,
+        style: DropStyle,
+    ) -> Result<Answer<Option<Target<u128>>, u128>, Infallible> {
+        let target = match (ty, style) {
+            (
+                CELL,
+                DropStyle::Contextual {
+                    context: SHARED_CELL,
+                    is_bump_alloc: false,
+                    needs_drop: true,
+                },
+            ) => Some(Target::Body(0x72)),
+            (
+                CELL,
+                DropStyle::Contextual {
+                    context: SHARED_CELL,
+                    is_bump_alloc: true,
+                    needs_drop: false,
+                },
+            )
+            | (_, DropStyle::Ordinary) => None,
+            _ => panic!("unexpected fixture drop of {ty:?} with {style:?}"),
+        };
+        Ok(Answer::Have(target))
     }
 
-    fn bound(&self, callee: Callee, arg: u32) -> Result<Answer<Option<EffectSet>, u128>, Infallible> {
+    fn bound(
+        &self,
+        callee: Callee,
+        arg: u32,
+    ) -> Result<Answer<Option<EffectSet>, u128>, Infallible> {
         Ok(Answer::Have(match (callee, arg) {
-            (Callee::FnItem { key, .. }, 0) if key.0 == 0x40 => Some(EffectSet::PURE_BOUND),
+            (Callee::FnItem { item, .. }, 0)
+                if self.body.refs[item.index()].fingerprint().0 == 0x40 =>
+            {
+                Some(EffectSet::PURE_BOUND)
+            }
             _ => None,
         }))
     }
 }
 
-/// Scans each body the solver asks for, out of the world's texts.
+/// Builds and scans each verified AIR body the solver asks for.
 struct Src<'w> {
     world: &'w World,
 }
@@ -370,17 +488,21 @@ impl<'w> Source<'static> for Src<'w> {
     type Need = u128;
     type Error = ScanError<Infallible>;
 
-    fn ask(&mut self, inst: u128) -> Result<Answer<Known<'static, u128>, u128>, ScanError<Infallible>> {
+    fn ask(
+        &mut self,
+        inst: u128,
+    ) -> Result<Answer<Known<'static, u128>, u128>, ScanError<Infallible>> {
         if self.world.pending.contains(&inst) {
             return Ok(Answer::Need(inst));
         }
-        let Some((_, text)) = self.world.bodies.iter().find(|(k, _)| *k == inst) else {
-            panic!("no body k{inst:x}");
-        };
         let a = alloc();
-        let body = parse(text, a).unwrap_or_else(|e| panic!("{e:?} in:\n{text}"));
-        let v = verify(&body).unwrap_or_else(|e| panic!("refused: {e:?}:\n{text}"));
-        Ok(match scan(v, self.world, a)? {
+        let body = with alloc = a { fixture(inst) };
+        let verified =
+            body.verify().unwrap_or_else(|e| panic!("k{inst:x} AIR verification failed: {e:?}"));
+        let facts = Facts { body: verified.view() };
+        let scanned = scan(verified, &facts, a);
+        body.drop_with(a);
+        Ok(match scanned? {
             Answer::Have(s) => Answer::Have(Known::Scan(s)),
             Answer::Need(n) => Answer::Need(n),
         })
@@ -412,6 +534,12 @@ fn pure(root: u128) -> Result<(), crate::check::Violation<u128>> {
     check_declared(&judged(root), Declared::Bound(EffectSet::PURE_BOUND))
 }
 
+#[test]
+fn assert_folding_keeps_the_definition_of_a_temp_dropped_at_scope_exit() {
+    assert!(!judged(0x76).row.contains(EffectSet::PANIC));
+    assert!(judged(0x77).row.contains(EffectSet::PANIC));
+}
+
 /// The bodies a refusal's chain walks for `word` (index into `EffectSet::WORDS`).
 fn chain_bodies(root: u128, word: usize) -> std::vec::Vec<u128> {
     let solver = solved(&WORLD, &[root]);
@@ -428,14 +556,12 @@ const STATE: usize = 4;
 
 #[test]
 fn a_pure_fn_is_pure() {
-    // Flips: give ADD a `call fn k10` on a shared cell (as BUMP has).
     assert_eq!(judged(0x14).row, EffectSet::PURE);
     assert_eq!(pure(0x14), Ok(()));
 }
 
 #[test]
 fn an_allocating_fn_declared_expect_alloc() {
-    // Flips: removing MAKE's `call fn k50` line makes `expect(alloc)` stale.
     let j = judged(0x17);
     assert_eq!(j.row, EffectSet::ALLOC);
     assert_eq!(check_declared(&j, Declared::Exact(EffectSet::ALLOC)), Ok(()));
@@ -444,32 +570,30 @@ fn an_allocating_fn_declared_expect_alloc() {
     assert_eq!(v.error, EffectError::UndeclaredEffects { missing: EffectSet::ALLOC });
     assert_eq!(v.witness.map(|w| w.cause), Some(Cause::Row(RowFrom::Foreign)));
     // And a word declared that no site has is stale.
-    let stale = check_declared(&j, Declared::Exact(EffectSet::ALLOC.union(EffectSet::PANIC))).unwrap_err();
+    let stale =
+        check_declared(&j, Declared::Exact(EffectSet::ALLOC.union(EffectSet::PANIC))).unwrap_err();
     assert_eq!(stale.error, EffectError::UnfulfilledEffects { extra: EffectSet::PANIC });
 }
 
 #[test]
 fn own_cell_and_exclusive_cell_are_not_state() {
-    // Flips: LOCAL_CELL's `_2 = borrow shared _1` borrowing a parameter instead; ON_MINE's
-    // parameter typed t2 (`&Cell`) instead of t6 (`&mut Cell`).
     assert_eq!(pure(0x13), Ok(()));
     assert_eq!(pure(0x34), Ok(()));
 }
 
 #[test]
 fn a_frozen_static_is_not_state() {
-    // Flips: k21's row in `static_kind` set to `Interior`.
     assert_eq!(pure(0x16), Ok(()));
 }
 
 #[test]
 fn a_no_capture_closure_passes_a_pure_bound() {
-    // Flips: PASS_NO_CAPTURE passing a t7 closure (CAPTURING's body) instead.
     let solver = solved(&WORLD, &[0x31, 0x33]);
     let Some(caller) = solver.summary(0x33) else { panic!("not settled") };
     assert_eq!(caller.row, EffectSet::ALLOC);
     let scan = scan_of(0x33);
-    let bad = check_bound_args(&scan, |i| solver.summary(i), alloc()).unwrap_or_else(|i| panic!("k{i:x} unsolved"));
+    let bad = check_bound_args(&scan, |i| solver.summary(i), alloc())
+        .unwrap_or_else(|i| panic!("k{i:x} unsolved"));
     assert!(bad.is_empty());
 }
 
@@ -477,7 +601,6 @@ fn a_no_capture_closure_passes_a_pure_bound() {
 
 #[test]
 fn a_pure_fn_writing_a_cell() {
-    // Flips: removing CELL_SET's `cast ptr_to_ptr` line (BUMP is then pure).
     let v = pure(0x11).unwrap_err();
     assert_eq!(v.word, EffectSet::STATE);
     assert_eq!(v.witness.map(|w| w.cause), Some(Cause::Call { callee: 0x10, via: Some(0) }));
@@ -486,7 +609,6 @@ fn a_pure_fn_writing_a_cell() {
 
 #[test]
 fn a_pure_fn_writing_a_cell_two_levels_down() {
-    // Flips: the same line; the chain names both levels and ends at the primitive.
     assert!(pure(0x12).is_err());
     assert_eq!(chain_bodies(0x12, STATE), [0x12, 0x11, 0x10]);
     let solver = solved(&WORLD, &[0x12]);
@@ -497,17 +619,16 @@ fn a_pure_fn_writing_a_cell_two_levels_down() {
 
 #[test]
 fn a_pure_fn_reading_a_static_atomic() {
-    // Flips: k20's row in `static_kind` set to `Frozen`.
     let v = pure(0x15).unwrap_err();
-    assert_eq!(v.witness.map(|w| w.cause), Some(Cause::Op(Op::InteriorStatic(ItemKey(0x20)))));
+    assert_eq!(v.witness.map(|w| w.cause), Some(Cause::Op(Op::InteriorStatic(Fingerprint(0x20)))));
 }
 
 #[test]
 fn a_closure_capturing_a_cell_fails_a_pure_bound() {
-    // Flips: removing CAPTURING's `call fn k10` line.
     let solver = solved(&WORLD, &[0x30, 0x32]);
     let scan = scan_of(0x32);
-    let bad = check_bound_args(&scan, |i| solver.summary(i), alloc()).unwrap_or_else(|i| panic!("k{i:x} unsolved"));
+    let bad = check_bound_args(&scan, |i| solver.summary(i), alloc())
+        .unwrap_or_else(|i| panic!("k{i:x} unsolved"));
     assert_eq!(bad.len(), 1);
     assert_eq!(bad[0].extra, EffectSet::STATE);
     assert_eq!(bad[0].arg.value, Target::Body(0x30));
@@ -522,7 +643,6 @@ fn mutual_recursion_one_impure_rejects_both() {
         assert_eq!(j.row, EffectSet::DIVERGE, "k{k:x}");
         assert_eq!(check_declared(&j, Declared::Bound(EffectSet::PURE_BOUND)), Ok(()));
     }
-    // Flips: removing G2's `_1 = const c0` line: both pure again.
     for k in [0x1a, 0x1b] {
         let v = pure(k).unwrap_err();
         assert_eq!(v.word, EffectSet::STATE, "k{k:x}");
@@ -534,8 +654,8 @@ fn mutual_recursion_one_impure_rejects_both() {
 
 #[test]
 fn a_missing_callee_is_a_need_then_resumes() {
-    // OUTER calls BUMP; while BUMP's record is not made the solve says so, never "pure".
-    let waiting = World { bodies: BODIES, pending: &[0x11] };
+    // The dependency can arrive after the initial solve.
+    let waiting = World { pending: &[0x11] };
     let mut solver = Solver::new(alloc());
     let got = solver.solve(0x12, &mut Src { world: &waiting });
     assert!(matches!(got, Ok(Answer::Need(0x11))));
@@ -545,6 +665,27 @@ fn a_missing_callee_is_a_need_then_resumes() {
     assert!(matches!(got, Ok(Answer::Have(()))));
     let Some(s) = solver.summary(0x12) else { panic!("not settled") };
     assert!(judge(s).row.contains(EffectSet::STATE));
+}
+
+#[test]
+fn contextual_drop_passes_the_contexts_reach_to_the_destructor() {
+    let v = pure(0x71).unwrap_err();
+    assert_eq!(v.word, EffectSet::STATE);
+    assert_eq!(v.witness.map(|w| w.cause), Some(Cause::Call { callee: 0x72, via: Some(1) }));
+    assert_eq!(chain_bodies(0x71, STATE), [0x71, 0x72, 0x10]);
+    assert_eq!(pure(0x73), Ok(()));
+}
+
+#[test]
+fn an_unselected_back_edge_does_not_diverge() {
+    assert_eq!(judged(0x74).row, EffectSet::PURE);
+}
+
+#[test]
+fn a_do_suspension_contributes_suspend() {
+    let j = judged(0x75);
+    assert_eq!(j.row, EffectSet::SUSPEND);
+    assert!(j.witness.iter().flatten().any(|w| w.cause == Cause::Op(Op::Suspend)));
 }
 
 #[test]
@@ -568,9 +709,11 @@ fn convergent_propagates_up_call_graph_and_device_forbids_host_alloc() {
     let j_bad = judged(0x63);
     assert!(j_bad.row.contains(EffectSet::DEVICE));
     assert!(j_bad.row.contains(EffectSet::ALLOC));
-    let v_exact = check_declared(&j_bad, Declared::Exact(dev_conv.union(EffectSet::ALLOC))).unwrap_err();
+    let v_exact =
+        check_declared(&j_bad, Declared::Exact(dev_conv.union(EffectSet::ALLOC))).unwrap_err();
     assert_eq!(v_exact.word, EffectSet::ALLOC);
-    let v_bound = check_declared(&j_bad, Declared::Bound(EffectSet::ALL_HOST_AND_DEVICE)).unwrap_err();
+    let v_bound =
+        check_declared(&j_bad, Declared::Bound(EffectSet::ALL_HOST_AND_DEVICE)).unwrap_err();
     assert_eq!(v_bound.word, EffectSet::ALLOC);
 }
 
@@ -580,7 +723,9 @@ fn host_unseen_and_bound_marks_do_not_inject_device_effect() {
     let noalloc_nopanic = Declared::from_marks(false, true, true, false).expect("bound");
     assert_eq!(
         noalloc_nopanic,
-        Declared::Bound(EffectSet::HOST_ALL.difference(EffectSet::ALLOC).difference(EffectSet::PANIC))
+        Declared::Bound(
+            EffectSet::HOST_ALL.difference(EffectSet::ALLOC).difference(EffectSet::PANIC)
+        )
     );
     let Declared::Bound(b) = noalloc_nopanic else { unreachable!() };
     assert!(!b.contains(EffectSet::DEVICE));
@@ -588,16 +733,8 @@ fn host_unseen_and_bound_marks_do_not_inject_device_effect() {
 
     // A body calling an unseen foreign function acquires `HOST_ALL` (NOT `DEVICE`), so a host
     // function declaring `nonblocking` fails ONLY on `block`, never on spurious `device_violations`.
-    const CALL_UNSEEN: &str = "\
-local _0: t0 return
-bb0:
-  call fn k99<0,0>() -> _0 then bb1 unwind continue @0..8
-bb1:
-  return
-";
-    let w = World { bodies: &[(0x70, CALL_UNSEEN)], pending: &[] };
     let mut solver = Solver::new(alloc());
-    assert!(matches!(solver.solve(0x70, &mut Src { world: &w }), Ok(Answer::Have(()))));
+    assert!(matches!(solver.solve(0x70, &mut Src { world: &WORLD }), Ok(Answer::Have(()))));
     let j = judge(solver.summary(0x70).expect("settled"));
     assert_eq!(j.row, EffectSet::HOST_ALL);
     assert!(!j.row.contains(EffectSet::DEVICE));
@@ -614,7 +751,10 @@ bb1:
 
     // Device code calling an unseen host function is STILL refused by `device_violations`.
     let v_dev = check_declared(&j, Declared::Exact(EffectSet::DEVICE)).unwrap_err();
-    assert_eq!(v_dev.error, EffectError::UndeclaredEffects { missing: EffectSet::DEVICE_FORBIDDEN });
+    assert_eq!(
+        v_dev.error,
+        EffectError::UndeclaredEffects { missing: EffectSet::DEVICE_FORBIDDEN }
+    );
 }
 
 /// The bound arguments of `inst`'s scan.
@@ -659,7 +799,17 @@ fn foreign_and_core_arch_effect_tables_are_honest() {
     }
 
     // Blocking syscalls honestly include BLOCK (and never falsely claim nonblocking).
-    for sym in ["read", "write", "openat", "close", "poll", "kevent", "nanosleep", "waitpid", "pthread_mutex_lock"] {
+    for sym in [
+        "read",
+        "write",
+        "openat",
+        "close",
+        "poll",
+        "kevent",
+        "nanosleep",
+        "waitpid",
+        "pthread_mutex_lock",
+    ] {
         let row = foreign_effect_row(sym).expect("known blocking syscall");
         assert!(row.contains(EffectSet::BLOCK), "{sym} must include BLOCK");
         assert!(row.contains(EffectSet::STATE), "{sym} must include STATE");
@@ -668,7 +818,16 @@ fn foreign_and_core_arch_effect_tables_are_honest() {
     }
 
     // Allocating C calls honestly include ALLOC.
-    for sym in ["malloc", "calloc", "realloc", "free", "setenv", "realpath", "dlopen", "posix_spawnattr_init"] {
+    for sym in [
+        "malloc",
+        "calloc",
+        "realloc",
+        "free",
+        "setenv",
+        "realpath",
+        "dlopen",
+        "posix_spawnattr_init",
+    ] {
         let row = foreign_effect_row(sym).expect("known allocating C call");
         assert!(row.contains(EffectSet::ALLOC), "{sym} must include ALLOC");
     }

@@ -39,7 +39,7 @@ use blaze_ladder::front2::lower_made::{LowerTarget, lower_made};
 use blaze_ladder::front2::receiver::Pointers;
 use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::refusal::SourceFile;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_mem::Frame;
 use blaze_own::Erased;
 use blaze_typeck::{DiagCode, Shape, UintTy};

@@ -16,7 +16,7 @@ use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::heads::Want;
 use blaze_ladder::front2::tables::head::{CellFailure, ConstRefused, FreezeError, HeadCells, SeededHeads, SeededHeadsOpts, StoreConsts, cell_of, const_value_digest};
 use blaze_ladder::refusal::SourceFile;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_own::Alloc;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};

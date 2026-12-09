@@ -66,9 +66,9 @@
 //!   (an impl written in it) is a finding by name ([`uncovered_why`]).
 
 use blaze_drive::{Kind, Name};
-use blaze_file_items::Outline;
 use blaze_ids::{ContentId, Hasher};
 use blaze_surface::{Edition, Item, ItemIndex, ItemKind};
+use blaze_zir::file_items::Outline;
 
 /// The domain of a `Signature`'s subject ([`signature_name`]). 2: the subject is the file and
 /// the entry's chain, which holds an unnamed entry's head (lane RU3).
@@ -201,11 +201,11 @@ pub(crate) fn file_subject(real: &str) -> ContentId {
 
 /// The `Signature` of `item` (an entry passing [`is_signature_entry`]) in the file of subject
 /// `file` (its [`file_subject`]), over its `outline` of `text`: the file and the entry's chain
-/// (blaze-file-items chain.rs `item_chain`, the one identity of an entry by names, rule 30).
+/// (blaze-zir chain.rs `item_chain`, the one identity of an entry by names, rule 30).
 ///
 /// INJECTIVE OVER A FILE'S ENTRIES (lane RU3): the chain holds an UNNAMED entry's head (an
 /// impl, an `extern` block, a macro call), whose disambiguator counts only its siblings of the
-/// same head (blaze-file-items digest.rs `sibling_keys`). The walk this replaced hashed kind,
+/// same head (blaze-zir digest.rs `sibling_keys`). The walk this replaced hashed kind,
 /// name and disambiguator alone, so two impls with different headers in one file (`impl Pair`
 /// and `impl crate::Measure for Pair`, both unnamed, both disambiguator 0) were ONE entry name:
 /// one head task, its source one impl's (rule 21), its rows two impl headers under one cell
@@ -214,19 +214,19 @@ pub(crate) fn file_subject(real: &str) -> ContentId {
 /// `impl Measure for ..`) shared one name too. 2: the chain's form, so no task or record named
 /// by the old form is read by its key.
 pub(crate) fn signature_name(file: ContentId, outline: &Outline<'_>, item: &Item, text: &str) -> Name {
-    SignatureFile(file).entry_from_chain(blaze_file_items::item_chain(outline, item, text))
+    SignatureFile(file).entry_from_chain(blaze_zir::item_chain(outline, item, text))
 }
 
-/// The same grain chain as `blaze_file_items::item_chain`, over the serialized outline. Its
+/// The same grain chain as `blaze_zir::item_chain`, over the serialized outline. Its
 /// name column already contains the original spelling, including the raw-identifier prefix.
 pub(crate) fn stored_chain(file: blaze_surface::FileItemsView<'_>, at: ItemIndex) -> ContentId {
-    let mut h = Hasher::new(blaze_file_items::CHAIN_DOMAIN);
+    let mut h = Hasher::new(blaze_zir::CHAIN_DOMAIN);
     let mut next = Some(at);
     while let Some(index) = next {
         let entry = file.item(index).expect("verified outline parent");
         h.update(&[entry.kind().byte()]).update(&(entry.name.len() as u32).to_le_bytes()).update(entry.name.as_bytes()).update(&entry.disambiguator.to_le_bytes());
         if entry.item.name.is_none() {
-            h.id(&blaze_file_items::head_of(&entry.item));
+            h.id(&blaze_zir::head_of(&entry.item));
         }
         next = entry.parent;
     }
@@ -257,7 +257,7 @@ const fn whole_is_head(kind: ItemKind) -> bool {
 }
 
 /// The digest of an entry's head bytes: its whole text where its fields are its head, else its
-/// signature (blaze-file-items' `signature_hash`: attributes, visibility, name, generics, up to
+/// signature (ZIR's `signature_hash`: attributes, visibility, name, generics, up to
 /// its body, or up to a `const`'s or `static`'s `=`).
 fn head_bytes(item: &Item) -> ContentId {
     if whole_is_head(item.kind()) { item.hash } else { item.signature_hash }

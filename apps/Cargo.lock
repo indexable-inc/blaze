@@ -185,6 +185,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "blaze-air"
+version = "0.0.0"
+dependencies = [
+ "blaze-emit",
+ "blaze-format",
+ "blaze-ids",
+ "blaze-launch-rt",
+ "blaze-lir",
+ "blaze-own",
+ "blaze-sim",
+ "blaze-tier",
+ "blaze-zir",
+]
+
+[[package]]
 name = "blaze-algebra"
 version = "0.0.0"
 dependencies = [
@@ -397,22 +412,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-cir"
-version = "0.0.0"
-dependencies = [
- "blaze-hlir",
- "blaze-hw-probe",
- "blaze-ids",
- "blaze-lir",
- "blaze-own",
-]
-
-[[package]]
 name = "blaze-cli-spec"
 version = "0.0.0"
 dependencies = [
  "blaze-own",
  "blaze-std",
+]
+
+[[package]]
+name = "blaze-code"
+version = "0.0.0"
+dependencies = [
+ "blaze-hex",
+ "blaze-ids",
+ "blaze-leb128",
+ "blaze-own",
 ]
 
 [[package]]
@@ -422,6 +436,25 @@ dependencies = [
  "blaze-int",
  "blaze-kit",
  "blaze-leb128",
+ "blaze-own",
+]
+
+[[package]]
+name = "blaze-comptime"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-cbor",
+ "blaze-own",
+ "blaze-roots",
+]
+
+[[package]]
+name = "blaze-comptime-sys"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-comptime",
  "blaze-own",
 ]
 
@@ -530,6 +563,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-emit"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-code",
+ "blaze-launch-rt",
+ "blaze-lir",
+ "blaze-own",
+ "blaze-sfi-verify",
+ "blaze-sim",
+ "blaze-sys",
+ "blaze-tier",
+]
+
+[[package]]
+name = "blaze-expand"
+version = "0.0.0"
+dependencies = [
+ "blaze-format",
+ "blaze-id",
+ "blaze-ids",
+ "blaze-leb128",
+ "blaze-mem",
+ "blaze-own",
+ "blaze-pins",
+ "blaze-surface",
+ "blaze-tokens",
+ "parser",
+ "rustc_lexer",
+]
+
+[[package]]
 name = "blaze-fixed"
 version = "0.0.0"
 
@@ -622,9 +687,13 @@ dependencies = [
 name = "blaze-gpu-emit"
 version = "0.0.0"
 dependencies = [
+ "blaze-air",
  "blaze-blake3",
- "blaze-hlir",
+ "blaze-hw-probe",
+ "blaze-ids",
+ "blaze-lir",
  "blaze-own",
+ "blaze-sim",
 ]
 
 [[package]]
@@ -661,15 +730,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-hlir"
-version = "0.0.0"
-dependencies = [
- "blaze-blake3",
- "blaze-lir",
- "blaze-own",
-]
-
-[[package]]
 name = "blaze-html"
 version = "0.0.0"
 dependencies = [
@@ -682,6 +742,14 @@ name = "blaze-hw-probe"
 version = "0.0.0"
 dependencies = [
  "blaze-own",
+]
+
+[[package]]
+name = "blaze-id"
+version = "0.0.0"
+dependencies = [
+ "blaze-hash",
+ "blaze-ids",
 ]
 
 [[package]]
@@ -712,7 +780,9 @@ version = "0.0.0"
 dependencies = [
  "blaze-base64",
  "blaze-data",
+ "blaze-memchr",
  "blaze-own",
+ "blaze-sim",
  "blaze-text",
 ]
 
@@ -724,6 +794,39 @@ dependencies = [
  "blaze-int",
  "blaze-leb128",
  "blaze-own",
+]
+
+[[package]]
+name = "blaze-launch"
+version = "0.0.0"
+dependencies = [
+ "blaze-cbor",
+ "blaze-hex",
+ "blaze-leb128",
+ "blaze-own",
+]
+
+[[package]]
+name = "blaze-launch-rt"
+version = "0.0.0"
+dependencies = [
+ "blaze-base64",
+ "blaze-blake3",
+ "blaze-check",
+ "blaze-code",
+ "blaze-comptime-sys",
+ "blaze-core",
+ "blaze-hex",
+ "blaze-launch",
+ "blaze-leb128",
+ "blaze-native",
+ "blaze-own",
+ "blaze-paths",
+ "blaze-queue",
+ "blaze-run",
+ "blaze-sha1",
+ "blaze-sys",
+ "blaze-tier",
 ]
 
 [[package]]
@@ -753,6 +856,7 @@ dependencies = [
  "blaze-hex",
  "blaze-ids",
  "blaze-own",
+ "blaze-sim",
 ]
 
 [[package]]
@@ -808,6 +912,16 @@ name = "blaze-meter"
 version = "0.0.0"
 dependencies = [
  "blaze-sys",
+]
+
+[[package]]
+name = "blaze-native"
+version = "0.0.0"
+dependencies = [
+ "blaze-code",
+ "blaze-hash",
+ "blaze-leb128",
+ "blaze-own",
 ]
 
 [[package]]
@@ -922,6 +1036,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-run"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-format",
+ "blaze-hash",
+ "blaze-hex",
+ "blaze-own",
+ "blaze-sim",
+]
+
+[[package]]
 name = "blaze-script"
 version = "0.0.0"
 dependencies = [
@@ -957,6 +1083,10 @@ dependencies = [
  "blaze-data",
  "blaze-own",
 ]
+
+[[package]]
+name = "blaze-sfi-verify"
+version = "0.0.0"
 
 [[package]]
 name = "blaze-sh"
@@ -1033,7 +1163,10 @@ dependencies = [
 name = "blaze-silicon"
 version = "0.0.0"
 dependencies = [
+ "blaze-core",
  "blaze-hw-probe",
+ "blaze-std",
+ "blaze-text",
 ]
 
 [[package]]
@@ -1180,6 +1313,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-surface"
+version = "0.0.0"
+dependencies = [
+ "blaze-format",
+ "blaze-hash",
+ "blaze-hex",
+ "blaze-id",
+ "blaze-own",
+ "blaze-unicode",
+]
+
+[[package]]
 name = "blaze-swiss"
 version = "0.0.0"
 dependencies = [
@@ -1240,10 +1385,34 @@ name = "blaze-text-size"
 version = "0.0.0"
 
 [[package]]
+name = "blaze-tier"
+version = "0.0.0"
+dependencies = [
+ "blaze-code",
+ "blaze-ids",
+ "blaze-lir",
+ "blaze-own",
+ "blaze-run",
+]
+
+[[package]]
 name = "blaze-tiling"
 version = "0.0.0"
 dependencies = [
  "blaze-own",
+]
+
+[[package]]
+name = "blaze-tokens"
+version = "0.0.0"
+dependencies = [
+ "blaze-format-core",
+ "blaze-hash",
+ "blaze-id",
+ "blaze-ids",
+ "blaze-own",
+ "blaze-surface",
+ "parser",
 ]
 
 [[package]]
@@ -1317,6 +1486,25 @@ dependencies = [
  "blaze-own",
  "blaze-sim",
  "blaze-unicode",
+]
+
+[[package]]
+name = "blaze-zir"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-expand",
+ "blaze-format",
+ "blaze-hash",
+ "blaze-ids",
+ "blaze-leb128",
+ "blaze-lex",
+ "blaze-memchr",
+ "blaze-own",
+ "blaze-sim",
+ "blaze-surface",
+ "blaze-tokens",
+ "parser",
 ]
 
 [[package]]
@@ -1948,10 +2136,9 @@ dependencies = [
 name = "gpu"
 version = "0.0.0"
 dependencies = [
+ "blaze-air",
  "blaze-cad-field",
- "blaze-cir",
  "blaze-gpu-emit",
- "blaze-hlir",
  "blaze-hw-probe",
  "blaze-own",
  "blaze-silicon",

@@ -88,7 +88,7 @@ pub(super) fn module_reads(io: &Io, physical: &str, slot: &str, text: &str) -> M
         let pointer = crate::engine_answer::load_pointer(cx, store, &root).expect("read pointer").expect("stored answer").expect("valid pointer");
         let (kept, _) = crate::engine_answer::load_answer(cx, store, pointer.root, opts.heap.shared()).expect("open answer").expect("read answer");
         let rows = &kept.answer.rows;
-        let outline = blaze_file_items::outline(text, blaze_surface::Edition::E2024, opts.heap.alloc());
+        let outline = blaze_zir::file_items::outline(text, blaze_surface::Edition::E2024, opts.heap.alloc());
         let planned: BTreeSet<_> = outline.items().iter()
             .filter(|item| crate::signature::is_signature_entry(&outline, item))
             .map(|item| crate::signature::signature_name(crate::signature::file_subject(physical), &outline, item, text))
@@ -141,13 +141,13 @@ pub(super) fn module_reads(io: &Io, physical: &str, slot: &str, text: &str) -> M
 }
 
 pub(super) fn fixture_body(path: &str, text: &str, word: &str) -> Name {
-    let outline = blaze_file_items::outline(text, blaze_surface::Edition::E2024, blaze_own::testing::heap().alloc());
+    let outline = blaze_zir::file_items::outline(text, blaze_surface::Edition::E2024, blaze_own::testing::heap().alloc());
     let item = outline.items().iter().find(|item| item.name.is_some_and(|name| item.text(text, name) == word)).expect("fixture reader");
     crate::work::body_name(Name::file(path.as_bytes()), &outline, item, text)
 }
 
 pub(super) fn fixture_signature(path: &str, text: &str, word: &str) -> Name {
-    let outline = blaze_file_items::outline(text, blaze_surface::Edition::E2024, blaze_own::testing::heap().alloc());
+    let outline = blaze_zir::file_items::outline(text, blaze_surface::Edition::E2024, blaze_own::testing::heap().alloc());
     let item = outline.items().iter().find(|item| crate::signature::is_signature_entry(&outline, item) && crate::item_name::shown_name(item, text).starts_with(word)).expect("fixture head");
     crate::signature::signature_name(crate::signature::file_subject(path), &outline, item, text)
 }
@@ -408,7 +408,7 @@ impl HeadRows {
         }
         let file = Name::file(path.as_bytes());
         self.owners.insert(file, path.into());
-        let outline = blaze_file_items::outline(text, blaze_surface::Edition::E2024, alloc);
+        let outline = blaze_zir::file_items::outline(text, blaze_surface::Edition::E2024, alloc);
         for item in outline.items().iter().filter(|item| crate::signature::is_signature_entry(&outline, item)) {
             let word = crate::item_name::shown_name(item, text);
             let name = crate::signature::signature_name(file.subject, &outline, item, text);

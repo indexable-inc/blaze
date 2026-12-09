@@ -59,12 +59,12 @@ const BODY_LINE: u32 = 4;
 
 /// A body whose types check and whose move and borrow check the engine refuses today: an
 /// `async` closure (the Reference, "Closure expressions", "Async closures", stable since 1.85),
-/// which the borrow lowering refuses by name, `Form::AsyncClosure` (blaze-flow-lower lib.rs, the
-/// body walk; blaze-ladder tests/front2_borrow_async_closure.rs CONTROL 3: "still refused
+/// which the borrow lowering refuses by name, `Form::AsyncClosure` (blaze-borrow's body walk;
+/// blaze-ladder tests/front2_borrowck/front2_borrow_async_closure.rs CONTROL 3: "still refused
 /// `AsyncClosure` by name, never checked clean"). Until 2026-11-21 it was `folder_of` (the
 /// census's NestedOutlives shape, flow-census-1118-0049.txt: a closure returning a reference
 /// into the fn's argument); its closure's output is now an owner position whose requirement the
-/// owner proves (blaze-flow-lower closure.rs `External::SigOwner`, `Need::Sig`), so its borrows
+/// owner proves (`External::SigOwner`, `Need::Sig`), so its borrows
 /// are checked whole, as rustc accepts it, and it plants no refusal.
 const BORROWS_ONLY: &str = "pub fn later() -> u8 {\n    let c = async || 1u8;\n    let _ = c;\n    1\n}\n";
 

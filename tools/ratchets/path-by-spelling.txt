@@ -3,8 +3,6 @@
 # Only shrinks; a crate with no row is held to 0. Written by scripts/src/bin/lint_ratchet.rs
 # (`{"command": "write", "suite": "spelling"}`), checked in CI.
 # crate	sites
-blaze-body	3
-blaze-body-flow	1
 blaze-build	2
 blaze-emit	13
 blaze-expand	18
@@ -12,7 +10,6 @@ blaze-export	11
 blaze-ladder	162
 blaze-lint	181
 blaze-lir	5
-blaze-lower	4
 blaze-proc-macro	96
 blaze-scope	69
 blaze-solve	40

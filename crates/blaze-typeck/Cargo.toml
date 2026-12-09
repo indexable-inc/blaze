@@ -16,6 +16,7 @@ doctest = false
 # Zero third-party crates. The traits it needs from `crates/blaze-ty` are defined in `src/ty.rs`
 # until that crate exists.
 [dependencies]
+blaze-air.workspace = true
 # `Vec`: every column, queue and the work stack, in the allocator the caller gives; no `alloc`.
 blaze-own.workspace = true
 # `HashMap` and `ByHash`: the one hash table (rule 30). By path, not the workspace entry, which
@@ -27,6 +28,8 @@ blaze-ty.workspace = true
 blaze-solve.workspace = true
 blaze-id.workspace = true
 blaze-ids.workspace = true
+blaze-zir.workspace = true
+blaze-surface.workspace = true
 blaze-format-core.workspace = true
 blaze-machine.workspace = true
 blaze-formal.workspace = true
@@ -41,6 +44,7 @@ edition.workspace = true
 testing = ["blaze-own/testing"]
 
 [dev-dependencies]
+blaze-expand.workspace = true
 # Itself with `testing`, so `examples/cost.rs` builds under a plain `--example cost`.
 blaze-typeck = { workspace = true, features = ["testing"] }
 # `check`, `control`: the properties of typeck.md, "Proof".

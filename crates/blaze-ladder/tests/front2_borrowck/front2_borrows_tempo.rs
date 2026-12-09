@@ -509,7 +509,7 @@ const EXPECTED: &[(&str, &[&str])] = &[
     ("some_of_input", &[]),
     ("control_some_of_local", &["E0515"]),
     ("control_some_static_from_input", &["outlives"]),
-    // BX case 1 (RFC 2394; blaze-flow-lower sig.rs `BodyOut`): an `async fn`'s body's value is
+    // BX case 1 (RFC 2394; blaze-typeck `borrow_air::BodyOut`): an `async fn`'s body's value is
     // checked against the WRITTEN return type's regions, as a sync fn's is ("outlives", the
     // code a sync fn gets for the same error: its twin first), never the future's.
     ("control_sync_static_from_input", &["outlives"]),

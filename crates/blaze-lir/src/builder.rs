@@ -137,6 +137,11 @@ pub trait LirSink<A: Allocator + Clone> {
         None
     }
 
+    /// Allocated LIR instruction/block columns owned by this sink.
+    fn allocated_op_block_columns(&self) -> u32 {
+        0
+    }
+
     /// Consumes the sink once all blocks have been emitted.
     /// `places[creation_block]` holds the layout-order index of each begun block (or [`NONE`]).
     fn finish(self, tables: LirTables<A>, places: &[u32]) -> Result<Self::Out, BuildError>;
@@ -203,6 +208,16 @@ impl<A: Allocator + Clone> FuncSink<A> {
         }
     }
 
+    /// Number of instruction and block columns with an allocated backing buffer.
+    fn allocated_columns(&self) -> u32 {
+        [
+            self.ops.capacity(), self.flags.capacity(), self.tys.capacity(),
+            self.data.capacity(), self.extra.capacity(), self.attrs.capacity(),
+            self.locs.capacity(), self.block_starts.capacity(), self.block_kinds.capacity(),
+            self.kinds_by_create.capacity(), self.fixups.capacity(),
+        ].into_iter().filter(|&capacity| capacity != 0).count() as u32
+    }
+
     /// Borrows a complete [`View`] combining these op/block columns with `tables`.
     pub fn view_with<'a>(&'a self, tables: &'a LirTables<A>) -> View<'a> {
         tables.view().with_ops(
@@ -225,6 +240,10 @@ impl<A: Allocator + Clone> Sink<A> for FuncSink<A> {
 
 impl<A: Allocator + Clone> LirSink<A> for FuncSink<A> {
     type Out = Func<A>;
+
+    fn allocated_op_block_columns(&self) -> u32 {
+        self.allocated_columns()
+    }
 
     fn create_block(&mut self, kind: BlockKind) -> Block {
         let block = Block(self.kinds_by_create.len() as u32);
@@ -1089,10 +1108,18 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
         clobbers: &str,
     ) -> AsmId {
         let pieces_first = self.tables.asm_pieces.len() as u32;
+        let mut pieces_len = 0;
+        let mut text_before = false;
         for piece in template {
             let rec = match *piece {
+                AsmPiece::Text("") => continue,
                 AsmPiece::Text(text) => {
                     let first = self.push_text(text);
+                    if text_before {
+                        self.tables.asm_pieces[(pieces_first + pieces_len - 1) as usize].b +=
+                            text.len() as u32;
+                        continue;
+                    }
                     AsmPieceRec { kind: AsmPieceRec::TEXT, a: first, b: text.len() as u32 }
                 }
                 AsmPiece::Operand { index, modifier } => AsmPieceRec {
@@ -1101,7 +1128,9 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
                     b: modifier.map_or(0, u32::from),
                 },
             };
+            text_before = rec.kind == AsmPieceRec::TEXT;
             self.tables.asm_pieces.push(rec);
+            pieces_len += 1;
         }
         let operands_first = self.tables.asm_operands.len() as u32;
         for operand in operands {
@@ -1122,7 +1151,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
         let row = self.tables.asms.len() as u32;
         self.tables.asms.push(AsmRec {
             pieces_first,
-            pieces_len: template.len() as u32,
+            pieces_len,
             operands_first,
             operands_len: operands.len() as u32,
             options,
@@ -1219,6 +1248,11 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
     /// The block being filled, as made.
     pub fn current(&self) -> Option<Block> {
         (self.current != NONE).then_some(Block(self.current))
+    }
+
+    /// Layout ordinal that the next begun block will receive.
+    pub fn next_block_ordinal(&self) -> Block {
+        Block(self.begun)
     }
 
     /// Whether the current block has its terminator.

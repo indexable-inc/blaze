@@ -20,17 +20,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use blaze_code_db::{CodeDbError, LtHash};
-use blaze_file_items::{Bodies, OutlineScratch};
 use blaze_launch::wire::run::{BYTES_PART_MOST, Down, FnSigHash, HotPatchUp, PatchBind, SlotSig};
 use blaze_launch::wire::{List, RecordId, WireError};
 use blaze_launch::{Slot, Txn};
-use blaze_own::{AString, AVec, Alloc, Heap, Vec as OwnVec};
-use blaze_surface::{Edition, ItemDetail};
+use blaze_own::{AString, AVec, Alloc, DropWith, Heap, LinearGuard, Vec as OwnVec};
 use blaze_sys::Timespec;
 use blaze_sys::fs_watch::{
     ChangedToken, DebounceOpts, FsWatcher, MAX_WATCHED_FDS, WatchDebouncer, WatchError,
     WatchEvent, WatchToken,
 };
+use blaze_zir::{Bodies, Edition, ItemBodyHash, ItemCutoff, ItemKind, ItemSigHash, ParseError, ZirFile};
 
 use crate::guarded::Scratch;
 use crate::run_parent::{Needs, WireOut};
@@ -127,53 +126,50 @@ pub(crate) struct ParsedFnSnapshot {
     pub(crate) body_hash: [u8; 32],
 }
 
-/// Parses a Rust source file with `blaze_file_items` to detect syntax errors before touching the live
-/// process, and extracts deterministic `(name, sig_hash, body_hash)` snapshots for top-level and
-/// impl functions.
+/// Parses a Rust source file before touching the live process and extracts function fingerprints.
 pub(crate) fn inspect_source_functions(
     path: &Path,
     src: &str,
     alloc: Alloc<'static>,
 ) -> Result<AVec<'static, ParsedFnSnapshot>, HotReloadError> {
-    let mut scratch = OutlineScratch::new_in(alloc);
-    let outline = scratch.outline_auto_extensions(src, Edition::E2024, Bodies::Parsed, alloc);
-    if let Some(error) = outline.errors().first() {
-        let line = src.as_bytes()[..error.range.start as usize]
-            .iter()
-            .filter(|&&byte| byte == b'\n')
-            .count() + 1;
+    let file = LinearGuard::new(
+        blaze_zir::outline_auto_extensions(src, Edition::Edition2024, Bodies::Parsed, alloc)
+            .map_err(|why| {
+                let (line, diagnostic) = match why {
+                    ParseError::Syntax { byte, message } => {
+                        let line = src.bytes().take(byte as usize).filter(|&b| b == b'\n').count() + 1;
+                        (line, message.into_owned())
+                    }
+                    other => (1, std::format!("{other:?}")),
+                };
+                HotReloadError::Syntax { path: path.to_path_buf(), line, diagnostic }
+            })?,
+        |file: ZirFile| file.drop_with(alloc),
+    );
+    let view = file.view();
+    let outline = view.outline();
+    if let Some(error) = outline.errors().next() {
         return Err(HotReloadError::Syntax {
             path: path.to_path_buf(),
-            line,
-            diagnostic: outline.message(error).into(),
+            line: view.span_map().line_column(error.range.start).0 as usize,
+            diagnostic: outline.message(&error).expect("an outline error has a message").into(),
         });
     }
 
     let mut out = OwnVec::new_in(alloc);
-    let mut keys = OwnVec::<[u8; 32], _>::with_capacity_in(outline.items().len(), alloc);
-    for item in outline.items() {
-        let mut identity = blaze_blake3::Hasher::new_derive_key("blaze-cli live function identity v1");
-        if let Some(parent) = item.parent {
-            identity.update(&keys[parent.0 as usize]);
-        }
-        identity.update(&[item.kind().byte()]);
-        identity.update(&item.disambiguator.to_le_bytes());
-        // An impl has no name; its header distinguishes methods on different types/traits.
-        let label = item.text(src, item.name.unwrap_or(item.signature)).trim();
-        identity.update(label.as_bytes());
-        let key = identity.finalize();
-        keys.push(key);
-        if !matches!(item.detail, ItemDetail::Fn { .. }) {
+    for i in 0..file.item_count() {
+        if file.item_kind[i] != ItemKind::Fn as u8 {
             continue;
         }
-        let Some(name) = item.name else { continue };
-        let sig_text = item.text(src, item.signature).trim();
-        let body_text = item.body.map_or("", |body| item.text(src, body));
+        let name = view.item_name_text(i);
+        if name.is_empty() {
+            continue;
+        }
         out.push(ParsedFnSnapshot {
-            key,
-            name: item.text(src, name).to_owned(),
-            sig_hash: FnSigHash(blaze_blake3::hash(sig_text.as_bytes())),
-            body_hash: blaze_blake3::hash(body_text.as_bytes()),
+            key: view.item_identity_key(i).0,
+            name: name.to_owned(),
+            sig_hash: FnSigHash(view.item_sig_hash[i]),
+            body_hash: view.item_body_hash[i],
         });
     }
     Ok(out)
@@ -569,11 +565,23 @@ impl LiveReloadSession {
         let mut previous: HashMap<_, _> = prev.into_iter().flatten().map(|old| (old.key, old)).collect();
         for cur in current.iter().flatten() {
             match previous.remove(&cur.key) {
-                Some(old) if old.sig_hash != cur.sig_hash => {
-                    changed_fns.push((path.to_path_buf(), AString::from_str_in(&cur.name, alloc), true));
-                }
-                Some(old) if old.body_hash == cur.body_hash => {}
-                _ => changed_fns.push((path.to_path_buf(), AString::from_str_in(&cur.name, alloc), false)),
+                Some(old) => match blaze_zir::fingerprint::classify_item_cutoff(
+                    ItemSigHash(old.sig_hash.0),
+                    ItemBodyHash(old.body_hash),
+                    ItemSigHash(cur.sig_hash.0),
+                    ItemBodyHash(cur.body_hash),
+                ) {
+                    ItemCutoff::Unchanged => {}
+                    ItemCutoff::BodyOnly => {
+                        changed_fns.push((path.to_path_buf(), AString::from_str_in(&cur.name, alloc), false));
+                    }
+                    // Includes exported-body edits (`#[inline]`, `const fn`, generic fns) because
+                    // live callers may have already inlined or monomorphized the old body.
+                    ItemCutoff::SignatureChanged | ItemCutoff::Added | ItemCutoff::Removed => {
+                        changed_fns.push((path.to_path_buf(), AString::from_str_in(&cur.name, alloc), true));
+                    }
+                },
+                None => changed_fns.push((path.to_path_buf(), AString::from_str_in(&cur.name, alloc), false)),
             }
         }
         for old in prev.into_iter().flatten().filter(|old| previous.contains_key(&old.key)) {
@@ -758,6 +766,13 @@ mod tests {
         assert_eq!(snapshots.len(), 5);
         let keys: BTreeSet<_> = snapshots.iter().map(|snapshot| snapshot.key).collect();
         assert_eq!(keys.len(), snapshots.len(), "same-named methods must be distinct");
+        let shifted = format!(
+            "{}// added at line one\n{}",
+            "\n".repeat(100),
+            source.replace("fn real() {", "fn /* signature trivia */ real() { /* body trivia */\n"),
+        );
+        let shifted = inspect_source_functions(path, &shifted, alloc).expect("trivia-only edit");
+        assert_eq!(snapshots, shifted);
         let qualified = inspect_source_functions(path, &source.replace("fn real", "pub unsafe fn real"), alloc)
             .expect("qualified function");
         assert_eq!(snapshots[0].key, qualified[0].key);
@@ -768,7 +783,11 @@ mod tests {
         assert_eq!(snapshots[0].key, changed[0].key);
         assert_eq!(snapshots[0].sig_hash, changed[0].sig_hash);
         assert_ne!(snapshots[0].body_hash, changed[0].body_hash);
-        assert!(inspect_source_functions(path, "fn broken() { let x = ; }", alloc).is_err());
+        let broken = format!("{}fn broken() {{ let x = ; }}\n", "\n".repeat(100));
+        assert!(matches!(
+            inspect_source_functions(path, &broken, alloc),
+            Err(HotReloadError::Syntax { line: 101, .. })
+        ));
     }
 
     #[test]

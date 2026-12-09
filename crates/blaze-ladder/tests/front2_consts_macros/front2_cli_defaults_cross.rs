@@ -42,7 +42,7 @@ use blaze_ladder::front2::check::{BuildOrder, CheckFail, Records, check_body};
 use blaze_ladder::front2::heads::{Store, Want};
 use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::refusal::SourceFile;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::{CrateInput, Names, SourceTexts, resolve_crates};
 use blaze_scope::task::Serial;

@@ -23,12 +23,15 @@ use crate::input::{
 };
 use crate::layout::{
     DeltaPlan, DeltaSlotRelocError, InitPlan, Laid, Member, PatchOutcome, PatchSkipReason, PatchedSlot,
-    SlotExportContext, SlotTable, TextEmitPlan, TlsPlan, count_shared_stencils as layout_count_shared_stencils, dedup_by,
+    IncrementalLayoutConfig, SlotExportContext, SlotTable, TextEmitPlan, TlsPlan, count_shared_stencils as layout_count_shared_stencils, dedup_by,
     hash_raw_record, hash_record_unwind, lay_out_plan_par, parse_link_section, record_has_lsda,
     relocate_delta_slot_bytes,
 };
 use crate::native_merge::{self, MergeError};
-use crate::par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
+use crate::par::{
+    ContiguousSink, EmitError, EmitImage, EmitSink, ExportLinkTimes, ExportRunner, ImageSink,
+    OffsetSink, OutputImage, SequentialExportRunner, SliceOutputSink, VecImageSink, usize_to_u64,
+};
 use crate::start::{main_of, start_with_mode, tls_init_only};
 use crate::{elf, macho};
 
@@ -357,12 +360,7 @@ pub fn export_records_par<'a, R: ExportRunner>(
     alloc: Alloc<'a>,
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes), ExportError> {
-    with alloc = alloc {
-        with_export_output(out, |out| {
-            export_records_par_inner(program, &[], platform, ElfLinkMode::DynamicGlibc, out, false, None, None, runner)
-                .map(|(exported, times, _)| (exported, times))
-        })
-    }
+    export_records_par_with_link_mode(program, &[], platform, ElfLinkMode::DynamicGlibc, out, alloc, runner)
 }
 
 /// Parallel [`export_records_with_link_mode`] with optional custom `#[link_section]` statics.
@@ -377,7 +375,7 @@ pub fn export_records_par_with_link_mode<'a, R: ExportRunner>(
 ) -> Result<(Exported, ExportLinkTimes), ExportError> {
     with alloc = alloc {
         with_export_output(out, |out| {
-            export_records_par_inner(program, sections, platform, link_mode, out, false, None, None, runner)
+            export_records_par_vec(program, sections, platform, link_mode, out, false, runner)
                 .map(|(exported, times, _)| (exported, times))
         })
     }
@@ -392,12 +390,7 @@ pub fn export_records_par_with_sections<'a, R: ExportRunner>(
     alloc: Alloc<'a>,
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes), ExportError> {
-    with alloc = alloc {
-        with_export_output(out, |out| {
-            export_records_par_inner(program, sections, platform, ElfLinkMode::DynamicGlibc, out, false, None, None, runner)
-                .map(|(exported, times, _)| (exported, times))
-        })
-    }
+    export_records_par_with_link_mode(program, sections, platform, ElfLinkMode::DynamicGlibc, out, alloc, runner)
 }
 
 /// Parallel [`export_records_par`] that also captures a canonical Mach-O [`SlotTable`] when
@@ -411,80 +404,168 @@ pub fn export_records_par_with_slots<'a, R: ExportRunner>(
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> {
     with alloc = alloc {
         with_export_output(out, |out| {
-            export_records_par_inner(program, &[], platform, ElfLinkMode::DynamicGlibc, out, true, None, None, runner)
+            export_records_par_vec(
+                program, &[], platform, ElfLinkMode::DynamicGlibc, out, platform == Platform::MacosArm64, runner,
+            )
         })
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-type CaptureLayout<'a> = dyn FnMut(&Laid<'_, '_>, &TextEmitPlan<'_>, &[Member<'_>]) + 'a;
-
-#[allow(dead_code)]
-pub(crate) fn export_padded(
+/// Writes an executable into a caller-provided image and captures its patch baseline.
+pub fn export_records_par_into_sink_with_slots<'a, R: ExportRunner, S: ImageSink>(
     program: &RecordsProgramIn<'_>,
     sections: &[SectionStatic<'_>],
     platform: Platform,
-    out: &mut AVec<'_, u8>,
-    capture: &mut CaptureLayout<'_>,
-    alloc: Alloc<'_>,
-) -> Result<(), ExportError> {
+    incremental: IncrementalLayoutConfig,
+    sink: &mut S,
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> Result<Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError>, S::Error>
+where S::Error: Send {
+    export_records_par_into_sink_with_slots_and_link_mode(
+        program, sections, platform, ElfLinkMode::DynamicGlibc, incremental, sink, alloc, runner,
+    )
+}
+
+/// Like [`export_records_par_into_sink_with_slots`], with an explicit Linux ELF link mode.
+pub fn export_records_par_into_sink_with_slots_and_link_mode<'a, R: ExportRunner, S: ImageSink>(
+    program: &RecordsProgramIn<'_>,
+    sections: &[SectionStatic<'_>],
+    platform: Platform,
+    link_mode: ElfLinkMode,
+    incremental: IncrementalLayoutConfig,
+    sink: &mut S,
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> Result<Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError>, S::Error>
+where S::Error: Send {
     with alloc = alloc {
-        with_export_output(out, |out| {
-            export_records_par_inner(
-                program,
-                sections,
-                platform,
-                ElfLinkMode::DynamicGlibc,
-                out,
-                false,
-                None,
-                Some(capture),
-                &SequentialExportRunner,
-            )
-            .map(|_| ())
-        })
+        match export_records_par_inner(
+            program, sections, platform, link_mode, incremental, &mut ContiguousSink(sink), true, runner,
+        ) {
+            Ok(export) => Ok(Ok(export)),
+            Err(EmitError::Export(error)) => Ok(Err(error)),
+            Err(EmitError::Storage(error)) => Err(error),
+        }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn export_records_par_inner<'a, R: ExportRunner>(
+/// Writes an executable by file offset and captures its patch baseline before publication.
+pub fn export_records_par_into_slices_with_slots<'a, R: ExportRunner, S: SliceOutputSink>(
+    program: &RecordsProgramIn<'_>,
+    sections: &[SectionStatic<'_>],
+    platform: Platform,
+    incremental: IncrementalLayoutConfig,
+    sink: &mut S,
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> Result<Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError>, S::Error> {
+    export_records_par_into_slices_with_slots_and_link_mode(
+        program, sections, platform, ElfLinkMode::DynamicGlibc, incremental, sink, alloc, runner,
+    )
+}
+
+/// Like [`export_records_par_into_slices_with_slots`], with an explicit Linux ELF link mode.
+pub fn export_records_par_into_slices_with_slots_and_link_mode<'a, R: ExportRunner, S: SliceOutputSink>(
+    program: &RecordsProgramIn<'_>,
+    sections: &[SectionStatic<'_>],
+    platform: Platform,
+    link_mode: ElfLinkMode,
+    incremental: IncrementalLayoutConfig,
+    sink: &mut S,
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> Result<Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError>, S::Error> {
+    with alloc = alloc {
+        match export_records_par_inner(
+            program, sections, platform, link_mode, incremental, &mut OffsetSink(sink), true, runner,
+        ) {
+            Ok(export) => Ok(Ok(export)),
+            Err(EmitError::Export(error)) => Ok(Err(error)),
+            Err(EmitError::Storage(error)) => Err(error),
+        }
+    }
+}
+
+fn export_records_par_vec<'a, R: ExportRunner>(
     program: &RecordsProgramIn<'_>,
     sections: &[SectionStatic<'_>],
     platform: Platform,
     link_mode: ElfLinkMode,
     out: &mut Vec<u8>,
     capture_slots: bool,
-    raw_record_digests: Option<&[[u8; 32]]>,
-    capture_layout: Option<&mut CaptureLayout<'_>>,
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> using alloc: Alloc<'a> {
+    let mut sink = ContiguousSink(VecImageSink::new(out, alloc));
+    match export_records_par_inner(
+        program, sections, platform, link_mode, IncrementalLayoutConfig::COMPACT, &mut sink, capture_slots, runner,
+    ) {
+        Ok(export) => Ok(export),
+        Err(EmitError::Export(error)) => Err(error),
+        Err(EmitError::Storage(error)) => match error {},
+    }
+}
+
+struct ObservedImageSink<'s, S, F> {
+    sink: &'s mut S,
+    observe: F,
+}
+
+impl<S: EmitSink, F> EmitSink for ObservedImageSink<'_, S, F>
+where F: FnMut(&OutputImage<'_, S::Error>, usize) -> Result<(), EmitError<S::Error>>,
+{
+    type Error = S::Error;
+
+    fn emit<T>(
+        &mut self,
+        len: usize,
+        emit: impl FnOnce(&mut OutputImage<'_, Self::Error>) -> Result<T, EmitError<Self::Error>>,
+    ) -> Result<Result<T, ExportError>, Self::Error> {
+        self.sink.emit(len, |image| {
+            let result = emit(image)?;
+            (self.observe)(image, len)?;
+            Ok(result)
+        })
+    }
+}
+
+fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
+    program: &RecordsProgramIn<'_>,
+    sections: &[SectionStatic<'_>],
+    platform: Platform,
+    link_mode: ElfLinkMode,
+    incremental: IncrementalLayoutConfig,
+    sink: &mut S,
+    capture_slots: bool,
+    runner: &R,
+) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), EmitError<S::Error>> using alloc: Alloc<'a> {
     let mut times = ExportLinkTimes::default();
     if link_mode == ElfLinkMode::StaticPie && !platform.is_linux() {
-        return Err(ExportError::StaticPieUnsupportedPlatform { platform });
+        return Err(ExportError::StaticPieUnsupportedPlatform { platform }.into());
     }
     let producer = program.producer.unwrap_or(DEFAULT_PRODUCER);
     if producer.as_bytes().contains(&0) {
-        return Err(ExportError::InvalidExportName { what: "producer string" });
+        return Err(ExportError::InvalidExportName { what: "producer string" }.into());
     }
     let has = |symbol: Symbol| program.functions.iter().any(|f| f.symbol == symbol);
     let main = main_of(program.entry);
     if !matches!(program.entry, Entry::Hosted { .. }) && !has(main) {
-        return Err(ExportError::NoEntry { symbol: main });
+        return Err(ExportError::NoEntry { symbol: main }.into());
     }
     if let Entry::LangStart { lang_start, .. } = program.entry
         && !has(lang_start)
     {
-        return Err(ExportError::NoEntry { symbol: lang_start });
+        return Err(ExportError::NoEntry { symbol: lang_start }.into());
     }
     if let Some(tls) = program.tls
         && !has(tls.ender)
     {
-        return Err(ExportError::TlsEnderNotPlaced { ender: tls.ender });
+        return Err(ExportError::TlsEnderNotPlaced { ender: tls.ender }.into());
     }
     if let Some(symbol) = program.bootstrap_init
         && !has(symbol)
     {
-        return Err(ExportError::BootstrapInitNotPlaced { symbol });
+        return Err(ExportError::BootstrapInitNotPlaced { symbol }.into());
     }
     let start = LinearGuard::new(start_with_mode(program.entry, program.tls, platform, link_mode)?, move |s| {
         with alloc = alloc { s.free() }
@@ -501,19 +582,19 @@ fn export_records_par_inner<'a, R: ExportRunner>(
         (None, _) => None,
         (Some(image), Platform::MacosArm64) => {
             if image.platform != NativePlatform::MacosArm64 {
-                return Err(ExportError::Native(MergeError::Platform));
+                return Err(ExportError::Native(MergeError::Platform).into());
             }
             Some((image, native_merge::libraries(image).map_err(ExportError::Native)?))
         }
         (Some(image), Platform::LinuxArm64) => {
             if image.platform != NativePlatform::LinuxArm64 {
-                return Err(ExportError::Native(MergeError::Platform));
+                return Err(ExportError::Native(MergeError::Platform).into());
             }
             Some((image, native_merge::libraries(image).map_err(ExportError::Native)?))
         }
         (Some(image), Platform::LinuxX86_64) => {
             if image.platform != NativePlatform::LinuxX86_64 {
-                return Err(ExportError::Native(MergeError::Platform));
+                return Err(ExportError::Native(MergeError::Platform).into());
             }
             Some((image, native_merge::libraries(image).map_err(ExportError::Native)?))
         }
@@ -569,18 +650,49 @@ fn export_records_par_inner<'a, R: ExportRunner>(
         tls_plan,
         init_plan,
         platform.is_x86_64(),
-        capture_layout.is_some(),
+        incremental,
         &balloc,
         runner,
         &mut times,
     )?;
     let laid = LinearGuard::new(laid, move |laid| with alloc = alloc { laid.free() });
     let text_plan = LinearGuard::new(text_plan, move |p| with alloc = alloc { p.free() });
-    if let Some(capture) = capture_layout {
-        capture(&laid, &text_plan, &members);
-    }
     let seed = program.profile.map_or([0u8; 32], |p| p.digest);
-    let (eh_functions, identity, bound, slots) = match platform {
+    let inputs_digest = if capture_slots { records_delta_inputs_digest_using(program) } else { [0; 32] };
+    let mut tls_symbols = LinearGuard::new(Vec::<Symbol>::new(), move |v| v.drop_with(alloc));
+    if capture_slots {
+        for datum in program.data {
+            if datum.target.space == Space::Tls {
+                tls_symbols.push(datum.target.symbol);
+            }
+        }
+        tls_symbols.sort_unstable();
+        dedup_by(&mut tls_symbols, |a, b| a == b);
+    }
+    let mut image_len = 0;
+    let mut slots = None;
+    let mut capture = |image: &OutputImage<'_, S::Error>, len, aux_digest: [u8; 32], bound: usize, eh_functions| {
+        image_len = len;
+        if capture_slots {
+            let ctx = SlotExportContext {
+                aux_digest,
+                inputs_digest,
+                uuid_seed: seed,
+                binary_uuid: [0; 16],
+                bound_imports: u32::try_from(bound)
+                    .map_err(|_| ExportError::TooLarge { what: "bound import count", len: usize_to_u64(bound) })?,
+                eh_functions,
+                tls_indices_at: text_plan.tls_indices_at(),
+                tls_symbols: tls_symbols.as_slice(),
+                raw_record_digests: None,
+            };
+            slots = Some(SlotTable::from_laid_with_context_and_reader(
+                &laid, &members, &ctx, &text_plan, |offset, dst| image.read(offset, dst),
+            )?);
+        }
+        Ok::<(), EmitError<S::Error>>(())
+    };
+    let (eh_functions, identity, bound, fn_got_rela_at) = match platform {
         Platform::MacosArm64 => {
             let merged = LinearGuard::new(match LinearGuard::dismiss(natives) {
                 None => None,
@@ -600,7 +712,23 @@ fn export_records_par_inner<'a, R: ExportRunner>(
                 move |eh| with alloc = alloc { eh.free() },
             );
             times.eh_sections_ns = runner.now_ns().saturating_sub(t_eh);
-            let identity = macho::write_native_with_producer_direct_par(
+            let bound = count_bound_imports(
+                &laid,
+                platform,
+                false,
+                merged.as_ref().map_or(&[], |m| m.direct.as_slice()),
+                merged.as_ref().map_or(0, |m| m.imports()),
+            );
+            let aux_digest = if capture_slots {
+                macho::macho_aux_digest(&eh, program.symbol_names, program.name, alloc)
+            } else {
+                [0; 32]
+            };
+            let mut observed = ObservedImageSink {
+                sink,
+                observe: |image: &OutputImage<'_, S::Error>, len| capture(image, len, aux_digest, bound, eh.functions),
+            };
+            let identity = macho::write_native_with_producer_direct_par_into_sink(
                 &laid,
                 &members,
                 &text_plan,
@@ -610,60 +738,11 @@ fn export_records_par_inner<'a, R: ExportRunner>(
                 program.name,
                 producer,
                 &seed,
-                out,
+                &mut observed,
                 runner,
                 &mut times,
-            )?;
-            let bound = count_bound_imports(
-                &laid,
-                Platform::MacosArm64,
-                false,
-                merged.as_ref().map_or(&[], |m| m.direct.as_slice()),
-                merged.as_ref().map_or(0, |m| m.imports()),
-            );
-            let slots = if capture_slots {
-                let aux_digest = macho::macho_aux_digest(&eh, program.symbol_names, program.name, alloc);
-                let inputs_digest = records_delta_inputs_digest_using(program);
-                let mut tls_symbols = LinearGuard::new(Vec::<Symbol>::new(), move |v| v.drop_with(alloc));
-                for datum in program.data {
-                    if datum.target.space == Space::Tls {
-                        tls_symbols.push(datum.target.symbol);
-                    }
-                }
-                tls_symbols.sort_unstable();
-                dedup_by(&mut tls_symbols, |a, b| a == b);
-                let tls_indices_at = if tls_symbols.is_empty() {
-                    0u64
-                } else {
-                    let got_bytes = u64::try_from(laid.imports.len())
-                        .unwrap_or(u64::MAX)
-                        .saturating_mul(8);
-                    let inits_bytes = laid.inits.map_or(0, |(_, len)| len);
-                    let post_tables = laid.got_at.saturating_add(got_bytes).saturating_add(inits_bytes);
-                    post_tables.saturating_add(15) & !15u64
-                };
-                let bound_u32 = u32::try_from(bound)
-                    .map_err(|_| ExportError::TooLarge { what: "bound import count", len: u64::MAX })?;
-                let ctx = SlotExportContext {
-                    aux_digest,
-                    inputs_digest,
-                    uuid_seed: seed,
-                    binary_uuid: identity,
-                    bound_imports: bound_u32,
-                    eh_functions: eh.functions,
-                    tls_indices_at,
-                    tls_symbols: tls_symbols.as_slice(),
-                    raw_record_digests,
-                };
-                let text_lo = usize::try_from(laid.text_at)
-                    .map_err(|_| ExportError::TooLarge { what: "SlotTable __text offset", len: laid.text_at })?;
-                let text_hi = text_lo.saturating_add(text_plan.total_text_len());
-                let text_slice = out.get(text_lo..text_hi).unwrap_or(&[]);
-                Some(SlotTable::from_laid_with_context_and_text(&laid, text_slice, &members, &ctx)?)
-            } else {
-                None
-            };
-            (eh.functions, identity, bound, slots)
+            ).map_err(EmitError::Storage)??;
+            (eh.functions, identity, bound, 0)
         }
         Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             let arch = elf::ElfArch::of_platform(platform);
@@ -685,7 +764,18 @@ fn export_records_par_inner<'a, R: ExportRunner>(
                 move |eh| with alloc = alloc { eh.free() },
             );
             times.eh_sections_ns = runner.now_ns().saturating_sub(t_eh);
-            let identity = elf::write_native_with_producer_for_direct_par_with_mode(
+            let bound = count_bound_imports(
+                &laid,
+                platform,
+                false,
+                merged.as_ref().map_or(&[], |m| m.direct.as_slice()),
+                merged.as_ref().map_or(0, |m| m.imports()),
+            );
+            let mut observed = ObservedImageSink {
+                sink,
+                observe: |image: &OutputImage<'_, S::Error>, len| capture(image, len, [0; 32], bound, eh.functions),
+            };
+            let (identity, fn_got_rela_at) = elf::write_native_with_producer_for_direct_par_into_sink(
                 arch,
                 link_mode,
                 &laid,
@@ -695,21 +785,17 @@ fn export_records_par_inner<'a, R: ExportRunner>(
                 merged.as_ref(),
                 producer,
                 &seed,
-                out,
+                &mut observed,
                 runner,
                 &mut times,
-            )?;
-            let bound = count_bound_imports(
-                &laid,
-                platform,
-                false,
-                merged.as_ref().map_or(&[], |m| m.direct.as_slice()),
-                merged.as_ref().map_or(0, |m| m.imports()),
-            );
-            (eh.functions, identity, bound, None)
+            ).map_err(EmitError::Storage)??;
+            (eh.functions, identity, bound, fn_got_rela_at)
         }
     };
-    let exported = summarize_exported(program.panic, program.profile, platform, &laid, eh_functions, bound, out.len(), identity)?;
+    if let Some(slots) = slots.as_mut() {
+        slots.set_image_metadata(platform, incremental.enabled, usize_to_u64(image_len), identity, fn_got_rela_at)?;
+    }
+    let exported = summarize_exported(program.panic, program.profile, platform, &laid, eh_functions, bound, image_len, identity)?;
     Ok((exported, times, slots))
     })
 }
@@ -729,7 +815,6 @@ pub fn export_records_dylib_par<'a, R: ExportRunner>(
 }
 
 /// Parallel [`export_records_dylib_with_sections`].
-#[allow(clippy::too_many_arguments)]
 pub fn export_records_dylib_par_with_sections<'a, R: ExportRunner>(
     program: &RecordsProgramIn<'_>,
     sections: &[SectionStatic<'_>],
@@ -747,7 +832,6 @@ pub fn export_records_dylib_par_with_sections<'a, R: ExportRunner>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn export_records_dylib_inner<'a, R: ExportRunner>(
     program: &RecordsProgramIn<'_>,
     sections: &[SectionStatic<'_>],
@@ -880,7 +964,7 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
         tls_plan,
         init_plan,
         platform.is_x86_64(),
-        false,
+        IncrementalLayoutConfig::COMPACT,
         &balloc,
         runner,
         &mut times,
@@ -1039,7 +1123,6 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn summarize_exported(
     panic: Panic,
     profile: Option<Profile<'_>>,
@@ -1559,6 +1642,10 @@ fn records_delta_inputs_digest_using(program: &RecordsProgramIn<'_>) -> [u8; 32]
 /// binary in place and the caller must run a full [`export_par`] (Rule 3: never silently corrupt).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DeltaRefusal {
+    /// The image length or format identity does not match the baseline.
+    ImageMismatch,
+    /// The slot table records an interrupted patch commit.
+    PatchInProgress,
     /// A changed function (or one of its direct call/load targets) is absent from [`SlotTable`].
     FunctionNotInSlots { symbol: Symbol },
     /// A changed function (`need` bytes) outgrew its baseline aligned slot (`have` bytes).
@@ -1591,6 +1678,8 @@ pub enum DeltaRefusal {
 impl fmt::Display for DeltaRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            DeltaRefusal::ImageMismatch => write!(f, "image length or identity does not match the baseline SlotTable"),
+            DeltaRefusal::PatchInProgress => write!(f, "the baseline SlotTable records a patch commit in progress"),
             DeltaRefusal::FunctionNotInSlots { symbol } => {
                 write!(f, "function {symbol} is not present in baseline SlotTable")
             }
@@ -1710,6 +1799,12 @@ fn export_records_par_macho_delta_inner<'a, R: ExportRunner>(
     raw_digests: Option<&[[u8; 32]]>,
     runner: &R,
 ) -> Result<DeltaResult<'a>, ExportError> using alloc: Alloc<'a> {
+    if prev_slots.commit_state() == crate::layout::PatchCommitState::InProgress {
+        return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::PatchInProgress));
+    }
+    if prev_slots.is_incremental_padded() || prev_slots.platform() != Platform::MacosArm64 {
+        return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::ImageMismatch));
+    }
     if prev_binary.is_empty() {
         return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::MachoPatchRefused(
             PatchSkipReason::MissingExistingImage,
@@ -1936,12 +2031,13 @@ fn export_records_par_macho_delta_inner<'a, R: ExportRunner>(
     }
 }
 
-fn summarize_macho_delta_common(
+fn summarize_incremental(
     tiers: impl ExactSizeIterator<Item = Tier>,
     panic: Panic,
     profile: Option<Profile<'_>>,
     slots: &SlotTable<'_>,
-    patched_bytes: &[u8],
+    image_len: usize,
+    identity: [u8; 16],
 ) -> Result<Exported, ExportError> {
     let functions = u32::try_from(tiers.len())
         .map_err(|_| ExportError::TooLarge { what: "function count", len: u64::MAX })?;
@@ -1963,11 +2059,10 @@ fn summarize_macho_delta_common(
             made = made.saturating_add(1);
         }
     }
-    let len = u64::try_from(patched_bytes.len())
+    let len = u64::try_from(image_len)
         .map_err(|_| ExportError::TooLarge { what: "output length", len: u64::MAX })?;
-    let identity = read_macho_uuid(patched_bytes).unwrap_or_else(|| slots.binary_uuid());
     Ok(Exported {
-        platform: Platform::MacosArm64,
+        platform: slots.platform(),
         functions,
         folded,
         fast,
@@ -1988,11 +2083,28 @@ pub fn summarize_records_macho_delta(
     slots: &SlotTable<'_>,
     patched_bytes: &[u8],
 ) -> Result<Exported, ExportError> {
-    summarize_macho_delta_common(
+    summarize_incremental(
         program.functions.iter().map(|f| f.tier),
         program.panic,
         program.profile,
         slots,
-        patched_bytes,
+        patched_bytes.len(),
+        read_macho_uuid(patched_bytes).unwrap_or_else(|| slots.binary_uuid()),
+    )
+}
+
+/// Reports an incremental executable using the baseline identity retained in its slot table.
+pub fn summarize_records_incremental(
+    program: &RecordsProgramIn<'_>,
+    slots: &SlotTable<'_>,
+    image_len: usize,
+) -> Result<Exported, ExportError> {
+    summarize_incremental(
+        program.functions.iter().map(|f| f.tier),
+        program.panic,
+        program.profile,
+        slots,
+        image_len,
+        slots.binary_uuid(),
     )
 }

@@ -809,14 +809,16 @@ pub(crate) struct Woke {
     pub(crate) woken: usize,
     pub(crate) readers: ReaderCount,
     pub(crate) forward: Forward,
+    pub(crate) zir_cutoff: blaze_zir::fingerprint::EarlyCutoffStats,
 }
 
 impl core::fmt::Display for Woke {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "wake: {} edited file(s), {} cell(s) moved, {} task(s) woken, {} reader entries (largest list {}), {} read-list entries scanned ({} on moved cells), {} woken with no row",
+            "wake: {} edited file(s), {} cell(s) moved, {} task(s) woken, {} reader entries (largest list {}), {} read-list entries scanned ({} on moved cells), {} woken with no row, zir cutoff: {}",
             self.files, self.moved, self.woken, self.readers.entries, self.readers.largest, self.forward.scanned, self.forward.on_moved, self.forward.no_row,
+            self.zir_cutoff,
         )
     }
 }
@@ -891,6 +893,20 @@ pub(crate) fn wake<'a>(
         let record_key = stored.record_on(row_page, file).map_err(crate::engine_answer::page_error)?.ok_or(EngineCheckError::ReadyHost { task: file, what: "an edited file whose stored outline row names no record (engine_ready_edit.rs `wake`)" })?;
         let held = store.get(cx, record_key)?.ok_or(EngineCheckError::OutlineBack(crate::engine_store::OutlineBack::Missing { name: file, key: record_key }))?;
         let old = crate::engine_store::outline_from(file, record_key, held.bytes, alloc).map_err(EngineCheckError::OutlineBack)?;
+        if let Ok(new_record) = &outlined[at].made
+            && let (Ok(old_bytes), Ok(new_bytes)) = (old.payload_bytes(), new_record.payload_bytes())
+            && !old_bytes.is_empty()
+            && !new_bytes.is_empty()
+            && let (Ok(old_view), Ok(new_view)) = (
+                blaze_surface::FileItemsView::read(old_bytes),
+                blaze_surface::FileItemsView::read(new_bytes),
+            )
+        {
+            let cutoff = with alloc = alloc.local() {
+                blaze_zir::fingerprint::verify_file_items_cutoff(old_view, new_view)
+            };
+            woke.zir_cutoff.merge(cutoff);
+        }
         let new_parts: &[Part] = match &outlined[at].made {
             Ok(record) => &record.parts,
             Err(_) => &[],

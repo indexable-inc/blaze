@@ -19,7 +19,9 @@
 
 #![feature(macro_attr, allocator_api, alloc_error_hook, register_tool)]
 #![register_tool(blaze)]
-#![forbid(unsafe_code)]
+// Names owns borrowed world columns across a scoped pool join. Its lifetime
+// extensions are checked at the construction and dispatch boundaries.
+#![deny(unsafe_code)]
 
 mod bin_shelf;
 mod body_types;
@@ -34,6 +36,7 @@ mod checkout;
 mod clean;
 mod data_include;
 mod deploy;
+mod auth_command;
 mod env_cmd;
 mod fetch;
 mod fix;
@@ -49,6 +52,7 @@ mod lints;
 mod live_slot;
 mod macro_files;
 mod macros;
+mod multi_target;
 mod mcp_command;
 mod probe_checker;
 mod proc_callers;
@@ -69,6 +73,8 @@ mod shell_assets;
 mod not_checked;
 mod par_split;
 mod peer;
+mod pgo_guard;
+mod pgo_sketch;
 mod pgo_store;
 mod phases;
 mod prebuilt_run;
@@ -90,7 +96,7 @@ mod hot_reload;
 // `blaze run` of a Rust-edition program: in its own process, under the run parent (D103).
 mod own_process;
 // The run parent's sans-IO half; its driver loop waits on the bstd surface its head names.
-#[allow(dead_code, reason = "called once the driver loop lands (run_parent.rs head, NOT HERE 1 to 3)")]
+#[expect(dead_code, reason = "called once the driver loop lands (run_parent.rs head, NOT HERE 1 to 3)")]
 mod run_parent;
 // A run's records sent inline over descriptor 3 (run wire `Bytes`), chosen at each caller's seam
 // line beside the records folder (files stay the default until its tests pass).
@@ -98,7 +104,7 @@ mod run_bytes;
 // Every folder blaze writes under a home's and a checkout's `.blaze`, and which clean removes it.
 mod layout;
 // The run parent's driver loop over bstd's run child; `run_program` is called from program.rs `run` next.
-#[allow(dead_code, reason = "program.rs `run` calls run_program in the next step (wiring run-parent-io-1, 'Not wired')")]
+#[expect(dead_code, reason = "program.rs `run` calls run_program in the next step (wiring run-parent-io-1, 'Not wired')")]
 mod run_loop;
 // What a run that died on a fault or a trap says by name: the function's path, the trap's reason.
 mod run_fault;
@@ -116,6 +122,7 @@ mod start_list;
 /// A head as a drive task (D114): its name, source and out.
 mod signature;
 mod single_file;
+mod source_io;
 mod source_tree;
 mod store;
 mod sweep;
@@ -131,7 +138,9 @@ mod journal_wire;
 mod graph;
 mod graph_payload;
 mod doctest;
+mod affected_tests;
 mod test_args;
+mod jit_test_runner;
 mod test_bins;
 mod test_cache;
 mod test_drive;
@@ -271,9 +280,6 @@ pub enum CliError {
     UsageText(blaze_own::fixed::FixedString<160>),
     /// A word that is no command of blaze and never will be: the commands that do its work.
     NoSuchCommand { command: &'static str, instead: &'static str },
-    /// A flag of `check` that the engine's check (check_command.rs) does not honour yet: refused
-    /// by name, never quietly ignored and never run on the old checker instead (rule 3).
-    NotOnEngine { flag: &'static str, why: &'static str },
     Missing(Missing),
     /// A variable name blaze reads at its edge is no variable's name ([`env_var`]).
     EnvName(bstd::env::VarNameError),
@@ -393,6 +399,8 @@ pub enum CliError {
     Deploy(blaze_own::Box<deploy::DeployError, blaze_own::Alloc<'static>>),
     /// `blaze update` / `blaze env` / `blaze home` / `blaze os` failed (env_cmd.rs). Boxed in the process heap (`CliError`'s size cap).
     Env(blaze_own::Box<env_cmd::EnvCliError, blaze_own::Alloc<'static>>),
+    /// `blaze self` failed (bin_shelf.rs). Boxed in the process heap (`CliError`'s size cap).
+    SelfShelf(blaze_own::Box<bin_shelf::BinShelfError, blaze_own::Alloc<'static>>),
     /// `run` or `test` could not start from the engine's answer (engine_start.rs).
     Start(engine_start::StartError),
     /// `blaze inspect` failed (inspect_command.rs). Boxed in the process heap (`CliError`'s size).
@@ -462,7 +470,6 @@ impl fmt::Display for CliError {
                 write!(f, ": {what}")
             }
             CliError::UsageText(what) => f.write_str(what.as_str()),
-            CliError::NotOnEngine { flag, why } => write!(f, "`blaze check {flag}`: the engine's check does not take {flag} yet ({why}; check_command.rs)"),
             CliError::NoSuchCommand { command, instead } => write!(f, "blaze has no `{command}` command: {instead}"),
             CliError::Missing(missing) => write!(f, "{missing}"),
             CliError::EnvName(error) => write!(f, "{error} (main.rs `env_var`)"),
@@ -520,6 +527,7 @@ impl fmt::Display for CliError {
             CliError::Peer(error) => write!(f, "{error}"),
             CliError::Deploy(error) => write!(f, "{error}"),
             CliError::Env(error) => write!(f, "{error}"),
+            CliError::SelfShelf(error) => write!(f, "{error}"),
             CliError::Interrupted(by) => write!(f, "interrupted by {}", by.name()),
             CliError::Signals(error) => write!(f, "command signal handler: {error}"),
         }
@@ -629,6 +637,7 @@ pub(crate) struct Flags<'a> {
     verify: bool,
     /// `--no-verify`: opt out of automatic proof-carrying verification during `blaze check`.
     no_verify: bool,
+    pub(crate) no_reflect_patches: bool,
     /// Canonical subcommand parsed from argv (`"check"`, `"build"`, `"run"`, `"test"`, ...).
     pub(crate) subcommand: &'a str,
     /// All `-p <pkg>` values in CLI order (for reconstructing invoked commands in fix hints).
@@ -654,8 +663,14 @@ pub(crate) struct Flags<'a> {
     quiet: bool,
     /// `-o <path>` / `--output <path>`: where `blaze build` writes the executable.
     output: Option<&'a str>,
-    /// `--target <triple>`: target triple for `blaze build` / `blaze check` (defaults to host).
+    /// `--out-dir <dir>`: the root for `blaze build` outputs.
+    out_dir: Option<&'a str>,
+    /// The first target's spelling, also used by single-target tools and remedy hints.
     target: Option<&'a str>,
+    /// Canonical build/check targets, deduplicated in encounter order.
+    targets: blaze_own::FixedVec<graph::TargetTriple, { graph::TargetTriple::ALL.len() }>,
+    /// The target selected by the native build/check driver for the current pass.
+    pub(crate) active_target: Option<graph::TargetTriple>,
     /// `--release` / `-r`: deprecated alias on `blaze build` (warn and guide toward `--jit` / `--aot-experimental`).
     release: bool,
     /// `--jit`: build a fast slot-based JIT + persisted PGO executable (`blaze build`, primary path).
@@ -708,12 +723,18 @@ pub(crate) struct Flags<'a> {
 }
 
 impl<'a> Flags<'a> {
+    pub(crate) fn reflect_patches(&self) -> blaze_proc_macro::hook::ComptimePatch {
+        use blaze_proc_macro::hook::ComptimePatch;
+        if self.no_reflect_patches { ComptimePatch::Off } else { ComptimePatch::On }
+    }
+
     pub(crate) fn empty() -> Flags<'a> {
         Flags {
             view: None,
             fix: None,
             verify: false,
             no_verify: false,
+            no_reflect_patches: false,
             dir: None,
             manifest_path: None,
             color: Choice::Auto,
@@ -741,7 +762,10 @@ impl<'a> Flags<'a> {
             live: false,
             quiet: false,
             output: None,
+            out_dir: None,
             target: None,
+            targets: blaze_own::FixedVec::new(),
+            active_target: None,
             release: false,
             jit: false,
             aot_experimental: false,
@@ -768,7 +792,18 @@ impl<'a> Flags<'a> {
 
     /// Resolves `--target <TRIPLE>` (defaulting to the host triple when omitted).
     pub(crate) fn target_triple(&self) -> Result<graph::TargetTriple, CliError> {
-        graph::TargetTriple::resolve(self.target)
+        match self.active_target.or_else(|| self.targets.first().copied()) {
+            Some(target) => Ok(target),
+            None => graph::TargetTriple::resolve(self.target),
+        }
+    }
+
+    pub(crate) fn targets(&self) -> &[graph::TargetTriple] {
+        self.targets.as_slice()
+    }
+
+    pub(crate) fn multi_target_count(&self) -> usize {
+        self.targets.len().max(1)
     }
 
     /// Formats the invoked subcommand plus relevant target, safety, and passthrough arguments
@@ -785,6 +820,7 @@ impl<'a> Flags<'a> {
             || !self.test_bins.is_empty()
             || self.select.bin.is_some()
             || self.output.is_some()
+            || self.out_dir.is_some()
             || self.target.is_some()
             || self.emit_stream_bundle.is_some()
             || self.remote_cache.is_some()
@@ -794,6 +830,7 @@ impl<'a> Flags<'a> {
             || self.compile_all
             || self.bundle
             || self.live
+            || self.no_reflect_patches
             || !self.program.is_empty();
         if !has_extra {
             return work::held_str(sub, frame);
@@ -841,7 +878,16 @@ impl<'a> Flags<'a> {
             out.push_str(" -o");
             push_shell_arg(&mut out, output);
         }
-        if let Some(target) = self.target {
+        if let Some(dir) = self.out_dir {
+            out.push_str(" --out-dir");
+            push_shell_arg(&mut out, dir);
+        }
+        if self.targets.len() > 1 {
+            for target in &self.targets {
+                out.push_str(" --target");
+                push_shell_arg(&mut out, target.as_str());
+            }
+        } else if let Some(target) = self.target {
             out.push_str(" --target");
             push_shell_arg(&mut out, target);
         }
@@ -870,6 +916,9 @@ impl<'a> Flags<'a> {
         }
         if self.live {
             out.push_str(" --live");
+        }
+        if self.no_reflect_patches {
+            out.push_str(" --no-reflect-patches");
         }
         if !self.program.is_empty() {
             out.push_str(" --");
@@ -951,6 +1000,9 @@ pub(crate) fn format_usage_text(display: &dyn fmt::Display) -> blaze_own::fixed:
 
 pub(crate) fn parse_error_to_cli(error: bstd::cli::CliError<'_>) -> CliError {
     match error {
+        bstd::cli::CliError::InvalidValue { opt: "target", value: "" } => {
+            CliError::Usage("--target contains an empty triple; supply a triple between commas")
+        }
         bstd::cli::CliError::RenamedCommand { old, .. } => {
             if let Some(ren) = blaze_cli_spec::blaze_app::BLAZE_APP.renamed.iter().find(|r| r.old == old) {
                 CliError::NoSuchCommand { command: ren.old, instead: ren.message }
@@ -1032,11 +1084,28 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
         flags.test_bins.push(name);
         flags.select.bin = Some(name);
     }
-    if let Some(path) = parsed.opt("output") {
-        flags.output = Some(path);
+    flags.output = parsed.opt("output").or_else(|| parsed.opt("out"));
+    flags.out_dir = parsed.opt("out-dir");
+    if flags.out_dir == Some("") {
+        return Err(CliError::Usage("--out-dir requires a directory path"));
     }
-    if let Some(target) = parsed.opt("target") {
-        flags.target = Some(target);
+    let targets = parsed.opt_all("target", frame).map_err(|_| CliError::Text { what: "cannot allocate target list" })?;
+    for raw in targets {
+        let target = graph::TargetTriple::resolve(Some(raw))?;
+        if !flags.targets.contains(&target) {
+            flags.targets.push(target).map_err(|_| CliError::Text { what: "too many distinct --target triples" })?;
+            if flags.target.is_none() {
+                flags.target = Some(raw);
+            }
+        }
+    }
+    if flags.targets.len() > 1 && flags.output.is_some() {
+        return Err(CliError::Usage(
+            "-o / --out / --output requires a single target; use --out-dir <dir> for multiple targets",
+        ));
+    }
+    if flags.output.is_some() && (flags.out_dir.is_some() || (parsed.opt_present("output") && parsed.opt_present("out"))) {
+        return Err(CliError::Usage("choose one of -o / --out / --output or --out-dir <dir>"));
     }
     if let Some(word) = parsed.opt("view") {
         flags.view = Some(View::parse(word).ok_or_else(|| CliError::Usage("--view is person, agent or json"))?);
@@ -1054,6 +1123,9 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     }
     if parsed.flag("no-verify") {
         flags.no_verify = true;
+    }
+    if parsed.flag("no-reflect-patches") {
+        flags.no_reflect_patches = true;
     }
     for spec in parsed.opt_all("grants", frame).map_err(|_| CliError::Text { what: "cannot allocate grants list" })? {
         flags.grants_specs.push(spec);
@@ -1106,7 +1178,12 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     if parsed.flag("allow-unsafe") {
         flags.allow_unsafe = true;
     }
-    match (parsed.flag("from-source"), parsed.flag("require-attested")) {
+    let reflect_requires_source = flags.subcommand == "run" && flags.no_reflect_patches;
+    let require_attested = parsed.flag("require-attested");
+    if reflect_requires_source && require_attested {
+        return Err(CliError::Usage("--no-reflect-patches requires a source build and conflicts with --require-attested"));
+    }
+    match (parsed.flag("from-source") || reflect_requires_source, require_attested) {
         (true, true) => {
             return Err(CliError::Usage("`blaze run` takes `--from-source` or `--require-attested`, not both"));
         }
@@ -1606,7 +1683,7 @@ fn command(
     if show_windows_banner(spec.name) {
         let _ = err.line(cx, WINDOWS_EXPERIMENTAL_BANNER);
     }
-    if !matches!(spec.name, "warm-toolchain" | "__complete")
+    if !matches!(spec.name, "warm-toolchain" | "__complete" | "self")
         && args.each().skip(2).take_while(|a| *a != "--").any(|a| matches!(a, "-h" | "--help"))
     {
         return print_help(cx, Some(spec.name), out);
@@ -1671,11 +1748,14 @@ fn command(
         "man" => shell_assets::man(cx, args, fs, env, out, heap),
         "prof" => prof::command(cx, args, fs, env, &clock, out, err),
         "top" => top_command::command(cx, args, fs, env, out),
-        "query" => query_command::command(cx, args, fs, out, heap),
+        "query" => query_command::command(cx, args, fs, env, out, heap),
         "codemod" => codemod_command::command(cx, args, fs, out, heap),
         "rpc" => rpc_command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "mcp" => mcp_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "deploy" => deploy::command(cx, args, fs, env, net, &clock, out, heap),
+        "login" => auth_command::run_login(cx, args, fs, env, rng, out, heap),
+        "logout" => auth_command::run_logout(cx, args, fs, env, out, heap),
+        "self" => bin_shelf::run_self_command(cx, args, env, &clock, out, heap),
         "update" => env_cmd::run_update(cx, args, fs, env, &clock, out, err, heap),
         "env" => env_cmd::run_env(cx, args, fs, env, &clock, out, err, heap),
         "home" => env_cmd::run_home(cx, args, fs, env, out, heap),
@@ -2106,7 +2186,7 @@ fn parse_json_diagnostics<'a>(
 
 fn rpc_error_code(error: &CliError) -> &'static str {
     match error {
-        CliError::Usage(_) | CliError::UsageText(_) | CliError::NoSuchCommand { .. } | CliError::NotOnEngine { .. } => {
+        CliError::Usage(_) | CliError::UsageText(_) | CliError::NoSuchCommand { .. } => {
             "invalid_usage"
         }
         CliError::RunPackage(_) => "package_selection",
@@ -2120,6 +2200,7 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::Path(_)
         | CliError::Out(_)
         | CliError::Missing(_)
+        | CliError::SelfShelf(_)
         | CliError::EnvName(_)
         | CliError::EnvNotAllowed(_) => "io_error",
         CliError::Interrupted(_) => "interrupted",
@@ -2538,7 +2619,7 @@ mod tests {
 
     const MANIFEST: &str = "[package]\nname = \"wide\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
     /// Smaller than the workspace's outlines together, larger than any one but `big.rs`'s. An
-    /// outline takes about 2 KiB of scratch a top-level item (blaze-file-items walks each part
+    /// outline takes about 2 KiB of scratch a top-level item (blaze-zir walks each part
     /// with vectors of its own, never reused: 1,000 one-line functions passed 2 MiB, measured).
     const SCRATCH: usize = 2 << 20;
     const MODULES: usize = 40;
@@ -3590,6 +3671,102 @@ mod tests {
     }
 
     #[test]
+    fn reflect_patch_flag_parses_across_core_commands() {
+        use blaze_proc_macro::hook::ComptimePatch;
+
+        for sub in ["check", "build", "run", "test"] {
+            for (extra, expected) in [(None, ComptimePatch::On), (Some("--no-reflect-patches"), ComptimePatch::Off)] {
+                let mut world = SimWorld::new(1, Limits::USUAL);
+                world.args = ["blaze", sub].into_iter().chain(extra).map(Into::into).collect();
+                let args = Io::simulated(world).need_args().expect("args");
+                let parsed = flags(&args).expect("parsed command");
+                assert_eq!(parsed.reflect_patches(), expected, "{sub}");
+                if sub == "run" && expected == ComptimePatch::Off {
+                    assert!(parsed.prebuilt_policy == blaze_fetch::attested::PrebuiltPolicy::FromSource);
+                }
+            }
+        }
+        let mut world = SimWorld::new(1, Limits::USUAL);
+        world.args = ["blaze", "run", "--no-reflect-patches", "--require-attested"].into_iter().map(Into::into).collect();
+        let args = Io::simulated(world).need_args().expect("args");
+        match bstd::test::expect_err(flags(&args)) {
+            CliError::Usage(message) => assert!(message.contains("--no-reflect-patches")),
+            other => panic!("expected Usage, got {other:?}"),
+        }
+    }
+
+    fn target_args(words: &[&str]) -> Args {
+        let mut world = SimWorld::new(1, Limits::USUAL);
+        world.args = words.iter().map(|&word| word.into()).collect();
+        Io::simulated(world).need_args().expect("target arguments")
+    }
+
+    #[test]
+    fn build_and_check_parse_repeated_and_comma_separated_targets() {
+        use graph::TargetTriple::{Aarch64UnknownLinuxGnu, X86_64UnknownLinuxGnu};
+
+        for sub in ["build", "check"] {
+            let repeated = target_args(&[
+                "blaze", sub, "--target", "x86_64-unknown-linux-gnu", "--target", "aarch64-unknown-linux-gnu",
+                "--target", "x86_64-unknown-linux-gnu",
+            ]);
+            let comma = target_args(&[
+                "blaze", sub, "--target= x86_64-unknown-linux-gnu , aarch64-unknown-linux-gnu , x86_64-unknown-linux-gnu ",
+            ]);
+            for args in [&repeated, &comma] {
+                let parsed = flags(args).expect("valid targets");
+                assert!(parsed.targets() == &[X86_64UnknownLinuxGnu, Aarch64UnknownLinuxGnu]);
+            }
+            for bad in ["", ",x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu, ,aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu,"] {
+                let args = target_args(&["blaze", sub, "--target", bad]);
+                match bstd::test::expect_err(flags(&args)) {
+                    CliError::Usage(message) => assert!(message.contains("--target") && message.contains("empty triple")),
+                    other => panic!("expected Usage, got {other:?}"),
+                }
+            }
+        }
+        if let Some(host) = graph::TargetTriple::host() {
+            let args = target_args(&["blaze", "build", "--target", "native", "--target", host.as_str()]);
+            assert!(flags(&args).expect("host aliases").targets() == &[host]);
+        }
+    }
+
+    #[test]
+    fn build_routes_binaries_under_their_target_directories() {
+        let targets = "x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu";
+        for option in ["-o", "--out", "--output"] {
+            let args = target_args(&["blaze", "build", "--target", targets, option, "app"]);
+            match bstd::test::expect_err(flags(&args)) {
+                CliError::Usage(message) => assert!(message.contains("-o") && message.contains("--out") && message.contains("--out-dir")),
+                other => panic!("expected Usage, got {other:?}"),
+            }
+        }
+
+        let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("output paths frame");
+        let args = target_args(&["blaze", "build", "--target", targets, "--out-dir", "target/release/"]);
+        let parsed = flags(&args).expect("multi-target build with directory");
+        let [first, second] = parsed.targets() else { panic!("two targets") };
+        assert_eq!(build::output_path_in(&parsed, *first, "app", &frame), Some("target/release/x86_64-unknown-linux-gnu/app"));
+        assert_eq!(build::output_path_in(&parsed, *second, "app", &frame), Some("target/release/aarch64-unknown-linux-gnu/app"));
+
+        let args = target_args(&["blaze", "build", "--target", targets]);
+        let parsed = flags(&args).expect("multi-target build without directory");
+        assert_eq!(build::output_path_in(&parsed, *first, "app", &frame), Some("target/blaze/x86_64-unknown-linux-gnu/app"));
+
+        let args = target_args(&["blaze", "build", "--target", "x86_64-unknown-linux-gnu,x86_64-unknown-linux-gnu"]);
+        let parsed = flags(&args).expect("one distinct target");
+        assert_eq!(build::output_path_in(&parsed, *first, "app", &frame), None);
+
+        let args = target_args(&["blaze", "build", "--target", "x86_64-unknown-linux-gnu", "-o", "./existing"]);
+        let parsed = flags(&args).expect("single-target explicit output");
+        assert_eq!(build::output_path_in(&parsed, *first, "app", &frame), Some("./existing"));
+
+        let args = target_args(&["blaze", "build", "--out-dir", "./artifacts"]);
+        let parsed = flags(&args).expect("single-target output directory");
+        assert_eq!(build::output_path_in(&parsed, *first, "app", &frame), Some("./artifacts/app"));
+    }
+
+    #[test]
     fn manifest_path_flag_parses_across_core_commands_and_ignores_passthrough() {
         let args_of = |words: &[&str]| {
             let mut world = SimWorld::new(1, Limits::USUAL);
@@ -3937,6 +4114,7 @@ mod tests {
         assert_eq!(parse_rerun(&["blaze", "run"]), "run");
         assert_eq!(parse_rerun(&["blaze", "test"]), "test");
         assert_eq!(parse_rerun(&["blaze", "run", "--", "seize"]), "run -- seize");
+        assert_eq!(parse_rerun(&["blaze", "check", "--no-reflect-patches"]), "check --no-reflect-patches");
         assert_eq!(
             parse_rerun(&["blaze", "test", "-p", "grep", "-p", "ignore", "--", "my_test"]),
             "test -p grep -p ignore -- my_test"

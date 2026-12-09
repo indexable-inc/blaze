@@ -1,248 +1,46 @@
-//! A type-checked body to LIR (crates/blaze-cli/tests/ladder/README.md, step (b)): one body in
-//! blaze-typeck's form ([`BodyView`]), its check's record ([`Checked`]) and its owner's
-//! signature ([`FnSig`]) to one LIR function ([`blaze_lir::Func`]), verified.
+//! Checked Rust bodies and synthetic instances to verified target LIR.
 //!
-//! The function it makes is the baseline tier's input: every local and every value that
-//! outlives its expression lives in a LIR stack slot (`slot_addr`, `load`, `store`); `if`,
-//! `match`, `loop`, `break`, `continue` and `return` are blocks and branches; a call of a fn
-//! item is a `call` of function reference `place`, where `refs[place]` is the callee's
-//! [`Instance`]. A generic fn's body is checked once and built once per instance ([`Subst`]):
-//! every type is grounded at the instance's arguments before it is laid out.
-//! The walk of the body uses explicit stacks: no recursion on the input.
-//!
-//! Anything outside the subset is [`BuildError::Unsupported`], naming the expression and the
-//! construct: never a silent skip (AGENTS.md rule 3).
-//!
-//! # Values
-//!
-//! An integer is its width (`isize`/`usize` are `i64`: the target's pointers are 64 bits), a
-//! `bool` an `i8` of 0 or 1, a reference or raw pointer a `ptr`; `()`, `!`, a fn item and every
-//! zero-sized type have no value. An aggregate (a struct, a non-empty tuple, an array) is a
-//! place: a pointer and an offset, most often into a stack slot. Every size, alignment, field
-//! offset, array stride, tag and niche is [`layout::Layouts`]' (rule 30: one layout), from
-//! the facts [`Adts::facts`] gives: a `repr(Rust)` struct's or tuple's fields are reordered by
-//! falling alignment, a `repr(C)` one's kept in order; a `repr(packed)` one's at the packed
-//! alignment, and a function that makes its row claims at most that alignment in every plain
-//! access after (walk.rs `layout`; a packed part that needs drop is refused by name). A
-//! fn pointer is a `ptr`. A by-value use of an aggregate place copies its scalar
-//! leaves where the value lands (a binding, a field of a literal, a caller's copy, the result
-//! slot): unrolled up to 16 leaves, in a loop over an array's elements beyond that, never
-//! reading padding. Code after a diverging expression is built into blocks no edge reaches,
-//! where a value a later expression needs is `uninit`.
-//!
-//! An index `a[i]` of an array compares `i` with the length first; out of range it calls the
-//! program's `panic_bounds_check` lang item fn (`Adts::lang_fn`) with `(i, len)`, which never
-//! returns.
-//!
-//! # blaze's Rust ABI
-//!
-//! Rust's ABI is unspecified, so blaze defines its own, over the target's C convention
-//! (blaze-lir's `Conv::C`; the ladder's shortcut 10):
-//!
-//! - A scalar parameter or result is one integer or pointer, a `bool` and integers under 32
-//!   bits widened by their signedness.
-//! - A parameter or result of a zero-sized type has no value and no parameter.
-//! - An aggregate parameter is passed as a pointer to a copy the caller made for the call: the
-//!   callee owns that memory for the call's length and uses it in place as the binding's home
-//!   (no second copy).
-//! - An aggregate result is written by the callee through a hidden first pointer parameter to
-//!   a slot of the caller's (`sret` by convention; no LLVM attribute); the function then
-//!   returns nothing.
-//!
-//! # The C ABI
-//!
-//! An `extern "C"` fn, built or called, and a call through an `extern "C"` fn pointer follow
-//! AAPCS64 as Apple's arm64 varies it, each value classed by [`cabi::class_of`]:
-//!
-//! - An integer, `bool` or pointer (or a newtype of one) is one register; one under 32 bits
-//!   is zero- or sign-extended by the caller.
-//! - A composite of at most 16 bytes is one or two `i64` registers read from its place; the
-//!   last is read in loads of falling powers of two inside the size (12 bytes: an `i64`,
-//!   then an `i32` zero-extended), so no byte past the value is read. A result of 9 to 16
-//!   bytes is two `i64` returns (`project` 0 and 1) stored at offsets 0 and 8.
-//! - A composite past 16 bytes is passed by the address of a copy (`byval`) and returned
-//!   through `sret`.
-//! - A scalar float (`f16`, `f32`, `f64`, `f128`) or a homogeneous floating-point aggregate of
-//!   1..=4 floats (e.g. `CGRect` / `NSRect`) is passed in consecutive `v` registers
-//!   (`v[NSRN..NSRN+count]`) and returned in `v0..v[count-1]`.
-//! - Refused by name ([`BuildError::CAbi`]): an HFA straddling `v7` onto the stack (AAPCS64 C.3),
-//!   a 16-byte-aligned composite (its even register pair), a 128-bit integer, and what [`cabi`]
-//!   refuses (a union, an enum with fields).
-//!
-//! # Fn pointers
-//!
-//! A fn item coerced to a pointer (`ReifyFnPointer`) is `func_addr` of its instance's `Func`
-//! reference. A call through a pointer is `call_indirect` of a signature lowered from the
-//! call's argument and result types by the pointer's ABI (Rust's, or C's above).
-//!
-//! # Statics
-//!
-//! A path to a static ([`Adts::static_item`]) is a place: `data_addr` of a `Static`
-//! reference, or `tls_addr` of a `Tls` one for a `#[thread_local]`; [`Built::statics`] and
-//! [`Built::thread_locals`] list them by reference place. A read copies from it; an assignment
-//! writes through it.
-//!
-//! # Consts
-//!
-//! A path to a const is built from its evaluated record ([`Adts::const_value`]), never from its
-//! body: a scalar is a constant of the root's bytes at its width, little-endian; anything else
-//! is a copy from the root's data row, each allocation of the record a row of its own, their
-//! relocations to each other, to statics and (refused by name for now) to fns.
-//!
-//! # Drops
-//!
-//! Drop elaboration follows the Rust reference's "Destructors" chapter; each rule here names
-//! the case it covers.
-//!
-//! - **What needs drop.** A type needs drop when it has a `Drop` impl ([`Adts::drop_impl`],
-//!   selected by the checker's solver) or a field, element or tuple part that needs drop.
-//!   Scalars, references and raw pointers never do.
-//! - **Drop glue.** A drop is a call of the program's `drop_in_place::<T>` lang fn with the
-//!   value's address. Its written body is never built: its instance at `T` is built as the
-//!   glue (rustc's shim): `<T as Drop>::drop(&mut *p)` when `T` has the impl, then each field
-//!   that needs drop in declaration order, a tuple's parts in order, an array's elements first
-//!   to last.
-//! - **Scopes.** Each block is a drop scope; a fn's parameters are the outermost. When control
-//!   leaves a scope its bindings that are still initialized are dropped in reverse order of
-//!   declaration: at the block's end (after its value is made, a value in a dropped binding's
-//!   memory copied out first), and on `break`, `continue` and `return` for every scope they
-//!   leave, innermost first, parameters last.
-//! - **Moves.** Using a binding by value moves it: it is no longer initialized and its scope
-//!   does not drop it. A value moved into a call is the callee's parameter, dropped by the
-//!   callee. Assigning to a binding or place that needs drop drops the old value first (none
-//!   for a binding not yet initialized), after the right side and the place are evaluated.
-//! - **Drop flags.** A binding's state is known statically unless a move or an assignment of
-//!   it sits under a branch or a loop inside its scope (an `if` arm, a `match` arm, a loop
-//!   body, the right side of `&&`/`||`): only then does it get a flag, a byte slot set at its
-//!   `let`, cleared on a move and tested at each drop.
-//! - **Temporaries.** The value of an expression statement is dropped at the end of the
-//!   statement; so is the value of `let _ = <value expression>`, while `let _ = <place>` moves
-//!   nothing.
-//!
-//! Refused by name, never skipped: a move out of a field, an index or a dereference (a
-//! partial move), a borrowed temporary whose type needs drop (its drop at the end of the
-//! enclosing statement, and the `let` lifetime extension, are not built), a `_` part of a
-//! pattern over a part that needs drop, and a zero-sized value that needs drop.
-//!
-//! A `match` by value on an enum that needs drop (docs/plan/design/codegen.md, "A `match`
-//! by value on an enum that needs drop"): a local scrutinee is matched in place, an arm's
-//! by-value binding of a field moves it out and clears its bit in the local's field flags,
-//! and the local's drops drop the live variant's fields still flagged. A temporary's rest is
-//! dropped at its arm's end, after the arm's bindings, with no flag. Refused by name: a move
-//! below a field, a guard on a moving arm, a temporary inside a larger expression, a move out
-//! of an enum with `Drop`, a field past 64. A `match` through a reference (`match &x`, the
-//! default binding mode `ref`) binds each part by its address and moves nothing; an enum's
-//! glue switches on its live variant, a union's drops no field, `ManuallyDrop`'s
-//! ([`Adts::lang_adt`]) neither.
-//!
-//! # Enums
-//!
-//! An enum's layout is [`layout::Layouts`]': a tag, or a niche in a field (`Option<&T>` is
-//! a pointer, `None` null), its variants' fields where it places them. The walk reads it, and
-//! writes and decodes it only through layout's helpers:
-//!
-//! - **The discriminant.** Read by [`intrinsics::read_discriminant`], the one decoder of a
-//!   tag or a niche (`discriminant_value` uses it too), as an `i64`.
-//! - **No variant.** An enum of no inhabited variant is uninhabited: it has no value, and
-//!   code that would hold one is unreachable. A variant that is absent from the layout
-//!   (uninhabited, its fields all zero-sized) has no fields to write.
-//! - **Copies.** Aggregate copies (structs, tuples, arrays, unions, enums, and coroutine states)
-//!   emit one byte-and-provenance-preserving bulk copy (`Op::Memcpy` when statically disjoint,
-//!   `Op::Memmove` otherwise) rather than expanding nested enums into per-variant switch trees.
-//!   LIR `sroa`/`memssa` and the backends lower small constant-length copies to loads and stores.
-//! - **Construction.** A tuple variant's ctor call `V(a, b)`, a unit variant `V` and a struct
-//!   variant literal `V { .. }` write the tag, then each field, in a temporary (layout keeps
-//!   another variant's fields clear of a niche, so the order is free).
-//! - **`match`.** The scrutinee's discriminant is read once and switched on, each variant
-//!   pattern's case its discriminant masked to 64 bits; an arm's variant
-//!   pattern binds its fields from the scrutinee's place, by copy. The patterns inside a
-//!   variant pattern must be irrefutable (bindings, `_`, tuples); a refutable one is refused
-//!   by name. Which variant a pattern or path names is the checker's (`Checked::pat_defs`,
-//!   `expr_defs`), never resolved again here.
-//!
-//! # Wide pointers
-//!
-//! A reference or raw pointer to `str` or a slice is a pair: the data's address at offset 0,
-//! its length (a `usize`) at 8; it is held as a 16-byte aggregate, so it is passed and
-//! returned under the Rust ABI as any aggregate (by pointer). A string literal is its bytes as
-//! data and that pair.
-//!
-//! # Adjustments
-//!
-//! The check records each expression's adjustments as one list: dereferences, then at most
-//! one borrow, then coercions. The walk builds the dereferences and the borrow as a pointer to
-//! the place they reach, never a copy: a builtin step loads the next pointer from the place, an
-//! overloaded one calls [`Adts::deref_fn`]'s method at `[Self]` with a pointer to the `Self`
-//! (borrowed in place, so a local dereferenced that way is not moved). With no borrow, the
-//! value is loaded from that place. The coercions follow as value steps: an unsizing of
-//! `&[T; N]` (or `&mut`, or a raw pointer) to `&[T]` is the pair of the address and `N`; a fn
-//! item reified is its instance's address; a raw pointer's mutability and a fn pointer's
-//! `unsafe` change no bits; `!` to any type is a value of the target's form in unreachable
-//! code. Refused by name: an unsizing to `dyn Trait` (the checker's table has no such type and
-//! no vtable is built), a `Box` or other `CoerceUnsized` unsizing (never recorded), a `&mut`
-//! borrow through a dereference recorded as `Deref::deref` (the check must record
-//! `DerefMut`), and a place behind an overloaded dereference to an unsized target (`*string`
-//! as a place: a place carries no length). A closure to a fn pointer has no adjustment kind
-//! in the checker yet.
-//!
-//! # Intrinsics
-//!
-//! A call of a fn [`Adts::intrinsic`] names ([`Intrinsic::Table`]) is built in place by
-//! [`intrinsics::build`]: its generic arguments grounded, each argument a scalar (a
-//! one-scalar aggregate's scalar too), an aggregate's address, or nothing for a zero-sized
-//! one; its result a scalar, a `(T, bool)` pair written at the tuple's offsets, a value at an
-//! address copied into a temporary, nothing, or divergence. `caller_location` is its site:
-//! the location a `#[track_caller]` fn was passed, else a `Location` of the call's own place
-//! (walk/track_caller.rs, "`#[track_caller]`" there). An error is [`BuildError::Intrinsic`].
-//!
-//! # `#[track_caller]`
-//!
-//! A fn [`Adts::track_caller`] says is tracked takes one hidden last parameter, a pointer to
-//! its caller's `Location`: a call from an untracked fn passes a data row of the call's own
-//! place ([`Adts::caller_site`]), a call from a tracked fn forwards what it was given (the
-//! Reference, "The `track_caller` attribute", [attributes.codegen.track_caller]). A `Fn*` shim
-//! of a tracked fn item passes a row of the `Fn*` method's definition site ([`Adts::def_site`],
-//! as rustc's call shim does). A tracked fn taken as a fn pointer points to its `ReifyShim`
-//! ([`build_reify_shim`], named by [`REIFY_SHIM_ITEM`]), which has the plain fn-pointer ABI,
-//! materializes a `Location` row for the fn's own definition site ([`Adts::def_site`]), and calls
-//! the tracked fn with that location passed last.
+//! Source bodies lower to portable AIR, then resolve ground layout, move and initialization
+//! facts, and call references before streaming into a LIR sink. Synthetic entries use the
+//! same ABI, layout, and drop facts directly.
 
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 
 pub mod abi;
+mod air_drop;
+pub mod air_lower;
+mod air_machine;
+mod air_stage_b;
 pub mod asm_discard;
 pub mod cabi;
+mod closure;
+mod coroutine;
+pub mod coroutine_niche;
+pub mod coroutine_state;
 pub mod data;
 pub mod drop_facts;
-/// Canonical pinned-nightly `core::fmt::Arguments` template validator & byte encoder (rule 30),
-/// shared between `blaze-build`'s walk and `blaze-body-build`'s LIR builder.
-pub mod fmt_encode {
-    pub use crate::walk::fmt::{
-        Count, Options, SpecError, TemplateError, argument_new_name, counts_of, encode_template_in,
-        parse_spec,
-    };
-}
 mod dyn_tail;
 pub(crate) mod guarded;
 pub mod hot_schema;
 pub mod hot_sig;
 pub mod imports;
 pub mod instance;
-pub mod synthetic_item;
 pub mod intrinsics;
 pub mod layout;
-pub mod coroutine_niche;
-pub mod coroutine_state;
+mod mono_outline;
 mod normalize;
+mod object_reads;
+mod panic_const;
 #[cfg(any(test, feature = "testing"))]
 pub mod read_back;
 pub mod schema_hash;
+mod shims;
 pub mod start;
+pub mod synthetic_item;
 pub mod tls;
 pub mod type_name;
 pub mod vtable;
-mod walk;
 
 #[cfg(test)]
 mod tests;
@@ -252,26 +50,38 @@ use core::fmt;
 use std::alloc::Global;
 
 use blaze_lir::VerifyError;
-use blaze_typeck::{Adt, BodyView, Checked, Expr, ExprId, FmtTrait, FnSig, ItemKey, LangItem, List, Mutbl, PTy, PTys, PatId, PortableTys};
+use blaze_typeck::{
+    Adt, BodyView, Checked, ExprId, FmtTrait, FnSig, ItemKey, LangItem, List, Mutbl, PTy, PTys,
+    PatId, PortableTys,
+};
 
-pub use instance::{
-    Instance, InstanceKey, MONO_OUTLINE_ITEM, MonoOutlineTarget, REIFY_SHIM_ITEM, TEST_REPORT_SHIM_ITEM,
-    VTABLE_SHIM_ITEM, WITNESS_BODY_ITEM, WitnessBodyTarget, closure_method_key_args, copy_written, ground, ground_own,
-    instance_key, instance_key_normalized, instance_key_normalized_own, mono_outline_instance, mono_outline_key_args,
-    mono_outline_of, reify_shim_instance, reify_shim_key_args, reify_shim_of, test_report_shim_instance,
-    test_report_shim_key_args, test_report_shim_of, vtable_shim_instance, vtable_shim_key_args, vtable_shim_of,
-    witness_body_instance, witness_body_key_args, witness_body_of,
+pub use air_lower::{LoweredAir, lower_checked_to_air, lower_closure_to_air};
+pub use air_machine::build_do_machine_body;
+pub use air_stage_b::{
+    AirCoroutine, AirStageB, ColdAirStageB, PreparedAirStageB, build_air_stage_b,
+    prepare_air_stage_b_cold,
 };
-pub use walk::mono_outline::{
-    LiveIn, MonoOutlinePlan, MonoOutlineStats, MonoRegion, MonoRegionKind, plan_mono_outlines,
-};
-pub use walk::arith_checks::PanicConst;
-pub use walk::coroutine::{
-    CoroutineFacts, CoroutineOf, DO_STATUS_ASK, DO_STATUS_DONE, DoMachineError, StateShape, build_do_machine_body,
+pub use coroutine::{
+    CoroutineFacts, CoroutineOf, DO_STATUS_ASK, DO_STATUS_DONE, DoMachineError, StateShape,
     coroutine_facts, coroutine_of, coroutines_in, has_do_exprs, identity as coroutine_identity,
     split_do_machine_body, split_do_machine_body_bounded,
 };
 pub use coroutine_niche::{NicheRefused, StateNiche, niche_of, row_niche};
+pub use instance::{
+    Instance, InstanceKey, MONO_OUTLINE_ITEM, MonoOutlineTarget, REIFY_SHIM_ITEM,
+    TEST_REPORT_SHIM_ITEM, VTABLE_SHIM_ITEM, WITNESS_BODY_ITEM, WitnessBodyTarget,
+    closure_method_key_args, copy_written, ground, ground_own, instance_key,
+    instance_key_normalized, instance_key_normalized_own, mono_outline_instance,
+    mono_outline_key_args, mono_outline_of, reify_shim_instance, reify_shim_key_args,
+    reify_shim_of, test_report_shim_instance, test_report_shim_key_args, test_report_shim_of,
+    vtable_shim_instance, vtable_shim_key_args, vtable_shim_of, witness_body_instance,
+    witness_body_key_args, witness_body_of,
+};
+pub use mono_outline::{
+    LiveIn, MonoOutlinePlan, MonoOutlineStats, MonoRegion, MonoRegionKind, OutlineOpts,
+    plan_mono_outlines,
+};
+pub use panic_const::PanicConst;
 
 /// The instance being built: its generic arguments, types of `ground`, the program's one table
 /// of ground types. Every type the build lays out is first carried into `ground` with each
@@ -291,6 +101,12 @@ pub struct Subst<'g, 't> {
 /// [`BuildError::NoLiteralValue`] naming the literal: a lowering that makes literals answers
 /// them, until the body form carries the values itself.
 pub trait Adts {
+    /// Stage A for frontend analysis carries symbolic types and their drop obligations.
+    /// Stage B builds use ground arguments and classify those obligations before emission.
+    fn symbolic_air(&self) -> bool {
+        false
+    }
+
     fn adt(&self, key: ItemKey) -> Option<Adt<'_>>;
 
     /// The fn whose head made the opaque type `opaque` (an `impl Trait` in its return type, an
@@ -464,7 +280,7 @@ pub trait Adts {
     }
 
     /// Trait `t` as a trait object sees it (docs/plan/design/codegen.md, "Trait objects"):
-        /// its supertraits and its methods in declaration order, whether each method has a slot,
+    /// its supertraits and its methods in declaration order, whether each method has a slot,
     /// and the shape hash every table's key covers. With no answer, a vtable of `t` (or of a
     /// trait below it) is refused by name ([`vtable::VtableError::NoTrait`]).
     fn object_trait(&self, t: ItemKey) -> Option<vtable::ObjectTrait<'_>> {
@@ -476,7 +292,21 @@ pub trait Adts {
     /// `drop` fn, which a call at `[ty]` runs as the impl's. Asked once per aggregate laid out,
     /// to know whether it needs drop (the module doc's "Drops"). No default: a world that
     /// answers nothing would leak every value silently.
-    fn drop_impl(&self, ty: PTy, ground: &mut PortableTys<'_>) -> Result<Option<ItemKey>, BuildError>;
+    fn drop_impl(
+        &self,
+        ty: PTy,
+        ground: &mut PortableTys<'_>,
+    ) -> Result<Option<ItemKey>, BuildError>;
+
+    /// Resolve the contextual destructor for a checked DropWith operation.
+    fn drop_with_impl(
+        &self,
+        _ty: PTy,
+        _context: PTy,
+        _ground: &mut PortableTys<'_>,
+    ) -> Result<Instance, BuildError> {
+        Err(BuildError::UnsupportedSig { what: "an AIR DropWith target without an impl plan" })
+    }
 
     /// The ABI a call of fn item `item` is made with, asked of every fn built or called; no
     /// answer is refused with [`BuildError::NoAbi`]. For a fn with a body, its own. For a
@@ -563,7 +393,12 @@ pub trait Adts {
     /// time with the enclosing generic parameters in scope, so each instance has its own value.
     /// No answer is refused with [`BuildError::NoConstBlockValue`]; the block's code is never
     /// built in its place.
-    fn const_block_value(&self, owner: ItemKey, block: ExprId, args: &[PTy]) -> Option<&data::DataRecord<Global>> {
+    fn const_block_value(
+        &self,
+        owner: ItemKey,
+        block: ExprId,
+        args: &[PTy],
+    ) -> Option<&data::DataRecord<Global>> {
         let _ = (owner, block, args);
         None
     }
@@ -573,7 +408,12 @@ pub trait Adts {
     /// of `expr`, read like a const block's (walk/promote.rs). The Reference, "Constant
     /// promotion": the expression "can be evaluated at compile-time". No answer is refused with
     /// [`BuildError::NoPromotedValue`]; the operand is never built as a frame temporary.
-    fn promoted_value(&self, owner: ItemKey, borrow: ExprId, args: &[PTy]) -> Option<&data::DataRecord<Global>> {
+    fn promoted_value(
+        &self,
+        owner: ItemKey,
+        borrow: ExprId,
+        args: &[PTy],
+    ) -> Option<&data::DataRecord<Global>> {
         let _ = (owner, borrow, args);
         None
     }
@@ -587,12 +427,22 @@ pub trait Adts {
     }
 
     /// [`Adts::const_block_value`] read through [`data::DataRead`], as [`Adts::const_record`].
-    fn const_block_record(&self, owner: ItemKey, block: ExprId, args: &[PTy]) -> Option<&dyn data::DataRead> {
+    fn const_block_record(
+        &self,
+        owner: ItemKey,
+        block: ExprId,
+        args: &[PTy],
+    ) -> Option<&dyn data::DataRead> {
         self.const_block_value(owner, block, args).map(|r| r as &dyn data::DataRead)
     }
 
     /// [`Adts::promoted_value`] read through [`data::DataRead`], as [`Adts::const_record`].
-    fn promoted_record(&self, owner: ItemKey, borrow: ExprId, args: &[PTy]) -> Option<&dyn data::DataRead> {
+    fn promoted_record(
+        &self,
+        owner: ItemKey,
+        borrow: ExprId,
+        args: &[PTy],
+    ) -> Option<&dyn data::DataRead> {
         self.promoted_value(owner, borrow, args).map(|r| r as &dyn data::DataRead)
     }
 
@@ -606,7 +456,11 @@ pub trait Adts {
     /// [`BuildError::NoConstFnInstance`]. An evaluator's record names the instance of each of
     /// its fn words (blaze-consteval `ConstRecord::fns`): a world answers from that, never by
     /// searching its fns for one whose key matches.
-    fn const_fn_instance(&self, key: InstanceKey, ground: &mut PortableTys<'_>) -> Option<Instance> {
+    fn const_fn_instance(
+        &self,
+        key: InstanceKey,
+        ground: &mut PortableTys<'_>,
+    ) -> Option<Instance> {
         let _ = (key, ground);
         None
     }
@@ -616,7 +470,11 @@ pub trait Adts {
     /// [`Adts::promoted_value`] answer: `const X: &dyn Tr = &S;`), its types interned in `ground`.
     /// No answer is refused with [`BuildError::NoConstVtable`]. An evaluator's record names the
     /// table of each of its vtable words (blaze-consteval `ConstRecord::vtables`).
-    fn const_vtable_ref(&self, key: vtable::VtableKey, ground: &mut PortableTys<'_>) -> Option<vtable::VtableRef> {
+    fn const_vtable_ref(
+        &self,
+        key: vtable::VtableKey,
+        ground: &mut PortableTys<'_>,
+    ) -> Option<vtable::VtableRef> {
         let _ = (key, ground);
         None
     }
@@ -655,9 +513,22 @@ pub trait Adts {
     /// caller ask this one question and agree. `None`: not said; then no location is passed,
     /// and a `caller_location` or a forwarded location that depends on the answer is refused
     /// by name ([`BuildError::TrackCaller`]), never given a wrong place.
-    fn track_caller(&self, instance: Instance, ground: &mut PortableTys<'_>) -> Result<Option<bool>, BuildError> {
+    fn track_caller(
+        &self,
+        instance: Instance,
+        ground: &mut PortableTys<'_>,
+    ) -> Result<Option<bool>, BuildError> {
         let _ = (instance, ground);
         Ok(None)
+    }
+
+    /// Whether the item declaration `item` itself carries `#[track_caller]`, without resolving a
+    /// concrete trait impl. Used when lowering erased witness method calls where `Self` is a
+    /// synthetic witness placeholder (`OPAQUE_THIN_FOREIGN_KEY` / `witness_byval_foreign_key`)
+    /// and trait-impl selection is meaningless by construction.
+    fn item_track_caller(&self, item: ItemKey) -> Option<bool> {
+        let _ = item;
+        None
     }
 
     /// Where expression `expr` of the body of `owner` is, in the form a code record may hold
@@ -676,7 +547,7 @@ pub trait Adts {
 
     /// Where byte `offset` of `owner`'s lowered body text stands, in [`Adts::caller_site`]'s
     /// item-relative form (rule 71): the same rule as [`Adts::caller_site`], taking a body-relative
-    /// byte offset directly (as `blaze-body` statements keep in `Span::lo`) rather than looking up
+    /// byte offset directly (as AIR statements keep in `Span::lo`) rather than looking up
     /// an `ExprId` in a live body. By default resolves through [`Adts::def_site`] so the persistent
     /// source anchor `def.item` is preserved even for impl/trait members and locals.
     fn caller_site_at(&self, owner: ItemKey, offset: u32) -> Result<CallerSite<'_>, SiteGap> {
@@ -836,27 +707,79 @@ impl fmt::Display for SiteGap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SiteGap::Unanswered => f.write_str("this front end places no expressions"),
-            SiteGap::NotLive { owner } => write!(f, "the body of {:#x} is not live on the front end (asked outside its build)", owner.0),
-            SiteGap::NoRange { owner, expr } => write!(f, "expression {} of {:#x} kept no range in its lowering", expr.0, owner.0),
-            SiteGap::NoRow { item } => write!(f, "the head of {:#x} is not made on this front end", item.0),
+            SiteGap::NotLive { owner } => write!(
+                f,
+                "the body of {:#x} is not live on the front end (asked outside its build)",
+                owner.0
+            ),
+            SiteGap::NoRange { owner, expr } => {
+                write!(f, "expression {} of {:#x} kept no range in its lowering", expr.0, owner.0)
+            }
+            SiteGap::NoRow { item } => {
+                write!(f, "the head of {:#x} is not made on this front end", item.0)
+            }
             SiteGap::NoEnclosingRow { local, enclosing } => {
-                write!(f, "the body-local {:#x}'s enclosing item {:#x} has no head on this front end (asked up front: `FrontEnd::site_heads`)", local.0, enclosing.0)
+                write!(
+                    f,
+                    "the body-local {:#x}'s enclosing item {:#x} has no head on this front end (asked up front: `FrontEnd::site_heads`)",
+                    local.0, enclosing.0
+                )
             }
-            SiteGap::LocalOutsideEnclosing { local } => write!(f, "the body-local {:#x}'s range is not inside its enclosing item's text", local.0),
-            SiteGap::TooDeep { owner, kept } => write!(f, "the body-locals enclosing {:#x} are nested deeper than the {kept} kept (rule 18)", owner.0),
-            SiteGap::NoMemberRow { owner } => write!(f, "the member {:#x} has no row among its container's members", owner.0),
-            SiteGap::NoLibrary { owner } => write!(f, "{:#x} names no library item (a body-local whose enclosing body was not located here)", owner.0),
-            SiteGap::NoAnchor { item } => write!(f, "{:#x} has neither a text of its own nor a member row to count from", item.0),
-            SiteGap::Placement { item, gap } => write!(f, "the place of {:#x} in its file: {gap}", item.0),
-            SiteGap::LocalKey { item, declaration } => write!(f, "the body-local declared at byte {declaration} of {:#x} keys no source local", item.0),
-            SiteGap::KeyClash { item } => write!(f, "the key of {:#x} clashes in the front end's key map", item.0),
+            SiteGap::LocalOutsideEnclosing { local } => write!(
+                f,
+                "the body-local {:#x}'s range is not inside its enclosing item's text",
+                local.0
+            ),
+            SiteGap::TooDeep { owner, kept } => write!(
+                f,
+                "the body-locals enclosing {:#x} are nested deeper than the {kept} kept (rule 18)",
+                owner.0
+            ),
+            SiteGap::NoMemberRow { owner } => {
+                write!(f, "the member {:#x} has no row among its container's members", owner.0)
+            }
+            SiteGap::NoLibrary { owner } => write!(
+                f,
+                "{:#x} names no library item (a body-local whose enclosing body was not located here)",
+                owner.0
+            ),
+            SiteGap::NoAnchor { item } => write!(
+                f,
+                "{:#x} has neither a text of its own nor a member row to count from",
+                item.0
+            ),
+            SiteGap::Placement { item, gap } => {
+                write!(f, "the place of {:#x} in its file: {gap}", item.0)
+            }
+            SiteGap::LocalKey { item, declaration } => write!(
+                f,
+                "the body-local declared at byte {declaration} of {:#x} keys no source local",
+                item.0
+            ),
+            SiteGap::KeyClash { item } => {
+                write!(f, "the key of {:#x} clashes in the front end's key map", item.0)
+            }
             SiteGap::NoShownFile { item, krate, file } => {
-                write!(f, "file {file} of crate {krate}, where {:#x} is written, has no shown path (`file!()`) in the names source (a dependency or toolchain crate's file row over records)", item.0)
+                write!(
+                    f,
+                    "file {file} of crate {krate}, where {:#x} is written, has no shown path (`file!()`) in the names source (a dependency or toolchain crate's file row over records)",
+                    item.0
+                )
             }
-            SiteGap::BeforeDeclaration { item, offset, first } => write!(f, "byte {offset} of {:#x} is before its declaration's first token at {first}", item.0),
-            SiteGap::PastAttributes { item } => write!(f, "no token of {:#x}'s declaration follows its outer attributes", item.0),
-            SiteGap::NoText { item } => write!(f, "the text of {:#x} is not in the names source", item.0),
-            SiteGap::NoEdition { item, krate } => write!(f, "crate {krate} of {:#x} has no edition in the names source", item.0),
+            SiteGap::BeforeDeclaration { item, offset, first } => write!(
+                f,
+                "byte {offset} of {:#x} is before its declaration's first token at {first}",
+                item.0
+            ),
+            SiteGap::PastAttributes { item } => {
+                write!(f, "no token of {:#x}'s declaration follows its outer attributes", item.0)
+            }
+            SiteGap::NoText { item } => {
+                write!(f, "the text of {:#x} is not in the names source", item.0)
+            }
+            SiteGap::NoEdition { item, krate } => {
+                write!(f, "crate {krate} of {:#x} has no edition in the names source", item.0)
+            }
         }
     }
 }
@@ -916,16 +839,93 @@ pub enum WitnessBuiltin {
 
 /// The ABI a fn is declared with.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
 pub enum Abi {
     /// blaze's Rust ABI (the module doc).
-    Rust,
+    Rust = 0,
     /// `extern "C"`.
-    C,
+    C = 1,
     /// `extern "rust-call"` (core's `Fn*::call*`): blaze's Rust ABI with the last parameter, a
     /// tuple, crossing the call as its fields, each a Rust parameter of its own (codegen.md,
     /// "Closures and the Fn traits"). Callers spread a written tuple the same way, so a call
     /// through the trait and a direct call of the same fn agree.
-    RustCall,
+    RustCall = 2,
+    SysV64 = 3,
+    Win64 = 4,
+    Aapcs = 5,
+    RustCold = 6,
+}
+
+impl Abi {
+    pub const ALL: [Self; 7] = [
+        Self::Rust, Self::C, Self::RustCall, Self::SysV64, Self::Win64, Self::Aapcs, Self::RustCold,
+    ];
+
+    pub const fn to_byte(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_byte(byte: u8) -> Option<Self> {
+        if (byte as usize) < Self::ALL.len() {
+            Some(Self::ALL[byte as usize])
+        } else {
+            None
+        }
+    }
+
+    pub const fn lir_conv(self) -> blaze_lir::func::Conv {
+        use blaze_lir::func::Conv;
+        match self {
+            Self::Rust | Self::C | Self::RustCall => Conv::C,
+            Self::SysV64 => Conv::SysV64,
+            Self::Win64 => Conv::Win64,
+            Self::Aapcs => Conv::Aapcs,
+            Self::RustCold => Conv::PreserveMost,
+        }
+    }
+
+    /// The machine ABI and whether the written ABI forbids unwinding.
+    pub const fn from_typeck(abi: blaze_typeck::Abi) -> Option<(Self, bool)> {
+        use blaze_typeck::Abi as Surface;
+        Some(match abi {
+            Surface::Rust | Surface::RustPreserveNone | Surface::RustTail => (Self::Rust, false),
+            Surface::RustCall => (Self::RustCall, false),
+            Surface::RustCold => (Self::RustCold, false),
+            Surface::C | Surface::System => (Self::C, true),
+            Surface::CUnwind | Surface::SystemUnwind => (Self::C, false),
+            Surface::SysV64 => (Self::SysV64, true),
+            Surface::SysV64Unwind => (Self::SysV64, false),
+            Surface::Win64 => (Self::Win64, true),
+            Surface::Win64Unwind => (Self::Win64, false),
+            Surface::Aapcs => (Self::Aapcs, true),
+            Surface::AapcsUnwind => (Self::Aapcs, false),
+            Surface::LlvmIntrinsic
+            | Surface::Swift
+            | Surface::AvrInterrupt
+            | Surface::AvrNonBlockingInterrupt
+            | Surface::Cdecl
+            | Surface::CdeclUnwind
+            | Surface::CmseNonsecureCall
+            | Surface::CmseNonsecureEntry
+            | Surface::Custom
+            | Surface::EfiApi
+            | Surface::Fastcall
+            | Surface::FastcallUnwind
+            | Surface::GpuKernel
+            | Surface::Msp430Interrupt
+            | Surface::PtxKernel
+            | Surface::RiscvInterruptM
+            | Surface::RiscvInterruptS
+            | Surface::RustInvalid
+            | Surface::Stdcall
+            | Surface::StdcallUnwind
+            | Surface::Thiscall
+            | Surface::ThiscallUnwind
+            | Surface::Vectorcall
+            | Surface::VectorcallUnwind
+            | Surface::X86Interrupt => return None,
+        })
+    }
 }
 
 /// The `Fn*` trait a closure is called through, weakest bound first: a closure's kind is the
@@ -958,7 +958,9 @@ pub struct ClosureOf {
 /// Ground type `ty` as a closure, or `None`.
 pub fn closure_of(ground: PTys<'_>, ty: PTy) -> Option<ClosureOf> {
     match ground.node(ty).ok()? {
-        blaze_typeck::PNode::Closure { owner, ordinal, args } => Some(ClosureOf { owner, owner_args: args, ordinal }),
+        blaze_typeck::PNode::Closure { owner, ordinal, args } => {
+            Some(ClosureOf { owner, owner_args: args, ordinal })
+        }
         _ => None,
     }
 }
@@ -1058,6 +1060,14 @@ impl UbChecks {
 /// Why a body was not built.
 #[derive(Debug)]
 pub enum BuildError {
+    /// Stage A failed its structural verifier.
+    AirBody(blaze_air::tys::BodyError),
+    /// AIR move and initialization facts could not be established.
+    AirDrop { statement: u32, what: &'static str },
+    /// Verified AIR could not be lowered to target LIR.
+    AirStageB(blaze_air::lower_stage_b::StageBError),
+    /// Streaming verified LIR into a sink failed.
+    AirSink(blaze_air::sink_bridge::SinkBridgeError),
     /// A call that may unwind whose cleanup cannot be built exactly (walk/unwind.rs names what
     /// is missing): refused rather than miss or double a destructor.
     NoCleanup { what: &'static str },
@@ -1067,7 +1077,13 @@ pub enum BuildError {
     /// instance; a unary operator has no `rhs`) that the build cannot give Rust's meaning:
     /// `why` (walk/operators.rs: the check's callee row decides builtin or call, never how a
     /// value is held).
-    Operator { expr: ExprId, op: &'static str, lhs: Option<blaze_typeck::PNode>, rhs: Option<blaze_typeck::PNode>, why: &'static str },
+    Operator {
+        expr: ExprId,
+        op: &'static str,
+        lhs: Option<blaze_typeck::PNode>,
+        rhs: Option<blaze_typeck::PNode>,
+        why: &'static str,
+    },
     /// A pattern outside the subset.
     UnsupportedPat { pat: PatId, what: &'static str },
     /// A type outside the subset, met at `expr`.
@@ -1107,10 +1123,10 @@ pub enum BuildError {
     NoPromotedValue { expr: ExprId, owner: ItemKey },
     /// The value of constant path, const block or promoted borrow `expr` holds a fn pointer to
     /// instance `key`, which [`Adts::const_fn_instance`] does not give.
-    NoConstFnInstance { expr: ExprId, key: InstanceKey },
+    NoConstFnInstance { expr: Option<ExprId>, key: InstanceKey },
     /// The value of constant path, const block or promoted borrow `expr` holds a vtable pointer
     /// `key`, which [`Adts::const_vtable_ref`] does not give.
-    NoConstVtable { expr: ExprId, key: vtable::VtableKey },
+    NoConstVtable { expr: Option<ExprId>, key: vtable::VtableKey },
     /// Path pattern `pat` names const `item`, whose value [`Adts::const_value`] does not hold.
     NoPatConstValue { pat: PatId, item: ItemKey },
     /// A layout read a record that is not made yet: `item`'s (an enum's explicit discriminant).
@@ -1157,9 +1173,9 @@ pub enum BuildError {
     /// suspend, a cancel path that suspends...).
     Coroutine(blaze_lir::coroutine::CoroutineError),
     /// The flow lowering refused an `async` block's body when building its state recipe
-    /// (`blaze-flow-lower::lower_async_witness` / `state_recipe`), naming the exact `Refusal`
+    /// (`blaze_borrow::lower::lower_async_witness` / `state_recipe`), naming the exact `Refusal`
     /// form and item-relative byte range (rule 19).
-    CoroutineRecipe { owner: ItemKey, ordinal: u32, refusal: blaze_flow_lower::Refusal },
+    CoroutineRecipe { owner: ItemKey, ordinal: u32, refusal: blaze_borrow::lower::Refusal },
     /// An unsizing coercion at `expr` the build refuses by the rule `rule` (walk/unsize_nested.rs):
     /// through ADT `adt` (none: at the pointer itself), `why`: a struct where no field or more
     /// than one field holding bytes differs, a union, an enum, a nesting past `UNSIZE_DEPTH`.
@@ -1185,9 +1201,7 @@ pub enum BuildError {
 }
 
 /// Why a `become` (RFC 3407 explicit tail call) is not built as a real tail call: the walk's
-/// [`BuildError::Become`] and blaze-body-build's, one list so both builders name a refusal
-/// the same way. The shapes are the walk's (`eval_become`; blaze-body-lower refuses its own
-/// before a body is made); the ABI reasons are both builders' eligibility checks. None is of
+/// [`BuildError::Become`] gives the source and ABI eligibility checks a shared vocabulary. None is of
 /// the target machine: the LIR both make is target-neutral, and whether the arguments fit the
 /// target's argument registers is refused by the emitter of that target.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1231,18 +1245,32 @@ impl fmt::Display for BecomeRefusal {
         match self {
             BecomeRefusal::NotACall => f.write_str("its operand is not a call"),
             BecomeRefusal::Parens => f.write_str("its call is inside more than 16 parentheses"),
-            BecomeRefusal::Adjusted => f.write_str("its operand or call has an adjustment on its value"),
-            BecomeRefusal::Ctor => f.write_str("its callee is a tuple struct or variant constructor"),
-            BecomeRefusal::CalleeNotFn => f.write_str("its callee is no fn item and no fn pointer (a closure, a `dyn Fn`, an `F: Fn`)"),
+            BecomeRefusal::Adjusted => {
+                f.write_str("its operand or call has an adjustment on its value")
+            }
+            BecomeRefusal::Ctor => {
+                f.write_str("its callee is a tuple struct or variant constructor")
+            }
+            BecomeRefusal::CalleeNotFn => f.write_str(
+                "its callee is no fn item and no fn pointer (a closure, a `dyn Fn`, an `F: Fn`)",
+            ),
             BecomeRefusal::Intrinsic => f.write_str("its callee is an intrinsic"),
-            BecomeRefusal::DynMethod => f.write_str("its callee is a method called through a vtable"),
+            BecomeRefusal::DynMethod => {
+                f.write_str("its callee is a method called through a vtable")
+            }
             BecomeRefusal::Coroutine => f.write_str("it is in a coroutine (`async`) body"),
             BecomeRefusal::CVariadic => f.write_str("its callee is C-variadic"),
             BecomeRefusal::MemoryArg => f.write_str("an argument is passed in memory on the stack"),
             BecomeRefusal::Byval => f.write_str("a parameter of its callee is `byval`"),
-            BecomeRefusal::ReturnDiffers => f.write_str("its callee returns its value another way than the caller"),
-            BecomeRefusal::SretDiffers => f.write_str("only one of the caller and its callee returns through a hidden result pointer"),
-            BecomeRefusal::RefArgUnmatched => f.write_str("an argument passed by reference has no caller parameter buffer to carry it"),
+            BecomeRefusal::ReturnDiffers => {
+                f.write_str("its callee returns its value another way than the caller")
+            }
+            BecomeRefusal::SretDiffers => f.write_str(
+                "only one of the caller and its callee returns through a hidden result pointer",
+            ),
+            BecomeRefusal::RefArgUnmatched => f.write_str(
+                "an argument passed by reference has no caller parameter buffer to carry it",
+            ),
         }
     }
 }
@@ -1292,73 +1320,132 @@ pub struct BuiltCoroutine<A: Allocator> {
 impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            BuildError::Unsupported { expr, what } => write!(f, "expression {}: {what} is not built to LIR yet", expr.0),
+            BuildError::AirBody(error) => write!(f, "Stage A AIR does not verify: {error:?}"),
+            BuildError::AirDrop { statement, what } => {
+                write!(f, "AIR statement {statement}: {what}")
+            }
+            BuildError::AirStageB(error) => write!(f, "Stage B AIR lowering: {error}"),
+            BuildError::AirSink(error) => write!(f, "AIR sink emission: {error}"),
+            BuildError::Unsupported { expr, what } => {
+                write!(f, "expression {}: {what} is not built to LIR yet", expr.0)
+            }
             BuildError::Operator { expr, op, lhs, rhs: Some(rhs), why } => match lhs {
-                Some(lhs) => write!(f, "expression {}: operator `{op}` on {lhs:?} and {rhs:?}: {why}", expr.0),
-                None => write!(f, "expression {}: operator `{op}` on an unread type and {rhs:?}: {why}", expr.0),
+                Some(lhs) => write!(
+                    f,
+                    "expression {}: operator `{op}` on {lhs:?} and {rhs:?}: {why}",
+                    expr.0
+                ),
+                None => write!(
+                    f,
+                    "expression {}: operator `{op}` on an unread type and {rhs:?}: {why}",
+                    expr.0
+                ),
             },
             BuildError::Operator { expr, op, lhs, rhs: None, why } => match lhs {
                 Some(lhs) => write!(f, "expression {}: operator `{op}` on {lhs:?}: {why}", expr.0),
                 None => write!(f, "expression {}: operator `{op}`: {why}", expr.0),
             },
-            BuildError::UnsupportedPat { pat, what } => write!(f, "pattern {}: {what} is not built to LIR yet", pat.0),
+            BuildError::UnsupportedPat { pat, what } => {
+                write!(f, "pattern {}: {what} is not built to LIR yet", pat.0)
+            }
             BuildError::UnsupportedType { expr, what } => {
                 write!(f, "expression {}: a value of {what} is not built to LIR yet", expr.0)
             }
-            BuildError::UnsupportedSig { what } => write!(f, "the signature: {what} is not built to LIR yet"),
+            BuildError::UnsupportedSig { what } => {
+                write!(f, "the signature: {what} is not built to LIR yet")
+            }
             BuildError::Malformed { what } => write!(f, "a malformed body or record: {what}"),
             BuildError::Diagnostics { count } => write!(f, "the body has {count} type errors"),
             BuildError::NoLiteralValue { expr } => {
-                write!(f, "expression {}: the build's `Adts` gave no value for this literal", expr.0)
+                write!(
+                    f,
+                    "expression {}: the build's `Adts` gave no value for this literal",
+                    expr.0
+                )
             }
             BuildError::NoPatValue { pat } => {
                 write!(f, "pattern {}: the build's `Adts` gave no value for this literal", pat.0)
             }
             BuildError::NoLangFn { expr: Some(expr), name } => {
-                write!(f, "expression {}: needs the `{name}` lang item fn, which the program does not declare", expr.0)
+                write!(
+                    f,
+                    "expression {}: needs the `{name}` lang item fn, which the program does not declare",
+                    expr.0
+                )
             }
             BuildError::NoLangFn { expr: None, name } => {
-                write!(f, "a value's drop needs the `{name}` lang item fn, which the program does not declare")
+                write!(
+                    f,
+                    "a value's drop needs the `{name}` lang item fn, which the program does not declare"
+                )
             }
             BuildError::Select(error) => write!(f, "selecting an impl: {error}"),
             BuildError::NoAbi { item } => {
                 write!(f, "fn item {:#x}: the build's `Adts` gave no ABI for it", item.0)
             }
             BuildError::NoStatic { expr, item } => {
-                write!(f, "expression {}: static item {:#x} is not one the build's `Adts` describes", expr.0, item.0)
-            }
-            BuildError::NoConstValue { expr, item } => {
-                write!(f, "expression {}: const item {:#x} has no evaluated value in the build's `Adts`", expr.0, item.0)
-            }
-            BuildError::NoConstBlockValue { expr, owner } => {
-                write!(f, "expression {}: the const block of fn {:#x} has no evaluated value at this instance in the build's `Adts`", expr.0, owner.0)
-            }
-            BuildError::NoPromotedValue { expr, owner } => {
-                write!(f, "expression {}: the promoted borrow of fn {:#x} has no promoted value at this instance in the build's `Adts`", expr.0, owner.0)
-            }
-            BuildError::NoConstFnInstance { expr, key } => {
                 write!(
                     f,
-                    "expression {}: the value of the constant, const block or promoted borrow here holds a fn pointer to instance {key:?}, \
+                    "expression {}: static item {:#x} is not one the build's `Adts` describes",
+                    expr.0, item.0
+                )
+            }
+            BuildError::NoConstValue { expr, item } => {
+                write!(
+                    f,
+                    "expression {}: const item {:#x} has no evaluated value in the build's `Adts`",
+                    expr.0, item.0
+                )
+            }
+            BuildError::NoConstBlockValue { expr, owner } => {
+                write!(
+                    f,
+                    "expression {}: the const block of fn {:#x} has no evaluated value at this instance in the build's `Adts`",
+                    expr.0, owner.0
+                )
+            }
+            BuildError::NoPromotedValue { expr, owner } => {
+                write!(
+                    f,
+                    "expression {}: the promoted borrow of fn {:#x} has no promoted value at this instance in the build's `Adts`",
+                    expr.0, owner.0
+                )
+            }
+            BuildError::NoConstFnInstance { expr, key } => {
+                if let Some(expr) = expr {
+                    write!(f, "expression {}: ", expr.0)?;
+                }
+                write!(
+                    f,
+                    "the value of the constant, const block or promoted borrow here holds a fn pointer to instance {key:?}, \
                      which no record the build's `Adts` holds names (every evaluated record names the instance of each of its fn words: \
-                     blaze-consteval `ConstRecord::fns`)",
-                    expr.0
+                     blaze-consteval `ConstRecord::fns`)"
                 )
             }
             BuildError::NoConstVtable { expr, key } => {
+                if let Some(expr) = expr {
+                    write!(f, "expression {}: ", expr.0)?;
+                }
                 write!(
                     f,
-                    "expression {}: the value of the constant, const block or promoted borrow here holds a vtable pointer {key:?}, \
+                    "the value of the constant, const block or promoted borrow here holds a vtable pointer {key:?}, \
                      which no record the build's `Adts` holds names (every evaluated record names the table of each of its vtable words: \
-                     blaze-consteval `ConstRecord::vtables`)",
-                    expr.0
+                     blaze-consteval `ConstRecord::vtables`)"
                 )
             }
             BuildError::NoPatConstValue { pat, item } => {
-                write!(f, "pattern {}: const item {:#x} has no evaluated value in the build's `Adts`", pat.0, item.0)
+                write!(
+                    f,
+                    "pattern {}: const item {:#x} has no evaluated value in the build's `Adts`",
+                    pat.0, item.0
+                )
             }
             BuildError::MissingRecord { item } => {
-                write!(f, "a layout needs the record of item {:#x} (an explicit discriminant), which is not made yet", item.0)
+                write!(
+                    f,
+                    "a layout needs the record of item {:#x} (an explicit discriminant), which is not made yet",
+                    item.0
+                )
             }
             BuildError::OpaqueOwnerUnchecked { opaque, owner } => write!(
                 f,
@@ -1376,7 +1463,11 @@ impl fmt::Display for BuildError {
                 owner.0
             ),
             BuildError::NoAdt { adt } => {
-                write!(f, "a type names ADT {:#x}, which the build's `Adts` does not describe", adt.0)
+                write!(
+                    f,
+                    "a type names ADT {:#x}, which the build's `Adts` does not describe",
+                    adt.0
+                )
             }
             BuildError::Projection { trait_, name } => write!(
                 f,
@@ -1387,35 +1478,69 @@ impl fmt::Display for BuildError {
                 write!(f, "expression {}: intrinsic `{}`: {why}", expr.0, which.entry().name)
             }
             BuildError::Intrinsic { expr, which, why, unsupported: true } => {
-                write!(f, "expression {}: intrinsic `{}`: {why} is not built to LIR yet", expr.0, which.entry().name)
+                write!(
+                    f,
+                    "expression {}: intrinsic `{}`: {why} is not built to LIR yet",
+                    expr.0,
+                    which.entry().name
+                )
             }
             BuildError::Target { target, expr: Some(expr), why } => {
                 write!(f, "expression {}: target intrinsic `{}`: {why}", expr.0, target.link_name())
             }
-            BuildError::Target { target, expr: None, why } => write!(f, "target intrinsic `{}`: {why}", target.link_name()),
-            BuildError::CAbi { item: Some(item), why } => write!(f, "fn item {:#x}: its `extern \"C\"` signature: {why}", item.0),
-            BuildError::CAbi { item: None, why } => write!(f, "a call through an `extern \"C\"` fn pointer: {why}"),
-            BuildError::Vtable { at: Some(expr), error } => write!(f, "expression {}: a trait object's vtable: {error}", expr.0),
+            BuildError::Target { target, expr: None, why } => {
+                write!(f, "target intrinsic `{}`: {why}", target.link_name())
+            }
+            BuildError::CAbi { item: Some(item), why } => {
+                write!(f, "fn item {:#x}: its `extern \"C\"` signature: {why}", item.0)
+            }
+            BuildError::CAbi { item: None, why } => {
+                write!(f, "a call through an `extern \"C\"` fn pointer: {why}")
+            }
+            BuildError::Vtable { at: Some(expr), error } => {
+                write!(f, "expression {}: a trait object's vtable: {error}", expr.0)
+            }
             BuildError::Vtable { at: None, error } => write!(f, "a trait object's vtable: {error}"),
-            BuildError::Lir(error) => write!(f, "blaze-lir's builder refused the function: {error}"),
+            BuildError::Lir(error) => {
+                write!(f, "blaze-lir's builder refused the function: {error}")
+            }
             BuildError::Verify(error) => write!(f, "the LIR built does not verify: {error}"),
-            BuildError::Coroutine(error) => write!(f, "an async block's body was not split: {error}"),
+            BuildError::Coroutine(error) => {
+                write!(f, "an async block's body was not split: {error}")
+            }
             BuildError::CoroutineRecipe { owner, ordinal, refusal } => write!(
                 f,
                 "async block {ordinal} of {:#x}: its state recipe was refused by flow lowering ({:?} at {}..{})",
                 owner.0, refusal.form, refusal.range.start, refusal.range.end
             ),
             BuildError::Unsize { expr, adt: Some(adt), why, rule } => {
-                write!(f, "expression {}: an unsizing coercion through ADT {:#x}: {why} ({rule})", expr.0, adt.0)
+                write!(
+                    f,
+                    "expression {}: an unsizing coercion through ADT {:#x}: {why} ({rule})",
+                    expr.0, adt.0
+                )
             }
-            BuildError::Unsize { expr, adt: None, why, rule } => write!(f, "expression {}: an unsizing coercion: {why} ({rule})", expr.0),
+            BuildError::Unsize { expr, adt: None, why, rule } => {
+                write!(f, "expression {}: an unsizing coercion: {why} ({rule})", expr.0)
+            }
             BuildError::NoCleanup { what } => {
-                write!(f, "a call that may unwind (panic = unwind): its cleanup is not built exactly: {what} (blaze-build walk/unwind.rs)")
+                write!(
+                    f,
+                    "a call that may unwind (panic = unwind): its cleanup is not built exactly: {what} (blaze-build walk/unwind.rs)"
+                )
             }
             BuildError::TrackCaller { expr, item, why, gap } => {
                 match expr {
-                    Some(expr) => write!(f, "expression {}: the `#[track_caller]` location for fn {:#x}: {why}", expr.0, item.0)?,
-                    None => write!(f, "a call the build inserted: the `#[track_caller]` location for fn {:#x}: {why}", item.0)?,
+                    Some(expr) => write!(
+                        f,
+                        "expression {}: the `#[track_caller]` location for fn {:#x}: {why}",
+                        expr.0, item.0
+                    )?,
+                    None => write!(
+                        f,
+                        "a call the build inserted: the `#[track_caller]` location for fn {:#x}: {why}",
+                        item.0
+                    )?,
                 }
                 match gap {
                     Some(gap) => write!(f, " ({gap})"),
@@ -1428,7 +1553,11 @@ impl fmt::Display for BuildError {
                 found.0
             ),
             BuildError::Become { expr, why } => {
-                write!(f, "expression {}: `become` is not built as a tail call: {why} (a call and a return would keep the caller's frame)", expr.0)
+                write!(
+                    f,
+                    "expression {}: `become` is not built as a tail call: {why} (a call and a return would keep the caller's frame)",
+                    expr.0
+                )
             }
             BuildError::UnsizeTailsPast { ty, limit } => write!(
                 f,
@@ -1462,9 +1591,17 @@ pub fn build_coroutine<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<BuiltCoroutine<A>, BuildError> {
     if !checked.diags.is_empty() {
-        return Err(BuildError::Diagnostics { count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX) });
+        return Err(BuildError::Diagnostics {
+            count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
+        });
     }
-    walk::coroutine::build(body, checked, ordinal, subst, adts, plan, alloc)
+    let expr = coroutines_in(body)
+        .find(|&(index, _)| index == ordinal)
+        .map(|(_, expr)| expr)
+        .ok_or(BuildError::Malformed {
+            what: "a coroutine ordinal past its owner body's async blocks",
+        })?;
+    coroutine::build_ready(body, checked, expr, ordinal, subst, adts, plan, alloc)
 }
 
 /// Builds the instance `subst` names of `body`, checked once generically as `checked`, of a fn
@@ -1478,13 +1615,75 @@ pub fn build<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
     if !checked.diags.is_empty() {
-        return Err(BuildError::Diagnostics { count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX) });
+        return Err(BuildError::Diagnostics {
+            count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
+        });
     }
-    let generics = sig.parent_count.checked_add(sig.own_count).ok_or(BuildError::Malformed { what: "a generic count past u32" })?;
+    let generics = sig
+        .parent_count
+        .checked_add(sig.own_count)
+        .ok_or(BuildError::Malformed { what: "a generic count past u32" })?;
     if subst.args.len() != generics as usize {
-        return Err(BuildError::Malformed { what: "an instance whose argument count is not its fn's generic count" });
+        return Err(BuildError::Malformed {
+            what: "an instance whose argument count is not its fn's generic count",
+        });
     }
-    walk::build(body, checked, sig, subst, adts, walk::Kind::Body, alloc)
+    let air = lower_checked_to_air(body, checked, sig, subst, adts, alloc)?;
+    build_function_air(air, body, subst, adts, alloc)
+}
+
+fn build_function_air<A: Allocator + Copy>(
+    air: LoweredAir<A>,
+    body: &BodyView<'_>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<Built<A>, BuildError> {
+    let erased = blaze_own::Erased::new(alloc);
+    let scratch = erased.handle();
+    let air = blaze_own::LinearGuard::new(air, |air| blaze_own::DropWith::drop_with(air, scratch));
+    let verified = air.body.verify().map_err(BuildError::AirBody)?;
+    if let Some(row) = verified.view().statements.iter().find(|row| {
+        matches!(
+            row.kind,
+            blaze_air::tys::StmtKind::Suspend { kind: blaze_air::tys::SuspendKind::Do { .. }, .. },
+        )
+    }) {
+        let expr = body
+            .exprs
+            .iter()
+            .enumerate()
+            .find_map(|(index, expr)| {
+                let range = body.expr_ranges.get(index).copied().unwrap_or_default();
+                (matches!(expr, blaze_typeck::Expr::Do(_))
+                    && range.start == row.span.lo
+                    && range.end == row.span.hi)
+                    .then_some(ExprId(index as u32))
+            })
+            .ok_or(BuildError::Malformed {
+                what: "a .do suspension without its source expression",
+            })?;
+        return Err(BuildError::Unsupported {
+            expr,
+            what: "a .do suspension outside the machine ABI",
+        });
+    }
+    let air = blaze_own::LinearGuard::dismiss(air);
+    build_lowered_air(air, subst, adts, alloc)
+}
+
+fn build_lowered_air<A: Allocator + Copy>(
+    air: LoweredAir<A>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<Built<A>, BuildError> {
+    let erased = blaze_own::Erased::new(alloc);
+    let scratch = erased.handle();
+    let air = blaze_own::LinearGuard::new(air, |air| blaze_own::DropWith::drop_with(air, scratch));
+    let lowered = build_air_stage_b(&air, subst, adts, None, scratch, alloc)?;
+    let (func, _) = lowered.lir.into_parts();
+    Ok(air_stage_b::build_from_stage_b(func, lowered.refs, lowered.statics, lowered.vtables, alloc))
 }
 
 /// Builds the 1× compiled witness-parameterized generic body (`WITNESS_BODY_ITEM`) for `body`,
@@ -1500,19 +1699,27 @@ pub fn build_witness_body<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
     if !checked.diags.is_empty() {
-        return Err(BuildError::Diagnostics { count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX) });
+        return Err(BuildError::Diagnostics {
+            count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
+        });
     }
     let generics = sig
         .parent_count
         .checked_add(sig.own_count)
         .ok_or(BuildError::Malformed { what: "a generic count past u32" })?;
     if subst.args.len() != generics as usize {
-        return Err(BuildError::Malformed { what: "a witness body whose argument count is not its fn's generic count" });
+        return Err(BuildError::Malformed {
+            what: "a witness body whose argument count is not its fn's generic count",
+        });
     }
     if bounds.is_empty() || bounds.len() > vtable::MAX_WITNESS_BOUNDS {
-        return Err(BuildError::Malformed { what: "a witness body whose bound count is out of range" });
+        return Err(BuildError::Malformed {
+            what: "a witness body whose bound count is out of range",
+        });
     }
-    walk::build_witness_body(body, checked, sig, bounds, subst, adts, alloc)
+    let air = lower_checked_to_air(body, checked, sig, subst, adts, alloc)?;
+    let air = air_machine::add_witness_params(air, bounds, subst, adts, alloc)?;
+    build_lowered_air(air, subst, adts, alloc)
 }
 
 /// Builds the cold witness trampoline for concrete generic `(owner, concrete_args)` that loads
@@ -1532,16 +1739,20 @@ pub fn build_witness_trampoline<A: Allocator + Copy>(
         .checked_add(sig.own_count)
         .ok_or(BuildError::Malformed { what: "a generic count past u32" })?;
     if subst.args.len() != generics as usize {
-        return Err(BuildError::Malformed { what: "a witness trampoline whose argument count is not its fn's generic count" });
+        return Err(BuildError::Malformed {
+            what: "a witness trampoline whose argument count is not its fn's generic count",
+        });
     }
     if tables.is_empty() || tables.len() > vtable::MAX_WITNESS_BOUNDS {
-        return Err(BuildError::Malformed { what: "a witness trampoline whose table count is out of range" });
+        return Err(BuildError::Malformed {
+            what: "a witness trampoline whose table count is out of range",
+        });
     }
-    walk::build_witness_trampoline(owner, sig, witness_target, tables, subst, adts, alloc)
+    shims::build_witness_trampoline(owner, sig, witness_target, tables, subst, adts, alloc)
 }
 
 /// Builds standalone monomorphic helper `region_index` outlined from generic `body`
-/// (Phase 1A: `walk/mono_outline.rs`, named by [`MONO_OUTLINE_ITEM`]).
+/// (named by [`MONO_OUTLINE_ITEM`]).
 ///
 /// Built with **zero generic arguments** (`subst.args` must be empty): every monomorphization of
 /// `body.owner` shares this exact single compiled helper.
@@ -1555,12 +1766,17 @@ pub fn build_mono_outline<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
     if !checked.diags.is_empty() {
-        return Err(BuildError::Diagnostics { count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX) });
+        return Err(BuildError::Diagnostics {
+            count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
+        });
     }
     if !subst.args.is_empty() {
-        return Err(BuildError::Malformed { what: "a monomorphic outlined helper built with non-empty generic arguments" });
+        return Err(BuildError::Malformed {
+            what: "a monomorphic outlined helper built with non-empty generic arguments",
+        });
     }
-    walk::build(body, checked, sig, subst, adts, walk::Kind::MonoOutline(region_index), alloc)
+    let air = mono_outline::lower_region(body, checked, sig, region_index, subst, adts, alloc)?;
+    build_function_air(air, body, subst, adts, alloc)
 }
 
 /// Builds the instance of trait method `which` at the `ordinal`-th closure written in `body`
@@ -1580,15 +1796,45 @@ pub fn build_closure<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
     if !checked.diags.is_empty() {
-        return Err(BuildError::Diagnostics { count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX) });
+        return Err(BuildError::Diagnostics {
+            count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
+        });
     }
-    let closure = walk::closures_in(body).find(|c| c.0 == ordinal).map(|c| c.1).ok_or(BuildError::Malformed { what: "a closure ordinal past its owner body's closures" })?;
-    let Some(Expr::Closure { params, body: root, .. }) = body.exprs.get(closure.ix()).copied() else {
-        return Err(BuildError::Malformed { what: "a closure body asked of an expression that is not a closure" });
-    };
-    let params = body.pat_lists.get(params.range()).ok_or(BuildError::Malformed { what: "a closure's parameters past `pat_lists`" })?;
-    let view = BodyView { params, root, ..*body };
-    walk::build(&view, checked, sig, subst, adts, walk::Kind::Closure(closure, which), alloc)
+    let closure = closure::closures_in(body).find(|c| c.0 == ordinal).map(|c| c.1).ok_or(
+        BuildError::Malformed { what: "a closure ordinal past its owner body's closures" },
+    )?;
+    let facts = adts
+        .facts()
+        .closure(body.owner, ordinal)
+        .ok_or(BuildError::ClosureOwnerUnchecked { owner: body.owner, ordinal })?;
+    if which < facts.kind {
+        return Err(BuildError::Unsupported {
+            expr: closure,
+            what: "a closure called through a stronger trait than it implements",
+        });
+    }
+    if which > facts.kind {
+        let full = |_| BuildError::Malformed { what: "the closure instance type table is full" };
+        let args = subst.ground.intern_list(subst.args).map_err(full)?;
+        let ty = subst
+            .ground
+            .intern(blaze_typeck::PNode::Closure { owner: body.owner, ordinal, args })
+            .map_err(|_| BuildError::Malformed {
+                what: "the closure instance type table is full",
+            })?;
+        return shims::build_closure_shim(ty, which, subst, adts, alloc);
+    }
+    let generics = sig
+        .parent_count
+        .checked_add(sig.own_count)
+        .ok_or(BuildError::Malformed { what: "a closure owner generic count past u32" })?;
+    if subst.args.len() != generics as usize {
+        return Err(BuildError::Malformed {
+            what: "a closure instance with the wrong owner argument count",
+        });
+    }
+    let air = lower_closure_to_air(body, checked, closure, which, subst, adts, alloc)?;
+    build_lowered_air(air, subst, adts, alloc)
 }
 
 /// Builds the instance of trait method `which` (`Fn::call`, `FnMut::call_mut` or
@@ -1611,7 +1857,7 @@ pub fn build_fn_shim<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
-    walk::build_fn_shim(callee, tuple, which, sig, subst, adts, alloc)
+    shims::build_fn_shim(callee, tuple, which, sig, subst, adts, alloc)
 }
 
 /// Builds the `ReifyShim` of `#[track_caller]` fn `callee` (whose signature is `sig`, at the
@@ -1626,7 +1872,7 @@ pub fn build_reify_shim<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
-    walk::build_reify_shim(callee, sig, subst, adts, alloc)
+    shims::build_reify_shim(callee, sig, subst, adts, alloc)
 }
 
 /// Builds the by-value `self` `VTableShim` for `target` (named by [`VTABLE_SHIM_ITEM`]): takes
@@ -1644,7 +1890,7 @@ pub fn build_vtable_shim<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
-    walk::build_vtable_shim(target, sig, subst, adts, alloc)
+    shims::build_vtable_shim(target, sig, subst, adts, alloc)
 }
 
 /// Builds the test report shim for a monomorphic `#[test]` fn returning a `T: Termination` other
@@ -1661,7 +1907,7 @@ pub fn build_test_report_shim<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
-    walk::build_test_report_shim(test, test_sig, report_fn, report_sig, subst, adts, alloc)
+    shims::build_test_report_shim(test, test_sig, report_fn, report_sig, subst, adts, alloc)
 }
 
 /// Builds the CTOR FN `ctor` of variant `variant` (a struct's is 0) of a tuple struct or tuple
@@ -1679,7 +1925,7 @@ pub fn build_ctor_fn<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
-    walk::build_ctor_fn(ctor, variant, sig, subst, adts, alloc)
+    shims::build_ctor_fn(ctor, variant, sig, subst, adts, alloc)
 }
 
 /// Builds the `Clone::clone` the LANGUAGE gives `Self` (`subst.args`, one type: a tuple, a
@@ -1695,7 +1941,7 @@ pub fn build_builtin_clone<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
-    walk::build_builtin_clone(clone, copy, subst, adts, alloc)
+    shims::build_builtin_clone(clone, copy, subst, adts, alloc)
 }
 
 /// Builds the builtin `From::from` shim for structural error unions (`subst.args = [Dst, Src]`),
@@ -1706,7 +1952,7 @@ pub fn build_builtin_from<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
-    walk::build_builtin_from(from, subst, adts, alloc)
+    shims::build_builtin_from(from, subst, adts, alloc)
 }
 
 /// Builds a builtin `FnPtr` trait method shim (`addr`, `as_ptr`, `from_ptr`) for a fn pointer `Self`.
@@ -1717,7 +1963,7 @@ pub fn build_builtin_fn_ptr<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
-    walk::build_builtin_fn_ptr(method, sig, subst, adts, alloc)
+    shims::build_builtin_fn_ptr(method, sig, subst, adts, alloc)
 }
 
 /// What the instance `subst` names of `body` reads of trait shapes, before it is built: its
@@ -1733,9 +1979,11 @@ pub fn object_reads<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Vec<vtable::ObjectRead, A>, BuildError> {
     if !checked.diags.is_empty() {
-        return Err(BuildError::Diagnostics { count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX) });
+        return Err(BuildError::Diagnostics {
+            count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
+        });
     }
-    walk::object_reads(body, checked, subst, adts, alloc)
+    object_reads::read(body, checked, subst, adts, alloc)
 }
 
 /// Builds the instance `subst` names of the `drop_in_place` lang fn as the drop glue of its
@@ -1751,7 +1999,10 @@ pub fn build_drop_glue<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
     if subst.args.len() != 1 || sig.inputs.len() != 1 {
-        return Err(BuildError::Malformed { what: "a `drop_in_place` not of one type parameter and one parameter" });
+        return Err(BuildError::Malformed {
+            what: "a `drop_in_place` not of one type parameter and one parameter",
+        });
     }
-    walk::build(body, checked, sig, subst, adts, walk::Kind::DropGlue, alloc)
+    let _ = (body, checked);
+    shims::build_drop_glue(subst, adts, alloc)
 }

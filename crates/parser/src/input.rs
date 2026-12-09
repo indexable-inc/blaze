@@ -117,7 +117,7 @@ pub enum WordRefused {
 /// What `word` says of its token alone: the word [`word`] makes of its kind, contextual kind
 /// and edition. [`JOINT`] and [`FRAGMENT`] say where a token stands among others, which is its
 /// reader's to say, and are left out. For a reader handed words it did not make (a rendered
-/// expansion's, blaze-file-items' `outline_tokens`): every word this returns is one
+/// expansion's, ZIR's `outline_tokens`): every word this returns is one
 /// [`Tokens::new`] takes.
 #[inline]
 pub const fn token_word(word: u32) -> Result<u32, WordRefused> {

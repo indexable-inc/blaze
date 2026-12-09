@@ -5,7 +5,7 @@
 //!   so `ProjectWorld::bodies` answers the same over both;
 //! - ONE BODY IDENTITY ([`ByChain`]): a body found by (its file, its item chain). The command
 //!   names a body by its file and the chain of its outline entry
-//!   (`blaze_file_items::item_chain`, the chain's one home); the front end names it by a
+//!   (`blaze_zir::item_chain`, the chain's one home); the front end names it by a
 //!   [`BodyRef`]. The index is built once per world ([`index_by_chain`]): each file that holds
 //!   a body is outlined once (over the solved names the solve's own outline is used, nothing
 //!   is outlined again), each body's chain is computed from its outline entry, and the rows
@@ -21,10 +21,10 @@
 //! written `main` is one: a local fn of std::main's launcher).
 //!
 //! The chain function is a parameter of [`index_by_chain`] (rule 78): the world passes
-//! `blaze_file_items::item_chain`; tests/front2_project_records.rs passes a chain without the
+//! `blaze_zir::item_chain`; tests/front2_project_records.rs passes a chain without the
 //! enclosing entries' part and asserts the collision of two members of one name is refused.
 
-use blaze_file_items::Outline;
+use blaze_zir::file_items::Outline;
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
 use blaze_own::{AVec, Alloc, cap::Vec};
@@ -94,7 +94,7 @@ impl<'n> BodySource<'n> for &'n source::Records<'n> {
         let Some(edition) = self.edition_of(0) else { return false };
         // The outline today's item rows' `outline` indexes are in: the same function over the
         // file as it is now (each listed item proved at item grain) and edition.
-        let outline = blaze_file_items::outline(text, edition, alloc);
+        let outline = blaze_zir::file_items::outline(text, edition, alloc);
         each(text, &outline);
         true
     }
@@ -283,7 +283,7 @@ impl core::fmt::Display for ChainError<'_> {
     }
 }
 
-/// How an entry's chain is computed: `blaze_file_items::item_chain`, or a test's planted bug.
+/// How an entry's chain is computed: `blaze_zir::item_chain`, or a test's planted bug.
 pub type ChainOf<'c> = &'c dyn Fn(&Outline<'_>, &Item, &str) -> ContentId;
 
 /// The program's own bodies by (file, chain), sorted: a lookup is one binary search.

@@ -3,7 +3,7 @@
 //! Directly reuses Blaze's own compiler crates with zero duplicated lexing or item parsing:
 //!   - Lexing & token classification: `blaze_lex::tokenize` (exact `rustc_lexer` token kinds).
 //!   - File item / struct field / enum variant / impl / `use` / `mod` graph: ingested directly from
-//!     Blaze's `blaze-file-items` + `blaze-surface` (`outline` + `impl_header`).
+//!     Blaze's ZIR outlines and `blaze-surface` records.
 
 use std::collections::HashMap;
 
@@ -55,7 +55,7 @@ pub struct FileGraph {
     pub submods: Vec<String>,
 }
 
-/// Raw item entry emitted by Blaze's `blaze-file-items` (`explore_graph`).
+/// A compiler item row in a source response's `graph.items` array.
 pub struct CompilerItemRow {
     pub kind: String,
     pub name: String,
@@ -69,7 +69,7 @@ pub struct CompilerItemRow {
 }
 
 impl FileGraph {
-    /// Builds `FileGraph` directly from Blaze's `blaze-file-items` + `blaze-surface` output.
+    /// Builds `FileGraph` from a source response's compiler item, import and module rows.
     pub fn from_compiler(
         file: &str,
         lines: &[String],
@@ -348,7 +348,7 @@ pub fn find_alloc_hint(line: &str) -> Option<&'static str> {
     }
 }
 
-/// Strictly scoped identifier resolution backed directly by Blaze's `FileGraph` (`blaze-file-items`).
+/// Strictly scoped identifier resolution backed directly by Blaze's `FileGraph`.
 pub fn resolve_hit(
     file: &str,
     lines: &[String],

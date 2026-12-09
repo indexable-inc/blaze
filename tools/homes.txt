@@ -33,6 +33,7 @@ ragged rows (CSR)	crates/blaze-own	blaze_own::FrameLists / blaze_own::UnmanagedL
 semver	crates/blaze-semver	blaze_semver::Version
 sha-1	crates/blaze-sha1	blaze_sha1
 sha-256	crates/blaze-sha256	blaze_sha256
+simd byte scanning	crates/blaze-std	bstd::simd
 tar	crates/blaze-tar	blaze_tar
 text formatting (Show, Writes, debug)	crates/blaze-text	blaze_text
 text size and ranges	crates/blaze-text-size	blaze_text_size::TextRange

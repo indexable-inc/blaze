@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use blaze_air::{AirFunc, AirInstruction, AirLayout, AirToSink, SsaSink, StageB, compile};
 use blaze_air::native::{DirectAArch64Sink, NativeEmitError};
+use blaze_air::tys::{AirRecordInput, AirRecordView, encode_air_record, open_air_record};
 use blaze_emit::opt::direct_isel::DirectIselError;
-use blaze_own::{AVec, SharedAlloc, format_in};
-use blaze_zir::{Alloc, DropWith, Heap, ItemKind, LinearGuard, NONE, ZirFile, ZirView};
+use blaze_own::{AVec, Alloc, DropWith, Heap, LinearGuard, SharedAlloc, format_in};
+use blaze_zir::{ItemKind, NONE, ZirFile, ZirView};
 
 pub const RUNG3_CRATES: &[&str] = &["blaze-cli", "blaze-emit", "blaze-export"];
 
@@ -281,22 +282,28 @@ fn verify_file(path: &Path, counts: &mut CrateCounts, mut diagnostic: impl FnMut
         }
         counts.functions += 1;
         let result = compile(&file, item).and_then(|stage_a| {
-            let identity = stage_a.buffer_identity();
-            let stage_b = stage_a.lower()?;
-            assert_eq!(identity, stage_b.buffer_identity());
-            Ok(stage_b)
+            with alloc = alloc {
+                let identity = stage_a.buffer_identity();
+                let stage_b = stage_a.lower()?;
+                assert_eq!(identity, stage_b.buffer_identity());
+                Ok(stage_b)
+            }
         });
         match result {
-            Ok(stage_b) => match verify_air_record(&stage_b) {
-                Ok(emitted) => {
-                    counts.lowered += 1;
-                    counts.native_emitted += usize::from(emitted);
+            Ok(stage_b) => {
+                let stage_b = LinearGuard::new(stage_b, |air: AirFunc<StageB>| air.drop_with(alloc));
+                match verify_air_record(&stage_b) {
+                    Ok(emitted) => {
+                        counts.lowered += 1;
+                        counts.native_emitted += usize::from(emitted);
+                    }
+                    Err(why) => {
+                        diagnostic(format_args!("{}::{}: {why}", path.display(), file.item_name_text(item)));
+                    }
                 }
-                Err(why) => {
-                    diagnostic(format_args!("{}::{}: {why}", path.display(), file.item_name_text(item)));
-                }
-            },
-            Err(_) => {
+            }
+            Err(why) => {
+                why.drop_with(alloc);
                 counts.rejected += 1;
             }
         }
@@ -304,11 +311,27 @@ fn verify_file(path: &Path, counts: &mut CrateCounts, mut diagnostic: impl FnMut
 }
 
 fn verify_air_record(air: &AirFunc<StageB>) -> Result<bool, String> using alloc: Alloc<'_> {
-    let proof = air.verify().map_err(|why| format!("verify AIR: {why}"))?;
-    let bytes = proof.to_record(blaze_format::Own(alloc));
-    let reopened = AirFunc::<StageB>::read_record(&bytes)
-        .map_err(|why| format!("reopen BZAIR01: {why}"))?;
-    let proof = reopened.verify().map_err(|why| format!("verify BZAIR01: {why}"))?;
+    let proof = air.verify().map_err(|why| why.describe(alloc, |why| format!("verify AIR: {why}")))?;
+    let bytes = encode_air_record(AirRecordInput::StageB(proof), blaze_format::Own(alloc));
+    let view = open_air_record(&bytes).map_err(|why| {
+        let message = format!("open BZAIR01: {why}");
+        why.drop_with(alloc);
+        message
+    })?;
+    let AirRecordView::StageB(view) = view else {
+        return Err("BZAIR01 changed the AIR stage".to_owned());
+    };
+    let reopened = LinearGuard::new(
+        view.to_owned().map_err(|why| {
+            let message = format!("reopen BZAIR01: {why}");
+            why.drop_with(alloc);
+            message
+        })?,
+        |air: AirFunc<StageB>| air.drop_with(alloc),
+    );
+    let proof = reopened
+        .verify()
+        .map_err(|why| why.describe(alloc, |why| format!("verify BZAIR01: {why}")))?;
     let mut stream = StreamSummary::default();
     AirToSink::emit(&proof, &mut stream).map_err(|why| format!("stream BZAIR01: {why}"))?;
     if stream.instructions as usize != air.ops.len() {

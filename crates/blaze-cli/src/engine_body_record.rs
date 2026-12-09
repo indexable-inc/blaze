@@ -1,34 +1,15 @@
-//! A BODY'S KEPT CODE, as a store record (run.md, section R, piece R4; RV3 job 4; D119).
+//! Persisted AIR and checked-body records.
 //!
-//! The Bodies stage leaves, beside each clean body's facts record (engine_body_facts.rs), its
-//! checked generic body in blaze-body's flat form with the portable type table it indexes: the
-//! bytes blaze-body kept.rs writes (front2 tables/task.rs `keep_checked` makes them). A run
-//! builds a called instance from it (`blaze_body_build::build(kept.verified(), kept.tys(), ..)`)
-//! and lowers nothing again. This file is the one home of the record's key, its put and its
-//! reader (rule 30).
-//!
-//! THE KEY IS THE CODE'S, NOT THE VERDICT'S. [`key_of`] hashes the record's bytes under its own
-//! form, so it covers every input of the value (rule 21: the body's rows, its table, the
-//! lowering's facts as they shaped the rows), and two bodies with one clean verdict (`return 1`,
-//! `return 2`) are two keys. The verdict cell (`VERDICT_CELL`) is unchanged: it is what the
-//! facts record and the row carry; this key is a separate code input beside it.
-//!
-//! READ ONCE, IN PLACE. [`read`] takes the record where the store's mapping holds it
-//! (`Held::place`, as engine_records.rs reads), checks that its bytes are the key's (a record
-//! under another key is refused), and opens it with `blaze_body::kept::open`, whose [`Kept`]
-//! carries the body's `Verified` proof: nothing reads it unchecked or checks it twice (rule 74).
-//! A record put by this command and not committed yet is not in place, and is refused by name
-//! (rule 3: never copied behind the reader's back).
+//! The code pool opens cached dependency Stage A bodies in place from BZAIR01.
+//! The Bodies stage keeps the checked-body records used to prepare native instances.
 
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_body::{Kept, KeptError};
+use blaze_air::tys::{self, AirBodyRecordError, AirRecordView, OpenAirBody};
 use blaze_drive::{Key, Name};
 use bstd::cx::Cx;
 
-use crate::CliError;
-use crate::store::Store;
 
 /// Why engine_body_record.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
@@ -62,127 +43,41 @@ impl fmt::Display for ShownTypedReadError {
 
 impl core::error::Error for ShownTypedReadError {}
 
-/// The form of a kept body's key: raised with `blaze_body::KEPT_VERSION` or the body's
-/// `blaze_body::VERSION`, so a record of another form is never found under a new key.
-const KEPT_FORM: &str = "blaze-cli engine kept body key 1";
+/// Store domain for content-addressed Stage A BZAIR01 records.
+#[cfg(test)]
+const BODY_IR_FORM: &str = "blaze-cli engine body air key 1";
 
-/// The store key of the kept body record `bytes`: their hash under [`KEPT_FORM`], so equal
-/// bytes meet under one key (rule 25) and other bytes never do (rule 21).
-pub(crate) fn key_of(bytes: &[u8]) -> Key {
-    let mut h = blaze_ids::Hasher::new(KEPT_FORM);
-    h.update(&(bytes.len() as u64).to_le_bytes()).update(bytes);
-    Key(h.finish())
-}
-
-/// Why body `body`'s kept record could not be put or read. Each names the body and the key
-/// (rule 19) and says which check refused.
-#[derive(Debug)]
-pub(crate) enum BodyRecordError {
-    /// The store refused the put or the get.
-    Store { body: Name, key: Key, why: CliError },
-    /// No record is at the key the body's facts name: the store lost a record its answer
-    /// names, never a cue to lower the body again (rule 3).
-    Missing { body: Name, key: Key },
-    /// The record is this command's own put, not yet committed, or not aligned for a read in
-    /// place.
-    NotInPlace { body: Name, key: Key, why: blaze_cas::plain::NotInPlace },
-    /// The bytes at `key` are not the bytes `key` names.
-    WrongBytes { body: Name, key: Key, found: Key },
-    /// The bytes are not a kept body (blaze-body kept.rs names which check).
-    Kept { body: Name, key: Key, why: KeptError },
-}
-
-impl fmt::Display for BodyRecordError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            BodyRecordError::Store { body, key, why } => write!(f, "{body:?}: its kept body {key:?} could not be put or read: {why} (rule: engine_body_record.rs)"),
-            BodyRecordError::Missing { body, key } => write!(f, "{body:?}: its kept body {key:?} is not in the store (rule: engine_body_record.rs)"),
-            BodyRecordError::NotInPlace { body, key, why } => write!(f, "{body:?}: its kept body {key:?} is not read in place: {why} (rule: engine_body_record.rs)"),
-            BodyRecordError::WrongBytes { body, key, found } => write!(f, "{body:?}: the record at {key:?} is another body's ({found:?}) (rule 21)"),
-            BodyRecordError::Kept { body, key, why } => write!(f, "{body:?}: the record at {key:?} is not a kept body: {why:?} (rule: blaze-body kept.rs)"),
-        }
-    }
-}
-
-/// Puts body `body`'s kept record `bytes` under [`key_of`] and files the key beside `owner`,
-/// the body's facts record (engine_check.rs, the Bodies put), so a root that keeps the facts
-/// keeps the code (store.rs `index_beside`). Equal bytes already held are left as they are.
-/// The key, for the facts record to name.
-pub(crate) fn put(cx: &Cx, store: &mut dyn Store<'_>, body: Name, owner: Key, bytes: &[u8]) -> Result<Key, BodyRecordError> {
-    let key = key_of(bytes);
-    let cx = cx.span("engine: a body's kept code put");
-    store.put(&cx, key, bytes).map_err(|why| BodyRecordError::Store { body, key, why })?;
-    store.index_beside(&cx, owner, &[key]).map_err(|why| BodyRecordError::Store { body, key, why })?;
-    Ok(key)
-}
-
-/// Body `body`'s kept record at `key`, read in place and opened: its table decoded into
-/// `alloc`, its body verified once ([`Kept::verified`]).
-pub(crate) fn read<'m, A: Allocator + Copy>(cx: &Cx, store: &mut dyn Store<'m>, body: Name, key: Key, alloc: A) -> Result<Kept<'m, A>, BodyRecordError> {
-    let cx = cx.span("engine: a body's kept code read");
-    let held = store.get(&cx, key).map_err(|why| BodyRecordError::Store { body, key, why })?;
-    let Some(held) = held else { return Err(BodyRecordError::Missing { body, key }) };
-    let place = held.place.map_err(|why| BodyRecordError::NotInPlace { body, key, why })?;
-    open(body, key, place.bytes(), alloc)
-}
-
-/// The kept body in `bytes`, found at `key`: refused when the bytes are not `key`'s, then
-/// opened by blaze-body's one reader.
-pub(crate) fn open<'b, A: Allocator + Copy>(body: Name, key: Key, bytes: &'b [u8], alloc: A) -> Result<Kept<'b, A>, BodyRecordError> {
-    let found = key_of(bytes);
-    if found != key {
-        return Err(BodyRecordError::WrongBytes { body, key, found });
-    }
-    blaze_body::kept::open(bytes, alloc).map_err(|why| BodyRecordError::Kept { body, key, why })
-}
-
-// ---- THE UNIFIED `BZIR01` BODY IR RECORD (Pillar #1) -------------------------------------
-
-/// Domain tag for content-addressed `BZIR01` unified body records in CAS.
-const BODY_IR_FORM: &str = "blaze-cli engine unified body ir bzir01 key 1";
-
-/// Deterministic CAS key of a canonical `BZIR01` byte buffer (rule 21 & rule 25).
+/// Content key of the canonical AIR bytes.
+#[cfg(test)]
 pub(crate) fn body_ir_key(bytes: &[u8]) -> blaze_cas::Key {
     let mut h = blaze_ids::Hasher::new(BODY_IR_FORM);
-    h.update(&blaze_body::UNIFIED_MAGIC)
-        .update(&blaze_body::UNIFIED_VERSION.to_le_bytes())
+    h.update(&tys::BZAIR_MAGIC)
+        .update(&tys::BZAIR_VERSION.to_le_bytes())
         .update(&(bytes.len() as u64).to_le_bytes())
         .update(bytes);
     blaze_cas::Key(h.finish())
 }
 
-/// Why a body's `BZIR01` unified IR record could not be put or opened.
 #[derive(Debug)]
 pub(crate) enum BodyIrError {
-    /// The store refused the put or get.
-    Store { body: Name, key: blaze_cas::Key, why: CliError },
-    /// No `BZIR01` record exists at the CAS key named by `BodyFacts::body_ir`.
-    Missing { body: Name, key: blaze_cas::Key },
-    /// The stored record is not readable in place.
-    NotInPlace { body: Name, key: blaze_cas::Key, why: blaze_cas::plain::NotInPlace },
-    /// The bytes at `key` hash to a different CAS key (`found`).
+    #[cfg(test)]
     WrongBytes { body: Name, key: blaze_cas::Key, found: blaze_cas::Key },
-    /// The bytes failed `blaze_body::unified::open` verification.
-    Unified { body: Name, key: blaze_cas::Key, why: blaze_body::UnifiedError },
+    WrongStage { body: Name, key: blaze_cas::Key },
+    Record { body: Name, key: blaze_cas::Key, why: AirBodyRecordError },
 }
 
 impl fmt::Display for BodyIrError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            BodyIrError::Store { body, key, why } => {
-                write!(f, "{body:?}: its BZIR01 body record {key:?} could not be put or read: {why} (engine_body_record.rs)")
-            }
-            BodyIrError::Missing { body, key } => {
-                write!(f, "{body:?}: its BZIR01 body record {key:?} is not in the store (engine_body_record.rs)")
-            }
-            BodyIrError::NotInPlace { body, key, why } => {
-                write!(f, "{body:?}: its BZIR01 body record {key:?} is not readable in place: {why} (engine_body_record.rs)")
-            }
+            #[cfg(test)]
             BodyIrError::WrongBytes { body, key, found } => {
-                write!(f, "{body:?}: the BZIR01 record at {key:?} hashes to {found:?} (rule 21)")
+                write!(f, "{body:?}: the BZAIR01 record at {key:?} hashes to {found:?} (rule 21)")
             }
-            BodyIrError::Unified { body, key, why } => {
-                write!(f, "{body:?}: the BZIR01 record at {key:?} failed verification: {why:?} (blaze-body unified.rs)")
+            BodyIrError::WrongStage { body, key } => {
+                write!(f, "{body:?}: expected Stage A AIR at {key:?}, found Stage B")
+            }
+            BodyIrError::Record { body, key, why } => {
+                write!(f, "{body:?}: the BZAIR01 record at {key:?} failed verification: {why}")
             }
         }
     }
@@ -190,57 +85,50 @@ impl fmt::Display for BodyIrError {
 
 impl core::error::Error for BodyIrError {}
 
-/// Verifies `bytes` as a canonical `BZIR01` record, stores it under [`body_ir_key`], indexes the
-/// key beside `owner` (the body's run facts record) so GC roots preserve it, and returns its CAS
-/// key for [`crate::engine_body_facts::BodyFacts::body_ir`].
-#[allow(dead_code, reason = "wired by Pillar #1 Stage::Bodies single-lowering switch")]
-pub(crate) fn put_body_ir(
-    cx: &Cx,
-    store: &mut dyn Store<'_>,
-    body: Name,
-    owner: Key,
-    bytes: &[u8],
-) -> Result<blaze_cas::Key, BodyIrError> {
-    let cas_key = body_ir_key(bytes);
-    let _verified = blaze_body::unified::open(bytes).map_err(|why| BodyIrError::Unified { body, key: cas_key, why })?;
-    let drive_key = Key(cas_key.0);
-    let cx = cx.span("engine: a body's BZIR01 unified ir put");
-    store.put(&cx, drive_key, bytes).map_err(|why| BodyIrError::Store { body, key: cas_key, why })?;
-    store.index_beside(&cx, owner, &[drive_key]).map_err(|why| BodyIrError::Store { body, key: cas_key, why })?;
-    Ok(cas_key)
-}
-
-/// Zero-copy opens `bytes` as a verified `BZIR01` record after checking that its content key
-/// matches `key` (rule 21 & rule 74).
-#[allow(dead_code, reason = "wired by Pillar #1 UnifiedCatalog readers")]
-pub(crate) fn open_body_ir<'b>(
-    body: Name,
-    key: blaze_cas::Key,
-    bytes: &'b [u8],
-) -> Result<blaze_body::VerifiedUnified<'b>, BodyIrError> {
+/// Open a workspace body's Stage A record after verifying its content key.
+#[cfg(test)]
+pub(crate) fn open_body_ir(body: Name, key: blaze_cas::Key, bytes: &[u8]) -> Result<OpenAirBody<'_>, BodyIrError> {
     let found = body_ir_key(bytes);
     if found != key {
         return Err(BodyIrError::WrongBytes { body, key, found });
     }
-    blaze_body::unified::open(bytes).map_err(|why| BodyIrError::Unified { body, key, why })
+    open_stage_a(body, key, bytes)
 }
 
-/// Reads body `body`'s `BZIR01` record at `key` in place from `store` and opens it zero-copy via
-/// [`open_body_ir`].
-#[allow(dead_code, reason = "wired by Pillar #1 UnifiedCatalog readers")]
-pub(crate) fn read_body_ir<'m>(
-    cx: &Cx,
-    store: &mut dyn Store<'m>,
-    body: Name,
-    key: blaze_cas::Key,
-) -> Result<blaze_body::VerifiedUnified<'m>, BodyIrError> {
-    let cx = cx.span("engine: a body's BZIR01 unified ir read");
-    let held = store.get(&cx, Key(key.0)).map_err(|why| BodyIrError::Store { body, key, why })?;
-    let Some(held) = held else {
-        return Err(BodyIrError::Missing { body, key });
+/// Open a Stage A record at a producer-keyed dependency or toolchain slot.
+pub(crate) fn open_stage_a(body: Name, key: blaze_cas::Key, bytes: &[u8]) -> Result<OpenAirBody<'_>, BodyIrError> {
+    match tys::open_air_record(bytes).map_err(|why| BodyIrError::Record { body, key, why })? {
+        AirRecordView::StageA(opened) => Ok(opened),
+        AirRecordView::StageB(_) => Err(BodyIrError::WrongStage { body, key }),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_air_body(bits: u128, alloc: blaze_own::Alloc<'_>) -> blaze_own::Vec<u8, blaze_own::Alloc<'_>> {
+    use blaze_air::tys::{
+        AirBody, AirBodyBuilder, AirRecordInput, BlockDecl, BlockKind, ConstDecl, ConstId, ConstKind, Local, LocalDecl,
+        LocalKind, Operand, Place, PlaceId, PortableTy, PortableTys, Range, Span, Statement, StmtKind, Value,
     };
-    let place = held.place.map_err(|why| BodyIrError::NotInPlace { body, key, why })?;
-    open_body_ir(body, key, place.bytes())
+    use blaze_own::{DropWith, LinearGuard};
+
+    with alloc = alloc {
+        let mut types = PortableTys::new();
+        let ty = types.push(PortableTy::U8);
+        let mut body = AirBodyBuilder::new(types);
+        body.locals.push(LocalDecl { ty, kind: LocalKind::Return, mutable: false, drop_context: None, region_alloc: false });
+        body.places.push(Place { local: Local(0), parent: None, projection: None, ty });
+        body.consts.push(ConstDecl { ty, kind: ConstKind::Scalar { bits } });
+        let span = Span { lo: 0, hi: 0 };
+        body.statements.push(Statement {
+            kind: StmtKind::Assign { dest: PlaceId(0), value: Value::Use(Operand::Const(ConstId(0))) },
+            span,
+        });
+        body.statements.push(Statement { kind: StmtKind::Return, span });
+        body.blocks.push(BlockDecl { stmts: Range { start: 0, end: 2 }, kind: BlockKind::Normal });
+        let body = LinearGuard::new(body.finish(), |body: AirBody| body.drop_with(alloc));
+        let proof = body.verify().expect("AIR body");
+        tys::encode_air_record(AirRecordInput::StageA(proof), blaze_format::Own(alloc))
+    }
 }
 
 // ---- THE TYPED RECORD: a body's checked columns (D163 part 2, D159 "one body record") ------
@@ -396,7 +284,7 @@ impl WorkerTypedBatch {
     }
 }
 
-/// Namespace for a persisted dependency/toolchain artifact (`Typed`, `BZIR01`, `BLZLIR02`, opt):
+/// Namespace for a persisted dependency/toolchain artifact (`Typed`, `BZAIR01`, `BLZLIR02`, opt):
 /// `Namespace::PUBLIC` when `class == CodeClass::Toolchain && crate::store::TRUSTED_BUILDER`,
 /// `Namespace::LOCAL` otherwise.
 #[inline]
@@ -836,38 +724,11 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for SnapshotTyped<'_
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
-
-    use blaze_body::{BlockKind, Body, BodyBuilder, ConstDecl, ConstKind, LocalDecl, LocalKind, Operand, Span, StmtKind, Value};
     use blaze_drive::Name;
-    use blaze_typeck::{Mutbl, PNode, PTy, PTys, UintTy};
-
-    use super::{BodyRecordError, key_of, open};
-
-    const TABLE: [PNode; 2] = [PNode::Bool, PNode::Uint(UintTy::U8)];
-    const NO_LISTS: [PTy; 0] = [];
-
-    /// `fn f() -> u8 { bits }`, built against [`TABLE`].
-    fn returns(bits: u128) -> Body<Global> {
-        let mut b = BodyBuilder::new_with_types_in(PTys::flat(&TABLE, &NO_LISTS), Global);
-        let u8_ = b.intern_ty(PNode::Uint(UintTy::U8)).expect("the table's u8");
-        let ret = b.new_local(LocalDecl { ty: u8_, kind: LocalKind::Return, mutbl: Mutbl::Not });
-        let entry = b.new_block(BlockKind::Normal);
-        b.start(entry);
-        let c = b.new_const(ConstDecl { kind: ConstKind::Scalar { bits }, ty: u8_ });
-        let dest = b.local_place(ret);
-        b.assign(dest, Value::Use(Operand::Const(c)), Span::default());
-        b.terminate(StmtKind::Return, Span::default());
-        b.finish().expect("a whole body")
-    }
 
     /// A body task's name, as an error names it.
     fn a_body() -> Name {
         Name::new(blaze_drive::Kind::BodyCheck, blaze_ids::ContentId::of("engine_body_record test", b"f"))
-    }
-
-    fn kept(bits: u128) -> blaze_own::Vec<u8, Global> {
-        blaze_body::kept::encode(&returns(bits), PTys::flat(&TABLE, &NO_LISTS), Global).expect("kept")
     }
 
     /// The typed record's key covers every byte of the record (rule 21): two records of one
@@ -885,34 +746,7 @@ mod tests {
         assert_ne!(super::typed_key(one), super::typed_key(&moved), "two records one byte apart share a key");
         assert_ne!(super::typed_key(one), super::typed_key(&longer), "two records one byte longer share a key");
         assert_eq!(super::typed_key(one), super::typed_key(&one.to_vec()), "control: equal bytes, one key");
-        assert_ne!(super::typed_key(one), super::key_of(one), "a typed record and a kept body record of equal bytes share a key: their forms are one");
-    }
-
-    /// The record read back at its key is the body put: the same table, the same rows, and the
-    /// same bytes when written again (rule 26).
-    #[test]
-    fn a_kept_body_reads_back_equal() {
-        let bytes = kept(1);
-        let key = key_of(&bytes);
-        let body = a_body();
-        let back = open(body, key, &bytes, Global).expect("opens");
-        let again = blaze_body::kept::encode_ref(&back, Global).expect("re-kept");
-        assert!(again[..] == bytes[..]);
-        assert_eq!(back.table(), blaze_body::TableId::of(PTys::flat(&TABLE, &NO_LISTS)));
-    }
-
-    /// Planted control (RV3 job 4): two bodies with one clean verdict, `return 1` and
-    /// `return 2`, have two keys; the record of one is refused at the other's key.
-    #[test]
-    fn one_verdict_two_bodies_two_keys() {
-        let (one, two) = (kept(1), kept(2));
-        assert_ne!(key_of(&one), key_of(&two));
-        assert_eq!(key_of(&one), key_of(&kept(1)), "control: one body, one key (rule 25)");
-        match open(a_body(), key_of(&one), &two, Global) {
-            Err(BodyRecordError::WrongBytes { found, .. }) => assert_eq!(found, key_of(&two)),
-            Err(e) => panic!("refused for another reason: {e}"),
-            Ok(_) => panic!("one body's record was read as another's"),
-        }
+        assert_ne!(super::typed_key(one).0, super::body_ir_key(one).0, "typed and AIR records have distinct key domains");
     }
 
     /// Selective `BZR1` compression for `TypedBody` records: small payloads stay raw with the
@@ -1231,45 +1065,19 @@ mod tests {
     }
 
     #[test]
-    fn bzir01_body_ir_key_and_open_round_trip_and_wrong_key_refusal() {
+    fn air_body_key_and_open_round_trip_and_wrong_key_refusal() {
         let alloc = blaze_own::testing::heap().alloc();
-        let b1 = returns(1);
-        let b2 = returns(2);
-        let tys = PTys::flat(&TABLE, &NO_LISTS);
-        let encode_one = |body: &Body<Global>| {
-            let input = blaze_body::UnifiedInput {
-                owner: blaze_typeck::ItemKey(0x42),
-                flags: blaze_body::unified_flags::DROP_ELABORATED,
-                tys,
-                record_schemas: &[],
-                record_names: &[],
-                root_body: body.view(),
-                sub_bodies: &[],
-                refs: &[],
-                ref_strings: &[],
-                closures: &[],
-                coroutines: &[],
-                sub_consts: &[],
-                local_items: &[],
-                opaques: &[],
-                fmt_templates: &[],
-                fmt_data: &[],
-                item_sites: &[],
-                poly_usage: &[],
-                inline_for_tpl: &[],
-            };
-            blaze_body::unified::encode(&input, alloc).expect("encode BZIR01")
-        };
-        let raw1 = encode_one(&b1);
-        let raw2 = encode_one(&b2);
+        let raw1 = super::test_air_body(1, alloc);
+        let raw2 = super::test_air_body(2, alloc);
         let k1 = super::body_ir_key(raw1.as_slice());
         let k2 = super::body_ir_key(raw2.as_slice());
         assert_ne!(k1, k2);
         let opened = super::open_body_ir(a_body(), k1, raw1.as_slice()).expect("open_body_ir");
-        assert_eq!(opened.owner(), blaze_typeck::ItemKey(0x42));
-        match bstd::test::expect_err(super::open_body_ir(a_body(), k1, raw2.as_slice())) {
-            super::BodyIrError::WrongBytes { found, .. } => assert_eq!(found, k2),
-            other => panic!("expected WrongBytes, got {other:?}"),
+        assert!(matches!(opened.consts().next().expect("constant").kind, blaze_air::tys::ConstKind::Scalar { bits: 1 }));
+        match super::open_body_ir(a_body(), k1, raw2.as_slice()) {
+            Err(super::BodyIrError::WrongBytes { found, .. }) => assert_eq!(found, k2),
+            Err(error) => panic!("expected wrong bytes, got {error}"),
+            Ok(opened) => panic!("accepted the wrong AIR record with {} constants", opened.consts().len()),
         }
     }
 

@@ -1,5 +1,5 @@
 //! The value of `f(&mut x).await` for an `async fn f` holds only what `f`'s WRITTEN return
-//! type names, never the borrow the future captured (blaze-flow-lower await_call.rs
+//! type names, never the borrow the future captured (blaze-borrow await_call.rs
 //! `awaited_shadow`, coroutine.rs `await_done`).
 //!
 //! The rules. The Reference, "Async functions": `async fn f<'a, P>(s: &'a mut S<P>) -> W<P>`

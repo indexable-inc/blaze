@@ -125,22 +125,37 @@ pub(crate) fn load_workspace_graph(
         alloc,
     );
 
+    let mut manifest_paths: OwnVec<OwnString<Alloc<'static>>, Alloc<'static>> =
+        OwnVec::with_capacity_in(member_dirs.len(), alloc);
     for dir_name in member_dirs.as_slice() {
         let mut manifest_path = OwnString::with_capacity_in(dir_name.len() + 11, alloc);
         manifest_path.push_str(dir_name.as_str());
         manifest_path.push_str("/Cargo.toml");
-        if let Some(toml) = read_utf8_bounded(
-            cx,
-            root,
-            manifest_path.as_str(),
-            MAX_MANIFEST_BYTES,
-            read_buf,
-            alloc,
-            Ignore::ManifestScanIo,
-        ) {
-            let _ = graph.add_cargo_toml(dir_name.as_str(), toml.as_str(), alloc);
-        }
+        manifest_paths.push(manifest_path);
     }
+    let mut path_refs: OwnVec<&str, Alloc<'static>> =
+        OwnVec::with_capacity_in(manifest_paths.len(), alloc);
+    for path in manifest_paths.as_slice() {
+        path_refs.push(path.as_str());
+    }
+
+    let mut loader = crate::source_io::WorkspaceSourceLoader::open(cx, root);
+    let mut total_manifest_bytes = 0usize;
+    let max_total = MAX_MANIFEST_BYTES.saturating_mul(MAX_WORKSPACE_MEMBERS);
+    loader.read_batch_utf8_lenient(
+        cx,
+        path_refs.as_slice(),
+        MAX_MANIFEST_BYTES,
+        max_total,
+        &mut total_manifest_bytes,
+        read_buf,
+        Ignore::ManifestScanIo,
+        |idx, toml| {
+            if let Some(dir_name) = member_dirs.as_slice().get(idx) {
+                let _ = graph.add_cargo_toml(dir_name.as_str(), toml, alloc);
+            }
+        },
+    );
 
     Ok(graph)
 }
@@ -207,9 +222,11 @@ pub(crate) fn expand_member_dirs(
         } else if !clean.contains('*')
             && !clean.contains('?')
             && !clean.contains('[')
+            && Path::new(clean).is_ok()
             && !dirs.as_slice().iter().any(|d| d.as_str() == clean)
         {
-            // Explicit member entries override workspace `exclude` (matching Cargo semantics).
+            // Explicit member entries override workspace `exclude` (matching Cargo semantics),
+            // while still enforcing relative workspace containment via `Path::new`.
             dirs.push(OwnString::from_str_in(clean, alloc));
         }
     }

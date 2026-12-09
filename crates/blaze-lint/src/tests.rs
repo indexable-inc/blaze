@@ -3,12 +3,11 @@
 
 use core::fmt::{Arguments, Write};
 
-use blaze_file_items::outline;
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
 use blaze_own::{Alloc, DropWith, FixedString, FixedVec, LinearGuard};
 use blaze_own::cap::{BTreeSet, String, Vec};
 use blaze_sim::{Broke, Config, Tape};
-use blaze_surface::Edition;
+use blaze_zir::{Edition, ZirFile, detect_blaze_extensions, lower_file};
 
 use bstd::automaton::{TokenDfa, TokenDfaDims, TokenPattern, compile_token_dfa, token_dfa_dims};
 use crate::rules::tests::{Rows, message};
@@ -20,7 +19,7 @@ use crate::pgo::{
 use crate::sequences::{DFA_STATES, LIVE, OTHER, PATTERNS, SEQ_DFA};
 use crate::{
     ALLOWED_STATICS, CrateMarks, FileMarks, FixError, Findings, Levels, LevelSet, Level, OwnHeads, RootMarks, Rule, RuleSet, Scope, Span, Step, Template, TestBits, Unit, Units, Variants, apply,
-    apply_all, is_hermetic_path, lint, lint_in, show_message, statics_of_path,
+    apply_all, is_hermetic_path, lint, show_message, statics_of_path,
 };
 
 const FILE: Scope = Scope::file(TestBits::NONE, false, false);
@@ -630,15 +629,15 @@ fn variant_count_reads_the_file_and_keys_the_unit() {
     let alloc = blaze_own::testing::heap().alloc();
     let rules = RuleSet::only(&[Rule::VariantCount]);
     let find = |text: &str| {
-        let lines = outline(text, Edition::E2024, alloc);
-        let units = match Units::plan(lines.items(), text.len(), alloc) {
+        let zir = parsed_zir(text, alloc);
+        let units = match Units::plan_zir(zir.view(), alloc) {
             Ok(units) => units,
             Err(error) => panic!("{error:?}"),
         };
         let mut out = Findings::new_in(alloc);
         let mut scratch = Vec::new();
         let mut by_unit = Rows::new();
-        let linted = units.lint_all(&rules, text, FILE, alloc, &mut out, &mut scratch, |done| by_unit.push(done.findings.len()));
+        let linted = units.lint_all_zir(&rules, zir.view(), FILE, alloc, &mut out, &mut scratch, |done| by_unit.push(done.findings.len()));
         with alloc = alloc { scratch.free(); }
         assert!(linted.is_ok(), "{linted:?}");
         let variants = match Variants::gather(text, alloc) {
@@ -1522,43 +1521,50 @@ fn whole(text: &str, scope: Scope) -> Vec<Abs> using alloc: Alloc<'_> {
     }
 }
 
+pub(super) fn parsed_zir<'a>(text: &str, alloc: Alloc<'a>) -> LinearGuard<ZirFile, impl FnOnce(ZirFile) + 'a> {
+    let zir = with alloc = alloc {
+        lower_file(text.as_bytes(), Edition::Edition2024, detect_blaze_extensions(text))
+    }.expect("lower ZIR fixture");
+    LinearGuard::new(zir, move |zir| zir.drop_with(alloc))
+}
+
+#[test]
+fn zir_tokens_match_text_lint_around_item_holes() {
+    let text = "#![no_std]\nmod μ {\n    /// A documented item.\n    fn f() {\n        todo /* trivia */ !();\n    }\n    // alloc: after the child\n}\n";
+    let alloc = blaze_own::testing::heap().alloc();
+    let zir = parsed_zir(text, alloc);
+    let view = zir.view();
+    let units = Units::plan_zir(view, alloc).expect("plan ZIR fixture");
+    let rules = RuleSet::only(&[Rule::Allocs, Rule::LeftUndone]);
+    let mut scratch = Vec::new();
+    let mut expected = Findings::new_in(alloc);
+    let mut actual = Findings::new_in(alloc);
+    let text_run = units.lint_all(&rules, text, FILE, alloc, &mut expected, &mut scratch, |_| {});
+    let zir_run = units.lint_all_zir(&rules, view, FILE, alloc, &mut actual, &mut scratch, |_| {});
+    with alloc = alloc { scratch.free(); }
+    text_run.expect("lint fixture from source");
+    zir_run.expect("lint fixture from ZIR tokens");
+    assert!(expected.list.iter().any(|finding| finding.template == Template::UndoneTodo));
+    assert!(expected.list.iter().any(|finding| finding.template == Template::AllocComment));
+    assert_eq!(&*actual.list, &*expected.list);
+}
+
 /// The file linted item by item, as a driver does: the root with its items as holes, then each
 /// item in its parent's scope for it, its own children as holes. Ranges made absolute.
 fn split(text: &str, scope: Scope) -> Vec<Abs> using alloc: Alloc<'_> {
-    let lines = outline(text, Edition::E2024, alloc);
-    let items = lines.items();
-    let mut scopes = Vec::from_elem(None, items.len());
+    let zir = parsed_zir(text, alloc);
+    let units = Units::plan_zir(zir.view(), alloc).expect("plan ZIR fixture");
+    let mut scopes = Vec::new();
+    let mut runs = Vec::with_capacity(units.list.len());
     let mut got = Vec::new();
-    let mut holes = Vec::new();
     let mut out = Findings::new_in(alloc);
-    // The file's one fact, gathered once, as a driver does.
-    let variants = match Variants::gather(text, alloc) {
-        Ok(variants) => variants,
-        Err(error) => panic!("the file's variants were refused: {error:?}"),
-    };
-    // `None`: the root; then every entry in pre-order, its parent before it.
-    for at in core::iter::once(None).chain((0..items.len()).map(Some)) {
-        let (base, end, unit_scope, parent) = match at {
-            None => (0u32, text.len() as u32, scope, None),
-            Some(at) => match scopes[at] {
-                Some(s) => (items[at].range.start, items[at].range.end, s, Some(blaze_surface::ItemIndex(at as u32))),
-                None => panic!("entry {at} was not reached from its parent"),
-            },
-        };
-        holes.clear();
-        holes.extend_from_iter(lines.children(parent).map(|(_, it)| Span::new(it.range.start - base, it.range.end - base)));
-        let unit = Unit { text: &text[base as usize..end as usize], holes: &holes, scope: unit_scope };
-        out.clear();
-        let linted = match lint_in(&RuleSet::ALL, &unit, &variants, base, alloc, &mut out) {
-            Ok(linted) => linted,
-            Err(error) => panic!("lint refused unit {at:?}: {error:?}"),
-        };
-        for ((child, _), child_scope) in lines.children(parent).zip(linted.children.iter()) {
-            scopes[child.at()] = Some(*child_scope);
-        }
-        got.extend_from_iter(out.list.iter().map(|f| (f.template, base + f.range.start, base + f.range.end)));
+    units.lint_all_zir(&RuleSet::ALL, zir.view(), scope, alloc, &mut out, &mut scopes, |done| {
+        runs.push((units.list[done.unit].base, done.findings));
+    }).expect("lint ZIR fixture");
+    for (base, run) in runs.iter() {
+        got.extend_from_iter(out.list[run.range()].iter().map(|f| (f.template, base + f.range.start, base + f.range.end)));
     }
-    holes.free();
+    runs.free();
     scopes.free();
     got
 }
@@ -1922,8 +1928,8 @@ enum OwnPlant {
 /// `real_range`; and every place of each unit outside its children through `own_place` and
 /// `real_place` and back to itself.
 fn split_own(text: &str, scope: Scope, plant: OwnPlant) -> Result<Vec<Abs>, Broke> using alloc: Alloc<'_> {
-    let lines = outline(text, Edition::E2024, alloc);
-    let units = Units::plan(lines.items(), text.len(), alloc).map_err(|e| blaze_sim::broke!(harness: format_args!("the units were refused: {e:?}")))?;
+    let zir = parsed_zir(text, alloc);
+    let units = Units::plan_zir(zir.view(), alloc).map_err(|e| blaze_sim::broke!(harness: format_args!("the units were refused: {e:?}")))?;
     let variants = Variants::gather(text, alloc).map_err(|e| blaze_sim::broke!(harness: format_args!("the file's variants were refused: {e:?}")))?;
     let mut scopes = LinearGuard::new(Vec::from_elem(scope, units.list.len()), move |scopes| scopes.drop_with(alloc));
     let mut got = LinearGuard::new(Vec::new(), move |rows: Vec<Abs>| rows.drop_with(alloc));
@@ -2004,23 +2010,29 @@ fn control_own_range_unshifted() {
     blaze_sim::control(Config::cases(300), OwnPlant::None, OwnPlant::Unshifted, "own texts differ from their file", run_own_case);
 }
 
-/// `Units::plan` gives each unit the holes and children the outline's own `children` walk gives.
+/// The balanced-parenthesis walk agrees with the independent item-parent column.
 #[test]
-fn units_plan_matches_outline_children() {
+fn units_plan_matches_zir_item_parents() {
     blaze_sim::check(Config::cases(200), |tape| {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
         let text = LinearGuard::new(gen_file(tape), move |text| text.drop_with(alloc));
-        let made = outline(&text, Edition::E2024, alloc);
-        let units = crate::Units::plan(made.items(), text.len(), alloc).map_err(|e| blaze_sim::broke!(oracle: format_args!("{e:?}")))?;
+        let zir = parsed_zir(&text, alloc);
+        let view = zir.view();
+        let units = Units::plan_zir(view, alloc).map_err(|e| blaze_sim::broke!(oracle: format_args!("{e:?}")))?;
         for unit in 0..units.list.len() {
-            let parent = unit.checked_sub(1).map(|at| blaze_surface::ItemIndex(at as u32));
+            let parent = unit.checked_sub(1).map_or(blaze_zir::NONE, |at| at as u32);
             let base = units.list[unit].base;
-            let want = Rows::from_iter(made.children(parent)
-                .map(|(index, child)| (Span::new(child.range.start - base, child.range.end - base), index.at() as u32 + 1)));
+            let want = Rows::from_iter(view.item_parent.iter().enumerate()
+                .filter(|&(_, &p)| p == parent)
+                .map(|(index, _)| {
+                    let start = view.item_file_starts[index];
+                    let end = view.token_ranges[view.item_tokens[index].end as usize - 1].end;
+                    (Span::new(start - base, end - base), index as u32 + 1)
+                }));
             let got = Rows::from_iter(units.holes_of(unit).iter().copied().zip(units.children_of(unit).iter().copied()));
             if &*got != &*want {
-                return Err(blaze_sim::broke!(oracle: format_args!("unit {unit}: planned {got:?}, the outline says {want:?}\n{}", text.as_str())));
+                return Err(blaze_sim::broke!(oracle: format_args!("unit {unit}: planned {got:?}, the ZIR parent column says {want:?}\n{}", text.as_str())));
             }
         }
         Ok(())

@@ -29,7 +29,7 @@
 use core::alloc::Allocator;
 use core::cell::Cell;
 
-use blaze_flow::Origin;
+use blaze_air::borrow::Origin;
 use blaze_own::Vec;
 use blaze_typeck::region_facts::Outlives;
 use blaze_typeck::regions::Region;
@@ -1578,7 +1578,6 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
     /// invariantly, walking alias-free header arguments before alias-containing ones so impl
     /// parameters appearing after a projection (e.g. `impl<'a, T: AsContextMut> From<&'a mut T>
     /// for StoreContextMut<'a, T::Data>`) are bound before the projection normalizes.
-    #[allow(clippy::too_many_arguments)]
     fn walk_header_kids(
         &mut self,
         header: Side<'c>,
@@ -1622,7 +1621,6 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
     /// `DynMetadata<Dyn>` is covariant in `Dyn` (`PhantomData<Dyn>`), so relating the
     /// projection against `DynMetadata<D>` under variance `v` relates `subject` against `D`
     /// under `v` (subtype/supertype order preserved by `alias_is_sub`).
-    #[allow(clippy::too_many_arguments)]
     fn pointee_dyn_metadata(
         &mut self,
         alias: Side<'c>,
@@ -1795,7 +1793,6 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn bind_rpitit_impl(
         &mut self,
         s: Side<'c>,
@@ -2178,7 +2175,6 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
     /// trait bound `seed_self: seed_tr` for subject `cur`. Returns `Ok(true)` if an outlives bound
     /// immediately proves `cur: region` (`'static` or `== region`), and records other bounds into
     /// `unique_rhs`.
-    #[allow(clippy::too_many_arguments)]
     fn elaborate_outlives_from_trait(
         &mut self,
         seed_tr: ItemKey,
@@ -3975,7 +3971,6 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
 
     /// Match a subject-first `ExTrait(ct, [c_self, c_args..])` clause against `subject: trait_ref`
     /// (`has_subject`: whether `trait_ref` includes `subject` as child 0).
-    #[allow(clippy::too_many_arguments)]
     /// Whether a clause's `Self` argument (`kid 0`) matches `subject` erased, allowing a
     /// top-level forwarding alias on `clause` (e.g. `<RpcNodeCoreFor<N> as RpcNodeCore>::Evm`
     /// normalized via caller's `where RpcNodeCoreFor<N>: RpcNodeCore<Evm = N::Evm>`) to match
@@ -4141,7 +4136,6 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
     /// Match a subject-first `ExProj { trait_, name, [c_self, c_args..], term }` clause against
     /// `want` (an `Alias` or `ExProj` with `want_arg_count` arguments `[Self, A..]`) using its
     /// already-normalized `subject` for argument `0`, returning the clause's `term` side on match.
-    #[allow(clippy::too_many_arguments)]
     fn match_proj_clause(
         &mut self,
         clause: Side<'c>,
@@ -4256,7 +4250,6 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         Ok(Some((tenv, views)))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn elaborate_for_trait(
         &mut self,
         seed_tr: ItemKey,
@@ -4340,7 +4333,6 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         Ok(false)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn elaborate_for_proj(
         &mut self,
         seed_tr: ItemKey,
@@ -4643,7 +4635,6 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
     }
 
     /// Try to normalize `want` from the opaque clauses of `op_key` (bound against `op_side`).
-    #[allow(clippy::too_many_arguments)]
     fn try_normalize_from_opaque_clauses(
         &mut self,
         op_key: ItemKey,
@@ -4908,7 +4899,6 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         Ok(false)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn try_prove_from_alias_clauses(
         &mut self,
         at_lts: u32,
@@ -5225,7 +5215,6 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         Ok(None)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn try_normalize_from_alias_clauses(
         &mut self,
         at_lts: u32,
@@ -5301,12 +5290,12 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
 }
 
 /// Two nodes of one head: one variant and the same non-type payload. Children are walked.
-/// The ONE home of the rule (rule 30): the flow's own signature laying (blaze-flow-lower
+/// The ONE home of the rule (rule 30): the flow's own signature laying (borrow lowering
 /// grain.rs `lay_slots`) walks a declared type beside the body's by it too.
 ///
 /// A body type (a closure, an async block's future, another body's coroutine) is one head per
 /// expression: the same closure of the same owner, the same future expression. Its slots are
-/// all its own (no children: blaze-flow-lower grain.rs `BodyTypes`), related invariantly by
+/// all its own (no children: borrow lowering grain.rs `BodyTypes`), related invariantly by
 /// [`crate::types::rule_variance`] (rustc's `relate_args_invariantly` for closures and
 /// coroutines).
 pub fn head_eq(a: PNode, b: PNode) -> bool {
@@ -5384,7 +5373,6 @@ fn walker<'w, 'c, 'k: 'c, A: Allocator + Copy>(
 
 /// Runs a full call relation (arguments, output, clauses, and well-formedness) using one shared
 /// [`Walk`] and reusable `envs` / `impl_seen` buffers.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_call<'c, 'k: 'c, A: Allocator + Copy>(
     cx: &mut Cx<'k, '_>,
     item: ItemKey,

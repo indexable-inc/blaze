@@ -21,7 +21,7 @@ use crate::work::{self, Record};
 /// The cell of a record read whole.
 pub(crate) const WHOLE: Cell = Cell([0; 16]);
 
-/// An outline's second cell: its file's surface (blaze-file-items `Outline::surface`, the
+/// An outline's second cell: its file's surface (blaze-zir `Outline::surface`, the
 /// outline record's `Surface` part), what name resolution reads of the file. Comments and
 /// ordinary body statements leave this cell unchanged.
 pub(crate) const SURFACE: Cell = Cell([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -386,14 +386,14 @@ mod item_text_tests {
         let file = crate::signature::SignatureFile::new(b"src/order/mod.rs");
         let cells = |body: &str, padding: &str| {
             let text = format!("{padding}struct A; impl A {{ const fn r#width() -> usize {{ {body} }} }} impl From<A> for u8 {{ fn from(_: A) -> u8 {{ 0 }} }}");
-            let outline = blaze_file_items::outline(&text, Edition::E2021, heap.alloc());
+            let outline = blaze_zir::file_items::outline(&text, Edition::E2021, heap.alloc());
             let bytes = outline.to_file_items(&text, ContentId::of("test file", text.as_bytes()), heap.alloc()).expect("outline serializes");
             let view = FileItemsView::read(&bytes).expect("outline opens");
             let mut defines = SVec::new_in(heap.shared());
             item_cells(file, view, &mut defines, heap.shared());
             let mut width = None;
             for (i, item) in outline.items().iter().enumerate() {
-                let chain = blaze_file_items::item_chain(&outline, item, &text);
+                let chain = blaze_zir::item_chain(&outline, item, &text);
                 assert_eq!(crate::signature::stored_chain(view, ItemIndex(i as u32)), chain, "stored and live item identity at {i}");
                 if item.name.is_some_and(|name| item.text(&text, name) == "r#width") {
                     let entry = file.entry_from_chain(chain);

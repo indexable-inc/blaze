@@ -1,8 +1,7 @@
 //! What the head lowering must lay as a head's regions (D148; docs/plan/design/flow.md,
 //! section L): the rules the flow lowering's tests used to state of the TEXT reader
 //! (`read_signature`, `FnLife`, `ContainerLife`, `AdtLife`), restated of the one producer, the
-//! region record each head files (`store.regions`). The flow lowering's fixtures
-//! (blaze-flow-lower sig_alias_tests.rs, sig_assoc_tests.rs, trait_ties_tests.rs, ...) lay
+//! region record each head files (`store.regions`). Earlier lowering fixtures laid
 //! these same columns by hand; this file is what makes them true of the real producer. Needs
 //! the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_head_records.rs
 //! does.
@@ -287,7 +286,7 @@ fn main() {}
     println!("front2_region_rules: each_head_numbers_its_lifetimes_by_the_rules: 7 heads as the rules say");
 }
 
-/// Was blaze-flow-lower sig_alias_tests.rs (`an_alias_to_a_static_type_is_static`,
+/// Earlier alias fixtures covered these rules (`an_alias_to_a_static_type_is_static`,
 /// `every_alias_form_reads_its_expansion`, `the_grant_shape_reads_static`). The Reference,
 /// "Type aliases": "A type alias defines a new name for an existing type": its slots are the
 /// expansion's, the alias's arguments substituted. `type L = Hold<'static>`: `keep(h: L)` is
@@ -347,8 +346,7 @@ fn main() {}
     println!("front2_region_rules: an_alias_is_laid_as_its_expansion: 7 heads as the rules say");
 }
 
-/// Was blaze-flow-lower sig_alias_tests.rs `the_references_elision_examples`, the Reference's
-/// own list ("Lifetime elision", "Lifetime elision in functions"): `fn print(s: &str)` is
+/// The Reference's own list ("Lifetime elision", "Lifetime elision in functions"): `fn print(s: &str)` is
 /// `[Param(0)]`; `fn substr(s: &str, until: usize) -> &str` `[Param(0), Param(0)]`; `fn
 /// new(buf: &mut [u8]) -> Hold<'_>` and `fn new2(buf: &mut [u8]) -> Hold` (the elided path
 /// argument) both `[Param(0), Param(0)]`; `fn frob(s: &str, t: &str) -> &str` is refused, "an
@@ -552,7 +550,7 @@ fn main() {}
     println!("front2_region_rules: a_one_name_alias_argument_is_laid_as_its_expansion: 4 heads as the rules say");
 }
 
-/// Was blaze-flow-lower sig_assoc_tests.rs (the builder and `Self::Item` reads, and
+/// Earlier associated-type fixtures covered the builder and `Self::Item` reads (including
 /// `a_head_naming_two_lifetimes_of_one_adt_is_read`). The Reference, "Associated items": a
 /// projection on a concrete type is its impl's binding. `impl<'a> IntoFuture for Builder<'a> {
 /// type IntoFuture = Pending<'a>; fn into_future(self) -> Self::IntoFuture }` is `[Param(0),
@@ -593,7 +591,7 @@ fn main() {}
 }
 
 /// An impl's `type X = U;` value is laid in the IMPL's numbering (D148, `RegionFacts::
-/// impl_assoc`, what blaze-flow-lower impl_call.rs reads for a call answered by the impl): the
+/// impl_assoc`, which borrow lowering reads for a call answered by the impl): the
 /// Reference, "Generic parameters": the impl's lifetimes in declaration order are `Param(0..)`.
 /// `impl<'a> Tr for Wrap<'a> { type Out = &'a S; }` gives `Out = [Param(0)]`; `impl Tk for Keep
 /// { type Kept = &'static S; }` gives `Kept = ['static]`; `impl<'a, 'b> Tw<'a> for Two<'a, 'b> {

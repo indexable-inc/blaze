@@ -34,10 +34,13 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
+#[cfg(test)]
+extern crate std;
+
 pub mod call;
 pub mod inst;
+pub mod lower;
 pub mod relate;
-pub mod sink;
 pub mod types;
 
 #[cfg(test)]
@@ -50,39 +53,13 @@ pub use inst::{
     instantiate_into, split_fn_col, split_fn_col_into,
 };
 pub use relate::{ClosureSig, Constraints, Cx, Kind, Owner, clauses, head_eq, relate, relate_sides, well_formed};
-pub use sink::FlowConstraints;
 pub use types::{Columns, Kids, Pos, RegionTypes, Slot, SlotCount, SlotRange, Unknown, Variances, Why};
 
-use blaze_flow::Origin;
+use blaze_air::borrow::Origin;
 use blaze_typeck::regions::Region;
 use blaze_typeck::{ItemKey, Name, PTy};
 
-/// A variance (the Reference, "Subtyping and Variance"): how a relation between two values of
-/// one type relates each of their region slots. Its one home once the switch deletes
-/// blaze-flow-lower variance.rs's copy (rule 30).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Variance {
-    /// Covariant: `F<Sub>` is a subtype of `F<Super>`.
-    Co,
-    /// Contravariant: `F<Super>` is a subtype of `F<Sub>`.
-    Contra,
-    /// Invariant: no subtyping, both ways.
-    In,
-}
-
-impl Variance {
-    /// The variance of a slot whose parent is at `self` and which is at `inner` within its
-    /// parent: the product (covariant then `v` is `v`; contravariant twice is covariant;
-    /// anything then invariant is invariant).
-    pub const fn then(self, inner: Variance) -> Variance {
-        match (self, inner) {
-            (Variance::In, _) | (_, Variance::In) => Variance::In,
-            (Variance::Co, v) => v,
-            (Variance::Contra, Variance::Co) => Variance::Contra,
-            (Variance::Contra, Variance::Contra) => Variance::Co,
-        }
-    }
-}
+pub use blaze_typeck::borrow_air::Variance;
 
 /// One region of an instantiated signature, before it is emitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

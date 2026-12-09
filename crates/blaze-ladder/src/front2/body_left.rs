@@ -2,7 +2,7 @@
 //! recorded a member's read outside its package and gave no finding). A body's host is not
 //! told which call runs a macro (blaze-expand's `ExpandCx`), so the finding is made after the
 //! body is lowered, from what the expander kept: each call's range, its path as written, its
-//! shape, and the span of the body's read list its expansion joined (blaze-lower
+//! shape, and the span of the body's read list its expansion joined (blaze-zir
 //! `call_reads`). Each call is filed through [`BodySources::file_left_reads`], whose one
 //! implementation ([`super::body_host::Sourced`]) is blaze-scope's one filing,
 //! `blaze_scope::left_reads::file_left_reads`, the item host's own (rule 30): a body call and
@@ -18,7 +18,7 @@ use core::cell::LazyCell;
 
 use blaze_expand::Reads;
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::call_reads::CallReads;
+use blaze_zir::body::call_reads::CallReads;
 use blaze_own::{AString, Alloc};
 use blaze_scope::left_reads::CallAt;
 use blaze_scope::resolve::At;

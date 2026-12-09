@@ -22,7 +22,7 @@
 //! walked to: it stays refused where made ("an `impl Trait` type outside a fn's parameters and
 //! return type"). Two passes over the segments, no allocation.
 
-use blaze_lower::{View, form as lf};
+use blaze_zir::body::{ZirBodyView, form as lf};
 
 use super::types::Why;
 
@@ -31,7 +31,7 @@ use super::types::Why;
 /// lifetime and a const argument are passed over (each is lowered by `Builder::bound`). An
 /// associated const binding (`Tr<N = 3>`) and a qualified path as a bound's trait are refused
 /// by name. `false` when the bound is no path: the caller walks it as a type, as before.
-pub(super) fn bound_path_kids(v: &View<'_>, ty: lf::TypeId, out: &mut impl Extend<lf::TypeId>) -> Result<bool, Why> {
+pub(super) fn bound_path_kids(v: &ZirBodyView<'_>, ty: lf::TypeId, out: &mut impl Extend<lf::TypeId>) -> Result<bool, Why> {
     let lf::TypeRef::Path(p) = v.ty(ty)? else { return Ok(false) };
     let r = v.site(v.type_range(ty)?)?;
     let segments = v.segments(v.path(p)?)?;

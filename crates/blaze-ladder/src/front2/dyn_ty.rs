@@ -8,8 +8,8 @@ use std::format;
 use std::vec::Vec;
 
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::View;
-use blaze_lower::form as lf;
+use blaze_zir::body::ZirBodyView;
+use blaze_zir::body::form as lf;
 use blaze_own::Alloc;
 use blaze_surface::Range;
 use blaze_typeck::dyn_compat::{FnFacts, MemberShape, Receiver, Unread};
@@ -33,9 +33,9 @@ pub fn member<'n, S: NamesSource<'n>>(
     marks: Option<blaze_scope::crate_roots::TextMarks<'_>>,
     alloc: Alloc<'_>,
     detail: Member,
-    v: &View<'_>,
+    v: &ZirBodyView<'_>,
 ) -> Result<MemberShape, Why> {
-    use blaze_lower::head;
+    use blaze_zir::body::head;
     match detail {
         Member::Const => return Ok(MemberShape::Const),
         Member::Type => return Ok(MemberShape::Type { generic: !v.rows(v.list(head::GENERICS))?.is_empty() }),
@@ -66,7 +66,7 @@ pub fn member<'n, S: NamesSource<'n>>(
         receiver,
         own_non_lifetime_params: 0,
         where_self_sized: false,
-        is_async: v.head[head::FLAGS] & blaze_lower::machine::sig::ASYNC != 0,
+        is_async: v.head[head::FLAGS] & blaze_zir::body::machine::sig::ASYNC != 0,
         opaque_return: false,
         self_outside_receiver: false,
     };
@@ -179,7 +179,7 @@ pub enum Member {
 
 /// One `dyn` bound: its trait path and last segment (`None` for a lifetime, which the checker
 /// erases: typeck.md "Trait objects" (f)).
-pub(super) fn dyn_bound(v: &View<'_>, b: lf::Bound, r: Range) -> Result<Option<(PathIdx, lf::Segment)>, Why> {
+pub(super) fn dyn_bound(v: &ZirBodyView<'_>, b: lf::Bound, r: Range) -> Result<Option<(PathIdx, lf::Segment)>, Why> {
     let lf::Bound::Trait { ty, binder, mods } = b else {
         return match b {
             lf::Bound::Lifetime(_) => Ok(None),
@@ -205,7 +205,7 @@ pub(super) fn dyn_bound(v: &View<'_>, b: lf::Bound, r: Range) -> Result<Option<(
 
 /// The written types of a `dyn` bound's last segment, in the order [`Builder::dyn_ty`] reads
 /// them: `Fn(A, B) -> C` its inputs then `C`; else each type argument and each `Name = T`'s `T`.
-pub(super) fn dyn_arg_types_into(v: &View<'_>, s: &lf::Segment, r: Range, out: &mut impl FnMut(lf::TypeId)) -> Result<(), Why> {
+pub(super) fn dyn_arg_types_into(v: &ZirBodyView<'_>, s: &lf::Segment, r: Range, out: &mut impl FnMut(lf::TypeId)) -> Result<(), Why> {
     if s.return_notation {
         return Err(Why::Unsupported("return type notation (`Tr(..)`)", r));
     }
@@ -243,7 +243,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// principal's `ExTrait(A, args after Self)`, an `ExProj` per binding (its owner found
     /// through the supertraits), an `ExAuto` per auto trait (an auto trait by its own head), the
     /// lifetime dropped; `Fn(A, B) -> C` is `Fn<(A, B)>` with `Output = C` (`()` when no `->`).
-    pub(super) fn dyn_ty(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, bounds: lf::List, kids: &[PTy], r: Range) -> Result<PTy, Why> {
+    pub(super) fn dyn_ty(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, bounds: lf::List, kids: &[PTy], r: Range) -> Result<PTy, Why> {
         // `Self` of the trait object while its arguments are made: no parameter has this index,
         // so a default naming `Self` is seen (E0393) instead of read as some type.
         let erased = intern(tys, PNode::Param(u32::MAX))?;
@@ -281,7 +281,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     pub(super) fn bare_dyn_ty(
         &self,
         tys: &mut PortableTys<'_>,
-        v: &View<'_>,
+        v: &ZirBodyView<'_>,
         p: PathIdx,
         segs: &[lf::Segment],
         found_key: LibKey,
@@ -299,7 +299,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     pub(super) fn bare_dyn_ty_with_extra(
         &self,
         tys: &mut PortableTys<'_>,
-        v: &View<'_>,
+        v: &ZirBodyView<'_>,
         p: PathIdx,
         segs: &[lf::Segment],
         found_key: LibKey,
@@ -577,7 +577,7 @@ fn after_self(tys: &mut PortableTys<'_>, args: List, erased: PTy, r: Range) -> R
 }
 
 /// `t` is the path `Self` alone.
-pub(super) fn is_self(v: &View<'_>, t: lf::TypeId) -> Result<bool, Why> {
+pub(super) fn is_self(v: &ZirBodyView<'_>, t: lf::TypeId) -> Result<bool, Why> {
     let lf::TypeRef::Path(p) = v.ty(t)? else { return Ok(false) };
     let segs = v.segments(v.path(p)?)?;
     Ok(segs.len() == 1 && lf::Segment::decode(segs[0])?.kind == lf::SegKind::SelfTy)

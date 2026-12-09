@@ -25,9 +25,9 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_lir::builder::{Param, Variadic};
+use blaze_lir::builder::{Param, Sink, Variadic};
 use blaze_lir::func::Conv;
-use blaze_lir::{Builder, Full, Op, Ty, Value};
+use blaze_lir::{Builder, Op, Ty, Value};
 
 use crate::BuildError;
 
@@ -199,7 +199,7 @@ impl Target {
 /// `target_intrinsic`. `imm` must be an `i32` made by `iconst`: every backend encodes the
 /// immediate in the instruction, so any other value is refused by name here, before a
 /// backend sees it.
-pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, t: Target, imm: Value) -> Result<(), BuildError> {
+pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, t: Target, imm: Value) -> Result<(), BuildError> {
     // A float function is its LIR operation, built by the walk (walk/target_intr.rs), never a
     // `target_intrinsic` of `fn(i32)`.
     match t {
@@ -231,7 +231,8 @@ pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, t: Target, imm: Val
     if b.ty(imm) != Ty::I32 {
         return Err(BuildError::Target { target: t, expr: None, why: "an immediate that is not an `i32`" });
     }
-    if b.func().view().op(imm.index()) != Op::Iconst {
+    let view = b.func();
+    if imm.index() >= view.len() || view.op(imm.index()) != Op::Iconst {
         return Err(BuildError::Target { target: t, expr: None, why: "an immediate that is not a constant" });
     }
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[]);
@@ -242,7 +243,7 @@ pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, t: Target, imm: Val
 
 /// Builds `llvm.x86.sse2.pause`: declared once per function as `fn()` in `Conv::C`, then a
 /// `target_intrinsic` with no operands and no result.
-pub fn build_pause<A: Allocator + Clone>(b: &mut Builder<A, Full>) {
+pub fn build_pause<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>) {
     let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
     let id = b.intrinsic(Target::X86Pause.link_name(), sig);
     b.target_intrinsic(id, &[]);
@@ -250,7 +251,7 @@ pub fn build_pause<A: Allocator + Clone>(b: &mut Builder<A, Full>) {
 
 /// Builds `llvm.x86.xgetbv`: declared once per function as `fn(i32) -> i64` in `Conv::C`, then a
 /// `target_intrinsic` returning the 64-bit `XCR[xcr]` value.
-pub fn build_xgetbv<A: Allocator + Clone>(b: &mut Builder<A, Full>, xcr: Value) -> Result<Value, BuildError> {
+pub fn build_xgetbv<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, xcr: Value) -> Result<Value, BuildError> {
     if b.ty(xcr) != Ty::I32 {
         return Err(BuildError::Target { target: Target::X86Xgetbv, expr: None, why: "an `xgetbv` register index that is not an `i32`" });
     }
@@ -261,7 +262,7 @@ pub fn build_xgetbv<A: Allocator + Clone>(b: &mut Builder<A, Full>, xcr: Value) 
 
 /// Builds `llvm.x86.ssse3.pshuf.b.128` (`vty = <16 x i8>`) or `llvm.x86.avx2.pshuf.b`
 /// (`vty = <32 x i8>`) as a native `Op::TargetIntrinsic` lowered directly to `(v)pshufb`.
-pub fn build_x86_pshufb<A: Allocator + Clone>(b: &mut Builder<A, Full>, t: Target, vty: Ty, tbl: Value, mask: Value) -> Value {
+pub fn build_x86_pshufb<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, t: Target, vty: Ty, tbl: Value, mask: Value) -> Value {
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(vty), Param::of(vty)], &[Param::of(vty)]);
     let id = b.intrinsic(t.link_name(), sig);
     b.target_intrinsic(id, &[tbl, mask])

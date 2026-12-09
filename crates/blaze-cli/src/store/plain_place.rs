@@ -11,10 +11,9 @@
 //! another segment), a put (which may add a chunk) or a commit leaves them as they are.
 //!
 //! WRITES. A put is copied once into the arena; nothing touches the disk on the command's path,
-//! unless the arena passes [`COMMIT_BYTES`] (then one commit, between tasks). After the answer is
-//! printed, [`after_answer`] commits what is left as one segment a namespace and one
-//! flip, seals the exit tail and runs a bounded compaction. A crash before the commit loses this
-//! command's records (made again by the next), never part of one: the flip is the commit.
+//! unless a checkpoint is due or the arena passes [`COMMIT_BYTES`]. While roots are staged,
+//! these flushes publish only payload segments under the command's lease. [`after_answer`]
+//! commits the remaining payloads and all staged roots in one manifest flip.
 //!
 //! Generic over the driver (rule 78): the simulation in the tests, bstd's lent driver in the
 //! command (one driver a process: drive.md).
@@ -25,7 +24,7 @@ use core::alloc::Allocator;
 
 use blaze_cas::Key as CasKey;
 use blaze_own::Alloc;
-use blaze_cas::plain::{Driven, Lent, LentCounts, LentError, Liveness, Par, PlaceName, PlainConfig, Probes, ROOT_LIFE_NS, Serial, Settings, Snapshot, SnapshotError, Visibility};
+use blaze_cas::plain::{Committed, Driven, Lent, LentCounts, LentError, Liveness, Par, PlaceName, PlainConfig, Probes, ROOT_LIFE_NS, Serial, Settings, Snapshot, SnapshotError, Visibility};
 use blaze_core::{Driver, FileName};
 use blaze_drive::Key;
 use blaze_keyed::kind::{Namespace, ReservedTag, Tag};
@@ -106,12 +105,8 @@ const STORE_TAGS: u64 = 1 << 50;
 /// while incremental edits (a few KB to a few MB) still commit once after the answer.
 pub(crate) const COMMIT_BYTES: u64 = 32 << 20;
 
-/// Uncommitted byte ceiling for a single answer-save batch ([`PlainPlace::put_local_batch_with_crc_par`]).
-/// Commits use zero-copy streamed layout (`set_stream_commits(true)`), so holding up to 128 MiB
-/// lets a full cold answer (~94 MiB of BEP6 pages + headers) land in ONE shared arena and commit
-/// atomically once in `after_answer` instead of fragmenting into 3 redundant mid-loop flushes and
-/// manifest flips, while still bounding arena memory on multi-hundred-MiB monorepos (Rule 18).
-pub(crate) const ANSWER_BATCH_COMMIT_BYTES: u64 = 128 << 20;
+/// Answer-save batches share the same arena watermark as individual puts.
+pub(crate) const ANSWER_BATCH_COMMIT_BYTES: u64 = COMMIT_BYTES;
 
 /// Minimum uncommitted arena size before a stage boundary (`flush_puts_if_large`) flushes eagerly
 /// so large cold-stage arenas (`Names`/`Heads`) free before the next stage allocates while tiny
@@ -142,8 +137,8 @@ pub(crate) const CHECKPOINT_AGE_NS: u64 = 30_000_000_000;
 
 /// The checkpoint rule, alone (`checkpoint_tests` below): `uncommitted` bytes put
 /// and not committed, the oldest seen `waited_ns` ago at a phase boundary.
-pub(crate) fn checkpoint_due(uncommitted: u64, waited_ns: u64) -> bool {
-    uncommitted > COMMIT_BYTES || (uncommitted > 0 && waited_ns >= CHECKPOINT_AGE_NS)
+fn checkpoint_due(uncommitted: u64, waited_ns: u64, watermark: u64) -> bool {
+    uncommitted > watermark || (uncommitted > 0 && waited_ns >= CHECKPOINT_AGE_NS)
 }
 
 /// The stage-boundary flush rule (`checkpoint_tests` below): flush early at a stage boundary
@@ -336,6 +331,9 @@ pub(crate) enum PlacePlant {
     None,
     /// A pin does nothing: compaction past the cap lets a running program's records go.
     ForgetsPin,
+    #[cfg(test)]
+    /// An intermediate flush publishes the staged half of the answer.
+    FlushPublishesPendingRoots,
 }
 
 /// What the store did this command, for `--stats` and the profile.
@@ -360,6 +358,7 @@ pub struct PlainPlace<'m, D: Driver> {
     plant: PlacePlant,
     commits: u32,
     segments_written: u32,
+    watermark: u64,
     /// `Visibility::InArena`: the wall time (the store's driver's clock) of the first phase
     /// boundary that saw uncommitted puts, from which [`CHECKPOINT_AGE_NS`] runs; cleared by
     /// each commit.
@@ -374,16 +373,16 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
     pub fn checkpoint(&mut self) -> Result<bool, PlaceError> {
         let uncommitted = self.lent.uncommitted_bytes();
         if self.lent.visibility() == Visibility::AfterCommit {
-            self.commit()?;
+            self.flush_intermediate_par(&Serial)?;
             return Ok(true);
         }
-        if uncommitted == 0 || self.lent.has_pending_roots() {
+        if uncommitted == 0 {
             return Ok(false);
         }
         let now = self.lent.wall_ns();
         let since = *self.aging_since.get_or_insert(now);
-        if checkpoint_due(uncommitted, now.saturating_sub(since)) {
-            self.commit()?;
+        if checkpoint_due(uncommitted, now.saturating_sub(since), self.watermark) {
+            self.flush_intermediate_par(&Serial)?;
             return Ok(true);
         }
         Ok(false)
@@ -394,7 +393,7 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
     }
 
     pub(crate) fn planted(lent: &'m Lent<D, StoreAlloc>, public_writer: bool, plant: PlacePlant) -> PlainPlace<'m, D> {
-        PlainPlace { lent, public_writer, plant, commits: 0, segments_written: 0, aging_since: None }
+        PlainPlace { lent, public_writer, plant, commits: 0, segments_written: 0, watermark: COMMIT_BYTES, aging_since: None }
     }
 
     /// Whether this machine is a trusted builder that may write [`Namespace::PUBLIC`].
@@ -454,13 +453,13 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
         let uncommitted = self.lent.uncommitted_bytes();
         if self.lent.visibility() == Visibility::AfterCommit {
             if uncommitted > 0 {
-                self.commit()?;
+                self.flush_intermediate_par(&Serial)?;
                 return Ok(true);
             }
             return Ok(false);
         }
         if stage_flush_due(uncommitted) {
-            self.commit()?;
+            self.flush_intermediate_par(&Serial)?;
             return Ok(true);
         }
         self.checkpoint()
@@ -500,10 +499,21 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
     /// Parallel twin of [`PlainPlace::put_parts`]: commits past [`COMMIT_BYTES`] through `par`,
     /// never splitting a root-staging transaction once root edits are pending.
     pub fn put_parts_par<P: Par>(&mut self, key: Key, all_names_public: bool, parts: &[&[u8]], par: &P) -> Result<(), PlaceError> {
-        if self.lent.uncommitted_bytes() > COMMIT_BYTES && !self.lent.has_pending_roots() {
-            self.commit_par(par)?;
+        self.stage_drive_parts(key, all_names_public, parts, par, false)
+    }
+
+    pub(crate) fn stage_drive_parts<P: Par>(&mut self, key: Key, all_names_public: bool, parts: &[&[u8]], par: &P, refresh: bool) -> Result<(), PlaceError> {
+        if self.lent.uncommitted_bytes() > self.watermark {
+            self.flush_intermediate_par(par)?;
         }
-        self.lent.put_parts(&CasKey(key.0), self.namespace(all_names_public), ReservedTag::Drive.tag(), parts)?;
+        let key = CasKey(key.0);
+        let namespace = self.namespace(all_names_public);
+        let tag = ReservedTag::Drive.tag();
+        if refresh {
+            self.lent.refresh_parts(&key, namespace, tag, parts)?;
+        } else {
+            self.lent.put_parts(&key, namespace, tag, parts)?;
+        }
         Ok(())
     }
 
@@ -549,22 +559,39 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
     /// Pre-CRC'd batched local-namespace write path for answer pages and header shards: accepts
     /// worker-computed `(CasKey, Tag, &[u8], crc)` records (skipping serial CRC-32C on the main
     /// thread), skips segment probing on a cold store or probes mapped segments in parallel via
-    /// `par`, and commits only when uncommitted arena bytes cross [`ANSWER_BATCH_COMMIT_BYTES`] so
-    /// one cold answer lands without redundant mid-loop flushes while preserving exact `TwoValues`
-    /// checks (Rule 21) and children-before-parent durable commit ordering (Rule 43).
+    /// `par`. Splits even an oversized input batch at the arena watermark, preserving record
+    /// order, exact `TwoValues` checks, and the original index of a failed put.
     pub(crate) fn put_local_batch_with_crc_par<P: Par>(
         lent: &Lent<D, StoreAlloc>,
         items: &[(CasKey, Tag, &[u8], u32)],
         par: &P,
     ) -> Result<usize, (usize, PlaceError)> {
-        if items.is_empty() {
-            return Ok(0);
+        Self::put_local_batch_with_watermark(lent, items, ANSWER_BATCH_COMMIT_BYTES, par)
+    }
+
+    fn put_local_batch_with_watermark<P: Par>(
+        lent: &Lent<D, StoreAlloc>,
+        items: &[(CasKey, Tag, &[u8], u32)],
+        watermark: u64,
+        par: &P,
+    ) -> Result<usize, (usize, PlaceError)> {
+        let mut start = 0;
+        while start < items.len() {
+            if lent.uncommitted_bytes() > watermark {
+                Self::commit_intermediate(lent, par).map_err(|err| (start, PlaceError::from(err)))?;
+            }
+            // Count input bytes conservatively. Equal puts can consume less arena space.
+            let mut bytes = lent.uncommitted_bytes();
+            let mut end = start;
+            while end < items.len() && bytes <= watermark {
+                bytes = bytes.saturating_add(items[end].2.len() as u64);
+                end += 1;
+            }
+            lent.put_batch_with_crc(Namespace::LOCAL, &items[start..end], par)
+                .map_err(|(idx, err)| (start + idx, PlaceError::from(err)))?;
+            start = end;
         }
-        if lent.uncommitted_bytes() > ANSWER_BATCH_COMMIT_BYTES && !lent.has_pending_roots() {
-            lent.commit_par(par).map_err(|err| (0, PlaceError::from(err)))?;
-        }
-        lent.put_batch_with_crc(Namespace::LOCAL, items, par)
-            .map_err(|(idx, err)| (idx, PlaceError::from(err)))
+        Ok(items.len())
     }
 
     /// A record keyed by its own bytes (an expansion record: `tag` [`ReservedTag::Expansion`]) that many
@@ -579,15 +606,15 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
 
     /// Parallel twin of [`PlainPlace::put_record`]: commits past [`COMMIT_BYTES`] through `par`.
     pub fn put_record_par<P: Par>(&mut self, key: Key, all_names_public: bool, tag: Tag, bytes: &[u8], par: &P) -> Result<blaze_keyed::store::Put, PlaceError> {
+        if self.lent.uncommitted_bytes() > self.watermark {
+            self.flush_intermediate_par(par)?;
+        }
         // Asked by comparison, never by a get: a get of this command's own put keeps its arena
         // chunk, and every record put beside it, out of place after the commit (blaze-cas
         // lent.rs `holds`). An expansion record two units of one wave both put did that to
         // the names records beside it (clap, tempo, 2026-11-17).
         if self.lent.holds(&CasKey(key.0), bytes)? {
             return Ok(blaze_keyed::store::Put::Same);
-        }
-        if self.lent.uncommitted_bytes() > COMMIT_BYTES && !self.lent.has_pending_roots() {
-            self.commit_par(par)?;
         }
         Ok(self.lent.put_parts(&CasKey(key.0), self.namespace(all_names_public), tag, &[bytes])?)
     }
@@ -711,10 +738,32 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
     /// sealing, and Bloom construction through `par`.
     pub fn commit_par<P: Par>(&mut self, par: &P) -> Result<(), PlaceError> {
         let committed = self.lent.commit_par(par)?;
+        self.note_commit(committed);
+        Ok(())
+    }
+
+    fn flush_intermediate_par<P: Par>(&mut self, par: &P) -> Result<(), PlaceError> {
+        #[cfg(test)]
+        if self.plant == PlacePlant::FlushPublishesPendingRoots {
+            return self.commit_par(par);
+        }
+        let committed = Self::commit_intermediate(self.lent, par)?;
+        self.note_commit(committed);
+        Ok(())
+    }
+
+    fn commit_intermediate<P: Par>(lent: &Lent<D, StoreAlloc>, par: &P) -> Result<Committed<StoreAlloc>, LentError> {
+        if lent.has_pending_roots() {
+            lent.flush_payloads_par(par)
+        } else {
+            lent.commit_par(par)
+        }
+    }
+
+    fn note_commit(&mut self, committed: Committed<StoreAlloc>) {
         self.aging_since = None;
         self.commits += 1;
         self.segments_written += u32::try_from(committed.segments.len()).unwrap_or(u32::MAX);
-        Ok(())
     }
 
     /// A `Send + Sync` read-only snapshot of what is committed now, its list in `alloc`
@@ -950,10 +999,10 @@ mod checkpoint_tests {
 
     #[test]
     fn a_checkpoint_is_due_past_the_bytes_or_the_age_and_never_with_nothing_put() {
-        assert!(!checkpoint_due(0, u64::MAX), "nothing put: nothing to commit");
-        assert!(checkpoint_due(COMMIT_BYTES + 1, 0), "past the bytes, at once");
-        assert!(!checkpoint_due(COMMIT_BYTES, CHECKPOINT_AGE_NS - 1), "at the bytes and under the age: not yet");
-        assert!(checkpoint_due(1, CHECKPOINT_AGE_NS), "one byte, waited the age");
+        assert!(!checkpoint_due(0, u64::MAX, COMMIT_BYTES), "nothing put: nothing to commit");
+        assert!(checkpoint_due(COMMIT_BYTES + 1, 0, COMMIT_BYTES), "past the bytes, at once");
+        assert!(!checkpoint_due(COMMIT_BYTES, CHECKPOINT_AGE_NS - 1, COMMIT_BYTES), "at the bytes and under the age: not yet");
+        assert!(checkpoint_due(1, CHECKPOINT_AGE_NS, COMMIT_BYTES), "one byte, waited the age");
         assert!(!stage_flush_due(0), "zero bytes never triggers stage flush");
         assert!(!stage_flush_due(STAGE_FLUSH_BYTES - 1), "below 16 MiB stays in shared arena");
         assert!(stage_flush_due(STAGE_FLUSH_BYTES), "at 16 MiB flushes stage arena");

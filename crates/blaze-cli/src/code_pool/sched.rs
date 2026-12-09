@@ -46,7 +46,7 @@ use crate::test_loop::SuiteId;
 
 use super::procs::{PROCS_HAND_WAIT, PoolClock, ProcsRelayError, ProcsSide, WorkerProcsRelay};
 use super::worker::{
-    CachedLirWork, CompileOutcome, CompileRequest, SuiteDone, SuiteRequest, SuiteSource,
+    CachedLirWork, CompileOutcome, CompileRequest, SuiteDone, SuiteMade, SuiteRequest, SuiteSource,
     TierUpOutcome, TierUpWork, WorkerDone, WorkerSource, run_cached_lir_worker_loop,
     run_suite_worker_loop, run_tier_up_worker_loop, run_walk_worker_loop, shared_fmt,
 };
@@ -824,7 +824,7 @@ impl TieredJitDriver {
         procs: Procs<'n>,
         config: JitConfig,
         tier_arena: &'t Arena,
-        blzlir_cache: Option<&'s super::unified::BlzlirBodyCache>,
+        blzlir_cache: Option<&'s super::body_cache::BlzlirBodyCache>,
         machine: ExportLtoMachine,
         collect_sizes: bool,
         wake_override: Option<Arc<WakePipe, SharedAlloc<'static>>>,
@@ -1127,7 +1127,7 @@ impl CachedLirTierDriver {
         clock: PoolClock<'s>,
         worker_want: usize,
         tier_arena: &'t Arena,
-        blzlir_cache: Option<&'s super::unified::BlzlirBodyCache>,
+        blzlir_cache: Option<&'s super::body_cache::BlzlirBodyCache>,
         machine: ExportLtoMachine,
         wake: Arc<WakePipe, SharedAlloc<'static>>,
         heap: &'static Heap,
@@ -1301,7 +1301,7 @@ pub(crate) struct MultiSuitePool<'s, 'n> {
     procs: Procs<'n>,
     worker_count: usize,
     channels: Arc<MultiSuiteChannels, SharedAlloc<'static>>,
-    relay: RefCell<PoolRelay<'static, SuiteRequest, CodeRefusal>>,
+    relay: RefCell<PoolRelay<'static, SuiteRequest, CodeRefusal, SuiteMade>>,
     entry_suite: RefCell<SMap<'static, EngineCodeKey, SuiteId>>,
     child_key: RefCell<Scratch<'static, Option<EngineCodeKey>>>,
     fault: Cell<Option<RelayError>>,
@@ -1342,7 +1342,7 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
         while let Ok((worker, result)) = self.channels.done.try_recv() {
             drained = true;
             match result {
-                Ok(bytes) => relay.made(now, worker, bytes),
+                Ok(made) => relay.made(now, worker, made),
                 Err(why) => relay.refused(now, worker, why),
             }
             .map_err(MultiSuiteError::Relay)?;
@@ -1416,7 +1416,7 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
     pub(crate) fn answer<R>(
         &self,
         child: Child,
-        with: impl FnOnce(Option<SuiteId>, Reply<'_, CodeRefusal>) -> R,
+        with: impl FnOnce(Option<SuiteId>, Reply<'_, CodeRefusal, SuiteMade>) -> R,
     ) -> Result<Option<R>, MultiSuiteError> {
         if let Some(fault) = self.fault.take() {
             return Err(MultiSuiteError::Relay(fault));
@@ -1716,7 +1716,6 @@ mod tests {
         use blaze_ladder::run::OverflowChecks;
         use blaze_mem::Frame;
         use blaze_run::SlotId;
-        use crate::code_pool::unified::{UnifiedMakeOutcome, UnifiedScratch};
         use crate::code_pool::worker::{WorkerEpochParts, WorkerInitError};
 
         struct StubLoad;
@@ -1763,18 +1762,6 @@ mod tests {
             fn maker_entry(&self) -> Option<ItemKey> { None }
             fn maker_start(&self) -> MakerStart { MakerStart::ByRule }
 
-            fn try_make_unified<'w>(
-                &'w self,
-                _shared_front: &SharedLazyFrontHandle,
-                _records: &'w Records<'w>,
-                _tabled: ItemKey,
-                _name: &[u8],
-                entry: &mut AVec<'_, u8>,
-                _scratch: &mut UnifiedScratch,
-            ) -> UnifiedMakeOutcome {
-                entry.extend_from_slice(b"stub-entry");
-                UnifiedMakeOutcome::Made { captured_lir: None }
-            }
         }
 
         let heap = heap();
@@ -1886,7 +1873,7 @@ mod tests {
             let make_req = |sym: [u8; 32]| CompileRequest {
                 row: 0,
                 symbol: sym,
-                order: Order { tabled: ItemKey(u128::from(sym[0])), kind: RowKind::Instance },
+                order: Order { tabled: ItemKey(u128::from(sym[0])), kind: RowKind::Instance, checked_body_digest: None },
                 proof: (),
                 name: Vec::new_in(shared),
                 enclosers: LocalEnclosers::default(),
@@ -1944,7 +1931,7 @@ mod tests {
             };
             assert_eq!(done_worker, JitWorkerId(highest));
             assert_eq!(outcome.symbol, sym);
-            assert!(outcome.result.is_ok(), "stub compile must succeed");
+            assert!(outcome.result.is_err(), "empty source must refuse the requested item");
 
             effects.clear();
             sched
@@ -1953,7 +1940,7 @@ mod tests {
                         worker: done_worker,
                         run,
                         symbol: RunSymbol(outcome.symbol),
-                        ok: true,
+                        ok: false,
                         now: Nanos(2),
                     },
                     &mut effects,
@@ -1961,10 +1948,12 @@ mod tests {
                 .expect("CompileFinished on highest worker must succeed with 0 CompileWorkerIdle errors");
             assert_eq!(
                 effects.as_slice(),
-                &[
-                    JitEffect::SettleDemand { run, symbol: RunSymbol(sym) },
-                    JitEffect::WakeWaiter { run, symbol: RunSymbol(sym), waiter },
-                ]
+                &[JitEffect::FailDemand {
+                    run,
+                    symbol: RunSymbol(sym),
+                    waiter,
+                    why: blaze_run::jit_sched::DemandFailWhy::CompileFailed,
+                }]
             );
 
             pool.join_and_drain(WALK_END_WAIT, |_| {}, |_| {}).expect("join pool");

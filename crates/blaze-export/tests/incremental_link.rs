@@ -1,22 +1,14 @@
-//! Exercises the public path exporter with sealed AOT records and published files.
+//! Exercises full and incremental image emission with sealed AOT records.
 
-#![cfg(unix)]
-
-use std::fs;
-use std::io;
-use std::os::unix::fs::{FileExt, MetadataExt};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use std::process::Command;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use std::time::{Duration, Instant};
+use core::convert::Infallible;
 
 use blaze_code::record::{Space, Symbol, Target};
-use blaze_export::incremental::{IncrementalSlot, read_slots};
 use blaze_export::{
-    Entry, IncrementalLinkReason, IncrementalLinkStats, Panic, Platform, RecordFunction, RecordsProgramIn, Tier,
-    export_to_path_incremental,
+    DeltaRefusal, Entry, ExportError, ExportLinkTimes, FileStamp, ImageSink,
+    IncrementalLayoutConfig, IncrementalPatchResult, Panic, PatchBatch, PatchCommitState,
+    Platform, RecordFunction, RecordsProgramIn, SequentialExportRunner, SlotEntry, SlotTable,
+    Tier, apply_patch_batch_to_slice, export_records_par_into_sink_with_slots,
+    plan_records_par_incremental_patch,
 };
 use blaze_own::{AVec, Alloc};
 use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, read, seal, seal_x86_64};
@@ -25,34 +17,26 @@ const ARM_NOP: u32 = 0xD503_201F;
 const ARM_TRAP: [u8; 4] = 0xD420_0000u32.to_le_bytes();
 const ARM_RET: u32 = 0xD65F_03C0;
 const ARM_BRANCH: u32 = 0x1400_0000;
+const PLATFORMS: [Platform; 3] = [Platform::MacosArm64, Platform::LinuxArm64, Platform::LinuxX86_64];
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let path = std::env::temp_dir().join(format!(
-                "blaze-incremental-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed),
-            ));
-            match fs::create_dir(&path) {
-                Ok(()) => return Self(path),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => panic!("{}: {error}", path.display()),
-            }
-        }
-    }
-
-    fn output(&self) -> PathBuf {
-        self.0.join("program")
-    }
+#[derive(Default)]
+struct TestSink {
+    image: Vec<u8>,
+    writes: usize,
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+impl ImageSink for TestSink {
+    type Error = Infallible;
+
+    fn write_image<R>(
+        &mut self,
+        len: usize,
+        write: impl FnOnce(&mut [u8]) -> Result<R, ExportError>,
+    ) -> Result<Result<R, ExportError>, Self::Error> {
+        self.writes += 1;
+        self.image.clear();
+        self.image.resize(len, 0);
+        Ok(write(&mut self.image))
     }
 }
 
@@ -60,8 +44,8 @@ fn alloc() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
-/// A tail call keeps the fixture independent of unwind metadata. Set a return value before
-/// the call when requested, allowing the callee to leave an observable result in the register.
+/// Tail calls keep the fixture independent of unwind metadata. The leaf adds one to the
+/// value placed in the return register by its caller.
 fn call(platform: Platform, target: Symbol, value: Option<u8>, nops: usize) -> AVec<'static, u8> {
     let mut record = Emitted::new_in(alloc());
     let (at, kind, addend) = if platform.is_x86_64() {
@@ -73,7 +57,7 @@ fn call(platform: Platform, target: Symbol, value: Option<u8>, nops: usize) -> A
             record.code.extend_from_slice(&u32::from(value).to_le_bytes());
         }
         record.code.push(0xE9); // jmp rel32
-        let at = record.code.len() as u32;
+        let at = u32::try_from(record.code.len()).unwrap();
         record.code.extend_from_slice(&[0; 4]);
         (at, RelocKind::Pc32, -4)
     } else {
@@ -84,7 +68,7 @@ fn call(platform: Platform, target: Symbol, value: Option<u8>, nops: usize) -> A
             let mov = 0x5280_0000 | (u32::from(value) << 5); // mov w0, imm16
             record.code.extend_from_slice(&mov.to_le_bytes());
         }
-        let at = record.code.len() as u32;
+        let at = u32::try_from(record.code.len()).unwrap();
         record.code.extend_from_slice(&ARM_BRANCH.to_le_bytes());
         (at, RelocKind::Branch26, 0)
     };
@@ -113,15 +97,19 @@ fn encode_record(platform: Platform, mut record: Emitted<'static>) -> AVec<'stat
 }
 
 fn link(
-    output: &Path,
     platform: Platform,
-    symbols: &[Symbol],
-    records: &[AVec<'_, u8>],
-) -> IncrementalLinkStats {
-    assert_eq!(symbols.len(), records.len());
+    symbols: [Symbol; 3],
+    incremental: IncrementalLayoutConfig,
+) -> (Vec<u8>, ExportLinkTimes, SlotTable<'static>) {
+    let [main, helper, leaf_symbol] = symbols;
+    let records = [
+        call(platform, helper, None, 0),
+        call(platform, leaf_symbol, Some(20), 0),
+        leaf(platform),
+    ];
     let functions: Vec<_> = symbols
         .iter()
-        .zip(records)
+        .zip(&records)
         .map(|(&symbol, bytes)| RecordFunction {
             symbol,
             record: read(bytes).unwrap(),
@@ -132,7 +120,7 @@ fn link(
         name: "incremental-test",
         functions: &functions,
         data: &[],
-        entry: Entry::CMain { main: symbols[0] },
+        entry: Entry::CMain { main },
         panic: Panic::Abort,
         personality: None,
         tls: None,
@@ -144,21 +132,37 @@ fn link(
         symbol_names: &[],
         producer: None,
     };
-    export_to_path_incremental(&program, &[], platform, output, alloc(), &std::time::Instant::now, std::process::id()).unwrap()
+    let mut sink = TestSink::default();
+    let (exported, times, slots) = export_records_par_into_sink_with_slots(
+        &program, &[], platform, incremental, &mut sink, alloc(), &SequentialExportRunner,
+    ).unwrap().unwrap();
+    assert_eq!(sink.writes, 1);
+    let slots = slots.unwrap();
+    assert_eq!(exported.len, u64::try_from(sink.image.len()).unwrap());
+    assert_eq!(slots.image_len(), exported.len);
+    assert_eq!(slots.platform(), platform);
+    (sink.image, times, slots)
 }
 
-fn slot_of(slots: &[IncrementalSlot], symbol: Symbol) -> &IncrementalSlot {
-    slots.iter().find(|slot| slot.symbol == symbol).unwrap()
+fn slot_of(slots: &SlotTable<'_>, symbol: Symbol) -> SlotEntry {
+    *slots.slots().iter().find(|slot| slot.symbol == symbol).unwrap()
 }
 
-fn slot_bytes<'a>(image: &'a [u8], slot: &IncrementalSlot) -> &'a [u8] {
-    let start = usize::try_from(slot.file_offset).unwrap();
-    let capacity = usize::try_from(slot.capacity).unwrap();
-    &image[start..start + capacity]
+fn range(image: &[u8], at: u64, len: u64) -> &[u8] {
+    let start = usize::try_from(at).unwrap();
+    let end = usize::try_from(at + len).unwrap();
+    &image[start..end]
 }
 
-fn assert_traps(platform: Platform, image: &[u8], slot: &IncrementalSlot) {
-    let padding = &slot_bytes(image, slot)[slot.len as usize..];
+fn read_u64(image: &[u8], at: u64) -> u64 {
+    u64::from_le_bytes(range(image, at, 8).try_into().unwrap())
+}
+
+fn slot_bytes(image: &[u8], slot: SlotEntry) -> &[u8] {
+    range(image, slot.at, slot.slot_cap)
+}
+
+fn assert_traps(platform: Platform, padding: &[u8]) {
     assert!(!padding.is_empty());
     if platform.is_x86_64() {
         assert!(padding.iter().all(|&byte| byte == 0xCC));
@@ -168,317 +172,212 @@ fn assert_traps(platform: Platform, image: &[u8], slot: &IncrementalSlot) {
     }
 }
 
-fn assert_branch(
-    platform: Platform,
-    image: &[u8],
-    caller: &IncrementalSlot,
-    callee: &IncrementalSlot,
-) {
-    // Both encodings place the relocation word at the end of the function.
-    let at = caller.len - 4;
-    let bytes = slot_bytes(image, caller);
-    let word = u32::from_le_bytes(bytes[at as usize..caller.len as usize].try_into().unwrap());
-    let pc = (caller.vaddr + at) as i64;
+fn assert_branch(platform: Platform, image: &[u8], caller: SlotEntry, callee: SlotEntry) {
+    let at = caller.at + caller.code_len - 4;
+    let pc = i64::try_from(at).unwrap();
+    let bytes = range(image, at, 4).try_into().unwrap();
     let target = if platform.is_x86_64() {
-        assert_eq!(bytes[at as usize - 1], 0xE9);
-        pc + 4 + i64::from(word as i32)
+        assert_eq!(range(image, at - 1, 1), &[0xE9]);
+        pc + 4 + i64::from(i32::from_le_bytes(bytes))
     } else {
+        let word = u32::from_le_bytes(bytes);
         assert_eq!(word >> 26, ARM_BRANCH >> 26);
-        let signed_imm26 = ((word << 6) as i32) >> 6;
+        let signed_imm26 = i32::from_le_bytes((word << 6).to_le_bytes()) >> 6;
         pc + 4 * i64::from(signed_imm26)
     };
-    assert_eq!(target as u64, callee.vaddr);
+    assert_eq!(u64::try_from(target).unwrap(), callee.home_at);
 }
 
-fn assert_elf_header(platform: Platform, image: &[u8], slot: &IncrementalSlot) {
-    let read_u16 = |at| u16::from_le_bytes(image[at..at + 2].try_into().unwrap());
-    let read_u32 = |at| u32::from_le_bytes(image[at..at + 4].try_into().unwrap());
-    let read_u64 = |at| u64::from_le_bytes(image[at..at + 8].try_into().unwrap());
-    assert_eq!(&image[..7], b"\x7fELF\x02\x01\x01");
-    assert_eq!(read_u16(16), 3); // ET_DYN (PIE)
-    assert_eq!(read_u16(18), if platform.is_x86_64() { 62 } else { 183 });
-    let entry = read_u64(24);
-    let phoff = read_u64(32) as usize;
-    let phentsize = usize::from(read_u16(54));
-    let phnum = usize::from(read_u16(56));
-    assert_eq!(phentsize, 56);
-    assert!(phoff + phentsize * phnum <= image.len());
-    assert!((0..phnum).any(|index| {
-        let at = phoff + phentsize * index;
-        let offset = read_u64(at + 8);
-        let vaddr = read_u64(at + 16);
-        let file_size = read_u64(at + 32);
-        read_u32(at) == 1 // PT_LOAD
-            && read_u32(at + 4) & 1 == 1 // PF_X
-            && (vaddr..vaddr + file_size).contains(&entry)
-            && slot.file_offset >= offset
-            && slot.file_offset + slot.capacity <= offset + file_size
-            && slot.file_offset - offset == slot.vaddr - vaddr
-    }));
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn assert_exit(path: &Path, expected: i32) {
-    let verification = Command::new("timeout")
-        .args(["10", "codesign", "--verify", "--strict"])
-        .arg(path).output().unwrap();
-    assert!(verification.status.success(), "codesign: {}", String::from_utf8_lossy(&verification.stderr));
-    let mut child = Command::new(path).spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert_eq!(status.code(), Some(expected), "{}: {status}", path.display());
-            return;
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("{} did not exit within 10 seconds", path.display());
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
-fn verify_image(platform: Platform, output: &Path, image: &[u8], slot: &IncrementalSlot, exit: i32) {
-    if platform.is_linux() {
-        assert_elf_header(platform, image, slot);
-    }
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn assert_got_target(platform: Platform, image: &[u8], slot: SlotEntry) {
+    assert_ne!(slot.got_at, 0);
     if platform == Platform::MacosArm64 {
-        blaze_export::check::macho(image).unwrap();
-        assert_exit(output, exit);
-    }
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    let _ = (output, exit);
-}
-
-fn patch_and_overflow(platform: Platform) {
-    let scratch = Scratch::new();
-    let output = scratch.output();
-    let symbols = ["main", "helper", "leaf"].map(Symbol::of_name);
-    let mut records = [
-        call(platform, symbols[1], None, 0),
-        call(platform, symbols[2], Some(20), 0),
-        leaf(platform),
-    ];
-
-    let initial = link(&output, platform, &symbols, &records);
-    assert_eq!((initial.relayed_out, initial.patched_in_place), (1, 0));
-    assert!(output.with_extension("blaze-ilink").is_file());
-    let initial_slots = read_slots(&output, alloc()).unwrap();
-    let v1 = fs::read(&output).unwrap();
-    let original_inode = fs::metadata(&output).unwrap().ino();
-    for symbol in symbols {
-        let slot = slot_of(&initial_slots, symbol);
-        assert_eq!(slot.capacity, slot.len.saturating_mul(2).max(64).next_power_of_two());
-        assert_traps(platform, &v1, slot);
-    }
-    let before = slot_of(&initial_slots, symbols[1]);
-    assert_branch(platform, &v1, before, slot_of(&initial_slots, symbols[2]));
-    verify_image(platform, &output, &v1, before, 21);
-
-    // Move the branch by one instruction and change the immediate before it. This requires
-    // planting a different displacement against the old addresses, not copying a known word.
-    records[1] = call(platform, symbols[2], Some(41), 1);
-    let patched = link(&output, platform, &symbols, &records);
-    assert_eq!((patched.relayed_out, patched.patched_in_place), (0, 1));
-    assert_eq!(patched.untouched_fns, patched.total_fns - 1);
-    let patched_slots = read_slots(&output, alloc()).unwrap();
-    let v2 = fs::read(&output).unwrap();
-    assert_eq!(v2.len(), v1.len());
-    assert_eq!(patched_slots.len(), initial_slots.len());
-    for old in &initial_slots {
-        let new = slot_of(&patched_slots, old.symbol);
-        assert_eq!((old.file_offset, old.vaddr, old.capacity), (new.file_offset, new.vaddr, new.capacity));
-        if old.symbol != symbols[1] {
-            assert_eq!(slot_bytes(&v1, old), slot_bytes(&v2, new));
-        }
-    }
-    let after = slot_of(&patched_slots, symbols[1]);
-    if platform == Platform::MacosArm64 {
-        let pages = (after.file_offset + after.capacity - 1) / 4096 - after.file_offset / 4096 + 1;
-        assert_eq!(patched.rehashed_pages as u64, pages, "only the changed slot's signing pages are hashed");
-        assert_ne!(original_inode, fs::metadata(&output).unwrap().ino(), "macOS must publish a fresh inode");
-        let text_at = patched_slots.iter().map(|slot| slot.file_offset).min().unwrap() as usize;
-        assert_eq!(&v1[..text_at], &v2[..text_at], "load commands, including LC_UUID, stay unchanged");
-    }
-    assert!(after.len > before.len);
-    assert_ne!(after.code_hash, before.code_hash);
-    assert_ne!(after.relocs_hash, before.relocs_hash);
-    if platform.is_x86_64() {
-        assert_eq!(&slot_bytes(&v2, after)[..6], &[0x90, 0xB8, 41, 0, 0, 0]);
+        assert_eq!(slot.rela_at, 0);
+        assert_eq!(read_u64(image, slot.got_at) & 0x000F_FFFF_FFFF, slot.at);
     } else {
-        assert_eq!(&slot_bytes(&v2, after)[..4], &ARM_NOP.to_le_bytes());
-        assert_eq!(&slot_bytes(&v2, after)[4..8], &0x5280_0520u32.to_le_bytes());
-    }
-    assert_branch(platform, &v2, after, slot_of(&patched_slots, symbols[2]));
-    assert_traps(platform, &v2, after);
-    verify_image(platform, &output, &v2, after, 42);
-
-    records[1] = call(platform, symbols[2], Some(62), 2 * before.capacity as usize);
-    let overflow = link(&output, platform, &symbols, &records);
-    assert_eq!((overflow.relayed_out, overflow.patched_in_place), (1, 0));
-    let grown_slots = read_slots(&output, alloc()).unwrap();
-    let grown = slot_of(&grown_slots, symbols[1]);
-    assert_eq!(
-        overflow.reason,
-        IncrementalLinkReason::SlotOverflow {
-            symbol: symbols[1],
-            need: grown.len,
-            capacity: before.capacity,
-        },
-    );
-    assert!(grown.len > 2 * before.capacity);
-    assert_eq!(grown.capacity, grown.len.saturating_mul(2).max(64).next_power_of_two());
-    let v3 = fs::read(&output).unwrap();
-    assert_branch(platform, &v3, grown, slot_of(&grown_slots, symbols[2]));
-    assert_traps(platform, &v3, grown);
-    verify_image(platform, &output, &v3, grown, 63);
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[test]
-fn incremental_macho_arm64_e2e_patch_and_overflow() {
-    patch_and_overflow(Platform::MacosArm64);
-}
-
-#[test]
-fn incremental_elf_aarch64_and_x86_64_patch_and_overflow() {
-    for platform in [Platform::LinuxArm64, Platform::LinuxX86_64] {
-        patch_and_overflow(platform);
+        assert_ne!(slot.rela_at, 0);
+        assert_eq!(read_u64(image, slot.rela_at), slot.got_at);
+        assert_eq!(read_u64(image, slot.rela_at + 8), if platform.is_x86_64() { 8 } else { 1027 });
+        assert_eq!(read_u64(image, slot.rela_at + 16), slot.at);
     }
 }
 
-fn reject_stale_files(platform: Platform) {
-    let scratch = Scratch::new();
-    let output = scratch.output();
-    let sidecar = output.with_extension("blaze-ilink");
-    let symbols = ["main", "helper", "leaf"].map(Symbol::of_name);
-    let mut records = [
-        call(platform, symbols[1], None, 0),
-        call(platform, symbols[2], Some(20), 0),
-        leaf(platform),
-    ];
-    link(&output, platform, &symbols, &records);
-    let stale = fs::read(&sidecar).unwrap();
-    records[1] = call(platform, symbols[2], Some(41), 1);
-    assert_eq!(link(&output, platform, &symbols, &records).reason, IncrementalLinkReason::Patched);
-    let unchanged = link(&output, platform, &symbols, &records);
-    assert_eq!(unchanged.reason, IncrementalLinkReason::Unchanged);
-    assert_eq!(unchanged.rehashed_pages, 0);
-
-    // An older but checksummed slot table must not authenticate the newer executable.
-    fs::write(&sidecar, stale).unwrap();
-    assert_eq!(link(&output, platform, &symbols, &records).reason, IncrementalLinkReason::InvalidBaseline);
-
-    // Sidecar corruption is rejected before trusting lengths, offsets, or the file stamp.
-    let mut corrupt = fs::read(&sidecar).unwrap();
-    corrupt[20] ^= 1;
-    fs::write(&sidecar, corrupt).unwrap();
-    assert!(read_slots(&output, alloc()).is_err());
-    assert_eq!(link(&output, platform, &symbols, &records).reason, IncrementalLinkReason::InvalidBaseline);
-
-    // Even identical bytes at the same path/length/mtime belong to a different inode.
-    let metadata = fs::metadata(&output).unwrap();
-    let replacement = scratch.0.join("replacement");
-    fs::copy(&output, &replacement).unwrap();
-    fs::File::open(&replacement).unwrap().set_modified(metadata.modified().unwrap()).unwrap();
-    assert_ne!(metadata.ino(), fs::metadata(&replacement).unwrap().ino());
-    fs::rename(replacement, &output).unwrap();
-    assert_eq!(link(&output, platform, &symbols, &records).reason, IncrementalLinkReason::InvalidBaseline);
-
-    // Same-size edits with restored mtime still change ctime, including nanoseconds.
-    let metadata = fs::metadata(&output).unwrap();
-    let slot = *slot_of(&read_slots(&output, alloc()).unwrap(), symbols[1]);
-    let file = fs::OpenOptions::new().write(true).open(&output).unwrap();
-    file.write_all_at(&[0], slot.file_offset).unwrap();
-    file.set_modified(metadata.modified().unwrap()).unwrap();
-    file.sync_all().unwrap();
-    let edited = fs::metadata(&output).unwrap();
-    assert_eq!(metadata.len(), edited.len());
-    assert_eq!(metadata.modified().unwrap(), edited.modified().unwrap());
-    assert_ne!((metadata.ctime(), metadata.ctime_nsec()), (edited.ctime(), edited.ctime_nsec()));
-    assert_eq!(link(&output, platform, &symbols, &records).reason, IncrementalLinkReason::InvalidBaseline);
-
-    let slots = read_slots(&output, alloc()).unwrap();
-    let image = fs::read(&output).unwrap();
-    verify_image(platform, &output, &image, slot_of(&slots, symbols[1]), 42);
-}
-
-#[test]
-fn incremental_rejects_stale_edited_replaced_and_corrupt_files() {
-    for platform in [Platform::LinuxArm64, Platform::LinuxX86_64] {
-        reject_stale_files(platform);
-    }
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    reject_stale_files(Platform::MacosArm64);
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[test]
-fn incremental_link_causal_benchmark() {
-    const FUNCTIONS: usize = 256;
-    const SAMPLES: usize = 5;
-    let platform = Platform::MacosArm64;
-    let symbols: Vec<_> = (0..FUNCTIONS)
-        .map(|index| Symbol::of_name(&format!("bench_function_{index}")))
-        .collect();
-    let mut records: Vec<_> = symbols[1..]
-        .iter()
-        .enumerate()
-        .map(|(index, &target)| call(platform, target, (index == 0).then_some(20), index % 12))
-        .collect();
-    records.push(leaf(platform));
-
-    let changed = FUNCTIONS / 2;
-    let mut alternate = call(platform, symbols[changed + 1], Some(41), changed % 12);
-    let full_link = |output: &Path, records: &[AVec<'_, u8>]| {
-        let full = link(output, platform, &symbols, records);
-        assert_eq!((full.relayed_out, full.patched_in_place), (1, 0));
-        assert_exit(output, 21);
-        full.elapsed_ns
+fn assert_trampoline(platform: Platform, image: &[u8], slot: SlotEntry) {
+    let home = range(image, slot.home_at, slot.home_cap);
+    let displacement = if platform.is_x86_64() {
+        assert_eq!(&home[..2], &[0xFF, 0x25]);
+        let displacement = i32::from_le_bytes(home[2..6].try_into().unwrap());
+        assert_traps(platform, &home[6..]);
+        i64::try_from(slot.home_at + 6).unwrap() + i64::from(displacement)
+    } else {
+        let adrp = u32::from_le_bytes(home[..4].try_into().unwrap());
+        let ldr = u32::from_le_bytes(home[4..8].try_into().unwrap());
+        assert_eq!(adrp & 0x9F00_001F, 0x9000_0010);
+        assert_eq!(ldr & 0xFFC0_03FF, 0xF940_0210);
+        assert_eq!(&home[8..12], &0xD61F_0200u32.to_le_bytes());
+        assert_traps(platform, &home[12..]);
+        let imm = ((adrp >> 5) & 0x7_FFFF) << 2 | ((adrp >> 29) & 3);
+        let pages = i32::from_le_bytes((imm << 11).to_le_bytes()) >> 11;
+        let offset = i64::from((ldr >> 10) & 0xFFF) * 8;
+        i64::try_from(slot.home_at & !4095).unwrap() + i64::from(pages) * 4096 + offset
     };
-    let patch = |output: &Path, records: &[AVec<'_, u8>], expected| {
-        let patch = link(output, platform, &symbols, records);
-        assert_eq!((patch.relayed_out, patch.patched_in_place), (0, 1));
-        assert_eq!(patch.untouched_fns, patch.total_fns - 1);
-        let slots = read_slots(output, alloc()).unwrap();
-        let slot = slot_of(&slots, symbols[changed]);
-        let pages = (slot.file_offset + slot.capacity - 1) / 4096 - slot.file_offset / 4096 + 1;
-        assert_eq!(patch.rehashed_pages as u64, pages);
-        blaze_export::check::macho(&fs::read(output).unwrap()).unwrap();
-        assert_exit(output, expected);
-        patch.elapsed_ns
-    };
+    assert_eq!(u64::try_from(displacement).unwrap(), slot.got_at);
+}
 
-    let warmup = Scratch::new();
-    let warmup_output = warmup.output();
-    let warmup_full_ns = full_link(&warmup_output, &records);
-    std::mem::swap(&mut records[changed], &mut alternate);
-    let warmup_patch_ns = patch(&warmup_output, &records, 42);
-    std::mem::swap(&mut records[changed], &mut alternate);
-
-    let scratch = Scratch::new();
-    let output = scratch.output();
-    let full_ns = full_link(&output, &records);
-    let mut patch_ns = [0; SAMPLES];
-    for (sample, ns) in patch_ns.iter_mut().enumerate() {
-        std::mem::swap(&mut records[changed], &mut alternate);
-        *ns = patch(&output, &records, if sample % 2 == 0 { 42 } else { 21 });
+fn verify_image(platform: Platform, image: &[u8]) {
+    match platform {
+        Platform::MacosArm64 => { blaze_export::check::macho(image).unwrap(); }
+        Platform::LinuxArm64 => { blaze_export::check::elf(image).unwrap(); }
+        Platform::LinuxX86_64 => { blaze_export::check::elf_x86_64(image).unwrap(); }
     }
-    let mut sorted = patch_ns;
-    sorted.sort_unstable();
-    let median_ns = sorted[SAMPLES / 2];
-    assert!(median_ns > 0 && full_ns > 0);
-    if let Some(bench_out) = std::env::var_os("BLAZE_ILINK_BENCH_OUT") {
-        fs::write(bench_out, format!(
-            "Mach-O ARM64 incremental linking ({FUNCTIONS} functions)\n\
-             Warmup full padded link: {warmup_full_ns} ns\n\
-             Warmup one-function mmap patch: {warmup_patch_ns} ns\n\
-             Fresh full padded link: {full_ns} ns\n\
-             One-function mmap patch median ({SAMPLES} samples): {median_ns} ns\n\
-             Patch samples in run order (ns): {patch_ns:?}\n\
-             Both binary versions passed codesign verification and ran successfully.\n"
-        )).unwrap();
+}
+
+fn patch(image: &[u8], slots: &SlotTable<'_>, symbol: Symbol, record: &[u8]) -> PatchBatch<'static> {
+    match plan_records_par_incremental_patch(
+        image, slots, &[(symbol, read(record).unwrap())], alloc(), &SequentialExportRunner,
+    ).unwrap() {
+        IncrementalPatchResult::Patched(batch) => batch,
+        IncrementalPatchResult::RequiresFullLink(reason) => panic!("patch refused: {reason}"),
+    }
+}
+
+#[test]
+fn incremental_patches_in_place_then_relocates_through_canonical_home() {
+    let config = IncrementalLayoutConfig {
+        // The two AArch64 moves need 2 KiB and 64 KiB of padded overflow space.
+        overflow_pool_bytes: 128 * 1024,
+        ..IncrementalLayoutConfig::PADDED
+    };
+    for platform in PLATFORMS {
+        let symbols = ["main", "helper", "leaf"].map(Symbol::of_name);
+        let [main, helper, leaf] = symbols;
+        let (mut image, times, initial) = link(platform, symbols, config);
+        assert_eq!(times.aot_full_relink_count, 1);
+        assert_eq!(times.aot_parallel_mmap_atoms, u64::try_from(initial.slots().len()).unwrap());
+        assert!(initial.is_incremental_padded());
+        assert_eq!(initial.commit_state(), PatchCommitState::Clean);
+        assert_eq!(initial.overflow_remaining(), config.overflow_pool_bytes);
+        verify_image(platform, &image);
+        for pair in initial.slots().windows(2) {
+            assert!(pair[0].symbol < pair[1].symbol);
+            assert_eq!(pair[0].got_at + 8, pair[1].got_at);
+            if platform.is_linux() {
+                assert_eq!(pair[0].rela_at + 24, pair[1].rela_at);
+            }
+        }
+
+        for symbol in symbols {
+            let slot = slot_of(&initial, symbol);
+            assert_eq!(slot.at, slot.home_at);
+            assert_eq!(slot.slot_cap, (slot.code_len * 2).max(64).next_power_of_two());
+            assert_eq!(slot.slot_cap, slot.home_cap);
+            assert_got_target(platform, &image, slot);
+            assert_traps(platform, &slot_bytes(&image, slot)[usize::try_from(slot.code_len).unwrap()..]);
+        }
+        let before = slot_of(&initial, helper);
+        let main_before = slot_of(&initial, main);
+        let unchanged_main = slot_bytes(&image, main_before).to_vec();
+        let unchanged_header = range(&image, 0, initial.text_at).to_vec();
+
+        let in_place = patch(&image, &initial, helper, &call(platform, leaf, Some(41), 1));
+        assert_eq!(in_place.patched_atoms, 1);
+        assert_eq!(in_place.relocated_atoms, 0);
+        assert_eq!(in_place.link_times.aot_in_place_patched_atoms, 1);
+        assert_eq!(in_place.link_times.aot_full_relink_count, 0);
+        assert_eq!(in_place.updated_slots.generation(), initial.generation() + 1);
+        let after = slot_of(&in_place.updated_slots, helper);
+        assert_eq!((after.at, after.slot_cap), (before.at, before.slot_cap));
+        assert!(after.code_len > before.code_len);
+        assert_ne!(after.code_digest, before.code_digest);
+        let expected_pages = if platform == Platform::MacosArm64 {
+            (after.at + after.slot_cap - 1) / 4096 - after.at / 4096 + 1
+        } else {
+            0
+        };
+        assert_eq!(u64::try_from(in_place.rehashed_pages).unwrap(), expected_pages);
+        apply_patch_batch_to_slice(&mut image, &in_place).unwrap();
+        verify_image(platform, &image);
+        assert_branch(platform, &image, after, slot_of(&in_place.updated_slots, leaf));
+
+        let nops = usize::try_from(before.slot_cap * 2).unwrap();
+        let moved = patch(&image, &in_place.updated_slots, helper, &call(platform, leaf, Some(62), nops));
+        assert_eq!(moved.patched_atoms, 1);
+        assert_eq!(moved.relocated_atoms, 1);
+        assert_eq!(moved.link_times.aot_full_relink_count, 0);
+        assert_eq!(moved.updated_slots.generation(), initial.generation() + 2);
+        let grown = slot_of(&moved.updated_slots, helper);
+        assert_ne!(grown.at, before.at);
+        assert_eq!((grown.home_at, grown.home_cap, grown.got_at), (before.home_at, before.home_cap, before.got_at));
+        apply_patch_batch_to_slice(&mut image, &moved).unwrap();
+        verify_image(platform, &image);
+        assert_eq!(range(&image, 0, initial.text_at), unchanged_header.as_slice());
+        assert_eq!(slot_bytes(&image, main_before), unchanged_main.as_slice());
+        assert_branch(platform, &image, main_before, grown);
+        assert_branch(platform, &image, grown, slot_of(&moved.updated_slots, leaf));
+        assert_trampoline(platform, &image, grown);
+        assert_got_target(platform, &image, grown);
+        assert_traps(platform, &slot_bytes(&image, grown)[usize::try_from(grown.code_len).unwrap()..]);
+
+        let nops = usize::try_from(grown.slot_cap * 2).unwrap();
+        let moved_again = patch(&image, &moved.updated_slots, helper, &call(platform, leaf, Some(79), nops));
+        assert_eq!(moved_again.relocated_atoms, 1);
+        assert!(moved_again.updated_slots.free_holes().iter().any(|hole| hole.at == grown.at && hole.cap == grown.slot_cap));
+        apply_patch_batch_to_slice(&mut image, &moved_again).unwrap();
+        verify_image(platform, &image);
+        assert_traps(platform, slot_bytes(&image, grown));
+        let newest = slot_of(&moved_again.updated_slots, helper);
+        assert!(initial.overflow_range().contains(&newest.at));
+        assert_trampoline(platform, &image, newest);
+        assert_got_target(platform, &image, newest);
+    }
+}
+
+#[test]
+fn incremental_refuses_invalid_baselines_and_exhausted_arena() {
+    for platform in PLATFORMS {
+        let symbols = ["main", "helper", "leaf"].map(Symbol::of_name);
+        let [_, helper, leaf] = symbols;
+        let config = IncrementalLayoutConfig {
+            min_slot_cap: 128,
+            overflow_pool_bytes: 15,
+            ..IncrementalLayoutConfig::PADDED
+        };
+        let (mut image, _, mut slots) = link(platform, symbols, config);
+        let IncrementalPatchResult::Patched(empty) = plan_records_par_incremental_patch(
+            &image, &slots, &[], alloc(), &SequentialExportRunner,
+        ).unwrap() else { panic!("no-op patch refused a valid baseline") };
+        assert!(empty.spans().is_empty());
+        assert_eq!((empty.patched_atoms, empty.relocated_atoms, empty.rehashed_pages), (0, 0, 0));
+        assert_eq!(empty.link_times.aot_full_relink_count, 0);
+        assert_eq!(empty.updated_slots, slots);
+        assert_eq!(slot_of(&slots, helper).slot_cap, 128);
+        assert_eq!(slots.overflow_remaining(), 16);
+        let edit = call(platform, leaf, Some(42), 200);
+        let changed = [(helper, read(&edit).unwrap())];
+        assert!(matches!(
+            plan_records_par_incremental_patch(
+                &image, &slots, &[changed[0], changed[0]], alloc(), &SequentialExportRunner,
+            ).unwrap(),
+            IncrementalPatchResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol }) if symbol == helper
+        ));
+        let plan = |image: &[u8], slots: &SlotTable<'_>| {
+            plan_records_par_incremental_patch(image, slots, &changed, alloc(), &SequentialExportRunner).unwrap()
+        };
+        assert!(matches!(plan(&image, &slots), IncrementalPatchResult::RequiresFullLink(DeltaRefusal::SlotOverflow { symbol, .. }) if symbol == helper));
+        assert!(matches!(plan(&image[..image.len() - 1], &slots), IncrementalPatchResult::RequiresFullLink(_)));
+        image[0] ^= 1;
+        assert!(matches!(plan(&image, &slots), IncrementalPatchResult::RequiresFullLink(_)));
+        image[0] ^= 1;
+
+        slots.set_commit_state(PatchCommitState::InProgress);
+        assert!(slots.bump_generation());
+        slots.set_file_stamp(FileStamp {
+            dev: 1, ino: 2, len: slots.image_len(), mtime: -3, mtime_nsec: 4, ctime: 5, ctime_nsec: 6,
+        });
+        let mut encoded = slots.encode(alloc()).unwrap();
+        let restored = SlotTable::decode(&encoded, alloc()).unwrap();
+        assert_eq!(restored, slots);
+        assert!(matches!(plan(&image, &restored), IncrementalPatchResult::RequiresFullLink(_)));
+        encoded[20] ^= 1;
+        assert!(SlotTable::decode(&encoded, alloc()).is_err());
     }
 }

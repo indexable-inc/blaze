@@ -11,19 +11,21 @@
 //! - Zero-dependency pure-Rust RGB24 PNG encoder outputting a 640×360 ACES-tonemapped render.
 //! - Clean-slate MSL 2.4 & WGSL shader emission via `gpu::emit_abi`.
 
-use blaze_gpu_emit::HlirGpuSafetyCert;
+use blaze_gpu_emit::AirGpuSafetyCert;
 use blaze_own::{BrandedAlloc, Inline, with_brand};
 use blaze_silicon::metal::MetalDevice;
 use core::f32::consts::PI;
 use gpu::abi::{
-    BarrierCmd, BlendState, CmdError, CullMode, DepthFormat, DepthStencilState, DescriptorHeap, DynamicDrawState,
-    GpuAddr, GpuFrameAlloc, HazardFlags, PipelineKey, PixelFormat, RasterState, RootPtr, ScissorRect, StageFlags,
-    StageReadKind, StageWriteKind, TexDesc256, TexId, ThinRasterDesc, UnifiedCmdBuf, Viewport,
+    BarrierCmd, BlendState, CmdError, CullMode, DepthFormat, DepthStencilState, DescriptorHeap,
+    DynamicDrawState, GpuAddr, GpuFrameAlloc, HazardFlags, PipelineKey, PixelFormat, RasterState,
+    RootPtr, ScissorRect, StageFlags, StageReadKind, StageWriteKind, TexDesc256, TexId,
+    ThinRasterDesc, UnifiedCmdBuf, Viewport,
 };
 use gpu::compute::{DpsOut, IndexSet, ProdIx, RangeIx};
 use gpu::emit::StackWriter;
 use gpu::emit_abi::{
-    RootField, RootFieldTy, UnifiedKernelDesc, UnifiedKernelKind, emit_unified_msl, emit_unified_wgsl,
+    RootField, RootFieldTy, UnifiedKernelDesc, UnifiedKernelKind, emit_unified_msl,
+    emit_unified_wgsl,
 };
 use gpu::emit_lir::{GpuBackendTarget, compile_bound_kernel_verified};
 use gpu::layout::{
@@ -31,7 +33,8 @@ use gpu::layout::{
     LayoutNode, Mode, SpaceKind, Swizzle, TvLayout, infer_tile_layouts,
 };
 use gpu::math::{
-    abs, cos, cross, dot, exp, floor, fract, lerp, normalize, pow, reflect, saturate, sin, smoothstep, sqrt,
+    abs, cos, cross, dot, exp, floor, fract, lerp, normalize, pow, reflect, saturate, sin,
+    smoothstep, sqrt,
 };
 use gpu::ray::{Candidate, Hit, ProceduralAabb, Ray, RayFlags, RayQuery, Tlas, Triangle};
 use gpu::schedule::{
@@ -167,7 +170,7 @@ struct VerificationReport {
     flatten_version: FlattenVersion,
     dps_checksum: u32,
     lir_msl_bytes: usize,
-    lir_safety_cert: HlirGpuSafetyCert,
+    lir_safety_cert: AirGpuSafetyCert,
 }
 
 /// Summary of emitted clean-slate MSL 2.4 & WGSL shaders.
@@ -231,11 +234,13 @@ fn setup_abi_frame(
 
     // Bump-allocate `SceneRoot` at 16-byte GPU alignment -> single 64-bit `RootPtr`.
     let mut alloc = GpuFrameAlloc::new(frame_mem, GpuAddr::new(0x0001_0000_0000));
-    let root_ptr: RootPtr<'_, SceneRoot> = alloc.alloc(&scene_root).expect("SceneRoot fits GpuFrameAlloc");
+    let root_ptr: RootPtr<'_, SceneRoot> =
+        alloc.alloc(&scene_root).expect("SceneRoot fits GpuFrameAlloc");
     assert!(root_ptr.addr().is_aligned(16), "RootPtr must be 16-byte aligned");
 
     // Thin PSO state: verify mirroring `DynamicDrawState` keeps `PipelineKey` bit-identical.
-    let raster_desc = ThinRasterDesc::single_color(PixelFormat::Rgba16Float, Some(DepthFormat::Depth32Float));
+    let raster_desc =
+        ThinRasterDesc::single_color(PixelFormat::Rgba16Float, Some(DepthFormat::Depth32Float));
     let normal_raster = RasterState {
         shader_hash: 0x2040_BEEF_CAFE_0001,
         raster: raster_desc,
@@ -257,7 +262,10 @@ fn setup_abi_frame(
 
     let pso_key_before = normal_raster.pipeline_key();
     let pso_key_after = mirrored_raster.pipeline_key();
-    assert_eq!(pso_key_before, pso_key_after, "mirroring dynamic state must never change PipelineKey");
+    assert_eq!(
+        pso_key_before, pso_key_after,
+        "mirroring dynamic state must never change PipelineKey"
+    );
 
     // Record GPU-driven frame in `UnifiedCmdBuf<16>` with auto-synthesized minimal barriers.
     let ray_pso = PipelineKey::for_compute(0x2040_C0DE_0001_51AD);
@@ -276,11 +284,17 @@ fn setup_abi_frame(
         .auto_barrier(StageFlags::COMPUTE, StageReadKind::ComputeBuffer)
         .expect("compute auto_barrier")
         .expect("compute->compute barrier synthesized");
-    assert_eq!(compute_barrier.hazards, HazardFlags::NONE, "coherent LLC requires zero cache flush");
+    assert_eq!(
+        compute_barrier.hazards,
+        HazardFlags::NONE,
+        "coherent LLC requires zero cache flush"
+    );
 
     // Bounded dynamic wave spawn + anti-TDR zero-budget check.
-    let spawn_budget_after = cmd.spawn_wave(ray_pso, root_ptr, 3).expect("bounded spawn_wave succeeds");
-    let zero_budget_refused = cmd.spawn_wave(ray_pso, root_ptr, 0) == Err(CmdError::WaveBudgetExhausted);
+    let spawn_budget_after =
+        cmd.spawn_wave(ray_pso, root_ptr, 3).expect("bounded spawn_wave succeeds");
+    let zero_budget_refused =
+        cmd.spawn_wave(ray_pso, root_ptr, 0) == Err(CmdError::WaveBudgetExhausted);
     assert!(zero_budget_refused, "spawn_wave(budget=0) must be refused to prevent GPU TDR");
 
     // Pointer-based `TimelineSignal` split barrier overlapping compute and raster work.
@@ -328,12 +342,10 @@ fn verify_layouts_and_schedule() -> VerificationReport {
     let swizzle = Swizzle::xor(5, 0, 5);
     let tile_layout = CuteLayout::row_major(32, 32).with_swizzle(swizzle);
 
-    let apple_proof = tile_layout
-        .check_bank_conflicts(4, BankConfig::APPLE_32)
-        .expect("Apple M4 conflict-free");
-    let nvidia_proof = tile_layout
-        .check_bank_conflicts(4, BankConfig::NVIDIA_32)
-        .expect("NVIDIA conflict-free");
+    let apple_proof =
+        tile_layout.check_bank_conflicts(4, BankConfig::APPLE_32).expect("Apple M4 conflict-free");
+    let nvidia_proof =
+        tile_layout.check_bank_conflicts(4, BankConfig::NVIDIA_32).expect("NVIDIA conflict-free");
 
     let tile_schedule = Schedule {
         tile_m: 32,
@@ -348,14 +360,14 @@ fn verify_layouts_and_schedule() -> VerificationReport {
         swizzle,
         goal: OptGoal::MaxThroughput,
     };
-    let m4_schedule = verify_schedule(tile_schedule, &TargetModel::APPLE_M4).expect("schedule valid for Apple M4");
+    let m4_schedule = verify_schedule(tile_schedule, &TargetModel::APPLE_M4)
+        .expect("schedule valid for Apple M4");
 
     // CuTe hierarchical logical_divide + Thread-Value partition.
     let tile_a_cute = m4_schedule.tile_a_layout();
     let tiler = CuteLayout::new(&[Mode::new(8, 1), Mode::new(8, 32)]).expect("8x8 CuTe tiler");
-    let (cute_tile, cute_rest) = CuteLayout::row_major(32, 32)
-        .logical_divide(&tiler)
-        .expect("CuTe logical_divide");
+    let (cute_tile, cute_rest) =
+        CuteLayout::row_major(32, 32).logical_divide(&tiler).expect("CuTe logical_divide");
     assert_eq!(cute_tile.size() * cute_rest.size(), 32 * 32);
     let tv_layout: TvLayout = m4_schedule.tv_layout().expect("TV layout");
     assert_eq!(tv_layout.num_threads() * tv_layout.vals_per_thread(), 32 * 32);
@@ -385,8 +397,8 @@ fn verify_layouts_and_schedule() -> VerificationReport {
         })
         .expect("cpu_za node");
     cpu_graph.add_edge(cpu_a, cpu_za, LayoutEdgeKind::MatMulA).expect("cpu edge");
-    let cpu_inferred =
-        infer_tile_layouts(&cpu_graph, &TargetModel::CPU_NEON_SME).expect("CPU NEON/SME layout inference");
+    let cpu_inferred = infer_tile_layouts(&cpu_graph, &TargetModel::CPU_NEON_SME)
+        .expect("CPU NEON/SME layout inference");
     let cpu_aosoa_rank = cpu_inferred.layout(cpu_a).expect("CPU AoSoA layout").rank;
     let cpu_sme_za_rank = cpu_inferred.layout(cpu_za).expect("CPU SME2 ZA layout").rank;
 
@@ -407,26 +419,27 @@ fn verify_layouts_and_schedule() -> VerificationReport {
     nest.bind(m_in, AxisBinding::BlockX).expect("bind BlockX");
     nest.stage_mem("tile_a", SpaceKind::Shared, tile_a_cute, 4, 2, &TargetModel::APPLE_M4)
         .expect("Exo stage_mem tile_a");
-    let bound = bind_config(&nest, LateConfig::from_schedule(tile_schedule), &TargetModel::APPLE_M4)
-        .expect("Helion bind_config");
+    let bound =
+        bind_config(&nest, LateConfig::from_schedule(tile_schedule), &TargetModel::APPLE_M4)
+            .expect("Helion bind_config");
 
     // Futhark incremental flattening selection.
     let flat_set = FlattenedKernelSet::build(2048, 4096, 4, &TargetModel::APPLE_M4)
         .expect("Futhark FlattenedKernelSet");
-    let flatten_version = flat_set
-        .select_version(16, 256, &TargetModel::APPLE_M4)
-        .expect("Futhark select_version");
+    let flatten_version =
+        flat_set.select_version(16, 256, &TargetModel::APPLE_M4).expect("Futhark select_version");
     assert_eq!(flatten_version, FlattenVersion::IntraGroupShared);
 
     // Dex typed IndexSet + write-once Destination-Passing Style (`DpsOut`).
     type TileIx = ProdIx<RangeIx<4>, RangeIx<4>>;
     let mut tile_weights = [0u32; TileIx::LEN];
     let dps = DpsOut::<TileIx, u32>::new(&mut tile_weights).expect("DpsOut");
-    let sealed = gpu::cpu::dispatch_indexed(dps, |ix| (ix.first().get() * 4 + ix.second().get()) as u32);
+    let sealed =
+        gpu::cpu::dispatch_indexed(dps, |ix| (ix.first().get() * 4 + ix.second().get()) as u32);
     let dps_checksum: u32 = sealed.iter().copied().sum();
     assert_eq!(dps_checksum, 120);
 
-    // Real `BoundKernel -> blaze_lir::Func -> blaze_gpu_emit -> MSL 4.1 + GpuSafetyCert`.
+    // Real `BoundKernel -> AirGpuModule -> blaze_gpu_emit -> MSL 4.1 + AirGpuSafetyCert`.
     let inline = Inline::<262_144>::new();
     let (lir_msl_bytes, lir_safety_cert) = with_brand(|brand| {
         let alloc = BrandedAlloc::new(&inline, brand);
@@ -578,18 +591,39 @@ fn build_scene_mesh() -> ([Triangle; 38], [Vec3; 38]) {
     for i in 0..6 {
         let next = (i + 1) % 6;
         // Top cap triangle
-        let t_top = make_outward_triangle(top_center, top_ring[next], top_ring[i], ped_ref, GEOM_PEDESTAL, idx as u32);
+        let t_top = make_outward_triangle(
+            top_center,
+            top_ring[next],
+            top_ring[i],
+            ped_ref,
+            GEOM_PEDESTAL,
+            idx as u32,
+        );
         normals[idx] = normalize(cross(t_top.v1 - t_top.v0, t_top.v2 - t_top.v0));
         tris[idx] = t_top;
         idx += 1;
 
         // Side beveled quad -> 2 triangles
-        let t_s0 = make_outward_triangle(bot_ring[i], top_ring[i], top_ring[next], ped_ref, GEOM_PEDESTAL, idx as u32);
+        let t_s0 = make_outward_triangle(
+            bot_ring[i],
+            top_ring[i],
+            top_ring[next],
+            ped_ref,
+            GEOM_PEDESTAL,
+            idx as u32,
+        );
         normals[idx] = normalize(cross(t_s0.v1 - t_s0.v0, t_s0.v2 - t_s0.v0));
         tris[idx] = t_s0;
         idx += 1;
 
-        let t_s1 = make_outward_triangle(bot_ring[i], top_ring[next], bot_ring[next], ped_ref, GEOM_PEDESTAL, idx as u32);
+        let t_s1 = make_outward_triangle(
+            bot_ring[i],
+            top_ring[next],
+            bot_ring[next],
+            ped_ref,
+            GEOM_PEDESTAL,
+            idx as u32,
+        );
         normals[idx] = normalize(cross(t_s1.v1 - t_s1.v0, t_s1.v2 - t_s1.v0));
         tris[idx] = t_s1;
         idx += 1;
@@ -601,19 +635,36 @@ fn build_scene_mesh() -> ([Triangle; 38], [Vec3; 38]) {
 fn build_spheres(tex_gold: TexId) -> ([Sphere; 4], [ProceduralAabb; 4]) {
     let spheres = [
         // 0: Mirror chrome sphere (left foreground)
-        Sphere { center: vec3(-2.20, 0.86, 0.55), radius: 0.86, material: SphereMaterial::MirrorChrome },
+        Sphere {
+            center: vec3(-2.20, 0.86, 0.55),
+            radius: 0.86,
+            material: SphereMaterial::MirrorChrome,
+        },
         // 1: Brushed metallic gold/amber sphere (right foreground, bindless TexId(1))
-        Sphere { center: vec3(2.05, 0.80, 0.45), radius: 0.80, material: SphereMaterial::BrushedGold(tex_gold) },
+        Sphere {
+            center: vec3(2.05, 0.80, 0.45),
+            radius: 0.80,
+            material: SphereMaterial::BrushedGold(tex_gold),
+        },
         // 2: Iridescent cyan glass/coated-metal sphere (midground back-left)
-        Sphere { center: vec3(-1.22, 0.62, -1.55), radius: 0.62, material: SphereMaterial::IridescentCyan },
+        Sphere {
+            center: vec3(-1.22, 0.62, -1.55),
+            radius: 0.62,
+            material: SphereMaterial::IridescentCyan,
+        },
         // 3: Glowing rim accent orb (floating back-right)
-        Sphere { center: vec3(1.25, 1.95, -1.25), radius: 0.34, material: SphereMaterial::EmissiveOrb },
+        Sphere {
+            center: vec3(1.25, 1.95, -1.25),
+            radius: 0.34,
+            material: SphereMaterial::EmissiveOrb,
+        },
     ];
 
     let mut aabbs = [ProceduralAabb::new(Vec3::splat(0.0), Vec3::splat(0.0)); 4];
     for (i, (slot, s)) in aabbs.iter_mut().zip(spheres.iter()).enumerate() {
         let r = Vec3::splat(s.radius);
-        *slot = ProceduralAabb::new(s.center - r, s.center + r).with_geometry(GEOM_SPHERE, i as u32);
+        *slot =
+            ProceduralAabb::new(s.center - r, s.center + r).with_geometry(GEOM_SPHERE, i as u32);
     }
     (spheres, aabbs)
 }
@@ -694,7 +745,12 @@ fn trace_tlas_unified(tlas: &Tlas, spheres: &[Sphere; 4], ray: Ray) -> Option<Hi
 
 /// Shadow visibility query through `gpu::ray::RayQuery` (`TERMINATE_ON_FIRST_HIT`), optionally
 /// skipping the emissive accent orb (`ignore_sphere_idx`).
-fn scene_occluded(tlas: &Tlas, spheres: &[Sphere; 4], ray: Ray, ignore_sphere_idx: Option<u32>) -> bool {
+fn scene_occluded(
+    tlas: &Tlas,
+    spheres: &[Sphere; 4],
+    ray: Ray,
+    ignore_sphere_idx: Option<u32>,
+) -> bool {
     if !ray_hits_aabb(ray.origin, ray.dir, ray.tmin, ray.tmax, SCENE_AABB_MIN, SCENE_AABB_MAX) {
         return false;
     }
@@ -894,12 +950,13 @@ fn eval_floor_material(p: Vec3, t: f32, floor_params: &[f32; 8]) -> (Vec3, Vec3,
     let fw = saturate(t * 0.0042) + 0.011;
     let gx = abs(fract(p.x * scale + 0.5) - 0.5);
     let gz = abs(fract(p.z * scale + 0.5) - 0.5);
-    let major = (1.0 - smoothstep(0.013, 0.013 + fw, gx)).max(1.0 - smoothstep(0.013, 0.013 + fw, gz));
+    let major =
+        (1.0 - smoothstep(0.013, 0.013 + fw, gx)).max(1.0 - smoothstep(0.013, 0.013 + fw, gz));
 
     let mx = abs(fract(p.x * scale * 4.0 + 0.5) - 0.5);
     let mz = abs(fract(p.z * scale * 4.0 + 0.5) - 0.5);
-    let minor_raw =
-        (1.0 - smoothstep(0.022, 0.022 + fw * 3.5, mx)).max(1.0 - smoothstep(0.022, 0.022 + fw * 3.5, mz));
+    let minor_raw = (1.0 - smoothstep(0.022, 0.022 + fw * 3.5, mx))
+        .max(1.0 - smoothstep(0.022, 0.022 + fw * 3.5, mz));
     let minor = minor_raw * exp(-t * 0.14);
 
     // Subtle warm-magenta accent along major axes + cyan halo ring around the central pedestal.
@@ -950,14 +1007,10 @@ fn render_scene(
     assert_eq!((frame_w, frame_h), (WIDTH, HEIGHT));
 
     let floor_params = decode_tex_desc(
-        desc_heap
-            .read(TexId::new(scene_root.tex_base_floor))
-            .expect("TexId(0) present"),
+        desc_heap.read(TexId::new(scene_root.tex_base_floor)).expect("TexId(0) present"),
     );
     let sky_params = decode_tex_desc(
-        desc_heap
-            .read(TexId::new(scene_root.tex_base_sky))
-            .expect("TexId(2) present"),
+        desc_heap.read(TexId::new(scene_root.tex_base_sky)).expect("TexId(2) present"),
     );
 
     let cam_pos = scene_root.camera_pos.xyz();
@@ -970,10 +1023,8 @@ fn render_scene(
     let exposure = scene_root.sun_dir.w;
 
     // Exercise `Tlas::trace` directly on a center crystal probe ray (in addition to unified `RayQuery`).
-    let center_probe = tlas.trace(
-        Ray { origin: cam_pos, dir: cam_fwd, tmin: 1e-3, tmax: 100.0 },
-        0xFF,
-    );
+    let center_probe =
+        tlas.trace(Ray { origin: cam_pos, dir: cam_fwd, tmin: 1e-3, tmax: 100.0 }, 0xFF);
     assert!(center_probe.is_some(), "center camera ray hits the crystal/pedestal HostTlas mesh");
 
     let mut hdr_fb = vec![Vec3::splat(0.0); WIDTH * HEIGHT];
@@ -996,7 +1047,9 @@ fn render_scene(
                 for px in x0..x1 {
                     let ndc_x = 2.0 * ((px as f32 + 0.5) / WIDTH as f32) - 1.0;
                     let dir = normalize(
-                        cam_fwd + cam_right * (ndc_x * aspect * tan_half_fov) + cam_up * (ndc_y * tan_half_fov),
+                        cam_fwd
+                            + cam_right * (ndc_x * aspect * tan_half_fov)
+                            + cam_up * (ndc_y * tan_half_fov),
                     );
                     initial[count] = RayTask {
                         pixel_idx: (py * WIDTH + px) as u32,
@@ -1009,84 +1062,50 @@ fn render_scene(
                 }
             }
 
-            let tile_stats = run_worklist::<RayTask, 512, _>(&initial[..count], MAX_BOUNCE_WAVES, |task, spawn| {
-                let ray = Ray { origin: task.origin, dir: task.dir, tmin: 1e-3, tmax: 90.0 };
-                let tlas_hit = trace_tlas_unified(tlas, spheres, ray);
-                let mut closest_t = tlas_hit.map_or(90.0f32, |h| h.t);
+            let tile_stats = run_worklist::<RayTask, 512, _>(
+                &initial[..count],
+                MAX_BOUNCE_WAVES,
+                |task, spawn| {
+                    let ray = Ray { origin: task.origin, dir: task.dir, tmin: 1e-3, tmax: 90.0 };
+                    let tlas_hit = trace_tlas_unified(tlas, spheres, ray);
+                    let mut closest_t = tlas_hit.map_or(90.0f32, |h| h.t);
 
-                // Infinite floor plane y = 0.0
-                let mut hit_floor = false;
-                if abs(task.dir.y) > 1e-6 {
-                    let t_fl = -task.origin.y / task.dir.y;
-                    if t_fl > 1e-3 && t_fl < closest_t {
-                        closest_t = t_fl;
-                        hit_floor = true;
-                    }
-                }
-
-                let px_slot = &mut hdr_fb[task.pixel_idx as usize];
-
-                if hit_floor {
-                    let p = task.origin + task.dir * closest_t;
-                    let n = vec3(0.0, 1.0, 0.0);
-                    let view_dir = -task.dir;
-                    let (albedo, emissive, roughness, grid_fade) = eval_floor_material(p, closest_t, &floor_params);
-                    let direct =
-                        eval_direct_pbr(p, n, view_dir, albedo, 0.15, roughness, sun_dir, tlas, spheres, None);
-                    let fog = exp(-closest_t * 0.026);
-                    let horizon_sky = eval_sky(normalize(vec3(task.dir.x, 0.015, task.dir.z)), &sky_params, sun_dir);
-                    let shaded = lerp(horizon_sky, direct + emissive, fog);
-                    *px_slot += task.throughput * shaded;
-
-                    // Spawn specular reflection ray off glossy cyber floor within foreground range.
-                    if task.depth + 1 < MAX_BOUNCE_WAVES as u8 && closest_t < 18.0 {
-                        let ndotv = saturate(dot(n, view_dir));
-                        let fres = schlick_fresnel(ndotv, vec3(0.08, 0.09, 0.12)) * (0.62 * grid_fade * fog);
-                        let refl_tp = task.throughput * fres;
-                        if refl_tp.x.max(refl_tp.y).max(refl_tp.z) > 0.03 {
-                            let _ = spawn(RayTask {
-                                pixel_idx: task.pixel_idx,
-                                origin: p + n * 2e-3,
-                                dir: normalize(reflect(task.dir, n)),
-                                throughput: refl_tp,
-                                depth: task.depth + 1,
-                            });
+                    // Infinite floor plane y = 0.0
+                    let mut hit_floor = false;
+                    if abs(task.dir.y) > 1e-6 {
+                        let t_fl = -task.origin.y / task.dir.y;
+                        if t_fl > 1e-3 && t_fl < closest_t {
+                            closest_t = t_fl;
+                            hit_floor = true;
                         }
                     }
-                    return;
-                }
 
-                let Some(hit) = tlas_hit else {
-                    *px_slot += task.throughput * eval_sky(task.dir, &sky_params, sun_dir);
-                    return;
-                };
+                    let px_slot = &mut hdr_fb[task.pixel_idx as usize];
 
-                let p = task.origin + task.dir * hit.t;
-                let view_dir = -task.dir;
+                    if hit_floor {
+                        let p = task.origin + task.dir * closest_t;
+                        let n = vec3(0.0, 1.0, 0.0);
+                        let view_dir = -task.dir;
+                        let (albedo, emissive, roughness, grid_fade) =
+                            eval_floor_material(p, closest_t, &floor_params);
+                        let direct = eval_direct_pbr(
+                            p, n, view_dir, albedo, 0.15, roughness, sun_dir, tlas, spheres, None,
+                        );
+                        let fog = exp(-closest_t * 0.026);
+                        let horizon_sky = eval_sky(
+                            normalize(vec3(task.dir.x, 0.015, task.dir.z)),
+                            &sky_params,
+                            sun_dir,
+                        );
+                        let shaded = lerp(horizon_sky, direct + emissive, fog);
+                        *px_slot += task.throughput * shaded;
 
-                match hit.geometry_index {
-                    GEOM_CRYSTAL => {
-                        let mut n = tri_normals[hit.primitive_index as usize];
-                        if dot(n, task.dir) > 0.0 {
-                            n = -n;
-                        }
-                        // Use Möller–Trumbore barycentrics for a crisp faceted holographic bevel glow.
-                        let u = hit.barycentrics.x;
-                        let v = hit.barycentrics.y;
-                        let edge = u.min(v).min(1.0 - u - v);
-                        let edge_glow = 1.0 - smoothstep(0.0, 0.045, edge);
-
-                        let ndotv = saturate(dot(n, view_dir));
-                        let irid = lerp(vec3(0.24, 0.72, 1.00), vec3(0.84, 0.34, 1.00), pow(1.0 - ndotv, 2.2));
-                        let albedo = irid * 0.75;
-                        let direct =
-                            eval_direct_pbr(p, n, view_dir, albedo, 0.65, 0.08, sun_dir, tlas, spheres, None);
-                        let emissive = vec3(0.35, 0.92, 1.15) * (edge_glow * 0.75) + irid * 0.14;
-                        *px_slot += task.throughput * (direct + emissive);
-
-                        if task.depth + 1 < MAX_BOUNCE_WAVES as u8 {
-                            let fres = schlick_fresnel(ndotv, lerp(vec3(0.18, 0.24, 0.35), irid, 0.55));
-                            let refl_tp = task.throughput * fres * 0.85;
+                        // Spawn specular reflection ray off glossy cyber floor within foreground range.
+                        if task.depth + 1 < MAX_BOUNCE_WAVES as u8 && closest_t < 18.0 {
+                            let ndotv = saturate(dot(n, view_dir));
+                            let fres = schlick_fresnel(ndotv, vec3(0.08, 0.09, 0.12))
+                                * (0.62 * grid_fade * fog);
+                            let refl_tp = task.throughput * fres;
                             if refl_tp.x.max(refl_tp.y).max(refl_tp.z) > 0.03 {
                                 let _ = spawn(RayTask {
                                     pixel_idx: task.pixel_idx,
@@ -1097,157 +1116,223 @@ fn render_scene(
                                 });
                             }
                         }
+                        return;
                     }
-                    GEOM_PEDESTAL => {
-                        let mut n = tri_normals[hit.primitive_index as usize];
-                        if dot(n, task.dir) > 0.0 {
-                            n = -n;
-                        }
-                        let ndotv = saturate(dot(n, view_dir));
-                        let albedo = vec3(0.11, 0.13, 0.18);
-                        let direct =
-                            eval_direct_pbr(p, n, view_dir, albedo, 0.72, 0.24, sun_dir, tlas, spheres, None);
-                        // Subtle glowing trim line along top bezel of the pedestal.
-                        let trim = smoothstep(0.39, 0.42, p.y) * smoothstep(0.76, 0.86, sqrt(p.x * p.x + p.z * p.z));
-                        let emissive = vec3(0.18, 0.85, 1.00) * (trim * 0.85);
-                        *px_slot += task.throughput * (direct + emissive);
 
-                        if task.depth + 1 < MAX_BOUNCE_WAVES as u8 {
-                            let fres = schlick_fresnel(ndotv, vec3(0.12, 0.14, 0.18));
-                            let refl_tp = task.throughput * fres * 0.45;
-                            if refl_tp.x.max(refl_tp.y).max(refl_tp.z) > 0.04 {
-                                let _ = spawn(RayTask {
-                                    pixel_idx: task.pixel_idx,
-                                    origin: p + n * 2e-3,
-                                    dir: normalize(reflect(task.dir, n)),
-                                    throughput: refl_tp,
-                                    depth: task.depth + 1,
-                                });
+                    let Some(hit) = tlas_hit else {
+                        *px_slot += task.throughput * eval_sky(task.dir, &sky_params, sun_dir);
+                        return;
+                    };
+
+                    let p = task.origin + task.dir * hit.t;
+                    let view_dir = -task.dir;
+
+                    match hit.geometry_index {
+                        GEOM_CRYSTAL => {
+                            let mut n = tri_normals[hit.primitive_index as usize];
+                            if dot(n, task.dir) > 0.0 {
+                                n = -n;
                             }
-                        }
-                    }
-                    GEOM_SPHERE => {
-                        let s_idx = hit.primitive_index as usize;
-                        let sphere = &spheres[s_idx];
-                        let mut n = normalize(p - sphere.center);
-                        if dot(n, task.dir) > 0.0 {
-                            n = -n;
-                        }
-                        let ndotv = saturate(dot(n, view_dir));
+                            // Use Möller–Trumbore barycentrics for a crisp faceted holographic bevel glow.
+                            let u = hit.barycentrics.x;
+                            let v = hit.barycentrics.y;
+                            let edge = u.min(v).min(1.0 - u - v);
+                            let edge_glow = 1.0 - smoothstep(0.0, 0.045, edge);
 
-                        match sphere.material {
-                            SphereMaterial::MirrorChrome => {
-                                let albedo = vec3(0.92, 0.95, 0.99);
-                                let direct = eval_direct_pbr(
-                                    p,
-                                    n,
-                                    view_dir,
-                                    albedo,
-                                    0.98,
-                                    0.04,
-                                    sun_dir,
-                                    tlas,
-                                    spheres,
-                                    Some(s_idx),
+                            let ndotv = saturate(dot(n, view_dir));
+                            let irid = lerp(
+                                vec3(0.24, 0.72, 1.00),
+                                vec3(0.84, 0.34, 1.00),
+                                pow(1.0 - ndotv, 2.2),
+                            );
+                            let albedo = irid * 0.75;
+                            let direct = eval_direct_pbr(
+                                p, n, view_dir, albedo, 0.65, 0.08, sun_dir, tlas, spheres, None,
+                            );
+                            let emissive =
+                                vec3(0.35, 0.92, 1.15) * (edge_glow * 0.75) + irid * 0.14;
+                            *px_slot += task.throughput * (direct + emissive);
+
+                            if task.depth + 1 < MAX_BOUNCE_WAVES as u8 {
+                                let fres = schlick_fresnel(
+                                    ndotv,
+                                    lerp(vec3(0.18, 0.24, 0.35), irid, 0.55),
                                 );
-                                *px_slot += task.throughput * (direct * 0.35);
-
-                                if task.depth + 1 < MAX_BOUNCE_WAVES as u8 {
-                                    let fres = schlick_fresnel(ndotv, albedo);
-                                    let refl_tp = task.throughput * fres * 0.94;
-                                    if refl_tp.x.max(refl_tp.y).max(refl_tp.z) > 0.03 {
-                                        let _ = spawn(RayTask {
-                                            pixel_idx: task.pixel_idx,
-                                            origin: p + n * 2e-3,
-                                            dir: normalize(reflect(task.dir, n)),
-                                            throughput: refl_tp,
-                                            depth: task.depth + 1,
-                                        });
-                                    }
+                                let refl_tp = task.throughput * fres * 0.85;
+                                if refl_tp.x.max(refl_tp.y).max(refl_tp.z) > 0.03 {
+                                    let _ = spawn(RayTask {
+                                        pixel_idx: task.pixel_idx,
+                                        origin: p + n * 2e-3,
+                                        dir: normalize(reflect(task.dir, n)),
+                                        throughput: refl_tp,
+                                        depth: task.depth + 1,
+                                    });
                                 }
                             }
-                            SphereMaterial::BrushedGold(tex_id) => {
-                                // Bindless 32-bit `TexId(1)` material lookup from `DescriptorHeap`.
-                                let gold_params = decode_tex_desc(desc_heap.read(tex_id).expect("TexId(1) present"));
-                                let brush = 0.92 + 0.08 * sin(n.y * gold_params[5] + n.x * 6.0);
-                                let albedo = vec3(gold_params[0], gold_params[1], gold_params[2]) * brush;
-                                let metallic = gold_params[3];
-                                let roughness = gold_params[4];
-                                let direct = eval_direct_pbr(
-                                    p,
-                                    n,
-                                    view_dir,
-                                    albedo,
-                                    metallic,
-                                    roughness,
-                                    sun_dir,
-                                    tlas,
-                                    spheres,
-                                    Some(s_idx),
-                                );
-                                *px_slot += task.throughput * direct;
-
-                                if task.depth + 1 < MAX_BOUNCE_WAVES as u8 {
-                                    let fres = schlick_fresnel(ndotv, albedo);
-                                    let refl_tp = task.throughput * fres * 0.78;
-                                    if refl_tp.x.max(refl_tp.y).max(refl_tp.z) > 0.03 {
-                                        let _ = spawn(RayTask {
-                                            pixel_idx: task.pixel_idx,
-                                            origin: p + n * 2e-3,
-                                            dir: normalize(reflect(task.dir, n)),
-                                            throughput: refl_tp,
-                                            depth: task.depth + 1,
-                                        });
-                                    }
-                                }
+                        }
+                        GEOM_PEDESTAL => {
+                            let mut n = tri_normals[hit.primitive_index as usize];
+                            if dot(n, task.dir) > 0.0 {
+                                n = -n;
                             }
-                            SphereMaterial::IridescentCyan => {
-                                let shift = pow(1.0 - ndotv, 1.8);
-                                let albedo = lerp(vec3(0.06, 0.78, 0.88), vec3(0.68, 0.25, 0.96), shift);
-                                let direct = eval_direct_pbr(
-                                    p,
-                                    n,
-                                    view_dir,
-                                    albedo,
-                                    0.72,
-                                    0.07,
-                                    sun_dir,
-                                    tlas,
-                                    spheres,
-                                    Some(s_idx),
-                                );
-                                *px_slot += task.throughput * direct;
+                            let ndotv = saturate(dot(n, view_dir));
+                            let albedo = vec3(0.11, 0.13, 0.18);
+                            let direct = eval_direct_pbr(
+                                p, n, view_dir, albedo, 0.72, 0.24, sun_dir, tlas, spheres, None,
+                            );
+                            // Subtle glowing trim line along top bezel of the pedestal.
+                            let trim = smoothstep(0.39, 0.42, p.y)
+                                * smoothstep(0.76, 0.86, sqrt(p.x * p.x + p.z * p.z));
+                            let emissive = vec3(0.18, 0.85, 1.00) * (trim * 0.85);
+                            *px_slot += task.throughput * (direct + emissive);
 
-                                if task.depth + 1 < MAX_BOUNCE_WAVES as u8 {
-                                    let fres = schlick_fresnel(ndotv, lerp(vec3(0.14, 0.35, 0.42), albedo, 0.65));
-                                    let refl_tp = task.throughput * fres * 0.84;
-                                    if refl_tp.x.max(refl_tp.y).max(refl_tp.z) > 0.03 {
-                                        let _ = spawn(RayTask {
-                                            pixel_idx: task.pixel_idx,
-                                            origin: p + n * 2e-3,
-                                            dir: normalize(reflect(task.dir, n)),
-                                            throughput: refl_tp,
-                                            depth: task.depth + 1,
-                                        });
-                                    }
+                            if task.depth + 1 < MAX_BOUNCE_WAVES as u8 {
+                                let fres = schlick_fresnel(ndotv, vec3(0.12, 0.14, 0.18));
+                                let refl_tp = task.throughput * fres * 0.45;
+                                if refl_tp.x.max(refl_tp.y).max(refl_tp.z) > 0.04 {
+                                    let _ = spawn(RayTask {
+                                        pixel_idx: task.pixel_idx,
+                                        origin: p + n * 2e-3,
+                                        dir: normalize(reflect(task.dir, n)),
+                                        throughput: refl_tp,
+                                        depth: task.depth + 1,
+                                    });
                                 }
-                            }
-                            SphereMaterial::EmissiveOrb => {
-                                // Glowing plasma core with hot golden center and coral rim.
-                                let core = pow(ndotv, 1.4);
-                                let glow = lerp(vec3(2.8, 0.65, 0.32), vec3(5.8, 2.8, 1.2), core);
-                                *px_slot += task.throughput * glow;
                             }
                         }
+                        GEOM_SPHERE => {
+                            let s_idx = hit.primitive_index as usize;
+                            let sphere = &spheres[s_idx];
+                            let mut n = normalize(p - sphere.center);
+                            if dot(n, task.dir) > 0.0 {
+                                n = -n;
+                            }
+                            let ndotv = saturate(dot(n, view_dir));
+
+                            match sphere.material {
+                                SphereMaterial::MirrorChrome => {
+                                    let albedo = vec3(0.92, 0.95, 0.99);
+                                    let direct = eval_direct_pbr(
+                                        p,
+                                        n,
+                                        view_dir,
+                                        albedo,
+                                        0.98,
+                                        0.04,
+                                        sun_dir,
+                                        tlas,
+                                        spheres,
+                                        Some(s_idx),
+                                    );
+                                    *px_slot += task.throughput * (direct * 0.35);
+
+                                    if task.depth + 1 < MAX_BOUNCE_WAVES as u8 {
+                                        let fres = schlick_fresnel(ndotv, albedo);
+                                        let refl_tp = task.throughput * fres * 0.94;
+                                        if refl_tp.x.max(refl_tp.y).max(refl_tp.z) > 0.03 {
+                                            let _ = spawn(RayTask {
+                                                pixel_idx: task.pixel_idx,
+                                                origin: p + n * 2e-3,
+                                                dir: normalize(reflect(task.dir, n)),
+                                                throughput: refl_tp,
+                                                depth: task.depth + 1,
+                                            });
+                                        }
+                                    }
+                                }
+                                SphereMaterial::BrushedGold(tex_id) => {
+                                    // Bindless 32-bit `TexId(1)` material lookup from `DescriptorHeap`.
+                                    let gold_params = decode_tex_desc(
+                                        desc_heap.read(tex_id).expect("TexId(1) present"),
+                                    );
+                                    let brush = 0.92 + 0.08 * sin(n.y * gold_params[5] + n.x * 6.0);
+                                    let albedo =
+                                        vec3(gold_params[0], gold_params[1], gold_params[2])
+                                            * brush;
+                                    let metallic = gold_params[3];
+                                    let roughness = gold_params[4];
+                                    let direct = eval_direct_pbr(
+                                        p,
+                                        n,
+                                        view_dir,
+                                        albedo,
+                                        metallic,
+                                        roughness,
+                                        sun_dir,
+                                        tlas,
+                                        spheres,
+                                        Some(s_idx),
+                                    );
+                                    *px_slot += task.throughput * direct;
+
+                                    if task.depth + 1 < MAX_BOUNCE_WAVES as u8 {
+                                        let fres = schlick_fresnel(ndotv, albedo);
+                                        let refl_tp = task.throughput * fres * 0.78;
+                                        if refl_tp.x.max(refl_tp.y).max(refl_tp.z) > 0.03 {
+                                            let _ = spawn(RayTask {
+                                                pixel_idx: task.pixel_idx,
+                                                origin: p + n * 2e-3,
+                                                dir: normalize(reflect(task.dir, n)),
+                                                throughput: refl_tp,
+                                                depth: task.depth + 1,
+                                            });
+                                        }
+                                    }
+                                }
+                                SphereMaterial::IridescentCyan => {
+                                    let shift = pow(1.0 - ndotv, 1.8);
+                                    let albedo =
+                                        lerp(vec3(0.06, 0.78, 0.88), vec3(0.68, 0.25, 0.96), shift);
+                                    let direct = eval_direct_pbr(
+                                        p,
+                                        n,
+                                        view_dir,
+                                        albedo,
+                                        0.72,
+                                        0.07,
+                                        sun_dir,
+                                        tlas,
+                                        spheres,
+                                        Some(s_idx),
+                                    );
+                                    *px_slot += task.throughput * direct;
+
+                                    if task.depth + 1 < MAX_BOUNCE_WAVES as u8 {
+                                        let fres = schlick_fresnel(
+                                            ndotv,
+                                            lerp(vec3(0.14, 0.35, 0.42), albedo, 0.65),
+                                        );
+                                        let refl_tp = task.throughput * fres * 0.84;
+                                        if refl_tp.x.max(refl_tp.y).max(refl_tp.z) > 0.03 {
+                                            let _ = spawn(RayTask {
+                                                pixel_idx: task.pixel_idx,
+                                                origin: p + n * 2e-3,
+                                                dir: normalize(reflect(task.dir, n)),
+                                                throughput: refl_tp,
+                                                depth: task.depth + 1,
+                                            });
+                                        }
+                                    }
+                                }
+                                SphereMaterial::EmissiveOrb => {
+                                    // Glowing plasma core with hot golden center and coral rim.
+                                    let core = pow(ndotv, 1.4);
+                                    let glow =
+                                        lerp(vec3(2.8, 0.65, 0.32), vec3(5.8, 2.8, 1.2), core);
+                                    *px_slot += task.throughput * glow;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                }
-            });
+                },
+            );
 
             total_stats.processed = total_stats.processed.saturating_add(tile_stats.processed);
             total_stats.spawned = total_stats.spawned.saturating_add(tile_stats.spawned);
             total_stats.waves = total_stats.waves.saturating_add(tile_stats.waves);
-            total_stats.dropped_on_cap = total_stats.dropped_on_cap.saturating_add(tile_stats.dropped_on_cap);
+            total_stats.dropped_on_cap =
+                total_stats.dropped_on_cap.saturating_add(tile_stats.dropped_on_cap);
         }
     }
 
@@ -1392,16 +1477,21 @@ fn emit_scene_shaders() -> ShaderEmitReport {
     let mut compute_msl = StackWriter::<4096>::new();
     let mut compute_wgsl = StackWriter::<4096>::new();
     emit_unified_msl(&compute_desc, &mut compute_msl).expect("compute MSL fits StackWriter<4096>");
-    emit_unified_wgsl(&compute_desc, &mut compute_wgsl).expect("compute WGSL fits StackWriter<4096>");
+    emit_unified_wgsl(&compute_desc, &mut compute_wgsl)
+        .expect("compute WGSL fits StackWriter<4096>");
 
     let mut fragment_msl = StackWriter::<4096>::new();
     let mut fragment_wgsl = StackWriter::<4096>::new();
-    emit_unified_msl(&fragment_desc, &mut fragment_msl).expect("fragment MSL fits StackWriter<4096>");
-    emit_unified_wgsl(&fragment_desc, &mut fragment_wgsl).expect("fragment WGSL fits StackWriter<4096>");
+    emit_unified_msl(&fragment_desc, &mut fragment_msl)
+        .expect("fragment MSL fits StackWriter<4096>");
+    emit_unified_wgsl(&fragment_desc, &mut fragment_wgsl)
+        .expect("fragment WGSL fits StackWriter<4096>");
 
     assert!(compute_msl.as_str().contains("const device SceneRoot* root [[buffer(0)]]"));
     assert!(!compute_msl.as_str().contains("[[buffer(1)]]"));
-    assert!(compute_wgsl.as_str().contains("@group(0) @binding(0) var<storage, read> root: SceneRoot;"));
+    assert!(
+        compute_wgsl.as_str().contains("@group(0) @binding(0) var<storage, read> root: SceneRoot;")
+    );
     assert!(fragment_msl.as_str().contains("tex_heap[root->tex_base_floor + offset]"));
 
     ShaderEmitReport {
@@ -1457,8 +1547,7 @@ fn write_report(
     writeln!(
         out,
         "Bank Conflicts   : 32x32 Swizzle::xor(5,0,5) APPLE_32={:?} NVIDIA_32={:?}",
-        verify_report.apple_proof,
-        verify_report.nvidia_proof
+        verify_report.apple_proof, verify_report.nvidia_proof
     )?;
     writeln!(
         out,
@@ -2317,7 +2406,8 @@ fn render_scene_metal(
     tri_normals: &[Vec3; 38],
     spheres: &[Sphere; 4],
 ) -> Result<(Vec<u8>, MetalRenderReport), String> {
-    let device = MetalDevice::system_default().map_err(|e| format!("MetalDevice::system_default failed: {e}"))?;
+    let device = MetalDevice::system_default()
+        .map_err(|e| format!("MetalDevice::system_default failed: {e}"))?;
     let info = device.info();
     let device_name = info.name.as_str().to_owned();
     let has_unified_memory = info.has_unified_memory;
@@ -2521,8 +2611,11 @@ fn render_cpu_pixel(
             let p = origin + dir * closest_t;
             let n = vec3(0.0, 1.0, 0.0);
             let view_dir = -dir;
-            let (albedo, emissive, roughness, grid_fade) = eval_floor_material(p, closest_t, floor_params);
-            let direct = eval_direct_pbr(p, n, view_dir, albedo, 0.15, roughness, sun_dir, tlas, spheres, None);
+            let (albedo, emissive, roughness, grid_fade) =
+                eval_floor_material(p, closest_t, floor_params);
+            let direct = eval_direct_pbr(
+                p, n, view_dir, albedo, 0.15, roughness, sun_dir, tlas, spheres, None,
+            );
             let fog = exp(-closest_t * 0.026);
             let horizon_sky = eval_sky(normalize(vec3(dir.x, 0.015, dir.z)), sky_params, sun_dir);
             let shaded = lerp(horizon_sky, direct + emissive, fog);
@@ -2530,7 +2623,8 @@ fn render_cpu_pixel(
 
             if depth + 1 < MAX_BOUNCE_WAVES as u8 && closest_t < 18.0 {
                 let ndotv = saturate(dot(n, view_dir));
-                let fres = schlick_fresnel(ndotv, vec3(0.08, 0.09, 0.12)) * (0.62 * grid_fade * fog);
+                let fres =
+                    schlick_fresnel(ndotv, vec3(0.08, 0.09, 0.12)) * (0.62 * grid_fade * fog);
                 let refl_tp = throughput * fres;
                 if refl_tp.x.max(refl_tp.y).max(refl_tp.z) > 0.03 {
                     origin = p + n * 2e-3;
@@ -2562,9 +2656,12 @@ fn render_cpu_pixel(
                 let edge_glow = 1.0 - smoothstep(0.0, 0.045, edge);
 
                 let ndotv = saturate(dot(n, view_dir));
-                let irid = lerp(vec3(0.24, 0.72, 1.00), vec3(0.84, 0.34, 1.00), pow(1.0 - ndotv, 2.2));
+                let irid =
+                    lerp(vec3(0.24, 0.72, 1.00), vec3(0.84, 0.34, 1.00), pow(1.0 - ndotv, 2.2));
                 let albedo = irid * 0.75;
-                let direct = eval_direct_pbr(p, n, view_dir, albedo, 0.65, 0.08, sun_dir, tlas, spheres, None);
+                let direct = eval_direct_pbr(
+                    p, n, view_dir, albedo, 0.65, 0.08, sun_dir, tlas, spheres, None,
+                );
                 let emissive = vec3(0.35, 0.92, 1.15) * (edge_glow * 0.75) + irid * 0.14;
                 hdr += throughput * (direct + emissive);
 
@@ -2587,8 +2684,11 @@ fn render_cpu_pixel(
                 }
                 let ndotv = saturate(dot(n, view_dir));
                 let albedo = vec3(0.11, 0.13, 0.18);
-                let direct = eval_direct_pbr(p, n, view_dir, albedo, 0.72, 0.24, sun_dir, tlas, spheres, None);
-                let trim = smoothstep(0.39, 0.42, p.y) * smoothstep(0.76, 0.86, sqrt(p.x * p.x + p.z * p.z));
+                let direct = eval_direct_pbr(
+                    p, n, view_dir, albedo, 0.72, 0.24, sun_dir, tlas, spheres, None,
+                );
+                let trim = smoothstep(0.39, 0.42, p.y)
+                    * smoothstep(0.76, 0.86, sqrt(p.x * p.x + p.z * p.z));
                 let emissive = vec3(0.18, 0.85, 1.00) * (trim * 0.85);
                 hdr += throughput * (direct + emissive);
 
@@ -2616,8 +2716,18 @@ fn render_cpu_pixel(
                 match sphere.material {
                     SphereMaterial::MirrorChrome => {
                         let albedo = vec3(0.92, 0.95, 0.99);
-                        let direct =
-                            eval_direct_pbr(p, n, view_dir, albedo, 0.98, 0.04, sun_dir, tlas, spheres, Some(s_idx));
+                        let direct = eval_direct_pbr(
+                            p,
+                            n,
+                            view_dir,
+                            albedo,
+                            0.98,
+                            0.04,
+                            sun_dir,
+                            tlas,
+                            spheres,
+                            Some(s_idx),
+                        );
                         hdr += throughput * (direct * 0.35);
 
                         if depth + 1 < MAX_BOUNCE_WAVES as u8 {
@@ -2633,7 +2743,8 @@ fn render_cpu_pixel(
                         break;
                     }
                     SphereMaterial::BrushedGold(tex_id) => {
-                        let gold_params = decode_tex_desc(desc_heap.read(tex_id).expect("TexId(1) present"));
+                        let gold_params =
+                            decode_tex_desc(desc_heap.read(tex_id).expect("TexId(1) present"));
                         let brush = 0.92 + 0.08 * sin(n.y * gold_params[5] + n.x * 6.0);
                         let albedo = vec3(gold_params[0], gold_params[1], gold_params[2]) * brush;
                         let direct = eval_direct_pbr(
@@ -2665,12 +2776,23 @@ fn render_cpu_pixel(
                     SphereMaterial::IridescentCyan => {
                         let shift = pow(1.0 - ndotv, 1.8);
                         let albedo = lerp(vec3(0.06, 0.78, 0.88), vec3(0.68, 0.25, 0.96), shift);
-                        let direct =
-                            eval_direct_pbr(p, n, view_dir, albedo, 0.72, 0.07, sun_dir, tlas, spheres, Some(s_idx));
+                        let direct = eval_direct_pbr(
+                            p,
+                            n,
+                            view_dir,
+                            albedo,
+                            0.72,
+                            0.07,
+                            sun_dir,
+                            tlas,
+                            spheres,
+                            Some(s_idx),
+                        );
                         hdr += throughput * direct;
 
                         if depth + 1 < MAX_BOUNCE_WAVES as u8 {
-                            let fres = schlick_fresnel(ndotv, lerp(vec3(0.14, 0.35, 0.42), albedo, 0.65));
+                            let fres =
+                                schlick_fresnel(ndotv, lerp(vec3(0.14, 0.35, 0.42), albedo, 0.65));
                             let refl_tp = throughput * fres * 0.84;
                             if refl_tp.x.max(refl_tp.y).max(refl_tp.z) > 0.03 {
                                 origin = p + n * 2e-3;
@@ -2723,14 +2845,10 @@ fn verify_metal_against_cpu_oracle(
 
     if samples_per_pixel > 1 {
         let floor_params = decode_tex_desc(
-            desc_heap
-                .read(TexId::new(scene_root.tex_base_floor))
-                .expect("TexId(0) present"),
+            desc_heap.read(TexId::new(scene_root.tex_base_floor)).expect("TexId(0) present"),
         );
         let sky_params = decode_tex_desc(
-            desc_heap
-                .read(TexId::new(scene_root.tex_base_sky))
-                .expect("TexId(2) present"),
+            desc_heap.read(TexId::new(scene_root.tex_base_sky)).expect("TexId(2) present"),
         );
         let stride = 16usize;
         let mut count = 0usize;
@@ -2774,14 +2892,10 @@ fn verify_metal_against_cpu_oracle(
         est_total_rays = wl_stats.processed as f64;
     } else {
         let floor_params = decode_tex_desc(
-            desc_heap
-                .read(TexId::new(scene_root.tex_base_floor))
-                .expect("TexId(0) present"),
+            desc_heap.read(TexId::new(scene_root.tex_base_floor)).expect("TexId(0) present"),
         );
         let sky_params = decode_tex_desc(
-            desc_heap
-                .read(TexId::new(scene_root.tex_base_sky))
-                .expect("TexId(2) present"),
+            desc_heap.read(TexId::new(scene_root.tex_base_sky)).expect("TexId(2) present"),
         );
         let stride = 8usize;
         let mut count = 0usize;
@@ -2819,18 +2933,9 @@ fn verify_metal_against_cpu_oracle(
     let channels = (compared_pixels * 3).max(1) as f64;
     let mean_abs_channel_diff = sum_abs / channels;
     let mse = sum_sq / channels;
-    let psnr_db = if mse <= 0.0 {
-        f64::INFINITY
-    } else {
-        10.0 * ((255.0 * 255.0) / mse).log10()
-    };
+    let psnr_db = if mse <= 0.0 { f64::INFINITY } else { 10.0 * ((255.0 * 255.0) / mse).log10() };
 
-    OracleDiffReport {
-        compared_pixels,
-        mean_abs_channel_diff,
-        psnr_db,
-        est_total_rays,
-    }
+    OracleDiffReport { compared_pixels, mean_abs_channel_diff, psnr_db, est_total_rays }
 }
 
 fn write_metal_report(
@@ -2845,11 +2950,8 @@ fn write_metal_report(
     let min_ms = metal_report.min_gpu_ns as f64 / 1e6;
     let med_ms = metal_report.median_gpu_ns as f64 / 1e6;
     let host_ms = metal_report.median_host_ns as f64 / 1e6;
-    let fps = if metal_report.median_gpu_ns > 0 {
-        1e9 / metal_report.median_gpu_ns as f64
-    } else {
-        0.0
-    };
+    let fps =
+        if metal_report.median_gpu_ns > 0 { 1e9 / metal_report.median_gpu_ns as f64 } else { 0.0 };
     let spp = metal_report.samples_per_pixel.max(1);
     let total_rays = oracle_diff.est_total_rays * f64::from(spp);
     let mrays_per_sec = if metal_report.median_gpu_ns > 0 {
@@ -3013,7 +3115,8 @@ fn main() -> ExitCode {
     let mut frame_mem = [0u8; 256];
     let mut heap_storage = [TexDesc256::ZERO; 8];
     let mut desc_heap = DescriptorHeap::new(&mut heap_storage, GpuAddr::new(0x0001_8000_0000));
-    let (abi_report, scene_root) = setup_abi_frame(&mut frame_mem, &mut desc_heap, cam_pos, cam_fwd, sun_dir);
+    let (abi_report, scene_root) =
+        setup_abi_frame(&mut frame_mem, &mut desc_heap, cam_pos, cam_fwd, sun_dir);
 
     // Step 2: Static XOR-swizzled layout bank-conflict proofs + Apple M4 schedule verification.
     let verify_report = verify_layouts_and_schedule();
@@ -3037,14 +3140,21 @@ fn main() -> ExitCode {
         ) {
             Ok(res) => res,
             Err(err) => {
-                drop(writeln!(std::io::stderr().lock(), "error: live Metal GPU render failed: {err}"));
+                drop(writeln!(
+                    std::io::stderr().lock(),
+                    "error: live Metal GPU render failed: {err}"
+                ));
                 return ExitCode::FAILURE;
             }
         };
 
         let png_bytes = encode_png_rgb24(args.width as u32, args.height as u32, &rgb);
         if let Err(err) = fs::write(&args.out_path, &png_bytes) {
-            drop(writeln!(std::io::stderr().lock(), "error: failed to write {}: {err}", args.out_path));
+            drop(writeln!(
+                std::io::stderr().lock(),
+                "error: failed to write {}: {err}",
+                args.out_path
+            ));
             return ExitCode::FAILURE;
         }
 
@@ -3088,7 +3198,16 @@ fn main() -> ExitCode {
 
     // Step 5: Emit clean-slate MSL 2.4 & WGSL shaders and print concise verification summary.
     let shader_report = emit_scene_shaders();
-    if write_report(&args.out_path, png_bytes.len(), &abi_report, &verify_report, &wl_stats, &shader_report).is_err() {
+    if write_report(
+        &args.out_path,
+        png_bytes.len(),
+        &abi_report,
+        &verify_report,
+        &wl_stats,
+        &shader_report,
+    )
+    .is_err()
+    {
         return ExitCode::FAILURE;
     }
 

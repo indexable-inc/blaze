@@ -26,7 +26,7 @@ use std::boxed::Box;
 use std::vec::Vec;
 
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_typeck::ItemKey;
 
 use super::body::{Body, BodyError, lower_fn, lower_member};

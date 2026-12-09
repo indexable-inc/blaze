@@ -2,7 +2,7 @@
 //! wired into `ProjectWorld::check_borrows`): the type check files the goal that fails on its
 //! superset interior as a stalled row (`blaze_typeck::check_deferring`), the borrow check lowers
 //! the block's body once (borrows_nested.rs), its exact interior is computed from that lowering
-//! (blaze-flow-lower `interior`), and the row is decided on it (`decide_stalled_listed`).
+//! (blaze-borrow `interior`), and the row is decided on it (`decide_stalled_listed`).
 //!
 //! The rule: the Reference, "Async blocks": the block's future is "roughly equivalent to an
 //! enum with one variant per await point, where each variant stores the data needed to resume

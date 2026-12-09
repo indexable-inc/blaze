@@ -1,0 +1,171 @@
+//! Indexed execution of independent, prepared macro calls.
+
+#![blaze::sans_io]
+
+use blaze_own::{AVec, Alloc};
+
+use crate::{Call, ExpandCx, ExpandError, Expanded, Prepared, expand_prepared};
+
+/// Evaluate each index exactly once and append its result in index order.
+///
+/// Like the scope driver's map, this interface permits allocator-bound values.
+/// A driver may use threads only when it can establish that the specific work,
+/// its allocators, and the transfer of its results are safe across workers.
+pub trait BatchPar {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>);
+}
+
+pub struct SerialPar;
+
+impl BatchPar for SerialPar {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+        out.extend((0..n).map(f));
+    }
+}
+
+pub struct BatchCall<'c> {
+    pub prepared: &'c Prepared<'c>,
+    pub call: &'c Call<'c>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchPlant {
+    None,
+    ReverseOutput,
+}
+
+pub fn expand_batch_prepared<'a, C: ExpandCx + Sync, P: BatchPar, A: Fn(usize) -> Alloc<'a> + Sync>(
+    calls: &[BatchCall<'_>],
+    cx: &C,
+    par: &P,
+    item_alloc: A,
+    out_alloc: Alloc<'a>,
+) -> AVec<'a, Result<Expanded<'a>, ExpandError>> {
+    expand_batch_prepared_with_plant(calls, cx, par, item_alloc, out_alloc, BatchPlant::None)
+}
+
+pub fn expand_batch_prepared_with_plant<'a, C: ExpandCx + Sync, P: BatchPar, A: Fn(usize) -> Alloc<'a> + Sync>(
+    calls: &[BatchCall<'_>],
+    cx: &C,
+    par: &P,
+    item_alloc: A,
+    out_alloc: Alloc<'a>,
+    plant: BatchPlant,
+) -> AVec<'a, Result<Expanded<'a>, ExpandError>> {
+    let mut out = AVec::with_capacity_in(calls.len(), out_alloc);
+    par.map(calls.len(), |index| {
+        let call = &calls[index];
+        expand_prepared(call.prepared, call.call, cx, item_alloc(index))
+    }, &mut out);
+    if plant == BatchPlant::ReverseOutput {
+        out.reverse();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        BuiltinDerive, BuiltinFn, CallSite, DefAt, DefSite, Edition, Export,
+        HostError, IncludeAs, Included, ItemAttrs, LocalInner, MacroDefinition, Place, PlaceOf,
+        ProcCall, Produced, TokenStream, lex, lex_inside, prepare,
+    };
+    use blaze_id::{ContentId, CrateItemKey};
+    use blaze_sim::{Config, Tape, Verdict, check, search};
+
+    struct Cx;
+
+    impl ExpandCx for Cx {
+        fn env(&self, _: &str) -> Result<Option<&str>, HostError> { Ok(None) }
+        fn cfg(&self, _: &TokenStream<'_>) -> Result<bool, HostError> { Ok(false) }
+        fn include(&self, _: &str, _: IncludeAs) -> Result<Included<'_>, HostError> { Ok(Included::Missing) }
+        fn place(&self, _: PlaceOf) -> Result<Place<'_>, HostError> { Ok(Place::Number(1)) }
+        fn run_proc_macro<'a>(&self, _: &MacroDefinition<'_>, _: ProcCall<'_>, _: Alloc<'a>) -> Result<Produced<'a>, HostError> {
+            panic!("the fixture has no proc macros")
+        }
+    }
+
+    struct Shuffled<'a>(&'a Tape);
+
+    impl BatchPar for Shuffled<'_> {
+        fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+            let alloc = blaze_own::testing::heap().alloc();
+            let mut order = AVec::with_capacity_in(n, alloc);
+            order.extend(0..n);
+            let mut slots = AVec::with_capacity_in(n, alloc);
+            slots.extend((0..n).map(|_| None));
+            for remaining in (1..=n).rev() {
+                let selected = self.0.below(remaining as u64, "next worker index") as usize;
+                order.swap(selected, remaining - 1);
+                let index = order[remaining - 1];
+                slots[index] = Some(f(index));
+            }
+            out.extend(slots.into_iter().map(|slot| slot.expect("every index completes")));
+        }
+    }
+
+    fn agrees(par: &impl BatchPar, plant: BatchPlant) -> bool {
+        let alloc = blaze_own::testing::heap().alloc();
+        let edition = Edition::E2021;
+        let at = DefAt {
+            site: DefSite { krate: CrateItemKey(ContentId([1; 32])), module: None },
+            edition,
+            export: Export::Local,
+            local_inner: LocalInner::No,
+            transparency: None,
+        };
+        let source = "#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)] struct Value(u8);";
+        let mut derives = ItemAttrs::new(lex(source, edition, alloc).expect("item"))
+            .derives(&mut |_, _| Ok::<_, core::convert::Infallible>(false))
+            .expect("derive attributes")
+            .expect("item retained");
+        let rules = lex("{ ($name:ident) => { struct $name; }; }", edition, alloc).expect("rules");
+        let rule_input = lex_inside("Made", edition, alloc).expect("rules input");
+        let builtin_input = lex_inside(r#""hello", " world""#, edition, alloc).expect("builtin input");
+        let defs = [
+            MacroDefinition::builtin_derive(BuiltinDerive::Debug, at, alloc),
+            MacroDefinition::builtin_derive(BuiltinDerive::Clone, at, alloc),
+            MacroDefinition::builtin_derive(BuiltinDerive::Copy, at, alloc),
+            MacroDefinition::builtin_derive(BuiltinDerive::PartialEq, at, alloc),
+            MacroDefinition::builtin_derive(BuiltinDerive::Eq, at, alloc),
+            MacroDefinition::builtin_derive(BuiltinDerive::PartialOrd, at, alloc),
+            MacroDefinition::builtin_derive(BuiltinDerive::Ord, at, alloc),
+            MacroDefinition::builtin_derive(BuiltinDerive::Hash, at, alloc),
+            MacroDefinition::builtin_derive(BuiltinDerive::Default, at, alloc),
+            MacroDefinition::rules(rules, at),
+            MacroDefinition::builtin_fn(BuiltinFn::Concat, at, alloc),
+        ];
+        let prepared = defs.each_ref().map(|def| prepare(def).expect("prepare"));
+        let sites: [CallSite; 9] = core::array::from_fn(|i| derives.call_site(i, edition).expect("derive site"));
+        let calls: [Call<'_>; 11] = core::array::from_fn(|i| match i {
+            9 => Call::fn_like(&rule_input, CallSite::root(edition)),
+            10 => Call::fn_like(&builtin_input, CallSite::root(edition)),
+            _ => Call::derive(&derives.input, derives.facts(&derives.uses[i]), sites[i]),
+        });
+        let batch: [BatchCall<'_>; 11] = core::array::from_fn(|i| BatchCall { prepared: &prepared[i], call: &calls[i] });
+        let serial = expand_batch_prepared(&batch, &Cx, &SerialPar, |_| blaze_own::testing::heap().alloc(), alloc);
+        let actual = expand_batch_prepared_with_plant(&batch, &Cx, par, |_| blaze_own::testing::heap().alloc(), alloc, plant);
+        assert!(serial.iter().all(|result| matches!(result, Ok(Expanded::Expansion(exp))
+            if !exp.tokens.is_empty() && !exp.diagnostics.iter().any(|diag| diag.is_error()))));
+        actual.len() == serial.len() && serial.iter().zip(actual.iter()).all(|(expected, got)| {
+            match (expected, got) {
+                (Ok(Expanded::Expansion(expected)), Ok(Expanded::Expansion(got))) => expected == got,
+                _ => false,
+            }
+        })
+    }
+
+    #[test]
+    fn serial_batch_preserves_index_order() {
+        assert!(agrees(&SerialPar, BatchPlant::None));
+        assert!(!agrees(&SerialPar, BatchPlant::ReverseOutput));
+    }
+
+    #[test]
+    fn shuffled_batch_matches_serial_and_the_oracle_detects_reversed_slots() {
+        check(Config::cases(32), |tape| assert!(agrees(&Shuffled(tape), BatchPlant::None)));
+        let verdict = search(Config::cases(32), |tape| assert!(agrees(&Shuffled(tape), BatchPlant::ReverseOutput)));
+        assert!(matches!(verdict, Verdict::Failed(_)));
+    }
+}

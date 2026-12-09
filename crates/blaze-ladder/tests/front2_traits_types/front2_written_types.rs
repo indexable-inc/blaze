@@ -8,7 +8,7 @@
 //! - A type alias impl trait (front2/tait.rs): `pub type Hidden = impl Shown;` held in a
 //!   struct's field. A body sees its written bound (`x.h.shown()` resolves through `Shown`);
 //!   an auto trait of it (`Send`) is refused BY NAME, naming `define_opaque`, never guessed.
-//! - A type macro an expansion writes with `$crate` (front2/type_expand.rs, blaze-lower
+//! - A type macro an expansion writes with `$crate` (front2/type_expand.rs, blaze-zir
 //!   `lower_type_text_expanding_marked`): the library's `holder!(Held)` writes `pub struct
 //!   Held { pub f: $crate::inner_ty!() }` in the user crate; the call is read in `tails`, where
 //!   `inner_ty!` is. The control: the user writing `crate::inner_ty!()` in its own file names
@@ -54,7 +54,7 @@ use blaze_ladder::front2::check::{BuildOrder, CheckFail, Records, check_body};
 use blaze_ladder::front2::heads::Store;
 use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::refusal::SourceFile;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_mem::Frame;
 use blaze_own::{Alloc, Erased};
 use blaze_scope::graph::{CrateId, Sysroot};

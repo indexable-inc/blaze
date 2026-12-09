@@ -33,11 +33,23 @@ fn quad_vs(vid: VertexIndex, iid: InstanceIndex, g: &Globals, insts: &[Inst]) ->
     let r = insts[iid.get() as usize].rect;
     let c = vec2((vid.get() & 1) as f32, (vid.get() >> 1) as f32);
     let p = r.xy() + c * r.zw();
-    V { uv: c, pos: Position(vec4(p.x / g.view.x, p.y / g.view.y, 0.0, 1.0)), id: Flat(iid.get()), edge: Linear(c) }
+    V {
+        uv: c,
+        pos: Position(vec4(p.x / g.view.x, p.y / g.view.y, 0.0, 1.0)),
+        id: Flat(iid.get()),
+        edge: Linear(c),
+    }
 }
 
 #[crate::fragment]
-fn quad_fs(v: V, insts: &[Inst], g: &Globals, tex: &Texture2d, smp: &Sampler, mask: &Texture2d) -> Vec4 {
+fn quad_fs(
+    v: V,
+    insts: &[Inst],
+    g: &Globals,
+    tex: &Texture2d,
+    smp: &Sampler,
+    mask: &Texture2d,
+) -> Vec4 {
     let _ = (insts, tex, smp, mask);
     g.tint * v.uv.x
 }
@@ -84,7 +96,12 @@ fn kinds_come_from_the_types() {
     let kinds: Vec<Kind> = quad_vs::ENTRY.params.iter().map(|p| p.kind).collect();
     assert_eq!(
         kinds,
-        [Kind::VertexIndex, Kind::InstanceIndex, Kind::Uniform { size: 32 }, Kind::Storage { stride: 32 }]
+        [
+            Kind::VertexIndex,
+            Kind::InstanceIndex,
+            Kind::Uniform { size: 32 },
+            Kind::Storage { stride: 32 }
+        ]
     );
     assert_eq!(quad_vs::ENTRY.stage, Stage::Vertex);
     assert_eq!(quad_fs::ENTRY.stage, Stage::Fragment);
@@ -100,7 +117,11 @@ fn varyings_locations_skip_the_position() {
     assert_eq!(
         f,
         [
-            Field { name: "uv", kind: value(ValueTy::Vec2, Interp::Perspective), location: Some(0) },
+            Field {
+                name: "uv",
+                kind: value(ValueTy::Vec2, Interp::Perspective),
+                location: Some(0)
+            },
             Field { name: "pos", kind: FieldKind::Position, location: None },
             Field { name: "id", kind: value(ValueTy::U32, Interp::Flat), location: Some(1) },
             Field { name: "edge", kind: value(ValueTy::Vec2, Interp::Linear), location: Some(2) },
@@ -169,7 +190,16 @@ fn frac_and_sign_are_slangs() {
         assert_eq!(x - f, x.floor());
         assert_eq!(frac(-0.25), 0.75);
         let s = sign(x);
-        assert_eq!(s, if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 });
+        assert_eq!(
+            s,
+            if x > 0.0 {
+                1.0
+            } else if x < 0.0 {
+                -1.0
+            } else {
+                0.0
+            }
+        );
         assert_eq!((sign(0.0), sign(-0.0), sign(f32::NAN)), (0.0, 0.0, 0.0));
         assert_eq!(vec3(x, 0.0, -2.0).sign(), vec3(s, 0.0, -1.0));
     });
@@ -211,7 +241,14 @@ struct Lamp {
 
 /// A kernel in light.slang's shape: a uniform, the TLAS, read-only storage, and storage it writes.
 #[crate::kernel(threads = (8, 8))]
-fn light_cs(t: Thread, view: &Globals, scene: &Tlas, lamps: &[Lamp], cells: &[UVec2], acc: &RawOut<UVec2>) {
+fn light_cs(
+    t: Thread,
+    view: &Globals,
+    scene: &Tlas,
+    lamps: &[Lamp],
+    cells: &[UVec2],
+    acc: &RawOut<UVec2>,
+) {
     let _ = (t, view, scene, lamps, cells, acc);
 }
 
@@ -267,7 +304,10 @@ fn check_refuses_what_a_stage_may_not_take() {
     use crate::{EntryDesc, ParamDesc, check, layout};
     fn refusal(e: EntryDesc) -> Option<String> {
         std::panic::catch_unwind(|| check(&e)).err().map(|p| {
-            p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default()
+            p.downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_default()
         })
     }
     static ONE: [ParamDesc; 1] = layout(["t"], [Kind::Thread]);
@@ -280,21 +320,34 @@ fn check_refuses_what_a_stage_may_not_take() {
         out,
         sizes: None,
     };
-    let fragment = |params: &'static [ParamDesc]| EntryDesc { name: "f", stage: Stage::Fragment, params, out: Out::Color, sizes: None };
+    let fragment = |params: &'static [ParamDesc]| EntryDesc {
+        name: "f",
+        stage: Stage::Fragment,
+        params,
+        out: Out::Color,
+        sizes: None,
+    };
     // Positive controls.
     assert_eq!(refusal(kernel(32, 32, 1, &ONE, Out::Nothing)), None);
     assert_eq!(refusal(kernel(1, 1, 1, &RAW, Out::Nothing)), None);
     // Workgroup bounds.
-    assert!(refusal(kernel(32, 33, 1, &ONE, Out::Nothing)).unwrap().contains("at most 1024 threads"));
+    assert!(
+        refusal(kernel(32, 33, 1, &ONE, Out::Nothing)).unwrap().contains("at most 1024 threads")
+    );
     assert!(refusal(kernel(8, 0, 1, &ONE, Out::Nothing)).unwrap().contains("at least one thread"));
     // What a kernel returns and takes.
-    assert!(refusal(kernel(8, 8, 1, &ONE, Out::Color)).unwrap().contains("a kernel returns nothing"));
-    assert!(refusal(kernel(8, 8, 1, &VID, Out::Nothing)).unwrap().contains("its identity is a Thread"));
+    assert!(
+        refusal(kernel(8, 8, 1, &ONE, Out::Color)).unwrap().contains("a kernel returns nothing")
+    );
+    assert!(
+        refusal(kernel(8, 8, 1, &VID, Out::Nothing)).unwrap().contains("its identity is a Thread")
+    );
     // What only a kernel takes.
     assert!(refusal(fragment(&ONE)).unwrap().contains("only a kernel"));
     assert!(refusal(fragment(&RAW)).unwrap().contains("only a kernel"));
     assert_eq!(refusal(fragment(&[])), None);
-    let vertex_nothing = EntryDesc { name: "v", stage: Stage::Vertex, params: &[], out: Out::Nothing, sizes: None };
+    let vertex_nothing =
+        EntryDesc { name: "v", stage: Stage::Vertex, params: &[], out: Out::Nothing, sizes: None };
     assert!(refusal(vertex_nothing).unwrap().contains("a vertex stage returns"));
 }
 
@@ -306,7 +359,10 @@ fn halves_round_trip_and_round_to_even() {
         let nan = (h >> 10) & 0x1f == 0x1f && h & 0x3ff != 0;
         let x = f16tof32(h);
         if nan {
-            assert!(x.is_nan() && f32tof16(x) & 0x7c00 == 0x7c00 && f32tof16(x) & 0x3ff != 0, "{h:#06x}");
+            assert!(
+                x.is_nan() && f32tof16(x) & 0x7c00 == 0x7c00 && f32tof16(x) & 0x3ff != 0,
+                "{h:#06x}"
+            );
         } else {
             assert_eq!(f32tof16(x), h, "{h:#06x} through {x}");
         }
@@ -343,7 +399,10 @@ fn f32tof16_is_the_nearest_half() {
 #[test]
 fn a_kernel_thread_reads_its_ids() {
     let t = Thread::new_for_tests(uvec3(3, 4, 0), uvec3(3, 4, 0), uvec3(0, 0, 0));
-    assert_eq!((t.global().xy(), t.local(), t.group()), (uvec2(3, 4), uvec3(3, 4, 0), uvec3(0, 0, 0)));
+    assert_eq!(
+        (t.global().xy(), t.local(), t.group()),
+        (uvec2(3, 4), uvec3(3, 4, 0), uvec3(0, 0, 0))
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -411,10 +470,38 @@ fn pure_proc_macros_handle_all_forms() {
     let f = <IntVaryings as crate::Varyings>::FIELDS;
     assert_eq!(f.len(), 5);
     assert_eq!(f[0].location, None);
-    assert_eq!(f[1], Field { name: "u2", kind: FieldKind::Value { ty: ValueTy::UVec2, interp: Interp::Flat }, location: Some(0) });
-    assert_eq!(f[2], Field { name: "u3", kind: FieldKind::Value { ty: ValueTy::UVec3, interp: Interp::Flat }, location: Some(1) });
-    assert_eq!(f[3], Field { name: "i3", kind: FieldKind::Value { ty: ValueTy::IVec3, interp: Interp::Flat }, location: Some(2) });
-    assert_eq!(f[4], Field { name: "i4", kind: FieldKind::Value { ty: ValueTy::IVec4, interp: Interp::Flat }, location: Some(3) });
+    assert_eq!(
+        f[1],
+        Field {
+            name: "u2",
+            kind: FieldKind::Value { ty: ValueTy::UVec2, interp: Interp::Flat },
+            location: Some(0)
+        }
+    );
+    assert_eq!(
+        f[2],
+        Field {
+            name: "u3",
+            kind: FieldKind::Value { ty: ValueTy::UVec3, interp: Interp::Flat },
+            location: Some(1)
+        }
+    );
+    assert_eq!(
+        f[3],
+        Field {
+            name: "i3",
+            kind: FieldKind::Value { ty: ValueTy::IVec3, interp: Interp::Flat },
+            location: Some(2)
+        }
+    );
+    assert_eq!(
+        f[4],
+        Field {
+            name: "i4",
+            kind: FieldKind::Value { ty: ValueTy::IVec4, interp: Interp::Flat },
+            location: Some(3)
+        }
+    );
 
     // Non-flat integer varying (e.g. UVec2 / IVec3 / IVec4) must be refused by `layout_fields`.
     for ty in [ValueTy::UVec2, ValueTy::UVec3, ValueTy::IVec3, ValueTy::IVec4] {
@@ -461,19 +548,44 @@ fn no_std_math_matches_std_within_tight_tolerance() {
 
         let pos = tape.f32_in(1e-20..=1e20, "pos");
         assert!(close(ln(pos), pos.ln(), 1e-6, 1e-6), "ln({pos}): {} vs {}", ln(pos), pos.ln());
-        assert!(close(log2(pos), pos.log2(), 1e-6, 1e-6), "log2({pos}): {} vs {}", log2(pos), pos.log2());
+        assert!(
+            close(log2(pos), pos.log2(), 1e-6, 1e-6),
+            "log2({pos}): {} vs {}",
+            log2(pos),
+            pos.log2()
+        );
         assert!(close(sqrt(pos), pos.sqrt(), 1e-6, 1e-37), "sqrt({pos})");
         assert!(close(rsqrt(pos), 1.0 / pos.sqrt(), 1e-6, 1e-37), "rsqrt({pos})");
 
         let base = tape.f32_in(1e-3..=1e3, "base");
         let e = tape.f32_in(-4.0..=4.0, "exp");
-        assert!(close(pow(base, e), base.powf(e), 2e-6, 1e-6), "pow({base}, {e}): {} vs {}", pow(base, e), base.powf(e));
+        assert!(
+            close(pow(base, e), base.powf(e), 2e-6, 1e-6),
+            "pow({base}, {e}): {} vs {}",
+            pow(base, e),
+            base.powf(e)
+        );
 
         let ang = tape.f32_in(-1000.0..=1000.0, "ang");
-        assert!(close(sin(ang), ang.sin(), 1e-6, 1e-6), "sin({ang}): {} vs {}", sin(ang), ang.sin());
-        assert!(close(cos(ang), ang.cos(), 1e-6, 1e-6), "cos({ang}): {} vs {}", cos(ang), ang.cos());
+        assert!(
+            close(sin(ang), ang.sin(), 1e-6, 1e-6),
+            "sin({ang}): {} vs {}",
+            sin(ang),
+            ang.sin()
+        );
+        assert!(
+            close(cos(ang), ang.cos(), 1e-6, 1e-6),
+            "cos({ang}): {} vs {}",
+            cos(ang),
+            ang.cos()
+        );
         if ang.cos().abs() > 1e-2 {
-            assert!(close(tan(ang), ang.tan(), 2e-6, 1e-5), "tan({ang}): {} vs {}", tan(ang), ang.tan());
+            assert!(
+                close(tan(ang), ang.tan(), 2e-6, 1e-5),
+                "tan({ang}): {} vs {}",
+                tan(ang),
+                ang.tan()
+            );
         }
 
         let ay = tape.f32_in(-100.0..=100.0, "ay");
@@ -540,7 +652,10 @@ fn vector_math_and_bitwise_ops_work() {
     assert_eq!(a >> 1u32, uvec3(0b0110, 0b0101, 0b0001));
 
     let iv = ivec3(1, -2, 3);
-    assert_eq!((-iv, iv.xy(), iv.extend(4), iv.as_vec3()), (ivec3(-1, 2, -3), ivec2(1, -2), ivec4(1, -2, 3, 4), vec3(1.0, -2.0, 3.0)));
+    assert_eq!(
+        (-iv, iv.xy(), iv.extend(4), iv.as_vec3()),
+        (ivec3(-1, 2, -3), ivec2(1, -2), ivec4(1, -2, 3, 4), vec3(1.0, -2.0, 3.0))
+    );
     assert_eq!(core::mem::size_of::<IVec3>(), 12);
 }
 
@@ -622,7 +737,8 @@ fn cpu_compute_dispatch_runs_gpu_kernel_and_checks_launches() {
     // 2. Run 3D kernel on CPU.
     let mut buf3d = [UVec3::default(); 32];
     let grid3d = Grid::new(uvec3(1, 1, 1), uvec3(4, 4, 2));
-    let proof = crate::check_launch(&tuple_3d_cs::ENTRY, grid3d, buf3d.len()).expect("valid launch");
+    let proof =
+        crate::check_launch(&tuple_3d_cs::ENTRY, grid3d, buf3d.len()).expect("valid launch");
     assert_eq!(proof.output_len(), 32);
     let raw3d = RawOut::from_slice(&mut buf3d);
     crate::cpu::dispatch_compute(grid3d, |t| tuple_3d_cs(t, raw3d));
@@ -757,7 +873,12 @@ fn cpu_texture2d_and_sampler_filtering_and_mips() {
     assert_eq!(tex.sample(&smp_mir, vec2(1.25, 0.25)), green); // 1.25 mirrors to 0.75 -> x=1
 
     // Calling a #[gpu::fragment] shader directly on CPU with HostTexture2d!
-    let v = V { uv: vec2(0.5, 0.5), pos: Position::default(), id: Flat(0), edge: Linear(vec2(0.0, 0.0)) };
+    let v = V {
+        uv: vec2(0.5, 0.5),
+        pos: Position::default(),
+        id: Flat(0),
+        edge: Linear(vec2(0.0, 0.0)),
+    };
     let frag = sampled_fs(v, &tex, &smp_lin);
     assert!((frag - avg).length() < 1e-6);
 }
@@ -765,16 +886,18 @@ fn cpu_texture2d_and_sampler_filtering_and_mips() {
 #[test]
 fn cpu_tlas_and_inline_ray_query_triangles_culling_and_procedural() {
     // Two parallel triangles at z = -2 (front-facing CCW from +Z) and z = -4.
-    let near_tri = Triangle::new(vec3(-1.0, -1.0, -2.0), vec3(1.0, -1.0, -2.0), vec3(0.0, 1.0, -2.0))
-        .with_instance(1, 100)
-        .with_geometry(0, 7)
-        .with_mask(0x01)
-        .with_opaque(false);
-    let far_tri = Triangle::new(vec3(-2.0, -2.0, -4.0), vec3(2.0, -2.0, -4.0), vec3(0.0, 2.0, -4.0))
-        .with_instance(2, 200)
-        .with_geometry(1, 9)
-        .with_mask(0x02)
-        .with_opaque(true);
+    let near_tri =
+        Triangle::new(vec3(-1.0, -1.0, -2.0), vec3(1.0, -1.0, -2.0), vec3(0.0, 1.0, -2.0))
+            .with_instance(1, 100)
+            .with_geometry(0, 7)
+            .with_mask(0x01)
+            .with_opaque(false);
+    let far_tri =
+        Triangle::new(vec3(-2.0, -2.0, -4.0), vec3(2.0, -2.0, -4.0), vec3(0.0, 2.0, -4.0))
+            .with_instance(2, 200)
+            .with_geometry(1, 9)
+            .with_mask(0x02)
+            .with_opaque(true);
     let sphere_box = ProceduralAabb::new(vec3(-1.0, -1.0, -6.0), vec3(1.0, 1.0, -4.5))
         .with_instance(3, 300)
         .with_geometry(2, 42)
@@ -784,12 +907,16 @@ fn cpu_tlas_and_inline_ray_query_triangles_culling_and_procedural() {
     let aabbs = [sphere_box];
     let tlas = Tlas::from_geometry(&tris, &aabbs);
 
-    let ray = Ray { origin: vec3(0.0, 0.0, 0.0), dir: vec3(0.0, 0.0, -1.0), tmin: 0.01, tmax: 100.0 };
+    let ray =
+        Ray { origin: vec3(0.0, 0.0, 0.0), dir: vec3(0.0, 0.0, -1.0), tmin: 0.01, tmax: 100.0 };
 
     // 1. Opaque trace finds closest triangle (near_tri at t = 2.0).
     let hit = tlas.trace(ray, 0xFF).expect("hits near_tri");
     assert!((hit.t - 2.0).abs() < 1e-5);
-    assert_eq!((hit.instance_index, hit.instance_custom_index, hit.geometry_index, hit.primitive_index), (1, 100, 0, 7));
+    assert_eq!(
+        (hit.instance_index, hit.instance_custom_index, hit.geometry_index, hit.primitive_index),
+        (1, 100, 0, 7)
+    );
     assert!(hit.front_face);
     // Check barycentrics reconstruct the hit point (0, 0, -2).
     let w0 = 1.0 - hit.barycentrics.x - hit.barycentrics.y;
@@ -804,12 +931,15 @@ fn cpu_tlas_and_inline_ray_query_triangles_culling_and_procedural() {
     assert!(!tlas.occluded(Ray { origin: vec3(10.0, 10.0, 0.0), ..ray }, 0xFF));
 
     // 3. Face culling: ray from behind hits back face; CULL_BACK_FACING skips it.
-    let back_ray = Ray { origin: vec3(0.0, 0.0, -10.0), dir: vec3(0.0, 0.0, 1.0), tmin: 0.01, tmax: 100.0 };
-    let mut q_cull = RayQuery::new(&tlas, back_ray, RayFlags::FORCE_OPAQUE | RayFlags::CULL_BACK_FACING);
+    let back_ray =
+        Ray { origin: vec3(0.0, 0.0, -10.0), dir: vec3(0.0, 0.0, 1.0), tmin: 0.01, tmax: 100.0 };
+    let mut q_cull =
+        RayQuery::new(&tlas, back_ray, RayFlags::FORCE_OPAQUE | RayFlags::CULL_BACK_FACING);
     while q_cull.proceed().is_some() {}
     assert!(q_cull.committed().is_none(), "back-facing triangles culled");
 
-    let mut q_keep = RayQuery::new(&tlas, back_ray, RayFlags::FORCE_OPAQUE | RayFlags::CULL_FRONT_FACING);
+    let mut q_keep =
+        RayQuery::new(&tlas, back_ray, RayFlags::FORCE_OPAQUE | RayFlags::CULL_FRONT_FACING);
     while q_keep.proceed().is_some() {}
     let back_hit = q_keep.committed().expect("back-facing triangle kept");
     assert!(!back_hit.front_face);
@@ -833,7 +963,10 @@ fn cpu_tlas_and_inline_ray_query_triangles_culling_and_procedural() {
     let mut q_proc = RayQuery::with_mask(&tlas, ray, RayFlags::NONE, 0x04);
     let mut saw_proc = false;
     while let Some(cand) = q_proc.proceed() {
-        if let Candidate::Procedural { instance_custom_index, primitive_index, tmin, tmax, .. } = cand {
+        if let Candidate::Procedural {
+            instance_custom_index, primitive_index, tmin, tmax, ..
+        } = cand
+        {
             saw_proc = true;
             assert_eq!((instance_custom_index, primitive_index), (300, 42));
             assert!((tmin - 4.5).abs() < 1e-5 && (tmax - 6.0).abs() < 1e-5);
@@ -910,17 +1043,14 @@ fn cpu_quad_derivatives_discard_and_software_rasterizer() {
 #[test]
 fn structured_ir_emits_valid_msl24_and_wgsl_matching_entry_desc() {
     use crate::emit::{
-        IrBinOp, IrEntry, IrExpr, IrField, IrStmt, IrStruct, IrTy, ShaderModule, StackWriter, emit_msl, emit_wgsl,
+        IrBinOp, IrEntry, IrExpr, IrField, IrStmt, IrStruct, IrTy, ShaderModule, StackWriter,
+        emit_msl, emit_wgsl,
     };
 
-    const GLOBALS_FIELDS: [IrField; 2] = [
-        IrField { name: "view", ty: IrTy::Vec4 },
-        IrField { name: "tint", ty: IrTy::Vec4 },
-    ];
-    const INST_FIELDS: [IrField; 2] = [
-        IrField { name: "rect", ty: IrTy::Vec4 },
-        IrField { name: "info", ty: IrTy::UVec4 },
-    ];
+    const GLOBALS_FIELDS: [IrField; 2] =
+        [IrField { name: "view", ty: IrTy::Vec4 }, IrField { name: "tint", ty: IrTy::Vec4 }];
+    const INST_FIELDS: [IrField; 2] =
+        [IrField { name: "rect", ty: IrTy::Vec4 }, IrField { name: "info", ty: IrTy::UVec4 }];
     const STRUCTS: [IrStruct; 2] = [
         IrStruct { name: "Globals", fields: &GLOBALS_FIELDS },
         IrStruct { name: "Inst", fields: &INST_FIELDS },
@@ -993,7 +1123,9 @@ fn structured_ir_emits_valid_msl24_and_wgsl_matching_entry_desc() {
     assert!(msl_src.contains("texture2d<float> mask [[texture(1)]]"));
     assert!(msl_src.contains("constant uint* _gpu_sizes [[buffer(2)]]"));
     assert!(msl_src.contains("tex.sample(smp, v.uv)"));
-    assert!(msl_src.contains("metal::raytracing::instance_acceleration_structure scene [[buffer(1)]]"));
+    assert!(
+        msl_src.contains("metal::raytracing::instance_acceleration_structure scene [[buffer(1)]]")
+    );
     assert!(msl_src.contains("device uint2* acc [[buffer(4)]]"));
     assert!(msl_src.contains("constant uint* _gpu_sizes [[buffer(5)]]"));
     assert!(msl_src.contains("threadgroup_barrier(mem_flags::mem_threadgroup);"));
@@ -1011,7 +1143,10 @@ fn structured_ir_emits_valid_msl24_and_wgsl_matching_entry_desc() {
     assert!(wgsl_src.contains("@group(0) @binding(2) var tex: texture_2d<f32>;"));
     assert!(wgsl_src.contains("@group(0) @binding(3) var smp: sampler;"));
     assert!(wgsl_src.contains("@group(0) @binding(4) var mask: texture_2d<f32>;"));
-    assert!(!wgsl_src.contains("_gpu_sizes"), "WGSL lowers BufferLen to arrayLength(&buf) and omits unused _gpu_sizes");
+    assert!(
+        !wgsl_src.contains("_gpu_sizes"),
+        "WGSL lowers BufferLen to arrayLength(&buf) and omits unused _gpu_sizes"
+    );
     assert!(wgsl_src.contains("textureSample(tex, smp, v.uv)"));
     assert!(wgsl_src.contains("@compute @workgroup_size(8, 8, 1)"));
     assert!(wgsl_src.contains("@group(0) @binding(1) var scene: acceleration_structure;"));
@@ -1041,7 +1176,8 @@ fn pipe_fs(v: PipeV, vp: &Vec4, clips: &[Vec4], smp: &Sampler, tex: &Texture2d) 
 #[test]
 fn emit_wgsl_pipeline_deduplicates_and_numbers_shared_vertex_fragment_bindings() {
     use crate::emit::{
-        IrEntry, IrExpr, IrField, IrStmt, IrStruct, IrTy, ShaderModule, StackWriter, emit_msl, emit_wgsl_pipeline,
+        IrEntry, IrExpr, IrField, IrStmt, IrStruct, IrTy, ShaderModule, StackWriter, emit_msl,
+        emit_wgsl_pipeline,
     };
 
     const VP_FIELDS: [IrField; 1] = [IrField { name: "size", ty: IrTy::Vec4 }];
@@ -1050,7 +1186,15 @@ fn emit_wgsl_pipeline_deduplicates_and_numbers_shared_vertex_fragment_bindings()
     let vs_ret = IrExpr::Construct(
         IrTy::Struct("pipe_vs_out"),
         &[
-            IrExpr::Construct(IrTy::Vec4, &[IrExpr::LitF32(0.0), IrExpr::LitF32(0.0), IrExpr::LitF32(0.0), IrExpr::LitF32(1.0)]),
+            IrExpr::Construct(
+                IrTy::Vec4,
+                &[
+                    IrExpr::LitF32(0.0),
+                    IrExpr::LitF32(0.0),
+                    IrExpr::LitF32(0.0),
+                    IrExpr::LitF32(1.0),
+                ],
+            ),
             IrExpr::Construct(IrTy::Vec2, &[IrExpr::LitF32(0.0), IrExpr::LitF32(0.0)]),
             IrExpr::LitU32(0),
         ],
@@ -1110,7 +1254,9 @@ fn integer_vector_bitwise_not_works() {
 
 #[test]
 fn emit_f32_lit_handles_small_subnormal_and_extreme_floats() {
-    use crate::emit::{IrEntry, IrExpr, IrStmt, IrTy, ShaderModule, StackWriter, emit_msl, emit_wgsl};
+    use crate::emit::{
+        IrEntry, IrExpr, IrStmt, IrTy, ShaderModule, StackWriter, emit_msl, emit_wgsl,
+    };
 
     let cases: [f32; 10] = [
         1e-31_f32,
@@ -1126,12 +1272,14 @@ fn emit_f32_lit_handles_small_subnormal_and_extreme_floats() {
     ];
 
     for val in cases {
-        let body = [IrStmt::Let { name: "x", ty: Some(IrTy::F32), mutable: false, init: IrExpr::LitF32(val) }];
-        let entry = IrEntry {
-            desc: &flat_cs::ENTRY,
-            param_types: &[IrTy::Void, IrTy::U32],
-            body: &body,
-        };
+        let body = [IrStmt::Let {
+            name: "x",
+            ty: Some(IrTy::F32),
+            mutable: false,
+            init: IrExpr::LitF32(val),
+        }];
+        let entry =
+            IrEntry { desc: &flat_cs::ENTRY, param_types: &[IrTy::Void, IrTy::U32], body: &body };
         let module = ShaderModule { structs: &[], helpers: &[], entries: &[entry] };
 
         let mut msl = StackWriter::<1024>::new();
@@ -1146,10 +1294,15 @@ fn emit_f32_lit_handles_small_subnormal_and_extreme_floats() {
             msl_lit.contains('.') || msl_lit.contains('e') || msl_lit.contains('E'),
             "MSL float literal `{msl_lit}` for {val:e} must parse as float"
         );
-        assert_eq!(msl_lit.parse::<f32>().expect("valid float"), val, "MSL literal round-trip for {val:e}");
+        assert_eq!(
+            msl_lit.parse::<f32>().expect("valid float"),
+            val,
+            "MSL literal round-trip for {val:e}"
+        );
 
         let mut wgsl = StackWriter::<1024>::new();
-        emit_wgsl(&module, &mut wgsl).expect("WGSL emits any finite f32 without StackWriter overflow");
+        emit_wgsl(&module, &mut wgsl)
+            .expect("WGSL emits any finite f32 without StackWriter overflow");
         let wgsl_lit = wgsl
             .as_str()
             .split("let x: f32 = ")
@@ -1160,7 +1313,11 @@ fn emit_f32_lit_handles_small_subnormal_and_extreme_floats() {
             wgsl_lit.contains('.') || wgsl_lit.contains('e') || wgsl_lit.contains('E'),
             "WGSL float literal `{wgsl_lit}` for {val:e} must parse as float"
         );
-        assert_eq!(wgsl_lit.parse::<f32>().expect("valid float"), val, "WGSL literal round-trip for {val:e}");
+        assert_eq!(
+            wgsl_lit.parse::<f32>().expect("valid float"),
+            val,
+            "WGSL literal round-trip for {val:e}"
+        );
     }
 }
 
@@ -1176,7 +1333,8 @@ fn check_launch_covered_supports_tail_guarded_non_multiple_lengths() {
         crate::check_launch_grid(grid, buf.len()),
         Err(crate::LaunchError::OutputTooSmall { required: 64, actual: 25 })
     );
-    let proof = crate::check_launch_covered(grid, buf.len(), buf.len()).expect("covered launch valid");
+    let proof =
+        crate::check_launch_covered(grid, buf.len(), buf.len()).expect("covered launch valid");
     assert_eq!(proof.grid(), grid);
     assert_eq!(proof.item_count(), 25);
     assert_eq!(proof.output_len(), 25);
@@ -1184,7 +1342,8 @@ fn check_launch_covered_supports_tail_guarded_non_multiple_lengths() {
 
     // Entry-checked covered launch also validates compute stage & workgroup size.
     let entry_proof =
-        crate::check_launch_entry_covered(&flat_cs::ENTRY, grid, buf.len(), buf.len()).expect("entry covered launch");
+        crate::check_launch_entry_covered(&flat_cs::ENTRY, grid, buf.len(), buf.len())
+            .expect("entry covered launch");
     assert_eq!(entry_proof, proof);
 
     // Execute kernel using `try_write_proven` (tail threads 25..64 cleanly skip).
@@ -1365,14 +1524,25 @@ fn shader_struct_derive_handles_fixed_arrays() {
 
 #[test]
 fn emit_wgsl_omits_unused_gpu_sizes_and_emits_when_referenced() {
-    use crate::emit::{IrEntry, IrExpr, IrStmt, IrTy, ShaderModule, StackWriter, emit_wgsl, emit_wgsl_pipeline};
+    use crate::emit::{
+        IrEntry, IrExpr, IrStmt, IrTy, ShaderModule, StackWriter, emit_wgsl, emit_wgsl_pipeline,
+    };
 
     // 1. Storage buffer + `BufferLen` lowers to `arrayLength(&out)` -> `_gpu_sizes` omitted in both `emit_wgsl` and `emit_wgsl_pipeline`.
-    let body_len = [IrStmt::Let { name: "n", ty: Some(IrTy::U32), mutable: false, init: IrExpr::BufferLen("out") }];
+    let body_len = [IrStmt::Let {
+        name: "n",
+        ty: Some(IrTy::U32),
+        mutable: false,
+        init: IrExpr::BufferLen("out"),
+    }];
     let mod_len = ShaderModule {
         structs: &[],
         helpers: &[],
-        entries: &[IrEntry { desc: &flat_cs::ENTRY, param_types: &[IrTy::Void, IrTy::U32], body: &body_len }],
+        entries: &[IrEntry {
+            desc: &flat_cs::ENTRY,
+            param_types: &[IrTy::Void, IrTy::U32],
+            body: &body_len,
+        }],
     };
     let mut w1 = StackWriter::<1024>::new();
     emit_wgsl(&mod_len, &mut w1).expect("wgsl fits");
@@ -1396,15 +1566,23 @@ fn emit_wgsl_omits_unused_gpu_sizes_and_emits_when_referenced() {
     let mod_ref = ShaderModule {
         structs: &[],
         helpers: &[],
-        entries: &[IrEntry { desc: &flat_cs::ENTRY, param_types: &[IrTy::Void, IrTy::U32], body: &body_ref }],
+        entries: &[IrEntry {
+            desc: &flat_cs::ENTRY,
+            param_types: &[IrTy::Void, IrTy::U32],
+            body: &body_ref,
+        }],
     };
     let mut w2 = StackWriter::<1024>::new();
     emit_wgsl(&mod_ref, &mut w2).expect("wgsl fits");
-    assert!(w2.as_str().contains("@group(0) @binding(1) var<storage, read> _gpu_sizes: array<u32>;"));
+    assert!(
+        w2.as_str().contains("@group(0) @binding(1) var<storage, read> _gpu_sizes: array<u32>;")
+    );
 
     let mut w2p = StackWriter::<1024>::new();
     emit_wgsl_pipeline(&mod_ref, &mut w2p).expect("wgsl pipeline fits");
-    assert!(w2p.as_str().contains("@group(0) @binding(1) var<storage, read> _gpu_sizes: array<u32>;"));
+    assert!(
+        w2p.as_str().contains("@group(0) @binding(1) var<storage, read> _gpu_sizes: array<u32>;")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1419,7 +1597,10 @@ fn layout_swizzle_bank_conflicts_and_async_dma_round_trip() {
     assert_eq!(Shared::KIND, SpaceKind::Shared);
     assert_eq!(TensorMem::KIND, SpaceKind::TensorMem);
     assert_eq!(Reg::KIND, SpaceKind::Reg);
-    assert_eq!((Global::NAME, Shared::NAME, TensorMem::NAME, Reg::NAME), ("global", "shared", "tmem", "reg"));
+    assert_eq!(
+        (Global::NAME, Shared::NAME, TensorMem::NAME, Reg::NAME),
+        ("global", "shared", "tmem", "reg")
+    );
 
     // 2. Row-major vs col-major, transpose, and bounds checks.
     let rm = CuteLayout::row_major(4, 8);
@@ -1457,7 +1638,8 @@ fn layout_swizzle_bank_conflicts_and_async_dma_round_trip() {
     );
 
     // 4. XOR swizzle (5, 0, 5) proves BOTH row and column accesses 1-way conflict-free at compile time!
-    const SWIZZLED32: CuteLayout = CuteLayout::row_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5));
+    const SWIZZLED32: CuteLayout =
+        CuteLayout::row_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5));
     const NVIDIA_PROOF: crate::ConflictFreeProof =
         match SWIZZLED32.check_bank_conflicts(4, BankConfig::NVIDIA_32) {
             Ok(proof) => proof,
@@ -1531,7 +1713,8 @@ fn schedule_verification_accepts_all_targets_and_rejects_invalid_configs() {
         swizzle: Swizzle::xor(5, 1, 5),
         goal: OptGoal::MaxThroughput,
     };
-    let v_sm90 = crate::verify_schedule(sm90_sched, &TargetModel::NVIDIA_SM90).expect("SM90 schedule valid");
+    let v_sm90 =
+        crate::verify_schedule(sm90_sched, &TargetModel::NVIDIA_SM90).expect("SM90 schedule valid");
     assert_eq!(v_sm90.target(), "nvidia-sm90");
     assert_eq!(v_sm90.shared_bytes_used(), 98_304);
     assert_eq!(v_sm90.total_threads(), 384);
@@ -1539,7 +1722,8 @@ fn schedule_verification_accepts_all_targets_and_rejects_invalid_configs() {
 
     // 2. NVIDIA SM100 (Blackwell): FP16 256x128x64, 3-stage TMA + warp specialization.
     let sm100_sched = Schedule { tile_m: 256, ..sm90_sched };
-    let v_sm100 = crate::verify_schedule(sm100_sched, &TargetModel::NVIDIA_SM100).expect("SM100 schedule valid");
+    let v_sm100 = crate::verify_schedule(sm100_sched, &TargetModel::NVIDIA_SM100)
+        .expect("SM100 schedule valid");
     assert_eq!(v_sm100.target(), "nvidia-sm100");
     assert_eq!(v_sm100.shared_bytes_used(), 147_456);
     assert_eq!(v_sm100.total_threads(), 384);
@@ -1559,7 +1743,8 @@ fn schedule_verification_accepts_all_targets_and_rejects_invalid_configs() {
         swizzle: Swizzle::xor(5, 0, 5),
         goal: OptGoal::MaxThroughput,
     };
-    let v_cdna3 = crate::verify_schedule(cdna3_sched, &TargetModel::AMD_CDNA3).expect("CDNA3 schedule valid");
+    let v_cdna3 =
+        crate::verify_schedule(cdna3_sched, &TargetModel::AMD_CDNA3).expect("CDNA3 schedule valid");
     assert_eq!(v_cdna3.target(), "amd-cdna3");
     assert_eq!(v_cdna3.shared_bytes_used(), 32_768);
     assert_eq!(v_cdna3.total_threads(), 512);
@@ -1578,7 +1763,8 @@ fn schedule_verification_accepts_all_targets_and_rejects_invalid_configs() {
         swizzle: Swizzle::xor(5, 0, 5),
         goal: OptGoal::MinEnergy,
     };
-    let v_apple = crate::verify_schedule(apple_sched, &TargetModel::APPLE_M4).expect("Apple M4 schedule valid");
+    let v_apple = crate::verify_schedule(apple_sched, &TargetModel::APPLE_M4)
+        .expect("Apple M4 schedule valid");
     assert_eq!(v_apple.target(), "apple-m4");
     assert_eq!(v_apple.shared_bytes_used(), 16_384);
     assert_eq!(v_apple.total_threads(), 256);
@@ -1597,7 +1783,8 @@ fn schedule_verification_accepts_all_targets_and_rejects_invalid_configs() {
         swizzle: Swizzle::NONE,
         goal: OptGoal::MinLatency,
     };
-    let v_cpu = crate::verify_schedule(cpu_sched, &TargetModel::CPU_NEON_SME).expect("CPU NEON/SME schedule valid");
+    let v_cpu = crate::verify_schedule(cpu_sched, &TargetModel::CPU_NEON_SME)
+        .expect("CPU NEON/SME schedule valid");
     assert_eq!(v_cpu.target(), "cpu-neon-sme");
     assert_eq!(v_cpu.shared_bytes_used(), 8_192);
     assert_eq!(v_cpu.total_threads(), 128);
@@ -1609,39 +1796,66 @@ fn schedule_verification_accepts_all_targets_and_rejects_invalid_configs() {
         Err(crate::ScheduleError::ZeroTileDim)
     );
     assert_eq!(
-        crate::verify_schedule(Schedule { pipeline_stages: 0, ..apple_sched }, &TargetModel::APPLE_M4),
+        crate::verify_schedule(
+            Schedule { pipeline_stages: 0, ..apple_sched },
+            &TargetModel::APPLE_M4
+        ),
         Err(crate::ScheduleError::InvalidPipelineStages)
     );
     assert_eq!(
-        crate::verify_schedule(Schedule { async_copy: true, ..apple_sched }, &TargetModel::APPLE_M4),
+        crate::verify_schedule(
+            Schedule { async_copy: true, ..apple_sched },
+            &TargetModel::APPLE_M4
+        ),
         Err(crate::ScheduleError::AsyncCopyUnsupported)
     );
     assert_eq!(
-        crate::verify_schedule(Schedule { producer_warpgroups: 1, ..apple_sched }, &TargetModel::APPLE_M4),
+        crate::verify_schedule(
+            Schedule { producer_warpgroups: 1, ..apple_sched },
+            &TargetModel::APPLE_M4
+        ),
         Err(crate::ScheduleError::WarpSpecializationUnsupported)
     );
     assert_eq!(
-        crate::verify_schedule(Schedule { producer_warpgroups: 1, ..cpu_sched }, &TargetModel::CPU_NEON_SME),
+        crate::verify_schedule(
+            Schedule { producer_warpgroups: 1, ..cpu_sched },
+            &TargetModel::CPU_NEON_SME
+        ),
         Err(crate::ScheduleError::WarpSpecializationUnsupported)
     );
     assert_eq!(
-        crate::verify_schedule(Schedule { consumer_warpgroups: 9, ..apple_sched }, &TargetModel::APPLE_M4),
+        crate::verify_schedule(
+            Schedule { consumer_warpgroups: 9, ..apple_sched },
+            &TargetModel::APPLE_M4
+        ),
         Err(crate::ScheduleError::ExceedsMaxThreads { requested: 1152, max: 1024 })
     );
     assert_eq!(
-        crate::verify_schedule(Schedule { tile_m: 30, tile_n: 30, ..apple_sched }, &TargetModel::APPLE_M4),
+        crate::verify_schedule(
+            Schedule { tile_m: 30, tile_n: 30, ..apple_sched },
+            &TargetModel::APPLE_M4
+        ),
         Err(crate::ScheduleError::UnalignedToWarp)
     );
     assert_eq!(
-        crate::verify_schedule(Schedule { consumer_warpgroups: 0, ..apple_sched }, &TargetModel::APPLE_M4),
+        crate::verify_schedule(
+            Schedule { consumer_warpgroups: 0, ..apple_sched },
+            &TargetModel::APPLE_M4
+        ),
         Err(crate::ScheduleError::UnalignedToWarp)
     );
     assert_eq!(
-        crate::verify_schedule(Schedule { pipeline_stages: 6, ..apple_sched }, &TargetModel::APPLE_M4),
+        crate::verify_schedule(
+            Schedule { pipeline_stages: 6, ..apple_sched },
+            &TargetModel::APPLE_M4
+        ),
         Err(crate::ScheduleError::SharedMemExceeded { required: 49_152, available: 32_768 })
     );
     assert_eq!(
-        crate::verify_schedule(Schedule { swizzle: Swizzle::NONE, ..apple_sched }, &TargetModel::APPLE_M4),
+        crate::verify_schedule(
+            Schedule { swizzle: Swizzle::NONE, ..apple_sched },
+            &TargetModel::APPLE_M4
+        ),
         Err(crate::ScheduleError::BankConflict(crate::BankConflict {
             access_axis: AccessAxis::Col,
             worst_way: 32,
@@ -1784,13 +1998,34 @@ fn flash_attention_matches_naive_attention_across_tile_sizes_and_causal_modes() 
 
     for causal in [false, true] {
         let mut naive_out = [0.0f32; 16 * 8];
-        crate::naive_attention_f32(&q, &k, &v, &mut naive_out, seq_q, seq_kv, head_dim, scale, causal)
-            .expect("naive attention succeeds");
+        crate::naive_attention_f32(
+            &q,
+            &k,
+            &v,
+            &mut naive_out,
+            seq_q,
+            seq_kv,
+            head_dim,
+            scale,
+            causal,
+        )
+        .expect("naive attention succeeds");
 
         for bc in [1usize, 2, 3, 4, 5, 7, 8, 16, 32] {
             let mut flash_out = [0.0f32; 16 * 8];
-            crate::flash_attention_f32(&q, &k, &v, &mut flash_out, seq_q, seq_kv, head_dim, scale, causal, bc)
-                .expect("flash attention succeeds");
+            crate::flash_attention_f32(
+                &q,
+                &k,
+                &v,
+                &mut flash_out,
+                seq_q,
+                seq_kv,
+                head_dim,
+                scale,
+                causal,
+                bc,
+            )
+            .expect("flash attention succeeds");
 
             for (idx, (&got, &want)) in flash_out.iter().zip(naive_out.iter()).enumerate() {
                 assert!(
@@ -1818,8 +2053,19 @@ fn flash_attention_matches_naive_attention_across_tile_sizes_and_causal_modes() 
 
         for bc in [1usize, 3, 4, 7, 19] {
             let mut flash_r = [0.0f32; 11 * 6];
-            crate::flash_attention_f32(&qr, &kr, &vr, &mut flash_r, rq, rkv, rd, rscale, causal, bc)
-                .expect("flash cross-attn succeeds");
+            crate::flash_attention_f32(
+                &qr,
+                &kr,
+                &vr,
+                &mut flash_r,
+                rq,
+                rkv,
+                rd,
+                rscale,
+                causal,
+                bc,
+            )
+            .expect("flash cross-attn succeeds");
             for (idx, (&got, &want)) in flash_r.iter().zip(naive_r.iter()).enumerate() {
                 assert!(
                     (got - want).abs() < 1e-5,
@@ -1837,17 +2083,33 @@ fn flash_attention_matches_naive_attention_across_tile_sizes_and_causal_modes() 
     crate::flash_attention_f32(&q, &k, &v, &mut flash_hi, seq_q, seq_kv, head_dim, 5.0, false, 3)
         .expect("flash high-logit");
     for (&got, &want) in flash_hi.iter().zip(naive_hi.iter()) {
-        assert!(got.is_finite() && (got - want).abs() < 1e-5, "high-logit flash={got} naive={want}");
+        assert!(
+            got.is_finite() && (got - want).abs() < 1e-5,
+            "high-logit flash={got} naive={want}"
+        );
     }
 
     // Case 4: Typed validation errors.
     let mut dummy = [0.0f32; 4];
     assert_eq!(
-        crate::flash_attention_f32(&q, &k, &v, &mut flash_hi, seq_q, seq_kv, head_dim, scale, false, 0),
+        crate::flash_attention_f32(
+            &q,
+            &k,
+            &v,
+            &mut flash_hi,
+            seq_q,
+            seq_kv,
+            head_dim,
+            scale,
+            false,
+            0
+        ),
         Err(crate::AttentionError::ZeroTileSize)
     );
     assert_eq!(
-        crate::flash_attention_f32(&q, &k, &v, &mut dummy, seq_q, seq_kv, head_dim, scale, false, 4),
+        crate::flash_attention_f32(
+            &q, &k, &v, &mut dummy, seq_q, seq_kv, head_dim, scale, false, 4
+        ),
         Err(crate::AttentionError::BufferTooSmall { name: "out", required: 128, actual: 4 })
     );
 }
@@ -1855,9 +2117,11 @@ fn flash_attention_matches_naive_attention_across_tile_sizes_and_causal_modes() 
 #[crate::kernel(threads = (8, 8), ir)]
 fn rt_tex_ir_cs(t: Thread, scene: &Tlas, out_tex: &Texture2dWrite) {
     let gid: UVec3 = t.global();
-    let hit: RtHit = scene.trace_closest(vec3(0.0, 0.0, 5.0), vec3(0.0, 0.0, -1.0), 0.001, 50.0, 0xFFu32);
+    let hit: RtHit =
+        scene.trace_closest(vec3(0.0, 0.0, 5.0), vec3(0.0, 0.0, -1.0), 0.001, 50.0, 0xFFu32);
     if hit.hit != 0u32 {
-        let shadowed: bool = scene.trace_occluded(vec3(0.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), 0.001, 10.0, 0xFFu32);
+        let shadowed: bool =
+            scene.trace_occluded(vec3(0.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), 0.001, 10.0, 0xFFu32);
         if shadowed {
             out_tex.store(uvec2(gid.x, gid.y), vec4(0.2, 0.2, 0.2, 1.0));
         } else {
@@ -1902,8 +2166,14 @@ fn pure_rust_hardware_rt_and_texture_write_kernel_cpu_and_msl() {
     let src = msl.as_str();
     assert!(src.contains("#include <metal_raytracing>"), "missing metal_raytracing include: {src}");
     assert!(src.contains("struct RtHit"), "missing RtHit struct: {src}");
-    assert!(src.contains("_gpu_trace_closest(scene,"), "missing hardware trace_closest call: {src}");
-    assert!(src.contains("_gpu_trace_occluded(scene,"), "missing hardware trace_occluded call: {src}");
+    assert!(
+        src.contains("_gpu_trace_closest(scene,"),
+        "missing hardware trace_closest call: {src}"
+    );
+    assert!(
+        src.contains("_gpu_trace_occluded(scene,"),
+        "missing hardware trace_occluded call: {src}"
+    );
     assert!(
         src.contains("texture2d<float, access::write> out_tex [[texture(0)]]"),
         "missing write-access swapchain texture binding: {src}"
@@ -1963,11 +2233,8 @@ fn atan2_and_select_cpu_msl_and_wgsl_argument_order() {
 
     // 4. Emit MSL & WGSL and verify exact `atan2(y, x)`, exact `select` operand order,
     //    and non-truncated `Vec3::splat` of a complex expression!
-    let module = ShaderModule {
-        structs: &[],
-        helpers: &[atan2_select_splat_helper::IR],
-        entries: &[],
-    };
+    let module =
+        ShaderModule { structs: &[], helpers: &[atan2_select_splat_helper::IR], entries: &[] };
 
     let mut msl = StackWriter::<4096>::new();
     emit_msl(&module, &mut msl).expect("MSL fits");
@@ -2083,8 +2350,10 @@ fn threadgroup_shared_memory_and_radix2_fft128_cpu_and_gpu_ir() {
     let mut in_im = [0.0f32; 128];
     for i in 0..128usize {
         let x = i as f32;
-        in_re[i] = sin(x * 0.37) * 1.2 + cos(x * 1.13) * 0.65 + ((i * 19 + 7) % 11) as f32 * 0.08 - 0.4;
-        in_im[i] = cos(x * 0.53) * 0.9 - sin(x * 1.71) * 0.45 + ((i * 23 + 3) % 9) as f32 * 0.06 - 0.25;
+        in_re[i] =
+            sin(x * 0.37) * 1.2 + cos(x * 1.13) * 0.65 + ((i * 19 + 7) % 11) as f32 * 0.08 - 0.4;
+        in_im[i] =
+            cos(x * 0.53) * 0.9 - sin(x * 1.71) * 0.45 + ((i * 23 + 3) % 9) as f32 * 0.06 - 0.25;
     }
 
     for inverse in [false, true] {
@@ -2140,23 +2409,47 @@ fn threadgroup_shared_memory_and_radix2_fft128_cpu_and_gpu_ir() {
     emit_msl(&module, &mut msl).expect("MSL fits");
     let msl_src = msl.as_str();
     assert!(msl_src.contains("uint bit_reverse_7(uint x)"), "MSL missing bit_reverse_7: {msl_src}");
-    assert!(msl_src.contains("threadgroup float s_re[128];"), "MSL missing threadgroup s_re: {msl_src}");
-    assert!(msl_src.contains("threadgroup float s_im[128];"), "MSL missing threadgroup s_im: {msl_src}");
-    assert!(msl_src.contains("threadgroup float4 tile[32];"), "MSL missing threadgroup tile: {msl_src}");
+    assert!(
+        msl_src.contains("threadgroup float s_re[128];"),
+        "MSL missing threadgroup s_re: {msl_src}"
+    );
+    assert!(
+        msl_src.contains("threadgroup float s_im[128];"),
+        "MSL missing threadgroup s_im: {msl_src}"
+    );
+    assert!(
+        msl_src.contains("threadgroup float4 tile[32];"),
+        "MSL missing threadgroup tile: {msl_src}"
+    );
     assert!(
         msl_src.contains("threadgroup_barrier(mem_flags::mem_threadgroup);"),
         "MSL missing threadgroup_barrier: {msl_src}"
     );
-    assert!(msl_src.contains("((is_upper) ? ((u_re + t_re)) : ((u_re - t_re)))"), "MSL missing select: {msl_src}");
+    assert!(
+        msl_src.contains("((is_upper) ? ((u_re + t_re)) : ((u_re - t_re)))"),
+        "MSL missing select: {msl_src}"
+    );
 
     let mut wgsl = StackWriter::<8192>::new();
     emit_wgsl(&module, &mut wgsl).expect("WGSL fits");
     let wgsl_src = wgsl.as_str();
-    assert!(wgsl_src.contains("var<workgroup> s_re: array<f32, 128>;"), "WGSL missing s_re: {wgsl_src}");
-    assert!(wgsl_src.contains("var<workgroup> s_im: array<f32, 128>;"), "WGSL missing s_im: {wgsl_src}");
-    assert!(wgsl_src.contains("var<workgroup> tile: array<vec4<f32>, 32>;"), "WGSL missing tile: {wgsl_src}");
+    assert!(
+        wgsl_src.contains("var<workgroup> s_re: array<f32, 128>;"),
+        "WGSL missing s_re: {wgsl_src}"
+    );
+    assert!(
+        wgsl_src.contains("var<workgroup> s_im: array<f32, 128>;"),
+        "WGSL missing s_im: {wgsl_src}"
+    );
+    assert!(
+        wgsl_src.contains("var<workgroup> tile: array<vec4<f32>, 32>;"),
+        "WGSL missing tile: {wgsl_src}"
+    );
     assert!(wgsl_src.contains("workgroupBarrier();"), "WGSL missing workgroupBarrier: {wgsl_src}");
-    assert!(wgsl_src.contains("@compute @workgroup_size(128, 1, 1)"), "WGSL missing workgroup_size: {wgsl_src}");
+    assert!(
+        wgsl_src.contains("@compute @workgroup_size(128, 1, 1)"),
+        "WGSL missing workgroup_size: {wgsl_src}"
+    );
     assert!(
         wgsl_src.contains("select((u_re - t_re), (u_re + t_re), is_upper)"),
         "WGSL missing select(false, true, cond): {wgsl_src}"
@@ -2188,7 +2481,10 @@ fn vessel_blueprint_invariants_cpu_and_shader_ir() {
     for side in [-1.0_f32, 1.0] {
         for pz in [-1.60_f32, 4.20] {
             let px = side * 2.84;
-            assert!(is_in_porthole_pocket(px, -0.05, pz), "porthole pocket must open at ({px}, -0.05, {pz})");
+            assert!(
+                is_in_porthole_pocket(px, -0.05, pz),
+                "porthole pocket must open at ({px}, -0.05, {pz})"
+            );
             assert!(
                 !is_inside_watertight_hull(px, -0.05, pz),
                 "watertight hull must carve porthole pocket at ({px}, -0.05, {pz})"
@@ -2203,7 +2499,10 @@ fn vessel_blueprint_invariants_cpu_and_shader_ir() {
         (-2.50, -0.05, 4.20),
         (0.0, -1.20, 6.0),
     ] {
-        assert!(!is_in_porthole_pocket(x, y, z), "interior ({x}, {y}, {z}) must not be in porthole pocket");
+        assert!(
+            !is_in_porthole_pocket(x, y, z),
+            "interior ({x}, {y}, {z}) must not be in porthole pocket"
+        );
         assert!(is_inside_watertight_hull(x, y, z), "interior ({x}, {y}, {z}) must be watertight");
         assert!(is_inside_rain_shelter(x, y, z), "interior ({x}, {y}, {z}) must be rain-sheltered");
     }
@@ -2244,11 +2543,7 @@ fn vessel_blueprint_invariants_cpu_and_shader_ir() {
 
     // 8. All 11 single-source-of-truth IR helpers emit clean MSL and WGSL.
     assert_eq!(VESSEL_BLUEPRINT_IR.len(), 11);
-    let module = ShaderModule {
-        structs: &[],
-        helpers: VESSEL_BLUEPRINT_IR,
-        entries: &[],
-    };
+    let module = ShaderModule { structs: &[], helpers: VESSEL_BLUEPRINT_IR, entries: &[] };
     let mut msl = StackWriter::<16384>::new();
     emit_msl(&module, &mut msl).expect("vessel blueprint MSL fits");
     let msl_src = msl.as_str();
@@ -2314,7 +2609,9 @@ fn dex_index_set_dps_out_and_dispatch_indexed_e2e() {
     let mut backing = [0u32; 24];
     let dps = DpsOut::<Space, u32>::new(&mut backing).expect("DpsOut fits");
     let sealed = dispatch_indexed(dps, |ix| {
-        (ix.outer.get() as u32) * 100 + (ix.inner.first().get() as u32) * 10 + (ix.inner.second().get() as u32)
+        (ix.outer.get() as u32) * 100
+            + (ix.inner.first().get() as u32) * 10
+            + (ix.inner.second().get() as u32)
     });
     assert_eq!(sealed.len(), 24);
     let view = IxSlice::<Space, u32>::new(sealed).expect("IxSlice wraps sealed DPS");
@@ -2334,12 +2631,14 @@ fn dex_index_set_dps_out_and_dispatch_indexed_e2e() {
 
 #[test]
 fn exo_rewrites_helion_bind_config_and_scheduled_gemm_bit_exact_e2e() {
-    use blaze_hw_probe::{HardwareProfile, MatrixUnit, MemKind, MemLevel, ProblemSpec, SynthGoal, synthesize_schedule};
     use crate::cpu::execute_scheduled_gemm;
     use crate::layout::{CuteLayout, SpaceKind, Swizzle};
     use crate::schedule::{
         AxisBinding, ConfigSpace, LateConfig, LoopCursor, LoopNest, OptGoal, RewriteError,
         Schedule, TargetModel, bind_config, verify_schedule,
+    };
+    use blaze_hw_probe::{
+        HardwareProfile, MatrixUnit, MemKind, MemLevel, ProblemSpec, SynthGoal, synthesize_schedule,
     };
 
     // 1. Exo 2 LoopNest rewrites: split, valid reorder, loop-carried reorder refusal, fuse,
@@ -2431,7 +2730,8 @@ fn exo_rewrites_helion_bind_config_and_scheduled_gemm_bit_exact_e2e() {
     assert_eq!(sol.layout(0), Some(swizzled_a));
 
     // 3. Helion ConfigSpace::enumerate_valid + LateConfig::from_synthesized + bind_config.
-    let space = ConfigSpace::enumerate_valid(64, 64, 32, 4, OptGoal::MaxThroughput, &TargetModel::APPLE_M4);
+    let space =
+        ConfigSpace::enumerate_valid(64, 64, 32, 4, OptGoal::MaxThroughput, &TargetModel::APPLE_M4);
     assert!(!space.is_empty(), "M4 config space must contain valid schedules");
     let best_cfg = space.best().expect("best config");
     let bound = bind_config(&nest, best_cfg, &TargetModel::APPLE_M4).expect("bind_config M4");
@@ -2481,7 +2781,8 @@ fn exo_rewrites_helion_bind_config_and_scheduled_gemm_bit_exact_e2e() {
 
     // 4. `execute_scheduled_gemm` matches reference `(i, j, k)` matmul BIT-FOR-BIT across both
     //    tile-aligned (32x32x32) and odd non-multiple (19x23x37) dimensions!
-    for &(m, n, k, kernel_ref) in &[(32usize, 32usize, 32usize, &bound), (19, 23, 37, &bound_synth)] {
+    for &(m, n, k, kernel_ref) in &[(32usize, 32usize, 32usize, &bound), (19, 23, 37, &bound_synth)]
+    {
         let mut a = Vec::with_capacity(m * k);
         let mut b = Vec::with_capacity(k * n);
         for idx in 0..(m * k) {
@@ -2537,10 +2838,7 @@ fn futhark_incremental_flattening_selection_and_oracle_parity_e2e() {
         set.select_version(8, 4096, &TargetModel::APPLE_M4),
         Ok(FlattenVersion::FlatSegmented)
     );
-    assert_eq!(
-        set.select_version(0, 64, &TargetModel::APPLE_M4),
-        Err(ScheduleError::ZeroTileDim)
-    );
+    assert_eq!(set.select_version(0, 64, &TargetModel::APPLE_M4), Err(ScheduleError::ZeroTileDim));
 
     // 2. Verify `execute_flattened_reduce` produces bit-exact identical results across all 3
     //    versions for AddU32, MaxF32, MinF32, and exact integer-valued AddF32.
@@ -2566,9 +2864,12 @@ fn futhark_incremental_flattening_selection_and_oracle_parity_e2e() {
         FlattenVersion::FlatSegmented,
     ];
     let mut out_u32 = [vec![AddU32(0); outer], vec![AddU32(0); outer], vec![AddU32(0); outer]];
-    let mut out_max = [vec![MaxF32(0.0); outer], vec![MaxF32(0.0); outer], vec![MaxF32(0.0); outer]];
-    let mut out_min = [vec![MinF32(0.0); outer], vec![MinF32(0.0); outer], vec![MinF32(0.0); outer]];
-    let mut out_f32 = [vec![AddF32(0.0); outer], vec![AddF32(0.0); outer], vec![AddF32(0.0); outer]];
+    let mut out_max =
+        [vec![MaxF32(0.0); outer], vec![MaxF32(0.0); outer], vec![MaxF32(0.0); outer]];
+    let mut out_min =
+        [vec![MinF32(0.0); outer], vec![MinF32(0.0); outer], vec![MinF32(0.0); outer]];
+    let mut out_f32 =
+        [vec![AddF32(0.0); outer], vec![AddF32(0.0); outer], vec![AddF32(0.0); outer]];
 
     for (vi, &ver) in versions.iter().enumerate() {
         execute_flattened_reduce(ver, outer, inner, &in_u32, &mut out_u32[vi]).unwrap();
@@ -2586,14 +2887,17 @@ fn futhark_incremental_flattening_selection_and_oracle_parity_e2e() {
 }
 
 #[test]
-fn emit_lir_bound_kernel_verified_msl41_wgsl_spirv16_e2e() {
-    use blaze_gpu_emit::{SPIRV_MAGIC, SPIRV_VERSION_1_6};
-    use blaze_own::{BrandedAlloc, Inline, with_brand};
-    use crate::emit_lir::{GpuBackendTarget, compile_bound_kernel_verified};
+fn emit_lir_bound_kernel_verified_gpu_air_e2e() {
+    use crate::emit_lir::{
+        GpuBackendTarget, compile_bound_kernel_verified, lower_bound_kernel_to_gpu_air,
+    };
     use crate::layout::{CuteLayout, SpaceKind, Swizzle};
     use crate::schedule::{
         AxisBinding, LateConfig, LoopNest, OptGoal, Schedule, TargetModel, bind_config,
     };
+    use blaze_air::gpu::{CuteLayoutAnnotation, CuteSwizzleAnnotation};
+    use blaze_gpu_emit::AirGpuSafetyCert;
+    use blaze_own::{BrandedAlloc, Inline, with_brand};
 
     let swizzle = Swizzle::xor(5, 0, 5);
     let sched = Schedule {
@@ -2616,16 +2920,26 @@ fn emit_lir_bound_kernel_verified_msl41_wgsl_spirv16_e2e() {
     nest.bind(m_blk, AxisBinding::GridX).unwrap();
     nest.bind(m_thr, AxisBinding::BlockX).unwrap();
     let tile_a = CuteLayout::row_major(32, 32).with_swizzle(swizzle);
-    nest.stage_mem("tile_a", SpaceKind::Shared, tile_a, 4, 2, &TargetModel::APPLE_M4)
-        .unwrap();
+    nest.stage_mem("tile_a", SpaceKind::Shared, tile_a, 4, 2, &TargetModel::APPLE_M4).unwrap();
     let bound = bind_config(&nest, LateConfig::from_schedule(sched), &TargetModel::APPLE_M4)
         .expect("bind_config");
 
-    // Compile twice with zero-heap `Inline` allocator to prove deterministic `GpuSafetyCert`
-    // and valid MSL 4.1 + WGSL + structurally validated SPIR-V 1.6 output!
+    // Keep the verified CuTe layout and swizzle in AIR, then compile through the unified emitter.
     let inline1 = Inline::<262_144>::new();
-    let cert1 = with_brand(|brand| {
+    let cert1: AirGpuSafetyCert = with_brand(|brand| {
         let alloc = BrandedAlloc::new(&inline1, brand);
+        let module = lower_bound_kernel_to_gpu_air(&bound, "blaze_tiled_gemm", &alloc)
+            .expect("BoundKernel lowers to GPU AIR");
+        let func = &module.funcs.as_slice()[0];
+        let params = module.region_params(func.root_region);
+        assert_eq!(module.shared_tiles.len(), 2);
+        for &param in &params[4..6] {
+            let tile = module.shared_tile(param).expect("shared operand tile annotation");
+            assert_eq!(tile.layout, CuteLayoutAnnotation::row_major(32, 32));
+            assert_eq!(tile.swizzle, Some(CuteSwizzleAnnotation::new(5, 0, 5)));
+            assert_eq!(tile.shared_bytes, 4096);
+        }
+        module.free(&alloc);
         let compiled = compile_bound_kernel_verified(
             &bound,
             "blaze_tiled_gemm",
@@ -2633,53 +2947,48 @@ fn emit_lir_bound_kernel_verified_msl41_wgsl_spirv16_e2e() {
             &alloc,
             &inline1,
         )
-        .expect("compile_bound_kernel_verified(All) succeeds");
+        .expect("shared operand tiles emit on all backends");
 
         let cert = compiled.safety_cert;
         assert_eq!(cert.uniform_barriers, 2, "both workgroup barriers verified uniform");
         assert_eq!(cert.statically_bounded_loops, 1, "K-loop statically proven finite");
         assert_eq!(cert.fuel_instrumented_loops, 0, "0% loop-fuel overhead");
-        assert!(cert.shared_memory_bytes >= 2048, "workgroup-shared A+B tiles accounted in cert");
+        assert_eq!(cert.loop_fuel, None, "static K-loop needs no fuel instrumentation");
+        assert_eq!(cert.shared_memory_bytes, 8192, "both shared tiles accounted in cert");
         assert_ne!(cert.digest, [0u8; 32], "BLAKE3 safety cert digest must be non-zero");
 
         let msl = compiled.msl_str().expect("MSL present");
         assert!(msl.contains("kernel void blaze_tiled_gemm("), "MSL missing entry:\n{msl}");
         assert!(msl.contains("threadgroup_barrier("), "MSL missing workgroup barrier:\n{msl}");
-
-        let wgsl = compiled.wgsl_str().expect("WGSL present");
-        assert!(wgsl.contains("@compute @workgroup_size(128, 1, 1)"), "WGSL missing wg size:\n{wgsl}");
-        assert!(wgsl.contains("fn blaze_tiled_gemm("), "WGSL missing entry:\n{wgsl}");
-        assert!(wgsl.contains("workgroupBarrier();"), "WGSL missing barrier:\n{wgsl}");
-
-        let spv = compiled.spirv_words().expect("SPIR-V 1.6 words present");
-        assert!(spv.len() >= 5);
-        assert_eq!(spv[0], SPIRV_MAGIC);
-        assert_eq!(spv[1], SPIRV_VERSION_1_6);
-        let stats = compiled.spirv_stats.expect("SPIR-V structural/dominance stats present");
-        assert!(stats.function_count >= 1 && stats.loop_merges >= 1);
-
-        let ptx = compiled.ptx_str().expect("PTX 8.7 present");
-        assert!(ptx.contains(".entry blaze_tiled_gemm"), "PTX missing entry:\n{ptx}");
+        assert_eq!(compiled.spirv_stats.expect("SPIR-V validated").loop_merges, 1);
+        assert!(compiled.ptx_str().expect("PTX present").contains("bar.sync 0;"));
 
         compiled.free(&alloc);
         cert
     });
 
     let inline2 = Inline::<262_144>::new();
-    let cert2 = with_brand(|brand| {
+    let cert2: AirGpuSafetyCert = with_brand(|brand| {
         let alloc = BrandedAlloc::new(&inline2, brand);
         let compiled = compile_bound_kernel_verified(
             &bound,
             "blaze_tiled_gemm",
-            GpuBackendTarget::Msl41,
+            GpuBackendTarget::Wgsl,
             &alloc,
             &inline2,
         )
         .expect("second compile succeeds");
+        let wgsl = compiled.wgsl_str().expect("WGSL present");
+        assert!(
+            wgsl.contains("@compute @workgroup_size(128, 1, 1)"),
+            "WGSL missing wg size:\n{wgsl}"
+        );
+        assert!(wgsl.contains("fn blaze_tiled_gemm("), "WGSL missing entry:\n{wgsl}");
+        assert!(wgsl.contains("workgroupBarrier();"), "WGSL missing barrier:\n{wgsl}");
         let cert = compiled.safety_cert;
         compiled.free(&alloc);
         cert
     });
 
-    assert_eq!(cert1, cert2, "GpuSafetyCert must be 100% deterministic across runs");
+    assert_eq!(cert1, cert2, "AirGpuSafetyCert must be deterministic across runs and backends");
 }

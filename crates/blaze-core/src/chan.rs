@@ -725,7 +725,8 @@ pub enum TrySendError<T> {
 impl<T> TrySendError<T> {
     pub fn into_inner(self) -> T {
         match self {
-            TrySendError::Full(it) | TrySendError::Disconnected(it) => it,
+            TrySendError::Full(it) => it,
+            TrySendError::Disconnected(it) => it,
         }
     }
 
@@ -748,7 +749,8 @@ pub enum SendTimeoutError<T> {
 impl<T> SendTimeoutError<T> {
     pub fn into_inner(self) -> T {
         match self {
-            SendTimeoutError::Timeout(it) | SendTimeoutError::Disconnected(it) => it,
+            SendTimeoutError::Timeout(it) => it,
+            SendTimeoutError::Disconnected(it) => it,
         }
     }
 

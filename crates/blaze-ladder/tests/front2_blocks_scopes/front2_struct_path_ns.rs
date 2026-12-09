@@ -1,4 +1,4 @@
-//! A struct expression's or struct pattern's path is resolved in the TYPE namespace (blaze-lower
+//! A struct expression's or struct pattern's path is resolved in the TYPE namespace (blaze-typeck
 //! typeck.rs `PathNs`, `TypeckBody::path_ns`; front2 world_paths.rs `path`).
 //!
 //! The real site is turso core/io/unix.rs:132 and :187: `let mut flock = libc::flock { l_type: ..,
@@ -23,7 +23,7 @@
 //!   controls that the Value sites still resolve. A unit or tuple struct is in both namespaces,
 //!   so no fn can share its name to make them discriminate.
 //!
-//! CONTROL (rule 23): with every `PathNs::Type` in blaze-lower typeck.rs `path` replaced by
+//! CONTROL (rule 23): with every `PathNs::Type` in blaze-typeck zir/mod.rs `path` replaced by
 //! `PathNs::Value`, `a` and `p` are E0574 again, and the other rows do not change.
 //!
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_items.rs.
@@ -37,7 +37,7 @@ use blaze_ladder::front2::heads::Store;
 use blaze_ladder::front2::lower_made::{LowerTarget, lower_made};
 use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::refusal::SourceFile;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_own::Alloc;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};

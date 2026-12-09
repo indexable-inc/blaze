@@ -86,7 +86,7 @@ impl TextMark {
     /// hashed from the mark's hygiene identity (`site`, `transparency`, `hygiene`).
     ///
     /// Keeping `self.transparency` and folding `self.hygiene` pairs with [`Self::local_hygiene`]
-    /// in `blaze-lower` (`Machine::hygiene_at`): both the item's own tokens and any token
+    /// in `blaze-zir` (`Machine::hygiene_at`): both the item's own tokens and any token
     /// re-lexed into an inner macro call compute the exact same [`crate::local_hygiene`], so an
     /// item-level macro's own bindings match across inner calls (`proptest!`), call-site
     /// parameters stay hygienically separate from def-site template identifiers (`cold!` in
@@ -144,7 +144,7 @@ impl TextMark {
     /// The mark's [`MARK`] bytes, little-endian: the crate key (32), the module flag u32 (0 none,
     /// 1 some), the module key (32, zero for none), the transparency byte plus `LOCAL_INNER_BIT`
     /// as u32, the edition byte as u32, and the local hygiene hash as u64. One mark has one form:
-    /// the column's table and the lowered body's marks (blaze-lower) both keep these bytes.
+    /// the column's table and the lowered body's marks (blaze-zir) both keep these bytes.
     pub fn to_bytes(self) -> [u8; MARK] {
         let mut out = [0u8; MARK];
         out[..32].copy_from_slice(&self.site.krate.0.0);

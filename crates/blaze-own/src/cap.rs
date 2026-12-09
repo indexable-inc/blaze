@@ -559,6 +559,14 @@ impl<T, I: LenIdx> VecIdx<T, I> {
         self.raw.truncate(0);
     }
 
+    /// Drops all elements and releases the backing allocation, leaving an empty vector.
+    #[inline]
+    pub fn clear_and_free(#[blaze::consumes] &mut self) using alloc: Alloc<'_> {
+        let raw = core::mem::replace(&mut self.raw, RawParts::new());
+        // SAFETY: the old backing block was allocated by `alloc` and is uniquely owned.
+        unsafe { raw.free_in(&alloc) };
+    }
+
     /// Removes and returns the element at `index` in O(1) by swapping with the last element.
     #[inline]
     pub fn remove_swap(#[blaze::consumes] &mut self, index: usize) -> T {

@@ -61,10 +61,12 @@ where
     let grain = ctx.grain;
     let init = ctx.init;
     let leaf = ctx.leaf;
+    let shared_inputs = crate::multi_target::active();
     let task = scope.may_overlap(
         span,
         frame_bytes,
         move |wcx: &Cx| -> Result<Result<(), E>, Infallible> {
+            let _input_guard = crate::multi_target::Binding::enter(shared_inputs);
             let inner = wcx.scope();
             inner.narrow_workers(workers, Class::Foreground);
             let sub_ctx = RangeCtx { cx: wcx, scope: &inner, workers, span, frame_bytes, grain, init, leaf };
@@ -223,10 +225,12 @@ where
     let grain = ctx.grain;
     let init = ctx.init;
     let leaf = ctx.leaf;
+    let shared_inputs = crate::multi_target::active();
     let task = scope.may_overlap(
         span,
         frame_bytes,
         move |wcx: &Cx| -> Result<Result<(), E>, Infallible> {
+            let _input_guard = crate::multi_target::Binding::enter(shared_inputs);
             let inner = wcx.scope();
             inner.narrow_workers(workers, Class::Foreground);
             let sub_ctx = MutCtx { cx: wcx, scope: &inner, workers, span, frame_bytes, grain, init, leaf };

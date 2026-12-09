@@ -1,6 +1,6 @@
 //! A world for the tests and `examples/cost.rs`: items declared by hand into the checker's own
 //! test world (`blaze_typeck::fixture::Fx`), their bodies written as Rust text, lowered by
-//! blaze-lower, converted (`to_typeck`) and checked by blaze-typeck's `check`, exactly the
+//! blaze-zir, converted (`to_typeck`) and checked by blaze-typeck's `check`, exactly the
 //! pipeline the driver runs; then evaluated with a [`Settle`] loop over a store of records.
 //!
 //! A constant is filed as a fn with no inputs whose output is its type (the checker types a
@@ -9,11 +9,11 @@
 
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::{CollectIn, format_in, vec_in};
-use blaze_lower::form::{
+use blaze_zir::body::form::{
     ExprId as LExprId, Field as LField, Param, SegKind, Segment, SelfKind, Shape, TypeId, TypeRef, Variant as LVariant,
 };
-use blaze_lower::typeck::{Refused, TypeckBody, Types, to_typeck};
-use blaze_lower::{Cfg, CfgAnswer, Edition, View, lower_body};
+use blaze_typeck::zir::{Refused, TypeckBody, Types, to_typeck};
+use blaze_zir::body::{Cfg, CfgAnswer, Edition, Range as ZirRange, ZirBodyView as View, head, lower_body};
 use blaze_own::Alloc;
 use blaze_typeck::fixture::Fx;
 use blaze_typeck::{
@@ -57,7 +57,7 @@ struct Names<'n> {
 }
 
 fn refuse(what: &'static str) -> Refused {
-    Refused::Form { what, range: blaze_lower::Range::default() }
+    Refused::Form { what, range: ZirRange::default() }
 }
 
 fn prim(name: &str) -> Option<PNode> {
@@ -261,8 +261,8 @@ impl Types for Names<'_> {
         int_text(v.text_at(v.expr_range(len)?)?).ok_or(refuse("a repeat length that is not a literal"))
     }
 
-    fn const_arg(&mut self, v: &View<'_>, c: blaze_lower::ConstIdx, _: &mut PortableTys<'_>) -> Result<PTy, Refused> {
-        Err(blaze_lower::typeck::no_const_arg(v, c))
+    fn const_arg(&mut self, v: &View<'_>, c: blaze_zir::body::ConstIdx, _: &mut PortableTys<'_>) -> Result<PTy, Refused> {
+        Err(blaze_typeck::zir::no_const_arg(v, c))
     }
 }
 
@@ -274,6 +274,14 @@ struct Body {
     body: TypeckBody<'static>,
     tys: PortableTys<'static>,
     checked: Checked<'static>,
+    lits: LitTable,
+}
+
+/// Converted on attachment, checked only after all declarations have been installed.
+struct PendingBody {
+    text: String,
+    body: TypeckBody<'static>,
+    tys: PortableTys<'static>,
     lits: LitTable,
 }
 
@@ -344,8 +352,8 @@ pub struct World {
     texts: Vec<(ItemKey, String)>,
     bodies: Vec<Body>,
     store: Vec<ConstRecord<Alloc<'static>>>,
-    /// Lowered body records attached, not yet checked: key, record bytes, item text.
-    lowered: Vec<(ItemKey, Vec<u8>, String)>,
+    /// Attached ZIR converted to the checker form, with owned text and literal spellings.
+    lowered: Vec<(ItemKey, Result<PendingBody, Skip>)>,
     anon: u32,
     /// ADTs declared with a `Drop` impl ([`World::drop_impl_on`]).
     drop_impls: Vec<ItemKey>,
@@ -390,7 +398,7 @@ pub enum Value {
 /// Why a lowered item or body did not join the world.
 #[derive(Debug)]
 pub enum Skip {
-    /// The record does not open, or a row in it is no form of its column.
+    /// A ZIR row or text range is malformed.
     Open,
     /// The item has generic parameters: no instantiation is named.
     Generic,
@@ -530,7 +538,7 @@ impl World {
         let alloc = heap();
         // A written type is lowered in a body: a `let`'s.
         let probe = format_in!(alloc, "const T: () = {{ let _x: {text}; }};");
-        let lowered = lower_body(&probe, Edition::E2024, &mut NoCfg, &mut blaze_lower::NoModule, alloc).unwrap_or_else(|_| panic!("`{text}`: cfg"));
+        let lowered = lower_body(&probe, Edition::E2024, &mut NoCfg, &mut blaze_zir::body::NoModule, alloc).unwrap_or_else(|_| panic!("`{text}`: cfg"));
         let view = lowered.view();
         let mut tys = PortableTys::new_in(alloc);
         let body = to_typeck(&view, ItemKey(0), &mut tys, &mut Names { adts: &self.adt_names }, alloc)
@@ -834,17 +842,13 @@ impl World {
         let alloc = heap();
         let mut failed = Vec::new_in(alloc);
         for (key, text) in core::mem::replace(&mut self.texts, Vec::new_in(alloc)) {
-            let lowered = lower_body(&text, Edition::E2024, &mut NoCfg, &mut blaze_lower::NoModule, alloc).unwrap_or_else(|_| panic!("{text}: cfg"));
+            let lowered = lower_body(&text, Edition::E2024, &mut NoCfg, &mut blaze_zir::body::NoModule, alloc).unwrap_or_else(|_| panic!("{text}: cfg"));
             if let Err(why) = self.check_body(key, &lowered.view()) {
                 failed.push((key, why));
             }
         }
-        for (key, bytes, text) in core::mem::replace(&mut self.lowered, Vec::new_in(alloc)) {
-            let Ok(view) = blaze_lower::open(&bytes, &text) else {
-                failed.push((key, Skip::Open));
-                continue;
-            };
-            if let Err(why) = self.check_body(key, &view) {
+        for (key, pending) in core::mem::replace(&mut self.lowered, Vec::new_in(alloc)) {
+            if let Err(why) = pending.and_then(|body| self.check_pending(key, body)) {
                 failed.push((key, why));
             }
         }
@@ -852,11 +856,22 @@ impl World {
     }
 
     fn check_body(&mut self, key: ItemKey, view: &View<'_>) -> Result<(), Skip> {
+        let body = self.convert_body(key, view)?;
+        self.check_pending(key, body)
+    }
+
+    fn convert_body(&self, key: ItemKey, view: &View<'_>) -> Result<PendingBody, Skip> {
         let alloc = heap();
         let text = String::from_str_in(view.item(), alloc);
         let mut tys = PortableTys::new_in(alloc);
         let body = to_typeck(view, key, &mut tys, &mut Names { adts: &self.adt_names }, alloc).map_err(Skip::Convert)?;
         let lits = LitTable::of(view, &body)?;
+        Ok(PendingBody { text, body, tys, lits })
+    }
+
+    fn check_pending(&mut self, key: ItemKey, pending: PendingBody) -> Result<(), Skip> {
+        let alloc = heap();
+        let PendingBody { text, body, tys, lits } = pending;
         let checked = {
             let bv = body.view(tys.view());
             let mut cx = InferCtx::new_in(alloc);
@@ -873,7 +888,7 @@ impl World {
         Ok(())
     }
 
-    /// A type written in a lowered record, in the world's table.
+    /// A type written in ZIR, in the world's table.
     fn written(&mut self, v: &View<'_>, t: TypeId) -> Result<PTy, Skip> {
         let mut tys = PortableTys::new_in(heap());
         let p = Names { adts: &self.adt_names }.ty(v, t, &mut tys).map_err(Skip::Convert)?;
@@ -887,7 +902,7 @@ impl World {
     /// Declares the const or static whose lowered signature is `sig`: its value is attached
     /// later ([`World::attach`]).
     pub fn declare_value(&mut self, value: Value, name: &str, sig: &View<'_>) -> Result<ItemKey, Skip> {
-        if sig.list(blaze_lower::head::GENERICS).len != 0 {
+        if sig.list(head::GENERICS).len != 0 {
             return Err(Skip::Generic);
         }
         // `const _` (the Reference, "Constant items": "Unnamed constant") names nothing: it is
@@ -896,7 +911,7 @@ impl World {
         if named {
             self.fresh(name)?;
         }
-        let t = sig.head_opt(blaze_lower::head::TY).ok_or(Skip::Signature("a const or static with no written type"))?;
+        let t = sig.head_opt(head::TY).ok_or(Skip::Signature("a const or static with no written type"))?;
         let t = self.written(sig, TypeId(t))?;
         let (label, def) = match value {
             Value::Const => ("const", None),
@@ -926,12 +941,12 @@ impl World {
 
     /// Declares the fn whose lowered signature is `sig`; `konst`: a `const fn`.
     pub fn declare_fn(&mut self, name: &str, sig: &View<'_>) -> Result<ItemKey, Skip> {
-        if sig.list(blaze_lower::head::GENERICS).len != 0 {
+        if sig.list(head::GENERICS).len != 0 {
             return Err(Skip::Generic);
         }
         self.fresh(name)?;
         let mut inputs = Vec::new_in(heap());
-        for &row in sig.rows(sig.list(blaze_lower::head::PARAMS)).map_err(|_| Skip::Open)? {
+        for &row in sig.rows(sig.list(head::PARAMS)).map_err(|_| Skip::Open)? {
             let p = Param::decode(row).map_err(|_| Skip::Open)?;
             if p.self_kind != SelfKind::No {
                 return Err(Skip::Signature("a `self` parameter"));
@@ -939,14 +954,14 @@ impl World {
             let t = p.ty.ok_or(Skip::Signature("a parameter with no type"))?;
             inputs.push(self.written(sig, t)?);
         }
-        let out = match sig.head_opt(blaze_lower::head::TY) {
+        let out = match sig.head_opt(head::TY) {
             Some(t) => self.written(sig, TypeId(t))?,
             None => {
                 let unit = self.fx.list(&[]);
                 self.fx.ty(PNode::Tuple(unit))
             }
         };
-        let konst = sig.head[blaze_lower::head::FLAGS] & blaze_lower::machine::sig::CONST != 0;
+        let konst = sig.head[head::FLAGS] & blaze_zir::body::machine::sig::CONST != 0;
         let k = self.fx.func(name, 0, &inputs, out, no_clauses());
         self.declare(name, k);
         self.kinds.push((k, if konst { FnKind::Const } else { FnKind::NotConst }));
@@ -956,13 +971,13 @@ impl World {
     /// Declares the struct or enum whose lowered signature is `sig`: for an enum, each
     /// explicit discriminant's range in the item's text and the constant declared for it, whose
     /// value is attached later.
-    pub fn declare_adt(&mut self, name: &str, is_enum: bool, sig: &View<'_>) -> Result<Vec<(blaze_lower::Range, ItemKey)>, Skip> {
-        if sig.list(blaze_lower::head::GENERICS).len != 0 {
+    pub fn declare_adt(&mut self, name: &str, is_enum: bool, sig: &View<'_>) -> Result<Vec<(ZirRange, ItemKey)>, Skip> {
+        if sig.list(head::GENERICS).len != 0 {
             return Err(Skip::Generic);
         }
         self.fresh(name)?;
         let bad = |_| Skip::Open;
-        let rows = sig.rows(sig.list(blaze_lower::head::FIELDS)).map_err(bad)?;
+        let rows = sig.rows(sig.list(head::FIELDS)).map_err(bad)?;
         if !is_enum {
             let mut fs: Vec<(String, PTy)> = Vec::new_in(heap());
             for (i, &row) in rows.iter().enumerate() {
@@ -977,10 +992,10 @@ impl World {
             self.strukt_typed(name, &fs);
             return Ok(Vec::new_in(heap()));
         }
-        let repr = match sig.head_opt(blaze_lower::head::REPR) {
+        let repr = match sig.head_opt(head::REPR) {
             None => None,
             Some(r) => {
-                let a = sig.attr(sig.row(blaze_lower::form::RowIdx(r)).map_err(bad)?).map_err(bad)?;
+                let a = sig.attr(sig.row(blaze_zir::body::form::RowIdx(r)).map_err(bad)?).map_err(bad)?;
                 let args = sig.text_at(a.args).map_err(|_| Skip::Open)?;
                 let inner = args.trim().trim_start_matches('(').trim_end_matches(')').trim();
                 Some(prim(inner).ok_or(Skip::Signature("a `repr` that is not one integer type"))?)
@@ -1015,12 +1030,11 @@ impl World {
         Ok(out)
     }
 
-    /// Attaches the lowered body record `bytes` of item text `text` as `key`'s value, checked
+    /// Converts the ZIR body and owns its text and literals as `key`'s value, checked
     /// by the next [`World::try_build`].
-    pub fn attach(&mut self, key: ItemKey, bytes: &[u8], text: &str) {
-        let mut held = Vec::new_in(heap());
-        held.extend_from_slice(bytes);
-        self.lowered.push((key, held, String::from_str_in(text, heap())));
+    pub fn attach(&mut self, key: ItemKey, body: &View<'_>) {
+        let pending = self.convert_body(key, body);
+        self.lowered.push((key, pending));
     }
 
     /// Evaluates `name` and everything it needs, storing each record: its record, or the

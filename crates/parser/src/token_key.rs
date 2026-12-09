@@ -491,7 +491,7 @@ fn joins_right(kind: SyntaxKind) -> bool {
 
 /// Whether a token of `kind` written right against a token of `next` is joined to it: the one
 /// rule a token key's joined bit follows, for [`key_tokens`] and for a digest made from kinds
-/// (blaze-file-items digest.rs).
+/// (ZIR's FileItems digest).
 pub fn joined(kind: SyntaxKind, next: SyntaxKind) -> bool {
     joins_left(kind) && joins_right(next)
 }

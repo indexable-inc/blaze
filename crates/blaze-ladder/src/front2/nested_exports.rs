@@ -15,8 +15,8 @@
 //! - [`walk`]: from one item's whole text (a fn's, a const's or a static's), every export
 //!   declared in its blocks, in the blocks of the items declared there, and so on, by a WORK
 //!   LIST over texts (no recursion): a body's blocks are read by the one token scan of block
-//!   items (`blaze_file_items::nested::scan`), a module, impl or trait declared in a block by
-//!   the one outline (`blaze_file_items::outline`). Each item's `cfg` and export attributes
+//!   items (`blaze_zir::nested::scan`), a module, impl or trait declared in a block by
+//!   the one outline (`blaze_zir::file_items::outline`). Each item's `cfg` and export attributes
 //!   are read from its signature's lowering (`cfg` and `cfg_attr` evaluated under the crate's
 //!   cfg), as links.rs and program.rs `symbols_of` read a module-level item's. A text that
 //!   does not hold the words `no_mangle` or `export_name` holds no export and is not read
@@ -53,9 +53,9 @@
 use std::boxed::Box;
 use std::vec::Vec;
 
-use blaze_file_items::nested::{NestedEnd, NestedKind, scan};
+use blaze_zir::nested::{NestedEnd, NestedKind, scan};
 use blaze_id::{CrateItemKey, ItemKey as LibKey};
-use blaze_lower::{AttrMeta, head};
+use blaze_zir::body::{AttrMeta, head};
 use blaze_own::{AString, AVec, Alloc, cap::Vec as CapVec};
 use blaze_surface::{Edition, Item, ItemDetail, ItemKind, Range};
 use blaze_typeck::ItemKey;
@@ -416,7 +416,7 @@ impl<'a, 'c> Walker<'a, 'c> {
         if !(sig.contains("no_mangle") || sig.contains("export_name") || sig.contains("cfg")) {
             return Ok(Read::On { symbol: None });
         }
-        let low = blaze_lower::lower_signature(item_text, self.reading.edition, &mut CrateCfg::with_version(self.reading.atoms, self.reading.cfg_version), self.reading.alloc).map_err(|_| Bad::Cfg)?;
+        let low = blaze_zir::body::lower_signature(item_text, self.reading.edition, &mut CrateCfg::with_version(self.reading.atoms, self.reading.cfg_version), self.reading.alloc).map_err(|_| Bad::Cfg)?;
         let v = low.view();
         if v.cfg_out() {
             return Ok(Read::Off);
@@ -429,7 +429,7 @@ impl<'a, 'c> Walker<'a, 'c> {
             let Some(path) = v.item_relative(a.path).and_then(|r| cut(item_text, r)) else { return Err(bad) };
             let Some(args) = v.item_relative(a.args).and_then(|r| cut(item_text, r)) else { return Err(bad) };
             match path.trim() {
-                // `#[unsafe(no_mangle)]`'s row has the inner path (blaze-lower's UNSAFE_META).
+                // `#[unsafe(no_mangle)]`'s row has the inner path (blaze-zir's UNSAFE_META).
                 "no_mangle" => no_mangle = true,
                 "export_name" => {
                     if a.meta != AttrMeta::KeyValue {
@@ -500,7 +500,7 @@ impl<'a, 'c> Walker<'a, 'c> {
                         NestedKind::Static => LocalKind::Static,
                         _ => LocalKind::Const,
                     };
-                    let outline = blaze_file_items::outline(item_text, self.reading.edition, alloc);
+                    let outline = blaze_zir::file_items::outline(item_text, self.reading.edition, alloc);
                     let Some(entry) = outline.items().first() else { return Err(self.refuse(at, "", Bad::Attr("a block item the outline does not read"))) };
                     let name: &'a str = entry.name.and_then(|r| cut(item_text, r)).unwrap_or("_");
                     let symbol = match self.read(item_text, entry) {
@@ -611,7 +611,7 @@ impl<'a, 'c> Walker<'a, 'c> {
     fn items(&mut self, at: u32) -> Result<(), NestedRefusal<'a>> {
         let b = self.out.bodies[at as usize];
         let alloc = self.reading.alloc;
-        let outline = blaze_file_items::outline(b.text, self.reading.edition, alloc);
+        let outline = blaze_zir::file_items::outline(b.text, self.reading.edition, alloc);
         let items = outline.items();
         let mut i = 0usize;
         while i < items.len() {

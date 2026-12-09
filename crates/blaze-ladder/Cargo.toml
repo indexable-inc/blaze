@@ -1,6 +1,6 @@
 [package]
 name = "blaze-ladder"
-description = "The `blaze run` walking skeleton (crates/blaze-cli/tests/ladder/README.md): a program's source files to running code in this process, through the new layer's pieces in a straight line; its own lowering and world stand in for blaze-lower and the item layer until they answer, each named in the README's shortcut list"
+description = "The `blaze run` walking skeleton (crates/blaze-cli/tests/ladder/README.md): a program's source files to running code in this process, through ZIR lowering, scoped names and type checking; the README lists its remaining shortcuts"
 publish = false
 
 version.workspace = true
@@ -21,7 +21,7 @@ blaze-std.workspace = true
 # `panic_strategy::of_profile` maps it to the builder's strategy. The bare reader only.
 blaze-manifest = { workspace = true, default-features = false }
 # `outline`: each file's items, and the parser's events for bodies and signatures.
-blaze-file-items.workspace = true
+blaze-zir.workspace = true
 blaze-surface.workspace = true
 # The impl tables' lookups (front2/buckets/records.rs, end-state.md D157): `candidates_in` over the
 # records blaze-surface writes.
@@ -42,8 +42,6 @@ blaze-typeck = { workspace = true }
 # (tests/front2_solver_cost.rs names its question kinds too).
 blaze-solve = { workspace = true }
 blaze-own = { workspace = true, features = ["std"] }
-# Signatures and bodies lowered from text, and bodies converted to the checker's form.
-blaze-lower.workspace = true
 blaze-hash.workspace = true
 # Keys, symbols and record ids as hex (a native record's identifier, error lines).
 blaze-hex.workspace = true
@@ -53,11 +51,9 @@ blaze-mem.workspace = true
 blaze-build.workspace = true
 # front2/borrows.rs: a checked body lowered to its flow, then the move and borrow checks.
 blaze-flow.workspace = true
-blaze-flow-lower.workspace = true
-# R4 (run.md): the checked body lowered once to blaze-body's form and kept with its table
-# (front2 tables/task.rs `keep_checked`).
-blaze-body.workspace = true
-blaze-body-lower.workspace = true
+blaze-borrow.workspace = true
+blaze-air.workspace = true
+blaze-format.workspace = true
 # A fn head's declared effect row (front2 heads.rs `FnHead::effects`, blaze-effects marks.rs)
 # and, once the check hook lands, the effect check itself (docs/plan/design/effect-check.md).
 blaze-effects.workspace = true
@@ -93,20 +89,14 @@ blaze-unit-graph.workspace = true
 edition.workspace = true
 blaze-scope.workspace = true
 blaze-id.workspace = true
-# A body's macro calls expanded through the names library (front2/body.rs: blaze-lower's
-# `Scoped` and `ByName`, whose host is an `ExpandCx`).
+# A body's macro calls are resolved through the names library and expanded by
+# `blaze_zir::body::by_name::ByName` with an `ExpandCx` host.
 blaze-expand.workspace = true
 # crates.rs `DirShelf`: the toolchain's packs mapped read-only (`blaze_core::Mapping`), never
 # copied to the heap.
 blaze-core.workspace = true
 # Canonical environment variable names (`BLAZE_STATS`) and home toolchain shelf path.
 blaze-paths.workspace = true
-# Pillar #1 Unified Typed IR (`BZIR01` / `BZCV01`): drop elaboration, direct body->LIR build,
-# and const evaluation wired into `borrows::lower_and_encode_bzir01` and `unified::*`.
-blaze-body-drops.workspace = true
-blaze-body-build.workspace = true
-blaze-body-eval.workspace = true
-blaze-body-flow.workspace = true
 
 [dev-dependencies]
 # Itself with `testing`, so integration tests in `tests/` can construct `Fixture` / `Maker::new` / `walk_records`.

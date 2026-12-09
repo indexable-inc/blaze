@@ -1,6 +1,6 @@
 //! End-to-end integration tests for PL-3: View Types (`&self.{a, mut b}`, `&T.{a, mut b}`,
 //! `&self.{.. - b}`, `&self.{}` + private inherent method `FieldView` inference) through the full
-//! `parser -> blaze-lower -> front2/heads -> blaze-typeck -> front2/view_infer -> blaze-flow-lower
+//! `parser -> blaze-zir -> front2/heads -> blaze-typeck -> front2/view_infer -> blaze-borrow
 //! -> blaze-flow` pipeline.
 
 use blaze_ladder::crates::{Inputs, Toolchain};
@@ -275,7 +275,9 @@ fn view_types_end_to_end_parse_typeck_infer_and_borrowck() {
         bodies
             .iter()
             .find_map(|&(b, _)| match b {
-                BodyRef::Free(k) if names.item_text(k).and_then(|t| t.name) == Some(name) => Some(b),
+                BodyRef::Free(k) if names.item_text(k).and_then(|t| t.name) == Some(name) => {
+                    Some(b)
+                }
                 _ => None,
             })
             .unwrap_or_else(|| panic!("missing free fn `{name}`"))

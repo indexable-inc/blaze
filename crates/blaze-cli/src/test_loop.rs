@@ -196,6 +196,7 @@ pub(crate) enum Effect<'a> {
 /// The command's verdict.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Status {
+    pub execution: crate::jit_test_runner::TestExecutionStats,
     /// Tests that passed (ran or cached).
     pub passed: u32,
     /// Tests that ran and failed.
@@ -1401,15 +1402,27 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         out.push(Effect::Print { text });
         let mut passed = 0u32;
         let mut ignored = 0u32;
+        let mut execution = crate::jit_test_runner::TestExecutionStats::default();
         for entry in self.entries.iter() {
+            if crate::affected_tests::skipped_unaffected(entry.outcome) {
+                execution.tests_skipped_unaffected += 1;
+            }
             match entry.outcome {
-                Outcome::Cached(_) | Outcome::Passed { .. } => passed = passed.saturating_add(1),
+                Outcome::Cached(_) => passed = passed.saturating_add(1),
+                Outcome::Passed { .. } => {
+                    passed = passed.saturating_add(1);
+                    execution.tests_passed += 1;
+                }
                 Outcome::Ignored | Outcome::Bench => ignored = ignored.saturating_add(1),
-                Outcome::Failed { .. } => {}
+                Outcome::Failed { .. } => execution.tests_failed += 1,
             }
         }
+        execution.tests_executed = execution.tests_passed + execution.tests_failed;
+        // The current driver runs every executed row through the process runner.
+        execution.tests_isolated_fallback = execution.tests_executed;
         let not_run = self.not_run.len() + self.not_built.len();
         let status = Status {
+            execution,
             passed,
             failed: self.failed,
             ignored,

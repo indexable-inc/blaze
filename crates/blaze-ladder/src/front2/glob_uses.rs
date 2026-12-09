@@ -39,11 +39,11 @@
 //! block's glob (the macro resolver asks the module); a written TYPE whose first segment only a
 //! block's glob imports ([`TYPE_THROUGH_GLOB`]: the type builder reads at one module).
 
-use blaze_file_items::nested::{Nested, NestedEnd};
+use blaze_zir::nested::{Nested, NestedEnd};
 use blaze_id::CrateItemKey;
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::Range;
-use blaze_lower::block_uses::BlockUse;
+use blaze_zir::body::Range;
+use blaze_zir::body::block_uses::BlockUse;
 use blaze_own::{AVec, Alloc, cap::Vec};
 use blaze_surface::{Rename, UseForm};
 use blaze_typeck::ItemKey;
@@ -449,7 +449,7 @@ impl<'a> PatternBlocks<'a> {
     /// Of the body `owner` whose text is `text`, the item `item` (a member's: its container)
     /// of crate `krate`.
     pub fn of<'n, S: NamesSource<'n>>(names: S, locals: &super::locals::Locals<'n>, keys: &super::keys::Keys, krate: usize, item: LibKey, owner: ItemKey, text: &str, alloc: Alloc<'a>) -> PatternBlocks<'a> {
-        let nested = blaze_file_items::nested::scan(text, alloc);
+        let nested = blaze_zir::nested::scan(text, alloc);
         // The library's block modules, the one answer `Locals::keep` and `body::lower_at` take too.
         let modules = names.crate_key(krate).and_then(|crate_key| locals.body_block_modules(names, keys, crate_key, item, owner, text, &nested, alloc).0);
         PatternBlocks { nested, modules }
@@ -460,7 +460,7 @@ impl<'a> PatternBlocks<'a> {
 /// `block_uses` of the blocks around it (the lowering's list, nearest first; `local_names`:
 /// the names of those blocks' own items), in a body of `module` whose item is `item`, lowered
 /// to `view` (as far as it is lowered: every scope around the pattern is in it):
-/// [`blaze_lower::ValueNames::value_name_by_uses`]'s answer before its shape. `None`: no `use`
+/// [`blaze_zir::body::ValueNames::value_name_by_uses`]'s answer before its shape. `None`: no `use`
 /// binds it as a value. `planted`: the scope table's planted bug (`Planted::None` but in its
 /// test).
 #[allow(clippy::too_many_arguments, reason = "the world's one question: the body, its lowering and the uses")]
@@ -469,7 +469,7 @@ pub fn by_uses<'n, 'a, S: NamesSource<'n>>(
     module: LibKey,
     item: LibKey,
     blocks: &PatternBlocks<'_>,
-    view: &blaze_lower::View<'_>,
+    view: &blaze_zir::body::ZirBodyView<'_>,
     name: &'a str,
     block_uses: &[BlockUse<'a>],
     local_names: &[&str],

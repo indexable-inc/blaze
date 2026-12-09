@@ -1894,7 +1894,7 @@ fn every_store_format_names_the_place() {
     for not in ["", "f5", "s2f5", "f05s2", "f5s2x", "f5s", "fs2", "seg-0000000000000001", "head", "f99999999999s2"] {
         assert_eq!(format::PlaceName::parse(not), None, "{not:?} read as a store's folder");
     }
-    for leaf in ["head", "flip", "bloom", "seg-0000000000000001", "manifests-00000000000000ff"] {
+    for leaf in ["head", "flip", "ribbon", "seg-0000000000000001", "manifests-00000000000000ff"] {
         assert!(super::store_leaf(leaf), "{leaf}");
     }
     for leaf in ["CACHEDIR.TAG", "f5s2", "seg-1", "notes"] {
@@ -4400,7 +4400,7 @@ fn run_commit_meter_case(seed: u64, plant: Plant) -> Result<(), String> {
         lent_bufs.push((k, v));
     }
     let lent_recs: blaze_own::Vec<LentRecord<'_>, &blaze_mem::Frame> = blaze_own::Vec::from_iter_in(
-        lent_bufs.iter().map(|(k, v)| LentRecord { key: *k, namespace: Namespace::LOCAL, tag: TAG, bytes: v.as_slice(), crc: record_crc(&k.0, TAG, v) }),
+        lent_bufs.iter().map(|(k, v)| LentRecord { key: *k, namespace: Namespace::LOCAL, tag: TAG, bytes: v.as_slice(), crc: record_crc(&k.0, TAG, v), refresh: false }),
         &root,
     );
     for (k, v) in &lent_bufs {
@@ -4575,7 +4575,7 @@ fn reused_semi_join_tracks_dead_resurrection_without_touching_live_roots() {
 }
 
 #[test]
-fn root_reach_bloom_and_replaced_index_hints_preserve_exact_touches_across_reopen() {
+fn root_reach_ribbon_and_replaced_index_hints_preserve_exact_touches_across_reopen() {
     let root = test_root();
     let mut c = cfg(1, 1, false, &root);
     c.liveness = super::core::Liveness::Reached;
@@ -4585,12 +4585,12 @@ fn root_reach_bloom_and_replaced_index_hints_preserve_exact_touches_across_reope
 
     // 1. Commit a dead record in its own segment, plus a dead index naming it (not rooted).
     let dead_k = key(95_001);
-    store.put(dead_k, Namespace::LOCAL, TAG, b"dead-record-bloom").expect("put dead");
+    store.put(dead_k, Namespace::LOCAL, TAG, b"dead-record-ribbon").expect("put dead");
     let bogus_dead_idx = store.index(&[dead_k]).expect("dead index");
     let dead_commit = store.commit_with(&[]).expect("commit dead");
     let dead_seg_id = dead_commit.segments[0];
 
-    // 2. Commit a large indexed shard (>= 16 indexes so a persistent root reach bloom is built)
+    // 2. Commit a large indexed shard (>= 16 indexes so a persistent root reach filter is built)
     //    plus a second large shard holding unrelated keys.
     let mut shard0 = [key(0); 20];
     let mut shard1 = [key(0); 20];
@@ -4618,7 +4618,7 @@ fn root_reach_bloom_and_replaced_index_hints_preserve_exact_touches_across_reope
     let base_commit = store.commit_with(&[]).expect("commit shards");
     let live_seg_id = base_commit.segments[0];
 
-    // 3. Reopen the store from disk so root blooms are loaded from the `bloom` sidecar.
+    // 3. Reopen the store from disk so root filters are loaded from the `ribbon` sidecar.
     let sim = store.into_driver();
     let mut c2 = cfg(2, 1, false, &root);
     c2.liveness = super::core::Liveness::Reached;

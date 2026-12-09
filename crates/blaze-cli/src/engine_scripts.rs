@@ -129,6 +129,7 @@ enum ModuleJob<'a> {
         compile: Option<crate::native_module_compile::CompileInputs<'a>>,
     },
     Proc {
+        elided: bool,
         crates: Option<std::sync::Arc<crate::macros::MacroCrates>>,
         home: Option<&'a str>,
         checkout: &'a str,
@@ -141,7 +142,7 @@ enum ModuleJob<'a> {
 }
 
 enum ModuleAnswer {
-    Found(ContentId),
+    Found { out: ContentId, payload: Vec<u8, SharedAlloc<'static>> },
     Failed(TaskFailure, Option<blaze_own::String<SharedAlloc<'static>>>, bool),
 }
 
@@ -213,18 +214,26 @@ impl ModuleJob<'_> {
                 crate::script_modules::run(cx, home, wanted, scripts_producer, compile, slot, &drive(Vec::new_in(alloc)), frame)?
             }
             #[cfg(test)]
-            Self::Fixture => return Ok(WorkerOutput::Module(ModuleAnswer::Found(name.subject))),
-            Self::Proc { mut crates, home, checkout, graph, scripts_producer, compile } => {
+            Self::Fixture => return Ok(WorkerOutput::Module(ModuleAnswer::Found {
+                out: name.subject,
+                payload: Vec::new_in(heap.shared()),
+            })),
+            Self::Proc { elided, mut crates, home, checkout, graph, scripts_producer, compile } => {
                 let mut handed = LookupStore { name, graph: None };
                 let mut inputs = Vec::new_in(alloc);
                 inputs.extend(graph);
                 let rows = crate::sweep::Rows::new_in(frame);
                 let place = crate::macros::Place { home, checkout, members: None, rows: &rows };
-                crate::macros::run(cx, &mut handed, None, &mut crates, place, scripts_producer, compile, slot, &drive(inputs), frame, frame)?
+                crate::macros::run(cx, &mut handed, None, &mut crates, place, scripts_producer, compile, elided, slot, &drive(inputs), frame, frame)?
             }
         };
         let answer = match did {
-            Did::Done(made) => ModuleAnswer::Found(made.out),
+            Did::Done(made) => {
+                // Ready edits and pinned launches read the dependency-probe tag from this payload.
+                let mut payload = Vec::with_capacity_in(made.payload.len(), heap.shared());
+                payload.extend_from_slice(&made.payload);
+                ModuleAnswer::Found { out: made.out, payload }
+            }
             Did::Failed(failed) => ModuleAnswer::Failed(failed, None, false),
             Did::FailedSaying(failed, words) => ModuleAnswer::Failed(failed, Some(blaze_own::String::from_str_in(words, heap.shared())), false),
             Did::Hole(failed, words) => ModuleAnswer::Failed(failed, Some(blaze_own::String::from_str_in(words, heap.shared())), true),
@@ -428,6 +437,7 @@ impl<'s> ScriptQueue<'s> {
             clock: &handles.env.clock,
             heap: handles.env.heap,
             probes: Some(handles.probes),
+            reflect_patches: handles.reflect_patches,
             host_env: crate::native_module_compile::NativeHostEnv {
                 exe_dir: handles.env.exe_dir,
                 shelf_mode: handles.env.shelf_mode,
@@ -811,11 +821,12 @@ fn scoped_module_sets<'f>(
 /// Classifies in-scope proc-macro and build-script units in `graph` against `scoped_sets`,
 /// lazily computing `probes.dep_probe_identity_hex` ONLY when an in-scope unit has dependency
 /// build scripts.
-#[expect(clippy::too_many_arguments, reason = "pure dep-probe classification over cx, graph, flags, script units, scope, probes, and frame")]
-pub(crate) fn classify_dep_probe_tags<'f>(
+#[expect(clippy::too_many_arguments, reason = "pure dep-probe classification over the graph, elided and scoped modules, probes, and frame")]
+fn classify_dep_probe_tags<'f>(
     cx: &Cx,
     graph: &blaze_unit_graph::UnitGraph<'_>,
     has_proc_macros: bool,
+    elided_macros: &[ContentId],
     script_units: &[(ContentId, blaze_unit_graph::UnitId)],
     scoped_sets: Option<&ScopedModuleSets<'_>>,
     probes: crate::scripts::CommandProbes<'_>,
@@ -851,6 +862,9 @@ pub(crate) fn classify_dep_probe_tags<'f>(
                 continue;
             }
             let subj = crate::macros::subject(unit);
+            if elided_macros.binary_search(&subj).is_ok() {
+                continue;
+            }
             if let Some(sets) = scoped_sets
                 && sets.macro_modules.binary_search(&subj).is_err()
             {
@@ -900,21 +914,31 @@ pub(crate) fn classify_dep_probe_tags<'f>(
 /// dependency build-script probes: standalone proc-macro crates (e.g. `thiserror-impl`,
 /// `serde_derive`) appear in `list.macros()` (`UnitKind::ProcMacro` in the unit graph) even when
 /// no target-side crate row has `list.proc_macro(at) == true` (matching `engine_check.rs`).
-pub(crate) fn has_unscoped_proc_macros(list: &blaze_world::crate_list::CrateList<'_>) -> bool {
-    list.macros().next().is_some() || (0..list.len()).any(|at| list.proc_macro(at))
+/// `elided_macros` is sorted by subject.
+pub(crate) fn has_unscoped_proc_macros(
+    list: &blaze_world::crate_list::CrateList<'_>,
+    elided_macros: &[ContentId],
+) -> bool {
+    list.macros().any(|subject| elided_macros.binary_search(&ContentId(subject)).is_err())
+        || (0..list.len()).any(|at| {
+            list.proc_macro(at)
+                && elided_macros
+                    .binary_search(&crate::macros::subject_of(list.package(at), list.version(at)))
+                    .is_err()
+        })
 }
 
 /// Computes deterministic dependency-probe tables for every proc-macro and build-script unit in
 /// `scoped` (or the whole workspace when `scoped` is `None`) whose host-unit closure executes
 /// dependency build scripts (shared between both `ready_preflight` and phase setup in
 /// `engine_check.rs`, Rule 21):
-/// - Workspaces (or scoped closures) with zero in-scope proc-macro or build-script modules return
-///   immediately with zero store reads, zero graph decodes, and zero probe I/O.
+/// - Workspaces (or scoped closures) with no build-script modules and no real proc-macro modules
+///   return immediately with zero store reads, zero graph decodes, and zero probe I/O.
 /// - Out-of-scope proc-macros and build scripts are skipped before dep-script classification, so
 ///   unrelated packages never trigger probe initialization or record `LeafKind::DepProbes`.
 /// - Units whose closure has no dependency build scripts never call `dep_probe_identity_hex`.
 /// - Refused stored graphs are propagated cleanly (never downgraded to empty probe tags, Rule 3).
-#[expect(clippy::too_many_arguments, reason = "planning edge over cx, world, store, graph_key, scoped, probes, skip_fixture, and frame")]
+#[expect(clippy::too_many_arguments, reason = "planning edge over the stored graph, scope, probes, and elision plan")]
 pub(crate) fn plan_dep_probe_tags_at<'f>(
     cx: &Cx,
     world: &crate::names::Names<'_>,
@@ -923,6 +947,7 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
     scoped: Option<&crate::engine_check::ScopedUnits>,
     probes: crate::scripts::CommandProbes<'_>,
     skip_fixture: bool,
+    elided_macros: &[ContentId],
     frame: &'f Frame,
 ) -> Result<PlannedDepProbes<'f>, CliError> {
     let planned = PlannedDepProbes::empty(frame);
@@ -931,8 +956,8 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
     }
     let scoped_sets = scoped.map(|s| scoped_module_sets(world, s, frame));
     let has_proc_macros = match &scoped_sets {
-        Some(sets) => !sets.macro_modules.is_empty(),
-        None => has_unscoped_proc_macros(world.list()),
+        Some(sets) => sets.macro_modules.iter().any(|subject| elided_macros.binary_search(subject).is_err()),
+        None => has_unscoped_proc_macros(world.list(), elided_macros),
     };
     let has_scripts = world.script_module_subjects().any(|s| {
         scoped_sets.as_ref().is_none_or(|sets| sets.script_modules.binary_search(&s).is_ok())
@@ -1000,6 +1025,7 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
         cx,
         graph,
         has_proc_macros,
+        elided_macros,
         script_units.as_slice(),
         scoped_sets.as_ref(),
         probes,
@@ -1007,10 +1033,9 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
     ))
 }
 
-/// Phase-path wrapper over [`plan_dep_probe_tags_at`]: also updates proc-macro `MacroModule`
-/// parts in `graph_pub.made.parts` in place via `macros::part_source_with_dep_probes` so both
-/// `preserve_standing_sibling_names` and `ScriptsStage::plan` share one source of truth.
-#[expect(clippy::too_many_arguments, reason = "planning edge over cx, world, store, graph_pub, tools, scoped, probes, skip_fixture, and frame")]
+/// Phase-path wrapper over [`plan_dep_probe_tags_at`]: seals the proc-macro parts with their
+/// elision decisions and probe tags before sibling preservation and script planning consume them.
+#[expect(clippy::too_many_arguments, reason = "planning edge over the published graph, scope, probes, and elision plan")]
 pub(crate) fn plan_dep_probe_tags<'f>(
     cx: &Cx,
     world: &crate::names::Names<'_>,
@@ -1020,30 +1045,39 @@ pub(crate) fn plan_dep_probe_tags<'f>(
     scoped: Option<&crate::engine_check::ScopedUnits>,
     probes: crate::scripts::CommandProbes<'_>,
     skip_fixture: bool,
+    reflect_patches: blaze_proc_macro::hook::ComptimePatch,
+    elided_macros: &[ContentId],
     frame: &'f Frame,
 ) -> Result<PlannedDepProbes<'f>, CliError> {
     let Ok(record) = &mut graph_pub.made else {
         return Ok(PlannedDepProbes::empty(frame));
     };
     let graph_key = tools.key(Name::unit_graph(), &graph_pub.source);
-    let planned = plan_dep_probe_tags_at(cx, world, store, graph_key, scoped, probes, skip_fixture, frame)?;
-    if !planned.proc_macros.is_empty() {
-        for part in record.parts.iter_mut() {
-            let (Kind::MacroModule, Locate::Source(cur_source)) = (part.name.kind, part.locate) else {
-                continue;
-            };
-            if let Ok(at) = planned.proc_macros.binary_search_by_key(&part.name.subject, |(s, _)| *s)
-                && let Some((_, planned_entry)) = planned.proc_macros.get(at)
-            {
-                let tag = planned_entry.source_hex();
-                part.locate = Locate::Source(crate::macros::part_source_with_dep_probes(
-                    cur_source,
-                    tag.as_str(),
-                ));
-            }
-        }
+    let planned = plan_dep_probe_tags_at(cx, world, store, graph_key, scoped, probes, skip_fixture, elided_macros, frame)?;
+    for part in record.parts.iter_mut() {
+        let (Kind::MacroModule, Locate::Source(base)) = (part.name.kind, part.locate) else {
+            continue;
+        };
+        let subject = part.name.subject;
+        let elided = elided_macros.binary_search(&subject).is_ok();
+        let probe = planned.proc_macros.binary_search_by_key(&subject, |(s, _)| *s)
+            .ok().map(|at| &planned.proc_macros[at].1);
+        part.locate = Locate::Source(macro_module_task_source(base, reflect_patches, elided, probe));
     }
     Ok(planned)
+}
+
+fn macro_module_task_source(
+    base: ContentId,
+    reflect_patches: blaze_proc_macro::hook::ComptimePatch,
+    elided: bool,
+    probe: Option<&PlannedProbe>,
+) -> ContentId {
+    let source = crate::macros::part_source_with_elision(base, reflect_patches, elided);
+    match probe {
+        Some(probe) => crate::macros::part_source_with_dep_probes(source, probe.source_hex().as_str()),
+        None => source,
+    }
 }
 
 /// Checks on the ready-wake path whether any probe-dependent `MacroModule` task's stored row in
@@ -1067,6 +1101,7 @@ pub(crate) fn ready_dep_probe_mismatch(
     store: &mut dyn crate::store::Store<'_>,
     stored: &crate::engine_answer::Stored<'_>,
     graph_source: ContentId,
+    reflect_patches: blaze_proc_macro::hook::ComptimePatch,
     planned: &PlannedDepProbes<'_>,
 ) -> Result<Option<Name>, CliError> {
     for (subject, _) in planned.script_modules.iter() {
@@ -1088,9 +1123,8 @@ pub(crate) fn ready_dep_probe_mismatch(
         let Some(header) = stored.header(name).map_err(crate::engine_answer::page_error)? else {
             return Ok(Some(name));
         };
-        let today_tag = entry.source_hex();
         let empty_base = crate::macros::part_source_with_files(graph_source, empty_files, *subject);
-        let empty_expected = crate::macros::part_source_with_dep_probes(empty_base, today_tag.as_str());
+        let empty_expected = macro_module_task_source(empty_base, reflect_patches, false, Some(entry));
         if header.facts.source == empty_expected {
             continue;
         }
@@ -1774,9 +1808,10 @@ impl<'f> ScriptsStage<'f> {
             WorkerOutput::Run(pooled) => Completed::pooled(drive, pooled, frame)?,
             WorkerOutput::Module(answer) => {
                 let did = match answer {
-                    ModuleAnswer::Found(out) => {
+                    ModuleAnswer::Found { out, payload } => {
                         let mut made = work::Made::new_in(name, frame);
                         made.out = out;
+                        made.payload.extend_from_slice(&payload);
                         Did::Done(made)
                     }
                     ModuleAnswer::Failed(failed, Some(words), hole) => {
@@ -2053,12 +2088,15 @@ impl<'f> ScriptsStage<'f> {
                     return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
                 }
             };
+            let keep = |text| work::held_str(text, queue.jobs);
+            let mut features = Vec::with_capacity_in(module.features.len(), queue.jobs);
+            features.extend(module.features.iter().map(|&text| keep(text)));
             let wanted = crate::script_modules::Wanted {
                 script_unit: module.script_unit,
-                ran_as: module.ran_as, package: module.package, version: module.version,
-                features: module.features,
-                files: module.files,
-                deps,
+                ran_as: module.ran_as, package: keep(module.package), version: keep(module.version),
+                features: features.into_bump_slice(),
+                files: module.files.map(keep),
+                deps: deps.map(keep),
                 expected_probes,
             };
             let compile = queue.ensure_compile_inputs(
@@ -2079,7 +2117,8 @@ impl<'f> ScriptsStage<'f> {
             return Ok(Dispatch::Answered(Completed::answer(drive, Did::FailedSaying(failure, "a proc-macro crate's module is looked up by its lock entry, and this command read no lock"))?));
         };
         let graph = drive.inputs.iter().find(|input| input.name == Name::unit_graph()).copied();
-        if self.macros.is_none()
+        let elided = handles.elided_macros.binary_search(&name.subject).is_ok();
+        if !elided && self.macros.is_none()
             && let Some(home) = side.place.home
         {
             let graph = graph.ok_or(EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?;
@@ -2098,6 +2137,7 @@ impl<'f> ScriptsStage<'f> {
                 scripts_producer,
                 Some(handles.probes),
                 Some(self.planned_macro_probes.as_slice()),
+                handles.elided_macros,
                 erased.handle(),
             ) {
                 Ok(listed) => self.macros = Some(std::sync::Arc::new(listed)),
@@ -2108,14 +2148,12 @@ impl<'f> ScriptsStage<'f> {
                 }
             }
         }
-        let compile = queue.ensure_compile_inputs(
-            cx,
-            store,
-            graph_key,
-            handles,
-        )?;
+        let compile = if elided { None } else {
+            queue.ensure_compile_inputs(cx, store, graph_key, handles)?
+        };
         let scripts_producer = handles.producers.get::<blaze_ids::producer::Scripts>();
         let lookup = ModuleJob::Proc {
+            elided,
             crates: self.macros.as_ref().map(std::sync::Arc::clone),
             home: side.place.home,
             checkout: side.place.checkout,
@@ -2212,7 +2250,7 @@ impl<'s> NamesReadiness<'s> {
 
     /// Decrements `deps_left` of direct dependents of every crate finished since the last admit,
     /// in O(out_degree). Returns immediately with zero engine scans when no dependent reaches 0.
-    fn pre_cascade(&mut self, dag: &crate::engine_names::NamesDag<'_>) {
+    fn pre_cascade(&mut self, dag: &crate::engine_names::NamesDag) {
         if !self.initialized || self.just_finished.is_empty() {
             return;
         }
@@ -2253,7 +2291,7 @@ impl<'s> NamesReadiness<'s> {
         arena: &Arena<'s>,
         names: &NamesStage<'_>,
         scripts: &ScriptsStage<'_>,
-        dag: &crate::engine_names::NamesDag<'_>,
+        dag: &crate::engine_names::NamesDag,
         unsettled_fn: &dyn Fn(Name) -> bool,
         script_reads: &mut ScriptReady<'_>,
     ) {
@@ -2972,11 +3010,10 @@ mod readiness_tests {
 
     #[test]
     fn standalone_proc_macro_in_list_macros_enables_dep_probe_planning() {
-        let heap = blaze_own::testing::heap();
-        let alloc = heap.alloc();
-        let standalone_subject = crate::macros::subject_of("thiserror-impl", "2.0.21");
-        let encode_empty_with_macros = |macros: &[[u8; 32]]| -> blaze_own::AVec<'_, u8> {
-            let mut out = blaze_own::AVec::new_in(alloc);
+        fn encode_empty_with_macros<'a>(
+            macros: &[[u8; 32]],
+        ) -> crate::guarded::Scratch<'a, u8> using alloc: blaze_own::Alloc<'a> {
+            let mut out = crate::guarded::Scratch::new();
             out.extend_from_slice(b"BZCL");
             out.extend_from_slice(&blaze_world::crate_list::VERSION.to_le_bytes());
             out.extend_from_slice(&[0, 0]);
@@ -2995,20 +3032,27 @@ mod readiness_tests {
                 out.extend_from_slice(subject);
             }
             out
-        };
+        }
 
-        let bytes_with = encode_empty_with_macros(&[standalone_subject.0]);
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let standalone_subject = crate::macros::subject_of("thiserror-impl", "2.0.21");
+        let bytes_with = with alloc = alloc { encode_empty_with_macros(&[standalone_subject.0]) };
         let list_with = blaze_world::crate_list::CrateList::open(&bytes_with).expect("open list_with");
         bstd::test::assert_eq!(list_with.len(), 0, "standalone proc-macro has no target row in CrateList");
         assert!(
-            has_unscoped_proc_macros(&list_with),
+            has_unscoped_proc_macros(&list_with, &[]),
             "standalone proc-macro in list.macros() must trigger dep-probe planning"
         );
+        assert!(
+            !has_unscoped_proc_macros(&list_with, &[standalone_subject]),
+            "an elided standalone proc-macro must skip dep-probe planning"
+        );
 
-        let bytes_empty = encode_empty_with_macros(&[]);
+        let bytes_empty = with alloc = alloc { encode_empty_with_macros(&[]) };
         let list_empty = blaze_world::crate_list::CrateList::open(&bytes_empty).expect("open list_empty");
         assert!(
-            !has_unscoped_proc_macros(&list_empty),
+            !has_unscoped_proc_macros(&list_empty, &[]),
             "workspace with no proc-macros must skip dep-probe planning"
         );
     }

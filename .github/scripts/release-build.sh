@@ -77,17 +77,25 @@ verify_binary() {
   esac
 }
 
-target_flags() {
-  target_args=()
-  if [[ "$1" != aarch64-unknown-linux-gnu ]]; then target_args=(--target "$1"); fi
+build_targets() {
+  local seconds=$1 package=$2 bin=$3 target
+  shift 3
+  local args=()
+  if (( $# == 1 )); then
+    mkdir -p "target/release/$1"
+    if [[ "$1" != aarch64-unknown-linux-gnu ]]; then args+=(--target "$1"); fi
+    args+=(-o "target/release/$1/$bin")
+  else
+    for target in "$@"; do
+      args+=(--target "$target")
+    done
+    args+=(--out-dir target/release)
+  fi
+  bounded "$seconds" "$compiler" build --aot-experimental -p "$package" --bin "$bin" "${args[@]}" "${remote[@]}"
 }
 
-build_canary() {
+verify_canary() {
   local target=$1 bin="target/release/$1/blaze-fact-shim" rc=0 output
-  local target_args
-  target_flags "$target"
-  mkdir -p "$(dirname "$bin")"
-  bounded 600 "$compiler" build --aot-experimental "${target_args[@]}" -p blaze-fact-shim --bin blaze-fact-shim -o "$bin" "${remote[@]}"
   chmod 755 "$bin"
   verify_binary "$target" "$bin"
   if [[ "$target" == aarch64-unknown-linux-gnu ]]; then
@@ -103,19 +111,8 @@ archive_target() {
   (cd dist && sha256sum "$NAME.tar.xz" > "$NAME.tar.xz.sha256")
 }
 
-build_and_stage_target() {
+stage_target() {
   local TARGET=$1 SRC="target/release/$1" NAME="blaze-v$BLAZE_RELEASE-$1"
-  local target_args
-  target_flags "$TARGET"
-  bounded 12000 "$compiler" build --aot-experimental "${target_args[@]}" -p blaze-cli --bin blaze -o "$SRC/blaze" "${remote[@]}"
-  chmod 755 "$SRC/blaze"
-  # Immediately self-host on the freshly built ARM64 blaze (f7s4, with all current backend/emitter
-  # fixes and 3x lower RAM) for ARM64 blaze-launcher and all subsequent cross-compiled targets.
-  if [[ "$TARGET" == aarch64-unknown-linux-gnu ]]; then
-    compiler="$PWD/$SRC/blaze"
-  fi
-  [[ -x "$compiler" ]] || die "missing freshly built ARM64 blaze at $compiler (aarch64-unknown-linux-gnu must build first)"
-  bounded 3600 "$compiler" build --aot-experimental "${target_args[@]}" -p blaze-launcher --bin blaze-launcher -o "$SRC/blaze-launcher" "${remote[@]}"
   verify_binary "$TARGET" "$SRC/blaze"
   verify_binary "$TARGET" "$SRC/blaze-launcher"
 
@@ -133,14 +130,12 @@ build_and_stage_target() {
   fi
 }
 
-build_target_pipeline() {
-  local target=$1
-  if [[ "$target" != aarch64-unknown-linux-gnu ]]; then
-    [[ -x "$compiler" ]] || die "missing freshly built ARM64 blaze at $compiler before cross-target $target"
-    bounded 600 "$compiler" warm-toolchain --target "$target" --stats
-  fi
-  build_canary "$target"
-  build_and_stage_target "$target"
+use_native_compiler() {
+  local SRC=target/release/aarch64-unknown-linux-gnu
+  verify_binary aarch64-unknown-linux-gnu "$SRC/blaze"
+  chmod 755 "$SRC/blaze"
+  compiler="$PWD/$SRC/blaze"
+  export BLAZE_CORES=all
 }
 
 case "$1" in
@@ -157,19 +152,43 @@ case "$1" in
     mkdir -p dist
     read -r -a targets_arr <<< "$RELEASE_TARGETS"
     (( ${#targets_arr[@]} > 0 )) || die "no release targets selected"
-    bounded 600 blaze warm-toolchain --target aarch64-unknown-linux-gnu --stats
-    # Go straight into sequential target AOT builds (pre-fanout `blaze check` had 0% cross-`-p`
-    # reuse under 0.20261205.0, wasted ~45m, and blew ix-cpu-32's ~26 GB RSS commit ceiling).
-    # Cap workers at 16 so per-worker frame RSS stays well below the VM commit limit, while
-    # overlapping lightweight background xz/sha256 archiving across targets.
-    export BLAZE_CORES=16
+    [[ "${targets_arr[0]}" == aarch64-unknown-linux-gnu ]] || die "aarch64-unknown-linux-gnu must build first"
+    bootstrap_version=$(bounded 30 "$compiler" --version)
+    cli_targets=("${targets_arr[@]}")
+    if [[ "$bootstrap_version" == "blaze 0.20261205.0 ("* ]]; then
+      # The installed bootstrap needs a worker cap until the streaming compiler is available.
+      export BLAZE_CORES=16
+      bounded 600 "$compiler" warm-toolchain --target aarch64-unknown-linux-gnu --stats
+      build_targets 12000 blaze-cli blaze aarch64-unknown-linux-gnu
+      use_native_compiler
+      cli_targets=("${targets_arr[@]:1}")
+    else
+      export BLAZE_CORES=all
+    fi
+    for target in "${cli_targets[@]}"; do
+      bounded 600 "$compiler" warm-toolchain --target "$target" --stats
+    done
+    # Give each target the same time budget it had in a dedicated invocation.
+    build_targets "$((600 * ${#targets_arr[@]}))" blaze-fact-shim blaze-fact-shim "${targets_arr[@]}"
+    for target in "${targets_arr[@]}"; do
+      verify_canary "$target"
+    done
+    if (( ${#cli_targets[@]} > 0 )); then
+      build_targets "$((12000 * ${#cli_targets[@]}))" blaze-cli blaze "${cli_targets[@]}"
+    fi
+    if [[ "$compiler" == blaze ]]; then
+      use_native_compiler
+    fi
+    build_targets "$((3600 * ${#targets_arr[@]}))" blaze-launcher blaze-launcher "${targets_arr[@]}"
+
+    # Overlap lightweight background xz/sha256 archiving across targets.
     archive_pids=()
     archive_names=()
     for idx in "${!targets_arr[@]}"; do
       target=${targets_arr[idx]}
       name="blaze-v$BLAZE_RELEASE-$target"
-      echo "::group::build target ${target}"
-      build_target_pipeline "$target"
+      echo "::group::stage target ${target}"
+      stage_target "$target"
       echo "::endgroup::"
       if (( idx + 1 == ${#targets_arr[@]} )); then
         archive_target "$name" 0

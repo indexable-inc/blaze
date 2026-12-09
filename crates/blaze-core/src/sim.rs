@@ -87,6 +87,10 @@ mod kept;
 #[cfg(test)]
 mod pages;
 mod wake;
+
+fn cmp_sim_file(a: &(&FileName, &SimFile), b: &(&FileName, &SimFile)) -> core::cmp::Ordering {
+    a.0.cmp(b.0)
+}
 #[cfg(test)]
 mod world;
 pub mod seeds;
@@ -1123,7 +1127,7 @@ impl Sim {
         // By name, so the seed's numbers go to the same files whatever the table's order.
         let mut files: Vec<(&FileName, &SimFile)> = Vec::with_capacity_in(self.files.len(), Global);
         files.extend(self.files.iter());
-        files.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        files.sort_unstable_by(cmp_sim_file);
         // What each file keeps of its changes not synced, drawn file by file: how many changes
         // whole, then (only where some are not) how many more may have landed in part. A file
         // with nothing unsynced draws one number, as before tears by sectors.

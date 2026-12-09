@@ -34,10 +34,11 @@
 //! it, as tokenizing would.
 
 use blaze_int::Int;
-use blaze_memchr::memchr;
+use blaze_memchr::simd::{self, scalar_oracle};
 
 use crate::Cpu;
 use crate::classify::{Structure, select_at};
+use crate::cpu::Path;
 use crate::lexer::{Cursor, Plant, block_comment_end, quoted_end};
 use crate::monoid::advance_brace_chunks;
 
@@ -97,8 +98,17 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, plant: Plant) -> Result<usize, 
                 q + 1
             }
             b'/' => match bytes.get(q + 1) {
-                Some(b'/') => q + 2 + memchr(b'\n', &bytes[q + 2..]).ok_or(SkipError::Unclosed)?,
-                Some(b'*') => match block_comment_end(bytes, q + 2) {
+                Some(b'/') => {
+                    let start = q + 2;
+                    let rest = bytes.get(start..).ok_or(SkipError::Unclosed)?;
+                    let newline = if cpu.path == Path::Scalar {
+                        scalar_oracle::find_byte(rest, b'\n')
+                    } else {
+                        simd::find_byte(rest, b'\n')
+                    };
+                    start + newline.ok_or(SkipError::Unclosed)?
+                }
+                Some(b'*') => match block_comment_end(cpu, bytes, q + 2) {
                     (end, true) => end,
                     (_, false) => return Err(SkipError::Unclosed),
                 },
@@ -106,7 +116,7 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, plant: Plant) -> Result<usize, 
             },
             b'"' => {
                 if q == pos || bytes[q - 1] != b'r' {
-                    let end = quoted_end(bytes, q + 1, plant).ok_or(SkipError::Unclosed)?;
+                    let end = quoted_end(cpu, bytes, q + 1, plant).ok_or(SkipError::Unclosed)?;
                     match bytes.get(end) {
                         Some(&b) if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 => {
                             string_suffix(cpu, text, end, plant)
@@ -116,7 +126,7 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, plant: Plant) -> Result<usize, 
                 } else {
                     match token_start(bytes, pos, q) {
                         Some(start) if !matches!(&bytes[start..q], b"r" | b"br" | b"cr") => {
-                            let end = quoted_end(bytes, q + 1, plant).ok_or(SkipError::Unclosed)?;
+                            let end = quoted_end(cpu, bytes, q + 1, plant).ok_or(SkipError::Unclosed)?;
                             match bytes.get(end) {
                                 Some(&b) if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 => {
                                     string_suffix(cpu, text, end, plant)
@@ -159,14 +169,14 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, plant: Plant) -> Result<usize, 
                         && (q == pos || bytes[q - 1] != b'b')
                         && b2 != Some(b'\'') =>
                 {
-                    let mut end = q + 2;
-                    while let Some(&b) = bytes.get(end) {
-                        if is_ident_byte(b) {
-                            end += 1;
+                    let start = q + 2;
+                    let rest = bytes.get(start..).ok_or(SkipError::Unclosed)?;
+                    let end = start
+                        + if cpu.path == Path::Scalar {
+                            scalar_oracle::scan_ascii_ident_continue(rest)
                         } else {
-                            break;
-                        }
-                    }
+                            simd::scan_ascii_ident_continue(rest)
+                        };
                     match bytes.get(end) {
                         Some(&b) if b == b'\'' || b == b'#' || b >= 0x80 => {
                             let start = token_start(bytes, pos, q).unwrap_or_else(|| resync(bytes, pos, q));

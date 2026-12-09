@@ -41,11 +41,7 @@ pub(crate) fn split_lines<'a, A: Allocator>(
     text: &'a str,
     alloc: A,
 ) -> Result<Vec<&'a str, A>, DiffError> {
-    let mut out = Vec::new_in(alloc);
-    for line in text.split_inclusive('\n') {
-        out.try_push(line).map_err(|r| DiffError::Alloc(r.why))?;
-    }
-    Ok(out)
+    collect_lines(text, alloc, |token| token.text)
 }
 
 /// Split `text` into line [`Token`]s with byte spans.
@@ -53,13 +49,29 @@ pub(crate) fn split_line_tokens<'a, A: Allocator>(
     text: &'a str,
     alloc: A,
 ) -> Result<Vec<Token<'a>, A>, DiffError> {
+    collect_lines(text, alloc, |token| token)
+}
+
+fn collect_lines<'a, T, A: Allocator>(
+    text: &'a str,
+    alloc: A,
+    mut map: impl FnMut(Token<'a>) -> T,
+) -> Result<Vec<T, A>, DiffError> {
     let mut out = Vec::new_in(alloc);
-    let mut offset = 0usize;
-    for line in text.split_inclusive('\n') {
-        let end = offset + line.len();
-        out.try_push(Token { text: line, start: offset, end })
+    let mut start = 0;
+    crate::simd::try_for_each_newline(text.as_bytes(), |newline| {
+        let end = newline + 1;
+        // An ASCII newline ends at a UTF-8 character boundary.
+        if let Some(line) = text.get(start..end) {
+            out.try_push(map(Token { text: line, start, end }))
+                .map_err(|r| DiffError::Alloc(r.why))?;
+            start = end;
+        }
+        Ok(())
+    })?;
+    if let Some(line) = text.get(start..).filter(|line| !line.is_empty()) {
+        out.try_push(map(Token { text: line, start, end: text.len() }))
             .map_err(|r| DiffError::Alloc(r.why))?;
-        offset = end;
     }
     Ok(out)
 }

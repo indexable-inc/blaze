@@ -45,7 +45,7 @@
 //! at all, and that enters only `in_blocks`'s set of the bodies whose blocks may hold
 //! modules. A block written as a module (an `impl`, a `mod`, a type, a `fn` whose body writes
 //! one, a macro call in statement position: blaze-scope blocks.rs) and every outline entry are
-//! in the file's `Surface` (blaze-file-items nested.rs `NestedItem::surface`, the body calls'
+//! in the file's `Surface` (blaze-zir nested.rs `NestedItem::surface`, the body calls'
 //! surface pass), so an edit that moves any of them moves the head, the names task runs again
 //! and the names record's `out` moves too. An edit inside a body that writes none of them moves
 //! neither, and the row it would make is the stored one. What that saves: the edited member's

@@ -29,7 +29,6 @@ blaze-engine	0	0	0	2
 blaze-expand	0	0	0	9
 blaze-fact-shim	0	0	0	1
 blaze-fetch	10	0	2	9
-blaze-file-items	0	0	28	9
 blaze-fmt	21	0	4	257
 blaze-format-core	1	0	2	5
 blaze-hash	0	0	6	1
@@ -45,7 +44,6 @@ blaze-lex	0	0	0	1
 blaze-lint	4	0	0	0
 blaze-lint-defs	2	0	0	2
 blaze-lir	9	0	10	4
-blaze-lower	0	0	0	2
 blaze-manifest	0	0	0	1
 blaze-mem	2	0	0	1
 blaze-native	0	0	5	0

@@ -1,0 +1,796 @@
+//! Rollback congruence closure over canonical postfix terms and goal keys.
+
+#![blaze::sans_io]
+
+use blaze_hash::Fnv1a64;
+use blaze_hash::cap::Map;
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
+
+use crate::canon::{self, WordKind};
+use crate::share::{MOST_KEY_WORDS, SOLVER_CODE_ID};
+
+const GOAL: u16 = 256;
+const CLAUSE: u16 = 257;
+const ENV: u16 = 258;
+const NO_LINK: u32 = u32::MAX;
+
+/// A node in a table epoch. IDs allocated after a checkpoint expire on rollback,
+/// and previously canonical IDs may acquire different representatives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CanonTyId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CongruenceMark(usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CongruenceError {
+    Malformed { at: usize },
+    Limit,
+    InvalidId(CanonTyId),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CongruencePlant {
+    #[default]
+    None,
+    SkipCongruencePropagation,
+}
+
+#[derive(Clone, Copy)]
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+impl Span {
+    fn new(start: usize, len: usize) -> Result<Self, CongruenceError> {
+        let end = start.checked_add(len).and_then(|end| u32::try_from(end).ok()).ok_or(CongruenceError::Limit)?;
+        Ok(Self { start: start as u32, end })
+    }
+
+    fn range(self) -> core::ops::Range<usize> {
+        self.start as usize..self.end as usize
+    }
+}
+
+/// One operator and its contiguous immediate words and operands.
+#[derive(Clone, Copy)]
+struct ENode {
+    hash: u64,
+    payload: Span,
+    children: Span,
+    hash_next: u32,
+    tag: u16,
+    indexed: bool,
+    queued: bool,
+}
+
+#[derive(Clone, Copy)]
+struct UseList {
+    first: u32,
+    last: u32,
+}
+
+impl UseList {
+    const EMPTY: Self = Self { first: NO_LINK, last: NO_LINK };
+}
+
+#[derive(Clone, Copy)]
+struct UseEdge {
+    parent: CanonTyId,
+    next: u32,
+}
+
+#[derive(Clone, Copy)]
+enum Undo {
+    Insert,
+    Signature { node: CanonTyId, old: Option<u64> },
+    Union { winner: CanonTyId, loser: CanonTyId, uses: UseList, size: u32 },
+}
+
+#[derive(Clone, Copy)]
+enum EqualityReason {
+    Assumed,
+    Proven(u32),
+    Congruent,
+}
+
+#[derive(Clone, Copy)]
+struct Equality {
+    left: CanonTyId,
+    right: CanonTyId,
+    reason: EqualityReason,
+}
+
+struct ParentProof {
+    equality: Equality,
+    seen: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Parsed {
+    id: CanonTyId,
+    kind: WordKind,
+    ground: bool,
+    concrete: bool,
+    projection_alias: bool,
+    first_ty_var: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Form {
+    root: Parsed,
+    hit: bool,
+    projection: Option<(Parsed, Parsed)>,
+}
+
+/// The representative forest uses union by size and deterministic ID tie-breaking.
+/// A use list is spliced in constant time; only parents of the losing class need rehashing.
+#[blaze::linear]
+pub struct CongruenceTable {
+    nodes: Vec<ENode>,
+    parent: Vec<u32>,
+    parent_proof: Vec<u32>,
+    proofs: Vec<ParentProof>,
+    size: Vec<u32>,
+    payload: Vec<u32>,
+    children: Vec<CanonTyId>,
+    uses: Vec<UseList>,
+    edges: Vec<UseEdge>,
+    // Digest collisions are chained through nodes and compared by their full signature.
+    hashcons: Map<u64, CanonTyId>,
+    trail: Vec<Undo>,
+    parser: Vec<Parsed>,
+    dirty: Vec<CanonTyId>,
+    pending: Vec<Equality>,
+    explaining: bool,
+    explain_pending: Vec<u32>,
+}
+
+impl CongruenceTable {
+    pub const fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            parent: Vec::new(),
+            parent_proof: Vec::new(),
+            proofs: Vec::new(),
+            size: Vec::new(),
+            payload: Vec::new(),
+            children: Vec::new(),
+            uses: Vec::new(),
+            edges: Vec::new(),
+            hashcons: Map::new(),
+            trail: Vec::new(),
+            parser: Vec::new(),
+            dirty: Vec::new(),
+            pending: Vec::new(),
+            explaining: false,
+            explain_pending: Vec::new(),
+        }
+    }
+
+    /// Begin a new fact epoch. All prior IDs and checkpoint marks expire.
+    pub fn clear(&mut self) using alloc: Alloc<'_> {
+        replace_linear(self, Self::new()).drop_with(alloc);
+    }
+
+    pub fn checkpoint(&self) -> CongruenceMark {
+        CongruenceMark(self.trail.len())
+    }
+
+    pub(crate) fn merged_classes_since(
+        &self,
+        mark: CongruenceMark,
+    ) -> impl Iterator<Item = (CanonTyId, CanonTyId)> + '_ {
+        self.trail[mark.0..].iter().filter_map(|undo| match *undo {
+            Undo::Union { winner, loser, .. } => Some((winner, loser)),
+            _ => None,
+        })
+    }
+
+    /// Restore the forest, its indexed signatures and the use lists in reverse
+    /// mutation order. The work is proportional to the recorded changes.
+    pub fn rollback(&mut self, mark: CongruenceMark) using alloc: Alloc<'_> {
+        assert!(mark.0 <= self.trail.len());
+        while self.trail.len() > mark.0 {
+            match self.trail.pop().expect("congruence undo") {
+                Undo::Insert => self.undo_insert(),
+                Undo::Signature { node, old } => {
+                    self.remove_signature(node);
+                    if let Some(hash) = old {
+                        self.insert_signature(node, hash);
+                    }
+                }
+                Undo::Union { winner, loser, uses, size } => {
+                    debug_assert_eq!(self.parent[loser.0 as usize], winner.0);
+                    debug_assert_eq!(self.parent_proof[loser.0 as usize] as usize + 1, self.proofs.len());
+                    self.parent[loser.0 as usize] = loser.0;
+                    self.parent_proof[loser.0 as usize] = NO_LINK;
+                    let _ = self.proofs.pop();
+                    self.size[winner.0 as usize] = size;
+                    self.uses[winner.0 as usize] = uses;
+                    if uses.last != NO_LINK {
+                        self.edges[uses.last as usize].next = NO_LINK;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn class_id(&self, id: CanonTyId) -> CanonTyId {
+        let mut at = id.0;
+        while self.parent[at as usize] != at {
+            at = self.parent[at as usize];
+        }
+        CanonTyId(at)
+    }
+
+    pub fn equiv(&self, a: CanonTyId, b: CanonTyId) -> bool {
+        self.valid(a) && self.valid(b) && self.class_id(a) == self.class_id(b)
+    }
+
+    fn valid(&self, id: CanonTyId) -> bool {
+        (id.0 as usize) < self.nodes.len()
+    }
+
+    /// Intern exactly one canonical term, retaining the canonical ID of its class.
+    pub fn intern_canon_term(
+        &mut self,
+        words: &[u32],
+    ) -> Result<(CanonTyId, bool), CongruenceError> using alloc: Alloc<'_> {
+        let form = self.read_term(words)?;
+        Ok((self.class_id(form.root.id), form.hit))
+    }
+
+    /// Intern the solver's code ID, limit, mode, binders, elaborated environment and predicate.
+    pub fn intern_canon_goal_key(
+        &mut self,
+        words: &[u32],
+    ) -> Result<(CanonTyId, bool), CongruenceError> using alloc: Alloc<'_> {
+        let form = self.read_goal(words)?;
+        Ok((self.class_id(form.root.id), form.hit))
+    }
+
+    /// Append projection labels for the substitutions made while interning these
+    /// words and while moving the interned goal to its class representative.
+    pub(crate) fn explain_goal(
+        &mut self,
+        words: &[u32],
+        labels: &mut Vec<u32>,
+    ) -> Result<CanonTyId, CongruenceError> using alloc: Alloc<'_> {
+        self.explaining = true;
+        let parsed = self.read_goal(words);
+        self.finish_explanation(parsed, labels)
+    }
+
+    pub(crate) fn explain_term(
+        &mut self,
+        words: &[u32],
+        labels: &mut Vec<u32>,
+    ) -> Result<CanonTyId, CongruenceError> using alloc: Alloc<'_> {
+        self.explaining = true;
+        let parsed = self.read_term(words);
+        self.finish_explanation(parsed, labels)
+    }
+
+    fn finish_explanation(
+        &mut self,
+        parsed: Result<Form, CongruenceError>,
+        labels: &mut Vec<u32>,
+    ) -> Result<CanonTyId, CongruenceError> using alloc: Alloc<'_> {
+        self.explaining = false;
+        let result = match parsed {
+            Ok(form) => {
+                let class = self.class_id(form.root.id);
+                self.note_equivalence(form.root.id, class, NO_LINK);
+                let mut at = 0;
+                while at < self.explain_pending.len() {
+                    let stamp = self.explain_pending[at];
+                    self.expand_proof(stamp, labels);
+                    at += 1;
+                }
+                Ok(class)
+            }
+            Err(error) => Err(error),
+        };
+        while let Some(stamp) = self.explain_pending.pop() {
+            self.proofs[stamp as usize].seen = false;
+        }
+        result
+    }
+
+    fn note_edge(&mut self, stamp: u32) using alloc: Alloc<'_> {
+        let proof = &mut self.proofs[stamp as usize];
+        if !proof.seen {
+            proof.seen = true;
+            self.explain_pending.push(stamp);
+        }
+    }
+
+    // The strictly increasing stamps along each path let the two walks meet at
+    // their first common ancestor. The shared suffix contributes no equality proof.
+    fn note_equivalence(&mut self, mut a: CanonTyId, mut b: CanonTyId, before: u32) using alloc: Alloc<'_> {
+        while a != b {
+            let left = self.parent_proof[a.0 as usize];
+            let right = self.parent_proof[b.0 as usize];
+            if left < right {
+                assert!(left < before);
+                self.note_edge(left);
+                a = CanonTyId(self.parent[a.0 as usize]);
+            } else {
+                assert!(right < before);
+                self.note_edge(right);
+                b = CanonTyId(self.parent[b.0 as usize]);
+            }
+        }
+    }
+
+    fn note_previous_root(&mut self, mut node: CanonTyId, before: u32) using alloc: Alloc<'_> {
+        loop {
+            let stamp = self.parent_proof[node.0 as usize];
+            if stamp >= before {
+                return;
+            }
+            self.note_edge(stamp);
+            node = CanonTyId(self.parent[node.0 as usize]);
+        }
+    }
+
+    fn expand_proof(&mut self, stamp: u32, labels: &mut Vec<u32>) using alloc: Alloc<'_> {
+        let Equality { left, right, reason } = self.proofs[stamp as usize].equality;
+        self.note_previous_root(left, stamp);
+        self.note_previous_root(right, stamp);
+        match reason {
+            EqualityReason::Assumed => {}
+            EqualityReason::Proven(label) => labels.push(label),
+            EqualityReason::Congruent => {
+                let a = self.nodes[left.0 as usize].children.range();
+                let b = self.nodes[right.0 as usize].children.range();
+                for (i, j) in a.zip(b) {
+                    self.note_equivalence(self.children[i], self.children[j], stamp);
+                }
+            }
+        }
+    }
+
+    /// Terms for a fully ground projection equality. The caller must establish the
+    /// equality in the current fact epoch before merging the returned classes.
+    pub(crate) fn intern_goal_projection(
+        &mut self,
+        words: &[u32],
+    ) -> Result<Option<(CanonTyId, CanonTyId)>, CongruenceError> using alloc: Alloc<'_> {
+        Ok(self.ground_projection(words)?.and_then(|(alias, term)| term.concrete.then_some((alias.id, term.id))))
+    }
+
+    /// Terms for a ground projection with a fresh type output, using the solver's final
+    /// single-value canonical response as the right-hand side.
+    pub(crate) fn intern_goal_projection_value(
+        &mut self,
+        words: &[u32],
+        value: &[u32],
+    ) -> Result<Option<(CanonTyId, CanonTyId)>, CongruenceError> using alloc: Alloc<'_> {
+        let mark = self.checkpoint();
+        let Some((alias, output)) = self.ground_projection(words)? else { return Ok(None) };
+        if !output.first_ty_var {
+            return Ok(None);
+        }
+        let term = match self.read_term(value) {
+            Ok(form) => form.root,
+            Err(error) => {
+                self.rollback(mark);
+                return Err(error);
+            }
+        };
+        Ok(term.concrete.then_some((alias.id, term.id)))
+    }
+
+    fn ground_projection(
+        &mut self,
+        words: &[u32],
+    ) -> Result<Option<(Parsed, Parsed)>, CongruenceError> using alloc: Alloc<'_> {
+        Ok(self.read_goal(words)?.projection.filter(|(alias, _)| alias.ground && alias.projection_alias))
+    }
+
+    fn read_term(&mut self, words: &[u32]) -> Result<Form, CongruenceError> using alloc: Alloc<'_> {
+        if words.len() > canon::MAX_WORDS {
+            return Err(CongruenceError::Limit);
+        }
+        let mark = self.checkpoint();
+        let scratch = replace_linear(&mut self.parser, Vec::new());
+        let mut parser = LinearGuard::new(scratch, move |v: Vec<Parsed>| v.drop_with(alloc));
+        let mut at = 0;
+        let result = self.read_form(words, &mut at, WordKind::Term, &mut parser);
+        parser.clear();
+        replace_linear(&mut self.parser, LinearGuard::dismiss(parser)).drop_with(alloc);
+        if result.is_err() {
+            self.rollback(mark);
+        }
+        result
+    }
+
+    fn read_goal(&mut self, words: &[u32]) -> Result<Form, CongruenceError> using alloc: Alloc<'_> {
+        if words.len() > MOST_KEY_WORDS {
+            return Err(CongruenceError::Limit);
+        }
+        let [code, _, mode, _, env_len, ..] = words else {
+            return Err(CongruenceError::Malformed { at: 0 });
+        };
+        if *code != SOLVER_CODE_ID {
+            return Err(CongruenceError::Malformed { at: 0 });
+        }
+        if *mode > 2 {
+            return Err(CongruenceError::Malformed { at: 2 });
+        }
+        let env_end = 5usize.checked_add(*env_len as usize).filter(|&end| end < words.len())
+            .ok_or(CongruenceError::Malformed { at: 4 })?;
+        let mark = self.checkpoint();
+        let scratch = replace_linear(&mut self.parser, Vec::new());
+        let mut parser = LinearGuard::new(scratch, move |v: Vec<Parsed>| v.drop_with(alloc));
+        let result = self.read_goal_parts(words, env_end, &mut parser);
+        parser.clear();
+        replace_linear(&mut self.parser, LinearGuard::dismiss(parser)).drop_with(alloc);
+        if result.is_err() {
+            self.rollback(mark);
+        }
+        result
+    }
+
+    fn read_goal_parts(
+        &mut self,
+        words: &[u32],
+        env_end: usize,
+        parser: &mut Vec<Parsed>,
+    ) -> Result<Form, CongruenceError> using alloc: Alloc<'_> {
+        let mut at = 5;
+        let mut env = None;
+        while at < env_end {
+            let bound = words[at];
+            at += 1;
+            let clause = self.read_form(&words[..env_end], &mut at, WordKind::Predicate, parser)?;
+            let (clause, _) = self.intern(CLAUSE, &[bound], [clause.root.id].into_iter())?;
+            let (next, _) = self.intern(ENV, &[], env.into_iter().chain([clause]))?;
+            env = Some(next);
+        }
+        let form = self.read_form(words, &mut at, WordKind::Predicate, parser)?;
+        if at != words.len() {
+            return Err(CongruenceError::Malformed { at });
+        }
+        let (id, hit) = self.intern(GOAL, &words[..4], env.into_iter().chain([form.root.id]))?;
+        Ok(Form { root: Parsed { id, ..form.root }, hit, ..form })
+    }
+
+    fn read_form(
+        &mut self,
+        words: &[u32],
+        at: &mut usize,
+        expected: WordKind,
+        parser: &mut Vec<Parsed>,
+    ) -> Result<Form, CongruenceError> using alloc: Alloc<'_> {
+        parser.clear();
+        let mut last_hit = false;
+        while *at < words.len() {
+            let pos = *at;
+            let malformed = CongruenceError::Malformed { at: pos };
+            let spec = canon::word_node(&words[pos..]).ok_or(malformed)?;
+            let start = parser.len().checked_sub(spec.arity).ok_or(malformed)?;
+            let operands = &parser[start..];
+            for (i, operand) in operands.iter().enumerate() {
+                let kind = if spec.list_operand && i + 1 == operands.len() { WordKind::List } else { WordKind::Term };
+                if operand.kind != kind {
+                    return Err(malformed);
+                }
+            }
+            if spec.kind == WordKind::Predicate && (expected != WordKind::Predicate || start != 0) {
+                return Err(malformed);
+            }
+            *at += 1 + spec.payload_len;
+            let children = operands.iter().map(|operand| operand.id);
+            let (id, hit) = self.intern(spec.tag as u16, &words[pos + 1..*at], children)?;
+            let root = Parsed {
+                id,
+                kind: spec.kind,
+                ground: spec.ground && operands.iter().all(|operand| operand.ground),
+                concrete: spec.ground && !spec.alias && operands.iter().all(|operand| operand.concrete),
+                projection_alias: spec.projection_alias,
+                first_ty_var: spec.first_ty_var,
+            };
+            if spec.kind == WordKind::Predicate {
+                let projection = if spec.projection_predicate { Some((operands[0], operands[1])) } else { None };
+                return Ok(Form { root, hit, projection });
+            }
+            parser.truncate(start);
+            parser.push(root);
+            last_hit = hit;
+        }
+        match parser.as_slice() {
+            [root] if expected == WordKind::Term && root.kind == WordKind::Term => {
+                Ok(Form { root: *root, hit: last_hit, projection: None })
+            }
+            _ => Err(CongruenceError::Malformed { at: *at }),
+        }
+    }
+
+    fn signature(
+        &self,
+        tag: u16,
+        payload: &[u32],
+        children: impl Iterator<Item = CanonTyId>,
+    ) -> u64 {
+        let mut hash = Fnv1a64::new().word(u64::from(tag)).word(payload.len() as u64);
+        for &word in payload {
+            hash = hash.word(u64::from(word));
+        }
+        for child in children {
+            hash = hash.word(u64::from(self.class_id(child).0));
+        }
+        hash.get()
+    }
+
+    fn lookup(
+        &self,
+        hash: u64,
+        tag: u16,
+        payload: &[u32],
+        children: impl Iterator<Item = CanonTyId> + Clone,
+    ) -> Option<CanonTyId> {
+        let mut cursor = self.hashcons.get(&hash).copied();
+        while let Some(id) = cursor {
+            let node = self.nodes[id.0 as usize];
+            let equivalent = node.tag == tag
+                && &self.payload[node.payload.range()] == payload
+                && self.children[node.children.range()].iter().copied().map(|child| self.class_id(child))
+                    .eq(children.clone().map(|child| self.class_id(child)));
+            if equivalent {
+                return Some(id);
+            }
+            cursor = (node.hash_next != NO_LINK).then_some(CanonTyId(node.hash_next));
+        }
+        None
+    }
+
+    fn intern(
+        &mut self,
+        tag: u16,
+        payload: &[u32],
+        children: impl Iterator<Item = CanonTyId> + Clone,
+    ) -> Result<(CanonTyId, bool), CongruenceError> using alloc: Alloc<'_> {
+        let hash = self.signature(tag, payload, children.clone());
+        if let Some(id) = self.lookup(hash, tag, payload, children.clone()) {
+            if self.explaining {
+                let old = self.nodes[id.0 as usize].children.range();
+                for (i, child) in old.zip(children) {
+                    self.note_equivalence(child, self.children[i], NO_LINK);
+                }
+            }
+            return Ok((id, true));
+        }
+        let at = u32::try_from(self.nodes.len()).ok().filter(|&id| id != NO_LINK).ok_or(CongruenceError::Limit)?;
+        let payload_span = Span::new(self.payload.len(), payload.len())?;
+        let arity = children.clone().count();
+        let child_span = Span::new(self.children.len(), arity)?;
+        Span::new(self.edges.len(), arity)?;
+
+        let id = CanonTyId(at);
+        self.nodes.push(ENode {
+            hash,
+            payload: payload_span,
+            children: child_span,
+            hash_next: NO_LINK,
+            tag,
+            indexed: false,
+            queued: false,
+        });
+        self.parent.push(at);
+        self.parent_proof.push(NO_LINK);
+        self.size.push(1);
+        self.uses.push(UseList::EMPTY);
+        self.payload.extend_from_slice(payload);
+        for child in children {
+            self.children.push(child);
+            let class = self.class_id(child).0 as usize;
+            let link = self.edges.len() as u32;
+            let list = &mut self.uses[class];
+            self.edges.push(UseEdge { parent: id, next: list.first });
+            list.first = link;
+            if list.last == NO_LINK {
+                list.last = link;
+            }
+        }
+        self.insert_signature(id, hash);
+        self.trail.push(Undo::Insert);
+        Ok((id, false))
+    }
+
+    fn undo_insert(&mut self) {
+        let id = CanonTyId((self.nodes.len() - 1) as u32);
+        self.remove_signature(id);
+        let node = self.nodes.pop().expect("interned congruence node");
+        for _ in node.children.range() {
+            let child = self.children.pop().expect("congruence operand");
+            let class = self.class_id(child).0 as usize;
+            let edge = self.edges.pop().expect("congruence parent use");
+            let list = &mut self.uses[class];
+            debug_assert_eq!(edge.parent, id);
+            debug_assert_eq!(list.first as usize, self.edges.len());
+            list.first = edge.next;
+            if list.first == NO_LINK {
+                list.last = NO_LINK;
+            }
+        }
+        self.payload.truncate(node.payload.start as usize);
+        self.parent.truncate(id.0 as usize);
+        self.parent_proof.truncate(id.0 as usize);
+        self.size.truncate(id.0 as usize);
+        self.uses.truncate(id.0 as usize);
+    }
+
+    fn insert_signature(&mut self, id: CanonTyId, hash: u64) using alloc: Alloc<'_> {
+        let node = &mut self.nodes[id.0 as usize];
+        node.hash_next = self.hashcons.insert(hash, id).map_or(NO_LINK, |next| next.0);
+        node.hash = hash;
+        node.indexed = true;
+    }
+
+    fn remove_signature(&mut self, id: CanonTyId) {
+        let node = &mut self.nodes[id.0 as usize];
+        if !node.indexed {
+            return;
+        }
+        node.indexed = false;
+        let hash = node.hash;
+        let next = core::mem::replace(&mut node.hash_next, NO_LINK);
+        let head = self.hashcons.get_mut(&hash).expect("congruence signature chain");
+        if *head == id {
+            if next == NO_LINK {
+                let _ = self.hashcons.remove(&hash);
+            } else {
+                *head = CanonTyId(next);
+            }
+            return;
+        }
+        let mut at = head.0;
+        loop {
+            let link = &mut self.nodes[at as usize].hash_next;
+            assert_ne!(*link, NO_LINK, "congruence signature link");
+            if *link == id.0 {
+                *link = next;
+                break;
+            }
+            at = *link;
+        }
+    }
+
+    pub fn merge(&mut self, a: CanonTyId, b: CanonTyId) -> Result<CanonTyId, CongruenceError> using alloc: Alloc<'_> {
+        self.merge_with_plant(a, b, CongruencePlant::None)
+    }
+
+    pub fn merge_with_plant(
+        &mut self,
+        a: CanonTyId,
+        b: CanonTyId,
+        plant: CongruencePlant,
+    ) -> Result<CanonTyId, CongruenceError> using alloc: Alloc<'_> {
+        self.merge_equality(Equality { left: a, right: b, reason: EqualityReason::Assumed }, plant)
+    }
+
+    pub(crate) fn merge_proven(
+        &mut self,
+        a: CanonTyId,
+        b: CanonTyId,
+        plant: CongruencePlant,
+        proof: u32,
+    ) -> Result<CanonTyId, CongruenceError> using alloc: Alloc<'_> {
+        self.merge_equality(Equality { left: a, right: b, reason: EqualityReason::Proven(proof) }, plant)
+    }
+
+    fn merge_equality(
+        &mut self,
+        equality: Equality,
+        plant: CongruencePlant,
+    ) -> Result<CanonTyId, CongruenceError> using alloc: Alloc<'_> {
+        let Equality { left: a, right: b, .. } = equality;
+        for id in [a, b] {
+            if !self.valid(id) {
+                return Err(CongruenceError::InvalidId(id));
+            }
+        }
+        self.pending.push(equality);
+        while let Some(next) = self.pending.pop() {
+            let mut winner = self.class_id(next.left);
+            let mut loser = self.class_id(next.right);
+            if winner == loser {
+                continue;
+            }
+            let priority = |id: CanonTyId| (self.size[id.0 as usize], core::cmp::Reverse(id));
+            if priority(winner) < priority(loser) {
+                core::mem::swap(&mut winner, &mut loser);
+            }
+            if plant == CongruencePlant::None {
+                self.remove_dirty(loser);
+            }
+            self.union(winner, loser, next);
+            while let Some(parent) = self.dirty.pop() {
+                self.rehash(parent);
+            }
+        }
+        Ok(self.class_id(a))
+    }
+
+    fn remove_dirty(&mut self, loser: CanonTyId) using alloc: Alloc<'_> {
+        let mut edge = self.uses[loser.0 as usize].first;
+        while edge != NO_LINK {
+            let UseEdge { parent, next } = self.edges[edge as usize];
+            edge = next;
+            let node = &mut self.nodes[parent.0 as usize];
+            if !node.queued {
+                node.queued = true;
+                let old = node.indexed.then_some(node.hash);
+                self.trail.push(Undo::Signature { node: parent, old });
+                self.remove_signature(parent);
+                self.dirty.push(parent);
+            }
+        }
+    }
+
+    fn union(&mut self, winner: CanonTyId, loser: CanonTyId, equality: Equality) using alloc: Alloc<'_> {
+        let win = winner.0 as usize;
+        let lose = loser.0 as usize;
+        let uses = self.uses[win];
+        self.trail.push(Undo::Union { winner, loser, uses, size: self.size[win] });
+        self.parent[lose] = winner.0;
+        self.parent_proof[lose] = self.proofs.len() as u32;
+        self.proofs.push(ParentProof { equality, seen: false });
+        self.size[win] += self.size[lose];
+
+        let losing_uses = self.uses[lose];
+        if losing_uses.first != NO_LINK {
+            if uses.last == NO_LINK {
+                self.uses[win] = losing_uses;
+            } else {
+                self.edges[uses.last as usize].next = losing_uses.first;
+                self.uses[win].last = losing_uses.last;
+            }
+        }
+    }
+
+    fn rehash(&mut self, id: CanonTyId) using alloc: Alloc<'_> {
+        self.nodes[id.0 as usize].queued = false;
+        let node = self.nodes[id.0 as usize];
+        let kids = self.children[node.children.range()].iter().copied();
+        let payload = &self.payload[node.payload.range()];
+        let hash = self.signature(node.tag, payload, kids.clone());
+        match self.lookup(hash, node.tag, payload, kids) {
+            Some(other) if !self.equiv(id, other) => {
+                self.pending.push(Equality { left: id, right: other, reason: EqualityReason::Congruent });
+            }
+            Some(_) => {}
+            None => self.insert_signature(id, hash),
+        }
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for CongruenceTable {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self {
+            nodes, parent, parent_proof, proofs, size, payload, children, uses, edges,
+            hashcons, trail, parser, dirty, pending, explain_pending, ..
+        } = self;
+        nodes.drop_with(alloc);
+        parent.drop_with(alloc);
+        parent_proof.drop_with(alloc);
+        proofs.drop_with(alloc);
+        size.drop_with(alloc);
+        payload.drop_with(alloc);
+        children.drop_with(alloc);
+        uses.drop_with(alloc);
+        edges.drop_with(alloc);
+        hashcons.drop_with(alloc);
+        trail.drop_with(alloc);
+        parser.drop_with(alloc);
+        dirty.drop_with(alloc);
+        pending.drop_with(alloc);
+        explain_pending.drop_with(alloc);
+    }
+}

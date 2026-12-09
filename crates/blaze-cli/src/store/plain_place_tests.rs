@@ -8,14 +8,20 @@
 //! that keeps a running program's records through compaction past the cap.
 //! The oracle is the model `value(n)` under `key(n)` (rule 8), never another store's answer.
 
-use blaze_cas::plain::{Lent, LentError, Settings};
-use blaze_core::FileName;
+use core::{cell::RefCell, time::Duration};
+
+use blaze_cas::Key as CasKey;
+use blaze_cas::plain::{Lent, LentError, Serial, Settings, record_crc};
+use blaze_core::{Boot, Completion, Driver, Effect, FileName, NoBoot, wait::Deadline};
 use blaze_core::sim::{Faults, Sim};
 use blaze_drive::Key;
 use blaze_ids::ContentId;
+use blaze_keyed::{kind::ReservedTag, store::{StoreError, StoreFile}};
+use blaze_own::Share;
+use blaze_sim::{Broken, Config as SimConfig, Point, Tape};
 use std::alloc::Global;
 
-use super::{Facts, PlaceError, PlacePlant, PlainPlace, StoreAlloc, after_answer, config, open, test_cx};
+use super::{COMMIT_BYTES, Facts, PlaceError, PlacePlant, PlainPlace, StoreAlloc, after_answer, config, open, test_cx};
 
 /// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
 #[derive(Clone, Copy)]
@@ -23,15 +29,15 @@ enum TestIgnore {
     /// The test made the refusal to read its printed line: the line is asserted and printed,
     /// and the refusal has no other use.
     LineAsserted,
-    /// The test injected ENOSPC and verified the closing commit refused.
-    ClosingCommitRefused,
+    /// The test injected ENOSPC and verified the commit refused.
+    NoSpace,
 }
 
 impl bstd::error::Why for TestIgnore {
     fn id(self) -> &'static str {
         match self {
             TestIgnore::LineAsserted => "line-asserted: the test built the refusal to assert its printed line, which it did; the refusal has no other use",
-            TestIgnore::ClosingCommitRefused => "closing-commit-refused: the test verified that the closing commit failed with space exhausted",
+            TestIgnore::NoSpace => "no-space: the test verified that the injected space exhaustion refused the commit",
         }
     }
 }
@@ -264,54 +270,287 @@ fn a_pin_keeps_a_programs_records_through_compaction_past_the_cap() {
     println!("plain place, planted ForgetsPin: caught ({} pinned records lost)", missing.len());
 }
 
-/// Issue #3074: once root edits are staged (`has_pending_roots`), `PlainPlace::put` MUST NOT
-/// trigger an intermediate auto-flush past `COMMIT_BYTES` that would split an answer fate group
-/// (`engine.ws.reach` overwritten without `engine.ws`) if ENOSPC kills the closing commit.
-#[test]
-fn pending_roots_suppress_mid_transaction_auto_flush_under_enospc() {
-    let lent = process(Sim::new(3074, Faults::default()), 1, u64::MAX);
-    let mut place = PlainPlace::new(&lent, false);
-    // Seed V1 answer fate group (`engine.ws` + `engine.ws.reach`).
-    let ptr_v1 = key(1);
-    let rec_v1 = key(2);
-    place.put(ptr_v1, false, &value(1)).expect("put ptr v1");
-    place.put(rec_v1, false, &value(2)).expect("put rec v1");
-    place.pin("engine.ws.reach", &[rec_v1]).expect("pin reach v1");
-    place.pin("engine.ws", &[ptr_v1]).expect("pin head v1");
-    drop(place);
-    after_answer(&test_cx(), &lent, 0).expect("commit v1");
+/// Lets the test inject a disk fault while the writer still owns its staged roots.
+struct FlushDisk<'a>(&'a RefCell<Sim>);
 
-    // V2: stage `engine.ws.reach` first, then push > COMMIT_BYTES (32 MiB) of additional puts
-    // (as `keep_toolchain_base` / `keep_base` / `script_sweep` can do), then hit ENOSPC before
-    // `after_answer` commits. V1's `engine.ws.reach` MUST NOT be overwritten prematurely!
-    let mut sim = back(lent);
-    sim.fill(FileName::new("store").expect("dir"), 4096);
-    let lent = process(sim, 2, u64::MAX);
-    let mut place = PlainPlace::new(&lent, false);
-    let rec_v2 = key(3);
-    place.put(rec_v2, false, &value(3)).expect("put rec v2");
-    place.pin("engine.ws.reach", &[rec_v2]).expect("stage reach v2");
-    assert!(lent.has_pending_roots(), "staged root must set has_pending_roots");
-    let big = vec![0xabu8; 1 << 20];
-    for i in 0..34u32 {
-        place.put(key(100 + i), false, &big).expect("staged put past COMMIT_BYTES");
+impl Driver for FlushDisk<'_> {
+    fn submit(&mut self, effects: &mut Vec<Effect>) {
+        self.0.borrow_mut().submit(effects);
     }
-    assert_eq!(place.commits(), 0, "auto-flush must not split pending root transaction");
-    let ptr_v2 = key(4);
-    place.put(ptr_v2, false, &value(4)).expect("put ptr v2");
-    place.pin("engine.ws", &[ptr_v2]).expect("stage head v2");
-    drop(place);
-    let error = after_answer(&test_cx(), &lent, 0).expect_err("closing commit must fail on ENOSPC");
-    bstd::error::ignored(error, TestIgnore::ClosingCommitRefused);
 
-    // Free space and reopen: V1's head AND V1's reach root must BOTH still match V1 atomically!
-    let mut sim = back(lent);
-    sim.fill(FileName::new("store").expect("dir"), u64::MAX);
-    let reopened = process(sim, 3, u64::MAX);
+    fn poll(&mut self, out: &mut Vec<Completion>, until: Deadline) -> usize {
+        self.0.borrow_mut().poll(out, until)
+    }
+
+    fn in_flight(&self) -> usize {
+        self.0.borrow().in_flight()
+    }
+
+    fn now(&self) -> Duration {
+        self.0.borrow().now()
+    }
+
+    fn wall_ns(&self) -> u64 {
+        self.0.borrow().wall_ns()
+    }
+
+    fn boot(&self) -> Result<Boot, NoBoot> {
+        self.0.borrow().boot()
+    }
+}
+
+fn flush_process(disk: &RefCell<Sim>, nonce: u64, boot: u64) -> Lent<FlushDisk<'_>, StoreAlloc> {
+    let alloc = blaze_own::testing::heap().alloc();
+    let settings = Settings { durable: true, ..Settings::default() };
+    let mut cfg = config(FileName::new("store").expect("store directory"), &settings, Facts { boot: Some(boot), nonce }, alloc);
+    cfg.cap_bytes = u64::MAX;
+    open(FlushDisk(disk), cfg, alloc).expect("open a durable store")
+}
+
+fn seed_fate_group(disk: &RefCell<Sim>) {
+    let lent = flush_process(disk, 1, 1);
+    let mut place = PlainPlace::new(&lent, false);
+    place.put(key(1), false, &value(1)).expect("put V1 head target");
+    place.put(key(2), false, &value(2)).expect("put V1 reach target");
+    place.pin("engine.ws", &[key(1)]).expect("stage V1 head");
+    place.pin("engine.ws.reach", &[key(2)]).expect("stage V1 reach");
+    after_answer(&test_cx(), &lent, 0).expect("commit V1");
+}
+
+fn stage_v2_reach(place: &mut PlainPlace<'_, FlushDisk<'_>>) {
+    place.put(key(3), false, &value(3)).expect("put V2 reach target");
+    place.pin("engine.ws.reach", &[key(3)]).expect("stage V2 reach");
+}
+
+fn fate_group_is<D: Driver>(place: &PlainPlace<'_, D>, head: u32, reach: &[Key]) -> bool {
+    let head_bytes = key(head).0.0;
+    let matches_head = place.root("engine.ws").expect("read head root")
+        .is_some_and(|root| root.bytes == head_bytes.as_slice());
+    let matches_reach = place.root("engine.ws.reach").expect("read reach root")
+        .is_some_and(|root| {
+            root.bytes.len() == reach.len() * 32
+                && root.bytes.chunks_exact(32).zip(reach).all(|(bytes, key)| bytes == key.0.0.as_slice())
+        });
+    matches_head && matches_reach
+}
+
+fn assert_no_space(error: PlaceError, manifest: Option<u64>) {
+    let PlaceError::Lent(LentError::Store { why: StoreError::Io { file, error: detail, .. }, .. }) = &error else {
+        panic!("expected an ENOSPC I/O failure: {error:?}");
+    };
+    assert!(detail.contains("No space left on device"), "{error:?}");
+    if let Some(id) = manifest {
+        assert_eq!(*file, StoreFile::Log { id }, "{error:?}");
+    }
+    bstd::error::ignored(error, TestIgnore::NoSpace);
+}
+
+/// Issue #3074: the production watermark forces a flush with V2's reach already staged.
+/// A full disk can refuse either that flush or the answer's closing commit.
+#[test]
+fn pending_roots_stay_atomic_when_incremental_or_closing_flush_hits_enospc() {
+    for disk_already_full in [false, true] {
+        let disk = RefCell::new(Sim::new(3074, Faults::default()));
+        seed_fate_group(&disk);
+        let lent = flush_process(&disk, 2, 1);
+        let mut place = PlainPlace::new(&lent, false);
+        stage_v2_reach(&mut place);
+        let big = vec![0xab; 1 << 20];
+        for n in 100..132 {
+            place.put(key(n), false, &big).expect("stage up to the watermark");
+        }
+        assert!(lent.uncommitted_bytes() > COMMIT_BYTES);
+        let dir = FileName::new("store").expect("store directory");
+        if disk_already_full {
+            disk.borrow_mut().fill(dir, 0);
+            assert_no_space(place.put(key(132), false, &big).expect_err("incremental flush must fail"), None);
+        } else {
+            assert!(place.flush_puts_if_large().expect("stage flush"));
+            assert_eq!(lent.uncommitted_bytes(), 0);
+            assert_eq!(lent.counts().held_bytes, 0);
+            assert!(lent.has_pending_roots());
+            assert!(fate_group_is(&place, 1, &[key(2)]));
+            place.put(key(4), false, &value(4)).expect("put V2 head target");
+            place.pin("engine.ws", &[key(4)]).expect("stage V2 head");
+            disk.borrow_mut().fill(dir, 0);
+            let error = after_answer(&test_cx(), &lent, 0).expect_err("closing commit must fail");
+            assert_no_space(error, None);
+        }
+        drop(place);
+        drop(lent);
+        disk.borrow_mut().crash();
+        let reopened = flush_process(&disk, 3, 2);
+        let place = PlainPlace::new(&reopened, false);
+        assert!(fate_group_is(&place, 1, &[key(2)]), "V1 fate group must survive");
+        assert_eq!(place.with_bytes(key(1), |bytes| bytes == value(1).as_slice()).expect("V1 head target"), Some(true));
+        assert_eq!(place.with_bytes(key(2), |bytes| bytes == value(2).as_slice()).expect("V1 reach target"), Some(true));
+    }
+}
+
+blaze_sim::points! {
+    enum FlushPoint { Incremental, Batch, PowerCut, TornLogOnNoSpace, Completed, Reopened }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlushBroken {
+    PartialFateGroup,
+    PendingRootsLost,
+    LeaseLost,
+    DirtyBytesOverWatermark,
+    ArenaRetained,
+    RecoveredManifest,
+    MissingOrWrongRecord,
+}
+
+impl core::fmt::Display for FlushBroken {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+fn require(condition: bool, why: FlushBroken) -> Result<(), Broken<FlushBroken>> {
+    if condition { Ok(()) } else { Err(Broken::Oracle(why)) }
+}
+
+#[derive(Clone, Copy)]
+enum FlushEnd {
+    PowerCut,
+    TornLogOnNoSpace,
+    Completed,
+}
+
+const PAYLOAD_BYTES: usize = 257;
+const PAYLOAD_START: u32 = 100;
+const BATCH_START: u32 = 132;
+const PAYLOAD_END: u32 = 164;
+const BATCH_LEN: usize = (PAYLOAD_END - BATCH_START) as usize;
+
+fn payload(n: u32) -> [u8; PAYLOAD_BYTES] {
+    [n as u8; PAYLOAD_BYTES]
+}
+
+fn staged_roots_stay_private(place: &PlainPlace<'_, FlushDisk<'_>>) -> Result<(), Broken<FlushBroken>> {
+    require(fate_group_is(place, 1, &[key(2)]), FlushBroken::PartialFateGroup)?;
+    require(place.lent.has_pending_roots(), FlushBroken::PendingRootsLost)?;
+    require(place.lent.leases_len() == 1, FlushBroken::LeaseLost)
+}
+
+fn flush_history(tape: &Tape, plant: PlacePlant, end: FlushEnd) -> Result<(), Broken<FlushBroken>> {
+    let watermark = tape.tiny_cap(128u64, 2048, "flush watermark");
+    let disk = RefCell::new(Sim::new(tape.below(u64::MAX, "disk seed"), Faults::default()));
+    seed_fate_group(&disk);
+    let lent = flush_process(&disk, 2, 1);
+    let mut place = PlainPlace::planted(&lent, false, plant);
+    place.watermark = watermark;
+    stage_v2_reach(&mut place);
+
+    for n in PAYLOAD_START..BATCH_START {
+        let commits = place.commits();
+        place.put(key(n), false, &payload(n)).expect("put and auto-flush");
+        require(lent.uncommitted_bytes() <= watermark + PAYLOAD_BYTES as u64, FlushBroken::DirtyBytesOverWatermark)?;
+        if place.commits() > commits {
+            staged_roots_stay_private(&place)?;
+            // The put that triggered this flush is the only one still in an arena.
+            require(lent.uncommitted_bytes() == PAYLOAD_BYTES as u64, FlushBroken::ArenaRetained)?;
+            require(lent.counts().held_bytes == PAYLOAD_BYTES.next_multiple_of(16) as u64, FlushBroken::ArenaRetained)?;
+        }
+    }
+    assert!(place.commits() >= 2, "each history must cross the watermark repeatedly");
+    tape.reach(FlushPoint::Incremental);
+
+    let batch: [_; BATCH_LEN] = core::array::from_fn(|i| payload(BATCH_START + i as u32));
+    let items: [_; BATCH_LEN] = core::array::from_fn(|i| {
+        let key = CasKey(key(BATCH_START + i as u32).0);
+        let tag = ReservedTag::Drive.tag();
+        (key, tag, batch[i].as_slice(), record_crc(&key.0, tag, &batch[i]))
+    });
+    let before = lent.counts().commits;
+    let written = PlainPlace::put_local_batch_with_watermark(&lent, &items, watermark, &Serial).expect("bounded batch put");
+    assert_eq!(written, items.len());
+    assert!(lent.counts().commits >= before + 2, "one batch must cross the watermark repeatedly");
+    require(lent.uncommitted_bytes() <= watermark + PAYLOAD_BYTES as u64, FlushBroken::DirtyBytesOverWatermark)?;
+    staged_roots_stay_private(&place)?;
+    tape.reach(FlushPoint::Batch);
+
+    // V2 reaches every payload, including payloads from the first intermediate segment.
+    let mut all_reach: [_; 1 + (PAYLOAD_END - PAYLOAD_START) as usize] =
+        core::array::from_fn(|i| key(if i == 0 { 3 } else { PAYLOAD_START + i as u32 - 1 }));
+    all_reach.sort_unstable_by_key(|key| key.0.0);
+    place.pin("engine.ws.reach", &all_reach).expect("finish the V2 reach root");
+    place.put(key(4), false, &value(4)).expect("put V2 head target");
+    if !matches!(end, FlushEnd::PowerCut) {
+        place.pin("engine.ws", &[key(4)]).expect("stage V2 head");
+        lent.release_lease();
+    }
+    lent.flush_payloads_par(&Serial).expect("flush the last payloads before closing");
+    staged_roots_stay_private(&place)?;
+    require(lent.uncommitted_bytes() == 0 && lent.counts().held_bytes == 0, FlushBroken::ArenaRetained)?;
+
+    let committed = match end {
+        FlushEnd::PowerCut => {
+            tape.reach(FlushPoint::PowerCut);
+            false
+        }
+        FlushEnd::TornLogOnNoSpace => {
+            let head = lent.head_identity_on_disk().expect("read head").expect("a committed manifest");
+            let log = FileName::new(&std::format!("store/manifests-{:016x}", head.log)).expect("manifest log");
+            let before = disk.borrow().contents(&log).len();
+            let room = tape.tiny_cap(1u64, 63, "manifest bytes before ENOSPC");
+            disk.borrow_mut().fill(log.share(), room);
+            let error = after_answer(&test_cx(), &lent, 0).expect_err("short manifest write must fail the close");
+            assert_no_space(error, Some(head.log));
+            assert_eq!(disk.borrow().contents(&log).len(), before + room as usize, "manifest tail must actually tear");
+            tape.reach(FlushPoint::TornLogOnNoSpace);
+            false
+        }
+        FlushEnd::Completed => {
+            after_answer(&test_cx(), &lent, 0).expect("publish both V2 roots");
+            require(lent.leases_len() == 0, FlushBroken::LeaseLost)?;
+            tape.reach(FlushPoint::Completed);
+            true
+        }
+    };
+    let generation = lent.generation();
+    drop(place);
+    drop(lent);
+    disk.borrow_mut().crash();
+    let reopened = flush_process(&disk, 3, 2);
     let place = PlainPlace::new(&reopened, false);
-    let head_root = place.root("engine.ws").expect("read head").expect("v1 head intact");
-    let reach_root = place.root("engine.ws.reach").expect("read reach").expect("v1 reach intact");
-    assert_eq!(head_root.bytes, ptr_v1.0.0.as_slice(), "head must stay at V1");
-    assert_eq!(reach_root.bytes, rec_v1.0.0.as_slice(), "reach must stay at V1 (never split to V2)");
-    assert_eq!(read(&place, 2), Some(value(2)), "V1 record intact");
+    place.map_all().expect("verify payload segments after reboot");
+    require(reopened.report_with(|report| report.whole == Some(generation) && report.lost.is_empty()), FlushBroken::RecoveredManifest)?;
+    require(
+        if committed { fate_group_is(&place, 4, &all_reach) } else { fate_group_is(&place, 1, &[key(2)]) },
+        FlushBroken::PartialFateGroup,
+    )?;
+    for n in if committed { 3..=4 } else { 1..=2 } {
+        let same = place.with_bytes(key(n), |bytes| bytes == value(n).as_slice()).expect("read recovered root target");
+        require(same == Some(true), FlushBroken::MissingOrWrongRecord)?;
+    }
+    for n in PAYLOAD_START..PAYLOAD_END {
+        let same = place.with_bytes(key(n), |bytes| bytes == payload(n).as_slice()).expect("read flushed payload");
+        require(same == Some(true), FlushBroken::MissingOrWrongRecord)?;
+    }
+    tape.reach(FlushPoint::Reopened);
+    Ok(())
+}
+
+/// The invariant: repeated payload flushes bound dirty bytes under pending roots. A power cut
+/// before publication or after ENOSPC tears the closing manifest write preserves the whole V1
+/// fate group. A successful close preserves all of V2 and every payload through reboot.
+#[test]
+fn bounded_flushes_recover_the_whole_answer_fate_group() {
+    blaze_sim::check(SimConfig::cases(16).must_reach_points(FlushPoint::IDS), |tape| -> Result<(), Broken<FlushBroken>> {
+        for end in [FlushEnd::PowerCut, FlushEnd::TornLogOnNoSpace, FlushEnd::Completed] {
+            flush_history(tape, PlacePlant::None, end)?;
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn the_oracle_catches_an_incremental_flush_publishing_pending_roots() {
+    blaze_sim::check(SimConfig::cases(8), |tape| {
+        let result = flush_history(tape, PlacePlant::FlushPublishesPendingRoots, FlushEnd::PowerCut);
+        assert!(matches!(result, Err(Broken::Oracle(FlushBroken::PartialFateGroup))), "{result:?}");
+    });
 }

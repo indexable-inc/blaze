@@ -20,7 +20,7 @@
 //! counts ONE per such ADT today; `Grain::PerParam` is the end state and one constant away),
 //! one per trait object (its bound), one per opaque or associated type ([`Region::Hidden`]).
 //! A fn pointer has none HERE (the head record's lifetime part). The borrow lowering's count
-//! (crates/blaze-flow-lower/src/sig.rs, lib.rs `npos`) gives a fn pointer its inputs' and
+//! (blaze-borrow `lower` `npos`) gives a fn pointer its inputs' and
 //! output's positions since lane B15, and reads which its binder binds (`Region::Bound` there);
 //! this record does not say a fn pointer's lifetimes, so the two counts differ exactly at fn
 //! pointers holding a reference, an ADT with lifetimes, an opaque or a trait object.
@@ -70,8 +70,8 @@
 
 use blaze_hash::cap::Map;
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::machine::sig;
-use blaze_lower::{TextAt, View, form as lf, head};
+use blaze_zir::body::machine::sig;
+use blaze_zir::body::{TextAt, ZirBodyView, form as lf, head};
 use blaze_own::{Alloc, Vec};
 use blaze_own::cap::Vec as CapVec;
 use blaze_surface::Range;
@@ -389,12 +389,12 @@ fn item_text<'n, S: NamesSource<'n>>(names: S, locals: &Locals<'n>, lib: LibKey)
 }
 
 /// Where type `t` is written, in its item's text.
-fn site(v: &View<'_>, t: lf::TypeId) -> Result<Range, LifeRefusal> {
+fn site(v: &ZirBodyView<'_>, t: lf::TypeId) -> Result<Range, LifeRefusal> {
     Ok(v.site(v.type_range(t)?)?)
 }
 
 /// Whether path `p` is `Self` alone.
-fn is_self_path(v: &View<'_>, p: tc::PathIdx) -> Result<bool, LifeRefusal> {
+fn is_self_path(v: &ZirBodyView<'_>, p: tc::PathIdx) -> Result<bool, LifeRefusal> {
     let segs = v.segments(v.path(p)?)?;
     match segs {
         [one] => Ok(lf::Segment::decode(*one)?.kind == lf::SegKind::SelfTy),
@@ -403,7 +403,7 @@ fn is_self_path(v: &View<'_>, p: tc::PathIdx) -> Result<bool, LifeRefusal> {
 }
 
 /// How many lifetime parameters `v`'s generics declare.
-fn declared_lifetimes(v: &View<'_>) -> Result<u32, LifeRefusal> {
+fn declared_lifetimes(v: &ZirBodyView<'_>) -> Result<u32, LifeRefusal> {
     let mut n = 0u32;
     for &row in v.rows(v.list(head::GENERICS))? {
         if matches!(lf::GenericParam::decode(row)?, lf::GenericParam::Lifetime { .. }) {
@@ -477,7 +477,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
         }
     }
 
-    fn resolve_path(&self, v: &View<'_>, p: tc::PathIdx, abs: bool, texts: &[&str], at: Range) -> Result<crate::resolve::Target, LifeRefusal> {
+    fn resolve_path(&self, v: &ZirBodyView<'_>, p: tc::PathIdx, abs: bool, texts: &[&str], at: Range) -> Result<crate::resolve::Target, LifeRefusal> {
         super::item_site::resolve_written(&Paths { names: self.names }, self.marks, self.module, v, p, abs, texts, Ns::Type, at)
             .map_err(|_| LifeRefusal::Unresolved { at })
     }
@@ -546,7 +546,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
     }
 
     /// Adds `v`'s declared lifetime parameters to the scope, in order; their count.
-    fn declare(&mut self, v: &View<'_>) -> Result<u32, LifeRefusal> {
+    fn declare(&mut self, v: &ZirBodyView<'_>) -> Result<u32, LifeRefusal> {
         let mut n = 0u32;
         for &row in v.rows(v.list(head::GENERICS))? {
             if let lf::GenericParam::Lifetime { name, .. } = lf::GenericParam::decode(row)? {
@@ -559,7 +559,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
     }
 
     /// Adds `v`'s type and const parameters' names to `params`.
-    fn declare_params(&mut self, v: &View<'_>) -> Result<(), LifeRefusal> {
+    fn declare_params(&mut self, v: &ZirBodyView<'_>) -> Result<(), LifeRefusal> {
         for &row in v.rows(v.list(head::GENERICS))? {
             match lf::GenericParam::decode(row)? {
                 lf::GenericParam::Lifetime { .. } => {}
@@ -572,7 +572,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
     }
 
     /// The region a written lifetime names; `None` for `'_`.
-    fn written(&self, v: &View<'_>, n: lf::NameIdx) -> Result<Option<Region>, LifeRefusal> {
+    fn written(&self, v: &ZirBodyView<'_>, n: lf::NameIdx) -> Result<Option<Region>, LifeRefusal> {
         let text = v.name_text(n)?;
         let bare = text.strip_prefix('\'').unwrap_or(text);
         if bare == "_" {
@@ -606,7 +606,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
 
     /// The region at a place a lifetime is or could be written: the written one, else the
     /// elided one; in a parameter it is one of the lifetimes the parameters use.
-    fn site_region(&mut self, v: &View<'_>, lifetime: Option<lf::NameIdx>, mode: Elide, at: Range) -> Result<Region, LifeRefusal> {
+    fn site_region(&mut self, v: &ZirBodyView<'_>, lifetime: Option<lf::NameIdx>, mode: Elide, at: Range) -> Result<Region, LifeRefusal> {
         let named = match lifetime {
             Some(n) => self.written(v, n)?,
             None => None,
@@ -622,7 +622,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
     }
 
     /// The declared `'a: 'b` of `v`'s generics and where clauses, in order.
-    fn declared_bounds(&self, v: &View<'_>, out: &mut List<(Region, Region)>) -> Result<(), LifeRefusal> {
+    fn declared_bounds(&self, v: &ZirBodyView<'_>, out: &mut List<(Region, Region)>) -> Result<(), LifeRefusal> {
         let mut preds = Covariant::new(CapVec::<(lf::NameIdx, tc::List)>::new(), self.alloc);
         for &row in v.rows(v.list(head::GENERICS))? {
             if let lf::GenericParam::Lifetime { name, bounds } = lf::GenericParam::decode(row)? {
@@ -649,14 +649,14 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
 
     /// Whether path `p` writes no lifetime and hides none: its type arguments go to `todo`.
     /// A form not known to be quiet answers `false`.
-    fn quiet_path(&mut self, v: &View<'_>, p: tc::PathIdx, todo: &mut CapVec<lf::TypeId>) -> Result<bool, LifeRefusal> {
+    fn quiet_path(&mut self, v: &ZirBodyView<'_>, p: tc::PathIdx, todo: &mut CapVec<lf::TypeId>) -> Result<bool, LifeRefusal> {
         self.quiet_path_bound(v, p, &[], todo, 0)
     }
 
     /// [`Self::quiet_path`] with `bound` holding lifetime name hashes bound by an enclosing
     /// `for<..>` binder: written lifetimes in `bound` do not count as free lifetimes, and
     /// parenthesized `Fn(A) -> B` sugar is read with its inputs and optional output pushed.
-    fn quiet_path_bound(&mut self, v: &View<'_>, p: tc::PathIdx, bound: &[u64], todo: &mut CapVec<lf::TypeId>, alias_depth: u8) -> Result<bool, LifeRefusal> {
+    fn quiet_path_bound(&mut self, v: &ZirBodyView<'_>, p: tc::PathIdx, bound: &[u64], todo: &mut CapVec<lf::TypeId>, alias_depth: u8) -> Result<bool, LifeRefusal> {
         let Ok((abs, texts, segs, at)) = super::types::path_texts_of(v, p, true) else { return Ok(false) };
         let mut last_bound_lts = 0u32;
         let mut written_pos_args = 0usize;
@@ -859,14 +859,14 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
 
     /// Whether the bounds `bounds` (a `dyn`'s or an `impl`'s) write no lifetime and hide none,
     /// a lifetime bound itself allowed or not.
-    fn quiet_bounds(&mut self, v: &View<'_>, bounds: tc::List, lifetime_ok: bool, todo: &mut CapVec<lf::TypeId>) -> Result<bool, LifeRefusal> {
+    fn quiet_bounds(&mut self, v: &ZirBodyView<'_>, bounds: tc::List, lifetime_ok: bool, todo: &mut CapVec<lf::TypeId>) -> Result<bool, LifeRefusal> {
         self.quiet_bounds_bound(v, bounds, lifetime_ok, &[], todo, 0)
     }
 
     /// [`Self::quiet_bounds`] carrying `bound` lifetime hashes from enclosing `for<..>` binders.
     fn quiet_bounds_bound(
         &mut self,
-        v: &View<'_>,
+        v: &ZirBodyView<'_>,
         bounds: tc::List,
         lifetime_ok: bool,
         bound: &[u64],
@@ -907,14 +907,14 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
     }
 
     /// Whether every type in `todo`, and all they are made of, writes no lifetime and hides none.
-    fn quiet_all(&mut self, v: &View<'_>, todo: Covariant<'static, CapVec<lf::TypeId>>) -> Result<bool, LifeRefusal> {
+    fn quiet_all(&mut self, v: &ZirBodyView<'_>, todo: Covariant<'static, CapVec<lf::TypeId>>) -> Result<bool, LifeRefusal> {
         self.quiet_all_bound(v, &[], todo, 0)
     }
 
     /// [`Self::quiet_all`] carrying `bound` lifetime hashes from enclosing `for<..>` binders so
     /// bound lifetimes nested inside type arguments (e.g. `for<'a> Tr<&'a u8>`) are recognized as
     /// bound rather than free input lifetimes.
-    fn quiet_all_bound(&mut self, v: &View<'_>, bound: &[u64], todo: Covariant<'static, CapVec<lf::TypeId>>, alias_depth: u8) -> Result<bool, LifeRefusal> {
+    fn quiet_all_bound(&mut self, v: &ZirBodyView<'_>, bound: &[u64], todo: Covariant<'static, CapVec<lf::TypeId>>, alias_depth: u8) -> Result<bool, LifeRefusal> {
         let mut bound_stack = Covariant::new(with alloc = self.alloc { CapVec::<u64>::with_capacity(bound.len()) }, self.alloc);
         with alloc = self.alloc { bound_stack.extend_from_slice(bound); }
         let mut work = Covariant::new(with alloc = self.alloc { CapVec::<QuietWork>::with_capacity(todo.len()) }, self.alloc);
@@ -996,7 +996,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
         Ok(true)
     }
 
-    fn quiet(&mut self, v: &View<'_>, syn: Syn) -> Result<bool, LifeRefusal> {
+    fn quiet(&mut self, v: &ZirBodyView<'_>, syn: Syn) -> Result<bool, LifeRefusal> {
         match syn {
             Syn::SelfTy => Ok(true),
             Syn::Ty(t) => {
@@ -1008,7 +1008,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
     }
 
     /// In a parameter: a written type left unread may use a lifetime the count must know.
-    fn left_unread(&mut self, v: &View<'_>, syn: Syn, mode: Elide) -> Result<(), LifeRefusal> {
+    fn left_unread(&mut self, v: &ZirBodyView<'_>, syn: Syn, mode: Elide) -> Result<(), LifeRefusal> {
         if mode == Elide::Input && !self.outside && !self.quiet(v, syn)? {
             self.outside = true;
         }
@@ -1030,7 +1030,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
     /// A path written where the erased type is the ADT `k` with arguments `l`: the path must
     /// name that ADT itself; fills its own positions and pushes its type arguments.
     #[expect(clippy::too_many_arguments, reason = "one pair's parts and the walk's two lists")]
-    fn adt_path(&mut self, v: &View<'_>, p: tc::PathIdx, at: Range, k: ItemKey, l: tc::List, pair: Pair, mode: Elide, regions: &mut List<Region>, work: &mut CapVec<Pair>) -> Result<(), LifeRefusal> {
+    fn adt_path(&mut self, v: &ZirBodyView<'_>, p: tc::PathIdx, at: Range, k: ItemKey, l: tc::List, pair: Pair, mode: Elide, regions: &mut List<Region>, work: &mut CapVec<Pair>) -> Result<(), LifeRefusal> {
         let unaligned = LifeRefusal::Unaligned { at };
         let (abs, texts, segs, _) = path_texts(v, p).map_err(|_| unaligned)?;
         let Some(first) = texts.first().copied() else { return Err(unaligned) };
@@ -1232,7 +1232,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
     }
 
     /// Lines up one input, output, field or self type: fills `regions[first.base..]`.
-    fn line_up(&mut self, v: &View<'_>, first: Pair, mode: Elide, regions: &mut List<Region>) -> Result<(), LifeRefusal> {
+    fn line_up(&mut self, v: &ZirBodyView<'_>, first: Pair, mode: Elide, regions: &mut List<Region>) -> Result<(), LifeRefusal> {
         let mut work = Covariant::new(CapVec::<Pair>::new(), self.alloc);
         with alloc = self.alloc { work.push(first); }
         let mut steps = 0u32;
@@ -1426,7 +1426,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
     /// and omitted trait/alias lifetime arguments such as `trait Tr<'a>: 'a {}; fn f(_: *const Tr)`).
     fn materialize_bare_root_lts(
         &mut self,
-        v: &View<'_>,
+        v: &ZirBodyView<'_>,
         path: tc::PathIdx,
         bound: &[u64],
         found_key: LibKey,
@@ -1667,7 +1667,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
     /// walked completely (caller sets `self.outside = true`).
     fn record_bare_object_inputs(
         &mut self,
-        v: &View<'_>,
+        v: &ZirBodyView<'_>,
         path: tc::PathIdx,
         bound: &[u64],
         root_lts: &[Option<Region>],
@@ -1684,7 +1684,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
     #[expect(clippy::too_many_arguments, reason = "one path input walk: view, path, bound set, optional alias/root lifetime maps, parenthesized flag, site, worklist, depth")]
     fn record_path_inputs(
         &mut self,
-        v: &View<'_>,
+        v: &ZirBodyView<'_>,
         p: tc::PathIdx,
         bound: &[u64],
         alias_map: Option<(&[u64], &[Option<Region>])>,
@@ -1874,7 +1874,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
     /// - `Ok(None)` when `nm` cannot be mapped (caller marks `self.outside = true`).
     fn record_written_lt(
         &mut self,
-        v: &View<'_>,
+        v: &ZirBodyView<'_>,
         nm: lf::NameIdx,
         bound: &[u64],
         alias_map: Option<(&[u64], &[Option<Region>])>,
@@ -2006,7 +2006,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
     #[expect(clippy::too_many_arguments, reason = "bounds input walk: view, bounds, bound set, alias map, parenthesized flag, site, worklist, depth")]
     fn record_bounds_inputs(
         &mut self,
-        v: &View<'_>,
+        v: &ZirBodyView<'_>,
         bounds: tc::List,
         bound: &[u64],
         alias_map: Option<(&[u64], &[Option<Region>])>,
@@ -2055,7 +2055,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
     /// Drains `todo` in input position, recording all free/elided lifetimes into `self.used`.
     fn record_all_inputs(
         &mut self,
-        v: &View<'_>,
+        v: &ZirBodyView<'_>,
         bound: &[u64],
         alias_map: Option<(&[u64], &[Option<Region>])>,
         at: Range,
@@ -2227,7 +2227,7 @@ fn receiver_has_single_ref<'n, S: NamesSource<'n>>(r: &mut Reader<'_, 'n, S>, mu
 /// `container` its impl's or trait's part. `r` is new, with the fn's module set.
 fn read_fn<'n, S: NamesSource<'n>>(
     r: &mut Reader<'_, 'n, S>,
-    v: &View<'_>,
+    v: &ZirBodyView<'_>,
     inputs: &[PTy],
     output: PTy,
     container: Option<&ContainerLife>,
@@ -2323,7 +2323,7 @@ fn read_fn<'n, S: NamesSource<'n>>(
 
 /// An impl's (`self_ty` its head's self type) or a trait's (`None`) lifetime part, from its
 /// text's view. `r` is new, with the container's module set.
-fn read_container<'n, S: NamesSource<'n>>(r: &mut Reader<'_, 'n, S>,v: &View<'_>, self_ty: Option<PTy>) -> Result<ContainerLife, LifeRefusal> {
+fn read_container<'n, S: NamesSource<'n>>(r: &mut Reader<'_, 'n, S>,v: &ZirBodyView<'_>, self_ty: Option<PTy>) -> Result<ContainerLife, LifeRefusal> {
     let alloc = r.alloc;
     let lifetimes = r.declare(v)?;
     r.declare_params(v)?;
@@ -2344,7 +2344,7 @@ fn read_container<'n, S: NamesSource<'n>>(r: &mut Reader<'_, 'n, S>,v: &View<'_>
 
 /// The variances of an ADT's `n` lifetime parameters from its fields' written types (the
 /// module's "VARIANCE": the Reference's table decides where every field is plain).
-fn variances<'n, S: NamesSource<'n>>(r: &mut Reader<'_, 'n, S>,v: &View<'_>, fields: &[lf::TypeId], n: u32) -> Result<List<LifeVariance>, LifeRefusal> {
+fn variances<'n, S: NamesSource<'n>>(r: &mut Reader<'_, 'n, S>,v: &ZirBodyView<'_>, fields: &[lf::TypeId], n: u32) -> Result<List<LifeVariance>, LifeRefusal> {
     let alloc = r.alloc;
     // Per parameter: used in a covariant position, in a contravariant one, in an invariant one.
     let mut seen = Covariant::new(CapVec::<(bool, bool, bool)>::new(), alloc);
@@ -2467,7 +2467,7 @@ fn variances<'n, S: NamesSource<'n>>(r: &mut Reader<'_, 'n, S>,v: &View<'_>, fie
 
 /// An ADT's lifetime part: `v` its text's view, `field_tys` its head's fields' erased types in
 /// the head's order, `is_enum` whether its rows are variants. `r` is new, with its module set.
-fn read_adt<'n, S: NamesSource<'n>>(r: &mut Reader<'_, 'n, S>,v: &View<'_>, field_tys: &[PTy], is_enum: bool) -> Result<AdtLife, LifeRefusal> {
+fn read_adt<'n, S: NamesSource<'n>>(r: &mut Reader<'_, 'n, S>,v: &ZirBodyView<'_>, field_tys: &[PTy], is_enum: bool) -> Result<AdtLife, LifeRefusal> {
     let alloc = r.alloc;
     let lifetimes = r.declare(v)?;
     r.declare_params(v)?;
@@ -2555,9 +2555,9 @@ impl<'n> Store<'n> {
     }
 
     /// The lifetime part of the impl or trait `lib`, whose head is made, computed directly from
-    /// an already-lowered `View` so callers like `Store::impl_` and `Store::trait_members` do not
+    /// an already-lowered `ZirBodyView` so callers like `Store::impl_` and `Store::trait_members` do not
     /// re-lex and re-lower the item text a second time.
-    pub(super) fn container_life_from_view<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, module: LibKey, v: &View<'_>) {
+    pub(super) fn container_life_from_view<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, module: LibKey, v: &ZirBodyView<'_>) {
         let ck = checker_of(lib);
         if self.lives.containers.contains_key(&ck) {
             return;
@@ -2580,8 +2580,8 @@ impl<'n> Store<'n> {
     }
 
     /// The lifetime part of the struct, enum or union `lib`, computed directly from an
-    /// already-lowered `View` so `Store::adt` does not re-lex and re-lower the item text.
-    pub(super) fn adt_life_from_view<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, module: LibKey, v: &View<'_>) {
+    /// already-lowered `ZirBodyView` so `Store::adt` does not re-lex and re-lower the item text.
+    pub(super) fn adt_life_from_view<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, module: LibKey, v: &ZirBodyView<'_>) {
         if self.lives.adts.contains_key(&lib) {
             return;
         }
@@ -2730,8 +2730,8 @@ impl<'n> Store<'n> {
             super::item_site::item_marks(names, lib, h.text).ok().flatten()
         };
         let context = match receiver_self {
-            Some(ReceiverSelf::Trait) => blaze_lower::ItemContext::Trait,
-            _ => blaze_lower::ItemContext::TopLevel,
+            Some(ReceiverSelf::Trait) => blaze_zir::body::ItemContext::Trait,
+            _ => blaze_zir::body::ItemContext::TopLevel,
         };
         super::heads::with_lowered_in_context(names, lib, h.text, context, |v| {
             let mut r = Reader::new(names, keys, locals, tys.view(), counts, h.module, marks, *alloc);

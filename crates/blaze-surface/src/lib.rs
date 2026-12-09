@@ -3,7 +3,7 @@
 //! A question about one item reads a few small records keyed from text before the work; a
 //! crate is never resolved whole, and a dependency is only its records. This crate is the one
 //! home of what those records are and what may be asked of them (rule 30); the crates that
-//! build one family of records (blaze-file-items, blaze-scope, blaze-impls, blaze-expand) keep
+//! build one family of records (blaze-zir, blaze-scope, blaze-impls, blaze-expand) keep
 //! their algorithms and working forms, and re-export the record types from here:
 //!
 //! - The words: [`ItemKind`], [`Namespace`], [`Edition`], [`CallShape`], [`Visibility`] and its
@@ -42,7 +42,7 @@
 //! The code names only `core` and blaze-own. `std` is linked for one reason: a builder's output
 //! is `std`'s vector ([`RecordBytes`], what `Writer<Alloc>` hands back). It goes when
 //! `RecordBytes` is `blaze_own::Vec<u8, Alloc>` (each builder on `Writer<Own<Alloc>>`), one port
-//! with the crates that hold it (blaze-ladder, blaze-scope, blaze-expand, blaze-file-items).
+//! with the crates that hold it (blaze-ladder, blaze-scope, blaze-expand, blaze-zir).
 
 #![cfg_attr(not(test), no_std)]
 #![feature(allocator_api, register_tool)]
@@ -94,7 +94,7 @@ pub use crate::crate_root::{
 pub use crate::error::{BuildError, NotBuilt, SurfaceError};
 pub use crate::file_items::{
     Attr, AttrKind, AttrSpan, ChildItems, ErrorOrigin, FileItem, FileItems, FileItemsView, Item,
-    ItemDetail, ItemFlags, SyntaxError, flagged_in_files, flags_of_files,
+    ItemDetail, ItemFlags, OwnedFileItems, SyntaxError, flagged_in_files, flags_of_files,
 };
 pub use crate::impl_index::{
     BUCKET_SCHEMA, Bucket, BucketHash, BucketKey, BucketView, CrateImpls, DIRECTORY_SCHEMA,

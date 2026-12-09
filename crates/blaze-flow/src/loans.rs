@@ -594,7 +594,6 @@ impl<T, A: Allocator> Csr<T, A> {
 
 /// Initializes `(cur_init, init_count, mi_row)` from block `b`'s entry `init` state for the
 /// tracked drop-origin locals (`local_to_dl`, `dl_places`).
-#[allow(clippy::too_many_arguments)]
 fn init_tracked_block<A: Allocator>(
     flow: &Flow<A>,
     init: &Inits<A>,
@@ -623,7 +622,6 @@ fn init_tracked_block<A: Allocator>(
 
 /// Advances `(cur_init, init_count, mi_row)` across statement `s` for tracked drop-origin locals,
 /// notifying `on_flip(dli)` whenever `mi_row[dli]` toggles between `false` and `true`.
-#[allow(clippy::too_many_arguments)]
 fn step_tracked_init<A: Allocator>(
     flow: &Flow<A>,
     init: &Inits<A>,

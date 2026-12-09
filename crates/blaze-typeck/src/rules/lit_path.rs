@@ -218,7 +218,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // A hole for a const parameter is a const variable, as an array length's hole is
         // (`lower_len`), never a type variable (which is E0747 below): `_` as written (the
         // Reference, "Const generics": a const argument may be an "inferred const"), and a
-        // const argument the front end could not value (blaze-lower `ConstGap`: the gap is
+        // const argument the front end could not value (`crate::zir::ConstGap`: the gap is
         // the front end's to report; here it takes the one value that makes the body check).
         if let PNode::Infer = node {
             return self.ty.fresh(VarKind::Const).map_err(Stop::from);

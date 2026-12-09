@@ -35,6 +35,7 @@
 pub mod abi;
 pub mod bolt;
 pub mod direct_isel;
+pub mod edge_csel;
 mod enc_x64;
 pub mod facile;
 mod layout;
@@ -44,9 +45,11 @@ pub mod mfunc;
 pub mod misel;
 pub mod mopt;
 pub mod mra;
+mod mra_chordal;
 pub mod msched;
 mod release_opts;
 mod sfi_meter;
+pub mod shrink_wrap;
 pub mod sme2;
 mod x86_64;
 

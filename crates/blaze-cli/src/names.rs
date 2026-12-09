@@ -727,6 +727,8 @@ pub(crate) enum NeededBy {
     ScriptJob,
     /// A build script's module lookup made (engine_scripts.rs `prepare_lookup`).
     ModuleLookup,
+    /// The proc-macro module plan needs to inspect consumers of built-in reflect patches.
+    ReflectElision,
 }
 
 impl NeededBy {
@@ -735,6 +737,7 @@ impl NeededBy {
             NeededBy::NamesTask => "names: make the world (needed by a names task)",
             NeededBy::ScriptJob => "names: make the world (needed by a script job)",
             NeededBy::ModuleLookup => "names: make the world (needed by a build script's module lookup)",
+            NeededBy::ReflectElision => "names: make the world (needed by reflect patch planning)",
         }
     }
 }
@@ -789,25 +792,25 @@ const NAMES_FRAME: usize = 4 << 30;
 /// `main` was given, so a simulated command reads its simulated files): each file read whole
 /// into the names frame and held to the end of the command.
 struct Reader {
-    cx: &'static Cx,
+    cx: Cx,
     /// The checkout, read-only.
     root: Dir<ReadOnly>,
-    frame: &'static Frame,
+    frame: Frame,
 }
 
 impl Reader {
     /// The file at `path` under the checkout, held to the end of the command; `None` when
     /// there is none (or it could not be read: the reader that asked says what it lacked).
-    fn read(&self, path: &str) -> Option<&'static [u8]> {
+    fn read(&self, path: &str) -> Option<&[u8]> {
         if path.split('/').any(|part| part == ".." || part == ".") {
             return None;
         }
         let at = Path::new(path).ok()?;
-        let mut bytes = Bytes::new_in(self.frame, "the names step's files");
-        self.root.read_all(self.cx, &at, &mut bytes).ok()?;
+        let mut bytes = Bytes::new_in(&self.frame, "the names step's files");
+        self.root.read_all(&self.cx, &at, &mut bytes).ok()?;
         // Held to the end of the command, in the names frame: the bytes and their header both
         // (the header was a box of the global heap until 2026-11-21).
-        let held: &'static Bytes<'static> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(bytes, self.frame));
+        let held = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(bytes, &self.frame));
         Some(held.as_slice())
     }
 }
@@ -862,8 +865,8 @@ impl<'m> Folder<'m> {
     /// The sources store opened read only, with `checkout`'s context and any already-mapped
     /// source records from unit-graph discovery.
     fn of(checkout: &'static Reader, env: &FetchEnv<'_>, opened: &'static Opened, pre_mapped: &'m [(ContentId, &'static [u8])]) -> Result<Folder<'m>, NamesError> {
-        let sources = crate::fetch::sources_dir(checkout.cx, env).map_err(NamesError::SourcesDir)?;
-        Ok(Folder { cx: checkout.cx, store: sources.read_only(), heap: env.heap.alloc(), opened, pre_mapped })
+        let sources = crate::fetch::sources_dir(&checkout.cx, env).map_err(NamesError::SourcesDir)?;
+        Ok(Folder { cx: &checkout.cx, store: sources.read_only(), heap: env.heap.alloc(), opened, pre_mapped })
     }
 }
 
@@ -1215,6 +1218,36 @@ fn scope_record_mode<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: &blaze_s
     scope_record_with_scratch(cx, workers, done, crate_name, member, has_surface, waits, metered, kept, force_par, scope::CALL_SCRATCH)
 }
 
+struct ItemsWorkers<'a> {
+    cx: &'a Cx,
+    workers: core::num::NonZeroU32,
+}
+
+// ItemsPar requires every slot to be prepared before it returns. A stopped pool must
+// unwind through the encoder so it cannot consume a partially prepared table.
+struct ItemsStopped(bstd::task::TaskError);
+
+impl blaze_scope::items_record::ItemsPar for ItemsWorkers<'_> {
+    fn for_each<T: Send>(&self, tasks: &mut [T], run: impl Fn(&mut T) + Sync) {
+        let grain = crate::par_split::balanced_grain(tasks.len(), self.workers, 1);
+        let result = crate::par_split::for_each_mut::<_, bstd::task::TaskError, _>(
+            self.cx,
+            self.workers,
+            tasks,
+            grain,
+            "names: prepare item rows",
+            64 << 10,
+            |_, _, rows| {
+                rows.iter_mut().for_each(&run);
+                Ok(())
+            },
+        );
+        if let Err(why) = result {
+            std::panic::resume_unwind(std::boxed::Box::new(ItemsStopped(why)));
+        }
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "section encoder inputs, each named")]
 fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: &blaze_scope::crate_scope::CrateScope<'a>, crate_name: &str, member: bool, has_surface: bool, waits: &blaze_scope::waits_on::WaitsOn<'_, 'a>, metered: &metered::Metered<'_>, kept: blaze_own::SharedAlloc<'static>, force_par: bool, worker_scratch: usize) -> Result<ScopeRecord, Unwritten> {
     const ALIGN: usize = 16;
@@ -1249,12 +1282,23 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
             }
             result
         });
-        let sec3_job = scope.may_overlap("names: encode section 3 (items)", 64 << 10, move |_| {
+        let sec3_job = scope.may_overlap("names: encode section 3 (items)", 64 << 10, move |cx| {
             let mut local = Frame::with_reserve(worker_scratch, blaze_mem::Tag::Nameres)
                 .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "items", why: blaze_own::format_in!(kept, "scratch frame: {error:?}").as_str().into() })?;
             let result = {
                 let erased = blaze_own::Erased::new(&local);
-                let bytes = blaze_scope::items_record::encode_for(names_ref.get(), has_surface, erased.bump().alloc())
+                let par = ItemsWorkers { cx, workers };
+                let encoded = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                    blaze_scope::items_record::encode_for_par(names_ref.get(), has_surface, &par, erased.bump().alloc())
+                }));
+                let encoded = match encoded {
+                    Ok(encoded) => encoded,
+                    Err(panic) => match panic.downcast::<ItemsStopped>() {
+                        Ok(stopped) => return Err(Unwritten { crate_name: crate_name.into(), section: "items", why: stopped.0.to_string() }),
+                        Err(panic) => std::panic::resume_unwind(panic),
+                    },
+                };
+                let bytes = encoded
                     .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "items", why: blaze_own::format_in!(kept, "{error:?}").as_str().into() })?;
                 let digest = ContentId::of(ITEMS_OUT_DOMAIN, &bytes);
                 Ok::<_, Unwritten>((copy_to_kept(&bytes, kept), digest))
@@ -1726,6 +1770,7 @@ pub struct Names<'f> {
     /// The world, once a task needed it ([`Names::made_or_make`]); made with the list when the
     /// graph was made this request ([`world`]).
     world: core::cell::OnceCell<NamesWorld<'f>>,
+    sealed_memory: Option<((u64, u64, u64), (u64, u64))>,
     /// What the world is made from by need: `None` for names made from a world.
     maker: Option<Maker<'f>>,
     /// The command's proc-macro runner, made by the first `CrateScope` task after the world
@@ -1790,26 +1835,35 @@ pub(crate) struct NamesWorld<'f> {
     script_roots: std::vec::Vec<(usize, &'static str), Global>,
     /// Each crate's build-script module lookup (script_modules.rs), sorted by subject, then
     /// crate: one entry a crate reading a script, so two crates of one module are two entries.
-    script_modules: std::vec::Vec<crate::script_modules::ScriptModule, Global>,
-    /// The unit graph the world was made from (leaked with it): a proc-macro crate's unit, whose
+    script_modules: std::vec::Vec<crate::script_modules::ScriptModule<'static>, Global>,
+    /// The unit graph the world was made from: a proc-macro crate's unit, whose
     /// module identity the runner keys it by (proc_runner.rs).
     graph: &'static blaze_unit_graph::UnitGraph<'static>,
     /// Where the world placed each locked package (proc_callers.rs): populated on the eager
     /// discovery path (`make_world`), empty on the lazy standing-list path (`make_world_from_list`).
-    placed: &'static [(LockId, blaze_world::Place<'static>)],
+    placed: blaze_own::Vec<(LockId, blaze_world::Place<'static>), Alloc<'static>>,
     /// On-demand pack opener when the world was made lazily from a standing `CrateList`
     /// (`make_world_from_list`); `None` when packs were opened eagerly into `world.texts.packs()`.
     lazy_trees: Option<&'static crate::body_types::SyncLazyTrees<'static>>,
-    /// The names step's own frame ([`NAMES_FRAME`], held to the command's end): what the world
-    /// read into it, for the profile's memory line ([`Names::held`]).
-    frame: &'static Frame,
     /// What making the world did ([`Opened`]): the profile's `plan:` line.
     opened: &'static Opened,
+    // Drop the arena after the world and its columns.
+    reader: std::rc::Rc<Reader>,
 }
 
 impl<'f> NamesWorld<'f> {
     /// The world: its crates in index order (the list's rows), their texts (body_types.rs).
-    pub(crate) fn world(&self) -> &World<'f> {
+    pub(crate) fn world(&self) -> &World<'_> {
+        &self.world
+    }
+
+    /// The mixed queue can lend the immutable columns while the coordinator mutates Names.
+    ///
+    /// # Safety
+    /// The queue must join its workers and clear its column, job and export views before the
+    /// owning NamesWorld can be released. None of those views may escape into a filed result.
+    #[expect(unsafe_code, reason = "queue callers must join workers before releasing the owning world")]
+    pub(crate) unsafe fn world_for_queue(&self) -> &World<'f> {
         &self.world
     }
 
@@ -1833,7 +1887,7 @@ impl<'f> NamesWorld<'f> {
     }
 
     /// The unit graph the world was made from.
-    pub(crate) fn graph(&self) -> &'static blaze_unit_graph::UnitGraph<'static> {
+    pub(crate) fn graph(&self) -> &blaze_unit_graph::UnitGraph<'_> {
         self.graph
     }
 
@@ -1843,8 +1897,22 @@ impl<'f> NamesWorld<'f> {
     }
 
     /// Where the world placed each locked package (proc_callers.rs).
-    pub(crate) fn placed(&self) -> &'static [(LockId, blaze_world::Place<'static>)] {
-        self.placed
+    #[cfg(feature = "sandbox")]
+    pub(crate) fn proc_places(&self, heap: blaze_own::SharedAlloc<'static>) -> blaze_own::Vec<(LockId, blaze_world::Place<'static>), blaze_own::SharedAlloc<'static>> {
+        use blaze_world::Place;
+        let keep = |dir: &str| &*blaze_own::Box::leak_static(blaze_own::AString::from_str_in(dir, heap.into()).into_boxed_str());
+        let mut places = blaze_own::Vec::with_capacity_in(self.placed.len(), heap);
+        places.extend(self.placed.iter().map(|&(id, place)| {
+            // Pack views borrow the command's mapped source records. Only their directory and
+            // the checkout/path directories can point into the Names frame.
+            let place = match place {
+                Place::Checkout { dir } => Place::Checkout { dir: keep(dir) },
+                Place::Path { dir } => Place::Path { dir: keep(dir) },
+                Place::Pack { view, dir } => Place::Pack { view, dir: keep(dir) },
+            };
+            (id, place)
+        }));
+        places
     }
 
     /// Each build-script run the world's crates read — plus every transitive `links_closure`
@@ -1868,12 +1936,12 @@ impl<'f> NamesWorld<'f> {
 
     /// The build-script module lookup of `subject` whole (its package, version and features:
     /// what the lookup's job asks), if it is one.
-    pub(crate) fn script_module(&self, subject: ContentId) -> Option<&crate::script_modules::ScriptModule> {
+    pub(crate) fn script_module(&self, subject: ContentId) -> Option<&crate::script_modules::ScriptModule<'_>> {
         let at = self.script_modules.partition_point(|module| module.subject < subject);
         self.script_modules.get(at).filter(|module| module.subject == subject)
     }
 
-    fn script_module_of(&self, at: usize) -> Option<&crate::script_modules::ScriptModule> {
+    fn script_module_of(&self, at: usize) -> Option<&crate::script_modules::ScriptModule<'_>> {
         self.script_modules.iter().find(|module| module.crate_at == at)
     }
 
@@ -1999,6 +2067,7 @@ impl<'f> Names<'f> {
             modules,
             script_closures: core::cell::OnceCell::new(),
             world: core::cell::OnceCell::new(),
+            sealed_memory: None,
             maker,
             procs: core::cell::Cell::new(None),
             resolved: 0,
@@ -2133,7 +2202,7 @@ impl Names<'_> {
     /// `hand_payload`, so this is 0 once every crate resolved was answered). A walk made once,
     /// when the profile is written: profile-only, never in a record (rule 25).
     pub(crate) fn held(&self) -> (u64, u64, u64) {
-        self.held_by_crates()
+        self.sealed_memory.map_or_else(|| self.held_by_crates(), |(held, _)| held)
     }
 
     /// The names step's own frame ([`NAMES_FRAME`]): its bytes in use and committed now. It
@@ -2141,7 +2210,19 @@ impl Names<'_> {
     /// world's checkout reader; the fetched records are mapped, [`Folder`], not read into it),
     /// held to the command's end. `(0, 0)` while no world was made (none was reserved).
     pub(crate) fn frame_held(&self) -> (u64, u64) {
-        self.world.get().map_or((0, 0), |made| (made.frame.used() as u64, made.frame.committed() as u64))
+        self.sealed_memory.map_or_else(
+            || self.world.get().map_or((0, 0), |made| (made.reader.frame.used() as u64, made.reader.frame.committed() as u64)),
+            |(_, frame)| frame,
+        )
+    }
+
+    pub(crate) fn release_construction(&mut self) {
+        if self.sealed_memory.is_none() {
+            self.sealed_memory = Some((self.held(), self.frame_held()));
+            drop(self.world.take());
+            self.maker = None;
+            drop(core::mem::take(&mut self.made));
+        }
     }
 
     fn held_by_crates(&self) -> (u64, u64, u64) {
@@ -2533,9 +2614,20 @@ fn make_world<'f>(
     let lock: &'f Lock<'f> = lock_whole;
     let heap: Alloc<'static> = env.heap.alloc();
     let Some(home) = env.home else { return Err(NamesError::NoHome) };
-    let frame: &'static Frame = std::boxed::Box::leak(std::boxed::Box::new(Frame::with_reserve(NAMES_FRAME, bstd::mem::Tag::Other).map_err(|_| NamesError::Frame)?));
+    let reader_owner = std::rc::Rc::new(Reader {
+        cx: cx.until(cx.deadline()),
+        root: root.read_only(),
+        frame: Frame::with_reserve(NAMES_FRAME, bstd::mem::Tag::Other).map_err(|_| NamesError::Frame)?,
+    });
+    // SAFETY: Rc keeps the reader and arena at fixed addresses. The world owns the
+    // reader and all public views borrow the world. The mixed queue's copied columns
+    // can outlive that borrow only until it joins. Proc callers copy directories and
+    // script jobs copy their inputs. Construction errors own their diagnostic text.
+    #[expect(unsafe_code, reason = "the world owns the pinned reader and bounds the lifetime of its views")]
+    let reader: &'static Reader = unsafe { &*std::rc::Rc::as_ptr(&reader_owner) };
+    let frame = &reader.frame;
     let frame_alloc: Alloc<'static> = frame.alloc(blaze_own::Erased::new(frame)).handle();
-    let opened: &'static Opened = blaze_own::Box::leak_static(blaze_own::Box::new_in(Opened::default(), heap));
+    let opened: &'static Opened = frame.alloc(Opened::default());
     let decoded = {
         let _cx = cx.span("names: the unit graph decoded");
         opened.graph_decodes.set(opened.graph_decodes.get().saturating_add(1));
@@ -2543,12 +2635,11 @@ fn make_world<'f>(
     };
     let decoded: &'static blaze_unit_graph::record::Decoded<'static> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(decoded, frame));
     let graph = &decoded.graph;
-    let cx: &'static Cx = std::boxed::Box::leak(std::boxed::Box::new(cx.until(cx.deadline())));
+    let cx = &reader.cx;
     let mut shelf = {
         let _cx = cx.span("names: the toolchain's shelf opened");
         crate::toolchain::HomeShelf::open(cx, &env.fs, home, frame).map_err(NamesError::Shelf)?
     };
-    let reader: &'static Reader = std::boxed::Box::leak(std::boxed::Box::new(Reader { cx, root: root.read_only(), frame }));
     let mut by_dir: blaze_own::Vec<(&str, &str), Global> = blaze_own::Vec::with_capacity_in(members.len(), Global);
     for entry in members.iter() {
         by_dir.push((entry.dir, lock.package(entry.id).name.as_str()));
@@ -2577,7 +2668,7 @@ fn make_world<'f>(
         paths.push(blaze_world::CheckoutPath { id, dir: held, kind: entry.kind });
     }
     let paths: &'f [blaze_world::CheckoutPath<'static>] = paths.into_bump_slice();
-    let checkout: &'f ReadTree = std::boxed::Box::leak(std::boxed::Box::new(ReadTree(reader)));
+    let checkout: &'f ReadTree = frame.alloc(ReadTree(reader));
     let bump: blaze_own::Bump<'static> = frame.alloc(blaze_own::Erased::new(frame)).bump();
     let world_err = |e: WorldError<'_>| -> NamesError {
         let words = bstd::mem::format_in!(frame, "{e}");
@@ -2598,7 +2689,7 @@ fn make_world<'f>(
             blaze_world::world_from_list(graph, lock, listed, &stored, &mut packages, checkout, bump).map_err(&world_err)?
         };
         let lazy_trees = crate::body_types::SyncLazyTrees::new_in_heap(Some(home), env.heap, stored).map_err(|why| NamesError::World(String::from(why)))?;
-        (world, &[][..], Some(lazy_trees))
+        (world, blaze_own::Vec::new_in(heap), Some(lazy_trees))
     } else {
         let mut sources = {
             let _cx = cx.span("names: the lock's fetch plan and the sources store opened");
@@ -2619,7 +2710,7 @@ fn make_world<'f>(
             let _cx = cx.span("names: the packages placed and the world made");
             blaze_world::world(graph, lock, listed, &mut packages, checkout, bump).map_err(&world_err)?
         };
-        (world, packages.finish().leak_slice(), None)
+        (world, packages.finish().into_places(), None)
     };
     let span_cx = cx.span("names: the world's public crates and scripts");
     let from_archive = |unit: blaze_unit_graph::UnitId| {
@@ -2751,7 +2842,7 @@ fn make_world<'f>(
     // Decommit any over-committed span tail pages past the cursor in `NAMES_FRAME` while keeping
     // all live world allocations intact for the remainder of the command.
     frame.trim_tail();
-    Ok(NamesWorld { world, crate_public, heap, scripts, script_roots, script_modules, graph, placed, lazy_trees, frame, opened })
+    Ok(NamesWorld { world, crate_public, heap, scripts, script_roots, script_modules, graph, placed, lazy_trees, opened, reader: reader_owner })
 }
 
 #[derive(Clone, Copy)]

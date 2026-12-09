@@ -50,15 +50,16 @@ use blaze_keyed::{
     store::{ALIGN, ENTRY, FOOTER, HEADER, Holder, Put, RowRefused, SEGMENT_MOST, SegmentId, StoreError, StoreFile, TwoValues},
 };
 
-use super::bloom::{BLOOM_ALLOC, BloomBuilder, BloomIndex, BloomMapped, BloomRef, ROOT_BITS_PER_KEY, root_bloom_digest};
 use super::format::{
     self, Entry, FORMAT, HEAD_LEN, HeadRead, Lease, LostKind, LostMark, Manifest, NEVER, OFFSET_MOST, Retired,
     Root, RootFifo, SLOT_AT, Segment, Slot, aligned, record_crc,
 };
 use super::par::{Par, Serial};
+use super::sidecar::{PAR_MIN_KEYS as PAR_SIDECAR_MIN_KEYS, SIDECAR_ALLOC, SidecarBuilder, SidecarIndex, SidecarMapped, SnapshotSidecar, root_filter_digest};
 use super::verified::{Boot, Checks, Unverified, Verified};
 use super::lent::two_values;
 use crate::{Corrupt, Key};
+use crate::ribbon::Width;
 
 /// The lazy open's reads: [`Plain::find`], [`Plain::map_all`], the probe order.
 mod probe;
@@ -67,12 +68,6 @@ pub use probe::{Found, Probe, Probes};
 /// Minimum unique candidate entries in one commit namespace before parallelizing `TwoValues`
 /// verification probes against prior committed segments via [`Par::for_each_mut_chunks`].
 const PAR_TWO_VALUES_MIN_KEYS: usize = 32;
-
-/// Bits per key for segment Bloom filters (matches `bloom::BITS_PER_KEY`).
-const SEGMENT_BLOOM_BITS_PER_KEY: u64 = 12;
-
-/// Minimum keys in a Bloom filter before using parallel [`BloomBuilder::build_par_from`].
-const PAR_BLOOM_MIN_KEYS: usize = 4096;
 
 /// Outcome of checking one unique candidate commit entry against prior committed segments.
 #[derive(Clone, Copy)]
@@ -94,30 +89,23 @@ pub(super) enum ReadProbeHit {
     Mapped(usize, Entry),
 }
 
-/// Builds a framed segment Bloom filter from a sorted `ENTRY`-byte `run`, using
-/// [`BloomBuilder::build_par_from`] when large and `par.workers() > 1`.
-fn bloom_from_run_par<P: Par, B: Allocator + Copy>(
+/// Builds a framed segment Ribbon filter from a sorted `ENTRY`-byte `run`, using
+/// [`SidecarBuilder::build_par_from`] when large and `par.workers() > 1`.
+fn sidecar_from_run_par<P: Par>(
     run: &[u8],
     digest: &ContentId,
     par: &P,
-    alloc: B,
 ) -> blaze_own::Vec<u8, Kept> {
     let count = run.len() / ENTRY;
-    if par.workers() <= 1 || count < PAR_BLOOM_MIN_KEYS {
-        return BloomBuilder::from_run(run, digest);
+    if par.workers() <= 1 || count < PAR_SIDECAR_MIN_KEYS {
+        return SidecarBuilder::build_ribbon_from_run(run, digest);
     }
-    BloomBuilder::build_par_from(
+    SidecarBuilder::build_par_from(
         count,
-        |i| {
-            let at = i.saturating_mul(ENTRY);
-            run.get(at..at.saturating_add(32))
-                .and_then(|slice| slice.first_chunk::<32>().copied())
-                .unwrap_or([0u8; 32])
-        },
-        SEGMENT_BLOOM_BITS_PER_KEY,
+        |i| format::key_at(run, i).0,
+        Width::Eight,
         digest,
         par,
-        alloc,
     )
 }
 
@@ -795,7 +783,7 @@ pub struct LockWaited {
 /// What a root's record key is derived under.
 const ROOT_DOMAIN: &str = "blaze plain store root 1";
 const LOG_DOMAIN: &str = "blaze plain store log 1";
-const BLOOM_DOMAIN: &str = "blaze plain store bloom tmp 1";
+const SIDECAR_DOMAIN: &str = "blaze plain store sidecar tmp 1";
 /// What an index's record key is derived under ([`Plain::index`]).
 const INDEX_DOMAIN: &str = "blaze plain store index 1";
 /// What an indexed root's record key is derived under: never a plain root's key for the same
@@ -811,8 +799,9 @@ pub fn beside_key(owner: Key) -> Key {
 
 const HEAD: &str = "head";
 const FLIP: &str = "flip";
-/// Optional rebuildable per-segment Bloom filter sidecar beside `head` and `flip`.
-const BLOOM: &str = "bloom";
+/// Optional rebuildable per-segment Ribbon filter sidecar beside `head` and `flip`.
+const SIDECAR: &str = "ribbon";
+const SIDECAR_TEMP_PREFIX: &str = "/ribbon-tmp-";
 /// The cache directory tag's file in the store's directory: also how `blaze clean --store`
 /// tells a directory is blaze's store (blaze-cli clean.rs).
 pub const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
@@ -1158,16 +1147,16 @@ pub struct Report {
     /// committed after it, with no sync, a power cut may have taken with no trace to name
     /// (durable mode syncs so nothing is).
     pub whole: Option<u64>,
-    /// Flips whose `bloom` sidecar could not be staged before the lock (an IO error, ENOSPC):
+    /// Flips whose `ribbon` sidecar could not be staged before the lock (an IO error, ENOSPC):
     /// each went on without it, as the sidecar is a rebuildable acceleration (the flip's
-    /// `BLOOM_STAGE` step), and the next open rebuilds it. Counted so the loss is said.
-    pub bloom_stage_failed: u32,
-    /// Flips whose `bloom` sidecar rename or append under the lock failed (the flip's
-    /// `BLOOM_WRITE` step): the generation flipped without it, as for `bloom_stage_failed`.
-    pub bloom_write_failed: u32,
-    // A `bloom` record whose CRC fails at its first probe is not counted here: that probe runs
-    // on a reader's shared handle (`BloomRef::may_contain`, any thread), which cannot reach this
-    // report. Its record's verification state is the once-only mark; [`Plain::bloom_corrupt`]
+    /// `SIDECAR_STAGE` step). A later writer can backfill the missing records.
+    pub sidecar_stage_failed: u32,
+    /// Flips whose `ribbon` sidecar rename or append under the lock failed (the flip's
+    /// `SIDECAR_WRITE` step): the generation flipped without it, as for `sidecar_stage_failed`.
+    pub sidecar_write_failed: u32,
+    // A `ribbon` record whose CRC fails at its first probe is not counted here: that probe runs
+    // on a reader's shared handle (any snapshot thread), which cannot reach this
+    // report. Its record's verification state is the once-only mark; [`Plain::sidecar_corrupt`]
     // counts the marks.
 }
 
@@ -1383,9 +1372,9 @@ pub(crate) enum Plant {
     /// pointer) and are evicted while the head stays, which then names records no root keeps
     /// ([`fate_head`]; budget_tests `an_evicted_group_goes_whole_and_its_head_never_dangles`).
     FateSplit,
-    /// Skips CRC verification on mapped `bloom` records so corrupt/torn filters can cause
-    /// false negatives (bloom_tests DST control).
-    TrustsCorruptBloom,
+    /// Skips CRC verification on mapped `ribbon` records so corrupt/torn filters can cause
+    /// false negatives (sidecar_tests DST control).
+    TrustsCorruptSidecar,
     /// Emits all commit payload chunks at once instead of respecting [`COMMIT_PIECES_IN_FLIGHT`]
     /// (tests, `the_commit_meter_catches_an_unbounded_window`).
     CommitWholeWindow,
@@ -1401,7 +1390,7 @@ pub(crate) enum Plant {
     /// the emergency safety ceiling ([`Plain::AUTO_TIER_MERGE_FG`] = 128).
     ForegroundFoldsAtBgThreshold,
     /// Planted bug: foreground commits map and full-check every segment (`map_all`) instead of
-    /// only segments whose Bloom filter matches a key in the committing batch (phase_commit_tests
+    /// only segments whose Ribbon filter matches a key in the committing batch (phase_commit_tests
     /// DST control, rule 43).
     CommitMapsAll,
     /// Planted bug: ignores dead-PID liveness checks during `reclaim_dead_leases`, reproducing
@@ -1588,6 +1577,8 @@ pub struct LentRecord<'b> {
     pub namespace: Namespace,
     pub crc: u32,
     pub bytes: &'b [u8],
+    /// Publish this put under the current commit's lease even if an older segment has the bytes.
+    pub refresh: bool,
 }
 
 impl LentRecord<'_> {
@@ -1626,16 +1617,18 @@ const DIR_SYNC: u8 = 21;
 const SEG_RENAME: u8 = 22;
 /// A streamed copy's temporary file removed: its bytes are a segment named already.
 const SEG_UNWRITE: u8 = 23;
-/// Optional map of the `bloom` sidecar file at open.
-const BLOOM_MAP: u8 = 24;
-/// Optional append or atomic rename of the `bloom` sidecar under the flip lock.
-const BLOOM_WRITE: u8 = 25;
-/// Compact `bloom` sidecar staged to a unique temp file OUTSIDE the exclusive flip lock.
-const BLOOM_STAGE: u8 = 26;
-/// Best-effort removal of an unconsumed staged `bloom` temp file after unlock or failure.
-const BLOOM_CLEANUP: u8 = 27;
+/// Optional map of the `ribbon` sidecar file at open.
+const SIDECAR_MAP: u8 = 24;
+/// Optional append or atomic rename of the `ribbon` sidecar under the flip lock.
+const SIDECAR_WRITE: u8 = 25;
+/// Compact `ribbon` sidecar staged to a unique temp file OUTSIDE the exclusive flip lock.
+const SIDECAR_STAGE: u8 = 26;
+/// Best-effort removal of an unconsumed staged `ribbon` temp file after unlock or failure.
+const SIDECAR_CLEANUP: u8 = 27;
 const INSTALL_SEGMENT: u8 = 28;
 const RETIRE_FILE: u8 = 29;
+/// Orders successful seal-time sidecar writes before the slot names the sealed segments.
+const SIDECAR_BARRIER: u8 = 30;
 /// A streamed copy's writes, by their [`SEG_PIECE`] index: 0 its header, then a payload chunk
 /// each from 1, an index chunk each from this, and its footer at [`FOOTER_PIECE`].
 pub(super) const INDEX_PIECE: u32 = 1 << 30;
@@ -1863,10 +1856,16 @@ struct ReadySegment {
 }
 
 /// What a write of a segment is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommitScope {
+    All,
+    PayloadsOnly,
+}
+
 enum Why<A: Allocator + Clone> {
     /// A commit's segments are written one after another, one for each namespace with
     /// records, then flipped at once: `rest` still to write, `done` written.
-    Commit { started_ns: u64, roots: Vec<RootEdit, A>, rest: Vec<NextCommit<A>, A>, done: Vec<ReadySegment, A> },
+    Commit { scope: CommitScope, started_ns: u64, roots: Vec<RootEdit, A>, rest: Vec<NextCommit<A>, A>, done: Vec<ReadySegment, A> },
     Compact { candidates: Vec<u64, A>, mode: SliceMode, stats: Sliced },
 }
 
@@ -1882,7 +1881,7 @@ enum NextCommit<A: Allocator + Clone> {
 
 enum WriteBody<A: Allocator + Clone> {
     Run(Vec<u8>),
-    Stream { bloom: blaze_own::Vec<u8, Kept>, commit: CommitStream<A> },
+    Stream { sidecar: blaze_own::Vec<u8, Kept>, commit: CommitStream<A> },
 }
 
 /// Source locator for one record in a zero-copy streamed commit (no lifetime; borrows resolved
@@ -1897,7 +1896,7 @@ enum RecordFrom {
 /// One commit segment planned and digested in place with zero payload copy upfront.
 struct PlannedSegment<A: Allocator + Clone> {
     sealed: format::Sealed,
-    bloom: blaze_own::Vec<u8, Kept>,
+    sidecar: blaze_own::Vec<u8, Kept>,
     kept: blaze_own::Vec<(RecordFrom, u8), A>,
     entries: blaze_own::Vec<Entry, A>,
 }
@@ -2277,8 +2276,8 @@ struct Stream<A: Allocator + Clone> {
     /// completed: one chunk of index alive).
     index_asked: u32,
     index_flying: bool,
-    /// Per-segment Bloom filter populated while streaming the index leg.
-    bloom: Option<BloomBuilder>,
+    /// Per-segment Ribbon filter populated while streaming the index leg.
+    sidecar: Option<SidecarBuilder>,
     /// What its footer says, once sealed.
     sealed: Option<format::Described>,
 }
@@ -2335,8 +2334,8 @@ impl<A: Allocator + Clone> Stream<A> {
         let mut bytes = Vec::with_capacity_in(fit as usize * ENTRY, Global);
         for row in self.indexed..self.indexed + fit {
             let entry = self.locations[row as usize].entry(&store.maps);
-            if let Some(bloom) = &mut self.bloom {
-                bloom.insert(&entry.key.0);
+            if let Some(sidecar) = &mut self.sidecar {
+                sidecar.insert(&entry.key.0);
             }
             Entry { at: self.placed, ..entry }.encode_into(&mut bytes);
             self.placed = aligned(self.placed + u64::from(entry.len));
@@ -2434,7 +2433,7 @@ use proof::Synced;
 
 /// What a flip adds to the generation it builds on.
 enum Change<A: Allocator + Clone> {
-    Commit { segs: Vec<ReadySegment, A>, started_ns: u64, roots: Vec<RootEdit, A> },
+    Commit { scope: CommitScope, segs: Vec<ReadySegment, A>, started_ns: u64, roots: Vec<RootEdit, A> },
     /// Only what an open found (segments checked or lost): [`Plain::pending_stamps`].
     Stamp,
     Compact { seg: Option<(Segment, FileName)>, candidates: Vec<u64, A>, orphans: Vec<(u64, bool), A>, evict: Option<EvictPlan<A>>, mode: SliceMode, stats: Sliced },
@@ -2457,10 +2456,10 @@ struct Base {
     manifest: Manifest,
 }
 
-/// Compact `bloom` sidecar written to a unique temp file OUTSIDE the exclusive `flip` lock
-/// (`Phase::StagingBloom`), ready for an O(1) atomic `Effect::RenameUnsynced` inside the lock
+/// Compact `ribbon` sidecar written to a unique temp file OUTSIDE the exclusive `flip` lock
+/// (`Phase::StagingSidecar`), ready for an O(1) atomic `Effect::RenameUnsynced` inside the lock
 /// when `base.manifest.generation` still equals `base_gen`.
-struct StagedBloom {
+struct StagedSidecar {
     file: FileName,
     base_gen: u64,
     len: u64,
@@ -2509,24 +2508,24 @@ struct Flip<A: Allocator + Clone> {
     installing: Vec<(FileName, FileName), A>,
     retiring: u32,
     retire_error: Option<StoreError>,
-    /// Staged compact `bloom` temp file written OUTSIDE the exclusive `flip` lock. Consumed by
+    /// Staged compact `ribbon` temp file written OUTSIDE the exclusive `flip` lock. Consumed by
     /// `Effect::RenameUnsynced` under the lock when `base.manifest.generation == base_gen`, or
-    /// unlinked via `BLOOM_CLEANUP` after unlock on conflict, abort, refusal, carry, or error.
-    bloom_staged: Option<StagedBloom>,
-    bloom_staging: bool,
-    /// Optional sidecar Bloom append or O(1) atomic rename performed under the flip lock before
+    /// unlinked via `SIDECAR_CLEANUP` after unlock on conflict, abort, refusal, carry, or error.
+    sidecar_staged: Option<StagedSidecar>,
+    sidecar_staging: bool,
+    /// Optional Ribbon sidecar append or O(1) atomic rename performed under the flip lock before
     /// `SLOT_WRITE`. Its failure never aborts the flip.
-    bloom_effect: Option<Effect>,
-    /// `(replaced, written_bytes)` for `bloom_effect`, cleared if `BLOOM_WRITE` fails and applied
-    /// to `BloomIndex::mapped_bytes` when the flip commits.
-    bloom_written: Option<(bool, u64)>,
+    sidecar_effect: Option<Effect>,
+    /// `(replaced, written_bytes)` for `sidecar_effect`, cleared if `SIDECAR_WRITE` fails and applied
+    /// to `SidecarIndex::mapped_bytes` when the flip commits.
+    sidecar_written: Option<(bool, u64)>,
     /// Latest committed `(slot, manifest)` read under the flip lock when a compaction slice aborts
     /// due to a concurrent commit, so [`Plain::flipped`] refreshes in-place while preserving all
     /// existing `mmap`s and `ReachCache`.
     refreshed: Option<(Option<Slot>, Manifest)>,
 }
 
-/// Parked `Ctx::Open` resolution waiting for the parallel `BLOOM_MAP` effect to settle.
+/// Parked `Ctx::Open` resolution waiting for the parallel `SIDECAR_MAP` effect to settle.
 struct OpenParked {
     base: Base,
     fell_back: bool,
@@ -2547,6 +2546,8 @@ enum Phase<A: Allocator + Clone> {
     /// there: the same as torn) from a read that failed (there: the error, by name). A failed
     /// read is never taken for a lost generation.
     CheckLog { ctx: Ctx, slots: [Option<Slot>; 2], at: usize, why: StoreError },
+    /// The open has resolved its manifest and is waiting for the optional sidecar map.
+    LoadingSidecar,
     /// The head was short of its length (never made, or made and not synced before a power
     /// cut): it is cut to [`HEAD_LEN`] and synced, then read again.
     MakeHead,
@@ -2558,9 +2559,6 @@ enum Phase<A: Allocator + Clone> {
     /// The maps are in and some of an earlier boot failed: the directory is listed to tell a
     /// file a power cut took from one that failed to map.
     CheckMaps { then: Then },
-    /// Deferred `bloom` sidecar map in flight; once mapped and indexed, resumes readiness or a
-    /// parked targeted commit key-map / flip.
-    LoadingBloom,
     Ready,
     Writing(Box<Writing<A>>, Box<Why<A>>),
     /// A temporary segment file (barriered when durable) renamed to its canonical digest name.
@@ -2571,7 +2569,7 @@ enum Phase<A: Allocator + Clone> {
     SyncingSegment(Box<Writing<A>>, Box<Why<A>>),
     Flipping(Box<Flip<A>>),
     Removing { left: u32, then: Then },
-    /// [`Plain::seal`]'s barriers, `left` of them in flight; the flip follows the last.
+    /// [`Plain::seal`]'s maps and barriers, `left` of them in flight; the flip follows the last.
     Sealing { left: u32, ids: Vec<(u64, u64), A> },
     Broken,
 }
@@ -2589,7 +2587,7 @@ enum Then {
     CompactAborted(Sliced),
     /// One row a probe asked ([`Plain::find`]).
     Probe,
-    /// Bloom-matched rows for a foreground commit ([`Plain::map_for_commit`]): verified without
+    /// Sidecar-matched rows for a foreground commit ([`Plain::map_for_commit`]): verified without
     /// setting `eager = true`.
     Targeted,
     /// Every row ([`Plain::map_all`]): whole after it.
@@ -2634,17 +2632,13 @@ pub struct Plain<A: Allocator + Clone> {
     merge_held_most: u64,
     head: FileName,
     flip: FileName,
-    bloom_file: FileName,
-    bloom: BloomIndex,
-    bloom_loading: bool,
-    bloom_deferred: bool,
-    bloom_probe_get: Option<u64>,
-    bloom_parked_keys: Option<blaze_own::Vec<(Namespace, [u8; 32]), A>>,
-    bloom_parked_flip: Option<Change<A>>,
+    sidecar_file: FileName,
+    sidecar: SidecarIndex,
+    sidecar_loading: bool,
     open_parked: Option<OpenParked>,
-    /// Framed Bloom records built for segments and large indexed roots written by this process,
+    /// Framed Sidecar records built for segments and large indexed roots written by this process,
     /// awaiting flip.
-    pending_bloom: blaze_own::Vec<(ContentId, blaze_own::Vec<u8, Kept>), Kept>,
+    pending_sidecar: blaze_own::Vec<(ContentId, blaze_own::Vec<u8, Kept>), Kept>,
     /// Optional probe-order hints for [`Plain::reused`]: old index keys replaced by this commit's
     /// root edits. Verified against live unexpired roots before probing, so hints can only speed
     /// up `reused` and never affect soundness.
@@ -2846,6 +2840,8 @@ pub struct SealedIndexProbes {
     pub ribbon_rejects: u64,
     pub ptrhash_hits: u64,
     pub re_pgm_hits: u64,
+    /// Accelerators are built at seal time, so reads never rebuild one.
+    pub cold_rebuilds: u64,
 }
 
 /// The roots one process set and the keys they name: the command's cleanup line.
@@ -2973,12 +2969,17 @@ fn io(doing: &'static str, file: &FileName, done: &Done) -> Option<StoreError> {
 }
 
 /// Whether `leaf` is the name of one of a plain store's own files, the cache tag apart: its
-/// head, its flip lock, a segment (`seg-<16 hex>`, a merge's temporary copy too) or a log
-/// (`manifests-<16 hex>`). What a folder of another form is told by (blaze-cli's note of other
+/// head, its flip lock, the Ribbon sidecar and its staging files, a segment (`seg-<16 hex>`,
+/// a merge's temporary copy too) or a log (`manifests-<16 hex>`). What a folder of another form is told by (blaze-cli's note of other
 /// forms, and the legacy layout of format 4 and before, whose files lay directly in the
 /// store's root).
 pub fn store_leaf(leaf: &str) -> bool {
-    leaf == HEAD || leaf == FLIP || leaf == BLOOM || parse_leaf(leaf).is_some()
+    leaf == HEAD || leaf == FLIP || leaf == SIDECAR || parse_sidecar_temp(leaf) || parse_leaf(leaf).is_some()
+}
+
+fn parse_sidecar_temp(leaf: &str) -> bool {
+    leaf.strip_prefix(&SIDECAR_TEMP_PREFIX[1..])
+        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 /// The id of a file named `seg-<16 hex>` or `manifests-<16 hex>`, and whether it is a log.
@@ -3174,15 +3175,11 @@ impl<A: Allocator + Clone> Plain<A> {
         Plain {
             head: name(HEAD),
             flip: name(FLIP),
-            bloom_file: name(BLOOM),
-            bloom: BloomIndex::new(),
-            bloom_loading: false,
-            bloom_deferred: false,
-            bloom_probe_get: None,
-            bloom_parked_keys: None,
-            bloom_parked_flip: None,
+            sidecar_file: name(SIDECAR),
+            sidecar: SidecarIndex::new(),
+            sidecar_loading: false,
             open_parked: None,
-            pending_bloom: blaze_own::Vec::new_in(BLOOM_ALLOC),
+            pending_sidecar: blaze_own::Vec::new_in(SIDECAR_ALLOC),
             replaced_index_hints: blaze_own::Vec::new_in(a()),
             last_hit: None,
             hint_gen: None,
@@ -3413,55 +3410,12 @@ impl<A: Allocator + Clone> Plain<A> {
         self.prefixed_hex_file("/manifests-", id)
     }
 
-    fn bloom_temp_file(&mut self) -> FileName {
+    fn sidecar_temp_file(&mut self) -> FileName {
         self.seq += 1;
-        let id = format::id_of(BLOOM_DOMAIN, &[&self.cfg.nonce.to_le_bytes(), &self.seq.to_le_bytes(), &self.now_ns.to_le_bytes()]);
-        self.prefixed_hex_file("/bloom-tmp-", id)
+        let id = format::id_of(SIDECAR_DOMAIN, &[&self.cfg.nonce.to_le_bytes(), &self.seq.to_le_bytes(), &self.now_ns.to_le_bytes()]);
+        self.prefixed_hex_file(SIDECAR_TEMP_PREFIX, id)
     }
 
-    /// Emits a deferred `BLOOM_MAP` effect if `bloom` was skipped at lazy open (`!self.eager`)
-    /// and is not already in flight.
-    fn request_deferred_bloom<E: Allocator>(&mut self, effects: &mut EffectBuf<E>) -> bool {
-        if !self.bloom_deferred || self.bloom_loading {
-            return false;
-        }
-        self.bloom_deferred = false;
-        self.bloom_loading = true;
-        effects.push(Effect::Map {
-            file: self.bloom_file.share(),
-            extent: Extent::Whole,
-            tag: self.tag(BLOOM_MAP, 0),
-        });
-        true
-    }
-
-    /// Whether `row` matches the active creation-generation locality hint (`self.hint_gen`).
-    fn is_hinted_row(&self, row: usize) -> bool {
-        let Some(target_gen) = self.hint_gen else {
-            return false;
-        };
-        self.manifest.segments.get(row).is_some_and(|seg| seg.generation == target_gen)
-    }
-
-    /// Whether more than one non-empty local segment in the current manifest is still unmapped.
-    fn has_multiple_unmapped_local(&self) -> bool {
-        let mut found = 0u8;
-        for seg in &self.manifest.segments {
-            if !seg.local
-                || seg.count == 0
-                || self.by_id.contains_key(&seg.id)
-                || self.dropped.contains(&seg.id)
-                || self.unchecked.contains_key(&seg.id)
-            {
-                continue;
-            }
-            found += 1;
-            if found > 1 {
-                return true;
-            }
-        }
-        false
-    }
 
     /// Formats `seg-<id>` once into a [`FileName`], caches a shared handle in
     /// `self.pending_map_files[row]` so [`Plain::on_map`] avoids re-allocating it, and appends
@@ -3476,14 +3430,6 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         let idx = row.saturate::<u32>();
         effects.push(Effect::Map { file, extent: Extent::Whole, tag: self.tag(MAP, idx) });
-        if self.bloom_deferred && !self.is_hinted_row(row) && self.has_multiple_unmapped_local() {
-            let get_id = self.probes.gets;
-            if self.bloom_probe_get == Some(get_id) {
-                self.request_deferred_bloom(effects);
-            } else {
-                self.bloom_probe_get = Some(get_id);
-            }
-        }
     }
 
     /// Pre-reserves per-segment tables for `additional` upcoming `Effect::Map`s so `map_all` /
@@ -3492,7 +3438,6 @@ impl<A: Allocator + Clone> Plain<A> {
         if additional == 0 {
             return;
         }
-        self.request_deferred_bloom(effects);
         effects.reserve(additional);
         self.maps.reserve(additional);
         self.by_id.reserve(additional);
@@ -3544,11 +3489,11 @@ impl<A: Allocator + Clone> Plain<A> {
         &self.report
     }
 
-    /// How many of the mapped `bloom` sidecar's records failed their CRC at a first probe so
+    /// How many of the mapped `ribbon` sidecar's records failed their CRC at a first probe so
     /// far: each is marked corrupt once and its segment is probed instead (safe, slower), which
     /// no error says; this count does, for the store line to print.
-    pub fn bloom_corrupt(&self) -> u32 {
-        self.bloom.corrupt()
+    pub fn sidecar_corrupt(&self) -> u32 {
+        self.sidecar.corrupt()
     }
 
     pub fn dir(&self) -> &FileName {
@@ -3772,12 +3717,18 @@ impl<A: Allocator + Clone> Plain<A> {
     /// work (held records, root edits, open stamps, acknowledged loss marks, or a folded
     /// compaction slice).
     pub fn needs_commit(&self) -> bool {
-        self.holds_uncommitted() || !self.roots_pending.is_empty() || self.pending_stamps() || self.folding.is_some() || !self.clearable.is_empty()
+        self.holds_uncommitted()
+            || !self.roots_pending.is_empty()
+            || !self.roots_relied.is_empty()
+            || (self.released && self.leased)
+            || self.pending_stamps()
+            || self.folding.is_some()
+            || !self.clearable.is_empty()
     }
 
     /// Whether any root edits (`Set` / `Unset`) or fresh-shortcut relied roots are currently
-    /// staged for the next commit transaction (used by callers to suppress mid-transaction
-    /// auto-flushes that would split an answer's fate-group root updates across two flips).
+    /// staged for the next commit transaction. Intermediate flushes use the payload scope
+    /// while these edits are pending, preserving the answer's fate group.
     pub fn has_pending_roots(&self) -> bool {
         self.roots_pending
             .iter()
@@ -3785,13 +3736,16 @@ impl<A: Allocator + Clone> Plain<A> {
             || !self.roots_relied.is_empty()
     }
 
-    /// Whether [`Plain::seal`] has any unsealed local segments of this boot or pending stamps.
+    /// Whether [`Plain::seal`] can seal a segment, backfill its accelerator, or record a stamp.
     pub fn needs_seal(&self) -> bool {
-        self.pending_stamps() || self.manifest.segments.iter().any(|it| it.local && !it.sealed && it.boot == self.cfg.boot)
+        self.pending_stamps() || self.manifest.segments.iter().any(|seg| {
+            seg.local && !self.dropped.contains(&seg.id)
+                && if seg.sealed { !self.sidecar.has_sealed(seg) } else { seg.boot == self.cfg.boot }
+        })
     }
 
     /// Whether row `row` of `self.manifest.segments` may contain `key` according to its
-    /// verified per-segment Bloom filter (never returns `false` for earlier-boot unsealed
+    /// verified per-segment Ribbon filter (never returns `false` for earlier-boot unsealed
     /// crash-tail segments or segments without a valid filter).
     #[inline]
     pub(super) fn may_contain_row(&self, row: usize, key: &Key) -> bool {
@@ -3804,47 +3758,62 @@ impl<A: Allocator + Clone> Plain<A> {
         if seg.boot != self.cfg.boot && !seg.sealed {
             return true;
         }
-        self.bloom.may_contain(seg, &key.0.0, self.plant() == Plant::TrustsCorruptBloom)
-    }
-
-    /// Shared mapped `bloom` sidecar handle for [`super::snapshot::Snapshot`] (one clone per
-    /// snapshot, zero per-segment `Mapping` clones).
-    pub(crate) fn bloom_shared_mapped(&self) -> Option<BloomMapped> {
-        self.bloom.shared_mapped()
-    }
-
-    /// Lightweight `Send + Sync` Bloom handle for `seg` (for [`super::snapshot::Snapshot`]);
-    /// mapped-record CRC verification is deferred lazily to the first probe of `seg`.
-    pub(crate) fn bloom_ref_for(&self, seg: &Segment) -> Option<BloomRef> {
-        if seg.boot != self.cfg.boot && !seg.sealed {
-            return None;
+        let may_contain = self.sidecar.may_contain(seg, &key.0.0, self.plant() == Plant::TrustsCorruptSidecar);
+        if !may_contain {
+            self.note_ribbon_rejection();
         }
-        self.bloom.snapshot_ref(seg, self.plant() == Plant::TrustsCorruptBloom)
+        may_contain
     }
 
-    /// Records a newly built framed Bloom record for `digest`, awaiting the next flip.
-    fn record_pending_bloom(&mut self, digest: ContentId, record: blaze_own::Vec<u8, Kept>) {
-        if let Some((_, existing)) = self.pending_bloom.iter_mut().find(|(d, _)| *d == digest) {
+    fn note_ribbon_rejection(&self) {
+        let mut counts = self.sealed_index_probes.get();
+        counts.ribbon_rejects = counts.ribbon_rejects.saturating_add(1);
+        self.sealed_index_probes.set(counts);
+    }
+
+    /// Shared mapped `ribbon` sidecar handle for [`super::snapshot::Snapshot`] (one clone per
+    /// snapshot, zero per-segment `Mapping` clones).
+    pub(crate) fn sidecar_shared_mapped(&self) -> Option<SidecarMapped> {
+        self.sidecar.shared_mapped()
+    }
+
+    /// Lightweight `Send + Sync` Sidecar handle for `seg` (for [`super::snapshot::Snapshot`]);
+    /// mapped-record CRC verification is deferred lazily to the first probe of `seg`.
+    pub(crate) fn sidecar_ref_for(&self, seg: &Segment) -> Option<SnapshotSidecar> {
+        self.sidecar.snapshot_ref(seg, self.plant() == Plant::TrustsCorruptSidecar)
+    }
+
+    fn missing_sidecar_record(&self, seg: &Segment) -> bool {
+        if seg.sealed { !self.sidecar.has_sealed(seg) } else { !self.sidecar.has(seg) }
+    }
+
+    /// Records a newly built framed Sidecar record for `digest`, awaiting the next flip.
+    fn record_pending_sidecar(&mut self, digest: ContentId, record: blaze_own::Vec<u8, Kept>) {
+        if record.is_empty() {
+            return;
+        }
+        if let Some((_, existing)) = self.pending_sidecar.iter_mut().find(|(d, _)| *d == digest) {
             *existing = record;
         } else {
-            self.pending_bloom.push((digest, record));
+            self.pending_sidecar.push((digest, record));
         }
     }
 
     /// Projects the post-flip local segments and live root keys for `change` (against
     /// `self.manifest` and any parked `self.folding`), backfills any missing mapped local segment
-    /// Bloom filters into `self.pending_bloom`, and — when compaction or backfill warrants a full
-    /// `bloom` rewrite — builds the complete compact `bloom` bytes OUTSIDE the exclusive `flip`
+    /// Ribbon filters into `self.pending_sidecar`, and — when compaction or backfill warrants a full
+    /// `ribbon` rewrite — builds the complete compact `ribbon` bytes OUTSIDE the exclusive `flip`
     /// lock. Returns `Some((temp_file, bytes))` when a staged write should run in
-    /// `Phase::StagingBloom` before acquiring `self.flip`.
-    fn prepare_staged_bloom(&mut self, change: &Change<A>) -> Option<(StagedBloom, Effect)> {
-        let compact_bloom = matches!(change, Change::Compact { .. });
+    /// `Phase::StagingSidecar` before acquiring `self.flip`.
+    fn prepare_staged_sidecar(&mut self, change: &Change<A>) -> Option<(StagedSidecar, Effect)> {
+        let compact_sidecar = matches!(change, Change::Compact { .. });
+        let payloads_only = matches!(change, Change::Commit { scope: CommitScope::PayloadsOnly, .. });
         let mut proj_segs: blaze_own::Vec<Segment, Kept> =
-            blaze_own::Vec::with_capacity_in(self.manifest.segments.len().saturating_add(4), BLOOM_ALLOC);
+            blaze_own::Vec::with_capacity_in(self.manifest.segments.len().saturating_add(4), SIDECAR_ALLOC);
         let mut proj_roots: blaze_own::Vec<ContentId, Kept> =
-            blaze_own::Vec::with_capacity_in(self.manifest.roots.len().saturating_add(4), BLOOM_ALLOC);
+            blaze_own::Vec::with_capacity_in(self.manifest.roots.len().saturating_add(4), SIDECAR_ALLOC);
 
-        let folded = if matches!(change, Change::Commit { .. }) { self.folding.as_ref() } else { None };
+        let folded = if matches!(change, Change::Commit { scope: CommitScope::All, .. }) { self.folding.as_ref() } else { None };
         let (drop_candidates, add_slice_seg, evict_plan): (&[u64], Option<Segment>, Option<&EvictPlan<A>>) = match change {
             Change::Compact { seg, candidates, evict, .. } => (candidates.as_slice(), seg.as_ref().map(|(s, _)| *s), evict.as_ref()),
             Change::Commit { .. } => match folded {
@@ -3855,7 +3824,7 @@ impl<A: Allocator + Clone> Plain<A> {
         };
 
         for seg in self.manifest.segments.iter() {
-            if !seg.local || self.dropped.contains(&seg.id) || drop_candidates.contains(&seg.id) {
+            if !seg.local || (!payloads_only && self.dropped.contains(&seg.id)) || drop_candidates.contains(&seg.id) {
                 continue;
             }
             proj_segs.push(*seg);
@@ -3873,7 +3842,6 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
             }
         }
-
         let root_removed = |name: &str| -> bool {
             if evict_plan.is_some_and(|plan| plan.contains(name)) {
                 return true;
@@ -3887,7 +3855,7 @@ impl<A: Allocator + Clone> Plain<A> {
             false
         };
         for root in self.manifest.roots.iter() {
-            if root.expires_ns <= self.now_ns || root_removed(&root.name) {
+            if (!payloads_only && root.expires_ns <= self.now_ns) || root_removed(&root.name) {
                 continue;
             }
             proj_roots.push(root.key);
@@ -3902,90 +3870,95 @@ impl<A: Allocator + Clone> Plain<A> {
         proj_roots.sort_unstable();
         proj_roots.dedup();
 
-        let mut backfilled_any = false;
-        let mut backfilled: blaze_own::Vec<(ContentId, blaze_own::Vec<u8, Kept>), Kept> = blaze_own::Vec::new_in(BLOOM_ALLOC);
-        for seg in proj_segs.iter() {
-            if !self.bloom.has(seg)
-                && !self.pending_bloom.iter().any(|(d, _)| *d == seg.digest)
+        let backfill = matches!(change, Change::Commit { .. } | Change::Compact { .. } | Change::Seal { .. });
+        let mut backfilled: blaze_own::Vec<(ContentId, blaze_own::Vec<u8, Kept>), Kept> = blaze_own::Vec::new_in(SIDECAR_ALLOC);
+        for seg in proj_segs.iter().filter(|_| backfill) {
+            if self.missing_sidecar_record(seg)
+                && !self.pending_sidecar.iter().chain(backfilled.iter()).any(|(d, _)| *d == seg.digest)
                 && let Some(&at) = self.by_id.get(&seg.id)
                 && let Some(mapped) = self.maps.get(at)
                 && mapped.seg().digest == seg.digest
             {
-                let rec = BloomBuilder::from_run(mapped.run(), &seg.digest);
-                backfilled.push((seg.digest, rec));
-                backfilled_any = true;
+                let rec = if seg.sealed {
+                    SidecarBuilder::build_sealed_from_run(mapped.run(), &seg.digest)
+                } else {
+                    SidecarBuilder::build_ribbon_from_run(mapped.run(), &seg.digest)
+                };
+                if !rec.is_empty() {
+                    backfilled.push((seg.digest, rec));
+                }
             }
         }
+        let backfilled_any = !backfilled.is_empty();
         for (digest, rec) in backfilled {
-            self.record_pending_bloom(digest, rec);
+            self.record_pending_sidecar(digest, rec);
         }
 
         let mut pending_bytes = 0u64;
-        for (digest, rec) in self.pending_bloom.iter() {
+        for (digest, rec) in self.pending_sidecar.iter() {
             let live_seg = proj_segs.iter().any(|seg| seg.digest == *digest);
-            let live_root = !live_seg && proj_roots.iter().any(|rk| root_bloom_digest(rk) == *digest);
+            let live_root = !live_seg && proj_roots.iter().any(|rk| root_filter_digest(rk) == *digest);
             if live_seg || live_root {
                 pending_bytes = pending_bytes.saturating_add(rec.len().widen_to::<u64>());
             }
         }
 
-        let needs_compact = if compact_bloom {
-            self.bloom.needs_compact_for(&proj_segs, &proj_roots, pending_bytes)
+        let needs_compact = if compact_sidecar {
+            self.sidecar.needs_compact_for(&proj_segs, &proj_roots, pending_bytes)
         } else {
-            self.bloom.needs_urgent_compact_for(&proj_segs, &proj_roots, pending_bytes)
+            self.sidecar.needs_urgent_compact_for(&proj_segs, &proj_roots, pending_bytes)
         };
-        if !backfilled_any && !needs_compact {
+        if !backfilled_any && !needs_compact && !self.sidecar.has_torn_tail() {
             return None;
         }
 
-        // Build the complete compact `bloom` bytes OUTSIDE the exclusive flip lock (lazy CRC-32C
+        // Build the complete compact `ribbon` bytes OUTSIDE the exclusive flip lock (lazy CRC-32C
         // verification of existing mapped records happens here so lock hold time is O(1)).
         // fits: the live filters are mapped or held in this process's memory.
-        let estimated = self.bloom.live_bytes_for_keys(&proj_segs, &proj_roots).saturating_add(pending_bytes).narrow_or_stop::<usize>();
+        let estimated = self.sidecar.live_bytes_for_keys(&proj_segs, &proj_roots).saturating_add(pending_bytes).narrow_or_stop::<usize>();
         let mut bytes = effect_bytes!(estimated);
+        proj_segs.sort_unstable_by_key(|seg| seg.digest);
+        proj_segs.dedup_by_key(|seg| seg.digest);
         for seg in proj_segs.iter() {
-            if let Some((_, rec)) = self.pending_bloom.iter().find(|(d, _)| *d == seg.digest) {
+            if let Some((_, rec)) = self.pending_sidecar.iter().find(|(d, _)| *d == seg.digest) {
                 bytes.extend_from_slice(rec);
-            } else if let Some(raw) = self.bloom.raw_record(seg) {
+            } else if let Some(raw) = self.sidecar.raw_record(seg) {
                 bytes.extend_from_slice(raw);
             }
         }
         for rk in proj_roots.iter() {
-            let want = root_bloom_digest(rk);
-            if let Some((_, rec)) = self.pending_bloom.iter().find(|(d, _)| *d == want) {
+            let want = root_filter_digest(rk);
+            if let Some((_, rec)) = self.pending_sidecar.iter().find(|(d, _)| *d == want) {
                 bytes.extend_from_slice(rec);
-            } else if let Some(raw) = self.bloom.raw_record_digest(&want) {
+            } else if let Some(raw) = self.sidecar.raw_record_digest(&want) {
                 bytes.extend_from_slice(raw);
             }
         }
-        if bytes.is_empty() {
-            return None;
-        }
-        let temp = self.bloom_temp_file();
+        let temp = self.sidecar_temp_file();
         let len = bytes.len().widen_to::<u64>();
-        let info = StagedBloom { file: temp.share(), base_gen: self.manifest.generation, len };
-        let effect = Effect::WriteUnsynced { file: temp, bytes, tag: self.tag(BLOOM_STAGE, 0) };
+        let info = StagedSidecar { file: temp.share(), base_gen: self.manifest.generation, len };
+        let effect = Effect::WriteUnsynced { file: temp, bytes, tag: self.tag(SIDECAR_STAGE, 0) };
         Some((info, effect))
     }
 
-    /// Plans the optional `bloom` sidecar write for a flip whose resulting manifest is `m`,
+    /// Plans the optional `ribbon` sidecar write for a flip whose resulting manifest is `m`,
     /// running strictly under the exclusive `flip` lock.
     ///
     /// Heavy multi-MB compaction/backfill bytes are NEVER built or written under the lock: they
-    /// were already staged to a temporary file in `Phase::StagingBloom` before acquiring `flip`.
+    /// were already staged to a temporary file in `Phase::StagingSidecar` before acquiring `flip`.
     /// Under the lock we ONLY perform either:
-    /// - an O(1) atomic `Effect::RenameUnsynced` of the staged temp file over `bloom` when
+    /// - an O(1) atomic `Effect::RenameUnsynced` of the staged temp file over `ribbon` when
     ///   `staged_ok && base_gen == staged.base_gen` (no concurrent commit or folded-slice abort
     ///   invalidated the staged snapshot); or
-    /// - a tiny O(new records) `Effect::Append` of `self.pending_bloom` (leaving any stale staged
-    ///   temp file to be unlinked via `BLOOM_CLEANUP` after unlock).
+    /// - a tiny O(new records) `Effect::Append` of `self.pending_sidecar` (leaving any stale staged
+    ///   temp file to be unlinked via `SIDECAR_CLEANUP` after unlock).
     /// Returns `(effect, replaced, written_bytes)`.
-    fn plan_bloom_effect(
+    fn plan_sidecar_effect(
         &self,
         m: &Manifest,
         base_gen: u64,
         staged_ok: bool,
-        staged: &Option<StagedBloom>,
+        staged: &Option<StagedSidecar>,
     ) -> Option<(Effect, bool, u64)> {
         if staged_ok
             && let Some(info) = staged.as_ref()
@@ -3994,32 +3967,32 @@ impl<A: Allocator + Clone> Plain<A> {
             return Some((
                 Effect::RenameUnsynced {
                     from: info.file.share(),
-                    to: self.bloom_file.share(),
-                    tag: self.tag(BLOOM_WRITE, 0),
+                    to: self.sidecar_file.share(),
+                    tag: self.tag(SIDECAR_WRITE, 0),
                 },
                 true,
                 info.len,
             ));
         }
-        if self.pending_bloom.is_empty() {
+        if self.pending_sidecar.is_empty() || self.sidecar.has_torn_tail() {
             return None;
         }
-        let live_roots: Option<Map<[u8; 32], (), BuildKeyHasher, Kept>> = if self.pending_bloom.len() > 4 && m.roots.len() > 8 {
-            let mut set = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: BLOOM_ALLOC, capacity: Some(m.roots.len()) });
+        let live_roots: Option<Map<[u8; 32], (), BuildKeyHasher, Kept>> = if self.pending_sidecar.len() > 4 && m.roots.len() > 8 {
+            let mut set = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: SIDECAR_ALLOC, capacity: Some(m.roots.len()) });
             for root in m.roots.iter() {
-                set.insert(root_bloom_digest(&root.key).0, ());
+                set.insert(root_filter_digest(&root.key).0, ());
             }
             Some(set)
         } else {
             None
         };
         let mut total_len = 0usize;
-        for (digest, rec) in self.pending_bloom.iter() {
+        for (digest, rec) in self.pending_sidecar.iter() {
             let live_seg = m.segments.iter().any(|seg| seg.local && seg.digest == *digest);
             let live_root = !live_seg
                 && match &live_roots {
                     Some(set) => set.contains_key(&digest.0),
-                    None => m.roots.iter().any(|root| root_bloom_digest(&root.key) == *digest),
+                    None => m.roots.iter().any(|root| root_filter_digest(&root.key) == *digest),
                 };
             if live_seg || live_root {
                 total_len = total_len.saturating_add(rec.len());
@@ -4029,19 +4002,19 @@ impl<A: Allocator + Clone> Plain<A> {
             return None;
         }
         let mut bytes = effect_bytes!(total_len);
-        for (digest, rec) in self.pending_bloom.iter() {
+        for (digest, rec) in self.pending_sidecar.iter() {
             let live_seg = m.segments.iter().any(|seg| seg.local && seg.digest == *digest);
             let live_root = !live_seg
                 && match &live_roots {
                     Some(set) => set.contains_key(&digest.0),
-                    None => m.roots.iter().any(|root| root_bloom_digest(&root.key) == *digest),
+                    None => m.roots.iter().any(|root| root_filter_digest(&root.key) == *digest),
                 };
             if live_seg || live_root {
                 bytes.extend_from_slice(rec);
             }
         }
         let len = bytes.len().widen_to::<u64>();
-        Some((Effect::Append { file: self.bloom_file.share(), bytes, tag: self.tag(BLOOM_WRITE, 0) }, false, len))
+        Some((Effect::Append { file: self.sidecar_file.share(), bytes, tag: self.tag(SIDECAR_WRITE, 0) }, false, len))
     }
 
     /// Whether this process currently holds the exclusive `flip` lock (for DST lock-hold checks).
@@ -4066,18 +4039,18 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     fn stop(&mut self, why: StoreError) {
-        self.bloom_parked_keys = None;
-        self.bloom_parked_flip = None;
         self.planning_compact = None;
         self.broken = Some(why);
         self.phase = Phase::Broken;
     }
 
-    /// Starts the open: the head, its manifest, every segment it names mapped. No lock.
+    /// Opens the head and its manifest alongside the optional read-only Ribbon sidecar map.
     pub fn open(&mut self, effects: &mut Vec<Effect>) {
         assert!(matches!(self.phase, Phase::New), "a plain store is opened once");
         self.phase = Phase::ReadHead(Ctx::Open);
+        self.sidecar_loading = true;
         effects.push(Effect::ReadAll { file: self.head.share(), tag: self.tag(HEAD_READ, 0) });
+        effects.push(Effect::Map { file: self.sidecar_file.share(), extent: Extent::Whole, tag: self.tag(SIDECAR_MAP, 0) });
     }
 
     // ---- reads: no lock, no write to anything shared ----
@@ -4114,7 +4087,8 @@ impl<A: Allocator + Clone> Plain<A> {
         use super::verified::IndexProbe;
         let mapped = &self.maps[at];
         debug_assert_eq!(mapped.boot(), self.boot);
-        let row = match mapped.find(key) {
+        let accel = self.sidecar.accel(mapped.seg(), self.plant() == Plant::TrustsCorruptSidecar);
+        let row = match mapped.find(key, accel) {
             IndexProbe::Sorted(row) => row,
             IndexProbe::Learned(row) => {
                 if row.is_some() {
@@ -4125,9 +4099,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 row
             }
             IndexProbe::RibbonRejected => {
-                let mut counts = self.sealed_index_probes.get();
-                counts.ribbon_rejects += 1;
-                self.sealed_index_probes.set(counts);
+                self.note_ribbon_rejection();
                 None
             }
             IndexProbe::Perfect(row) => {
@@ -4151,7 +4123,7 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     /// Internal lookup across uncommitted batches and already-mapped segments only, for commit
-    /// paths that have already mapped every Bloom-matching segment for the keys being queried
+    /// paths that have already mapped every Sidecar-matching segment for the keys being queried
     /// ([`Plain::map_for_commit`], [`Plain::map_for_commit_roots`]).
     fn get_mapped_in(&self, spaces: &[Namespace], key: &Key) -> Option<Got<'_>> {
         for space in spaces {
@@ -4286,7 +4258,7 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         let ignores_ns = self.plant() == Plant::IgnoresNamespace;
         // Build per-namespace probe lists in exact `self.cfg.reads` order matching `find_in`.
-        let mut probe_segs: blaze_own::Vec<(usize, Option<BloomRef>), &A> = blaze_own::Vec::with_capacity_in(self.view.len(), &self.alloc);
+        let mut probe_segs: blaze_own::Vec<(usize, Option<SnapshotSidecar>), &A> = blaze_own::Vec::with_capacity_in(self.view.len(), &self.alloc);
         let mut space_ranges: blaze_own::Vec<(Namespace, usize, usize), &A> = blaze_own::Vec::with_capacity_in(self.cfg.reads.len().max(1), &self.alloc);
         if ignores_ns {
             for &row in self.view.iter() {
@@ -4295,7 +4267,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     continue;
                 }
                 if let Some(at) = self.mapped_row(row) {
-                    probe_segs.push((at, self.bloom_ref_for(seg)));
+                    probe_segs.push((at, self.sidecar_ref_for(seg)));
                 }
             }
             space_ranges.push((Namespace::LOCAL, 0, probe_segs.len()));
@@ -4308,15 +4280,15 @@ impl<A: Allocator + Clone> Plain<A> {
                         continue;
                     }
                     if let Some(at) = self.mapped_row(row) {
-                        probe_segs.push((at, self.bloom_ref_for(seg)));
+                        probe_segs.push((at, self.sidecar_ref_for(seg)));
                     }
                 }
                 space_ranges.push((space, start, probe_segs.len()));
             }
         }
         let has_held = self.holds_uncommitted();
-        let bloom_shared = self.bloom_shared_mapped();
-        let bloom_ref = bloom_shared.as_ref();
+        let sidecar_shared = self.sidecar_shared_mapped();
+        let sidecar_ref = sidecar_shared.as_ref();
         let maps = self.maps.as_slice();
         let probe_slice = probe_segs.as_slice();
         let ranges_slice = space_ranges.as_slice();
@@ -4329,13 +4301,13 @@ impl<A: Allocator + Clone> Plain<A> {
                 {
                     return Some(ReadProbeHit::Held(held.batch.namespace));
                 }
-                return probe_slice.iter().find_map(|(at, bloom)| {
-                    if bloom.as_ref().is_some_and(|b| !b.may_contain(bloom_ref, &key.0.0)) {
-                        return None;
-                    }
+                return probe_slice.iter().find_map(|(at, sidecar)| {
                     let mapped = maps.get(*at)?;
                     let run = mapped.run();
-                    let i = format::find(run, &key.0)?;
+                    let i = match sidecar {
+                        Some(sidecar) => sidecar.probe_segment(sidecar_ref, run, key).row(),
+                        None => format::find(run, &key.0),
+                    }?;
                     let slice = run.get(i.saturating_mul(ENTRY)..i.saturating_add(1).saturating_mul(ENTRY))?;
                     Some(ReadProbeHit::Mapped(*at, Entry::read(slice)))
                 });
@@ -4350,13 +4322,13 @@ impl<A: Allocator + Clone> Plain<A> {
                     return Some(ReadProbeHit::Held(space));
                 }
                 if let Some(slice) = probe_slice.get(start..end)
-                    && let Some(hit) = slice.iter().find_map(|(at, bloom)| {
-                        if bloom.as_ref().is_some_and(|b| !b.may_contain(bloom_ref, &key.0.0)) {
-                            return None;
-                        }
+                    && let Some(hit) = slice.iter().find_map(|(at, sidecar)| {
                         let mapped = maps.get(*at)?;
                         let run = mapped.run();
-                        let i = format::find(run, &key.0)?;
+                        let i = match sidecar {
+                            Some(sidecar) => sidecar.probe_segment(sidecar_ref, run, key).row(),
+                            None => format::find(run, &key.0),
+                        }?;
                         let entry_bytes = run.get(i.saturating_mul(ENTRY)..i.saturating_add(1).saturating_mul(ENTRY))?;
                         Some(ReadProbeHit::Mapped(*at, Entry::read(entry_bytes)))
                     })
@@ -4795,7 +4767,7 @@ impl<A: Allocator + Clone> Plain<A> {
     pub fn root_through_union(&mut self, name: &str, union: IndexedRootUnion<'_>, life_ns: u64) -> Result<Key, StoreError> {
         let mut merged_indexes = blaze_own::Vec::with_capacity_in(union.indexes.len().saturating_add(union.added.len()), &self.alloc);
         merged_indexes.extend_from_slice(union.indexes);
-        let mut merged_added = blaze_own::Vec::with_capacity_in(union.added.len(), BLOOM_ALLOC);
+        let mut merged_added = blaze_own::Vec::with_capacity_in(union.added.len(), SIDECAR_ALLOC);
         merged_added.extend_from_slice(union.added);
         let mut expected_base = union.expected_base;
         let mut prev_pos: Option<usize> = None;
@@ -4811,7 +4783,7 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         merged_added.sort_unstable();
         merged_added.dedup();
-        let bytes = sorted_keys(&merged_indexes, BLOOM_ALLOC);
+        let bytes = sorted_keys(&merged_indexes, SIDECAR_ALLOC);
         drop(merged_indexes);
         let count = (bytes.len() / 32).widen_to::<u64>();
         let most = ROOT_INDEXES_MOST.widen_to::<u64>();
@@ -5201,7 +5173,7 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     /// Parallel twin of [`Plain::commit`]: runs `TwoValues` verification, BLAKE3 segment sealing,
-    /// and Bloom construction through `par`.
+    /// and Sidecar construction through `par`.
     pub fn commit_with_par<P: Par>(&mut self, batches: &[&Batch], now_ns: u64, par: &P, effects: &mut EffectList) -> Result<(), StoreError> {
         self.commit_records_par(batches, &[], now_ns, par, effects)
     }
@@ -5216,15 +5188,15 @@ impl<A: Allocator + Clone> Plain<A> {
 
     /// Whether a commit on this store must eagerly map every segment in the manifest before
     /// committing (only for the planted [`Plant::CommitMapsAll`] control; normal commits map
-    /// only the Bloom-matching segments needed for committing keys and pending roots via
+    /// only the Sidecar-matching segments needed for committing keys and pending roots via
     /// [`Plain::map_for_commit`] / [`Plain::map_for_commit_roots`]).
     pub fn needs_whole_for_commit(&self) -> bool {
         self.plant() == Plant::CommitMapsAll
     }
 
-    /// Maps and verifies ONLY the unmapped/parked local segments whose Bloom filter matches at
+    /// Maps and verifies ONLY the unmapped/parked local segments whose Ribbon filter matches at
     /// least one key in the sorted, deduplicated `keys` slice (plus any local segment lacking a
-    /// valid Bloom filter). Returns `Ok(true)` when `Effect::Map` effects were pushed onto
+    /// valid Ribbon filter). Returns `Ok(true)` when `Effect::Map` effects were pushed onto
     /// `effects` (caller drives them to completion), `Ok(false)` when all matching segments are
     /// already mapped and verified.
     fn map_matching_keys_par<P: Par, E: Allocator>(
@@ -5238,24 +5210,8 @@ impl<A: Allocator + Clone> Plain<A> {
         if keys.is_empty() {
             return Ok(false);
         }
-        if self.bloom_deferred {
-            let has_unmapped = self.manifest.segments.iter().any(|s| {
-                s.local
-                    && s.count > 0
-                    && !self.by_id.contains_key(&s.id)
-                    && !self.dropped.contains(&s.id)
-            });
-            if has_unmapped {
-                let mut parked: blaze_own::Vec<(Namespace, [u8; 32]), A> = self.own_vec_cap(keys.len());
-                parked.extend_from_slice(keys);
-                self.bloom_parked_keys = Some(parked);
-                self.request_deferred_bloom(effects);
-                self.phase = Phase::LoadingBloom;
-                return Ok(true);
-            }
-        }
         let all_ns = self.plant() == Plant::IgnoresNamespace;
-        let trust_corrupt = self.plant() == Plant::TrustsCorruptBloom;
+        let trust_corrupt = self.plant() == Plant::TrustsCorruptSidecar;
         let late = now_ns.saturating_sub(self.opened_ns) > GRACE_NS;
         let mut to_check_parked: blaze_own::Vec<u64, A> = self.own_vec();
         let mut to_map_rows: blaze_own::Vec<(usize, u64, bool), A> = self.own_vec();
@@ -5278,7 +5234,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 continue;
             }
             let may_hit = self
-                .bloom
+                .sidecar
                 .may_contain_any_digest(&seg.digest, slice.iter().map(|(_, k)| k), trust_corrupt)
                 .unwrap_or(true);
             if !may_hit {
@@ -5333,9 +5289,9 @@ impl<A: Allocator + Clone> Plain<A> {
         Ok(())
     }
 
-    /// Maps and verifies ONLY the unmapped/parked local segments whose Bloom filter matches at
+    /// Maps and verifies ONLY the unmapped/parked local segments whose Ribbon filter matches at
     /// least one key being committed in `self.held`, `batches`, or `records` (plus any local
-    /// segment lacking a valid Bloom filter), leaving non-matching prior-boot segments unmapped
+    /// segment lacking a valid Ribbon filter), leaving non-matching prior-boot segments unmapped
     /// and unhashed during foreground commits while keeping `TwoValues` detection 100% sound.
     ///
     /// Returns `Ok(true)` when map effects were pushed onto `effects` (caller drives them to
@@ -5398,7 +5354,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// `map_for_commit_roots` to avoid scanning untouched segments on incremental edits.
     const PRIOR_DIFF_MAX_INDEXES: usize = 64;
 
-    /// Targeted Bloom-filtered segment mapping for pending `Liveness::Reached` root edits so
+    /// Targeted Sidecar-filtered segment mapping for pending `Liveness::Reached` root edits so
     /// normal incremental edits NEVER run `map_all()` over unrelated segments in the store:
     /// - Round 1: edited root keys, unexpired prior roots of the same name, and index hints.
     /// - Round 2: changed index keys not already followed by prior roots, plus replaced prior
@@ -5406,7 +5362,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// - Round 3: changed leaf keys not already live in replaced prior indexes / prior roots.
     /// - Final check: if no candidate key hits a committed segment outside `prior_roots` (the
     ///   common edit case), returns [`CommitRootMap::Ready`]; only if committed keys still need
-    ///   probing against unbloomed `other_roots` does it return [`CommitRootMap::NeedAll`].
+    ///   probing against unfiltered `other_roots` does it return [`CommitRootMap::NeedAll`].
     pub fn map_for_commit_roots<E: Allocator>(
         &mut self,
         now_ns: u64,
@@ -5423,8 +5379,36 @@ impl<A: Allocator + Clone> Plain<A> {
         effects: &mut EffectBuf<E>,
     ) -> Result<CommitRootMap, StoreError> {
         self.check_ready_for_map()?;
-        if self.eager || self.cfg.liveness != Liveness::Reached {
+        if self.eager {
             return Ok(CommitRootMap::Ready);
+        }
+        if self.cfg.liveness == Liveness::Everything {
+            // These maps serve only the optional root accelerator. Once the open's
+            // grace period ends, a concurrent compactor may have unlinked the old names.
+            if now_ns.saturating_sub(self.opened_ns) > GRACE_NS {
+                return Ok(CommitRootMap::Ready);
+            }
+            let mut keys = self.own_vec();
+            for edit in &self.roots_pending {
+                let RootEdit::Set { key, renew_only: false, .. } = edit else { continue };
+                let Some(got) = self.get_mapped_in(&[Namespace::LOCAL], key) else { continue };
+                if reach_of(got.tag) == TagReach::Indexes
+                    && got.bytes.len() >= Self::ROOT_SIDECAR_MIN_INDEXES * 32
+                    && !self.sidecar.has_digest(&root_filter_digest(&key.0))
+                {
+                    for chunk in got.bytes.chunks_exact(32) {
+                        if let Some(&raw) = chunk.first_chunk::<32>()
+                            && self.get_mapped_in(&[Namespace::LOCAL], &Key(ContentId(raw))).is_none()
+                        {
+                            keys.push((Namespace::LOCAL, raw));
+                        }
+                    }
+                }
+            }
+            keys.sort_unstable();
+            keys.dedup();
+            return self.map_matching_keys_par(keys.as_slice(), now_ns, par, effects)
+                .map(|mapped| if mapped { CommitRootMap::Mapped } else { CommitRootMap::Ready });
         }
         self.root_map_now_ns = Some(self.root_map_now_ns.map_or(now_ns, |prev| prev.min(now_ns)));
         let has_non_renew_set = self
@@ -5440,17 +5424,12 @@ impl<A: Allocator + Clone> Plain<A> {
             .iter()
             .any(|s| s.local && s.count > 0 && !self.by_id.contains_key(&s.id) && !self.dropped.contains(&s.id));
         if !has_unmapped_local {
-            if self.bloom_deferred {
-                self.request_deferred_bloom(effects);
-                self.phase = Phase::LoadingBloom;
-                return Ok(CommitRootMap::Mapped);
-            }
             return Ok(CommitRootMap::Ready);
         }
 
         let skip_first = self.plant() == Plant::ReachSkipsRoot;
         let follow_indexes = self.plant() != Plant::IndexNotFollowed;
-        let trust_corrupt = self.plant() == Plant::TrustsCorruptBloom;
+        let trust_corrupt = self.plant() == Plant::TrustsCorruptSidecar;
 
         let mut sets: blaze_own::Vec<Key, A> = self.own_vec();
         let mut prior_roots: blaze_own::Vec<usize, A> = self.own_vec();
@@ -5514,12 +5493,16 @@ impl<A: Allocator + Clone> Plain<A> {
             for root in &sets {
                 let Some(got) = self.get_mapped_in(&[Namespace::LOCAL], root) else { continue };
                 if reach_of(got.tag) == TagReach::Indexes && follow_indexes {
+                    let needs_filter = got.bytes.len() >= Self::ROOT_SIDECAR_MIN_INDEXES * 32
+                        && !self.sidecar.has_digest(&root_filter_digest(&root.0));
                     for chunk in got.bytes.chunks_exact(32) {
                         if let Some(&raw) = chunk.first_chunk::<32>() {
                             sets_indexes.insert(raw, ());
                             if !prior_followed.contains_key(&raw) {
                                 r2.push((Namespace::LOCAL, raw));
                                 changed_indexes.push(raw);
+                            } else if needs_filter && self.get_mapped_in(&[Namespace::LOCAL], &Key(ContentId(raw))).is_none() {
+                                r2.push((Namespace::LOCAL, raw));
                             }
                         }
                     }
@@ -5683,8 +5666,8 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         for &idx in &other_roots {
             let Some(root) = self.manifest.roots.get(idx) else { continue };
-            let bloom_id = root_bloom_digest(&root.key);
-            if self.bloom.may_contain_any_digest(&bloom_id, still_pending.iter(), trust_corrupt) != Some(false) {
+            let sidecar_id = root_filter_digest(&root.key);
+            if self.sidecar.may_contain_any_digest(&sidecar_id, still_pending.iter(), trust_corrupt) != Some(false) {
                 return Ok(CommitRootMap::NeedAll);
             }
         }
@@ -5696,10 +5679,22 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     /// Parallel twin of [`Plain::commit_records`]: runs `TwoValues` verification across prior
-    /// segments, BLAKE3 segment sealing ([`format::seal_entries_par`]), and segment/root Bloom
-    /// construction ([`BloomBuilder::build_par_from`]) through `par`.
+    /// segments, BLAKE3 segment sealing ([`format::seal_entries_par`]), and segment/root Sidecar
+    /// construction ([`SidecarBuilder::build_par_from`]) through `par`.
     pub fn commit_records_par<P: Par>(
         &mut self,
+        batches: &[&Batch],
+        records: &[LentRecord<'_>],
+        now_ns: u64,
+        par: &P,
+        effects: &mut EffectList,
+    ) -> Result<(), StoreError> {
+        self.commit_scoped_par(CommitScope::All, batches, records, now_ns, par, effects)
+    }
+
+    pub(super) fn commit_scoped_par<P: Par>(
+        &mut self,
+        scope: CommitScope,
         batches: &[&Batch],
         records: &[LentRecord<'_>],
         now_ns: u64,
@@ -5711,14 +5706,14 @@ impl<A: Allocator + Clone> Plain<A> {
             return Err(StoreError::Busy { phase: self.what() });
         }
         // `Liveness::Reached` root-set commits walk existing roots (`reused`) and need a whole
-        // store; plain record/phase/pointer commits only require Bloom-matching segments to be
+        // store; plain record/phase/pointer commits only require Sidecar-matching segments to be
         // mapped and verified (`Plain::map_for_commit` or `Plain::map_all`).
         assert!(
-            self.eager || !self.needs_whole_for_commit(),
+            scope == CommitScope::PayloadsOnly || self.eager || !self.needs_whole_for_commit(),
             "Plain::commit with Liveness::Reached root-set edits needs a whole store: Plain::map_all first"
         );
         if !self.eager && (self.holds_uncommitted() || batches.iter().any(|it| !it.is_empty()) || !records.is_empty()) {
-            let trust_corrupt = self.plant() == Plant::TrustsCorruptBloom;
+            let trust_corrupt = self.plant() == Plant::TrustsCorruptSidecar;
             let all_ns = self.plant() == Plant::IgnoresNamespace;
             for seg in &self.manifest.segments {
                 if !seg.local
@@ -5750,7 +5745,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     continue;
                 }
                 assert_eq!(
-                    self.bloom.may_contain_any_digest(&seg.digest, peekable, trust_corrupt),
+                    self.sidecar.may_contain_any_digest(&seg.digest, peekable, trust_corrupt),
                     Some(false),
                     "Plain::commit_records: unmapped segment {:016x} may contain a committing key: call Plain::map_for_commit or Plain::map_all first",
                     seg.id,
@@ -5765,7 +5760,8 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         // Fast path: nothing to lay out, no pending roots/stamps/folded slice — skip batch
         // replacement and layout allocations completely.
-        if batches.iter().all(|it| it.is_empty()) && records.is_empty() && !self.needs_commit() {
+        let has_metadata = scope == CommitScope::All && self.needs_commit();
+        if batches.iter().all(|it| it.is_empty()) && records.is_empty() && !self.holds_uncommitted() && !has_metadata {
             self.committed = Some(Ok(self.empty_committed()));
             return Ok(());
         }
@@ -5860,63 +5856,69 @@ impl<A: Allocator + Clone> Plain<A> {
         self.carry_probe_segs.clear();
         self.union_rounds = 0;
         self.materialize_rounds = 0;
-        self.reused_now_ns = self.root_map_now_ns.take().map_or(now_ns, |t| t.min(now_ns));
-        // The roots this commit's records were put with: one set after it started is the next's.
-        let empty_roots = self.alloc_vec();
-        let mut roots = core::mem::replace(&mut self.roots_pending, empty_roots);
-        let empty_relied = self.alloc_vec();
-        let relied = core::mem::replace(&mut self.roots_relied, empty_relied);
-        for edit in relied {
-            if let RootEdit::EnsureFresh { ref name, .. } = edit
-                && !roots.iter().any(|it| matches!(it, RootEdit::Set { name: n, .. } | RootEdit::Unset(n) if n == name))
-            {
-                roots.push(edit);
+        let mut roots = self.alloc_vec();
+        self.touches.clear();
+        if scope == CommitScope::All {
+            if self.released && self.leased {
+                self.release_lease();
             }
-        }
-        // The segments of records this commit's roots name but did not write, dead in this
-        // view: computed here, before the lock; the flip marks them touched.
-        let new_root_blooms = match self.cfg.liveness {
-            Liveness::Everything => {
-                self.touches = self.alloc_vec();
-                blaze_own::Vec::new_in(BLOOM_ALLOC)
+            self.reused_now_ns = self.root_map_now_ns.take().map_or(now_ns, |t| t.min(now_ns));
+            // The roots this commit's records were put with: one set after it started is the next's.
+            core::mem::swap(&mut self.roots_pending, &mut roots);
+            let empty_relied = self.alloc_vec();
+            let relied = core::mem::replace(&mut self.roots_relied, empty_relied);
+            for edit in relied {
+                if let RootEdit::EnsureFresh { ref name, .. } = edit
+                    && !roots.iter().any(|it| matches!(it, RootEdit::Set { name: n, .. } | RootEdit::Unset(n) if n == name))
+                {
+                    roots.push(edit);
+                }
             }
-            Liveness::Reached => match self.reused_par(&roots, now_ns, par) {
-                Ok((touches, blooms)) => {
-                    self.touches = touches;
-                    blooms
+            // Find segments these roots reuse before taking the lock. The flip marks them touched.
+            if self.cfg.liveness == Liveness::Reached {
+                match self.reused_par(&roots, now_ns, par) {
+                    Ok((touches, sidecars)) => {
+                        self.touches = touches;
+                        for (digest, rec) in sidecars {
+                            self.record_pending_sidecar(digest, rec);
+                        }
+                    }
+                    Err(why) => {
+                        self.restore_root_edits(roots);
+                        self.sealed_back();
+                        return Err(why);
+                    }
                 }
-                Err(why) => {
-                    self.restore_root_edits(roots);
-                    self.sealed_back();
-                    return Err(why);
-                }
-            },
-        };
-        self.replaced_index_hints.clear();
-        for (digest, rec) in new_root_blooms {
-            self.record_pending_bloom(digest, rec);
+            }
+            self.replaced_index_hints.clear();
+            self.stage_commit_root_sidecars(&roots, batches, records, par);
         }
-        if self.cfg.liveness == Liveness::Reached && !nexts.is_empty() && !self.released {
+        if self.cfg.liveness == Liveness::Reached
+            && !nexts.is_empty()
+            && (scope == CommitScope::PayloadsOnly || !self.released)
+        {
             // Records no root names yet: this process's lease keeps them, and every segment
             // newer than the generation it opened on, until its answer roots them.
             roots.push(RootEdit::Lease { since: self.opened_generation + 1, opened_ns: self.opened_ns });
         }
         let mut rest = nexts.into_iter();
         match rest.next() {
-            None if roots.is_empty() && !self.pending_stamps() && self.folding.is_none() && self.clearable.is_empty() => {
+            None if roots.is_empty()
+                && (scope == CommitScope::PayloadsOnly || (!self.pending_stamps() && self.folding.is_none() && self.clearable.is_empty())) =>
+            {
                 self.committed = Some(Ok(self.empty_committed()));
                 self.sealed.clear();
             }
             None => {
                 let segs = self.alloc_vec();
-                self.start_flip(Change::Commit { segs, started_ns: now_ns, roots }, effects);
+                self.start_flip(Change::Commit { scope, segs, started_ns: now_ns, roots }, effects);
             }
             Some(first) => {
                 let mut left = self.alloc_vec();
                 left.reserve(rest.len());
                 left.extend(rest);
                 let done = self.alloc_vec();
-                self.write_segment_par(first, Why::Commit { started_ns: now_ns, roots, rest: left, done }, batches, records, par, effects);
+                self.write_segment_par(first, Why::Commit { scope, started_ns: now_ns, roots, rest: left, done }, batches, records, par, effects);
             }
         }
         Ok(())
@@ -5934,11 +5936,6 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             Phase::Flipping(flip) => {
                 if let Change::Commit { started_ns, .. } = &mut flip.change {
-                    *started_ns = (*started_ns).max(now_ns);
-                }
-            }
-            Phase::LoadingBloom => {
-                if let Some(Change::Commit { started_ns, .. }) = self.bloom_parked_flip.as_mut() {
                     *started_ns = (*started_ns).max(now_ns);
                 }
             }
@@ -5966,17 +5963,17 @@ impl<A: Allocator + Clone> Plain<A> {
             return statuses;
         }
         let ignores_ns = self.plant() == Plant::IgnoresNamespace;
-        let mut probe_segs: blaze_own::Vec<(usize, Option<BloomRef>), &A> = blaze_own::Vec::with_capacity_in(self.view.len(), &self.alloc);
+        let mut probe_segs: blaze_own::Vec<(usize, Option<SnapshotSidecar>), &A> = blaze_own::Vec::with_capacity_in(self.view.len(), &self.alloc);
         for &row in self.view.iter() {
             let Some(seg) = self.manifest.segments.get(row) else { continue };
             if seg.count == 0 || (!ignores_ns && seg.namespace != namespace) {
                 continue;
             }
             if let Some(at) = self.mapped_row(row) {
-                probe_segs.push((at, self.bloom_ref_for(seg)));
+                probe_segs.push((at, self.sidecar_ref_for(seg)));
             }
         }
-        let mut newest_segs: blaze_own::Vec<(usize, Option<BloomRef>), &A> = blaze_own::Vec::new_in(&self.alloc);
+        let mut newest_segs: blaze_own::Vec<(usize, Option<SnapshotSidecar>), &A> = blaze_own::Vec::new_in(&self.alloc);
         if has_pointers {
             for row in self.newest_rows(namespace) {
                 let Some(seg) = self.manifest.segments.get(row) else { continue };
@@ -5984,24 +5981,24 @@ impl<A: Allocator + Clone> Plain<A> {
                     continue;
                 }
                 if let Some(at) = self.mapped_row(row) {
-                    newest_segs.push((at, self.bloom_ref_for(seg)));
+                    newest_segs.push((at, self.sidecar_ref_for(seg)));
                 }
             }
         }
-        let bloom_shared = self.bloom_shared_mapped();
-        let bloom_ref = bloom_shared.as_ref();
+        let sidecar_shared = self.sidecar_shared_mapped();
+        let sidecar_ref = sidecar_shared.as_ref();
         let maps = self.maps.as_slice();
         let probe_slice = probe_segs.as_slice();
         let newest_slice = newest_segs.as_slice();
         let check_one = |entry: Entry| -> CommittedCheck {
             if ReservedTag::Pointer.is(entry.tag) {
-                let hit = newest_slice.iter().find_map(|(at, bloom)| {
-                    if bloom.as_ref().is_some_and(|b| !b.may_contain(bloom_ref, &entry.key.0)) {
-                        return None;
-                    }
+                let hit = newest_slice.iter().find_map(|(at, sidecar)| {
                     let mapped = maps.get(*at)?;
                     let run = mapped.run();
-                    let i = format::find(run, &entry.key)?;
+                    let i = match sidecar {
+                        Some(sidecar) => sidecar.probe_segment(sidecar_ref, run, &Key(entry.key)).row(),
+                        None => format::find(run, &entry.key),
+                    }?;
                     let slice = run.get(i.saturating_mul(ENTRY)..i.saturating_add(1).saturating_mul(ENTRY))?;
                     Some((*at, Entry::read(slice)))
                 });
@@ -6012,13 +6009,13 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
                 CommittedCheck::Keep
             } else {
-                let hit = probe_slice.iter().find_map(|(at, bloom)| {
-                    if bloom.as_ref().is_some_and(|b| !b.may_contain(bloom_ref, &entry.key.0)) {
-                        return None;
-                    }
+                let hit = probe_slice.iter().find_map(|(at, sidecar)| {
                     let mapped = maps.get(*at)?;
                     let run = mapped.run();
-                    let i = format::find(run, &entry.key)?;
+                    let i = match sidecar {
+                        Some(sidecar) => sidecar.probe_segment(sidecar_ref, run, &Key(entry.key)).row(),
+                        None => format::find(run, &entry.key),
+                    }?;
                     let slice = run.get(i.saturating_mul(ENTRY)..i.saturating_add(1).saturating_mul(ENTRY))?;
                     Some((*at, Entry::read(slice)))
                 });
@@ -6046,7 +6043,7 @@ impl<A: Allocator + Clone> Plain<A> {
 
     /// Zero-copy twin of [`Plain::lay_out_par`]: sorts, deduplicates, checks `TwoValues`
     /// (in parallel when `>= 32` unique keys), computes segment digests via
-    /// [`format::seal_entries_par`] and Bloom filters via [`BloomBuilder::build_par_from`]
+    /// [`format::seal_entries_par`] and Ribbon filters via [`SidecarBuilder::build_par_from`]
     /// directly from sorted entries, keeping only `(RecordFrom, pad_len)` + `blaze_own::Vec<Entry>`
     /// with zero payload copy.
     fn lay_out_plan_par<'b, P: Par>(
@@ -6097,7 +6094,11 @@ impl<A: Allocator + Clone> Plain<A> {
                 let index = r_idx.saturate::<u32>();
                 all.push((rec.entry(), RecordFrom::Lent { index }, default));
             }
-            all.sort_unstable_by(|a, b| a.0.key.cmp(&b.0.key).then(a.2.cmp(&b.2)));
+            let refresh = |src| match src {
+                RecordFrom::Lent { index } => records[index as usize].refresh,
+                _ => false,
+            };
+            all.sort_unstable_by(|a, b| a.0.key.cmp(&b.0.key).then(refresh(b.1).cmp(&refresh(a.1))).then(a.2.cmp(&b.2)));
             let mut unique = blaze_own::Vec::with_capacity_in(all.len(), &self.alloc);
             let mut has_pointers = false;
             let mut first_this_proc_err: Option<StoreError> = None;
@@ -6144,13 +6145,13 @@ impl<A: Allocator + Clone> Plain<A> {
                         let payload = resolve_record(src, &self.sealed, batches, records);
                         return Err(StoreError::TwoValues(two_values(&Key(entry.key), Holder::Committed, kept_entry.tag, kept_payload, entry.tag, payload)));
                     }
-                    CommittedCheck::SkipSame(mapped) => {
+                    CommittedCheck::SkipSame(mapped) if !refresh(src) => {
                         if track_skipped && namespace == Namespace::LOCAL {
                             skipped.push((mapped, entry.key, entry.tag));
                         }
                         continue;
                     }
-                    CommittedCheck::Keep => {}
+                    CommittedCheck::SkipSame(_) | CommittedCheck::Keep => {}
                 }
                 let single_end = header_u64.saturating_add(u64::from(entry.len));
                 if single_end > OFFSET_MOST {
@@ -6201,15 +6202,14 @@ impl<A: Allocator + Clone> Plain<A> {
                     &self.alloc,
                 );
                 let entries_slice = entries.as_slice();
-                let bloom = BloomBuilder::build_par_from(
+                let sidecar = SidecarBuilder::build_par_from(
                     entries_slice.len(),
-                    |idx| entries_slice.get(idx).map_or([0u8; 32], |e| e.key.0),
-                    SEGMENT_BLOOM_BITS_PER_KEY,
+                    |idx| entries_slice[idx].key.0,
+                    Width::Eight,
                     &sealed.described.digest,
                     par,
-                    &self.alloc,
                 );
-                out.push(PlannedSegment { sealed, bloom, kept, entries });
+                out.push(PlannedSegment { sealed, sidecar, kept, entries });
                 Ok(())
             };
             let mut entries = self.own_vec_cap(kept_unique.len());
@@ -6376,15 +6376,15 @@ impl<A: Allocator + Clone> Plain<A> {
             let mut all = Vec::with_capacity_in(est, &self.alloc);
             for batch in own.into_iter().chain(batches.iter().copied().filter(|it| it.namespace == namespace)) {
                 let temperature = batch.temperature.unwrap_or(default);
-                all.extend(batch.entries.iter().map(|it| (*it, batch.payload(it), temperature)));
+                all.extend(batch.entries.iter().map(|it| (*it, batch.payload(it), temperature, false)));
             }
-            all.extend(records.iter().filter(|it| it.namespace == namespace).map(|it| (it.entry(), it.bytes, default)));
-            all.sort_unstable_by(|a, b| a.0.key.cmp(&b.0.key).then(a.2.cmp(&b.2)));
+            all.extend(records.iter().filter(|it| it.namespace == namespace).map(|it| (it.entry(), it.bytes, default, it.refresh)));
+            all.sort_unstable_by(|a, b| a.0.key.cmp(&b.0.key).then(b.3.cmp(&a.3)).then(a.2.cmp(&b.2)));
             let mut unique = blaze_own::Vec::with_capacity_in(all.len(), &self.alloc);
             let mut has_pointers = false;
             let mut first_this_proc_err: Option<StoreError> = None;
             let mut last: Option<(Entry, &[u8])> = None;
-            for (entry, payload, temperature) in all {
+            for (entry, payload, temperature, refresh) in all {
                 if let Some((kept, kept_payload)) = last
                     && kept.key == entry.key
                 {
@@ -6399,7 +6399,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 if ReservedTag::Pointer.is(entry.tag) {
                     has_pointers = true;
                 }
-                unique.push((entry, payload, temperature));
+                unique.push((entry, payload, temperature, refresh));
             }
             let unique_slice = unique.as_slice();
             let statuses = self.check_committed_par(
@@ -6409,7 +6409,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 |idx| {
                     unique_slice
                         .get(idx)
-                        .map_or(Entry { key: ContentId([0; 32]), tag: Tag(0), at: 0, len: 0, crc: 0 }, |&(e, _, _)| e)
+                        .map_or(Entry { key: ContentId([0; 32]), tag: Tag(0), at: 0, len: 0, crc: 0 }, |&(e, _, _, _)| e)
                 },
                 par,
             );
@@ -6421,19 +6421,19 @@ impl<A: Allocator + Clone> Plain<A> {
             let entry_u64 = ENTRY.widen_to::<u64>();
             let footer_u64 = FOOTER.widen_to::<u64>();
             let mut kept_unique = blaze_own::Vec::with_capacity_in(unique_slice.len(), &self.alloc);
-            for (&(entry, payload, temperature), &status) in unique_slice.iter().zip(statuses.iter()) {
+            for (&(entry, payload, temperature, refresh), &status) in unique_slice.iter().zip(statuses.iter()) {
                 match status {
                     CommittedCheck::Conflict(mapped, kept) => {
                         let kept_payload = self.maps.get(mapped).map_or(&[][..], |m| m.payload(&kept));
                         return Err(StoreError::TwoValues(two_values(&Key(entry.key), Holder::Committed, kept.tag, kept_payload, entry.tag, payload)));
                     }
-                    CommittedCheck::SkipSame(mapped) => {
+                    CommittedCheck::SkipSame(mapped) if !refresh => {
                         if track_skipped && namespace == Namespace::LOCAL {
                             skipped.push((mapped, entry.key, entry.tag));
                         }
                         continue;
                     }
-                    CommittedCheck::Keep => {}
+                    CommittedCheck::SkipSame(_) | CommittedCheck::Keep => {}
                 }
                 let single_end = header_u64.saturating_add(u64::from(entry.len));
                 if single_end > OFFSET_MOST {
@@ -6555,12 +6555,12 @@ impl<A: Allocator + Clone> Plain<A> {
         match self.phase {
             Phase::New => "not opened",
             Phase::ReadHead(_) | Phase::MakeHead | Phase::ReadManifest { .. } | Phase::CheckLog { .. } | Phase::Orphans { .. } => "opening",
+            Phase::LoadingSidecar => "mapping the Ribbon sidecar",
             Phase::Mapping { .. } | Phase::CheckMaps { .. } | Phase::Removing { .. } => "mapping a new generation",
-            Phase::LoadingBloom => "mapping the bloom sidecar",
             Phase::Ready => "ready",
             Phase::Listing => "compacting",
             Phase::Writing(..) | Phase::Renaming(..) | Phase::Unwriting { .. } | Phase::SyncingSegment(..) => "writing a segment",
-            Phase::Flipping(ref flip) if flip.bloom_staging => "staging bloom sidecar",
+            Phase::Flipping(ref flip) if flip.sidecar_staging => "staging Ribbon sidecar",
             Phase::Flipping(_) => "flipping its head",
             Phase::Sealing { .. } => "sealing the exit tail",
             Phase::Broken => "broken",
@@ -6591,7 +6591,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 self.start_write_par(sealed, pieces, WriteBody::Run(run), why, batches, records, par, effects);
             }
             NextCommit::Planned(planned) => {
-                let PlannedSegment { sealed, bloom, kept, entries } = planned;
+                let PlannedSegment { sealed, sidecar, kept, entries } = planned;
                 self.put_path.digested_bytes += sealed.len.saturating_sub(32);
                 let index_at = sealed.described.index_at;
                 // fits: a piece of the index written from memory.
@@ -6614,7 +6614,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     index_flying: false,
                 };
                 let pieces = self.alloc_vec();
-                self.start_write_par(sealed, pieces, WriteBody::Stream { bloom, commit }, why, batches, records, par, effects);
+                self.start_write_par(sealed, pieces, WriteBody::Stream { sidecar, commit }, why, batches, records, par, effects);
             }
             NextCommit::Materialize { seg, file, map } => {
                 self.start_materialize(seg, file, map, why, effects);
@@ -6845,7 +6845,7 @@ impl<A: Allocator + Clone> Plain<A> {
             flying: 0,
             index_asked: 0,
             index_flying: false,
-            bloom: Some(BloomBuilder::new(count)),
+            sidecar: Some(SidecarBuilder::new(count)),
             sealed: None,
         };
         // Its row until the stream seals it: no digest yet, so no id.
@@ -6868,14 +6868,14 @@ impl<A: Allocator + Clone> Plain<A> {
     /// based on stale `self.by_id` (which could already be retired and unlinked on disk).
     fn named_copy(&mut self, writing: Writing<A>, why: Why<A>, effects: &mut Vec<Effect>) {
         let Writing { seg: unnamed, file: temp, stream, .. } = writing;
-        let (described, bloom) = stream
-            .and_then(|it| it.sealed.map(|described| (described, it.bloom)))
+        let (described, sidecar) = stream
+            .and_then(|it| it.sealed.map(|described| (described, it.sidecar)))
             .expect("a copy's writes all completed only once its footer, which seals it, did");
         let mut seg = Segment::of(&described, unnamed.file_len());
         seg.temperature = unnamed.temperature;
         seg.boot = self.cfg.boot;
-        if let Some(builder) = bloom {
-            self.record_pending_bloom(seg.digest, builder.finish(&seg.digest));
+        if let Some(builder) = sidecar {
+            self.record_pending_sidecar(seg.digest, builder.finish(&seg.digest));
         }
         let file = self.segment_file(seg.id);
         let back = matches!(&why, Why::Compact { candidates, .. } if candidates.contains(&seg.id));
@@ -6979,11 +6979,11 @@ impl<A: Allocator + Clone> Plain<A> {
             self.phase = Phase::Ready;
             return;
         }
-        let (bloom_record, run, commit) = match body {
-            WriteBody::Run(run) => (bloom_from_run_par(&run, &sealed.described.digest, par, &self.alloc), Some(run), None),
-            WriteBody::Stream { bloom, commit } => (bloom, None, Some(commit)),
+        let (sidecar_record, run, commit) = match body {
+            WriteBody::Run(run) => (sidecar_from_run_par(&run, &sealed.described.digest, par), Some(run), None),
+            WriteBody::Stream { sidecar, commit } => (sidecar, None, Some(commit)),
         };
-        self.record_pending_bloom(sealed.described.digest, bloom_record);
+        self.record_pending_sidecar(sealed.described.digest, sidecar_record);
         if self.by_id.contains_key(&seg.id) {
             // These bytes were mapped when this process opened: skip writing upfront, tagged
             // `written == false` via `Synced::already_named`. Under the exclusive flip lock,
@@ -7312,7 +7312,7 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             superseded_tool_bases.sort_unstable();
         }
-        let mut order: blaze_own::Vec<(usize, u8, u64), Kept> = blaze_own::Vec::new_in(BLOOM_ALLOC);
+        let mut order: blaze_own::Vec<(usize, u8, u64), Kept> = blaze_own::Vec::new_in(SIDECAR_ALLOC);
         let mut has_foreign_roots = false;
         let check_foreign = self.plant() != Plant::GcIgnoresForeignRoot;
         let poison_dangling = self.plant() == Plant::PoisonOnDanglingRoot;
@@ -7396,7 +7396,7 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         let (fates, fifo_moves, fifo_ghosts) = self.fate_order(&mut order);
         let entry_overhead = ENTRY.widen_to::<u64>();
-        let mut owner: Map<[u8; 32], u32, BuildKeyHasher, Kept> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: BLOOM_ALLOC, capacity: None });
+        let mut owner: Map<[u8; 32], u32, BuildKeyHasher, Kept> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: SIDECAR_ALLOC, capacity: None });
         let mut followed: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
         let mut total_live = 0u64;
         let mut uncounted = 0usize;
@@ -7538,7 +7538,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
             }
         }
-        let owner = blaze_own::Arc::new_in(owner, BLOOM_ALLOC);
+        let owner = blaze_own::Arc::new_in(owner, SIDECAR_ALLOC);
         Ok(ReachCache {
             epoch: self.reach_epoch,
             roots_hash,
@@ -7639,8 +7639,8 @@ impl<A: Allocator + Clone> Plain<A> {
         let name = |idx: usize| roots.get(idx).map_or("", |root| root.name.as_str());
         groups.sort_unstable_by_key(|group| (core::cmp::Reverse(group.tier), group.head));
         let mut victims = blaze_own::Vec::with_capacity_in(groups.len(), &self.alloc);
-        let mut fifo_moves = blaze_own::Vec::new_in(BLOOM_ALLOC);
-        let mut ghosts = blaze_own::Vec::new_in(BLOOM_ALLOC);
+        let mut fifo_moves = blaze_own::Vec::new_in(SIDECAR_ALLOC);
+        let mut ghosts = blaze_own::Vec::new_in(SIDECAR_ALLOC);
         let mut evicted_rows = 0;
         for tier_groups in groups.chunk_by_mut(|a, b| a.tier == b.tier) {
             let Some(first) = tier_groups.first() else { continue };
@@ -7687,7 +7687,7 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         ghosts.sort_unstable();
         order.clear();
-        let mut fates = blaze_own::Vec::with_capacity_in(rows.len(), BLOOM_ALLOC);
+        let mut fates = blaze_own::Vec::with_capacity_in(rows.len(), SIDECAR_ALLOC);
         for &(from, to, head, tier) in victims.iter().rev() {
             for row in &rows[from..to] {
                 order.push((row.idx, tier, 0));
@@ -8034,8 +8034,8 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     /// Minimum number of index records in a `TagReach::Indexes` root to persist a per-root reach
-    /// Bloom filter in the `bloom` sidecar.
-    const ROOT_BLOOM_MIN_INDEXES: usize = 16;
+    /// Ribbon filter in the `ribbon` sidecar.
+    const ROOT_SIDECAR_MIN_INDEXES: usize = 16;
 
     /// Binary search for 32-byte `target` inside a sorted 32-byte-chunk payload (`sorted_keys`).
     #[inline]
@@ -8057,7 +8057,7 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     /// Returns true when `target` is listed in at least one unexpired `TagReach::Indexes` root in
-    /// `roots`, using per-root Bloom filters when present and binary searching sorted root
+    /// `roots`, using per-root Ribbon filters when present and binary searching sorted root
     /// payloads otherwise (zero 65k hash-map build on small delta commits).
     fn index_in_live_roots(&self, target: &[u8; 32], roots: &[usize], trust_corrupt: bool) -> Result<bool, StoreError> {
         if self.plant() == Plant::IndexNotFollowed {
@@ -8066,8 +8066,8 @@ impl<A: Allocator + Clone> Plain<A> {
         let poison_dangling = self.plant() == Plant::PoisonOnDanglingRoot;
         for &i in roots {
             let Some(root) = self.manifest.roots.get(i) else { continue };
-            let bloom_id = root_bloom_digest(&root.key);
-            if self.bloom.may_contain_any_digest(&bloom_id, core::iter::once(target), trust_corrupt) == Some(false) {
+            let sidecar_id = root_filter_digest(&root.key);
+            if self.sidecar.may_contain_any_digest(&sidecar_id, core::iter::once(target), trust_corrupt) == Some(false) {
                 continue;
             }
             let Some((at, entry)) = self.find_in(&[Namespace::LOCAL], &Key(root.key)) else {
@@ -8087,34 +8087,146 @@ impl<A: Allocator + Clone> Plain<A> {
         Ok(false)
     }
 
+    /// Builds complete reach filters before the flip, including indexes lent by the caller.
+    fn stage_commit_root_sidecars<P: Par>(&mut self, roots: &[RootEdit], batches: &[&Batch], records: &[LentRecord<'_>], par: &P) {
+        let edits = roots.iter().filter_map(|edit| match edit {
+            RootEdit::Set { key, renew_only: false, .. } => Some(*key),
+            _ => None,
+        });
+        if edits.clone().next().is_none() {
+            return;
+        }
+        let mut built = blaze_own::Vec::new_in(SIDECAR_ALLOC);
+        {
+            let mut incoming = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
+            let index_tags = |got: Tag| matches!(reach_of(got), TagReach::Indexes | TagReach::IndexKeys);
+            for record in records.iter().filter(|r| r.namespace == Namespace::LOCAL && index_tags(r.tag)) {
+                incoming.insert(record.key.0.0, (record.tag, record.bytes));
+            }
+            for batch in batches.iter().filter(|b| b.namespace == Namespace::LOCAL) {
+                for entry in batch.entries.iter().filter(|e| index_tags(e.tag)) {
+                    incoming.insert(entry.key.0, (entry.tag, batch.payload(entry)));
+                }
+            }
+            let lookup = |key: Key| {
+                incoming.get(&key.0.0).copied().or_else(|| {
+                    self.get_mapped_in(&[Namespace::LOCAL], &key).map(|got| (got.tag, got.bytes))
+                })
+            };
+            for root in edits {
+                let digest = root_filter_digest(&root.0);
+                if self.sidecar.has_digest(&digest)
+                    || self.pending_sidecar.iter().chain(built.iter()).any(|(id, _)| *id == digest)
+                {
+                    continue;
+                }
+                let Some((tag, payload)) = lookup(root) else { continue };
+                if reach_of(tag) != TagReach::Indexes || payload.len() % 32 != 0 {
+                    continue;
+                }
+                let count = payload.len() / 32;
+                let mut indexes = blaze_own::Vec::with_capacity_in(count, &self.alloc);
+                for chunk in payload.chunks_exact(32) {
+                    let Some(&raw) = chunk.first_chunk::<32>() else { break };
+                    let Some((tag, bytes)) = lookup(Key(ContentId(raw))) else { break };
+                    if reach_of(tag) != TagReach::IndexKeys || bytes.len() % 32 != 0 {
+                        break;
+                    }
+                    indexes.push((raw, bytes));
+                }
+                if indexes.len() == count {
+                    built.push((digest, self.build_root_sidecar(root.0, &digest, indexes.as_slice(), par)));
+                }
+            }
+        }
+        for (digest, record) in built {
+            self.record_pending_sidecar(digest, record);
+        }
+    }
+
+    fn build_root_sidecar<P: Par>(&self, root: ContentId, digest: &ContentId, index_payloads: &[([u8; 32], &[u8])], par: &P) -> blaze_own::Vec<u8, Kept> {
+        let total_keys = index_payloads.iter().fold(1u64, |sum, (_, bytes)| {
+            sum.saturating_add(1).saturating_add((bytes.len() / 32).widen_to::<u64>())
+        });
+        if total_keys.saturate::<usize>() >= PAR_SIDECAR_MIN_KEYS && par.workers() > 1 {
+            let mut starts: blaze_own::Vec<usize, &A> = blaze_own::Vec::with_capacity_in(index_payloads.len().saturating_add(1), &self.alloc);
+            let mut acc = 1usize;
+            for &(_, idx_bytes) in index_payloads {
+                starts.push(acc);
+                acc = acc.saturating_add(1).saturating_add(idx_bytes.len() / 32);
+            }
+            starts.push(acc);
+            let root_raw = root.0;
+            let starts_slice = starts.as_slice();
+            let payloads_slice = index_payloads;
+            SidecarBuilder::build_par_from(
+                acc,
+                |i| {
+                    if i == 0 {
+                        return root_raw;
+                    }
+                    let pos = starts_slice.partition_point(|&s| s <= i).saturating_sub(1);
+                    let Some(&(idx_raw, idx_bytes)) = payloads_slice.get(pos) else {
+                        return [0u8; 32];
+                    };
+                    let local = i.saturating_sub(starts_slice.get(pos).copied().unwrap_or(1));
+                    if local == 0 {
+                        idx_raw
+                    } else {
+                        let off = local.saturating_sub(1).saturating_mul(32);
+                        idx_bytes
+                            .get(off..off.saturating_add(32))
+                            .and_then(|slice| slice.first_chunk::<32>().copied())
+                            .unwrap_or([0u8; 32])
+                    }
+                },
+                Width::Ten,
+                digest,
+                par,
+            )
+        } else {
+            let mut builder = SidecarBuilder::with_width(total_keys.saturate::<usize>(), Width::Ten);
+            builder.insert(&root.0);
+            for &(idx_raw, idx_bytes) in index_payloads {
+                builder.insert(&idx_raw);
+                for key_chunk in idx_bytes.chunks_exact(32) {
+                    if let Some(&key_raw) = key_chunk.first_chunk::<32>() {
+                        builder.insert(&key_raw);
+                    }
+                }
+            }
+            builder.finish(digest)
+        }
+    }
+
     /// Semi-join probe of one unexpired root at manifest index `idx`, removing every key it
     /// reaches from `pending` and returning early as soon as `pending` empties. When
     /// `prioritize_diff` is true, index records absent from `sets_indexes` (the replaced page
     /// indexes of the root being updated) are scanned before unchanged indexes. When
-    /// `filter_by_bloom` is true, large `TagReach::Indexes` roots whose verified per-root Bloom
+    /// `filter_by_sidecar` is true, large `TagReach::Indexes` roots whose verified per-root Sidecar
     /// filter proves none of `pending` is present are skipped in O(|pending|); roots lacking a
-    /// filter have one built lazily and returned in `new_blooms`.
-    #[expect(clippy::too_many_arguments, reason = "internal semi-join probe with bloom acceleration")]
+    /// filter have one built lazily and returned in `new_sidecars`.
+    #[expect(clippy::too_many_arguments, reason = "internal semi-join probe with sidecar acceleration")]
     fn probe_live_root_par<P: Par>(
         &self,
         idx: usize,
         prioritize_diff: bool,
-        filter_by_bloom: bool,
+        filter_by_sidecar: bool,
         sets_indexes: &Map<[u8; 32], (), BuildKeyHasher, &A>,
         visited_indexes: &mut Map<[u8; 32], (), BuildKeyHasher, &A>,
         pending: &mut Map<[u8; 32], u64, BuildKeyHasher, &A>,
-        new_blooms: &mut blaze_own::Vec<(ContentId, blaze_own::Vec<u8, Kept>), Kept>,
+        new_sidecars: &mut blaze_own::Vec<(ContentId, blaze_own::Vec<u8, Kept>), Kept>,
         par: &P,
     ) -> Result<(), StoreError> {
         let Some(root) = self.manifest.roots.get(idx) else { return Ok(()) };
-        let trust_corrupt = self.plant() == Plant::TrustsCorruptBloom;
-        let bloom_id = root_bloom_digest(&root.key);
-        let mut need_root_bloom = false;
-        if filter_by_bloom && self.plant() != Plant::IndexNotFollowed {
-            match self.bloom.may_contain_any_digest(&bloom_id, pending.keys(), trust_corrupt) {
+        let trust_corrupt = self.plant() == Plant::TrustsCorruptSidecar;
+        let sidecar_id = root_filter_digest(&root.key);
+        let mut need_root_sidecar = false;
+        if filter_by_sidecar && self.plant() != Plant::IndexNotFollowed {
+            match self.sidecar.may_contain_any_digest(&sidecar_id, pending.keys(), trust_corrupt) {
                 Some(false) => return Ok(()),
                 Some(true) => {}
-                None => need_root_bloom = true,
+                None => need_root_sidecar = true,
             }
         }
         let poison_dangling = self.plant() == Plant::PoisonOnDanglingRoot;
@@ -8134,15 +8246,14 @@ impl<A: Allocator + Clone> Plain<A> {
         if reach_of(entry.tag) != TagReach::Indexes || self.plant() == Plant::IndexNotFollowed {
             return Ok(());
         }
-        // Lazily build and persist the per-root reach Bloom filter on the first scan of a large
+        // Lazily build and persist the per-root reach Ribbon filter on the first scan of a large
         // indexed root so every subsequent commit skips it in O(1) when disjoint from `pending`.
-        if need_root_bloom
-            && payload.len() >= Self::ROOT_BLOOM_MIN_INDEXES * 32
-            && !new_blooms.iter().any(|(d, _)| *d == bloom_id)
+        if need_root_sidecar
+            && payload.len() >= Self::ROOT_SIDECAR_MIN_INDEXES * 32
+            && !new_sidecars.iter().any(|(d, _)| *d == sidecar_id)
         {
             let index_count = payload.len() / 32;
             let mut index_payloads: blaze_own::Vec<([u8; 32], &[u8]), &A> = blaze_own::Vec::with_capacity_in(index_count, &self.alloc);
-            let mut total_keys: u64 = 1u64.saturating_add(index_count.widen_to::<u64>());
             let mut missing_any_index = false;
             for chunk in payload.chunks_exact(32) {
                 let Ok(raw) = <[u8; 32]>::try_from(chunk) else { continue };
@@ -8159,7 +8270,6 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
                 let Some(idx_map) = self.maps.get(idx_at) else { continue };
                 let idx_bytes = idx_map.payload(&idx_entry);
-                total_keys = total_keys.saturating_add((idx_bytes.len() / 32).widen_to::<u64>());
                 index_payloads.push((raw, idx_bytes));
                 if visited_indexes.insert(raw, ()).is_none() && !pending.is_empty() {
                     for key_chunk in idx_bytes.chunks_exact(32) {
@@ -8171,58 +8281,8 @@ impl<A: Allocator + Clone> Plain<A> {
             if missing_any_index {
                 return Ok(());
             }
-            let total_usize = total_keys.saturate::<usize>();
-            let record = if total_usize >= PAR_BLOOM_MIN_KEYS && par.workers() > 1 {
-                let mut starts: blaze_own::Vec<usize, &A> = blaze_own::Vec::with_capacity_in(index_payloads.len().saturating_add(1), &self.alloc);
-                let mut acc = 1usize;
-                for &(_, idx_bytes) in index_payloads.iter() {
-                    starts.push(acc);
-                    acc = acc.saturating_add(1).saturating_add(idx_bytes.len() / 32);
-                }
-                starts.push(acc);
-                let root_raw = root.key.0;
-                let starts_slice = starts.as_slice();
-                let payloads_slice = index_payloads.as_slice();
-                BloomBuilder::build_par_from(
-                    acc,
-                    |i| {
-                        if i == 0 {
-                            return root_raw;
-                        }
-                        let pos = starts_slice.partition_point(|&s| s <= i).saturating_sub(1);
-                        let Some(&(idx_raw, idx_bytes)) = payloads_slice.get(pos) else {
-                            return [0u8; 32];
-                        };
-                        let local = i.saturating_sub(starts_slice.get(pos).copied().unwrap_or(1));
-                        if local == 0 {
-                            idx_raw
-                        } else {
-                            let off = local.saturating_sub(1).saturating_mul(32);
-                            idx_bytes
-                                .get(off..off.saturating_add(32))
-                                .and_then(|slice| slice.first_chunk::<32>().copied())
-                                .unwrap_or([0u8; 32])
-                        }
-                    },
-                    ROOT_BITS_PER_KEY,
-                    &bloom_id,
-                    par,
-                    &self.alloc,
-                )
-            } else {
-                let mut builder = BloomBuilder::with_bits_per_key(total_keys.saturate::<u32>(), ROOT_BITS_PER_KEY);
-                builder.insert(&root.key.0);
-                for (idx_raw, idx_bytes) in index_payloads {
-                    builder.insert(&idx_raw);
-                    for key_chunk in idx_bytes.chunks_exact(32) {
-                        if let Some(&key_raw) = key_chunk.first_chunk::<32>() {
-                            builder.insert(&key_raw);
-                        }
-                    }
-                }
-                builder.finish(&bloom_id)
-            };
-            new_blooms.push((bloom_id, record));
+            let record = self.build_root_sidecar(root.key, &sidecar_id, index_payloads.as_slice(), par);
+            new_sidecars.push((sidecar_id, record));
             return Ok(());
         }
         if pending.is_empty() {
@@ -8439,7 +8499,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// touched ([`Segment::touched`]) and a slice that replaces it aborts. Sorted, each once.
     fn reused_par<P: Par>(&self, edits: &[RootEdit], now_ns: u64, par: &P) -> Result<(ReusedVec<A>, blaze_own::Vec<(ContentId, blaze_own::Vec<u8, Kept>), Kept>), StoreError> {
         let mut out = self.alloc_vec();
-        let mut new_blooms: blaze_own::Vec<(ContentId, blaze_own::Vec<u8, Kept>), Kept> = blaze_own::Vec::new_in(BLOOM_ALLOC);
+        let mut new_sidecars: blaze_own::Vec<(ContentId, blaze_own::Vec<u8, Kept>), Kept> = blaze_own::Vec::new_in(SIDECAR_ALLOC);
         let mut sets: blaze_own::Vec<Key, &A> = blaze_own::Vec::new_in(&self.alloc);
         let mut edited_names: blaze_own::Vec<&str, &A> = blaze_own::Vec::new_in(&self.alloc);
         for edit in edits {
@@ -8449,13 +8509,12 @@ impl<A: Allocator + Clone> Plain<A> {
             }
         }
         if sets.is_empty() {
-            return Ok((out, new_blooms));
+            return Ok((out, new_sidecars));
         }
         // Cold / no-mapped-segments fast path: with zero mapped segments (either cold store or
         // targeted commit mapping proved no committing/root key matched any existing segment), no
         // record can be reused from a prior segment (`out` is empty). Still validate `RootGone` /
-        // `IndexGone` / `NotAnIndex`; per-root reach Bloom filters are built lazily in
-        // `probe_live_root()` when another checkout actually scans an unbloomed root.
+        // `IndexGone` / `NotAnIndex` before the commit builds filters for its new indexed roots.
         if self.maps.is_empty() {
             let follow_indexes = self.plant() != Plant::IndexNotFollowed;
             for root in &sets {
@@ -8475,7 +8534,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     }
                 }
             }
-            return Ok((out, new_blooms));
+            return Ok((out, new_sidecars));
         }
         edited_names.sort_unstable();
         edited_names.dedup();
@@ -8498,7 +8557,7 @@ impl<A: Allocator + Clone> Plain<A> {
         // Candidate-driven semi-join: collect ONLY the keys named by `edits` that already live in
         // a committed `LOCAL` segment and are not already reached by `prior_roots` (unchanged
         // followed page indexes, replaced prior page indexes, or prior direct roots). This avoids
-        // both eager foreground Bloom builds and segment-wide `find_in` over unchanged keys.
+        // both eager foreground Sidecar builds and segment-wide `find_in` over unchanged keys.
         let mut pending: Map<[u8; 32], u64, BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
         let mut followed: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
         let mut sets_indexes: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
@@ -8508,7 +8567,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut prior_diff_keys: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
         let mut other_followed_loaded = false;
         let follow_indexes = self.plant() != Plant::IndexNotFollowed;
-        let trust_corrupt = self.plant() == Plant::TrustsCorruptBloom;
+        let trust_corrupt = self.plant() == Plant::TrustsCorruptSidecar;
         let mut set_index_checks = 0usize;
 
         if !prior_roots.is_empty() {
@@ -8591,7 +8650,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         if !other_followed_loaded {
                             if set_index_checks <= 32 {
                                 // Small delta edit: avoid building a 65k-entry hash map by
-                                // querying `other_roots` via per-root Bloom + binary search.
+                                // querying `other_roots` via per-root Sidecar + binary search.
                                 if self.index_in_live_roots(&bytes, &other_roots, trust_corrupt)? {
                                     followed.insert(bytes, ());
                                     pending.remove(&bytes);
@@ -8647,12 +8706,12 @@ impl<A: Allocator + Clone> Plain<A> {
             }
         }
         if pending.is_empty() {
-            return Ok((out, new_blooms));
+            return Ok((out, new_sidecars));
         }
         for &idx in &prior_roots {
-            self.probe_live_root_par(idx, true, false, &sets_indexes, &mut visited_indexes, &mut pending, &mut new_blooms, par)?;
+            self.probe_live_root_par(idx, true, false, &sets_indexes, &mut visited_indexes, &mut pending, &mut new_sidecars, par)?;
             if pending.is_empty() {
-                return Ok((out, new_blooms));
+                return Ok((out, new_sidecars));
             }
         }
         // Probe caller-hinted replaced indexes FIRST (e.g., the 8-12 old base-shard page indexes
@@ -8682,50 +8741,50 @@ impl<A: Allocator + Clone> Plain<A> {
                     }
                 }
                 if pending.is_empty() {
-                    return Ok((out, new_blooms));
+                    return Ok((out, new_sidecars));
                 }
             }
         }
-        // Probe `other_roots`: check roots with a verified Bloom match (or non-indexed roots)
-        // first, skipping bloom-disjoint shards in O(1); then lazily scan & bloom-index any
-        // remaining unbloomed large shards.
-        let mut unbloomed: blaze_own::Vec<usize, &A> = blaze_own::Vec::new_in(&self.alloc);
+        // Probe `other_roots`: check roots with a verified Sidecar match (or non-indexed roots)
+        // first, skipping sidecar-disjoint shards in O(1); then lazily scan & sidecar-index any
+        // remaining unfiltered large shards.
+        let mut unfiltered: blaze_own::Vec<usize, &A> = blaze_own::Vec::new_in(&self.alloc);
         for &idx in &other_roots {
             let Some(root) = self.manifest.roots.get(idx) else { continue };
-            let bloom_id = root_bloom_digest(&root.key);
-            match self.bloom.may_contain_any_digest(&bloom_id, pending.keys(), trust_corrupt) {
+            let sidecar_id = root_filter_digest(&root.key);
+            match self.sidecar.may_contain_any_digest(&sidecar_id, pending.keys(), trust_corrupt) {
                 Some(false) => continue,
                 Some(true) => {
-                    self.probe_live_root_par(idx, false, false, &sets_indexes, &mut visited_indexes, &mut pending, &mut new_blooms, par)?;
+                    self.probe_live_root_par(idx, false, false, &sets_indexes, &mut visited_indexes, &mut pending, &mut new_sidecars, par)?;
                     if pending.is_empty() {
-                        return Ok((out, new_blooms));
+                        return Ok((out, new_sidecars));
                     }
                 }
-                None => unbloomed.push(idx),
+                None => unfiltered.push(idx),
             }
         }
-        // Probe small / non-indexed unbloomed roots (e.g. `.answer` roots) before large unbloomed
+        // Probe small / non-indexed unfiltered roots (e.g. `.answer` roots) before large unfiltered
         // indexed shards so cross-worktree commits find shared answer records without scanning
-        // unbloomed 512-page shards first.
-        let mut large_unbloomed: blaze_own::Vec<usize, &A> = blaze_own::Vec::new_in(&self.alloc);
-        for &idx in &unbloomed {
+        // unfiltered 512-page shards first.
+        let mut large_unfiltered: blaze_own::Vec<usize, &A> = blaze_own::Vec::new_in(&self.alloc);
+        for &idx in &unfiltered {
             let Some(root) = self.manifest.roots.get(idx) else { continue };
             let is_large_indexed = self
                 .find_in(&[Namespace::LOCAL], &Key(root.key))
-                .is_some_and(|(_, entry)| reach_of(entry.tag) == TagReach::Indexes && entry.len.widen_to::<usize>() >= Self::ROOT_BLOOM_MIN_INDEXES * 32);
+                .is_some_and(|(_, entry)| reach_of(entry.tag) == TagReach::Indexes && entry.len.widen_to::<usize>() >= Self::ROOT_SIDECAR_MIN_INDEXES * 32);
             if is_large_indexed {
-                large_unbloomed.push(idx);
+                large_unfiltered.push(idx);
             } else {
-                self.probe_live_root_par(idx, false, false, &sets_indexes, &mut visited_indexes, &mut pending, &mut new_blooms, par)?;
+                self.probe_live_root_par(idx, false, false, &sets_indexes, &mut visited_indexes, &mut pending, &mut new_sidecars, par)?;
                 if pending.is_empty() {
-                    return Ok((out, new_blooms));
+                    return Ok((out, new_sidecars));
                 }
             }
         }
-        for &idx in &large_unbloomed {
-            self.probe_live_root_par(idx, false, true, &sets_indexes, &mut visited_indexes, &mut pending, &mut new_blooms, par)?;
+        for &idx in &large_unfiltered {
+            self.probe_live_root_par(idx, false, true, &sets_indexes, &mut visited_indexes, &mut pending, &mut new_sidecars, par)?;
             if pending.is_empty() {
-                return Ok((out, new_blooms));
+                return Ok((out, new_sidecars));
             }
         }
         out.reserve(pending.len());
@@ -8734,7 +8793,7 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         out.sort_unstable();
         out.dedup();
-        Ok((out, new_blooms))
+        Ok((out, new_sidecars))
     }
 
     fn live_of(&self, seg: &Segment, owner: &Map<[u8; 32], u32, BuildKeyHasher, Kept>) -> (u64, u64) {
@@ -8759,15 +8818,8 @@ impl<A: Allocator + Clone> Plain<A> {
         (live, all)
     }
 
-    /// Re-checks every key transitively named by `edits` (new/updated roots, any evicted/missing
-    /// relied/renewed roots when `restore_relied` is true, their listed indexes, and every key
-    /// each index lists) against the current on-disk manifest `m` and this commit's `segs`:
-    /// - `extra_touches`: committed segments STILL present in `m.segments` whose `touched`
-    ///   generation MUST be bumped so any concurrent compaction slice planned after a concurrent
-    ///   root update/eviction aborts instead of retiring them.
-    /// - `extra_carry`: `(seg_id, key)` pairs whose committed segment in `self.maps` is ALREADY
-    ///   absent from `m.segments` (and not already in `segs`) and must be carried forward into a
-    ///   fresh segment of this commit.
+    /// Rechecks the keys and indexes of edited roots against the current on-disk manifest and
+    /// this commit's segments. Returns live segments to touch and retired keys to carry forward.
     fn recheck_roots_against_manifest(
         &self,
         edits: &[RootEdit],
@@ -8785,6 +8837,21 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut touches = self.own_vec();
         let mut carry = self.own_vec();
         let reads: &[Namespace] = &self.cfg.reads;
+        // Carry-probe mappings are in by_id before the flip installs the manifest they belong to.
+        // The ordinary probe order still walks self.manifest.
+        let probe_current = |spaces: &[Namespace], key: &Key| {
+            m.segments.iter().rev()
+                .filter(|seg| seg.local && spaces.contains(&seg.namespace))
+                .filter_map(|seg| self.by_id.get(&seg.id).copied())
+                .find_map(|at| self.probe(at, key))
+        };
+        let read_local = |key: &Key| {
+            self.get_mapped_in(&[Namespace::LOCAL], key).or_else(|| {
+                let (at, entry) = probe_current(&[Namespace::LOCAL], key)?;
+                let mapped = self.maps.get(at)?;
+                Some(Got { tag: entry.tag, namespace: Namespace::LOCAL, bytes: mapped.payload(&entry) })
+            })
+        };
         for edit in edits {
             let root = match edit {
                 RootEdit::Set { key, renew_only: false, .. } => *key,
@@ -8806,7 +8873,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 {
                     return Ok(());
                 }
-                if let Some((at, _)) = self.find_in(reads, &Key(k))
+                if let Some((at, _)) = self.find_in(reads, &Key(k)).or_else(|| probe_current(reads, &Key(k)))
                     && let Some(map) = self.maps.get(at)
                 {
                     let seg_id = map.seg().id;
@@ -8834,7 +8901,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 Ok(())
             };
             check(root.0)?;
-            let Some(got) = self.get_mapped_in(&[Namespace::LOCAL], &root) else {
+            let Some(got) = read_local(&root) else {
                 return Err(StoreError::RootGone { generation: m.generation, key: root.0 });
             };
             let reach = reach_of(got.tag);
@@ -8854,7 +8921,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     continue;
                 }
                 let index = ContentId(bytes);
-                let Some(held) = self.get_mapped_in(&[Namespace::LOCAL], &Key(index)) else {
+                let Some(held) = read_local(&Key(index)) else {
                     return Err(StoreError::IndexGone { generation: m.generation, root: root.0, index });
                 };
                 if reach_of(held.tag) != TagReach::IndexKeys {
@@ -8962,7 +9029,7 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     /// A newer pointer may lie outside the selected rows, including in a different
-    /// temperature stream. Bloom-probe these mutable names before positioning the copy.
+    /// temperature stream. Sidecar-probe these mutable names before positioning the copy.
     fn map_compact_pointers(&mut self, candidates: &[Segment], now_ns: u64, effects: &mut EffectList) -> Result<bool, StoreError> {
         let mut keys = self.own_vec();
         for seg in candidates {
@@ -8998,8 +9065,16 @@ impl<A: Allocator + Clone> Plain<A> {
     fn listed_compact(&mut self, listed: Vec<(FileName, blaze_core::Meta)>, now_ns: u64, effects: &mut Vec<Effect>) {
         let mut orphans = self.alloc_vec();
         let known = self.known_files();
-        for (name, _) in &listed {
+        for (name, meta) in &listed {
             let leaf = name.as_str().rsplit('/').next().unwrap_or(name.as_str());
+            if parse_sidecar_temp(leaf) {
+                // A staged file can belong to a live writer. Give it the same grace as
+                // retired objects. If it is still in use, its rename can fail safely.
+                if !meta.dir && meta.modified_ns.saturating_add(GRACE_NS) <= now_ns {
+                    effects.push(Effect::Remove { file: name.share(), tag: self.tag(SIDECAR_CLEANUP, 0) });
+                }
+                continue;
+            }
             let Some((id, log)) = parse_leaf(leaf) else { continue };
             if known.binary_search(&(id, log)).is_err() && (log || !self.by_id.contains_key(&id)) {
                 orphans.push((id, log));
@@ -9121,8 +9196,12 @@ impl<A: Allocator + Clone> Plain<A> {
         };
         if !self.eager {
             let mut rows = self.alloc_vec();
+            let within_grace = now_ns.max(self.now_ns).saturating_sub(self.opened_ns) <= GRACE_NS;
             rows.extend(self.manifest.segments.iter().enumerate()
-                .filter(|(_, row)| candidates.iter().any(|candidate| candidate.id == row.id))
+                .filter(|(_, row)| {
+                    candidates.iter().any(|candidate| candidate.id == row.id)
+                        || (within_grace && row.local && self.missing_sidecar_record(row))
+                })
                 .map(|(row, _)| row));
             let was_lost = self.dropped.len();
             let mapped = self.map_compact_rows(&rows, now_ns, effects)
@@ -9152,10 +9231,19 @@ impl<A: Allocator + Clone> Plain<A> {
         let expired_roots = self.manifest.roots.iter().any(|it| it.expires_ns != NEVER && it.expires_ns <= now_ns);
         if candidates.is_empty() {
             if orphans.is_empty() && !expired && !expired_roots && !self.pending_stamps() {
-                self.fold_asked = false;
-                self.sliced = Some(stats);
-                self.phase = Phase::Ready;
-                return;
+                let backfill = self.manifest.segments.iter().any(|seg| {
+                    seg.local && self.by_id.contains_key(&seg.id) && self.missing_sidecar_record(seg)
+                });
+                let mut roots = self.own_vec();
+                roots.extend(self.manifest.roots.iter().filter(|root| root.expires_ns > self.now_ns).map(|root| root.key));
+                if !backfill && !self.sidecar.has_torn_tail()
+                    && !self.sidecar.needs_compact_for(&self.manifest.segments, roots.as_slice(), 0)
+                {
+                    self.fold_asked = false;
+                    self.sliced = Some(stats);
+                    self.phase = Phase::Ready;
+                    return;
+                }
             }
             let empty_ids = self.alloc_vec();
             self.slice_ready(None, empty_ids, orphans, None, SliceMode::Lossless, stats, effects);
@@ -9212,7 +9300,7 @@ impl<A: Allocator + Clone> Plain<A> {
             self.ensure_reach(now_ns, false)?;
             let owner = match self.reach_cache.as_ref() {
                 Some(cache) => cache.owner.share(),
-                None => blaze_own::Arc::new_in(Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: BLOOM_ALLOC, capacity: None }), BLOOM_ALLOC),
+                None => blaze_own::Arc::new_in(Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: SIDECAR_ALLOC, capacity: None }), SIDECAR_ALLOC),
             };
             match self.cfg.liveness {
                 Liveness::Everything => Keep::Rooted(owner),
@@ -9303,17 +9391,11 @@ impl<A: Allocator + Clone> Plain<A> {
     // ---- the flip: the one lock, held for it alone ----
 
     fn start_flip(&mut self, change: Change<A>, effects: &mut Vec<Effect>) {
-        if self.bloom_deferred || self.bloom_loading {
-            self.bloom_parked_flip = Some(change);
-            self.request_deferred_bloom(effects);
-            self.phase = Phase::LoadingBloom;
-            return;
-        }
-        let (bloom_staged, stage_effect) = match self.prepare_staged_bloom(&change) {
+        let (sidecar_staged, stage_effect) = match self.prepare_staged_sidecar(&change) {
             Some((info, effect)) => (Some(info), Some(effect)),
             None => (None, None),
         };
-        let bloom_staging = stage_effect.is_some();
+        let sidecar_staging = stage_effect.is_some();
         self.phase = Phase::Flipping(Box::new(Flip {
             change,
             waits: 0,
@@ -9336,10 +9418,10 @@ impl<A: Allocator + Clone> Plain<A> {
             installing: self.alloc_vec(),
             retiring: 0,
             retire_error: None,
-            bloom_staged,
-            bloom_staging,
-            bloom_effect: None,
-            bloom_written: None,
+            sidecar_staged,
+            sidecar_staging,
+            sidecar_effect: None,
+            sidecar_written: None,
             refreshed: None,
         }));
         if let Some(effect) = stage_effect {
@@ -9363,6 +9445,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// found, and what is retired past its grace.
     fn build(&mut self, base: Base, fresh: bool, now_ns: u64, effects: &mut Vec<Effect>) {
         let Phase::Flipping(mut flip) = core::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!("a build is a flip's") };
+        let payloads_only = matches!(flip.change, Change::Commit { scope: CommitScope::PayloadsOnly, .. });
         let base_gen = base.manifest.generation;
         // Preserve the unmodified on-disk `(slot, manifest)` for in-place refresh if a compaction
         // slice aborts or an indexed-root union commit sees a concurrent update (avoids dropping /
@@ -9381,7 +9464,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 m.retired.push(Retired { id, log, since_ns: now_ns, lost: None });
             }
         };
-        for seg in m.segments.iter_mut() {
+        for seg in m.segments.iter_mut().filter(|_| !payloads_only) {
             if self.checked.contains(&seg.id) && self.plant() != Plant::ForgetCheck {
                 // Not sealed by the check: a segment only an open's check proved is checked
                 // again at the next boot, which finds a byte that rotted on the disk since
@@ -9390,11 +9473,12 @@ impl<A: Allocator + Clone> Plain<A> {
                 seg.boot = self.cfg.boot;
             }
         }
-        for id in &self.dropped {
+        for id in self.dropped.iter().filter(|_| !payloads_only) {
             m.retain_segments(|it| it.id != *id);
             retire(&mut m, *id, false);
         }
-        if !self.dropped.is_empty()
+        if !payloads_only
+            && !self.dropped.is_empty()
             && !self.keeps_holed_root()
             && self.plant() != Plant::PoisonOnDanglingRoot
             && !m.roots.is_empty()
@@ -9403,8 +9487,6 @@ impl<A: Allocator + Clone> Plain<A> {
             self.prune_holed_roots_in(&mut m);
         }
         let current_log = base.slot.map(|it| it.log);
-        let empty_orphans = self.alloc_vec();
-        let orphans: Vec<(u64, bool), A> = core::mem::replace(&mut self.orphans, empty_orphans);
         let adopt_orphans = |m: &mut Manifest, list: &[(u64, bool)]| {
             for &(id, log) in list {
                 let named = if log { Some(id) == current_log } else { m.segments.iter().any(|it| it.id == id) };
@@ -9413,7 +9495,11 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
             }
         };
-        adopt_orphans(&mut m, &orphans);
+        if !payloads_only {
+            let empty_orphans = self.alloc_vec();
+            let orphans = core::mem::replace(&mut self.orphans, empty_orphans);
+            adopt_orphans(&mut m, &orphans);
+        }
         let mut refused = None;
         let mut aborted = false;
         let mut carry = false;
@@ -9442,6 +9528,26 @@ impl<A: Allocator + Clone> Plain<A> {
         };
         let own_segments = &self.manifest.segments;
         let own_roots = &self.manifest.roots;
+        // Select segments under the flip lock and map them after unlocking. Keep the staging
+        // buffer separate from the store fields borrowed by the rest of the flip.
+        let can_probe = self.plant() != Plant::SkipCarryProbe && self.carry_probe_rounds < CARRY_ROUNDS;
+        let reads = &self.cfg.reads;
+        let by_id = &self.by_id;
+        let dropped = &self.dropped;
+        let unchecked = &self.unchecked;
+        let stage_carry_probe = |m: &Manifest, pending: &mut SegmentVec<A>| {
+            pending.clear();
+            if can_probe {
+                pending.extend(m.segments.iter().filter(|seg| {
+                    seg.local
+                        && reads.contains(&seg.namespace)
+                        && !by_id.contains_key(&seg.id)
+                        && !dropped.contains(&seg.id)
+                        && !unchecked.contains_key(&seg.id)
+                }).copied());
+            }
+            !pending.is_empty()
+        };
         let apply_slice = |m: &mut Manifest, seg: &mut Option<(Segment, FileName)>, candidates: &[u64], orphans: &[(u64, bool)], evict: Option<&EvictPlan<A>>, roots_conflict: bool, stats: &mut Sliced| -> bool {
             // As planned: named, here, of the same generation, and touched by no commit since
             // (a root that reuses a record the plan judged dead: [`Plain::reused`]).
@@ -9553,11 +9659,11 @@ impl<A: Allocator + Clone> Plain<A> {
             false
         };
         // The slice [`Plain::fold_slice`] parked rides this commit's flip.
-        let mut folded = if matches!(flip.change, Change::Commit { .. }) { self.folding.take() } else { None };
+        let mut folded = if matches!(flip.change, Change::Commit { scope: CommitScope::All, .. }) { self.folding.take() } else { None };
         // Unlinked before the slot lands ([`Plant::UnlinkEarly`]).
         let mut early = self.alloc_vec();
         match &mut flip.change {
-            Change::Commit { segs, started_ns, roots } => {
+            Change::Commit { segs, started_ns, roots, .. } => {
                 let has_root_sets = roots.iter().any(|edit| matches!(edit, RootEdit::Set { renew_only: false, .. }));
                 let renew_drops_plant = self.plant() == Plant::RenewDropsEvictedRoot;
                 let missing_relied = !renew_drops_plant
@@ -9611,7 +9717,13 @@ impl<A: Allocator + Clone> Plain<A> {
                             (touches, carries)
                         }
                         Err(why) => {
-                            refused = Some(why);
+                            if matches!(why, StoreError::SweptUnder { .. })
+                                && stage_carry_probe(&m, &mut self.carry_probe_segs)
+                            {
+                                carry_probe_retry = true;
+                            } else {
+                                refused = Some(why);
+                            }
                             (self.own_vec(), self.own_vec())
                         }
                     }
@@ -9780,22 +9892,15 @@ impl<A: Allocator + Clone> Plain<A> {
                         }
                     }
                 }
-                if !moved_relied.is_empty() {
-                    let mut segs_changed = false;
-                    for (key, live_id) in moved_relied {
-                        if let Some(slot) = self.relied_reads.get_mut(&key.0) {
-                            *slot = live_id;
-                            if self.relied_segs.binary_search(&live_id).is_err() {
-                                self.relied_segs.push(live_id);
-                                segs_changed = true;
-                            }
+                for (key, live_id) in moved_relied {
+                    if let Some(slot) = self.relied_reads.get_mut(&key.0) {
+                        *slot = live_id;
+                        if let Err(at) = self.relied_segs.binary_search(&live_id) {
+                            self.relied_segs.insert_shift(at, live_id);
                         }
                     }
-                    if segs_changed {
-                        self.relied_segs.sort_unstable();
-                    }
                 }
-                if refused.is_some() || map_all_retry {
+                if refused.is_some() || map_all_retry || carry_probe_retry {
                 } else if commit_too_slow {
                     // A concurrent compaction may have retired and unlinked one of this commit's
                     // segments as an orphan while we held no lease protecting it: do not flip.
@@ -9818,20 +9923,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     // mapped yet: map them outside the lock and re-probe before entering `carry()`,
                     // so live records moved by a tier merge (especially `ReservedTag::Pointer`,
                     // which `carry()` must never duplicate) never spuriously fail `SweptUnder`.
-                    self.carry_probe_segs.clear();
-                    if self.plant() != Plant::SkipCarryProbe && self.carry_probe_rounds < CARRY_ROUNDS {
-                        for seg in m.segments.iter() {
-                            if seg.local
-                                && self.cfg.reads.contains(&seg.namespace)
-                                && !self.by_id.contains_key(&seg.id)
-                                && !self.dropped.contains(&seg.id)
-                                && !self.unchecked.contains_key(&seg.id)
-                            {
-                                self.carry_probe_segs.push(*seg);
-                            }
-                        }
-                    }
-                    if !self.carry_probe_segs.is_empty() {
+                    if stage_carry_probe(&m, &mut self.carry_probe_segs) {
                         carry_probe_retry = true;
                     } else if self.carry_rounds >= CARRY_ROUNDS || !self.cfg.writes.contains(&Namespace::LOCAL) {
                         refused = Some(StoreError::SweptUnder { key, segment });
@@ -10007,19 +10099,21 @@ impl<A: Allocator + Clone> Plain<A> {
         // What expired by the clock this flip passes in, or whose owning PID on this boot was
         // proven dead by [`Plain::reclaim_dead_leases`], goes now: a fate group's members
         // together, at the group's latest expiry ([`share_fate_expiry`]).
-        if self.plant() != Plant::FateSplit {
-            share_fate_expiry(&mut m.roots, &self.alloc);
+        if !payloads_only {
+            if self.plant() != Plant::FateSplit {
+                share_fate_expiry(&mut m.roots, &self.alloc);
+            }
+            m.roots.retain(|it| it.expires_ns > now_ns);
+            let ghosts_most = m.roots.len().saturating_sub(m.roots.len().div_ceil(10)).max(1);
+            let ghosts_old = m.root_ghosts.len().saturating_sub(ghosts_most);
+            drop(m.root_ghosts.drain(..ghosts_old));
+            if self.plant() != Plant::LeaseNeverExpires {
+                let reclaimed = &self.reclaimed_leases;
+                let ignore_dead = self.plant() == Plant::IgnoreDeadPid;
+                m.leases.retain(|it| it.expires_ns > now_ns && (ignore_dead || !reclaimed.contains(&it.holder)));
+            }
         }
-        m.roots.retain(|it| it.expires_ns > now_ns);
-        let ghosts_most = m.roots.len().saturating_sub(m.roots.len().div_ceil(10)).max(1);
-        let ghosts_old = m.root_ghosts.len().saturating_sub(ghosts_most);
-        drop(m.root_ghosts.drain(..ghosts_old));
-        if self.plant() != Plant::LeaseNeverExpires {
-            let reclaimed = &self.reclaimed_leases;
-            let ignore_dead = self.plant() == Plant::IgnoreDeadPid;
-            m.leases.retain(|it| it.expires_ns > now_ns && (ignore_dead || !reclaimed.contains(&it.holder)));
-        }
-        if refused.is_some() || carry || carry_probe_retry || map_all_retry || union_retry || materialize {
+        if !payloads_only && (refused.is_some() || carry || carry_probe_retry || map_all_retry || union_retry || materialize) {
             // Not flipped: the slice waits for the next commit (or the carry's flip), unchanged.
             self.folding = folded.take();
         }
@@ -10041,22 +10135,22 @@ impl<A: Allocator + Clone> Plain<A> {
         // Marks of losses whose report this process handed to its caller are cleared (rows
         // another process cleared already, or that a commit named again, need nothing); a
         // mark not yet written stays clearable for the flip after the one that writes it.
-        let clearable = core::mem::replace(&mut self.clearable, Vec::new_in(self.alloc.clone()));
-        for id in clearable {
-            if self.marks.iter().any(|(it, _)| *it == id) {
-                self.clearable.push(id);
-                continue;
+        if !payloads_only {
+            let clearable = core::mem::replace(&mut self.clearable, Vec::new_in(self.alloc.clone()));
+            for id in clearable {
+                if self.marks.iter().any(|(it, _)| *it == id) {
+                    self.clearable.push(id);
+                    continue;
+                }
+                if let Some(row) = m.retired.iter_mut().find(|it| it.id == id && !it.log) {
+                    row.lost = None;
+                }
             }
-            if let Some(row) = m.retired.iter_mut().find(|it| it.id == id && !it.log) {
-                row.lost = None;
-            }
-        }
-        // The losses this open found are marked in the rows this same manifest retires them
-        // with: on disk with the retirement, so a failure or a crash anywhere after the slot
-        // lands leaves them for the next open to report.
-        for (id, mark) in core::mem::replace(&mut self.marks, Vec::new_in(self.alloc.clone())) {
-            if let Some(row) = m.retired.iter_mut().find(|it| it.id == id && !it.log) {
-                row.lost = if self.plant() == Plant::ClearMarkAtOnce { None } else { Some(mark) };
+            // Persist each loss report with the retirement that caused it.
+            for (id, mark) in core::mem::replace(&mut self.marks, Vec::new_in(self.alloc.clone())) {
+                if let Some(row) = m.retired.iter_mut().find(|it| it.id == id && !it.log) {
+                    row.lost = if self.plant() == Plant::ClearMarkAtOnce { None } else { Some(mark) };
+                }
             }
         }
         // Files retired past their grace go now: out of the list and unlinked after the slot
@@ -10080,6 +10174,9 @@ impl<A: Allocator + Clone> Plain<A> {
             removals.push(file.share());
         }
         m.retired.retain(|it| {
+            if payloads_only {
+                return true;
+            }
             let deadline = it.since_ns.saturating_add(GRACE_NS);
             let held = oldest_open.is_some_and(|opened| opened < deadline);
             let keep = it.lost.is_some() || deadline > now_ns || held;
@@ -10131,12 +10228,12 @@ impl<A: Allocator + Clone> Plain<A> {
         flip.fresh = fresh;
         flip.removals = removals;
         let staged_ok = !folded.as_ref().is_some_and(|s| s.stats.aborted);
-        if let Some((effect, replaced, len)) = self.plan_bloom_effect(&m, base_gen, staged_ok, &flip.bloom_staged) {
-            flip.bloom_effect = Some(effect);
-            flip.bloom_written = Some((replaced, len));
+        if let Some((effect, replaced, len)) = self.plan_sidecar_effect(&m, base_gen, staged_ok, &flip.sidecar_staged) {
+            flip.sidecar_effect = Some(effect);
+            flip.sidecar_written = Some((replaced, len));
         } else {
-            flip.bloom_effect = None;
-            flip.bloom_written = None;
+            flip.sidecar_effect = None;
+            flip.sidecar_written = None;
         }
         flip.next = Some((slot, m));
         let first = if flip.new_log {
@@ -10167,7 +10264,9 @@ impl<A: Allocator + Clone> Plain<A> {
             }
         }
         // The folded slice's outcome, for [`Plain::flipped`].
-        self.folding = folded;
+        if !payloads_only {
+            self.folding = folded;
+        }
         self.phase = Phase::Flipping(flip);
     }
 
@@ -10181,8 +10280,8 @@ impl<A: Allocator + Clone> Plain<A> {
     /// and the next open found them retired and reported none).
     fn write_slot(&mut self, effects: &mut Vec<Effect>) {
         let Phase::Flipping(flip) = &mut self.phase else { unreachable!("a slot is a flip's") };
-        if let Some(bloom_effect) = flip.bloom_effect.take() {
-            effects.push(bloom_effect);
+        if let Some(sidecar_effect) = flip.sidecar_effect.take() {
+            effects.push(sidecar_effect);
             return;
         }
         if flip.fresh {
@@ -10239,19 +10338,19 @@ impl<A: Allocator + Clone> Plain<A> {
     fn flipped(&mut self, effects: &mut Vec<Effect>) {
         let Phase::Flipping(flip) = core::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!("an unlock is a flip's") };
         let flip = *flip;
-        if let Some(staged) = flip.bloom_staged {
-            effects.push(Effect::Remove { file: staged.file, tag: self.tag(BLOOM_CLEANUP, 0) });
+        if let Some(staged) = flip.sidecar_staged {
+            effects.push(Effect::Remove { file: staged.file, tag: self.tag(SIDECAR_CLEANUP, 0) });
         }
         if let Some(why) = flip.refused {
-            self.pending_bloom.clear();
-            let roots = match flip.change {
-                Change::Commit { roots, .. } => roots,
-                _ => Vec::new_in(self.alloc.clone()),
+            self.pending_sidecar.clear();
+            let (scope, roots) = match flip.change {
+                Change::Commit { scope, roots, .. } => (scope, roots),
+                _ => (CommitScope::All, self.alloc_vec()),
             };
             // A row no open would read is a bug of this blaze, not of the change: the store
             // stops, so every later ask of this command (its cleanup, its seal) fails with it.
             let stops = matches!(why, StoreError::Row { .. });
-            self.commit_refused(why.clone(), roots);
+            self.commit_refused(scope, why.clone(), roots);
             if stops {
                 self.stop(why);
             }
@@ -10293,13 +10392,13 @@ impl<A: Allocator + Clone> Plain<A> {
             return;
         }
         if flip.materialize {
-            let Change::Commit { segs, started_ns, roots } = flip.change else { unreachable!("only a commit materializes") };
-            self.materialize_already_named(segs, started_ns, roots, effects);
+            let Change::Commit { scope, segs, started_ns, roots } = flip.change else { unreachable!("only a commit materializes") };
+            self.materialize_already_named(scope, segs, started_ns, roots, effects);
             return;
         }
         if flip.carry {
-            let Change::Commit { segs, started_ns, roots } = flip.change else { unreachable!("only a commit carries") };
-            self.carry(segs, started_ns, roots, effects);
+            let Change::Commit { scope, segs, started_ns, roots } = flip.change else { unreachable!("only a commit carries") };
+            self.carry(scope, segs, started_ns, roots, effects);
             return;
         }
         if flip.carry_probe_retry {
@@ -10344,7 +10443,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 self.slot = slot;
                 self.manifest = manifest;
                 self.invalidate_reach();
-                self.bloom.prune(&self.manifest.segments, &self.manifest.roots);
+                self.sidecar.prune(&self.manifest.segments, &self.manifest.roots);
                 self.leased = self.manifest.leases.iter().any(|it| it.holder == self.cfg.nonce);
                 self.reclaimed_leases.retain(|holder| self.manifest.leases.iter().any(|it| it.holder == *holder));
             }
@@ -10383,7 +10482,7 @@ impl<A: Allocator + Clone> Plain<A> {
             return;
         }
         if flip.aborted {
-            self.pending_bloom.clear();
+            self.pending_sidecar.clear();
             let Change::Compact { seg, mut stats, .. } = flip.change else { unreachable!("only a compaction aborts") };
             stats.aborted = true;
             let mut refreshed = false;
@@ -10396,7 +10495,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 if !same_reach {
                     self.invalidate_reach();
                 }
-                self.bloom.prune(&self.manifest.segments, &self.manifest.roots);
+                self.sidecar.prune(&self.manifest.segments, &self.manifest.roots);
                 self.leased = self.manifest.leases.iter().any(|it| it.holder == self.cfg.nonce);
                 self.reclaimed_leases.retain(|holder| self.manifest.leases.iter().any(|it| it.holder == *holder));
                 refreshed = true;
@@ -10417,9 +10516,10 @@ impl<A: Allocator + Clone> Plain<A> {
             return;
         }
         let (slot, manifest) = flip.next.expect("built");
+        let payloads_only = matches!(flip.change, Change::Commit { scope: CommitScope::PayloadsOnly, .. });
         let mut released_commit = false;
         let then = match flip.change {
-            Change::Commit { segs, roots, .. } => {
+            Change::Commit { scope, segs, roots, .. } => {
                 self.committing.clear();
                 self.committing.extend(segs.iter().map(|it| it.seg.id));
                 if !self.committed_in_commit.is_empty() {
@@ -10429,7 +10529,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     self.committed_in_commit.clear();
                 }
                 released_commit = self.released || roots.iter().any(|edit| matches!(edit, RootEdit::Release));
-                if let Some(slice) = self.folding.take() {
+                if scope == CommitScope::All && let Some(slice) = self.folding.take() {
                     self.sliced = Some(Sliced { removed: flip.removals.len() as u32, segments: if slice.stats.aborted { 0 } else { slice.stats.segments }, ..slice.stats });
                 }
                 Then::Commit
@@ -10444,38 +10544,44 @@ impl<A: Allocator + Clone> Plain<A> {
         let compact_only = matches!(then, Then::Compact(stats) if !stats.aborted)
             && manifest.generation == prev_gen.saturating_add(1)
             && self.dropped.is_empty();
-        self.checked.clear();
-        self.dropped.clear();
-        self.torn_stamp = false;
+        if !payloads_only {
+            self.checked.clear();
+            self.dropped.clear();
+            self.torn_stamp = false;
+        }
         self.slot = Some(slot);
         self.manifest = manifest;
         if !compact_only {
             self.invalidate_reach();
         }
-        let pending_bloom = core::mem::replace(&mut self.pending_bloom, blaze_own::Vec::new_in(BLOOM_ALLOC));
-        let live_roots: Option<Map<[u8; 32], (), BuildKeyHasher, Kept>> = if pending_bloom.len() > 4 && self.manifest.roots.len() > 8 {
-            let mut set = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: BLOOM_ALLOC, capacity: Some(self.manifest.roots.len()) });
+        if flip.sidecar_written.is_none() {
+            // Leave missing records eligible for backfill after an optional write fails.
+            self.pending_sidecar.clear();
+        }
+        let pending_sidecar = core::mem::replace(&mut self.pending_sidecar, blaze_own::Vec::new_in(SIDECAR_ALLOC));
+        let live_roots: Option<Map<[u8; 32], (), BuildKeyHasher, Kept>> = if pending_sidecar.len() > 4 && self.manifest.roots.len() > 8 {
+            let mut set = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: SIDECAR_ALLOC, capacity: Some(self.manifest.roots.len()) });
             for root in self.manifest.roots.iter() {
-                set.insert(root_bloom_digest(&root.key).0, ());
+                set.insert(root_filter_digest(&root.key).0, ());
             }
             Some(set)
         } else {
             None
         };
-        for (digest, rec) in pending_bloom {
+        for (digest, rec) in pending_sidecar {
             let live_seg = self.manifest.segments.iter().any(|seg| seg.local && seg.digest == digest);
             let live_root = !live_seg
                 && match &live_roots {
                     Some(set) => set.contains_key(&digest.0),
-                    None => self.manifest.roots.iter().any(|root| root_bloom_digest(&root.key) == digest),
+                    None => self.manifest.roots.iter().any(|root| root_filter_digest(&root.key) == digest),
                 };
             if live_seg || live_root {
-                self.bloom.insert_owned(rec);
+                self.sidecar.insert_owned(rec);
             }
         }
-        self.bloom.prune(&self.manifest.segments, &self.manifest.roots);
-        if let Some((replaced, len)) = flip.bloom_written {
-            self.bloom.note_written(replaced, len);
+        self.sidecar.prune(&self.manifest.segments, &self.manifest.roots);
+        if let Some((replaced, len)) = flip.sidecar_written {
+            self.sidecar.note_written(replaced, len);
         }
         self.leased = self.manifest.leases.iter().any(|it| it.holder == self.cfg.nonce);
         self.reclaimed_leases.retain(|holder| self.manifest.leases.iter().any(|it| it.holder == *holder));
@@ -10520,10 +10626,12 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     /// A refused commit's outcome: `why`, its roots and held records kept for the next.
-    fn commit_refused(&mut self, why: StoreError, roots: Vec<RootEdit, A>) {
+    fn commit_refused(&mut self, scope: CommitScope, why: StoreError, roots: Vec<RootEdit, A>) {
         self.committed = Some(Err(why));
         self.committed_in_commit.clear();
-        self.restore_root_edits(roots);
+        if scope == CommitScope::All {
+            self.restore_root_edits(roots);
+        }
         self.sealed_back();
         self.phase = Phase::Ready;
     }
@@ -10531,7 +10639,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// Re-materializes every `already_named` (`written == false`) segment in `segs` onto disk
     /// from its still-valid open mapping in `self.maps`, outside the flip lock, then retries
     /// the commit's flip once every segment has `written == true`.
-    fn materialize_already_named(&mut self, segs: SegDoneVec<A>, started_ns: u64, roots: RootEditVec<A>, effects: &mut EffectList) {
+    fn materialize_already_named(&mut self, scope: CommitScope, segs: SegDoneVec<A>, started_ns: u64, roots: RootEditVec<A>, effects: &mut EffectList) {
         self.materialize_rounds = self.materialize_rounds.saturating_add(1);
         let mut done: SegDoneVec<A> = Vec::with_capacity_in(segs.len(), self.alloc.clone());
         let mut rest: Vec<NextCommit<A>, A> = Vec::with_capacity_in(segs.len(), self.alloc.clone());
@@ -10542,6 +10650,7 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             let Some(&map) = self.by_id.get(&item.seg.id) else {
                 return self.commit_refused(
+                    scope,
                     StoreError::Unfinished { what: "materializing an already_named segment whose open mapping is missing" },
                     roots,
                 );
@@ -10550,11 +10659,11 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         let next_started = if done.is_empty() { self.now_ns } else { started_ns };
         if rest.is_empty() {
-            self.start_flip(Change::Commit { segs: done, started_ns: next_started, roots }, effects);
+            self.start_flip(Change::Commit { scope, segs: done, started_ns: next_started, roots }, effects);
             return;
         }
         let first = rest.remove(0);
-        self.write_segment(first, Why::Commit { started_ns: next_started, roots, rest, done }, &[], &[], effects);
+        self.write_segment(first, Why::Commit { scope, started_ns: next_started, roots, rest, done }, &[], &[], effects);
     }
 
     /// One round of a commit carrying forward the records its roots name whose segment a
@@ -10566,7 +10675,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// then asked again, naming the commit's segments and it. The records are the commit's
     /// own from then on: no longer reused, so nothing more is checked of them. Counted in
     /// [`Plain::carried`].
-    fn carry(&mut self, segs: SegDoneVec<A>, started_ns: u64, mut roots: Vec<RootEdit, A>, effects: &mut Vec<Effect>) {
+    fn carry(&mut self, scope: CommitScope, segs: SegDoneVec<A>, started_ns: u64, mut roots: Vec<RootEdit, A>, effects: &mut Vec<Effect>) {
         self.carry_rounds += 1;
         let carrying = core::mem::replace(&mut self.carrying, Vec::new_in(self.alloc.clone()));
         use format::Temperature::{Cold, Hot, Warm};
@@ -10583,11 +10692,11 @@ impl<A: Allocator + Clone> Plain<A> {
                 .or_else(|| self.find_in(&[Namespace::LOCAL], &Key(key)))
             else {
                 // Not mapped here any more: nothing to carry from. The typed stop.
-                return self.commit_refused(StoreError::SweptUnder { key, segment }, roots);
+                return self.commit_refused(scope, StoreError::SweptUnder { key, segment }, roots);
             };
             if ReservedTag::Pointer.is(entry.tag) {
                 // A pointer's carried value would read as its newest: not carried.
-                return self.commit_refused(StoreError::SweptUnder { key, segment }, roots);
+                return self.commit_refused(scope, StoreError::SweptUnder { key, segment }, roots);
             }
             let mapped = &self.maps[at];
             let out = match mapped.seg().temperature {
@@ -10596,7 +10705,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 Hot => &mut hot,
             };
             if let Err(error) = out.put_known(&entry, mapped.payload(&entry)) {
-                return self.commit_refused(error.into_store(entry.tag), roots);
+                return self.commit_refused(scope, error.into_store(entry.tag), roots);
             }
         }
         self.touches.retain(|it| carrying.binary_search(it).is_err());
@@ -10609,25 +10718,25 @@ impl<A: Allocator + Clone> Plain<A> {
             roots.push(RootEdit::Lease { since: self.opened_generation + 1, opened_ns: self.opened_ns });
         }
         self.carried += carried_now.widen_to::<u64>();
-        self.write_extra_commit_batches([cold, warm, hot], segs, started_ns, roots, effects);
+        self.write_extra_commit_batches(scope, [cold, warm, hot], segs, started_ns, roots, effects);
     }
 
-    fn write_extra_commit_batches(&mut self, batches: impl IntoIterator<Item = Batch>, segs: SegDoneVec<A>, started_ns: u64, roots: RootEditVec<A>, effects: &mut EffectList) {
+    fn write_extra_commit_batches(&mut self, scope: CommitScope, batches: impl IntoIterator<Item = Batch>, segs: SegDoneVec<A>, started_ns: u64, roots: RootEditVec<A>, effects: &mut EffectList) {
         let no_split = self.plant() == Plant::CommitNoSplit;
         let mut rest = self.alloc_vec();
         for batch in batches {
             match laid_of_split(batch, self.tiers().segment_most(), no_split, self.alloc.clone()) {
                 Ok(laid) => rest.extend(laid.into_iter().map(NextCommit::Laid)),
-                Err(why) => return self.commit_refused(why, roots),
+                Err(why) => return self.commit_refused(scope, why, roots),
             }
         }
         self.record_committed_keys(&rest);
         if rest.is_empty() {
-            self.start_flip(Change::Commit { segs, started_ns, roots }, effects);
+            self.start_flip(Change::Commit { scope, segs, started_ns, roots }, effects);
             return;
         }
         let first = rest.remove(0);
-        self.write_segment(first, Why::Commit { started_ns, roots, rest, done: segs }, &[], &[], effects);
+        self.write_segment(first, Why::Commit { scope, started_ns, roots, rest, done: segs }, &[], &[], effects);
     }
 
     /// Refreshes any [`RootEdit::Set`] carrying monotonic [`PendingUnion`] metadata against the
@@ -10656,7 +10765,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     if reach_of(got.tag) != TagReach::Indexes {
                         let tag = got.tag;
                         drop(merged);
-                        return self.commit_refused(StoreError::NotAnIndex { root: ck.0, key: ck.0, tag }, roots);
+                        return self.commit_refused(CommitScope::All, StoreError::NotAnIndex { root: ck.0, key: ck.0, tag }, roots);
                     }
                     for chunk in got.bytes.chunks_exact(32) {
                         if let Some(&raw) = chunk.first_chunk::<32>() {
@@ -10665,30 +10774,30 @@ impl<A: Allocator + Clone> Plain<A> {
                     }
                 } else if self.plant() == Plant::PoisonOnDanglingRoot {
                     drop(merged);
-                    return self.commit_refused(StoreError::RootGone { generation: self.manifest.generation, key: ck.0 }, roots);
+                    return self.commit_refused(CommitScope::All, StoreError::RootGone { generation: self.manifest.generation, key: ck.0 }, roots);
                 }
             }
-            let bytes = sorted_keys(&merged, BLOOM_ALLOC);
+            let bytes = sorted_keys(&merged, SIDECAR_ALLOC);
             drop(merged);
             let count = (bytes.len() / 32).widen_to::<u64>();
             let most = ROOT_INDEXES_MOST.widen_to::<u64>();
             if count > most {
-                return self.commit_refused(StoreError::IndexOver { keys: count, most }, roots);
+                return self.commit_refused(CommitScope::All, StoreError::IndexOver { keys: count, most }, roots);
             }
             let new_key = Key(ContentId::of(INDEXED_ROOT_DOMAIN, &bytes));
             let tag = ReservedTag::IndexedRoot.tag();
             if self.get_mapped_in(&[Namespace::LOCAL], &new_key).is_none() && out.entries.iter().all(|e| e.key != new_key.0) {
                 if let Err(err) = out.put(new_key, tag, &bytes) {
-                    return self.commit_refused(err.into_store(tag), roots);
+                    return self.commit_refused(CommitScope::All, err.into_store(tag), roots);
                 }
                 if let Some(held) = self.sealed.iter_mut().find(|h| h.batch.namespace == Namespace::LOCAL) {
                     if let Err(err) = held.put(new_key, tag, &bytes) {
-                        return self.commit_refused(err.into_store(tag), roots);
+                        return self.commit_refused(CommitScope::All, err.into_store(tag), roots);
                     }
                 } else {
                     let mut held = Held::new(Namespace::LOCAL);
                     if let Err(err) = held.put(new_key, tag, &bytes) {
-                        return self.commit_refused(err.into_store(tag), roots);
+                        return self.commit_refused(CommitScope::All, err.into_store(tag), roots);
                     }
                     self.sealed.push(held);
                 }
@@ -10699,20 +10808,21 @@ impl<A: Allocator + Clone> Plain<A> {
         if self.cfg.liveness == Liveness::Reached {
             self.reused_now_ns = now_ns;
             match self.reused_par(&roots, now_ns, par) {
-                Ok((touches, blooms)) => {
+                Ok((touches, sidecars)) => {
                     self.touches = touches;
-                    for (digest, rec) in blooms {
-                        self.record_pending_bloom(digest, rec);
+                    for (digest, rec) in sidecars {
+                        self.record_pending_sidecar(digest, rec);
                     }
                 }
-                Err(why) => return self.commit_refused(why, roots),
+                Err(why) => return self.commit_refused(CommitScope::All, why, roots),
             }
         }
+        self.stage_commit_root_sidecars(&roots, &[&out], &[], par);
         if out.is_empty() {
-            self.start_flip(Change::Commit { segs, started_ns, roots }, effects);
+            self.start_flip(Change::Commit { scope: CommitScope::All, segs, started_ns, roots }, effects);
             return;
         }
-        self.write_extra_commit_batches([out], segs, started_ns, roots, effects);
+        self.write_extra_commit_batches(CommitScope::All, [out], segs, started_ns, roots, effects);
     }
 
     /// Records this process's commits carried forward, ever ([`CARRY_ROUNDS`]): the store's
@@ -10749,7 +10859,7 @@ impl<A: Allocator + Clone> Plain<A> {
 
     /// Maps each segment of this process's manifest it has not mapped; then what `then` says.
     fn map_new(&mut self, then: Then, effects: &mut Vec<Effect>) {
-        // Lazy until whole: no unrelated prior-boot row is mapped before a probe or Bloom match
+        // Lazy until whole: no unrelated prior-boot row is mapped before a probe or Sidecar match
         // reaches it (probe.rs). On `Then::Commit` we still map ONLY the segment(s) this commit
         // just wrote (`self.committing`, same boot = O(1), 0 BLAKE3) so `At::Held` lookups and
         // `open_files` stay valid without touching unrelated prior-boot segments.
@@ -10986,37 +11096,71 @@ impl<A: Allocator + Clone> Plain<A> {
         if !self.ready() {
             return false;
         }
-        let mut ids = Vec::new_in(self.alloc.clone());
-        ids.extend(self.manifest.segments.iter().filter(|it| it.local && !it.sealed && it.boot == self.cfg.boot).map(|it| (it.id, it.generation)));
-        if ids.is_empty() {
-            // Nothing to seal, but rows this process checked at a first hit (or lost) after
-            // its open: one flip records them for the boot, so no later process checks again.
-            if self.pending_stamps() {
-                self.start_flip(Change::Stamp, effects);
-                return true;
+        let mut ids = self.alloc_vec();
+        let skip_barrier = self.plant() == Plant::SealBeforeBarrier;
+        let mut left = 0u32;
+        let mut backfill = false;
+        for row in 0..self.manifest.segments.len() {
+            let seg = self.manifest.segments[row];
+            if !seg.local || self.dropped.contains(&seg.id) {
+                continue;
             }
-            return false;
-        }
-        if self.plant() == Plant::SealBeforeBarrier {
-            self.start_flip(Change::Seal { ids }, effects);
-            return true;
-        }
-        for (i, (id, _)) in ids.iter().enumerate() {
-            let (file, tag) = (self.segment_file(*id), self.tag(BARRIER, i as u32));
+            if seg.sealed {
+                if !self.sidecar.has_sealed(&seg) || self.sidecar.raw_record(&seg).is_none() {
+                    backfill = true;
+                    if !self.by_id.contains_key(&seg.id) {
+                        self.queue_map(row, seg.id, effects);
+                        left += 1;
+                    }
+                }
+                continue;
+            }
+            if seg.boot != self.cfg.boot {
+                continue;
+            }
+            let index = ids.len().saturate::<u32>();
+            ids.push((seg.id, seg.generation));
+            if !self.by_id.contains_key(&seg.id) {
+                self.queue_map(row, seg.id, effects);
+                left += 1;
+            }
+            if skip_barrier {
+                continue;
+            }
+            let (file, tag) = (self.segment_file(seg.id), self.tag(BARRIER, index));
             // A fetched segment is written whole with no sync (`Effect::WriteUnsynced`, by
             // `Driven::fetch_missing`), which a power cut may undo until a sync covers it: a
             // barrier orders writes, not a name's replacement, so a published row (fetched or
             // pushed: few, and off the edit path) is synced.
-            let published = self.manifest.segments.iter().any(|it| it.id == *id && it.published);
-            if published {
+            if seg.published {
                 self.put_path.syncs += 1;
             } else {
                 self.put_path.barriers += 1;
             }
-            effects.push(if published { Effect::Sync { file, tag } } else { Effect::Barrier { file, tag } });
+            effects.push(if seg.published { Effect::Sync { file, tag } } else { Effect::Barrier { file, tag } });
+            left += 1;
         }
-        self.phase = Phase::Sealing { left: ids.len() as u32, ids };
+        if ids.is_empty() && !backfill && !self.pending_stamps() {
+            return false;
+        }
+        if left == 0 {
+            self.finish_sealing(ids, effects);
+        } else {
+            self.phase = Phase::Sealing { left, ids };
+        }
         true
+    }
+
+    fn finish_sealing(&mut self, ids: Vec<(u64, u64), A>, effects: &mut EffectList) {
+        for &(id, _) in &ids {
+            let mapped = &self.maps[*self.by_id.get(&id).expect("sealed segment mapped")];
+            let seg = *mapped.seg();
+            if !self.sidecar.has_sealed(&seg) {
+                let record = SidecarBuilder::build_sealed_from_run(mapped.run(), &seg.digest);
+                self.record_pending_sidecar(seg.digest, record);
+            }
+        }
+        self.start_flip(Change::Seal { ids }, effects);
     }
 
     /// The sealed segments of an earlier boot this boot has not walked yet: what the
@@ -11147,11 +11291,9 @@ impl<A: Allocator + Clone> Plain<A> {
             Then::Open | Then::Stamp | Then::Probe => {}
             Then::All => {
                 self.all_mapped_par(par);
-                self.request_deferred_bloom(effects);
             }
             Then::RetryCommit => {
                 self.all_mapped_par(par);
-                self.request_deferred_bloom(effects);
                 if let Some(change) = self.retry_commit.take() {
                     self.start_flip(change, effects);
                     return;
@@ -11166,8 +11308,7 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             Then::RetryUnion => {
                 self.all_mapped_par(par);
-                self.request_deferred_bloom(effects);
-                if let Some(Change::Commit { segs, started_ns, roots }) = self.retry_commit.take() {
+                if let Some(Change::Commit { segs, started_ns, roots, .. }) = self.retry_commit.take() {
                     self.retry_union_commit(segs, started_ns, roots, par, effects);
                     return;
                 }
@@ -11177,7 +11318,7 @@ impl<A: Allocator + Clone> Plain<A> {
             self.start_flip(Change::Stamp, effects);
             return;
         }
-        self.phase = if self.bloom_loading { Phase::LoadingBloom } else { Phase::Ready };
+        self.phase = Phase::Ready;
     }
 
     // ---- completions ----
@@ -11208,7 +11349,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let op = ((completion.tag.0 - self.cfg.tags) >> 32) as u8;
         let index = completion.tag.0 as u32;
         self.now_ns = now_ns;
-        if op == LATE_SYNC || op == BLOOM_CLEANUP {
+        if op == LATE_SYNC || op == SIDECAR_CLEANUP {
             return;
         }
         if matches!(self.phase, Phase::Broken) {
@@ -11221,7 +11362,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let done = completion.done;
         let unlink_early = self.plant() == Plant::UnlinkEarly;
         let outcome: Result<(), StoreError> = match (op, &self.phase) {
-            (BLOOM_MAP, _) if self.bloom_loading => self.complete_bloom_map(done, now_ns, par, effects),
+            (SIDECAR_MAP, _) if self.sidecar_loading => self.complete_sidecar_map(done, now_ns, effects),
             (HEAD_READ, Phase::ReadHead(_)) => self.complete_head_read(index, &done, now_ns, effects),
             (MANIFEST_READ, Phase::ReadManifest { .. }) => self.complete_manifest_read(index, &done, now_ns, effects),
             (HEAD_MAKE, Phase::MakeHead) => self.complete_head_make(index, &done, effects),
@@ -11229,22 +11370,22 @@ impl<A: Allocator + Clone> Plain<A> {
             (LIST | FOOTER_READ, Phase::Orphans { .. }) => self.complete_orphans(op, index, &done, effects),
             (MAP, Phase::Mapping { .. }) => self.complete_map_segment(index, done, par, effects),
             (LIST, Phase::CheckMaps { .. }) => self.complete_check_maps(index, &done, par, effects),
-            (BARRIER, Phase::Sealing { .. }) => self.complete_sealing(index, &done, effects),
+            (MAP | BARRIER, Phase::Sealing { .. }) => self.complete_sealing(op, index, done, par, effects),
             (REMOVE, Phase::Removing { .. }) => self.complete_removing(index, &done, effects),
             (LIST, Phase::Listing) => self.complete_listing(index, done, now_ns, effects),
             (SEG_TRUNCATE | SEG_PIECE, Phase::Writing(_, _)) => self.complete_segment_write(op, index, &done, batches, records, effects),
             (SEG_RENAME, Phase::Renaming(_, _))
             | (SEG_UNWRITE, Phase::Unwriting { .. })
             | (SEG_SYNC, Phase::SyncingSegment(_, _)) => self.complete_segment_finish(op, index, &done, batches, records, effects),
-            (REMOVE | BLOOM_STAGE | LOCK | LOCK_WAIT, Phase::Flipping(flip))
+            (REMOVE | SIDECAR_STAGE | LOCK | LOCK_WAIT, Phase::Flipping(flip))
                 if (op == REMOVE && unlink_early && index >= EARLY_REMOVE && flip.early > 0)
-                    || (op == BLOOM_STAGE && flip.bloom_staging)
+                    || (op == SIDECAR_STAGE && flip.sidecar_staging)
                     || op == LOCK
                     || op == LOCK_WAIT =>
             {
                 self.complete_flip_acquire(op, index, &done, effects)
             }
-            (INSTALL_SEGMENT | LOG_TRUNCATE | LOG_WRITE | LOG_SYNC | DIR_SYNC | BLOOM_WRITE, Phase::Flipping(_)) => {
+            (INSTALL_SEGMENT | LOG_TRUNCATE | LOG_WRITE | LOG_SYNC | DIR_SYNC | SIDECAR_WRITE | SIDECAR_BARRIER, Phase::Flipping(_)) => {
                 self.complete_flip_log(op, index, &done, effects)
             }
             (SLOT_WRITE | HEAD_SYNC | RETIRE_FILE | UNLOCK, Phase::Flipping(_)) => {
@@ -11258,27 +11399,13 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     #[inline(never)]
-    fn complete_bloom_map<P: Par>(&mut self, done: Done, now_ns: u64, par: &P, effects: &mut EffectList) -> Result<(), StoreError> {
-        self.bloom_loading = false;
+    fn complete_sidecar_map(&mut self, done: Done, now_ns: u64, effects: &mut EffectList) -> Result<(), StoreError> {
+        self.sidecar_loading = false;
         if let Done::Mapped(map) = done {
-            self.bloom.set_mapping(map);
-            if self.slot.is_some() {
-                self.bloom.index_manifest(&self.manifest.segments, &self.manifest.roots);
-            }
+            self.sidecar.set_mapping(map);
         }
         if let Some(parked) = self.open_parked.take() {
             return self.resolved(Ctx::Open, parked.base, false, parked.fell_back, now_ns, effects);
-        }
-        if matches!(self.phase, Phase::LoadingBloom) {
-            self.phase = Phase::Ready;
-            if let Some(keys) = self.bloom_parked_keys.take() {
-                let pending = self.map_matching_keys_par(keys.as_slice(), now_ns, par, effects)?;
-                if !pending && let Some(work) = self.planning_compact.take() {
-                    self.plan_compact(work, effects);
-                }
-            } else if let Some(change) = self.bloom_parked_flip.take() {
-                self.start_flip(change, effects);
-            }
         }
         Ok(())
     }
@@ -11357,14 +11484,6 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
                 // A torn slot beside it: a newer flip was cut, and the segments it
                 // named are found and reported by the directory's look.
-                if ctx == Ctx::Open && !self.bloom_loading {
-                    if self.eager || self.plant() == Plant::MapsAllAtOpen {
-                        self.bloom_loading = true;
-                        effects.push(Effect::Map { file: self.bloom_file.share(), extent: Extent::Whole, tag: self.tag(BLOOM_MAP, 0) });
-                    } else {
-                        self.bloom_deferred = true;
-                    }
-                }
                 self.read_manifest(ctx, [Some(newest), older], 0, ctx == Ctx::Open && torn.is_some(), effects);
                 Ok(())
             }
@@ -11586,28 +11705,34 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     #[inline(never)]
-    fn complete_sealing(&mut self, index: u32, done: &Done, effects: &mut EffectList) -> Result<(), StoreError> {
-        let phase_name = self.what();
-        let Phase::Sealing { left, ids } = &mut self.phase else {
-            return Err(StoreError::Unasked { op: BARRIER, index, phase: phase_name });
-        };
-        let id = ids
-            .get(index.widen_to::<usize>())
-            .map(|it| it.0)
-            .ok_or(StoreError::Unasked { op: BARRIER, index, phase: "sealing" })?;
+    fn complete_sealing<P: Par>(&mut self, op: u8, index: u32, done: Done, par: &P, effects: &mut EffectList) -> Result<(), StoreError> {
+        let unasked = || StoreError::Unasked { op, index, phase: "sealing" };
+        if op == MAP {
+            let seg = self.manifest.segments.get(index.widen_to::<usize>()).ok_or_else(unasked)?;
+            // An already sealed segment is being mapped only to fill in optional acceleration.
+            if !seg.sealed || matches!(done, Done::Mapped(_)) {
+                self.on_map_par(index, done, par)?;
+            } else if let Some(file) = self.pending_map_files.get_mut(index.widen_to::<usize>()) {
+                *file = None;
+            }
+        } else {
+            let Phase::Sealing { ids, .. } = &self.phase else { return Err(unasked()) };
+            let id = ids.get(index.widen_to::<usize>()).ok_or_else(unasked)?.0;
+            if let Some(why) = io("ordering a segment before the flip that seals it", &self.segment_file(id), &done) {
+                return Err(why);
+            }
+            if !matches!(done, Done::Ordered | Done::Synced) {
+                return Err(unasked());
+            }
+        }
+        let Phase::Sealing { left, .. } = &mut self.phase else { return Err(unasked()) };
         *left -= 1;
         let left = *left;
-        if let Some(why) = io("ordering a segment before the flip that seals it", &self.segment_file(id), done) {
-            return Err(why);
-        }
-        if !matches!(done, Done::Ordered | Done::Synced) {
-            return Err(StoreError::Unasked { op: BARRIER, index, phase: "sealing" });
-        }
         if left == 0 {
             let Phase::Sealing { ids, .. } = core::mem::replace(&mut self.phase, Phase::Broken) else {
-                return Err(StoreError::Unasked { op: BARRIER, index, phase: "sealing" });
+                return Err(unasked());
             };
-            self.start_flip(Change::Seal { ids }, effects);
+            self.finish_sealing(ids, effects);
         }
         Ok(())
     }
@@ -11832,18 +11957,22 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
                 Ok(())
             }
-            BLOOM_STAGE => {
-                // `bloom` is a rebuildable acceleration sidecar: staging failure outside the lock
-                // never aborts the flip; fall through to acquiring `flip` with `bloom_staged = None`,
-                // the loss counted in the report (`Report::bloom_stage_failed`).
+            SIDECAR_STAGE => {
+                // `sidecar` is a rebuildable acceleration sidecar: staging failure outside the lock
+                // never aborts the flip; fall through to acquiring `flip` with `sidecar_staged = None`,
+                // the loss counted in the report (`Report::sidecar_stage_failed`).
                 let phase_name = self.what();
                 let Phase::Flipping(flip) = &mut self.phase else {
                     return Err(StoreError::Unasked { op, index, phase: phase_name });
                 };
-                flip.bloom_staging = false;
-                if matches!(done, Done::Failed(_) | Done::Broken { .. }) {
-                    flip.bloom_staged = None;
-                    self.report.bloom_stage_failed = self.report.bloom_stage_failed.saturating_add(1);
+                flip.sidecar_staging = false;
+                let failed = !matches!(done, Done::Written);
+                let temp = if failed { flip.sidecar_staged.take() } else { None };
+                if failed {
+                    self.report.sidecar_stage_failed = self.report.sidecar_stage_failed.saturating_add(1);
+                }
+                if let Some(temp) = temp {
+                    effects.push(Effect::Remove { file: temp.file, tag: self.tag(SIDECAR_CLEANUP, 0) });
                 }
                 effects.push(Effect::Lock { file: self.flip.share(), mode: LockMode::Exclusive, tag: self.tag(LOCK, 0) });
                 Ok(())
@@ -11962,22 +12091,49 @@ impl<A: Allocator + Clone> Plain<A> {
                 self.write_slot(effects);
                 Ok(())
             }
-            BLOOM_WRITE => {
-                // `bloom` is a rebuildable acceleration sidecar: an I/O error renaming or
-                // appending to it never aborts the generation flip, but we clear `bloom_written`
-                // so `BloomIndex::mapped_bytes` is only updated when the write actually succeeded.
+            SIDECAR_WRITE => {
+                // `sidecar` is a rebuildable acceleration sidecar: an I/O error renaming or
+                // appending to it never aborts the generation flip, but we clear `sidecar_written`
+                // so `SidecarIndex::mapped_bytes` is only updated when the write actually succeeded.
                 // When `RenameUnsynced` succeeded (`Done::Renamed`), the temp file was atomically
-                // consumed so clear `bloom_staged`; otherwise leave `bloom_staged` so `flipped()`
+                // consumed so clear `sidecar_staged`; otherwise leave `sidecar_staged` so `flipped()`
                 // removes the unused temp file after unlock.
                 let phase_name = self.what();
                 let Phase::Flipping(flip) = &mut self.phase else {
                     return Err(StoreError::Unasked { op, index, phase: phase_name });
                 };
-                if matches!(done, Done::Renamed) {
-                    flip.bloom_staged = None;
-                } else if matches!(done, Done::Failed(_) | Done::Broken { .. }) {
-                    flip.bloom_written = None;
-                    self.report.bloom_write_failed = self.report.bloom_write_failed.saturating_add(1);
+                let expected = flip.sidecar_written.is_some_and(|(replaced, _)| {
+                    if replaced { matches!(done, Done::Renamed) } else { matches!(done, Done::Appended) }
+                });
+                if expected && matches!(done, Done::Renamed) {
+                    flip.sidecar_staged = None;
+                } else if !expected {
+                    if flip.sidecar_written.is_some_and(|(replaced, _)| !replaced) {
+                        self.sidecar.note_failed_append();
+                    }
+                    flip.sidecar_written = None;
+                    self.report.sidecar_write_failed = self.report.sidecar_write_failed.saturating_add(1);
+                }
+                if expected
+                    && matches!(flip.change, Change::Seal { .. })
+                    && self.plant() != Plant::SealBeforeBarrier
+                {
+                    self.put_path.barriers += 1;
+                    effects.push(Effect::Barrier { file: self.sidecar_file.share(), tag: self.tag(SIDECAR_BARRIER, 0) });
+                    return Ok(());
+                }
+                self.write_slot(effects);
+                Ok(())
+            }
+            SIDECAR_BARRIER => {
+                if !matches!(done, Done::Ordered | Done::Synced) {
+                    if let Phase::Flipping(flip) = &mut self.phase
+                        && let Some((replaced, len)) = flip.sidecar_written.take()
+                    {
+                        // The file write completed, but a later seal must retry persistence.
+                        self.sidecar.note_written(replaced, len);
+                    }
+                    self.report.sidecar_write_failed = self.report.sidecar_write_failed.saturating_add(1);
                 }
                 self.write_slot(effects);
                 Ok(())
@@ -12057,17 +12213,17 @@ impl<A: Allocator + Clone> Plain<A> {
         {
             // Private staged temporary segment (`seg-<temp>`): remove immediately on I/O failure
             // (e.g. ENOSPC) to reclaim disk space right away without touching any canonical segment.
-            effects.push(Effect::Remove { file: writing.file.share(), tag: self.tag(BLOOM_CLEANUP, 1) });
+            effects.push(Effect::Remove { file: writing.file.share(), tag: self.tag(SIDECAR_CLEANUP, 1) });
         }
         if let Phase::Flipping(flip) = &mut self.phase
-            && let Some(staged) = flip.bloom_staged.take()
+            && let Some(staged) = flip.sidecar_staged.take()
         {
-            effects.push(Effect::Remove { file: staged.file, tag: self.tag(BLOOM_CLEANUP, 0) });
+            effects.push(Effect::Remove { file: staged.file, tag: self.tag(SIDECAR_CLEANUP, 0) });
         }
         if let Some(flip) = self.flip_parked.as_mut()
-            && let Some(staged) = flip.bloom_staged.take()
+            && let Some(staged) = flip.sidecar_staged.take()
         {
-            effects.push(Effect::Remove { file: staged.file, tag: self.tag(BLOOM_CLEANUP, 0) });
+            effects.push(Effect::Remove { file: staged.file, tag: self.tag(SIDECAR_CLEANUP, 0) });
         }
         if self.holds_lock {
             // A failure under the flip lock lets the lock go as the store stops, with
@@ -12127,8 +12283,9 @@ impl<A: Allocator + Clone> Plain<A> {
     fn resolved(&mut self, ctx: Ctx, base: Base, fresh: bool, fell_back: bool, now_ns: u64, effects: &mut Vec<Effect>) -> Result<(), StoreError> {
         match ctx {
             Ctx::Open => {
-                if self.bloom_loading {
+                if self.sidecar_loading {
                     self.open_parked = Some(OpenParked { base, fell_back });
+                    self.phase = Phase::LoadingSidecar;
                     return Ok(());
                 }
                 self.slot = base.slot;
@@ -12136,7 +12293,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 self.invalidate_reach();
                 self.opened_ns = now_ns;
                 self.opened_generation = self.manifest.generation;
-                self.bloom.index_manifest(&self.manifest.segments, &self.manifest.roots);
+                self.sidecar.index_manifest(&self.manifest.segments, &self.manifest.roots);
                 // Rows retired as lost and not yet reported to a caller who got the report
                 // (whoever wrote them: this open's process before a crash, or another): this
                 // open reports them, and clears them only after its own report is handed.
@@ -12168,7 +12325,7 @@ impl<A: Allocator + Clone> Plain<A> {
     fn segment_written(&mut self, synced: Synced<A>, why: Why<A>, batches: &[&Batch], records: &[LentRecord<'_>], effects: &mut EffectList) {
         let (writing, written) = synced.into_ready();
         match why {
-            Why::Commit { started_ns, roots, mut rest, mut done } => {
+            Why::Commit { scope, started_ns, roots, mut rest, mut done } => {
                 let (file, staged) = match writing.rename_to {
                     Some(canonical) => (canonical, Some(writing.file)),
                     None => (writing.file, None),
@@ -12176,10 +12333,10 @@ impl<A: Allocator + Clone> Plain<A> {
                 done.push(ReadySegment { seg: writing.seg, file, written, staged });
                 if !rest.is_empty() {
                     let next = rest.remove(0);
-                    self.write_segment(next, Why::Commit { started_ns, roots, rest, done }, batches, records, effects);
+                    self.write_segment(next, Why::Commit { scope, started_ns, roots, rest, done }, batches, records, effects);
                     return;
                 }
-                self.start_flip(Change::Commit { segs: done, started_ns, roots }, effects);
+                self.start_flip(Change::Commit { scope, segs: done, started_ns, roots }, effects);
             }
             Why::Compact { candidates, mode, stats } => {
                 let empty_orphans = self.alloc_vec();

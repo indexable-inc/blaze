@@ -32,16 +32,38 @@ pub enum TokenOrigin {
 }
 
 impl TokenOrigin {
-    fn encode<S: Sink>(self, out: &mut S) {
-        let (tag, value) = match self {
+    fn parts(self) -> (u8, u32) {
+        match self {
             TokenOrigin::Input(at) => (0, at),
             TokenOrigin::AttrArgs(at) => (1, at),
             TokenOrigin::Def(at) => (2, at),
             TokenOrigin::Params(at) => (3, at),
             TokenOrigin::Made(transparency) => (4, u32::from(transparency.byte())),
-        };
+        }
+    }
+
+    fn encode<S: Sink>(self, out: &mut S) {
+        let (tag, value) = self.parts();
         out.put(&[tag]);
         out.put(&value.to_be_bytes());
+    }
+
+    /// Packed origin in stream-token coordinates, shared by expansion records and ZIR.
+    pub fn to_word(self) -> u64 {
+        let (tag, value) = self.parts();
+        u64::from(value) << 3 | u64::from(tag)
+    }
+
+    pub fn from_word(word: u64) -> Option<Self> {
+        let value = u32::try_from(word >> 3).ok()?;
+        Some(match word & 0b111 {
+            0 => Self::Input(value),
+            1 => Self::AttrArgs(value),
+            2 => Self::Def(value),
+            3 => Self::Params(value),
+            4 => Self::Made(Transparency::from_byte(u8::try_from(value).ok()?)?),
+            _ => return None,
+        })
     }
 }
 
@@ -122,15 +144,28 @@ impl NestedCall {
 
 /// A position the reader fills when it places the expansion.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
 pub enum HoleOf {
     /// `line!()`: the `0u32` token becomes the line of the outermost call.
-    Line,
+    Line = 0,
     /// `column!()`: its column.
-    Column,
+    Column = 1,
     /// `file!()`: the `""` token becomes the path of its file.
-    File,
+    File = 2,
     /// `module_path!()`: the `""` token becomes the path of the module the call is in.
-    ModulePath,
+    ModulePath = 3,
+}
+
+impl HoleOf {
+    pub fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Line),
+            1 => Some(Self::Column),
+            2 => Some(Self::File),
+            3 => Some(Self::ModulePath),
+            _ => None,
+        }
+    }
 }
 
 /// A placeholder token of the expansion and what fills it.
@@ -565,14 +600,8 @@ impl<'a> Expansion<'a> {
         }
         out.put(&crate::tokens::index(self.holes.len()).to_be_bytes());
         for hole in self.holes.iter() {
-            let of = match hole.of {
-                HoleOf::Line => 0,
-                HoleOf::Column => 1,
-                HoleOf::File => 2,
-                HoleOf::ModulePath => 3,
-            };
             out.put(&hole.token.to_be_bytes());
-            out.put(&[of]);
+            out.put(&[hole.of as u8]);
         }
         self.reads.encode(out);
         out.put(&crate::tokens::index(self.diagnostics.len()).to_be_bytes());

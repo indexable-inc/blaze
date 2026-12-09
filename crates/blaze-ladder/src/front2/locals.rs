@@ -30,7 +30,7 @@ use core::ptr::NonNull;
 
 use blaze_hash::cap::Map;
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::{Range, RowIdx, ScopeId, View};
+use blaze_zir::body::{Range, RowIdx, ScopeId, ZirBodyView};
 use blaze_mem::Frame;
 use blaze_own::{Alloc, cap::{RawBuf, Vec}};
 use crate::guarded::Covariant;
@@ -69,7 +69,7 @@ pub enum LocalKind {
 
 impl LocalKind {
     fn of(syntax: u16) -> LocalKind {
-        match blaze_file_items::syntax_kind(syntax) {
+        match blaze_zir::syntax_kind(syntax) {
             SyntaxKind::FN => LocalKind::Fn,
             SyntaxKind::CONST => LocalKind::Const,
             SyntaxKind::STATIC => LocalKind::Static,
@@ -148,7 +148,7 @@ impl LocalKind {
     }
 
     /// Whether an item of this kind is an item of its block's MODULE in the names library
-    /// (blaze-scope blocks.rs; `blaze_file_items::nested::NestedKind::makes_module`): a
+    /// (blaze-scope blocks.rs; `blaze_zir::nested::NestedKind::makes_module`): a
     /// struct, enum, union, type alias or trait. Its key is the library's, its head is made by
     /// the ordinary code ([`super::heads`]'s `Store::step`), and a path naming it is resolved
     /// by the one name solver at that module ([`Row::module`]). A trait's methods are also
@@ -328,7 +328,7 @@ pub struct LocalHead<'n> {
     pub names_at: LibKey,
     pub enclosing: ItemKey,
     pub scope: u32,
-    /// Where it is in its enclosing body's text (blaze-lower `View::site`): `text`'s own range
+    /// Where it is in its enclosing body's text (blaze-zir `ZirBodyView::site`): `text`'s own range
     /// when written there, else (`copied`) the outermost macro call whose expansion wrote it.
     pub range: Range,
     /// `text` is a copy of an expansion's words (a macro call in the enclosing body wrote the
@@ -341,7 +341,7 @@ pub struct LocalHead<'n> {
     /// wrote as `crate` names the macro's crate (bstd's `main!` writes `static MANIFEST:
     /// $crate::grant::Manifest` and `fn hosted(cx: &$crate::Cx, ..)` in the user's `main`).
     /// A row a macro call INSIDE the body wrote is a copy: its column is made with it from the
-    /// lowered body's marks of the words it copies (`View::marks_in`,
+    /// lowered body's marks of the words it copies (`ZirBodyView::marks_in`,
     /// `mark_site::column_of_copy`). `None` for a text of a file, and for a copy with no
     /// marked word.
     pub marks: Option<TextMarks<'n>>,
@@ -418,7 +418,7 @@ pub(super) fn owner_scanned_text<'n, S: NamesSource<'n>>(names: S, owner_item: L
         return Some(if let Some(header) = it.impl_header {
             header
         } else if matches!(names.detail_of(owner_item), Some(ItemDetail::Trait)) {
-            blaze_file_items::nested::trait_head(it.text)
+            blaze_zir::nested::trait_head(it.text)
         } else {
             it.text
         });
@@ -739,7 +739,7 @@ impl<'n> Locals<'n> {
     /// Keeps the local items of the body `at` lowered to `view`, once per body: their rows in
     /// the frame, their keys filed in `keys`. A body with none keeps nothing. `alloc` holds
     /// the `use` trees' scratch.
-    pub fn keep<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, at: Enclosing<'n>, view: &View<'_>, alloc: Alloc<'_>) -> Result<(), HeadError> {
+    pub fn keep<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, at: Enclosing<'n>, view: &ZirBodyView<'_>, alloc: Alloc<'_>) -> Result<(), HeadError> {
         if self.bodies.contains_key(&at.owner) {
             return Ok(());
         }
@@ -761,7 +761,7 @@ impl<'n> Locals<'n> {
         // or static's own body is the library's item of its block's module when its blocks
         // are written (`Self::library_twin`). A head-level anonymous constant maps its blocks
         // back to its enclosing library item's block modules (`self.head_anons`).
-        let nested = blaze_file_items::nested::scan(at.text, alloc);
+        let nested = blaze_zir::nested::scan(at.text, alloc);
         let (modules, scope_body) = self.body_block_modules(names, keys, crate_key, at.item, at.owner, at.text, &nested, alloc);
         // The module of each block scope of the body, by the scope (super::scope_table): built
         // once, here, and kept with the body. A refusal names the whole item: the table is the
@@ -794,11 +794,11 @@ impl<'n> Locals<'n> {
                 // expansion's) a copy into the per-body arena, freed when the body ends.
                 // Its words' marks: the enclosing text's, of which a row written there is a
                 // slice ([`LocalHead::marks`]); a copy's, made with it from the lowered body's
-                // marks of the expansion words it copies (`View::marks_in`), since no column
+                // marks of the expansion words it copies (`ZirBodyView::marks_in`), since no column
                 // reaches from the copy back to a marked text.
                 let copied = view.item_relative(it.range).is_none();
                 let (text, marks): (&'n str, Option<TextMarks<'n>>) = match view.item_relative(it.range) {
-                    Some(r) => (at.text.get(r.start as usize..r.end as usize).ok_or_else(|| bad(Why::from(blaze_lower::TextAt::Malformed(it.range))))?, at.marks),
+                    Some(r) => (at.text.get(r.start as usize..r.end as usize).ok_or_else(|| bad(Why::from(blaze_zir::body::TextAt::Malformed(it.range))))?, at.marks),
                     None => {
                         let copy: &'n str = self.arena.alloc_str(view.text_at(it.range).map_err(|t| bad(Why::from(t)))?);
                         let marked = view.marks_in(it.range, alloc).map_err(|t| bad(Why::from(t)))?;
@@ -806,7 +806,7 @@ impl<'n> Locals<'n> {
                             true => None,
                             false => {
                                 let unwritten = |_| bad(Why::Unsupported("a local item's copied text whose marks' column cannot be written", range));
-                                let bytes = blaze_lower::mark_site::column_of_copy(copy, &marked, alloc).map_err(unwritten)?;
+                                let bytes = blaze_zir::body::mark_site::column_of_copy(copy, &marked, alloc).map_err(unwritten)?;
                                 let bytes: &'n [u8] = self.arena.alloc_slice_copy(&bytes);
                                 let (column, _) = blaze_expand::origin_column::OriginsRef::open(bytes).map_err(unwritten)?;
                                 Some(TextMarks { text: copy, column })
@@ -1027,10 +1027,10 @@ impl<'n> Locals<'n> {
         item: LibKey,
         owner: ItemKey,
         text: &str,
-        nested: &blaze_file_items::nested::Nested<'_>,
+        nested: &blaze_zir::nested::Nested<'_>,
         alloc: Alloc<'a>,
     ) -> (Option<super::scope_table::OwnedHandBlocks<'a>>, Option<LibKey>) {
-        if nested.end != blaze_file_items::nested::NestedEnd::Whole {
+        if nested.end != blaze_zir::nested::NestedEnd::Whole {
             return (None, None);
         }
         if let Some(body) = self.library_body(names, keys, item, owner, text) {
@@ -1119,8 +1119,8 @@ impl<'n> Locals<'n> {
         let Some(owner_text) = owner_scanned_text(names, ha.owner_item) else {
             return (None, None);
         };
-        let owner_nested = blaze_file_items::nested::scan(owner_text, alloc);
-        if owner_nested.end != blaze_file_items::nested::NestedEnd::Whole {
+        let owner_nested = blaze_zir::nested::scan(owner_text, alloc);
+        if owner_nested.end != blaze_zir::nested::NestedEnd::Whole {
             return (None, None);
         }
         let owner_modules = blaze_scope::blocks::block_modules(crate_key, ha.owner_item, &owner_nested, alloc);
@@ -1204,7 +1204,7 @@ impl<'n> Locals<'n> {
     /// For a local `fn`, `const`, or `static` whose own text writes a block (making it an item of
     /// its block's names-library module via `NestedItem::body_writes`), returns its names-library
     /// twin key and the subslice of `text` aligned with that twin's scanned text (with leading
-    /// comments/whitespace adjusted to match `blaze-file-items::nested::scan`).
+    /// comments/whitespace adjusted to match `blaze_zir::nested::scan`).
     pub(super) fn local_head_owner<S: NamesSource<'n>>(&self, names: S, key: ItemKey, text: &'n str) -> Option<(LibKey, &'n str)> {
         let h = self.heads.get().0.get(&key)?;
         let twin = self.library_twin(names, h, text)?;
@@ -1222,7 +1222,7 @@ impl<'n> Locals<'n> {
     /// The names library's item for the local `fn`, `const` or `static` `h` whose text is
     /// `text`: the item of the same name its block's module ([`LocalHead::names_at`]) declares
     /// itself, with the same text. The library writes a block holding such an item as a module
-    /// when the item's own body writes a block (blaze-file-items nested.rs
+    /// when the item's own body writes a block (blaze-zir nested.rs
     /// `NestedItem::body_writes`: std's `init` > `fn reset_sigpipe` > `mod sigpipe`), and then
     /// makes that body's blocks modules under the item's key, which
     /// `blaze_scope::blocks::block_modules` derives from it. `None` when the block is no
@@ -1237,8 +1237,8 @@ impl<'n> Locals<'n> {
         let written = blaze_scope::names::Written { kind: blaze_surface::PathKind::Plain, segments: &segments };
         let found = names.walk(h.names_at, blaze_surface::Namespace::Values, written).ok()?.whole(1)?;
         let it = names.text_of(found.key)?;
-        // `blaze-file-items::nested::scan` skips leading comments (`///`, `/**`, `//`, `/*`) when
-        // slicing `NestedItem::range`, whereas `blaze-lower`'s parser `FN`/`CONST`/`STATIC` node
+        // `blaze_zir::nested::scan` skips leading comments (`///`, `/**`, `//`, `/*`) when
+        // slicing `NestedItem::range`, whereas `blaze-zir`'s parser `FN`/`CONST`/`STATIC` node
         // includes leading doc comments (e.g. `std::sys::process::unix::<impl Command>::posix_spawn::get_posix_spawn_addchdir`).
         (it.module == h.names_at && strip_leading_trivia(it.text) == strip_leading_trivia(text)).then_some(found.key)
     }

@@ -35,7 +35,7 @@
 
 use core::fmt::Write as _;
 
-use blaze_file_items::nested::{Nested, NestedEnd, scan};
+use blaze_zir::nested::{Nested, NestedEnd, scan};
 use blaze_id::ItemKey;
 use blaze_own::{AString, AVec, Alloc};
 
@@ -113,7 +113,7 @@ pub fn expansion_block_name<'a>(call: ItemKey, ordinal: u32, alloc: Alloc<'a>) -
 }
 
 /// Which blocks of `nested` are written as modules: one that holds an item that writes it
-/// ([`blaze_file_items::nested::NestedItem::writes`]: an item that makes a module, or a `fn`,
+/// ([`blaze_zir::nested::NestedItem::writes`]: an item that makes a module, or a `fn`,
 /// `const` or `static` whose own body writes a block, so that item is the block module's and
 /// its body's blocks are modules under it) or a macro call in statement position, and every
 /// block around it.
@@ -155,9 +155,9 @@ pub(crate) fn emit_cfg_attrs(
     copied: &mut dyn FnMut(crate::crate_roots::Copied),
     alloc: Alloc<'_>,
 ) {
-    blaze_file_items::nested::for_each_cfg_attr(text, range, alloc, |piece| match piece {
-        blaze_file_items::nested::CfgEmit::Lit(s) => out.push_str(s),
-        blaze_file_items::nested::CfgEmit::Src(r) => {
+    blaze_zir::nested::for_each_cfg_attr(text, range, alloc, |piece| match piece {
+        blaze_zir::nested::CfgEmit::Lit(s) => out.push_str(s),
+        blaze_zir::nested::CfgEmit::Src(r) => {
             if let (Ok(start), Ok(end)) = (usize::try_from(r.start), usize::try_from(r.end))
                 && let Some(part) = text.get(start..end)
             {

@@ -38,11 +38,11 @@ blaze-sys.workspace = true
 # `requests`: bstd's `Http` alone (blaze-h1 over `Net`), for the shared cache's http origin.
 blaze-std = { workspace = true, features = ["requests"] }
 # `outline`: a file's text to its items, the `FileItems` task's work.
-blaze-file-items.workspace = true
+blaze-zir.workspace = true
 # `tokenize`: the literal `include_str!`/`include_bytes!` calls a file's outline lists as data
 # parts (data_include.rs).
 blaze-lex.workspace = true
-# A body's parse for its `BodyCheck` task: the entry blaze-lower's `lower_body` parses with.
+# A body's parse for its `BodyCheck` task: the entry blaze-zir's `lower_body` parses with.
 parser.workspace = true
 # `Edition`, `ItemDetail`, `ItemKind`: the outline's value types.
 blaze-surface.workspace = true
@@ -57,8 +57,8 @@ blaze-ids.workspace = true
 blaze-apple-sdk.workspace = true
 # Vec, SortedMap, VecDeque in the command's frame.
 blaze-own.workspace = true
-# R4 (run.md): the kept body record's reader (engine_body_record.rs, `blaze_body::kept`).
-blaze-body.workspace = true
+# Portable AIR records read and written by the body cache.
+blaze-air.workspace = true
 # `syscalls::snapshot`: the memory layer's own system calls, counted and timed, for the profile's
 # `memory` line (rule 17).
 blaze-mem.workspace = true
@@ -141,6 +141,8 @@ blaze-toolchain.workspace = true
 blaze-scope.workspace = true
 # `blaze test`'s plan, head, postings, results and report (test_args.rs, test_loop.rs).
 blaze-run.workspace = true
+blaze-launch-rt.workspace = true
+blaze-sfi-verify.workspace = true
 blaze-id.workspace = true
 blaze-expand.workspace = true
 # The lock's units (`plan`) and the machine that fetches them (fetch.rs). The plan is needed
@@ -179,6 +181,7 @@ sandbox = ["blaze-proc-macro/runtime"]
 publish = ["blaze-remote/sign"]
 
 [dev-dependencies]
+blaze-format.workspace = true
 # `blaze_meter::testing::stop`: the meter's readers off, for the on/off byte-equality test.
 blaze-meter = { workspace = true, features = ["testing"] }
 # The names fixture runs a real worker pool over its simulated filesystem.

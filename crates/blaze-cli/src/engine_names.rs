@@ -18,7 +18,8 @@ use blaze_drive::cells::Cell;
 use blaze_drive::{Input, Key, Kind, Locate, Name, Part, TaskFailure, Why};
 use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, Task as EngineTask};
 use blaze_ids::ContentId;
-use blaze_own::{BTreeMap, FrameLists, Heap4, Share, SharedAlloc, Vec};
+use blaze_own::{BTreeMap, Heap4, Share, SharedAlloc, Vec};
+use std::alloc::Global;
 use blaze_scope::crate_env::EnvLent;
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::{CrateInput, SourceTexts};
@@ -118,17 +119,29 @@ struct NamePlan {
 /// Precomputed crate dependency DAG for `Stage::Names`: longest-path wave depths, bottom-up
 /// critical-path priorities, transitive proc-macro usage, forward/reverse CSR adjacency, and
 /// topological order.
-pub(crate) struct NamesDag<'f> {
-    entries: Vec<NamePlan, &'f Frame>,
+pub(crate) struct NamesDag {
+    entries: Vec<NamePlan, Global>,
     /// Direct dependencies of crate `at` (deduplicated, sorted by crate index).
-    deps: FrameLists<'f, u32>,
+    deps: NameEdges,
     /// Direct dependents of crate `g` (deduplicated, sorted by crate index).
-    dependents: FrameLists<'f, u32>,
+    dependents: NameEdges,
     /// Crate indices in topological order (`deps` before `dependents`).
-    topo: Vec<u32, &'f Frame>,
+    topo: Vec<u32, Global>,
 }
 
-impl<'f> NamesDag<'f> {
+struct NameEdges {
+    offsets: Vec<usize, Global>,
+    items: Vec<u32, Global>,
+}
+
+impl NameEdges {
+    fn get(&self, at: usize) -> Option<&[u32]> {
+        let pair = self.offsets.get(at..at.checked_add(2)?)?;
+        self.items.get(pair[0]..pair[1])
+    }
+}
+
+impl NamesDag {
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -163,19 +176,21 @@ pub(crate) fn build_names_dag<'a, I>(
     edges_of_crate: impl Fn(usize) -> I,
     is_proc_macro: impl Fn(usize) -> bool,
     frame: &'a Frame,
-) -> Result<NamesDag<'a>, usize>
+) -> Result<NamesDag, usize>
 where
     I: IntoIterator<Item = usize>,
 {
-    let arena = frame.arena();
-    let mut deps: FrameLists<'a, u32> = FrameLists::with_capacity_in(&arena, count, count.saturating_mul(4));
+    let mut deps = NameEdges {
+        offsets: Vec::with_capacity_in(count.saturating_add(1), Global),
+        items: Vec::with_capacity_in(count.saturating_mul(4), Global),
+    };
     let mut in_deg: Vec<u32, &'a Frame> = Vec::from_elem_in(0, count, frame);
     let mut rev_deg: Vec<u32, &'a Frame> = Vec::from_elem_in(0, count, frame);
     let mut row_buf: Vec<u32, &'a Frame> = Vec::new_in(frame);
     let mut total_edges = 0usize;
     for at in 0..count {
+        deps.offsets.push(deps.items.len());
         if !allowed(at) {
-            deps.push_slice(&arena, &[]);
             continue;
         }
         row_buf.clear();
@@ -186,7 +201,7 @@ where
         }
         row_buf.sort_unstable();
         row_buf.dedup();
-        deps.push_slice(&arena, &row_buf);
+        deps.items.extend_from_slice(&row_buf);
         if let Some(slot) = in_deg.get_mut(at) {
             *slot = u32::try_from(row_buf.len()).unwrap_or(u32::MAX);
         }
@@ -199,9 +214,10 @@ where
         }
         total_edges = total_edges.saturating_add(row_buf.len());
     }
+    deps.offsets.push(deps.items.len());
 
     // Build reverse CSR `dependents` in two linear passes (strictly sorted per row, zero per-row Vecs).
-    let mut offsets: Vec<usize, &'a Frame> = Vec::with_capacity_in(count.saturating_add(1), frame);
+    let mut offsets = Vec::with_capacity_in(count.saturating_add(1), Global);
     let mut acc = 0usize;
     offsets.push(0);
     for &deg in rev_deg.iter() {
@@ -212,7 +228,7 @@ where
     if let Some(starts) = offsets.get(0..count) {
         cursor.extend_from_slice(starts);
     }
-    let mut flat: Vec<u32, &'a Frame> = Vec::from_elem_in(0, total_edges, frame);
+    let mut flat = Vec::from_elem_in(0, total_edges, Global);
     for at in 0..count {
         let Ok(at_u32) = u32::try_from(at) else { continue };
         for &g_u32 in deps.get(at).unwrap_or(&[]) {
@@ -225,20 +241,15 @@ where
             }
         }
     }
-    let mut dependents: FrameLists<'a, u32> = FrameLists::with_capacity_in(&arena, count, total_edges);
-    for g in 0..count {
-        let start = offsets.get(g).copied().unwrap_or(0);
-        let end = offsets.get(g.saturating_add(1)).copied().unwrap_or(start);
-        dependents.push_slice(&arena, flat.get(start..end).unwrap_or(&[]));
-    }
+    let dependents = NameEdges { offsets, items: flat };
 
     // Kahn topological sort + longest-path depth relaxation + transitive proc-macro usage in O(V + E).
     let mut rem = in_deg;
-    let mut topo: Vec<u32, &'a Frame> = Vec::with_capacity_in(count, frame);
-    let mut entries: Vec<NamePlan, &'a Frame> = Vec::from_elem_in(
+    let mut topo = Vec::with_capacity_in(count, Global);
+    let mut entries = Vec::from_elem_in(
         NamePlan { depth: 0, has_readers: false, uses_proc_macro: false, prio: 0 },
         count,
-        frame,
+        Global,
     );
     for g in 0..count {
         if let Some(entry) = entries.get_mut(g) {
@@ -310,9 +321,9 @@ enum Admission {
 
 /// A missing entry is pending. Both drivers keep this table through the request,
 /// including entries whose resolution failed and therefore has no stored record.
-struct Admissions<'f>(BTreeMap<Name, Admission, &'f Frame>);
+struct Admissions(BTreeMap<Name, Admission, Global>);
 
-impl Admissions<'_> {
+impl Admissions {
     fn admit(&mut self, task: Name) -> Result<(), EngineCheckError> {
         use blaze_own::btree::Entry;
         match self.0.entry(task) {
@@ -340,10 +351,10 @@ impl Admissions<'_> {
 pub(crate) struct NamesStage<'f> {
     pub(crate) names: Option<Names<'f>>,
     crate_names: Vec<Name, &'f Frame>,
-    plan: core::cell::OnceCell<NamesDag<'f>>,
-    admissions: Admissions<'f>,
+    plan: core::cell::OnceCell<NamesDag>,
+    admissions: Admissions,
     /// Only the current wave's wire headers, until the store puts them.
-    heads: Vec<(Name, Key, SVec<'static, u8>), &'f Frame>,
+    heads: Vec<(Name, Key, SVec<'static, u8>), Global>,
     failed_out: ContentId,
     /// Each crate entered so far, by name: its key and out, `None` when it failed.
     made: Vec<(Name, Option<(Key, ContentId)>), &'f Frame>,
@@ -358,14 +369,14 @@ pub(crate) struct NamesStage<'f> {
     oracle_missed: Vec<Name, &'f Frame>,
     /// What each crate whose names answered this command said of the files found (D161), sorted
     /// by its task's name: read once by engine_check.rs `serve_found`, after the last names phase.
-    found: Vec<FoundBy, &'f Frame>,
+    found: Vec<FoundBy, Global>,
     /// Goldilocks 3-grain `ModBloom` filters accumulated for `CrateScope` tasks reading
     /// dependency `InterfaceCell::ModExports` cells, sorted and unioned on [`NamesStage::reader_blooms`].
-    reader_blooms: Vec<(CellId, Name, blaze_engine::ModBloom), &'f Frame>,
+    reader_blooms: Vec<(CellId, Name, blaze_engine::ModBloom), Global>,
     /// Pending `BSD1` semantic dependency-prefix CAS puts for entered member `CrateScope` tasks,
     /// flushed in [`NamesStage::put_semantic_deps`] rather than `made.extras.records` so
     /// `CrateScope`'s `index_beside` matches `engine_answer_rows::scope_owned_keys_into` (rule 21).
-    semantic_deps_pending: Vec<(Key, Vec<u8, std::alloc::Global>), &'f Frame>,
+    semantic_deps_pending: Vec<(Key, Vec<u8, Global>), Global>,
     /// Keys of `BSD1` records already flushed by [`NamesStage::put_semantic_deps`] this request,
     /// pinned under the answer root so CAS GC retains them across incremental runs.
     semantic_deps_keys: Vec<Key, &'f Frame>,
@@ -380,6 +391,8 @@ pub(crate) struct Handles<'h, 'f> {
     pub(crate) producers: blaze_ids::producer::Producers,
     pub(crate) probes: crate::scripts::CommandProbes<'h>,
     pub(crate) side: Option<&'h crate::proc_runner::MacroSide<'h, 'h, 'f>>,
+    pub(crate) reflect_patches: blaze_proc_macro::hook::ComptimePatch,
+    pub(crate) elided_macros: &'h [ContentId],
     pub(crate) outlined: &'h [Outlined<'h>],
     pub(crate) workers: core::num::NonZeroU32,
     /// Where each crate's resolution says it runs (engine_status.rs).
@@ -592,7 +605,29 @@ impl<'f> NamesStage<'f> {
         let list = names.list();
         let mut crate_names = Vec::with_capacity_in(blaze_world::crate_list::CrateGraph::len(list), frame);
         crate_names.extend((0..blaze_world::crate_list::CrateGraph::len(list)).map(|r| blaze_drive::key::crate_scope_name(&list.key(r))));
-        NamesStage { names: Some(names), crate_names, plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(frame)), heads: Vec::new_in(frame), failed_out: work::failed_out(), made: Vec::new_in(frame), results: Vec::new_in(frame), memory: crate::engine_memory::NamesMemory::new(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(frame), reader_blooms: Vec::new_in(frame), semantic_deps_pending: Vec::new_in(frame), semantic_deps_keys: Vec::new_in(frame) }
+        NamesStage { names: Some(names), crate_names, plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(Global)), heads: Vec::new_in(Global), failed_out: work::failed_out(), made: Vec::new_in(frame), results: Vec::new_in(frame), memory: crate::engine_memory::NamesMemory::new(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(Global), reader_blooms: Vec::new_in(Global), semantic_deps_pending: Vec::new_in(Global), semantic_deps_keys: Vec::new_in(frame) }
+    }
+
+    pub(crate) fn release_construction(&mut self) {
+        drop(self.plan.take());
+        self.admissions.0 = BTreeMap::new_in(Global);
+        self.heads = Vec::new_in(Global);
+        self.found = Vec::new_in(Global);
+        debug_assert!(self.semantic_deps_pending.is_empty());
+        self.semantic_deps_pending = Vec::new_in(Global);
+        if let Some(names) = self.names.as_mut() {
+            names.release_construction();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn construction_live(&self) -> bool {
+        self.plan.get().is_some()
+            || !self.admissions.0.is_empty()
+            || self.heads.capacity() != 0
+            || self.found.capacity() != 0
+            || self.semantic_deps_pending.capacity() != 0
+            || self.names.as_ref().is_some_and(|names| names.made().is_some())
     }
 
     /// Goldilocks 3-grain `ModBloom` filters accumulated for `CrateScope` tasks reading
@@ -694,7 +729,7 @@ impl<'f> NamesStage<'f> {
         }
     }
 
-    pub(crate) fn dag(&self) -> Option<&NamesDag<'f>> {
+    pub(crate) fn dag(&self) -> Option<&NamesDag> {
         self.plan.get()
     }
 
@@ -756,12 +791,14 @@ impl<'f> NamesStage<'f> {
         // Planned from the crate list: no world is made to plan (names.rs `made_or_make`).
         let list = names.list();
         let count = blaze_world::crate_list::CrateGraph::len(list);
+        let scratch = Frame::new(Tag::Nameres)
+            .map_err(|_| CliError::Text { what: "the names planner's scratch frame could not be reserved" })?;
         let dag = build_names_dag(
             count,
             |at| scoped.is_none_or(|s| s.allows(at)),
             |at| edges_listed(list, at),
             |at| blaze_world::crate_list::CrateGraph::proc_macro(list, at),
-            *self.crate_names.allocator(),
+            &scratch,
         )
         .map_err(|stuck| EngineCheckError::Cycle { krate: blaze_drive::key::crate_scope_name(&list.key(stuck)) })?;
         let mut planned = SVec::new_in(alloc);
@@ -2093,7 +2130,10 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
             Ok(made) => made,
             Err(why) => return Err(EngineCheckError::NamesWorld(why).into()),
         };
-        let world = made.world();
+        // SAFETY: the driver drains both queues before releasing Names construction. Jobs'
+        // column views stay in this queue and its joined workers, while results own their data.
+        #[expect(unsafe_code, reason = "the driver joins both queues before releasing Names construction")]
+        let world = unsafe { made.world_for_queue() };
         let at = names.crate_at(name.subject).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::WorldCrates, key: name })?;
         let runner = if stage.dag().is_none_or(|dag| dag.uses_proc_macro(at)) {
             NamesStage::runner(cx, names, made, handles, frame)
@@ -2416,6 +2456,9 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         }
         self.uncommitted_snap = None;
         self.uncommitted_mapped.clear();
+        self.mapped.clear();
+        self.columns = None;
+        self.shared_prepares = None;
         match error {
             Some(err) => Err(err),
             None => Ok(()),
@@ -2748,13 +2791,34 @@ impl Job<'_, '_> {
                         };
                         match lazy.verify(slice) {
                             Ok((head, _digest)) => {
+                                // `StoreSnapshot::get` may return bytes at a different address
+                                // across snapshots (e.g. after a background flush/remap). When the
+                                // cached `CheckedHead`'s address no longer matches this snapshot's
+                                // slice, re-verify this exact slice header in O(1) instead of
+                                // failing every dependent crate.
                                 let rebound = match bitmap {
                                     Some(bitmap) => head.rebind_with_bitmap(slice, bitmap),
                                     None => head.rebind(slice),
                                 };
-                                rebound.ok_or_else(|| {
-                                    blaze_own::format_in!(alloc, "crate {}: uncommitted dependency {dep_krate} exports identity mismatch", krate.input.name)
-                                })
+                                match rebound {
+                                    Some(proof) => Ok(proof),
+                                    None => match CheckedHead::check_header(slice) {
+                                        Ok(fresh) => {
+                                            let bound = match bitmap {
+                                                Some(bitmap) => fresh.rebind_with_bitmap(slice, bitmap),
+                                                None => fresh.rebind(slice),
+                                            };
+                                            bound.ok_or_else(|| {
+                                                blaze_own::format_in!(alloc, "crate {}: uncommitted dependency {dep_krate} exports identity mismatch", krate.input.name)
+                                            })
+                                        }
+                                        Err(error) => Err(blaze_own::format_in!(
+                                            alloc,
+                                            "crate `{}`: the record of its dependency `{dep_krate}`: its exports record did not check: {error:?}",
+                                            krate.input.name
+                                        )),
+                                    },
+                                }
                             }
                             Err(error) => Err(blaze_own::format_in!(
                                 alloc,
@@ -3096,7 +3160,7 @@ fn finish<'a>(task: &EngineTask, krate: &str, shown_from: &str, implicit_entry_r
     // D104 (rule 21): a blaze-edition binary's root top-level `fn main` is the whole-item input
     // of the implicit `#[::std::main]` call (`blaze-scope` task/lower.rs), whose expansion is
     // stored in this `CrateScope` record. `Outline::surface()` omits plain fn bodies because
-    // `blaze-file-items` does not know `Implicit::entry`, so record `definition_cell` for every
+    // `blaze-zir` does not know `Implicit::entry`, so record `definition_cell` for every
     // top-level `fn main` in the crate root file in this mode. Plain Rust binaries use the
     // surface's declaration and body structure, which already track the entry root.
     if let Some(root_path) = implicit_entry_root {
@@ -3122,7 +3186,7 @@ fn finish<'a>(task: &EngineTask, krate: &str, shown_from: &str, implicit_entry_r
     }
     let payload = resolved.payload();
     let parts = crate::names::sections::sections(payload).map_err(|_| EngineCheckError::CellTable { task: name, what: "is in a payload whose sections do not read" })?;
-    // Rule 21: `blaze-file-items` omits bare `#[test]` / `#[bench]` plain-fn bodies and bare
+    // Rule 21: `blaze-zir` omits bare `#[test]` / `#[bench]` plain-fn bodies and bare
     // `STD_EXPR_MACROS` body text from `Outline::surface()`. When a non-stdlib crate shadows
     // `test`/`bench` with a user attribute macro, or shadows/imports/defines any name in
     // `STD_EXPR_MACROS` (or enables `#[no_implicit_prelude]` or emitted a failed macro call),
@@ -3502,7 +3566,7 @@ impl<'a> ShadowedItemsMap<'a> {
 }
 
 /// Shadow check over `names_bytes` (a `CrateScope` payload's `names` section) and `dep_exports`
-/// for both `#[test]`/`#[bench]` attribute macros and [`blaze_file_items::nested::STD_EXPR_MACROS`]
+/// for both `#[test]`/`#[bench]` attribute macros and [`blaze_zir::nested::STD_EXPR_MACROS`]
 /// function-like macros.
 ///
 /// Crate-wide shadowing (`root.macro_exports()`, non-stdlib `#[macro_use]` dependencies, crate-root
@@ -3547,7 +3611,7 @@ fn shadowed_in_names<'b>(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump:
         if !shadowed_test && shapes.accepts(blaze_surface::CallShape::Attr) && matches!(name, "test" | "bench") {
             shadowed_test = true;
         }
-        if !expr_all && shapes.accepts(blaze_surface::CallShape::FnLike) && blaze_file_items::nested::is_std_expr_macro(name) {
+        if !expr_all && shapes.accepts(blaze_surface::CallShape::FnLike) && blaze_zir::nested::is_std_expr_macro(name) {
             expr_all = true;
         }
         if shadowed_test && expr_all {
@@ -3632,7 +3696,7 @@ fn shadowed_in_names<'b>(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump:
                 }
             }
             if !expr_all {
-                for &mac in blaze_file_items::nested::STD_EXPR_MACROS.iter() {
+                for &mac in blaze_zir::nested::STD_EXPR_MACROS.iter() {
                     if view.get(blaze_surface::Namespace::Macros, mac).is_some_and(|b| is_fn_macro(b.def)) {
                         expr_all = true;
                         break;
@@ -3644,7 +3708,7 @@ fn shadowed_in_names<'b>(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump:
                     if !shadowed_test && def.shapes.accepts(blaze_surface::CallShape::Attr) && matches!(def.name, "test" | "bench") {
                         shadowed_test = true;
                     }
-                    if !expr_all && def.shapes.accepts(blaze_surface::CallShape::FnLike) && blaze_file_items::nested::is_std_expr_macro(def.name) {
+                    if !expr_all && def.shapes.accepts(blaze_surface::CallShape::FnLike) && blaze_zir::nested::is_std_expr_macro(def.name) {
                         expr_all = true;
                     }
                 }
@@ -3692,7 +3756,7 @@ fn shadowed_in_names<'b>(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump:
                 if !shadowed_test && def.shapes.accepts(blaze_surface::CallShape::Attr) && matches!(def.name, "test" | "bench") {
                     shadowed_test = true;
                 }
-                if !expr_all && def.shapes.accepts(blaze_surface::CallShape::FnLike) && blaze_file_items::nested::is_std_expr_macro(def.name) {
+                if !expr_all && def.shapes.accepts(blaze_surface::CallShape::FnLike) && blaze_zir::nested::is_std_expr_macro(def.name) {
                     expr_all = true;
                 }
                 if shadowed_test && expr_all {
@@ -3706,7 +3770,7 @@ fn shadowed_in_names<'b>(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump:
                 if !shadowed_test && def.shapes.accepts(blaze_surface::CallShape::Attr) && matches!(def.name, "test" | "bench") {
                     shadowed_test = true;
                 }
-                if !expr_all && !mod_expr && def.shapes.accepts(blaze_surface::CallShape::FnLike) && blaze_file_items::nested::is_std_expr_macro(def.name) {
+                if !expr_all && !mod_expr && def.shapes.accepts(blaze_surface::CallShape::FnLike) && blaze_zir::nested::is_std_expr_macro(def.name) {
                     mod_expr = true;
                 }
                 if shadowed_test && (expr_all || mod_expr) {
@@ -3726,7 +3790,7 @@ fn shadowed_in_names<'b>(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump:
             }
         }
         if !expr_all && !mod_expr {
-            for &mac in blaze_file_items::nested::STD_EXPR_MACROS.iter() {
+            for &mac in blaze_zir::nested::STD_EXPR_MACROS.iter() {
                 if let Some(binding) = scope.get(blaze_surface::Namespace::Macros, mac)
                     && is_fn_macro(binding.def)
                     && !is_stdlib_expr_macro(mac, binding.def.key)
@@ -3787,7 +3851,7 @@ fn shadowed_in_names<'b>(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump:
                         }
                     }
                     if !expr_all && !mod_expr {
-                        for &mac in blaze_file_items::nested::STD_EXPR_MACROS.iter() {
+                        for &mac in blaze_zir::nested::STD_EXPR_MACROS.iter() {
                             if let Some(binding) = tscope.get(blaze_surface::Namespace::Macros, mac)
                                 && visible_from(binding.vis, start_chain, own_krate)
                                 && is_fn_macro(binding.def)
@@ -3841,7 +3905,7 @@ fn shadowed_in_names<'b>(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump:
                         }
                     }
                     if !expr_all && !mod_expr {
-                        for &mac in blaze_file_items::nested::STD_EXPR_MACROS.iter() {
+                        for &mac in blaze_zir::nested::STD_EXPR_MACROS.iter() {
                             if let Some(binding) = view.get(blaze_surface::Namespace::Macros, mac)
                                 && binding.vis == blaze_surface::Visibility::Public
                                 && is_fn_macro(binding.def)
@@ -3864,7 +3928,7 @@ fn shadowed_in_names<'b>(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump:
                             if !expr_all
                                 && !mod_expr
                                 && def.shapes.accepts(blaze_surface::CallShape::FnLike)
-                                && blaze_file_items::nested::is_std_expr_macro(def.name)
+                                && blaze_zir::nested::is_std_expr_macro(def.name)
                                 && !is_stdlib_expr_macro(def.name, def.def)
                             {
                                 mod_expr = true;
@@ -4006,8 +4070,7 @@ pub(crate) mod schedule_test {
 
     #[test]
     fn engine_script_names_refuses_readmission_before_and_after_filing() {
-        let frame = Frame::with_reserve(1 << 20, Tag::Nameres).expect("the admissions table's frame");
-        let mut admissions = Admissions(BTreeMap::new_in(&frame));
+        let mut admissions = Admissions(BTreeMap::new_in(Global));
         let task = Name::new(Kind::CrateScope, Name::file(b"free1/src/lib.rs").subject);
         admissions.admit(task).expect("first entry");
         assert!(matches!(admissions.admit(task), Err(EngineCheckError::Twice { task: refused }) if refused == task));
@@ -4227,7 +4290,7 @@ pub(crate) mod schedule_test {
         assert!(has_shadowed_test_attr(&user_names, bump), "crate importing user #[proc_macro_attribute] pub fn test must trigger definition_cell reads");
         assert!(!has_shadowed_test_attr(&normal_names, bump), "normal crate using built-in #[test] must not trigger definition_cell reads");
 
-        let outline = blaze_file_items::outline(user_src, Edition::E2021, alloc);
+        let outline = blaze_zir::file_items::outline(user_src, Edition::E2021, alloc);
         let file_items_bytes = outline.to_file_items(user_src, ContentId::of(crate::sweep::FILE_DOMAIN, user_src.as_bytes()), alloc).expect("to_file_items");
         let file_items_aligned = blaze_scope::resolve::aligned(&file_items_bytes, bump);
         let view = blaze_surface::FileItemsView::read(file_items_aligned).expect("FileItemsView::read");
@@ -4310,7 +4373,7 @@ pub(crate) mod schedule_test {
         assert!(!has_shadowed_expr_macro(&normal_names, &[], bump), "normal crate must not trigger expr-macro shadow guard");
 
         // `record_shadowed_definition_reads` records `definition_cell` ONLY for items with `body_holds_items == true`.
-        let outline = blaze_file_items::outline(local_shadow_src, Edition::E2021, alloc);
+        let outline = blaze_zir::file_items::outline(local_shadow_src, Edition::E2021, alloc);
         let file_items_bytes = outline.to_file_items(local_shadow_src, ContentId::of(crate::sweep::FILE_DOMAIN, local_shadow_src.as_bytes()), alloc).expect("to_file_items");
         let file_items_aligned = blaze_scope::resolve::aligned(&file_items_bytes, bump);
         let view = blaze_surface::FileItemsView::read(file_items_aligned).expect("FileItemsView::read");
@@ -4505,7 +4568,7 @@ pub(crate) mod schedule_test {
         assert_eq!(items_map.shadowed_outlines_for_path(b"rg/doc/help.rs", &shadowed, &mut outlines), Some(true), "doc/help.rs must have shadowed outlines");
 
         let heap = blaze_own::testing::heap();
-        let help_outline = blaze_file_items::outline(help_src, Edition::E2021, alloc);
+        let help_outline = blaze_zir::file_items::outline(help_src, Edition::E2021, alloc);
         let help_bytes = help_outline.to_file_items(help_src, ContentId::of(crate::sweep::FILE_DOMAIN, help_src.as_bytes()), alloc).expect("help file_items");
         let help_view = blaze_surface::FileItemsView::read(blaze_scope::resolve::aligned(&help_bytes, bump)).expect("help view");
         let mut record_reads: Vec<(Name, ContentId), SharedAlloc<'_>> = Vec::new_in(heap.shared());
@@ -4514,7 +4577,7 @@ pub(crate) mod schedule_test {
         assert_eq!(reads.len(), 1, "only help_fn (body_holds_items=true) in doc/help.rs must record definition_cell");
 
         assert_eq!(items_map.shadowed_outlines_for_path(b"rg/doc/help/child.rs", &shadowed, &mut outlines), Some(true), "child.rs must have shadowed outlines");
-        let child_outline = blaze_file_items::outline(child_src, Edition::E2021, alloc);
+        let child_outline = blaze_zir::file_items::outline(child_src, Edition::E2021, alloc);
         let child_bytes = child_outline.to_file_items(child_src, ContentId::of(crate::sweep::FILE_DOMAIN, child_src.as_bytes()), alloc).expect("child file_items");
         let child_view = blaze_surface::FileItemsView::read(blaze_scope::resolve::aligned(&child_bytes, bump)).expect("child view");
         record_reads.clear();
@@ -4536,7 +4599,7 @@ pub(crate) mod schedule_test {
 
         let inline_map = ShadowedItemsMap::open(&inline_items, "/", bump).expect("open inline items map");
         assert_eq!(inline_map.shadowed_outlines_for_path(b"inline/lib.rs", &inline_shadowed, &mut outlines), Some(true));
-        let inline_outline = blaze_file_items::outline(inline_src, Edition::E2021, alloc);
+        let inline_outline = blaze_zir::file_items::outline(inline_src, Edition::E2021, alloc);
         let inline_bytes = inline_outline.to_file_items(inline_src, ContentId::of(crate::sweep::FILE_DOMAIN, inline_src.as_bytes()), alloc).expect("inline file_items");
         let inline_view = blaze_surface::FileItemsView::read(blaze_scope::resolve::aligned(&inline_bytes, bump)).expect("inline view");
         record_reads.clear();

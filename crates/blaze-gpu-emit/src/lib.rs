@@ -1,9 +1,11 @@
 //! Blaze-native SOTA GPU code generation & hot-reload delta producer (`blaze-gpu-emit`).
 //!
 //! All structured GPU emission (**Metal / MSL**, **WGSL**, **SPIR-V 1.6** + validator, and
-//! **NVIDIA PTX 8.4 / 8.7**) and GPU safety verification ([`verify_safe_gpu_hlir`],
-//! [`HlirGpuSafetyCert`], [`VerifiedSafeGpuHlir`]) delegate directly to [`blaze_hlir`] —
-//! **ZERO Relooper** and zero flat-CFG re-structurization (Rule 24 & Rule 30).
+//! **NVIDIA PTX 8.4 / 8.7**) and GPU safety verification ([`verify_safe_gpu_air`],
+//! [`AirGpuSafetyCert`], [`VerifiedSafeGpuAir`]) consume Stage A [`blaze_air::gpu`] directly.
+//!
+//! Stage A compute graphs also drive fusion, placement, differentiation, reference evaluation,
+//! CPU LIR lowering, and FP16 MIL emission for Apple Neural Engine.
 //!
 //! [`hot_gpu`] owns deterministic shader identity ([`ShaderId`]), content hashing
 //! ([`ShaderContentHash`]), uniform layout hashing & field diffing ([`UniformSchemaHash`],
@@ -11,11 +13,12 @@
 //! and minimal live shader + `#[comptime]` LUT hot-reload deltas ([`compile_shader_blob`],
 //! [`diff_shader_blobs`], [`diff_shader_and_const_blobs`]).
 //!
-//! Strictly `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, zero third-party deps,
-//! and **zero stored allocators**.
+//! The emitter is `#![no_std]`, `#![blaze::sans_io]`, and `#![forbid(unsafe_code)]`.
+//! Structured GPU emission uses branded buffers. Compute optimization, differentiation, and
+//! reference evaluation still use allocator-carrying Blaze collections.
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
+#![feature(register_tool, custom_inner_attributes, allocator_api)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -27,69 +30,159 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod compute_gpu;
+pub mod compute_lir;
+pub mod compute_lower;
+pub mod compute_ptx;
+pub mod diff;
+pub mod egraph;
+pub mod eval;
+pub mod frontend;
+pub mod fuse;
 pub mod hot_gpu;
+pub mod lower_ane;
+pub mod lower_gpu;
+pub mod lower_lir;
+pub mod lower_ptx;
+pub mod lower_spirv;
 pub mod msl_coop;
+pub mod placement;
+pub mod verify;
+
+mod numeric;
+
+#[cfg(test)]
+mod sim_dst;
 
 #[cfg(test)]
 mod tests;
 
-pub use blaze_hlir::lower_gpu::{
-    HlirCoopBridgeOp, HlirCoopMatmulChain, HlirCoopMatmulStage, MAX_HLIR_COOP_CHAIN_STAGES,
-    MslTargetVersion, detect_hlir_coop_matmul_chain, emit_hlir_msl41_coop_chain,
+pub use blaze_air::gpu::{
+    AirGpuModule, BoundaryMode, ComputeGraph, ComputeGraphError, ComputeNode, ComputeNodeId,
+    ComputeOp, DeviceCap, ElemOp, IndexSpace, LoopletId, LoopletKind, LoopletNode, LoopletProgram,
+    LoopletSimplifyStats, MonoidOp, NumericPolicy, ScalarTy, Shape, VerifiedGraph,
 };
-pub use blaze_hlir::{
-    DEFAULT_GPU_LOOP_FUEL, DEFAULT_MAX_SHARED_BYTES, DEFAULT_MAX_STATIC_ITERS, GpuAbiMode,
-    GpuEmitOpts, GpuSafetyPolicy, HlirGpuSafetyCert, HlirVerifyError, LowerGpuError, PtxEmitOpts,
-    PtxTarget, SPIRV_MAGIC, SPIRV_VERSION_1_6, SpirvModule, SpirvStats, SpirvValidationError,
-    VerifiedHlir, VerifiedSafeGpuHlir, emit_msl, emit_ptx, emit_spirv, emit_wgsl, validate_spirv,
-    verify_module, verify_safe_gpu_hlir,
+pub use compute_gpu::{
+    Msl41ElemMode, MslTarget, emit_compute_msl, emit_compute_msl_for_target, emit_compute_wgsl,
+    emit_looplet_msl, emit_looplet_wgsl, msl_dispatch_grid, msl_dispatch_grid_for_target,
+    use_msl41_flash_attention, use_msl41_matmul, use_simd_flash_attention, use_simdgroup_matmul,
 };
-pub use msl_coop::{
-    MSL_STD_FLAG, MslCoopBridgeOp, MslCoopElemTy, MslCoopError, MslCoopMatmulMode,
-    MslCoopMatmulSpec, MslCoopMatmulStage, MslVersion, emit_msl41_coop_matmul_chain,
+pub use compute_lir::{
+    ComputeLirError, ComputeLirResult, lower_graph_to_lir, lower_looplet_program_to_lir,
+    policy_to_lir_contract_mask,
+};
+pub use compute_lower::{
+    ComputeAirLowerError, count_event_ops, emit_compute_msl_via_air,
+    emit_compute_msl_via_air_for_target, emit_compute_ptx_via_air, emit_compute_spirv_via_air,
+    emit_compute_spirv_via_air_for_target, emit_compute_wgsl_via_air, fuse_graph_for_placement,
+    fuse_graph_for_target, lower_graph_to_gpu_air, lower_graph_via_air_to_lir,
+    lower_tiled_graph_to_gpu_air, target_hierarchy_for_msl, target_hierarchy_for_placement,
+    target_hierarchy_for_ptx,
+};
+pub use compute_ptx::{ComputePtxOpts, emit_compute_ptx};
+pub use diff::{
+    AuxInput, AuxInputKind, CotangentSeed, DiffError, DiffMode, ForwardDiffResult,
+    ForwardOutputEntry, GradEntry, ReverseDiffResult, TangentInputEntry, differentiate_forward,
+    differentiate_reverse, fill_aux_matrix,
+};
+pub use egraph::{
+    AbstractExpr, AbstractExprId, AbstractExprPool, DEFAULT_LAX_TRIALS, EClassId, EGraph,
+    FusionPattern, LAX_FIELD_P, LAX_FIELD_Q, LAX_OMEGA, LaxEvalError, LaxFieldEval, LaxVal,
+    LaxVerifyResult, MAX_SATURATION_ROUNDS, PrefixPruner, PruneDecision, PruneReason, RewriteStats,
+    discover_fusion_pattern, discover_graph_fusion_pattern, lax_mod_pow, optimize_graph,
+};
+pub use eval::{EvalError, EvalOutputs, eval_f32, eval_f32_verified, exp_f32};
+pub use frontend::{
+    CompiledCompute, FrontendError, compile_end_to_end, cost_model_from_profile,
+    parse_and_lower_compute, problem_spec_for_graph, synthesize_graph_schedule,
+};
+pub use fuse::{
+    FuseError, FusionStats, MAX_FUSED_STAGES, MAX_TILE_EDGES, MemLevel, TargetMemHierarchy,
+    TileEdge, TileTrafficPlan, TrafficScore, fuse_module, fuse_module_for_target,
+    propagate_tile_sizes, score_fusion_traffic, select_best_mem_level, set_connect,
 };
 pub use hot_gpu::{
     BINARY_ARCHIVE_KEY_DOMAIN, COMPTIME_CONST_DOMAIN, CompiledShaderBlob, ComptimeConstBlob,
     ConstTableDeltaEntry, EmitError, SHADER_CONTENT_DOMAIN, SHADER_ID_DOMAIN, ShaderBlobOpts,
     ShaderChangeKind, ShaderContentHash, ShaderDelta, ShaderDeltaEntry, ShaderId, ShaderStage,
-    ShaderTarget, UNIFORM_LAYOUT_DOMAIN, UniformFieldDiff, UniformFieldDiffKind,
-    UniformFieldOwned, UniformFieldSpec, UniformLayoutChange, UniformLayoutSnapshot,
-    UniformLayoutSpec, UniformSchemaHash, binary_archive_key, compile_shader_blob,
-    diff_shader_and_const_blobs, diff_shader_blobs, hash_uniform_layout,
+    ShaderTarget, UNIFORM_LAYOUT_DOMAIN, UniformFieldDiff, UniformFieldDiffKind, UniformFieldOwned,
+    UniformFieldSpec, UniformLayoutChange, UniformLayoutSnapshot, UniformLayoutSpec,
+    UniformSchemaHash, binary_archive_key, compile_shader_blob, diff_shader_and_const_blobs,
+    diff_shader_blobs, hash_uniform_layout,
+};
+pub use lower_ane::{
+    ANE_FP16_BYTES, ANE_IOSURFACE_ROW_ALIGN, AneEmitError, AneTensorAbi, NpuIneligibleReason,
+    NpuProof, ane_input_abi, ane_output_abi, ane_tensor_abi_for, check_npu_eligible, emit_ane_mil,
+};
+pub use lower_gpu::{
+    CoopBridgeOp, CoopMatmulChain, CoopMatmulStage, GpuAbiMode, GpuEmitOpts, LowerGpuError,
+    MAX_COOP_CHAIN_STAGES, MslTargetVersion, detect_coop_matmul_chain, emit_msl,
+    emit_msl41_coop_chain, emit_wgsl,
+};
+pub use lower_lir::{LowerLirError, lower_func_to_lir};
+pub use lower_ptx::{PtxEmitOpts, PtxTarget, emit_ptx};
+pub use lower_spirv::{
+    BLAZE_GENERATOR_ID, SPIRV_MAGIC, SPIRV_VERSION_1_6, SpirvModule, SpirvStats,
+    SpirvValidationError, emit_spirv, validate_spirv,
+};
+pub use msl_coop::{
+    MSL_STD_FLAG, MslCoopBridgeOp, MslCoopElemTy, MslCoopError, MslCoopMatmulMode,
+    MslCoopMatmulSpec, MslCoopMatmulStage, MslVersion, emit_msl41_coop_matmul_chain,
+};
+pub use placement::{
+    APPLE_M4_ANE, CoiterCardinality, CoiterCombineMode, DEFAULT_CPU_POWER_MW, DEFAULT_GPU_POWER_MW,
+    DeviceCostModel, HwCapDescriptor, HwCapMatch, HwKernelCap, NpuCostModel, PPM_ONE, Placement,
+    Placement3WayDecision, PlacementDecision, PlacementGoal, SparsityEstimate, choose_placement,
+    choose_placement_3way, choose_placement_3way_with_caps, estimate_coiter_nnz,
+    estimate_device_ns, estimate_energy_nj, estimate_npu_ns, match_hw_capability,
+    match_hw_capability_with_sparsity,
+};
+pub use verify::{
+    AirGpuSafetyCert, DEFAULT_GPU_LOOP_FUEL, DEFAULT_MAX_SHARED_BYTES, DEFAULT_MAX_STATIC_ITERS,
+    GpuAirVerifyError, GpuSafetyPolicy, MAX_REGION_DEPTH, VerifiedGpuAir, VerifiedSafeGpuAir,
+    is_combinator_region_kind, verify_module, verify_safe_gpu_air,
 };
 
-/// Lowers a verified RVSDG [`blaze_hlir::HlirModule`] function containing a 2-stage chained
+/// Lowers a verified RVSDG [`blaze_air::gpu::AirGpuModule`] function containing a 2-stage chained
 /// `Tile` matmul-bridge-matmul pipeline directly through [`emit_msl41_coop_matmul_chain`] into
 /// Metal 4.1 (`-std=metal4.1`) register-resident `get_left_input_cooperative_tensor` MSL with
 /// zero `threadgroup` spills.
-pub fn lower_hlir_to_msl41_coop_chain<'id, A: core::alloc::Allocator>(
-    module: &blaze_hlir::HlirModule<'id>,
-    _verified: &VerifiedHlir,
+pub fn lower_air_to_msl41_coop_chain<'id, A: core::alloc::Allocator>(
+    module: &blaze_air::gpu::AirGpuModule<'id>,
+    verified: &VerifiedGpuAir,
     func_idx: usize,
     entry_name: Option<&str>,
     alloc: &blaze_own::BrandedAlloc<'id, A>,
 ) -> Result<blaze_own::UnmanagedString<'id>, MslCoopError> {
+    if !verified.matches_module(module) {
+        return Err(MslCoopError::InvalidSpec {
+            what: "GPU AIR proof does not match module contents",
+        });
+    }
     let Some(func) = module.funcs.as_slice().get(func_idx) else {
         return Err(MslCoopError::InvalidSpec {
-            what: "HLIR function index out of bounds for Metal 4.1 cooperative-tensor lowering",
+            what: "GPU AIR function index out of bounds for Metal 4.1 cooperative-tensor lowering",
         });
     };
-    let Some(chain) = detect_hlir_coop_matmul_chain(module, func_idx) else {
+    let Some(chain) = detect_coop_matmul_chain(module, func_idx) else {
         return Err(MslCoopError::InvalidSpec {
-            what: "HLIR function has no valid chained Tile matmul-bridge-matmul pipeline",
+            what: "GPU AIR function has no valid chained Tile matmul-bridge-matmul pipeline",
         });
     };
     let [st0, st1] = chain.stages() else {
         return Err(MslCoopError::InvalidSpec {
-            what: "emit_msl41_coop_matmul_chain requires a 2-stage chained HLIR Tile pipeline",
+            what: "emit_msl41_coop_matmul_chain requires a 2-stage chained GPU AIR Tile pipeline",
         });
     };
-    let map_elem = |ty: blaze_hlir::ScalarTy| -> Result<MslCoopElemTy, MslCoopError> {
+    let map_elem = |ty: blaze_air::gpu::ScalarTy| -> Result<MslCoopElemTy, MslCoopError> {
         match ty {
-            blaze_hlir::ScalarTy::F32 => Ok(MslCoopElemTy::F32),
-            blaze_hlir::ScalarTy::I32 => Ok(MslCoopElemTy::I32),
+            blaze_air::gpu::ScalarTy::F16 => Ok(MslCoopElemTy::F16),
+            blaze_air::gpu::ScalarTy::Bf16 => Ok(MslCoopElemTy::BF16),
+            blaze_air::gpu::ScalarTy::F32 => Ok(MslCoopElemTy::F32),
+            blaze_air::gpu::ScalarTy::I8 => Ok(MslCoopElemTy::I8),
+            blaze_air::gpu::ScalarTy::I32 => Ok(MslCoopElemTy::I32),
             _ => Err(MslCoopError::InvalidSpec {
-                what: "unsupported HLIR scalar type for Metal 4.1 cooperative_tensor matmul",
+                what: "unsupported GPU AIR scalar type for Metal 4.1 cooperative_tensor matmul",
             }),
         }
     };
@@ -110,45 +203,47 @@ pub fn lower_hlir_to_msl41_coop_chain<'id, A: core::alloc::Allocator>(
         map_elem(st1.output_elem)?,
     );
     let bridge = match st0.bridge_after {
-        HlirCoopBridgeOp::Identity => MslCoopBridgeOp::None,
-        HlirCoopBridgeOp::Relu => MslCoopBridgeOp::Relu,
-        HlirCoopBridgeOp::ScaleSoftmax { .. } => MslCoopBridgeOp::ScaleSoftmax,
+        CoopBridgeOp::Identity => MslCoopBridgeOp::None,
+        CoopBridgeOp::Relu => MslCoopBridgeOp::Relu,
+        CoopBridgeOp::ScaleSoftmax { scale_bits } => {
+            MslCoopBridgeOp::ScaleSoftmax { scale_bits: Some(scale_bits) }
+        }
     };
     let kernel_name = entry_name.unwrap_or_else(|| {
         let n = module.func_name(func);
-        if n.is_empty() { "hlir_msl41_coop_chain" } else { n }
+        if n.is_empty() { "air_msl41_coop_chain" } else { n }
     });
     let spec = MslCoopMatmulSpec::chained_attention(kernel_name, first, second).with_bridge(bridge);
     emit_msl41_coop_matmul_chain(&spec, alloc)
 }
 
 #[cfg(test)]
-mod hlir_coop_bridge_tests {
-    use blaze_hlir::{
-        AddrSpace, BinaryOp, EffectMask, HlirModule, HlirTy, NodeKind, NumericPolicy, RegionKind,
-        ScalarTy, Uniformity, verify_module,
+mod air_coop_bridge_tests {
+    use blaze_air::gpu::{
+        AddrSpace, AirGpuModule, AirGpuTy, BinaryOp, EffectMask, NodeKind, NumericPolicy,
+        RegionKind, ScalarTy, Uniformity,
     };
     use blaze_own::testing::{Counting, TestHeap};
     use blaze_own::{BrandedAlloc, DropWith, with_brand};
 
-    use super::lower_hlir_to_msl41_coop_chain;
+    use super::{lower_air_to_msl41_coop_chain, verify_module};
 
     #[test]
-    fn hlir_chained_tile_delegates_through_emit_msl41_coop_matmul_chain() {
+    fn air_chained_tile_delegates_through_emit_msl41_coop_matmul_chain() {
         let alloc_raw = Counting::new(TestHeap);
         with_brand(|brand| {
             let alloc = BrandedAlloc::new(&alloc_raw, brand);
-            let mut m = HlirModule::new();
+            let mut m = AirGpuModule::new();
             let root = m.create_region(
                 &alloc,
                 RegionKind::FuncRoot,
                 &[
                     (
-                        HlirTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Device },
+                        AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Global },
                         Uniformity::Uniform,
                         EffectMask::PURE,
                     ),
-                    (HlirTy::State, Uniformity::Uniform, EffectMask::PURE),
+                    (AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE),
                 ],
             );
             let in_buf = m.region_params(root)[0];
@@ -161,11 +256,11 @@ mod hlir_coop_bridge_tests {
                 NumericPolicy::STRICT,
                 &[
                     (
-                        HlirTy::Stream { elem: ScalarTy::F32, len: 256 },
+                        AirGpuTy::Stream { elem: ScalarTy::F32, len: 256 },
                         Uniformity::Uniform,
                         EffectMask::PURE,
                     ),
-                    (HlirTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
+                    (AirGpuTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
                 ],
             );
             let stream0 = m.node_outputs(src)[0];
@@ -181,12 +276,13 @@ mod hlir_coop_bridge_tests {
                     tile_n: 16,
                     tile_k: 16,
                     body_region: t0_body,
+                    cute_tile: None,
                 },
                 EffectMask::PURE,
                 Uniformity::Uniform,
                 NumericPolicy::STRICT,
                 &[(
-                    HlirTy::Stream { elem: ScalarTy::F32, len: 256 },
+                    AirGpuTy::Stream { elem: ScalarTy::F32, len: 256 },
                     Uniformity::Uniform,
                     EffectMask::PURE,
                 )],
@@ -196,7 +292,7 @@ mod hlir_coop_bridge_tests {
             let bridge_r = m.create_region(
                 &alloc,
                 RegionKind::Combinator,
-                &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+                &[(AirGpuTy::F32, Uniformity::Uniform, EffectMask::PURE)],
             );
             let bx = m.region_params(bridge_r)[0];
             let zero_c = m.push_node(
@@ -205,7 +301,7 @@ mod hlir_coop_bridge_tests {
                 EffectMask::PURE,
                 Uniformity::Uniform,
                 NumericPolicy::STRICT,
-                &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+                &[(AirGpuTy::F32, Uniformity::Uniform, EffectMask::PURE)],
             );
             let relu_n = m.push_node(
                 &alloc,
@@ -213,7 +309,7 @@ mod hlir_coop_bridge_tests {
                 EffectMask::PURE,
                 Uniformity::Uniform,
                 NumericPolicy::STRICT,
-                &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+                &[(AirGpuTy::F32, Uniformity::Uniform, EffectMask::PURE)],
             );
             m.seal_region(&alloc, bridge_r, &[zero_c, relu_n], &[m.node_outputs(relu_n)[0]]);
             let bridge_map = m.push_node(
@@ -223,7 +319,7 @@ mod hlir_coop_bridge_tests {
                 Uniformity::Uniform,
                 NumericPolicy::STRICT,
                 &[(
-                    HlirTy::Stream { elem: ScalarTy::F32, len: 256 },
+                    AirGpuTy::Stream { elem: ScalarTy::F32, len: 256 },
                     Uniformity::Uniform,
                     EffectMask::PURE,
                 )],
@@ -240,12 +336,13 @@ mod hlir_coop_bridge_tests {
                     tile_n: 16,
                     tile_k: 16,
                     body_region: t1_body,
+                    cute_tile: None,
                 },
                 EffectMask::PURE,
                 Uniformity::Uniform,
                 NumericPolicy::STRICT,
                 &[(
-                    HlirTy::Stream { elem: ScalarTy::F32, len: 256 },
+                    AirGpuTy::Stream { elem: ScalarTy::F32, len: 256 },
                     Uniformity::Uniform,
                     EffectMask::PURE,
                 )],
@@ -253,13 +350,13 @@ mod hlir_coop_bridge_tests {
             let t1_out = m.node_outputs(tile1)[0];
 
             m.seal_region(&alloc, root, &[src, tile0, bridge_map, tile1], &[t1_out, s1]);
-            m.push_func(&alloc, "hlir_gpu_emit_chain", root, true, [32, 1, 1]);
+            m.push_func(&alloc, "air_gpu_emit_chain", root, true, [32, 1, 1]);
 
             let Ok(ver) = verify_module(&m, &alloc) else {
-                panic!("HLIR verifies");
+                panic!("GPU AIR verifies");
             };
-            let Ok(msl) = lower_hlir_to_msl41_coop_chain(&m, &ver, 0, None, &alloc) else {
-                panic!("HLIR lowers via emit_msl41_coop_matmul_chain");
+            let Ok(msl) = lower_air_to_msl41_coop_chain(&m, &ver, 0, None, &alloc) else {
+                panic!("GPU AIR lowers via emit_msl41_coop_matmul_chain");
             };
             let s = msl.as_str();
             assert!(s.contains("-std=metal4.1"));

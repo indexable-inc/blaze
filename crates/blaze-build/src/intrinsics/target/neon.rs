@@ -48,7 +48,8 @@
 
 use core::alloc::Allocator;
 
-use blaze_lir::{Builder, Flags, Full, IntCond, Op, Scalar, Ty, Value};
+use blaze_lir::builder::Sink;
+use blaze_lir::{Builder, Flags, IntCond, Op, Scalar, Ty, Value};
 
 /// A NEON integer function of the set.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -315,8 +316,8 @@ const MOST_SHIFT_CONVERSIONS: usize = 4;
 
 /// A NEON narrowing-shift's immediate `n: i32` from the LIR value built for it: an `iconst`, or a
 /// `sext`/`zext`/`trunc` of one (at most [`MOST_SHIFT_CONVERSIONS`] deep), in `1..=max_shift`.
-pub fn shift_amount<A: Allocator + Clone>(b: &Builder<A, Full>, imm: Value, max_shift: u32) -> Result<u32, ShiftImmRefused> {
-    let view = b.func().view();
+pub fn shift_amount<A: Allocator + Clone, S: Sink<A>>(b: &Builder<A, S>, imm: Value, max_shift: u32) -> Result<u32, ShiftImmRefused> {
+    let view = b.func();
     if b.ty(imm) != Ty::I32 {
         return Err(ShiftImmRefused::NotConstant);
     }
@@ -460,7 +461,7 @@ impl NeonCall {
 /// scalar `.i32` call) and, for narrowing shifts, the constant shift amount `imm` (from
 /// [`shift_amount`]): the result, an LIR vector or scalar of the call's shape. See the module doc
 /// for each function's rule.
-pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, call: NeonCall, ops: &[Value], imm: u32) -> Option<Value> {
+pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, call: NeonCall, ops: &[Value], imm: u32) -> Option<Value> {
     if let Some(kind) = NarrowShiftKind::of(call.func) {
         let &[a] = ops else { return None };
         let max = call.shift_imm_max()?;
@@ -508,7 +509,7 @@ const MOST_LANES: usize = 16;
 /// = operand2:operand1; Elem[result, e] = Max(Elem[concat, 2*e], Elem[concat, 2*e+1])`, the
 /// operands read unsigned or signed by the name; so the even lanes of the concatenation against
 /// the odd ones, each a `shuffle` (whose mask indexes `a`'s lanes, then `x`'s).
-fn pairwise<A: Allocator + Clone>(b: &mut Builder<A, Full>, shape: IntShape, op: Op, a: Value, x: Value) -> Value {
+fn pairwise<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, shape: IntShape, op: Op, a: Value, x: Value) -> Value {
     let n = shape.lanes() as usize;
     let mut even = [0u32; MOST_LANES];
     let mut odd = [0u32; MOST_LANES];
@@ -523,7 +524,7 @@ fn pairwise<A: Allocator + Clone>(b: &mut Builder<A, Full>, shape: IntShape, op:
 }
 
 /// `tbl1`: `table` a `<16 x i8>`, `index` of `shape` (`V8I8` or `V16I8`, the rows of [`NAMES`]).
-fn table_lookup<A: Allocator + Clone>(b: &mut Builder<A, Full>, shape: IntShape, table: Value, index: Value) -> Value {
+fn table_lookup<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, shape: IntShape, table: Value, index: Value) -> Value {
     let wide = IntShape::V16I8.ty();
     match shape {
         IntShape::V16I8 => b.binary(Op::Swizzle, Flags::NONE, table, index),
@@ -543,7 +544,7 @@ fn table_lookup<A: Allocator + Clone>(b: &mut Builder<A, Full>, shape: IntShape,
 /// (`V8I8` or `V16I8`). Because `16 * k <= 48 <= 256 - 16`, for every `u8` index and `k in 0..4`,
 /// `index.wrapping_sub(16 * k) < 16` iff `16 * k <= index < 16 * (k + 1)`, so OR-ing each slice's
 /// `Swizzle` result is bit-exact across all 256 byte indices (yielding 0 for `index >= 16 * N`).
-fn table_lookup_n<A: Allocator + Clone>(b: &mut Builder<A, Full>, shape: IntShape, tables: &[Value], index: Value) -> Value {
+fn table_lookup_n<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, shape: IntShape, tables: &[Value], index: Value) -> Value {
     let mut acc = table_lookup(b, shape, tables[0], index);
     for (k, &table) in tables.iter().enumerate().skip(1) {
         let off_lane = b.iconst(Ty::I8, (k * 16) as u128);
@@ -558,8 +559,8 @@ fn table_lookup_n<A: Allocator + Clone>(b: &mut Builder<A, Full>, shape: IntShap
 /// `tbx1..=tbx4`: `default` and `index` of `shape` (`V8I8` or `V16I8`), `tables` (`1..=4`)
 /// contiguous `<16 x i8>` tables. Lanes with unsigned `index < 16 * N` take `tables[index]`;
 /// out-of-range lanes keep `default`.
-fn table_lookup_ext_n<A: Allocator + Clone>(
-    b: &mut Builder<A, Full>,
+fn table_lookup_ext_n<A: Allocator + Clone, S: Sink<A>>(
+    b: &mut Builder<A, S>,
     shape: IntShape,
     default: Value,
     tables: &[Value],
@@ -573,11 +574,11 @@ fn table_lookup_ext_n<A: Allocator + Clone>(
 }
 
 /// `ushl` (`signed` false) or `sshl` (`signed` true) of `a` by `by`, both of `shape`.
-fn shift<A: Allocator + Clone>(b: &mut Builder<A, Full>, shape: IntShape, signed: bool, a: Value, by: Value) -> Value {
+fn shift<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, shape: IntShape, signed: bool, a: Value, by: Value) -> Value {
     let ty = shape.ty();
     let lane = Ty::scalar(shape.elem());
     let width = shape.width();
-    let splat = |b: &mut Builder<A, Full>, bits: u128| {
+    let splat = |b: &mut Builder<A, S>, bits: u128| {
         let c = b.iconst(lane, bits);
         b.convert(Op::Splat, Flags::NONE, ty, c)
     };
@@ -623,8 +624,8 @@ fn shift<A: Allocator + Clone>(b: &mut Builder<A, Full>, shape: IntShape, signed
 /// Widening `a` and `b` to signed `2N`-bit (`i32` for `i16`, `i64` for `i32`), `a * b` (and
 /// `a * b + 2^(N-2)`) never overflows signed `2N`-bit; after `ashr` by `N - 1`, only
 /// `MIN * MIN` reaches `+2^(N-1)` and is saturated to `iN::MAX` by `smin`.
-fn sqdmulh<A: Allocator + Clone>(
-    b: &mut Builder<A, Full>,
+fn sqdmulh<A: Allocator + Clone, S: Sink<A>>(
+    b: &mut Builder<A, S>,
     shape: IntShape,
     rounding: bool,
     a: Value,
@@ -637,7 +638,7 @@ fn sqdmulh<A: Allocator + Clone>(
     };
     let wide_lane = Ty::scalar(wide_elem);
     let wide_ty = Ty::vector(wide_elem, shape.lanes()).expect("doubled NEON lane width fits LIR vector");
-    let splat_w = |b: &mut Builder<A, Full>, bits: u128| {
+    let splat_w = |b: &mut Builder<A, S>, bits: u128| {
         let c = b.iconst(wide_lane, bits);
         b.convert(Op::Splat, Flags::NONE, wide_ty, c)
     };
@@ -696,8 +697,8 @@ impl NarrowShiftKind {
 /// `floor((a + 2^(shift-1)) / 2^shift) == floor(a / 2^shift) + ((a >> (shift - 1)) & 1)`.
 /// Because `shift >= 1`, `floor(a / 2^shift)` leaves at least one full bit of headroom in `2W`-bit
 /// arithmetic, so adding the `0`/`1` round bit never overflows either signed or unsigned `2W`.
-fn narrow_shift_core<A: Allocator + Clone>(
-    b: &mut Builder<A, Full>,
+fn narrow_shift_core<A: Allocator + Clone, S: Sink<A>>(
+    b: &mut Builder<A, S>,
     wide_ty: Ty,
     narrow_ty: Ty,
     narrow_width: u32,
@@ -707,7 +708,7 @@ fn narrow_shift_core<A: Allocator + Clone>(
 ) -> Value {
     debug_assert!((1..=narrow_width).contains(&shift));
     let lane_ty = wide_ty.lane();
-    let konst = |b: &mut Builder<A, Full>, bits: u128| {
+    let konst = |b: &mut Builder<A, S>, bits: u128| {
         let c = b.iconst(lane_ty, bits);
         if wide_ty.is_vector() {
             b.convert(Op::Splat, Flags::NONE, wide_ty, c)

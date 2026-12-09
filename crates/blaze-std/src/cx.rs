@@ -111,7 +111,8 @@ impl LocalCancel {
 
     #[inline]
     fn arc(&self) -> &Arc<Cancel> {
-        &self.0.0
+        let Canceller(cancel) = core::ops::Deref::deref(&self.0);
+        cancel
     }
 
     #[inline]
@@ -182,7 +183,7 @@ impl Placement {
     #[inline]
     fn io(&self) -> &Io {
         match self {
-            Placement::Task(task) => &task.world,
+            Placement::Task(task) => &core::ops::Deref::deref(task).world,
             Placement::HostedRoot(io) => io,
         }
     }

@@ -37,7 +37,7 @@ use blaze_ladder::front2::heads::{Store, Want};
 use blaze_ladder::front2::keys::{MemberKind, checker_of};
 use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::refusal::SourceFile;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 
 /// `Mix` is declared in `m` and never imported at the root: at the root it is in scope only in
 /// the bodies of `impl m::Mix for Outer`. `Hash` is core's: the trait is not in the prelude.

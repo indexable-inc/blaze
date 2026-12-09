@@ -22,6 +22,10 @@
 //!    borrowing lower-SCC `InlineBody`s and `CallClobbers` lock-free from `DagOutputs` and
 //!    consuming in-memory `BuiltLir`s with zero `BLZLIR02` encode/decode round-trip.
 
+use blaze_air::opt::{
+    CallSiteWeight, CalleeInfo, CalleeProvider, OptLevel, PgoProfileView, StageBOptConfig,
+    StageBOptError, TargetSimdWidth, optimize_stage_b_pipeline,
+};
 use blaze_code::datum::{DatumView, OWN_DATUM};
 use blaze_code::record::{Space, Symbol, Target as CodeTarget};
 use blaze_emit::{
@@ -91,10 +95,8 @@ use crate::symbols::{static_symbol, tls_symbol};
 /// Magic + format version for bottom-up Merkle-keyed per-SCC post-LTO records (`Namespace::LOCAL`).
 pub const LTO_SCC_CACHE_MAGIC: &[u8; 8] = b"BLZOLT01";
 /// Hash domain for deterministic bottom-up Tarjan SCC LTO keys (Rule 21, Rule 25, Rule 54).
-/// Bumped to v12 after binding strongly-typed [`LtoProducerId`] (compiler/driver/version) and
-/// `BZCODE10_MAGIC` into `hash_policy_and_opts` so cross-version `HomeLtoCache` records can
-/// never collide.
-const EXPORT_LTO_SCC_KEY_DOMAIN: &str = "blaze v2 export lto scc 12";
+/// Includes the per-body GUARD decisions that govern the Stage B pass.
+const EXPORT_LTO_SCC_KEY_DOMAIN: &str = "blaze v2 export lto scc 13";
 /// Hash domain for deriving one SCC member's `BLZOLT01` store key from its SCC key.
 const EXPORT_LTO_MEMBER_KEY_DOMAIN: &str = "blaze v2 export lto member 1";
 /// Hash domain for deriving a distinct `BLZOLT01` store key when an LIR-only row is force-emitted
@@ -1628,6 +1630,7 @@ fn compute_scc_lto_keys<'a>(
             h.update(&sym.0);
             h.update(&lk);
             h.update(&[member_flags]);
+            h.update(&[u8::from(opts.stage_b_admitted.binary_search(&BodyId(sym.0)).is_ok())]);
             let (bw, sites_slice, indirect_slice) = match persisted_pgo {
                 Some(pgo) => {
                     let bid = BodyId(sym.0);
@@ -1745,6 +1748,11 @@ fn classify_body_emit_profile(
     persisted_pgo_weight: Option<u64>,
     loop_heat: LoopHeat,
 ) -> EmitProfile {
+    // Inline assembly may name callee-saved registers (e.g. AArch64 x20..x28) that the
+    // baseline tier does not save; route `asm!` bodies through the optimizing tier.
+    if !view.asms.is_empty() {
+        return EmitProfile::Opt;
+    }
     let is_cold = (view.head.attrs & FnAttrs::COLD) != 0;
     let is_noreturn = (view.head.attrs & FnAttrs::NORETURN) != 0;
     if is_cold || is_noreturn {
@@ -2674,6 +2682,7 @@ fn is_inlineable_post_lto(view: blaze_lir::View<'_>, opts: &ExportLtoOpts<'_>) -
 fn build_batch_pgo_par<R: LtoRunner>(
     mod_bodies: &[ModuleBody<SharedAlloc<'static>>],
     persisted_pgo: Option<&PgoSiteTable<SharedAlloc<'static>>>,
+    stage_b_rewritten: &[BodyId],
     shared: SharedAlloc<'static>,
     runner: &R,
 ) -> Result<PgoSiteTable<SharedAlloc<'static>>, ExportLtoError> {
@@ -2694,6 +2703,9 @@ fn build_batch_pgo_par<R: LtoRunner>(
         {
             sub_bodies.push(entry);
         }
+        if stage_b_rewritten.binary_search(&mb.id).is_ok() {
+            continue;
+        }
         let start = all_sites.partition_point(|s| s.caller < mb.id);
         let mut i = start;
         while let Some(&entry) = all_sites.get(i).filter(|s| s.caller == mb.id) {
@@ -2713,6 +2725,70 @@ fn build_batch_pgo_par<R: LtoRunner>(
         shared,
     );
     Ok(sub_persisted.merge_decayed(&static_pgo, PGO_DECAY_NUM, PGO_DECAY_DEN, shared))
+}
+
+struct StageBCallees<'a> {
+    body: BodyId,
+    directory: &'a dyn Bodies,
+}
+
+impl CalleeProvider for StageBCallees<'_> {
+    fn lookup_callee(&self, ref_id: RefId) -> Option<CalleeInfo<'_>> {
+        let (_, view) = self.directory.callee(self.body, ref_id)?;
+        Some(CalleeInfo {
+            // The frontier uses symbol identities, with cold/noreturn attributes in LIR.
+            name: "",
+            is_cold: view.head.attrs & FnAttrs::COLD != 0,
+            is_panic: view.head.attrs & FnAttrs::NORETURN != 0,
+            view,
+        })
+    }
+}
+
+fn optimize_export_stage_b(
+    body: &mut ModuleBody<SharedAlloc<'static>>,
+    level: OptLevel,
+    machine: Machine,
+    directory: &dyn Bodies,
+    profile: Option<&PgoSiteTable<SharedAlloc<'static>>>,
+    scratch: Alloc<'_>,
+    shared: SharedAlloc<'static>,
+) -> Result<bool, StageBOptError> {
+    let view = body.func.view();
+    let mut call_sites = Vec::new_in(scratch);
+    let entry_count = profile.map_or(0, |profile| profile.body_weight(body.id));
+    if let Some(profile) = profile {
+        let sites = profile.site_entries();
+        let start = sites.partition_point(|row| row.caller < body.id);
+        call_sites.extend(
+            sites[start..].iter().take_while(|row| row.caller == body.id)
+                .filter(|row| view.ops.get(row.site_inst as usize) == Some(&(Op::Call as u8)))
+                .map(|row| CallSiteWeight { inst: row.site_inst, count: row.weight }),
+        );
+    }
+    let defaults = StageBOptConfig::for_arch(machine.arch, level);
+    let simd_width = if machine.arch == Arch::X86_64 && machine.features & Machine::AVX2 == 0 {
+        TargetSimdWidth::Neon128
+    } else {
+        defaults.simd_width
+    };
+    let config = StageBOptConfig {
+        opt_level: defaults.opt_level,
+        simd_width,
+        egraph_fuel: defaults.egraph_fuel,
+        autovec_fuel: defaults.autovec_fuel,
+        pgo_config: defaults.pgo_config,
+        dependence_oracle: defaults.dependence_oracle,
+        // The F4 record projects body and call-site weights, independently of block/edge counters.
+        pgo_profile: PgoProfileView { entry_count, call_sites: call_sites.as_slice(), ..PgoProfileView::default() },
+        callees: StageBCallees { body: body.id, directory },
+    };
+    let out = optimize_stage_b_pipeline(view, &config, scratch)?;
+    if out.func.view() == view {
+        return Ok(false);
+    }
+    body.func = out.func.view().to_func_in(shared);
+    Ok(true)
 }
 
 /// Canonical `RefKind::Func` word (`RefKind::from_word(0) == Some(RefKind::Func)`).
@@ -6601,7 +6677,7 @@ where
                 }
             }
             match item.direct_isel {
-                Some(DirectIselAttempt::Hit) => {
+                Some(DirectIselAttempt::Hit | DirectIselAttempt::AirStreamHit) => {
                     times.direct_isel_hits = times.direct_isel_hits.saturating_add(1);
                 }
                 Some(DirectIselAttempt::Unsupported) => {
@@ -7131,6 +7207,7 @@ impl SccCompleted {
 /// Covers every error reachable inside worker SCC execution (excluding coordinator-only `BuildLir`).
 enum DagSccErr {
     Optimize(SimplifyError),
+    StageB { symbol: [u8; 32], error: StageBOptError },
     Par(ParLtoErr),
     CorruptBuiltLir { key: [u8; 32], error: super::BuiltLirDecodeError },
     DecodeRecord { symbol: [u8; 32], what: &'static str },
@@ -7141,6 +7218,7 @@ impl From<DagSccErr> for ExportLtoError {
     fn from(err: DagSccErr) -> Self {
         match err {
             DagSccErr::Optimize(e) => ExportLtoError::Optimize(e),
+            DagSccErr::StageB { symbol, error } => ExportLtoError::StageB { symbol, error },
             DagSccErr::Par(e) => ExportLtoError::from(e),
             DagSccErr::CorruptBuiltLir { key, error } => ExportLtoError::CorruptBuiltLir { key, error },
             DagSccErr::DecodeRecord { symbol, what } => ExportLtoError::DecodeRecord { symbol, what },
@@ -7152,6 +7230,7 @@ impl From<DagSccErr> for ExportLtoError {
 fn into_dag_scc_err(err: ExportLtoError) -> DagSccErr {
     match err {
         ExportLtoError::Optimize(e) => DagSccErr::Optimize(e),
+        ExportLtoError::StageB { symbol, error } => DagSccErr::StageB { symbol, error },
         ExportLtoError::Verify { symbol, error } => DagSccErr::Par(ParLtoErr::Verify { symbol, error }),
         ExportLtoError::UnresolvedImport { symbol, source } => {
             DagSccErr::Par(ParLtoErr::UnresolvedImport { symbol, source })
@@ -8090,11 +8169,52 @@ fn execute_missed_scc(
     .map_err(into_dag_scc_err)?;
     let bn = scc_origins.len();
     let hot_count = scc_profiles.0.iter().filter(|&&p| p != EmitProfile::Fast).count();
+    let mut stage_b_rewritten = Vec::new_in(scratch);
+    if hot_count > 0 && matches!(machine.arch, Arch::Arm64 | Arch::X86_64) {
+        let directory = LtoFrontierBodies {
+            batch_origins: scc_origins.as_slice(),
+            batch_by_sym: &scc_by_sym,
+            node_by_sym,
+            node_sccs,
+            adj_offsets,
+            adj,
+            max_adj_hops: 1,
+            cold_batch_funcs: &[],
+            allow_intra_batch: false,
+            frontier: dag_frontier,
+            empty_func,
+        };
+        for ((body, origin), &profile) in mod_bodies.iter_mut()
+            .zip(scc_origins.iter())
+            .zip(scc_profiles.0.iter())
+        {
+            // Stage B provides no trap-ordinal map for its rewrites.
+            if !origin.traps.is_empty() {
+                continue;
+            }
+            let level = match profile {
+                EmitProfile::Opt => OptLevel::O3,
+                EmitProfile::MidOpt => OptLevel::O2,
+                EmitProfile::Fast => continue,
+            };
+            let admitted = opts.stage_b_admitted.binary_search(&body.id).is_ok();
+            if optimize_export_stage_b(
+                body, level, machine, &directory, persisted_pgo.filter(|_| admitted), scratch, shared,
+            )
+            .map_err(|error| DagSccErr::StageB { symbol: body.id.0, error })?
+            {
+                stage_b_rewritten.push(body.id);
+            }
+        }
+        stage_b_rewritten.sort_unstable();
+    }
     let scc_pgo: Option<PgoSiteTable<SharedAlloc<'static>>> = if hot_count == 0 {
         None
     } else {
         Some(
-            build_batch_pgo_par(mod_bodies.as_slice(), persisted_pgo, shared, &seq_runner)
+            build_batch_pgo_par(
+                mod_bodies.as_slice(), persisted_pgo, stage_b_rewritten.as_slice(), shared, &seq_runner,
+            )
                 .map_err(into_dag_scc_err)?,
         )
     };
@@ -8565,7 +8685,7 @@ fn absorb_dag_scc_outputs<'w, 'wa, 'a, 'id, C: ExportLtoCache>(
                         }
                     }
                     match item.direct_isel {
-                        Some(DirectIselAttempt::Hit) => {
+                        Some(DirectIselAttempt::Hit | DirectIselAttempt::AirStreamHit) => {
                             times.direct_isel_hits = times.direct_isel_hits.saturating_add(1);
                         }
                         Some(DirectIselAttempt::Unsupported) => {
@@ -14164,7 +14284,7 @@ mod tests {
             }
         };
 
-        // The CRC32C intrinsic is implemented by misel_fast and refused by the direct selector.
+        // The CRC32C intrinsic takes the general sink path by policy.
         let build_unsupported = |a: SharedAlloc<'static>| -> BuiltLir<SharedAlloc<'static>> {
             let mut b = Builder::<SharedAlloc<'static>, Full>::new_in(64, a);
             let sig = b.sig(
@@ -14252,7 +14372,7 @@ mod tests {
 
         bstd::test::assert_eq!(out.times.cold_fast_bodies, 3, "all bodies route to EmitProfile::Fast");
         bstd::test::assert_eq!(out.times.direct_isel_hits, 2, "scalar and wide multiply must hit direct isel");
-        bstd::test::assert_eq!(out.times.direct_isel_unsupported, 1, "CRC32C must fall through to misel_fast");
+        bstd::test::assert_eq!(out.times.direct_isel_unsupported, 1, "CRC32C must select misel_fast");
 
         let code_record = |row| {
             let bytes = out.rows.iter().find_map(|r| match r {

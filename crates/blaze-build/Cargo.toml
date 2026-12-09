@@ -16,14 +16,15 @@ doctest = false
 [dependencies]
 # The input: the body form (`BodyView`), the check's record (`Checked`), portable types.
 blaze-typeck.workspace = true
-# General MIR monomorphic region outlining policy, type-concreteness & key domains (Rule 30).
-blaze-body.workspace = true
+# Portable AIR, verified target lowering, and the sink bridge.
+blaze-air.workspace = true
+blaze-flow.workspace = true
 # The output: one function's columns, made with `Builder` and checked with `verify`.
 blaze-lir.workspace = true
 # `Alloc`: the allocator `Checked` is in.
 blaze-own.workspace = true
-# `Identity`: the flow layer's table of identities a coroutine's state is keyed by (ASYNC.md P8).
-blaze-flow-lower.workspace = true
+# `Refusal`: a borrow AIR lowering error when building a coroutine's state recipe.
+blaze-borrow.workspace = true
 # `ContentId` and `Hasher`: an instance's key.
 blaze-ids.workspace = true
 # Shared `SCHEMA_DOMAIN` ("blaze v2 schema 1") for `#[blaze::hot_state]` schema hashes.

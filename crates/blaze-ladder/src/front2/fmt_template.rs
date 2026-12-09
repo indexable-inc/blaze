@@ -1,6 +1,6 @@
 //! Each `format_args!` template of a body as the code builder reads it
 //! ([`blaze_build::Adts::format_template`]): its literal texts, escapes and `{{`/`}}`
-//! processed, and its placeholders in order, from the lowering's `FormatArgs` row (blaze-lower
+//! processed, and its placeholders in order, from the lowering's `FormatArgs` row (blaze-zir
 //! form.rs: the template's range, its `FmtPiece::Text` ranges in the template's SOURCE and its
 //! `FmtPiece::Arg` spec ranges; fmt.rs `format_args_of` cuts them; `format_args_nl!` sets
 //! `newline`, "a `\n` follows the last piece").
@@ -22,7 +22,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use blaze_build::FmtPiece;
-use blaze_lower::{Expr as LExpr, FmtPiece as LPiece, View};
+use blaze_zir::body::{Expr as LExpr, FmtPiece as LPiece, ZirBodyView};
 use blaze_own::{Alloc, FixedVec};
 use blaze_typeck::ExprId;
 
@@ -219,7 +219,7 @@ fn unread_at<E>(expr: ExprId, what: &'static str) -> impl FnOnce(E) -> TemplateU
 /// `Ok(None)`: the text is one the module doc refuses (the builder names it); `Err`: a row of
 /// the lowering the view does not hold. The template's text and pieces are in `alloc`, as is
 /// the scratch of its cutting.
-fn template(view: &View<'_>, id: ExprId, alloc: Alloc<'static>) -> Result<Option<Template>, TemplateUnread> {
+fn template(view: &ZirBodyView<'_>, id: ExprId, alloc: Alloc<'static>) -> Result<Option<Template>, TemplateUnread> {
     let LExpr::FormatArgs { row } = view.expr(id).map_err(unread_at(id, "its expression row"))? else {
         return Err(TemplateUnread { expr: id, what: "its expression row, which is no `FormatArgs`" });
     };

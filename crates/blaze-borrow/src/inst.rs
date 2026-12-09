@@ -26,12 +26,12 @@
 
 use core::alloc::Allocator;
 
-use blaze_flow::Origin;
+use blaze_air::borrow::Origin;
 use blaze_own::{FixedVec, Vec};
 use blaze_query::Answer;
 use blaze_typeck::region_facts::{ClauseView, ColView, Outlives, ParamsView, RegionsUnread};
 use blaze_typeck::regions::Region;
-use blaze_typeck::{ItemKey, Mutbl, Name, PTy};
+use blaze_typeck::{ItemKey, Name, PTy};
 
 use crate::types::{RegionTypes, SlotCount, SlotRange};
 use crate::{Bad, Refused, Reg};
@@ -1143,14 +1143,7 @@ pub enum Keyed {
     Unknown,
 }
 
-/// The outer constructor shape of a trait impl's `Self` type (used to match projections on
-/// the caller's own enclosing trait impl `Self`, e.g. `Zip<A, B>::Item` or `(&T0, &T1)::Item`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SelfShape {
-    Adt(ItemKey),
-    Ref(Mutbl),
-    Tuple(u32),
-}
+pub use blaze_typeck::borrow_air::SelfShape;
 
 /// The asked alias's or bound's arguments `[Self, trait args..]` at the call, as the walk reads
 /// them (relate.rs `Keyer`): what a selection row is keyed against.
@@ -1256,7 +1249,7 @@ pub enum Selection<'s> {
 /// `rpitit_target`) answer [`Answer`]: have, absent, or the head to make ([`HeadNeed`]), with
 /// errors outside ([`FactRefused`]); no provided body, so a table that forgets one does not
 /// answer "none" for it. Not marked `#[blaze::query]` yet: the eight `bool` facts below forward
-/// blaze-flow-lower `Facts`' (`trait_relates_nothing`, `is_auto_trait`, ..), whose `false` is
+/// borrow lowering `Facts`' (`trait_relates_nothing`, `is_auto_trait`, ..), whose `false` is
 /// "not known" and "no" at once, and are ported with `Facts` (tools/switches.txt).
 pub trait Selected {
     fn select(&self, ask: Ask) -> Selection<'_>;
@@ -1264,7 +1257,7 @@ pub trait Selected {
     /// arguments `args` proves different does not answer, and rows that are not told apart
     /// must agree ([`NotSelected::TwoSources`]). The walk asks only this. The provided body is
     /// for tables with one row per trait and name (blaze-borrow's tests' stub), where the key
-    /// can tell nothing apart; the type checker's table (blaze-flow-lower one_call.rs
+    /// can tell nothing apart; the type checker's table (borrow lowering one_call.rs
     /// `CallSel`) keys.
     fn select_keyed(&self, ask: Ask, args: &dyn AskArgs) -> Selection<'_> {
         let _ = args;
@@ -1273,7 +1266,7 @@ pub trait Selected {
     /// The where-clauses of an impl this table selected ([`ImplWhere`]); `Err` names why they
     /// were not read. The provided body answers [`ImplWhere::NONE`]: blaze-borrow's tests'
     /// stub, whose fixture impls have no where-clause. The type checker's table
-    /// (blaze-flow-lower one_call.rs `CallSel`) reads the head record. The body goes when the
+    /// (borrow lowering one_call.rs `CallSel`) reads the head record. The body goes when the
     /// stub answers it itself (scratch call-census-5).
     fn impl_where(&self, imp: ItemKey) -> Result<ImplWhere<'_>, NotSelected> {
         let _ = imp;
@@ -1285,7 +1278,7 @@ pub trait Selected {
     /// structural). Such a clause asks no selection (relate.rs `tie_of`). The provided body
     /// answers `false`, not known: the clause is then tied through what selected it, or refused
     /// by name (stricter, never looser). The type checker's table answers from the lowering's
-    /// facts (blaze-flow-lower `Facts::trait_relates_nothing`).
+    /// facts (borrow lowering `Facts::trait_relates_nothing`).
     fn relates_nothing(&self, trait_: ItemKey) -> bool {
         let _ = trait_;
         false

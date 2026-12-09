@@ -2,6 +2,7 @@
 # stream's reader is gone. A command's path writes through the bstd `Out` it was handed.
 # `tests/prints.rs` holds each crate to its number: it only goes down.
 bgit 6
+blaze-air 6
 blaze-alloc-count 1
 blaze-answer 6
 blaze-bstd-convert 31
@@ -18,20 +19,17 @@ blaze-emit 72
 blaze-engine 36
 blaze-expand 13
 blaze-export 13
-blaze-file-items 7
-blaze-flow 7
-blaze-flow-lower 166
+blaze-flow 10
 blaze-fmt 42
 blaze-format-core 1
 blaze-git-meta 2
 blaze-graph 5
 blaze-hash 5
 blaze-ids 2
-blaze-ladder 109
+blaze-ladder 108
 blaze-launch 4
 blaze-launch-rt 26
 blaze-lir 10
-blaze-lower 6
 blaze-manifest 2
 blaze-mem 1
 blaze-native 5
@@ -49,6 +47,7 @@ blaze-toolchain 5
 blaze-typeck 20
 blaze-watch 1
 blaze-world 18
+blaze-zir 2
 stdx 4
 syntax 3
 test-utils 11

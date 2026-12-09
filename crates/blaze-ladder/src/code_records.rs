@@ -49,13 +49,18 @@
 use core::fmt;
 use std::boxed::Box;
 
+use blaze_air::sink_bridge::{
+    SinkBridgeError, is_verified_lir_direct_eligible, select_stage_b_cold_direct_isel,
+};
+use blaze_build::PreparedAirStageB;
 use blaze_build::tls;
 use blaze_code::record::{Space, Symbol, Target, TrapRow, TrapSource};
 use blaze_emit::opt::direct_isel::{DirectFastIselSink, DirectIselError, DirectIselOpts};
 use blaze_emit::{AddressWord, CallMode, EmitError, EmitProfile, Isa, Named, Names, Os, Outside, RecordEmitError, emit_opt_record_measured, no_address_word};
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ids::{ContentId, Hasher};
-use blaze_lir::{Block, LirSink, LirTables, LirTablesView, Op, Ty, Value, Verified};
+use blaze_lir::func::{Conv, SigId, SigRec};
+use blaze_lir::{Block, Op, Ty, Verified};
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{AVec, Alloc, Vec};
 pub use blaze_tier::TierName;
@@ -69,6 +74,8 @@ use edition::PackageEdition;
 use blaze_typeck::ItemKey;
 
 use crate::front2::body_reads::ReadsDigest;
+use crate::front2::poly_canon::{OptTier, PolyShapeKey};
+use crate::front2::program::lazy::SharedBytes;
 use parser::{Edition, LexedStr};
 
 use crate::guarded::{Covariant, dedup_sorted, guard};
@@ -118,6 +125,7 @@ pub struct VtableDatum<'d> {
 pub const ENTRY_MAGIC: [u8; 8] = *b"bzcent01";
 
 const KEY_DOMAIN: &str = "blaze-ladder code record key 2";
+const POLY_KEY_DOMAIN: &str = "blaze-ladder poly code key 1";
 const BODY_DOMAIN: &str = "blaze-ladder checked body 1";
 
 /// A code record's key in the store ([`code_key`]).
@@ -231,6 +239,38 @@ pub struct KeyParts {
     pub ground: ContentId,
 }
 
+/// Canonical code identity before an instance-specific symbol is bound.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PolyKeyParts {
+    pub item: ItemKey,
+    pub shape_key: PolyShapeKey,
+    pub opt_tier: OptTier,
+    pub body: ContentId,
+    pub sink_variant: u8,
+}
+
+/// A canonical poly entry to publish or retain when its instance finishes.
+#[derive(Clone)]
+pub enum PolyCanonicalArtifact {
+    Publish { key: CodeKey, bytes: SharedBytes },
+    Retain { key: CodeKey, target: CodeKey, bytes: SharedBytes },
+}
+
+/// Keys canonical code separately from instance code, covering the shape, body, sink and
+/// optimization tier as well as every code-changing builder input.
+pub fn poly_code_key(parts: &PolyKeyParts, builder: &Builder) -> CodeKey {
+    let mut h = Hasher::new(POLY_KEY_DOMAIN);
+    h.part(&parts.item.0.to_le_bytes());
+    h.id(&parts.shape_key.0);
+    h.part(&[parts.opt_tier as u8]);
+    h.id(&parts.body);
+    h.part(&[parts.sink_variant]);
+    // GPU triples do not encode the host OS; retain every ISA field in this identity.
+    h.part(&[builder.isa.arch as u8, builder.isa.os as u8]);
+    hash_builder(&mut h, builder, KeyPlant::None);
+    CodeKey(h.finish())
+}
+
 /// A bug the key tests plant, to show the oracle catches it (rule 23).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KeyPlant {
@@ -261,6 +301,11 @@ pub fn code_key_planted(parts: &KeyParts, builder: &Builder, plant: KeyPlant) ->
     h.part(&parts.symbol.0);
     h.id(&parts.body);
     h.id(&parts.ground);
+    hash_builder(&mut h, builder, plant);
+    CodeKey(h.finish())
+}
+
+fn hash_builder(h: &mut Hasher, builder: &Builder, plant: KeyPlant) {
     h.part(triple(builder.isa).as_bytes());
     h.part(&[u8::from(builder.isa.lse)]);
     if plant != KeyPlant::WithoutTier {
@@ -286,7 +331,6 @@ pub fn code_key_planted(parts: &KeyParts, builder: &Builder, plant: KeyPlant) ->
     }
     h.part(&ENTRY_FORM.to_le_bytes());
     h.part(&MAGIC);
-    CodeKey(h.finish())
 }
 
 /// A `core::hash::Hasher` that appends every integer little-endian at a fixed width (`usize`
@@ -463,6 +507,9 @@ pub struct Declared<'b> {
 pub enum CodeRecordError {
     /// The emitter refused it.
     Emit(RecordEmitError),
+    /// The AIR backend could not stream a verified body into its sink.
+    AirSink(SinkBridgeError),
+    AirBuild(blaze_build::BuildError),
     /// The record did not seal.
     Seal(FormError),
     /// A reference has no symbol.
@@ -497,6 +544,8 @@ impl fmt::Display for CodeRecordError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CodeRecordError::Emit(why) => why.fmt(f),
+            CodeRecordError::AirSink(why) => why.fmt(f),
+            CodeRecordError::AirBuild(why) => why.fmt(f),
             CodeRecordError::Seal(why) => why.fmt(f),
             CodeRecordError::Symbol(why) => why.fmt(f),
             CodeRecordError::Store(why) => why.fmt(f),
@@ -638,14 +687,15 @@ fn entry_declarations_require_known_static_and_tls_symbols() {
     }
 }
 
-/// Outcome of attempting deforested direct-to-`MFunc` fast instruction selection via
+/// Outcome of selecting deforested direct-to-`MFunc` fast instruction selection via
 /// [`DirectFastIselSink`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DirectIselAttempt {
     /// Emitted directly via `DirectFastIselSink -> allocate_mfunc_fast -> mverify(PostRa) -> mencode_preverified`.
     Hit,
-    /// Cleanly fell through to standard `misel` / `emit_opt_record_*` (unsupported op/type/ABI,
-    /// non-dominator block layout order, JIT OSR back-edge loop, soft-float, or non-AArch64).
+    /// Stage A AIR drove the selector without a materialized LIR function.
+    AirStreamHit,
+    /// Tier policy selected the FuncSink path before running instruction selection.
     Unsupported,
 }
 
@@ -654,13 +704,20 @@ pub enum DirectIselAttempt {
 pub struct DirectIselCounters {
     pub hits: u64,
     pub unsupported: u64,
+    pub air_direct_stream_hits: u64,
+    pub verified_func_materializations: u64,
+    pub func_sink_op_block_allocs: u64,
 }
 
 impl DirectIselCounters {
     #[inline]
     pub fn record(&mut self, attempt: DirectIselAttempt) {
         match attempt {
-            DirectIselAttempt::Hit => self.hits = self.hits.saturating_add(1),
+            DirectIselAttempt::Hit | DirectIselAttempt::AirStreamHit => {
+                self.hits = self.hits.saturating_add(1);
+                self.air_direct_stream_hits = self.air_direct_stream_hits
+                    .saturating_add(u64::from(attempt == DirectIselAttempt::AirStreamHit));
+            }
             DirectIselAttempt::Unsupported => self.unsupported = self.unsupported.saturating_add(1),
         }
     }
@@ -712,63 +769,10 @@ fn machine_of_isa(isa: Isa) -> Machine {
     Machine { arch: isa.arch, os, features }
 }
 
-#[inline]
-fn view_tables<'a>(view: blaze_lir::View<'a>) -> LirTablesView<'a> {
-    LirTablesView {
-        head: view.head,
-        compounds: view.compounds,
-        compound_tys: view.compound_tys,
-        sigs: view.sigs,
-        sig_params: view.sig_params,
-        param_facts: view.param_facts,
-        mem_attrs: view.mem_attrs,
-        ranges: view.ranges,
-        refs: view.refs,
-        datas: view.datas,
-        data_bytes: view.data_bytes,
-        data_relocs: view.data_relocs,
-        data_positions: view.data_positions,
-        intrinsics: view.intrinsics,
-        slots: view.slots,
-        asms: view.asms,
-        asm_pieces: view.asm_pieces,
-        asm_operands: view.asm_operands,
-        names: view.names,
-        asm_text: view.asm_text,
-        spans: view.spans,
-        span_scopes: view.span_scopes,
-        span_inlined: view.span_inlined,
-        variables: view.variables,
-        scope_parents: view.scope_parents,
-        inlined: view.inlined,
-        features: view.features,
-    }
-}
-
-#[inline]
-fn has_back_edge_target(view: blaze_lir::View<'_>, inst: usize, op: Op, cur_blk: u32) -> bool {
-    if !matches!(op, Op::Jump | Op::Br | Op::Switch) {
-        return false;
-    }
-    let blaze_lir::op::Layout::Extra(fields) = op.info().layout else {
-        return false;
-    };
-    let start = usize::try_from(view.data[inst]).unwrap_or(view.extra.len());
-    let words = view.extra.get(start..).unwrap_or(&[]);
-    let mut back = false;
-    let _ = blaze_lir::op::walk(words, fields, Ty(view.tys[inst]), view.tys, &mut |word| {
-        if let blaze_lir::op::Word::Block(target) = word
-            && target <= cur_blk
-        {
-            back = true;
-        }
-        Ok::<(), core::convert::Infallible>(())
-    });
-    back
-}
-
 fn is_safe_for_cold_preserve_all_direct(view: blaze_lir::View<'_>) -> bool {
-    if (view.head.attrs & blaze_lir::func::FnAttrs::NAKED) != 0 {
+    if (view.head.attrs & blaze_lir::func::FnAttrs::NAKED) != 0
+        || (0..view.len()).any(|inst| matches!(view.op(inst), Op::TailCall | Op::TailCallIndirect))
+    {
         return false;
     }
     if (view.head.attrs & blaze_lir::func::FnAttrs::NOUNWIND) != 0 {
@@ -823,6 +827,30 @@ fn collect_direct_call_clobbers<'a>(
     inst_call_clobbers
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CodeBody<'a, 'f> {
+    PreparedAir(&'a PreparedAirStageB<'f>),
+    Lir(Verified<'a>),
+}
+
+impl<'a> CodeBody<'a, '_> {
+    pub(crate) fn lir(self) -> Option<Verified<'a>> {
+        match self {
+            Self::PreparedAir(_) => None,
+            Self::Lir(lir) => Some(lir),
+        }
+    }
+}
+
+fn sink_error(error: SinkBridgeError) -> CodeRecordError {
+    match error {
+        SinkBridgeError::Direct(DirectIselError::Tier(error)) => {
+            tier_err_to_code_record(error)
+        }
+        error => CodeRecordError::AirSink(error),
+    }
+}
+
 /// Attempts direct-to-`MFunc` cold AArch64 emission via [`DirectFastIselSink`] ->
 /// `allocate_mfunc_fast` -> `mverify(PostRa)` -> `mencode_preverified` (zero `InstSelSoa`,
 /// `InstLowerSoa`, `BlockLayout`, or `check_misel_subset` passes).
@@ -830,9 +858,9 @@ fn collect_direct_call_clobbers<'a>(
 /// Returns:
 /// - `Ok(Some((emitted, insts, clobbers)))` when `DirectFastIselSink` emitted and verified the body.
 /// - `Ok(None)` when the body is outside the cold scalar subset, has a forward-reference block
-///   layout order, has a JIT back-edge loop (when `skip_back_edges` is `true`), or targets a
+///   layout order, has a back-edge loop, or targets a
 ///   non-AArch64 ISA so callers cleanly route to standard `emit_opt_record_*`.
-/// - `Err(err)` on any real backend/symbol/verification failure (never swallowed, Rule 3).
+/// - `Err(err)` on any backend, symbol or verification failure after selection.
 #[expect(clippy::too_many_arguments, reason = "explicit cold AArch64 direct fast-isel inputs without hidden ambient state")]
 pub(crate) fn try_emit_direct_fast_isel_a64<'a>(
     func: Verified<'_>,
@@ -844,115 +872,37 @@ pub(crate) fn try_emit_direct_fast_isel_a64<'a>(
     preserve_all_cold: bool,
     inst_call_clobbers: &'a [(u32, CallClobbers)],
     internal_fast: bool,
-    skip_back_edges: bool,
     alloc: Alloc<'a>,
 ) -> Result<Option<(blaze_tier::Emitted<'a>, u32, CallClobbers)>, CodeRecordError> {
     if machine.arch != Arch::Arm64 {
         return Ok(None);
     }
-    let view = func.view();
-    if view.blocks() == 0
-        || (view.head.attrs & blaze_lir::func::FnAttrs::NAKED) != 0
-        || crate::run::make_one::func_needs_soft_float(&view)
-    {
-        return Ok(None);
-    }
-    let fn_sig = view.sig(blaze_lir::func::SigId(view.head.sig));
-    if fn_sig.conv != blaze_lir::func::Conv::C as u8
-        || (fn_sig.bits & blaze_lir::func::SigRec::VARIADIC) != 0
-    {
-        return Ok(None);
-    }
-
-    let effective_preserve_all_cold =
-        preserve_all_cold && !internal_fast && is_safe_for_cold_preserve_all_direct(view);
     let mut opts = DirectIselOpts::new(machine, call_mode);
     opts.scratch_gpr_order = scratch_gpr_order;
-    opts.preserve_all_cold = effective_preserve_all_cold;
     opts.call_clobbers = inst_call_clobbers;
     opts.internal_fast = internal_fast;
 
-    let mut sink = DirectFastIselSink::new(names, opts, alloc);
-    for b in 0..view.blocks() {
-        let Ok(b_u32) = u32::try_from(b) else {
-            return Ok(None);
-        };
-        let kind = view.block_kind(Block(b_u32));
-        if kind.is_landing() {
-            return Ok(None);
-        }
-        let created = <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::create_block(&mut sink, kind);
-        debug_assert_eq!(created.0, b_u32);
-    }
-    for &slot in view.slots {
-        let _ = <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::push_slot(&mut sink, slot);
+    if !is_verified_lir_direct_eligible(func, alloc) {
+        return Ok(None);
     }
 
-    let tables_view = view_tables(view);
-    for b in 0..view.blocks() {
-        let Ok(b_u32) = u32::try_from(b) else {
-            return Ok(None);
-        };
-        let blk = Block(b_u32);
-        <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::begin_block_with_tables(&mut sink, blk, &tables_view);
-        for inst in view.block(blk) {
-            let Ok(inst_u32) = u32::try_from(inst) else {
-                return Ok(None);
-            };
-            let mut has_forward = false;
-            view.each_value(inst, |v| {
-                if v >= inst_u32 {
-                    has_forward = true;
-                }
-            });
-            if has_forward {
-                return Ok(None);
-            }
-            let op = view.op(inst);
-            if skip_back_edges && has_back_edge_target(view, inst, op, b_u32) {
-                return Ok(None);
-            }
-            let flags = view.flags(inst);
-            let ty = Ty(view.tys[inst]);
-            let (data, extra) = match op.info().layout {
-                blaze_lir::op::Layout::None => (0u32, &[][..]),
-                blaze_lir::op::Layout::Data(_) => (view.data[inst], &[][..]),
-                blaze_lir::op::Layout::Extra(_) => {
-                    let start = usize::try_from(view.data[inst]).unwrap_or(view.extra.len());
-                    (0u32, view.extra.get(start..).unwrap_or(&[]))
-                }
-            };
-            let attrs = view.attrs.get(inst).copied().unwrap_or(0);
-            let loc = view.locs.get(inst).copied().unwrap_or(0);
-            <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::push_op_with_tables(
-                &mut sink,
-                Value(inst_u32),
-                op,
-                flags,
-                ty,
-                data,
-                extra,
-                &[],
-                attrs,
-                loc,
-                &tables_view,
-            );
-        }
-    }
+    let view = func.view();
+    opts.preserve_all_cold =
+        preserve_all_cold && !internal_fast && is_safe_for_cold_preserve_all_direct(view);
 
-    let empty_tables = LirTables::new_in(view.head, alloc);
-    let finished = <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::finish(sink, empty_tables, &[]);
-    match finished {
-        Ok(Ok(mut out)) => {
-            apply_trap_sources_direct(&mut out.emitted, traps, alloc);
-            let insts = u32::try_from(out.emitted.code.len())
-                .map_err(|_| CodeRecordError::Emit(RecordEmitError::Emit(EmitError::TooLarge { what: "code" })))?;
-            Ok(Some((out.emitted, insts, out.clobbers)))
-        }
-        Ok(Err(DirectIselError::UnsupportedOp { .. })) => Ok(None),
-        Ok(Err(DirectIselError::Tier(err))) => Err(tier_err_to_code_record(err)),
-        Err(_) => Ok(None),
-    }
+    let out = select_stage_b_cold_direct_isel(&func, names, opts, alloc).map_err(sink_error)?;
+    finish_direct_record(out, traps, alloc).map(Some)
+}
+
+fn finish_direct_record<'a>(
+    mut out: blaze_air::sink_bridge::DirectIselOut<'a>,
+    traps: &[TrapSource],
+    alloc: Alloc<'a>,
+) -> Result<(blaze_tier::Emitted<'a>, u32, CallClobbers), CodeRecordError> {
+    apply_trap_sources_direct(&mut out.emitted, traps, alloc);
+    let insts = u32::try_from(out.emitted.code.len())
+        .map_err(|_| CodeRecordError::Emit(RecordEmitError::Emit(EmitError::TooLarge { what: "code" })))?;
+    Ok((out.emitted, insts, out.clobbers))
 }
 
 #[expect(clippy::too_many_arguments, reason = "the entry's parts, each its own input")]
@@ -973,7 +923,7 @@ pub fn make_entry_with_vtables<'a, 'd>(
 }
 
 /// [`make_entry_with_vtables`] returning whether [`DirectFastIselSink`] emitted the cold AArch64
-/// body directly (`DirectIselAttempt::Hit`) or cleanly fell through to `emit_opt_record_measured`.
+/// body directly (`DirectIselAttempt::Hit`) or delegated to the general backend by tier policy.
 #[expect(clippy::too_many_arguments, reason = "the entry's parts, each its own input")]
 pub fn make_entry_with_vtables_tracked<'a, 'd>(
     func: Verified<'_>,
@@ -986,32 +936,44 @@ pub fn make_entry_with_vtables_tracked<'a, 'd>(
     isa: Isa,
     alloc: Alloc<'a>,
 ) -> Result<(AVec<'a, u8>, DirectIselAttempt), CodeRecordError> {
-    let (mut record, insts, called, attempt) = if isa.arch == Arch::Arm64 {
-        let machine = machine_of_isa(isa);
-        match try_emit_direct_fast_isel_a64(
-            func,
-            names,
-            traps,
-            machine,
-            CallMode::GotSlot,
-            None,
-            false,
-            &[],
-            false,
-            true,
-            alloc,
-        )? {
-            Some((rec, insts, _clobbers)) => (rec, insts, blaze_emit::Called::NONE, DirectIselAttempt::Hit),
-            None => {
-                let (rec, insts, called) = emit_opt_record_measured(func, names, routines.places(), isa, traps, alloc)
+    make_body_entry_with_vtables(CodeBody::Lir(func), names, vtables, routines, declared, reads, traps, isa, alloc)
+}
+
+#[expect(clippy::too_many_arguments, reason = "the entry's parts, each its own input")]
+pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
+    body: CodeBody<'_, '_>,
+    names: &InstanceNames<'_>,
+    vtables: &mut AVec<'_, VtableDatum<'_>>,
+    routines: crate::front2::builtins_shim::Routines<'d>,
+    declared: &mut AVec<'_, Declared<'d>>,
+    reads: &ReadList<'_>,
+    traps: &[TrapSource],
+    isa: Isa,
+    alloc: Alloc<'a>,
+) -> Result<(AVec<'a, u8>, DirectIselAttempt), CodeRecordError> {
+    let machine = machine_of_isa(isa);
+    let (mut record, insts, called, attempt) = match body {
+        CodeBody::PreparedAir(air) => {
+            let opts = DirectIselOpts::new(machine, CallMode::GotSlot);
+            let selected = air.select(names, opts, alloc).map_err(|error| match error {
+                blaze_build::BuildError::AirSink(why) => sink_error(why),
+                error => CodeRecordError::AirBuild(error),
+            })?;
+            let (record, insts, _) = finish_direct_record(selected, traps, alloc)?;
+            (record, insts, blaze_emit::Called::NONE, DirectIselAttempt::AirStreamHit)
+        }
+        CodeBody::Lir(func) => {
+            let selected = try_emit_direct_fast_isel_a64(
+                func, names, traps, machine, CallMode::GotSlot, None, false, &[], false, alloc,
+            )?;
+            if let Some((record, insts, _)) = selected {
+                (record, insts, blaze_emit::Called::NONE, DirectIselAttempt::Hit)
+            } else {
+                let (record, insts, called) = emit_opt_record_measured(func, names, routines.places(), isa, traps, alloc)
                     .map_err(|why| routines.refusal(why))?;
-                (rec, insts, called, DirectIselAttempt::Unsupported)
+                (record, insts, called, DirectIselAttempt::Unsupported)
             }
         }
-    } else {
-        let (rec, insts, called) = emit_opt_record_measured(func, names, routines.places(), isa, traps, alloc)
-            .map_err(|why| routines.refusal(why))?;
-        (rec, insts, called, DirectIselAttempt::Unsupported)
     };
     // Which soft-float routines the record calls is the emitter's answer (only legalize maps an
     // `f128` operation to its routine): exactly those are declared, as any instance it reaches.
@@ -1192,7 +1154,6 @@ pub fn emit_code_record_for_machine_with_profile_and_abi_tracked<'a, 'd>(
                 abi_opts.preserve_all_cold,
                 inst_call_clobbers.as_slice(),
                 abi_opts.internal_fast,
-                false,
                 alloc,
             )?
         } else {
@@ -1382,9 +1343,35 @@ pub struct EntryView<'b> {
     reads_count: u32,
 }
 
+#[derive(Clone)]
 struct Cursor<'b> {
     bytes: &'b [u8],
     at: usize,
+}
+
+/// A resumable cursor over the canonical read-list rows of an entry or LIR stub.
+#[derive(Clone)]
+pub struct ReadRows<'b> {
+    cursor: Cursor<'b>,
+    remaining: u32,
+}
+
+impl<'b> ReadRows<'b> {
+    pub(crate) fn new(bytes: &'b [u8], remaining: u32) -> Self {
+        Self { cursor: Cursor { bytes, at: 0 }, remaining }
+    }
+}
+
+impl<'b> Iterator for ReadRows<'b> {
+    type Item = Result<(&'b [u8], ContentId), EntryError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        Some(self.cursor.read_row())
+    }
 }
 
 /// A 16-byte little-endian item key.
@@ -1535,10 +1522,14 @@ impl<'b> EntryView<'b> {
         self.reads_count
     }
 
+    /// Bytes occupied by the trailing count and canonical read rows.
+    pub(crate) fn read_trailer_len(&self) -> usize {
+        4 + self.reads.len()
+    }
+
     /// Each read-list row (question, answer digest), in the entry's order.
-    pub fn reads(&self) -> impl Iterator<Item = Result<(&'b [u8], ContentId), EntryError>> + 'b {
-        let mut c = Cursor { bytes: self.reads, at: 0 };
-        (0..self.reads_count).map(move |_| c.read_row())
+    pub fn reads(&self) -> ReadRows<'b> {
+        ReadRows::new(self.reads, self.reads_count)
     }
 
     /// The count of declared instances.
@@ -1875,10 +1866,46 @@ impl<'s> RecordRun<'s> {
 }
 
 #[cfg(test)]
-mod x86_64_entry_tests {
-    use super::{EntryView, make_getter_entry, statics};
+mod entry_tests {
+    use super::{
+        DirectIselAttempt, EntryView, InstanceNames, emit_code_record_for_machine_with_profile_and_abi_tracked,
+        make_getter_entry, read_record, statics,
+    };
+    use crate::front2::builtins_shim::Routines;
     use crate::tls_index::make_ender_entry;
-    use blaze_emit::{Arch, Isa, Os};
+    use blaze_emit::{Arch, EmitProfile, Isa, Machine, OptRecordAbiOpts, Os};
+    use blaze_lir::builder::{MemAttrs, Param, Variadic};
+    use blaze_lir::func::Conv;
+    use blaze_lir::{BlockKind, Builder, Flags, IntCond, Scalar, Ty};
+
+    #[test]
+    fn aarch64_vector_predicate_select_uses_the_general_selector() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut builder = Builder::new_in(64, alloc);
+        let sig = builder.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+        builder.set_signature(sig);
+        let entry = builder.create_block(BlockKind::Normal);
+        builder.begin(entry);
+        let lhs = builder.param(Ty::PTR);
+        let rhs = builder.param(Ty::PTR);
+        let ty = Ty::vector(Scalar::I64, 2).expect("two i64 lanes");
+        let lhs = builder.load(ty, Flags::NONE, lhs, 0, MemAttrs::aligned(0));
+        let rhs = builder.load(ty, Flags::NONE, rhs, 0, MemAttrs::aligned(0));
+        let lanes = builder.icmp(IntCond::Sgt, lhs, rhs);
+        let selected = builder.select(Flags::NONE, lanes, lhs, rhs);
+        let result = builder.extract(selected, 1);
+        builder.ret(&[result]);
+        let func = builder.finish_verified().expect("verified vector select");
+
+        let machine = Machine { arch: Arch::Arm64, os: blaze_tier::Os::MacOs, features: 0 };
+        let names = InstanceNames { funcs: &[], statics: &[], c_statics: &[], vtables: &[], tls: &[] };
+        let (record, _, _, attempt) = emit_code_record_for_machine_with_profile_and_abi_tracked(
+            func.verified(), &names, Routines::NONE, &[], EmitProfile::Fast,
+            OptRecordAbiOpts::for_machine_fast(machine), alloc,
+        ).expect("general selector emits the vector-predicate function");
+        assert_eq!(attempt, Some(DirectIselAttempt::Unsupported));
+        assert!(!read_record(&record).expect("sealed AArch64 record").code().is_empty());
+    }
 
     #[test]
     fn x86_64_entries_emit_and_decode_as_bzcode10() {

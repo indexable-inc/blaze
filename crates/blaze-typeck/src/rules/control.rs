@@ -140,7 +140,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 // Each opaque the output names is this body's to define (rules/opaque_def.rs).
                 // An async fn whose root is its `async move` block (the Reference, "Async
                 // functions": `fn f() -> impl Future<Output = T> { async move { .. } }`, what
-                // blaze-lower's `async_fn` makes) defines its `impl Future` the same way: the
+                // blaze-zir's `async_fn` makes) defines its `impl Future` the same way: the
                 // hidden type is the block's future. A body marked async whose root is NOT an
                 // async block (the hand-built fixtures' older form) is checked against the
                 // written type, below.

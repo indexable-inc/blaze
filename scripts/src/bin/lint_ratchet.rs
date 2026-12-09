@@ -70,7 +70,7 @@ const DISCARDED_AT_ZERO: [&str; 1] = ["blaze-cas"];
 
 const RECURSION_NEW_LAYER: [&str; 15] = [
     "blaze-surface",
-    "blaze-file-items",
+    "blaze-zir",
     "blaze-scope",
     "blaze-impls",
     "blaze-expand",
@@ -86,14 +86,15 @@ const RECURSION_NEW_LAYER: [&str; 15] = [
     "blaze-text",
 ];
 
-const COMPILER: [&str; 15] = [
-    "blaze-lower",
+const COMPILER: &[&str] = &[
+    "blaze-air",
+    "blaze-zir",
     "blaze-scope",
     "blaze-expand",
     "blaze-typeck",
     "blaze-solve",
     "blaze-borrow",
-    "blaze-flow-lower",
+    "blaze-flow",
     "blaze-build",
     "blaze-ladder",
     "blaze-emit",
@@ -101,11 +102,10 @@ const COMPILER: [&str; 15] = [
     "blaze-export",
     "blaze-lint",
     "blaze-proc-macro",
-    "blaze-body",
 ];
 
 fn compiler(krate: &str) -> bool {
-    COMPILER.contains(&krate) || krate.starts_with("blaze-body-")
+    COMPILER.contains(&krate)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

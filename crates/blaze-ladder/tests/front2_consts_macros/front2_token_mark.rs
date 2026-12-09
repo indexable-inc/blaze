@@ -1,5 +1,5 @@
 //! A path in a body expansion resolves by the mark of its first segment (piece token-mark-1;
-//! drive.md, "A token keeps its mark"; the one resolver is blaze-lower
+//! drive.md, "A token keeps its mark"; the one resolver is blaze-zir
 //! `mark_site::site_of`, asked by front2 `BodyWorld::path`).
 //!
 //! The Reference, "Macros By Example", Hygiene: "By default, all identifiers referred to in a
@@ -31,7 +31,7 @@ use blaze_ladder::front2::check::{BuildOrder, CheckFail, Records, check_body};
 use blaze_ladder::front2::heads::{Store, Want};
 use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::refusal::SourceFile;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};
 

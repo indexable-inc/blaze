@@ -1507,6 +1507,7 @@ fn staged_case_id(
         .part(dt.edition.as_str().as_bytes())
         .part(&toolchain.0)
         .part(&[u8::from(flags.allow_unsafe)])
+        .part(&[u8::from(flags.no_reflect_patches)])
         .part(flags.target.unwrap_or("").as_bytes())
         .part(&deadline_ms.to_le_bytes());
     match &dt.kind {
@@ -1520,7 +1521,7 @@ fn staged_case_id(
     hash.finish()
 }
 
-fn parent_of(outline: &blaze_file_items::Outline<'_>, source: &str, dt: &Doctest<'_>) -> (ContentId, usize) {
+fn parent_of(outline: &blaze_zir::file_items::Outline<'_>, source: &str, dt: &Doctest<'_>) -> (ContentId, usize) {
     // Outlines list enclosing entries first. Reverse order picks the innermost entry,
     // including the method or field in an impl or struct, rather than its enclosing item.
     outline.items().iter().rev()
@@ -1551,9 +1552,10 @@ pub(crate) fn run_doctests_for_checkout(
     flags: &Flags<'_>,
     selected_packages: &[&str],
     doc_only: bool,
+    test_selection: Option<crate::test_args::TestSelectionMode>,
 ) -> Result<DoctestSummary, CliError> {
     run_doctests_for_checkout_with_toolchain(
-        cx, fs, env, net, host, clock, rng, out, err, phases, heap, flags, selected_packages, doc_only, blaze_toolchain::PINNED,
+        cx, fs, env, net, host, clock, rng, out, err, phases, heap, flags, selected_packages, doc_only, test_selection, blaze_toolchain::PINNED,
     )
 }
 
@@ -1573,6 +1575,7 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
     flags: &Flags<'_>,
     selected_packages: &[&str],
     doc_only: bool,
+    test_selection: Option<crate::test_args::TestSelectionMode>,
     toolchain: blaze_toolchain::ToolchainId,
 ) -> Result<DoctestSummary, CliError> {
     let frame = cx.frame();
@@ -1592,7 +1595,7 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
             if extracted.is_empty() {
                 continue;
             }
-            let outline = blaze_file_items::outline(source.as_str(), crate::units::syntax_of(lib.edition.syntax()), alloc);
+            let outline = blaze_zir::file_items::outline(source.as_str(), crate::units::syntax_of(lib.edition.syntax()), alloc);
             extracted.reverse();
             while let Some(dt) = extracted.pop() {
                 let (parent, parent_at) = parent_of(&outline, source.as_str(), &dt);
@@ -1608,13 +1611,14 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
         return Ok(DoctestSummary::default());
     }
 
-    let test_args = match crate::test_args::parse(flags.program.as_slice(), alloc) {
+    let mut test_args = match crate::test_args::parse(flags.program.as_slice(), alloc) {
         Ok(args) => args,
         Err(error) => {
             err.line(cx, format_args!("blaze test: {error}")).map_err(CliError::Out)?;
             return Err(CliError::TestArgs);
         }
     };
+    test_args.apply_selection(test_selection)?;
 
     let mut summary = DoctestSummary { total, ..DoctestSummary::default() };
 
@@ -1848,6 +1852,9 @@ fn execute_single_doctest(
     if flags.allow_unsafe {
         argv.push("--allow-unsafe".to_owned());
     }
+    if flags.no_reflect_patches {
+        argv.push("--no-reflect-patches".to_owned());
+    }
     if flags.offline {
         argv.push("--offline".to_owned());
     }
@@ -1917,7 +1924,7 @@ fn execute_single_doctest(
         argv.push("--".to_owned());
         argv.push("--format".to_owned());
         argv.push("json".to_owned());
-        if test_args.run_all {
+        if test_args.run_all() {
             argv.push("--run-all".to_owned());
         }
         if test_args.nocapture {

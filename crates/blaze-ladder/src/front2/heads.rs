@@ -17,8 +17,8 @@ use std::vec::Vec;
 use blaze_hash::HashMap;
 use blaze_hash::cap::Map;
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::machine::sig;
-use blaze_lower::{CfgAnswer, Lowered, View, form as lf, head};
+use blaze_zir::body::machine::sig;
+use blaze_zir::body::{CfgAnswer, ZirBody, ZirBodyView, form as lf, head};
 use blaze_own::Alloc;
 use blaze_own::cap::{String as CapString, Vec as CapVec};
 use blaze_scope::crate_roots::TextMarks;
@@ -66,7 +66,7 @@ const MOST_STEPS: usize = 1 << 16;
 /// which holds no row for an item its body's lowering keys (front2/locals.rs).
 const LOCAL_NO_BODY: &str = "a fn or static declared in a body with no body, and no `extern` block of that body declares it (the Reference, [items.fn.body], [items.static.init])";
 
-/// A crate's cfg as blaze-lower asks it: an atom is on when the crate's set holds it, and
+/// A crate's cfg as blaze-zir asks it: an atom is on when the crate's set holds it, and
 /// `cfg(version("..."))` is gated on `#![feature(cfg_version)]` at the crate root.
 pub struct CrateCfg<'c> {
     pub atoms: &'c [(&'c str, Option<&'c str>)],
@@ -104,7 +104,7 @@ impl HeadLowerings {
     }
 }
 
-impl blaze_lower::Cfg for CrateCfg<'_> {
+impl blaze_zir::body::Cfg for CrateCfg<'_> {
     fn atom(&mut self, name: &str, value: Option<&str>) -> CfgAnswer {
         if self.atoms.iter().any(|&(n, v)| n == name && v == value) { CfgAnswer::Yes } else { CfgAnswer::No }
     }
@@ -236,7 +236,7 @@ fn record_super_proj_regions_from_reader(
 }
 
 /// Whether `binder` (a `for<..>` list) declares a lifetime whose name hash is `target`.
-fn binder_has_name(v: &View<'_>, binder: lf::List, target: u64) -> Result<bool, Why> {
+fn binder_has_name(v: &ZirBodyView<'_>, binder: lf::List, target: u64) -> Result<bool, Why> {
     for &row in v.rows(binder)? {
         if let lf::GenericParam::Lifetime { name, .. } = lf::GenericParam::decode(row)?
             && v.name(name)? == target
@@ -248,7 +248,7 @@ fn binder_has_name(v: &View<'_>, binder: lf::List, target: u64) -> Result<bool, 
 }
 
 /// Whether `ty` is the bare `Self` path (no leading `::`, no arguments, not parenthesized).
-fn is_self_ty_path(v: &View<'_>, ty: lf::TypeId) -> Result<bool, Why> {
+fn is_self_ty_path(v: &ZirBodyView<'_>, ty: lf::TypeId) -> Result<bool, Why> {
     let lf::TypeRef::Path(p) = v.ty(ty)? else { return Ok(false) };
     let path = v.path(p)?;
     if path.absolute {
@@ -267,7 +267,7 @@ fn is_self_ty_path(v: &View<'_>, ty: lf::TypeId) -> Result<bool, Why> {
 fn extract_super_lifetimes<'n, S: NamesSource<'n>>(
     b: &Builder<'_, Maps, S>,
     env: &Env<'_>,
-    v: &View<'_>,
+    v: &ZirBodyView<'_>,
     collect_self_outlives: bool,
     alloc: Alloc<'static>,
 ) -> Result<SuperLifetimes, Why> {
@@ -909,7 +909,7 @@ pub(crate) fn is_auto_copy_pub_view<'n, S: NamesSource<'n>>(
     key: LibKey,
     module: LibKey,
     kind: tc::AdtKind,
-    v: &View<'_>,
+    v: &ZirBodyView<'_>,
 ) -> Result<bool, Why> {
     if kind != tc::AdtKind::Struct {
         return Ok(false);
@@ -993,7 +993,7 @@ pub(crate) fn field_default_text(ty_text: &str, value_text: &str, site: Option<s
 /// (rule 3: a head is never made from text that does not parse). The parser takes `= value`
 /// only after a NAMED field (RFC 3681), so a tuple field's `u8 = 1` is a syntax error whose
 /// rest begins with `=`: refused by name as [`field_default_allowed`] refuses one.
-fn adt_syntax(v: &View<'_>) -> Result<(), Why> {
+fn adt_syntax(v: &ZirBodyView<'_>) -> Result<(), Why> {
     let Some(d) = v.diags().next() else { return Ok(()) };
     let d = d?;
     let r = v.site(d.range)?;
@@ -1062,7 +1062,7 @@ impl Marked {
     /// The stability attributes of the item `v` is the view of, read from its attribute rows
     /// (the path's text, then the arguments' tokens: never a scan of the item's text). Two of
     /// them on one item is rustc's E0544, refused by name.
-    pub(super) fn of(v: &View<'_>) -> Result<Marked, Why> {
+    pub(super) fn of(v: &ZirBodyView<'_>) -> Result<Marked, Why> {
         let mut marked = Marked::Unmarked;
         for &row in v.rows(v.list(head::ATTRS))? {
             let attr = v.attr(row)?;
@@ -1200,7 +1200,7 @@ pub struct AdtDeclaration {
 /// Whether `detail`/`v` is syntactically guaranteed `Sized` without lowering any field types.
 /// Computed once in `adt_head` and carried verbatim on [`AdtRow::always_sized`] so unfrozen
 /// `Want::Head`, `Want::Adt`, and frozen `Head::Adt` records agree bit-for-bit.
-fn is_always_sized_tail(v: &View<'_>, detail: ItemDetail) -> Result<bool, Why> {
+fn is_always_sized_tail(v: &ZirBodyView<'_>, detail: ItemDetail) -> Result<bool, Why> {
     if !matches!(detail, ItemDetail::Struct) {
         return Ok(true);
     }
@@ -1469,7 +1469,7 @@ pub fn discr_ty(repr: blaze_build::layout::ReprAttrs) -> tc::DiscrRepr {
 /// a constant item; another expression is [`Why::ConstPath`] naming it); an implicit one is
 /// the previous variant's plus one (the first's is 0). Two variants with one value are the
 /// language's error (E0081), as is one past the type's range.
-fn discriminants<'a, 'n, S: NamesSource<'n>>(b: &Builder<'_, Maps, S>, tys: &mut PortableTys<'a>, env: &Env<'_>, v: &View<'_>, repr: blaze_build::layout::ReprAttrs, written: &[(Option<lf::ConstIdx>, Range)]) -> Result<blaze_own::Vec<i128, Alloc<'a>>, Why> {
+fn discriminants<'a, 'n, S: NamesSource<'n>>(b: &Builder<'_, Maps, S>, tys: &mut PortableTys<'a>, env: &Env<'_>, v: &ZirBodyView<'_>, repr: blaze_build::layout::ReprAttrs, written: &[(Option<lf::ConstIdx>, Range)]) -> Result<blaze_own::Vec<i128, Alloc<'a>>, Why> {
     let mut out: blaze_own::Vec<i128, Alloc<'a>> = blaze_own::Vec::with_capacity_in(written.len(), tys.alloc());
     if written.is_empty() {
         return Ok(out);
@@ -1664,7 +1664,7 @@ impl FnQualifiers {
         self.0 & Self::PURE != 0
     }
 
-    fn of(v: &View<'_>) -> Result<Self, Why> {
+    fn of(v: &ZirBodyView<'_>) -> Result<Self, Why> {
         let mut qualifiers = Self::of_flags(v.head[head::FLAGS]).note_lifetimes(v.item());
         for &row in v.rows(v.list(head::ATTRS))? {
             qualifiers.attribute(v.text_at(v.attr(row)?.path)?.trim());
@@ -1759,7 +1759,7 @@ fn parse_allow_const_fn_unstable(args: &str, out: &mut blaze_own::Vec<Name, Allo
 
 /// Reads an optional `#[rustc_const_unstable(feature = "..", ..)]` from a container (`impl` or
 /// `trait`) view so member fns inherit it unless they declare their own const stability.
-fn const_unstable_of_view(v: &View<'_>) -> Result<Option<Unstable>, Why> {
+fn const_unstable_of_view(v: &ZirBodyView<'_>) -> Result<Option<Unstable>, Why> {
     let mut found = None;
     for &row in v.rows(v.list(head::ATTRS))? {
         let attr = v.attr(row)?;
@@ -1931,7 +1931,7 @@ impl MemberVis {
     /// `super`s alone [`MemberVis::Up`]. Read by the path's segment kinds only: the path must
     /// name an ancestor (above), so its names are not resolved (a wrong one is rustc's
     /// E0742, not this reader's to find).
-    pub fn of_in(v: &View<'_>, vis: lf::Vis) -> Result<MemberVis, Why> {
+    pub fn of_in(v: &ZirBodyView<'_>, vis: lf::Vis) -> Result<MemberVis, Why> {
         let p = match vis {
             lf::Vis::Pub => return Ok(MemberVis::Public),
             lf::Vis::Crate => return Ok(MemberVis::Crate),
@@ -2372,7 +2372,7 @@ pub(super) fn extract_elaborated_param_bounds<A: core::alloc::Allocator>(
 
 impl ContainerRegions {
     /// The declared lifetimes of the header `v` (its GENERICS rows), in declaration order.
-    pub fn of_header(v: &View<'_>, self_regions: Option<Vec<Region, Alloc<'static>>>, alloc: Alloc<'static>) -> Result<ContainerRegions, Why> {
+    pub fn of_header(v: &ZirBodyView<'_>, self_regions: Option<Vec<Region, Alloc<'static>>>, alloc: Alloc<'static>) -> Result<ContainerRegions, Why> {
         let mut names = Vec::new_in(alloc);
         lifetime_names(v, &mut names)?;
         let count = u32::try_from(names.len()).unwrap_or(u32::MAX);
@@ -2405,7 +2405,7 @@ impl ContainerRegions {
 /// order (the Reference, "Lifetime elision", "Impl headers"); a trait object's default at
 /// the self type's root is `'static`. A fn pointer's or trait object's bound variable in the
 /// self type is not laid yet (refused by name).
-fn impl_container(v: &View<'_>, sink: &RegionSink<'_>, alloc: Alloc<'static>) -> Result<Result<ContainerRegions, RegionRefusal>, Why> {
+fn impl_container(v: &ZirBodyView<'_>, sink: &RegionSink<'_>, alloc: Alloc<'static>) -> Result<Result<ContainerRegions, RegionRefusal>, Why> {
     if let Some(why) = sink.refused() {
         return Ok(Err(why));
     }
@@ -2459,7 +2459,7 @@ fn lay_written<'n, H: Heads, S: NamesSource<'n>>(
     b: &Builder<'_, H, S>,
     tys: &mut PortableTys<'_>,
     env: &Env<'_>,
-    v: &View<'_>,
+    v: &ZirBodyView<'_>,
     types: &[lf::TypeId],
     given: SelfGiven<'_>,
     opaques: Captures<'_>,
@@ -2496,7 +2496,7 @@ fn lay_written<'n, H: Heads, S: NamesSource<'n>>(
 /// default left to its context, or a name the alias does not declare (E0261). A need is
 /// passed up; any other error of this second walk is the alias's regions', never its head's
 /// (the head's own walk of the same type met none).
-fn alias_slots<'n, H: Heads, S: NamesSource<'n>>(b: &Builder<'_, H, S>, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, t: lf::TypeId, alloc: Alloc<'static>) -> Result<Option<AliasRegions>, Why> {
+fn alias_slots<'n, H: Heads, S: NamesSource<'n>>(b: &Builder<'_, H, S>, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, t: lf::TypeId, alloc: Alloc<'static>) -> Result<Option<AliasRegions>, Why> {
     let mut sink = RegionSink::new_in(alloc);
     match b.ty_regions(tys, env, v, t, &mut sink) {
         Ok(_) => {}
@@ -2543,7 +2543,7 @@ fn opaque_filed<'n, H: Heads, S: NamesSource<'n>>(
     tys: &mut PortableTys<'_>,
     heads: &H,
     env: &Env<'_>,
-    v: &View<'_>,
+    v: &ZirBodyView<'_>,
     (op, written_bounds, me): (&Preds, Option<lf::TypeId>, PTy),
     (count, captured, captures, rule, elided): (u32, &[Region], Captures<'_>, hreg::Capture, Option<Region>),
     (self_regions, scope): (SelfGiven<'_>, &Scope),
@@ -2580,7 +2580,7 @@ fn async_future_filed<'n, H: Heads, S: NamesSource<'n>>(
     tys: &mut PortableTys<'_>,
     heads: &H,
     env: &Env<'_>,
-    v: &View<'_>,
+    v: &ZirBodyView<'_>,
     (op, me): (&Preds, PTy),
     (count, captured, captures): (u32, &[Region], Captures<'_>),
     (self_regions, scope): (SelfGiven<'_>, &Scope),
@@ -2601,7 +2601,7 @@ fn async_future_filed<'n, H: Heads, S: NamesSource<'n>>(
 /// The written types of `more` and `preds`, for [`lay_written`], and why the listing stopped
 /// short when a bound's path could not be read (a regions refusal, never the head's: the
 /// head's own walk read the same bound).
-fn written_of(v: &View<'_>, preds: &Preds, more: &[lf::TypeId], alloc: Alloc<'static>) -> (blaze_own::Vec<lf::TypeId, Alloc<'static>>, Option<RegionsRefusal>) {
+fn written_of(v: &ZirBodyView<'_>, preds: &Preds, more: &[lf::TypeId], alloc: Alloc<'static>) -> (blaze_own::Vec<lf::TypeId, Alloc<'static>>, Option<RegionsRefusal>) {
     let mut out = blaze_own::Vec::new_in(alloc);
     for &t in more {
         if out.scan_for(&t).is_none() {
@@ -2623,7 +2623,7 @@ fn with_own_param_bounds<'n, H: Heads, S: NamesSource<'n>>(
     regions_store: &super::head_record::RegionTable,
     arity: &dyn tc::regions::Arity,
     env: &Env<'_>,
-    v: &View<'_>,
+    v: &ZirBodyView<'_>,
     preds: &Preds,
     scope: &Scope,
     given: SelfGiven<'_>,
@@ -2661,7 +2661,7 @@ fn lay_listed<'n, H: Heads, S: NamesSource<'n>>(
     b: &Builder<'_, H, S>,
     tys: &mut PortableTys<'_>,
     env: &Env<'_>,
-    v: &View<'_>,
+    v: &ZirBodyView<'_>,
     (preds, more): (&Preds, &[lf::TypeId]),
     given: SelfGiven<'_>,
     opaques: Captures<'_>,
@@ -2690,7 +2690,7 @@ fn const_regions<'n, H: Heads, S: NamesSource<'n>>(
     b: &Builder<'_, H, S>,
     tys: &mut PortableTys<'_>,
     env: &Env<'_>,
-    v: &View<'_>,
+    v: &ZirBodyView<'_>,
     t: lf::TypeId,
     (container, scope, counts): (Result<&ContainerRegions, ItemKey>, &Scope, Option<&dyn tc::regions::Arity>),
     (preds, container_heads): (&Preds, Option<&HeadRegions<Alloc<'static>>>),
@@ -2851,7 +2851,7 @@ fn push_self_slots(sink: &mut RegionSink<'_>, env: &Env<'_>, own: Option<SlotKin
 }
 
 /// The slot a lifetime written by name gives (`'_`: elided; `'static`; a name).
-fn written_lifetime(v: &View<'_>, n: lf::NameIdx, sink: &mut RegionSink<'_>) -> Result<SlotKind, Why> {
+fn written_lifetime(v: &ZirBodyView<'_>, n: lf::NameIdx, sink: &mut RegionSink<'_>) -> Result<SlotKind, Why> {
     let text = v.name_text(n)?;
     let at = v.site(v.name_range(n)?)?;
     Ok(match text.strip_prefix('\'').unwrap_or(text) {
@@ -3022,7 +3022,7 @@ macro_rules! soft_fn_region {
 /// lifetime is `'static` ("Static lifetime elision"). Late-bound ("Generic parameters",
 /// rustc's rule): an own lifetime its inputs use that no bound or where clause names, and every
 /// elided input lifetime.
-fn fn_regions(v: &View<'_>, sink: &RegionSink<'_>, sig: &FnSig<'_>, alloc: Alloc<'static>) -> Result<Result<(LifetimeParams<Alloc<'static>>, Guarded<'static, CapVec<Region>>, Option<Guarded<'static, CapVec<Region>>>), RegionRefusal>, Why> {
+fn fn_regions(v: &ZirBodyView<'_>, sink: &RegionSink<'_>, sig: &FnSig<'_>, alloc: Alloc<'static>) -> Result<Result<(LifetimeParams<Alloc<'static>>, Guarded<'static, CapVec<Region>>, Option<Guarded<'static, CapVec<Region>>>), RegionRefusal>, Why> {
     with alloc = alloc {
         if let Some(why) = sink.refused() {
             return Ok(Err(why));
@@ -3106,7 +3106,7 @@ fn fn_regions(v: &View<'_>, sink: &RegionSink<'_>, sig: &FnSig<'_>, alloc: Alloc
 /// The own lifetimes (by index in `own`) that a bound or where clause of `v` names: a
 /// lifetime's own bounds (`'a: 'b` names both), a where clause `'a: 'b`, and a type
 /// parameter's bound or a type's where clause whose text writes `'a`.
-fn bounded_lifetimes<'a>(v: &View<'_>, own: &[(Name, &str)]) -> Result<Guarded<'a, CapVec<u32>>, Why>
+fn bounded_lifetimes<'a>(v: &ZirBodyView<'_>, own: &[(Name, &str)]) -> Result<Guarded<'a, CapVec<u32>>, Why>
 using alloc: Alloc<'a>
 {
     let mut out = guard(CapVec::new(), alloc);
@@ -3176,7 +3176,7 @@ fn mentions_lifetime(text: &str, name: &str) -> bool {
 }
 
 /// The lifetimes the header `v` declares (its GENERICS rows), in declaration order.
-fn lifetime_names(v: &View<'_>, out: &mut Vec<Name, Alloc<'static>>) -> Result<(), Why> {
+fn lifetime_names(v: &ZirBodyView<'_>, out: &mut Vec<Name, Alloc<'static>>) -> Result<(), Why> {
     for &row in v.rows(v.list(head::GENERICS))? {
         if let lf::GenericParam::Lifetime { name, .. } = lf::GenericParam::decode(row)? {
             out.push(Name(v.name(name)?));
@@ -3467,7 +3467,7 @@ pub struct Store<'n> {
     /// (for an `impl Trait` auto-trait reveal or `_`-returning fn inference) still has prepared
     /// macros even while `&mut Consts` is borrowed by an active constant evaluation (`const_at`,
     /// `eval_len`, `eval_where_const`).
-    pub(crate) prepared: Option<&'n blaze_lower::scoped::Prepares<'n>>,
+    pub(crate) prepared: Option<&'n blaze_scope::body_macros::Prepares<'n>>,
     /// Each body checked clean in this run: its read list's digest, by owner, filed where the
     /// check finished (front2 body_reads.rs); the list itself is dropped there.
     pub reads: super::body_reads::Digests,
@@ -3615,7 +3615,7 @@ struct FrameLowering<'n> {
     detail: ItemDetail,
     text: &'n str,
     module: LibKey,
-    low: Lowered<'static, 'n>,
+    low: ZirBody<'static, 'n>,
 }
 
 fn cycle(stack: &[HeadFrame<'_>]) -> Vec<LibKey, Global> {
@@ -3646,7 +3646,7 @@ fn bad(key: LibKey) -> impl Fn(Why) -> HeadError {
 /// binding's own arguments (`Out<impl X> = Y`) or under an associated type bound
 /// (`Item: Into<impl X>`). Note: `impl Into<impl Show>` is accepted here and refused by rustc
 /// (E0666); left as it is. A work list, no recursion.
-pub(super) fn anon_params(v: &View<'_>, base: u32, out: &mut blaze_own::Vec<(lf::TypeId, u32), Alloc<'static>>, alloc: Alloc<'static>) -> Result<(), Why> {
+pub(super) fn anon_params(v: &ZirBodyView<'_>, base: u32, out: &mut blaze_own::Vec<(lf::TypeId, u32), Alloc<'static>>, alloc: Alloc<'static>) -> Result<(), Why> {
     with alloc = alloc {
         let mut todo = guard(CapVec::new(), alloc);
         let mut kids = guard(CapVec::new(), alloc);
@@ -3692,7 +3692,7 @@ pub(super) enum Consts {
 }
 
 /// The generic type parameters of `v`'s item from index `base`, by name; their count.
-pub(super) fn param_names<E: Extend<(Name, u32)>>(v: &View<'_>, base: u32, out: &mut E, consts: Consts) -> Result<u32, Why> {
+pub(super) fn param_names<E: Extend<(Name, u32)>>(v: &ZirBodyView<'_>, base: u32, out: &mut E, consts: Consts) -> Result<u32, Why> {
     let mut i = base;
     let list = v.list(head::GENERICS);
     for &n in v.rows(list)? {
@@ -3715,7 +3715,7 @@ pub(super) fn param_names<E: Extend<(Name, u32)>>(v: &View<'_>, base: u32, out: 
 
 /// A fn's written ABI: none is Rust's, a bare `extern` is C's; any other than "C", "C-unwind",
 /// "system", "system-unwind" and "Rust" is refused.
-fn abi_of(v: &View<'_>, whole: Range) -> Result<tc::Abi, Why> {
+fn abi_of(v: &ZirBodyView<'_>, whole: Range) -> Result<tc::Abi, Why> {
     if v.head[head::ABI] == u32::MAX {
         return Ok(tc::Abi::Rust);
     }
@@ -3742,7 +3742,7 @@ fn params(tys: &mut PortableTys<'_>, from: u32, to: u32, consts: &[(u32, PTy)]) 
 /// the pinned core's `ConstParamTy_` impls can cover (integers, `char`, `bool`, a struct or
 /// enum, tuples and arrays of those, `&T`, `&str`, `&[T]`: [`super::const_param_ty::admits`],
 /// which refuses every other type by name). Their count.
-pub(super) fn own_generics<'n, S: NamesSource<'n>, P: Extend<(Name, u32)>, C: Extend<(u32, PTy)>>(b: &Builder<'_, Maps, S>, tys: &mut PortableTys<'_>, module: LibKey, v: &View<'_>, base: u32, ps: &mut P, consts: &mut C) -> Result<u32, Why> {
+pub(super) fn own_generics<'n, S: NamesSource<'n>, P: Extend<(Name, u32)>, C: Extend<(u32, PTy)>>(b: &Builder<'_, Maps, S>, tys: &mut PortableTys<'_>, module: LibKey, v: &ZirBodyView<'_>, base: u32, ps: &mut P, consts: &mut C) -> Result<u32, Why> {
     let n = param_names(v, base, ps, Consts::Keep)?;
     let env = Env { module, params: &[], bounds: Bounds::Done(&[]), self_: SelfTy::None, self_assoc: &[], anon: &[], consts: &[], body: None };
     let mut i = base;
@@ -3774,7 +3774,7 @@ pub(super) fn own_generics<'n, S: NamesSource<'n>, P: Extend<(Name, u32)>, C: Ex
 /// `noalloc`, `nopanic`, `nonblocking`) off the generic type parameters of `v`'s item starting
 /// at parameter index `base` (skipping lifetimes; const parameters advance the index).
 fn type_param_marks(
-    v: &View<'_>,
+    v: &ZirBodyView<'_>,
     base: u32,
     linear_out: &mut u64,
     effects_out: &mut blaze_own::Vec<(u32, blaze_effects::ItemRow), Alloc<'static>>,
@@ -3819,7 +3819,7 @@ fn type_param_marks(
 /// Its region slots go on `sink` as one fragment (types.rs `Builder::ty_regions`); a missed
 /// type's fragment is empty and the sink refuses the head's regions by its site.
 #[expect(clippy::too_many_arguments, reason = "one signature type: its builder, text, misses and region sink")]
-fn ty_or_miss<'n, S: NamesSource<'n>>(b: &Builder<'_, Maps, S>, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, t: lf::TypeId, text: &str, misses: &mut blaze_own::Vec<TypeMiss, Alloc<'static>>, sink: &mut RegionSink<'_>) -> Result<PTy, Why> {
+fn ty_or_miss<'n, S: NamesSource<'n>>(b: &Builder<'_, Maps, S>, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, t: lf::TypeId, text: &str, misses: &mut blaze_own::Vec<TypeMiss, Alloc<'static>>, sink: &mut RegionSink<'_>) -> Result<PTy, Why> {
     let mark = sink.mark();
     match b.ty_regions(tys, env, v, t, sink) {
         Err(Why::Resolve(crate::resolve::ResolveError::Path(e), r)) => match TypeMiss::of(b.resolver.names, text, e, r, tys.alloc()) {
@@ -3839,7 +3839,7 @@ fn ty_or_miss<'n, S: NamesSource<'n>>(b: &Builder<'_, Maps, S>, tys: &mut Portab
 /// Each own generic parameter's default from index `base`, in order (the Reference, "Generic
 /// parameters": a type parameter's is a type, a const parameter's a constant of its type), read
 /// in `env` (the parameters before it in scope); `None` where none is written.
-fn own_defaults<'n, S: NamesSource<'n>, O: Extend<Option<PTy>>>(b: &Builder<'_, Maps, S>, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, base: u32, out: &mut O) -> Result<(), Why> {
+fn own_defaults<'n, S: NamesSource<'n>, O: Extend<Option<PTy>>>(b: &Builder<'_, Maps, S>, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, base: u32, out: &mut O) -> Result<(), Why> {
     let mut i = base;
     for &row in v.rows(v.list(head::GENERICS))? {
         match lf::GenericParam::decode(row)? {
@@ -3865,25 +3865,25 @@ fn own_defaults<'n, S: NamesSource<'n>, O: Extend<Option<PTy>>>(b: &Builder<'_, 
 }
 
 /// One item's signature, lowered from `text` under its crate's cfg into `alloc`.
-pub(super) fn lower_alloc<'n, S: super::source::NamesSource<'n>>(names: S, key: LibKey, text: &'n str, alloc: Alloc<'static>) -> Result<Lowered<'static, 'n>, HeadError> {
+pub(super) fn lower_alloc<'n, S: super::source::NamesSource<'n>>(names: S, key: LibKey, text: &'n str, alloc: Alloc<'static>) -> Result<ZirBody<'static, 'n>, HeadError> {
     blaze_mem::frame::task(blaze_mem::Tag::Parse, |frame| {
         let scratch = blaze_own::Erased::new(frame);
-        lower_in_with_scratch(names, key, text, blaze_lower::ItemContext::TopLevel, alloc, scratch.handle())
+        lower_in_with_scratch(names, key, text, blaze_zir::body::ItemContext::TopLevel, alloc, scratch.handle())
     })
 }
 
-pub(super) fn lower_in<'a, 'n, S: super::source::NamesSource<'n>>(names: S, key: LibKey, text: &'n str, alloc: Alloc<'a>) -> Result<Lowered<'a, 'n>, HeadError> {
-    lower_in_with_scratch(names, key, text, blaze_lower::ItemContext::TopLevel, alloc, alloc)
+pub(super) fn lower_in<'a, 'n, S: super::source::NamesSource<'n>>(names: S, key: LibKey, text: &'n str, alloc: Alloc<'a>) -> Result<ZirBody<'a, 'n>, HeadError> {
+    lower_in_with_scratch(names, key, text, blaze_zir::body::ItemContext::TopLevel, alloc, alloc)
 }
 
 fn lower_in_with_scratch<'a, 's, 'n, S: super::source::NamesSource<'n>>(
     names: S,
     key: LibKey,
     text: &'n str,
-    context: blaze_lower::ItemContext,
+    context: blaze_zir::body::ItemContext,
     alloc: Alloc<'a>,
     scratch: Alloc<'s>,
-) -> Result<Lowered<'a, 'n>, HeadError> {
+) -> Result<ZirBody<'a, 'n>, HeadError> {
     let krate = names.crate_of(key).ok_or(HeadError::NoText(key))?;
     // Over records a crate with no items record has no atoms and no edition: the source filed
     // why (`source::SourceError::NoRecord`), and the item has no text to lower.
@@ -3892,28 +3892,28 @@ fn lower_in_with_scratch<'a, 's, 'n, S: super::source::NamesSource<'n>>(
     let edition = names.edition_of(krate).ok_or(HeadError::NoText(key))?;
     let extensions = names.blaze_extensions(krate);
     HeadLowerings::starting(names);
-    blaze_lower::lower_signature_in_context_with_extensions_and_scratch(text, edition, context, extensions, &mut cfg, alloc, scratch).map_err(|_| HeadError::Cfg(key))
+    blaze_zir::body::lower_signature_in_context_with_extensions_and_scratch(text, edition, context, extensions, &mut cfg, alloc, scratch).map_err(|_| HeadError::Cfg(key))
 }
 
 /// Lowers `text` into a short-lived scratch `blaze_mem::Frame` (zero `Global` allocations for
-/// lowering columns and temporary machine stacks) and passes its `View` to `f`.
+/// lowering columns and temporary machine stacks) and passes its `ZirBodyView` to `f`.
 pub(super) fn with_lowered<'n, S: super::source::NamesSource<'n>, R>(
     names: S,
     key: LibKey,
     text: &'n str,
-    f: impl FnOnce(&View<'_>) -> R,
+    f: impl FnOnce(&ZirBodyView<'_>) -> R,
 ) -> Result<R, HeadError> {
-    with_lowered_in_context(names, key, text, blaze_lower::ItemContext::TopLevel, f)
+    with_lowered_in_context(names, key, text, blaze_zir::body::ItemContext::TopLevel, f)
 }
 
-/// [`with_lowered`] in an explicit [`blaze_lower::ItemContext`] (e.g. `ItemContext::Trait` for
+/// [`with_lowered`] in an explicit [`blaze_zir::body::ItemContext`] (e.g. `ItemContext::Trait` for
 /// trait members so Rust 2015 anonymous method parameters parse as types).
 pub(super) fn with_lowered_in_context<'n, S: super::source::NamesSource<'n>, R>(
     names: S,
     key: LibKey,
     text: &'n str,
-    context: blaze_lower::ItemContext,
-    f: impl FnOnce(&View<'_>) -> R,
+    context: blaze_zir::body::ItemContext,
+    f: impl FnOnce(&ZirBodyView<'_>) -> R,
 ) -> Result<R, HeadError> {
     blaze_mem::frame::task(blaze_mem::Tag::Parse, |frame| {
         let erased = blaze_own::Erased::new(frame);
@@ -3929,8 +3929,8 @@ fn with_lowered_in<'n, S: super::source::NamesSource<'n>, R>(
     names: S,
     key: LibKey,
     text: &'n str,
-    context: blaze_lower::ItemContext,
-    f: impl FnOnce(&View<'_>) -> R,
+    context: blaze_zir::body::ItemContext,
+    f: impl FnOnce(&ZirBodyView<'_>) -> R,
 ) -> Result<R, HeadError> {
     if scratch.is_none()
         && let Ok(frame) = blaze_mem::Frame::new(blaze_mem::Tag::Parse)
@@ -4076,8 +4076,8 @@ impl<'n> Store<'n> {
 
     /// One item's signature lowered from `text` into `alloc` using this store's reusable scratch
     /// frame (zero `blaze_mem::frame::task` churn).
-    fn lower_alloc_here<S: super::source::NamesSource<'n>>(&self, names: S, key: LibKey, text: &'n str, alloc: Alloc<'static>) -> Result<Lowered<'static, 'n>, HeadError> {
-        self.lower_alloc_in_context_here(names, key, text, blaze_lower::ItemContext::TopLevel, alloc)
+    fn lower_alloc_here<S: super::source::NamesSource<'n>>(&self, names: S, key: LibKey, text: &'n str, alloc: Alloc<'static>) -> Result<ZirBody<'static, 'n>, HeadError> {
+        self.lower_alloc_in_context_here(names, key, text, blaze_zir::body::ItemContext::TopLevel, alloc)
     }
 
     fn lower_alloc_in_context_here<S: super::source::NamesSource<'n>>(
@@ -4085,9 +4085,9 @@ impl<'n> Store<'n> {
         names: S,
         key: LibKey,
         text: &'n str,
-        context: blaze_lower::ItemContext,
+        context: blaze_zir::body::ItemContext,
         alloc: Alloc<'static>,
-    ) -> Result<Lowered<'static, 'n>, HeadError> {
+    ) -> Result<ZirBody<'static, 'n>, HeadError> {
         self.with_parse_scratch(|frame| {
             let scratch = blaze_own::Erased::new(frame);
             lower_in_with_scratch(names, key, text, context, alloc, scratch.handle())
@@ -4550,7 +4550,7 @@ impl<'n> Store<'n> {
         owner: Option<(LibKey, &'n str)>,
         marks: Option<TextMarks<'_>>,
         module: LibKey,
-        v: &View<'_>,
+        v: &ZirBodyView<'_>,
         env: &Env<'_>,
         bounds: &[ParamBound],
         total_generics: u32,
@@ -4592,7 +4592,7 @@ impl<'n> Store<'n> {
             super::anon::file_parts_marks(anon_marks, cond_key, text, marks, &[(prefix_usize, body_expr)], alloc)
                 .map_err(|e| Why::Program(format_scratch(alloc, format_args!("{e}")).0.as_str().into(), r))?;
             if let (Some((owner_item, offset)), Some(prefix)) = (located, prefix)
-                && blaze_file_items::nested::may_write_block(body_expr)
+                && blaze_zir::nested::may_write_block(body_expr)
                 && let Ok(len) = u32::try_from(body_expr.len())
             {
                 with alloc = alloc {
@@ -4770,7 +4770,7 @@ impl<'n> Store<'n> {
             let cond_key = keys.member(owner_ck, MemberKind::Anon, member_name.0.as_str()).map_err(HeadError::Key)?;
             k += 1;
             if let (Some(owner_item), Some(offset), Some(prefix)) = (owner_lib, offset, prefix)
-                && blaze_file_items::nested::may_write_block(body_expr)
+                && blaze_zir::nested::may_write_block(body_expr)
                 && let Ok(len) = u32::try_from(body_expr.len())
             {
                 self.locals.file_head_anon(cond_key, super::anon::HeadOwner { item: owner_item, offset, len, expansion: None }, None, &[], prefix);
@@ -4964,7 +4964,7 @@ impl<'n> Store<'n> {
         let Some((ty_text, value_text)) = found else { return Ok(()) };
         let ty_prefix = "const _: ".len();
         let val_prefix = ty_prefix + ty_text.len() + " = ".len();
-        if blaze_file_items::nested::may_write_block(value_text)
+        if blaze_zir::nested::may_write_block(value_text)
             && let Some(offset) = blaze_scope::expansion_origins::offset_in(owner_text, value_text)
             && let (Ok(len), Ok(prefix)) = (u32::try_from(value_text.len()), u32::try_from(val_prefix))
         {
@@ -6159,7 +6159,7 @@ impl<'n> Store<'n> {
         };
         let mut life_names: Vec<Name, Alloc<'static>> = Vec::new_in(self.tys.alloc());
         let mut scratch = self.take_parse_scratch();
-        let life_res = with_lowered_in(&mut scratch, names, impl_, text, blaze_lower::ItemContext::TopLevel, |v| lifetime_names(v, &mut life_names));
+        let life_res = with_lowered_in(&mut scratch, names, impl_, text, blaze_zir::body::ItemContext::TopLevel, |v| lifetime_names(v, &mut life_names));
         self.put_parse_scratch(scratch);
         life_res?.map_err(|why| HeadError::Item(impl_, why))?;
         let self_ty = self.impls.get(&ck).ok_or(HeadError::Filed { want, at, what: "an impl's members' scope asked before its head is filed" })?.self_ty;
@@ -6183,15 +6183,15 @@ impl<'n> Store<'n> {
     fn head_owner_item<S: NamesSource<'n>>(names: S, key: LibKey) -> Option<(LibKey, &'n str)> {
         let it = names.seeded_text_of(key)?;
         match names.detail_of(key)? {
-            ItemDetail::Impl => it.impl_header.filter(|h| blaze_file_items::nested::has_writing_block(h)).map(|h| (key, h)),
+            ItemDetail::Impl => it.impl_header.filter(|h| blaze_zir::nested::has_writing_block(h)).map(|h| (key, h)),
             ItemDetail::Trait => {
-                let head = blaze_file_items::nested::trait_head(it.text);
-                blaze_file_items::nested::has_writing_block(head).then_some((key, head))
+                let head = blaze_zir::nested::trait_head(it.text);
+                blaze_zir::nested::has_writing_block(head).then_some((key, head))
             }
-            ItemDetail::TraitAlias | ItemDetail::TypeAlias => blaze_file_items::nested::has_writing_block(it.text).then_some((key, it.text)),
-            ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union => blaze_file_items::nested::adt_has_writing_block(it.text).then_some((key, it.text)),
+            ItemDetail::TraitAlias | ItemDetail::TypeAlias => blaze_zir::nested::has_writing_block(it.text).then_some((key, it.text)),
+            ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union => blaze_zir::nested::adt_has_writing_block(it.text).then_some((key, it.text)),
             ItemDetail::Fn { body_holds_items } | ItemDetail::Const { body_holds_items } | ItemDetail::Static { body_holds_items } => {
-                (body_holds_items || blaze_file_items::nested::has_writing_block(it.text)).then_some((key, it.text))
+                (body_holds_items || blaze_zir::nested::has_writing_block(it.text)).then_some((key, it.text))
             }
             _ => None,
         }
@@ -6202,9 +6202,9 @@ impl<'n> Store<'n> {
     /// const blocks.
     fn head_owner_member(member_lib: LibKey, detail: ItemDetail, text: &'n str) -> Option<(LibKey, &'n str)> {
         match detail {
-            ItemDetail::TypeAlias => blaze_file_items::nested::has_writing_block(text).then_some((member_lib, text)),
+            ItemDetail::TypeAlias => blaze_zir::nested::has_writing_block(text).then_some((member_lib, text)),
             ItemDetail::Fn { body_holds_items } | ItemDetail::Const { body_holds_items } | ItemDetail::Static { body_holds_items } => {
-                (body_holds_items || blaze_file_items::nested::has_writing_block(text)).then_some((member_lib, text))
+                (body_holds_items || blaze_zir::nested::has_writing_block(text)).then_some((member_lib, text))
             }
             _ => None,
         }
@@ -6215,7 +6215,7 @@ impl<'n> Store<'n> {
     /// clauses are, with `Self` = `Param(0)`. An alias named in them is made first
     /// ([`Why::Need`]), so its clauses arrive expanded; aliases naming each other in a cycle
     /// are [`Store::ensure`]'s `HeadError::Cycle`.
-    fn trait_alias<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, key: LibKey, module: LibKey, v: &View<'_>) -> Result<(), Why> {
+    fn trait_alias<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, key: LibKey, module: LibKey, v: &ZirBodyView<'_>) -> Result<(), Why> {
         let whole = Range::new(0, 0);
         let alloc = self.tys.alloc();
         let mut ps = blaze_own::Vec::new_in(alloc);
@@ -6253,7 +6253,7 @@ impl<'n> Store<'n> {
 
     /// A free type alias's head: its generics and the aliased type, read in the alias's own
     /// module with its own parameters (a bound on an alias's parameter binds nothing).
-    fn alias<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, key: LibKey, module: LibKey, v: &View<'_>) -> Result<(), Why> {
+    fn alias<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, key: LibKey, module: LibKey, v: &ZirBodyView<'_>) -> Result<(), Why> {
         let a = self.tys.alloc();
         let mut ps = blaze_own::Vec::new_in(a);
         let mut cs = blaze_own::Vec::new_in(a);
@@ -6318,7 +6318,7 @@ impl<'n> Store<'n> {
 
     /// A struct's, enum's or union's head: its type parameter count and each one's default,
     /// lowered over the parameters before it (`struct Vec<T, A: Allocator = Global>`).
-    fn adt_head<S: NamesSource<'n>>(&mut self, names: S, key: LibKey, module: LibKey, v: &View<'_>, detail: ItemDetail) -> Result<(), Why> {
+    fn adt_head<S: NamesSource<'n>>(&mut self, names: S, key: LibKey, module: LibKey, v: &ZirBodyView<'_>, detail: ItemDetail) -> Result<(), Why> {
         let alloc = self.tys.alloc();
         let mut ps = blaze_own::Vec::new_in(alloc);
         let mut cs = blaze_own::Vec::new_in(alloc);
@@ -6370,7 +6370,7 @@ impl<'n> Store<'n> {
         Ok(())
     }
 
-    fn trait_head<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, key: LibKey, module: LibKey, v: &View<'_>, _text: &'n str) -> Result<(), Why> {
+    fn trait_head<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, key: LibKey, module: LibKey, v: &ZirBodyView<'_>, _text: &'n str) -> Result<(), Why> {
         let whole = Range::new(0, 0);
         let written = v.head[head::FLAGS];
         if written & sig::TRAIT_ALIAS != 0 {
@@ -6469,7 +6469,7 @@ impl<'n> Store<'n> {
         let mut scratch = self.take_parse_scratch();
         for m in ms.0.iter() {
             m.record_signature_if_fn(names);
-            with_lowered_in(&mut scratch, names, key, m.text, blaze_lower::ItemContext::Trait, |mv| -> Result<(), Why> {
+            with_lowered_in(&mut scratch, names, key, m.text, blaze_zir::body::ItemContext::Trait, |mv| -> Result<(), Why> {
                 if mv.cfg_out() {
                     return Ok(());
                 }
@@ -6662,7 +6662,7 @@ impl<'n> Store<'n> {
                 continue;
             }
             let refuse = |store: &Self, failed: AssocRegionsFailed| file_regions(store, item, Err(RegionGap::Assoc(failed)));
-            let low = match self.lower_alloc_in_context_here(names, key, m.text, blaze_lower::ItemContext::Trait, alloc) {
+            let low = match self.lower_alloc_in_context_here(names, key, m.text, blaze_zir::body::ItemContext::Trait, alloc) {
                 Ok(low) => low,
                 Err(e) => {
                     refuse(self, AssocRegionsFailed::Head(e));
@@ -6784,7 +6784,7 @@ impl<'n> Store<'n> {
     /// `Self: Trait<params>`. When `supers_only` is true (Layer 2 of `Want::Head`), only
     /// `maps.supers` and `maps.super_projs` are filed so a type alias naming `dyn Tr` does
     /// not cycle on a method of `Tr` that returns that alias.
-    fn trait_members<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, key: LibKey, module: LibKey, v: &View<'_>, supers_only: bool) -> Result<(), Why> {
+    fn trait_members<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, key: LibKey, module: LibKey, v: &ZirBodyView<'_>, supers_only: bool) -> Result<(), Why> {
         let whole = Range::new(0, 0);
         let ck = checker_of(key);
         let alloc = self.tys.alloc();
@@ -6960,7 +6960,7 @@ impl<'n> Store<'n> {
                 }
                 _ => None,
             };
-            with_lowered_in(&mut member_scratch, names, key, m.text, blaze_lower::ItemContext::Trait, |mv| -> Result<(), Why> {
+            with_lowered_in(&mut member_scratch, names, key, m.text, blaze_zir::body::ItemContext::Trait, |mv| -> Result<(), Why> {
                 if mv.cfg_out() {
                     return Ok(());
                 }
@@ -7127,7 +7127,7 @@ impl<'n> Store<'n> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "the item's parts, each read once by the caller")]
-    fn adt<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, key: LibKey, module: LibKey, v: &View<'_>, detail: ItemDetail) -> Result<(), Why> {
+    fn adt<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, key: LibKey, module: LibKey, v: &ZirBodyView<'_>, detail: ItemDetail) -> Result<(), Why> {
         let ck = checker_of(key);
         adt_syntax(v)?;
         let alloc = self.tys.alloc();
@@ -7238,7 +7238,7 @@ impl<'n> Store<'n> {
                 super::anon::file_parts_marks(&mut self.anon_marks, dk, text, marks, &[(ty_prefix, ty_text), (val_prefix, value_text)], alloc)
                     .map_err(|e| Why::Program(format_scratch(alloc, format_args!("{e}")).0.as_str().into(), r))?;
                 if let Some((owner_item, offset)) = located
-                    && blaze_file_items::nested::may_write_block(value_text)
+                    && blaze_zir::nested::may_write_block(value_text)
                     && let (Ok(len), Ok(prefix)) = (u32::try_from(value_text.len()), u32::try_from(val_prefix))
                 {
                     self.locals.file_head_anon(dk, super::anon::HeadOwner { item: owner_item, offset, len, expansion: None }, None, &[], prefix);
@@ -7561,7 +7561,7 @@ impl<'n> Store<'n> {
         !drop_keys.0.is_empty()
     }
 
-    fn impl_<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, key: LibKey, module: LibKey, v: &View<'_>) -> Result<(), Why> {
+    fn impl_<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, key: LibKey, module: LibKey, v: &ZirBodyView<'_>) -> Result<(), Why> {
         let whole = Range::new(0, 0);
         let mut polarity = if v.head[head::FLAGS] & sig::NEGATIVE != 0 { tc::ImplPolarity::Negative } else { tc::ImplPolarity::Positive };
         for &n in v.rows(v.list(head::ATTRS))? {
@@ -7722,7 +7722,7 @@ impl<'n> Store<'n> {
         let mut scratch = self.take_parse_scratch();
         for m in ms.0.iter() {
             m.record_signature_if_fn(names);
-            with_lowered_in(&mut scratch, names, key, m.text, blaze_lower::ItemContext::TopLevel, |mv| -> Result<(), Why> {
+            with_lowered_in(&mut scratch, names, key, m.text, blaze_zir::body::ItemContext::TopLevel, |mv| -> Result<(), Why> {
                 if mv.cfg_out() {
                     return Ok(());
                 }
@@ -7848,7 +7848,7 @@ impl<'n> Store<'n> {
                 let mut scratch = self.take_parse_scratch();
                 let res: Result<(), Why> = (|| {
                     for &(assoc_name, m_lib, m_text, m_written_by, value) in assoc_to_lay.0.iter() {
-                        with_lowered_in(&mut scratch, names, key, m_text, blaze_lower::ItemContext::TopLevel, |mv| -> Result<(), Why> {
+                        with_lowered_in(&mut scratch, names, key, m_text, blaze_zir::body::ItemContext::TopLevel, |mv| -> Result<(), Why> {
                             let t = mv.head_opt(head::TY).ok_or(Why::Unsupported("an associated type with no type", whole))?;
                             let marks = super::item_site::member_marks(names, key, m_written_by, m_text).map_err(MarksLost::why)?;
                             let owner = Self::head_owner_member(m_lib, ItemDetail::TypeAlias, m_text);
@@ -7992,7 +7992,7 @@ impl<'n> Store<'n> {
     fn impl_const<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, key: LibKey, member_lib: LibKey, member_detail: ItemDetail, ck: ItemKey, mk: ItemKey, text: &'n str, written_by: Option<LibKey>, env: &Env<'_>, (scope, clauses): (&Scope, &[PClause]), bounds: &[ParamBound], generics: u32) -> Result<(), Why> {
         let whole = Range::new(0, 0);
         let mut scratch = self.take_parse_scratch();
-        let res = with_lowered_in(&mut scratch, names, key, text, blaze_lower::ItemContext::TopLevel, |cv| -> Result<(), Why> {
+        let res = with_lowered_in(&mut scratch, names, key, text, blaze_zir::body::ItemContext::TopLevel, |cv| -> Result<(), Why> {
             let at = Range::new(0, text.len() as u32);
             let t = cv.head_opt(head::TY).ok_or(Why::Unsupported("an associated constant with no type", at))?;
             let marks = super::item_site::member_marks(names, key, written_by, text).map_err(MarksLost::why)?;
@@ -8119,7 +8119,7 @@ impl<'n> Store<'n> {
     /// `fn_gaps` and the container's head goes on (a need is passed up: the store makes the
     /// head it names and makes the container again).
     #[expect(clippy::too_many_arguments, reason = "the fn's parts and its container's")]
-    fn member_fn_head<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, key: ItemKey, container: Option<ItemKey>, outer: &Env<'_>, parent: u32, parent_linear: u64, parent_effects: &[(u32, blaze_effects::ItemRow)], inherited: &[PClause], v: &View<'_>, member: &Member<'n>, marks: Option<TextMarks<'n>>, container_const: bool, container_const_unstable: Option<&Unstable>) -> Result<(), Why> {
+    fn member_fn_head<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, key: ItemKey, container: Option<ItemKey>, outer: &Env<'_>, parent: u32, parent_linear: u64, parent_effects: &[(u32, blaze_effects::ItemRow)], inherited: &[PClause], v: &ZirBodyView<'_>, member: &Member<'n>, marks: Option<TextMarks<'n>>, container_const: bool, container_const_unstable: Option<&Unstable>) -> Result<(), Why> {
         names.read_member_signature(member.lib, member.written_by);
         match self.fn_head(names, keys, lib, member.lib, key, container, outer, parent, parent_linear, parent_effects, inherited, v, member.text, member.detail, marks, container_const, container_const_unstable) {
             Err(why @ (Why::Need(_) | Why::NeedConst(..))) => Err(why),
@@ -8137,7 +8137,7 @@ impl<'n> Store<'n> {
 
     /// Fast check for whether `v` contains any structural record type (`TypeRef::Record`),
     /// avoiding allocating `Env` and entering [`Store::register_record_defaults`] on normal code.
-    pub(super) fn view_has_record_type(v: &View<'_>) -> bool {
+    pub(super) fn view_has_record_type(v: &ZirBodyView<'_>) -> bool {
         for i in 0..v.types.len() {
             let Ok(ti) = u32::try_from(i) else { break };
             if matches!(v.ty(lf::TypeId(ti)), Ok(lf::TypeRef::Record(_))) {
@@ -8163,7 +8163,7 @@ impl<'n> Store<'n> {
         owner: Option<(LibKey, &'n str)>,
         env: &Env<'_>,
         marks: Option<TextMarks<'n>>,
-        v: &View<'_>,
+        v: &ZirBodyView<'_>,
     ) -> Result<(), Why> {
         let alloc = self.tys.alloc();
         for i in 0..v.types.len() {
@@ -8297,7 +8297,7 @@ impl<'n> Store<'n> {
                 super::anon::file_parts_marks(&mut self.anon_marks, dk, text, marks, &[(ty_prefix, ty_text), (val_prefix, value_text)], alloc)
                     .map_err(|e| Why::Program(format_scratch(alloc, format_args!("{e}")).0.as_str().into(), r))?;
                 if let Some((owner_item, offset)) = located
-                    && blaze_file_items::nested::may_write_block(value_text)
+                    && blaze_zir::nested::may_write_block(value_text)
                     && let (Ok(len), Ok(prefix)) = (u32::try_from(value_text.len()), u32::try_from(val_prefix))
                 {
                     self.locals.file_head_anon(dk, super::anon::HeadOwner { item: owner_item, offset, len, expansion: None }, None, &[], prefix);
@@ -8353,7 +8353,7 @@ impl<'n> Store<'n> {
     /// `inherited` its container's clauses, `v` its own text's, `marks` its text's tokens'
     /// (front2 item_site.rs).
     #[expect(clippy::too_many_arguments, reason = "the fn's parts and its container's")]
-    fn fn_head<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, owner_lib: LibKey, key: ItemKey, container: Option<ItemKey>, outer: &Env<'_>, parent: u32, parent_linear: u64, parent_effects: &[(u32, blaze_effects::ItemRow)], inherited: &[PClause], v: &View<'_>, text: &'n str, detail: ItemDetail, marks: Option<TextMarks<'n>>, container_const: bool, container_const_unstable: Option<&Unstable>) -> Result<(), Why> {
+    fn fn_head<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, owner_lib: LibKey, key: ItemKey, container: Option<ItemKey>, outer: &Env<'_>, parent: u32, parent_linear: u64, parent_effects: &[(u32, blaze_effects::ItemRow)], inherited: &[PClause], v: &ZirBodyView<'_>, text: &'n str, detail: ItemDetail, marks: Option<TextMarks<'n>>, container_const: bool, container_const_unstable: Option<&Unstable>) -> Result<(), Why> {
         let alloc = self.tys.alloc();
         let mut ps = blaze_own::Vec::with_capacity_in(outer.params.len(), alloc);
         ps.extend_from_slice(outer.params);
@@ -8550,7 +8550,7 @@ impl<'n> Store<'n> {
         let list = v.list(head::PARAMS);
         for (k, &n) in v.rows(list)?.iter().enumerate() {
             let prm = lf::Param::decode(n)?;
-            // `...` (last, blaze-lower's grammar): no input; `c_variadic` below records it.
+            // `...` (last, blaze-zir's grammar): no input; `c_variadic` below records it.
             if prm.variadic {
                 continue;
             }
@@ -8639,7 +8639,7 @@ impl<'n> Store<'n> {
             }
             if let Some(tid) = prm.ty {
                 let mut regs = [Name(0); 8];
-                let n = blaze_lower::typeck::collect_type_regions(v, tid, &mut regs)?;
+                let n = blaze_typeck::zir::collect_type_regions(v, tid, &mut regs)?;
                 for &reg in &regs[..n] {
                     param_regions.push((input_ix as u32, reg));
                 }
@@ -8782,7 +8782,7 @@ impl<'n> Store<'n> {
         let mut return_regions: blaze_own::Vec<Name, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
         if let Some(t) = ret {
             let mut regs = [Name(0); 8];
-            let n = blaze_lower::typeck::collect_type_regions(&rv, t, &mut regs)?;
+            let n = blaze_typeck::zir::collect_type_regions(&rv, t, &mut regs)?;
             return_regions.extend_from_slice(&regs[..n]);
         }
         // Filed with the bounds' misses once the predicates are made (below); none is kept for
@@ -9206,7 +9206,7 @@ impl<'n> Store<'n> {
         &self,
         names: S,
         keys: &Keys,
-        v: &View<'_>,
+        v: &ZirBodyView<'_>,
         pointee: PTy,
         outer_mutbl: tc::Mutbl,
         view_row: lf::RowIdx,
@@ -9812,7 +9812,7 @@ impl<'a> Dup for Named<'a> {
     /// library/std/src/sync/poison/mutex.rs:277), and `LockResult<T>` is an alias with one type
     /// parameter and none of its own; `fn lock(&self) -> LockResult<MutexGuard<'_, T>>` writes
     /// the guard's one lifetime as `'_`. Oracle: the items record counts the guard's 1 and the
-    /// alias's 0 (blaze-file-items `declared_lifetimes`: an attribute before a parameter kept
+    /// alias's 0 (blaze-zir `declared_lifetimes`: an attribute before a parameter kept
     /// the walk off the parameter's start, and counted 0), and `lock`'s regions are laid in a
     /// fresh store. Control (rule 23): the same method writing the guard with TWO lifetimes is
     /// refused `LifetimeArgs` by name, and the making store's detail names the path, the
@@ -10050,7 +10050,7 @@ impl<T> r#return<T> {
         use crate::front2::buckets;
         use crate::front2::types::{Bounds, Builder, Env, SelfTy};
         use crate::resolve::Paths;
-        use blaze_lower::{Cfg, CfgAnswer, form as lf, head};
+        use blaze_zir::body::{Cfg, CfgAnswer, form as lf, head};
         use blaze_typeck::{IntTy, Name, PNode, RecordSchema, Shape, UintTy};
 
         struct NoCfg;
@@ -10087,7 +10087,7 @@ pub struct B;
         };
 
         let lower_param_ty = |store: &mut Store<'_>, sig_text: &str| -> blaze_typeck::PTy {
-            let low = blaze_lower::lower_signature_with_extensions(sig_text, blaze_scope::Edition::E2024, exts, &mut NoCfg, alloc)
+            let low = blaze_zir::body::lower_signature_with_extensions(sig_text, blaze_scope::Edition::E2024, exts, &mut NoCfg, alloc)
                 .unwrap_or_else(|e| panic!("lower `{sig_text}`: {e:?}"));
             let v = low.view();
             assert!(v.diags.is_empty(), "diags for `{sig_text}`: {:?}", v.diags);
@@ -10490,7 +10490,7 @@ pub type AliasUserRefusal = [u8; { non_const_fn() + 1 }];
         // 2. Infrastructure `HeadError::NoText` during const evaluation of a type alias's anonymous
         //    const expression must NOT be swallowed into `anon_failed` or persisted as an `AliasGap`.
         let index = crate::front2::index::Index::from_source(names, &[0]).expect("index");
-        let prepared = blaze_lower::scoped::Prepares::new_in(bump);
+        let prepared = blaze_scope::body_macros::Prepares::new_in(bump);
         let mut store = Store::new(sized, &frame, g);
         let mut keys = Keys::new();
         let need_c = match store.ensure(names, &mut keys, Want::Head(alias_const_no_text)) {

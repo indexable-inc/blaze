@@ -1,5 +1,5 @@
 //! Relations the lowering makes STRICTER than Rust's outside the call mechanism are recorded as
-//! coarse steps (blaze-flow-lower `Form::Unified`, the coarse-relations rule: `Lowered::coarse`),
+//! coarse steps (blaze-borrow `Form::Unified`, the coarse-relations rule: `Lowered::coarse`),
 //! so a finding that depends on one is never reported: the body is refused by the step's name.
 //!
 //! The rules:
@@ -56,16 +56,16 @@ fn narrow<'a>(x: Option<&'a str>) -> Option<&'static str> {
 fn main() {}
 "#;
 
-fn is_unified(r: &BorrowRefused, why: fn(blaze_flow_lower::Unified) -> bool) -> bool {
-    matches!(r, BorrowRefused::Stricter(step) if matches!(step.form, blaze_flow_lower::Form::Unified { why: w } if why(w)))
+fn is_unified(r: &BorrowRefused, why: fn(blaze_borrow::lower::Unified) -> bool) -> bool {
+    matches!(r, BorrowRefused::Stricter(step) if matches!(step.form, blaze_borrow::lower::Form::Unified { why: w } if why(w)))
 }
 
-fn binary(w: blaze_flow_lower::Unified) -> bool {
-    w == blaze_flow_lower::Unified::BinaryOperator
+fn binary(w: blaze_borrow::lower::Unified) -> bool {
+    w == blaze_borrow::lower::Unified::BinaryOperator
 }
 
-fn variance(w: blaze_flow_lower::Unified) -> bool {
-    matches!(w, blaze_flow_lower::Unified::VarianceUnknown { .. })
+fn variance(w: blaze_borrow::lower::Unified) -> bool {
+    matches!(w, blaze_borrow::lower::Unified::VarianceUnknown { .. })
 }
 
 #[test]

@@ -4,7 +4,7 @@
 //! (`fn checking(&self) -> Checking<'_, 'g, ()>`, blaze-std grant/made.rs).
 //!
 //! - `main` (the expansion): CHECKED, `refused None`, no finding. Before one origin position per
-//!   lifetime parameter (blaze-flow-lower `AdtFacts::lifetimes`), `checking`'s head was refused
+//!   lifetime parameter (blaze-borrow `AdtFacts::lifetimes`), `checking`'s head was refused
 //!   (`TwoLifetimesOneOrigin`) and `main` ended `CallWritesLifetimes`, its borrows not checked.
 //! - `user` (the nested fn): `eat(t); eat(t);` is a use after move (the Reference, "Moved and
 //!   copied types": E0382). It is NOT yet a listed body, so not yet checked: the next piece.

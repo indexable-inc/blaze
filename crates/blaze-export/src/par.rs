@@ -1,14 +1,467 @@
 //! Parallel execution and sub-phase timing strategy for `blaze-export` (Rule 78:
 //! strategy-is-a-type-parameter).
 //!
-//! Keeps `blaze-export` strictly `#![no_std]`, `#![blaze::sans_io]`, and `#![forbid(unsafe_code)]`
+//! Keeps `blaze-export` strictly `#![no_std]`, `#![blaze::sans_io]`, and `#![deny(unsafe_code)]`
 //! while allowing callers (`blaze-cli`) to fan out parallel radix ICF folding, parallel prefix-sum
 //! layout, direct-write section copying + relocation patching, parallel BLAKE3 UUID/build-id
 //! Merkle hashing, and Mach-O ad-hoc SHA-256 page signing across all host cores with bit-for-bit
 //! deterministic output (Rule 25).
 
+use core::convert::Infallible;
+use core::sync::atomic::{AtomicU8, Ordering};
+
 use blaze_ids::{Hasher, b3};
 use blaze_own::{Alloc, cap::Vec};
+
+use crate::error::ExportError;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum BulkIoBackend {
+    #[default]
+    InMemory,
+    LinuxIoUringFixed,
+    LinuxPwriteFallback,
+    MacosParallelPwrite,
+    /// Asynchronous I/O on a handle opened with `FILE_FLAG_OVERLAPPED`.
+    WindowsOverlapped,
+    WindowsPwriteFallback,
+}
+
+impl BulkIoBackend {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::InMemory => "in-memory",
+            Self::LinuxIoUringFixed => "linux-io-uring-fixed",
+            Self::LinuxPwriteFallback => "linux-pwrite-fallback",
+            Self::MacosParallelPwrite => "macos-parallel-pwrite",
+            Self::WindowsOverlapped => "windows-overlapped",
+            Self::WindowsPwriteFallback => "windows-pwrite-fallback",
+        }
+    }
+}
+
+/// Exact offset I/O. Concurrent calls may access disjoint ranges.
+pub trait BulkSliceWriter: Sync {
+    type Error: Send;
+
+    fn backend(&self) -> BulkIoBackend;
+    fn write_slice_at(&self, file_offset: u64, bytes: &[u8]) -> Result<(), Self::Error>;
+    fn read_slice_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<(), Self::Error>;
+}
+
+/// Provides zero-filled staging storage and publishes it only after successful emission.
+pub trait SliceOutputSink {
+    type Writer<'w>: BulkSliceWriter<Error = Self::Error> where Self: 'w;
+    type Error: Send;
+
+    fn write_slices<R>(
+        &mut self,
+        len: usize,
+        emit: impl FnOnce(&Self::Writer<'_>) -> Result<R, ExportError>,
+    ) -> Result<Result<R, ExportError>, Self::Error>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SliceOutOfBounds;
+
+#[derive(Clone, Copy)]
+pub struct MemSliceWriter<'a>(&'a [AtomicU8]);
+
+impl MemSliceWriter<'_> {
+    fn range(&self, offset: u64, len: usize) -> Result<&[AtomicU8], SliceOutOfBounds> {
+        let start = usize::try_from(offset).map_err(|_| SliceOutOfBounds)?;
+        let end = start.checked_add(len).ok_or(SliceOutOfBounds)?;
+        self.0.get(start..end).ok_or(SliceOutOfBounds)
+    }
+}
+
+impl BulkSliceWriter for MemSliceWriter<'_> {
+    type Error = SliceOutOfBounds;
+
+    fn backend(&self) -> BulkIoBackend {
+        BulkIoBackend::InMemory
+    }
+
+    fn write_slice_at(&self, offset: u64, bytes: &[u8]) -> Result<(), Self::Error> {
+        for (cell, &byte) in self.range(offset, bytes.len())?.iter().zip(bytes) {
+            cell.store(byte, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn read_slice_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), Self::Error> {
+        let cells = self.range(offset, dst.len())?;
+        for (byte, cell) in dst.iter_mut().zip(cells) {
+            *byte = cell.load(Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+pub struct MemSliceSink<'a, 'b> {
+    bytes: &'b mut Vec<u8>,
+    alloc: Alloc<'a>,
+}
+
+impl<'a, 'b> MemSliceSink<'a, 'b> {
+    pub fn new(bytes: &'b mut Vec<u8>, alloc: Alloc<'a>) -> Self {
+        Self { bytes, alloc }
+    }
+}
+
+impl SliceOutputSink for MemSliceSink<'_, '_> {
+    type Writer<'w> = MemSliceWriter<'w> where Self: 'w;
+    type Error = SliceOutOfBounds;
+
+    fn write_slices<R>(
+        &mut self,
+        len: usize,
+        emit: impl FnOnce(&Self::Writer<'_>) -> Result<R, ExportError>,
+    ) -> Result<Result<R, ExportError>, Self::Error> {
+        with alloc = self.alloc {
+            let mut cells = Vec::with_capacity(len);
+            for _ in 0..len {
+                cells.push(AtomicU8::new(0));
+            }
+            let result = emit(&MemSliceWriter(cells.as_slice()));
+            if result.is_ok() {
+                self.bytes.clear();
+                self.bytes.reserve_exact(len);
+                for cell in cells.iter_mut() {
+                    self.bytes.push(*cell.get_mut());
+                }
+            }
+            cells.free();
+            Ok(result)
+        }
+    }
+}
+
+pub fn flush_patch_batch_to_writer<W: BulkSliceWriter>(
+    writer: &W,
+    batch: &crate::PatchBatch<'_>,
+) -> Result<(), W::Error> {
+    // PatchBatch owns these ranges and only the validated patch planner can construct them.
+    for span in batch.spans() {
+        let start = span.data_offset as usize;
+        let end = start + span.data_len as usize;
+        writer.write_slice_at(span.file_offset, &batch.bytes()[start..end])?;
+    }
+    Ok(())
+}
+
+/// Supplies the final image storage without transferring ownership to the exporter.
+pub trait ImageSink {
+    type Error;
+
+    /// Once storage is ready, calls `write` with exactly `len` zero-initialized bytes.
+    /// The inner result reports generation errors. The outer result reports storage errors.
+    fn write_image<R>(
+        &mut self,
+        len: usize,
+        write: impl FnOnce(&mut [u8]) -> Result<R, ExportError>,
+    ) -> Result<Result<R, ExportError>, Self::Error>;
+}
+
+/// An image sink backed by a caller-owned capability vector.
+pub struct VecImageSink<'a, 'b> {
+    bytes: &'b mut Vec<u8>,
+    alloc: Alloc<'a>,
+}
+
+impl<'a, 'b> VecImageSink<'a, 'b> {
+    pub fn new(bytes: &'b mut Vec<u8>, alloc: Alloc<'a>) -> Self {
+        Self { bytes, alloc }
+    }
+}
+
+impl ImageSink for VecImageSink<'_, '_> {
+    type Error = Infallible;
+
+    fn write_image<R>(
+        &mut self,
+        len: usize,
+        write: impl FnOnce(&mut [u8]) -> Result<R, ExportError>,
+    ) -> Result<Result<R, ExportError>, Self::Error> {
+        with alloc = self.alloc {
+            self.bytes.clear();
+            self.bytes.reserve_exact(len);
+            resize_zero(self.bytes, len);
+        }
+        Ok(write(self.bytes.as_mut_slice()))
+    }
+}
+
+pub(crate) enum EmitError<E> {
+    Export(ExportError),
+    Storage(E),
+}
+
+impl<E> From<ExportError> for EmitError<E> {
+    fn from(error: ExportError) -> Self {
+        Self::Export(error)
+    }
+}
+
+pub(crate) trait EmitSink {
+    type Error: Send;
+
+    fn emit<T>(
+        &mut self,
+        len: usize,
+        emit: impl FnOnce(&mut OutputImage<'_, Self::Error>) -> Result<T, EmitError<Self::Error>>,
+    ) -> Result<Result<T, ExportError>, Self::Error>;
+}
+
+pub(crate) trait EmitImage {
+    type Error;
+
+    fn backend(&self) -> BulkIoBackend;
+    fn copy<R: ExportRunner>(&mut self, offset: u64, src: &[u8], runner: &R)
+        -> Result<(), EmitError<Self::Error>> using alloc: Alloc<'_>;
+    fn read(&self, offset: u64, dst: &mut [u8]) -> Result<(), EmitError<Self::Error>>;
+    fn text<R: ExportRunner>(
+        &mut self, plan: &crate::layout::TextEmitPlan<'_>, members: &[crate::layout::Member<'_>],
+        imports: &[crate::layout::Import<'_>], offset: u64, runner: &R,
+    ) -> Result<(), EmitError<Self::Error>> using alloc: Alloc<'_>;
+    fn digest<R: ExportRunner>(
+        &self, domain: &'static str, seed: &[u8; 32], len: usize, runner: &R,
+    ) -> Result<[u8; 32], EmitError<Self::Error>> using alloc: Alloc<'_>;
+    fn sign<R: ExportRunner>(&mut self, limit: usize, id: &str, text_len: u64, main: bool, runner: &R)
+        -> Result<(), EmitError<Self::Error>> using alloc: Alloc<'_>;
+}
+
+pub(crate) struct ContiguousSink<S>(pub S);
+pub(crate) struct OffsetSink<S>(pub S);
+pub(crate) struct ContiguousImage<'a, E>(&'a mut [u8], core::marker::PhantomData<fn() -> E>);
+pub(crate) struct OffsetImage<'a, E>(&'a dyn BulkSliceWriter<Error = E>);
+
+impl<S: ImageSink + ?Sized> ImageSink for &mut S {
+    type Error = S::Error;
+    fn write_image<T>(&mut self, len: usize, write: impl FnOnce(&mut [u8]) -> Result<T, ExportError>)
+        -> Result<Result<T, ExportError>, Self::Error> {
+        (**self).write_image(len, write)
+    }
+}
+
+impl<S: ImageSink> EmitSink for ContiguousSink<S> where S::Error: Send {
+    type Error = S::Error;
+
+    fn emit<T>(&mut self, len: usize, emit: impl FnOnce(&mut OutputImage<'_, Self::Error>) -> Result<T, EmitError<Self::Error>>)
+        -> Result<Result<T, ExportError>, Self::Error> {
+        let mut storage_error = None;
+        let result = self.0.write_image(len, |bytes| {
+            reject_on_storage_error(emit(&mut OutputImage::Contiguous(ContiguousImage(bytes, core::marker::PhantomData))), &mut storage_error)
+        });
+        match storage_error {
+            Some(error) => Err(error),
+            None => result,
+        }
+    }
+}
+
+impl<S: SliceOutputSink> EmitSink for OffsetSink<&mut S> {
+    type Error = S::Error;
+
+    fn emit<T>(&mut self, len: usize, emit: impl FnOnce(&mut OutputImage<'_, Self::Error>) -> Result<T, EmitError<Self::Error>>)
+        -> Result<Result<T, ExportError>, Self::Error> {
+        let mut storage_error = None;
+        let result = self.0.write_slices(len, |writer| {
+            reject_on_storage_error(emit(&mut OutputImage::Offset(OffsetImage(writer))), &mut storage_error)
+        });
+        match storage_error {
+            Some(error) => Err(error),
+            None => result,
+        }
+    }
+}
+
+fn reject_on_storage_error<T, E>(result: Result<T, EmitError<E>>, error: &mut Option<E>) -> Result<T, ExportError> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(EmitError::Export(export)) => Err(export),
+        Err(EmitError::Storage(storage)) => {
+            *error = Some(storage);
+            // Returning an inner error prevents the sink from publishing staging bytes.
+            Err(ExportError::TooLarge { what: "aborted image emission", len: 0 })
+        }
+    }
+}
+
+impl<E> EmitImage for ContiguousImage<'_, E> {
+    type Error = E;
+
+    fn backend(&self) -> BulkIoBackend { BulkIoBackend::InMemory }
+
+    fn copy<R: ExportRunner>(&mut self, offset: u64, src: &[u8], runner: &R)
+        -> Result<(), EmitError<E>> using alloc: Alloc<'_> {
+        let range = image_range(offset, src.len())?;
+        let dst = self.0.get_mut(range).ok_or_else(|| bad_image_range(offset))?;
+        parallel_copy(runner, src, dst);
+        Ok(())
+    }
+
+    fn read(&self, offset: u64, dst: &mut [u8]) -> Result<(), EmitError<E>> {
+        let range = image_range(offset, dst.len())?;
+        dst.copy_from_slice(self.0.get(range).ok_or_else(|| bad_image_range(offset))?);
+        Ok(())
+    }
+
+    fn text<R: ExportRunner>(
+        &mut self, plan: &crate::layout::TextEmitPlan<'_>, members: &[crate::layout::Member<'_>],
+        imports: &[crate::layout::Import<'_>], offset: u64, runner: &R,
+    ) -> Result<(), EmitError<E>> using alloc: Alloc<'_> {
+        let range = image_range(offset, plan.total_text_len())?;
+        let dst = self.0.get_mut(range).ok_or_else(|| bad_image_range(offset))?;
+        Ok(plan.emit_into_par(members, imports, dst, runner)?)
+    }
+
+    fn digest<R: ExportRunner>(&self, domain: &'static str, seed: &[u8; 32], len: usize, runner: &R)
+        -> Result<[u8; 32], EmitError<E>> using alloc: Alloc<'_> {
+        Ok(parallel_blake3_seeded(domain, seed, &self.0[..len], runner))
+    }
+
+    fn sign<R: ExportRunner>(&mut self, limit: usize, id: &str, text_len: u64, main: bool, runner: &R)
+        -> Result<(), EmitError<E>> using alloc: Alloc<'_> {
+        crate::sign::write_signature_into(self.0, limit, id, text_len, main, runner);
+        Ok(())
+    }
+}
+
+impl<E: Send> EmitImage for OffsetImage<'_, E> {
+    type Error = E;
+
+    fn backend(&self) -> BulkIoBackend { self.0.backend() }
+
+    fn copy<R: ExportRunner>(&mut self, offset: u64, src: &[u8], runner: &R)
+        -> Result<(), EmitError<E>> using alloc: Alloc<'_> {
+        parallel_copy_to_writer(self.0, offset, src, runner)
+    }
+
+    fn read(&self, offset: u64, dst: &mut [u8]) -> Result<(), EmitError<E>> {
+        self.0.read_slice_at(offset, dst).map_err(EmitError::Storage)
+    }
+
+    fn text<R: ExportRunner>(
+        &mut self, plan: &crate::layout::TextEmitPlan<'_>, members: &[crate::layout::Member<'_>],
+        imports: &[crate::layout::Import<'_>], offset: u64, runner: &R,
+    ) -> Result<(), EmitError<E>> using alloc: Alloc<'_> {
+        plan.emit_into_writer_par(members, imports, offset, self.0, runner)
+    }
+
+    fn digest<R: ExportRunner>(&self, domain: &'static str, seed: &[u8; 32], len: usize, runner: &R)
+        -> Result<[u8; 32], EmitError<E>> using alloc: Alloc<'_> {
+        parallel_blake3_seeded_from_reader(domain, seed, len, self.0, runner)
+    }
+
+    fn sign<R: ExportRunner>(&mut self, limit: usize, id: &str, text_len: u64, main: bool, runner: &R)
+        -> Result<(), EmitError<E>> using alloc: Alloc<'_> {
+        crate::sign::write_signature_via_writer(self.0, limit, id, text_len, main, runner)
+    }
+}
+
+pub(crate) enum OutputImage<'a, E> {
+    Contiguous(ContiguousImage<'a, E>),
+    Offset(OffsetImage<'a, E>),
+}
+
+impl<E: Send> EmitImage for OutputImage<'_, E> {
+    type Error = E;
+
+    fn backend(&self) -> BulkIoBackend {
+        match self {
+            Self::Contiguous(image) => image.backend(),
+            Self::Offset(image) => image.backend(),
+        }
+    }
+
+    fn copy<R: ExportRunner>(&mut self, offset: u64, src: &[u8], runner: &R)
+        -> Result<(), EmitError<E>> using alloc: Alloc<'_> {
+        match self {
+            Self::Contiguous(image) => image.copy(offset, src, runner),
+            Self::Offset(image) => image.copy(offset, src, runner),
+        }
+    }
+
+    fn read(&self, offset: u64, dst: &mut [u8]) -> Result<(), EmitError<E>> {
+        match self {
+            Self::Contiguous(image) => image.read(offset, dst),
+            Self::Offset(image) => image.read(offset, dst),
+        }
+    }
+
+    fn text<R: ExportRunner>(
+        &mut self, plan: &crate::layout::TextEmitPlan<'_>, members: &[crate::layout::Member<'_>],
+        imports: &[crate::layout::Import<'_>], offset: u64, runner: &R,
+    ) -> Result<(), EmitError<E>> using alloc: Alloc<'_> {
+        match self {
+            Self::Contiguous(image) => image.text(plan, members, imports, offset, runner),
+            Self::Offset(image) => image.text(plan, members, imports, offset, runner),
+        }
+    }
+
+    fn digest<R: ExportRunner>(&self, domain: &'static str, seed: &[u8; 32], len: usize, runner: &R)
+        -> Result<[u8; 32], EmitError<E>> using alloc: Alloc<'_> {
+        match self {
+            Self::Contiguous(image) => image.digest(domain, seed, len, runner),
+            Self::Offset(image) => image.digest(domain, seed, len, runner),
+        }
+    }
+
+    fn sign<R: ExportRunner>(&mut self, limit: usize, id: &str, text_len: u64, main: bool, runner: &R)
+        -> Result<(), EmitError<E>> using alloc: Alloc<'_> {
+        match self {
+            Self::Contiguous(image) => image.sign(limit, id, text_len, main, runner),
+            Self::Offset(image) => image.sign(limit, id, text_len, main, runner),
+        }
+    }
+}
+
+fn bad_image_range(offset: u64) -> ExportError {
+    ExportError::TooLarge { what: "output image range", len: offset }
+}
+
+fn image_range(offset: u64, len: usize) -> Result<core::ops::Range<usize>, ExportError> {
+    let start = usize::try_from(offset).map_err(|_| bad_image_range(offset))?;
+    let end = start.checked_add(len).ok_or_else(|| bad_image_range(offset))?;
+    Ok(start..end)
+}
+
+pub(crate) fn for_each_job<R: ExportRunner, E: From<ExportError> + Send>(
+    runner: &R, jobs: usize, run: impl Fn(usize) -> Result<(), E> + Sync,
+) -> Result<(), E> using alloc: Alloc<'_> {
+    let mut outcomes = Vec::with_capacity(jobs);
+    for _ in 0..jobs {
+        outcomes.push(None);
+    }
+    runner.for_each_chunk_mut(outcomes.as_mut_slice(), 1, |start, chunk| {
+        for (i, outcome) in chunk.iter_mut().enumerate() {
+            let result = run(start + i);
+            let failed = result.is_err();
+            *outcome = Some(result);
+            if failed { break; }
+        }
+    });
+    let result = outcomes.iter_mut().try_for_each(|outcome| {
+        outcome.take().ok_or(ExportError::IncompleteWorker { what: "image emission job" })?
+    });
+    outcomes.free();
+    result
+}
+
+fn parallel_copy_to_writer<R: ExportRunner, W: BulkSliceWriter + ?Sized>(
+    writer: &W, offset: u64, src: &[u8], runner: &R,
+) -> Result<(), EmitError<W::Error>> using alloc: Alloc<'_> {
+    const STRIPE: usize = 256 << 10;
+    if src.len() <= STRIPE {
+        return writer.write_slice_at(offset, src).map_err(EmitError::Storage);
+    }
+    for_each_job(runner, src.len().div_ceil(STRIPE), |stripe| {
+        let start = stripe * STRIPE;
+        writer.write_slice_at(offset + usize_to_u64(start), &src[start..(start + STRIPE).min(src.len())])
+            .map_err(EmitError::Storage)
+    })
+}
 
 static ZERO_CHUNK: [u8; 65_536] = [0u8; 65_536];
 
@@ -138,6 +591,67 @@ pub(crate) fn parallel_blake3_seeded<R: ExportRunner>(
         (cvs.as_slice(), None)
     };
     let digest = b3::finalize_subtrees_from_context_key(&ctx_key, STRIPE_CHUNKS, full_cvs, tail_cv);
+    cvs.free();
+    digest
+}
+
+fn parallel_blake3_seeded_from_reader<R: ExportRunner, W: BulkSliceWriter + ?Sized>(
+    domain: &'static str, seed: &[u8; 32], len: usize, writer: &W, runner: &R,
+) -> Result<[u8; 32], EmitError<W::Error>> using alloc: Alloc<'_> {
+    const CHUNKS: u64 = 256;
+    const STRIPE: usize = 256 * b3::CHUNK_LEN;
+    const READ: usize = 16 << 10;
+    let total = len + seed.len();
+    let mut buffer = [0; READ];
+    if total <= STRIPE {
+        let mut hash = Hasher::new(domain);
+        hash.update(seed);
+        for start in (0..len).step_by(READ) {
+            let bytes = &mut buffer[..READ.min(len - start)];
+            writer.read_slice_at(usize_to_u64(start), bytes).map_err(EmitError::Storage)?;
+            hash.update(bytes);
+        }
+        return Ok(hash.finish().0);
+    }
+    let key = b3::context_key(domain);
+    let count = total.div_ceil(STRIPE);
+    let mut outcomes: Vec<Option<Result<[u32; 8], W::Error>>> = Vec::with_capacity(count);
+    for _ in 0..count {
+        outcomes.push(None);
+    }
+    runner.for_each_chunk_mut(outcomes.as_mut_slice(), 1, |first, chunk| {
+        let mut scratch = [0; READ];
+        for (i, outcome) in chunk.iter_mut().enumerate() {
+            let stripe = first + i;
+            *outcome = Some((|| {
+                let mut hash = b3::SubtreeHasher::new_from_context_key(&key, usize_to_u64(stripe) * CHUNKS);
+                if stripe == 0 {
+                    hash.update(seed);
+                }
+                let lo = (stripe * STRIPE).saturating_sub(seed.len());
+                let hi = ((stripe + 1) * STRIPE - seed.len()).min(len);
+                for start in (lo..hi).step_by(READ) {
+                    let bytes = &mut scratch[..READ.min(hi - start)];
+                    writer.read_slice_at(usize_to_u64(start), bytes)?;
+                    hash.update(bytes);
+                }
+                Ok(hash.finalize_non_root())
+            })());
+        }
+    });
+    let mut cvs = Vec::with_capacity(count);
+    let result = outcomes.iter_mut().try_for_each(|outcome| {
+        let done = outcome.take().ok_or(EmitError::Export(ExportError::IncompleteWorker {
+            what: "parallel BLAKE3 image digest",
+        }))?;
+        cvs.push(done.map_err(EmitError::Storage)?);
+        Ok(())
+    });
+    outcomes.free();
+    let digest = result.map(|()| {
+        let full = total / STRIPE;
+        b3::finalize_subtrees_from_context_key(&key, CHUNKS, &cvs[..full], cvs.get(full).copied())
+    });
     cvs.free();
     digest
 }
@@ -301,6 +815,10 @@ pub struct ExportLinkTimes {
     pub write_ns: u64,
     pub uuid_ns: u64,
     pub sign_ns: u64,
+    pub aot_io_backend: BulkIoBackend,
+    pub aot_parallel_mmap_atoms: u64,
+    pub aot_in_place_patched_atoms: u64,
+    pub aot_full_relink_count: u64,
 }
 
 /// Strategy trait for parallel slice partitioning and optional monotonic timing inside

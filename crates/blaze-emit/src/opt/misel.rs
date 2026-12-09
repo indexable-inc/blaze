@@ -15,6 +15,7 @@
 //!   -> mra::allocate_mfunc (SSA regalloc: remat, cold-exit split, IPRA CallClobbers, X29 leaf, ParallelCopy)
 //!   -> insert_prologue_epilogue (exact callee-saved Stp/Ldp + SP frame + incoming stack-arg patching)
 //!   -> mopt::optimize_mfunc (post-RA PostIdx + copy/branch cleanup)
+//!   -> edge_csel::optimize_edge_csel_post_ra -> shrink_wrap::shrink_wrap_mfunc
 //!   -> msched::schedule_mfunc (post-RA macro-op cmp+b.cc fusion lock)
 //!   -> mverify (post-RA check)
 //!   -> mfunc::mencode (1-pass binary encoding with >32KB branch relaxation + direct MNote relocs/traps)
@@ -47,6 +48,7 @@ use crate::tpde_a64::{
 
 use super::CallMode;
 use super::bolt::{Bpg2BodyKey, Bpg2View};
+use super::edge_csel::{EdgeCselStats, optimize_edge_csel_post_ra};
 use super::layout::{
     BlockLayout, compute_block_layout, compute_block_layout_with_bpg2,
     compute_block_layout_with_pgo, compute_fast_block_layout,
@@ -63,6 +65,7 @@ use super::mra::{
     LivenessPhase, MRaError, MRaOpts, MRaOut, MRaStats, allocate_mfunc, allocate_mfunc_fast,
 };
 use super::msched::{MSchedStats, TargetModel, schedule_mfunc};
+use super::shrink_wrap::{ShrinkWrapStats, shrink_wrap_mfunc};
 
 const TIER: TierName = TierName::Optimizer;
 
@@ -270,6 +273,8 @@ pub struct MIseStats {
     pub msched_pre: MSchedStats,
     pub mra: MRaStats,
     pub mopt_post: MOptStats,
+    pub edge_csel: EdgeCselStats,
+    pub shrink_wrap: ShrinkWrapStats,
     pub msched_post: MSchedStats,
     /// Total `mverify` walks executed across `misel` + `mra` (`1` in release builds: final
     /// post-RA check before `mencode_preverified`; `3` in fast debug builds; `6` in full debug
@@ -298,7 +303,7 @@ const fn default_emit_osr_polls(opts: MIseOpts<'_>) -> bool {
 /// Compiles verified LIR through the full V3 pure-SSA `MFunc` pipeline into native AArch64 code:
 /// `check_misel_subset -> select_mfunc_ssa -> [debug mverify] -> mopt (pre-RA) -> [debug mverify] ->
 ///  msched (pre-RA) -> [debug mverify] -> mra -> prologue/epilogue -> mopt (post-RA) ->
-///  msched (post-RA) -> mverify (PostRa) -> mencode_preverified`.
+///  edge CSEL -> shrink-wrap -> msched (post-RA) -> mverify (PostRa) -> mencode_preverified`.
 pub fn emit_mfunc_ssa_a64<'a>(
     verified: Verified<'_>,
     names: &dyn Names,
@@ -1513,15 +1518,36 @@ fn emit_mfunc_ssa_a64_inner<'a>(
         alloc,
     )?;
 
-    // 9. Post-RA optimization (PostIdx + copy/branch cleanup) & macro-op cmp+b.cc scheduling
+    // 9. Post-RA peepholes, edge lowering, shrink-wrapping, and macro-op cmp+b.cc scheduling
     // (skipped in fast/SFI mode), OR Lean-4-verified AArch64 SFI hardening pass.
-    let (mopt_post, msched_post) = if fast_or_sfi {
-        (MOptStats::default(), MSchedStats::default())
+    let (mopt_post, edge_csel, shrink_wrap, msched_post) = if fast_or_sfi {
+        (
+            MOptStats::default(),
+            EdgeCselStats::default(),
+            ShrinkWrapStats::default(),
+            MSchedStats::default(),
+        )
     } else {
         let target_model = TargetModel::from_machine(opts.machine);
         let mopt_post = optimize_mfunc(&mut sel.mfunc, alloc);
+        // OSR headers are external entries that the machine CFG does not represent.
+        let edge_csel = if has_osr_loops {
+            EdgeCselStats::default()
+        } else {
+            optimize_edge_csel_post_ra(&mut sel.mfunc, alloc)
+        };
+        // The unwind record describes one canonical prologue at function entry. It cannot
+        // describe a frame whose presence varies by path.
+        let shrink_wrap =
+            if !has_osr_loops && frame_info.unwind_frame.is_none() && !sel.has_dyn_alloca
+                && sel.most_slot_align <= 16
+            {
+                shrink_wrap_mfunc(&mut sel.mfunc, alloc)
+            } else {
+                ShrinkWrapStats::default()
+            };
         let msched_post = schedule_mfunc(&mut sel.mfunc, target_model, alloc);
-        (mopt_post, msched_post)
+        (mopt_post, edge_csel, shrink_wrap, msched_post)
     };
 
     let metering = match opts.sfi {
@@ -1537,11 +1563,16 @@ fn emit_mfunc_ssa_a64_inner<'a>(
     let encoded = mencode_preverified_with_metering(&sel.mfunc, metering, alloc).map_err(map_encode_err)?;
 
     // 11. Assemble final `Emitted<'a>` code record directly from `EncodedMFunc` + side tables.
+    let (unwind_frame, frame_bytes) = if shrink_wrap.frameless_leaf_fns > 0 {
+        (None, 0)
+    } else {
+        (frame_info.unwind_frame, frame_info.frame_bytes)
+    };
     let emitted = build_emitted(
         &sel.mfunc,
         &encoded,
-        frame_info.unwind_frame,
-        frame_info.frame_bytes,
+        unwind_frame,
+        frame_bytes,
         sel.targets,
         sel.relro,
         &sel.trap_kinds,
@@ -1560,6 +1591,8 @@ fn emit_mfunc_ssa_a64_inner<'a>(
         msched_pre,
         mra: mra_out.stats,
         mopt_post,
+        edge_csel,
+        shrink_wrap,
         msched_post,
         mverify_runs,
         fast_path_hit: fast_or_sfi,
@@ -16652,7 +16685,7 @@ fn select_mfunc_ssa<'a>(
     // Compute CFG reachability from entry block `0` (including both normal and unwind edges of
     // `Op::Invoke`/`Op::InvokeIndirect`) BEFORE `plan_osr_loops` and `match_patterns` so:
     // 1. Dead/unreachable blocks left in unoptimized LIR (e.g. orphaned `Cleanup` blocks under
-    //    `EmitProfile::Fast` after `blaze-body-drops`) are never lowered into `MFunc` with
+    //    `EmitProfile::Fast` after drop elaboration) are never lowered into `MFunc` with
     //    0-predecessor `Op::Param` `VReg`s (`UndefinedVReg`).
     // 2. `plan_osr_loops` runs BEFORE `match_patterns` and accounts for every non-constant OSR
     //    cell store as a real consumer in `use_count`, preventing `match_patterns` from marking
@@ -25207,7 +25240,7 @@ mod tests {
     }
 
     /// Regression: an unreachable LIR block carrying `Op::Param`s (such as an orphaned `Cleanup`
-    /// block left by `blaze-body-drops` under `EmitProfile::Fast`) must be skipped cleanly rather
+    /// block left by drop elaboration under `EmitProfile::Fast`) must be skipped cleanly rather
     /// than failing `mra` with `UndefinedVReg`.
     #[test]
     fn unreachable_block_with_params_does_not_fail_mra() {

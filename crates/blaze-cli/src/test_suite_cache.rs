@@ -34,7 +34,7 @@ use blaze_ladder::body_ids::{
 };
 use blaze_ladder::body_ids::is_synthetic_item_key;
 use blaze_ladder::code_records::statics::{STATIC_ENTRY_MAGIC, StaticEntryView, each_static_named, each_vtable_datum, entry_record};
-use blaze_ladder::code_records::{Builder, CodeKey, CodeStore, EntryView, content_key};
+use blaze_ladder::code_records::{Builder, CodeKey, CodeStore, EntryView, PolyCanonicalArtifact, content_key};
 use blaze_ladder::code_records::reads::Verdict;
 use blaze_ladder::run::make_one::{ByKind, MOST_WALKED, MakeWatch, NamesRecords};
 use blaze_ladder::run::special::{MakerKind, MakerStart, Roots, StartHead};
@@ -141,6 +141,8 @@ struct LazyVerifyingMaker<'a, 'h> {
     enclosers: LocalEnclosers,
     shared_front: Option<&'a blaze_ladder::front2::program::lazy::SharedLazyFrontHandle>,
     maker: &'a mut Option<SuiteSerialMaker<'h>>,
+    // Keep the walk's digest without constructing the serial maker until make starts.
+    checked_body_digest: Option<blaze_ids::ContentId>,
     verified_closed: &'a mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
     verified_workspace: &'a mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
     verified_dirty: &'a mut bool,
@@ -180,10 +182,20 @@ impl Make for LazyVerifyingMaker<'_, '_> {
     type Error = LadderRunError;
     type Grant = crate::code_pool::PoolGrant<Runnable>;
 
+    fn set_checked_body_digest(&mut self, digest: Option<blaze_ids::ContentId>) {
+        self.checked_body_digest = digest;
+    }
+
+    fn take_poly_artifact(&mut self) -> Option<PolyCanonicalArtifact> {
+        self.maker.as_mut().and_then(Make::take_poly_artifact)
+    }
+
     fn make(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
         let enclosers = self.enclosers;
+        let checked_body_digest = self.checked_body_digest.take();
         let maker = self.ensure_maker()?;
         maker.prepare_local(enclosers.locals(), enclosers.enclosers());
+        maker.set_checked_body_digest(checked_body_digest);
         maker.make(grant, tabled, name, entry)
     }
 
@@ -504,6 +516,14 @@ impl<'h> SuiteCache<'h> {
 
     pub(crate) fn warm_len(&self) -> usize {
         self.warm_order.len()
+    }
+
+    /// Returns the pure compiled `CodeRecord` bytes for `item` when already cached in this suite.
+    pub(crate) fn cached_pure_code_for_item(&self, item: ItemKey) -> Option<&[u8]> {
+        self.pubs
+            .values()
+            .find(|entry| entry.tabled == Some(item) && entry.purity.is_ok())
+            .map(|entry| entry.bytes.as_slice())
     }
 
     /// Roots a test's root instances into the shared walk (idempotent for already-rooted symbols).
@@ -940,6 +960,7 @@ impl<'h> SuiteCache<'h> {
                     enclosers,
                     shared_front: self.shared_front.as_ref(),
                     maker: &mut self.maker,
+                    checked_body_digest: None,
                     verified_closed: &mut self.verified_closed,
                     verified_workspace: &mut self.verified_workspace,
                     verified_dirty: &mut self.verified_dirty,
@@ -1126,6 +1147,7 @@ impl<'h> SuiteCache<'h> {
             enclosers,
             shared_front: self.shared_front.as_ref(),
             maker: &mut self.maker,
+            checked_body_digest: None,
             verified_closed: &mut self.verified_closed,
             verified_workspace: &mut self.verified_workspace,
             verified_dirty: &mut self.verified_dirty,
@@ -1185,6 +1207,7 @@ impl<'h> SuiteCache<'h> {
         row: usize,
         epoch: u64,
         entry: &[u8],
+        poly_artifact: Option<&PolyCanonicalArtifact>,
         ids: &ReadableRunIds<'h>,
         store: &mut dyn CodeStore,
         cx: &Cx,
@@ -1198,7 +1221,9 @@ impl<'h> SuiteCache<'h> {
         };
         let one = self
             .walk
-            .finish::<LadderRunError>(flight.pending, entry, ids, store, &EntryForm, MOST_WALKED, &mut self.scratch)
+            .finish_with_poly::<LadderRunError>(
+                flight.pending, entry, poly_artifact, ids, store, &EntryForm, MOST_WALKED, &mut self.scratch,
+            )
             .map_err(|why| ParentError::Walk { symbol: flight.symbol, why })?;
         let stepped = one.stepped;
         let span = cx.span(FIRST_CALL_SPAN);

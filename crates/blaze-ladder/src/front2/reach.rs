@@ -14,7 +14,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use blaze_hash::cap::Set;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_own::{Alloc, cap::Vec as CapVec};
 use blaze_typeck::{Checked, ItemKey};
 
@@ -408,7 +408,7 @@ pub fn lower_refusal(e: &BodyError) -> String {
     match e {
         BodyError::Lowered { findings, .. } => match findings.first() {
             // An expansion's own error (an unset `env!` variable, `compile_error!`, no rule
-            // matched) also says what it names (blaze-lower by_name.rs `Failure::Diagnostic`:
+            // matched) also says what it names (blaze-zir by_name.rs `Failure::Diagnostic`:
             // the variable, the message): "`env!` failed" alone does not say which (rule 19).
             Some(super::body::BodyFinding::Macro { path, why, cause, .. }) if cause.starts_with("Failed(Diagnostic") => format!("{class}, the call of `{path}!`: {why}"),
             Some(super::body::BodyFinding::Macro { path, .. }) => format!("{class}, the call of `{path}!`"),

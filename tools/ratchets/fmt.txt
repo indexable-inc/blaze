@@ -19,12 +19,6 @@ blaze-base-tools	10	0	29	28	35
 blaze-base64	2	0	7	5	7
 blaze-bitflags	0	1	0	2	9
 blaze-blake3	1	0	10	40	4
-blaze-body	1	0	85	89	13
-blaze-body-build	1	0	5	19	4
-blaze-body-drops	0	0	18	0	0
-blaze-body-eval	2	0	9	7	7
-blaze-body-flow	2	0	8	44	25
-blaze-body-lower	0	0	14	0	0
 blaze-borrow	1	0	42	7	3
 blaze-bstd-convert	2	0	49	609	12
 blaze-build	24	1	155	148	98
@@ -44,7 +38,6 @@ blaze-causal	3	5	7	8	27
 blaze-cbor	2	0	8	2	8
 blaze-cert	8	4	120	42	49
 blaze-check	6	15	29	56	85
-blaze-cir	14	0	50	2065	95
 blaze-cli	276	6	797	3206	1236
 blaze-cli-spec	1	0	17	14	9
 blaze-code	8	0	30	47	31
@@ -75,10 +68,8 @@ blaze-expand	27	5	176	171	141
 blaze-export	8	1	70	108	34
 blaze-fact-shim	0	0	1	19	0
 blaze-fetch	14	4	115	116	78
-blaze-file-items	5	1	34	73	20
 blaze-fixed	1	2	3	1	13
 blaze-flow	7	0	47	36	34
-blaze-flow-lower	0	0	83	10	9
 blaze-fmt	49	10	307	492	248
 blaze-formal	0	0	54	0	0
 blaze-format	1	1	4	6	7
@@ -93,7 +84,6 @@ blaze-h2	9	1	33	45	35
 blaze-hash	0	28	13	15	138
 blaze-hashcons	1	1	1	1	9
 blaze-hex	3	1	2	4	14
-blaze-hlir	3	0	13	0	9
 blaze-html	0	0	16	0	0
 blaze-http	32	5	80	191	147
 blaze-hw-probe	3	0	16	14	12
@@ -115,7 +105,6 @@ blaze-lex	2	0	21	9	6
 blaze-lint	1	0	76	18	6
 blaze-lint-defs	6	1	19	15	28
 blaze-lir	26	1	406	237	130
-blaze-lower	8	1	147	114	49
 blaze-machine	7	0	84	99	45
 blaze-manifest	11	3	26	45	55
 blaze-math	0	0	12	6	0

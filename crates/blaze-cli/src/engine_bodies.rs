@@ -691,10 +691,6 @@ struct BodyResult<'a, 'b, 's> {
     /// into the body's scratch: appended to [`RunOut::typed`] only when the body's result
     /// stands, so a panicked or refused body puts none.
     typed: Vec<(Name, &'s [u8]), &'s Frame>,
-    /// Each clean body's drop-elaborated `BZIR01` unified body record as (its check's name,
-    /// canonical `BZIR01` bytes), copied into the body's scratch and persisted via
-    /// `engine_body_record::put_body_ir` in [`BodiesStage::join_runs`].
-    body_ir: Vec<(Name, &'s [u8]), &'s Frame>,
     /// Pillar #4 per-body `ModBloom` filters accumulated from `Recorder::mod_blooms()` for
     /// `InterfaceCell::ModNames` and `InterfaceCell::ModExports` cells, sorted and unioned.
     mod_blooms: Vec<(CellId, blaze_engine::ModBloom), &'s Frame>,
@@ -762,17 +758,6 @@ struct TypedPut<'a> {
     bytes: SVec<'a, u8>,
 }
 
-/// One clean body's drop-elaborated `BZIR01` unified body record in the phase's arena, keyed,
-/// verified, and CRC-32C'd on its Bodies worker via `engine_body_record::body_ir_key(bytes)` and
-/// batch-put in [`BodiesStage::join_runs`], its CAS key written into `BodyFacts::body_ir`.
-struct BodyIrPut<'a> {
-    check: Name,
-    owner: Key,
-    key: blaze_cas::Key,
-    crc: u32,
-    bytes: SVec<'a, u8>,
-}
-
 /// One checked body task's content-addressed `BSD1` semantic dependency-prefix record, keyed and
 /// CRC-32C'd on its Bodies worker and batch-put in [`BodiesStage::join_runs`].
 struct SemanticDepsPut<'a> {
@@ -811,8 +796,6 @@ pub(crate) struct RunOut<'a> {
     /// The run's clean bodies' typed records ([`BodyResult::typed`]): a slice's are its own, and
     /// [`join_slices`] carries every slice's into its entry's run.
     typed: SVec<'a, TypedPut<'a>>,
-    /// The run's clean bodies' `BZIR01` unified IR records ([`BodyResult::body_ir`]).
-    body_ir: SVec<'a, BodyIrPut<'a>>,
     /// Pillar #4 `ModBloom` filters recorded from `Recorder::mod_blooms()` per body read of
     /// `InterfaceCell::ModNames`/`ModExports`.
     mod_blooms: SVec<'a, (CellId, Name, blaze_engine::ModBloom)>,
@@ -856,7 +839,6 @@ impl<'a> RunOut<'a> {
             scratch_most: 0,
             frames: FramesHeld::default(),
             typed: SVec::new_in(alloc),
-            body_ir: SVec::new_in(alloc),
             mod_blooms: SVec::new_in(alloc),
             semantic_deps: SVec::new_in(alloc),
             slice_semantic_deps: SVec::new_in(alloc),
@@ -969,6 +951,51 @@ impl FramesHeld {
         self.stretch_committed_most = self.stretch_committed_most.max(other.stretch_committed_most);
         self.heads_committed_most = self.heads_committed_most.max(other.heads_committed_most);
         self.scratch_trims = self.scratch_trims.saturating_add(other.scratch_trims);
+    }
+}
+
+#[derive(Default)]
+struct ScratchUse {
+    peak: usize,
+    committed: usize,
+    trims: u64,
+    refusal: Option<(usize, usize)>,
+}
+
+/// Sample the item before its guard clears the cursor and typed refusal, including on unwind.
+struct BodyScratch<'a> {
+    frame: Result<blaze_mem::frame::ResetGuard<'a>, &'a Frame>,
+    usage: &'a mut ScratchUse,
+}
+
+impl<'a> BodyScratch<'a> {
+    fn new(frame: &'a mut Frame, keep: usize, planted: bool, usage: &'a mut ScratchUse) -> Self {
+        let frame = if planted { Err(&*frame) } else { Ok(frame.reset_guard(keep)) };
+        Self { frame, usage }
+    }
+
+    fn frame(&self) -> &Frame {
+        match &self.frame {
+            Ok(guard) => guard.frame(),
+            Err(frame) => frame,
+        }
+    }
+
+    fn will_trim(&self, committed: usize) -> bool {
+        self.frame.as_ref().is_ok_and(|guard| committed > guard.keep_committed())
+    }
+}
+
+impl Drop for BodyScratch<'_> {
+    fn drop(&mut self) {
+        let frame = self.frame();
+        let (peak, committed) = (frame.peak(), frame.committed());
+        let refusal = frame.take_refusal().map(|full| (full.used, frame.reserved()));
+        let trimmed = self.will_trim(committed);
+        self.usage.peak = self.usage.peak.max(peak);
+        self.usage.committed = self.usage.committed.max(committed);
+        self.usage.trims += u64::from(trimmed);
+        self.usage.refusal = refusal;
     }
 }
 
@@ -2869,7 +2896,7 @@ fn execute_member_job<'f, 'r, 'snap>(
                             };
                             records.with_outline(file, worker_g, &mut |text, outline| {
                                 let mut chain_mark = ctx.clock.now();
-                                let chains = index_outlined_by_chain(file, run, text, outline, &blaze_file_items::item_chain, worker_g);
+                                let chains = index_outlined_by_chain(file, run, text, outline, &blaze_zir::item_chain, worker_g);
                                 *chains_ns = chains_ns.saturating_add(lap(ctx.clock, &mut chain_mark));
                                 *entries_keyed = entries_keyed.saturating_add(chains.as_ref().map_or(0, |by| u64::try_from(by.rows().len()).unwrap_or(u64::MAX)));
                                 let parent_item = |p: blaze_surface::ItemIndex| usize::try_from(p.0).ok().and_then(|i| outline.items().get(i)).copied();
@@ -2889,7 +2916,7 @@ fn execute_member_job<'f, 'r, 'snap>(
                                     if !body && !work::expansion_entry(outline, item, text) {
                                         continue;
                                     }
-                                    let chain = blaze_file_items::item_chain(outline, item, text);
+                                    let chain = blaze_zir::item_chain(outline, item, text);
                                     let name = work::body_name_from_chain(file_name, chain);
                                     let own_view = match (ctx.owed_reach, job.own_rank) {
                                         (Some(plan), Some(rank)) => {
@@ -4287,9 +4314,9 @@ fn planted_silent_absent() -> bool {
 }
 
 /// Where a body's finding is in its item. By tokens, never bytes (rule 71): the task's key is
-/// its item's tokens (blaze-file-items, "Identity"), so it stands across a comment or a reformat
+/// its item's tokens (blaze-zir, "Identity"), so it stands across a comment or a reformat
 /// and its stored lines are printed again unentered; a byte range would then point into the old
-/// layout, a token place points at the same tokens in the new (`blaze_file_items::place_bytes`,
+/// layout, a token place points at the same tokens in the new (`blaze_zir::place_bytes`,
 /// at print time).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum FoundAt {
@@ -4859,7 +4886,7 @@ fn file_labels<'f>(cx: &Cx, root: &Dir<ReadWrite>, outlined: &[crate::engine_tas
     let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| LabelLost::NotText)?;
     let edition = blaze_surface::Edition::from_byte(one.edition).ok_or(LabelLost::NoEdition { byte: one.edition })?;
     let erased = blaze_own::Erased::new(frame);
-    let outline = blaze_file_items::outline(text, edition, erased.handle());
+    let outline = blaze_zir::file_items::outline(text, edition, erased.handle());
     let mut found = Vec::new_in(frame);
     for item in outline.items().iter() {
         if work::checked_body(&outline, item).is_none() && !work::expansion_entry(&outline, item, text) {
@@ -5075,10 +5102,6 @@ pub(crate) struct BodiesStage<'f> {
     typed: Option<Vec<Key, blaze_own::Alloc<'static>>>,
     typed_bytes: u64,
     untyped_clean: u32,
-    /// Unified `BZIR01` body IR records persisted via `engine_body_record::put_body_ir` and named
-    /// in Form 4 `BodyFacts::body_ir` via `engine_body_facts::write_with_body_ir`.
-    body_ir_count: u64,
-    body_ir_bytes: u64,
     /// Pillar #4 per-body `ModBloom` filters accumulated from `Recorder::mod_blooms()` on
     /// `InterfaceCell::ModNames`/`ModExports` reads, sorted and unioned via [`BodiesStage::reader_blooms`].
     reader_blooms: Option<Vec<(CellId, Name, blaze_engine::ModBloom), blaze_own::Alloc<'static>>>,
@@ -5885,7 +5908,7 @@ impl DependencyFiles {
             return cached.open_checked(snapshot, index, text, expected_surface, check_surface).map(Some);
         }
         // 2. Committed CAS lookup: zero-copy `FileItemsView` straight from `snapshot`. Because
-        //    `pack_file_items_key` binds `PACK_FILE_ITEMS_SOURCE`, all four outliner domains,
+        //    `pack_file_items_key` binds the producer digest, all four outliner domains,
         //    edition, and text digest, a stored surface mismatch is a typed CAS conflict error
         //    (`FileItemsSurfaceConflict`), never silently re-outlined.
         let digest = digest.unwrap_or_else(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
@@ -5955,7 +5978,7 @@ impl DependencyFiles {
         blaze_mem::frame::task(bstd::mem::Tag::Parse, |scratch| -> Result<ColdDepOutline<'n>, blaze_scope::items_record::ItemsRecordError> {
             let erased = blaze_own::Erased::new(scratch);
             let alloc = erased.handle();
-            let outline = blaze_file_items::outline(text, edition, alloc);
+            let outline = blaze_zir::file_items::outline(text, edition, alloc);
             let raw = outline.to_file_items(text, digest, alloc)
                 .map_err(|why| blaze_scope::items_record::ItemsRecordError::FileItemsBuild { file: index, why })?;
             let surface = outline.surface();
@@ -7229,8 +7252,6 @@ impl<'f> BodiesStage<'f> {
             typed: None,
             typed_bytes: 0,
             untyped_clean: 0,
-            body_ir_count: 0,
-            body_ir_bytes: 0,
             reader_blooms: None,
             d189_held_bodies: 0,
             setup: StretchSetup::default(),
@@ -8095,6 +8116,7 @@ impl<'f> BodiesStage<'f> {
             wholes.push(*one);
             false
         });
+        ones.sort_unstable_by_key(|one| (one.group, core::cmp::Reverse(predicted(one.costs, 0, one.items.len())), one.file, one.task.planned.name));
         // Build dynamic LPT work-stealing items: macro-expansion slices first (each alone for
         // `join_slices`), then individual items for every body >= `SINGLE_BODY_BYTES`, and tiny
         // same-group batches (<= `TINY_BATCH_MAX` bodies and <= `TINY_BATCH_BYTES`) for trivial
@@ -8204,11 +8226,8 @@ impl<'f> BodiesStage<'f> {
             }
             self.seeds.add(&tally);
         } else if !runs.is_empty() {
-            // Group-affinity LPT work stealing: partition runs by member `group`, sort each
-            // group's runs descending by predicted cost (tie-break by original run index `at`),
-            // and sort per-group queues by `Reverse(total_cost)` so workers stick to one warm
-            // stretch per member crate until that group drains, while idle workers join the
-            // heaviest active group whenever `workers > active_groups`.
+            // Sort each group's runs by descending cost, keeping the result slots independent
+            // of dispatch. Seed workers by the heaviest run in each crate, then by total work.
             let mut keyed: SVec<'p, (u32, u64, usize)> = SVec::with_capacity_in(runs.len(), at_phase);
             for (at, &run) in runs.iter().enumerate() {
                 let group = run.first().map_or(0, |one| one.group);
@@ -8218,9 +8237,9 @@ impl<'f> BodiesStage<'f> {
             keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
             let mut group_runs_buf: SVec<'p, usize> = SVec::with_capacity_in(runs.len(), at_phase);
             let mut group_suffix_buf: SVec<'p, u64> = SVec::with_capacity_in(runs.len().saturating_mul(2), at_phase);
-            let mut group_ranges: SVec<'p, (u32, u64, usize, usize, usize, usize)> = SVec::new_in(at_phase);
+            let mut group_ranges = SVec::new_in(at_phase);
             let mut pos = 0usize;
-            while let Some(&(group, _, _)) = keyed.get(pos) {
+            while let Some(&(group, heaviest, _)) = keyed.get(pos) {
                 let mut end = pos + 1;
                 while keyed.get(end).is_some_and(|entry| entry.0 == group) {
                     end += 1;
@@ -8240,18 +8259,18 @@ impl<'f> BodiesStage<'f> {
                     }
                     group_suffix_buf.push(0);
                 }
-                group_ranges.push((group, total_cost, r_start, group_runs_buf.len(), s_start, group_suffix_buf.len()));
+                group_ranges.push((group, heaviest, total_cost, r_start..group_runs_buf.len(), s_start..group_suffix_buf.len()));
                 pos = end;
             }
-            group_ranges.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            group_ranges.sort_unstable_by_key(|(group, heaviest, total, _, _)| (core::cmp::Reverse((*heaviest, *total)), *group));
             let runs_buf_slice = group_runs_buf.as_slice();
             let suffix_buf_slice = group_suffix_buf.as_slice();
             let mut group_queues: SVec<'p, GroupQueue<'_>> = SVec::with_capacity_in(group_ranges.len(), at_phase);
-            for &(group, _, r_start, r_end, s_start, s_end) in group_ranges.iter() {
+            for (group, _, _, runs, costs) in group_ranges {
                 group_queues.push(GroupQueue {
                     group,
-                    runs: runs_buf_slice.get(r_start..r_end).unwrap_or(&[]),
-                    suffix_cost: suffix_buf_slice.get(s_start..s_end).unwrap_or(&[]),
+                    runs: &runs_buf_slice[runs],
+                    suffix_cost: &suffix_buf_slice[costs],
                     cursor: CachePadded::new(AtomicUsize::new(0)),
                     active_workers: CachePadded::new(AtomicUsize::new(0)),
                 });
@@ -8444,11 +8463,10 @@ impl<'f> BodiesStage<'f> {
         findings.try_reserve_exact(total - findings.len()).map_err(|_| EngineCheckError::Grow { what: "the Bodies stage's findings", had: findings.len() })?;
         let mut made = MadeFacts { bytes: SVec::new_in(at_phase), index: SVec::new_in(at_phase) };
         let mut covers: SVec<'p, [u8; 16]> = SVec::new_in(at_phase);
-        // A run's typed, BZIR01, and BSD1 records' keys by check, sorted: what each body's run facts name.
+        // A run's typed and BSD1 records' keys by check, sorted: what each body's run facts name.
         let mut typed_keys: SVec<'p, (Name, Key)> = SVec::new_in(at_phase);
-        let mut body_ir_keys: SVec<'p, (Name, blaze_cas::Key)> = SVec::new_in(at_phase);
         let mut semantic_deps_keys: SVec<'p, (Name, Key)> = SVec::new_in(at_phase);
-        // Collect all pre-CRC'd typed, BZIR01, and BSD1 records across all runs into ONE flat
+        // Collect all pre-CRC'd typed and BSD1 records across all runs into ONE flat
         // batch so CAS segment probing and commits execute in parallel via `CxPar` instead of
         // serial per-body `store.put` calls on the coordinator thread.
         let total_puts: usize = buffers
@@ -8457,7 +8475,6 @@ impl<'f> BodiesStage<'f> {
                 run_out
                     .typed
                     .len()
-                    .saturating_add(run_out.body_ir.len())
                     .saturating_add(run_out.semantic_deps.len())
             })
             .sum();
@@ -8468,9 +8485,6 @@ impl<'f> BodiesStage<'f> {
             for (_, _, run_out) in buffers.iter() {
                 for one in run_out.typed.iter() {
                     put_batch.push((one.key, drive_tag, one.bytes.as_slice(), one.crc));
-                }
-                for one in run_out.body_ir.iter() {
-                    put_batch.push((Key(one.key.0), drive_tag, one.bytes.as_slice(), one.crc));
                 }
                 for one in run_out.semantic_deps.iter() {
                     put_batch.push((one.key, drive_tag, one.bytes.as_slice(), one.crc));
@@ -8525,18 +8539,6 @@ impl<'f> BodiesStage<'f> {
                     typed_keys.push((one.check, key));
                 }
             }
-            body_ir_keys.clear();
-            for one in run_out.body_ir.iter() {
-                let cas_key = one.key;
-                let drive_key = Key(cas_key.0);
-                store.index_beside(cx, one.owner, &[drive_key])?;
-                self.body_ir_count = self.body_ir_count.saturating_add(1);
-                self.body_ir_bytes = self.body_ir_bytes.saturating_add(u64::try_from(one.bytes.len()).unwrap_or(u64::MAX));
-                self.typed.get_or_insert_with(|| Vec::new_in(heap.alloc())).push(drive_key);
-                if !preencoded {
-                    body_ir_keys.push((one.check, cas_key));
-                }
-            }
             semantic_deps_keys.clear();
             for one in run_out.semantic_deps.iter() {
                 self.typed.get_or_insert_with(|| Vec::new_in(heap.alloc())).push(one.key);
@@ -8546,7 +8548,6 @@ impl<'f> BodiesStage<'f> {
             }
             if !preencoded {
                 typed_keys.sort_unstable_by_key(|one| one.0);
-                body_ir_keys.sort_unstable_by_key(|one| one.0);
                 semantic_deps_keys.sort_unstable_by_key(|one| one.0);
             }
             self.items += run_out.items;
@@ -8620,10 +8621,9 @@ impl<'f> BodiesStage<'f> {
                     covers.sort_unstable();
                     covers.dedup();
                     let typed = typed_keys.binary_search_by_key(&one.name, |typed| typed.0).ok().map(|at| typed_keys[at].1);
-                    let body_ir = body_ir_keys.binary_search_by_key(&one.name, |ir| ir.0).ok().map(|at| body_ir_keys[at].1);
                     let semantic_deps = semantic_deps_keys.binary_search_by_key(&one.name, |sd| sd.0).ok().map(|at| semantic_deps_keys[at].1);
                     let from = made.bytes.len();
-                    crate::engine_body_facts::write_with_body_ir(class, &covers, typed, body_ir, semantic_deps, &mut made.bytes)
+                    crate::engine_body_facts::write_with_body_ir(class, &covers, typed, None, semantic_deps, &mut made.bytes)
                         .map_err(|why| EngineCheckError::BodyFacts { body: one.name, why: crate::engine_body_facts::MakeError::Bytes(why) })?;
                     made.index.push((one.name, u32::try_from(from).unwrap_or(u32::MAX), u32::try_from(made.bytes.len()).unwrap_or(u32::MAX)));
                 }
@@ -9572,14 +9572,8 @@ impl<'f> BodiesStage<'f> {
             self.typed_bytes,
             self.untyped_clean,
         );
-        if self.body_ir_count > 0 || self.d189_held_bodies > 0 {
-            let _ = writeln!(
-                into,
-                "bodies: bzir01 records put {} ({} bytes); d189 held bodies matched {}",
-                self.body_ir_count,
-                self.body_ir_bytes,
-                self.d189_held_bodies,
-            );
+        if self.d189_held_bodies > 0 {
+            let _ = writeln!(into, "bodies: d189 held bodies matched {}", self.d189_held_bodies);
         }
         for (ns, _, file) in checked.iter().take(10) {
             let path = outlined.get(*file as usize).map_or("?", |one| core::str::from_utf8(&one.path).unwrap_or("?"));
@@ -10480,6 +10474,39 @@ struct GroupQueue<'q> {
     active_workers: CachePadded<AtomicUsize>,
 }
 
+impl GroupQueue<'_> {
+    fn next_cost(&self, slot: usize) -> Option<u64> {
+        self.runs.get(slot)?;
+        Some(self.suffix_cost[slot] - self.suffix_cost[slot + 1])
+    }
+
+    fn claim(&self, slot: usize) -> Option<usize> {
+        let &at = self.runs.get(slot)?;
+        self.cursor.compare_exchange(slot, slot + 1, Ordering::Relaxed, Ordering::Relaxed).ok()?;
+        Some(at)
+    }
+}
+
+/// The biggest current queue head. Equal costs keep the deterministic group order.
+fn heaviest_run(queues: &[GroupQueue<'_>], minimum: u64) -> Option<(usize, usize)> {
+    let mut best = None;
+    let mut cost = minimum;
+    for (idx, q) in queues.iter().enumerate() {
+        // The queues are sorted by their initial maximum. Their remaining maxima only fall.
+        if q.next_cost(0).is_none_or(|initial| initial < cost || (best.is_some() && initial == cost)) {
+            break;
+        }
+        let slot = q.cursor.load(Ordering::Relaxed);
+        if let Some(next) = q.next_cost(slot)
+            && (next > cost || (best.is_none() && next == cost))
+        {
+            best = Some((idx, slot));
+            cost = next;
+        }
+    }
+    best
+}
+
 fn try_claim_unclaimed(queues: &[GroupQueue<'_>], idx: usize) -> Option<(usize, usize)> {
     let q = queues.get(idx)?;
     if q.cursor.load(Ordering::Relaxed) >= q.runs.len() {
@@ -10497,13 +10524,17 @@ fn try_claim_unclaimed(queues: &[GroupQueue<'_>], idx: usize) -> Option<(usize, 
     }
 }
 
-/// Claims one run from the best group queue for a stealing worker:
-/// 1. Startup affinity (`preferred`, if unclaimed) so workers spread across the heaviest crates.
-/// 2. Any remaining unclaimed non-empty group in descending total-cost order (so small crates
-///    each run on one warm stretch instead of fragmenting across workers).
-/// 3. Otherwise, join the active group with the largest remaining predicted cost per worker
-///    (`rem_cost / (active_workers + 1)`) so large crates saturate all cores.
+/// Claim long runs globally before spending a worker on crate affinity. For shorter runs,
+/// spread out across unclaimed crates first, then help the busiest active crate.
 fn claim_group_work(queues: &[GroupQueue<'_>], preferred: Option<usize>) -> Option<(usize, usize)> {
+    while let Some((idx, slot)) = heaviest_run(queues, SLICE_BYTES) {
+        let q = &queues[idx];
+        q.active_workers.fetch_add(1, Ordering::Relaxed);
+        if let Some(at) = q.claim(slot) {
+            return Some((idx, at));
+        }
+        q.active_workers.fetch_sub(1, Ordering::Relaxed);
+    }
     if let Some(idx) = preferred
         && let Some(claimed) = try_claim_unclaimed(queues, idx)
     {
@@ -10546,13 +10577,8 @@ fn claim_group_work(queues: &[GroupQueue<'_>], preferred: Option<usize>) -> Opti
 }
 
 fn steal_any_run(queues: &[GroupQueue<'_>]) -> Option<usize> {
-    for q in queues {
-        let cur = q.cursor.load(Ordering::Relaxed);
-        if cur >= q.runs.len() {
-            continue;
-        }
-        let slot = q.cursor.fetch_add(1, Ordering::Relaxed);
-        if let Some(&at) = q.runs.get(slot) {
+    while let Some((idx, slot)) = heaviest_run(queues, 0) {
+        if let Some(at) = queues[idx].claim(slot) {
             return Some(at);
         }
     }
@@ -10574,6 +10600,7 @@ enum StretchDriver<'d, 'a, 'b, 'f> {
         group: u32,
         runs: &'d [&'d [One<'f>]],
         queue: &'d GroupQueue<'d>,
+        queues: &'d [GroupQueue<'d>],
         current: Option<(ItemDone<'a, 'b, 'f>, usize)>,
         worker_items: &'d mut SVec<'b, ItemDone<'a, 'b, 'f>>,
         worker_setup: &'d mut StretchSetup,
@@ -10683,7 +10710,7 @@ impl<'d, 'a, 'b, 'f> StretchDriver<'d, 'a, 'b, 'f> {
                 *at += 1;
                 Some((one, out, ran, run_out))
             }
-            StretchDriver::Stealing { runs, queue, current, worker_items, pending, .. } => {
+            StretchDriver::Stealing { runs, queue, queues, current, worker_items, pending, .. } => {
                 loop {
                     let needs_next = match current.as_ref() {
                         None => true,
@@ -10700,8 +10727,19 @@ impl<'d, 'a, 'b, 'f> StretchDriver<'d, 'a, 'b, 'f> {
                         if shared.board.stopping().is_some() {
                             return None;
                         }
-                        let slot = queue.cursor.fetch_add(1, Ordering::Relaxed);
-                        let &next_at = queue.runs.get(slot)?;
+                        let next_at = loop {
+                            let slot = queue.cursor.load(Ordering::Relaxed);
+                            queue.next_cost(slot)?;
+                            if let Some((idx, head)) = heaviest_run(queues, SLICE_BYTES)
+                                && (!core::ptr::eq(*queue, &queues[idx]) || slot != head)
+                            {
+                                // Yield the warm stretch while a heavier run is still waiting.
+                                return None;
+                            }
+                            if let Some(at) = queue.claim(slot) {
+                                break at;
+                            }
+                        };
                         let next_run = *runs.get(next_at)?;
                         *current = Some((ItemDone::new(next_at, next_run.len(), clock, alloc, at_phase), 0));
                         continue;
@@ -10856,24 +10894,22 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
             worker.items.push(item);
             continue;
         }
-        stretch.reset();
-        if stretch.committed() > caps.stretch_keep {
-            stretch.trim(caps.stretch_keep);
-        }
+        let stretch_cycle = stretch.reset_guard(caps.stretch_keep.min(STRETCH_KEEP));
         let mut driver = StretchDriver::Stealing {
             group: queue.group,
             runs,
             queue,
+            queues,
             current: Some((item, offset)),
             worker_items: &mut worker.items,
             worker_setup: &mut worker.setup,
             pending: None,
         };
         let _ = freeze_scratch.with_resettable_alloc(|freeze_alloc, freeze_reset| {
-            let stretch: &Frame = &stretch;
-            run_stretch_with(cx, shared, &mut driver, stretch, &mut scratch, &binding_keys, freeze_alloc, freeze_reset, clock, &mut worker.tally, &mut body_mem.local, alloc, at_phase)
+            run_stretch_with(cx, shared, &mut driver, &stretch_cycle, &mut scratch, &binding_keys, freeze_alloc, freeze_reset, clock, &mut worker.tally, &mut body_mem.local, alloc, at_phase)
         });
-        worker.frames.stretch_committed_most = worker.frames.stretch_committed_most.max(u64::try_from(stretch.committed()).unwrap_or(u64::MAX));
+        worker.frames.stretch_committed_most = worker.frames.stretch_committed_most.max(stretch_cycle.committed() as u64);
+        drop(stretch_cycle);
         if let StretchDriver::Stealing { pending: carry, .. } = driver {
             pending = carry;
         }
@@ -10951,16 +10987,13 @@ fn run_bodies_with_frames<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
             refuse::<R>(rest, "not checked: the command was stopped by a signal before this body began (engine_status.rs)", None, out, ran, run_out, alloc);
             return;
         }
-        stretch.reset();
-        if stretch.committed() > caps.stretch_keep {
-            stretch.trim(caps.stretch_keep);
-        }
+        let stretch_cycle = stretch.reset_guard(caps.stretch_keep.min(STRETCH_KEEP));
         let mut driver = StretchDriver::Fixed { run: rest, at: 0, out, ran, run_out };
         let took = freeze_scratch.with_resettable_alloc(|freeze_alloc, freeze_reset| {
-            let stretch: &Frame = &*stretch;
-            run_stretch_with(cx, shared, &mut driver, stretch, scratch, &binding_keys, freeze_alloc, freeze_reset, clock, tally, &mut body_mem.local, alloc, at_phase)
+            run_stretch_with(cx, shared, &mut driver, &stretch_cycle, scratch, &binding_keys, freeze_alloc, freeze_reset, clock, tally, &mut body_mem.local, alloc, at_phase)
         });
-        run_out.frames.stretch_committed_most = run_out.frames.stretch_committed_most.max(u64::try_from(stretch.committed()).unwrap_or(u64::MAX));
+        run_out.frames.stretch_committed_most = run_out.frames.stretch_committed_most.max(stretch_cycle.committed() as u64);
+        drop(stretch_cycle);
         at += took.max(1);
     }
     run_out.frames.scratch_committed_most = run_out.frames.scratch_committed_most.max(u64::try_from(scratch.committed()).unwrap_or(u64::MAX));
@@ -11047,7 +11080,6 @@ fn join_slices<'a, 'b, 'f>(
         let mut total_made = 0usize;
         let mut total_locals = 0usize;
         let mut total_typed = 0usize;
-        let mut total_body_ir = 0usize;
         let mut total_mod_blooms = 0usize;
         let mut total_data_files = 0usize;
         let mut total_found = 0usize;
@@ -11055,7 +11087,6 @@ fn join_slices<'a, 'b, 'f>(
         let mut stopped_at = None;
         for (at, (out, ran, run_out)) in slices.iter().enumerate() {
             total_typed = total_typed.saturating_add(run_out.typed.len());
-            total_body_ir = total_body_ir.saturating_add(run_out.body_ir.len());
             if stopped_at.is_none() {
                 if ran.len() != 1 || out.done.len() != 1 {
                     return Err(EngineCheckError::Sliced { body: name, what: "a slice's run did not file exactly one row" });
@@ -11077,7 +11108,6 @@ fn join_slices<'a, 'b, 'f>(
         let mut joined = RunOut::new(at_phase);
         joined.locals.reserve_exact(total_locals);
         joined.typed.reserve_exact(total_typed);
-        joined.body_ir.reserve_exact(total_body_ir);
         joined.mod_blooms.reserve_exact(total_mod_blooms);
         joined.data_files.reserve_exact(total_data_files);
         // Concatenate, sort, and deduplicate slice reads in `join_frame` so `RequestMem` receives
@@ -11096,10 +11126,9 @@ fn join_slices<'a, 'b, 'f>(
             joined.frames.fold(run_out.frames);
             raw_reads.extend_from_slice(&out.done[0].reads);
             joined.locals.extend(run_out.locals.iter().map(|local| (0, local.1)));
-            // Each slice's bodies' typed and BZIR01 records are their own (keyed by each body's check
+            // Each slice's bodies' typed records are their own (keyed by each body's check
             // name and content): the join keeps every one, a stopped slice's earlier bodies' too.
             joined.typed.append(&mut run_out.typed);
-            joined.body_ir.append(&mut run_out.body_ir);
             joined.mod_blooms.extend(run_out.mod_blooms.drain(..).map(|(cell, _, bloom)| (cell, name, bloom)));
             joined.untyped_clean = joined.untyped_clean.saturating_add(run_out.untyped_clean);
             joined.d189_held_bodies = joined.d189_held_bodies.saturating_add(run_out.d189_held_bodies);
@@ -11114,12 +11143,11 @@ fn join_slices<'a, 'b, 'f>(
                 break;
             }
         }
-        // The slices past a stopped one ran too: their clean bodies' typed and BZIR01 records are kept
+        // The slices past a stopped one ran too: their clean bodies' typed records are kept
         // (each under its own body's check name), and their stretches' setup counted.
         if let Some(at) = stopped {
             for (_, _, run_out) in slices.iter_mut().skip(at + 1) {
                 joined.typed.append(&mut run_out.typed);
-                joined.body_ir.append(&mut run_out.body_ir);
                 joined.untyped_clean = joined.untyped_clean.saturating_add(run_out.untyped_clean);
                 joined.d189_held_bodies = joined.d189_held_bodies.saturating_add(run_out.d189_held_bodies);
                 joined.setup.add(run_out.setup);
@@ -11829,27 +11857,19 @@ where
         None
     };
     let mut taken = 0usize;
+    let scratch_keep = caps.scratch_keep.min(16 << 20);
+    let Ok(mut item_scratch) = Frame::with_reserve(BODY_SCRATCH, bstd::mem::Tag::Diagnostics) else {
+        return driver.refuse_current::<R>("the per-function scratch frame could not be reserved (engine_bodies.rs `BODY_SCRATCH`)", scope, local_mem, clock, alloc);
+    };
     while let Some((one, out, ran, run_out)) = driver.next_body(taken, frame.used(), shared, clock, alloc, at_phase) {
         taken += 1;
-        // The body's scratch starts empty (rule 11): the last body's findings and words were
-        // copied out as it ended. Kept only under the plant (the answers must not change).
-        run_out.frames.scratch_committed_most = run_out.frames.scratch_committed_most.max(u64::try_from(scratch.committed()).unwrap_or(u64::MAX));
-        if !shared.keep_scratch {
-            scratch.reset();
-            // A reset keeps every block the last body grew it to: past `scratch_keep` (at least
-            // one hot 2 MiB chunk so consecutive bodies never thrash on high core counts) excess
-            // blocks go back now, so a large body's high-water is not held through the run's rest.
-            let scratch_keep = caps.scratch_keep.max(2 << 20);
-            if scratch.committed() > scratch_keep {
-                scratch.trim(scratch_keep);
-                run_out.frames.scratch_trims += 1;
-            }
-        }
+        let mut entry_use = ScratchUse::default();
+        let entry = BodyScratch::new(scratch, scratch_keep, shared.keep_scratch, &mut entry_use);
         #[cfg(test)]
         let small = shared.plants.fault.is_some_and(|(item, _)| item == one.label).then(|| {
             Frame::with_reserve(8 << 20, bstd::mem::Tag::Diagnostics).expect("the planted body's reservation")
         });
-        let sc: &Frame = scratch;
+        let sc = entry.frame();
         #[cfg(test)]
         let sc = small.as_ref().unwrap_or(sc);
         // The scratch as the allocator the check works in (rule 11; lane BD3): its recorder,
@@ -11881,19 +11901,8 @@ where
         let name = one.task.planned.name;
         let (made_before, hits_before) = ids.counts();
         let mut body_tally = crate::engine_seeds::SeedTally::default();
-        let mut recording = Some(Recorder::with_shared_bindings(RecorderOpts { alloc: w }, &binding_keys));
         let frozen_seen = crate::engine_scope_reads::FrozenCrateBitset::new(frozen_scope.len_u32(), w);
         let impl_widener = core::cell::RefCell::new(ImplBucketWidener::new(own_tables, w));
-        if let Some(active) = recording.as_ref() {
-            active.clear_mod_blooms();
-            if !one.items.is_empty()
-                && let Some(preplaced) = preplaced_front.as_deref()
-            {
-                active.seed_preplaced(preplaced);
-                active.mark_front_seeded();
-                frozen_seen.copy_from(&preplaced_frozen);
-            }
-        }
         // Keep the include log until publication: a frame can fill after the last include
         // and before the row's reads have been copied out.
         let data_at = opened.sources.0.data.borrow().len();
@@ -11903,8 +11912,8 @@ where
         let unserved_at = opened.load.unserved_len();
         // A refused large allocation need not increase the peak, and an ordinary panic can
         // happen arbitrarily close to the limit. Read the typed refusal at its source.
-        let frame_limit = |what: &'static str, heads: Option<&StretchStore<'_>>| {
-            let scratch_full = sc.take_refusal().map(|full| full.used);
+        let frame_limit = |what: &'static str, heads: Option<&StretchStore<'_>>, item_full: Option<(usize, usize)>| {
+            let scratch_full = item_full.or_else(|| sc.take_refusal().map(|full| (full.used, sc.reserved())));
             let heads_full = heads.and_then(StretchStore::take_exhaustion);
             let freeze_full = freeze_exhausted.take();
             // A shared stretch has space left by its preceding bodies. No source cell
@@ -11915,17 +11924,18 @@ where
                     Some((used, reserved)) => Some((used, reserved, what, Stands::OwedNextRequest)),
                     None => match freeze_full {
                         Some((used, reserved)) => Some((used, reserved, what, Stands::OwedNextRequest)),
-                        None => scratch_full.map(|used| (used, sc.reserved(), what, Stands::ByReads)),
+                        None => scratch_full.map(|(used, reserved)| (used, reserved, what, Stands::ByReads)),
                     },
                 },
             }
         };
+        let mut item_use = ScratchUse::default();
         let gather = || {
             #[cfg(test)]
             if mem.fault == Some(BodyFault::WidenPanic) {
                 // Above half full, but the frame still grants allocations. The ordinary
                 // panic in widening must be reported as Panicked even at this high water.
-                sc.alloc_layout(core::alloc::Layout::array::<u8>(sc.reserved() / 2).expect("small test scratch"));
+                sc.alloc_layout(core::alloc::Layout::array::<u8>(4 << 20).expect("small test scratch"));
             }
             // Each body the task checks (one; or each an expansion at its entry wrote), merged into
             // the task's one result: its reads the union, its verdict the digest of theirs.
@@ -11934,7 +11944,8 @@ where
             let emitted_frozen = crate::engine_scope_reads::FrozenCrateBitset::new(frozen_scope.len_u32(), w);
             let mut structural_modules: blaze_own::AVec<'_, ItemKey> = blaze_own::AVec::new_in(w);
             let mut entry_consts = (one.items.len() > 1).then(|| DistinctIds::new_in(w));
-            let mut encoding = blaze_own::AString::new_in(w);
+            let mut raw_blooms = Vec::new_in(sc);
+            let mut semantic_deps = Vec::new_in(sc);
             let offered_before = evaluated.tally().offered;
             // One item's verdict digest: the task's out as it is (more items: the merged digest).
             let mut single: Option<ContentId> = None;
@@ -11950,9 +11961,8 @@ where
             let mut found: Vec<BodyFinding<'_>, &Frame> = Vec::new_in(sc);
             // The fns declared in its bodies that the check reached: its covers too.
             let mut locals: Vec<ItemKey, &Frame> = Vec::new_in(sc);
-            // Its clean bodies' typed and `BZIR01` records, copied out of the checker's work.
+            // Its clean bodies' typed records, copied out of the checker's work.
             let mut typed: Vec<(Name, &[u8]), &Frame> = Vec::new_in(sc);
-            let mut body_ir: Vec<(Name, &[u8]), &Frame> = Vec::new_in(sc);
             let mut untyped_clean = 0u32;
             let mut d189_held_bodies = 0u32;
             let mut frozen_collapsed = 0u64;
@@ -11964,6 +11974,17 @@ where
             // 0), and its crate's edition: what its findings' ranges are said as tokens of.
             let item_text = opened.records.file_now(0, one.place.file).and_then(|text| text.get(one.place.item.to_usize())).zip(NamesSource::edition_of(opened.records, 0));
             for (at, item) in one.items.iter().enumerate() {
+                let cycle = BodyScratch::new(&mut item_scratch, scratch_keep, shared.keep_scratch, &mut item_use);
+                let body_sc = cycle.frame();
+                let body_erased = blaze_own::Erased::new(body_sc);
+                let body_alloc = body_erased.handle();
+                let mut encoding = blaze_own::AString::new_in(body_alloc);
+                let mut active = Recorder::with_shared_bindings(RecorderOpts { alloc: body_alloc }, binding_keys);
+                if let Some(preplaced) = preplaced_front.as_deref() {
+                    active.seed_preplaced(preplaced);
+                    active.mark_front_seeded();
+                    frozen_seen.copy_from(&preplaced_frozen);
+                }
                 if d189_held.as_ref().and_then(|hb| hb.held_body(*item)).is_some() {
                     d189_held_bodies = d189_held_bodies.saturating_add(1);
                 }
@@ -11976,8 +11997,7 @@ where
                     let keyer = BodyReadKeyer::new(shared.grains, &frozen_scope, &frozen_seen, shared.plants.fine_buckets, &mut ids)
                         .with_interface_own(interface_own)
                         .with_impl_widener(&impl_widener);
-                    let active = recording.as_mut().expect("the entry owns its recorder");
-                    let mut check = || check_body_item(tables, &asked, &body_frame, w, active, Some(&keyer), &mut encoding, stretch_store.as_mut());
+                    let mut check = || check_body_item(tables, &asked, &body_frame, body_alloc, &mut active, Some(&keyer), &mut encoding, stretch_store.as_mut());
                     #[cfg(test)]
                     let checked = if shared.plants.check_only_guard {
                         match work::unwinding(check) {
@@ -12007,8 +12027,8 @@ where
                     let key = blaze_typeck::ItemKey(u128::from_be_bytes(shared.reads.cell(&data).0[..16].try_into().expect("a digest prefix")));
                     let keys = blaze_ladder::front2::keys::Keys::new();
                     let error = blaze_ladder::front2::tables::head::fact_cell(opened.records, &keys, key).expect_err("no head for the data digest");
-                    let shown = blaze_ladder::front2::item_shown::FactDefinition::of(opened.records, key, None, w);
-                    let active = recording.insert(Recorder::with_shared_bindings(RecorderOpts { alloc: w }, &binding_keys));
+                    let shown = blaze_ladder::front2::item_shown::FactDefinition::of(opened.records, key, None, body_alloc);
+                    active = Recorder::with_shared_bindings(RecorderOpts { alloc: body_alloc }, binding_keys);
                     for &key in &body.reads {
                         active.read(key);
                     }
@@ -12016,6 +12036,8 @@ where
                 });
                 match result {
                     Ok(body) => {
+                        active.collect_semantic_deps(own_prefix, &mut semantic_deps);
+                        raw_blooms.extend_from_slice(&active.mod_blooms());
                         mem.recorded += body.read_tally.kept;
                         mem.body_offers += body.read_tally.offered;
                         mem.offered += body.read_tally.offered;
@@ -12033,12 +12055,6 @@ where
                             Some(bytes) => typed.push((asked.planned.name, sc.alloc_slice_copy(bytes.as_slice()))),
                             None if !body.failed => untyped_clean = untyped_clean.saturating_add(1),
                             None => {}
-                        }
-                        if !body.failed
-                            && let Some(ir_bytes) = collect_body_ir_bytes(&body, sc)
-                        {
-                            mem.allocating = "the body's BZIR01 record";
-                            body_ir.push((asked.planned.name, ir_bytes));
                         }
                         // The constants' defining texts the body's evaluator read are reads of the
                         // body (K1h): placed like a head's, or the body is refused by name.
@@ -12135,13 +12151,13 @@ where
                             let local;
                             let written = if let Some(name) = &line.within {
                                 let outer = written.map_or(one.label, |place| place.label);
-                                local = bstd::mem::format_in!(sc, "{outer}::{name}");
+                                local = bstd::mem::format_in!(body_sc, "{outer}::{name}");
                                 let words = written.map_or("a local function, shown at the item's start: ", |place| place.words);
                                 Some(Unplaced { label: local.as_str(), words })
                             } else {
                                 written
                             };
-                            match found_of(line, written, item_text, sc) {
+                            match found_of(line, written, item_text, body_sc) {
                                 Ok(Some(one_found)) => {
                                     // A macro-written free item in a block (e.g. `const` from a
                                     // macro inside a fn body) is checked both via `each_from`
@@ -12151,7 +12167,7 @@ where
                                     let dup_block = written.is_some_and(|u| {
                                         u.words == crate::body_types::covered::BLOCK_UNPLACED
                                             && u.label.rsplit("::").next().is_some_and(|name| {
-                                                let tag = bstd::mem::format_in!(sc, "::{name}`, ");
+                                                let tag = bstd::mem::format_in!(body_sc, "::{name}`, ");
                                                 found.iter().any(|prev| {
                                                     prev.rule == one_found.rule
                                                         && prev.at == one_found.at
@@ -12164,7 +12180,7 @@ where
                                     let dup_exact = one.items.len() > 1
                                         && found.iter().any(|prev| prev.rule == one_found.rule && prev.at == one_found.at && prev.message == one_found.message);
                                     if !dup_block && !dup_exact {
-                                        found.push(one_found);
+                                        found.push(BodyFinding { message: sc.alloc_slice_copy(one_found.message), ..one_found });
                                     } else {
                                         findings = findings.saturating_sub(1);
                                     }
@@ -12202,15 +12218,15 @@ where
                         failed |= body.failed;
                         if one.items.len() == 1 && one.part.is_none() {
                             single = Some(body.out);
-                        } else {
-                            recording.as_mut().expect("the entry owns its recorder").reuse_item_buffer(body.reads);
                         }
                     }
                     Err(mut error) => {
-                        if let Some(what) = recording.as_ref().and_then(Recorder::allocating) {
+                        if let Some(what) = active.allocating() {
                             mem.allocating = what;
                         }
-                        if let Some(limit) = frame_limit(mem.allocating, stretch_store.as_ref()) {
+                        mem.unfinished_reads(&active);
+                        let item_full = body_sc.take_refusal().map(|full| (full.used, body_sc.reserved()));
+                        if let Some(limit) = frame_limit(mem.allocating, stretch_store.as_ref(), item_full) {
                             // A fallible write can return TaskError instead of unwinding.
                             return Err(limit);
                         }
@@ -12222,8 +12238,7 @@ where
                         // If that conversion stopped, even the unvisited suffix can have
                         // affected the answer. Only a stop during setup has a complete prefix.
                         scope_required = !matches!(error, TaskError::NotABody { .. } | TaskError::Lang(_));
-                        if let Some(active) = recording.take() {
-                            mem.unfinished_reads(&active);
+                        {
                             // A head-seed refusal is itself a complete prefix.  The body has
                             // read exactly the cells up to the failed head, so retain that
                             // prefix instead of widening to the whole scope.  A recorder that
@@ -12262,8 +12277,6 @@ where
                                     Err(_) => scope_required = true,
                                 }
                             }
-                        } else {
-                            scope_required = true;
                         }
                         said = Some(Said::Task(error));
                         break;
@@ -12321,7 +12334,7 @@ where
                 if let Some((text, edition)) = item_text
                     && let Some((start, end, label)) = scan_stage2_unsafe_tokens(text)
                 {
-                    let at = blaze_file_items::token_place(text, edition, start..end)
+                    let at = blaze_zir::token_place(text, edition, start..end)
                         .map_or(FoundAt::Start, FoundAt::Tokens);
                     disallowed = Some((at, label));
                 }
@@ -12346,7 +12359,6 @@ where
                     findings = findings.saturating_add(1);
                     failed = true;
                     typed.clear();
-                    body_ir.clear();
                     single = Some(whole.finish());
                 }
             }
@@ -12510,11 +12522,8 @@ where
                 let note = Some((said.map_task(|error| blaze_own::Box::new_in(error, at_phase)), head_failed));
                 // Its locals keep the entry's class: a call of one is refused naming it, not
                 // as a fn the table holds nothing for.
-                // Not checked whole: no typed or BZIR01 record of it is put.
-                if let Some(active) = recording.as_ref() {
-                    active.clear_mod_blooms();
-                }
-                return Ok(BodyResult { done, note, found: Vec::new_in(sc), locals, typed: Vec::new_in(sc), body_ir: Vec::new_in(sc), mod_blooms: Vec::new_in(sc), semantic_deps: Vec::new_in(sc), untyped_clean: 0, d189_held_bodies, checked: false, stands });
+                // Not checked whole: no typed record of it is put.
+                return Ok(BodyResult { done, note, found: Vec::new_in(sc), locals, typed: Vec::new_in(sc), mod_blooms: Vec::new_in(sc), semantic_deps: Vec::new_in(sc), untyped_clean: 0, d189_held_bodies, checked: false, stands });
             }
             // Rule 25: the lines record's bytes a function of the findings alone.
             found.sort_unstable_by(|a, b| (a.at, a.rule, a.message).cmp(&(b.at, b.rule, b.message)));
@@ -12589,20 +12598,8 @@ where
             // Pillar #4 `ModBloom`: extract per-module 128-bit Bloom masks accumulated during
             // this body's check into `(InterfaceCell::{ModNames, ModExports}, ModBloom)` entries
             // and reset the recorder's bloom accumulator before the next body in the stretch.
-            let mut semantic_deps: Vec<[u8; 8], &Frame> = Vec::new_in(sc);
-            let mod_blooms = match recording.as_ref() {
-                Some(active) => {
-                    active.collect_semantic_deps(own_prefix, &mut semantic_deps);
-                    let collected = {
-                        let raw = active.mod_blooms();
-                        collect_mod_blooms(opened.records, own_prefix, &raw, &structural_modules, Some(&frozen_scope), sc)
-                    };
-                    active.clear_mod_blooms();
-                    collected
-                }
-                None => Vec::new_in(sc),
-            };
-            Ok(BodyResult { done, note: said.map(|said| (said, None)), found, locals, typed, body_ir, mod_blooms, semantic_deps, untyped_clean, d189_held_bodies, checked: true, stands: data_stands(Stands::ByReads, data_unnamed) })
+            let mod_blooms = collect_mod_blooms(opened.records, own_prefix, &raw_blooms, &structural_modules, Some(&frozen_scope), sc);
+            Ok(BodyResult { done, note: said.map(|said| (said, None)), found, locals, typed, mod_blooms, semantic_deps, untyped_clean, d189_held_bodies, checked: true, stands: data_stands(Stands::ByReads, data_unnamed) })
         };
         #[cfg(test)]
         let outcome = if shared.plants.check_only_guard {
@@ -12617,12 +12614,6 @@ where
         // No body has published anything yet. On unwind discard the entire stretch, including
         // its evaluator, freezer and data-file log: they may hold prefixes of this body's work.
         // The next body starts with reset scratch and newly opened stretch records.
-        if let Some(active) = recording {
-            if let Some(what) = active.allocating() {
-                mem.allocating = what;
-            }
-            mem.unfinished_reads(&active);
-        }
         // A frame refusal still did this work. Use the same entry-wide counts on the
         // stage's reads line and on the named body, including the last unfinished item.
         body_tally.reads.offered = mem.body_offers;
@@ -12632,12 +12623,12 @@ where
         body_tally.reads.covered = mem.asks.covered;
         body_tally.reads.by_kind = mem.asks.by_kind;
         let outcome = match outcome {
-            Ok(Ok(body)) => match frame_limit(mem.allocating, stretch_store.as_ref()) {
+            Ok(Ok(body)) => match frame_limit(mem.allocating, stretch_store.as_ref(), item_use.refusal) {
                 None => Ok(body),
                 limit => Err(limit),
             },
             Ok(Err(limit)) => Err(Some(limit)),
-            Err(work::Panicked) => Err(frame_limit(mem.allocating, stretch_store.as_ref())),
+            Err(work::Panicked) => Err(frame_limit(mem.allocating, stretch_store.as_ref(), item_use.refusal)),
         };
         let stopped = outcome.is_err();
         let result = match outcome {
@@ -12648,7 +12639,7 @@ where
             Err(exhaustion) => {
                 tally.reads.add(body_tally.reads);
                 mem = BodyMem {
-                    scratch: sc.peak() as u64,
+                    scratch: sc.peak().max(item_use.peak) as u64,
                     after: 0, whole: 0, names: 0, heads: 0, buckets: 0, other: 0,
                     ..mem
                 };
@@ -12688,7 +12679,7 @@ where
                 };
                 #[cfg(test)]
                 let stands = if shared.plants.checked_on_panic && matches!(said, Said::Panicked) { Stands::ByKey } else { stands };
-                BodyResult { done, note: Some((said, None)), found: Vec::new_in(sc), locals: Vec::new_in(sc), typed: Vec::new_in(sc), body_ir: Vec::new_in(sc), mod_blooms: Vec::new_in(sc), semantic_deps: Vec::new_in(sc), untyped_clean: 0, d189_held_bodies: 0, checked: false, stands }
+                BodyResult { done, note: Some((said, None)), found: Vec::new_in(sc), locals: Vec::new_in(sc), typed: Vec::new_in(sc), mod_blooms: Vec::new_in(sc), semantic_deps: Vec::new_in(sc), untyped_clean: 0, d189_held_bodies: 0, checked: false, stands }
             }
         };
         opened.sources.0.data.borrow_mut().truncate(data_at);
@@ -12710,7 +12701,6 @@ where
             run_out.found.push((index, finding.rule, finding.at, run_out.messages.len()));
         }
         let mut entry_typed: Option<Key> = None;
-        let mut entry_body_ir: Option<blaze_cas::Key> = None;
         let mut entry_semantic_deps: Option<Key> = None;
         run_out.d189_held_bodies = run_out.d189_held_bodies.saturating_add(u64::from(result.d189_held_bodies));
         if result.checked {
@@ -12737,22 +12727,6 @@ where
                 }
                 let crc = blaze_cas::plain::record_crc(&key.0, drive_tag, kept.as_slice());
                 run_out.typed.push(TypedPut { check, key, crc, bytes: kept });
-            }
-            if !result.body_ir.is_empty() {
-                run_out.body_ir.reserve(result.body_ir.len());
-                for &(check, bytes) in result.body_ir.iter() {
-                    if blaze_body::unified::open(bytes).is_err() {
-                        continue;
-                    }
-                    let cas_key = crate::engine_body_record::body_ir_key(bytes);
-                    if check == name {
-                        entry_body_ir = Some(cas_key);
-                    }
-                    let mut kept = SVec::with_capacity_in(bytes.len(), at_phase);
-                    kept.extend_from_slice(bytes);
-                    let crc = blaze_cas::plain::record_crc(&cas_key.0, drive_tag, kept.as_slice());
-                    run_out.body_ir.push(BodyIrPut { check, owner: one.task.key, key: cas_key, crc, bytes: kept });
-                }
             }
             if !result.mod_blooms.is_empty() {
                 run_out.mod_blooms.reserve(result.mod_blooms.len());
@@ -12786,7 +12760,7 @@ where
             covers.sort_unstable();
             covers.dedup();
             let from = run_out.facts_bytes.len();
-            match crate::engine_body_facts::write_with_body_ir(class, &covers, entry_typed, entry_body_ir, entry_semantic_deps, &mut run_out.facts_bytes) {
+            match crate::engine_body_facts::write_with_body_ir(class, &covers, entry_typed, None, entry_semantic_deps, &mut run_out.facts_bytes) {
                 Ok(()) => {
                     let end = run_out.facts_bytes.len();
                     if let (Ok(from), Ok(end)) = (u32::try_from(from), u32::try_from(end)) {
@@ -12805,7 +12779,7 @@ where
         let (made_now, hits_now) = ids.counts();
         mem.ids_made = made_now - made_before;
         mem.memo_hits = hits_now - hits_before;
-        mem.scratch = mem.scratch.max(sc.used() as u64);
+        mem.scratch = mem.scratch.max(sc.peak().saturating_add(item_use.peak) as u64);
         mem.count_done(&result.done);
         run_out.scratch_most = run_out.scratch_most.max(mem.scratch);
         if let Some(ss) = stretch_store.as_ref() {
@@ -12815,8 +12789,21 @@ where
         let bytes = frame.used().saturating_sub(at_start) as u64;
         ran.push(Ran { name, label: one.label, ns, bytes, chain: one.place.chain, note: None, found: FindingRange::default(), file: one.file, stretch });
         out.push(result.done, result.stands);
+        drop(result.found);
+        drop(result.locals);
+        drop(result.typed);
+        drop(result.mod_blooms);
+        drop(result.semantic_deps);
+        drop(impl_widener);
+        drop(frozen_seen);
+        drop(erased);
         local_mem.record(&mem, one.task.planned.name, one.path(shared.outlined), one.label);
         running.end(shared.board.now(clock));
+        // Sample before the guard resets the frame at the end of the iteration.
+        let entry_committed = entry.frame().committed();
+        let entry_trims = u64::from(entry.will_trim(entry_committed));
+        run_out.frames.scratch_committed_most = run_out.frames.scratch_committed_most.max(entry_committed.saturating_add(item_use.committed) as u64);
+        run_out.frames.scratch_trims += entry_trims + item_use.trims;
         if driver.after_body(stopped, clock) {
             break;
         }
@@ -12858,7 +12845,7 @@ fn found_of<'s>(line: &Line<'_>, written: Option<Unplaced<'_>>, item: Option<(&s
         None => {
             let (text, edition) = item.ok_or(ITEM_TEXT_UNREAD)?;
             let range = line.start as usize..line.end as usize;
-            FoundAt::Tokens(blaze_file_items::token_place(text, edition, range).map_err(|_| NOT_TOKENS)?)
+            FoundAt::Tokens(blaze_zir::token_place(text, edition, range).map_err(|_| NOT_TOKENS)?)
         }
         Some(unplaced) => {
             message.extend_from_slice(b"in `");
@@ -12881,7 +12868,7 @@ use blaze_ladder::front2::project::SYNTAX_CODE;
 /// entry's text, as [`work::SYNTAX`] with the parser's own words ("expected expression"), at its
 /// tokens (rule 71). The file's outline leaves a body's syntax errors to the body (work.rs
 /// `outline_file`), so this is where it is said, once. The lowering keeps no parser message
-/// (blaze-lower `Diag`), so the entry's text is parsed again here, bodies and all: only for a
+/// (blaze-zir body `Diag`), so the entry's text is parsed again here, bodies and all: only for a
 /// body that does not parse. `Err`: no parser error at or after the lowering's place (the two
 /// parses disagree), or the body is a macro's (its text is the expansion's, not the entry's).
 fn syntax_found<'s>(line: &Line<'_>, written: Option<Unplaced<'_>>, item: Option<(&str, blaze_surface::Edition)>, scratch: &'s Frame) -> Result<BodyFinding<'s>, &'static str> {
@@ -12890,10 +12877,10 @@ fn syntax_found<'s>(line: &Line<'_>, written: Option<Unplaced<'_>>, item: Option
     }
     let (text, edition) = item.ok_or(ITEM_TEXT_UNREAD)?;
     let erased = blaze_own::Erased::new(scratch);
-    let outline = blaze_file_items::outline_with(text, edition, blaze_file_items::Bodies::Parsed, erased.handle());
+    let outline = blaze_zir::file_items::outline_with(text, edition, blaze_zir::Bodies::Parsed, erased.handle());
     let error = outline.errors().iter().find(|error| error.range.start >= line.start).ok_or(SYNTAX_UNFOUND)?;
     let range = error.range.start as usize..error.range.end as usize;
-    let at = FoundAt::Tokens(blaze_file_items::token_place(text, edition, range).map_err(|_| NOT_TOKENS)?);
+    let at = FoundAt::Tokens(blaze_zir::token_place(text, edition, range).map_err(|_| NOT_TOKENS)?);
     let message = scratch.alloc_slice_copy(outline.message(error).as_bytes());
     Ok(BodyFinding { rule: work::SYNTAX, at, message: &*message })
 }
@@ -12933,7 +12920,7 @@ fn left_found<'s>(
     let placed = match item {
         Some((text, edition)) if !from.is_empty() && entry.start <= at && at < entry.end => {
             let start = (at - entry.start) as usize;
-            blaze_file_items::token_place(text, edition, start..start + call.len()).ok()
+            blaze_zir::token_place(text, edition, start..start + call.len()).ok()
         }
         _ => None,
     };
@@ -12949,7 +12936,7 @@ const SYNTAX_UNFOUND: &str = "the lowering found a syntax error the parser of th
 /// Why a body's finding has no place: its entry's text was not in its crate's records.
 const ITEM_TEXT_UNREAD: &str = "its entry's text is not in its crate's records (front2 `Records::file_now`), so its findings cannot be placed by tokens";
 /// Why a body's finding has no place: its range is no range of its item's tokens.
-const NOT_TOKENS: &str = "a finding's range starts or ends in trivia or cuts a token of its item (blaze_file_items::token_place, rule 71)";
+const NOT_TOKENS: &str = "a finding's range starts or ends in trivia or cuts a token of its item (blaze_zir::token_place, rule 71)";
 
 /// The note of the bodies a macro wrote that no entry covers: how many, the first by label.
 struct Uncovered<'l> {
@@ -13349,20 +13336,6 @@ fn add_work(into: &mut WorkBytes, more: &WorkBytes) {
     into.goal_hits += more.goal_hits;
 }
 
-/// Extracts canonical `BZIR01` unified body IR bytes emitted during a clean body check into `sc`
-/// so the coordinator persists them via [`crate::engine_body_record::put_body_ir`] and records
-/// their CAS key in Form 4 [`crate::engine_body_facts::BodyFacts::body_ir`].
-///
-/// Returns `None` when the checker produced no `BZIR01` bytes (e.g. an explicit refusal from
-/// `borrows::lower_and_encode_bzir01` for an uncommon construct like an `AsyncBlock` closure, or
-/// before `BodyReads::body_ir` is populated by `blaze-ladder`), keeping `check` verdicts clean.
-fn collect_body_ir_bytes<'s>(
-    _body: &blaze_ladder::front2::tables::task::BodyReads<'_>,
-    _sc: &'s Frame,
-) -> Option<&'s [u8]> {
-    None
-}
-
 /// Translates per-module 128-bit Bloom masks accumulated by `Recorder::mod_blooms()` into exact
 /// 1x `(CellId, ModBloom)` pairs matching `Done::reads`: `InterfaceCell::ModNames` when `module`
 /// belongs to `own_prefix`, or `InterfaceCell::ModExports` for foreign crates, sorted strictly
@@ -13731,7 +13704,7 @@ mod worker_frame_caps_tests {
 
         let text = "pub fn wrapping_demo(x: u64) -> u64 { x.wrapping_add(1) }\n";
         let ed = blaze_surface::Edition::E2021;
-        let expected_surface = blaze_file_items::outline(text, ed, alloc).surface();
+        let expected_surface = blaze_zir::file_items::outline(text, ed, alloc).surface();
         let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
@@ -13777,7 +13750,7 @@ mod worker_frame_caps_tests {
 
         // Non-toolchain pack file pins into `member_rows` on persist.
         let dep_text = "pub const DEP_VAL: u32 = 42;\n";
-        let dep_surface = blaze_file_items::outline(dep_text, ed, alloc).surface();
+        let dep_surface = blaze_zir::file_items::outline(dep_text, ed, alloc).surface();
         let _ = warm_deps
             .get_or_outline(&warm_snap, 2, 0, dep_text, None, dep_surface, ed, DepFilePin::MemberRow, bump)
             .expect("non-toolchain dep file");
@@ -13790,7 +13763,7 @@ mod worker_frame_caps_tests {
         let stale_text = "pub fn stale_surface_demo(a: i32) -> i32 { a + 1 }\n";
         let stale_digest = ContentId::of(crate::sweep::FILE_DOMAIN, stale_text.as_bytes());
         let stale_key = crate::front_load::pack_file_items_key(ed, stale_digest);
-        let real_outline = blaze_file_items::outline(stale_text, ed, alloc);
+        let real_outline = blaze_zir::file_items::outline(stale_text, ed, alloc);
         let real_surface = real_outline.surface();
         let bogus_surface = ContentId([0xAB; 32]);
         assert_ne!(real_surface, bogus_surface);
@@ -13847,8 +13820,8 @@ mod worker_frame_caps_tests {
         let tc_text = "pub fn shared_toolchain_fn(x: u64) -> u64 { x.rotate_left(3) }\n";
         let dep_text = "pub const SHARED_DEP_CONST: u32 = 17;\n";
         let ed = blaze_surface::Edition::E2021;
-        let tc_surface = blaze_file_items::outline(tc_text, ed, alloc).surface();
-        let dep_surface = blaze_file_items::outline(dep_text, ed, alloc).surface();
+        let tc_surface = blaze_zir::file_items::outline(tc_text, ed, alloc).surface();
+        let dep_surface = blaze_zir::file_items::outline(dep_text, ed, alloc).surface();
         let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
@@ -14010,7 +13983,7 @@ mod worker_frame_caps_tests {
 
         let mk_fixture = |world_at: usize, index: u32, text: &'static str, pin: DepFilePin| -> Fixture {
             let digest = ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes());
-            let outline = blaze_file_items::outline(text, ed, alloc);
+            let outline = blaze_zir::file_items::outline(text, ed, alloc);
             let surface = outline.surface();
             assert_ne!(surface, bogus_surface);
             Fixture {
@@ -14036,7 +14009,7 @@ mod worker_frame_caps_tests {
         // Pre-build a conflicting CAS record under `fixtures[2].key` with `bogus_surface != real_surface`.
         let conflict_record = {
             let f = fixtures[2];
-            let outline = blaze_file_items::outline(f.text, ed, alloc);
+            let outline = blaze_zir::file_items::outline(f.text, ed, alloc);
             let raw = outline.to_file_items(f.text, f.digest, alloc).expect("conflict to_file_items");
             let head = crate::front_load::pack_file_items_head(f.key, f.digest, bogus_surface, raw.len(), alloc);
             let mut rec = Vec::with_capacity_in(head.len() + raw.len(), alloc);
@@ -14854,16 +14827,11 @@ mod worker_frame_caps_tests {
     }
 
     #[test]
-    fn bzir01_body_ir_put_and_form4_facts_roundtrip() {
+    fn air_body_batch_put_and_facts_round_trip() {
         use crate::engine_body_facts::{Class as FactsClass, read as read_facts, write_with_body_ir};
-        use crate::engine_body_record::{open_body_ir, put_body_ir};
-        use crate::store::{CommandStore, Facts, Home};
-        use blaze_body::{BlockKind, BodyBuilder, ConstDecl, ConstKind, LocalDecl, LocalKind, Operand, Span, StmtKind, Value};
-        use blaze_typeck::{Mutbl, PNode, PTy, PTys, UintTy};
+        use crate::engine_body_record::{body_ir_key, open_body_ir, test_air_body};
+        use crate::store::{CommandStore, Facts, Home, Store};
         use bstd::io::{Io, Limits, SimWorld};
-
-        const TABLE: [PNode; 2] = [PNode::Bool, PNode::Uint(UintTy::U8)];
-        const NO_LISTS: [PTy; 0] = [];
 
         let io = Io::simulated(SimWorld::new(91, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
@@ -14874,47 +14842,18 @@ mod worker_frame_caps_tests {
         let lent = home.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 91 }, alloc).expect("store");
         let mut store = CommandStore::new(&cx, &lent, false, 0, None, io.need_clock().expect("clock"), &err, alloc).expect("command store");
 
-        let tys = PTys::flat(&TABLE, &NO_LISTS);
-        let mut b = BodyBuilder::new_with_types_in(tys, Global);
-        let u8_ = b.intern_ty(PNode::Uint(UintTy::U8)).expect("u8");
-        let ret = b.new_local(LocalDecl { ty: u8_, kind: LocalKind::Return, mutbl: Mutbl::Not });
-        let entry = b.new_block(BlockKind::Normal);
-        b.start(entry);
-        let c = b.new_const(ConstDecl { kind: ConstKind::Scalar { bits: 42 }, ty: u8_ });
-        let dest = b.local_place(ret);
-        b.assign(dest, Value::Use(Operand::Const(c)), Span::default());
-        b.terminate(StmtKind::Return, Span::default());
-        let body = b.finish().expect("body");
-
-        let unified_in = blaze_body::UnifiedInput {
-            owner: blaze_typeck::ItemKey(0x99),
-            flags: blaze_body::unified_flags::DROP_ELABORATED,
-            tys,
-            record_schemas: &[],
-            record_names: &[],
-            root_body: body.view(),
-            sub_bodies: &[],
-            refs: &[],
-            ref_strings: &[],
-            closures: &[],
-            coroutines: &[],
-            sub_consts: &[],
-            local_items: &[],
-            opaques: &[],
-            fmt_templates: &[],
-            fmt_data: &[],
-            item_sites: &[],
-            poly_usage: &[],
-            inline_for_tpl: &[],
-        };
-        let bzir = blaze_body::unified::encode(&unified_in, alloc).expect("encode BZIR01");
+        let bytes = test_air_body(42, alloc);
         let body_name = Name::new(Kind::BodyCheck, ContentId([0x42; 32]));
         let owner_key = Key(ContentId([0x43; 32]));
-
-        // Persist BZIR01 via put_body_ir and link into Form 4 BodyFacts.
-        let cas_key = put_body_ir(&cx, &mut store, body_name, owner_key, bzir.as_slice()).expect("put_body_ir");
-        let opened = open_body_ir(body_name, cas_key, bzir.as_slice()).expect("open_body_ir");
-        assert_eq!(opened.owner(), blaze_typeck::ItemKey(0x99));
+        let cas_key = body_ir_key(bytes.as_slice());
+        let drive_key = Key(cas_key.0);
+        let tag = blaze_keyed::kind::ReservedTag::Drive.tag();
+        let crc = blaze_cas::plain::record_crc(&cas_key.0, tag, bytes.as_slice());
+        store.put_local_batch_with_crc(&cx, &[(drive_key, tag, bytes.as_slice(), crc)]).expect("put AIR batch");
+        store.index_beside(&cx, owner_key, &[drive_key]).expect("index AIR beside body");
+        let held = store.get(&cx, drive_key).expect("read AIR key").expect("stored AIR");
+        let opened = open_body_ir(body_name, cas_key, held.bytes).expect("open AIR");
+        assert!(matches!(opened.consts().next().expect("constant").kind, blaze_air::tys::ConstKind::Scalar { bits: 42 }));
 
         let mut facts_with = Vec::new_in(alloc);
         write_with_body_ir(FactsClass::Clean, &[], None, Some(cas_key), None, &mut facts_with).expect("write Form 5");
@@ -14923,7 +14862,7 @@ mod worker_frame_caps_tests {
         assert_eq!(decoded_with.typed, None);
         assert_eq!(decoded_with.body_ir, Some(cas_key));
 
-        // Explicit unsupported-construct refusal records body_ir: None without failing check.
+        // Facts can also describe a checked body with no persisted AIR.
         let mut facts_none = Vec::new_in(alloc);
         write_with_body_ir(FactsClass::Clean, &[], None, None, None, &mut facts_none).expect("write Form 5 None");
         let decoded_none = read_facts(facts_none.as_slice()).expect("read Form 5 None");

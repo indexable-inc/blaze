@@ -69,17 +69,22 @@ pub(crate) fn normalize_ground(
                 child_dirty |= dirty[ci];
             }
             if let PNode::Alias { trait_, name, args } = node {
-                met = true;
                 last = Some((trait_, name));
                 let args = if changed { remap_list(ground, args, &reached, &mapped, &mut list)? } else { args };
                 if child_dirty {
+                    met = true;
                     mapped[idx] = ground.intern(PNode::Alias { trait_, name, args }).map_err(full)?;
+                    dirty[idx] = true;
                 } else {
                     list.clear();
                     list.extend_from_slice(ground.view().list(args).map_err(past)?);
-                    mapped[idx] = facts.normalize(trait_, name, &list, ground)?;
+                    let normalized = facts.normalize(trait_, name, &list, ground)?;
+                    mapped[idx] = normalized;
+                    if normalized != PTy(at) {
+                        met = true;
+                        dirty[idx] = true;
+                    }
                 }
-                dirty[idx] = true;
                 continue;
             }
             dirty[idx] = child_dirty;

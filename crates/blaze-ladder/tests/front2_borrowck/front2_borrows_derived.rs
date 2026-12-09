@@ -1,7 +1,7 @@
 //! Piece BR4: the borrow check's false findings in derived `eq`/`partial_cmp` (census 3 row 1
 //! and 4) and in `write!` (row 2), PRINTED through the path `blaze check` takes
 //! (front2/borrows_print.rs `print_borrows`: the type check's record, `gather_facts`,
-//! blaze-flow-lower `lower`, blaze-flow `check`), with controls that must stay found.
+//! blaze-borrow `lower`, blaze-flow `check`), with controls that must stay found.
 //!
 //! Rules (the Reference): "Generic parameters" (every occurrence of `T` in a signature is the
 //! one type argument of the call); "Lifetime elision" ("Each elided lifetime in the parameters

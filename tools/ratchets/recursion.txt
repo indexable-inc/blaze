@@ -7,8 +7,6 @@
 bgit	9
 blaze-air	3
 blaze-blake3	2
-blaze-body-drops	3
-blaze-body-lower	1
 blaze-bstd-convert	5
 blaze-build-script	3
 blaze-c	4
@@ -18,7 +16,6 @@ blaze-cad-field	1
 blaze-cas	1
 blaze-cert	58
 blaze-check	1
-blaze-cir	2
 blaze-cli	14
 blaze-cli-spec	1
 blaze-code-db	12
@@ -29,7 +26,6 @@ blaze-deflate	1
 blaze-effects	1
 blaze-emit	3
 blaze-env	3
-blaze-flow-lower	5
 blaze-fmt	37
 blaze-formal	4
 blaze-git	16

@@ -127,6 +127,242 @@ fn the_per_body_scratch_reset_changes_no_answer() {
     assert_eq!(again, ids, "a run after the plant answered differently");
 }
 
+const SCRATCH_BODIES: usize = 512;
+const SPILLOVER_BYTES: u64 = 16 << 20;
+const ONE_LIB: &str = "[package]\nname = \"scratch\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ntest = false\n";
+
+fn scratch_source(ordinary: usize, giant: bool, mixed: bool) -> std::string::String {
+    let mut source = std::string::String::new();
+    for i in 0..ordinary {
+        writeln!(source, "pub fn f{i}(x: u8) -> u8 {{ let _ = [x, x, x, x, x, x, x, x]; x }}")
+            .expect("write fixture");
+    }
+    if mixed {
+        source.push_str("macro_rules! two { () => { pub fn first() -> u8 { 1 } pub fn second() -> u8 { 2 } }; }\ntwo!();\n");
+    }
+    if giant {
+        if mixed {
+            large_scratch_body(&mut source, "spike");
+        }
+        large_scratch_body(&mut source, "final_large");
+    }
+    source
+}
+
+fn large_scratch_body(source: &mut std::string::String, name: &str) {
+    // A flat array forces the checker to process each expression without deep parser recursion.
+    writeln!(source, "pub fn {name}(x: u8) -> u8 {{ let _ = [").expect("write fixture");
+    for _ in 0..96 * 1024 {
+        source.push_str("x,\n");
+    }
+    source.push_str("]; x }\n");
+}
+
+struct ScratchProfile {
+    peak: u64,
+    committed: u64,
+    trims: u64,
+    items: u64,
+    tasks: u64,
+}
+
+fn scratch_check(source: &str, keep: bool) -> ScratchProfile {
+    use crate::engine_bodies::PLANT_KEEP_SCRATCH;
+    let io = Io::simulated(SimWorld::new(73, Limits::USUAL));
+    write(&io, "Cargo.toml", ONE_LIB);
+    write(&io, "src/lib.rs", source);
+    let previous = PLANT_KEEP_SCRATCH.replace(keep);
+    let (ids, checked) = engine_from(&io, 1, true);
+    PLANT_KEEP_SCRATCH.set(previous);
+    assert!(
+        ids.is_empty() && checked.bodies.0.is_empty(),
+        "every fixture body must check: {ids:?}, {:?}",
+        checked.bodies.0
+    );
+    let text = profile(&io);
+    let frames = text
+        .lines()
+        .find(|line| line.starts_with("bodies: frames committed:"))
+        .expect("body scratch frame counters");
+    let item_counts = text
+        .lines()
+        .find(|line| line.starts_with("bodies: ") && line.contains(" item bodies checked in "))
+        .expect("body item and task counts");
+    let number = |line: &str, after: &str| -> u64 {
+        let (_, digits) =
+            line.split_once(after).unwrap_or_else(|| panic!("no {after:?} in {line:?}"));
+        digits.split_whitespace().next().expect("a counter").parse().expect("a byte or item count")
+    };
+    ScratchProfile {
+        peak: held_line(&text).scratch,
+        committed: number(frames, "a run's scratch at most "),
+        trims: number(frames, "trimmed "),
+        items: number(item_counts, "bodies: "),
+        tasks: number(item_counts, " item bodies checked in "),
+    }
+}
+
+#[test]
+fn worker_scratch_peak_is_bounded_by_one_body_and_the_keep_plant_breaks_the_bound() {
+    let one = scratch_check(&scratch_source(1, false, false), false);
+    assert_eq!(one.items, 1);
+    assert!(one.peak > 0, "the baseline must use body scratch");
+    let source = scratch_source(SCRATCH_BODIES, false, true);
+    let many = scratch_check(&source, false);
+    assert_eq!(many.items, SCRATCH_BODIES as u64 + 2);
+    assert_eq!(many.items - many.tasks, 1, "two expanded functions share one task");
+    let within_bound = |peak| peak <= 2 * one.peak;
+    assert!(
+        within_bound(many.peak),
+        "worker peak {} exceeds twice the single-body peak {}",
+        many.peak,
+        one.peak
+    );
+
+    let kept = scratch_check(&source, true);
+    assert_eq!(kept.items, many.items, "the control must finish the same workload");
+    assert!(
+        !within_bound(kept.peak),
+        "disabling the reset must break the same peak bound: kept {}, single {}",
+        kept.peak,
+        one.peak
+    );
+}
+
+#[test]
+fn oversized_body_scratch_is_trimmed_even_for_the_only_and_final_body() {
+    let final_body = scratch_check(&scratch_source(0, true, false), false);
+    assert_eq!(final_body.items, 1);
+    assert!(
+        final_body.peak > SPILLOVER_BYTES,
+        "the single body must use more than 16 MiB of scratch: {}",
+        final_body.peak
+    );
+    assert!(final_body.trims > 0, "the final body must trim even though there is no next body");
+
+    let mixed = scratch_check(&scratch_source(SCRATCH_BODIES, true, true), false);
+    assert_eq!(mixed.items, SCRATCH_BODIES as u64 + 4);
+    assert_eq!(mixed.items - mixed.tasks, 1, "two expanded functions share one task");
+    assert!(
+        mixed.peak > SPILLOVER_BYTES && mixed.peak <= 2 * final_body.peak,
+        "mixed worker peak {}, single giant body {}",
+        mixed.peak,
+        final_body.peak
+    );
+    assert!(
+        mixed.trims >= 2 * final_body.trims,
+        "both oversized bodies must trim: {} mixed, {} single",
+        mixed.trims,
+        final_body.trims
+    );
+    assert!(mixed.committed > SPILLOVER_BYTES, "the fixture must commit oversized scratch");
+
+    // The engine counts a trim when the guard drops. Inspect the same guard's frame
+    // immediately afterward, before another allocation or frame teardown can free it.
+    let mut frame = bstd::mem::Frame::with_reserve(64 << 20, bstd::mem::Tag::Diagnostics)
+        .expect("scratch frame");
+    let keep = 8 << 20;
+    {
+        let body = frame.reset_guard(keep);
+        let layout = core::alloc::Layout::array::<u8>(17 << 20).expect("oversized slab layout");
+        let _ = body.alloc_layout(layout);
+        assert!(body.committed() as u64 > SPILLOVER_BYTES);
+    }
+    assert_eq!(frame.used(), 0);
+    assert!(
+        frame.committed() <= keep,
+        "the spillover slab still belongs to the worker after reset"
+    );
+}
+
+fn lpt_body_workspace() -> Io {
+    const SMALL_CRATES: usize = 8;
+    const SMALL_FUNCTIONS: usize = 32;
+    let io = Io::simulated(SimWorld::new(79, Limits::USUAL));
+    let mut members = std::string::String::from("\"heavy\"");
+    for i in 0..SMALL_CRATES {
+        write!(members, ", \"small{i}\"").expect("write member");
+        write(
+            &io,
+            &format!("small{i}/Cargo.toml"),
+            &ONE_LIB.replace("scratch", &format!("small{i}")),
+        );
+        let mut source = std::string::String::new();
+        for j in 0..SMALL_FUNCTIONS {
+            writeln!(source, "pub fn f{j}(x: u8) -> u8 {{ x }}").expect("write fixture");
+        }
+        write(&io, &format!("small{i}/src/lib.rs"), &source);
+    }
+    write(&io, "Cargo.toml", &format!("[workspace]\nmembers = [{members}]\nresolver = \"2\"\n"));
+    write(&io, "heavy/Cargo.toml", &ONE_LIB.replace("scratch", "heavy"));
+    // The body's written span exceeds SLICE_BYTES (4 KiB), but each small crate's
+    // total predicted work (32 bodies at the 256-byte floor) exceeds this crate's.
+    let heavy = format!("pub fn target(x: u8) -> u8 {{ let _ = [\n{}]; x }}\n", "x,\n".repeat(1600));
+    assert!((4096..8192).contains(&heavy.len()));
+    write(&io, "heavy/src/lib.rs", &heavy);
+    io
+}
+
+#[test]
+fn the_largest_body_is_claimed_first_and_results_keep_their_slots() {
+    use super::engine_status_tests::{checked, counts};
+    use crate::engine_bodies::{BodyFault, PLANT_CHECK_ONLY_GUARD};
+    use crate::engine_status::{Asking, Plant};
+    use blaze_engine::Stage;
+    use bstd::procs::By;
+
+    let ask = Asking {
+        plant: Plant::StopAfter { stage: Stage::Bodies, done: 1, by: By::Terminate },
+        ..Asking::NONE
+    };
+    let stop = lpt_body_workspace();
+    match checked(&stop, ask) {
+        Err(CliError::EngineCheck(engine_check::EngineCheckError::Stopped {
+            by: By::Terminate,
+            stage: Some(Stage::Bodies),
+            ..
+        })) => {}
+        Err(error) => panic!("the first body must stop the command: {error}"),
+        Ok(_) => panic!("the command answered after the first body"),
+    }
+    let (done, started, known) = counts(&profile(&stop), Stage::Bodies);
+    assert_eq!((done, started), (1, 1));
+    assert!(known > 1, "several body tasks must be eligible at the first claim");
+
+    // Only the target can panic in widening, before its completion reaches the stop hook.
+    // If any smaller body claims the first slot, its completion stops the command instead.
+    let planted = lpt_body_workspace();
+    let previous = PLANT_CHECK_ONLY_GUARD.replace(true);
+    let answer = with_fault(BodyFault::WidenPanic, || checked(&planted, ask));
+    PLANT_CHECK_ONLY_GUARD.set(previous);
+    match answer {
+        Err(CliError::Pool(_)) => {}
+        Err(error) => panic!("the target must reach widening before a small body completes: {error}"),
+        Ok(_) => panic!("the command answered before the planted widening panic"),
+    }
+    let (done, started, _) = counts(&profile(&planted), Stage::Bodies);
+    assert_eq!((done, started), (0, 1), "only the first claimed body reached its check");
+
+    let serial = lpt_body_workspace();
+    let parallel = lpt_body_workspace();
+    let (serial_ids, serial_check) = engine_from(&serial, 1, true);
+    let (parallel_ids, parallel_check) = engine_from(&parallel, 4, true);
+    assert!(serial_ids.is_empty() && serial_check.bodies.0.is_empty());
+    assert_eq!(serial_check.bodies.1, 8 * 32 + 1, "every scheduled function must check");
+    assert_eq!(parallel_ids, serial_ids);
+    assert_eq!(parallel_check.bodies, serial_check.bodies);
+    assert_eq!(
+        parallel_check.records.digest(),
+        serial_check.records.digest(),
+        "publication order is stable across worker counts"
+    );
+    assert_eq!(
+        body_rows(&parallel),
+        body_rows(&serial),
+        "every result is reassembled in its original slot"
+    );
+}
+
 // The stopped body's result would be an E0308: a call returning u8 cannot supply u16.
 // Its sibling `read` has a finding of its own: an unsafe operation in an edition 2024
 // unsafe fn needs an unsafe block. Both findings must survive recovery with their own ids.
@@ -147,7 +383,7 @@ fn fault_world() -> Io {
 }
 
 fn target_name(path: &[u8], source: &str) -> blaze_drive::Name {
-    let outline = blaze_file_items::outline(source, blaze_surface::Edition::E2024, blaze_own::testing::heap().alloc());
+    let outline = blaze_zir::file_items::outline(source, blaze_surface::Edition::E2024, blaze_own::testing::heap().alloc());
     let target = outline.items().iter().find(|item| item.name.is_some_and(|range| item.text(source, range) == "target")).expect("the target fn");
     work::body_name(blaze_drive::Name::file(path), &outline, target, source)
 }
@@ -298,8 +534,8 @@ fn a_widening_panic_fails_one_body_and_reenters_it() {
 
 #[test]
 fn a_check_only_guard_loses_the_command_at_widening() {
-    use crate::engine_bodies::{BodyFault, PLANT_CHECK_ONLY_GUARD};
     use super::engine_status_tests::{checked, counts, on_stderr};
+    use crate::engine_bodies::{BodyFault, PLANT_CHECK_ONLY_GUARD};
     let io = fault_world();
     PLANT_CHECK_ONLY_GUARD.set(true);
     let result = with_fault(BodyFault::WidenPanic, || checked(&io, crate::engine_status::Asking::NONE));

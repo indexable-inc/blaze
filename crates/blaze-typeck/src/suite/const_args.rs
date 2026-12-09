@@ -1,5 +1,5 @@
 //! Const generic arguments that are no literal, in a body, as the front end hands them over
-//! (blaze-lower `to_typeck`: `Types::name_arg`, `Types::const_term`, `Types::repeat_term`):
+//! (`crate::zir::to_typeck`: `Types::name_arg`, `Types::const_term`, `Types::repeat_term`):
 //!
 //! ```text
 //! struct W<const N: usize>;
@@ -26,7 +26,7 @@
 //!
 //! A const argument the front end cannot value yet (an expression over a generic parameter,
 //! an anonymous constant whose type it does not know) arrives as a hole (`PNode::Infer`) and
-//! is listed by the front end as a gap (blaze-lower `TypeckBody::const_gaps`): the checker
+//! is listed by the front end as a gap (`crate::zir::TypeckBody::const_gaps`): the checker
 //! makes it a const variable and reports NO diagnostic for it.
 //!
 //! No test here runs a compiler for its answer: each expectation is the rule above.

@@ -1,5 +1,8 @@
-use super::{Divergence, compare, evaluate, execute, lower_fixture, rejected};
-use blaze_air::{Error, Op, Outcome};
+use super::{
+    Divergence, Observation, compare, evaluate, execute, lower_fixture, reject_air, rejected,
+};
+use blaze_air::{Error, Op};
+use blaze_own::{DropWith, Heap};
 use blaze_sim::{Broken, Config, Planted, Tape};
 
 blaze_sim::plants! {
@@ -20,19 +23,34 @@ fn fixture(x: i64, replacement: i64, i: usize) -> i64 {
 }";
     let mut stage_b = lower_fixture(source)?;
     if plant.has(ArrayPlant::StoreOriginalValue) {
-        let value = stage_b.ops.iter().enumerate().find_map(|(i, op)| {
-            (*op == Op::Param && stage_b.extra[stage_b.data[i] as usize] == 0).then_some(i as u32)
-        }).expect("fixture has a first parameter");
-        let store = stage_b.ops.iter().position(|op| *op == Op::SetIndex)
+        let value = stage_b
+            .ops
+            .iter()
+            .enumerate()
+            .find_map(|(i, op)| {
+                (*op == Op::Param && stage_b.extra[stage_b.data[i] as usize] == 0)
+                    .then_some(i as u32)
+            })
+            .expect("fixture has a first parameter");
+        let store = stage_b
+            .ops
+            .iter()
+            .position(|op| *op == Op::SetIndex)
             .expect("fixture stores an array element");
-        stage_b.extra[stage_b.data[store] as usize + 2] = value;
+        let operand = stage_b.data[store] as usize + 2;
+        stage_b.extra[operand] = value;
     }
     let replacement = x + 1000;
     let mut reference = [x, x + 1, x + 2];
     reference[index] = replacement;
     let actual = execute(source, &stage_b, &[x, replacement, index as i64])?
-        .map_err(|why| rejected("execute array", source, why))?;
-    compare(source, Outcome { value: reference[index], drops: Vec::new() }, actual, blaze_sim::NoPlant)
+        .map_err(|why| reject_air("execute array", source, why))?;
+    compare(
+        source,
+        Observation { value: reference[index], drops: Vec::new() },
+        actual,
+        blaze_sim::NoPlant,
+    )
 }
 
 #[test]
@@ -66,18 +84,23 @@ fn fixture(x: i64, i: usize) -> i64 {
         for bound in [air.extra[operands + 1], air.extra[operands + 2]] {
             let bound = bound as usize;
             assert_eq!(air.ops[bound], Op::Const);
-            air.extra[air.data[bound] as usize] -= 1;
+            let operand = air.data[bound] as usize;
+            air.extra[operand] -= 1;
         }
     }
     let x = tape.int_in(-100_i64..=100, "first element");
     let i = tape.index(5, "index including out-of-bounds");
     let reference = [x, x + 1, x + 2, x + 3][1..3].get(i).copied();
     match (reference, execute(source, &air, &[x, i as i64])?) {
-        (None, Err(Error::Bounds { .. })) => Ok(()),
-        (Some(value), Ok(actual)) => compare(
-            source, Outcome { value, drops: Vec::new() }, actual, blaze_sim::NoPlant,
-        ),
-        (_, result) => Err(rejected("slice bounds parity", source, format_args!("{result:?}"))),
+        (None, Err(error @ Error::Bounds { .. })) => {
+            error.drop_with(Heap::process().alloc());
+            Ok(())
+        }
+        (Some(value), Ok(actual)) => {
+            compare(source, Observation { value, drops: Vec::new() }, actual, blaze_sim::NoPlant)
+        }
+        (_, Err(why)) => Err(reject_air("slice bounds parity", source, why)),
+        (_, Ok(actual)) => Err(rejected("slice bounds parity", source, format_args!("{actual:?}"))),
     }
 }
 
@@ -105,7 +128,15 @@ fn fixture(x: i64, replacement: i64) -> i64 {
         let args = [local, replacement];
         let pointer = &raw mut local;
         // SAFETY: the unaliased local outlives both accesses.
-        let value = unsafe { *pointer = replacement; *pointer };
-        compare(source, Outcome { value, drops: Vec::new() }, evaluate(source, &args)?, blaze_sim::NoPlant)
+        let value = unsafe {
+            *pointer = replacement;
+            *pointer
+        };
+        compare(
+            source,
+            Observation { value, drops: Vec::new() },
+            evaluate(source, &args)?,
+            blaze_sim::NoPlant,
+        )
     });
 }

@@ -14,7 +14,7 @@ use std::format;
 use std::vec::Vec;
 
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::{View, form as lf, head};
+use blaze_zir::body::{ZirBodyView, form as lf, head};
 use blaze_scope::names::PathError;
 use blaze_own::{Alloc, Vec as OwnVec};
 use blaze_surface::Range;
@@ -173,7 +173,7 @@ fn reaches_alias(tys: &PortableTys<'_>, mut t: PTy, alias: PTy) -> Result<bool, 
     Err(Why::Unsupported("a projection nested past 256 in an associated type's own clause", Range::new(0, 0)))
 }
 
-fn place(v: &View<'_>, r: Result<blaze_lower::BodyRange, lf::BadRow>) -> Result<Range, Why> {
+fn place(v: &ZirBodyView<'_>, r: Result<blaze_zir::body::BodyRange, lf::BadRow>) -> Result<Range, Why> {
     Ok(v.site(r?)?)
 }
 
@@ -183,7 +183,7 @@ fn place(v: &View<'_>, r: Result<blaze_lower::BodyRange, lf::BadRow>) -> Result<
 /// ([`Src`]'s [`Binders`]) and its variables are `Late { binder: 0, .. }` in the clause's
 /// region column (heads_regions.rs, D148). A type or const in it (`for<T>`, the unstable
 /// non-lifetime binders) is refused by name.
-pub(super) fn lifetimes_only(v: &View<'_>, binder: lf::List, r: Range) -> Result<(), Why> {
+pub(super) fn lifetimes_only(v: &ZirBodyView<'_>, binder: lf::List, r: Range) -> Result<(), Why> {
     for &n in v.rows(binder)? {
         if !matches!(lf::GenericParam::decode(n)?, lf::GenericParam::Lifetime { .. }) {
             return Err(Why::Unsupported("a type or const in a `for<..>` binder (non-lifetime binders)", r));
@@ -194,7 +194,7 @@ pub(super) fn lifetimes_only(v: &View<'_>, binder: lf::List, r: Range) -> Result
 
 /// Whether the generic arguments `args` (rows of [`lf::GenericArg`]) are lifetimes only (or
 /// none).
-pub(super) fn lifetime_args(v: &View<'_>, args: lf::List) -> Result<bool, Why> {
+pub(super) fn lifetime_args(v: &ZirBodyView<'_>, args: lf::List) -> Result<bool, Why> {
     for &n in v.rows(args)? {
         if !matches!(lf::GenericArg::decode(n)?, lf::GenericArg::Lifetime(_)) {
             return Ok(false);
@@ -220,7 +220,7 @@ pub(super) fn seg_args_in(alloc: Alloc<'_>) -> SegArgs<'_> {
 /// gives each type argument and each `Name = T`, and a lifetime is erased. `make` makes each
 /// written type, in the order [`super::dyn_ty::dyn_arg_types`] lists them (the inputs, then the
 /// output; else in writing order).
-pub(super) fn segment_args<'t>(tys: &mut PortableTys<'t>, v: &View<'_>, seg: &lf::Segment, r: Range, make: &mut dyn FnMut(&mut PortableTys<'t>, lf::TypeId) -> Result<PTy, Why>) -> Result<SegArgs<'t>, Why> {
+pub(super) fn segment_args<'t>(tys: &mut PortableTys<'t>, v: &ZirBodyView<'_>, seg: &lf::Segment, r: Range, make: &mut dyn FnMut(&mut PortableTys<'t>, lf::TypeId) -> Result<PTy, Why>) -> Result<SegArgs<'t>, Why> {
     let (mut given, mut binds, nested) = seg_args_in(tys.alloc());
     if seg.return_notation {
         return Err(Why::Unsupported("return type notation (`Tr(..)`)", r));
@@ -274,14 +274,14 @@ impl<A: core::alloc::Allocator> ParamBoundOut for OwnVec<ParamBound, A> {
     }
 }
 
-// `'n` is the lowered text's (`View<'n>`); `'s` the names source's.
+// `'n` is the lowered text's (`ZirBodyView<'n>`); `'s` the names source's.
 impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> {
     /// The bound `b` on `self_ty` (written as `on`, under the where predicate's `binders`) as
     /// clauses into `out`: the trait's, a projection for each `Name = Type` argument, and
     /// `self_ty: 'a` for a lifetime bound; what it says of sizedness (`sized` is the `sized`
     /// lang trait).
     #[expect(clippy::too_many_arguments, reason = "the bound, where it is written, and the out list")]
-    pub fn bound(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'n>, b: lf::Bound, (self_ty, on, binders): (PTy, On, Binders), sized: Option<LibKey>, out: &mut Preds) -> Result<Sizing, Why> {
+    pub fn bound(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'n>, b: lf::Bound, (self_ty, on, binders): (PTy, On, Binders), sized: Option<LibKey>, out: &mut Preds) -> Result<Sizing, Why> {
         // The bound, then each associated type bound written in it, in writing order (a work
         // list: `Tr<A: B<C: D>>` nests). The Reference, "Trait and lifetime bounds" (associated
         // item constraints, RFC 2289): `T: Tr<Assoc: Bounds>` is `T: Tr` and
@@ -312,7 +312,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         &self,
         tys: &mut PortableTys<'_>,
         env: &Env<'_>,
-        v: &View<'n>,
+        v: &ZirBodyView<'n>,
         b: lf::Bound,
         (self_ty, on, outer): (PTy, On, Binders),
         sized: Option<LibKey>,
@@ -518,12 +518,12 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
     /// holds the container's: what `T::X` is looked up through. Each is lowered with the ones
     /// before it in scope. Only the trait and its arguments are read here; the bound's other
     /// parts (`Name = Type`, `?Sized`, `!Trait`) are [`Builder::predicates`]'s to take or refuse.
-    pub fn param_bounds(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'n>, base: u32, out: &mut Vec<ParamBound, Alloc<'_>>) -> Result<(), Why> {
+    pub fn param_bounds(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'n>, base: u32, out: &mut Vec<ParamBound, Alloc<'_>>) -> Result<(), Why> {
         self.param_bounds_out(tys, env, v, base, out, None)
     }
 
     /// [`Builder::param_bounds`] into an arena-backed [`OwnVec`].
-    pub fn param_bounds_in(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'n>, base: u32, out: &mut OwnVec<ParamBound, Mem>) -> Result<(), Why> {
+    pub fn param_bounds_in(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'n>, base: u32, out: &mut OwnVec<ParamBound, Mem>) -> Result<(), Why> {
         self.param_bounds_out(tys, env, v, base, out, None)
     }
 
@@ -533,7 +533,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         &self,
         tys: &mut PortableTys<'_>,
         env: &Env<'_>,
-        v: &View<'n>,
+        v: &ZirBodyView<'n>,
         base: u32,
         out: &mut Vec<ParamBound, Alloc<'_>>,
         misses: Option<&mut OwnVec<(PathError, Range), Mem>>,
@@ -545,7 +545,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         &self,
         tys: &mut PortableTys<'_>,
         env: &Env<'_>,
-        v: &View<'n>,
+        v: &ZirBodyView<'n>,
         base: u32,
         out: &mut O,
         mut misses: Option<&mut OwnVec<(PathError, Range), Mem>>,
@@ -587,7 +587,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
     }
 
     #[expect(clippy::too_many_arguments, reason = "one bound, where it is written, and the out lists")]
-    fn param_bound<O: ParamBoundOut>(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'n>, b: lf::Bound, param: u32, out: &mut O, misses: Option<&mut OwnVec<(PathError, Range), Mem>>) -> Result<(), Why> {
+    fn param_bound<O: ParamBoundOut>(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'n>, b: lf::Bound, param: u32, out: &mut O, misses: Option<&mut OwnVec<(PathError, Range), Mem>>) -> Result<(), Why> {
         let lf::Bound::Trait { ty, mods, .. } = b else { return Ok(()) };
         // `?Sized` and `!Trait` declare no associated type of the parameter.
         if mods.maybe || mods.negative {
@@ -642,7 +642,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
     /// written on it with that type as `Self`, and its implied `Sized` unless `?Sized` is
     /// written, as for a declared type parameter. One home for both positions: an opaque's
     /// list is its own predicates (what the checker reads as `Predicates(k)`).
-    pub fn impl_bounds(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'n>, list: &[(lf::TypeId, PTy)], sized: Option<LibKey>, out: &mut Preds) -> Result<(), Why> {
+    pub fn impl_bounds(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'n>, list: &[(lf::TypeId, PTy)], sized: Option<LibKey>, out: &mut Preds) -> Result<(), Why> {
         for &(t, me) in list {
             let lf::TypeRef::Impl(bounds) = v.ty(t)? else {
                 return Err(Why::Program("an `impl Trait` entry names no `impl Trait` type".into(), place(v, v.type_range(t))?));
@@ -676,7 +676,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
     /// scope (heads.rs `Store::trait_members`). Its OWN clauses (a bound on such a parameter,
     /// `type Out<T: Clone>;`, its where clauses, each own parameter's implied `Sized`) follow
     /// the item bounds in the same list ([`Self::assoc_own_clauses`], decision D89 (b)).
-    pub fn assoc_ty_bounds(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'n>, me: PTy, sized: Option<LibKey>, out: &mut Preds) -> Result<(), Why> {
+    pub fn assoc_ty_bounds(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'n>, me: PTy, sized: Option<LibKey>, out: &mut Preds) -> Result<(), Why> {
         // `type X: ?Sized;` keeps `<Self as Tr>::X: MetaSized` ([`Self::implied_size`]).
         let (mut stated, mut relaxed) = (false, false);
         for &b in v.rows(v.list(head::BOUNDS))? {
@@ -711,7 +711,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
     /// whose self chain reaches it; an own clause's never is. So an own clause on the alias
     /// itself (`where Self::Out<T>: Bound`) is refused by name, never filed as an item bound.
     /// A `where const` condition on an associated type is refused by name (no caller keys it).
-    pub fn assoc_own_clauses(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'n>, me: PTy, sized: Option<LibKey>, out: &mut Preds) -> Result<(), Why> {
+    pub fn assoc_own_clauses(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'n>, me: PTy, sized: Option<LibKey>, out: &mut Preds) -> Result<(), Why> {
         let mut own = 0u32;
         for &n in v.rows(v.list(head::GENERICS))? {
             if !matches!(lf::GenericParam::decode(n)?, lf::GenericParam::Lifetime { .. }) {
@@ -761,7 +761,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
     }
 
     #[expect(clippy::too_many_arguments, reason = "the item's text, where it is written, and the out lists")]
-    pub fn predicates(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'n>, base: u32, self_bounds: Option<PTy>, sized: Option<LibKey>, out: &mut Preds) -> Result<(), Why> {
+    pub fn predicates(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'n>, base: u32, self_bounds: Option<PTy>, sized: Option<LibKey>, out: &mut Preds) -> Result<(), Why> {
         self.predicates_implying(tys, env, v, base, self_bounds, sized, out, &mut |_| {})
     }
 
@@ -781,7 +781,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         &self,
         tys: &mut PortableTys<'_>,
         env: &Env<'_>,
-        v: &View<'n>,
+        v: &ZirBodyView<'n>,
         base: u32,
         self_bounds: Option<PTy>,
         sized: Option<LibKey>,
@@ -918,7 +918,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
     /// A lifetime the regions' reader does not name (`'_: 'a`, E0637) is a regions refusal by
     /// name, the clause left out (as `T: '_` in `one_bound`), never the head's error; an
     /// undeclared one stays the program's (E0261).
-    fn region_outlives(&self, v: &View<'n>, long: lf::NameIdx, bounds: lf::List, out: &mut Preds) -> Result<(), Why> {
+    fn region_outlives(&self, v: &ZirBodyView<'n>, long: lf::NameIdx, bounds: lf::List, out: &mut Preds) -> Result<(), Why> {
         let l = heads_regions::lifetime(v, &out.scope, Binders::NONE, long);
         for &b in v.rows(bounds)? {
             let lf::Bound::Lifetime(short) = lf::Bound::decode(b)? else {
@@ -942,7 +942,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         &self,
         tys: &mut PortableTys<'_>,
         env: &Env<'_>,
-        v: &View<'n>,
+        v: &ZirBodyView<'n>,
         param: lf::NameIdx,
         container: lf::TypeId,
         subject: lf::TypeId,

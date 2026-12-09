@@ -43,7 +43,10 @@ impl WalkError<RunError> {
             // The store refused a read or a write, a stored entry does not read, one symbol is
             // tabled under two fns (an entry's declaration), or the walk's own bound on its
             // instances (rule 18).
-            WalkError::Store(_) | WalkError::Entry { .. } | WalkError::TwoTabled { .. } | WalkError::Cap { .. } => Scope::Suite,
+            WalkError::Store(_)
+            | WalkError::Entry { .. }
+            | WalkError::TwoTabled { .. }
+            | WalkError::Cap { .. } => Scope::Suite,
             // The relay's own protocol (D194: a row stepped while it is being made, a made entry
             // handed back to a row not begun for it): a fault of blaze's driver, which no test's
             // code can cause; as one test's NOT RUN it would hide the driver's bug.
@@ -125,9 +128,13 @@ impl CodeRecordError {
     /// is the instance's.
     pub fn scope(&self) -> Scope {
         match self {
-            CodeRecordError::Store(_) | CodeRecordError::Seal(_) | CodeRecordError::Entry(_) => Scope::Suite,
+            CodeRecordError::Store(_) | CodeRecordError::Seal(_) | CodeRecordError::Entry(_) => {
+                Scope::Suite
+            }
             // Each was `matches!`'s `false`.
             CodeRecordError::Emit(_)
+            | CodeRecordError::AirSink(_)
+            | CodeRecordError::AirBuild(_)
             | CodeRecordError::Symbol(_)
             | CodeRecordError::NoTabledFn { .. }
             | CodeRecordError::NoReads { .. }
@@ -269,19 +276,51 @@ mod tests {
         let item = ItemKey(3);
         let one = || Front2Refusal::NoBody { function: "lib::callee".into() };
         let suite = || Front2Refusal::NoHostedStart;
-        let row = |refusal| Front2Refusal::Lazy(LazyRefusal::Row { function: "lib::callee".into(), refusal: Box::new(refusal) });
+        let row = |refusal| {
+            Front2Refusal::Lazy(LazyRefusal::Row {
+                function: "lib::callee".into(),
+                refusal: Box::new(refusal),
+            })
+        };
         let carried = |why| RunError::NotBuilt { refusal: Box::new(why), not_built: 1, reached: 2 };
-        assert_eq!(RunError::TlsCap { thread_local: item, cap: 4 }.scope(), Scope::One, "a thread local past its cap is the instance's");
+        assert_eq!(
+            RunError::TlsCap { thread_local: item, cap: 4 }.scope(),
+            Scope::One,
+            "a thread local past its cap is the instance's"
+        );
         assert_eq!(one().scope(), Scope::One);
         assert_eq!(row(one()).scope(), Scope::One, "twin: through a row's refusal");
-        assert_eq!(carried(RunError::Front2(row(one()))).scope(), Scope::One, "twin: carried by `NotBuilt`");
+        assert_eq!(
+            carried(RunError::Front2(row(one()))).scope(),
+            Scope::One,
+            "twin: carried by `NotBuilt`"
+        );
         assert_eq!(suite().scope(), Scope::Suite, "control: the hosted start is the suite's");
         assert_eq!(row(suite()).scope(), Scope::Suite, "control: through a row's refusal");
-        assert_eq!(carried(RunError::Front2(row(suite()))).scope(), Scope::Suite, "control: carried by `NotBuilt`");
-        let record = |error| RunError::CodeRecord { function: crate::run::Named { path: "lib::callee".into(), at: crate::front_words::At { file: 0, place: 80 } }, error };
-        assert_eq!(record(CodeRecordError::NoTabledFn { tabled: item }).scope(), Scope::One, "a record with no tabled fn is the instance's");
-        let store = CodeRecordError::Store(StoreError::TwoValues { key: CodeKey(ContentId([7; 32])) });
-        assert_eq!(carried(record(store)).scope(), Scope::Suite, "control: a carried store fault stops the suite");
+        assert_eq!(
+            carried(RunError::Front2(row(suite()))).scope(),
+            Scope::Suite,
+            "control: carried by `NotBuilt`"
+        );
+        let record = |error| RunError::CodeRecord {
+            function: crate::run::Named {
+                path: "lib::callee".into(),
+                at: crate::front_words::At { file: 0, place: 80 },
+            },
+            error,
+        };
+        assert_eq!(
+            record(CodeRecordError::NoTabledFn { tabled: item }).scope(),
+            Scope::One,
+            "a record with no tabled fn is the instance's"
+        );
+        let store =
+            CodeRecordError::Store(StoreError::TwoValues { key: CodeKey(ContentId([7; 32])) });
+        assert_eq!(
+            carried(record(store)).scope(),
+            Scope::Suite,
+            "control: a carried store fault stops the suite"
+        );
     }
 
     /// The ban of the sorting's old homes (rule 30): no crate's `src/` defines the four
@@ -295,7 +334,10 @@ mod tests {
         let banned: Vec<String> = ["stops", "record_stops", "front_stops"]
             .iter()
             .map(|head| std::format!("fn {head}_{}(", "suite"))
-            .chain([std::format!("fn refused_{}(", "instance"), std::format!("fn refused_{}(", "at")])
+            .chain([
+                std::format!("fn refused_{}(", "instance"),
+                std::format!("fn refused_{}(", "at"),
+            ])
             .collect();
         let hits = |file: &str, text: &str, out: &mut Vec<(String, usize)>| {
             for (n, line) in text.lines().enumerate() {
@@ -327,10 +369,21 @@ mod tests {
             }
         }
         assert!(files > 1000, "the scan saw the workspace's sources: {files} files");
-        assert!(found.is_empty(), "a refusal's scope is asked of its type (blaze-ladder scope.rs), never sorted again: {found:?}");
+        assert!(
+            found.is_empty(),
+            "a refusal's scope is asked of its type (blaze-ladder scope.rs), never sorted again: {found:?}"
+        );
         let mut planted = Vec::new();
-        hits("planted.rs", &std::format!("fn f() {{}}\n{}why: &E) -> bool {{ true }}\n", banned[2]), &mut planted);
-        assert_eq!(planted, [("planted.rs".to_string(), 2)], "control: the scan finds a planted definition");
+        hits(
+            "planted.rs",
+            &std::format!("fn f() {{}}\n{}why: &E) -> bool {{ true }}\n", banned[2]),
+            &mut planted,
+        );
+        assert_eq!(
+            planted,
+            [("planted.rs".to_string(), 2)],
+            "control: the scan finds a planted definition"
+        );
         std::println!("no_second_home_of_the_scope: {files} files scanned, 0 definitions");
     }
 }

@@ -263,6 +263,7 @@ astlog = { path = "../tools/astlog/cli" }
 astlog-core = { path = "../tools/astlog/core" }
 astlog-engine = { path = "../tools/astlog/engine" }
 bgit = { path = "../crates/bgit" }
+blaze-air = { path = "../crates/blaze-air" }
 blaze-alloc-count = { path = "../crates/blaze-alloc-count" }
 blaze-base64 = { path = "../crates/blaze-base64" }
 blaze-blake3 = { path = "../crates/blaze-blake3" }
@@ -278,7 +279,6 @@ blaze-cad-poly = { path = "../crates/blaze-cad-poly" }
 blaze-cad-print = { path = "../crates/blaze-cad-print" }
 blaze-cbor = { path = "../crates/blaze-cbor" }
 blaze-check = { path = "../crates/blaze-check" }
-blaze-cir = { path = "../crates/blaze-cir" }
 blaze-cli-spec = { path = "../crates/blaze-cli-spec" }
 blaze-core = { path = "../crates/blaze-core" }
 blaze-ctx = { path = "../crates/blaze-ctx" }
@@ -297,7 +297,6 @@ blaze-gpu-emit = { path = "../crates/blaze-gpu-emit", default-features = false }
 blaze-h2 = { path = "../crates/blaze-h2" }
 blaze-hash = { path = "../crates/blaze-hash", features = ["shared"] }
 blaze-hex = { path = "../crates/blaze-hex" }
-blaze-hlir = { path = "../crates/blaze-hlir", default-features = false }
 blaze-html = { path = "../crates/blaze-html" }
 blaze-hw-probe = { path = "../crates/blaze-hw-probe" }
 blaze-ids = { path = "../crates/blaze-ids" }

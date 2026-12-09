@@ -234,6 +234,19 @@ impl VerifiedSchedule {
             .with_swizzle(self.schedule.swizzle)
     }
 
+    /// Certifies this schedule and its independent tile axes against `target`.
+    pub fn prove_polyhedral_tile(
+        &self,
+        target: &TargetModel,
+        proof: blaze_air::polyhedral::AffineIndependenceProof,
+        tiled_axes: [u8; 2],
+    ) -> Result<
+        crate::polyhedral_bridge::ProvenTilePlan,
+        crate::polyhedral_bridge::PolyhedralBridgeError,
+    > {
+        crate::polyhedral_bridge::prove_tiled_schedule(self.schedule(), target, proof, tiled_axes)
+    }
+
     /// Computes a conflict-free 2D Thread-Value ([`TvLayout`]) partition of this schedule's
     /// `tile_m × tile_n` output tile across [`Self::total_threads`].
     pub fn tv_layout(&self) -> Result<TvLayout, LayoutAlgebraError> {
@@ -513,6 +526,14 @@ impl LoopNest {
             buffers: [None; MAX_BUFFERS],
             num_buffers: 0,
         }
+    }
+
+    /// Applies independence facts for this nest's modeled domain and accesses.
+    pub fn apply_independence_proof(
+        &mut self,
+        proof: &blaze_air::polyhedral::AffineIndependenceProof,
+    ) -> Result<(), crate::polyhedral_bridge::PolyhedralBridgeError> {
+        crate::polyhedral_bridge::apply_independence_proof_to_nest(self, proof)
     }
 
     /// Appends a loop axis to the innermost position and returns its [`LoopCursor`].

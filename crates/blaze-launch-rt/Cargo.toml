@@ -16,6 +16,7 @@ doctest = false
 # On `std`, not bstd: blaze-launch's src/lib.rs says why and when that changes.
 [dependencies]
 blaze-launch.workspace = true
+blaze-sfi-verify.workspace = true
 # The one queue (rule standard-structures): what threads say to the control thread.
 blaze-queue.workspace = true
 # A record's id is the BLAKE3 hash of its bytes: checked when the daemon gives one.

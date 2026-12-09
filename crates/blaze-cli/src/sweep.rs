@@ -783,7 +783,14 @@ pub(crate) fn read_checkout_file(cx: &Cx, root: &Dir<ReadWrite>, path: &str, int
         }
     }
     let Some((up, tail)) = split_above(path) else {
-        let n = root.read_all(cx, &Path::new(path)?, into)?;
+        let file = Path::new(path)?;
+        let n = if path.ends_with(".rs")
+            && let Some(inputs) = crate::multi_target::active()
+        {
+            inputs.read_source(cx, root, &file, into)?
+        } else {
+            root.read_all(cx, &file, into)?
+        };
         if let Some(tree) = active_tree.as_ref() {
             tree.record_disk_read(path, into.as_slice(), None);
         }

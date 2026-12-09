@@ -20,28 +20,31 @@ use crate::CliError;
 
 /// The hex digits of a cause's name: its kind's byte, then its subject's 32.
 const NAME_DIGITS: usize = 66;
+const LABEL_SEPARATOR: u8 = 0x1f;
 
 /// A `WAITED` finding's words, in `held`: the name of the task it needs that failed, as
 /// [`NAME_DIGITS`] hex digits, then 0x1F, then its crate as printed (`a`, or `a (macro side)`;
 /// empty for a task that is no crate's scope).
 pub(crate) fn words<'b>(on: Name, label: Option<(&str, bool)>, held: &'b Frame) -> bstd::mem::String<&'b Frame> {
-    let mut digits = [0u8; NAME_DIGITS];
-    digits[..2].copy_from_slice(&blaze_hex::byte(on.kind as u8));
-    digits[2..].copy_from_slice(&blaze_hex::encode_array::<32, 64>(&on.subject.0));
-    // Only ASCII hex digits were written.
-    let digits = core::str::from_utf8(&digits).unwrap_or("");
-    match label {
-        Some((name, true)) => bstd::mem::format_in!(held, "{digits}\x1f{name} (macro side)"),
-        Some((name, false)) => bstd::mem::format_in!(held, "{digits}\x1f{name}"),
-        None => bstd::mem::format_in!(held, "{digits}\x1f"),
+    let (label, macro_side) = label.unwrap_or(("", false));
+    let suffix = if macro_side { " (macro side)" } else { "" };
+    let mut words = bstd::mem::String::with_capacity_in(NAME_DIGITS + 1 + label.len() + suffix.len(), held);
+    for byte in core::iter::once(on.kind as u8).chain(on.subject.0) {
+        let [high, low] = blaze_hex::byte(byte);
+        words.push(char::from(high));
+        words.push(char::from(low));
     }
+    words.push(char::from(LABEL_SEPARATOR));
+    words.push_str(label);
+    words.push_str(suffix);
+    words
 }
 
 /// The cause and crate of a `WAITED` finding's words ([`words`]' form). Words of another form
 /// are a typed refusal naming the rule (rule 3): never counted under some other cause.
 pub(crate) fn read(words: &[u8]) -> Result<(Name, &str), CliError> {
     let refused = CliError::Text { what: "a waited finding whose words are not its cause's name and its crate (blaze-cli not_checked/waited.rs `words`)" };
-    let (Some(digits), Some(b'\x1f')) = (words.get(..NAME_DIGITS), words.get(NAME_DIGITS)) else { return Err(refused) };
+    let (Some(digits), Some(&LABEL_SEPARATOR)) = (words.get(..NAME_DIGITS), words.get(NAME_DIGITS)) else { return Err(refused) };
     // Lowercase only, as `words` writes: a table lookup a digit (66 a finding, and tempo's no-op
     // reads 31,000).
     let Ok(bytes) = blaze_hex::decode_lower_array::<33>(digits) else { return Err(refused) };
@@ -171,6 +174,19 @@ mod tests {
     use super::{Wait, groups, line, read, words};
     use blaze_drive::{Kind, Name};
     use blaze_ids::ContentId;
+
+    #[test]
+    fn every_waited_kind_round_trips_with_a_nonuniform_digest() {
+        let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("a test frame");
+        let subject = ContentId(core::array::from_fn(|i| (i * 7) as u8));
+        for kind in Kind::ALL {
+            let cause = Name::new(kind, subject);
+            for (label, expected) in [(None, ""), (Some(("a", false)), "a"), (Some(("a", true)), "a (macro side)")] {
+                let said = words(cause, label, &frame);
+                assert_eq!(read(said.as_bytes()).expect("a waited finding"), (cause, expected));
+            }
+        }
+    }
 
     /// A cause's name and crate come back from its words; another form is refused. A chain of
     /// two waits ends at its root: one group, its crates by name, its files and items counted.

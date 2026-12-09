@@ -43,7 +43,7 @@ impl<E: fmt::Debug> fmt::Display for CfgPredicateError<E> {
 /// Decodes one unsuffixed Rust string literal token (`"..."` or `r#"..."#`, including escapes and
 /// line continuations) and evaluates [`blaze_pins::cfg_version_holds`] on the decoded value.
 /// Returns `None` if `token_text` is not a valid unsuffixed string literal or has a fatal escape.
-/// One home for every cfg evaluator (`blaze-expand`, `blaze-lower`, `blaze-scope`).
+/// One home for every cfg evaluator (`blaze-expand`, `blaze-zir`, `blaze-scope`).
 pub fn eval_cfg_version_literal(token_text: &str) -> Option<bool> {
     let mut buf = [0u8; 64];
     let mut len = 0usize;

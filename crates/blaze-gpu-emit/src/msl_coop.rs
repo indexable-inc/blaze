@@ -121,7 +121,8 @@ pub enum MslCoopBridgeOp {
     /// In-register `max(x, 0)` ReLU over cooperative tensor lanes.
     Relu,
     /// In-register scaled softmax (`exp(x * scale - row_max) / row_sum`) for fused `QK^T -> softmax -> PV`.
-    ScaleSoftmax,
+    /// When present, `scale_bits` encodes an f32 multiplier for the runtime scale.
+    ScaleSoftmax { scale_bits: Option<u32> },
 }
 
 /// Descriptor for one `mpp::tensor_ops::matmul2d` stage (`M × N × K`; `k == 0` emits `dynamic_length_v`).
@@ -229,7 +230,7 @@ impl<'a> MslCoopMatmulSpec<'a> {
             simdgroups: 1,
             first: qk_stage,
             chained: Some(pv_stage),
-            bridge: MslCoopBridgeOp::ScaleSoftmax,
+            bridge: MslCoopBridgeOp::ScaleSoftmax { scale_bits: None },
         }
     }
 
@@ -353,12 +354,20 @@ fn emit_coop_bridge_in_registers<'id, A: Allocator>(
             out.push_str(alloc, acc_ty.msl_name());
             out.push_str(alloc, "(0));\n  }\n");
         }
-        MslCoopBridgeOp::ScaleSoftmax => {
+        MslCoopBridgeOp::ScaleSoftmax { scale_bits } => {
             out.push_str(alloc, "  float _bz_local_max = -INFINITY;\n  for (int _bz_i = 0; _bz_i < ");
             out.push_str(alloc, ct_name);
             out.push_str(alloc, ".get_capacity(); ++_bz_i) {\n    float _bz_s = float(");
             out.push_str(alloc, ct_name);
-            out.push_str(alloc, "[_bz_i]) * _bz_scale;\n    ");
+            out.push_str(alloc, "[_bz_i]) * ");
+            if let Some(bits) = scale_bits {
+                out.push_str(alloc, "(_bz_scale * as_type<float>(");
+                push_u32(out, alloc, bits);
+                out.push_str(alloc, "u))");
+            } else {
+                out.push_str(alloc, "_bz_scale");
+            }
+            out.push_str(alloc, ";\n    ");
             out.push_str(alloc, ct_name);
             out.push_str(alloc, "[_bz_i] = ");
             out.push_str(alloc, acc_ty.msl_name());
@@ -483,7 +492,7 @@ pub fn emit_msl41_coop_matmul_chain<'id, A: Allocator>(
     out.push_str(alloc, ")]]");
     next_buf += 1;
 
-    if spec.bridge == MslCoopBridgeOp::ScaleSoftmax {
+    if matches!(spec.bridge, MslCoopBridgeOp::ScaleSoftmax { .. }) {
         out.push_str(alloc, ",\n  constant float& _bz_scale [[buffer(");
         push_u32(&mut out, alloc, next_buf);
         out.push_str(alloc, ")]]");

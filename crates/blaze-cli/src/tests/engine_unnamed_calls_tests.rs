@@ -1,4 +1,4 @@
-//! Two unnamed items side by side are two bodies (work.rs `body_name`, blaze-file-items chain.rs
+//! Two unnamed items side by side are two bodies (work.rs `body_name`, blaze-zir chain.rs
 //! `item_chain`).
 //!
 //! THE FIND (2026-11-17, lane RB4's planted-record test): `write_p!();` beside `write_q!();` in

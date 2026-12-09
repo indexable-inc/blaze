@@ -3,7 +3,7 @@
 //!
 //! THE CAUSE (found on `meters`, engine_scope_reads_tests.rs): `src/a.rs` holds `impl Pair` and
 //! `impl crate::Measure for Pair`, two UNNAMED entries whose disambiguators are both 0 (each is
-//! counted among the siblings of ITS head only, blaze-file-items digest.rs `sibling_keys`), and
+//! counted among the siblings of ITS head only, blaze-zir digest.rs `sibling_keys`), and
 //! `signature_name` hashed each entry's kind, name and disambiguator alone: the two impls were
 //! one task name, so one head task held both impl headers, `(Impl, "", None)` each, under one
 //! cell (engine_heads.rs `heads_of`: "two heads of its entry fall under one cell"), and every
@@ -17,7 +17,7 @@
 
 use blaze_drive::Name;
 use blaze_drive::cells::Cell;
-use blaze_file_items::Outline;
+use blaze_zir::file_items::Outline;
 use blaze_ids::ContentId;
 use blaze_ladder::front2::heads::Want;
 use blaze_ladder::front2::keys::{MemberKind, checker_of, member_key_of};
@@ -175,7 +175,7 @@ fn engine_head_cells_are_one_a_head_and_entries_one_a_task() {
     let frame = bstd::mem::Frame::with_reserve(1 << 22, bstd::mem::Tag::Other).expect("the test's frame");
     let erased = blaze_own::Erased::new(&frame);
     let alloc = erased.handle();
-    let outline = blaze_file_items::outline(TEXT, Edition::E2021, alloc);
+    let outline = blaze_zir::file_items::outline(TEXT, Edition::E2021, alloc);
 
     let shared = entries_under_one_name(&outline, signature_name, alloc);
     print("entries under one task name", &shared);

@@ -1,13 +1,13 @@
 //! Each `macro_rules!` and `macro` definition lexed and compiled (blaze-expand's `prepare`) once
 //! per build, not at each call: [`Prepares`] holds each by the key of the item that defines it,
 //! found before any work. The one home for item-position expansions (resolve.rs) and for the
-//! calls in function bodies (blaze-lower's `scoped`).
+//! calls in function bodies (blaze-ladder's `ScopedBy`).
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use blaze_core::lock::ReadLock;
 use blaze_expand::{Call, ExpandCx, ExpandError, Expanded, MacroDefinition, Prepared, expand, expand_prepared, prepare};
-use blaze_file_items::nested::TextualEffect;
+use blaze_zir::nested::TextualEffect;
 use blaze_hash::HashMap;
 use blaze_id::ItemKey;
 use blaze_own::{AVec, Alloc, Bump};
@@ -162,15 +162,15 @@ impl<'d> Prepares<'d> {
         }
         let answer = match body {
             crate::task::MacroBody::Rules(rules) => {
-                let (effect, bare_self_call) = blaze_file_items::nested::textual_effect_rules_for(name, rules, local_inner);
+                let (effect, bare_self_call) = blaze_zir::nested::textual_effect_rules_for(name, rules, local_inner);
                 CachedTextualEffect { effect, bare_self_call }
             }
             crate::task::MacroBody::Macro2 { params, body } => {
-                let (effect, bare_self_call) = blaze_file_items::nested::textual_effect_macro2_for(name, params, body);
+                let (effect, bare_self_call) = blaze_zir::nested::textual_effect_macro2_for(name, params, body);
                 CachedTextualEffect { effect, bare_self_call }
             }
             crate::task::MacroBody::BuiltinFn(builtin) => {
-                let effect = if blaze_file_items::nested::is_non_textual_builtin(builtin) {
+                let effect = if blaze_zir::nested::is_non_textual_builtin(builtin) {
                     TextualEffect::Never
                 } else {
                     TextualEffect::Always
@@ -191,7 +191,7 @@ impl<'d> Prepares<'d> {
 
     /// Whether the definition kept under `item`, whose text `text` is (a `macro_rules!`'s
     /// rules, or a `macro`'s parameters and body), may write an item
-    /// ([`blaze_file_items::nested::may_declare`]): read once per definition per build, by its
+    /// ([`blaze_zir::nested::may_declare`]): read once per definition per build, by its
     /// defining item's key, which covers the text (the key is the item's). The lock is held for
     /// the lookup and the insert, not across the read; two threads reading one definition at
     /// once find equal answers.
@@ -199,7 +199,7 @@ impl<'d> Prepares<'d> {
         if let Some(known) = self.declares.get(item) {
             return known;
         }
-        let answer = text.iter().any(|t| blaze_file_items::nested::may_declare(t));
+        let answer = text.iter().any(|t| blaze_zir::nested::may_declare(t));
         self.declares.get_or_insert(item, answer)
     }
 

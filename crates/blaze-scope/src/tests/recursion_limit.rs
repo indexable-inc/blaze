@@ -365,7 +365,7 @@ fn lowering_depth_propagates_u32_past_u16_max() {
     let bump = erased.bump();
     let alloc = bump.alloc();
     let text = "m!(); fn f() { struct S; impl S {} }\n";
-    let outline = blaze_file_items::outline(text, Edition::E2021, alloc);
+    let outline = blaze_zir::file_items::outline(text, Edition::E2021, alloc);
     let krate = CrateItemKey(ContentId([1; 32]));
     let module = ItemKey(ContentId([2; 32]));
     let cfg = Cfg::from_atoms(&[], alloc);

@@ -16,8 +16,8 @@
 //! digest of expansion-made things is [`Tokens::digest`]; the one rendering, for a person only,
 //! is [`Tokens::shown`].
 //!
-//! Its own crate, below the writer (blaze-expand) and every reader (blaze-file-items,
-//! blaze-lower, blaze-scope, blaze-ladder), so no reader depends on the expander.
+//! Its own crate, below the writer (blaze-expand) and every reader (blaze-zir,
+//! blaze-scope, blaze-ladder), so no reader depends on the expander.
 
 #![no_std]
 #![feature(allocator_api, register_tool)]
@@ -35,5 +35,5 @@ mod view;
 mod tests;
 
 pub use crate::build::{BuildError, NewToken, TokensBuilder};
-pub use crate::form::{Ctx, CtxNode, FORM, Lexeme, Mark, MarkOf, Origin, TOKENS_SCHEMA, TokenRange};
+pub use crate::form::{Ctx, CtxNode, FORM, Lexeme, Mark, MarkOf, NodeRow, Origin, TOKENS_SCHEMA, TokenRange};
 pub use crate::view::{Column, DIGEST_DOMAIN, OpenError, Tokens};

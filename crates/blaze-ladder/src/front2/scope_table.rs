@@ -57,7 +57,7 @@
 //!
 //! # The identities
 //!
-//! A scope's row says which text wrote its `{` (blaze-lower scope_origin.rs: the lowering
+//! A scope's row says which text wrote its `{` (blaze-zir scope_origin.rs: the lowering
 //! reads it off the word, whose expansion index it carries). The module the names library files
 //! for a block is keyed by WHERE the writing call stands, never by the call's content:
 //! `blaze_expand::call_key` is one key for two equal calls (they share one kept expansion),
@@ -74,10 +74,10 @@
 //! of the same expansion text (`expanded_blocks::expansion_blocks`, the one place that
 //! numbers an expansion's blocks).
 
-use blaze_file_items::nested::Nested;
+use blaze_zir::nested::Nested;
 use blaze_id::{CrateItemKey, ItemKey as LibKey};
-use blaze_lower::scope_origin::{CallAt, ScopeOrigin};
-use blaze_lower::{ScopeId, TextAt, View};
+use blaze_zir::body::scope_origin::{CallAt, ScopeOrigin};
+use blaze_zir::body::{ScopeId, TextAt, ZirBodyView};
 use blaze_own::{AVec, Alloc, cap::Vec};
 use blaze_scope::expanded_blocks::{ExpansionBlocks, WRAP_OPEN, expansion_block_name, expansion_blocks};
 use blaze_scope::task::key_of;
@@ -156,7 +156,7 @@ pub fn block_binding<'n, S: super::source::NamesSource<'n>>(
 }
 
 /// A name whose first segment is looked up in the block that contains the invocation.
-pub(super) fn invocation_name(absolute: bool, first: &str, mark: Option<blaze_lower::mark_site::TextMark>) -> bool {
+pub(super) fn invocation_name(absolute: bool, first: &str, mark: Option<blaze_zir::body::mark_site::TextMark>) -> bool {
     !absolute
         && !matches!(first, "self" | "super" | "crate" | "$crate" | "Self" | "{{root}}" | "<qualified>")
         && !mark.is_some_and(|m| m.transparency == blaze_expand::Transparency::Opaque)
@@ -248,7 +248,7 @@ pub(super) fn value_prefix<'n, 'l: 'a, 'a, S: super::source::NamesSource<'n>>(
     first: &'a str,
     single: bool,
     path_ns: crate::resolve::Ns,
-    mark: Option<blaze_lower::mark_site::TextMark>,
+    mark: Option<blaze_zir::body::mark_site::TextMark>,
     alloc: Alloc<'a>,
 ) -> Result<(Option<super::locals::Row<'l>>, Option<super::glob_uses::Hit<'a>>), super::locals::LocalGap> {
     use super::locals::{LocalKind, LocalNs};
@@ -311,7 +311,7 @@ pub(super) fn written<'n, S: super::source::NamesSource<'n>>(
     resolver: &crate::resolve::Paths<S>,
     marks: Option<blaze_scope::crate_roots::TextMarks<'_>>,
     body: &super::block_type_uses::BodyScope<'_>,
-    view: &View<'_>,
+    view: &ZirBodyView<'_>,
     path: blaze_typeck::PathIdx,
     absolute: bool,
     segments: &[&str],
@@ -342,7 +342,7 @@ fn written_raw<'n, S: super::source::NamesSource<'n>>(
     resolver: &crate::resolve::Paths<S>,
     marks: Option<blaze_scope::crate_roots::TextMarks<'_>>,
     body: &super::block_type_uses::BodyScope<'_>,
-    view: &View<'_>,
+    view: &ZirBodyView<'_>,
     path: blaze_typeck::PathIdx,
     absolute: bool,
     segments: &[&str],
@@ -458,8 +458,8 @@ impl From<TextAt> for ScopeRefused {
     }
 }
 
-impl From<blaze_lower::BadRow> for ScopeRefused {
-    fn from(b: blaze_lower::BadRow) -> ScopeRefused {
+impl From<blaze_zir::body::BadRow> for ScopeRefused {
+    fn from(b: blaze_zir::body::BadRow) -> ScopeRefused {
         ScopeRefused::Record(TextAt::Row(b))
     }
 }
@@ -490,8 +490,8 @@ pub(super) struct Expanded<'a> {
 }
 
 /// A body's expansions as [`expanded`] reads them: each one's text and where its call stands.
-/// Two sources give them: the finished record's [`View`] (the table, built after the
-/// lowering), and the lowering's expansions so far, [`blaze_lower::Expansions`] (the macro
+/// Two sources give them: the finished record's [`ZirBodyView`] (the table, built after the
+/// lowering), and the lowering's expansions so far, [`blaze_zir::body::Expansions`] (the macro
 /// resolver, front2 scoped.rs, which reads a call's block while the body is lowered). Both
 /// read the same columns, so a block is keyed the same way by both.
 pub(super) trait ExpansionTexts {
@@ -499,7 +499,7 @@ pub(super) trait ExpansionTexts {
     fn call_of(&self, j: u32) -> Result<CallAt, ScopeRefused>;
 }
 
-impl ExpansionTexts for View<'_> {
+impl ExpansionTexts for ZirBodyView<'_> {
     fn text_of(&self, j: u32) -> Result<&str, ScopeRefused> {
         Ok(self.expansion_text(j)?)
     }
@@ -509,13 +509,13 @@ impl ExpansionTexts for View<'_> {
     }
 }
 
-impl ExpansionTexts for blaze_lower::Expansions<'_> {
+impl ExpansionTexts for blaze_zir::body::Expansions<'_> {
     fn text_of(&self, j: u32) -> Result<&str, ScopeRefused> {
-        self.text(j).ok_or(ScopeRefused::Record(TextAt::Row(blaze_lower::BadRow { column: "expansion_starts", tag: u16::MAX })))
+        self.text(j).ok_or(ScopeRefused::Record(TextAt::Row(blaze_zir::body::BadRow { column: "expansion_starts", tag: u16::MAX })))
     }
 
     fn call_of(&self, j: u32) -> Result<CallAt, ScopeRefused> {
-        self.call_at(j).ok_or(ScopeRefused::Record(TextAt::Row(blaze_lower::BadRow { column: "expansion_calls", tag: u16::MAX })))
+        self.call_at(j).ok_or(ScopeRefused::Record(TextAt::Row(blaze_zir::body::BadRow { column: "expansion_calls", tag: u16::MAX })))
     }
 }
 
@@ -641,7 +641,7 @@ pub(super) fn head_call(nested: &Nested<'_>, start: u32) -> Option<u32> {
 pub fn build<'a>(
     krate: CrateItemKey,
     body_module: LibKey,
-    view: &View<'_>,
+    view: &ZirBodyView<'_>,
     nested: &Nested<'_>,
     hand: Option<HandBlocks<'_>>,
     planted: Planted,
@@ -655,7 +655,7 @@ pub fn build<'a>(
     let mut needed = Covariant::new(Vec::new(), alloc);
     let mut max_needed: Option<usize> = None;
     for s in 0..scopes {
-        let s_u32 = u32::try_from(s).map_err(|_| ScopeRefused::Record(TextAt::Row(blaze_lower::BadRow { column: "scopes", tag: u16::MAX })))?;
+        let s_u32 = u32::try_from(s).map_err(|_| ScopeRefused::Record(TextAt::Row(blaze_zir::body::BadRow { column: "scopes", tag: u16::MAX })))?;
         let ScopeOrigin::Expansion { expansion, .. } = view.scope_origin(ScopeId(s_u32))? else { continue };
         if needed.is_empty() && expansions > 0 {
             with alloc = alloc {
@@ -663,17 +663,17 @@ pub fn build<'a>(
             }
         }
         let mut e = expansion;
-        // Each step goes to an earlier expansion (`View::expansion_call_at`): at most one step
+        // Each step goes to an earlier expansion (`ZirBodyView::expansion_call_at`): at most one step
         // per expansion.
         for _ in 0..=expansions {
-            let e_idx = usize::try_from(e).map_err(|_| ScopeRefused::Record(TextAt::Row(blaze_lower::BadRow { column: "scopes", tag: u16::MAX })))?;
+            let e_idx = usize::try_from(e).map_err(|_| ScopeRefused::Record(TextAt::Row(blaze_zir::body::BadRow { column: "scopes", tag: u16::MAX })))?;
             match needed.as_mut_slice().get_mut(e_idx) {
                 Some(slot) if !*slot => {
                     *slot = true;
                     max_needed = Some(max_needed.map_or(e_idx, |prev| prev.max(e_idx)));
                 }
                 Some(_) => break,
-                None => return Err(ScopeRefused::Record(TextAt::Row(blaze_lower::BadRow { column: "scopes", tag: u16::MAX }))),
+                None => return Err(ScopeRefused::Record(TextAt::Row(blaze_zir::body::BadRow { column: "scopes", tag: u16::MAX }))),
             }
             match view.expansion_call_at(e)? {
                 CallAt::Item { .. } => break,
@@ -681,7 +681,7 @@ pub fn build<'a>(
             }
         }
     }
-    // Each needed expansion in order: a writer's index is below its calls' (the View's rule),
+    // Each needed expansion in order: a writer's index is below its calls' (the ZirBodyView's rule),
     // so its key and modules are made first.
     let made_len = max_needed.map_or(0, |last| last.saturating_add(1));
     let mut made = Covariant::new(with alloc = alloc { Vec::with_capacity(made_len) }, alloc);
@@ -690,7 +690,7 @@ pub fn build<'a>(
             with alloc = alloc { made.push(None) };
             continue;
         }
-        let j_u32 = u32::try_from(j).map_err(|_| ScopeRefused::Record(TextAt::Row(blaze_lower::BadRow { column: "expansion_keys", tag: u16::MAX })))?;
+        let j_u32 = u32::try_from(j).map_err(|_| ScopeRefused::Record(TextAt::Row(blaze_zir::body::BadRow { column: "expansion_keys", tag: u16::MAX })))?;
         let one = expanded(krate, nested, hand, view, j_u32, &made, alloc)?;
         with alloc = alloc { made.push(Some(one)) };
     }
@@ -699,7 +699,7 @@ pub fn build<'a>(
         hand_blocks: AVec::with_capacity_in(scopes, alloc),
     };
     for s in 0..scopes {
-        let s_u32 = u32::try_from(s).map_err(|_| ScopeRefused::Record(TextAt::Row(blaze_lower::BadRow { column: "scopes", tag: u16::MAX })))?;
+        let s_u32 = u32::try_from(s).map_err(|_| ScopeRefused::Record(TextAt::Row(blaze_zir::body::BadRow { column: "scopes", tag: u16::MAX })))?;
         let id = ScopeId(s_u32);
         let parent = match view.scope(id)?.parent {
             None => body_module,

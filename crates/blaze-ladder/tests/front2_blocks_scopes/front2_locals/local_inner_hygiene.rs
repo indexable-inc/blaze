@@ -1,5 +1,5 @@
 //! End-to-end tests for `#[macro_export(local_inner_macros)]` token hygiene (`Mark::local_inner` /
-//! `TextMark::local_inner`) across `blaze-expand`, `blaze-scope`, `blaze-lower`, and `blaze-ladder`
+//! `TextMark::local_inner`) across `blaze-expand`, `blaze-scope`, `blaze-zir`, and `blaze-ladder`
 //! (`front2::scoped::ScopedBy` + `check_body`).
 //!
 //! Covers:
@@ -421,16 +421,16 @@ fn issues(out: &BodyOut<'_>) -> AVec<'static, AString<'static>> {
 }
 
 struct NoCfg;
-impl blaze_lower::Cfg for NoCfg {
-    fn atom(&mut self, _: &str, _: Option<&str>) -> blaze_lower::CfgAnswer {
-        blaze_lower::CfgAnswer::No
+impl blaze_zir::body::Cfg for NoCfg {
+    fn atom(&mut self, _: &str, _: Option<&str>) -> blaze_zir::body::CfgAnswer {
+        blaze_zir::body::CfgAnswer::No
     }
 }
 
 struct NoVals;
-impl blaze_lower::ValueNames for NoVals {
-    fn value_name(&mut self, _: &str) -> blaze_lower::ValueName {
-        blaze_lower::ValueName::Nothing
+impl blaze_zir::body::ValueNames for NoVals {
+    fn value_name(&mut self, _: &str) -> blaze_zir::body::ValueName {
+        blaze_zir::body::ValueName::Nothing
     }
 }
 
@@ -491,20 +491,20 @@ fn local_inner_macros_token_hygiene_positives_and_negative_controls() {
     let neg2a_key = fn_key(names, records, "neg2_stringify");
     let neg2a = run_body(records, neg2a_key);
     assert!(issues(&neg2a).is_empty(), "neg2_stringify must check clean, got: {:?}", issues(&neg2a));
-    // Verify the exact stringified literal text through `blaze-lower` + `ScopedBy`.
+    // Verify the exact stringified literal text through `blaze-zir` + `ScopedBy`.
     {
         let alloc = a();
         let item = names.item_text(neg2a_key).expect("neg2_stringify item text");
         let scoped = blaze_ladder::front2::scoped::ScopedBy { names: records, module: item.module, prepared: None, blocks: None };
-        let mut expand = blaze_lower::by_name::ByName::with_names(&scoped, NoHost, alloc);
-        let lowered = blaze_lower::lower_body_expanding(item.text, Edition::E2021, &mut NoCfg, &mut NoVals, &mut expand, alloc)
+        let mut expand = blaze_zir::body::by_name::ByName::with_names(&scoped, NoHost, alloc);
+        let lowered = blaze_zir::body::lower_body_expanding(item.text, Edition::E2021, &mut NoCfg, &mut NoVals, &mut expand, alloc)
             .unwrap_or_else(|e| panic!("neg2_stringify lower: {e:?}"));
         assert!(expand.findings().is_empty(), "neg2_stringify findings: {:?}", expand.findings());
         let view = lowered.view();
         let mut lits = AVec::new_in(alloc);
         for i in 0..u32::try_from(view.exprs.len()).expect("exprs fit u32") {
-            let id = blaze_lower::ExprId(i);
-            if matches!(view.expr(id), Ok(blaze_lower::Expr::Lit(blaze_lower::Lit::Str))) {
+            let id = blaze_zir::body::ExprId(i);
+            if matches!(view.expr(id), Ok(blaze_zir::body::Expr::Lit(blaze_zir::body::Lit::Str))) {
                 let r = view.expr_range(id).expect("expr range");
                 lits.push(view.text_at(r).expect("str lit text"));
             }

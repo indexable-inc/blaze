@@ -1,6 +1,6 @@
-//! The register a discarded `asm!` output (`out(<reg>) _`) writes, as both builders (the walk's
-//! walk/asm.rs and blaze-body-build's asm.rs) give it a type in the block: the whole register,
-//! so all of it counts as written (the Reference, "Register operands" and "Register names").
+//! A discarded `asm!` output (`out(<reg>) _`) writes the whole register. Its type
+//! makes all of the register count as written (the Reference, "Register operands" and
+//! "Register names").
 //!
 //! AArch64: `reg` and `x`/`w` registers (and `lr`) are 64 bits; `vreg`, `vreg_low16` and
 //! `v`/`q`/`d`/`s`/`h`/`b` registers 128. x86-64: `reg`, `reg_abcd`, `reg_byte` and the
@@ -40,7 +40,9 @@ pub fn discarded(x86_64: bool, reg: &str, kind: RegKind) -> Option<Discarded> {
         },
         (true, RegKind::Reg) => match reg {
             _ if reg.starts_with("xmm") => Some(Discarded::Vector),
-            "ax" | "cx" | "dx" | "si" | "di" | "al" | "cl" | "dl" | "sil" | "dil" => Some(Discarded::Word),
+            "ax" | "cx" | "dx" | "si" | "di" | "al" | "cl" | "dl" | "sil" | "dil" => {
+                Some(Discarded::Word)
+            }
             _ if reg.starts_with('r') || reg.starts_with('e') => Some(Discarded::Word),
             _ => None,
         },

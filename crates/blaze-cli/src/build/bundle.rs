@@ -38,7 +38,7 @@ fn read_entry<'a>(
 }
 
 pub(super) fn boot_image<D: blaze_core::Driver>(
-    state: &WalkState<'_, '_, '_, '_, '_, D>,
+    state: &WalkState<'_, '_, '_, D>,
     roots: &Roots<'_>,
     builder: &Builder,
     names: NamesRecords<'_>,

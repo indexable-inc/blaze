@@ -16,7 +16,7 @@ use blaze_ids::{ContentId, Hasher};
 use blaze_own::{Alloc, Vec};
 use blaze_typeck::{BodyView, ItemKey, List, PNode, PTy, PTys, PortableTys};
 
-use crate::BuildError;
+use crate::{Adts, BuildError, FnTrait};
 use crate::layout::LayoutFacts;
 
 /// A fn item and its generic arguments, interned in the ground table.
@@ -341,6 +341,52 @@ pub fn instance_key_normalized_own(
     }
     let list = ground.intern_list(&all).map_err(|_| BuildError::Malformed { what: "the ground table is full" })?;
     instance_key(code, list, ground.view(), scratch)
+}
+
+/// The callable entry for a closure, including the entry used for a function pointer.
+pub(crate) fn closure_method_instance(
+    closure: PTy,
+    which: FnTrait,
+    ground: &mut PortableTys<'_>,
+    adts: &dyn Adts,
+    scratch: Alloc<'_>,
+) -> Result<Instance, BuildError> {
+    let malformed = |what| BuildError::Malformed { what };
+    let PNode::Closure { owner, ordinal, args } = ground.view().node(closure)
+        .map_err(|_| malformed("a closure's ground type"))?
+    else {
+        return Err(malformed("a closure method on a non-closure type"));
+    };
+    let facts = adts.facts().closure(owner, ordinal)
+        .ok_or(BuildError::ClosureOwnerUnchecked { owner, ordinal })?;
+    let name = match which {
+        FnTrait::Fn => "call",
+        FnTrait::FnMut => "call_mut",
+        FnTrait::FnOnce => "call_once",
+    };
+    let item = adts.fn_trait_method(which).ok_or(BuildError::NoLangFn { expr: None, name })?;
+    let PNode::FnPtr(sig, _) = facts.types.node(facts.sig)
+        .map_err(|_| malformed("a closure's checked signature"))?
+    else {
+        return Err(malformed("a closure signature that is not a function type"));
+    };
+    let signature = facts.types.list(sig).map_err(|_| malformed("a closure's signature types"))?;
+    let (_, inputs) = signature.split_last()
+        .ok_or(malformed("a closure signature without an output"))?;
+    let mut substitutions = Vec::new_in(scratch);
+    substitutions.extend_from_slice(ground.view().list(args)
+        .map_err(|_| malformed("closure generic arguments"))?);
+    let mut arguments = Vec::new_in(scratch);
+    for &input in inputs {
+        arguments.push(crate::ground(facts.types, input, &substitutions, ground, scratch, adts.facts())?);
+    }
+    let arguments = ground.intern_list(&arguments)
+        .map_err(|_| malformed("closure tuple arguments"))?;
+    let tuple = ground.intern(PNode::Tuple(arguments))
+        .map_err(|_| malformed("closure argument tuple type"))?;
+    let args = ground.intern_list(&[closure, tuple])
+        .map_err(|_| malformed("closure instance arguments"))?;
+    Ok(Instance { item, args })
 }
 
 /// The list a closure's `Fn*` method instance `instance` (`[closure, (A..)]`, its item the trait

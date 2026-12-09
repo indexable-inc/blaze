@@ -46,6 +46,8 @@ pub mod macro_effect;
 pub mod surface;
 // D189 step 4: a body's block scopes solved as the body's own.
 pub mod body_scope;
+/// Macro names and prepared definitions for expanding ZIR bodies.
+pub mod body_macros;
 pub mod graph;
 pub(crate) mod guarded;
 pub mod include_place;

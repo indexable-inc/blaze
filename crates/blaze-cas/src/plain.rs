@@ -183,7 +183,6 @@ pub mod settings;
 
 pub mod bottom;
 mod arena;
-mod bloom;
 mod core;
 mod driven;
 mod format;
@@ -191,6 +190,7 @@ mod handle;
 mod image;
 mod lent;
 pub mod par;
+mod sidecar;
 mod snapshot;
 mod verified;
 
@@ -211,7 +211,7 @@ mod index_tests;
 #[cfg(test)]
 mod beside_tests;
 #[cfg(test)]
-mod bloom_tests;
+mod sidecar_tests;
 #[cfg(test)]
 mod bottom_tests;
 #[cfg(test)]
@@ -300,7 +300,7 @@ pub use self::core::{
     ROOT_LIFE_NS, Renewed, Report, SEGMENTS_MOST, SLICE_BYTES, SWEEP_BYTES, Scrubbed, SealedIndexProbes, Sliced, TAGS, TOUCH_NS, UNION_ROUNDS, WATERMARK_HIGH_PCT, WATERMARK_LOW_PCT, WINDOW, beside_key, store_leaf,
     watermark_bytes,
 };
-pub use self::arena::Visibility;
+pub use self::arena::{ArenaMemError, Visibility};
 pub use self::lent::{Aligned16, CommittedLend, Lend, Lent, LentCounts, LentError, Misaligned, NotInPlace, PutTally, first_difference};
 pub use self::snapshot::{Proved, SNAPSHOT_SEGMENTS_MOST, Snapshot, SnapshotError};
 pub use self::driven::{Driven, ExclusiveLock, HeadIdentity, LocalDir, OsPidCheck, lower_this_thread};

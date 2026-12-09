@@ -15,10 +15,11 @@
 //! in the output, never dropped. No IO: the text and the files come in through the caller.
 
 #![blaze::sans_io]
+#![forbid(unsafe_code)]
 
 use core::fmt;
 
-use blaze_file_items::{Outline, syntax_kind};
+use blaze_zir::{file_items::Outline, syntax_kind};
 use blaze_hash::HashMap;
 use blaze_hash::cap::{Map, Set};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
@@ -2547,7 +2548,7 @@ pub struct ImplSrc<'t> {
 
 /// A `fn`, `const` or `static` (an item or a member) whose text may write an `impl` in a
 /// block: its outline flag says its body holds items and its text holds the word. The driver
-/// scans it ([`blaze_file_items::nested::scan`]) and makes its blocks' modules
+/// scans it ([`blaze_zir::nested::scan`]) and makes its blocks' modules
 /// ([`crate::blocks`]).
 #[derive(Clone, Copy, Debug)]
 pub struct BodySrc<'t> {
@@ -2588,7 +2589,7 @@ impl<'t> BodySrc<'t> {
     /// write an item or macro block.
     ///
     /// For `Impl`, `header` is the impl header without its `{ ... }` assoc-item body; for
-    /// `Trait`, `blaze_file_items::nested::trait_head(text)` strips its `{ ... }` assoc-item
+    /// `Trait`, `blaze_zir::nested::trait_head(text)` strips its `{ ... }` assoc-item
     /// body; for every other item form (`Fn`, `Const`, `Static`, `TypeAlias`, `TraitAlias`,
     /// `Struct`, `Enum`, `Union`, and associated members), the whole item text is scanned.
     #[expect(clippy::too_many_arguments, reason = "internal body source constructor forwarding lowering fields")]
@@ -2610,8 +2611,8 @@ impl<'t> BodySrc<'t> {
             ItemDetail::Fn { body_holds_items }
             | ItemDetail::Const { body_holds_items }
             | ItemDetail::Static { body_holds_items } => {
-                if (body_holds_items && blaze_file_items::nested::may_write_block(text))
-                    || blaze_file_items::nested::has_writing_block(sig)
+                if (body_holds_items && blaze_zir::nested::may_write_block(text))
+                    || blaze_zir::nested::has_writing_block(sig)
                 {
                     text
                 } else {
@@ -2619,22 +2620,22 @@ impl<'t> BodySrc<'t> {
                 }
             }
             ItemDetail::TypeAlias | ItemDetail::TraitAlias => {
-                if blaze_file_items::nested::has_writing_block(text) {
+                if blaze_zir::nested::has_writing_block(text) {
                     text
                 } else {
                     return None;
                 }
             }
             ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union => {
-                if blaze_file_items::nested::adt_has_writing_block(text) {
+                if blaze_zir::nested::adt_has_writing_block(text) {
                     text
                 } else {
                     return None;
                 }
             }
             ItemDetail::Trait => {
-                let head = blaze_file_items::nested::trait_head(text);
-                if blaze_file_items::nested::has_writing_block(head) {
+                let head = blaze_zir::nested::trait_head(text);
+                if blaze_zir::nested::has_writing_block(head) {
                     head
                 } else {
                     return None;
@@ -2642,7 +2643,7 @@ impl<'t> BodySrc<'t> {
             }
             ItemDetail::Impl => {
                 let header = impl_header?;
-                if blaze_file_items::nested::has_writing_block(header) {
+                if blaze_zir::nested::has_writing_block(header) {
                     header
                 } else {
                     return None;
@@ -3618,7 +3619,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                 let dollar_crate = if attrs.builtin {
                     None
                 } else if let Some(marks) = self.marks {
-                    match marks.dollar_crate_in(&[body], self.krate) {
+                    match crate::crate_roots::dollar_crate_in(&marks, &[body], self.krate) {
                         Ok(dc) => dc,
                         Err(_) => {
                             self.note(LowerNoteKind::MixedDollarCrate, at, name);
@@ -3660,7 +3661,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                     let body = inside(item.text(text, body_range));
                     let dollar_crate = if let Some(marks) = self.marks {
                         let slices = [params.unwrap_or(""), body];
-                        match marks.dollar_crate_in(&slices, self.krate) {
+                        match crate::crate_roots::dollar_crate_in(&marks, &slices, self.krate) {
                             Ok(dc) => dc,
                             Err(_) => {
                                 self.note(LowerNoteKind::MixedDollarCrate, at, name);

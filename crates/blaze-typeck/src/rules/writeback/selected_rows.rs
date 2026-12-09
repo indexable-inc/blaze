@@ -293,7 +293,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Trait selections for `AdjustKind::Unsize` coercions from a concrete type `T` to a trait
     /// object `dyn Trait<Args>` (behind `&`/`&mut`/raw pointers or `CoerceUnsized` ADTs such as
     /// `Box<T> -> Box<dyn Trait<Args>>`): records `T: Trait<Args>` (and any object `ExProj`
-    /// projections) at the coerced expression `e` so `blaze-flow-lower` (`unsize_to_object`) can
+    /// projections) at the coerced expression `e` so borrow lowering (`unsize_to_object`) can
     /// read the exact selected impl.
     #[allow(clippy::too_many_arguments)]
     fn unsize_rows(

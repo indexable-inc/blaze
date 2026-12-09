@@ -11,8 +11,6 @@ blaze-air	4	0	14	90
 blaze-alloc-count	5	1	0	6
 blaze-audit	0	0	30	173
 blaze-blake3	2	0	0	19
-blaze-body-build	0	0	2	0
-blaze-body-eval	0	0	3	2
 blaze-bstd-convert	6	0	13	435
 blaze-build	1	1	0	141
 blaze-build-script	15	1	0	71
@@ -39,7 +37,6 @@ blaze-expand	32	0	0	38
 blaze-export	25	0	0	11
 blaze-fact-shim	32	1	0	6
 blaze-fetch	51	0	6	31
-blaze-file-items	64	0	0	71
 blaze-fmt	102	1	0	1058
 blaze-format	2	0	0	1
 blaze-format-core	3	0	8	16
@@ -56,7 +53,6 @@ blaze-lex	8	0	0	16
 blaze-lint	0	0	0	1
 blaze-lint-defs	0	0	2	5
 blaze-lir	0	0	18	166
-blaze-lower	17	0	0	15
 blaze-math	0	0	0	1
 blaze-mem	20	1	0	7
 blaze-memchr	1	0	0	0

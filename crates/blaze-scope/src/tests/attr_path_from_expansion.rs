@@ -230,11 +230,11 @@ fn the_macro_written_attribute_is_found_among_two_in_either_order() {
 /// Rule (d): the macro writes the static inside `const _: () = { .. };`: the attribute call on
 /// it is found and run too, and no call of the user crate is refused as not found.
 ///
-/// UNSURE (RX6): an item in a `const` block's body may be the body layer's (blaze-lower) and
+/// UNSURE (RX6): an item in a `const` block's body may be the body layer's (blaze-zir) and
 /// not this solve's; if `mark` never runs on `E` here, the walk is not the cause and this test
 /// says so by its first assertion.
 #[test]
-#[ignore = "OPEN (2026-11-17): no attribute call is refused, but `mark` never ran on `E`: a static a macro writes inside `const _: () = { .. };` is the body layer's item (blaze-lower driver.rs resolves an attribute there by text plus a mark), not this resolve's: the next piece"]
+#[ignore = "OPEN (2026-11-17): no attribute call is refused, but `mark` never ran on `E`: a static a macro writes inside `const _: () = { .. };` is the body layer's item (blaze-zir body/expand.rs resolves an attribute there by text plus a mark), not this resolve's: the next piece"]
 fn the_macro_written_attribute_in_a_const_block_is_found_and_run() {
     let root = root();
     let (names, world) = solve(&root, AttrPlant::None);

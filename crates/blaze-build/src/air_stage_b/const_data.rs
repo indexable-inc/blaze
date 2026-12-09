@@ -1,0 +1,235 @@
+//! Resolve evaluated constant allocations into the function's LIR data rows.
+
+use core::alloc::Allocator;
+
+use blaze_air::lower_stage_b::{LayoutKind, StageBError};
+use blaze_air::tys::{ConstDecl, ConstId, ConstKind};
+use blaze_lir::builder::{DataReloc, Sink};
+use blaze_lir::func::{RefId, RefKind};
+use blaze_lir::{Builder, Value};
+use blaze_typeck::{ExprId, ItemKey};
+
+use super::LowerCx;
+use crate::data::{DataRead, DataTarget};
+use crate::{BuildError, Instance};
+
+pub(super) fn scalar_layout(size: u64, kind: LayoutKind<'_>) -> bool {
+    size == 0 || matches!(kind, LayoutKind::Scalar(scalar) if !scalar.is_ptr())
+}
+
+fn malformed(what: &'static str) -> BuildError {
+    BuildError::Malformed { what }
+}
+
+struct Evaluated<'a> {
+    record: &'a dyn DataRead,
+    expr: Option<ExprId>,
+}
+
+#[derive(Clone, Copy)]
+enum Allocation {
+    Unvisited,
+    Visiting,
+    Emitted(RefId),
+}
+
+impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
+    /// The frozen direct selector retains scalar facts and cannot read evaluator records.
+    pub(super) fn needs_const_data(&mut self) -> Result<bool, BuildError> {
+        let body = self.body;
+        for row in body.view().consts {
+            match row.kind {
+                ConstKind::Promoted(_) | ConstKind::StaticAddr(_) => return Ok(true),
+                ConstKind::Item { .. } | ConstKind::Anon(_) => {
+                    let id = self.layout_id(row.ty).map_err(|error| {
+                        self.failure.take().unwrap_or(BuildError::AirStageB(error))
+                    })?;
+                    let layout = self.storage(id, row.ty).map_err(BuildError::AirStageB)?;
+                    if !scalar_layout(layout.size, layout.kind) {
+                        return Ok(true);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    fn evaluated(&self, constant: ConstDecl) -> Result<Evaluated<'g>, BuildError> {
+        let adts = self.adts;
+        let (record, expr) = match constant.kind {
+            ConstKind::Item { item, args } => {
+                let key = *self.air_refs.get(item.index())
+                    .ok_or(malformed("an AIR constant with no item identity"))?;
+                let args = self.body.tys().view().list(args)
+                    .ok_or(malformed("an AIR constant with invalid arguments"))?;
+                let mut ground = Vec::with_capacity_in(args.len(), self.layout_cx.scratch);
+                for arg in args {
+                    ground.push(self.ground_ty(arg)
+                        .ok_or(malformed("an AIR constant argument without a ground type"))?);
+                }
+                (adts.const_record(key, &ground).ok_or(BuildError::MissingRecord { item: key })?, None)
+            }
+            ConstKind::Anon(index) => {
+                let expr = ExprId(index);
+                let record = adts.const_block_record(self.owner, expr, self.args)
+                    .ok_or(BuildError::NoConstBlockValue { expr, owner: self.owner })?;
+                (record, Some(expr))
+            }
+            ConstKind::Promoted(index) => {
+                let expr = ExprId(index);
+                let record = adts.promoted_record(self.owner, expr, self.args)
+                    .ok_or(BuildError::NoPromotedValue { expr, owner: self.owner })?;
+                (record, Some(expr))
+            }
+            _ => return Err(malformed("an AIR constant without an evaluator record")),
+        };
+        record.check().map_err(|_| malformed("a constant record that breaks the data form"))?;
+        Ok(Evaluated { record, expr })
+    }
+
+    pub(super) fn evaluated_scalar(&self, constant: ConstDecl, size: usize) -> Result<u128, BuildError> {
+        let evaluated = self.evaluated(constant)?;
+        let root = evaluated.record.alloc(0)
+            .ok_or(malformed("a constant record with no root allocation"))?;
+        let Some(bytes) = root.bytes.get(..size).filter(|_| root.relocs.is_empty()) else {
+            return Err(malformed("a scalar constant with relocations or insufficient bytes"));
+        };
+        let mut bits = [0; 16];
+        bits[..size].copy_from_slice(bytes);
+        Ok(u128::from_le_bytes(bits))
+    }
+
+    pub(super) fn reify_target(&mut self, instance: Instance) -> Result<Instance, BuildError> {
+        if self.adts.track_caller(instance, self.layout_cx.ground)? == Some(true) {
+            crate::reify_shim_instance(instance, self.layout_cx.ground)
+        } else {
+            Ok(instance)
+        }
+    }
+
+    fn static_reference<B: Allocator + Clone, S: Sink<B>>(
+        &mut self, builder: &mut Builder<B, S>, item: ItemKey,
+    ) -> Result<RefId, BuildError> {
+        let existing = self.statics.iter().position(|&key| key == item);
+        let place = u32::try_from(existing.unwrap_or(self.statics.len()))
+            .map_err(|_| malformed("an AIR function with more than 2^32 static references"))?;
+        if existing.is_none() {
+            self.statics.push(item);
+        }
+        Ok(builder.reference(RefKind::Static, place))
+    }
+
+    pub(super) fn emit_const_address<B: Allocator + Clone, S: Sink<B>>(
+        &mut self, builder: &mut Builder<B, S>, id: ConstId, constant: ConstDecl,
+    ) -> Result<Value, StageBError> {
+        let result = (|| {
+            if let ConstKind::StaticAddr(item) = constant.kind {
+                let key = *self.air_refs.get(item.index())
+                    .ok_or(malformed("an AIR static address with no item identity"))?;
+                let reference = self.static_reference(builder, key)?;
+                return Ok(builder.data_addr(reference));
+            }
+            let evaluated = self.evaluated(constant)?;
+            let required = if matches!(constant.kind, ConstKind::Promoted(_)) {
+                0
+            } else {
+                let layout = self.layout_id(constant.ty).map_err(|error| {
+                    self.failure.take().unwrap_or(BuildError::AirStageB(error))
+                })?;
+                self.layouts.get(layout).size
+            };
+            if evaluated.record.alloc(0).is_none_or(|root| (root.bytes.len() as u64) < required) {
+                return Err(malformed("a constant record whose root is shorter than its type"));
+            }
+            let root = self.emit_const_rows(builder, evaluated)?;
+            Ok(builder.data_addr(root))
+        })();
+        result.map_err(|error| {
+            self.failure = Some(error);
+            StageBError::MissingConstantData { constant: id }
+        })
+    }
+
+    fn emit_const_rows<B: Allocator + Clone, S: Sink<B>>(
+        &mut self, builder: &mut Builder<B, S>, evaluated: Evaluated<'g>,
+    ) -> Result<RefId, BuildError> {
+        let Evaluated { record, expr } = evaluated;
+        let scratch = self.layout_cx.scratch;
+        let mut rows = Vec::new_in(scratch);
+        rows.resize(record.allocs(), Allocation::Unvisited);
+        rows[0] = Allocation::Visiting;
+        // Walk dependencies depth-first so every local target has a LIR row
+        // when its referring allocation is emitted. A back edge is a cycle.
+        let mut pending = Vec::new_in(scratch);
+        pending.push((0usize, 0usize));
+        let mut bytes = Vec::new_in(scratch);
+        let mut relocs = Vec::new_in(scratch);
+        while let Some((index, next)) = pending.last_mut() {
+            let allocation = record.alloc(*index)
+                .ok_or(malformed("a constant's allocation index past its record"))?;
+            if let Some(reloc) = allocation.relocs.get(*next) {
+                *next += 1;
+                if let DataTarget::Local(target) = reloc.target {
+                    let target = target as usize;
+                    match rows[target] {
+                        Allocation::Unvisited => {
+                            rows[target] = Allocation::Visiting;
+                            pending.push((target, 0));
+                        }
+                        Allocation::Visiting => return Err(BuildError::UnsupportedSig {
+                            what: "a constant with a cycle among its allocations",
+                        }),
+                        Allocation::Emitted(_) => {}
+                    }
+                }
+                continue;
+            }
+            if allocation.mutable {
+                return Err(BuildError::UnsupportedSig { what: "a constant with a mutable allocation" });
+            }
+            if !allocation.relocs.is_empty() && builder.ptr_bits() != 64 {
+                return Err(BuildError::UnsupportedSig {
+                    what: "64-bit constant relocations on a target with a different pointer width",
+                });
+            }
+            bytes.clear();
+            bytes.extend_from_slice(allocation.bytes);
+            relocs.clear();
+            for reloc in allocation.relocs {
+                let target = match reloc.target {
+                    DataTarget::Local(target) => {
+                        let Allocation::Emitted(reference) = rows[target as usize] else {
+                            return Err(malformed("a constant allocation emitted before its target"));
+                        };
+                        reference
+                    }
+                    DataTarget::Static(item) => self.static_reference(builder, item)?,
+                    DataTarget::Fn(key) => {
+                        let instance = self.adts.const_fn_instance(key, self.layout_cx.ground)
+                            .ok_or(BuildError::NoConstFnInstance { expr, key })?;
+                        let target = self.reify_target(instance)?;
+                        builder.reference(RefKind::Func, self.reference(target))
+                    }
+                    DataTarget::Vtable(key) => {
+                        let table = self.adts.const_vtable_ref(key, self.layout_cx.ground)
+                            .ok_or(BuildError::NoConstVtable { expr, key })?;
+                        builder.reference(RefKind::Vtable, self.record_vtable(table)?)
+                    }
+                };
+                let offset = reloc.offset as usize;
+                let word = &mut bytes[offset..offset + 8];
+                let addend = i64::from_le_bytes(word.try_into()
+                    .map_err(|_| malformed("a relocation word that is not eight bytes"))?);
+                word.fill(0);
+                relocs.push(DataReloc { offset: reloc.offset, target, addend });
+            }
+            rows[*index] = Allocation::Emitted(builder.data(&bytes, u32::from(allocation.align), &relocs));
+            pending.pop();
+        }
+        match rows[0] {
+            Allocation::Emitted(root) => Ok(root),
+            _ => Err(malformed("a constant whose root allocation was not emitted")),
+        }
+    }
+}

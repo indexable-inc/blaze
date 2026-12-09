@@ -1,5 +1,5 @@
 //! A `format_args!` template is parsed from the literal's VALUE, not its source text
-//! (blaze-lower fmt.rs `template_value`, `format_args_of`).
+//! (blaze-zir fmt.rs `template_value`, `format_args_of`).
 //!
 //! The real sites are turso core/functions/string.rs:206 `format!("{pad}q\u{e9}")`, :211
 //! `format!("q\u{e9}{pad}")` and core/vdbe/value.rs:2226 `format!("{}\u{e9}a", ..)`. turso
@@ -35,7 +35,7 @@ use blaze_ladder::front2::heads::Store;
 use blaze_ladder::front2::lower_made::{LowerTarget, lower_made};
 use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::refusal::SourceFile;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_own::Alloc;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};

@@ -306,6 +306,15 @@ pub struct CtxNode {
 }
 
 impl CtxNode {
+    /// Persist this context in a table whose preceding rows have the stream's numbering.
+    pub fn record(self, index: usize) -> Option<blaze_tokens::NodeRow> {
+        let parent = blaze_tokens::Ctx::checked(self.parent.raw(), index)?;
+        Some(blaze_tokens::NodeRow::of(blaze_tokens::CtxNode {
+            parent,
+            mark: crate::token_record::record_mark(self.mark),
+        }))
+    }
+
     fn encode<S: Sink>(self, out: &mut S) {
         out.put(&self.parent.0.to_be_bytes());
         let Mark { of, transparency, edition, site, local_inner } = self.mark;
@@ -528,6 +537,21 @@ impl<'a> TokenStream<'a> {
     /// The text of the token at `at`.
     pub fn text_at(&self, at: usize) -> &str {
         self.text_of(&self.tokens()[at])
+    }
+
+    /// The number of stream tokens forming a `$crate` root at `at`.
+    /// A transcribed root is one identifier. A written root is a dollar and a plain `crate`.
+    pub fn dollar_crate_len(&self, at: usize) -> Option<usize> {
+        let token = self.tokens().get(at)?;
+        match token.kind {
+            TokenKind::Ident { raw: Raw::No, .. } if self.text_of(token) == "$crate" => Some(1),
+            TokenKind::Punct { char: '$', .. } => {
+                let next = self.tokens().get(at + 1)?;
+                (matches!(next.kind, TokenKind::Ident { raw: Raw::No, .. })
+                    && self.text_of(next) == "crate").then_some(2)
+            }
+            _ => None,
+        }
     }
 
     pub fn contexts(&self) -> &[CtxNode] {
@@ -1291,7 +1315,7 @@ pub fn lex_inside<'a>(
 /// `TextMarks` or a lowered body's marks) is in a context of that mark
 /// ([`crate::origin_column::TextMark::as_outer_mark`]), and a marked `$` touching `crate` is one
 /// `$crate` identifier, as the expansion made it (the column starts a `$crate` row at its `$`:
-/// blaze-lower `mark_site::column_of_copy`). A token with no mark is as [`lex`] makes it: written
+/// blaze-zir `body::mark_site::column_of_copy`). A token with no mark is as [`lex`] makes it: written
 /// at the call, its `$` and `crate` stay two tokens, as rustc lexes a `$crate` written outside a
 /// macro.
 ///

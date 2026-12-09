@@ -1,16 +1,21 @@
-//! Parallel executable linking, Mach-O delta patch-linking, and atomic output publishing for
+//! Parallel executable linking, incremental patch-linking, and atomic output publishing for
 //! `blaze build`.
 
 use core::fmt;
 
 use blaze_code::record::Symbol as CodeSymbol;
 use blaze_export::{
-    DeltaRefusal, DeltaResult, ExportLinkTimes, ExportRunner, Exported, Platform, RecordView,
-    RecordsProgramIn, SequentialExportRunner, SlotTable, SlotTableCodecError,
+    BulkIoBackend, BulkSliceWriter, DeltaRefusal, ExportError, ExportLinkTimes, ExportRunner,
+    Exported, FileStamp, IncrementalLayoutConfig, IncrementalPatchResult, MemSliceSink,
+    MemSliceWriter, PatchCommitState, Platform, RecordView, RecordsProgramIn,
+    SequentialExportRunner, SliceOutputSink, SlotTable, SlotTableCodecError,
 };
 use blaze_own::{AVec, SharedAlloc, String, Vec};
 use bstd::Cx;
-use bstd::fs::{Content, Durable, Fs, FsKind};
+use bstd::fs::{Content, Dir, Durable, Fs, FsKind, ReadWrite};
+use bstd::io::bulk::{BulkError, NativeSliceWriter, SliceWriter};
+#[cfg(target_os = "linux")]
+use bstd::io::bulk::{BulkWriter, FixedSlabPool, FixedSlabPoolOpts, SlabPolicy};
 use bstd::mem::Frame;
 use bstd::path::Path;
 
@@ -20,25 +25,26 @@ use crate::phases::Phases;
 use super::error::{ExportCliError, OutputPathIssue, box_err, owned_fmt, owned_str};
 use super::report_build_activity;
 
-/// Virtual reservation for the short-lived Mach-O delta read frame holding the previous executable
-/// and `.blaze-slots` sidecar only during `try_macho_delta_link` (dropped immediately upon return
-/// so a fallback full link never holds duplicate image bytes in RAM; untouched pages cost zero RSS).
-pub(super) const DELTA_READ_FRAME_RESERVE: usize = 5 << 30;
+/// Sidecar file suffix for incremental executable patching.
 
-/// Sidecar file suffix persisted next to a Mach-O executable for incremental delta patch-linking.
 pub(super) const SLOTS_SIDECAR_SUFFIX: &str = ".blaze-slots";
 
-/// Upper bound on changed functions eligible for in-place Mach-O delta patch-linking before
-/// falling cleanly into a full BOLT-reordered link.
+/// Upper bound on changed functions eligible for incremental patching.
 pub(super) const MACHO_DELTA_MAX_CHANGED_FNS: usize = 256;
 
-/// Explicit reason why a macOS arm64 `--release` / `--standalone` build ran a full Mach-O link
-/// instead of an in-place delta patch (Rule 3).
+/// Reason the incremental baseline could not be reused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum DeltaSkipNote {
     NoBaseline,
     CorruptSidecar(SlotTableCodecError),
     MissingSlotMeta,
+    PlatformChanged,
+    #[cfg(unix)]
+    FileStampChanged,
+    #[cfg(unix)]
+    FileBusy,
+    #[cfg(not(unix))]
+    HostCannotPatch,
     InputsChanged,
     FunctionSetChanged,
     TooManyChanged { changed: usize, total: usize },
@@ -51,6 +57,13 @@ impl fmt::Display for DeltaSkipNote {
             DeltaSkipNote::NoBaseline => f.write_str("no prior executable or BLZSLT01 sidecar"),
             DeltaSkipNote::CorruptSidecar(err) => write!(f, "invalid BLZSLT01 sidecar: {err}"),
             DeltaSkipNote::MissingSlotMeta => f.write_str("BLZSLT01 sidecar lacks per-slot metadata"),
+            DeltaSkipNote::PlatformChanged => f.write_str("baseline executable platform changed"),
+            #[cfg(not(unix))]
+            DeltaSkipNote::HostCannotPatch => f.write_str("native executable patching requires a Unix host"),
+            #[cfg(unix)]
+            DeltaSkipNote::FileStampChanged => f.write_str("baseline executable file stamp changed"),
+            #[cfg(unix)]
+            DeltaSkipNote::FileBusy => f.write_str("baseline executable is currently running (ETXTBSY)"),
             DeltaSkipNote::InputsChanged => f.write_str("non-text inputs (data, imports, TLS, profile, natives, or symtab) changed"),
             DeltaSkipNote::FunctionSetChanged => f.write_str("reached function set changed"),
             DeltaSkipNote::TooManyChanged { changed, total } => {
@@ -61,11 +74,10 @@ impl fmt::Display for DeltaSkipNote {
     }
 }
 
-/// Result of attempting Mach-O delta patch-linking during one `blaze export`.
+/// Outcome of attempting an incremental AOT link.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum DeltaLinkReport {
-    NotApplicable,
-    Patched { patched_fns: usize, total_fns: usize, touched_pages: usize },
+    Patched { patched_fns: usize, total_fns: usize, touched_pages: usize, relocated_fns: usize },
     FullLink { reason: DeltaSkipNote },
 }
 
@@ -332,21 +344,19 @@ impl ExportRunner for CliExportRunner<'_> {
     }
 }
 
-/// Linked native executable bytes, optional `.blaze-slots` sidecar bytes, and telemetry from
-/// [`link_export_program`].
+/// Published executable telemetry and the optional sidecar that still needs to be published.
 pub(super) struct LinkedExport {
-    pub(super) exe_bytes: AVec<'static, u8>,
-    pub(super) slot_path: Option<crate::guarded::Guarded<'static, blaze_own::cap::String>>,
+    // The caller can publish the sidecar on a worker while this guard stays alive.
+    #[cfg(unix)]
+    _output_lock: Option<OutputLock>,
+    pub(super) slot_path: crate::guarded::Guarded<'static, blaze_own::cap::String>,
     pub(super) next_slot_table_bytes: Option<AVec<'static, u8>>,
-    pub(super) skip_exe_write: bool,
     pub(super) exported: Exported,
     pub(super) link_times: ExportLinkTimes,
     pub(super) delta_report: DeltaLinkReport,
 }
 
-/// Phase 4 of `export_program`: links `program_in` for `platform` (attempting `O(|changed|)`
-/// Mach-O delta patch-linking on macOS arm64 before full parallel linking) and encodes any
-/// updated `BLZSLT01` slot table sidecar.
+/// Links and publishes an executable and prepares any updated BLZSLT01 sidecar.
 #[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "link phase joins platform, fs, output path, ProgramIn, worker budget, progress, and allocators")]
 pub(super) fn link_export_program(
@@ -375,90 +385,430 @@ pub(super) fn link_export_program(
         began: link_began,
         progress: Some(link_progress),
     };
-    let mut exe_bytes: AVec<'static, u8> = Vec::new_in(heap.alloc());
-    let mut next_slot_table_bytes: Option<AVec<'static, u8>> = None;
-    let mut skip_exe_write = false;
-    let slot_path = (platform == Platform::MacosArm64).then(|| {
-        crate::guarded::format_scratch(heap.alloc(), format_args!("{output_path}{SLOTS_SIDECAR_SUFFIX}"))
-    });
-    let (exported, link_times, delta_report) = if let Some(slot_path) = slot_path.as_ref() {
-        let delta_runner = CliExportRunner {
-            cx,
-            workers,
-            shared: heap.shared(),
-            phases,
-            began: link_began,
-            progress: None,
-        };
-        let delta_attempt = try_macho_delta_link(
-            cx,
-            fs,
-            output_path,
-            slot_path.0.as_str(),
-            program_in,
-            frame,
-            heap,
-            &delta_runner,
-        )?;
-        match delta_attempt {
-            MachoDeltaAttempt::Patched {
-                bytes,
-                exported,
-                encoded_slots,
-                patched_fns,
-                total_fns,
-                touched_pages,
-            } => {
-                skip_exe_write = patched_fns == 0 && touched_pages == 0;
-                exe_bytes = bytes;
-                next_slot_table_bytes = encoded_slots;
-                (
-                    exported,
-                    ExportLinkTimes::default(),
-                    DeltaLinkReport::Patched { patched_fns, total_fns, touched_pages },
-                )
-            }
-            MachoDeltaAttempt::NeedFullLink { reason } => {
-                let _link_span = cx.span("export: blaze_export::export_records_par");
-                let (exported, link_times, maybe_slots) = blaze_export::export_records_par_with_slots(
-                    program_in,
-                    platform,
-                    &mut exe_bytes,
-                    heap.alloc(),
-                    &export_runner,
-                )
-                .map_err(|error| box_err(ExportCliError::Export(error), heap))?;
-                if let Some(slots) = maybe_slots {
-                    let encoded = slots.encode(heap.alloc()).map_err(|why| {
-                        box_err(
-                            ExportCliError::Decode {
-                                symbol: [0; 32],
-                                what: "BLZSLT01 slot table encode",
-                                shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
-                            },
-                            heap,
-                        )
-                    })?;
-                    next_slot_table_bytes = Some(encoded);
-                }
-                (exported, link_times, DeltaLinkReport::FullLink { reason })
-            }
-        }
+    let slot_path = crate::guarded::format_scratch(heap.alloc(), format_args!("{output_path}{SLOTS_SIDECAR_SUFFIX}"));
+    #[cfg(unix)]
+    let output_lock = if cx.is_simulated() {
+        None
     } else {
-        let _link_span = cx.span("export: blaze_export::export_records_par");
-        let (exported, link_times) =
-            blaze_export::export_records_par(program_in, platform, &mut exe_bytes, heap.alloc(), &export_runner)
-                .map_err(|error| box_err(ExportCliError::Export(error), heap))?;
-        (exported, link_times, DeltaLinkReport::NotApplicable)
+        ensure_output_parent_dir(cx, fs, output_path, heap)?;
+        Some(OutputLock::acquire(slot_path.0.as_str(), heap.shared()).map_err(|err| err.into_cli_error(heap))?)
+    };
+    let delta_runner = CliExportRunner { progress: None, ..export_runner };
+    let (exported, link_times, delta_report, next_slot_table_bytes) = match try_incremental_patch_link(
+        cx, fs, platform, output_path, slot_path.0.as_str(), program_in, frame, heap, &delta_runner,
+    )? {
+        IncrementalPatchAttempt::Patched {
+            exported, encoded_slots, link_times, patched_fns, total_fns, touched_pages, relocated_fns,
+        } => (
+            exported,
+            link_times,
+            DeltaLinkReport::Patched { patched_fns, total_fns, touched_pages, relocated_fns },
+            encoded_slots,
+        ),
+        IncrementalPatchAttempt::NeedFullLink { reason } => {
+            let _link_span = cx.span("export: parallel slice output");
+            if !cfg!(unix) || cx.is_simulated() {
+                ensure_output_parent_dir(cx, fs, output_path, heap)?;
+            }
+            let alloc = heap.alloc();
+            let export = |sink: &mut HostSliceOutputSink<'_>| {
+                blaze_export::export_records_par_into_slices_with_slots(
+                    program_in, &[], platform, IncrementalLayoutConfig::PADDED, sink, alloc, &export_runner,
+                )
+            };
+            let (result, stamp) = if cx.is_simulated() {
+                let (dir, path) = output_location(cx, fs, output_path, heap.shared())
+                    .map_err(|e| e.into_cli_error(heap))?;
+                let mut sink = SimSliceOutputSink { cx, dir, path, alloc };
+                (blaze_export::export_records_par_into_slices_with_slots(
+                    program_in, &[], platform, IncrementalLayoutConfig::PADDED, &mut sink, alloc, &export_runner,
+                ), FileStamp::default())
+            } else {
+                let mut sink = HostSliceOutputSink {
+                    cx,
+                    output_path, shared: heap.shared(), stamp: FileStamp::default(),
+                };
+                let result = export(&mut sink);
+                (result, sink.stamp)
+            };
+            let (exported, link_times, slots) = result
+                .map_err(|e| e.into_cli_error(heap))?
+                .map_err(|e| box_err(ExportCliError::Export(e), heap))?;
+            let next_slot_table_bytes = match slots {
+                Some(mut slots) => {
+                    slots.set_file_stamp(stamp);
+                    slots.set_commit_state(PatchCommitState::Clean);
+                    Some(encode_slots(&slots, frame, heap)?)
+                }
+                None => None,
+            };
+            (exported, link_times, DeltaLinkReport::FullLink { reason }, next_slot_table_bytes)
+        }
     };
     Ok(LinkedExport {
-        exe_bytes,
-        slot_path,
-        next_slot_table_bytes,
-        skip_exe_write,
-        exported,
-        link_times,
-        delta_report,
+        #[cfg(unix)]
+        _output_lock: output_lock,
+        slot_path, next_slot_table_bytes, exported, link_times, delta_report,
+    })
+}
+
+#[cfg(unix)]
+struct OutputLock {
+    _fd: blaze_sys::posix::io::OwnedFd,
+}
+
+#[cfg(unix)]
+impl OutputLock {
+    fn acquire(sidecar_path: &str, shared: SharedAlloc<'static>) -> Result<Self, OutputIoWorkerError> {
+        use blaze_sys::Errno;
+        use blaze_sys::posix::io::{FlockOp, OpenFlags, flock, open};
+
+        let path = crate::guarded::format_scratch(shared.local(), format_args!("{sidecar_path}.lock"));
+        let path = path.0.as_str();
+        let mut buf = [0; 4096];
+        let sys_path = syscall_path(path, &mut buf, shared)?;
+        let flags = OpenFlags::WRITE.with(OpenFlags::CREATE).with(OpenFlags::CLOSE_ON_EXEC);
+        let fd = open(sys_path, flags, 0o644)
+            .map_err(|errno| executable_io(path, "open output lock", errno, shared))?;
+        loop {
+            match flock(fd.fd(), FlockOp::Exclusive) {
+                Ok(()) => return Ok(Self { _fd: fd }),
+                Err(Errno::Intr) => continue,
+                Err(errno) => return Err(executable_io(path, "lock output", errno, shared)),
+            }
+        }
+    }
+}
+
+struct SimSliceOutputSink<'a> {
+    cx: &'a Cx,
+    dir: Dir<ReadWrite>,
+    path: Path,
+    alloc: blaze_own::Alloc<'static>,
+}
+
+/// Reuses the in-memory writer while keeping publish failures in the host error type.
+struct SimSliceWriter<'a>(MemSliceWriter<'a>);
+
+impl BulkSliceWriter for SimSliceWriter<'_> {
+    type Error = OutputIoWorkerError;
+
+    fn backend(&self) -> BulkIoBackend {
+        self.0.backend()
+    }
+
+    fn write_slice_at(&self, offset: u64, bytes: &[u8]) -> Result<(), Self::Error> {
+        self.0.write_slice_at(offset, bytes).map_err(|_| OutputIoWorkerError::SliceRange)
+    }
+
+    fn read_slice_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.read_slice_at(offset, dst).map_err(|_| OutputIoWorkerError::SliceRange)
+    }
+}
+
+impl SliceOutputSink for SimSliceOutputSink<'_> {
+    type Error = OutputIoWorkerError;
+    type Writer<'w> = SimSliceWriter<'w> where Self: 'w;
+
+    fn write_slices<R>(
+        &mut self,
+        len: usize,
+        emit: impl FnOnce(&Self::Writer<'_>) -> Result<R, ExportError>,
+    ) -> Result<Result<R, ExportError>, Self::Error> {
+        let mut bytes = with alloc = self.alloc { crate::guarded::Scratch::new() };
+        let result = MemSliceSink::new(&mut bytes, self.alloc)
+            .write_slices(len, |writer| emit(&SimSliceWriter(*writer)))
+            .map_err(|_| OutputIoWorkerError::SliceRange)?;
+        if result.is_ok() {
+            self.dir.publish(self.cx, &self.path, Content::bytes(bytes.as_slice()), Durable::No)
+                .map_err(OutputIoWorkerError::WriteOutput)?;
+        }
+        Ok(result)
+    }
+}
+
+struct HostSliceOutputSink<'a> {
+    cx: &'a Cx,
+    output_path: &'a str,
+    shared: SharedAlloc<'static>,
+    stamp: FileStamp,
+}
+
+#[cfg(unix)]
+fn posix_slice_backend() -> BulkIoBackend {
+    #[cfg(target_os = "linux")]
+    return BulkIoBackend::LinuxIoUringFixed;
+    #[cfg(target_os = "macos")]
+    return BulkIoBackend::MacosParallelPwrite;
+}
+
+#[cfg(unix)]
+struct PosixNativeSliceWriter<'a> {
+    fd: &'a blaze_sys::posix::io::OwnedFd,
+    path: &'a str,
+    shared: SharedAlloc<'static>,
+    #[cfg(target_os = "linux")]
+    cx: &'a Cx,
+    #[cfg(target_os = "linux")]
+    lanes: Vec<bstd::sync::Lock<Option<LinuxSliceLane>>, SharedAlloc<'static>>,
+    #[cfg(target_os = "macos")]
+    writer: NativeSliceWriter<'static>,
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxSliceLane {
+    // Drop the ring before the registered slab.
+    writer: NativeSliceWriter<'static>,
+    slab: FixedSlabPool,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxSliceLane {
+    const SLOT_BYTES: usize = 256 << 10;
+
+    fn new(fd: blaze_sys::Fd) -> Result<Self, BulkError> {
+        let fd = blaze_sys::posix::io::dup_at_least(fd, 0, true)
+            .map_err(|errno| BulkError::Os { op: bstd::io::bulk::BulkOp::Open, errno })?;
+        let writer = NativeSliceWriter::from_owned_fd_worker_pool(fd)?;
+        let slab = FixedSlabPool::try_new(FixedSlabPoolOpts {
+            slot_bytes: Self::SLOT_BYTES,
+            slot_count: 1,
+            policy: SlabPolicy::StandardAligned,
+        })?;
+        Ok(Self { writer, slab })
+    }
+}
+
+#[cfg(unix)]
+impl<'a> PosixNativeSliceWriter<'a> {
+    fn new(
+        fd: &'a blaze_sys::posix::io::OwnedFd,
+        sink: &'a HostSliceOutputSink<'_>,
+        len: Option<usize>,
+    ) -> Result<Self, OutputIoWorkerError> {
+        let error = |error| bulk_output_error(sink.output_path, error, sink.shared);
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(len) = len {
+                NativeSliceWriter::prepare_file(fd.fd(), len as u64).map_err(error)?;
+            }
+            // Bound total pinned buffers to 4 MiB. A patch emitter runs sequentially.
+            let lanes = len.map_or(1, |len| {
+                len.div_ceil(LinuxSliceLane::SLOT_BYTES)
+                    .min(sink.cx.workers() as usize)
+                    .clamp(1, 16)
+            });
+            let mut ring_lanes = Vec::with_capacity_in(lanes, sink.shared);
+            ring_lanes.resize_with(lanes, || bstd::sync::Lock::new("export: fixed write ring", None));
+            Ok(Self { fd, path: sink.output_path, shared: sink.shared, cx: sink.cx, lanes: ring_lanes })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let duplicate = blaze_sys::posix::io::dup_at_least(fd.fd(), 0, true)
+                .map_err(|errno| executable_io(sink.output_path, "duplicate executable descriptor", errno, sink.shared))?;
+            let mut writer = NativeSliceWriter::from_owned_fd(duplicate);
+            if let Some(len) = len {
+                writer.prepare_output(len as u64).map_err(error)?;
+            }
+            Ok(Self { fd, path: sink.output_path, shared: sink.shared, writer })
+        }
+    }
+
+    fn sync_full(&mut self) -> Result<(), OutputIoWorkerError> {
+        #[cfg(target_os = "linux")]
+        return blaze_sys::posix::io::fsync(self.fd.fd())
+            .map_err(|errno| executable_io(self.path, "sync executable", errno, self.shared));
+        #[cfg(target_os = "macos")]
+        self.writer.sync_full().map_err(|error| bulk_output_error(self.path, error, self.shared))
+    }
+}
+
+#[cfg(unix)]
+impl BulkSliceWriter for PosixNativeSliceWriter<'_> {
+    type Error = OutputIoWorkerError;
+
+    fn backend(&self) -> BulkIoBackend {
+        posix_slice_backend()
+    }
+
+    fn write_slice_at(&self, offset: u64, bytes: &[u8]) -> Result<(), Self::Error> {
+        let error = |error| bulk_output_error(self.path, error, self.shared);
+        #[cfg(target_os = "linux")]
+        {
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            let stripe = offset / LinuxSliceLane::SLOT_BYTES as u64;
+            let index = (stripe % self.lanes.len() as u64) as usize;
+            let mut slot = self.lanes[index].lock(self.cx)
+                .map_err(|_| OutputIoWorkerError::TaskStopped("export fixed write ring"))?;
+            let lane = match &mut *slot {
+                Some(lane) => lane,
+                vacant => vacant.insert(LinuxSliceLane::new(self.fd.fd()).map_err(error)?),
+            };
+            lane.writer.write_slice_at(&mut lane.slab, offset, bytes).map(|_| ()).map_err(error)
+        }
+        #[cfg(target_os = "macos")]
+        self.writer.write_positioned_slice(offset, bytes).map(|_| ()).map_err(error)
+    }
+
+    fn read_slice_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), Self::Error> {
+        bstd::io::bulk::read_output_slice_at(self.fd.fd(), offset, dst)
+            .map_err(|error| bulk_output_error(self.path, error, self.shared))
+    }
+}
+
+#[cfg(unix)]
+impl SliceOutputSink for HostSliceOutputSink<'_> {
+    type Error = OutputIoWorkerError;
+    type Writer<'w> = PosixNativeSliceWriter<'w> where Self: 'w;
+
+    fn write_slices<R>(
+        &mut self,
+        len: usize,
+        emit: impl FnOnce(&Self::Writer<'_>) -> Result<R, ExportError>,
+    ) -> Result<Result<R, ExportError>, Self::Error> {
+        use blaze_sys::posix::io::{CWD, OpenFlags, close, openat};
+        use blaze_sys::posix::proc::{Unlink, change_mode, rename_at, unlink_at};
+
+        let output = self.output_path;
+        let shared = self.shared;
+        let stage = executable_stage_path(output, blaze_sys::posix::thread::getpid() as u32, shared);
+        let mut stage_buf = [0; 4096];
+        let mut output_buf = [0; 4096];
+        let stage = syscall_path(stage.as_str(), &mut stage_buf, shared)?;
+        let final_name = syscall_path(output, &mut output_buf, shared)?;
+        let error = |what, errno| executable_io(output, what, errno, shared);
+        let flags = OpenFlags::READ_WRITE.with(OpenFlags::CREATE)
+            .with(OpenFlags::EXCLUSIVE).with(OpenFlags::CLOSE_ON_EXEC);
+        let fd = openat(CWD, stage, flags, 0o755)
+            .map_err(|errno| error("create executable staging file", errno))?;
+
+        let _backend_span = self.cx.span(posix_slice_backend().name());
+        let result = (|| {
+            let mut writer = PosixNativeSliceWriter::new(&fd, self, Some(len))?;
+            let result = emit(&writer);
+            if result.is_ok() {
+                change_mode(fd.fd(), 0o755).map_err(|errno| error("mark staged executable", errno))?;
+                writer.sync_full()?;
+            }
+            drop(writer);
+            close(fd).map_err(|errno| error("close staged executable", errno))?;
+            if result.is_ok() {
+                rename_at(CWD, stage, CWD, final_name)
+                    .map_err(|errno| error("publish executable", errno))?;
+                self.stamp = executable_stamp(output, shared)?;
+            }
+            Ok(result)
+        })();
+        if !matches!(&result, Ok(Ok(_))) {
+            let _ = unlink_at(CWD, stage, Unlink::File);
+        }
+        result
+    }
+}
+
+#[cfg(windows)]
+struct WindowsHostSliceWriter<'a> {
+    writer: NativeSliceWriter<'static>,
+    path: &'a str,
+    shared: SharedAlloc<'static>,
+}
+
+#[cfg(windows)]
+fn windows_output_error(what: &'static str, error: std::io::Error) -> OutputIoWorkerError {
+    OutputIoWorkerError::WindowsExecutableIo { what, error }
+}
+
+#[cfg(windows)]
+impl BulkSliceWriter for WindowsHostSliceWriter<'_> {
+    type Error = OutputIoWorkerError;
+
+    fn backend(&self) -> BulkIoBackend {
+        BulkIoBackend::WindowsOverlapped
+    }
+
+    fn write_slice_at(&self, offset: u64, src: &[u8]) -> Result<(), Self::Error> {
+        self.writer.write_positioned_slice(offset, src).map(|_| ())
+            .map_err(|error| bulk_output_error(self.path, error, self.shared))
+    }
+
+    fn read_slice_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), Self::Error> {
+        self.writer.read_positioned_slice(offset, dst)
+            .map_err(|error| bulk_output_error(self.path, error, self.shared))
+    }
+}
+
+#[cfg(windows)]
+impl SliceOutputSink for HostSliceOutputSink<'_> {
+    type Error = OutputIoWorkerError;
+    type Writer<'w> = WindowsHostSliceWriter<'w> where Self: 'w;
+
+    fn write_slices<R>(
+        &mut self,
+        len: usize,
+        emit: impl FnOnce(&Self::Writer<'_>) -> Result<R, ExportError>,
+    ) -> Result<Result<R, ExportError>, Self::Error> {
+        let output = self.output_path;
+        let shared = self.shared;
+        let stage = executable_stage_path(output, std::process::id(), shared);
+        let stage = stage.as_str();
+        let error = |error| bulk_output_error(output, error, shared);
+        let mut writer = WindowsHostSliceWriter {
+            writer: NativeSliceWriter::create_new(stage.as_bytes()).map_err(error)?,
+            path: output,
+            shared,
+        };
+        let _backend_span = self.cx.span(writer.backend().name());
+        let result = (move || {
+            writer.writer.prepare_output(len as u64).map_err(error)?;
+            let result = emit(&writer);
+            if result.is_ok() {
+                writer.writer.sync_full().map_err(error)?;
+            }
+            drop(writer);
+            if result.is_ok() {
+                std::fs::rename(stage, output)
+                    .map_err(|error| windows_output_error("publish executable", error))?;
+            }
+            Ok(result)
+        })();
+        if !matches!(&result, Ok(Ok(_))) {
+            let _ = std::fs::remove_file(stage);
+        }
+        result
+    }
+}
+
+fn bulk_output_error(path: &str, error: BulkError, shared: SharedAlloc<'static>) -> OutputIoWorkerError {
+    OutputIoWorkerError::BulkExecutableIo { path: String::from_str_in(path, shared), error }
+}
+
+fn executable_stage_path(output: &str, pid: u32, shared: SharedAlloc<'static>) -> String<SharedAlloc<'static>> {
+    use core::fmt::Write as _;
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut stage = String::new_in(shared);
+    let _ = write!(stage, "{output}.blaze-link.{pid}.{seq}");
+    stage
+}
+
+fn encode_slots(
+    slots: &SlotTable<'_>,
+    frame: &Frame,
+    heap: &'static blaze_own::Heap,
+) -> Result<AVec<'static, u8>, CliError> {
+    slots.encode(heap.alloc()).map_err(|why| {
+        box_err(
+            ExportCliError::Decode {
+                symbol: [0; 32],
+                what: "BLZSLT01 slot table encode",
+                shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
+            },
+            heap,
+        )
     })
 }
 
@@ -474,12 +824,15 @@ pub(super) enum OutputIoWorkerError {
     #[cfg(unix)]
     Chmod { path: String<SharedAlloc<'static>>, errno: blaze_sys::Errno },
     #[cfg(unix)]
-    PreallocWrite {
+    ExecutableIo {
         path: String<SharedAlloc<'static>>,
         what: &'static str,
         errno: blaze_sys::Errno,
     },
-    Frame,
+    BulkExecutableIo { path: String<SharedAlloc<'static>>, error: BulkError },
+    SliceRange,
+    #[cfg(windows)]
+    WindowsExecutableIo { what: &'static str, error: std::io::Error },
     TaskStopped(&'static str),
 }
 
@@ -500,14 +853,30 @@ impl OutputIoWorkerError {
                 errno,
             },
             #[cfg(unix)]
-            OutputIoWorkerError::PreallocWrite { path, what, errno } => {
+            OutputIoWorkerError::ExecutableIo { path, what, errno } => {
                 let shown = super::error::ErrorText::format(
                     format_args!("`{}`: {} ({}): {}", path.as_str(), errno.name(), errno.raw(), errno.what()),
                     heap.alloc(),
                 );
                 ExportCliError::Decode { symbol: [0; 32], what, shown }
             }
-            OutputIoWorkerError::Frame => ExportCliError::Frame,
+            OutputIoWorkerError::SliceRange => ExportCliError::Decode {
+                symbol: [0; 32],
+                what: "executable slice range",
+                shown: owned_str("slice extends beyond the executable", heap.alloc()),
+            },
+            OutputIoWorkerError::BulkExecutableIo { path, error } => ExportCliError::Decode {
+                symbol: [0; 32],
+                what: "native executable I/O",
+                shown: super::error::ErrorText::format(
+                    format_args!("`{}`: {error}", path.as_str()), heap.alloc()),
+            },
+            #[cfg(windows)]
+            OutputIoWorkerError::WindowsExecutableIo { what, error } => ExportCliError::Decode {
+                symbol: [0; 32],
+                what,
+                shown: super::error::ErrorText::format(format_args!("{error}"), heap.alloc()),
+            },
             OutputIoWorkerError::TaskStopped(what) => ExportCliError::Decode {
                 symbol: [0; 32],
                 what,
@@ -548,78 +917,77 @@ fn ensure_output_parent_dir_send(
         OutputTarget::Absolute { parent, dir, .. } => {
             let dir_path = Path::new(dir).map_err(OutputIoWorkerError::OutputPath)?;
             let _ = fs.home(cx, parent, &dir_path).map_err(OutputIoWorkerError::OutputHome)?;
+            if cx.is_simulated() {
+                let base = if parent == "/" {
+                    fs.root()
+                } else {
+                    let path = Path::new(parent.trim_start_matches('/')).map_err(OutputIoWorkerError::OutputPath)?;
+                    fs.home(cx, "/", &path).map_err(OutputIoWorkerError::OutputHome)?
+                };
+                match base.make_dir(cx, &dir_path, Durable::No) {
+                    Ok(_) => {}
+                    Err(err) if err.kind == FsKind::Exists => {}
+                    Err(err) => return Err(OutputIoWorkerError::WriteOutput(err)),
+                }
+            }
+            #[cfg(unix)]
+            if !cx.is_simulated() {
+                let path = crate::guarded::format_scratch(shared.local(), format_args!("{}/{dir}", parent.trim_end_matches('/')));
+                let mut buf = [0; 4096];
+                let sys_path = syscall_path(path.0.as_str(), &mut buf, shared)?;
+                match blaze_sys::posix::proc::make_dir_mode(sys_path, 0o777) {
+                    Ok(()) | Err(blaze_sys::Errno::Exist) => {}
+                    Err(errno) => return Err(executable_io(path.0.as_str(), "create executable parent", errno, shared)),
+                }
+            }
         }
     }
     Ok(())
 }
 
-fn write_output_file_send(
+fn output_location(
     cx: &Cx,
     fs: &Fs,
-    output_path: &str,
+    path: &str,
+    shared: SharedAlloc<'static>,
+) -> Result<(Dir<ReadWrite>, Path), OutputIoWorkerError> {
+    let target = parse_output_target(path).map_err(|why| OutputIoWorkerError::BadOutputPath {
+        path: String::from_str_in(path, shared),
+        why,
+    })?;
+    match target {
+        OutputTarget::Relative(rel) => Ok((fs.root(), Path::new(rel).map_err(OutputIoWorkerError::OutputPath)?)),
+        OutputTarget::Absolute { parent, dir, file } => {
+            let dir = Path::new(dir).map_err(OutputIoWorkerError::OutputPath)?;
+            let path = Path::new(file).map_err(OutputIoWorkerError::OutputPath)?;
+            let dir = fs.home(cx, parent, &dir).map_err(OutputIoWorkerError::OutputHome)?;
+            Ok((dir, path))
+        }
+    }
+}
+
+fn publish_slot_table(
+    cx: &Cx,
+    fs: &Fs,
+    path: &str,
     bytes: &[u8],
-    executable: bool,
+    durable: Durable,
     shared: SharedAlloc<'static>,
 ) -> Result<(), OutputIoWorkerError> {
-    let target = parse_output_target(output_path).map_err(|why| OutputIoWorkerError::BadOutputPath {
-        path: String::from_str_in(output_path, shared),
-        why,
-    })?;
-    #[cfg(unix)]
-    if executable && !cx.is_simulated() {
-        ensure_output_parent_dir_send(cx, fs, target, shared)?;
-        return write_preallocated_file_unix(output_path, bytes, true, shared);
-    }
-    match target {
-        OutputTarget::Relative(rel) => {
-            let path = Path::new(rel).map_err(OutputIoWorkerError::OutputPath)?;
-            fs.root()
-                .publish(cx, &path, Content::bytes(bytes), Durable::No)
-                .map_err(OutputIoWorkerError::WriteOutput)?;
-        }
-        OutputTarget::Absolute { parent, dir, file } => {
-            let dir_path = Path::new(dir).map_err(OutputIoWorkerError::OutputPath)?;
-            let file_path = Path::new(file).map_err(OutputIoWorkerError::OutputPath)?;
-            let out_dir = fs.home(cx, parent, &dir_path).map_err(OutputIoWorkerError::OutputHome)?;
-            out_dir
-                .publish(cx, &file_path, Content::bytes(bytes), Durable::No)
-                .map_err(OutputIoWorkerError::WriteOutput)?;
-        }
-    }
+    let (dir, path) = output_location(cx, fs, path, shared)?;
+    dir.publish(cx, &path, Content::bytes(bytes), durable).map_err(OutputIoWorkerError::WriteOutput)?;
     Ok(())
 }
 
-fn read_existing_output_shared(
+fn read_slot_table_shared(
     cx: &Cx,
     fs: &Fs,
-    path_str: &str,
-    label: &'static str,
-    frame_reserve: Option<usize>,
+    path: &str,
     shared: SharedAlloc<'static>,
 ) -> Result<Option<Vec<u8, SharedAlloc<'static>>>, OutputIoWorkerError> {
-    let target = parse_output_target(path_str).map_err(|why| OutputIoWorkerError::BadOutputPath {
-        path: String::from_str_in(path_str, shared),
-        why,
-    })?;
-    let local_frame = match frame_reserve {
-        Some(reserve) => Some(Frame::with_reserve(reserve, bstd::mem::Tag::Other).map_err(|_| OutputIoWorkerError::Frame)?),
-        None => None,
-    };
-    let read_frame: &Frame = local_frame.as_ref().unwrap_or_else(|| cx.frame());
-    let mut bytes = bstd::mem::Bytes::new_in(read_frame, label);
-    let read_res = match target {
-        OutputTarget::Relative(rel) => {
-            let path = Path::new(rel).map_err(OutputIoWorkerError::OutputPath)?;
-            fs.root().read_all(cx, &path, &mut bytes)
-        }
-        OutputTarget::Absolute { parent, dir, file } => {
-            let dir_path = Path::new(dir).map_err(OutputIoWorkerError::OutputPath)?;
-            let file_path = Path::new(file).map_err(OutputIoWorkerError::OutputPath)?;
-            let out_dir = fs.home(cx, parent, &dir_path).map_err(OutputIoWorkerError::OutputHome)?;
-            out_dir.read_all(cx, &file_path, &mut bytes)
-        }
-    };
-    match read_res {
+    let (dir, path) = output_location(cx, fs, path, shared)?;
+    let mut bytes = bstd::mem::Bytes::new_in(cx.frame(), "BLZSLT01 slot table sidecar");
+    match dir.read_all(cx, &path, &mut bytes) {
         Ok(_) => {
             let mut out = Vec::with_capacity_in(bytes.len(), shared);
             out.extend_from_slice(bytes.as_slice());
@@ -630,72 +998,31 @@ fn read_existing_output_shared(
     }
 }
 
-/// `Send`-safe entry point for [`write_export_outputs`] taking pure `&str` / `&[u8]` slices so
-/// callers can overlap it with disjoint store commits (`Max`, never `Sum`, Rule 100).
+/// Publishes the clean sidecar after the executable is published. The caller can overlap
+/// this with the store checkpoint.
 #[inline(never)]
 pub(super) fn write_export_outputs_slices_send(
     cx: &Cx,
     fs: &Fs,
-    output_path: &str,
-    exe_bytes: Option<&[u8]>,
-    slot_pair: Option<(&str, &[u8])>,
+    (path, bytes): (&str, &[u8]),
     phases: &Phases,
     shared: SharedAlloc<'static>,
 ) -> Result<u64, OutputIoWorkerError> {
     let io_began = phases.now();
-    match (exe_bytes, slot_pair) {
-        (Some(exe_slice), Some((slot_path_str, slot_bytes_slice))) if cx.workers() > 1 => {
-            let scope = cx.scope();
-            let slot_handle = scope.may_overlap(
-                "export: write BLZSLT01 sidecar",
-                1 << 20,
-                move |wcx: &Cx| -> Result<Result<(), OutputIoWorkerError>, core::convert::Infallible> {
-                    Ok(write_output_file_send(wcx, fs, slot_path_str, slot_bytes_slice, false, shared))
-                },
-            );
-            let exe_res = write_output_file_send(cx, fs, output_path, exe_slice, true, shared);
-            let slot_res = match slot_handle.join(cx) {
-                Ok(res) => res,
-                Err(_) => Err(OutputIoWorkerError::TaskStopped("BLZSLT01 sidecar write")),
-            };
-            let _ = scope.join(cx);
-            exe_res?;
-            slot_res?;
-        }
-        (Some(exe_slice), Some((slot_path_str, slot_bytes_slice))) => {
-            write_output_file_send(cx, fs, output_path, exe_slice, true, shared)?;
-            write_output_file_send(cx, fs, slot_path_str, slot_bytes_slice, false, shared)?;
-        }
-        (Some(exe_slice), None) => {
-            write_output_file_send(cx, fs, output_path, exe_slice, true, shared)?;
-        }
-        (None, Some((slot_path_str, slot_bytes_slice))) => {
-            write_output_file_send(cx, fs, slot_path_str, slot_bytes_slice, false, shared)?;
-        }
-        (None, None) => {}
-    }
+    publish_slot_table(cx, fs, path, bytes, Durable::No, shared)?;
     Ok(phases.since(io_began))
 }
 
-/// Atomically publishes the linked executable (when modified) and optional `.blaze-slots` sidecar,
-/// overlapping both independent file writes when multiple workers are available (`Max`, never
-/// `Sum`, Rule 100), and returning total I/O duration in nanoseconds.
 #[inline(never)]
 pub(super) fn write_export_outputs(
     cx: &Cx,
     fs: &Fs,
-    output_path: &str,
     linked: &LinkedExport,
     phases: &Phases,
     heap: &'static blaze_own::Heap,
 ) -> Result<u64, CliError> {
-    let exe_bytes = (!linked.skip_exe_write).then_some(linked.exe_bytes.as_slice());
-    let slot_pair = linked
-        .slot_path
-        .as_ref()
-        .map(|path| path.0.as_str())
-        .zip(linked.next_slot_table_bytes.as_deref());
-    write_export_outputs_slices_send(cx, fs, output_path, exe_bytes, slot_pair, phases, heap.shared())
+    let Some(bytes) = linked.next_slot_table_bytes.as_deref() else { return Ok(0) };
+    write_export_outputs_slices_send(cx, fs, (linked.slot_path.0.as_str(), bytes), phases, heap.shared())
         .map_err(|err| err.into_cli_error(heap))
 }
 
@@ -754,18 +1081,25 @@ pub(super) fn ensure_output_parent_dir(cx: &Cx, fs: &Fs, output_path: &str, heap
         .map_err(|err| err.into_cli_error(heap))
 }
 
-/// Atomically publishes `bytes` to `output_path` (preallocating blocks via `F_PREALLOCATE` /
-/// `fallocate` for executables on real Unix hosts, and through `bstd::fs` otherwise), optionally
-/// marking the file executable (`0o755`).
-pub(super) fn write_output_file(cx: &Cx, fs: &Fs, output_path: &str, bytes: &[u8], executable: bool, heap: &'static blaze_own::Heap) -> Result<(), CliError> {
-    write_output_file_send(cx, fs, output_path, bytes, executable, heap.shared())
-        .map_err(|err| err.into_cli_error(heap))
-}
-
-/// Atomically publishes `bytes` to `output_path` through `bstd::fs` and marks the resulting file
-/// executable (`0o755`) on real Unix hosts.
+/// Atomically publishes a JIT or bundle executable and sets its executable mode on Unix.
 pub(super) fn write_executable(cx: &Cx, fs: &Fs, output_path: &str, bytes: &[u8], heap: &'static blaze_own::Heap) -> Result<(), CliError> {
-    write_output_file(cx, fs, output_path, bytes, true, heap)
+    #[cfg(unix)]
+    let _output_lock = if !cx.is_simulated() {
+        ensure_output_parent_dir(cx, fs, output_path, heap)?;
+        let sidecar = crate::guarded::format_scratch(heap.alloc(), format_args!("{output_path}{SLOTS_SIDECAR_SUFFIX}"));
+        Some(OutputLock::acquire(sidecar.0.as_str(), heap.shared()).map_err(|err| err.into_cli_error(heap))?)
+    } else {
+        None
+    };
+    let (dir, path) = output_location(cx, fs, output_path, heap.shared())
+        .map_err(|err| err.into_cli_error(heap))?;
+    dir.publish(cx, &path, Content::bytes(bytes), Durable::No)
+        .map_err(|err| box_err(ExportCliError::WriteOutput(err), heap))?;
+    #[cfg(unix)]
+    if !cx.is_simulated() {
+        chmod_executable(output_path, heap)?;
+    }
+    Ok(())
 }
 
 /// Reads an existing output file (executable or `.blaze-slots` sidecar) through `bstd::fs` into
@@ -803,9 +1137,11 @@ pub(super) fn read_existing_output_file<'f>(
     }
 }
 
-pub(super) enum MachoDeltaAttempt<'a> {
+/// A successful attempt carries an executable that is already at its final path.
+pub(super) enum IncrementalPatchAttempt<'a> {
     Patched {
-        bytes: AVec<'a, u8>,
+        link_times: ExportLinkTimes,
+        relocated_fns: usize,
         exported: Exported,
         encoded_slots: Option<AVec<'a, u8>>,
         patched_fns: usize,
@@ -851,28 +1187,21 @@ using alloc: blaze_own::Alloc<'static> {
     Ok(changed)
 }
 
-/// Attempts an `O(|changed|)` incremental Mach-O delta patch-link against the previous executable
-/// at `output_path` and its persisted `BLZSLT01` sidecar at `slot_path` (Rules 3, 21, 25, 100).
-///
-/// Pipelined two-stage overlap (`Max`, never `Sum`):
-/// 1. Overlaps reading `slot_path` on a worker with computing `records_delta_inputs_digest` on
-///    the coordinator, and bails out before reading `output_path` whenever the sidecar is
-///    absent/invalid or non-text inputs/function count changed (avoiding a wasted 10–100 MB disk
-///    read).
-/// 2. Overlaps reading `output_path` into a short-lived local frame with scanning per-function
-///    record digests across `program_in.functions` on a worker.
-#[expect(clippy::too_many_arguments, reason = "delta link coordinator joins fs, output paths, ProgramIn, error frame, heap, and runner")]
-pub(super) fn try_macho_delta_link<R: ExportRunner>(
+/// Checks sidecar eligibility before accessing the previous executable. A successful patch
+/// publishes its image here, leaving only the clean sidecar for the caller to publish.
+#[expect(clippy::too_many_arguments, reason = "patch coordinator joins target, fs, output paths, program, allocator, and runner")]
+pub(super) fn try_incremental_patch_link<R: ExportRunner>(
     cx: &Cx,
     fs: &Fs,
+    platform: Platform,
     output_path: &str,
     slot_path: &str,
     program_in: &RecordsProgramIn<'_>,
     err_frame: &Frame,
     heap: &'static blaze_own::Heap,
     runner: &R,
-) -> Result<MachoDeltaAttempt<'static>, CliError> {
-    let _delta_span = cx.span("export: macho_delta_link");
+) -> Result<IncrementalPatchAttempt<'static>, CliError> {
+    let _delta_span = cx.span("export: incremental patch link");
     let alloc = heap.alloc();
     let shared = heap.shared();
 
@@ -884,156 +1213,197 @@ pub(super) fn try_macho_delta_link<R: ExportRunner>(
             "export: read BLZSLT01 sidecar",
             4 << 20,
             move |wcx: &Cx| -> Result<Result<Option<Vec<u8, SharedAlloc<'static>>>, OutputIoWorkerError>, core::convert::Infallible> {
-                Ok(read_existing_output_shared(wcx, fs, slot_path, "BLZSLT01 slot table sidecar", None, shared))
+                Ok(read_slot_table_shared(wcx, fs, slot_path, shared))
             },
         );
         let digest = blaze_export::records_delta_inputs_digest(program_in, alloc);
         let slot_res = match slot_handle.join(cx) {
             Ok(res) => res.map_err(|e| e.into_cli_error(heap)),
-            Err(_) => read_existing_output_shared(cx, fs, slot_path, "BLZSLT01 slot table sidecar", None, shared)
-                .map_err(|e| e.into_cli_error(heap)),
+            Err(_) => Err(OutputIoWorkerError::TaskStopped("BLZSLT01 sidecar read").into_cli_error(heap)),
         };
         let _ = scope.join(cx);
         (slot_res, digest)
     } else {
-        let slot_res = read_existing_output_shared(cx, fs, slot_path, "BLZSLT01 slot table sidecar", None, shared)
+        let slot_res = read_slot_table_shared(cx, fs, slot_path, shared)
             .map_err(|e| e.into_cli_error(heap));
         let digest = blaze_export::records_delta_inputs_digest(program_in, alloc);
         (slot_res, digest)
     };
 
     let Some(slot_raw) = slot_raw_res? else {
-        return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::NoBaseline });
+        return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::NoBaseline });
     };
     let prev_slots = match SlotTable::decode(slot_raw.as_slice(), alloc) {
         Ok(table) => table,
-        Err(err) => return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::CorruptSidecar(err) }),
+        Err(err) => return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::CorruptSidecar(err) }),
     };
     drop(slot_raw);
+    if prev_slots.commit_state() == PatchCommitState::InProgress {
+        return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::Refused(DeltaRefusal::PatchInProgress) });
+    }
+    if prev_slots.platform() != platform {
+        return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::PlatformChanged });
+    }
     if !prev_slots.has_full_meta() {
-        return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::MissingSlotMeta });
+        return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::MissingSlotMeta });
     }
     if inputs_digest != prev_slots.inputs_digest() {
-        return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::InputsChanged });
+        return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::InputsChanged });
     }
     let total_fns = program_in.functions.len();
     if u32::try_from(total_fns).ok() != Some(prev_slots.user_fn_count()) {
-        return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::FunctionSetChanged });
+        return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::FunctionSetChanged });
     }
 
-    // Stage 2: only now that sidecar metadata, inputs digest, and function count match, overlap
-    // reading `prev_binary` (10-100 MB disk I/O on worker) with scanning per-function record
-    // digests (CPU on coordinator, where `prev_slots` stays local).
-    let (prev_binary_res, scan_res) = if cx.workers() > 1 {
-        let scope = cx.scope();
-        let bin_handle = scope.may_overlap(
-            "export: read previous Mach-O binary",
-            2 << 20,
-            move |wcx: &Cx| -> Result<Result<Option<Vec<u8, SharedAlloc<'static>>>, OutputIoWorkerError>, core::convert::Infallible> {
-                Ok(read_existing_output_shared(
-                    wcx,
-                    fs,
-                    output_path,
-                    "previous Mach-O executable",
-                    Some(DELTA_READ_FRAME_RESERVE),
-                    shared,
-                ))
-            },
-        );
-        let scan_res = with alloc = shared.local() { scan_delta_changed_functions(program_in.functions, &prev_slots) };
-        let bin_res = match bin_handle.join(cx) {
-            Ok(res) => res.map_err(|e| e.into_cli_error(heap)),
-            Err(_) => read_existing_output_shared(
-                cx,
-                fs,
-                output_path,
-                "previous Mach-O executable",
-                Some(DELTA_READ_FRAME_RESERVE),
-                shared,
-            )
-            .map_err(|e| e.into_cli_error(heap)),
-        };
-        let _ = scope.join(cx);
-        (bin_res, scan_res)
-    } else {
-        let bin_res = read_existing_output_shared(
-            cx,
-            fs,
-            output_path,
-            "previous Mach-O executable",
-            Some(DELTA_READ_FRAME_RESERVE),
-            shared,
-        )
-        .map_err(|e| e.into_cli_error(heap));
-        let scan_res = with alloc = shared.local() { scan_delta_changed_functions(program_in.functions, &prev_slots) };
-        (bin_res, scan_res)
-    };
-
-    let Some(prev_binary) = prev_binary_res? else {
-        return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::NoBaseline });
-    };
-    if prev_binary.as_slice().is_empty() {
-        return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::NoBaseline });
-    }
-    let changed = match scan_res {
+    let scan = with alloc = alloc { scan_delta_changed_functions(program_in.functions, &prev_slots) };
+    let changed = match scan {
         Ok(changed) => changed,
-        Err(reason) => return Ok(MachoDeltaAttempt::NeedFullLink { reason }),
+        Err(reason) => return Ok(IncrementalPatchAttempt::NeedFullLink { reason }),
     };
-
     let changed_len = changed.len();
     let exceeds_ratio = total_fns >= 64 && changed_len.saturating_mul(4) > total_fns;
     if changed_len > MACHO_DELTA_MAX_CHANGED_FNS || exceeds_ratio {
-        return Ok(MachoDeltaAttempt::NeedFullLink {
+        return Ok(IncrementalPatchAttempt::NeedFullLink {
             reason: DeltaSkipNote::TooManyChanged { changed: changed_len, total: total_fns },
         });
     }
 
-    match blaze_export::export_records_par_macho_delta(
-        prev_binary.as_slice(),
-        &prev_slots,
-        changed.as_slice(),
-        alloc,
-        runner,
-    )
-    .map_err(|error| box_err(ExportCliError::Export(error), heap))?
-    {
-        DeltaResult::RequiresFullLink(refusal) => {
-            Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::Refused(refusal) })
-        }
-        DeltaResult::Patched { bytes, updated_slots, touched_pages } => {
-            let exported = blaze_export::summarize_records_macho_delta(program_in, &updated_slots, bytes.as_slice())
-                .map_err(|error| box_err(ExportCliError::Export(error), heap))?;
-            if changed_len == 0 && touched_pages == 0 {
-                // Zero-change warm hit: skip redundant sidecar encoding and release `bytes` immediately.
-                return Ok(MachoDeltaAttempt::Patched {
-                    bytes: Vec::new_in(alloc),
-                    exported,
-                    encoded_slots: None,
-                    patched_fns: 0,
-                    total_fns,
-                    touched_pages: 0,
-                });
+    let image_len = usize::try_from(prev_slots.image_len())
+        .ok()
+        .filter(|&len| len != 0);
+    let Some(image_len) = image_len else {
+        return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::Refused(DeltaRefusal::ImageMismatch) });
+    };
+    let summarize = |slots: &SlotTable<'_>| {
+        blaze_export::summarize_records_incremental(program_in, slots, image_len)
+            .map_err(|error| box_err(ExportCliError::Export(error), heap))
+    };
+    let unchanged = || {
+        Ok(IncrementalPatchAttempt::Patched {
+            exported: summarize(&prev_slots)?,
+            link_times: ExportLinkTimes::default(),
+            encoded_slots: None,
+            patched_fns: 0,
+            relocated_fns: 0,
+            total_fns,
+            touched_pages: 0,
+        })
+    };
+    let simulated = cx.is_simulated();
+    #[cfg(not(unix))]
+    if !simulated {
+        return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::HostCannotPatch });
+    }
+    #[cfg(unix)]
+    if !simulated {
+        match executable_stamp(output_path, shared) {
+            Ok(stamp) if stamp == prev_slots.file_stamp() && stamp.len == prev_slots.image_len() => {}
+            Ok(_) | Err(OutputIoWorkerError::ExecutableIo { errno: blaze_sys::Errno::NoEnt, .. }) => {
+                return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::FileStampChanged });
             }
-            let encoded_slots = updated_slots.encode(alloc).map_err(|why| {
-                box_err(
-                    ExportCliError::Decode {
-                        symbol: [0; 32],
-                        what: "BLZSLT01 slot table encode",
-                        shown: owned_fmt(format_args!("{why}"), err_frame, heap.alloc()),
-                    },
-                    heap,
-                )
-            })?;
-            Ok(MachoDeltaAttempt::Patched {
-                bytes,
-                exported,
-                encoded_slots: Some(encoded_slots),
-                patched_fns: changed_len,
-                total_fns,
-                touched_pages,
-            })
+            Err(error) => return Err(error.into_cli_error(heap)),
+        }
+        if changed.is_empty() {
+            return unchanged();
         }
     }
+
+    let (dir, path) = output_location(cx, fs, output_path, shared).map_err(|e| e.into_cli_error(heap))?;
+    let mapped = match dir.map_read(cx, &path) {
+        Ok(image) => image,
+        Err(error) if error.kind == FsKind::NotFound => {
+            return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::NoBaseline });
+        }
+        Err(error) => return Err(OutputIoWorkerError::ReadOutput(error).into_cli_error(heap)),
+    };
+    if mapped.bytes().len() != image_len {
+        return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::Refused(DeltaRefusal::ImageMismatch) });
+    }
+
+    let mut batch = match blaze_export::plan_records_par_incremental_patch(
+        mapped.bytes(), &prev_slots, changed.as_slice(), alloc, runner,
+    ).map_err(|error| box_err(ExportCliError::Export(error), heap))? {
+        IncrementalPatchResult::Patched(batch) => batch,
+        IncrementalPatchResult::RequiresFullLink(reason) => {
+            return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::Refused(reason) });
+        }
+    };
+    if changed.is_empty() {
+        return unchanged();
+    }
+    let exported = summarize(&batch.updated_slots)?;
+    let seal = || {
+        let mut in_progress_slots = prev_slots;
+        in_progress_slots.set_commit_state(PatchCommitState::InProgress);
+        let bytes = encode_slots(&in_progress_slots, err_frame, heap)?;
+        // Persist both the sealed bytes and their directory entry before mutating the image.
+        publish_slot_table(cx, fs, slot_path, bytes.as_slice(), Durable::Yes, shared)
+            .map_err(|e| e.into_cli_error(heap))
+    };
+
+    if simulated {
+        let mut image = AVec::new_in(alloc);
+        image.extend_from_slice(mapped.bytes());
+        drop(mapped);
+        blaze_export::apply_patch_batch_to_slice(image.as_mut_slice(), &batch)
+            .map_err(|e| box_err(ExportCliError::Export(e), heap))?;
+        if platform.is_linux() {
+            seal()?;
+        }
+        let written = dir.reserve(cx, &path, image_len as u64, |buf| {
+            buf.copy_from_slice(image.as_slice());
+            Ok::<_, core::convert::Infallible>(image_len as u64)
+        })
+        .map_err(|e| box_err(ExportCliError::WriteOutput(e), heap))?;
+        match written {
+            Ok(()) => {}
+            Err(never) => match never {},
+        }
+    } else {
+        drop(mapped);
+        #[cfg(unix)]
+        {
+            let expected = batch.updated_slots.file_stamp();
+            let patch_in_place = || -> Result<Option<FileStamp>, CliError> {
+                let Some(fd) = open_executable_for_patch(output_path, Some(expected), shared)
+                    .map_err(|e| e.into_cli_error(heap))? else {
+                    return Ok(None);
+                };
+                seal()?;
+                patch_opened_executable(cx, output_path, fd, false, &batch, shared)
+                    .map(Some)
+                    .map_err(|e| e.into_cli_error(heap))
+            };
+            #[cfg(target_os = "macos")]
+            let stamp = if platform == Platform::MacosArm64 {
+                patch_cloned_executable(cx, output_path, expected, &batch, shared)
+                    .map_err(|e| e.into_cli_error(heap))?
+            } else {
+                match patch_in_place()? {
+                    Some(stamp) => stamp,
+                    None => return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::FileBusy }),
+                }
+            };
+            #[cfg(not(target_os = "macos"))]
+            let stamp = match patch_in_place()? {
+                Some(stamp) => stamp,
+                None => return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::FileBusy }),
+            };
+            batch.updated_slots.set_file_stamp(stamp);
+            batch.link_times.aot_io_backend = posix_slice_backend();
+        }
+    }
+    batch.updated_slots.set_commit_state(PatchCommitState::Clean);
+    let encoded_slots = encode_slots(&batch.updated_slots, err_frame, heap)?;
+    Ok(IncrementalPatchAttempt::Patched {
+        exported,
+        encoded_slots: Some(encoded_slots),
+        link_times: batch.link_times,
+        patched_fns: batch.patched_atoms,
+        relocated_fns: batch.relocated_atoms,
+        total_fns,
+        touched_pages: batch.rehashed_pages,
+    })
 }
 
 /// Marks `output_path` executable (`0o755`) via safe `blaze_sys::posix` calls (`openat` + `fchmod`),
@@ -1043,34 +1413,10 @@ fn chmod_executable_send(output_path: &str, shared: SharedAlloc<'static>) -> Res
     use blaze_sys::posix::io::{CWD, OpenFlags, openat};
     use blaze_sys::posix::proc::change_mode;
 
-    let bytes = output_path.as_bytes();
-    let mut buf = [0u8; 4096];
-    if bytes.len() >= buf.len() || bytes.contains(&0) {
-        return Err(OutputIoWorkerError::BadOutputPath {
-            path: String::from_str_in(output_path, shared),
-            why: OutputPathIssue::ContainsNulOrTooLong,
-        });
-    }
-    let Some(dst) = buf.get_mut(..bytes.len()) else {
-        return Err(OutputIoWorkerError::BadOutputPath {
-            path: String::from_str_in(output_path, shared),
-            why: OutputPathIssue::ContainsNulOrTooLong,
-        });
-    };
-    dst.copy_from_slice(bytes);
-    let Some(with_nul) = buf.get(..=bytes.len()) else {
-        return Err(OutputIoWorkerError::BadOutputPath {
-            path: String::from_str_in(output_path, shared),
-            why: OutputPathIssue::ContainsNulOrTooLong,
-        });
-    };
-    let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(with_nul) else {
-        return Err(OutputIoWorkerError::BadOutputPath {
-            path: String::from_str_in(output_path, shared),
-            why: OutputPathIssue::ContainsNulOrTooLong,
-        });
-    };
-    let fd = openat(CWD, blaze_sys::Path::new(cstr), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0)
+    let mut buf = [0; 4096];
+    let path = syscall_path(output_path, &mut buf, shared)?;
+
+    let fd = openat(CWD, path, OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0)
         .map_err(|errno| OutputIoWorkerError::Chmod { path: String::from_str_in(output_path, shared), errno })?;
     change_mode(fd.fd(), 0o755)
         .map_err(|errno| OutputIoWorkerError::Chmod { path: String::from_str_in(output_path, shared), errno })?;
@@ -1084,330 +1430,161 @@ pub(super) fn chmod_executable(output_path: &str, heap: &'static blaze_own::Heap
 }
 
 #[cfg(unix)]
-static PREALLOC_TMP_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-#[cfg(unix)]
-fn copy_path_to_cstr<'b>(path: &str, buf: &'b mut [u8; 4096]) -> Option<&'b core::ffi::CStr> {
-    let bytes = path.as_bytes();
-    if bytes.len() >= buf.len() || bytes.contains(&0) {
-        return None;
-    }
-    buf.get_mut(..bytes.len())?.copy_from_slice(bytes);
-    *buf.get_mut(bytes.len())? = 0;
-    core::ffi::CStr::from_bytes_with_nul(buf.get(..=bytes.len())?).ok()
-}
-
-/// Returns `true` iff `errno` means the underlying filesystem does not support block preallocation
-/// (e.g. tmpfs, NFS, FUSE, SMB). Real space/quota/IO errors (`ENOSPC`, `EDQUOT`, `EFBIG`, `EIO`,
-/// `EROFS`) always return `false` and are never hidden.
-#[cfg(unix)]
-#[inline]
-fn is_preallocate_unsupported(errno: blaze_sys::Errno) -> bool {
-    matches!(
-        errno,
-        blaze_sys::Errno::OpNotSupp
-            | blaze_sys::Errno::NotSup
-            | blaze_sys::Errno::NoSys
-            | blaze_sys::Errno::Inval
-            | blaze_sys::Errno::NoDev
-    )
-}
-
-/// Pre-sizes newly created executable descriptor `fd` to `len` bytes using `blaze_sys`
-/// (`F_PREALLOCATE` on macOS with contiguous -> non-contiguous retry; `fallocate` on Linux),
-/// tolerating unsupported filesystems without hiding real `ENOSPC` / quota / I/O errors.
-#[cfg(unix)]
-fn preallocate_fd(fd: blaze_sys::Fd, len: u64) -> Result<(), blaze_sys::Errno> {
-    if len == 0 {
-        return Ok(());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use blaze_sys::posix::io::{AllocateFlags, Fstore, PosMode, preallocate};
-
-        let Ok(length) = i64::try_from(len) else {
-            return Err(blaze_sys::Errno::FBig);
-        };
-        let mut contig = Fstore {
-            flags: AllocateFlags::CONTIGUOUS.with(AllocateFlags::ALL),
-            posmode: PosMode::PHYSICAL_END,
-            offset: 0,
-            length,
-            bytes_alloc: 0,
-        };
-        match preallocate(fd, &mut contig) {
-            Ok(()) => Ok(()),
-            // Fragmented volumes may refuse contiguous extent allocation; retry non-contiguous ALL.
-            Err(blaze_sys::Errno::NoSpc | blaze_sys::Errno::Inval) => {
-                let mut non_contig = Fstore {
-                    flags: AllocateFlags::ALL,
-                    posmode: PosMode::PHYSICAL_END,
-                    offset: 0,
-                    length,
-                    bytes_alloc: 0,
-                };
-                match preallocate(fd, &mut non_contig) {
-                    Ok(()) => Ok(()),
-                    Err(err) if is_preallocate_unsupported(err) => Ok(()),
-                    Err(err) => Err(err),
-                }
-            }
-            Err(err) if is_preallocate_unsupported(err) => Ok(()),
-            Err(err) => Err(err),
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use blaze_sys::posix::io::{FallocateFlags, fallocate};
-
-        match fallocate(fd, FallocateFlags::NONE, 0, len) {
-            Ok(()) => Ok(()),
-            Err(err) if is_preallocate_unsupported(err) => Ok(()),
-            Err(err) => Err(err),
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (fd, len);
-        Ok(())
-    }
-}
-
-/// Atomically writes `bytes` to `output_path` via a same-directory staging file whose descriptor
-/// is preallocated upfront (`F_PREALLOCATE` / `fallocate`), optionally marked `0o755`, closed with
-/// error checking, and atomically renamed into place (Wild linker output preallocation pattern).
-#[cfg(unix)]
-fn write_preallocated_file_unix(
-    output_path: &str,
-    bytes: &[u8],
-    executable: bool,
+fn syscall_path<'b>(
+    path: &str,
+    buf: &'b mut [u8; 4096],
     shared: SharedAlloc<'static>,
-) -> Result<(), OutputIoWorkerError> {
-    use blaze_sys::posix::io::{CWD, OpenFlags, close, openat, write as sys_write};
-    use blaze_sys::posix::proc::{Unlink, change_mode, rename_at, unlink_at};
-    use blaze_text::Writes as _;
-
-    let mut dst_buf = [0u8; 4096];
-    let Some(dst_cstr) = copy_path_to_cstr(output_path, &mut dst_buf) else {
-        return Err(OutputIoWorkerError::BadOutputPath {
-            path: String::from_str_in(output_path, shared),
-            why: OutputPathIssue::ContainsNulOrTooLong,
-        });
-    };
-    let dst_sys = blaze_sys::Path::new(dst_cstr);
-
-    let pid = blaze_sys::posix::thread::getpid();
-    let open_flags = OpenFlags::WRITE
-        .with(OpenFlags::CREATE)
-        .with(OpenFlags::EXCLUSIVE)
-        .with(OpenFlags::CLOSE_ON_EXEC);
-    let create_mode = if executable { 0o755 } else { 0o644 };
-
-    let mut tmp_str = String::with_capacity_in(output_path.len().saturating_add(48), shared);
-    let mut tmp_buf = [0u8; 4096];
-    let mut opened = None;
-    let mut tmp_len = 0usize;
-    for _ in 0..64u32 {
-        let seq = PREALLOC_TMP_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        tmp_str.clear();
-        let _ = tmp_str.str(output_path).str(".blaze-tmp.").int(pid).str(".").int(seq);
-        let Some(tmp_cstr) = copy_path_to_cstr(tmp_str.as_str(), &mut tmp_buf) else {
-            return Err(OutputIoWorkerError::BadOutputPath {
-                path: String::from_str_in(output_path, shared),
-                why: OutputPathIssue::ContainsNulOrTooLong,
-            });
-        };
-        match openat(CWD, blaze_sys::Path::new(tmp_cstr), open_flags, create_mode) {
-            Ok(fd) => {
-                tmp_len = tmp_str.len();
-                opened = Some(fd);
-                break;
-            }
-            Err(blaze_sys::Errno::Exist) => continue,
-            Err(errno) => {
-                return Err(OutputIoWorkerError::PreallocWrite {
-                    path: String::from_str_in(output_path, shared),
-                    what: "output executable openat",
-                    errno,
-                });
-            }
-        }
-    }
-    let Some(fd) = opened else {
-        return Err(OutputIoWorkerError::PreallocWrite {
-            path: String::from_str_in(output_path, shared),
-            what: "output executable temp file creation",
-            errno: blaze_sys::Errno::Exist,
-        });
-    };
-    let Some(tmp_cstr) = tmp_buf
-        .get(..=tmp_len)
-        .and_then(|s| core::ffi::CStr::from_bytes_with_nul(s).ok())
-    else {
-        return Err(OutputIoWorkerError::BadOutputPath {
-            path: String::from_str_in(output_path, shared),
-            why: OutputPathIssue::ContainsNulOrTooLong,
-        });
-    };
-    let tmp_sys = blaze_sys::Path::new(tmp_cstr);
-    let cleanup = || {
-        let _ = unlink_at(CWD, tmp_sys, Unlink::File).ok();
-    };
-
-    let total_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    if let Err(errno) = preallocate_fd(fd.fd(), total_len) {
-        drop(fd);
-        cleanup();
-        return Err(OutputIoWorkerError::PreallocWrite {
-            path: String::from_str_in(output_path, shared),
-            what: "output executable preallocate",
-            errno,
-        });
-    }
-
-    let mut written = 0usize;
-    while written < bytes.len() {
-        let Some(rest) = bytes.get(written..) else {
-            break;
-        };
-        match sys_write(fd.fd(), rest) {
-            Ok(0) => {
-                drop(fd);
-                cleanup();
-                return Err(OutputIoWorkerError::PreallocWrite {
-                    path: String::from_str_in(output_path, shared),
-                    what: "output executable write",
-                    errno: blaze_sys::Errno::Io,
-                });
-            }
-            Ok(n) => written = written.saturating_add(n),
-            Err(blaze_sys::Errno::Intr) => continue,
-            Err(errno) => {
-                drop(fd);
-                cleanup();
-                return Err(OutputIoWorkerError::PreallocWrite {
-                    path: String::from_str_in(output_path, shared),
-                    what: "output executable write",
-                    errno,
-                });
-            }
-        }
-    }
-
-    if executable
-        && let Err(errno) = change_mode(fd.fd(), 0o755)
-    {
-        drop(fd);
-        cleanup();
-        return Err(OutputIoWorkerError::Chmod {
-            path: String::from_str_in(output_path, shared),
-            errno,
-        });
-    }
-
-    if let Err(errno) = close(fd) {
-        cleanup();
-        return Err(OutputIoWorkerError::PreallocWrite {
-            path: String::from_str_in(output_path, shared),
-            what: "output executable close",
-            errno,
-        });
-    }
-
-    if let Err(errno) = rename_at(CWD, tmp_sys, CWD, dst_sys) {
-        cleanup();
-        return Err(OutputIoWorkerError::PreallocWrite {
-            path: String::from_str_in(output_path, shared),
-            what: "output executable rename",
-            errno,
-        });
-    }
-
-    Ok(())
+) -> Result<blaze_sys::Path<'b>, OutputIoWorkerError> {
+    let cstr = (|| {
+        let bytes = path.as_bytes();
+        buf.get_mut(..bytes.len())?.copy_from_slice(bytes);
+        *buf.get_mut(bytes.len())? = 0;
+        core::ffi::CStr::from_bytes_with_nul(buf.get(..=bytes.len())?).ok()
+    })().ok_or_else(|| OutputIoWorkerError::BadOutputPath {
+        path: String::from_str_in(path, shared),
+        why: OutputPathIssue::ContainsNulOrTooLong,
+    })?;
+    Ok(blaze_sys::Path::new(cstr))
 }
 
-#[cfg(all(test, unix))]
-mod prealloc_tests {
-    use core::fmt::Write as _;
+#[cfg(unix)]
+fn executable_io(path: &str, what: &'static str, errno: blaze_sys::Errno, shared: SharedAlloc<'static>) -> OutputIoWorkerError {
+    OutputIoWorkerError::ExecutableIo { path: String::from_str_in(path, shared), what, errno }
+}
 
-    use blaze_own::{String, Vec};
-    use blaze_sys::posix::io::{CWD, OpenFlags, openat, read as sys_read};
-    use blaze_sys::posix::proc::{Unlink, stat_fd, unlink_at};
+#[cfg(unix)]
+fn file_stamp(stat: blaze_sys::posix::proc::stat) -> FileStamp {
+    FileStamp {
+        dev: stat.st_dev as u64,
+        ino: stat.st_ino,
+        len: stat.st_size.cast_unsigned(),
+        mtime: stat.st_mtime,
+        mtime_nsec: stat.st_mtime_nsec,
+        ctime: stat.st_ctime,
+        ctime_nsec: stat.st_ctime_nsec,
+    }
+}
 
-    use super::{
-        copy_path_to_cstr, is_preallocate_unsupported, write_preallocated_file_unix,
+#[cfg(unix)]
+fn executable_stamp(path: &str, shared: SharedAlloc<'static>) -> Result<FileStamp, OutputIoWorkerError> {
+    use blaze_sys::posix::{io::CWD, proc::stat_at};
+
+    let mut buf = [0; 4096];
+    let sys_path = syscall_path(path, &mut buf, shared)?;
+    stat_at(CWD, sys_path, 0).map(file_stamp)
+        .map_err(|errno| executable_io(path, "stat executable", errno, shared))
+}
+
+#[cfg(unix)]
+fn open_executable_for_patch(
+    path: &str,
+    expected: Option<FileStamp>,
+    shared: SharedAlloc<'static>,
+) -> Result<Option<blaze_sys::posix::io::OwnedFd>, OutputIoWorkerError> {
+    use blaze_sys::posix::io::{CWD, OpenFlags, openat};
+    use blaze_sys::posix::proc::stat_fd;
+
+    let error = |what, errno| executable_io(path, what, errno, shared);
+    let mut buf = [0; 4096];
+    let sys_path = syscall_path(path, &mut buf, shared)?;
+    let flags = OpenFlags::READ_WRITE.with(OpenFlags::CLOSE_ON_EXEC).with(OpenFlags::NO_FOLLOW);
+    let fd = match openat(CWD, sys_path, flags, 0) {
+        Ok(fd) => fd,
+        Err(blaze_sys::Errno::TxtBsy) => return Ok(None),
+        Err(errno) => return Err(error("open executable for patch", errno)),
     };
-
-    fn read_file_and_mode(path: &str, shared: blaze_own::SharedAlloc<'static>) -> (Vec<u8, blaze_own::SharedAlloc<'static>>, u32) {
-        let mut buf = [0u8; 4096];
-        let cstr = copy_path_to_cstr(path, &mut buf).expect("valid path");
-        let fd = openat(CWD, blaze_sys::Path::new(cstr), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0)
-            .expect("open written executable");
-        let st = stat_fd(fd.fd()).expect("stat written executable");
-        let mode = u32::from(st.st_mode) & 0o777;
-        let mut out = Vec::new_in(shared);
-        let mut chunk = [0u8; 4096];
-        loop {
-            let n = sys_read(fd.fd(), &mut chunk).expect("read written executable");
-            if n == 0 {
-                break;
-            }
-            out.extend_from_slice(&chunk[..n]);
-        }
-        (out, mode)
-    }
-
-    #[test]
-    fn preallocating_writer_writes_bit_exact_executable_bytes_and_preserves_enospc() {
-        // Unsupported-FS classification must never swallow real space/quota/IO errors.
-        assert!(is_preallocate_unsupported(blaze_sys::Errno::OpNotSupp));
-        assert!(is_preallocate_unsupported(blaze_sys::Errno::NotSup));
-        assert!(is_preallocate_unsupported(blaze_sys::Errno::NoSys));
-        assert!(is_preallocate_unsupported(blaze_sys::Errno::Inval));
-        assert!(is_preallocate_unsupported(blaze_sys::Errno::NoDev));
-        assert!(!is_preallocate_unsupported(blaze_sys::Errno::NoSpc));
-        assert!(!is_preallocate_unsupported(blaze_sys::Errno::DQuot));
-        assert!(!is_preallocate_unsupported(blaze_sys::Errno::FBig));
-        assert!(!is_preallocate_unsupported(blaze_sys::Errno::Io));
-        assert!(!is_preallocate_unsupported(blaze_sys::Errno::RoFs));
-
-        let shared = blaze_own::testing::heap().shared();
-        let tmp_dir = std::env::temp_dir();
-        let pid = std::process::id();
-        let mut path = String::new_in(shared);
-        let dir_str = tmp_dir.to_str().expect("UTF-8 temp_dir");
-        let sep = if dir_str.ends_with('/') { "" } else { "/" };
-        let _ = write!(path, "{dir_str}{sep}blaze-prealloc-link-test-{pid}.bin").ok();
-
-        // Multi-page non-aligned payload (64 KiB + 37 B) verifying full extent preallocation + write.
-        let mut payload = Vec::with_capacity_in(65_536 + 37, shared);
-        for i in 0..(65_536usize + 37) {
-            payload.push(u8::try_from((i.wrapping_mul(131).wrapping_add(17)) & 0xFF).unwrap_or(0));
-        }
-
-        write_preallocated_file_unix(path.as_str(), payload.as_slice(), true, shared)
-            .expect("preallocated executable write must succeed");
-        let (read_back, mode) = read_file_and_mode(path.as_str(), shared);
-        assert_eq!(read_back.as_slice(), payload.as_slice(), "written executable bytes must be bit-exact");
-        assert_eq!(mode, 0o755, "written executable must have 0o755 mode");
-
-        // Atomic replacement with a smaller payload verifies clean overwrite with exact size.
-        let replacement = b"\x7fELF-prealloc-replacement-payload";
-        write_preallocated_file_unix(path.as_str(), replacement, true, shared)
-            .expect("atomic replacement via preallocated writer must succeed");
-        let (read_rep, mode_rep) = read_file_and_mode(path.as_str(), shared);
-        assert_eq!(read_rep.as_slice(), replacement.as_slice());
-        assert_eq!(mode_rep, 0o755);
-
-        // Zero-length payload edge case.
-        write_preallocated_file_unix(path.as_str(), &[], true, shared)
-            .expect("0-byte preallocated write must succeed");
-        let (read_empty, _) = read_file_and_mode(path.as_str(), shared);
-        assert!(read_empty.is_empty());
-
-        let mut cbuf = [0u8; 4096];
-        if let Some(cstr) = copy_path_to_cstr(path.as_str(), &mut cbuf) {
-            let _ = unlink_at(CWD, blaze_sys::Path::new(cstr), Unlink::File).ok();
+    if let Some(expected) = expected {
+        let actual = stat_fd(fd.fd()).map(file_stamp).map_err(|errno| error("stat executable before patch", errno))?;
+        if actual != expected {
+            return Err(error("executable changed before patch", blaze_sys::Errno::Stale));
         }
     }
+    Ok(Some(fd))
+}
+
+#[cfg(unix)]
+fn patch_opened_executable(
+    cx: &Cx,
+    path: &str,
+    fd: blaze_sys::posix::io::OwnedFd,
+    mark_executable: bool,
+    batch: &blaze_export::PatchBatch<'_>,
+    shared: SharedAlloc<'static>,
+) -> Result<FileStamp, OutputIoWorkerError> {
+    use blaze_sys::posix::io::close;
+    use blaze_sys::posix::proc::{change_mode, stat_fd};
+
+    let error = |what, errno| executable_io(path, what, errno, shared);
+    let sink = HostSliceOutputSink { cx, output_path: path, shared, stamp: FileStamp::default() };
+    let mut writer = PosixNativeSliceWriter::new(&fd, &sink, None)?;
+    blaze_export::flush_patch_batch_to_writer(&writer, batch)?;
+    if mark_executable {
+        change_mode(fd.fd(), 0o755).map_err(|errno| error("mark staged executable", errno))?;
+    }
+    writer.sync_full()?;
+    drop(writer);
+    let stamp = stat_fd(fd.fd()).map(file_stamp).map_err(|errno| error("stat patched executable", errno))?;
+    close(fd).map_err(|errno| error("close patched executable", errno))?;
+    Ok(stamp)
+}
+
+#[cfg(target_os = "macos")]
+fn patch_executable(
+    cx: &Cx,
+    path: &str,
+    expected: Option<FileStamp>,
+    batch: &blaze_export::PatchBatch<'_>,
+    shared: SharedAlloc<'static>,
+) -> Result<FileStamp, OutputIoWorkerError> {
+    let Some(fd) = open_executable_for_patch(path, expected, shared)? else {
+        return Err(executable_io(path, "open executable for patch", blaze_sys::Errno::TxtBsy, shared));
+    };
+    patch_opened_executable(cx, path, fd, expected.is_none(), batch, shared)
+}
+
+#[cfg(target_os = "macos")]
+fn patch_cloned_executable(
+    cx: &Cx,
+    output: &str,
+    expected: FileStamp,
+    batch: &blaze_export::PatchBatch<'_>,
+    shared: SharedAlloc<'static>,
+) -> Result<FileStamp, OutputIoWorkerError> {
+    use core::fmt::Write as _;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use blaze_sys::posix::io::CWD;
+    use blaze_sys::posix::proc::{Unlink, clone_file, rename_at, unlink_at};
+
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = blaze_sys::posix::thread::getpid();
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut staged = String::new_in(shared);
+    write!(staged, "{output}.blaze-patch.{pid}.{seq}")
+        .map_err(|_| executable_io(output, "format executable staging path", blaze_sys::Errno::Inval, shared))?;
+    let staged = staged.as_str();
+    let mut src_buf = [0; 4096];
+    let mut dst_buf = [0; 4096];
+    let src = syscall_path(output, &mut src_buf, shared)?;
+    let dst = syscall_path(staged, &mut dst_buf, shared)?;
+    if executable_stamp(output, shared)? != expected {
+        return Err(executable_io(output, "executable changed before clone", blaze_sys::Errno::Stale, shared));
+    }
+    clone_file(src, dst).map_err(|errno| executable_io(output, "clone executable for patch", errno, shared))?;
+    let result = (|| {
+        let staged_stamp = patch_executable(cx, staged, None, batch, shared)?;
+        if executable_stamp(output, shared)? != expected {
+            return Err(executable_io(output, "executable changed before rename", blaze_sys::Errno::Stale, shared));
+        }
+        rename_at(CWD, dst, CWD, src).map_err(|errno| executable_io(output, "publish patched executable", errno, shared))?;
+        // Rename can update ctime, so stamp the executable at its final name.
+        let stamp = executable_stamp(output, shared)?;
+        if stamp.dev != staged_stamp.dev || stamp.ino != staged_stamp.ino {
+            return Err(executable_io(output, "executable changed after rename", blaze_sys::Errno::Stale, shared));
+        }
+        Ok(stamp)
+    })();
+    if result.is_err() {
+        let _ = unlink_at(CWD, dst, Unlink::File);
+    }
+    result
 }

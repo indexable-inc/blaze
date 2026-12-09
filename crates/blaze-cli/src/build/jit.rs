@@ -5,10 +5,10 @@
 
 use blaze_code::record::Symbol as CodeSymbol;
 use blaze_hash::{FixedState, Set, SetOpts};
-use blaze_ladder::body_ids::{Scratch, Stepped};
+use blaze_ladder::body_ids::{RowKind, Scratch, Stepped};
 use blaze_ladder::front2::program::lazy::{SharedLazyFront, SharedLazyFrontHandle};
 use blaze_ladder::run::closure::SharedTyping;
-use blaze_ladder::run::make_one::{EmitMode, MOST_WALKED};
+use blaze_ladder::run::make_one::MOST_WALKED;
 use blaze_ladder::run::special::run_roots;
 use blaze_own::{AVec, Alloc, Erased, SharedAlloc, String, Vec};
 use bstd::Cx;
@@ -18,7 +18,7 @@ use bstd::out::Out;
 use bstd::path::Path;
 
 use crate::body_types::{SyncPackDirs, TreesSeen};
-use crate::code_pool::{CodePool, DepBodyIrPool, MAX_WORKERS};
+use crate::code_pool::{CodePool, DepBodyIrPool, DepBodyIrWriteback, MAX_WORKERS};
 use crate::code_store::HomeCodeStore;
 use crate::compile_stats::CompileTopStats;
 use crate::engine_check::{Standing, StoreMapped};
@@ -35,7 +35,7 @@ use super::walk::{
     seed_export_walk_roots,
 };
 use super::walk_cache::{
-    EXPORT_VERIFIED_DOMAIN, ExportUnifiedState, JIT_BUILD_SHAPE, LazyVerifyMaker,
+    EXPORT_VERIFIED_DOMAIN, JIT_BUILD_SHAPE, LazyVerifyMaker,
     RowOutcome, WALK_ROW_SCRATCH_FRAME, WalkEdgeRecorder, checkpoint_export_roots,
     record_verified_made, step_row_serial_with_edges,
 };
@@ -183,7 +183,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
     let env = &facts.fetch_env;
     let sdk = standing.sdk_for_procs();
     let probes = standing.probes_for_procs();
-    let inputs = RunProcs { cx, root, snapshot: found.snapshot(), graph: standing.graph, env, sdk, probes, scripts_producer: standing.producers.get::<blaze_ids::producer::Scripts>(), frame };
+    let inputs = RunProcs { cx, root, snapshot: found.snapshot(), graph: standing.graph, env, sdk, probes, scripts_producer: standing.producers.get::<blaze_ids::producer::Scripts>(), frame, names: standing.names, reflect_patches: standing.reflect_patches };
     let maker_procs = crate::job_texts::MadeOnce::new(|| inputs.make());
     let procs = crate::job_texts::Procs::ByNeed(&maker_procs);
 
@@ -229,8 +229,11 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
         None => (!roots.is_empty()).then(|| roots.root(0).tabled),
     };
     let backing_heads = standing.frozen_heads_for(list)?;
+    let backing_poly_code = crate::engine_seeds::StandingPolyCodeBacking::from_store(standing.store, heap.shared())?;
     let shared_front: SharedLazyFrontHandle = std::sync::Arc::new_in(
-        SharedLazyFront::new_in(heap.shared()).with_backing_heads(backing_heads),
+        SharedLazyFront::new_in(heap.shared())
+            .with_backing_heads(backing_heads)
+            .with_backing_poly_code(backing_poly_code),
         heap.shared(),
     );
     let export_workers = usize::try_from(standing.workers.get().min(cx.workers()).saturating_sub(1))
@@ -285,19 +288,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
     )?;
 
     let sync_typed_export = crate::engine_body_record::SyncTypedFrom { records: standing.records(), ids: ids.lookup() };
-    let dep_bzir_pool = DepBodyIrPool::new_in(heap.shared());
-    let unified = ExportUnifiedState::new(
-        sync_typed_export,
-        crates.snapshot(),
-        &dep_bzir_pool,
-        &shared_front,
-        names.records,
-        builder,
-        None,
-        EmitMode::Full,
-        heap.shared(),
-    );
-
+    let dep_air_pool = DepBodyIrPool::new_in(heap.shared());
     let mut walk_state = WalkState {
         walk,
         next_row: 0,
@@ -309,7 +300,6 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
         dep_typed_program,
         dep_typed_toolchain,
         maker,
-        unified,
         verified,
         edge_recorder,
         scratch,
@@ -326,7 +316,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
             root,
             crates,
             sync_typed_export,
-            dep_bzir_pool: &dep_bzir_pool,
+            dep_air_pool: &dep_air_pool,
             shared_front: &shared_front,
             impl_shelf,
             maker_procs: &maker_procs,
@@ -445,7 +435,7 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
     let env = &facts.fetch_env;
     let sdk = standing.sdk_for_procs();
     let probes = standing.probes_for_procs();
-    let inputs = RunProcs { cx, root, snapshot: found.snapshot(), graph: standing.graph, env, sdk, probes, scripts_producer: standing.producers.get::<blaze_ids::producer::Scripts>(), frame };
+    let inputs = RunProcs { cx, root, snapshot: found.snapshot(), graph: standing.graph, env, sdk, probes, scripts_producer: standing.producers.get::<blaze_ids::producer::Scripts>(), frame, names: standing.names, reflect_patches: standing.reflect_patches };
     let maker_procs = crate::job_texts::MadeOnce::new(|| inputs.make());
     let procs = crate::job_texts::Procs::ByNeed(&maker_procs);
 
@@ -490,8 +480,11 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
         None => (!roots.is_empty()).then(|| roots.root(0).tabled),
     };
     let backing_heads = standing.frozen_heads_for(list)?;
+    let backing_poly_code = crate::engine_seeds::StandingPolyCodeBacking::from_store(standing.store, heap.shared())?;
     let shared_front: SharedLazyFrontHandle = std::sync::Arc::new_in(
-        SharedLazyFront::new_in(heap.shared()).with_backing_heads(backing_heads),
+        SharedLazyFront::new_in(heap.shared())
+            .with_backing_heads(backing_heads)
+            .with_backing_poly_code(backing_poly_code),
         heap.shared(),
     );
     let mut maker = CodePool::serial_maker_of_roots::<crate::run_ids::Runnable, _>(
@@ -514,7 +507,7 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
         .map_err(|_| box_err(ExportCliError::Frame, heap))?;
     let mut dep_typed_program = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
     with alloc = heap.alloc() { dep_typed_program.extend_from_slice(budget.extra_keys.as_slice()); }
-    let dep_typed_toolchain = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
+    let mut dep_typed_toolchain = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
 
     let closed_crates_digest =
         crate::test_cache::closed_crates_digest_of_list(&builder, list, &ids, &standing.tools, heap.alloc());
@@ -538,19 +531,8 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
         heap,
     )?;
 
-    let sync_typed_export = crate::engine_body_record::SyncTypedFrom { records: standing.records(), ids: ids.lookup() };
-    let dep_bzir_pool = DepBodyIrPool::new_in(heap.shared());
-    let mut unified = ExportUnifiedState::new(
-        sync_typed_export,
-        crates.snapshot(),
-        &dep_bzir_pool,
-        &shared_front,
-        names.records,
-        builder,
-        None,
-        EmitMode::Full,
-        heap.shared(),
-    );
+    let dep_air_pool = DepBodyIrPool::new_in(heap.shared());
+    let mut pending_body_ir_puts = Vec::new_in(heap.shared());
 
     let walk_began = phases.now();
     let mut serial_made_buf: AVec<'_, u8> = Vec::new_in(heap.alloc());
@@ -597,7 +579,6 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
                 enclosers: &enclosers,
                 ids: &ids,
                 verified: &mut verified,
-                unified: Some(&mut unified),
                 clock: &env.clock,
                 prepared: false,
                 uncached_verifies: 0,
@@ -629,8 +610,16 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
                 }
                 Ok((Stepped::Made(key), _, _, _)) => {
                     compiled += 1;
-                    if let Some(hit_key) = unified.take_hit_program_bzir() {
-                        with alloc = heap.alloc() { dep_typed_program.push(hit_key); }
+                    if walk.kind(cur) == RowKind::Instance {
+                        match dep_air_pool.keep(ids.lookup(), crates.snapshot(), tabled, || {
+                            maker.encode_air_in(tabled, heap.shared())
+                        }) {
+                            Some(DepBodyIrWriteback::Root(key)) => {
+                                with alloc = heap.alloc() { dep_typed_program.push(key); }
+                            }
+                            Some(DepBodyIrWriteback::Put(record)) => pending_body_ir_puts.push(record),
+                            None => {}
+                        }
                     }
                     let made_bytes = serial_made_buf.as_slice();
                     let _ = record_verified_made(
@@ -664,6 +653,14 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
                 }
             }
         }
+        super::walk_cache::flush_dep_body_ir_puts(
+            lent,
+            &mut pending_body_ir_puts,
+            &mut dep_typed_program,
+            &mut dep_typed_toolchain,
+            frame,
+            heap,
+        )?;
         Ok(())
     })();
 
@@ -1270,6 +1267,7 @@ pub(super) fn build_jit_program<'f>(
             root: String::from_str_in(picked.root, alloc),
             edition: String::from_str_in(picked.edition, alloc),
             scope_kind,
+            reflect_patches: standing.reflect_patches,
             toolchain: standing.toolchain.0,
             pgo_key: pgo_key.0.0,
             launcher_digest: geom.launcher_digest,
@@ -1374,6 +1372,7 @@ pub(super) fn build_jit_program<'f>(
             root: String::from_str_in(picked.root, alloc),
             edition: String::from_str_in(picked.edition, alloc),
             scope_kind,
+            reflect_patches: standing.reflect_patches,
             toolchain: standing.toolchain.0,
             pgo_key: pgo_key.0.0,
             launcher_digest,

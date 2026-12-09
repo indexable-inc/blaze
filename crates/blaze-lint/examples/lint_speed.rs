@@ -1,4 +1,4 @@
-//! Lints every item of one file, as a driver does (`Units::plan`, then `Units::lint_all`), N
+//! Lints every item of one file from its ZIR (`Units::plan_zir`, then `Units::lint_all_zir`), N
 //! times with every rule on, and prints the bytes per second beside the lexer alone over the same
 //! bytes (the floor) and their ratio.
 //!
@@ -14,10 +14,9 @@
 
 use core::hint::black_box;
 
-use blaze_file_items::outline;
 use blaze_lint::{Findings, Rule, RuleSet, Scope, TestBits, Units, lex_floor};
-use blaze_own::{LinearGuard, cap::Vec, format_in};
-use blaze_surface::Edition;
+use blaze_own::{DropWith, LinearGuard, cap::Vec, format_in};
+use blaze_zir::{Edition, detect_blaze_extensions, lower_file};
 use bstd::{
     Cx,
     args::Args,
@@ -49,8 +48,12 @@ fn main(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, src: Dir<ReadOn
     let text = core::str::from_utf8(held.as_slice())?;
     // The entry hands the heap down: everything below takes `alloc`.
     let alloc = heap.alloc();
-    let lines = outline(text, Edition::E2024, alloc);
-    let units = match Units::plan(lines.items(), text.len(), alloc) {
+    let zir = match with alloc = alloc { lower_file(text.as_bytes(), Edition::Edition2024, detect_blaze_extensions(text)) } {
+        Ok(zir) => LinearGuard::new(zir, move |zir| zir.drop_with(alloc)),
+        Err(error) => return Err(Error::new(format_in!(cx.frame(), "lint_speed: {path}: {error:?}").as_str())),
+    };
+    let view = zir.view();
+    let units = match Units::plan_zir(view, alloc) {
         Ok(units) => units,
         Err(error) => return Err(Error::new(format_in!(cx.frame(), "lint_speed: {path}: {error:?}").as_str())),
     };
@@ -71,7 +74,7 @@ fn main(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, src: Dir<ReadOn
     // Bounded: `times` turns, each one pass per unit.
     for _ in 0..times {
         found.clear();
-        if let Err(error) = units.lint_all(&RuleSet::ALL, black_box(text), file, alloc, &mut found, &mut scopes, |_| {}) {
+        if let Err(error) = units.lint_all_zir(&RuleSet::ALL, black_box(view), file, alloc, &mut found, &mut scopes, |_| {}) {
             return Err(Error::new(format_in!(cx.frame(), "lint_speed: {path}: {error:?}").as_str()));
         }
         findings = found.list.len();

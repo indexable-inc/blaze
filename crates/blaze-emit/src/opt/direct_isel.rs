@@ -67,6 +67,19 @@ use super::mra::mra_fast::{allocate_mfunc_fast_with_traffic, allocate_mfunc_tpde
 const NONE_U32: u32 = u32::MAX;
 const MOST_SLOT_ALIGN: u8 = 12;
 
+/// Operations excluded by cold scalar tier policy before instruction selection.
+pub fn cold_direct_op(op: Op) -> bool {
+    !matches!(
+        op,
+        Op::TargetIntrinsic | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer
+            | Op::DynAlloca | Op::Asm | Op::AsmBr | Op::Invoke | Op::InvokeIndirect | Op::Resume
+            | Op::Suspend | Op::Cancelled | Op::Swizzle | Op::MaskedLoad | Op::MaskedStore
+            | Op::Gather | Op::Scatter | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
+            | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin
+            | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
+    )
+}
+
 #[inline]
 fn to_idx(v: u32) -> usize {
     usize::try_from(v).unwrap_or(usize::MAX)
@@ -143,6 +156,9 @@ pub struct DirectIselStats {
     pub lir_ops_streamed: u32,
     /// Always `0`: `DirectFastIselSink` allocates zero LIR op/flag/ty/data/extra/attr/loc `Vec`s.
     pub lir_op_allocs: u32,
+    /// Producer-side counts when the sink is driven by Stage A AIR.
+    pub verified_func_materializations: u32,
+    pub func_sink_op_block_allocs: u32,
     pub slot_fixups_patched: u32,
     pub spills: u32,
     pub reloads: u32,
@@ -3712,20 +3728,27 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
         u32_of(self.vals.len()).unwrap_or(u32::MAX)
     }
 
-    fn finish(mut self, _tables: LirTables<A>, _places: &[u32]) -> Result<Self::Out, BuildError> {
+    fn finish(self, _tables: LirTables<A>, _places: &[u32]) -> Result<Self::Out, BuildError> {
+        Ok(self.finish_selection())
+    }
+}
+
+impl<'a> DirectFastIselSink<'a> {
+    /// Finish after consuming the instruction stream and its borrowed tables.
+    pub fn finish_selection(mut self) -> Result<DirectIselOut<'a>, DirectIselError> {
         if let Some(err) = self.error {
-            return Ok(Err(err));
+            return Err(err);
         }
         if self.cur_block_open {
             self.mfunc.end_block(self.cur_mblk);
             self.cur_block_open = false;
         }
         if self.mfunc.block_order.is_empty() {
-            return Ok(Err(DirectIselError::UnsupportedOp {
+            return Err(DirectIselError::UnsupportedOp {
                 op: Op::Return,
                 inst: 0,
                 what: "empty function with no begun blocks",
-            }));
+            });
         }
 
         // 1. Finalize blocks and deferred address recipes with the outgoing argument area known.
@@ -3741,17 +3764,17 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
         {
             Some(v) => v,
             None => {
-                return Ok(Err(DirectIselError::Tier(TierError::TooLarge {
+                return Err(DirectIselError::Tier(TierError::TooLarge {
                     tier: TierName::Optimizer,
                     what: "stack frame",
-                })));
+                }));
             }
         };
 
         // 2. Bind per-call IPRA CallClobbers & run single-pass bitmask fast register allocator.
         let mfunc_call_clobbers = match bind_call_clobbers(&self.mfunc, self.alloc) {
             Ok(c) => c,
-            Err(e) => return Ok(Err(DirectIselError::Tier(e))),
+            Err(e) => return Err(DirectIselError::Tier(e)),
         };
         let mut mverify_runs: u32 = 0;
         let mra_opts = MRaOpts {
@@ -3781,7 +3804,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
         };
         let (mra_out, traffic) = match allocation {
             Ok(o) => o,
-            Err(e) => return Ok(Err(DirectIselError::Tier(map_mra_err(e, true, None)))),
+            Err(e) => return Err(DirectIselError::Tier(map_mra_err(e, true, None))),
         };
 
         // 3. Insert exact AAPCS64 prologue/epilogue & patch incoming stack-arg offsets.
@@ -3800,17 +3823,17 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             self.alloc,
         ) {
             Ok(f) => f,
-            Err(e) => return Ok(Err(DirectIselError::Tier(e))),
+            Err(e) => return Err(DirectIselError::Tier(e)),
         };
 
         // 4. Mandatory PostRa structural verification + 1-pass preverified binary encoding.
         mverify_runs += 1;
         if let Err(e) = mverify(&self.mfunc) {
-            return Ok(Err(DirectIselError::Tier(mverify_refusal(VerifyStage::PostRa, e, None))));
+            return Err(DirectIselError::Tier(mverify_refusal(VerifyStage::PostRa, e, None)));
         }
         let encoded = match mencode_preverified(&self.mfunc, self.alloc) {
             Ok(e) => e,
-            Err(e) => return Ok(Err(DirectIselError::Tier(map_encode_err(e)))),
+            Err(e) => return Err(DirectIselError::Tier(map_encode_err(e))),
         };
 
         // 5. Assemble final `Emitted<'a>` code record.
@@ -3832,10 +3855,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             self.alloc,
         ) {
             Ok(em) => em,
-            Err(e) => return Ok(Err(DirectIselError::Tier(e))),
+            Err(e) => return Err(DirectIselError::Tier(e)),
         };
 
-        Ok(Ok(DirectIselOut {
+        Ok(DirectIselOut {
             emitted,
             clobbers: frame_info.final_clobbers,
             stats: DirectIselStats {
@@ -3843,6 +3866,8 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 mverify_runs,
                 lir_ops_streamed: self.lir_ops_streamed,
                 lir_op_allocs: 0,
+                verified_func_materializations: 0,
+                func_sink_op_block_allocs: 0,
                 slot_fixups_patched,
                 spills: traffic.spills,
                 reloads: traffic.reloads,
@@ -3854,7 +3879,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 folded_addrs: self.folded_addrs,
                 folded_imms: self.folded_imms,
             },
-        }))
+        })
     }
 }
 

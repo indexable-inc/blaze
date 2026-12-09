@@ -1,19 +1,20 @@
 //! Direct Stage-B emission for the AArch64 scalar ABI.
 
-use alloc::vec::Vec;
 use core::fmt;
 
 use blaze_emit::opt::CallMode;
 use blaze_emit::opt::direct_isel::{
     DirectFastIselSink, DirectIselError, DirectIselOpts, DirectIselOut,
 };
-use blaze_lir::builder::{Builder, MemAttrs, Param, To, Variadic};
-use blaze_lir::func::{Conv, SlotId, SlotKind};
+use blaze_lir::builder::{Builder, LirSink, MemAttrs, Param, Sink, To, Variadic};
+use blaze_format::SpanRef;
+use blaze_lir::func::{Conv, Head, LirTablesView, SlotId, SlotKind};
 use blaze_lir::{Block, BlockKind, BuildError, Flags, IntCond, Op as LirOp, Ty as LirTy, Value};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RoutinePlaces};
 
 use crate::{AirInstruction, AirLayout, AirToSink, Op, SsaSink, StageB, Ty, VerifiedAir};
+use crate::tys::AirLirMeta;
 
 #[derive(Debug)]
 pub enum NativeEmitError {
@@ -24,6 +25,9 @@ pub enum NativeEmitError {
     UnsupportedDrop { place: usize },
     ValueOrder { inst: u32, value: u32 },
     EnumCapacity { inst: u32 },
+    UnsupportedMetadata,
+    InvalidLocation { inst: u32, loc: u32 },
+    LirOpAllocations(u32),
     StreamOrder,
     Builder(BuildError),
     Isel(DirectIselError),
@@ -43,8 +47,6 @@ impl Names for LocalNames {
     fn name(&self, _: Outside) -> Option<Named<'_>> { None }
     fn routines(&self) -> RoutinePlaces { RoutinePlaces::NONE }
 }
-
-type Stream<'a> = Builder<Alloc<'a>, DirectFastIselSink<'a>>;
 
 const MAX_ARGS: usize = 8;
 const ENUM_FIELDS: usize = 4;
@@ -81,38 +83,47 @@ fn field_code(ty: Ty) -> Result<u128, NativeEmitError> {
 
 /// A single-use AIR consumer. It retains SSA handles and block/slot directories
 /// while the builder sends each operation straight to the instruction selector.
-pub struct DirectAArch64Sink<'a> {
-    builder: Stream<'a>,
-    words: Vec<Value>,
-    blocks: Vec<(u32, Block)>,
-    places: Vec<(SlotId, Ty)>,
-    values: Vec<Option<Operand>>,
+pub struct LirAdapter<'a, S: Sink<Alloc<'a>>> {
+    builder: Builder<Alloc<'a>, S>,
+    scratch: LinearGuard<Scratch<'a>, fn(Scratch<'a>)>,
+    words: [Value; MAX_ARGS],
+    arg_count: usize,
     finished: bool,
 }
 
-impl<'a> DirectAArch64Sink<'a> {
+struct Scratch<'a> {
+    alloc: Alloc<'a>,
+    blocks: Vec<(u32, Block)>,
+    places: Vec<(SlotId, Ty)>,
+    values: Vec<Option<Operand>>,
+    spans: Vec<SpanRef>,
+}
+
+impl Scratch<'_> {
+    fn free(self) {
+        self.blocks.drop_with(self.alloc);
+        self.places.drop_with(self.alloc);
+        self.values.drop_with(self.alloc);
+        self.spans.drop_with(self.alloc);
+    }
+}
+
+pub type DirectAArch64Sink<'a> = LirAdapter<'a, DirectFastIselSink<'a>>;
+
+impl<'a> LirAdapter<'a, DirectFastIselSink<'a>> {
     pub fn new(alloc: Alloc<'a>) -> Self {
         let machine = Machine { arch: Arch::Arm64, os: Os::MacOs, features: 0 };
         let mut opts = DirectIselOpts::new(machine, CallMode::DirectBl);
         opts.verify_intermediate = true;
         let sink = DirectFastIselSink::new(&LocalNames, opts, alloc);
-        Self {
-            builder: Builder::with_sink(64, alloc, sink),
-            words: Vec::new(),
-            blocks: Vec::new(),
-            places: Vec::new(),
-            values: Vec::new(),
-            finished: false,
-        }
+        Self::with_sink(alloc, sink)
     }
 
     pub fn finish(self) -> Result<DirectIselOut<'a>, NativeEmitError> {
-        if !self.finished {
-            return Err(NativeEmitError::StreamOrder);
+        let output = self.finish_lir()?.map_err(NativeEmitError::Isel)?;
+        if output.stats.lir_op_allocs != 0 {
+            return Err(NativeEmitError::LirOpAllocations(output.stats.lir_op_allocs));
         }
-        let output = self.builder.finish_sink().map_err(NativeEmitError::Builder)?
-            .map_err(NativeEmitError::Isel)?;
-        assert_eq!(output.stats.lir_op_allocs, 0);
         Ok(output)
     }
 
@@ -121,19 +132,66 @@ impl<'a> DirectAArch64Sink<'a> {
         AirToSink::emit(air, &mut sink)?;
         sink.finish()
     }
+}
+
+impl<'a, S: Sink<Alloc<'a>>> LirAdapter<'a, S> {
+    pub(crate) fn with_sink(alloc: Alloc<'a>, sink: S) -> Self
+    where
+        S: Sink<Alloc<'a>, State = S>,
+    {
+        Self {
+            builder: Builder::with_sink(64, alloc, sink),
+            scratch: LinearGuard::new(
+                Scratch {
+                    alloc,
+                    blocks: Vec::new(),
+                    places: Vec::new(),
+                    values: Vec::new(),
+                    spans: Vec::new(),
+                },
+                Scratch::free as fn(Scratch<'a>),
+            ),
+            words: [Value(0); MAX_ARGS],
+            arg_count: 0,
+            finished: false,
+        }
+    }
+
+    pub(crate) fn finish_lir(self) -> Result<<S::State as LirSink<Alloc<'a>>>::Out, NativeEmitError> {
+        if !self.finished {
+            return Err(NativeEmitError::StreamOrder);
+        }
+        self.builder.finish_sink().map_err(NativeEmitError::Builder)
+    }
 
     fn block(&self, label: u32) -> Result<Block, NativeEmitError> {
-        let index = self.blocks.binary_search_by_key(&label, |&(label, _)| label)
+        let index = self.scratch.blocks.binary_search_by_key(&label, |&(label, _)| label)
             .map_err(|_| NativeEmitError::StreamOrder)?;
-        Ok(self.blocks[index].1)
+        Ok(self.scratch.blocks[index].1)
     }
 }
 
-impl SsaSink for DirectAArch64Sink<'_> {
+impl<'a, S: Sink<Alloc<'a>>> SsaSink for LirAdapter<'a, S> {
     type Error = NativeEmitError;
 
     fn begin_function(&mut self, layout: AirLayout<'_>) -> Result<(), Self::Error> {
         let builder = &mut self.builder;
+        let alloc = self.scratch.alloc;
+        let empty = AirLirMeta::new(Head::default());
+        let LirTablesView { head, spans, .. } = layout.lir;
+        let empty_tables = (LirTablesView { head: Head::default(), spans: &[], ..layout.lir })
+            == empty.view();
+        empty.drop_with(alloc);
+        if !matches!(head.ptr_bits, 0 | 64)
+            || head.sig != 0
+            || head.attrs != 0
+            || !empty_tables
+        {
+            return Err(NativeEmitError::UnsupportedMetadata);
+        }
+        with alloc = alloc {
+            self.scratch.spans.extend_from_slice(spans);
+        }
         if layout.params.len() > MAX_ARGS {
             return Err(NativeEmitError::UnsupportedAbi { params: layout.params.len() });
         }
@@ -159,7 +217,9 @@ impl SsaSink for DirectAArch64Sink<'_> {
                 register_type(place.ty)?;
                 8
             };
-            self.places.push((builder.slot(size, 3, SlotKind::Named), place.ty));
+            with alloc = alloc {
+                self.scratch.places.push((builder.slot(size, 3, SlotKind::Named), place.ty));
+            }
         }
 
         // ABI registers are read only at ingress, including when AIR jumps back to block zero.
@@ -170,11 +230,16 @@ impl SsaSink for DirectAArch64Sink<'_> {
                 1 => BlockKind::Cold,
                 _ => return Err(NativeEmitError::UnsupportedBlock { label, kind }),
             };
-            self.blocks.push((label, builder.create_block(block_kind)));
+            with alloc = alloc {
+                self.scratch.blocks.push((label, builder.create_block(block_kind)));
+            }
         }
-        let entry = self.blocks.first().ok_or(NativeEmitError::StreamOrder)?.1;
+        let entry = self.scratch.blocks.first().ok_or(NativeEmitError::StreamOrder)?.1;
         builder.begin(ingress);
-        self.words.extend(layout.params.iter().map(|_| builder.param(WORD)));
+        self.arg_count = layout.params.len();
+        for word in &mut self.words[..self.arg_count] {
+            *word = builder.param(WORD);
+        }
         builder.jump((entry, &[]));
         Ok(())
     }
@@ -186,14 +251,14 @@ impl SsaSink for DirectAArch64Sink<'_> {
     }
 
     fn instruction(&mut self, instruction: AirInstruction<'_>) -> Result<(), Self::Error> {
-        let AirInstruction { index, op, ty, operands: args, .. } = instruction;
-        if index as usize != self.values.len() || args.len() != op.arity() || self.finished {
+        let AirInstruction { index, op, ty, operands: args, loc, .. } = instruction;
+        if index as usize != self.scratch.values.len() || args.len() != op.arity() || self.finished {
             return Err(NativeEmitError::StreamOrder);
         }
         let unsupported = || NativeEmitError::UnsupportedOp { inst: index, op };
-        let values = &self.values;
-        let places = &self.places;
-        let blocks = &self.blocks;
+        let values = &self.scratch.values;
+        let places = &self.scratch.places;
+        let blocks = &self.scratch.blocks;
         let operand = |i: usize| {
             let value = args[i];
             values.get(value as usize).copied().flatten()
@@ -212,13 +277,21 @@ impl SsaSink for DirectAArch64Sink<'_> {
             Ok((blocks[pos].1, &[]))
         };
         let builder = &mut self.builder;
+        if !self.scratch.spans.is_empty() {
+            let span = match loc.checked_sub(1) {
+                None => None,
+                Some(row) => Some(*self.scratch.spans.get(row as usize)
+                    .ok_or(NativeEmitError::InvalidLocation { inst: index, loc })?),
+            };
+            builder.set_loc(span);
+        }
         let result = match op {
             Op::Const => {
                 let bits = u128::from(args[0]) | (u128::from(args[1]) << 32);
                 Some(Operand::Scalar(builder.iconst(WORD, bits), ty))
             }
             Op::Param => Some(Operand::Scalar(
-                *self.words.get(args[0] as usize).ok_or(NativeEmitError::StreamOrder)?, ty,
+                *self.words[..self.arg_count].get(args[0] as usize).ok_or(NativeEmitError::StreamOrder)?, ty,
             )),
             Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem | Op::Eq | Op::Ne
             | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::BitAnd | Op::BitOr | Op::BitXor
@@ -330,7 +403,9 @@ impl SsaSink for DirectAArch64Sink<'_> {
             | Op::Slice | Op::Len | Op::LoadPlace | Op::StorePlace | Op::BorrowPlace
             | Op::DropPlace | Op::StorageLive | Op::StorageDead | Op::MovePlace => return Err(unsupported()),
         };
-        self.values.push(result);
+        with alloc = self.scratch.alloc {
+            self.scratch.values.push(result);
+        }
         Ok(())
     }
 
@@ -346,7 +421,7 @@ enum Failure {
     Payload = 2,
 }
 
-fn guard(builder: &mut Stream<'_>, failed: Value, index: u32, failure: Failure) {
+fn guard<'a, S: Sink<Alloc<'a>>>(builder: &mut Builder<Alloc<'a>, S>, failed: Value, index: u32, failure: Failure) {
     let error = builder.create_block(BlockKind::Cold);
     let next = builder.create_block(BlockKind::Normal);
     builder.br(Flags::NONE, failed, (error, &[]), (next, &[]));
@@ -356,8 +431,8 @@ fn guard(builder: &mut Stream<'_>, failed: Value, index: u32, failure: Failure) 
     builder.ret(&[zero, status]);
     builder.begin(next);
 }
-fn emit_binary(
-    builder: &mut Stream<'_>,
+fn emit_binary<'a, S: Sink<Alloc<'a>>>(
+    builder: &mut Builder<Alloc<'a>, S>,
     inst: u32,
     op: Op,
     lhs: Ty,
@@ -473,7 +548,8 @@ mod host {
     /// Relocation-free code emitted from a verified function, sealed with its scalar ABI.
     pub struct NativeFunction {
         executable: Executable,
-        params: Vec<Ty>,
+        params: [Ty; MAX_ARGS],
+        param_count: usize,
         stats: DirectIselStats,
     }
 
@@ -494,16 +570,20 @@ mod host {
                 return Err(NativeError::StackFrame { bytes: emitted.frame });
             }
             let executable = Executable::new(&emitted.code, 0).map_err(NativeError::Mapping)?;
-            Ok(Self { executable, params: air.func.params.clone(), stats })
+            let param_count = air.func.params.len();
+            let mut params = [Ty::Unit; MAX_ARGS];
+            params[..param_count].copy_from_slice(&air.func.params);
+            Ok(Self { executable, params, param_count, stats })
         }
 
         pub fn stats(&self) -> DirectIselStats { self.stats }
 
         pub fn call(&self, args: &[i64]) -> Result<i64, NativeError> {
-            if args.len() != self.params.len() {
-                return Err(NativeError::ArgumentCount { expected: self.params.len(), actual: args.len() });
+            let params = &self.params[..self.param_count];
+            if args.len() != params.len() {
+                return Err(NativeError::ArgumentCount { expected: params.len(), actual: args.len() });
             }
-            for (index, (&arg, &ty)) in args.iter().zip(&self.params).enumerate() {
+            for (index, (&arg, &ty)) in args.iter().zip(params).enumerate() {
                 if ty == Ty::Bool && !matches!(arg, 0 | 1) {
                     return Err(NativeError::BooleanArgument { index });
                 }
@@ -527,7 +607,7 @@ mod host {
                     [a, b, c, d, e, f] => exec.as_fn::<extern "C" fn(i64, i64, i64, i64, i64, i64) -> Return>()(a, b, c, d, e, f),
                     [a, b, c, d, e, f, g] => exec.as_fn::<extern "C" fn(i64, i64, i64, i64, i64, i64, i64) -> Return>()(a, b, c, d, e, f, g),
                     [a, b, c, d, e, f, g, h] => exec.as_fn::<extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64) -> Return>()(a, b, c, d, e, f, g, h),
-                    _ => return Err(NativeError::ArgumentCount { expected: self.params.len(), actual: args.len() }),
+                    _ => return Err(NativeError::ArgumentCount { expected: params.len(), actual: args.len() }),
                 }
             };
             if result.status == 0 { return Ok(result.value); }

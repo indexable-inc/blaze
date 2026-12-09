@@ -39,7 +39,7 @@ fn one_crate(io: &Io, source: &str) {
 
 /// The `BodyCheck` name of the fn `name` of `source` in `path`, as work.rs `body_name` makes it.
 fn body_of(path: &[u8], source: &str, name: &str) -> Name {
-    let outline = blaze_file_items::outline(source, blaze_surface::Edition::E2024, blaze_own::testing::heap().alloc());
+    let outline = blaze_zir::file_items::outline(source, blaze_surface::Edition::E2024, blaze_own::testing::heap().alloc());
     let item = outline.items().iter().find(|item| item.name.is_some_and(|range| item.text(source, range) == name)).expect("the fn");
     work::body_name(Name::file(path), &outline, item, source)
 }

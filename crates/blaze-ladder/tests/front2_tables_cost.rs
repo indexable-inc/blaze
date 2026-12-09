@@ -30,7 +30,7 @@ use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Reco
 use blaze_ladder::front2::tables::cost::{Cost, Gauge, PARTS, Spent};
 use blaze_ladder::front2::tables::recorder::{Recorder, RecorderOpts, TableRead};
 use blaze_ladder::front2::tables::head::{ConstValues, SeededHeads, SeededHeadsOpts, StoreConsts};
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_ladder::front2::tables::seeds::{Freezing, FrozenTable, TableView};
 use blaze_ladder::front2::tables::task::{BodyFrame, Make, MakeRefused, check_body};
 use blaze_ladder::front2::tables::view::{Tables, TablesOpts};

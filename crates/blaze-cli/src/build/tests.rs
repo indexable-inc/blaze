@@ -1438,6 +1438,64 @@ fn cli_lto_runner_par_dag_breaks_level_barrier_and_parallelizes_multi_node_scc()
 }
 
 #[test]
+fn deferred_verify_uses_shared_answers_before_dispatch() {
+    use blaze_ladder::body_ids::{Make, make_lir_stub_entry};
+    use blaze_ladder::code_records::reads::{ReadLog, ReadPlant, Verdict};
+    use blaze_ladder::front2::program::lazy::SharedLazyFront;
+
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let item = ItemKey(42);
+    let log = ReadLog::new(ReadPlant::None, alloc);
+    log.ask_foreign_fn(item, Some("puts"));
+    let mut ground = blaze_typeck::PortableTys::new_in(alloc);
+    let reads = log.seal(&mut ground, alloc).expect("seal reads");
+    let stub = make_lir_stub_entry(
+        &mut Vec::new_in(alloc), &[], &[], &mut Vec::new_in(alloc), &mut Vec::new_in(alloc),
+        &reads, alloc,
+    )
+    .expect("encode stub");
+    let (question, answer) = reads.rows().next().expect("one read");
+    let key = CodeKey(ContentId([1; 32]));
+    let under = CodeKey(ContentId([2; 32]));
+
+    for (cached, holds) in [(None, false), (Some(ContentId([0; 32])), false), (Some(answer), true)] {
+        let shared = SharedLazyFront::new_in(heap.shared());
+        if let Some(cached) = cached {
+            assert!(shared.put_verify_answer(question, cached));
+        }
+        let mut verified = crate::test_cache::VerifiedCache::new(alloc);
+        let mut maker = DeferredVerifyMaker {
+            verified: &mut verified,
+            shared: &shared,
+            alloc: heap.shared(),
+            deferred: None,
+        };
+        let verdict = maker.verify_keyed(key, under, item, b"caller", stub.as_slice()).expect("verify");
+        if holds {
+            assert_eq!(verdict, Some(Verdict::Holds));
+            assert!(maker.deferred.is_none());
+            assert!(maker.verified.contains(key, under));
+            // The keyed proof answers the next lookup without reading the entry.
+            assert_eq!(maker.verify_keyed(key, under, item, b"caller", &[]).expect("cached verify"), Some(Verdict::Holds));
+        } else {
+            assert!(matches!(verdict, Some(Verdict::Needs { .. })));
+            assert!(maker.deferred.is_some());
+            assert!(!maker.verified.contains(key, under));
+        }
+    }
+}
+
+#[test]
+fn attribute_parallel_verify_time_by_worker_share() {
+    assert_eq!(attribute_parallel_verify_ns(120, 0, 0), 0);
+    assert_eq!(attribute_parallel_verify_ns(120, 0, 30), 0);
+    assert_eq!(attribute_parallel_verify_ns(120, 10, 30), 30);
+    assert_eq!(attribute_parallel_verify_ns(120, 10, 0), 120);
+    assert_eq!(attribute_parallel_verify_ns(u64::MAX, u64::MAX, u64::MAX), u64::MAX / 2);
+}
+
+#[test]
 fn format_build_phases_line_renders_expected_columns() {
     let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
     let erased = Erased::new(&frame);
@@ -1848,12 +1906,16 @@ fn format_lto_and_link_phases_lines_render_expected_fields() {
             write_ns: 7_000_000,
             uuid_ns: 8_000_000,
             sign_ns: 9_000_000,
+            aot_io_backend: blaze_export::BulkIoBackend::LinuxPwriteFallback,
+            aot_parallel_mmap_atoms: 12,
+            aot_in_place_patched_atoms: 13,
+            aot_full_relink_count: 14,
         },
         10_000_000,
     );
     assert_eq!(
         link_line.as_str(),
-        "link phases: assemble=11ms eh_room=1ms order=2ms fold=3ms reloc=4ms fixups=5ms eh=6ms write=7ms uuid=8ms sign=9ms io=10ms"
+        "link phases: assemble=11ms eh_room=1ms order=2ms fold=3ms reloc=4ms fixups=5ms eh=6ms write=7ms uuid=8ms sign=9ms io=10ms aot_io_backend=linux-pwrite-fallback aot_parallel_mmap_atoms=12 aot_in_place_patched_atoms=13 aot_full_relink_count=14"
     );
 }
 
@@ -3234,13 +3296,11 @@ fn write_export_outputs_overlapped_and_delta_stage1_early_bailout_skips_binary_r
     io.with_test_workers(workers_4, |cx| {
         assert_eq!(cx.workers(), 4);
 
-        // 1. Overlapped output publishing writes BOTH executable and `.blaze-slots` sidecar cleanly.
+        write_executable(cx, &fs, "app_out", exe_out.as_slice(), heap).expect("publish executable");
         let _io_ns = write_export_outputs_slices_send(
             cx,
             &fs,
-            "app_out",
-            Some(exe_out.as_slice()),
-            Some(("app_out.blaze-slots", slot_bytes.as_slice())),
+            ("app_out.blaze-slots", slot_bytes.as_slice()),
             &phases,
             shared,
         )
@@ -3261,7 +3321,7 @@ fn write_export_outputs_overlapped_and_delta_stage1_early_bailout_skips_binary_r
         // 2. Stage-1 early bailout causality test (Rule 23, Rule 100):
         //    Write ONLY the valid `BLZSLT01` sidecar for `prog_a`, and place a DIRECTORY at
         //    `bail_out` so any attempt to read `prev_binary` would fail with a hard I/O error.
-        //    Running `try_macho_delta_link` on `prog_b` MUST bail out in Stage 1 with
+        //    Running `try_incremental_patch_link` on `prog_b` MUST bail out in Stage 1 with
         //    `DeltaSkipNote::InputsChanged` without ever touching `bail_out`.
         let _trap_dir = fs
             .root()
@@ -3270,18 +3330,17 @@ fn write_export_outputs_overlapped_and_delta_stage1_early_bailout_skips_binary_r
         let _ = write_export_outputs_slices_send(
             cx,
             &fs,
-            "bail_out",
-            None,
-            Some(("bail_out.blaze-slots", slot_bytes.as_slice())),
+            ("bail_out.blaze-slots", slot_bytes.as_slice()),
             &phases,
             shared,
         )
         .expect("write bail_out sidecar");
 
         let runner = blaze_export::SequentialExportRunner;
-        let attempt = try_macho_delta_link(
+        let attempt = try_incremental_patch_link(
             cx,
             &fs,
+            Platform::MacosArm64,
             "bail_out",
             "bail_out.blaze-slots",
             &prog_b,
@@ -3291,12 +3350,157 @@ fn write_export_outputs_overlapped_and_delta_stage1_early_bailout_skips_binary_r
         )
         .expect("Stage 1 must bail cleanly without reading trap directory at output_path");
         match attempt {
-            MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::InputsChanged } => {}
-            MachoDeltaAttempt::NeedFullLink { reason } => {
+            IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::InputsChanged } => {}
+            IncrementalPatchAttempt::NeedFullLink { reason } => {
                 panic!("expected InputsChanged Stage-1 bailout, got NeedFullLink({reason:?})");
             }
-            MachoDeltaAttempt::Patched { .. } => {
+            IncrementalPatchAttempt::Patched { .. } => {
                 panic!("expected InputsChanged Stage-1 bailout, got Patched");
+            }
+        }
+    });
+}
+
+#[test]
+fn aot_link_publishes_cold_images_and_patches_warm_function_slots() {
+    use blaze_export::{PatchCommitState, SlotTable, check};
+    use bstd::io::{Limits, SimWorld};
+
+    let frame = Frame::with_reserve(8 << 20, bstd::mem::Tag::Other).expect("frame");
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let main = CodeSymbol::of_name("aot_image_main");
+    let helper = CodeSymbol::of_name("aot_image_helper");
+    let encode = |value: u32, nops: usize| {
+        let mut record = TierEmitted::new_in(alloc);
+        record.code.extend_from_slice(&(0x5280_0000 | (value << 5)).to_le_bytes()); // mov w0, imm
+        for _ in 0..nops {
+            record.code.extend_from_slice(&0xD503_201Fu32.to_le_bytes()); // nop
+        }
+        record.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
+        declare_record(&mut record, &TestBuildDeclares).expect("declare function");
+        let mut bytes = AVec::new_in(alloc);
+        encode_record(&seal_record(record).expect("seal function"), &mut bytes);
+        bytes
+    };
+    let main_record = encode(0, 0);
+    let helper_records = [encode(1, 0), encode(2, 0), encode(3, 128)];
+    let io = Io::simulated(SimWorld::new(506, Limits::USUAL));
+    let fs = io.fs().expect("simulated filesystem");
+    let clock = io.clock().expect("simulated clock");
+    let phases = Phases::new(io.clock().expect("simulated clock"));
+    let workers = NonZeroU32::new(4).expect("four workers");
+
+    io.with_test_workers(workers, |cx| {
+        for (platform, output) in [
+            (Platform::MacosArm64, "out/macho"),
+            (Platform::LinuxArm64, "out/elf"),
+        ] {
+            let path = Path::new(output).expect("executable path");
+            let slot_path = Path::new(&std::format!("{output}{SLOTS_SIDECAR_SUFFIX}")).expect("sidecar path");
+            let root = fs.root();
+            let load_slots = || {
+                let mapped = root.map_read(cx, &slot_path).expect("map published sidecar");
+                assert!(mapped.bytes().starts_with(b"BLZSLT01"));
+                assert_eq!(&mapped.bytes()[8..12], &3u32.to_le_bytes());
+                SlotTable::decode(mapped.bytes(), alloc).expect("decode published sidecar")
+            };
+            let mut baseline = None;
+            // Repeat the cold input once to exercise the zero-write fast path.
+            for (step, helper_record) in [
+                &helper_records[0], &helper_records[0], &helper_records[1], &helper_records[2],
+            ].into_iter().enumerate() {
+                let functions = [
+                    RecordFunction { symbol: main, record: read_record(main_record.as_slice()).expect("main record"), tier: Tier::Fast },
+                    RecordFunction { symbol: helper, record: read_record(helper_record.as_slice()).expect("helper record"), tier: Tier::Fast },
+                ];
+                let program = RecordsProgramIn {
+                    name: "aot_image",
+                    functions: &functions,
+                    data: &[],
+                    entry: Entry::CMain { main },
+                    panic: Panic::Abort,
+                    personality: None,
+                    tls: None,
+                    profile: None,
+                    natives: None,
+                    exports: &[],
+                    inits: &[],
+                    bootstrap_init: None,
+                    symbol_names: &[],
+                    producer: None,
+                };
+                let linked = link_export_program(
+                    cx, &fs, workers, &clock, platform, output, &program, 4,
+                    phases.now(), &phases, &blaze_screen::Unwatched, &frame, heap,
+                ).expect("link and publish AOT executable");
+                assert_eq!(linked.link_times.aot_full_relink_count, (step == 0) as u64);
+                if step == 0 {
+                    assert!(linked.link_times.aot_parallel_mmap_atoms > 0);
+                    assert!(matches!(linked.delta_report, DeltaLinkReport::FullLink { reason: DeltaSkipNote::NoBaseline }));
+                } else {
+                    let patched = (step >= 2) as usize;
+                    let relocated = (step == 3) as usize;
+                    assert_eq!(linked.link_times.aot_in_place_patched_atoms, patched as u64);
+                    assert!(matches!(
+                        linked.delta_report,
+                        DeltaLinkReport::Patched { patched_fns, relocated_fns, .. }
+                            if patched_fns == patched && relocated_fns == relocated
+                    ));
+                    if step == 1 {
+                        assert!(linked.next_slot_table_bytes.is_none());
+                    }
+                    if step >= 2 && platform.is_linux() {
+                        assert_eq!(load_slots().commit_state(), PatchCommitState::InProgress);
+                    }
+                }
+                // The executable must be present before the clean sidecar is published.
+                let mapped = root.map_read(cx, &path).expect("map linked executable");
+                let image = mapped.bytes();
+                if platform.is_linux() {
+                    check::elf(image).expect("valid ELF");
+                } else {
+                    check::macho(image).expect("valid signed Mach-O");
+                }
+                write_export_outputs(cx, &fs, &linked, &phases, heap).expect("publish clean sidecar");
+                let slots = load_slots();
+                assert_eq!(slots.platform(), platform);
+                assert_eq!(slots.commit_state(), PatchCommitState::Clean);
+                assert_eq!(slots.image_len(), image.len() as u64);
+                let slot = slots.slot_of(helper).expect("helper slot");
+                let first_instruction = u32::from_le_bytes(image[slot.at as usize..][..4].try_into().expect("instruction"));
+                let value = [1, 1, 2, 3][step];
+                assert_eq!(first_instruction, 0x5280_0000 | (value << 5));
+
+                if step == 0 {
+                    baseline = Some((*slot, slots.generation()));
+                }
+                let (original, generation) = baseline.expect("cold baseline");
+                assert_eq!(slots.generation(), generation + step.saturating_sub(1) as u64);
+                assert_eq!(slot.home_at, original.home_at);
+                if step < 3 {
+                    assert_eq!(slot.at, original.at);
+                } else {
+                    assert!(slot.code_len > original.slot_cap);
+                    assert!(slots.overflow_range().contains(&slot.at));
+                    let home = &image[slot.home_at as usize..];
+                    let adrp = u32::from_le_bytes(home[..4].try_into().expect("adrp"));
+                    let ldr = u32::from_le_bytes(home[4..8].try_into().expect("ldr"));
+                    assert_eq!(adrp & 0x9F00_001F, 0x9000_0010);
+                    assert_eq!(ldr & 0xFFC0_03FF, 0xF940_0210);
+                    assert_eq!(home[8..12], 0xD61F_0200u32.to_le_bytes()); // br x16
+                    let imm = ((adrp >> 5) & 0x7_FFFF) << 2 | ((adrp >> 29) & 3);
+                    let pages = i64::from(((imm << 11) as i32) >> 11);
+                    let delta = pages * 4096 + i64::from((ldr >> 10) & 0xFFF) * 8;
+                    assert_eq!((slot.home_at & !4095).checked_add_signed(delta), Some(slot.got_at));
+                    let (at, mask) = if platform.is_linux() {
+                        (slot.rela_at + 16, u64::MAX)
+                    } else {
+                        (slot.got_at, 0x000F_FFFF_FFFF)
+                    };
+                    let target = u64::from_le_bytes(image[at as usize..][..8].try_into().expect("GOT target"));
+                    assert_eq!(target & mask, slot.at);
+                }
             }
         }
     });
@@ -3487,7 +3691,7 @@ fn export_completeness_fixture(extra: &str, succeeds: bool) -> bstd::test::List<
     let result = crate::engine_check::with_test_toolchain(toolchain, || {
         check_for_start(
             &cx, None, &fs, env.as_ref(), None, &host, &mut rng, &out, &err,
-            &mut phases, heap, &flags, true, crate::engine_check::StartScope::Export(flags.select), None,
+            &mut phases, heap, &flags, true, crate::engine_check::StartScope::Export(flags.select), None, None,
             |mut standing, phases, _| {
                 assert!(standing.defer_target_bodies);
                 assert!(standing.eager_target_bodies_skipped > 0);

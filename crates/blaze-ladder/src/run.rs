@@ -1129,6 +1129,15 @@ impl<P: FrontEnd> Adts for FrontAdts<'_, P> {
         f.map(Some).ok_or(BuildError::Malformed { what: "the `drop` lang trait has no `drop` fn" })
     }
 
+    fn drop_with_impl(
+        &self,
+        ty: PTy,
+        context: PTy,
+        ground: &mut PortableTys<'_>,
+    ) -> Result<Instance, BuildError> {
+        crate::front2::drop_with::resolve_instance(self.0, self.1, ty, context, ground)
+    }
+
     /// The `index` / `index_mut` lang traits' methods, as looked up when the program was made
     /// (front2's `SEAM_LANGS`); the instance loop resolves a call at `[Self, Idx]` to the
     /// selected impl's, as for `deref_fn`.
@@ -1177,6 +1186,10 @@ impl<P: FrontEnd> Adts for FrontAdts<'_, P> {
     /// the missing impl bucket instead of falling back to the trait method (Rule 3).
     fn track_caller(&self, instance: Instance, ground: &mut PortableTys<'_>) -> Result<Option<bool>, BuildError> {
         Ok(track_caller_item(self.0, self, self.1, instance, ground)?.answer(self.0))
+    }
+
+    fn item_track_caller(&self, item: ItemKey) -> Option<bool> {
+        self.0.track_caller(item)
     }
 
     /// The library's `#[lang = "panic_location"]` struct (core/src/panic/location.rs).
@@ -2466,8 +2479,8 @@ fn map_step_build_error<P: FrontEnd>(program: &P, i: usize, error: BuildError) -
         BuildError::Unsupported { expr, .. }
         | BuildError::UnsupportedType { expr, .. }
         | BuildError::NoConstBlockValue { expr, .. }
-        | BuildError::NoConstFnInstance { expr, .. }
-        | BuildError::NoConstVtable { expr, .. }
+        | BuildError::NoConstFnInstance { expr: Some(expr), .. }
+        | BuildError::NoConstVtable { expr: Some(expr), .. }
         | BuildError::Become { expr, .. } => {
             body.and_then(|body| ranges(&body.expr_ranges, expr.0))
         }
@@ -3278,60 +3291,11 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
             } else if let Some(target) = dispatch.witness_body {
                 blaze_build::build_witness_body(view, done, &program.sig(i), target.bounds(), &mut subst, world, g)
             } else if let Some((ordinal, which)) = dispatch.closure {
-                let is_own_closure_body = done
-                    .closures
-                    .column::<1>()
-                    .get(ordinal as usize)
-                    .is_some_and(|&ck| {
-                        matches!(
-                            (ck, which),
-                            (blaze_typeck::ClosureKind::Fn, blaze_build::FnTrait::Fn)
-                                | (blaze_typeck::ClosureKind::FnMut, blaze_build::FnTrait::FnMut)
-                                | (blaze_typeck::ClosureKind::FnOnce, blaze_build::FnTrait::FnOnce)
-                        )
-                    });
-                let dw_built = if is_own_closure_body {
-                    crate::front2::drop_with::build_drop_with_body_if_needed(
-                        program,
-                        i,
-                        function.key,
-                        Some(ordinal),
-                        view,
-                        done,
-                        self.checked_bodies.checked,
-                        &mut subst,
-                        world,
-                        self.alloc,
-                        g,
-                    )
-                } else {
-                    Ok(None)
-                };
-                match dw_built {
-                    Ok(Some(built)) => Ok(built),
-                    Ok(None) => blaze_build::build_closure(view, done, ordinal, which, &program.sig(i), &mut subst, world, g),
-                    Err(e) => Err(e),
-                }
+                blaze_build::build_closure(view, done, ordinal, which, &program.sig(i), &mut subst, world, g)
             } else if Some(function.key) == program.fn_lang(FnLang::DropInPlace) {
                 blaze_build::build_drop_glue(view, done, &program.sig(i), &mut subst, world, g)
             } else {
-                match crate::front2::drop_with::build_drop_with_body_if_needed(
-                    program,
-                    i,
-                    function.key,
-                    None,
-                    view,
-                    done,
-                    self.checked_bodies.checked,
-                    &mut subst,
-                    world,
-                    self.alloc,
-                    g,
-                ) {
-                    Ok(Some(built)) => Ok(built),
-                    Ok(None) => blaze_build::build(view, done, &program.sig(i), &mut subst, world, g),
-                    Err(e) => Err(e),
-                }
+                blaze_build::build(view, done, &program.sig(i), &mut subst, world, g)
             }
         } else {
             Err(BuildError::Malformed { what: "a row with no body built as other than a ctor or its shim" })
@@ -4301,7 +4265,7 @@ mod missing_record_retry_tests {
         fn def_site(&self, item: ItemKey) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> { FrontEnd::def_site(&self.inner, item) }
         fn expr_site(&self, owner: ItemKey, expr: ExprId) -> Option<u32> { FrontEnd::expr_site(&self.inner, owner, expr) }
         fn source_position(&self, item: ItemKey, site: u32) -> Result<(u32, u32), crate::seam::PositionGap> { FrontEnd::source_position(&self.inner, item, site) }
-        fn coroutine_recipe(&self, owner: ItemKey, ordinal: u32) -> Option<Result<&blaze_flow_lower::state_recipe::StateRecipe<Global>, blaze_flow_lower::Refusal>> {
+        fn coroutine_recipe(&self, owner: ItemKey, ordinal: u32) -> Option<Result<&blaze_borrow::lower::state_recipe::StateRecipe<Global>, blaze_borrow::lower::Refusal>> {
             FrontEnd::coroutine_recipe(&self.inner, owner, ordinal)
         }
         fn opaque_of(&self, opaque: ItemKey) -> Option<(ItemKey, u32)> { FrontEnd::opaque_of(&self.inner, opaque) }

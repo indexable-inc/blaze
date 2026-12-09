@@ -114,6 +114,18 @@ impl TopEntryPoint {
         self.parse_with(input.into(), true)
     }
 
+    /// Run one grammar invocation to produce both resolved [`Output`] and a caller's projection.
+    /// The caller's sink sees every grammar callback and controls early satisfaction.
+    pub fn parse_with_sink<'t, S: Sink>(
+        &self, input: impl Into<Tokens<'t>>, outline: bool, sink: S,
+    ) -> (Output, S) {
+        let input = input.into();
+        let mirror = sink::EventMirror::new(input.len(), sink);
+        let mut parser = parser::Parser::with_sink(input, outline, mirror);
+        self.entry_fn()(&mut parser);
+        parser.into_sink().finish()
+    }
+
     /// Parses `input` and streams resolved CST steps with trivia from `lexed` directly into
     /// `sink` without encoding or decoding an intermediate [`Output`] `u32` stream. Returns
     /// whether every token of `lexed` was consumed.
@@ -138,7 +150,7 @@ impl TopEntryPoint {
         drive.finish()
     }
 
-    fn entry_fn(&self) -> fn(&'_ mut parser::Parser<'_>) {
+    fn entry_fn<S: Sink>(&self) -> fn(&'_ mut parser::Parser<'_, S>) {
         match self {
             TopEntryPoint::SourceFile => grammar::entry::top::source_file,
             TopEntryPoint::MacroStmts => grammar::entry::top::macro_stmts,

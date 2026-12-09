@@ -347,6 +347,14 @@ impl<A: Allocator> RePgm<A> {
 }
 
 impl<'a> RePgmView<'a> {
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn from_verified_bytes(bytes: &'a [u8]) -> Result<Self, Error> {
+        Self::header(bytes)
+    }
+
     fn header(bytes: &'a [u8]) -> Result<Self, Error> {
         if bytes.len() < HEADER || &bytes[..8] != MAGIC {
             return Err(Error::InvalidHeader);

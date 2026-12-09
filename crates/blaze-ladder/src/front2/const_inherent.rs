@@ -45,7 +45,7 @@
 
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_own::{Alloc, String, Vec};
 use blaze_typeck as tc;
 use blaze_typeck::{ItemKey, Name, PNode, PTys, Shape};
@@ -959,7 +959,7 @@ mod tests {
     use crate::front2::tables::head_tests::{a, world_of};
     use blaze_id::ItemKey as LibKey;
     use blaze_ids::ContentId;
-    use blaze_lower::scoped::Prepares;
+    use blaze_scope::body_macros::Prepares;
     use blaze_surface::ItemDetail;
     use blaze_typeck::ItemKey;
 

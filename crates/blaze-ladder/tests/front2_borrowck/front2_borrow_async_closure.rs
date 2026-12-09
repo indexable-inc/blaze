@@ -7,7 +7,7 @@
 //! across a suspension is, so an async closure value held across an `.await` is one more stored
 //! value, `Send` when its captures are.
 //!
-//! The cause (blaze-flow-lower lib.rs, the body walk): `Expr::Closure { is_async: true }` was
+//! The cause (blaze-borrow lower/mod.rs, the body walk): `Expr::Closure { is_async: true }` was
 //! refused `Form::AsyncClosure` in EVERY lowering, the witness lowering of an async block's
 //! interior too (front2 exact_interior.rs `lower_async_witness`). The block's interior was then
 //! `BlockInterior::Refused`, filed a superset, and a caller's `Send` goal on the future stopped
@@ -58,7 +58,7 @@
 //! it, case 1 only on the call. That the `FnOnce(u8) -> Fut` candidate for an async closure is
 //! selected (case 4's `simulate_rc`); refused there, it is not clean either (a refusal).
 
-use blaze_flow_lower::Form;
+use blaze_borrow::lower::Form;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::borrows::BorrowRefused;
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};

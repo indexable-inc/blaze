@@ -24,7 +24,8 @@ use blaze_keyed::kind::ReservedTag;
 pub(crate) use blaze_ladder::run::make_one::CallContextKey;
 use blaze_lir::body::BodyId;
 use blaze_lir::pgo::{
-    BodyIdentity, BodyWeight, PgoRecordError, PgoSiteTable, StaleMatchPolicy, StaleMatchStats,
+    BodyIdentity, BodyWeight, MAX_PGO_BODIES, PgoRecordError, PgoSiteTable, StaleMatchPolicy,
+    StaleMatchStats,
 };
 use blaze_lir::portable_pgo::{
     BodyObservation, PgoSourceBucket, PortableBodyKey, PortablePgo, PortablePgoError,
@@ -39,6 +40,13 @@ use bstd::fs::{Content, Durable, Fs, FsError, FsKind, HomeError, HomeWhy};
 use bstd::mem::{Bytes, Frame};
 use bstd::path::{Path, PathError as BstdPathError};
 
+use crate::pgo_guard::{
+    DEFAULT_GUARD_LAMBDA_MILLI, GuardDecision, GuardPolicy, GuardStats, PgoBodyGuard, PgoContextGuard,
+};
+use crate::pgo_sketch::{
+    CONTEXT_SKETCH_CAP, ContextSketch, FN_CALLSITE_SKETCH_CAP, FnCallsiteKey, FnCallsiteSketch,
+    SketchKey,
+};
 use crate::store::plain_place::StoreAlloc;
 
 const PGO_PTR_DOMAIN: &str = "blaze-cli bpg3 profile ptr 1";
@@ -63,6 +71,7 @@ pub(crate) enum WitnessSpecialization {
 /// Selects the highest-weight witness contexts within the specialization budget.
 pub(crate) struct WitnessSpecializationPlanner<'a> {
     selected: AVec<'a, CallContextKey>,
+    guard_stats: GuardStats,
 }
 
 impl<'a> WitnessSpecializationPlanner<'a> {
@@ -73,6 +82,7 @@ impl<'a> WitnessSpecializationPlanner<'a> {
         alloc: Alloc<'a>,
     ) -> Self {
         let mut selected = Vec::new_in(alloc);
+        let mut guard = PgoContextGuard::new(0, DEFAULT_GUARD_LAMBDA_MILLI);
         if budget != 0 && let Some(profile) = profile {
             let mut candidates = Vec::new_in(alloc);
             candidates.extend(profile.contexts().filter(|&(_, weight)| weight >= threshold));
@@ -83,14 +93,21 @@ impl<'a> WitnessSpecializationPlanner<'a> {
                 candidates.as_mut_slice().select_nth_unstable_by(budget, rank);
                 candidates.truncate(budget);
             }
-            selected.extend(candidates.iter().map(|&(key, _)| key));
+            selected.extend(candidates.iter().filter_map(|&(key, weight)| {
+                GuardPolicy::should_admit_hot(&mut guard, key, weight, threshold).then_some(key)
+            }));
             selected.sort_unstable();
         }
-        Self { selected }
+        Self { selected, guard_stats: guard.stats() }
     }
 
     pub(crate) fn selected(&self) -> &[CallContextKey] {
         self.selected.as_slice()
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "cross-lane GUARD telemetry inspection"))]
+    pub(crate) fn guard_stats(&self) -> GuardStats {
+        self.guard_stats
     }
 
     #[must_use]
@@ -155,7 +172,7 @@ impl<'a> PgoRecord<'a> {
     }
 
     #[cfg(test)]
-    fn context_weight(&self, key: CallContextKey) -> u64 {
+    pub(crate) fn context_weight(&self, key: CallContextKey) -> u64 {
         self.contexts().find(|&(context, _)| context == key).map_or(0, |(_, weight)| weight)
     }
 }
@@ -420,6 +437,19 @@ pub(crate) fn merge_jit_call_counts<'a>(
     hot_symbols: &[[u8; 32]],
     alloc: Alloc<'a>,
 ) -> Result<Vec<u8, Alloc<'a>>, PgoRecordError> {
+    if call_counts.len().saturating_add(hot_symbols.len()) <= FN_CALLSITE_SKETCH_CAP {
+        let mut counts_sketch = FnCallsiteSketch::new();
+        for &(sym, calls) in call_counts {
+            counts_sketch.merge_entry(FnCallsiteKey::body_only(sym), weight_for_calls(calls), 0);
+        }
+        let mut hot_sketch = FnCallsiteSketch::new();
+        for &sym in hot_symbols {
+            hot_sketch.merge_entry(FnCallsiteKey::body_only(sym), JIT_HOT_BODY_WEIGHT, 0);
+        }
+        let merged = FnCallsiteSketch::merge_all(&[counts_sketch, hot_sketch]);
+        return encode_projected_bodies(existing_bpg1, &merged, alloc);
+    }
+
     let mut weights = guard(Map::with_hasher(BuildKeyHasher::default()), alloc);
     for &(sym, calls) in call_counts {
         let w = weight_for_calls(calls);
@@ -441,7 +471,29 @@ pub(crate) fn merge_jit_call_counts<'a>(
         }
         bodies
     };
-    let fresh = PgoSiteTable::new_in(&[], bodies.as_slice(), 1, alloc);
+    encode_decayed_bodies(existing_bpg1, bodies.as_slice(), alloc)
+}
+
+fn encode_projected_bodies<'a>(
+    existing_bpg1: Option<&[u8]>,
+    sketch: &FnCallsiteSketch,
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, u8>, PgoRecordError> {
+    let mut projected = [([0; 32], 0); FN_CALLSITE_SKETCH_CAP];
+    let n = sketch.project_body_weights(&mut projected);
+    let mut bodies = [BodyWeight { body: BodyId([0; 32]), weight: 0 }; FN_CALLSITE_SKETCH_CAP];
+    for (body, &(sym, weight)) in bodies.iter_mut().zip(&projected[..n]) {
+        *body = BodyWeight { body: BodyId(sym), weight };
+    }
+    encode_decayed_bodies(existing_bpg1, &bodies[..n], alloc)
+}
+
+fn encode_decayed_bodies<'a>(
+    existing_bpg1: Option<&[u8]>,
+    bodies: &[BodyWeight],
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, u8>, PgoRecordError> {
+    let fresh = PgoSiteTable::new_in(&[], bodies, 1, alloc);
     let merged = match existing_bpg1 {
         Some(bytes) => {
             let prev = PgoSiteTable::decode(bytes, alloc)?;
@@ -449,6 +501,9 @@ pub(crate) fn merge_jit_call_counts<'a>(
         }
         None => fresh,
     };
+    if merged.body_entries().len() > MAX_PGO_BODIES {
+        return Err(PgoRecordError::LimitExceeded);
+    }
     Ok(merged.encode(alloc))
 }
 
@@ -470,6 +525,36 @@ pub(crate) fn pgo_body_entries_in<'a>(
     Ok(entries)
 }
 
+/// Applies the startup opt-promotion threshold through the body guard.
+pub(crate) struct PgoTierGuard(PgoBodyGuard);
+
+impl PgoTierGuard {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self(PgoBodyGuard::new(seed, DEFAULT_GUARD_LAMBDA_MILLI))
+    }
+
+    pub(crate) fn admit_body(&mut self, symbol: [u8; 32], weight: u64) -> GuardDecision {
+        self.0.admission(symbol, weight, PGO_OPT_PROMOTE_THRESHOLD)
+    }
+}
+
+/// Body profiles admitted for Stage B optimization, in symbol order for lookup in ThinLTO.
+pub(crate) fn stage_b_admissions<'a>(
+    bytes: &[u8],
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, BodyId>, PgoRecordError> {
+    let entries = pgo_body_entries_in(bytes, alloc)?;
+    let mut admitted = Vec::new_in(alloc);
+    let mut guard = PgoTierGuard::new(0);
+    for (symbol, weight) in entries {
+        if matches!(guard.admit_body(symbol, weight), GuardDecision::Hit | GuardDecision::Admit) {
+            admitted.push(BodyId(symbol));
+        }
+    }
+    admitted.sort_unstable();
+    Ok(admitted)
+}
+
 /// Decodes `bpg1_bytes` into an O(1) `symbol -> weight` map in `alloc` for startup PGO-weighted
 /// speculative scheduling and proactive opt promotion (`weight >= PGO_OPT_PROMOTE_THRESHOLD`).
 pub(crate) fn hot_symbols_in<'a>(
@@ -478,8 +563,13 @@ pub(crate) fn hot_symbols_in<'a>(
 ) -> Result<ByHash<[u8; 32], u64, Alloc<'a>>, PgoRecordError> {
     let entries = pgo_body_entries_in(bpg1_bytes, alloc)?;
     let mut map: ByHash<[u8; 32], u64, Alloc<'a>> = ByHash::new_in(alloc);
+    let mut tier = PgoTierGuard::new(0);
     for (sym, weight) in entries {
-        map.insert(sym, weight);
+        let admitted_weight = match tier.admit_body(sym, weight) {
+            GuardDecision::Bypass => weight.min(PGO_OPT_PROMOTE_THRESHOLD - 1),
+            GuardDecision::Hit | GuardDecision::Admit => weight,
+        };
+        map.insert(sym, admitted_weight);
     }
     Ok(map)
 }
@@ -518,7 +608,55 @@ pub(crate) fn record_jit_pgo_observations<D: Driver>(
         .map_err(PgoStoreError::Decode)?;
     let encoded = encode_pgo_record(flat.as_slice(), existing.as_ref(), call_contexts, alloc)
         .map_err(PgoStoreError::Decode)?;
-    let rec_key = CasKey(ContentId::of(PGO_REC_DOMAIN, encoded.as_slice()));
+    persist_pgo_record(lent, ptr_key, encoded.as_slice()).map(Some)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "cross-lane per-core SpaceSavingSketch BPG3 persistence entrypoint")
+)]
+pub(crate) fn encode_bpg3_from_sketches<'a>(
+    prior: Option<&PgoRecord<'_>>,
+    body_sketches: &[FnCallsiteSketch],
+    context_sketches: &[ContextSketch],
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, u8>, PgoRecordError> {
+    let merged_bodies = FnCallsiteSketch::merge_all(body_sketches);
+    let flat = encode_projected_bodies(prior.map(|p| p.flat), &merged_bodies, alloc)?;
+    let merged_contexts = ContextSketch::merge_all(context_sketches);
+    let mut rows = [(CallContextKey::EMPTY, 0); CONTEXT_SKETCH_CAP];
+    let n = merged_contexts.write_bpg3_context_rows(&mut rows);
+    encode_pgo_record(flat.as_slice(), prior, &rows[..n], alloc)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "cross-lane per-core SpaceSavingSketch BPG3 persistence entrypoint")
+)]
+pub(crate) fn record_jit_pgo_sketches<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    ptr_key: &CasKey,
+    body_sketches: &[FnCallsiteSketch],
+    context_sketches: &[ContextSketch],
+    alloc: Alloc<'_>,
+) -> Result<Option<(CasKey, CasKey)>, PgoStoreError> {
+    if body_sketches.iter().all(|sketch| sketch.len() == 0)
+        && context_sketches.iter().all(|sketch| sketch.len() == 0)
+    {
+        return Ok(None);
+    }
+    let prior = load_pgo_record(lent, ptr_key)?.map(|(_, profile)| profile);
+    let encoded = encode_bpg3_from_sketches(prior.as_ref(), body_sketches, context_sketches, alloc)
+        .map_err(PgoStoreError::Decode)?;
+    persist_pgo_record(lent, ptr_key, encoded.as_slice()).map(Some)
+}
+
+fn persist_pgo_record<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    ptr_key: &CasKey,
+    encoded: &[u8],
+) -> Result<(CasKey, CasKey), PgoStoreError> {
+    let rec_key = CasKey(ContentId::of(PGO_REC_DOMAIN, encoded));
     let tag = ReservedTag::Drive.tag();
     // A failed read of the pointer is the store's error, not "points elsewhere". A pointer whose
     // target compaction let go is pointed again below, over the record put anew.
@@ -528,10 +666,10 @@ pub(crate) fn record_jit_pgo_observations<D: Driver>(
         Err(why) => return Err(PgoStoreError::Store(why)),
     };
     if current != Some(rec_key) {
-        lent.put(&rec_key, Namespace::LOCAL, tag, encoded.as_slice()).map_err(PgoStoreError::Store)?;
+        lent.put(&rec_key, Namespace::LOCAL, tag, encoded).map_err(PgoStoreError::Store)?;
         lent.point(tag, ptr_key, &rec_key).map_err(PgoStoreError::Store)?;
     }
-    Ok(Some((*ptr_key, rec_key)))
+    Ok((*ptr_key, rec_key))
 }
 
 fn encode_pgo_record<'a>(
@@ -544,7 +682,17 @@ fn encode_pgo_record<'a>(
         return Err(PgoRecordError::LimitExceeded);
     }
     let mut contexts = Vec::new_in(alloc);
-    contexts.extend_from_slice(fresh);
+    if fresh.len() <= CONTEXT_SKETCH_CAP {
+        let mut sketch = ContextSketch::new();
+        for &(key, weight) in fresh {
+            sketch.observe(key, weight);
+        }
+        let mut rows = [(CallContextKey::EMPTY, 0); CONTEXT_SKETCH_CAP];
+        let n = sketch.write_bpg3_context_rows(&mut rows);
+        contexts.extend_from_slice(&rows[..n]);
+    } else {
+        contexts.extend_from_slice(fresh);
+    }
     if let Some(prior) = prior {
         for (key, weight) in prior.contexts() {
             contexts.push((key, weight - weight.div_ceil(PGO_DECAY_DEN)));
@@ -994,6 +1142,16 @@ mod tests {
         assert_eq!(planner.decide(cold), KeepSharedWitness);
         assert_eq!(planner.decide(also_hot), KeepSharedWitness);
         assert_eq!(planner.decide(hot), Specialize);
+        let stats = planner.guard_stats();
+        assert!(stats.guard_advice_followed > 0);
+        assert_eq!(stats.guard_robust_overrides, 0);
+        assert_eq!(
+            stats.guard_competitive_ratio_bound,
+            crate::pgo_guard::guard_competitive_ratio_bound_milli(
+                CONTEXT_SKETCH_CAP,
+                DEFAULT_GUARD_LAMBDA_MILLI,
+            ),
+        );
 
         let planner = WitnessSpecializationPlanner::new(Some(&control_profile), 400, 1, alloc);
         assert_eq!(planner.decide(hot), KeepSharedWitness);

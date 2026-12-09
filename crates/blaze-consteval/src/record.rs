@@ -61,8 +61,7 @@ pub struct ConstVtable {
 /// `instance::type_id_hash` of it: a Merkle hash of its tree, content-derived, no table index,
 /// so one type has one id in every evaluation and every table), or a field of one, a
 /// `FieldRepresentingType` (`type_id_field_representing_type`: the bits are [`frt_hash`] of
-/// the base's id and the indices). The one home of the concept for both evaluators
-/// (blaze-consteval machine.rs and blaze-body-eval), rule 30.
+/// the base's id and the indices).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TypeIdTarget {
     Ty(PTy),

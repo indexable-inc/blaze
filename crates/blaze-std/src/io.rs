@@ -102,6 +102,9 @@ pub use read_write::{BufError, BufReader, BufReaderOpts, EmptyBuffer, FileAppend
 /// Zero-alloc typed linear standard I/O requests (`ReadStdinReq`, `WriteStdoutReq`,
 /// `WriteStderrReq`) and deterministic [`req::SimStdioHandler`].
 pub mod req;
+/// Zero-LCD OS bulk slab I/O (`FixedSlabPool`, `BulkReader`, `SliceWriter`, `BulkWriter`,
+/// `BulkIo`, `SealedRoMap`) and deterministic sans-IO [`bulk::SimBulkIo`] for DSTs.
+pub mod bulk;
 #[cfg(test)]
 mod tests;
 

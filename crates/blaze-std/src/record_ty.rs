@@ -3,7 +3,7 @@
 //!
 //! # Two-Tier Design
 //! 1. **Compiler-native records (`#![blaze::records]`)**: backed by `blaze_ty::record_ty` and
-//!    `blaze_lower` (`TypeRef::Record`, `Expr::Record`, `Pat::Record`), lowering
+//!    `blaze_zir::body` (`TypeRef::Record`, `Expr::Record`, `Pat::Record`), lowering
 //!    `fn obj_row(ui: &uniq UiWorld, p: { name: &str, depth: u32 = 0, open: bool = false })`
 //!    directly to `core::record::Record<"depth,name,open", (u32, &str, bool)>`.
 //! 2. **Portable zero-cost Rust surface (this module)**: works today under both Blaze and `rustc`

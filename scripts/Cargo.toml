@@ -16,6 +16,10 @@ repository.workspace = true
 name = "blaze-scripts"
 path = "src/bin/blaze_scripts.rs"
 
+[[bin]]
+name = "corpus"
+path = "src/bin/corpus.rs"
+
 [dependencies]
 blaze-cli-spec.workspace = true
 blaze-script.workspace = true
@@ -25,6 +29,8 @@ blaze-lint.workspace = true
 blaze-sha256.workspace = true
 # FNV-1a's one home: `lint_table`'s digest of its written file.
 blaze-hash.workspace = true
+blaze-zir.workspace = true
+blaze-surface.workspace = true
 # Hex, its one home: digests named in hex, a git source's commit, `%XX` and `\xNN` escapes.
 blaze-hex.workspace = true
 # `Shown` and text writers (`ambient`).
@@ -41,6 +47,7 @@ edition.workspace = true
 blaze-paths.workspace = true
 
 [dev-dependencies]
+blaze-sim.workspace = true
 # Script tests: a test's root allocator (`blaze_own::testing::heap()`, D102).
 blaze-own = { workspace = true, features = ["std", "testing"] }
 

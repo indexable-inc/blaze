@@ -533,8 +533,8 @@ fn value_based_enum_variant_promotion_and_soundness_controls() {
     }
 }
 
-/// Nested shared reference to a `const` inside an array/tuple (`&[(3u8, &PARTS)]`, as in
-/// `blaze-body-drops/src/tests.rs:391`) is promoted to `'static`, while a nested shared
+/// Nested shared reference to a `const` inside an array/tuple (`&[(3u8, &PARTS)]`)
+/// is promoted to `'static`, while a nested shared
 /// reference to a local binding (`&[(3u8, &local)]`) is NOT promoted.
 #[test]
 fn nested_shared_ref_to_const_is_promoted() {

@@ -826,7 +826,7 @@ pub const fn cfg_version_holds_for(spec: &str, compiler: (u16, u16, u16)) -> boo
 }
 
 /// Evaluates `#[cfg(version(spec))]` against the pinned nightly's release ([`RUSTC_RELEASE_TRIPLE`]).
-/// One home for every cfg evaluator in blaze (`blaze-lower`, `blaze-expand`, `blaze-scope`).
+/// One home for every cfg evaluator in blaze (`blaze-zir`, `blaze-expand`, `blaze-scope`).
 pub const fn cfg_version_holds(spec: &str) -> bool {
     cfg_version_holds_for(spec, RUSTC_RELEASE_TRIPLE)
 }

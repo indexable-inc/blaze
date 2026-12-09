@@ -20,10 +20,12 @@
 //! a block's module), so a rewritten text keeps its marks. Sans-IO, no recursion; everything
 //! allocated is in the caller's `alloc`.
 
+#![forbid(unsafe_code)]
+
 use blaze_expand::origin_column::{ColumnError, OriginColumn, OriginsRef, TextMark};
-use blaze_expand::{DefSite, Edition, Transparency};
 use blaze_id::CrateItemKey;
 use blaze_own::{Alloc, Bump};
+pub use blaze_zir::body::mark_site::{MarkMiss, Root, TextMarks, root_by_mark, root_mark};
 
 #[cfg(test)]
 mod tests {
@@ -54,44 +56,6 @@ mod tests {
     }
 }
 
-/// The mark of a `crate` keyword written for the `$crate` of `krate` (read in `edition`): the
-/// definition crate's root, opaque, so [`root_by_mark`] reads it as `krate`.
-pub fn root_mark(krate: CrateItemKey, edition: Edition) -> TextMark {
-    TextMark { site: DefSite { krate, module: None }, transparency: Transparency::Opaque, edition, local_inner: false, hygiene: 0 }
-}
-
-/// What a path's first segment says of its crate root, by its mark.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Root {
-    /// The root of this crate (a definition's, by the mark).
-    Crate(CrateItemKey),
-    /// The root of the crate whose text holds the path.
-    Here,
-    /// The segment is no crate root (`self`, `super`, a name): resolved as before.
-    NotARoot,
-}
-
-/// The crate root a path whose first segment is `first`, with `mark`, names. THE one
-/// resolver-by-mark of a crate root: blaze-scope's [`to_path_marked`](crate::task::to_path_marked)
-/// and the front end's `blaze_lower::mark_site::site_of` (token-mark-1) both ask it.
-///
-/// - `$crate`: the mark's definition crate for a non-transparent (`SemiOpaque` or `Opaque`) mark;
-///   with a transparent mark (`include!`, `Span::call_site()`) or no mark, the crate whose text
-///   holds it (tokio 1.53.2's `doc! { macro_rules! try_join { .. $crate .. } }`, target-lexicon's
-///   `mod triple { include!("src/triple.rs"); }` whose included file defines `macro_rules! triple`).
-///   A body has no unmarked `$crate`: `site_of` refuses it first.
-/// - `crate`: an opaque mark's crate (a `macro` item's, and the renderer's `$crate`, [`root_mark`]);
-///   a semi-opaque or transparent mark, or none: [`Root::Here`].
-pub fn root_by_mark(first: &str, mark: Option<TextMark>) -> Root {
-    match (first, mark) {
-        ("$crate", Some(m)) if m.transparency != Transparency::Transparent => Root::Crate(m.site.krate),
-        ("$crate", _) => Root::Here,
-        ("crate", Some(m)) if m.transparency == Transparency::Opaque => Root::Crate(m.site.krate),
-        ("crate", _) => Root::Here,
-        _ => Root::NotARoot,
-    }
-}
-
 /// A single macro definition an expansion writes holds `$crate` tokens from TWO DIFFERENT crates
 /// (e.g. one `$crate` from crate `A` and another from crate `B` or from the expanding crate
 /// `here`): a `MacroSrc` carries at most one uniform `dollar_crate` (token-mark-3), so a
@@ -104,114 +68,61 @@ pub struct ForeignDollarCrate {
     pub krate: CrateItemKey,
 }
 
-/// An expansion text and its origin column: the mark of a token by its place.
-#[derive(Clone, Copy, Debug)]
-pub struct TextMarks<'t> {
-    pub text: &'t str,
-    pub column: OriginsRef<'t>,
-}
-
-/// Why a segment has no answer from [`TextMarks::mark_of`] (rule: blaze-scope crate_roots.rs).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum MarkMiss {
-    /// The segment is not a slice of the text the marks are of: a path the lowering made from
-    /// other text; asking it would read another token's mark.
-    NotInText { len: u32 },
-}
-
-impl core::fmt::Display for MarkMiss {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            MarkMiss::NotInText { len } => write!(f, "a path segment of {len} bytes is not in the expansion text its marks are of (blaze-scope crate_roots.rs)"),
+/// The uniform foreign crate that every `$crate` token across `slices` (each a slice of
+/// `marks.text`, e.g. a `macro_rules!` body or a 2.0 `macro`'s params and body) names, relative
+/// to `here` (the crate lowering the definition; token-mark-3):
+/// - `Ok(None)`: no `$crate` token in `slices`, or every one names `here`;
+/// - `Ok(Some(k))`: every `$crate` token in `slices` names the same foreign crate `k != here`;
+/// - `Err(ForeignDollarCrate { krate })`: `slices` mix `$crate` tokens naming two different
+///   crates (refused rather than silently mis-attributing either).
+pub(crate) fn dollar_crate_in(marks: &TextMarks<'_>, slices: &[&str], here: CrateItemKey) -> Result<Option<CrateItemKey>, ForeignDollarCrate> {
+    let mut seen: Option<CrateItemKey> = None;
+    for &slice in slices {
+        if !slice.contains("$crate") {
+            continue;
         }
-    }
-}
-
-impl<'t> TextMarks<'t> {
-    /// The mark of the token that starts at byte `start` of `self.text`; `None` when no row starts
-    /// there (a token as written at the call keeps none).
-    pub fn mark_at(&self, start: u32) -> Option<TextMark> {
-        // Rows are sorted by start and do not overlap (blaze-expand `OriginsRef::open` checked).
-        let (mut lo, mut hi) = (0usize, self.column.len());
+        let Some(from) = crate::expansion_origins::offset_in(marks.text, slice) else {
+            continue;
+        };
+        let len = u32::try_from(slice.len()).unwrap_or(u32::MAX);
+        let end = from.saturating_add(len);
+        let (mut lo, mut hi) = (0usize, marks.column.len());
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let row = self.column.row(mid);
-            if row.start == start {
-                return row.mark;
-            }
-            if row.start < start {
+            if marks.column.row(mid).start < from {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        None
-    }
-
-    /// The mark of the token that starts where `segment` (a slice of the text) starts; `None`
-    /// when no row starts there (a token as written at the call keeps none).
-    pub fn mark_of(&self, segment: &str) -> Result<Option<TextMark>, MarkMiss> {
-        let len = u32::try_from(segment.len()).unwrap_or(u32::MAX);
-        let start = crate::expansion_origins::offset_in(self.text, segment).ok_or(MarkMiss::NotInText { len })?;
-        Ok(self.mark_at(start))
-    }
-
-    /// The uniform foreign crate that every `$crate` token across `slices` (each a slice of
-    /// `self.text`, e.g. a `macro_rules!` body or a 2.0 `macro`'s params and body) names, relative
-    /// to `here` (the crate lowering the definition; token-mark-3):
-    /// - `Ok(None)`: no `$crate` token in `slices`, or every one names `here`;
-    /// - `Ok(Some(k))`: every `$crate` token in `slices` names the same foreign crate `k != here`;
-    /// - `Err(ForeignDollarCrate { krate })`: `slices` mix `$crate` tokens naming two different
-    ///   crates (refused rather than silently mis-attributing either).
-    pub fn dollar_crate_in(&self, slices: &[&str], here: CrateItemKey) -> Result<Option<CrateItemKey>, ForeignDollarCrate> {
-        let mut seen: Option<CrateItemKey> = None;
-        for &slice in slices {
-            if !slice.contains("$crate") {
-                continue;
+        let mut i = lo;
+        while i < marks.column.len() {
+            let row = marks.column.row(i);
+            if row.start >= end {
+                break;
             }
-            let Some(from) = crate::expansion_origins::offset_in(self.text, slice) else {
-                continue;
-            };
-            let len = u32::try_from(slice.len()).unwrap_or(u32::MAX);
-            let end = from.saturating_add(len);
-            let (mut lo, mut hi) = (0usize, self.column.len());
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                if self.column.row(mid).start < from {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            let mut i = lo;
-            while i < self.column.len() {
-                let row = self.column.row(i);
-                if row.start >= end {
-                    break;
-                }
-                if row.end <= end {
-                    let s = usize::try_from(row.start).unwrap_or(usize::MAX);
-                    let e = usize::try_from(row.end).unwrap_or(usize::MAX);
-                    if self.text.get(s..e) == Some("$crate") {
-                        let krate = match root_by_mark("$crate", row.mark) {
-                            Root::Crate(k) => k,
-                            Root::Here | Root::NotARoot => here,
-                        };
-                        match seen {
-                            None => seen = Some(krate),
-                            Some(prev) if prev != krate => {
-                                let foreign = if krate == here { prev } else { krate };
-                                return Err(ForeignDollarCrate { krate: foreign });
-                            }
-                            Some(_) => {}
+            if row.end <= end {
+                let s = usize::try_from(row.start).unwrap_or(usize::MAX);
+                let e = usize::try_from(row.end).unwrap_or(usize::MAX);
+                if marks.text.get(s..e) == Some("$crate") {
+                    let krate = match root_by_mark("$crate", row.mark) {
+                        Root::Crate(k) => k,
+                        Root::Here | Root::NotARoot => here,
+                    };
+                    match seen {
+                        None => seen = Some(krate),
+                        Some(prev) if prev != krate => {
+                            let foreign = if krate == here { prev } else { krate };
+                            return Err(ForeignDollarCrate { krate: foreign });
                         }
+                        Some(_) => {}
                     }
                 }
-                i += 1;
             }
+            i += 1;
         }
-        Ok(seen.filter(|&k| k != here))
     }
+    Ok(seen.filter(|&k| k != here))
 }
 
 /// The column of an expansion text's origins (`ExpansionText::origins`), or why there is none:

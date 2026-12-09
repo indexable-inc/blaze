@@ -72,7 +72,7 @@ fn a_frozen_adt_s_field_defaults_lower_in_the_store_it_is_filed_into() {
                 "`{adt}`: the default {dk:?} has no `Anon` origin in the store filed from its record: {origin:?}"
             );
             assert_eq!(origin.as_ref(), maker_keys.origin(dk), "`{adt}`: the default {dk:?}'s origin is the maker's");
-            let prepared = blaze_lower::scoped::Prepares::new_in(blaze_own::testing::bump());
+            let prepared = blaze_scope::body_macros::Prepares::new_in(blaze_own::testing::bump());
             if let Err(e) = lower_member(names, &prepared, &mut seeded_keys, &mut seeded, dk) {
                 panic!("`{adt}`: the default {dk:?} does not lower in the filed store: {e}");
             }

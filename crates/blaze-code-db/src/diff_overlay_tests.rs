@@ -19,6 +19,54 @@ use crate::{
 
 const EDIT_SAMPLES: usize = 17;
 
+#[test]
+fn rust_overlay_keys_use_code_db_identity_before_assigning_ordinals() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    let mut overlay = LinearGuard::new(WorkspaceOverlay::empty(), |overlay: WorkspaceOverlay| {
+        overlay.free(alloc);
+    });
+    let rust = Some(RustFile { crate_name: "demo", edition: Edition::E2024 });
+    let source = b"
+        struct Wrapper<T>(T);
+        impl Wrapper<u8> { fn method(&self) {} }
+        impl Wrapper<u16> { fn method(&self) {} }
+        trait Release<A> {}
+        struct Heap;
+        struct Bump;
+        impl<T> Release<Heap> for Wrapper<T> {}
+        impl<T> Release<Bump> for Wrapper<T> {}
+        #[cfg(unix)] fn platform() {}
+        #[cfg(not(unix))] fn platform() {}
+        #[cfg(unix)] struct Choice { value: u8 }
+        #[cfg(not(unix))] union Choice { value: u8 }
+        const _: () = ();
+        const _: () = ();
+    ";
+    for path in ["src/lib.rs", "src/other.rs"] {
+        overlay.put(path, source, rust, alloc).expect("index valid Rust");
+        for (kind, name) in [
+            (ItemKind::Impl, "impl Wrapper"),
+            (ItemKind::Impl, "Release::for::impl Release for Wrapper"),
+            (ItemKind::Fn, "platform"),
+            (ItemKind::Struct, "Choice"),
+            (ItemKind::Const, "_"),
+        ] {
+            for ordinal in 0..2 {
+                let key = derive_item_key("demo", path, kind, name, ordinal);
+                assert!(overlay.item_digest(path, key).is_some());
+            }
+            let extra = derive_item_key("demo", path, kind, name, 2);
+            assert!(overlay.item_digest(path, extra).is_none());
+        }
+    }
+    let library = derive_item_key("demo", "src/lib.rs", ItemKind::Impl, "impl Wrapper", 0);
+    assert!(overlay.item_digest("src/other.rs", library).is_none());
+    LinearGuard::dismiss(overlay).free(alloc);
+    counting.assert_empty();
+}
+
 fn fixture_path(i: usize) -> [u8; 9] {
     let mut path = *b"f0000.txt";
     let mut digits = i;

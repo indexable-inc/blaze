@@ -1650,7 +1650,6 @@ pub(super) struct ExportLtoPhaseOut {
     pub(super) lto_touched_keys: blaze_own::Vec<blaze_cas::Key, crate::store::plain_place::StoreAlloc>,
     pub(super) lto_touched_toolchain_any: bool,
     pub(super) extra_walked: bool,
-    pub(super) unified_stats: crate::run_parent::UnifiedFastPathStats,
 }
 
 enum DirectCallSource<'r> {
@@ -1663,14 +1662,14 @@ enum DirectCallSource<'r> {
 /// pending dep/toolchain records, and releases walk-only buffers before assembly/linking.
 #[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "export LTO phase borrows command-scoped build tables and consumes walk-only state before assembly")]
-pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driver>(
+pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     cx: &Cx,
     workers: core::num::NonZeroU32,
     clock: &bstd::clock::Clock,
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     crates: run_names::RunCrates<'_>,
     sync_typed: crate::engine_body_record::SyncTypedFrom<'_>,
-    dep_bzir_pool: &DepBodyIrPool,
+    dep_air_pool: &DepBodyIrPool,
     shared_front: &SharedLazyFrontHandle,
     impl_shelf: Option<&dyn blaze_ladder::front2::buckets::ShelfSource>,
     records: &'n blaze_ladder::front2::source::Records<'n>,
@@ -1701,7 +1700,6 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
     dep_typed_program: &mut crate::guarded::Scratch<'a, blaze_cas::Key>,
     dep_typed_toolchain: &mut crate::guarded::Scratch<'a, blaze_cas::Key>,
     maker: &mut SerialMaker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
-    mut unified: ExportUnifiedState<'uh, 'ut, 'n>,
     mut verified: crate::test_cache::VerifiedCache,
     mut edge_recorder: WalkEdgeRecorder<'a>,
     mut scratch: Scratch<'a>,
@@ -1794,6 +1792,13 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
     lto_opts.machine = export_lto_machine(isa);
     let lto_machine_features = lto_opts.machine.features;
     lto_opts.pgo_bytes = prepared_pgo.bpg1.as_ref().map(ResolvedBpg1::as_slice);
+    let stage_b_admissions = lto_opts.pgo_bytes
+        .map(|bytes| crate::pgo_store::stage_b_admissions(bytes, heap.alloc()))
+        .transpose()
+        .map_err(|why| box_err(ExportCliError::Pgo(crate::pgo_store::PgoStoreError::Decode(why)), heap))?;
+    if let Some(admitted) = &stage_b_admissions {
+        lto_opts.stage_b_admitted = admitted.as_slice();
+    }
     let lto_runner = CliLtoRunner { cx, clock, workers };
     let lto_progress = CliLtoProgress::new(
         watch,
@@ -2021,7 +2026,6 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
         })?;
     }
     maker.set_emit_mode(EmitMode::Full);
-    unified.set_emit_mode(EmitMode::Full, None);
     let mut extra_walked = false;
     if *next_row < walk.len() {
         extra_walked = true;
@@ -2037,7 +2041,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
             root,
             crates,
             sync_typed,
-            dep_bzir_pool,
+            dep_air_pool,
             shared_front,
             impl_shelf,
             maker_procs,
@@ -2058,7 +2062,6 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
             dep_typed_program,
             dep_typed_toolchain,
             maker,
-            &mut unified,
             &mut verified,
             &mut edge_recorder,
             &mut scratch,
@@ -2109,8 +2112,6 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
     drop(verified);
     drop(pending_typed_batches);
     drop(pending_body_ir_puts);
-    let unified_stats = unified.stats();
-    drop(unified);
     Ok(ExportLtoPhaseOut {
         lto_times,
         lto_bodies,
@@ -2120,7 +2121,6 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
         lto_touched_keys,
         lto_touched_toolchain_any,
         extra_walked,
-        unified_stats,
     })
 }
 

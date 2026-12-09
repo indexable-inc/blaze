@@ -48,7 +48,7 @@
 use blaze_build::layout::{IntRepr, ReprAttrs};
 use blaze_hash::cap::Map;
 use blaze_id::{ContentId, ItemKey as LibKey};
-use blaze_lower::form as lf;
+use blaze_zir::body::form as lf;
 use blaze_own::{Alloc, Vec, cap::{Box as CapBox, Vec as CapVec}};
 use blaze_surface::RecordBytes;
 use blaze_typeck as tc;
@@ -57,7 +57,7 @@ use blaze_typeck::region_facts::{
     ClauseRegions, ClauseView, ColView, HeadRegions, Outlives as ROutlives, ParamsView, RegionFacts, RegionsUnread, SigRegions, UnreadWhy,
 };
 use blaze_typeck::regions::{Arity, Count, LifetimeParams, Region as RRegion, RegionCol, RegionError, each_slot_node};
-use blaze_typeck::{FloatTy, IntTy, ItemKey, List, Name, PClause, PNode, PTy, PTys, PortableTys, UintTy};
+use blaze_typeck::{FloatTy, FnPtrHeader, IntTy, ItemKey, List, Mutbl, Name, PClause, PNode, PTy, PTys, PortableTys, UintTy};
 
 use crate::guarded::{Covariant, Guarded, dedup_sorted, guard};
 
@@ -1822,7 +1822,7 @@ impl Out<'_, '_, '_, '_> {
         self.byte(u8::from(marks.fundamental) | (u8::from(marks.incoherent) << 1));
     }
     fn field_regions(&mut self, row: &AdtRow) -> Result<(), E> {
-        use blaze_flow_lower::FieldRegion;
+        use blaze_typeck::borrow_air::FieldRegion;
 
         let regions = &row.field_regions;
         if regions.at.len() != row.fields.len() {
@@ -3141,8 +3141,8 @@ impl<'r> In<'r, '_, '_, '_> {
         }
         Ok(CoherenceMarks { fundamental: byte & 1 != 0, incoherent: byte & 2 != 0 })
     }
-    fn field_region(&mut self, lifetimes: u32, generics: u32) -> Result<blaze_flow_lower::FieldRegion, E> {
-        use blaze_flow_lower::FieldRegion;
+    fn field_region(&mut self, lifetimes: u32, generics: u32) -> Result<blaze_typeck::borrow_air::FieldRegion, E> {
+        use blaze_typeck::borrow_air::FieldRegion;
 
         Ok(match self.u8("a field region's kind")? {
             0 => FieldRegion::Static,
@@ -5127,7 +5127,7 @@ impl<A: core::alloc::Allocator + Copy> RegionFacts for RegionReader<'_, A> {
 pub const EXTENDED_HEAD_MAGIC: [u8; 4] = *b"BZHV";
 
 /// Current version of the `BZHV` extended head envelope.
-pub const EXTENDED_HEAD_VERSION: u32 = 1;
+pub const EXTENDED_HEAD_VERSION: u32 = 3;
 
 /// Sentinel stored in [`FnRowFacts::c_variadic`] and [`FnRowFacts::intrinsic`] when absent.
 pub const FN_ROW_NONE: u32 = u32::MAX;
@@ -5300,7 +5300,7 @@ impl FnRowKind {
 pub struct FnRowFacts {
     /// [`FnRowKind`] discriminant (`0..=6`).
     pub kind: u8,
-    /// `blaze_build::Abi` discriminant (`0=Rust`, `1=C`, `2=RustCall`).
+    /// [`blaze_build::Abi`] discriminant, or `u8::MAX` for an ABI the builder does not support.
     pub abi: u8,
     /// Non-unwinding state (`0=may unwind`, `1=nounwind`, `2=unsaid`).
     pub nounwind: u8,
@@ -5333,7 +5333,7 @@ impl FnRowFacts {
     pub const fn new_rust(kind: FnRowKind) -> FnRowFacts {
         FnRowFacts {
             kind: kind.to_byte(),
-            abi: 0,
+            abi: blaze_build::Abi::Rust.to_byte(),
             nounwind: 0,
             track_caller: 0,
             is_std_internal: 0,
@@ -5359,12 +5359,9 @@ impl FnRowFacts {
         } else {
             FnRowKind::Free
         };
-        let (abi, nounwind) = match head.header.abi {
-            tc::Abi::Rust => (0u8, 0u8),
-            tc::Abi::RustCall => (2u8, 0u8),
-            tc::Abi::CUnwind | tc::Abi::SystemUnwind | tc::Abi::AapcsUnwind => (1u8, 0u8),
-            tc::Abi::C | tc::Abi::System | tc::Abi::Aapcs | tc::Abi::Swift | tc::Abi::LlvmIntrinsic => (1u8, 1u8),
-            _ => (1u8, 2u8),
+        let (abi, nounwind) = match blaze_build::Abi::from_typeck(head.header.abi) {
+            Some((abi, nounwind)) => (abi.to_byte(), u8::from(nounwind)),
+            None => (u8::MAX, 2),
         };
         let c_variadic = if head.c_variadic {
             u32::try_from(head.inputs.len()).unwrap_or(FN_ROW_NONE)
@@ -5396,12 +5393,7 @@ impl FnRowFacts {
 
     #[inline]
     pub const fn abi_enum(self) -> Option<blaze_build::Abi> {
-        match self.abi {
-            0 => Some(blaze_build::Abi::Rust),
-            1 => Some(blaze_build::Abi::C),
-            2 => Some(blaze_build::Abi::RustCall),
-            _ => None,
-        }
+        blaze_build::Abi::from_byte(self.abi)
     }
 
     #[inline]
@@ -5464,7 +5456,7 @@ impl FnRowFacts {
         if FnRowKind::from_byte(b[0]).is_none() {
             return Err(E::Byte { what: "FnRowFacts::kind", byte: b[0] });
         }
-        if b[1] > 2 {
+        if b[1] != u8::MAX && blaze_build::Abi::from_byte(b[1]).is_none() {
             return Err(E::Byte { what: "FnRowFacts::abi", byte: b[1] });
         }
         if b[2] > 2 {
@@ -5625,20 +5617,13 @@ impl<'m> AdtHeadView<'m> {
     /// Number of embedded `TyWords` nodes in this ADT's local portable type table.
     #[inline]
     pub fn ty_node_count(&self) -> usize {
-        self.ty_nodes_raw.len() / 40
+        self.ty_nodes_raw.len() / HEAD_TY_BYTES
     }
 
     /// Decodes local type node `index` (`0..ty_node_count()`).
     pub fn ty_node_at(&self, index: usize) -> Option<PNode> {
-        let off = index.checked_mul(40)?;
-        let row = self.ty_nodes_raw.get(off..off + 40)?;
-        let tag = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
-        let mut w = [0u32; 9];
-        for (i, slot) in w.iter_mut().enumerate() {
-            let base = 4 + i * 4;
-            *slot = u32::from_le_bytes([row[base], row[base + 1], row[base + 2], row[base + 3]]);
-        }
-        blaze_body::code::decode_ty(blaze_body::code::TyWords { tag, w })
+        let off = index.checked_mul(HEAD_TY_BYTES)?;
+        read_head_ty(self.ty_nodes_raw.get(off..off + HEAD_TY_BYTES)?.try_into().ok()?)
     }
 
     /// Number of embedded `u32` list words in this ADT's local portable type table.
@@ -5670,7 +5655,7 @@ pub enum HeadViewKind {
     FnRefused,
 }
 
-/// Input bundle for [`encode_extended_head`] (`BZHV` v1 zero-copy envelope).
+/// Input bundle for [`encode_extended_head`] (`BZHV` zero-copy envelope).
 #[derive(Clone, Copy)]
 pub struct ExtendedHeadInput<'a> {
     pub key: ItemKey,
@@ -5731,7 +5716,7 @@ impl<'m> HeadView<'m> {
         HeadView::open_extended(bytes)
     }
 
-    /// Opens and strictly verifies an extended `BZHV` v1 record in place with zero heap
+    /// Opens and strictly verifies an extended `BZHV` record in place with zero heap
     /// allocations.
     pub fn open_extended(bytes: &'m [u8]) -> Result<HeadView<'m>, HeadRecordError> {
         let (hdr, mut rest) = bytes.split_at_checked(28).ok_or(E::Short { what: "BZHV header", at: 0 })?;
@@ -5870,7 +5855,7 @@ impl<'m> HeadView<'m> {
     }
 }
 
-/// Encodes one extended zero-copy `BZHV` v1 head record into `alloc`.
+/// Encodes one extended zero-copy `BZHV` head record into `alloc`.
 pub fn encode_extended_head<'a>(input: &ExtendedHeadInput<'_>, alloc: Alloc<'a>) -> Result<RecordBytes<'a>, HeadRecordError> {
     let mut out = RecordBytes::new_in(alloc);
     let mut flags: u8 = 0;
@@ -6073,16 +6058,170 @@ fn encode_adt_head_input(out: &mut RecordBytes<'_>, adt: &AdtHeadInput<'_>) -> R
         out.extend_from_slice(&d.to_le_bytes());
     }
     for &node in adt.tys.nodes() {
-        let tw = blaze_body::code::encode_ty(node);
-        out.extend_from_slice(&tw.tag.to_le_bytes());
-        for word in tw.w {
-            out.extend_from_slice(&word.to_le_bytes());
-        }
+        out.extend_from_slice(&write_head_ty(node));
     }
     for &entry in adt.tys.lists() {
         out.extend_from_slice(&entry.0.to_le_bytes());
     }
     Ok(())
+}
+
+// AIR type words use record-local identities. These standalone rows append the
+// absolute item identity and, for projections, the member name. A constant
+// uses the identity field for its bits.
+const HEAD_TY_BYTES: usize = 44;
+const HEAD_TY_INFER: u8 = 23;
+const HEAD_TY_ERROR: u8 = 24;
+
+fn write_head_ty(node: PNode) -> [u8; HEAD_TY_BYTES] {
+    use blaze_air::tys::{AirTy, ConstBitsId, ItemId, PortableTy as T, Range, encode_ty};
+
+    let mut row = [0; HEAD_TY_BYTES];
+    let (words, extra) = row.split_at_mut(20);
+    let item = |extra: &mut [u8], key: ItemKey| {
+        extra[..16].copy_from_slice(&key.0.to_le_bytes());
+        ItemId(0)
+    };
+    let range = |l: List| Range { start: l.start, end: l.start.wrapping_add(l.len) };
+    let ty = match node {
+        PNode::Bool => T::Bool,
+        PNode::Char => T::Char,
+        PNode::Never => T::Never,
+        PNode::Str => T::Str,
+        PNode::Int(IntTy::Isize) => T::Isize,
+        PNode::Int(IntTy::I8) => T::I8,
+        PNode::Int(IntTy::I16) => T::I16,
+        PNode::Int(IntTy::I32) => T::I32,
+        PNode::Int(IntTy::I64) => T::I64,
+        PNode::Int(IntTy::I128) => T::I128,
+        PNode::Uint(UintTy::Usize) => T::Usize,
+        PNode::Uint(UintTy::U8) => T::U8,
+        PNode::Uint(UintTy::U16) => T::U16,
+        PNode::Uint(UintTy::U32) => T::U32,
+        PNode::Uint(UintTy::U64) => T::U64,
+        PNode::Uint(UintTy::U128) => T::U128,
+        PNode::Float(FloatTy::F16) => T::F16,
+        PNode::Float(FloatTy::F32) => T::F32,
+        PNode::Float(FloatTy::F64) => T::F64,
+        PNode::Float(FloatTy::F128) => T::F128,
+        PNode::Ref(Mutbl::Not, t) => T::SharedRef(AirTy(t.0)),
+        PNode::Ref(Mutbl::Mut, t) => T::MutRef(AirTy(t.0)),
+        PNode::Ptr(Mutbl::Not, t) => T::RawConst(AirTy(t.0)),
+        PNode::Ptr(Mutbl::Mut, t) => T::RawMut(AirTy(t.0)),
+        PNode::OutRef(t) => T::OutRef(AirTy(t.0)),
+        PNode::Slice(t) => T::Slice(AirTy(t.0)),
+        PNode::Tuple(l) => T::Tuple(range(l)),
+        PNode::Union(l) => T::Union(range(l)),
+        PNode::Dynamic(l) => T::DynTrait(range(l)),
+        PNode::Adt(key, args) => T::Adt { item: item(extra, key), args: range(args) },
+        PNode::FnDef(key, args) => T::FnDef { item: item(extra, key), args: range(args) },
+        PNode::Opaque(key, args) => T::Opaque { item: item(extra, key), args: range(args) },
+        PNode::ExTrait(key, args) => T::ExTrait { item: item(extra, key), args: range(args) },
+        PNode::ExAuto(key) => T::ExAuto(item(extra, key)),
+        PNode::Foreign(key) => T::Foreign(item(extra, key)),
+        PNode::Closure { owner, ordinal, args } => T::Closure { item: item(extra, owner), ordinal, args: range(args) },
+        PNode::Coroutine { owner, ordinal, args } => T::Coroutine { item: item(extra, owner), ordinal, args: range(args) },
+        PNode::Param(i) => T::Param(i),
+        PNode::ConstParam(i) => T::ConstParam(i),
+        PNode::Array(t, n) => T::ArrayGeneric(AirTy(t.0), AirTy(n.0)),
+        PNode::Pat(t, l) => T::Pattern { base: AirTy(t.0), members: range(l) },
+        PNode::Record(schema, fields) => T::Record { schema: schema.0, fields: range(fields) },
+        PNode::FnPtr(l, h) => T::FnPtr { sig: range(l), header: h.bits() },
+        PNode::Future(e, a, b) => T::Future { ordinal: e.0, env: AirTy(a.0), output: AirTy(b.0) },
+        PNode::Alias { trait_, name, args } => {
+            extra[16..].copy_from_slice(&name.0.to_le_bytes());
+            T::Alias { item: item(extra, trait_), member: ItemId(0), args: range(args) }
+        },
+        PNode::ExProj { trait_, name, args, term } => {
+            extra[16..].copy_from_slice(&name.0.to_le_bytes());
+            T::ExProjection { item: item(extra, trait_), args: range(args), term: AirTy(term.0) }
+        },
+        PNode::ConstValue { ty, bits } => {
+            extra[..16].copy_from_slice(&bits.to_le_bytes());
+            T::ConstValue { ty: AirTy(ty.0), bits: ConstBitsId(0) }
+        },
+        PNode::Infer => {
+            words[0] = HEAD_TY_INFER;
+            return row;
+        }
+        PNode::Error => {
+            words[0] = HEAD_TY_ERROR;
+            return row;
+        }
+    };
+    let wire = encode_ty(ty);
+    words[0] = wire.tag;
+    for (bytes, word) in words[4..].chunks_exact_mut(4).zip(wire.w) {
+        bytes.copy_from_slice(&word.to_le_bytes());
+    }
+    row
+}
+
+fn read_head_ty(row: &[u8; HEAD_TY_BYTES]) -> Option<PNode> {
+    use blaze_air::tys::{PortableTy as T, Range, TyWords, decode_ty};
+
+    let key = ItemKey(u128::from_le_bytes(row[20..36].try_into().ok()?));
+    let name = Name(u64::from_le_bytes(row[36..44].try_into().ok()?));
+    let list = |r: Range| List { start: r.start, len: r.end.wrapping_sub(r.start) };
+    let mut words = [0; 4];
+    for (word, bytes) in words.iter_mut().zip(row[4..20].chunks_exact(4)) {
+        *word = u32::from_le_bytes(bytes.try_into().ok()?);
+    }
+    let ty = match row[0] {
+        HEAD_TY_INFER => PNode::Infer,
+        HEAD_TY_ERROR => PNode::Error,
+        tag => match decode_ty(TyWords::new(tag, words))? {
+            T::Bool => PNode::Bool,
+            T::Char => PNode::Char,
+            T::Never => PNode::Never,
+            T::Str => PNode::Str,
+            T::Isize => PNode::Int(IntTy::Isize),
+            T::I8 => PNode::Int(IntTy::I8),
+            T::I16 => PNode::Int(IntTy::I16),
+            T::I32 => PNode::Int(IntTy::I32),
+            T::I64 => PNode::Int(IntTy::I64),
+            T::I128 => PNode::Int(IntTy::I128),
+            T::Usize => PNode::Uint(UintTy::Usize),
+            T::U8 => PNode::Uint(UintTy::U8),
+            T::U16 => PNode::Uint(UintTy::U16),
+            T::U32 => PNode::Uint(UintTy::U32),
+            T::U64 => PNode::Uint(UintTy::U64),
+            T::U128 => PNode::Uint(UintTy::U128),
+            T::F16 => PNode::Float(FloatTy::F16),
+            T::F32 => PNode::Float(FloatTy::F32),
+            T::F64 => PNode::Float(FloatTy::F64),
+            T::F128 => PNode::Float(FloatTy::F128),
+            T::SharedRef(t) => PNode::Ref(Mutbl::Not, PTy(t.0)),
+            T::MutRef(t) => PNode::Ref(Mutbl::Mut, PTy(t.0)),
+            T::RawConst(t) => PNode::Ptr(Mutbl::Not, PTy(t.0)),
+            T::RawMut(t) => PNode::Ptr(Mutbl::Mut, PTy(t.0)),
+            T::OutRef(t) => PNode::OutRef(PTy(t.0)),
+            T::Slice(t) => PNode::Slice(PTy(t.0)),
+            T::Tuple(r) => PNode::Tuple(list(r)),
+            T::Union(r) => PNode::Union(list(r)),
+            T::DynTrait(r) => PNode::Dynamic(list(r)),
+            T::Adt { args, .. } => PNode::Adt(key, list(args)),
+            T::FnDef { args, .. } => PNode::FnDef(key, list(args)),
+            T::Opaque { args, .. } => PNode::Opaque(key, list(args)),
+            T::ExTrait { args, .. } => PNode::ExTrait(key, list(args)),
+            T::ExAuto(_) => PNode::ExAuto(key),
+            T::Foreign(_) => PNode::Foreign(key),
+            T::Closure { ordinal, args, .. } => PNode::Closure { owner: key, ordinal, args: list(args) },
+            T::Coroutine { ordinal, args, .. } => PNode::Coroutine { owner: key, ordinal, args: list(args) },
+            T::Param(i) => PNode::Param(i),
+            T::ConstParam(i) => PNode::ConstParam(i),
+            T::ArrayGeneric(t, n) => PNode::Array(PTy(t.0), PTy(n.0)),
+            T::Pattern { base, members } => PNode::Pat(PTy(base.0), list(members)),
+            T::Record { schema, fields } => PNode::Record(tc::RecordSchema(schema), list(fields)),
+            T::FnPtr { sig, header } => PNode::FnPtr(list(sig), FnPtrHeader::from_bits(header)?),
+            T::Future { ordinal, env, output } => PNode::Future(tc::ExprId(ordinal), PTy(env.0), PTy(output.0)),
+            T::Alias { args, .. } => PNode::Alias { trait_: key, name, args: list(args) },
+            T::ExProjection { args, term, .. } => PNode::ExProj { trait_: key, name, args: list(args), term: PTy(term.0) },
+            T::ConstValue { ty, .. } => PNode::ConstValue { ty: PTy(ty.0), bits: key.0 },
+            T::Unit | T::Array(..) | T::Capability(_) | T::Secret(_) => return None,
+        },
+    };
+    (write_head_ty(ty) == *row).then_some(ty)
 }
 
 fn decode_adt_head_view<'m>(bytes: &'m [u8]) -> Result<(AdtHeadView<'m>, &'m [u8]), HeadRecordError> {
@@ -6147,7 +6286,7 @@ fn decode_adt_head_view<'m>(bytes: &'m [u8]) -> Result<(AdtHeadView<'m>, &'m [u8
     let vbytes = vc.checked_mul(36).ok_or(E::TooBig { what: "AdtHeadView variants bytes" })?;
     let fbytes = fc.checked_mul(12).ok_or(E::TooBig { what: "AdtHeadView fields bytes" })?;
     let dbytes = dc.checked_mul(16).ok_or(E::TooBig { what: "AdtHeadView discrs bytes" })?;
-    let nbytes = nc.checked_mul(40).ok_or(E::TooBig { what: "AdtHeadView ty nodes bytes" })?;
+    let nbytes = nc.checked_mul(HEAD_TY_BYTES).ok_or(E::TooBig { what: "AdtHeadView ty nodes bytes" })?;
     let lbytes = lc.checked_mul(4).ok_or(E::TooBig { what: "AdtHeadView ty lists bytes" })?;
     let (variants_raw, r1) = rest.split_at_checked(vbytes).ok_or(E::Short { what: "AdtHeadView variants", at: 68 })?;
     let (fields_raw, r2) = r1.split_at_checked(fbytes).ok_or(E::Short { what: "AdtHeadView fields", at: 68 + vbytes })?;

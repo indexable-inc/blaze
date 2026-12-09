@@ -1,8 +1,5 @@
-//! How a value crosses a call, as both builders of a body plan it: the walk over the typeck
-//! body (walk.rs) and blaze-body-build over the drop-elaborated body. One plan for both sides
-//! of a call, the caller's arguments and results and the callee's parameters and return, so a
-//! function built by one builder calls a function built by the other (lib.rs, "Rust ABI" and
-//! "The C ABI").
+//! How a value crosses a call. One plan describes the caller's arguments and results and
+//! the callee's parameters and return (lib.rs, "Rust ABI" and "The C ABI").
 
 pub(crate) fn sig_scratch<'a>(
     inputs: &[Pass],

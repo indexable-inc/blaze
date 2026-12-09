@@ -1,8 +1,8 @@
 //! Live GPU shader & `#[comptime]` lookup-table hot-reload delta producer (`hot_gpu`).
 //!
-//! Compiles verified structured RVSDG [`HlirModule`] functions into deterministic
+//! Compiles verified structured RVSDG [`AirGpuModule`] functions into deterministic
 //! [`CompiledShaderBlob`] records (covering WGSL, Metal / MSL, SPIR-V 1.6, and PTX 8.4/8.7)
-//! tagged with their stable [`ShaderId`], [`ShaderContentHash`], Rule-74 [`HlirGpuSafetyCert`],
+//! tagged with their stable [`ShaderId`], [`ShaderContentHash`], Rule-74 [`AirGpuSafetyCert`],
 //! and uniform-buffer [`UniformSchemaHash`] (agreeing bit-for-bit with
 //! `HotTypeSchema::schema_hash` / `bstd::reflect::type_schema_hash_u128::<U>()`).
 //!
@@ -18,23 +18,27 @@
 use core::alloc::Allocator;
 use core::fmt;
 
+use blaze_air::gpu::AirGpuModule;
 use blaze_blake3::Hasher;
-use blaze_hlir::{
-    GpuEmitOpts, GpuSafetyPolicy, HlirGpuSafetyCert, HlirModule, HlirVerifyError, LowerGpuError,
-    PtxEmitOpts, PtxTarget, SpirvValidationError, VerifiedHlir, emit_msl, emit_ptx, emit_spirv,
-    emit_wgsl, validate_spirv, verify_safe_gpu_hlir,
-};
 use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedString, UnmanagedVec};
+
+use crate::{
+    AirGpuSafetyCert, GpuAirVerifyError, GpuEmitOpts, GpuSafetyPolicy, LowerGpuError, PtxEmitOpts,
+    PtxTarget, SpirvValidationError, VerifiedGpuAir, emit_msl, emit_ptx, emit_spirv, emit_wgsl,
+    validate_spirv, verify_safe_gpu_air,
+};
 
 /// Typed emission error returned by [`compile_shader_blob`] (Rule 3: never silently fall back).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EmitError {
-    /// HLIR GPU safety verification failed (non-uniform barrier, non-Pod scalar, shared memory, or loop fuel).
-    Safety(HlirVerifyError),
-    /// Direct structured HLIR -> GPU lowering failed.
+    /// GPU safety verification failed.
+    Safety(GpuAirVerifyError),
+    /// Direct structured GPU AIR -> GPU lowering failed.
     Lower(LowerGpuError),
     /// Emitted SPIR-V 1.6 binary failed structural/dominance validation.
     SpirvValidation(SpirvValidationError),
+    /// The safety policy requires a loop guard that PTX emission cannot encode.
+    PtxLoopFuelRequired,
 }
 
 impl EmitError {
@@ -45,13 +49,14 @@ impl EmitError {
             Self::Safety(e) => e.describe(),
             Self::Lower(e) => e.describe(),
             Self::SpirvValidation(e) => e.describe(),
+            Self::PtxLoopFuelRequired => "PTX emission cannot instrument required loop fuel",
         }
     }
 }
 
-impl From<HlirVerifyError> for EmitError {
+impl From<GpuAirVerifyError> for EmitError {
     #[inline]
-    fn from(err: HlirVerifyError) -> Self {
+    fn from(err: GpuAirVerifyError) -> Self {
         Self::Safety(err)
     }
 }
@@ -84,13 +89,14 @@ impl fmt::Display for EmitError {
                 f.write_str(e.describe())
             }
             Self::Lower(e) => {
-                f.write_str("HLIR GPU lowering failed: ")?;
+                f.write_str("GPU AIR lowering failed: ")?;
                 f.write_str(e.describe())
             }
             Self::SpirvValidation(e) => {
                 f.write_str("SPIR-V validation failed: ")?;
                 f.write_str(e.describe())
             }
+            Self::PtxLoopFuelRequired => f.write_str(self.describe()),
         }
     }
 }
@@ -116,8 +122,8 @@ pub const BINARY_ARCHIVE_KEY_DOMAIN: &str = "blaze gpu binary archive key 1";
 #[inline]
 const fn digest_to_u128(d: [u8; 32]) -> u128 {
     u128::from_le_bytes([
-        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
-        d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15],
+        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13],
+        d[14], d[15],
     ])
 }
 
@@ -349,7 +355,7 @@ pub struct CompiledShaderBlob<'id> {
     pub target: ShaderTarget,
     pub entry_point: UnmanagedString<'id>,
     pub content_hash: ShaderContentHash,
-    pub safety_cert: HlirGpuSafetyCert,
+    pub safety_cert: AirGpuSafetyCert,
     pub uniform_schema_hash: UniformSchemaHash,
     pub uniform_layout: Option<UniformLayoutSnapshot<'id>>,
     pub source_bytes: UnmanagedVec<'id, u8>,
@@ -412,35 +418,27 @@ impl<'a> ShaderBlobOpts<'a> {
             uniform_schema_hash: UniformSchemaHash::NONE,
             uniform_layout: None,
             safety_policy: GpuSafetyPolicy::default(),
-            ptx_target: PtxTarget::Sm80Ampere,
+            ptx_target: PtxTarget::Sm80,
         }
     }
 }
 
-/// Verifies GPU safety invariants via [`verify_safe_gpu_hlir`] and compiles function `func_idx`
-/// of a verified RVSDG [`HlirModule`] directly into a deterministic [`CompiledShaderBlob`] for
+/// Verifies GPU safety invariants via [`verify_safe_gpu_air`] and compiles function `func_idx`
+/// of a verified RVSDG [`AirGpuModule`] directly into a deterministic [`CompiledShaderBlob`] for
 /// live hot-reload diffing (zero Relooper).
 pub fn compile_shader_blob<'id, A: Allocator>(
-    module: &HlirModule<'id>,
-    verified: &VerifiedHlir,
+    module: &AirGpuModule<'id>,
+    verified: &VerifiedGpuAir,
     func_idx: usize,
     opts: ShaderBlobOpts<'_>,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<CompiledShaderBlob<'id>, EmitError> {
-    let safe = verify_safe_gpu_hlir(module, verified, func_idx, opts.safety_policy, alloc)?;
+    let safe = verify_safe_gpu_air(module, verified, func_idx, opts.safety_policy, alloc)?;
     let safety_cert = *safe.cert();
     let emit_opts = GpuEmitOpts::new()
         .with_entry_name(opts.entry_point)
-        .with_workgroup_size(
-            opts.workgroup_size[0],
-            opts.workgroup_size[1],
-            opts.workgroup_size[2],
-        )
-        .with_loop_fuel(if safety_cert.fuel_instrumented_loops > 0 {
-            Some(opts.safety_policy.loop_fuel)
-        } else {
-            None
-        });
+        .with_workgroup_size(opts.workgroup_size[0], opts.workgroup_size[1], opts.workgroup_size[2])
+        .with_loop_fuel(safety_cert.loop_fuel);
 
     let mut source_bytes =
         LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
@@ -472,6 +470,9 @@ pub fn compile_shader_blob<'id, A: Allocator>(
             }
         }
         ShaderTarget::Ptx => {
+            if safety_cert.loop_fuel.is_some() {
+                return Err(EmitError::PtxLoopFuelRequired);
+            }
             let ptx_opts = PtxEmitOpts::new()
                 .with_entry_name(opts.entry_point)
                 .with_target(opts.ptx_target)
@@ -488,7 +489,8 @@ pub fn compile_shader_blob<'id, A: Allocator>(
         }
     }
 
-    let shader_id = ShaderId::derive(opts.canonical_path, opts.stage, opts.target, opts.entry_point);
+    let shader_id =
+        ShaderId::derive(opts.canonical_path, opts.stage, opts.target, opts.entry_point);
     let content_hash = ShaderContentHash::compute(
         opts.stage,
         opts.target,
@@ -499,9 +501,8 @@ pub fn compile_shader_blob<'id, A: Allocator>(
     let mut entry_point = UnmanagedString::new();
     entry_point.push_str(alloc, opts.entry_point);
 
-    let uniform_layout = opts
-        .uniform_layout
-        .map(|spec| UniformLayoutSnapshot::from_spec(spec, alloc));
+    let uniform_layout =
+        opts.uniform_layout.map(|spec| UniformLayoutSnapshot::from_spec(spec, alloc));
 
     Ok(CompiledShaderBlob {
         shader_id,
@@ -710,14 +711,19 @@ fn diff_uniform_snapshots<'id, A: Allocator>(
     let mut field_diffs = UnmanagedVec::new();
     if let (Some(ol), Some(nl)) = (old_layout, new_layout) {
         for nf in nl.fields.as_slice() {
-            if let Some(of) = ol.fields.as_slice().iter().find(|f| f.name.as_str() == nf.name.as_str()) {
+            if let Some(of) =
+                ol.fields.as_slice().iter().find(|f| f.name.as_str() == nf.name.as_str())
+            {
                 let kind = if of.field_type_hash != nf.field_type_hash {
                     Some(UniformFieldDiffKind::TypeChanged {
                         old_type_hash: of.field_type_hash,
                         new_type_hash: nf.field_type_hash,
                     })
                 } else if of.offset != nf.offset {
-                    Some(UniformFieldDiffKind::Moved { old_offset: of.offset, new_offset: nf.offset })
+                    Some(UniformFieldDiffKind::Moved {
+                        old_offset: of.offset,
+                        new_offset: nf.offset,
+                    })
                 } else {
                     None
                 };
@@ -746,7 +752,10 @@ fn diff_uniform_snapshots<'id, A: Allocator>(
                     alloc,
                     UniformFieldDiff {
                         name,
-                        kind: UniformFieldDiffKind::Removed { old_offset: of.offset, size: of.size },
+                        kind: UniformFieldDiffKind::Removed {
+                            old_offset: of.offset,
+                            size: of.size,
+                        },
                     },
                 );
             }
@@ -789,10 +798,8 @@ pub fn diff_shader_and_const_blobs<'id, A: Allocator>(
     let mut unchanged_shaders = 0u32;
 
     for (new_idx, nb) in new_shaders.iter().enumerate() {
-        if let Some((old_idx, ob)) = old_shaders
-            .iter()
-            .enumerate()
-            .find(|(_, o)| o.shader_id == nb.shader_id)
+        if let Some((old_idx, ob)) =
+            old_shaders.iter().enumerate().find(|(_, o)| o.shader_id == nb.shader_id)
         {
             if ob.uniform_schema_hash != nb.uniform_schema_hash
                 || ob.content_hash != nb.content_hash
@@ -928,9 +935,7 @@ pub fn diff_shader_and_const_blobs<'id, A: Allocator>(
         }
     }
 
-    const_changes
-        .as_mut_slice()
-        .sort_unstable_by_key(|e| e.const_id);
+    const_changes.as_mut_slice().sort_unstable_by_key(|e| e.const_id);
 
     ShaderDelta { unchanged_shaders, unchanged_consts, shader_changes, const_changes }
 }
@@ -939,9 +944,10 @@ pub fn diff_shader_and_const_blobs<'id, A: Allocator>(
 mod tests {
     use core::alloc::Allocator;
 
-    use blaze_hlir::{
-        AddrSpace, BinaryOp, EffectMask, GpuSafetyPolicy, HlirModule, HlirTy, NodeKind,
-        NumericPolicy, PtxTarget, RegionKind, ScalarTy, Uniformity, verify_module,
+    use crate::{GpuSafetyPolicy, PtxTarget, verify_module};
+    use blaze_air::gpu::{
+        AddrSpace, AirGpuModule, AirGpuTy, BinaryOp, EffectMask, NodeKind, NumericPolicy,
+        RegionKind, ScalarTy, Uniformity,
     };
     use blaze_own::{
         BrandedAlloc,
@@ -958,23 +964,23 @@ mod tests {
     fn make_compute_shader<'id, A: Allocator>(
         add_const: i32,
         alloc: &BrandedAlloc<'id, A>,
-    ) -> HlirModule<'id> {
-        let mut m = HlirModule::new();
+    ) -> AirGpuModule<'id> {
+        let mut m = AirGpuModule::new();
         let root = m.create_region(
             alloc,
             RegionKind::FuncRoot,
             &[
                 (
-                    HlirTy::Ptr { elem: ScalarTy::I32, space: AddrSpace::Device },
+                    AirGpuTy::Ptr { elem: ScalarTy::I32, space: AddrSpace::Global },
                     Uniformity::Uniform,
                     EffectMask::PURE,
                 ),
                 (
-                    HlirTy::Ptr { elem: ScalarTy::I32, space: AddrSpace::Uniform },
+                    AirGpuTy::Ptr { elem: ScalarTy::I32, space: AddrSpace::Uniform },
                     Uniformity::Uniform,
                     EffectMask::PURE,
                 ),
-                (HlirTy::State, Uniformity::Uniform, EffectMask::PURE),
+                (AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE),
             ],
         );
         let buf = m.region_params(root)[0];
@@ -985,9 +991,9 @@ mod tests {
             alloc,
             NodeKind::GpuThreadId { axis: 0 },
             EffectMask::PURE,
-            Uniformity::ThreadVarying,
+            Uniformity::Divergent,
             NumericPolicy::STRICT,
-            &[(HlirTy::U32, Uniformity::ThreadVarying, EffectMask::PURE)],
+            &[(AirGpuTy::U32, Uniformity::Divergent, EffectMask::PURE)],
         );
         let idx0 = m.push_node(
             alloc,
@@ -995,7 +1001,7 @@ mod tests {
             EffectMask::PURE,
             Uniformity::Uniform,
             NumericPolicy::STRICT,
-            &[(HlirTy::U32, Uniformity::Uniform, EffectMask::PURE)],
+            &[(AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE)],
         );
         let u_ld = m.push_node(
             alloc,
@@ -1004,8 +1010,8 @@ mod tests {
             Uniformity::Uniform,
             NumericPolicy::STRICT,
             &[
-                (HlirTy::I32, Uniformity::Uniform, EffectMask::PURE),
-                (HlirTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
+                (AirGpuTy::I32, Uniformity::Uniform, EffectMask::PURE),
+                (AirGpuTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
             ],
         );
         let u_val = m.node_outputs(u_ld)[0];
@@ -1017,7 +1023,7 @@ mod tests {
             EffectMask::PURE,
             Uniformity::Uniform,
             NumericPolicy::STRICT,
-            &[(HlirTy::I32, Uniformity::Uniform, EffectMask::PURE)],
+            &[(AirGpuTy::I32, Uniformity::Uniform, EffectMask::PURE)],
         );
         let sum = m.push_node(
             alloc,
@@ -1025,7 +1031,7 @@ mod tests {
             EffectMask::PURE,
             Uniformity::Uniform,
             NumericPolicy::STRICT,
-            &[(HlirTy::I32, Uniformity::Uniform, EffectMask::PURE)],
+            &[(AirGpuTy::I32, Uniformity::Uniform, EffectMask::PURE)],
         );
         let st = m.push_node(
             alloc,
@@ -1036,9 +1042,9 @@ mod tests {
                 state: s1,
             },
             EffectMask::WRITE_MEM,
-            Uniformity::ThreadVarying,
+            Uniformity::Divergent,
             NumericPolicy::STRICT,
-            &[(HlirTy::State, Uniformity::ThreadVarying, EffectMask::WRITE_MEM)],
+            &[(AirGpuTy::State, Uniformity::Divergent, EffectMask::WRITE_MEM)],
         );
         let s2 = m.node_outputs(st)[0];
         m.seal_region(alloc, root, &[gid, idx0, u_ld, k, sum, st], &[s2]);
@@ -1054,8 +1060,20 @@ mod tests {
             let alloc = BrandedAlloc::new(&counting, brand);
 
             let u_fields_v1 = [
-                UniformFieldSpec { name: "time", field_type_hash: 0x1111, offset: 0, size: 4, align: 4 },
-                UniformFieldSpec { name: "exposure", field_type_hash: 0x1111, offset: 4, size: 4, align: 4 },
+                UniformFieldSpec {
+                    name: "time",
+                    field_type_hash: 0x1111,
+                    offset: 0,
+                    size: 4,
+                    align: 4,
+                },
+                UniformFieldSpec {
+                    name: "exposure",
+                    field_type_hash: 0x1111,
+                    offset: 4,
+                    size: 4,
+                    align: 4,
+                },
             ];
             let u_hash_v1 = hash_uniform_layout("scene::Uniforms", 8, 4, &u_fields_v1);
             let u_spec_v1 = UniformLayoutSpec {
@@ -1066,8 +1084,20 @@ mod tests {
             };
 
             let u_fields_v2_changed = [
-                UniformFieldSpec { name: "exposure", field_type_hash: 0x1111, offset: 0, size: 4, align: 4 },
-                UniformFieldSpec { name: "time", field_type_hash: 0x2222, offset: 8, size: 8, align: 8 },
+                UniformFieldSpec {
+                    name: "exposure",
+                    field_type_hash: 0x1111,
+                    offset: 0,
+                    size: 4,
+                    align: 4,
+                },
+                UniformFieldSpec {
+                    name: "time",
+                    field_type_hash: 0x2222,
+                    offset: 8,
+                    size: 8,
+                    align: 8,
+                },
             ];
             let u_hash_v2 = hash_uniform_layout("scene::Uniforms", 16, 8, &u_fields_v2_changed);
             let u_spec_v2 = UniformLayoutSpec {
@@ -1102,7 +1132,7 @@ mod tests {
                     uniform_schema_hash: u_hash_v1,
                     uniform_layout: Some(&u_spec_v1),
                     safety_policy: GpuSafetyPolicy::default(),
-                    ptx_target: PtxTarget::Sm80Ampere,
+                    ptx_target: PtxTarget::Sm80,
                 },
                 &alloc,
             )
@@ -1120,7 +1150,7 @@ mod tests {
                     uniform_schema_hash: u_hash_v1,
                     uniform_layout: Some(&u_spec_v1),
                     safety_policy: GpuSafetyPolicy::default(),
-                    ptx_target: PtxTarget::Sm80Ampere,
+                    ptx_target: PtxTarget::Sm80,
                 },
                 &alloc,
             )
@@ -1140,7 +1170,7 @@ mod tests {
                     uniform_schema_hash: u_hash_v1,
                     uniform_layout: Some(&u_spec_v1),
                     safety_policy: GpuSafetyPolicy::default(),
-                    ptx_target: PtxTarget::Sm80Ampere,
+                    ptx_target: PtxTarget::Sm80,
                 },
                 &alloc,
             )
@@ -1158,14 +1188,16 @@ mod tests {
                     uniform_schema_hash: u_hash_v1,
                     uniform_layout: Some(&u_spec_v1),
                     safety_policy: GpuSafetyPolicy::default(),
-                    ptx_target: PtxTarget::Sm80Ampere,
+                    ptx_target: PtxTarget::Sm80,
                 },
                 &alloc,
             )
             .unwrap();
 
-            let lut_old = ComptimeConstBlob::from_bytes("scene::BRDF_LUT", 0xABCD, &[1, 2, 3, 4], &alloc);
-            let lut_new = ComptimeConstBlob::from_bytes("scene::BRDF_LUT", 0xABCD, &[1, 2, 9, 4], &alloc);
+            let lut_old =
+                ComptimeConstBlob::from_bytes("scene::BRDF_LUT", 0xABCD, &[1, 2, 3, 4], &alloc);
+            let lut_new =
+                ComptimeConstBlob::from_bytes("scene::BRDF_LUT", 0xABCD, &[1, 2, 9, 4], &alloc);
 
             let mut old_blobs = blaze_own::UnmanagedVec::new();
             old_blobs.push(&alloc, b_wgsl_old);
@@ -1206,7 +1238,7 @@ mod tests {
                     uniform_schema_hash: u_hash_v2,
                     uniform_layout: Some(&u_spec_v2),
                     safety_policy: GpuSafetyPolicy::default(),
-                    ptx_target: PtxTarget::Sm80Ampere,
+                    ptx_target: PtxTarget::Sm80,
                 },
                 &alloc,
             )

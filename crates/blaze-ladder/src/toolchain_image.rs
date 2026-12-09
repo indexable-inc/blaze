@@ -4,7 +4,7 @@
 //!
 //! - **Header (32 bytes, offset 0)**:
 //!   - `[0..8]`:   `magic` = [`TOOLCHAIN_IMAGE_MAGIC`] (`*b"BZTI01\0\0"`)
-//!   - `[8..12]`:  `version` = [`TOOLCHAIN_IMAGE_VERSION`] (`1`)
+//!   - `[8..12]`:  `version` = [`TOOLCHAIN_IMAGE_VERSION`] (`2`)
 //!   - `[12..16]`: `entry_count: u32`
 //!   - `[16..20]`: `directory_offset: u32` (`32`, 8-byte aligned)
 //!   - `[20..24]`: `payload_offset: u32` (`32 + entry_count * 64`, 8-byte aligned)
@@ -12,7 +12,7 @@
 //!   - `[28..32]`: `reserved: u32` (must be `0`)
 //! - **Sorted Directory Table (`entry_count * 64` bytes, 8-byte aligned)**:
 //!   Strictly ascending by `(EntryKind, ItemKey)`, no duplicates. Each 64-byte row:
-//!   - `[0]`:      `kind: u8` (`0 = Head`, `1 = Bzir01`, `2 = PolyCode`)
+//!   - `[0]`:      `kind: u8` (`0 = Head`, `1 = Air`, `2 = PolyCode`)
 //!   - `[1..8]`:   `reserved: [u8; 7]` (must be `[0; 7]`)
 //!   - `[8..24]`:  `key: u128` (`ItemKey`)
 //!   - `[24..56]`: `content_id: [u8; 32]` (`ContentId`)
@@ -43,7 +43,7 @@ use blaze_typeck::ItemKey;
 pub const TOOLCHAIN_IMAGE_MAGIC: [u8; 8] = *b"BZTI01\0\0";
 
 /// Format version of `BZTI01` toolchain images.
-pub const TOOLCHAIN_IMAGE_VERSION: u32 = 1;
+pub const TOOLCHAIN_IMAGE_VERSION: u32 = 2;
 
 /// BLAKE3 domain tag for whole-image integrity verification (Rule 21, Rule 74).
 pub const TOOLCHAIN_IMAGE_CHECKSUM_DOMAIN: &str = "blaze-ladder toolchain-image BZTI01 1";
@@ -63,8 +63,8 @@ const CHECKSUM_LEN: usize = 32;
 pub enum EntryKind {
     /// Pre-parsed / pre-indexed item head metadata.
     Head = 0,
-    /// Drop-elaborated unified typed IR (`BZIR01`) body bundle.
-    Bzir01 = 1,
+    /// Checked `BZAIR01` body.
+    Air = 1,
     /// Layout-erased polymorphic compiled code record (`PolyCanon`).
     PolyCode = 2,
 }
@@ -75,7 +75,7 @@ impl EntryKind {
     pub const fn to_byte(self) -> u8 {
         match self {
             EntryKind::Head => 0,
-            EntryKind::Bzir01 => 1,
+            EntryKind::Air => 1,
             EntryKind::PolyCode => 2,
         }
     }
@@ -85,7 +85,7 @@ impl EntryKind {
     pub const fn from_byte(byte: u8) -> Option<EntryKind> {
         match byte {
             0 => Some(EntryKind::Head),
-            1 => Some(EntryKind::Bzir01),
+            1 => Some(EntryKind::Air),
             2 => Some(EntryKind::PolyCode),
             _ => None,
         }
@@ -726,18 +726,18 @@ mod tests {
             assert!(builder.is_empty());
 
             let head_key = ItemKey(0x0001_0000_0000_0042);
-            let bzir_key = ItemKey(0x0002_0000_0000_0099);
+            let air_key = ItemKey(0x0002_0000_0000_0099);
             let poly_key = ItemKey(0x0001_0000_0000_0042); // Same ItemKey under a different EntryKind!
             let empty_key = ItemKey(0x0003_0000_0000_0001);
 
             let head_id = sample_id(1);
-            let bzir_id = sample_id(2);
+            let air_id = sample_id(2);
             let poly_id = sample_id(3);
             let empty_id = sample_id(4);
 
             assert_eq!(builder.try_push(EntryKind::PolyCode, poly_key, poly_id, b"poly-code-bytes", &alloc), Ok(()));
             assert_eq!(builder.try_push(EntryKind::Head, head_key, head_id, b"head-meta", &alloc), Ok(()));
-            assert_eq!(builder.try_push(EntryKind::Bzir01, bzir_key, bzir_id, b"BZIR01-payload-data", &alloc), Ok(()));
+            assert_eq!(builder.try_push(EntryKind::Air, air_key, air_id, b"BZAIR01-payload-data", &alloc), Ok(()));
             assert_eq!(builder.try_push(EntryKind::Head, empty_key, empty_id, b"", &alloc), Ok(()));
             assert_eq!(builder.len(), 4);
 
@@ -762,9 +762,9 @@ mod tests {
 
             assert_eq!(view.lookup(EntryKind::Head, head_key), Some((head_id, &b"head-meta"[..])));
             assert_eq!(view.lookup(EntryKind::Head, empty_key), Some((empty_id, &b""[..])));
-            assert_eq!(view.lookup(EntryKind::Bzir01, bzir_key), Some((bzir_id, &b"BZIR01-payload-data"[..])));
+            assert_eq!(view.lookup(EntryKind::Air, air_key), Some((air_id, &b"BZAIR01-payload-data"[..])));
             assert_eq!(view.lookup(EntryKind::PolyCode, poly_key), Some((poly_id, &b"poly-code-bytes"[..])));
-            assert_eq!(view.lookup(EntryKind::Bzir01, head_key), None);
+            assert_eq!(view.lookup(EntryKind::Air, head_key), None);
             assert_eq!(view.lookup(EntryKind::PolyCode, ItemKey(0xDEAD)), None);
 
             // Verify sorted directory order via `get`.
@@ -777,7 +777,7 @@ mod tests {
             if let (Some(r0), Some(r1), Some(r2), Some(r3)) = (e0, e1, e2, e3) {
                 assert_eq!((r0.kind, r0.key), (EntryKind::Head, head_key));
                 assert_eq!((r1.kind, r1.key), (EntryKind::Head, empty_key));
-                assert_eq!((r2.kind, r2.key), (EntryKind::Bzir01, bzir_key));
+                assert_eq!((r2.kind, r2.key), (EntryKind::Air, air_key));
                 assert_eq!((r3.kind, r3.key), (EntryKind::PolyCode, poly_key));
             }
 
@@ -793,8 +793,8 @@ mod tests {
             let items: [(EntryKind, ItemKey, ContentId, &[u8]); 6] = [
                 (EntryKind::Head, ItemKey(10), sample_id(10), b"alpha"),
                 (EntryKind::Head, ItemKey(20), sample_id(20), b"beta-123"),
-                (EntryKind::Bzir01, ItemKey(5), sample_id(30), b"gamma-ir"),
-                (EntryKind::Bzir01, ItemKey(99), sample_id(40), b"delta"),
+                (EntryKind::Air, ItemKey(5), sample_id(30), b"gamma-ir"),
+                (EntryKind::Air, ItemKey(99), sample_id(40), b"delta"),
                 (EntryKind::PolyCode, ItemKey(1), sample_id(50), b"eps-code"),
                 (EntryKind::PolyCode, ItemKey(77), sample_id(60), b"zeta-code-long"),
             ];
@@ -859,8 +859,8 @@ mod tests {
             let alloc = BrandedAlloc::new(heap, brand);
             let mut builder = ToolchainImageBuilder::new();
             let k = ItemKey(0xCAFE);
-            assert_eq!(builder.try_push(EntryKind::Bzir01, k, sample_id(1), b"a", &alloc), Ok(()));
-            assert_eq!(builder.try_push(EntryKind::Bzir01, k, sample_id(2), b"b", &alloc), Ok(()));
+            assert_eq!(builder.try_push(EntryKind::Air, k, sample_id(1), b"a", &alloc), Ok(()));
+            assert_eq!(builder.try_push(EntryKind::Air, k, sample_id(2), b"b", &alloc), Ok(()));
             match builder.try_encode(&alloc) {
                 Ok(unexpected) => {
                     unexpected.drop_with(&alloc);
@@ -868,7 +868,7 @@ mod tests {
                     assert_eq!(0u32, 1u32, "duplicate entries must be rejected");
                 }
                 Err(err) => {
-                    assert_eq!(err, ToolchainImageError::DuplicateEntry { kind: EntryKind::Bzir01, key: k });
+                    assert_eq!(err, ToolchainImageError::DuplicateEntry { kind: EntryKind::Air, key: k });
                     builder.drop_with(&alloc);
                 }
             }

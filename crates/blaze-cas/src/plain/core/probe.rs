@@ -195,7 +195,7 @@ impl<A: Allocator + Clone> Plain<A> {
 
     /// The record under `key` in `spaces` (asked in their order: in each, what this process
     /// holds uncommitted, then already-mapped rows, then an optional creation-generation hint,
-    /// then remaining unmapped rows in probe order with verified Bloom filtering), mapping at
+    /// then remaining unmapped rows in probe order with verified Ribbon filtering), mapping at
     /// most ONE segment a call: see the module's docs. The store must be ready (not mid-commit).
     pub fn find(&mut self, spaces: &[Namespace], key: &Key, now_ns: u64, effects: &mut Vec<Effect>) -> Result<Probe, StoreError> {
         if let Some(why) = &self.broken {
@@ -278,7 +278,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
             }
             // Pass 3: remaining unmapped / parked segments in probe order, skipping segments whose
-            // verified Bloom filter proves `key` is absent.
+            // verified Ribbon filter proves `key` is absent.
             for i in 0..self.view.len() {
                 let row = self.view[i];
                 let seg = self.manifest.segments[row];

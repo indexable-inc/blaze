@@ -14,8 +14,8 @@
 //!   record keyed by the definition's bytes; the output tables grow by reallocation and
 //!   `find_calls` runs after the write (`Out::finish`): size from a counting pass and index
 //!   calls as written. Cost now: 1.83x the floor's time, 1.48x its bytes.
-//! - Body-position calls (expression, statements, pattern, type) are being wired into
-//!   blaze-lower; see that crate's doc for where that stands.
+//! - Body-position calls (expression, statements, pattern, type) are expanded through
+//!   blaze-zir's body lowering.
 //!
 //! Macro expansion for the item layer (docs/plan/design/bottom.md, the `Expansion` and
 //! `MacroDef` rows): one pure function per macro call, from the macro's definition and the
@@ -77,6 +77,7 @@ mod adt;
 pub mod atoms;
 mod attr_path;
 mod attr_value;
+pub mod batch;
 mod body;
 mod builtin;
 mod call;
@@ -118,6 +119,7 @@ pub use crate::attr_value::{AttrLiteralError, MOST_ATTR_VALUE_DEPTH, attr_litera
 pub use crate::literal::{decode_name_value_str, decode_str_literal, meta_list_ident};
 pub use crate::rules::{CopyPlant, rules_copy_plant, rules_oracle, rules_oracle_counts};
 pub use crate::{
+    batch::{BatchCall, BatchPar, BatchPlant, SerialPar, expand_batch_prepared, expand_batch_prepared_with_plant},
     body::{
         BodyWord, BodyWords, Fragment, ParserWords, body_words, glued_in_text, local_hygiene,
         parser_words, raw_str_fits, spell_token, write_token, write_tokens,

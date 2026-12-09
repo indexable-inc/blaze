@@ -20,11 +20,41 @@ mod memory;
 mod corpus;
 
 use blaze_air::{
-    AirFunc, AirInstruction, AirLayout, AirToSink, Error, Op, Outcome, Place, SsaSink, StageA,
-    StageB, Ty, compile,
+    AirFunc, AirInstruction, AirLayout, AirToSink, Error, Op, Place, SsaSink, StageA, StageB, Ty,
+    compile,
 };
 use blaze_sim::{Broken, Config, Planted, Tape};
-use blaze_zir::{DropWith, Heap, LinearGuard, ZirFile};
+use blaze_own::{Alloc, DropWith, Heap, LinearGuard};
+use blaze_zir::ZirFile;
+
+#[derive(Debug)]
+struct Observation {
+    value: i64,
+    drops: Vec<u32>,
+}
+
+fn observe(outcome: blaze_air::Outcome, alloc: Alloc<'_>) -> Observation {
+    let outcome = LinearGuard::new(outcome, |outcome: blaze_air::Outcome| outcome.drop_with(alloc));
+    Observation { value: outcome.value, drops: outcome.drops.as_slice().to_vec() }
+}
+
+type AirGuard<S> = LinearGuard<AirFunc<S>, fn(AirFunc<S>)>;
+
+fn guard_air<S>(air: AirFunc<S>) -> AirGuard<S> {
+    let free: fn(AirFunc<S>) = |air| air.drop_with(Heap::process().alloc());
+    LinearGuard::new(air, free)
+}
+
+fn expect_lower_error(stage_a: AirGuard<StageA>, alloc: Alloc<'_>, context: &str) -> Error {
+    let result = with alloc = alloc { LinearGuard::dismiss(stage_a).lower() };
+    match result {
+        Err(error) => error,
+        Ok(stage_b) => {
+            stage_b.drop_with(alloc);
+            panic!("{context}: expected lowering to fail");
+        }
+    }
+}
 
 blaze_sim::plants! {
     enum MatchPlant breaks Divergence {
@@ -164,21 +194,30 @@ fn ownership(tape: &Tape) -> Result<(), Broken<Divergence>> {
     let item = (0..file.item_kind.len())
         .find(|&index| file.item_name_text(index) == "fixture")
         .ok_or_else(|| Broken::Harness(format!("fixture missing from directory: {source}")))?;
-    let verdict = compile(&file, item)
-        .and_then(|stage_a| stage_a.lower())
-        .and_then(|stage_b| stage_b.verify().map(|_| ()));
+    let verdict = with alloc = alloc {
+        compile(&file, item)
+            .and_then(|stage_a| stage_a.lower())
+            .and_then(|stage_b| guard_air(stage_b).verify().map(|_| ()))
+    };
     if !fixture.verdict.matches(&verdict) {
+        let actual = match verdict {
+            Ok(()) => "Ok(())".to_owned(),
+            Err(why) => why.describe(alloc, |why| format!("Err({why:?})")),
+        };
         return Err(Broken::Oracle(Divergence::Verdict {
             source,
             expected: fixture.verdict.name(),
-            actual: format!("{verdict:?}"),
+            actual,
         }));
+    }
+    if let Err(why) = verdict {
+        why.drop_with(alloc);
     }
     if matches!(fixture.verdict, Verdict::Accept) {
         let actual = evaluate(&source, &[x])?;
         compare(
             &source,
-            Outcome { value: (fixture.reference)(x), drops: Vec::new() },
+            Observation { value: (fixture.reference)(x), drops: Vec::new() },
             actual,
             blaze_sim::NoPlant,
         )?;
@@ -198,7 +237,7 @@ fn loop_results_match_a_closed_form_reference() {
         let source = "#![no_std]\nfn fixture(n: i64) -> i64 { let mut i = 0; let mut sum = 0; while i < n { sum = sum + i; i = i + 1; } sum }";
         compare(
             source,
-            Outcome { value: n * (n - 1) / 2, drops: Vec::new() },
+            Observation { value: n * (n - 1) / 2, drops: Vec::new() },
             evaluate(source, &[n])?,
             blaze_sim::NoPlant,
         )
@@ -215,7 +254,7 @@ fn scalar_ranges_match_rust_iteration() {
         for (source, count) in [(exclusive, (a..b).count()), (inclusive, (a..=b).count())] {
             compare(
                 source,
-                Outcome { value: count as i64, drops: Vec::new() },
+                Observation { value: count as i64, drops: Vec::new() },
                 evaluate(source, &[a, b])?,
                 blaze_sim::NoPlant,
             )?;
@@ -237,7 +276,7 @@ fn scalar_let_conditions_match_rust_patterns() {
         let expected = if x == -1 { 0 } else { x } + i64::from(yes);
         compare(
             source,
-            Outcome { value: expected, drops: Vec::new() },
+            Observation { value: expected, drops: Vec::new() },
             evaluate(source, &[x, i64::from(yes)])?,
             blaze_sim::NoPlant,
         )
@@ -257,6 +296,14 @@ fn conditional_drops(
     tape: &Tape,
     plant: impl Planted<DropPlant>,
 ) -> Result<(), Broken<Divergence>> {
+    let alloc = Heap::process().alloc();
+    with alloc = alloc { conditional_drops_in(tape, plant) }
+}
+
+fn conditional_drops_in(
+    tape: &Tape,
+    plant: impl Planted<DropPlant>,
+) -> Result<(), Broken<Divergence>> using alloc: Alloc<'_> {
     // AIR's public construction seam lets us exercise nonempty destruction traces without
     // assuming a source-level resource intrinsic. The independent model is a scope stack:
     // the outer token always exists, the inner token exists only on the taken branch.
@@ -264,7 +311,7 @@ fn conditional_drops(
     let outer = tape.int_in(1_u32..=1_000, "outer drop id");
     let inner = outer + 1_000;
     let value = tape.int_in(-100_i64..=100, "drop fixture value");
-    let mut air = AirFunc::<StageA>::new(vec![Ty::Bool, Ty::I64], Ty::I64);
+    let mut air = guard_air(AirFunc::<StageA>::new(&[Ty::Bool, Ty::I64], Ty::I64));
     air.places.push(Place { ty: Ty::I64, mutable: false, drop_id: Some(outer) });
     air.places.push(Place { ty: Ty::I64, mutable: false, drop_id: Some(inner) });
     let condition = air.push(Op::Param, Ty::Bool, &[0]);
@@ -312,16 +359,18 @@ fn conditional_drops(
     }
     let source = "conditional drop AIR fixture";
     let identity = air.buffer_identity();
-    let lowered = air.lower().map_err(|why| rejected("drop lowering", source, why))?;
+    let lowered = guard_air(LinearGuard::dismiss(air).lower()
+        .map_err(|why| reject_air("drop lowering", source, why))?);
     if identity != lowered.buffer_identity() {
         return Err(Broken::Oracle(Divergence::BufferMoved { source: source.to_owned() }));
     }
-    let proof = lowered.verify().map_err(|why| rejected("drop verification", source, why))?;
+    let proof = lowered.verify().map_err(|why| reject_air("drop verification", source, why))?;
     let actual = proof
         .evaluate(&[i64::from(inner_live), value])
-        .map_err(|why| rejected("drop evaluation", source, why))?;
+        .map(|outcome| observe(outcome, alloc))
+        .map_err(|why| reject_air("drop evaluation", source, why))?;
     let expected =
-        Outcome { value, drops: if inner_live { vec![inner, outer] } else { vec![outer] } };
+        Observation { value, drops: if inner_live { vec![inner, outer] } else { vec![outer] } };
     compare(source, expected, actual, blaze_sim::NoPlant)
 }
 
@@ -346,6 +395,21 @@ blaze_sim::plants! {
 
 fn rejected(phase: &'static str, source: &str, why: impl fmt::Display) -> Broken<Divergence> {
     Broken::Oracle(Divergence::Rejected { phase, source: source.to_owned(), why: why.to_string() })
+}
+
+fn reject_air(phase: &'static str, source: &str, why: Error) -> Broken<Divergence> {
+    why.describe(Heap::process().alloc(), |why| rejected(phase, source, why))
+}
+
+fn reject_record(
+    phase: &'static str,
+    source: &str,
+    why: blaze_air::AirRecordError,
+) -> Broken<Divergence> {
+    let why = LinearGuard::new(why, |why: blaze_air::AirRecordError| {
+        why.drop_with(Heap::process().alloc());
+    });
+    rejected(phase, source, &*why)
 }
 
 struct CheckStream<'a> {
@@ -414,7 +478,7 @@ impl SsaSink for CheckStream<'_> {
     }
 }
 
-fn compile_fixture(source: &str) -> Result<AirFunc<StageA>, Broken<Divergence>> {
+fn compile_fixture(source: &str) -> Result<AirGuard<StageA>, Broken<Divergence>> {
     let alloc = Heap::process().alloc();
     let file = LinearGuard::new(
         with alloc = alloc { ZirFile::parse(source) }
@@ -424,19 +488,24 @@ fn compile_fixture(source: &str) -> Result<AirFunc<StageA>, Broken<Divergence>> 
     let item = (0..file.item_kind.len())
         .find(|&index| file.item_name_text(index) == "fixture")
         .ok_or_else(|| Broken::Harness(format!("fixture missing from directory: {source}")))?;
-    compile(&file, item).map_err(|why| rejected("compile", source, why))
+    with alloc = alloc { compile(&file, item) }
+        .map(guard_air)
+        .map_err(|why| reject_air("compile", source, why))
 }
 
-fn lower_fixture(source: &str) -> Result<AirFunc<StageB>, Broken<Divergence>> {
+fn lower_fixture(source: &str) -> Result<AirGuard<StageB>, Broken<Divergence>> {
     lower_in_place(source, compile_fixture(source)?)
 }
 
 fn lower_in_place(
     source: &str,
-    stage_a: AirFunc<StageA>,
-) -> Result<AirFunc<StageB>, Broken<Divergence>> {
+    stage_a: AirGuard<StageA>,
+) -> Result<AirGuard<StageB>, Broken<Divergence>> {
+    let alloc = Heap::process().alloc();
     let identity = stage_a.buffer_identity();
-    let stage_b = stage_a.lower().map_err(|why| rejected("lower", source, why))?;
+    let stage_b = with alloc = alloc { LinearGuard::dismiss(stage_a).lower() }
+        .map(guard_air)
+        .map_err(|why| reject_air("lower", source, why))?;
     if identity != stage_b.buffer_identity() {
         return Err(Broken::Oracle(Divergence::BufferMoved { source: source.to_owned() }));
     }
@@ -447,21 +516,24 @@ fn execute(
     source: &str,
     stage_b: &AirFunc<StageB>,
     args: &[i64],
-) -> Result<Result<Outcome, Error>, Broken<Divergence>> {
-    let proof = stage_b.verify().map_err(|why| rejected("verify", source, why))?;
+) -> Result<Result<Observation, Error>, Broken<Divergence>> {
+    let alloc = Heap::process().alloc();
+    let proof = with alloc = alloc { stage_b.verify() }
+        .map_err(|why| reject_air("verify", source, why))?;
     let mut stream = CheckStream { air: stage_b, index: 0, block: 0 };
     AirToSink::emit(&proof, &mut stream).map_err(|why| rejected("stream", source, why))?;
-    Ok(proof.evaluate(args))
+    Ok(with alloc = alloc { proof.evaluate(args) }.map(|outcome| observe(outcome, alloc)))
 }
 
-fn evaluate(source: &str, args: &[i64]) -> Result<Outcome, Broken<Divergence>> {
-    execute(source, &lower_fixture(source)?, args)?.map_err(|why| rejected("evaluate", source, why))
+fn evaluate(source: &str, args: &[i64]) -> Result<Observation, Broken<Divergence>> {
+    let stage_b = lower_fixture(source)?;
+    execute(source, &stage_b, args)?.map_err(|why| reject_air("evaluate", source, why))
 }
 
 fn compare(
     source: &str,
-    expected: Outcome,
-    mut actual: Outcome,
+    expected: Observation,
+    mut actual: Observation,
     plant: impl Planted<ObservationPlant>,
 ) -> Result<(), Broken<Divergence>> {
     if plant.has(ObservationPlant::WrongValue) {
@@ -509,7 +581,7 @@ fn arithmetic(
     // repeatedly compiling one body and varying only its interpreter arguments.
     let source = format!("#![no_std]\nfn fixture() -> i64 {{ let x = {x}; let y = {y}; {body} }}");
     let actual = evaluate(&source, &[])?;
-    compare(&source, Outcome { value: expected, drops: Vec::new() }, actual, plant)
+    compare(&source, Observation { value: expected, drops: Vec::new() }, actual, plant)
 }
 
 #[test]
@@ -530,14 +602,15 @@ fn air_to_sink_borrows_reopened_record_columns() {
         with alloc = alloc { ZirFile::parse(source) }.expect("fixture parses"),
         |file: ZirFile| file.drop_with(alloc),
     );
-    let stage_a = compile(&file, 0).expect("fixture compiles");
+    let stage_a = with alloc = alloc { compile(&file, 0) }.expect("fixture compiles");
     let identity = stage_a.buffer_identity();
-    let stage_b = stage_a.lower().expect("fixture lowers");
+    let stage_b = guard_air(with alloc = alloc { stage_a.lower() }.expect("fixture lowers"));
     assert_eq!(identity, stage_b.buffer_identity());
-    let proof = stage_b.verify().expect("fixture verifies");
+    let proof = with alloc = alloc { stage_b.verify() }.expect("fixture verifies");
     let bytes = proof.to_record(blaze_format::Own(alloc));
-    let reopened = AirFunc::<StageB>::read_record(&bytes).expect("fixture record reopens");
-    let proof = reopened.verify().expect("fixture record verifies");
+    let reopened = guard_air(with alloc = alloc { AirFunc::<StageB>::read_record(&bytes) }
+        .expect("fixture record reopens"));
+    let proof = with alloc = alloc { reopened.verify() }.expect("fixture record verifies");
     let mut stream = CheckStream { air: &reopened, index: 0, block: 0 };
 
     ALLOCATIONS.with(|count| count.set(0));
@@ -596,13 +669,18 @@ fn backend_proof_refuses_a_stage_a_operation_in_stage_b() {
     let item = (0..file.item_kind.len())
         .find(|&index| file.item_name_text(index) == "fixture")
         .expect("fixture function");
-    let mut stage_b = compile(&file, item).expect("compile").lower().expect("lower");
-    stage_b.verify().expect("uncorrupted Stage B verifies");
+    let mut stage_b = guard_air(with alloc = alloc {
+        compile(&file, item).expect("compile").lower().expect("lower")
+    });
+    with alloc = alloc { stage_b.verify() }.expect("uncorrupted Stage B verifies");
     let instruction =
         stage_b.ops.iter().position(|op| *op == Op::Store).expect("a real lowered local store");
     // Same operand shape and type; the stage boundary alone must refuse the leaked op.
     stage_b.ops[instruction] = Op::StorePlace;
-    assert!(matches!(stage_b.verify(), Err(Error::Stage { inst }) if inst == instruction));
+    let Err(error) = (with alloc = alloc { stage_b.verify() }) else {
+        panic!("expected verification to reject a Stage A opcode");
+    };
+    assert!(error.describe(alloc, |error| matches!(error, Error::Stage { inst } if *inst == instruction)));
 }
 
 #[test]

@@ -1,6 +1,8 @@
 //! The small portable names the driver passes around: item keys, identifiers, node indices,
 //! ranges, and the primitive kinds both type forms share.
 
+#![deny(blaze::std_use)]
+
 use crate::hash::{ContentHash, StableHasher};
 
 /// A fn pointer's ABI and safety: the solver's type, one home for both type forms.
@@ -18,35 +20,7 @@ impl ContentHash for ItemKey {
     }
 }
 
-/// An identifier, by the stable hash of its text. Portable, and what a question to the world
-/// names; the text itself lives in the body's lowering for printing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Name(pub u64);
-
-impl Name {
-    /// The name of `text`.
-    pub const fn of(text: &str) -> Name {
-        Name(StableHasher::new("name").bytes(text.as_bytes()).finish())
-    }
-
-    /// A tuple field's name: its index in decimal, `Name::of("0")`, as the world names a tuple
-    /// struct's and a tuple variant's fields (blaze-ladder's front2 heads.rs, the fixture).
-    pub const fn of_index(i: u32) -> Name {
-        let mut buf = [0u8; 10];
-        let mut at = buf.len();
-        let mut n = i;
-        loop {
-            at -= 1;
-            buf[at] = b'0' + (n % 10) as u8;
-            n /= 10;
-            if n == 0 {
-                break;
-            }
-        }
-        let (_, digits) = buf.split_at(at);
-        Name(StableHasher::new("name").bytes(digits).finish())
-    }
-}
+pub use blaze_zir::body::form::{ExprId, FloatTy, IntTy, List, Mutbl, Name, PatId, PathIdx, ScopeId, StmtId, UintTy};
 
 /// A positional field named by index is the field the world names by its decimal text (the
 /// Reference, "Struct expressions": a tuple struct's fields are named by decimal integers,
@@ -54,8 +28,12 @@ impl Name {
 /// this guards was `p.0` looked up as `Name(0)`.
 #[test]
 fn a_positional_name_is_its_decimal_text() {
+    use core::fmt::Write;
+
     for i in [0u32, 1, 9, 10, 99, 100, 4_294_967_295] {
-        assert_eq!(Name::of_index(i), Name::of(&std::format!("{i}")), "{i}");
+        let mut text = blaze_own::FixedString::<10>::new();
+        write!(text, "{i}").unwrap();
+        assert_eq!(Name::of_index(i), Name::of(&text), "{i}");
     }
 }
 
@@ -141,65 +119,17 @@ impl ContentHash for RecordSchema {
     }
 }
 
-macro_rules! index {
-    ($(#[$m:meta])* $name:ident) => {
-        $(#[$m])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(pub u32);
-
-        impl $name {
-            /// The index as a `usize`, for a column.
-            pub const fn ix(self) -> usize {
-                self.0 as usize
-            }
-        }
-
-        impl ContentHash for $name {
+macro_rules! index_hash {
+    ($($id:ty),+ $(,)?) => {
+        $(impl ContentHash for $id {
             fn hash_into(&self, h: &mut StableHasher) {
                 h.u32(self.0);
             }
-        }
+        })+
     };
 }
 
-index!(
-    /// An expression of the body, an index into `BodyView::exprs`.
-    ExprId
-);
-index!(
-    /// A pattern of the body, an index into `BodyView::pats`.
-    PatId
-);
-index!(
-    /// A statement of the body, an index into `BodyView::stmts`.
-    StmtId
-);
-index!(
-    /// A path written in the body, an index into `BodyView::paths`.
-    PathIdx
-);
-index!(
-    /// A block scope of the body, as its lowering numbered them in source order: what the
-    /// world is asked traits in scope and paths at.
-    ScopeId
-);
-
-/// A range of a side column: `start..start + len`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-pub struct List {
-    pub start: u32,
-    pub len: u32,
-}
-
-impl List {
-    /// The empty list.
-    pub const EMPTY: List = List { start: 0, len: 0 };
-
-    /// The range as `usize`s.
-    pub const fn range(self) -> core::ops::Range<usize> {
-        self.start as usize..(self.start + self.len) as usize
-    }
-}
+index_hash!(ExprId, PatId, StmtId, PathIdx, ScopeId);
 
 /// A byte range relative to the start of the body's item (rule 71): `file:line:col` exists only
 /// when printed.
@@ -207,44 +137,6 @@ impl List {
 pub struct Range {
     pub start: u32,
     pub end: u32,
-}
-
-/// `mut` or not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Mutbl {
-    Not,
-    Mut,
-}
-
-/// Signed integer types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum IntTy {
-    Isize,
-    I8,
-    I16,
-    I32,
-    I64,
-    I128,
-}
-
-/// Unsigned integer types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum UintTy {
-    Usize,
-    U8,
-    U16,
-    U32,
-    U64,
-    U128,
-}
-
-/// Float types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum FloatTy {
-    F16,
-    F32,
-    F64,
-    F128,
 }
 
 /// The edition of the body, which binding modes and never-type fallback depend on.
@@ -348,7 +240,7 @@ pub enum LangItem {
     FmtPointer,
     // Fns the lowering calls.
     PanicBoundsCheck,
-    // What a desugaring's path names (blaze-lower's `LangItem`, `BodyPath::lang`), answered by
+    // What a desugaring's path names (blaze-zir's `LangItem`, `BodyPath::lang`), answered by
     // `World::lang_path` as a definition: a fn, a variant's ctor or a struct.
     /// `IntoIterator::into_iter`, by `for`.
     IntoIterIntoIter,

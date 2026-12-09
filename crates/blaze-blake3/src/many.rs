@@ -102,7 +102,7 @@ pub fn many_checked_on(
 }
 
 /// The inputs a [`Many`] holds by default before it hashes them: the outline's batch
-/// (`blaze-file-items` digest.rs `BATCH`), enough that the lanes idle at a call's end are few
+/// (ZIR's FileItems digest batch), enough that the lanes idle at a call's end are few
 /// beside its steps.
 pub const MANY_DEFAULT: usize = 64;
 

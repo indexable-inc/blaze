@@ -987,14 +987,14 @@ pub(crate) fn probe_direct_mmap_for_start<D: Driver>(
     if today_head.line.form == EntryForm::Comptime {
         return None;
     }
-    let img_key = crate::boot_image::ImageKey::full(
+    let img_key = checked_opt_image_key(crate::boot_image::ImageKey::full(
         &today.certificate,
         today_head,
         held_bytes,
         geom,
         builder.isa,
         native_library,
-    );
+    ));
     let meta = load_warm_launch_meta(lent, img_key)?;
     // Ensure the actual `BZBI01` image record is still live in CAS.
     let img_ptr = img_key.ptr_key();
@@ -1289,14 +1289,14 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 if today_head.line.form != EntryForm::Comptime
                     && let (Some(geom), Some(held_bytes)) = (boot_geom, held)
                 {
-                    let img_key = crate::boot_image::ImageKey::full(
+                    let img_key = checked_opt_image_key(crate::boot_image::ImageKey::full(
                         &today.certificate,
                         today_head,
                         held_bytes,
                         geom,
                         builder.isa,
                         native_library,
-                    );
+                    ));
                     let current_identity = blaze_run::warm_reuse::WarmImageIdentity {
                         target_abi_digest: warm_target_abi_digest(
                             builder.isa,
@@ -1378,6 +1378,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                         &mut lazy,
                                         row.symbol.0,
                                         opt_bytes,
+                                        |target| base_keys.contains_key(&target.0),
                                         frame,
                                         &mut val_scratch,
                                     ) {
@@ -1569,14 +1570,21 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             overlay_hash.part(&code.symbol.0).part(&code.key.0.0).part(&code.record.0);
                         }
                         let overlay_tag = overlay_hash.finish();
-                        let overlay_key = crate::boot_image::ImageKey::full(
+                        let overlay_key = checked_opt_image_key(crate::boot_image::ImageKey::full(
                             &today.certificate,
                             fresh_head,
                             &overlay_tag.0,
                             geom,
                             builder.isa,
                             native_library,
-                        );
+                        ));
+                        let mut base_keys: ByHash<[u8; 32], (), Alloc<'_>> =
+                            ByHash::with_capacity_in(combined_owned.len() + unchanged_ws.len(), alloc);
+                        for code in combined_owned.iter().map(|og| og.code)
+                            .chain(unchanged_ws.iter().map(|(og, _)| og.code))
+                        {
+                            base_keys.insert(code.symbol.0, ());
+                        }
                         let mut pre_opt: ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
                         let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
                         for code in combined_owned
@@ -1599,6 +1607,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                         &mut lazy,
                                         code.symbol.0,
                                         opt_bytes,
+                                        |target| base_keys.contains_key(&target.0),
                                         frame,
                                         &mut val_scratch,
                                     ) {
@@ -1685,14 +1694,14 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     // Fallback when no unchanged workspace groups overlaid (or overlay build skipped):
                     // use or opt-prebuild the closed-prefix `BZBI01` slab.
                     if hit_head.is_none() && !closed_groups.is_empty() {
-                        let closed_key = crate::boot_image::ImageKey::closed_prefix(
+                        let closed_key = checked_opt_image_key(crate::boot_image::ImageKey::closed_prefix(
                             closed_crates_digest,
                             fresh_head,
                             closed_groups.as_slice(),
                             geom,
                             builder.isa,
                             native_library,
-                        );
+                        ));
                         let existing = match crate::boot_image::find_and_materialize(cx, &folder, lent, closed_key) {
                             Ok(found) => found,
                             Err(why) => {
@@ -1749,6 +1758,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                             &mut lazy,
                                             row.symbol.0,
                                             opt_bytes,
+                                            |target| base_keys.contains_key(&target.0),
                                             frame,
                                             &mut val_scratch,
                                         ) {
@@ -2047,8 +2057,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let mut opt_cas_keys: Vec<(CasKey, CasKey), Alloc<'_>> = Vec::new_in(alloc);
     let mut blzlir_cas_keys: Vec<CasKey, Alloc<'_>> = Vec::new_in(alloc);
     let mut pending_typed_batches: Vec<WorkerTypedBatch, SharedAlloc<'static>> = Vec::new_in(shared);
-    let mut pending_dep_bzir: Vec<DepBodyIrRecord, SharedAlloc<'static>> = Vec::new_in(shared);
-    let mut hit_program_bzir: AVec<'_, CasKey> = Vec::new_in(alloc);
+    let mut pending_dep_air: Vec<DepBodyIrRecord, SharedAlloc<'static>> = Vec::new_in(shared);
+    let mut hit_program_air: AVec<'_, CasKey> = Vec::new_in(alloc);
     drop(pre_front_span);
     let jit_loop_t0 = launch.clock.now().since_start();
     let pre_front_ms = u64::try_from(jit_loop_t0.saturating_sub(pre_front_t0).as_millis()).unwrap_or(u64::MAX);
@@ -2118,8 +2128,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 &mut opt_cas_keys,
                 &mut blzlir_cas_keys,
                 &mut pending_typed_batches,
-                &mut pending_dep_bzir,
-                &mut hit_program_bzir,
+                &mut pending_dep_air,
+                &mut hit_program_air,
                 live_session.as_mut(),
                 alloc,
             );
@@ -2276,10 +2286,15 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let mut opt_overrides: ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
         let mut opt_sig_entries = with alloc = alloc { Scratch::new() };
         let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
+        let mut image_symbols: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
+        for group in needs.first().groups() {
+            image_symbols.insert(group.code.symbol.0, ());
+        }
         tier_table.for_each_promoted(|sym, prom| {
-            if let Some(values) =
-                resolve_opt_values_slice(&mut lazy, sym, prom.code_bytes, frame, &mut val_scratch)
-            {
+            if let Some(values) = resolve_opt_values_slice(
+                &mut lazy, sym, prom.code_bytes, |target| image_symbols.contains_key(&target.0),
+                frame, &mut val_scratch,
+            ) {
                 with alloc = alloc {
                     opt_sig_entries.push((sym, prom.record_id));
                 }
@@ -2305,9 +2320,10 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 alloc,
             ) {
                 Ok(Some((ptr, rec, opt_bytes))) => {
-                    if let Some(values) =
-                        resolve_opt_values_slice(&mut lazy, sym, opt_bytes, frame, &mut val_scratch)
-                    {
+                    if let Some(values) = resolve_opt_values_slice(
+                        &mut lazy, sym, opt_bytes, |target| image_symbols.contains_key(&target.0),
+                        frame, &mut val_scratch,
+                    ) {
                         let rec_id = blaze_blake3::hash(opt_bytes);
                         opt_cas_keys.push((ptr, rec));
                         with alloc = alloc {
@@ -2337,14 +2353,14 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let new_opt_count = u32::try_from(opt_sig_entries.len()).unwrap_or(u32::MAX);
         let new_opt_digest = opt_digest_of(&mut opt_sig_entries);
         // 1. Full `Held::Today` warm-boot image (preferring opt records over -O0 when available).
-        let full_key = crate::boot_image::ImageKey::full(
+        let full_key = checked_opt_image_key(crate::boot_image::ImageKey::full(
             &today.certificate,
             head,
             bytes.as_slice(),
             geom,
             builder.isa,
             native_library,
-        );
+        ));
         today_warm_key = Some(full_key);
         match crate::boot_image::load_cas(lent, full_key) {
             Ok(Some((ptr, rec, existing))) => {
@@ -2445,25 +2461,39 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     alloc,
                 );
                 if !closed_groups.is_empty() {
-                    let closed_key = crate::boot_image::ImageKey::closed_prefix(
+                    let closed_key = checked_opt_image_key(crate::boot_image::ImageKey::closed_prefix(
                         closed_crates_digest,
                         head,
                         closed_groups.as_slice(),
                         geom,
                         builder.isa,
                         native_library,
-                    );
+                    ));
+                    let mut closed_symbols: ByHash<[u8; 32], (), Alloc<'_>> =
+                        ByHash::with_capacity_in(closed_groups.len(), alloc);
+                    for group in closed_groups.iter() {
+                        closed_symbols.insert(group.code().symbol.0, ());
+                    }
+                    let mut closed_overrides: ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
+                    let mut closed_sig = with alloc = alloc { Scratch::new() };
+                    for group in closed_groups.iter() {
+                        let sym = group.code().symbol.0;
+                        if let Some(ov) = opt_overrides.get(&sym)
+                            && read_record(ov.code_bytes).is_ok_and(|view| {
+                                run_parent::opt_functions_known(&view, |target| closed_symbols.contains_key(&target.0))
+                            })
+                        {
+                            closed_overrides.insert(sym, OptOverride {
+                                record_id: ov.record_id, code_bytes: ov.code_bytes, values: ov.values,
+                            });
+                            with alloc = alloc {
+                                closed_sig.push((sym, ov.record_id));
+                            }
+                        }
+                    }
+                    let closed_opt_arg = (!closed_overrides.is_empty()).then_some(&closed_overrides);
                     match crate::boot_image::load_cas(lent, closed_key) {
                         Ok(Some((ptr, rec, existing))) => {
-                            let mut closed_sig = with alloc = alloc { Scratch::new() };
-                            for g in closed_groups.iter() {
-                                let sym = g.code().symbol.0;
-                                if let Some(ov) = opt_overrides.get(&sym) {
-                                    with alloc = alloc {
-                                        closed_sig.push((sym, ov.record_id));
-                                    }
-                                }
-                            }
                             let closed_opt_count = u32::try_from(closed_sig.len()).unwrap_or(u32::MAX);
                             let closed_opt_digest = opt_digest_of(&mut closed_sig);
                             let existing_matches_closed = match crate::boot_image::ImageView::read(existing) {
@@ -2484,7 +2514,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                         closed_groups.as_slice(),
                                         img_front,
                                         img_store,
-                                        opt_arg,
+                                        closed_opt_arg,
                                         no_tierup_arg,
                                         geom,
                                         true,
@@ -2529,7 +2559,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                     closed_groups.as_slice(),
                                     img_front,
                                     img_store,
-                                    opt_arg,
+                                    closed_opt_arg,
                                     no_tierup_arg,
                                     geom,
                                     true,
@@ -2615,11 +2645,11 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     for &key in blzlir_cas_keys.iter() {
         walked.push(key);
     }
-    for &key in hit_program_bzir.iter() {
+    for &key in hit_program_air.iter() {
         walked.push(key);
     }
     let mut toolchain_made = codes.toolchain_made();
-    // Flush worker-persisted dependency/toolchain `Typed` and `BZIR01` records from `RunCratesSource`
+    // Flush worker-persisted dependency/toolchain `Typed` and `BZAIR01` records from `RunCratesSource`
     // (`reader_persisting` + `DepBodyIrPool`) into CAS and root them under program/toolchain roots.
     if !pending_typed_batches.is_empty() {
         let mut seen_puts: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
@@ -2655,10 +2685,10 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             }
         }
     }
-    if !pending_dep_bzir.is_empty() {
-        let mut seen_bzir: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
-        for put in pending_dep_bzir.drain(..) {
-            if seen_bzir.insert(put.key.0.0, ()).is_some() {
+    if !pending_dep_air.is_empty() {
+        let mut seen_air: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
+        for put in pending_dep_air.drain(..) {
+            if seen_air.insert(put.key.0.0, ()).is_some() {
                 continue;
             }
             let wrote = match lent.tag_of(&put.key) {
@@ -3428,15 +3458,20 @@ fn resolve_opt_values_in<'r, 'a, 'm, F: Front, StoreD: Driver>(
     }
 }
 
-/// Like [`resolve_opt_values_in`], copying non-empty resolved position bytes into `frame` so
-/// `OptOverride.values` borrows cleanly from the command's arena.
+/// A boot image can substitute Opt only when it binds all of the record's function targets.
+/// The previous live walk cannot answer a new child's first call.
 fn resolve_opt_values_slice<'f, 'r, 'a, 'm, F: Front, StoreD: Driver>(
     lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
     symbol: [u8; 32],
     opt_bytes: &[u8],
+    in_image: impl FnMut(CodeSymbol) -> bool,
     frame: &'f Frame,
     scratch: &mut AVec<'_, u8>,
 ) -> Option<&'f [u8]> {
+    let view = read_record(opt_bytes).ok()?;
+    if !run_parent::opt_functions_known(&view, in_image) {
+        return None;
+    }
     if !resolve_opt_values_in(lazy, symbol, opt_bytes, scratch) {
         return None;
     }
@@ -3445,6 +3480,15 @@ fn resolve_opt_values_slice<'f, 'r, 'a, 'm, F: Front, StoreD: Driver>(
     } else {
         Some(frame.alloc_slice_copy(scratch.as_slice()))
     }
+}
+
+/// Persist images with checked Opt targets under a fresh key. Older images could already
+/// contain an Opt-only stub with no baseline path to its definition.
+fn checked_opt_image_key(key: crate::boot_image::ImageKey) -> crate::boot_image::ImageKey {
+    crate::boot_image::ImageKey(blaze_ids::ContentId::of(
+        "blaze-cli warm boot image with checked opt targets 1",
+        &key.0.0,
+    ))
 }
 
 bstd::packed_flags! {
@@ -3880,8 +3924,10 @@ fn boot_image_needs_opt_rescan<'id, D: Driver>(
                 &mut ignored_roots,
                 alloc,
             ) {
-                Ok(Some(_)) => return true,
-                Ok(None) => {}
+                Ok(Some((_, _, bytes))) if read_record(bytes).is_ok_and(|view| {
+                    run_parent::opt_functions_known(&view, |target| base_keys.contains_key(&target.0))
+                }) => return true,
+                Ok(_) => {}
                 Err(error) => bstd::error::ignored(error, Ignore::OptionalOptCas),
             }
         }
@@ -4264,6 +4310,7 @@ fn run_err_string(why: fmt::Arguments<'_>, alloc: SharedAlloc<'static>) -> blaze
 struct CompileMade {
     entry: Vec<u8, SharedAlloc<'static>>,
     lir: Option<Vec<u8, SharedAlloc<'static>>>,
+    poly_artifact: Option<blaze_ladder::code_records::PolyCanonicalArtifact>,
     make_ns: u64,
     sizes: Option<blaze_ladder::run::make_one::MakeSizes>,
 }
@@ -4346,7 +4393,7 @@ struct PoolBacking<'h, 'b> {
 fn build_pool_backing<'h, 'b>(
     pctx: &run_parent::PrefetchContext<'h>,
     builder: &'b Builder,
-    dep_bzir_pool: &'b DepBodyIrPool,
+    dep_air_pool: &'b DepBodyIrPool,
 ) -> PoolBacking<'h, 'b>
 where
     'h: 'b,
@@ -4358,13 +4405,12 @@ where
         pctx.root,
         pctx.crates,
         pctx.typed,
-        Some(dep_bzir_pool),
+        Some(dep_air_pool),
         pctx.impl_shelf,
         builder,
         pctx.entry,
         pctx.maker_start,
         None,
-        true,
         true,
         pctx.heap,
     );
@@ -4426,7 +4472,7 @@ struct LiveTieredPool<'l, 's, 'p, 'n, 'h, 'b, 't> {
     pool_clock: PoolClock<'s>,
     procs: crate::job_texts::Procs<'n>,
     builder: &'b Builder,
-    dep_bzir_pool: &'b DepBodyIrPool,
+    dep_air_pool: &'b DepBodyIrPool,
     blzlir_cache: &'b BlzlirBodyCache,
     backing_slot: &'s core::cell::OnceCell<PoolBacking<'h, 'b>>,
     tier_arena: &'t Arena,
@@ -4437,7 +4483,7 @@ struct LiveTieredPool<'l, 's, 'p, 'n, 'h, 'b, 't> {
     pool: Option<TieredJitPool<'s, 'n, 't, crate::run_ids::Runnable, WorkerTypedBatch>>,
     cached_lir_pool: Option<CachedLirTierPool<'s, 't>>,
     pending_typed: &'l mut Vec<WorkerTypedBatch, SharedAlloc<'static>>,
-    pending_dep_bzir: &'l mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
+    pending_dep_air: &'l mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
     next_row: usize,
     tier_up_in_flight: usize,
 }
@@ -4502,7 +4548,7 @@ where
             return Ok(false);
         };
         let backing = self.backing_slot.get_or_init(|| {
-            build_pool_backing(&pctx, self.builder, self.dep_bzir_pool)
+            build_pool_backing(&pctx, self.builder, self.dep_air_pool)
         });
         let wake = self.ensure_wake()?;
         let mut cfg = self.pool_config;
@@ -4602,13 +4648,14 @@ where
             self.pending_typed.push(batch);
         }
         if let Some(dep_ir) = outcome.dep_body_ir {
-            self.pending_dep_bzir.push(dep_ir);
+            self.pending_dep_air.push(dep_ir);
         }
         let shared = self.heap.shared();
         let result = match outcome.result {
             Ok(CompileSuccess::Made(entry)) => Ok(CompileMade {
                 entry,
                 lir: outcome.lir_bytes,
+                poly_artifact: outcome.poly_artifact,
                 make_ns: outcome.make_ns,
                 sizes: outcome.sizes,
             }),
@@ -4720,13 +4767,29 @@ where
     }
 }
 
+/// Opt bytes whose function targets can all be answered by this run.
+struct OptForTierUp<'b>(&'b [u8]);
+
+impl<'b> OptForTierUp<'b> {
+    fn check<F: Front, D: run_parent::Folder>(
+        bytes: &'b [u8],
+        lazy: &Lazy<'_, '_, F, D>,
+        needs: &Needs<'_>,
+    ) -> Option<Self> {
+        let view = read_record(bytes).ok()?;
+        run_parent::opt_functions_known(&view, |target| {
+            lazy.has_function_row(target) || needs.published_record(&target.0).is_some()
+        }).then_some(Self(bytes))
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "TierUpReady wire encoder carrying slot, symbol, record, code, values, and output buffer")]
 fn append_tier_up_ready(
     seq: &mut u64,
     slot: Slot,
     symbol: [u8; 32],
     record_id: [u8; 32],
-    code_bytes: &[u8],
+    code: OptForTierUp<'_>,
     values: &[u8],
     alloc: Alloc<'_>,
     out: &mut WireOut<Alloc<'_>>,
@@ -4736,7 +4799,7 @@ fn append_tier_up_ready(
         slot,
         symbol: WireSymbol(symbol),
         record: RecordId(record_id),
-        code_record: code_bytes,
+        code_record: code.0,
         values,
     });
     let max_wire_len = usize::try_from(LONGEST_FRAME).unwrap_or(usize::MAX).saturating_add(4);
@@ -4971,8 +5034,8 @@ fn run_program_tiered<'h, 'r, 'a, 'm, 't, 'b, 'id, F: Front<Maker = run_parent::
     opt_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
     blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
     pending_typed_batches: &mut Vec<WorkerTypedBatch, SharedAlloc<'static>>,
-    pending_dep_bzir: &mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
-    hit_program_bzir: &mut AVec<'a, CasKey>,
+    pending_dep_air: &mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
+    hit_program_air: &mut AVec<'a, CasKey>,
     mut live_reload: Option<&mut crate::hot_reload::LiveReloadSession>,
     alloc: Alloc<'a>,
 ) -> Result<Ran, LoopError>
@@ -5009,7 +5072,7 @@ where
 
     let shared = heap.shared();
     let isa = builder.isa;
-    let dep_bzir_pool = DepBodyIrPool::new_in(shared);
+    let dep_air_pool = DepBodyIrPool::new_in(shared);
     let blzlir_cache = BlzlirBodyCache::new_in(shared);
     let backing_slot: core::cell::OnceCell<PoolBacking<'h, '_>> = core::cell::OnceCell::new();
 
@@ -5054,7 +5117,7 @@ where
             let eager_result = match initial_pctx {
                 Some(ref pctx) => {
                     let backing = backing_slot.get_or_init(|| {
-                        build_pool_backing(pctx, builder, &dep_bzir_pool)
+                        build_pool_backing(pctx, builder, &dep_air_pool)
                     });
                     CodePool::start_tiered_jit(
                         cx,
@@ -5106,7 +5169,7 @@ where
                     pool_clock,
                     procs,
                     builder,
-                    dep_bzir_pool: &dep_bzir_pool,
+                    dep_air_pool: &dep_air_pool,
                     blzlir_cache: &blzlir_cache,
                     backing_slot: &backing_slot,
                     tier_arena,
@@ -5117,7 +5180,7 @@ where
                     pool: eager_pool,
                     cached_lir_pool: None,
                     pending_typed: pending_typed_batches,
-                    pending_dep_bzir,
+                    pending_dep_air,
                     next_row: 0,
                     tier_up_in_flight: 0,
                 };
@@ -5185,14 +5248,14 @@ where
                             ) {
                                 bstd::error::ignored(why, Ignore::OptionalOptCas);
                             }
-                            if needs.published_record(&done.symbol) != Some(RecordId(record_id)) {
+                            if needs.published_record(&done.symbol) == Some(RecordId(record_id)) {
+                                tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
+                            } else if OptForTierUp::check(code_bytes, lazy, needs).is_some() {
                                 tier_table.record_promoted(
                                     brand_alloc,
                                     done.symbol,
                                     OptPromoted { record_id, code_bytes },
                                 );
-                            } else {
-                                tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
                             }
                         } else if !done.cancelled {
                             tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
@@ -5262,7 +5325,7 @@ where
                                     live_pool.pending_typed.push(batch);
                                 }
                                 if let Some(dep_ir) = outcome.dep_body_ir {
-                                    live_pool.pending_dep_bzir.push(dep_ir);
+                                    live_pool.pending_dep_air.push(dep_ir);
                                 }
                             },
                         );
@@ -5284,7 +5347,7 @@ where
         result
     };
     if let Some(backing) = backing_slot.get() {
-        backing.source.drain_hit_program_bzir(hit_program_bzir);
+        backing.source.drain_hit_program_air(hit_program_air);
     }
 
     drop(held);
@@ -5466,6 +5529,9 @@ where
         && resolve_opt_values_in(lazy, sym, cached_bytes, &mut val_scratch)
     {
         opt_cas_keys.push((p, r));
+        let Some(code) = OptForTierUp::check(cached_bytes, lazy, needs) else {
+            return Ok(());
+        };
         let record_id = blaze_blake3::hash(cached_bytes);
         if needs.published_record(&sym) == Some(RecordId(record_id)) {
             tier_table.mark_opt_verified_identical(brand_alloc, sym);
@@ -5479,7 +5545,7 @@ where
             slot,
             sym,
             record_id,
-            cached_bytes,
+            code,
             val_scratch.as_slice(),
             alloc,
             out,
@@ -6007,13 +6073,15 @@ where
                         {
                             let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
                             out_flush.compact(out);
-                            if resolve_opt_values_in(lazy, symbol.0, prom.code_bytes, &mut val_scratch) {
+                            if let Some(code) = OptForTierUp::check(prom.code_bytes, lazy, needs)
+                                && resolve_opt_values_in(lazy, symbol.0, prom.code_bytes, &mut val_scratch)
+                            {
                                 append_tier_up_ready(
                                     tier_up_seq,
                                     Slot(slot.0),
                                     symbol.0,
                                     prom.record_id,
-                                    prom.code_bytes,
+                                    code,
                                     val_scratch.as_slice(),
                                     alloc,
                                     out,
@@ -6401,6 +6469,7 @@ where
                             done.symbol,
                             made.entry.as_slice(),
                             made.lir.as_deref(),
+                            made.poly_artifact.as_ref(),
                             tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
                             jit_config.max_speculative_queued,
                             shared,
@@ -6468,13 +6537,15 @@ where
                     tier_table.mark_opt_verified_identical(brand_alloc, done.symbol);
                     tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
                     false
-                } else {
+                } else if OptForTierUp::check(code_bytes, lazy, needs).is_some() {
                     tier_table.record_promoted(
                         brand_alloc,
                         done.symbol,
                         OptPromoted { record_id, code_bytes },
                     );
                     true
+                } else {
+                    false
                 }
             } else {
                 if !done.cancelled {
@@ -6727,13 +6798,15 @@ where
                                                 .map_err(|err| jit_sched_error(sym, err, shared))?;
                                         } else if let Some(prom) = tier_table.promoted_of(&sym) {
                                             let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
-                                            if resolve_opt_values_in(lazy, sym, prom.code_bytes, &mut val_scratch) {
+                                            if let Some(code) = OptForTierUp::check(prom.code_bytes, lazy, needs)
+                                                && resolve_opt_values_in(lazy, sym, prom.code_bytes, &mut val_scratch)
+                                            {
                                                 append_tier_up_ready(
                                                     &mut tier_up_seq,
                                                     req.slot,
                                                     sym,
                                                     prom.record_id,
-                                                    prom.code_bytes,
+                                                    code,
                                                     val_scratch.as_slice(),
                                                     alloc,
                                                     out,
@@ -6772,7 +6845,7 @@ where
                                                     tier_table.mark_opt_verified_identical(brand_alloc, sym);
                                                     tier_table.mark_newly_no_tierup(brand_alloc, sym);
                                                     append_tier_up_skip(&mut tier_up_seq, req.slot, sym, alloc, out);
-                                                } else {
+                                                } else if let Some(code) = OptForTierUp::check(cached_bytes, lazy, needs) {
                                                     tier_table.record_promoted(
                                                         brand_alloc,
                                                         sym,
@@ -6783,11 +6856,13 @@ where
                                                         req.slot,
                                                         sym,
                                                         record_id,
-                                                        cached_bytes,
+                                                        code,
                                                         val_scratch.as_slice(),
                                                         alloc,
                                                         out,
                                                     );
+                                                } else {
+                                                    append_tier_up_skip(&mut tier_up_seq, req.slot, sym, alloc, out);
                                                 }
                                             } else if let Some(dispatch) = prepare_tier_up_dispatch(
                                                 req.slot,
@@ -7370,7 +7445,7 @@ mod tests {
         };
         let declared = DeclaredList::new_in(alloc);
         let mut encoded: AVec<'static, u8> = Vec::new_in(alloc);
-        crate::run_parent::encode_built_lir_in(&built, &declared, alloc, &mut encoded)
+        crate::code_pool::encode_built_lir_in(&built, &declared, alloc, &mut encoded)
             .expect("encode_built_lir_in must succeed");
         encoded
     }
@@ -7959,7 +8034,7 @@ mod tests {
                         return Ok(Some(CompileDone {
                             worker,
                             symbol: job.symbol,
-                            result: Ok(CompileMade { entry, lir, make_ns: 100, sizes: None }),
+                            result: Ok(CompileMade { entry, lir, poly_artifact: None, make_ns: 100, sizes: None }),
                         }));
                     }
                 }
@@ -8926,7 +9001,7 @@ mod tests {
                         return Ok(Some(CompileDone {
                             worker,
                             symbol: job.symbol,
-                            result: Ok(CompileMade { entry, lir, make_ns: 50, sizes: None }),
+                            result: Ok(CompileMade { entry, lir, poly_artifact: None, make_ns: 50, sizes: None }),
                         }));
                     }
                 }
@@ -9337,7 +9412,7 @@ mod tests {
                         return Ok(Some(CompileDone {
                             worker,
                             symbol: job.symbol,
-                            result: Ok(CompileMade { entry, lir: None, make_ns: 50, sizes: None }),
+                            result: Ok(CompileMade { entry, lir: None, poly_artifact: None, make_ns: 50, sizes: None }),
                         }));
                     }
                 }

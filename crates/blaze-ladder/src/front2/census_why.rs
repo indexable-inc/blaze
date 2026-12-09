@@ -678,12 +678,12 @@ fn named_kind(detail: ItemDetail) -> bool {
 }
 
 /// Whether an expansion's outline holds an item named `name` at its top.
-fn outline_declares(text: &str, outline: &blaze_file_items::Outline<'_>, name: &str) -> bool {
+fn outline_declares(text: &str, outline: &blaze_zir::file_items::Outline<'_>, name: &str) -> bool {
     outline.items().iter().any(|it| it.parent.is_none() && it.name.is_some_and(|r| it.text(text, r).trim_start_matches("r#") == name))
 }
 
 /// The names an expansion declares at its top, at most [`MOST_DECLS`].
-fn decls_of(text: &str, outline: &blaze_file_items::Outline<'_>, out: &mut String) using alloc: Alloc<'_> {
+fn decls_of(text: &str, outline: &blaze_zir::file_items::Outline<'_>, out: &mut String) using alloc: Alloc<'_> {
     let mut n = 0usize;
     let mut unnamed = 0usize;
     for it in outline.items().iter().filter(|it| it.parent.is_none()) {

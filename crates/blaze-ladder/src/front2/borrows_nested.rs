@@ -1,6 +1,6 @@
 //! The flows of one body for the move and borrow check (front2 borrows.rs `borrows_of`): the
 //! body's own, then each closure's and each async block's body as a flow of its own
-//! (blaze-flow-lower `lower_closure`, `lower_async`), so a body holding either is checked whole
+//! (blaze-borrow `lower_closure`, `lower_async`), so a body holding either is checked whole
 //! instead of refused (`Form::Closure`, `Form::AsyncBlock`); an `async fn`'s own body is
 //! lowered with its suspensions (`lower_async_fn`) instead of refused (`Form::Coroutine`).
 //!
@@ -21,21 +21,21 @@
 //! refusal by name, never as a finding.
 //!
 //! An inline `const { .. }` block's body is a flow of its own too ([`FlowOf::ConstBlock`],
-//! blaze-flow-lower const_block.rs `lower_const_block`), checked after the owner's in
+//! blaze-borrow const_block.rs `lower_const_block`), checked after the owner's in
 //! expression order ([`next_nested`]): an anonymous constant names none of the owner's
 //! locals and its result is laid `'static` in its own flow, so it puts no requirement on the
 //! owner, which takes its value as a constant ([`NestedFacts`] says each such body is checked).
 //! Its outlives results are its own findings, as an item initializer's are
 //! ([`FlowOf::is_nested`] is `false`).
 
-use blaze_flow::{Flow, Origin};
-use blaze_flow_lower::{
-    AdtFacts, CallBounds, CalleeFacts, ClosureFlow, External, Facts, FieldRegion, Need, ParamOrigin, Refusal, Requirement, Shape, lower, lower_async,
-    lower_async_fn, lower_closure, lower_closure_as_fn_once, lower_closure_external, lower_const_block,
+use blaze_borrow::lower::{
+    ClosureFlow, Refusal, lower, lower_async, lower_async_fn, lower_closure, lower_closure_as_fn_once, lower_closure_external, lower_const_block,
 };
+use blaze_flow::{Flow, Origin};
 use blaze_own::{AVec, Alloc};
 use blaze_own::cap::Vec;
 use blaze_typeck as tc;
+use blaze_typeck::borrow_air::{AdtFacts, CallBounds, CalleeFacts, External, Facts, FieldRegion, Need, ParamOrigin, Requirement, Shape};
 
 use super::borrows::{BorrowLangs, ReadBy};
 use crate::guarded::{Covariant, guard};
@@ -54,7 +54,7 @@ pub enum FlowOf {
 impl FlowOf {
     /// Whether an outlives result of this flow is the owner's to prove (a nested body's). The
     /// root block of an `async fn` (`view.root` of a body with a coroutine) is not: its
-    /// placeholders are the fn's signature's (blaze-flow-lower coroutine.rs `async_fn_root`),
+    /// placeholders are the fn's signature's (blaze-borrow coroutine.rs `async_fn_root`),
     /// so its outlives result is the fn's own finding, as a fn body's is.
     pub fn is_nested(self, view: &tc::BodyView<'_>) -> bool {
         match self {
@@ -92,7 +92,7 @@ impl<'f, 'a> NestedFacts<'f, 'a> {
 /// the same, keyed by the block's expression): each closure's and nested async block's flow is
 /// checked BEFORE the flow that makes it (innermost first: [`nested_inner_first`]),
 /// and each of its outlives results between two positions of the closure VALUE (or `'static`)
-/// is mapped through blaze-flow-lower `requirement` into this table, which the making flow's
+/// is mapped through blaze-borrow `requirement` into this table, which the making flow's
 /// lowering emits at the closure expression (`Facts::closure_requirements`). A result that maps
 /// to none (the environment's reference, the closure's signature) stays `NestedOutlives`.
 pub struct Requirements<'a> {
@@ -187,7 +187,7 @@ pub fn nested_inner_first<'a>(view: &tc::BodyView<'_>, alloc: Alloc<'a>) -> AVec
 }
 
 /// A closure's flow with what each of its placeholders stands for in its owner
-/// (blaze-flow-lower `lower_closure_external`): its requirements are mapped through these.
+/// (blaze-borrow `lower_closure_external`): its requirements are mapped through these.
 pub fn closure_flow_of<'a>(
     view: &tc::BodyView<'_>,
     done: &tc::Checked<'_>,
@@ -226,7 +226,7 @@ impl Facts for NestedFacts<'_, '_> {
     // source) and the clause columns a closure's signature is read from (closure.rs
     // `sig_slots`) are the owner's facts. Without it a nested flow read `NoRegions` and every
     // closure a clause expected was refused `ClosureClauseUnread`.
-    fn regions(&self) -> &dyn blaze_flow_lower::RegionFacts {
+    fn regions(&self) -> &dyn blaze_typeck::borrow_air::RegionFacts {
         self.facts.regions()
     }
     fn region_tys(&self) -> Option<tc::PTys<'_>> {
@@ -257,7 +257,7 @@ impl Facts for NestedFacts<'_, '_> {
     fn field_param(&self, adt: tc::ItemKey, variant: u32, field: u32) -> Option<u32> {
         self.facts.field_param(adt, variant, field)
     }
-    fn field_lead(&self, adt: tc::ItemKey, variant: u32, field: u32) -> Option<blaze_flow_lower::FieldLead> {
+    fn field_lead(&self, adt: tc::ItemKey, variant: u32, field: u32) -> Option<blaze_typeck::borrow_air::FieldLead> {
         self.facts.field_lead(adt, variant, field)
     }
     fn param_copy(&self, index: u32) -> bool {
@@ -310,7 +310,7 @@ impl Facts for NestedFacts<'_, '_> {
     fn assoc_item(&self, trait_: tc::ItemKey, name: tc::Name) -> Option<tc::ItemKey> {
         self.facts.assoc_item(trait_, name)
     }
-    fn owner_trait_impl(&self, trait_: tc::ItemKey) -> Option<blaze_flow_lower::OwnerTraitImpl> {
+    fn owner_trait_impl(&self, trait_: tc::ItemKey) -> Option<blaze_typeck::borrow_air::OwnerTraitImpl> {
         self.facts.owner_trait_impl(trait_)
     }
     fn deref_impl(&self, adt: tc::ItemKey) -> Option<tc::ItemKey> {
@@ -319,17 +319,17 @@ impl Facts for NestedFacts<'_, '_> {
     fn is_zero_slot_builtin_assoc(&self, trait_: tc::ItemKey, name: tc::Name) -> bool {
         self.facts.is_zero_slot_builtin_assoc(trait_, name)
     }
-    fn rpitit_opaque(&self, opaque: tc::ItemKey) -> Option<blaze_flow_lower::RpititOpaque> {
+    fn rpitit_opaque(&self, opaque: tc::ItemKey) -> Option<blaze_typeck::borrow_air::RpititOpaque> {
         self.facts.rpitit_opaque(opaque)
     }
     fn impl_fn(&self, imp: tc::ItemKey, fn_name: tc::Name) -> Option<tc::ItemKey> {
         self.facts.impl_fn(imp, fn_name)
     }
     // Every fact the body's facts answer, forwarded (a nested flow asks what the owner's does).
-    fn ties(&self, item: tc::ItemKey) -> Option<blaze_flow_lower::Ties<'_>> {
+    fn ties(&self, item: tc::ItemKey) -> Option<blaze_typeck::borrow_air::Ties<'_>> {
         self.facts.ties(item)
     }
-    fn adt_variances(&self, adt: tc::ItemKey) -> Option<&[blaze_flow_lower::Variance]> {
+    fn adt_variances(&self, adt: tc::ItemKey) -> Option<&[blaze_typeck::borrow_air::Variance]> {
         self.facts.adt_variances(adt)
     }
     // The owner's implied bounds and kind, forwarded: the owner's own flow is lowered through
@@ -347,7 +347,7 @@ impl Facts for NestedFacts<'_, '_> {
     fn copy_args(&self, adt: tc::ItemKey) -> Option<&[bool]> {
         self.facts.copy_args(adt)
     }
-    fn inst_is_copy(&self, ty: tc::PTy) -> Option<blaze_flow_lower::InstCopy<'_>> {
+    fn inst_is_copy(&self, ty: tc::PTy) -> Option<blaze_typeck::borrow_air::InstCopy<'_>> {
         self.facts.inst_is_copy(ty)
     }
     fn drop_args(&self, adt: tc::ItemKey) -> Option<&[bool]> {
@@ -408,9 +408,9 @@ pub fn flow_of<'a>(
     facts: &NestedFacts<'_, '_>,
     alloc: Alloc<'a>,
 ) -> Result<(Flow<Alloc<'a>>, AVec<'a, ParamOrigin>, Option<Refusal>), Refusal> {
-    // With each flow, its placeholders for the body's type parameters (blaze-flow-lower
+    // With each flow, its placeholders for the body's type parameters (blaze-borrow
     // param_outlives.rs): an `UnprovenOutlives` from one is E0310 or a refusal by name. And the
-    // first stricter relation it used (blaze-flow-lower `Lowered::coarse`): the body is refused
+    // first stricter relation it used (blaze-borrow `Lowered::coarse`): the body is refused
     // by it only on a finding.
     match of {
         FlowOf::Owner if view.coroutine.is_some() => lower_async_fn(view, done, facts, alloc).map(|l| (l.flow, l.params, l.coarse)),
@@ -1088,10 +1088,10 @@ fn non_local_lower_bound(
 }
 
 /// Maps a nested flow's unproven outlives constraint `from: into` to an owner-side
-/// [`Requirement`], extending `blaze_flow_lower::requirement` with NLL closure region
+/// [`Requirement`], extending `blaze_typeck::borrow_air::requirement` with NLL closure region
 /// propagation through late-bound (`External::Late`) regions:
 ///
-/// - Owner -> Owner: direct `Requirement` (identical to `blaze_flow_lower::requirement`).
+/// - Owner -> Owner: direct `Requirement` (identical to `blaze_typeck::borrow_air::requirement`).
 /// - Owner -> Late: propagates `into` upward to its tightest owner-side upper bound `U` in
 ///   `known` (`U: into`, e.g. `'env: 'scope` from `&'scope Scope<'scope, 'env>` in
 ///   `std::thread::scope`), or `'static` when no non-`'static` upper bound exists
@@ -1106,7 +1106,7 @@ pub fn propagate_nested_requirement<'a>(
     into: Origin,
     alloc: Alloc<'a>,
 ) -> Option<Requirement> {
-    if let Some(direct) = blaze_flow_lower::requirement(externals, from, into) {
+    if let Some(direct) = blaze_typeck::borrow_air::requirement(externals, from, into) {
         return Some(direct);
     }
     let end = |o: Origin| externals.iter().find(|(x, _)| *x == o).map(|&(_, w)| w);
@@ -1243,7 +1243,7 @@ mod env_tests {
 
         // 5. NEGATIVE: `Late -> Owner` with no lower bound returns `None` (so `escapes_closure` emits E0521).
         assert_eq!(propagate_nested_requirement(&ext, &scope_known, Origin(3), Origin(0), alloc), None);
-        assert!(blaze_flow_lower::escapes_closure(&ext, &scope_known, Origin(3), Origin(0), alloc));
+        assert!(blaze_borrow::lower::escapes_closure(&ext, &scope_known, Origin(3), Origin(0), alloc));
 
         // 6. NEGATIVE: `Late -> Late` with no lower bound on `from` returns `None` (never accepted).
         assert_eq!(propagate_nested_requirement(&ext, &scope_known, Origin(4), Origin(3), alloc), None);

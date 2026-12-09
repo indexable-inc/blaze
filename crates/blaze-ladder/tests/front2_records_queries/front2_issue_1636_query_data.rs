@@ -4,7 +4,7 @@
 //! RPITIT `iter_access` chaining 10 fields, and 10-element tuple `QueryData` impls).
 //!
 //! Runs standalone (`#![no_core]` + `Toolchain::none`) through the full front2 pipeline:
-//! `blaze-scope` -> `blaze-typeck` (`blaze-solve`) -> `blaze-borrow` -> `blaze-flow-lower` -> `blaze-flow`.
+//! `blaze-scope` -> `blaze-typeck` (`blaze-solve`) -> `blaze-borrow` -> `blaze-flow`.
 
 use blaze_build::Panic;
 use blaze_ladder::crates::{Inputs, Toolchain, UserCrate};

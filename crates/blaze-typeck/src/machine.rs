@@ -728,7 +728,7 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub projected: Vec<(ExprId, ItemKey, Option<Name>, TyList), Alloc<'a>>,
     /// Set while the body's OWN signature is lowered (rules/control.rs): each projection in it
     /// is a `projected` row at the body's root, so the borrow check maps it through the
-    /// selected impl's associated type (blaze-flow-lower `Lower::lay_through_impl`).
+    /// selected impl's associated type (borrow lowering `Lower::lay_through_impl`).
     pub sig_rows: bool,
     /// What an auto-trait goal of a future that failed only on the superset interior becomes:
     /// the gap, or under `check_deferring` a stalled row (src/stalled.rs).
@@ -3172,7 +3172,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// A callee's signature instantiated at a call (`Lower::Args`, at an expression): the impl
     /// chosen for it is written back per call (src/selected.rs). The body's own signature
     /// (rules/control.rs): its projection's impl is written back at the body's root, for the
-    /// borrow check's design B (blaze-flow-lower `Lower::lay_through_impl`). A fn body's root
+    /// borrow check's design B (borrow lowering `Lower::lay_through_impl`). A fn body's root
     /// is its block (an async fn's, its `async move` block), never a call, so no call's rows
     /// share that expression; every other reader of the rows asks at a call.
     fn lowered_projection(&mut self, trait_: ItemKey, name: Name, args: TyList, mode: Lower, cause: Cause) -> Result<Ty, Stop> {

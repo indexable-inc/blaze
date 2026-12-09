@@ -13,8 +13,8 @@ use std::format;
 use std::vec::Vec;
 
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::form as lf;
-use blaze_lower::{BodyRange, TextAt, View};
+use blaze_zir::body::form as lf;
+use blaze_zir::body::{BodyRange, TextAt, ZirBodyView};
 use blaze_surface::Range;
 use blaze_hash::cap::Set;
 use blaze_own::{Alloc, cap::Vec as CapVec};
@@ -61,7 +61,7 @@ pub enum Why {
     /// as written (type macros are expanded by the item layer, not here).
     TypeMacro(Box<str, Global>, Range),
     /// `pattern_type!(T is PAT)` refused by the checker lane's reader or builder, or its base
-    /// text refused by `blaze_lower::lower_type_text`: what was said.
+    /// text refused by `blaze_zir::body::lower_type_text`: what was said.
     PatternType(Box<str, Global>, Range),
     /// A pattern type's range end or an array length that is a constant expression other than
     /// a literal (`HALF_USIZE`, `u32::MAX`, `N * 2`): its value needs the constant evaluator,
@@ -126,7 +126,7 @@ pub struct AliasRegions {
 
 impl From<lf::BadRow> for Why {
     fn from(b: lf::BadRow) -> Why {
-        Why::Program(format!("blaze-lower's record has a malformed row in column `{}`", b.column).into_boxed_str(), Range::new(0, 0))
+        Why::Program(format!("ZIR has a malformed row in column `{}`", b.column).into_boxed_str(), Range::new(0, 0))
     }
 }
 
@@ -134,7 +134,7 @@ impl From<TextAt> for Why {
     fn from(t: TextAt) -> Why {
         match t {
             TextAt::Row(b) => Why::from(b),
-            t => Why::Program(format!("blaze-lower's record has a range that is no text of it: {t:?}").into_boxed_str(), Range::new(0, 0)),
+            t => Why::Program(format!("ZIR has a range outside its source text: {t:?}").into_boxed_str(), Range::new(0, 0)),
         }
     }
 }
@@ -164,7 +164,7 @@ pub(super) fn with_defaults<'a>(tys: &mut PortableTys<'a>, kids: &[PTy], g: u32,
     Ok(args)
 }
 
-fn place(v: &View<'_>, r: Result<BodyRange, lf::BadRow>) -> Result<Range, Why> {
+fn place(v: &ZirBodyView<'_>, r: Result<BodyRange, lf::BadRow>) -> Result<Range, Why> {
     Ok(v.site(r?)?)
 }
 
@@ -751,12 +751,12 @@ const EMPTY_SEGMENT: lf::Segment = lf::Segment {
 
 /// A path's segments as the resolver takes them: their texts, and whether it starts at `::`.
 /// A qualified (`<T as Tr>::X`) or parenthesized segment is not a plain path.
-pub fn path_texts<'v>(v: &View<'v>, p: PathIdx) -> Result<(bool, SmallPath<&'v str>, SmallPath<lf::Segment>, Range), Why> {
+pub fn path_texts<'v>(v: &ZirBodyView<'v>, p: PathIdx) -> Result<(bool, SmallPath<&'v str>, SmallPath<lf::Segment>, Range), Why> {
     path_texts_of(v, p, false)
 }
 
 /// [`path_texts`]; `sugar`: the caller reads `Fn(A) -> B` on the last segment itself.
-pub fn path_texts_of<'v>(v: &View<'v>, p: PathIdx, sugar: bool) -> Result<(bool, SmallPath<&'v str>, SmallPath<lf::Segment>, Range), Why> {
+pub fn path_texts_of<'v>(v: &ZirBodyView<'v>, p: PathIdx, sugar: bool) -> Result<(bool, SmallPath<&'v str>, SmallPath<lf::Segment>, Range), Why> {
     let r = place(v, v.path_range(p))?;
     let path = v.path(p)?;
     let mut texts = SmallPath::new("");
@@ -790,7 +790,7 @@ pub fn path_texts_of<'v>(v: &View<'v>, p: PathIdx, sugar: bool) -> Result<(bool,
 /// is passed over. A const argument (`{ N + 1 }`, `3`) and an argument that is one plain
 /// name (`N`: a type or a constant by what the name resolves to) are made by
 /// [`Builder::path_args`] once the scope is known, so they are no child here.
-fn arg_types_into(v: &View<'_>, s: &lf::Segment, r: Range, out: &mut impl FnMut(lf::TypeId)) -> Result<(), Why> {
+fn arg_types_into(v: &ZirBodyView<'_>, s: &lf::Segment, r: Range, out: &mut impl FnMut(lf::TypeId)) -> Result<(), Why> {
     if !s.has_args {
         return Ok(());
     }
@@ -814,7 +814,7 @@ fn arg_types_into(v: &View<'_>, s: &lf::Segment, r: Range, out: &mut impl FnMut(
 /// How many of a segment's generic arguments are types or constants (a lifetime is erased; an
 /// associated item constraint is no argument): how many entries the segment has in
 /// [`Builder::path_args`]' answer.
-pub(super) fn written_type_args(v: &View<'_>, s: &lf::Segment) -> Result<usize, Why> {
+pub(super) fn written_type_args(v: &ZirBodyView<'_>, s: &lf::Segment) -> Result<usize, Why> {
     if !s.has_args {
         return Ok(0);
     }
@@ -830,7 +830,7 @@ pub(super) fn written_type_args(v: &View<'_>, s: &lf::Segment) -> Result<usize, 
 /// The name of a type argument written as one plain identifier with no arguments (`N`, `T`,
 /// `u8`): the Reference, "Generic parameters": such an argument "is resolved as a type if it
 /// resolves to a type in the type namespace, and as a const otherwise".
-fn bare_name<'v>(v: &View<'v>, t: lf::TypeId) -> Result<Option<&'v str>, Why> {
+fn bare_name<'v>(v: &ZirBodyView<'v>, t: lf::TypeId) -> Result<Option<&'v str>, Why> {
     let lf::TypeRef::Path(p) = v.ty(t)? else { return Ok(None) };
     let path = v.path(p)?;
     let [n] = v.segments(path)? else { return Ok(None) };
@@ -997,7 +997,7 @@ pub(super) struct ExpandedHead<'b> {
 #[derive(Clone, Copy)]
 pub(super) struct ExpandedOwner<'b> {
     pub(super) head: Option<ExpandedHead<'b>>,
-    pub(super) view: View<'b>,
+    pub(super) view: ZirBodyView<'b>,
 }
 
 /// The type builder of one item: its resolver, over the names source `S`
@@ -1052,7 +1052,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
 
     /// Resolves the `blaze-scope` `MacroCall` key and outermost owner-text call offset for
     /// expansion `target_exp` inside `exp.view`.
-    fn resolve_expansion_call(&self, head: ExpandedHead<'_>, view: View<'_>, target_exp: u32) -> Option<super::anon::HeadExpansion> {
+    fn resolve_expansion_call(&self, head: ExpandedHead<'_>, view: ZirBodyView<'_>, target_exp: u32) -> Option<super::anon::HeadExpansion> {
         let names = self.resolver.names;
         let krate = names
             .crate_of(head.item)
@@ -1068,18 +1068,18 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             for _ in 0..=total {
                 with alloc = alloc { chain.push(cur); }
                 match view.expansion_call_at(cur).ok()? {
-                    blaze_lower::scope_origin::CallAt::Item { .. } => break,
-                    blaze_lower::scope_origin::CallAt::Expansion { expansion: writer, .. } => cur = writer,
+                    blaze_zir::body::scope_origin::CallAt::Item { .. } => break,
+                    blaze_zir::body::scope_origin::CallAt::Expansion { expansion: writer, .. } => cur = writer,
                 }
             }
             chain.reverse();
             let root_exp = *chain.first()?;
-            let blaze_lower::scope_origin::CallAt::Item { start: root_start } = view.expansion_call_at(root_exp).ok()? else {
+            let blaze_zir::body::scope_origin::CallAt::Item { start: root_start } = view.expansion_call_at(root_exp).ok()? else {
                 return None;
             };
             let root_call_offset = head.base_offset.checked_add(root_start)?;
-            let owner_nested = blaze_file_items::nested::scan(head.owner_text, alloc);
-            if owner_nested.end != blaze_file_items::nested::NestedEnd::Whole {
+            let owner_nested = blaze_zir::nested::scan(head.owner_text, alloc);
+            if owner_nested.end != blaze_zir::nested::NestedEnd::Whole {
                 return None;
             }
             let owner_modules = blaze_scope::blocks::block_modules(crate_key, head.item, &owner_nested, alloc);
@@ -1095,7 +1095,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 blaze_scope::task::key_of(crate_key, head_mod, "MacroCall", "", n)
             };
             for &next_exp in chain.get(1..).unwrap_or(&[]) {
-                let blaze_lower::scope_origin::CallAt::Expansion { expansion: writer, start } = view.expansion_call_at(next_exp).ok()? else {
+                let blaze_zir::body::scope_origin::CallAt::Expansion { expansion: writer, start } = view.expansion_call_at(next_exp).ok()? else {
                     return None;
                 };
                 let writer_text = view.expansion_text(writer).ok()?;
@@ -1135,7 +1135,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// path via `body_place`/`body_file`) so inserting a blank line or moving a module across
     /// `#[path]` files invalidates cached head constants.
     fn head_owner_of(&self, text: &str) -> Option<(super::anon::HeadOwner, Option<&'b str>, Option<super::anon::HeadSite<'n>>)> {
-        if !blaze_file_items::nested::may_write_block(text) {
+        if !blaze_zir::nested::may_write_block(text) {
             return None;
         }
         let len = u32::try_from(text.len()).ok()?;
@@ -1163,7 +1163,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         None
     }
     /// The portable type of `t`, by a work list (no recursion).
-    pub fn ty(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, t: lf::TypeId) -> Result<PTy, Why> {
+    pub fn ty(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, t: lf::TypeId) -> Result<PTy, Why> {
         self.walk_ty(tys, env, v, t, None)
     }
 
@@ -1172,11 +1172,11 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// over the made type. A region position this producer does not lay is the sink's
     /// refusal ([`RegionSink::refused`]), never the type's: the erased type is made as by
     /// [`Builder::ty`]. A program error of the lifetimes themselves (E0106) is the type's.
-    pub fn ty_regions(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, t: lf::TypeId, sink: &mut RegionSink<'_>) -> Result<PTy, Why> {
+    pub fn ty_regions(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, t: lf::TypeId, sink: &mut RegionSink<'_>) -> Result<PTy, Why> {
         self.walk_ty(tys, env, v, t, Some(sink))
     }
 
-    fn walk_ty(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, t: lf::TypeId, mut sink: Option<&mut RegionSink<'_>>) -> Result<PTy, Why> {
+    fn walk_ty(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, t: lf::TypeId, mut sink: Option<&mut RegionSink<'_>>) -> Result<PTy, Why> {
         #[derive(Clone, Copy)]
         enum S {
             Visit(lf::TypeId),
@@ -1553,7 +1553,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     ///   (`<T as Tr>::Config<A>`): the declaring trait's [`Heads::assoc_const_params`]
     ///   ([`Builder::gat_const_want`]).
     #[expect(clippy::too_many_arguments, reason = "one const parameter lookup: the table, env, view, target and site")]
-    fn const_want(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, target: ConstTarget<'_>, index: u32, r: Range) -> Result<PTy, Why> {
+    fn const_want(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, target: ConstTarget<'_>, index: u32, r: Range) -> Result<PTy, Why> {
         match target {
             ConstTarget::Path { p, abs, texts } => {
                 let found = self.resolve_at(env, v, p, abs, texts, Ns::Type, r)?;
@@ -1677,7 +1677,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// [`children`] listed them: a qualified path's self type first), each const argument
     /// and each one-name argument (`N`: a type if the name is a type parameter or resolves in
     /// the type namespace, else a constant; the Reference, "Generic parameters") made here.
-    pub(super) fn path_args(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, p: PathIdx, kids: &[PTy]) -> Result<SmallPath<PTy, 8>, Why> {
+    pub(super) fn path_args(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, p: PathIdx, kids: &[PTy]) -> Result<SmallPath<PTy, 8>, Why> {
         let r = place(v, v.path_range(p))?;
         let shown = v.text_at(v.path_range(p)?)?;
         let mut out: SmallPath<PTy, 8> = SmallPath::new(PTy(0));
@@ -1881,7 +1881,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
 
     /// The type `t` made of its children `kids`; a path's arguments (`path_args`' answer) are
     /// left in `args` for its region slots ([`Builder::regions_made`]).
-    fn make(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, t: lf::TypeId, kids: &[PTy], args: &mut Option<SmallPath<PTy, 8>>) -> Result<PTy, Why> {
+    fn make(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, t: lf::TypeId, kids: &[PTy], args: &mut Option<SmallPath<PTy, 8>>) -> Result<PTy, Why> {
         let r = place(v, v.type_range(t))?;
         match v.ty(t)? {
             // The written lifetime is the reference's region slot (`regions_made`), never
@@ -2101,7 +2101,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// Resolves a written path in `ns` by the block and first-token rule in
     /// [`super::scope_table::written`]. Item heads read the first token's site directly.
     #[expect(clippy::too_many_arguments, reason = "one resolve of one path: the path, its view and its env")]
-    fn resolve_at(&self, env: &Env<'_>, v: &View<'_>, p: PathIdx, abs: bool, texts: &[&str], ns: Ns, r: Range) -> Result<crate::resolve::Target, Why> {
+    fn resolve_at(&self, env: &Env<'_>, v: &ZirBodyView<'_>, p: PathIdx, abs: bool, texts: &[&str], ns: Ns, r: Range) -> Result<crate::resolve::Target, Why> {
         if let Some(body) = env.body
             && let Some(found) = super::scope_table::written(&self.resolver, self.marks, &body, v, p, abs, texts, ns, r)?
         {
@@ -2114,7 +2114,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// (Rust 2015 and Rust 2018; hard error E0782 since Rust 2021). Reads the path token's
     /// edition mark when present (`v.mark_of_path(p)` or `self.marks`), falling back to
     /// `env.module`'s crate edition for unmarked tokens.
-    pub(super) fn allows_bare_trait_object_at(&self, env: &Env<'_>, v: &View<'_>, p: PathIdx, r: Range) -> Result<bool, Why> {
+    pub(super) fn allows_bare_trait_object_at(&self, env: &Env<'_>, v: &ZirBodyView<'_>, p: PathIdx, r: Range) -> Result<bool, Why> {
         let edition = match super::item_site::path_mark(self.marks, v, p, r)? {
             Some(mark) => Some(mark.edition),
             None => self.resolver.names.crate_of(env.module).and_then(|c| self.resolver.names.edition_of(c)),
@@ -2122,7 +2122,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         Ok(edition.is_some_and(|e| matches!(e, blaze_surface::Edition::E2015 | blaze_surface::Edition::E2018)))
     }
 
-    fn path_ty(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, p: PathIdx, kids: &[PTy]) -> Result<PTy, Why> {
+    fn path_ty(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, p: PathIdx, kids: &[PTy]) -> Result<PTy, Why> {
         let pr = place(v, v.path_range(p))?;
         let allow_bare_trait = self.allows_bare_trait_object_at(env, v, p, pr)?;
         let (abs, texts, segs, r) = path_texts_of(v, p, allow_bare_trait)?;
@@ -2245,7 +2245,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         &self,
         tys: &mut PortableTys<'_>,
         env: &Env<'_>,
-        v: &View<'_>,
+        v: &ZirBodyView<'_>,
         anchor: &lf::Segment,
         last: &lf::Segment,
         kids: &[PTy],
@@ -2277,7 +2277,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// in a trait impl, the projection of the impl's trait; in an inherent impl, the impl's own
     /// associated type.
     #[expect(clippy::too_many_arguments, reason = "the associated type's name and arguments and where it is written")]
-    fn self_assoc_path(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, name: Name, kids: &[PTy], r: Range, shown: &str) -> Result<PTy, Why> {
+    fn self_assoc_path(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, name: Name, kids: &[PTy], r: Range, shown: &str) -> Result<PTy, Why> {
         match env.self_ {
             SelfTy::Trait(tr) => {
                 let (g, _) = self.heads.trait_head(tr).ok_or(Why::Need(tr))?;
@@ -2322,7 +2322,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// A written path that is no parameter and no `Self` form: what the names library resolves
     /// it to (a nominal type, an alias, a built-in type, or a Rust 2015/2018 bare trait object).
     #[expect(clippy::too_many_arguments, reason = "one resolve of one path: the path, its view and its env")]
-    fn resolved_path_ty(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, p: PathIdx, segs: &[lf::Segment], abs: bool, texts: &[&str], kids: &[PTy], r: Range, shown: &str) -> Result<PTy, Why> {
+    fn resolved_path_ty(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, p: PathIdx, segs: &[lf::Segment], abs: bool, texts: &[&str], kids: &[PTy], r: Range, shown: &str) -> Result<PTy, Why> {
         // A built-in type is the names library's answer (`Kind::Builtin`): front2 has no lookup
         // rule of its own for one. Where the path resolves is its first token's mark.
         let found = self.resolve_at(env, v, p, abs, texts, Ns::Type, r)?;
@@ -2418,7 +2418,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// as written in the header `v` are read ([`super::written`]: `T: Tr<T::X> + Declares`, a
     /// bound naming `X` before the bound that declares it).
     #[expect(clippy::too_many_arguments, reason = "the path, where it is written, and the parameter")]
-    fn param_assoc(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, param: u32, name: Name, own: &[PTy], r: Range, shown: &str) -> Result<PTy, Why> {
+    fn param_assoc(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, param: u32, name: Name, own: &[PTy], r: Range, shown: &str) -> Result<PTy, Why> {
         let (bounds, done) = match env.bounds {
             Bounds::Building(b) => (b, false),
             Bounds::Done(b) => (b, true),
@@ -2528,7 +2528,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// the defaults of those not written put in (substituted by the arguments before them).
     /// The trait a written type names (an impl's trait, a bound's), its arguments built here:
     /// `self_ty` first, then the written ones, then the defaults.
-    pub fn trait_ref(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, t: lf::TypeId, self_ty: PTy) -> Result<(LibKey, List), Why> {
+    pub fn trait_ref(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, t: lf::TypeId, self_ty: PTy) -> Result<(LibKey, List), Why> {
         let r = place(v, v.type_range(t))?;
         let lf::TypeRef::Path(p) = v.ty(t)? else { return Err(program(format!("a trait that is no path"), r)) };
         let mut written: SmallPath<lf::TypeId, 8> = SmallPath::new(lf::TypeId(0));
@@ -2545,7 +2545,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         &self,
         tys: &mut PortableTys<'_>,
         env: &Env<'_>,
-        v: &View<'_>,
+        v: &ZirBodyView<'_>,
         p: PathIdx,
         self_ty: PTy,
         given: &[PTy],
@@ -2556,7 +2556,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
 
     /// [`Self::trait_path`] over the path's texts.
     #[expect(clippy::too_many_arguments, reason = "the path, its view and the trait's arguments")]
-    pub(super) fn trait_at(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, p: PathIdx, abs: bool, texts: &[&str], r: Range, self_ty: PTy, given: &[PTy]) -> Result<(LibKey, List), Why> {
+    pub(super) fn trait_at(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, p: PathIdx, abs: bool, texts: &[&str], r: Range, self_ty: PTy, given: &[PTy]) -> Result<(LibKey, List), Why> {
         match self.bound_target(env, v, p, abs, texts, r)? {
             Bounded::Trait(key) => self.trait_args(tys, key, r, self_ty, given),
             Bounded::Alias(_) => Err(program(format!("`{}` is a trait alias, which stands for bounds, not one trait (an impl's trait, a `T::X` bound)", texts.join("::")), r)),
@@ -2565,7 +2565,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
 
     /// What a bound's path `p` of `v` names, by the names library where its first token's mark
     /// says (front2 item_site.rs): a trait or a trait alias.
-    pub(super) fn bound_target(&self, env: &Env<'_>, v: &View<'_>, p: PathIdx, abs: bool, texts: &[&str], r: Range) -> Result<Bounded, Why> {
+    pub(super) fn bound_target(&self, env: &Env<'_>, v: &ZirBodyView<'_>, p: PathIdx, abs: bool, texts: &[&str], r: Range) -> Result<Bounded, Why> {
         let found = self.resolve_at(env, v, p, abs, texts, Ns::Type, r)?;
         match found.kind {
             _ if found.consumed as usize != texts.len() => Err(program(format!("this path is not a trait"), r)),
@@ -2609,7 +2609,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             let mut ps = Covariant::new(CapVec::<(Name, u32)>::new(), alloc);
             let mut defaults = Covariant::new(CapVec::<Option<AliasDefault>>::new(), alloc);
             let mut param_i = 1u32;
-            for &row in av.rows(av.list(blaze_lower::head::GENERICS))? {
+            for &row in av.rows(av.list(blaze_zir::body::head::GENERICS))? {
                 match lf::GenericParam::decode(row)? {
                     lf::GenericParam::Lifetime { .. } => {}
                     lf::GenericParam::Type { name, default, .. } => {
@@ -2902,7 +2902,7 @@ pub(super) fn fn_ptr_abi(written: &str, r: Range) -> Result<tc::Abi, Why> {
 /// covers `t` (needed when `t` contains no path, such as `*const [_; SIZE]` in `bytes`'s
 /// `buf_try_get_impl!` macro), falling back to the call site's enclosing block when `t`
 /// lives in a macro expansion with no block of its own.
-fn type_scope(v: &View<'_>, t: lf::TypeId) -> Result<Option<lf::ScopeId>, Why> {
+fn type_scope(v: &ZirBodyView<'_>, t: lf::TypeId) -> Result<Option<lf::ScopeId>, Why> {
     let at = v.type_range(t)?;
     for (p, _) in (0u32..).zip(v.paths) {
         let p = PathIdx(p);
@@ -2959,7 +2959,7 @@ fn body_const_len<'n, H: Heads + ?Sized, S: NamesSource<'n>>(
     marks: Option<blaze_scope::crate_roots::TextMarks<'_>>,
     heads: &H,
     env: &Env<'_>,
-    v: &View<'_>,
+    v: &ZirBodyView<'_>,
     t: lf::TypeId,
     text: &str,
     r: Range,
@@ -3012,7 +3012,7 @@ pub fn children_of(t: blaze_typeck::PTys<'_>, ty: PTy, out: &mut impl Extend<PTy
 ///
 /// The same numbering is a type alias's (super::tait `alias_opaques`: each `impl` an alias's
 /// type writes is one opaque of the alias), so `out` takes the caller's allocator.
-pub(super) fn return_impls<A: core::alloc::Allocator>(v: &View<'_>, ret: lf::TypeId, out: &mut Vec<lf::TypeId, A>) -> Result<bool, Why> {
+pub(super) fn return_impls<A: core::alloc::Allocator>(v: &ZirBodyView<'_>, ret: lf::TypeId, out: &mut Vec<lf::TypeId, A>) -> Result<bool, Why> {
     let mut todo: SmallPath<lf::TypeId, 16> = SmallPath::new(lf::TypeId(0));
     let mut kids: SmallPath<lf::TypeId, 16> = SmallPath::new(lf::TypeId(0));
     let mut macros = false;
@@ -3040,7 +3040,7 @@ pub(super) fn return_impls<A: core::alloc::Allocator>(v: &View<'_>, ret: lf::Typ
 
 /// The types written in a bound's trait path's arguments: type arguments, associated type
 /// bindings (`Item = T`) and a parenthesized `Fn(A) -> B`'s inputs and output, in order.
-fn bound_arg_types_into(v: &View<'_>, ty: lf::TypeId, out: &mut impl FnMut(lf::TypeId)) -> Result<(), Why> {
+fn bound_arg_types_into(v: &ZirBodyView<'_>, ty: lf::TypeId, out: &mut impl FnMut(lf::TypeId)) -> Result<(), Why> {
     let lf::TypeRef::Path(p) = v.ty(ty)? else { return Ok(()) };
     for &n in v.segments(v.path(p)?)? {
         let s = lf::Segment::decode(n)?;
@@ -3063,11 +3063,11 @@ fn bound_arg_types_into(v: &View<'_>, ty: lf::TypeId, out: &mut impl FnMut(lf::T
 }
 
 /// The written types a type is made of, in order (the work list's children).
-pub(super) fn children(v: &View<'_>, t: lf::TypeId, out: &mut Vec<lf::TypeId, Alloc<'_>>) -> Result<(), Why> {
+pub(super) fn children(v: &ZirBodyView<'_>, t: lf::TypeId, out: &mut Vec<lf::TypeId, Alloc<'_>>) -> Result<(), Why> {
     children_into(v, t, &mut |id| out.push(id))
 }
 
-pub(super) fn children_into(v: &View<'_>, t: lf::TypeId, out: &mut impl FnMut(lf::TypeId)) -> Result<(), Why> {
+pub(super) fn children_into(v: &ZirBodyView<'_>, t: lf::TypeId, out: &mut impl FnMut(lf::TypeId)) -> Result<(), Why> {
     let r = place(v, v.type_range(t))?;
     match v.ty(t)? {
         lf::TypeRef::Ref { inner, .. }
@@ -4041,7 +4041,7 @@ impl<'s> RegionSink<'s> {
 
     /// `for<'a, ..> fn(..)` or a Rust 2015/2018 `for<'a, ..> Trait<'a>`: its names are the
     /// fn pointer's or trait object's variables, before the elided ones.
-    fn for_binder(&mut self, tys: tc::PTys<'_>, v: &View<'_>, binder: lf::List, made: PTy, r: Range) -> Result<Laid, Why> {
+    fn for_binder(&mut self, tys: tc::PTys<'_>, v: &ZirBodyView<'_>, binder: lf::List, made: PTy, r: Range) -> Result<Laid, Why> {
         if !matches!(tys.node(made), Ok(PNode::FnPtr(..) | PNode::Dynamic(..))) {
             return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::ForBinder, r)));
         }
@@ -4105,7 +4105,7 @@ enum SegRole {
 }
 
 /// The slot a written lifetime gives (`'_` and none written are elided, a new one each).
-fn lifetime_kind(v: &View<'_>, n: Option<lf::NameIdx>, r: Range, s: &mut RegionSink<'_>) -> Result<SlotKind, Why> {
+fn lifetime_kind(v: &ZirBodyView<'_>, n: Option<lf::NameIdx>, r: Range, s: &mut RegionSink<'_>) -> Result<SlotKind, Why> {
     let Some(n) = n else { return Ok(s.new_elided(r)) };
     let text = v.name_text(n)?;
     let at = place(v, v.name_range(n))?;
@@ -4120,7 +4120,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// The region step of the type `t` the walk just made (`made`, of the children `kids`,
     /// with `args` its path's arguments): its fragment replaces its children's on `s`.
     #[expect(clippy::too_many_arguments, reason = "one made type: its written form, its children, its path's arguments and the sink")]
-    fn regions_made(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, t: lf::TypeId, made: PTy, kids: &[PTy], args: &[PTy], s: &mut RegionSink<'_>) -> Result<(), Why> {
+    fn regions_made(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, t: lf::TypeId, made: PTy, kids: &[PTy], args: &[PTy], s: &mut RegionSink<'_>) -> Result<(), Why> {
         let n = kids.len();
         let r = place(v, v.type_range(t))?;
         let laid = if s.refused.is_some() {
@@ -4176,7 +4176,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// A structural record type's region slots in canonical alphabetical field-name order,
     /// expanding any `..Base` spread entries and applying left-to-right field overrides.
     #[expect(clippy::too_many_arguments, reason = "one made record: its fields, lowered kids and region sink")]
-    fn record_regions(&self, tys: &mut PortableTys<'_>, v: &View<'_>, fields: lf::List, kids: &[PTy], n: usize, s: &mut RegionSink<'_>, r: Range) -> Result<Laid, Why> {
+    fn record_regions(&self, tys: &mut PortableTys<'_>, v: &ZirBodyView<'_>, fields: lf::List, kids: &[PTy], n: usize, s: &mut RegionSink<'_>, r: Range) -> Result<Laid, Why> {
         let kid_slots: u32 = (0..n).filter_map(|k| s.kid(n, k).map(|f| f.len)).sum();
         let kid_binders: u32 = (0..n).filter_map(|k| s.kid(n, k).map(|f| f.binders)).sum();
         if kid_slots == 0 && kid_binders == 0 {
@@ -4265,7 +4265,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// a type parameter's and a primitive's: none. A projection's are laid only when it has
     /// none (its own come from its trait's lifetime arguments: not laid yet).
     #[expect(clippy::too_many_arguments, reason = "one made path: its written form, its arguments and the sink")]
-    fn path_regions(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, p: PathIdx, made: PTy, args: &[PTy], n: usize, s: &mut RegionSink<'_>, r: Range) -> Result<Laid, Why> {
+    fn path_regions(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, p: PathIdx, made: PTy, args: &[PTy], n: usize, s: &mut RegionSink<'_>, r: Range) -> Result<Laid, Why> {
         // The segments as `path_args` reads them (the last one's `Fn(A) -> B` sugar too).
         let (abs, texts, segs, _) = path_texts_of(v, p, true)?;
         let alloc = s.alloc;
@@ -4502,7 +4502,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// frame gives each temporary of these walks a slot.
     #[inline(never)]
     #[expect(clippy::too_many_arguments, reason = "one resolved path: its written form, its gathered arguments and the sink")]
-    fn path_regions_found<'s>(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, p: PathIdx, (made, args): (PTy, &[PTy]), s: &mut RegionSink<'s>, r: Range, found: &crate::resolve::Target, (lifetimes, pool, index): (&[SlotKind], &[Slot], &[(u32, u32, u32)]), whole: Sub) -> Result<Laid, Why> {
+    fn path_regions_found<'s>(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, p: PathIdx, (made, args): (PTy, &[PTy]), s: &mut RegionSink<'s>, r: Range, found: &crate::resolve::Target, (lifetimes, pool, index): (&[SlotKind], &[Slot], &[(u32, u32, u32)]), whole: Sub) -> Result<Laid, Why> {
         let alloc = s.alloc;
         match found.kind {
             Kind::Struct | Kind::Enum | Kind::Union => {
@@ -4872,7 +4872,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             let mut ps: Vec<(Name, u32), Alloc<'s>> = Vec::new_in(alloc);
             let mut param_i = param_base;
             let mut default_ty: Option<lf::TypeId> = None;
-            for &row in dv.rows(dv.list(blaze_lower::head::GENERICS))? {
+            for &row in dv.rows(dv.list(blaze_zir::body::head::GENERICS))? {
                 match lf::GenericParam::decode(row)? {
                     lf::GenericParam::Lifetime { name, .. } => {
                         lt_names.push(Name(dv.name(name)?));
@@ -4907,7 +4907,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             let def_owner_text = if let Some(hdr) = item_text.impl_header {
                 hdr
             } else if matches!(self.resolver.names.detail_of(item_key), Some(blaze_surface::ItemDetail::Trait)) {
-                blaze_file_items::nested::trait_head(item_text.text)
+                blaze_zir::nested::trait_head(item_text.text)
             } else {
                 item_text.text
             };
@@ -5037,7 +5037,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         &self,
         tys: &mut PortableTys<'_>,
         env: &Env<'_>,
-        v: &View<'_>,
+        v: &ZirBodyView<'_>,
         made: PTy,
         through: Through<'_>,
         (own_written, pool, index): (&[SlotKind], &[Slot], &[(u32, u32, u32)]),
@@ -5127,7 +5127,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 }
                 if trait_count != 0 {
                     let mut found = 0u32;
-                    for &n in v.rows(v.list(blaze_lower::head::GENERICS))? {
+                    for &n in v.rows(v.list(blaze_zir::body::head::GENERICS))? {
                         if let lf::GenericParam::Type { name: pn, bounds, .. } = lf::GenericParam::decode(n)?
                             && v.name_text(pn)? == t
                             && let Err(why) = self.bound_lifetimes(env, v, bounds, trait_, &mut found, &mut slots, r)?
@@ -5135,7 +5135,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                             return Ok(Err(why));
                         }
                     }
-                    for &n in v.rows(v.list(blaze_lower::head::WHERE))? {
+                    for &n in v.rows(v.list(blaze_zir::body::head::WHERE))? {
                         let lf::WherePred::Type { binder, ty, bounds } = lf::WherePred::decode(n)? else { continue };
                         let lf::TypeRef::Path(p) = v.ty(ty)? else { continue };
                         let (pabs, ptexts, _, _) = path_texts(v, p)?;
@@ -5302,7 +5302,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// refused (which of two bounds a projection reads is not decided here). For
     /// [`Builder::projection_slots`].
     #[expect(clippy::too_many_arguments, reason = "one parameter's bounds, the trait sought and what is found")]
-    fn bound_lifetimes(&self, env: &Env<'_>, v: &View<'_>, bounds: lf::List, trait_: ItemKey, found: &mut u32, out: &mut Vec<Slot, Alloc<'_>>, r: Range) -> Result<Result<(), RegionRefusal>, Why> {
+    fn bound_lifetimes(&self, env: &Env<'_>, v: &ZirBodyView<'_>, bounds: lf::List, trait_: ItemKey, found: &mut u32, out: &mut Vec<Slot, Alloc<'_>>, r: Range) -> Result<Result<(), RegionRefusal>, Why> {
         for &row in v.rows(bounds)? {
             let lf::Bound::Trait { ty, binder, mods } = lf::Bound::decode(row)? else { continue };
             if mods.maybe || mods.negative {
@@ -5355,7 +5355,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// are its own variables (binder 0); an elided lifetime of the sugar's output takes the one
     /// its inputs use, or is E0106.
     #[expect(clippy::too_many_arguments, reason = "one made trait object: its bounds, its children and the sink")]
-    fn dyn_regions(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, bounds: lf::List, made: PTy, kids: &[PTy], s: &mut RegionSink<'_>, r: Range) -> Result<Laid, Why> {
+    fn dyn_regions(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, bounds: lf::List, made: PTy, kids: &[PTy], s: &mut RegionSink<'_>, r: Range) -> Result<Laid, Why> {
         let n = kids.len();
         let alloc = s.alloc;
         let mut at = 0usize;
@@ -5985,7 +5985,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             }
             let lowered = super::heads::with_lowered(self.resolver.names, k, item_text.text, |tv| -> Result<(), Why> {
                 let mut lt_names = Covariant::new(CapVec::<Name>::new(), alloc);
-                for &row in tv.rows(tv.list(blaze_lower::head::GENERICS))? {
+                for &row in tv.rows(tv.list(blaze_zir::body::head::GENERICS))? {
                     if let lf::GenericParam::Lifetime { name, .. } = lf::GenericParam::decode(row)? {
                         with alloc = alloc { lt_names.push(Name(tv.name(name)?)); }
                     }
@@ -5994,8 +5994,8 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     return Ok(());
                 }
                 let mut bound_lists = Covariant::new(CapVec::<List>::new(), alloc);
-                with alloc = alloc { bound_lists.push(tv.list(blaze_lower::head::BOUNDS)); }
-                for &row in tv.rows(tv.list(blaze_lower::head::WHERE))? {
+                with alloc = alloc { bound_lists.push(tv.list(blaze_zir::body::head::BOUNDS)); }
+                for &row in tv.rows(tv.list(blaze_zir::body::head::WHERE))? {
                     if let lf::WherePred::Type { ty, bounds, .. } = lf::WherePred::decode(row)?
                         && super::dyn_ty::is_self(tv, ty)?
                     {
@@ -6150,7 +6150,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             let mut ps = Covariant::new(CapVec::<(Name, u32)>::new(), alloc);
             let mut param_defaults = Covariant::new(CapVec::<Option<AliasDefault>>::new(), alloc);
             let mut param_i = 1u32;
-            for &row in av.rows(av.list(blaze_lower::head::GENERICS))? {
+            for &row in av.rows(av.list(blaze_zir::body::head::GENERICS))? {
                 match lf::GenericParam::decode(row)? {
                     lf::GenericParam::Lifetime { name, .. } => with alloc = alloc {
                         lt_names.push(Name(av.name(name)?));
@@ -6348,7 +6348,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     }
                 }
             }
-            let bounds = av.list(blaze_lower::head::BOUNDS);
+            let bounds = av.list(blaze_zir::body::head::BOUNDS);
             // Partition nested `Kind::TraitAlias` bounds: pure auto-trait aliases (which expand
             // only to auto traits with zero projections and zero slots, e.g. `trait Marker = Send;`)
             // can coexist with a principal trait or principal-bearing nested alias
@@ -7104,7 +7104,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     fn bare_dyn_regions<'s>(
         &self,
         tys: &mut PortableTys<'_>,
-        v: &View<'_>,
+        v: &ZirBodyView<'_>,
         p: PathIdx,
         (made, args): (PTy, &[PTy]),
         found_key: LibKey,
@@ -7550,7 +7550,7 @@ enum TraitDefaultBound {
 /// Whether any segment in `segs` carries an associated item constraint (`Item = T` or
 /// `Item: Bound`). Allowed only on trait / trait-alias object paths, never on nominal types,
 /// type aliases, `Self`, or type parameters (E0229).
-fn has_assoc_arg(v: &View<'_>, segs: &[lf::Segment]) -> Result<bool, Why> {
+fn has_assoc_arg(v: &ZirBodyView<'_>, segs: &[lf::Segment]) -> Result<bool, Why> {
     for &s in segs {
         if !s.has_args {
             continue;

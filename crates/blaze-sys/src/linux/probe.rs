@@ -460,6 +460,8 @@ pub struct RingFacts {
     mem_region: Presence,
 }
 
+/// `IORING_OP_WRITE_FIXED`.
+const OP_WRITE_FIXED: u8 = 5;
 /// `IORING_OP_POLL_ADD`.
 const OP_POLL_ADD: u8 = 6;
 /// `IORING_OP_TIMEOUT`.
@@ -553,6 +555,13 @@ impl RingFacts {
     #[blaze::nopanic]
     pub fn op(&self, op: u8) -> bool {
         self.ops.get(usize::from(op >> 3)).is_some_and(|byte| byte & 1u8.rotate_left(u32::from(op & 7)) != 0)
+    }
+
+    /// A write from a registered buffer (`IORING_OP_WRITE_FIXED`, 5.1).
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn write_fixed(&self) -> bool {
+        self.op(OP_WRITE_FIXED)
     }
 
     /// A poll of one descriptor as a request (`IORING_OP_POLL_ADD`, 5.1).
@@ -1196,7 +1205,7 @@ fn answered(fact: Fact, result: usize, present: &[Errno]) -> Result<Presence, Pr
 /// closed.
 #[blaze::noalloc]
 #[blaze::nopanic]
-fn probe_ring() -> Result<RingFacts, ProbeError> {
+pub fn probe_ring() -> Result<RingFacts, ProbeError> {
     let mut params = UringParams::default();
     let ring = match io_uring_setup(1, &mut params) {
         Ok(ring) => ring,

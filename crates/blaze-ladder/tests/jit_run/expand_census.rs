@@ -1,6 +1,6 @@
 //! The expansion lane's census: every fn body of the toolchain's `core`, `alloc` and `bstd`
 //! (free fns and members of impls and traits), lowered as front2's `body::lower_at` lowers it
-//! (blaze-lower's `lower_body_expanding` with `ByName` over `Scoped` names and a host that
+//! (blaze-zir's `lower_body_expanding` with `ByName` over `Scoped` names and a host that
 //! refuses every read, front2's `NoHost`), and each macro call that does not expand tallied by
 //! its path as written and its typed cause (`by_name::NotExpanded`), largest first. Lowering
 //! only: no check. A measurement, not a test of a property: it asserts nothing but that the
@@ -18,8 +18,8 @@ use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::heads::CrateCfg;
 use blaze_ladder::refusal::SourceFile;
-use blaze_lower::by_name::{ByName, NotExpanded};
-use blaze_lower::scoped::{Prepares, Scoped};
+use blaze_zir::body::by_name::{ByName, NotExpanded};
+use blaze_scope::body_macros::{Prepares, Scoped};
 use blaze_own::Alloc;
 use blaze_scope::resolve::Names;
 use blaze_surface::ItemDetail;
@@ -152,7 +152,7 @@ fn expand_census() {
             cb += 1;
             let scoped = Scoped { names: &names, module: *module, prepared: Some(&prepared) };
             let mut expand = ByName::with_names(&scoped, NoHost, Alloc::global());
-            if blaze_lower::lower_body_expanding(text, ed, &mut CrateCfg { atoms, cfg_version: false }, &mut blaze_lower::NoModule, &mut expand, Alloc::global()).is_err() {
+            if blaze_zir::body::lower_body_expanding(text, ed, &mut CrateCfg { atoms, cfg_version: false }, &mut blaze_zir::body::NoModule, &mut expand, Alloc::global()).is_err() {
                 continue;
             }
             let mut seen: Vec<String> = Vec::new();

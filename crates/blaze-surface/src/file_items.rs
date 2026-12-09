@@ -1,5 +1,5 @@
 //! [`FileItems`]: one file's entries, in the file's order, keyed by the file's bytes, its
-//! edition and the outline's version: everything blaze-file-items' outline holds, read in place.
+//! edition and the outline's version: the ZIR outline's file items, read in place.
 //! No tree is kept: a later question re-reads an entry's bytes by its ranges.
 //!
 //! The value types are defined here once, for the outline that makes them and the record that
@@ -30,7 +30,7 @@ use core::ops::Deref;
 
 use blaze_format::{FormatError, Slice, Writer, WriterOpts};
 use blaze_id::{ContentId, Portable};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, cap::Vec};
 
 use crate::scratch::ScratchVec;
 
@@ -88,7 +88,7 @@ pub enum ItemDetail {
     Error,
     /// An item-level node of a kind the outline does not take apart (`builtin # global_asm(..)`
     /// is the one the grammar has): listed with its syntax kind's number in the parser of the
-    /// outline's version (blaze-file-items turns it back into the parser's `SyntaxKind`), never
+    /// outline's version (blaze-zir turns it back into the parser's `SyntaxKind`), never
     /// dropped.
     Unhandled { syntax: u16 },
 }
@@ -384,12 +384,12 @@ pub struct Item {
     /// Its attributes and doc comments, outer then inner (a module's `#![..]`), in the file's
     /// list of them.
     pub attrs: AttrSpan,
-    /// How many earlier siblings have the same kind and the same name (blaze-file-items'
+    /// How many earlier siblings have the same kind and the same name (the ZIR outline's
     /// docs, "Identity").
     pub disambiguator: u32,
-    /// Its bytes' [`ContentId`] in blaze-file-items' `ITEM_DOMAIN`.
+    /// Its item digest in ZIR's `ITEM_DOMAIN`.
     pub hash: ContentId,
-    /// Its bytes before its body, in blaze-file-items' `ITEM_DOMAIN`.
+    /// The digest of its signature in ZIR's `SIGNATURE_DOMAIN`.
     pub signature_hash: ContentId,
     /// What its own tokens hold that capabilities by type refuse.
     pub flags: ItemFlags,
@@ -906,6 +906,58 @@ pub struct FileItemsView<'a> {
     messages: &'a str,
     own_flags: ItemFlags,
     flags: ItemFlags,
+}
+
+/// An immutable FileItems buffer aligned and checked when it enters memory.
+pub struct OwnedFileItems(Vec<u128>);
+
+impl OwnedFileItems {
+    pub fn copy_from(bytes: &[u8]) -> Result<Self, FormatError> using alloc: Alloc<'_> {
+        if bytes.len() % blaze_format::ALIGN != 0 {
+            return Err(FormatError::Header("a FileItems buffer length that is not aligned"));
+        }
+        let mut blocks = Vec::new();
+        blocks.extend_from_iter(bytes.chunks_exact(16).map(|block| {
+            u128::from_ne_bytes(block.try_into().expect("a 16-byte record block"))
+        }));
+        let owned = Self(blocks);
+        if let Err(error) = FileItemsView::read(owned.as_bytes()) {
+            owned.drop_with(alloc);
+            return Err(error);
+        }
+        Ok(owned)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        blaze_format::bytes_of_slice(&self.0)
+    }
+
+    pub fn view(&self) -> FileItemsView<'_> {
+        let bytes = self.as_bytes();
+        // SAFETY: copy_from checked this exact allocation with FileItemsView::read.
+        // No API changes its address or contents while it is owned.
+        let root = unsafe { blaze_format::reopen::<FileItemsRoot>(bytes) };
+        let names = blaze_format::field!(root, FileItemsRoot, names).items().as_slice();
+        let messages = blaze_format::field!(root, FileItemsRoot, messages).items().as_slice();
+        FileItemsView {
+            file: root.file,
+            items: blaze_format::field!(root, FileItemsRoot, items).items().as_slice(),
+            attrs: blaze_format::field!(root, FileItemsRoot, attrs).items().as_slice(),
+            errors: blaze_format::field!(root, FileItemsRoot, errors).items().as_slice(),
+            file_attrs: root.file_attrs,
+            // SAFETY: FileItemsView::read checked both of these unchanged columns as UTF-8.
+            names: unsafe { core::str::from_utf8_unchecked(names) },
+            messages: unsafe { core::str::from_utf8_unchecked(messages) },
+            own_flags: root.own_flags,
+            flags: root.flags,
+        }
+    }
+}
+
+impl DropWith<Alloc<'_>> for OwnedFileItems {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.0.drop_with(alloc);
+    }
 }
 
 impl<'a> FileItemsView<'a> {

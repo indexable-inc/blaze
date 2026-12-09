@@ -185,7 +185,7 @@ impl<T, Q> Answer<T, Q> {
     /// is terminal and outranks a need met beside it (the driver would make the need for
     /// nothing and meet the error on entering again). With [`Needed::before`], the one place a
     /// need is set aside. For a caller that reads several fallible facts and meets an error
-    /// after an answer (blaze-flow-lower one_call.rs `and_head`), where `?` dropped the answer
+    /// after an answer (blaze-borrow's `lower::one_call::and_head`), where `?` dropped the answer
     /// it held, need and all.
     #[blaze::consumes]
     #[inline]

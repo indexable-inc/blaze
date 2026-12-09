@@ -18,7 +18,8 @@
 //! | `--nocapture`, `--no-capture` | one test at a time, showing its output |
 //! | `--show-output` | show output from passing and cached tests |
 //! | `--benches` | blaze's: each `#[bench]` runs once as a test |
-//! | `--run-all` | blaze's: every test let through runs; no kept result is used |
+//! | `--all`, `--run-all`, `--no-cache` | every test let through runs; no kept result is used |
+//! | `--affected` | reuse valid passes for unaffected tests (the default) |
 //! | `--deadline D` | blaze's: each test's bound from its start: `30`, `30s` or `500ms` (default 60 s) |
 //!
 //! Every other word that starts with `-` is refused BY NAME, with its text: libtest's
@@ -98,7 +99,47 @@ impl<'w> TestTargetFilter<'w> {
 }
 
 /// The words the design takes, for the refusal's text.
-const TAKEN: &str = "FILTER, --exact, --skip, --ignored, --include-ignored, --list, --format json|pretty, --test-threads, --nocapture, --show-output, --benches, --run-all, --no-cache, --deadline, --fail-fast, --no-fail-fast";
+const TAKEN: &str = "FILTER, --exact, --skip, --ignored, --include-ignored, --list, --format json|pretty, --test-threads, --nocapture, --show-output, --benches, --affected, --all, --run-all, --no-cache, --deadline, --fail-fast, --no-fail-fast";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TestSelectionMode {
+    SmartAffected,
+    ForceAll,
+}
+
+fn selection_mode<'w>(affected: bool, all: bool) -> Result<Option<TestSelectionMode>, TestArgsError<'w>> {
+    match (affected, all) {
+        (true, true) => Err(TestArgsError::SelectionBoth),
+        (true, false) => Ok(Some(TestSelectionMode::SmartAffected)),
+        (false, true) => Ok(Some(TestSelectionMode::ForceAll)),
+        (false, false) => Ok(None),
+    }
+}
+
+pub(crate) fn parse_pre_dash_selection(
+    args: &bstd::args::Args,
+    frame: &bstd::mem::Frame,
+) -> Result<Option<TestSelectionMode>, crate::CliError> {
+    if !args.each().take_while(|word| *word != "--").any(|word| matches!(word, "--affected" | "--all")) {
+        return Ok(None);
+    }
+    let mut argv = blaze_own::Vec::with_capacity_in(args.len(), frame);
+    argv.extend(args.each());
+    let erased = blaze_own::Erased::new(frame);
+    let parsed = bstd::cli::parse_in(
+        &blaze_cli_spec::blaze_app::BLAZE_APP,
+        argv.as_slice().get(1..).unwrap_or(&[]),
+        erased.handle(),
+    )
+    .map_err(crate::parse_error_to_cli)?;
+    match parsed {
+        bstd::cli::ParseOutcome::Matched(words) => selection_mode(words.flag("affected"), words.flag("all"))
+            .map_err(|_| crate::CliError::Usage(SELECTION_CONFLICT)),
+        bstd::cli::ParseOutcome::Help { .. } | bstd::cli::ParseOutcome::Version { .. } => Ok(None),
+    }
+}
+
+const SELECTION_CONFLICT: &str = "`blaze test` cannot combine `--affected` with `--all` (also `--run-all` or `--no-cache`)";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -114,7 +155,7 @@ pub(crate) struct TestArgs<'w, 'a> {
     pub skip: Scratch<'a, &'w str>,
     pub ignored: Ignored,
     pub benches: bool,
-    pub run_all: bool,
+    pub selection_mode: Option<TestSelectionMode>,
     pub list: bool,
     pub format: Format,
     /// `--test-threads`: at most this many at once.
@@ -133,11 +174,28 @@ pub(crate) struct TestArgs<'w, 'a> {
     pub fail_fast_explicit: Option<FailFast>,
     /// Process isolation mode (default: [`ProcessMode::PerTest`]; `BLAZE_TEST_PROCESSES=one` opts out).
     pub process_mode: ProcessMode,
+    /// An explicit nonempty process-mode environment value.
+    pub explicit_process_mode: bool,
     /// Every word, as given: a `harness = false` target's own arguments, in its key.
     pub passed: &'w [&'w str],
 }
 
 impl TestArgs<'_, '_> {
+    pub(crate) fn run_all(&self) -> bool {
+        self.selection_mode == Some(TestSelectionMode::ForceAll)
+    }
+
+    pub(crate) fn apply_selection(&mut self, before_dash: Option<TestSelectionMode>) -> Result<(), crate::CliError> {
+        match (before_dash, self.selection_mode) {
+            (Some(before), Some(after)) if before != after => Err(crate::CliError::Usage(SELECTION_CONFLICT)),
+            (Some(before), _) => {
+                self.selection_mode = Some(before);
+                Ok(())
+            }
+            (None, _) => Ok(()),
+        }
+    }
+
     pub(crate) fn output_mode(&self) -> OutputMode {
         match (self.nocapture, self.show_output) {
             (true, _) => OutputMode::NoCapture,
@@ -149,7 +207,7 @@ impl TestArgs<'_, '_> {
     /// The width asked for: `--nocapture` or `BLAZE_TEST_PROCESSES=one` asks for one at a time,
     /// `--test-threads N` for `N`, else nothing (`parse` / `apply_env` refuse conflicting settings).
     pub(crate) fn asked_width(&self) -> Option<u32> {
-        if self.nocapture || self.process_mode == ProcessMode::One {
+        if self.nocapture || (self.explicit_process_mode && self.process_mode == ProcessMode::One) {
             Some(1)
         } else {
             self.threads
@@ -162,7 +220,7 @@ impl TestArgs<'_, '_> {
         Ok(Config {
             width: zygote::width(cores, self.asked_width())?,
             deadline: self.deadline,
-            run_all: self.run_all,
+            run_all: self.run_all(),
             ignored: self.ignored,
             benches: self.benches,
             filter: self.filter,
@@ -193,6 +251,8 @@ pub(crate) enum TestArgsError<'w> {
     IgnoredBoth,
     /// `--fail-fast` and `--no-fail-fast` together.
     FailFastBoth,
+    /// Smart selection and forced execution were both requested.
+    SelectionBoth,
     /// `--nocapture` runs one at a time, and `--test-threads` asked for more.
     NocaptureThreads { threads: u32 },
     /// `BLAZE_TEST_PROCESSES=one` caps execution to one process slot, and `--test-threads` asked for more.
@@ -213,6 +273,7 @@ impl core::fmt::Display for TestArgsError<'_> {
             TestArgsError::ExactWithoutFilter => f.write_str("`blaze test`'s `--exact` needs a filter to match exactly"),
             TestArgsError::IgnoredBoth => f.write_str("`blaze test` takes `--ignored` (only the ignored tests) or `--include-ignored` (them too), not both"),
             TestArgsError::FailFastBoth => f.write_str("`blaze test` takes `--fail-fast` or `--no-fail-fast`, not both"),
+            TestArgsError::SelectionBoth => f.write_str(SELECTION_CONFLICT),
             TestArgsError::NocaptureThreads { threads } => {
                 write!(f, "`blaze test`'s `--nocapture` runs one test at a time, and `--test-threads {threads}` asks for more")
             }
@@ -275,6 +336,7 @@ pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<Te
     let (mut only_ignored, mut include_ignored) = (false, false);
     let (mut fail_fast, mut no_fail_fast) = (false, false);
     let (mut benches, mut run_all, mut list, mut nocapture) = (false, false, false, false);
+    let mut affected = false;
     let mut show_output = false;
     let mut format: Option<Format> = None;
     let mut threads: Option<u32> = None;
@@ -292,7 +354,8 @@ pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<Te
             "--nocapture" | "--no-capture" => nocapture = true,
             "--show-output" => show_output = true,
             "--benches" => benches = true,
-            "--run-all" | "--no-cache" => run_all = true,
+            "--affected" => affected = true,
+            "--all" | "--run-all" | "--no-cache" => run_all = true,
             _ if !word.starts_with('-') => match filter {
                 Some(first) => return Err(TestArgsError::TwoFilters { first, second: word }),
                 None => filter = Some(word),
@@ -354,7 +417,7 @@ pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<Te
         skip,
         ignored,
         benches,
-        run_all,
+        selection_mode: selection_mode(affected, run_all)?,
         list,
         format: format.unwrap_or(Format::Text),
         threads,
@@ -365,6 +428,7 @@ pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<Te
         fail_fast: fail_fast_explicit.unwrap_or(FailFast::Off),
         fail_fast_explicit,
         process_mode: ProcessMode::PerTest,
+        explicit_process_mode: false,
         passed: words,
     })
 }
@@ -393,8 +457,9 @@ pub(crate) fn apply_env<'w>(
         {
             return Err(TestArgsError::ProcessesOneThreads { threads: n });
         }
-        args.process_mode = ProcessMode::One;
     }
+    args.process_mode = mode;
+    args.explicit_process_mode = processes_env.is_some_and(|raw| !raw.is_empty());
     if let Some(raw) = timeout_env
         && !raw.is_empty()
     {
@@ -422,7 +487,30 @@ mod tests {
     use blaze_run::report::Format;
     use blaze_run::zygote::ProcessMode;
 
-    use super::{DEFAULT_DEADLINE, OutputMode, TestArgsError, apply_env, parse};
+    use super::{DEFAULT_DEADLINE, OutputMode, TestArgsError, TestSelectionMode, apply_env, parse};
+
+    #[test]
+    fn selection_modes_merge_across_passthrough_boundary() {
+        let frame = bstd::mem::Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("test frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+
+        let mut args = parse(&[], alloc).expect("empty");
+        args.apply_selection(Some(TestSelectionMode::ForceAll)).expect("pre-dash --all");
+        assert!(args.config(1).expect("test config").run_all);
+
+        let mut args = parse(&["--affected"], alloc).expect("post-dash --affected");
+        match bstd::test::expect_err(args.apply_selection(Some(TestSelectionMode::ForceAll))) {
+            crate::CliError::Usage(super::SELECTION_CONFLICT) => {}
+            other => panic!("expected selection conflict, got {other:?}"),
+        }
+
+        let mut args = parse(&["--all"], alloc).expect("post-dash --all");
+        match bstd::test::expect_err(args.apply_selection(Some(TestSelectionMode::SmartAffected))) {
+            crate::CliError::Usage(super::SELECTION_CONFLICT) => {}
+            other => panic!("expected selection conflict, got {other:?}"),
+        }
+    }
 
     /// What one argument list must give: the settings that matter, or the refusal.
     struct Row {
@@ -492,6 +580,9 @@ mod tests {
             Row { words: &["--no-capture", "--test-threads", "1"], want: Ok(Want { width: 1, output: OutputMode::NoCapture, ..PLAIN }) },
             Row { words: &["--benches"], want: Ok(Want { benches: true, ..PLAIN }) },
             Row { words: &["--run-all"], want: Ok(Want { run_all: true, ..PLAIN }) },
+            Row { words: &["--all"], want: Ok(Want { run_all: true, ..PLAIN }) },
+            Row { words: &["--affected"], want: Ok(PLAIN) },
+            Row { words: &["--affected", "--all"], want: Err(TestArgsError::SelectionBoth) },
             Row { words: &["--no-cache"], want: Ok(Want { run_all: true, ..PLAIN }) },
             Row { words: &["--deadline", "5"], want: Ok(Want { deadline: Nanos(5_000_000_000), ..PLAIN }) },
             Row { words: &["--deadline=2s"], want: Ok(Want { deadline: Nanos(2_000_000_000), ..PLAIN }) },
@@ -671,6 +762,7 @@ mod tests {
         let mut args = parse(&[], alloc).expect("empty");
         let mode = apply_env(&mut args, None, None, None).expect("default env");
         assert_eq!(mode, ProcessMode::PerTest);
+        assert!(!args.explicit_process_mode);
         let cfg = args.config(8).expect("config");
         assert_eq!(cfg.width, 8);
         assert_eq!(cfg.fail_fast, FailFast::Off);
@@ -680,6 +772,7 @@ mod tests {
         let mut args = parse(&[], alloc).expect("empty");
         let mode = apply_env(&mut args, Some("per-test"), None, None).expect("per-test");
         assert_eq!(mode, ProcessMode::PerTest);
+        assert!(args.explicit_process_mode);
         assert_eq!(args.config(8).expect("config").width, 8);
 
         // Opt-out `BLAZE_TEST_PROCESSES=one` caps execution to width 1.
@@ -690,6 +783,11 @@ mod tests {
         assert_eq!(cfg.width, 1);
         assert_eq!(cfg.deadline, Nanos(15_000_000_000));
         assert_eq!(cfg.fail_fast, FailFast::On);
+
+        let mode = apply_env(&mut args, Some(""), None, None).expect("empty process env");
+        assert_eq!(mode, ProcessMode::PerTest);
+        assert!(!args.explicit_process_mode);
+        assert_eq!(args.config(8).expect("config").width, 8);
 
         // Explicit `--deadline` overrides `BLAZE_TEST_TIMEOUT`, while invalid `BLAZE_TEST_TIMEOUT` is still refused (Rule 3).
         let mut args = parse(&["--deadline", "500ms"], alloc).expect("deadline");

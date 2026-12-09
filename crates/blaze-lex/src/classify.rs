@@ -461,21 +461,6 @@ pub fn classify(cpu: Cpu, block: &[u8; 64]) -> Masks {
     }
 }
 
-/// The lexer's runs: identifier characters, whitespace, and the digits and `_` of a number.
-pub(crate) struct Runs;
-
-pub(crate) const RUN_IDENT: usize = 0;
-pub(crate) const RUN_SPACE: usize = 1;
-pub(crate) const RUN_DIGITS: usize = 2;
-
-impl Selection<3> for Runs {
-    const SELS: [Sel; 3] = [
-        Sel::Table { a: LETTER_A_O | LETTER_P_Z | DIGIT | UNDERSCORE, b: 0 },
-        Sel::Table { a: CONTROL_SPACE | SPACE, b: 0 },
-        Sel::Table { a: DIGIT | UNDERSCORE, b: 0 },
-    ];
-}
-
 /// The skipper's structure: the bytes that can open or close a brace, a string, a character or
 /// lifetime, a comment, or a raw string's or guarded string's `#`.
 pub(crate) struct Structure;

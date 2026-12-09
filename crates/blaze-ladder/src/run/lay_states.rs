@@ -766,7 +766,7 @@ fn held_types<'a, P: FrontEnd>(
 
 /// Coroutine `c`'s state laid out from its held types' layouts (every coroutine among them
 /// already laid: the order says so) and its drop flags, with its saved locals' table by
-/// identity (blaze-flow-lower identity.rs: what the build names its slots by), sorted.
+/// identity (blaze-typeck `borrow_air::identity`: what the build names its slots by), sorted.
 #[expect(clippy::too_many_arguments, reason = "the lay's tables, borrowed apart")]
 fn lay_one<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
     program: &P,
@@ -850,7 +850,7 @@ fn lay_one<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
                     })?;
                 let needs_rest = p_bits.get(f.base.ix()).copied().unwrap_or(false);
                 if needs || needs_rest {
-                    let id = blaze_flow_lower::identity::Identity::Binding(f.base);
+                    let id = blaze_typeck::borrow_air::identity::Identity::Binding(f.base);
                     if !recipe.saved.iter().any(|s| s.identity == id) && !upvar_ids.iter().any(|&x| x == id) {
                         with alloc = alloc {
                             upvar_ids.push(id);
@@ -874,8 +874,8 @@ fn lay_one<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
     let mut needs_rest = with alloc = alloc { Covariant::new(CapVec::with_capacity(recipe.saved.len()), alloc) };
     for (s, &needs_flag) in recipe.saved.iter().zip(flags.iter()) {
         let want = match s.identity {
-            blaze_flow_lower::identity::Identity::Binding(p) => partial.as_deref().and_then(|bits| bits.get(p.ix()).copied()).unwrap_or(false),
-            blaze_flow_lower::identity::Identity::Temp(e, _) => needs_flag && temp_partial.as_deref().and_then(|bits| bits.get(e.ix()).copied()).unwrap_or(false),
+            blaze_typeck::borrow_air::identity::Identity::Binding(p) => partial.as_deref().and_then(|bits| bits.get(p.ix()).copied()).unwrap_or(false),
+            blaze_typeck::borrow_air::identity::Identity::Temp(e, _) => needs_flag && temp_partial.as_deref().and_then(|bits| bits.get(e.ix()).copied()).unwrap_or(false),
             _ => false,
         };
         with alloc = alloc { needs_rest.push(want); }

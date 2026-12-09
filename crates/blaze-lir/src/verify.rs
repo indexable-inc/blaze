@@ -27,17 +27,21 @@ use core::fmt;
 
 use crate::{
     cfg::CfgAnalysis,
-    flags::Ordering,
+    flags::{Flags, Ordering},
     func::{
         AsmOperandKind, AsmPieceRec, Block, BlockKind, Conv, Ext, MemAttrsRec, NONE, ParamKind,
         ParamRec, PositionField, RefKind, SCOPE_IN, SigId, SigRec, SlotKind, Value, View,
     },
     op::{
-        End, Field, GpuBuiltinKind, GpuDerivKind, Layout, Op, RayQueryKind, Res, SubgroupKind, TexSampleKind, Values,
+        End, Field, GpuBuiltinKind, GpuDerivKind, Layout, Op, Operands, RayQueryKind, Res, SubgroupKind, TexSampleKind, Values,
         WalkError, Word, gpu_barrier, walk,
     },
     ty::{AddrSpace, Form, Scalar, Ty},
 };
+
+mod stream;
+
+pub use stream::StreamVerifier;
 
 /// Where a rule was broken.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -164,6 +168,7 @@ impl<A: core::alloc::Allocator> VerifiedFunc<A> {
 
     /// The function, its proof given up: changing it needs a new [`VerifiedFunc::new`].
     pub fn into_func(self) -> crate::Func<A> {
+        let _ = core::any::type_name::<A>();
         self.func
     }
 }
@@ -218,7 +223,7 @@ pub fn structure(view: View<'_>) -> Result {
         check_ty(&view, ty).map_err(|rule| inst(&view, at, rule))?;
         let info = op.info();
         let data = view.data[at];
-        let mut visit = |word: Word| index(&view, word);
+        let mut visit = |word: Word| index(&view, word, n, view.blocks());
         match info.layout {
             Layout::None => {
                 if data != 0 {
@@ -226,26 +231,7 @@ pub fn structure(view: View<'_>) -> Result {
                 }
             }
             Layout::Data(field) => {
-                let word = match field {
-                    Field::Value => Word::Value(data),
-                    Field::Block => Word::Block(data),
-                    Field::Imm
-                    | Field::Offset
-                    | Field::IntCond
-                    | Field::FloatCond
-                    | Field::Rmw
-                    | Field::Ref
-                    | Field::Sig
-                    | Field::Slot
-                    | Field::Intrinsic
-                    | Field::Asm
-                    | Field::Target
-                    | Field::Values
-                    | Field::Blocks
-                    | Field::Mask
-                    | Field::Const
-                    | Field::Cases => Word::Of(field, data),
-                };
+                let word = inline_word(field, data);
                 visit(word).map_err(|rule| inst(&view, at, rule))?;
             }
             Layout::Extra(fields) => {
@@ -281,6 +267,14 @@ pub fn structure(view: View<'_>) -> Result {
     Ok(())
 }
 
+fn inline_word(field: Field, data: u32) -> Word {
+    match field {
+        Field::Value => Word::Value(data),
+        Field::Block => Word::Block(data),
+        _ => Word::Of(field, data),
+    }
+}
+
 /// Whether `ty` is a type of the encoding whose compound row exists.
 fn check_ty(view: &View<'_>, ty: Ty) -> core::result::Result<(), &'static str> {
     if !ty.is_valid() {
@@ -293,10 +287,10 @@ fn check_ty(view: &View<'_>, ty: Ty) -> core::result::Result<(), &'static str> {
 }
 
 /// Whether one word of an operand names something that exists.
-fn index(view: &View<'_>, word: Word) -> core::result::Result<(), &'static str> {
+fn index(view: &View<'_>, word: Word, values: usize, blocks: usize) -> core::result::Result<(), &'static str> {
     let ok = match word {
-        Word::Value(value) => (value as usize) < view.ops.len(),
-        Word::Block(block) => (block as usize) < view.block_starts.len(),
+        Word::Value(value) => (value as usize) < values,
+        Word::Block(block) => (block as usize) < blocks,
         Word::Of(field, word) => match field {
             Field::IntCond => crate::flags::IntCond::from_word(word).is_some(),
             Field::FloatCond => crate::flags::FloatCond::from_word(word).is_some(),
@@ -644,9 +638,11 @@ enum EdgeKind<'a> {
 }
 
 /// Calls `f` with every edge from the terminator `at`.
-fn edges<'a>(view: &View<'a>, at: usize, mut f: impl FnMut(Edge<'a>)) {
-    let mut operands = view.operands(at);
-    let op = view.op(at);
+fn edges<'a>(view: &View<'a>, at: usize, f: impl FnMut(Edge<'a>)) {
+    operand_edges(view.op(at), view.operands(at), f);
+}
+
+fn operand_edges<'a>(op: Op, mut operands: Operands<'a>, mut f: impl FnMut(Edge<'a>)) {
     if op == Op::Jump {
         let target = operands.target();
         f(Edge { to: target.block, kind: EdgeKind::Plain(target.args) });
@@ -725,7 +721,6 @@ fn block_of<'a, A: Allocator>(view: &View<'_>, alloc: &'a A) -> Vec<u32, &'a A> 
 
 /// Checks what `view`, whose [`structure`] holds, means.
 fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
-    let ptr_int = Ty::int(view.head.ptr_bits).unwrap_or(Ty::I64);
     let own = view.sig(SigId(view.head.sig));
     // Blocks: parameters at the head, one terminator at the end; landing blocks' one
     // parameter.
@@ -819,16 +814,9 @@ fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
         let op = view.op(at);
         let info = op.info();
         let flags = view.flags(at);
-        if let Some(rule) = info.flags.check(flags) {
-            return Err(inst(view, at, rule));
-        }
         let ty = Ty(view.tys[at]);
-        match info.result {
-            Res::None if !ty.is_none() => return Err(inst(view, at, "a result type on an operation that makes none")),
-            Res::Some if ty.is_none() => return Err(inst(view, at, "no result type on an operation that makes one")),
-            Res::None | Res::Some | Res::Any => {}
-        }
-        types(view, at, op, ty, ptr_int, &own, alloc).map_err(|rule| inst(view, at, rule))?;
+        check_op_result(op, flags, ty).map_err(|rule| inst(view, at, rule))?;
+        types(view, view.operands(at), op, flags, ty, &own, alloc).map_err(|rule| inst(view, at, rule))?;
         // Every value used is defined where it dominates the use.
         if !cfg.is_reachable(of[at]) {
             continue;
@@ -1178,21 +1166,32 @@ fn is_float_ty(ty: Ty) -> bool {
     ty.is_float() && !matches!(ty.form(), Form::Compound)
 }
 
-/// Checks the types of instruction `at`'s operands and result.
+fn check_op_result(op: Op, flags: Flags, ty: Ty) -> core::result::Result<(), &'static str> {
+    let info = op.info();
+    if let Some(rule) = info.flags.check(flags) {
+        return Err(rule);
+    }
+    match info.result {
+        Res::None if !ty.is_none() => Err("a result type on an operation that makes none"),
+        Res::Some if ty.is_none() => Err("no result type on an operation that makes one"),
+        Res::None | Res::Some | Res::Any => Ok(()),
+    }
+}
+
+/// Checks the types of an instruction's operands and result.
 fn types<A: Allocator>(
     view: &View<'_>,
-    at: usize,
+    mut o: Operands<'_>,
     op: Op,
+    flags: Flags,
     ty: Ty,
-    ptr_int: Ty,
     own: &crate::func::Sig<'_>,
     alloc: &A,
 ) -> core::result::Result<(), &'static str> {
-    let mut o = view.operands(at);
     let t = |v: Value| view.ty(v);
     let need = |ok: bool, rule: &'static str| if ok { Ok(()) } else { Err(rule) };
     let ptr_bits = view.head.ptr_bits;
-    let flags = view.flags(at);
+    let ptr_int = Ty::int(ptr_bits).unwrap_or(Ty::I64);
     match op {
         Op::Param => need(!ty.is_none(), "a parameter of no type"),
         Op::Iconst => {

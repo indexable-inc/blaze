@@ -63,6 +63,7 @@ use blaze_engine::{CellId, Planned, Stage, Tools, View};
 use blaze_ids::ContentId;
 use blaze_ladder::front2::heads::Want;
 use blaze_ladder::front2::item_shown::ItemShown;
+use blaze_ladder::front2::program::lazy::LoadedPolyCode;
 use blaze_ladder::front2::source::{NamesSource, Records};
 use blaze_ladder::front2::tables::head::{FreezeError, FrozenHead, Known, KnownHeads, NotTheirs, VERSION, WANT_BYTES, cell_id as head_cell_id, want_bytes};
 use blaze_ladder::front2::tables::seeds::{BodyLocals, MOST_CELLS, RequestHeads, SeedError};
@@ -84,12 +85,18 @@ enum Ignore {
     /// The snapshot's refusal of a dependency head's key, answered as [`Unreadable`]: the finder
     /// (engine_heads_once.rs `look_up`) fails the head as unreadable, naming the record.
     SaidAsUnreadable,
+    /// The first canonical code read failure has already been published.
+    LaterCodeFault,
+    /// The snapshot failure is reported through the canonical code backing's fault slot.
+    CanonicalCodeRead,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::SaidAsUnreadable => "said-as-unreadable: the snapshot refused a dependency head's key; the read fails as Unreadable, which the finder (engine_heads_once.rs `look_up`) says as the head's unreadable record",
+            Ignore::LaterCodeFault => "later-code-fault: the first canonical code read failure is already recorded",
+            Ignore::CanonicalCodeRead => "canonical-code-read: the backing records a store failure for the unreadable code key",
         }
     }
 }
@@ -251,6 +258,61 @@ pub(crate) struct StandingFrozenHeads {
     crates: blaze_own::Vec<CrateAt, SharedAlloc<'static>>,
     tool: Tool,
     fault: bstd::sync::PublishOnce<HeadReadFault>,
+}
+
+/// Canonical poly code read from the command's immutable store view. Pointer and entry reads
+/// use the same `ReservedTag::Code` semantics as `HomeCodeStore`, including swept targets.
+pub(crate) struct StandingPolyCodeBacking {
+    snapshot: crate::store::SharedSnapshot,
+    fault: bstd::sync::PublishOnce<blaze_ladder::code_records::StoreError>,
+}
+
+impl StandingPolyCodeBacking {
+    pub(crate) fn handle(
+        snapshot: crate::store::SharedSnapshot,
+        alloc: SharedAlloc<'static>,
+    ) -> blaze_ladder::front2::program::lazy::BackingPolyCodeHandle {
+        std::sync::Arc::new_in(Self { snapshot, fault: bstd::sync::PublishOnce::new() }, alloc)
+    }
+
+    pub(crate) fn from_store(
+        store: &dyn crate::store::Store<'_>,
+        alloc: SharedAlloc<'static>,
+    ) -> Result<Option<blaze_ladder::front2::program::lazy::BackingPolyCodeHandle>, CliError> {
+        Ok(store.snapshot()?.map(|snapshot| Self::handle(snapshot, alloc)))
+    }
+}
+
+impl blaze_ladder::front2::program::lazy::PolyCodeBacking for StandingPolyCodeBacking {
+    fn load_poly_code(
+        &self,
+        key: blaze_ladder::code_records::CodeKey,
+        alloc: SharedAlloc<'static>,
+    ) -> Option<LoadedPolyCode> {
+        let (target, bytes) = match self.snapshot.get_pointed_code(key) {
+            Ok(found) => found?,
+            Err(error) => {
+                let what = match error {
+                    blaze_cas::plain::SnapshotError::Lent { why: blaze_cas::plain::LentError::PointerForm { .. }, .. } => "invalid canonical code pointer payload",
+                    blaze_cas::plain::SnapshotError::Lent { why: blaze_cas::plain::LentError::TargetTag { .. }, .. } => "canonical code pointer target has a different tag",
+                    other => {
+                        bstd::error::ignored(other, Ignore::CanonicalCodeRead);
+                        "cannot read canonical code from the store snapshot"
+                    }
+                };
+                if let Err(later) = self.fault.set(blaze_ladder::code_records::StoreError::Failed { key, what }) {
+                    bstd::error::ignored(later, Ignore::LaterCodeFault);
+                }
+                return None;
+            }
+        };
+        let bytes = std::sync::Arc::new_in(blaze_own::Vec::from_slice_in(bytes, alloc), alloc);
+        Some(LoadedPolyCode { target, bytes })
+    }
+
+    fn fault(&self) -> Option<blaze_ladder::code_records::StoreError> {
+        self.fault.get().copied()
+    }
 }
 
 impl StandingFrozenHeads {

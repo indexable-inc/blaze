@@ -199,7 +199,7 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         if self.plant == Some(key) {
             r = r.map(|abi| match abi {
                 Abi::Rust => Abi::C,
-                Abi::C | Abi::RustCall => Abi::Rust,
+                Abi::C | Abi::RustCall | Abi::SysV64 | Abi::Win64 | Abi::Aapcs | Abi::RustCold => Abi::Rust,
             });
         }
         self.note(format_args!("fn_abi {key:?}"), |o| write!(o, "{r:?}"));
@@ -419,7 +419,7 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         r
     }
 
-    fn coroutine_recipe(&self, owner: ItemKey, ordinal: u32) -> Option<Result<&SeamRecipe, blaze_flow_lower::Refusal>> {
+    fn coroutine_recipe(&self, owner: ItemKey, ordinal: u32) -> Option<Result<&SeamRecipe, blaze_borrow::lower::Refusal>> {
         let r = self.inner.coroutine_recipe(owner, ordinal);
         self.note(format_args!("coroutine_recipe {owner:?} #{ordinal}"), |o| match &r {
             Some(Ok(_)) => o.write_str("a recipe"),

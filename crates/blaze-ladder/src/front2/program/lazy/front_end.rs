@@ -454,6 +454,19 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 }
 
 impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
+    fn prepare_local_read(&mut self, key: ItemKey, enclosers: &[ItemKey]) {
+        self.prepare_local(key, enclosers);
+    }
+
+    fn prepare_static_read(&mut self, key: ItemKey) -> Result<bool, crate::run::RunError> {
+        self.make_static_value(key).map(|_| true).map_err(|error| {
+            crate::run::RunError::Front2(Front2Refusal::Lazy(error))
+        })
+    }
+
+    fn adt_is_gone(&self, adt: ItemKey) -> bool {
+        LazyProgram::adt_is_gone(self, adt)
+    }
     // (1) Rows and bodies.
 
     fn fn_count(&self) -> usize {
@@ -611,6 +624,15 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         // `ConstFail::Nested` (or an anonymous constant filed as "this caller has no constant
         // evaluator"): the instance refused. Never called inside an evaluation (`const_at` is
         // one seam call with the evaluator taken there), so this is no nested evaluation.
+        // A warm-store read-list replay or cross-worker Reveal::All query may ask for a
+        // closure/coroutine owner (`Fill::OwnerBody`) that is an unfiled impl/trait member fn
+        // or body-local fn on this worker. File its origin before `check::make_all` lowers it
+        // so `member_head_want` finds its container instead of failing with `BodyError::NoHead`.
+        for fill in fills.iter() {
+            if let crate::front2::world_items::Fill::OwnerBody(body_owner) = *fill {
+                let _ = self.locate(body_owner);
+            }
+        }
         let mut records = Records {
             names: self.front.names,
             keys: &mut self.front.keys,
@@ -669,7 +691,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
     /// evaluator's `Records` world, a callee asked before its `check_one`, as `fn_abi` says)
     /// is not proven to have one, so an `expect` here could fail a job that is right. The
     /// end state: `Adts::fn_attrs -> Option<FnAttrs>`, `None` refused by blaze-build by name
-    /// for a `Kind::Body` owner (walk.rs naked/nounwind, blaze-body-build `set_attrs`).
+    /// for a `Kind::Body` owner that needs attributes such as naked or nounwind.
     fn fn_attrs(&self, key: ItemKey) -> blaze_lir::func::FnAttrs {
         self.rows
             .by_key
@@ -711,7 +733,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         super::seam_rules::caller_site(self.front.names, &self.front.keys, &self.store, anchor_owner, &live.made, expr, Some(&mut cache))
     }
 
-    /// By program/seam_rules.rs `caller_site_at`, for `blaze-body-build` statement spans.
+    /// By program/seam_rules.rs `caller_site_at`, for item-relative AIR statement spans.
     fn caller_site_at(&self, owner: ItemKey, offset: u32) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> {
         let (anchor_owner, offset) = match self.live_by_key(owner) {
             Some(live) => {
@@ -757,7 +779,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
 
     /// The recipe made with the owner's check (fill.rs `check_one_key`), as
     /// `Front2Program::coroutine_recipe`. `None`: the owner was not checked, or has no such block.
-    fn coroutine_recipe(&self, owner: ItemKey, ordinal: u32) -> Option<Result<&blaze_flow_lower::state_recipe::StateRecipe<Global>, blaze_flow_lower::Refusal>> {
+    fn coroutine_recipe(&self, owner: ItemKey, ordinal: u32) -> Option<Result<&blaze_borrow::lower::state_recipe::StateRecipe<Global>, blaze_borrow::lower::Refusal>> {
         crate::front2::coroutine_recipes::find(&self.recipes, owner, ordinal)
     }
 

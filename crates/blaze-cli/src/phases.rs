@@ -74,6 +74,7 @@ pub struct Phases {
     /// `blaze run`'s closing count of code records (run_parent.rs `Tally`), on every run that
     /// started its program: the proof a repeat made nothing (its error-stream line is quiet then).
     pub(crate) code_records: Option<crate::run_parent::RunTally>,
+    pub(crate) test_stats: Option<crate::jit_test_runner::TestExecutionStats>,
     /// `blaze run`'s parent's reads for its names records (run_names.rs `NamesRead`): the crates'
     /// records read in place, the bytes copied (0), the trees opened at their first read.
     pub(crate) run_names: Option<crate::run_names::NamesRead>,
@@ -90,6 +91,8 @@ pub struct Phases {
     /// Which stored answer the check started from, why its own was not, and the recoveries
     /// after a record of it went missing (engine_check.rs `BaseLine`).
     pub(crate) base: Option<crate::engine_check::BaseLine>,
+    /// Cumulative source reuse across the targets of one build or check.
+    pub(crate) multi_target: Option<crate::multi_target::MultiTargetStats>,
     /// The command's own frame, by what took its bytes ([`Phases::mark_in`], [`Phases::took`]).
     held: Held,
     /// What each phase used on this thread (D169), beside `rows`: the meter's difference of
@@ -200,12 +203,14 @@ impl Phases {
             worlds: 0,
             records: byte_rows::Records::new(),
             code_records: None,
+            test_stats: None,
             run_names: None,
             export: None,
             top_compile: None,
             cleanup: None,
             published: None,
             base: None,
+            multi_target: None,
             held: Held { phase_at: 0, kind_at: 0, kind_since: None, phases: [0; MOST], kinds: [("", 0, 0, 0); MOST_KINDS], len: 0, seen: (0, 0) },
             used: [Ok(blaze_meter::Used::ZERO); MOST],
             meter: blaze_meter::Meter::now(),
@@ -232,12 +237,14 @@ impl Phases {
         self.worlds = 0;
         self.records = byte_rows::Records::new();
         self.code_records = None;
+        self.test_stats = None;
         self.run_names = None;
         self.export = None;
         self.top_compile = None;
         self.cleanup = None;
         self.published = None;
         self.base = None;
+        self.multi_target = None;
         self.held = Held { phase_at: 0, kind_at: 0, kind_since: None, phases: [0; MOST], kinds: [("", 0, 0, 0); MOST_KINDS], len: 0, seen: (0, 0) };
         self.meter = blaze_meter::Meter::now();
         self.waits_at = blaze_meter::Waited::ZERO;
@@ -420,6 +427,9 @@ impl Phases {
     /// Prints `blaze run` / `blaze jit-exec` runtime JIT statistics and bounded top-10 compiled
     /// function tables to `err` when `--stats` is active.
     pub(crate) fn write_run_stats(&self, cx: &bstd::Cx, err: &bstd::out::Out) -> Result<(), crate::CliError> {
+        if let Some(stats) = self.test_stats {
+            err.line(cx, format_args!("{stats}"))?;
+        }
         if let Some(tally) = self.code_records {
             err.line(
                 cx,
@@ -452,6 +462,13 @@ impl Phases {
         }
         Ok(())
     }
+
+    pub(crate) fn write_multi_target_stats(&self, cx: &bstd::Cx, err: &bstd::out::Out) -> Result<(), crate::CliError> {
+        if let Some(stats) = self.multi_target.filter(|stats| stats.multi_target_count > 1) {
+            err.line(cx, format_args!("{stats}"))?;
+        }
+        Ok(())
+    }
 }
 
 fn nanos(d: core::time::Duration) -> u64 {
@@ -460,6 +477,9 @@ fn nanos(d: core::time::Duration) -> u64 {
 
 impl fmt::Display for Phases {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(stats) = crate::multi_target::active_stats().or(self.multi_target) {
+            writeln!(f, "{stats}")?;
+        }
         match self.before_runtime {
             Some(ns) => write!(f, "phases       process start to runtime start {ns} · runtime start to main {}", self.before_main)?,
             None => write!(f, "phases       process start unknown · runtime start to main {}", self.before_main)?,
@@ -523,6 +543,9 @@ impl fmt::Display for Phases {
             write!(f, "{}", h.scope_bytes)?;
         }
         write!(f, "{}", self.records)?;
+        if let Some(stats) = self.test_stats {
+            writeln!(f, "{stats}")?;
+        }
         if let Some(tally) = self.code_records {
             writeln!(f, "run          {}", tally.codes)?;
             writeln!(f, "run          {}", tally.start)?;
@@ -607,7 +630,7 @@ impl fmt::Display for Phases {
                 let lk = exp.link_times;
                 writeln!(
                     f,
-                    "link phases  assemble={}ms eh_room={}ms order={}ms fold={}ms reloc={}ms fixups={}ms eh={}ms write={}ms uuid={}ms sign={}ms io={}ms",
+                    "link phases  assemble={}ms eh_room={}ms order={}ms fold={}ms reloc={}ms fixups={}ms eh={}ms write={}ms uuid={}ms sign={}ms io={}ms aot_io_backend={} aot_parallel_mmap_atoms={} aot_in_place_patched_atoms={} aot_full_relink_count={}",
                     exp.assemble_ns / 1_000_000,
                     lk.eh_room_ns / 1_000_000,
                     lk.order_ns / 1_000_000,
@@ -619,6 +642,10 @@ impl fmt::Display for Phases {
                     lk.uuid_ns / 1_000_000,
                     lk.sign_ns / 1_000_000,
                     exp.io_ns / 1_000_000,
+                    lk.aot_io_backend.name(),
+                    lk.aot_parallel_mmap_atoms,
+                    lk.aot_in_place_patched_atoms,
+                    lk.aot_full_relink_count,
                 )?;
             }
         }
@@ -652,6 +679,14 @@ impl fmt::Display for Phases {
             memory_line(f, "by the first chunk", calls)?;
         }
         memory_line(f, "by the profile", &blaze_mem::syscalls::snapshot())?;
+        let bulk = crate::source_io::workspace_bulk_stats();
+        if (bulk.fixed_reads | bulk.fixed_writes | bulk.mmap_ro_maps | bulk.short_io_retries) != 0 {
+            writeln!(
+                f,
+                "bulk_io      fixed_reads={} fixed_writes={} mmap_ro_maps={} short_io_retries={}",
+                bulk.fixed_reads, bulk.fixed_writes, bulk.mmap_ro_maps, bulk.short_io_retries,
+            )?;
+        }
         held_line(f, &tag_snap)
     }
 }
@@ -813,6 +848,13 @@ mod tests {
             edge_hits: 80,
             unkeyed: 1,
             stubs: 0,
+            link_times: blaze_export::ExportLinkTimes {
+                aot_io_backend: blaze_export::BulkIoBackend::LinuxPwriteFallback,
+                aot_parallel_mmap_atoms: 12,
+                aot_in_place_patched_atoms: 0,
+                aot_full_relink_count: 1,
+                ..blaze_export::ExportLinkTimes::default()
+            },
             ..super::ExportProfile::default()
         });
         let mut top = crate::compile_stats::CompileTopStats::new_in(blaze_own::testing::heap().shared());
@@ -838,6 +880,7 @@ mod tests {
         assert!(profile.contains("build phases mode=aot front=10ms walk=50ms (verify=20ms) lto=30ms assemble=5ms link=15ms io=2ms"), "{profile}");
         assert!(profile.contains("lto phases   bfs=0ms"), "{profile}");
         assert!(profile.contains("link phases  assemble=5ms"), "{profile}");
+        assert!(profile.contains("aot_io_backend=linux-pwrite-fallback aot_parallel_mmap_atoms=12 aot_in_place_patched_atoms=0 aot_full_relink_count=1"), "{profile}");
         assert!(profile.contains("demo::hot_fn"), "{profile}");
 
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("the simulated context");

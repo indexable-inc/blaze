@@ -743,21 +743,23 @@ pub fn open(path: Path<'_>, flags: OpenFlags, mode: u32) -> Result<OwnedFd, Errn
     openat(CWD, path, flags, mode)
 }
 
-/// Non-blocking `flock` operations supported across both macOS and Linux.
+/// Advisory file lock operations supported across macOS and Linux.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FlockOp {
+    Exclusive,
     SharedNonBlock,
     ExclusiveNonBlock,
     Unlock,
 }
 
-/// Non-blocking advisory file lock (`flock`) across macOS and Linux.
+/// Advisory file lock (`flock`) across macOS and Linux.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn flock(fd: Fd, op: FlockOp) -> Result<(), Errno> {
     #[cfg(target_os = "macos")]
     {
         let raw_op: c_int = match op {
+            FlockOp::Exclusive => 2,
             FlockOp::SharedNonBlock => 1 | 4,
             FlockOp::ExclusiveNonBlock => 2 | 4,
             FlockOp::Unlock => 8,
@@ -769,6 +771,7 @@ pub fn flock(fd: Fd, op: FlockOp) -> Result<(), Errno> {
     {
         use crate::linux::LockOp;
         let lock_op = match op {
+            FlockOp::Exclusive => LockOp::EXCLUSIVE,
             FlockOp::SharedNonBlock => LockOp::SHARED | LockOp::NONBLOCK,
             FlockOp::ExclusiveNonBlock => LockOp::EXCLUSIVE | LockOp::NONBLOCK,
             FlockOp::Unlock => LockOp::UNLOCK,

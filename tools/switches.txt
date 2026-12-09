@@ -9,16 +9,9 @@
 # old path	new path	decision or doc	what deletes the old
 crates/blaze-borrow/src/inst.rs	crates/blaze-query	D225 (query-answers.md)	`Selected`'s eight bool facts (relates_nothing, is_auto_trait, ..) answer blaze_query::Answer with flow-lower `Facts`; the trait marked #[blaze::query]
 crates/blaze-build/src/lib.rs	crates/blaze-query	D225 (query-answers.md)	`Adts`' 33 Option and 2 Result<Option> facts answer blaze_query::Answer; the trait marked #[blaze::query]
-crates/blaze-build/src/walk.rs	crates/blaze-body-build	D119 (backend-next.md "One lowering", P7)	P7: front2 builds each instance from the body through blaze-body-build; the walk is deleted
-crates/blaze-build/src/walk.rs	crates/blaze-body-drops	D119 (backend-next.md "One lowering", P7)	P7: drops elaborated body to body by blaze-body-drops; the walk's own drop lowering goes with the walk
-crates/blaze-build/src/walk.rs	crates/blaze-body-lower	D119 (backend-next.md "One lowering", P7)	P7: a checked body is lowered once by blaze-body-lower; the walk's lowering is deleted
 crates/blaze-cli/src/engine_check.rs	crates/blaze-engine/src/kinds.rs	D157 (end-state.md; cli-split.md Wave 0e)	each stage of engine_check.rs's seven-way `checking` becomes a TaskKind run by blaze-engine (D157's order: Outline, Script, Lint, Body, Head, CrateNames, UnitGraph, Manifest); `checking`, HeadsOnce, member rows, listing records, the journal checkpoint and work::Record deleted
-crates/blaze-consteval/src/machine	crates/blaze-body-eval	D119 rule 7 (backend-next.md "One lowering", P5, P7)	P7: constants evaluated over the body by blaze-body-eval; the machine's own compiler deleted (its memory stays)
 crates/blaze-consteval/src/machine.rs	crates/blaze-query	D225 (query-answers.md)	the machine's own `Answer<T>{Done, Need}` and `Stop::Need` are blaze_query::Answer and Needed; `ConstWorld`'s 6 Option and 1 bool facts answer Answer; the trait marked #[blaze::query]
 crates/blaze-engine/src/pages.rs	crates/blaze-answer	D157 (end-state.md)	the engine's stored answer written through blaze-answer; pages.rs deleted
-crates/blaze-flow-lower	crates/blaze-body-flow	D119 (backend-next.md "One lowering", P7)	P7: the borrow check reads blaze-body-flow's projection of the body; blaze-flow-lower, its oracle until then, deleted
-crates/blaze-flow-lower	crates/blaze-body-lower	D119 (backend-next.md "One lowering", P7)	P7: the one lowering is blaze-body-lower; blaze-flow-lower deleted
-crates/blaze-flow-lower/src/lib.rs	crates/blaze-query	D225 (query-answers.md)	`Facts`' 27 Option and 13 bool facts (assoc_item, rpitit_opaque, impl_fn, trait_lifetimes, ..) answer blaze_query::Answer; the trait marked #[blaze::query]
 crates/blaze-ladder/src/front2/program/lazy/shared.rs	crates/blaze-std/src/sync/memo.rs	D226 (shared-memo.md)	`SharedLazyFront`'s sharded `ReadLock` maps (puts dropped at the cap) become `bstd::sync::Memo`s; Records' remaining RefCell memos (marks, local_starts) move with the log per make; the Immutable bound replaces AssumedPure once &Records is a shared read-only view
 crates/blaze-ladder/src/front2/program/tabled.rs	crates/blaze-ladder/src/front2/program/lazy	docs/plan/design/one-front-end.md (ladder-split.md D3)	the ladders, the survey and the suite run over LazyProgram; Front2Program, tabled.rs, suite.rs, walk_report.rs, left_out.rs and reach/ deleted
 crates/blaze-ladder/src/place.rs	crates/blaze-run	D159 (ladder-split.md D3)	rungs run through blaze-run's Parent; place.rs, trap.rs, stub.rs, argv.rs, build_from and run/run_built deleted
@@ -33,7 +26,6 @@ crates/blaze-typeck/src/world.rs	crates/blaze-query	D225 (query-answers.md)	type
 # new form is in a file the base already had (a row would be a rise the check refuses). One
 # line each: <file of the old item> <old> -> <new> [<file of the new item>]; what deletes the
 # old is the same in every case: its last caller ported, then the old form deleted.
-# crates/blaze-file-items/src/lib.rs: free outline, outline_fed_by, outline_tokens, outline_item, outline_with, outline_with_extensions, outline_auto_extensions, outline_hashed_by -> OutlineScratch methods (crates/blaze-file-items/src/walk.rs)
 # crates/blaze-format-core/src/writer.rs: Aligned -> AlignedIn
 # crates/blaze-launch/src/sink.rs: impls for alloc's Vec -> impls for blaze_own::Vec
 # crates/blaze-mem/src/frame.rs (and arena.rs's ArenaLocal): Frame::alloc_slice_copy -> frame.arena().put_slice; Frame::alloc_str -> put_str (a `&str`: 0 callers write through the `&mut str`, so no put_str_mut); alloc_slice_fill_with, alloc_slice_from_iter -> put_iter (no-drop) or FrameBox::from_iter_in (crates/blaze-own/src/brand.rs, frame_box.rs)

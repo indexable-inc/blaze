@@ -12,7 +12,8 @@ use blaze_air::{AirFunc, AirToSink, StageB, compile};
 use blaze_air::native::DirectAArch64Sink;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 use blaze_air::native::NativeFunction;
-use blaze_zir::{Alloc, DropWith, Heap, ItemKind, LinearGuard, ZirFile, ZirInst, ZirTag};
+use blaze_own::{Alloc, DropWith, Heap, LinearGuard};
+use blaze_zir::{ItemKind, ZirFile, ZirInst, ZirTag};
 
 #[path = "blaze_two_ir/corpus.rs"]
 mod corpus;
@@ -48,15 +49,17 @@ const LEAVES: &[Leaf] = &[
 fn check_body_edit(path: &Path, text: &str, file: &ZirFile) -> Result<(), String> using alloc: Alloc<'_> {
     let decoded = file.view();
     let mut edited = String::from(text);
-    let body = (0..file.item_count()).find_map(|item| {
-        let body = file.item_body_range[item];
-        (file.item_kind[item] == ItemKind::Fn as u8
-            && !body.is_empty()
-            && file.tags[body.start as usize] == ZirTag::Block as u8)
-            .then(|| decoded.file_span(ZirInst(body.start)))
-    });
-    if let Some(span) = body {
-        // Change the body without altering the item directory or any signature.
+    let body = (0..file.item_count())
+        .filter(|&item| {
+            let body = file.item_body_range[item];
+            file.item_kind[item] == ItemKind::Fn as u8
+                && !body.is_empty()
+                && file.tags[body.start as usize] == ZirTag::Block as u8
+        })
+        .min_by_key(|&item| (decoded.item_exports_body(item), file.item_parent[item] != blaze_zir::NONE));
+    if let Some(item) = body {
+        let span = decoded.file_span(ZirInst(file.item_body_range[item].start));
+        // Change exactly one function body.
         let end = (span.hi as usize).checked_sub(1)
             .ok_or_else(|| format!("{}: empty function body span", path.display()))?;
         if text.as_bytes().get(end) != Some(&b'}') {
@@ -70,11 +73,27 @@ fn check_body_edit(path: &Path, text: &str, file: &ZirFile) -> Result<(), String
             .map_err(|why| format!("{}: parse edited source: {why:?}", path.display()))?,
         |file: ZirFile| file.drop_with(alloc),
     );
-    if shifted.item_sig_hash.as_slice() != decoded.item_sig_hash {
-        return Err(format!("{}: signature digest drift after edits", path.display()));
+    if shifted.item_count() != file.item_count() {
+        return Err(format!("{}: item count changed after body edit", path.display()));
     }
-    if body.is_some() && shifted.item_body_hash.as_slice() == decoded.item_body_hash {
-        return Err(format!("{}: function body edit did not change a body hash", path.display()));
+    let edit_token = body.map(|item| file.item_tokens[item].end - 1);
+    for item in 0..file.item_count() {
+        // A nested function's edit also changes its containing items' token ranges.
+        let tokens = file.item_tokens[item];
+        let signature = file.item_sig_tokens[item];
+        let edited_sig = edit_token.is_some_and(|at| (signature.start..signature.end).contains(&at));
+        let edited_body = edit_token.is_some_and(|at| (signature.end..tokens.end).contains(&at));
+        let sig_changed = shifted.item_sig_hash[item] != decoded.item_sig_hash[item];
+        let body_changed = shifted.item_body_hash[item] != decoded.item_body_hash[item];
+        if sig_changed != (edited_sig || (edited_body && decoded.item_exports_body(item)))
+            || body_changed != edited_body
+        {
+            return Err(format!(
+                "{}: unexpected signature or body digest after editing item {}",
+                path.display(),
+                decoded.item_name_text(item),
+            ));
+        }
     }
     Ok(())
 }
@@ -122,25 +141,43 @@ fn smoke(root: &Path, leaf: &Leaf, requested: Option<&Path>) -> Result<bool, Str
             // The scalar subset is admitted by the same compiler used by the DST.
             let stage_a = match compile(&file, item) {
                 Ok(stage) => stage,
-                Err(_) if !reference => continue,
-                Err(why) => return Err(format!("{}::{name}: compile: {why}", path.display())),
+                Err(why) if !reference => {
+                    why.drop_with(alloc);
+                    continue;
+                }
+                Err(why) => {
+                    return Err(why.describe(alloc, |why| {
+                        format!("{}::{name}: compile: {why}", path.display())
+                    }));
+                }
             };
             let identity = stage_a.buffer_identity();
-            let stage_b = stage_a
-                .lower()
-                .map_err(|why| format!("{}::{name}: lower: {why}", path.display()))?;
+            let stage_b = LinearGuard::new(
+                stage_a.lower().map_err(|why| {
+                    why.describe(alloc, |why| format!("{}::{name}: lower: {why}", path.display()))
+                })?,
+                |air: AirFunc<StageB>| air.drop_with(alloc),
+            );
             if identity != stage_b.buffer_identity() {
                 return Err(format!("{}::{name}: Stage A to B moved the buffer", path.display()));
             }
-            let proof = stage_b
-                .verify()
-                .map_err(|why| format!("{}::{name}: verify: {why}", path.display()))?;
+            let proof = stage_b.verify().map_err(|why| {
+                why.describe(alloc, |why| format!("{}::{name}: verify: {why}", path.display()))
+            })?;
             let bytes = proof.to_record(blaze_format::Own(alloc));
-            let reopened = AirFunc::<StageB>::read_record(&bytes)
-                .map_err(|why| format!("{}::{name}: {why}", path.display()))?;
-            let proof = reopened
-                .verify()
-                .map_err(|why| format!("{}::{name}: verify reopened AIR: {why}", path.display()))?;
+            let reopened = LinearGuard::new(
+                AirFunc::<StageB>::read_record(&bytes).map_err(|why| {
+                    let message = format!("{}::{name}: {why}", path.display());
+                    why.drop_with(alloc);
+                    message
+                })?,
+                |air: AirFunc<StageB>| air.drop_with(alloc),
+            );
+            let proof = reopened.verify().map_err(|why| {
+                why.describe(alloc, |why| {
+                    format!("{}::{name}: verify reopened AIR: {why}", path.display())
+                })
+            })?;
             let mut stream = StreamSummary::default();
             AirToSink::emit(&proof, &mut stream)
                 .map_err(|why| format!("{}::{name}: stream AIR: {why}", path.display()))?;
@@ -166,14 +203,17 @@ fn smoke(root: &Path, leaf: &Leaf, requested: Option<&Path>) -> Result<bool, Str
                 assert_eq!(native.stats.lir_op_allocs, 0);
             }
             for &argument in leaf.arguments {
-                let actual = proof
-                    .evaluate(&[argument])
-                    .map_err(|why| format!("{}::{name}({argument}): {why}", leaf.name))?;
+                let actual = LinearGuard::new(
+                    proof.evaluate(&[argument]).map_err(|why| {
+                        why.describe(alloc, |why| format!("{}::{name}({argument}): {why}", leaf.name))
+                    })?,
+                    |outcome: blaze_air::Outcome| outcome.drop_with(alloc),
+                );
                 let expected = (leaf.reference)(argument);
                 if actual.value != expected || !actual.drops.is_empty() {
                     return Err(format!(
                         "{}::{name}({argument}): value {}, drops {:?}, expected {expected} and no drops",
-                        leaf.name, actual.value, actual.drops,
+                        leaf.name, actual.value, actual.drops.as_slice(),
                     ));
                 }
                 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

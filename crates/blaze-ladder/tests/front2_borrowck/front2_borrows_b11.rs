@@ -26,7 +26,7 @@
 //!   x: &'a u8)` runs `|| *slot = x`: CLEAN (the closure's requirement `'a: 'a` holds).
 //!   `store_bad<'a, 'b>` with `x: &'b u8`: a finding at the owner (`'b: 'a` is not declared),
 //!   refused None. CONTROL `NoClosureRequirements`: both refused `NestedOutlives` (as before).
-//! - BOX MOVE (class H, the fix is in blaze-flow-lower lib.rs, not in this lane: see the lane's
+//! - BOX MOVE (class H, the fix is in blaze-borrow lower/mod.rs, not in this lane: see the lane's
 //!   report): `unbox_raw` moves out of `*unsafe { Box::from_raw(p) }`: CLEAN once that merges
 //!   (E0507 before it). CONTROL (no plant; must stay found): `out_of_ref` moves out of `*r` for
 //!   `r: &String`: E0507.
@@ -216,10 +216,10 @@ fn b11_facts_and_closure_requirements() {
         assert!(line.contains("NestedOutlives"), "CONTROL {n} without requirements: {line}");
     }
 
-    // BOX MOVE (class H): clean once blaze-flow-lower's fix merges; the control stays E0507.
+    // BOX MOVE (class H): clean once blaze-borrow's fix merges; the control stays E0507.
     // OPEN (third run, 2026-11-18): `unbox_raw` is NOT checked here: in this fixture's edition
     // `Box::from_raw` does not resolve (its types: E0599 "found `Error`, about `from_raw`"), so
-    // the body never reaches the borrow check and the class H fix (blaze-flow-lower `deref` and
+    // the body never reaches the borrow check and the class H fix (blaze-borrow `deref` and
     // `Task::DerefDone`) is unproven by this test. Owed: a fixture whose `Box` is the lang item
     // with `from_raw`, then `assert!(clean)` on `unbox_raw`.
     let (_, found, _, line) = check("out_of_ref", FactsPlant::None, "E0507");

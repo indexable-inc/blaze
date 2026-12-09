@@ -25,10 +25,11 @@
 use core::simd::cmp::SimdPartialEq;
 use core::simd::Simd;
 
+use blaze_hash::Fnv1a64;
 use blaze_own::{Alloc, Vec};
 
 use crate::facts::Portable;
-use crate::term::{Children, List, Rigid, Ty, TyKind, VarKind, children};
+use crate::term::{Children, Def, List, Rigid, Ty, TyKind, VarKind, children};
 use crate::tys::Tys;
 
 /// Bytes per fingerprint: 4 arguments of 4 bytes.
@@ -62,12 +63,28 @@ pub fn columns_of(fps: &[Fingerprint], out: &mut Vec<u8, Alloc<'_>>) -> u32 {
     let stride = stride_for(fps.len() as u32);
     out.clear();
     out.resize(WIDTH * stride as usize, 0);
-    for (i, fp) in fps.iter().enumerate() {
-        for p in 0..WIDTH {
-            out[p * stride as usize + i] = fp[p];
+    write_columns(fps, stride, out);
+    stride
+}
+
+/// Transpose fingerprints into the active rows of a zero-filled column buffer.
+pub(crate) fn write_columns<'a>(fps: impl IntoIterator<Item = &'a Fingerprint>, stride: u32, out: &mut [u8]) {
+    let stride = stride as usize;
+    for (i, fp) in fps.into_iter().enumerate() {
+        for (p, &byte) in fp.iter().enumerate() {
+            out[p * stride + i] = byte;
         }
     }
-    stride
+}
+
+/// Hash the ordered candidates and the inputs that determine their prefilter columns.
+/// Zero is the read digest for an empty bucket.
+pub(crate) fn bucket_digest<'a>(rows: impl IntoIterator<Item = (Def, u64, &'a Fingerprint)>) -> u64 {
+    let mut rows = rows.into_iter().peekable();
+    if rows.peek().is_none() {
+        return 0;
+    }
+    rows.fold(Fnv1a64::new(), |hash, (def, header, fp)| hash.u128_le(def.0).u64_le(header).bytes(fp)).get().max(1)
 }
 
 /// A byte of `k`'s head: `None` for a wildcard.

@@ -1,9 +1,7 @@
 //! The effect summary and the checks on it (docs/plan/design/effect-check.md).
 //!
-//! One summary per body instance says which of the five effect words
-//! ([`EffectSet`]: `panic`, `alloc`, `block`, `diverge`, `state`) the body can have through
-//! every call it makes, each with a witness: the site that has it, and for a call the callee
-//! whose summary has it, so a refusal prints the chain down to the primitive.
+//! Each verified Stage A AIR body instance has an [`EffectSet`] summarizing its sites and
+//! callees. Each word has a witness so a refusal can show the chain down to the primitive.
 //!
 //! - [`facts`]: the seam, what the walk asks of the type table and the resolver (a pointer
 //!   type's kind, a static's mutability, what a call calls, a parameter's declared row).
@@ -50,8 +48,8 @@ pub use check::{
     ArgViolation, Declared, Judged, Step, Violation, chain, check_bound_args, check_declared, judge,
 };
 pub use facts::{
-    Answer, EffectFacts, Mode, RowFrom, Shape, StaticKind, Target, Unseen, core_arch_intrinsic_effect_row,
-    foreign_effect_row, intrinsic_effect_row,
+    Answer, DropStyle, EffectFacts, Mode, RowFrom, Shape, StaticKind, Target, Unseen,
+    core_arch_intrinsic_effect_row, foreign_effect_row, intrinsic_effect_row,
 };
 pub use marks::{Args, EffectCapBridge, EffectCapSummary, ItemRow, MarkError, MarksReader};
 pub use scan::{BoundArg, Call, Cause, Op, Region, Root, Scan, ScanError, Sub, Via, Witness, scan};

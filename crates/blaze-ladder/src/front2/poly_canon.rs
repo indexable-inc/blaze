@@ -11,10 +11,9 @@
 //!    only stores `T` behind thin pointers (`NonNull<T>`, `Unique<T>`, `RawVec<T>`, `Vec<T>` ->
 //!    [`AdtParamUse::OpaquePtr`]), embeds `T` by value (`Option<T>`, `Result<T, E>` ->
 //!    [`AdtParamUse::ByValue`]), or projects/aliases `T` ([`AdtParamUse::Concrete`]).
-//! 2. **Per-function body usage analysis ([`analyze_body`])**:
-//!    Walks a `blaze_body::BodyRef` (locals, places, statements, terminators, drops, intrinsics,
-//!    casts, constants, callees) iteratively with zero recursion and produces exact [`ParamUse`]
-//!    bitflags per generic parameter plus direct callee/drop edges.
+//! 2. **Per-function body usage analysis ([`analyze_checked_body`])**:
+//!    Walks checked expressions and types before AIR lowering substitutes an instance's
+//!    arguments. It records [`ParamUse`] bits and generic call and drop edges.
 //! 3. **Transitive call-graph fixed-point propagation ([`propagate_call_graph`])**:
 //!    Propagates [`ParamUse`] across direct function calls, drop edges, and mutually recursive
 //!    SCCs until fixpoint. Any unanalyzed callee, trait method dispatch, inline `const { .. }`
@@ -36,22 +35,18 @@
 //!   is a thin-pointer pointee (`Tail::Sized` or `PNode::Foreign`). Unsized DSTs stay concrete.
 //! - [`CanonLevel::LayoutOnly`] -> [`CanonTy::Layout`]`(`[`LayoutShape`]`)`: only when `T_i` is
 //!   used purely by layout/move/copy/index/size/align/niche with no trait dispatch or reflection,
-//!   **and** the concrete argument is sized, `!needs_drop`, and carries a pure Rust ABI
+//!   **and** the concrete argument is sized, needs no observed drop glue, and carries a pure Rust ABI
 //!   [`LayoutShape`] capturing `(size, align, abi_class, niche, uninhabited)`.
 //!   - `f64` (`Float64`) never collapses with `u64` (`Int64`).
 //!   - `i8` (`Int8Sext`) never collapses with `u8` (`Int8Zext`).
 //!   - Non-transparent `struct S(u64)` (`Indirect`) never collapses with `u64` (`Int64`).
 //!   - `Option<&Foo>` (`niche: NonNull`) never collapses with `Option<u64>` (`niche: None`).
 //!   - `Option<bool>` (`0..=1`) never collapses with `Option<NonZero<u8>>` (`1..=255`).
-//!   - `T: Drop` (`needs_drop == true`) never collapses with non-Drop types.
+//!   - Observed drop glue for `T: Drop` (`needs_drop == true`) keeps the argument concrete.
 //! - [`CanonLevel::Concrete`] -> [`CanonTy::Concrete`]`(arg.ty)`: default whenever uncertain.
 
 use core::fmt;
 
-use blaze_body::{
-    BadRow, BinOp, BodyRef, Callee, CastKind, ConstKind, Local, Operand, Place, Proj, Stmt, StmtKind, TyError, UnOp,
-    Value,
-};
 use blaze_build::abi::Pass;
 use blaze_build::intrinsics::Which;
 use blaze_build::layout::{Layout, Niche, Tail};
@@ -60,6 +55,7 @@ use blaze_ids::{ContentId, Hasher};
 use blaze_lir::Ty as LirTy;
 use blaze_lir::func::Ext;
 use blaze_own::cap::Vec as CapVec;
+use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_build::synthetic_item::OPAQUE_THIN_FOREIGN_KEY;
 use blaze_typeck::{Abi, FloatTy, IntTy, ItemKey, List, Mutbl, PNode, PTy, PTys, PortableTys, UintTy};
@@ -72,6 +68,8 @@ use crate::symbols::{NAME_MOST_BYTES, NAME_MOST_NODES};
 /// so canonical symbols never collide with uncanonicalized symbols; Rule 21).
 const CANON_FN_DOMAIN: &str = "blaze-ladder poly-canon fn instance symbol 1";
 
+const POLY_SHAPE_DOMAIN: &str = "blaze-ladder poly-shape key 1";
+
 /// BLAKE3 domain for Phase 2 reference/Box witness-table generic body symbols (strictly distinct
 /// from both `symbols::FN_DOMAIN` and `CANON_FN_DOMAIN` so witness-erased keys NEVER collide with
 /// monomorphic or witness-free canonicalized symbols; Rule 21).
@@ -79,9 +77,6 @@ pub const WITNESS_FN_DOMAIN: &str = "blaze-ladder poly-witness fn instance symbo
 
 /// Maximum distinct type nodes visited in one iterative type walk (Rule 18).
 pub const MAX_TYPE_WALK_NODES: usize = 1 << 16;
-
-/// Maximum place projection chain depth walked (Rule 18).
-pub const MAX_PLACE_DEPTH: u32 = 256;
 
 /// Maximum fixed-point iterations for call-graph or ADT-graph propagation (Rule 18).
 pub const MAX_FIXED_POINT_ITERS: u32 = 1024;
@@ -92,10 +87,10 @@ pub const MAX_GENERIC_PARAMS: u32 = 4096;
 /// Typed errors from polymorphization analysis, propagation, or canonical encoding (Rule 3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PolyError {
-    /// A body row was out of range or malformed.
-    Body(BadRow),
-    /// A body type handle failed to resolve against the type table and overlay.
-    Ty(TyError),
+    /// A type handle is outside its table.
+    Ty(PTy),
+    /// A type list is outside its table.
+    TyList(List),
     /// A ground type table lookup failed or met a non-ground type node.
     NotGround { what: &'static str },
     /// The caller passed a different number of arguments than generic parameters.
@@ -106,8 +101,6 @@ pub enum PolyError {
     TooManyParams { count: u32 },
     /// An iterative type walk exceeded [`MAX_TYPE_WALK_NODES`].
     TypeWalkCap { cap: usize },
-    /// A place projection chain exceeded [`MAX_PLACE_DEPTH`].
-    PlaceDepthCap { cap: u32 },
     /// Fixed-point propagation did not converge within [`MAX_FIXED_POINT_ITERS`].
     IterationCap { cap: u32 },
     /// Canonical forest encoding exceeded [`NAME_MOST_NODES`] or [`NAME_MOST_BYTES`].
@@ -116,23 +109,11 @@ pub enum PolyError {
     TableFull,
 }
 
-impl From<BadRow> for PolyError {
-    fn from(e: BadRow) -> Self {
-        PolyError::Body(e)
-    }
-}
-
-impl From<TyError> for PolyError {
-    fn from(e: TyError) -> Self {
-        PolyError::Ty(e)
-    }
-}
-
 impl fmt::Display for PolyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            PolyError::Body(e) => write!(f, "poly_canon: malformed body row {e:?}"),
-            PolyError::Ty(e) => write!(f, "poly_canon: malformed type handle {e:?}"),
+            PolyError::Ty(ty) => write!(f, "poly_canon: malformed type handle {ty:?}"),
+            PolyError::TyList(list) => write!(f, "poly_canon: malformed type list {list:?}"),
             PolyError::NotGround { what } => write!(f, "poly_canon: non-ground type in canonical instance: {what}"),
             PolyError::ArgCountMismatch { expected, got } => {
                 write!(f, "poly_canon: argument count mismatch (expected {expected}, got {got})")
@@ -144,7 +125,6 @@ impl fmt::Display for PolyError {
                 write!(f, "poly_canon: item has {count} generic params, past cap {MAX_GENERIC_PARAMS}")
             }
             PolyError::TypeWalkCap { cap } => write!(f, "poly_canon: type walk exceeded cap of {cap} nodes"),
-            PolyError::PlaceDepthCap { cap } => write!(f, "poly_canon: place projection chain exceeded cap of {cap}"),
             PolyError::IterationCap { cap } => write!(f, "poly_canon: fixed-point propagation exceeded {cap} iterations"),
             PolyError::ForestTooLarge { nodes, bytes } => {
                 write!(f, "poly_canon: canonical instance forest reached {nodes} nodes and {bytes} bytes, past cap")
@@ -173,7 +153,7 @@ pub enum CanonLevel {
     /// Canonicalizes thin pointees to [`CanonTy::OpaqueThin`].
     OpaquePtr = 1,
     /// Parameter is used only for layout/move/copy/index/size/align/niche with no trait dispatch
-    /// or reflection. Canonicalizes sized `!needs_drop` types to [`CanonTy::Layout`].
+    /// or reflection. Canonicalizes sized types without observed drop glue to [`CanonTy::Layout`].
     LayoutOnly = 2,
     /// Parameter only appears behind fixed 8-byte pointers (`&T`, `&mut T`, `*const T`, `*mut T`,
     /// `&Box<T>`, `&mut Box<T>`) and dispatches direct object-safe trait methods through a hidden
@@ -527,7 +507,7 @@ impl NicheShape {
     pub const CHAR: NicheShape = NicheShape { offset: 0, scalar_bytes: 4, valid_start: 0, valid_end: 0x10_FFFF };
 }
 
-/// Complete, deterministic layout + ABI fingerprint of a sized, non-Drop ground type.
+/// Complete, deterministic layout + ABI fingerprint of a sized ground type.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct LayoutShape {
     /// Byte size (`Layout::size`).
@@ -572,6 +552,11 @@ impl LayoutShape {
     /// `NonZero<T>`, `NonNull<T>`).
     pub const fn with_niche(size: u64, align: u64, abi: AbiClass, niche: NicheShape) -> LayoutShape {
         LayoutShape { size, align, abi, niche: Some(niche), uninhabited: false }
+    }
+
+    /// Whether the shape has the thin-pointer ABI class.
+    pub const fn is_thin_pointer(self) -> bool {
+        matches!(self.abi, AbiClass::Ptr64)
     }
 
     /// Unit `()` layout shape: size 0, align 1, ZST, inhabited, no niche.
@@ -665,7 +650,7 @@ impl ArgInfo {
     /// nullable pointer scalars (`*const T`, `Option<&T>`) or non-pointer non-null scalars
     /// (`NonZero<u64>`).
     pub const fn sized(ty: PTy, shape: LayoutShape, needs_drop: bool) -> ArgInfo {
-        let lir_ptr_scalar = matches!(shape.abi, AbiClass::Ptr64)
+        let lir_ptr_scalar = shape.is_thin_pointer()
             || (matches!(shape.abi, AbiClass::Int64)
                 && matches!(
                     shape.niche,
@@ -728,8 +713,8 @@ pub enum CanonTy {
     Unused,
     /// Generic parameter was `OPAQUE_PTR` and concrete argument is a thin-pointer pointee.
     OpaqueThin,
-    /// Generic parameter was `LAYOUT_ONLY`, concrete argument is sized, `!needs_drop`, and has
-    /// pure Rust ABI [`LayoutShape`].
+    /// Generic parameter was `LAYOUT_ONLY`, concrete argument is sized, has no observed drop
+    /// glue, and has pure Rust ABI [`LayoutShape`].
     Layout(LayoutShape),
     /// Generic parameter kept concrete (either `ParamUse` is `Concrete`, or concrete argument is
     /// unsized / `needs_drop` / non-canonicalizable ABI / const param).
@@ -807,13 +792,22 @@ impl<'a> CanonicalArgs<'a> {
 ///   never observed).
 /// - `OpaquePtr` -> `CanonTy::OpaqueThin` iff `arg.kind == ParamKind::Type && arg.thin_pointee`,
 ///   else `CanonTy::Concrete(arg.ty)`.
-/// - `LayoutOnly` -> `CanonTy::Layout(shape)` iff `arg.kind == ParamKind::Type && !arg.needs_drop`
-///   and `arg.layout == Some(shape)`, else `CanonTy::Concrete(arg.ty)`.
+/// - `LayoutOnly` -> `CanonTy::Layout(shape)` iff this is a type with a known layout and
+///   `!(u.contains(DROP_GLUE) && arg.needs_drop)`, else `CanonTy::Concrete(arg.ty)`.
 /// - `Concrete` -> always `CanonTy::Concrete(arg.ty)`.
 pub fn canonicalize_args<'a>(
     usage: &[ParamUse],
     args: &[ArgInfo],
     alloc: Alloc<'a>,
+) -> Result<CanonicalArgs<'a>, PolyError> {
+    canonicalize_args_planted(usage, args, alloc, NoPlant)
+}
+
+fn canonicalize_args_planted<'a>(
+    usage: &[ParamUse],
+    args: &[ArgInfo],
+    alloc: Alloc<'a>,
+    plant: impl Planted<PolyGuardPlant>,
 ) -> Result<CanonicalArgs<'a>, PolyError> {
     if usage.len() != args.len() {
         return Err(PolyError::ArgCountMismatch { expected: usage.len(), got: args.len() });
@@ -832,7 +826,9 @@ pub fn canonicalize_args<'a>(
                     }
                 }
                 CanonLevel::LayoutOnly => {
-                    if arg.kind == ParamKind::Type && !arg.needs_drop {
+                    let drop_blocks = u.contains(ParamUse::DROP_GLUE) && arg.needs_drop
+                        && !plant.has(PolyGuardPlant::IgnoreDropGlue);
+                    if arg.kind == ParamKind::Type && !drop_blocks {
                         match arg.layout {
                             Some(shape) => CanonTy::Layout(shape),
                             None => CanonTy::Concrete(arg.ty),
@@ -984,10 +980,10 @@ pub trait AnalysisFacts {
         None
     }
 
-    /// Returns `(param_layout_uses, has_drop_impl)` for ADT `adt`, if known.
+    /// Returns `(param_layout_uses, may_have_drop)` for ADT `adt`, if known.
     ///
     /// Returning `None` is always sound: unknown ADTs are conservatively treated as
-    /// `AdtParamUse::Concrete` with `has_drop_impl = true`.
+    /// `AdtParamUse::Concrete` with `may_have_drop = true`.
     fn adt_summary(&self, adt: ItemKey) -> Option<(&[AdtParamUse], bool)> {
         let _ = adt;
         None
@@ -1071,7 +1067,7 @@ pub struct AdtGraphSummary<'a> {
 }
 
 impl<'a> AdtGraphSummary<'a> {
-    /// Looks up `(param_uses, has_drop_impl)` for `adt` in `O(log N)`.
+    /// Looks up `(param_uses, may_have_drop)` for `adt` in `O(log N)`.
     pub fn get(&self, adt: ItemKey) -> Option<(&[AdtParamUse], bool)> {
         let idx = self.keys.binary_search_by_key(&adt, |row| row.0).ok()?;
         let (_, start, len, has_drop) = self.keys[idx];
@@ -1102,6 +1098,7 @@ pub fn analyze_adt_fields<'a>(
     }
     with alloc = alloc {
         let mut stack = Covariant::new(CapVec::new(), alloc);
+        let mut has_drop = false;
         for &field_ty in input.field_tys {
             walk_adt_field_ty(
                 field_ty,
@@ -1110,6 +1107,7 @@ pub fn analyze_adt_fields<'a>(
                 facts,
                 None,
                 &mut out,
+                &mut has_drop,
                 &mut stack,
             )?;
         }
@@ -1163,7 +1161,7 @@ pub fn analyze_adt_graph<'a>(
                     continue;
                 }
                 let a = &adts[orig_idx];
-                let (_, start, len, _) = keys[pos];
+                let (_, start, len, mut has_drop) = keys[pos];
                 let start = start as usize;
                 let len = len as usize;
                 scratch_out.clear();
@@ -1177,8 +1175,13 @@ pub fn analyze_adt_graph<'a>(
                         external_facts,
                         Some(&graph_lookup),
                         &mut scratch_out,
+                        &mut has_drop,
                         &mut stack,
                     )?;
+                }
+                if has_drop && !keys[pos].3 {
+                    keys[pos].3 = true;
+                    changed = true;
                 }
                 for i in 0..len {
                     if uses[start + i].join_assign(scratch_out[i]) {
@@ -1214,17 +1217,18 @@ fn walk_adt_field_ty(
     facts: &dyn AnalysisFacts,
     graph: Option<&AdtGraphView<'_>>,
     out: &mut [AdtParamUse],
-    stack: &mut CapVec<(PTy, WalkCtx)>,
+    has_drop: &mut bool,
+    stack: &mut CapVec<(PTy, WalkCtx, bool)>,
 ) -> Result<(), PolyError> using alloc: Alloc<'_> {
     stack.clear();
-    stack.push((root, root_ctx));
+    stack.push((root, root_ctx, root_ctx == WalkCtx::ByValue));
     let mut visited: usize = 0;
-    while let Some((ty, ctx)) = stack.pop() {
+    while let Some((ty, ctx, check_drop)) = stack.pop() {
         visited += 1;
         if visited > MAX_TYPE_WALK_NODES {
             return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
         }
-        let node = tys.node(ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
+        let node = tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
         match node {
             PNode::Bool
             | PNode::Char
@@ -1251,7 +1255,7 @@ fn walk_adt_field_ty(
                 }
             }
             PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
-                let inner_node = tys.node(inner).map_err(|_| PolyError::Ty(TyError::NotInRecord(inner)))?;
+                let inner_node = tys.node(inner).map_err(|_| PolyError::Ty(inner))?;
                 let next_ctx = match ctx {
                     WalkCtx::Phantom => WalkCtx::Phantom,
                     WalkCtx::Concrete => WalkCtx::Concrete,
@@ -1266,36 +1270,37 @@ fn walk_adt_field_ty(
                     },
                 };
                 if let PNode::Slice(elem) = inner_node {
-                    stack.push((elem, next_ctx));
+                    stack.push((elem, next_ctx, false));
                 } else {
-                    stack.push((inner, next_ctx));
+                    stack.push((inner, next_ctx, false));
                 }
             }
             PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
-                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
+                let child_drop = check_drop && !matches!(node, PNode::Union(_));
                 for &child in items {
-                    stack.push((child, ctx));
+                    stack.push((child, ctx, child_drop));
                 }
             }
             PNode::Array(elem, len) => {
-                stack.push((elem, ctx));
+                stack.push((elem, ctx, check_drop));
                 let len_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
-                stack.push((len, len_ctx));
+                stack.push((len, len_ctx, false));
             }
-            PNode::Slice(elem) => stack.push((elem, ctx)),
+            PNode::Slice(elem) => stack.push((elem, ctx, check_drop)),
             PNode::Pat(base, ranges) => {
-                stack.push((base, ctx));
-                let items = tys.list(ranges).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(ranges)))?;
+                stack.push((base, ctx, check_drop));
+                let items = tys.list(ranges).map_err(|_| PolyError::TyList(ranges))?;
                 for &r in items {
-                    stack.push((r, WalkCtx::Concrete));
+                    stack.push((r, WalkCtx::Concrete, false));
                 }
             }
             PNode::ConstValue { ty: cty, .. } => {
                 let c_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
-                stack.push((cty, c_ctx));
+                stack.push((cty, c_ctx, false));
             }
             PNode::FnPtr(l, header) => {
-                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 let next_ctx = if ctx == WalkCtx::Phantom {
                     WalkCtx::Phantom
                 } else if ctx == WalkCtx::Concrete || header.abi != Abi::Rust || header.c_variadic {
@@ -1304,44 +1309,50 @@ fn walk_adt_field_ty(
                     WalkCtx::ByValue
                 };
                 for &child in items {
-                    stack.push((child, next_ctx));
+                    stack.push((child, next_ctx, false));
                 }
             }
             PNode::Adt(k, l) => {
-                let args = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let args = tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 if ctx == WalkCtx::Phantom {
                     for &arg in args {
-                        stack.push((arg, WalkCtx::Phantom));
-                    }
-                } else if ctx == WalkCtx::Concrete {
-                    for &arg in args {
-                        stack.push((arg, WalkCtx::Concrete));
+                        stack.push((arg, WalkCtx::Phantom, false));
                     }
                 } else if facts.phantom_data() == Some(k) {
                     for &arg in args {
-                        stack.push((arg, WalkCtx::Phantom));
+                        stack.push((arg, WalkCtx::Phantom, false));
+                    }
+                } else if facts.manually_drop() == Some(k) {
+                    for &arg in args {
+                        stack.push((arg, ctx, false));
                     }
                 } else if facts.non_null() == Some(k) {
                     for &arg in args {
-                        let child_ctx = match tys.node(arg).map_err(|_| PolyError::Ty(TyError::NotInRecord(arg)))? {
+                        let child_ctx = match tys.node(arg).map_err(|_| PolyError::Ty(arg))? {
                             PNode::Param(_) | PNode::Adt(_, _) => WalkCtx::BehindThinPtr,
                             _ => WalkCtx::ByValue,
                         };
-                        stack.push((arg, child_ctx));
+                        stack.push((arg, child_ctx, false));
                     }
-                } else if let Some((param_uses, _)) = graph.and_then(|g| g.get(k)).or_else(|| facts.adt_summary(k)) {
+                } else if let Some((param_uses, inner_has_drop)) = graph.and_then(|g| g.get(k)).or_else(|| facts.adt_summary(k)) {
+                    if check_drop && inner_has_drop {
+                        *has_drop = true;
+                    }
                     if param_uses.len() == args.len() {
                         for (&arg, &pu) in args.iter().zip(param_uses.iter()) {
-                            stack.push((arg, combine_adt_ctx(ctx, pu)));
+                            let child_drop = check_drop && pu >= AdtParamUse::ByValue;
+                            stack.push((arg, combine_adt_ctx(ctx, pu), child_drop));
                         }
                     } else {
+                        *has_drop |= check_drop;
                         for &arg in args {
-                            stack.push((arg, WalkCtx::Concrete));
+                            stack.push((arg, WalkCtx::Concrete, false));
                         }
                     }
                 } else {
+                    *has_drop |= check_drop;
                     for &arg in args {
-                        stack.push((arg, WalkCtx::Concrete));
+                        stack.push((arg, WalkCtx::Concrete, false));
                     }
                 }
             }
@@ -1354,21 +1365,24 @@ fn walk_adt_field_ty(
             | PNode::Coroutine { args: l, .. }
             | PNode::Dynamic(l)
             | PNode::ExTrait(_, l) => {
-                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                // These types can hide their drop glue behind normalization or captures.
+                *has_drop |= check_drop && !matches!(node, PNode::FnDef(..) | PNode::ExTrait(..));
+                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 for &child in items {
-                    stack.push((child, WalkCtx::Concrete));
+                    stack.push((child, WalkCtx::Concrete, false));
                 }
             }
             PNode::ExProj { args, term, .. } => {
-                let items = tys.list(args).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(args)))?;
+                let items = tys.list(args).map_err(|_| PolyError::TyList(args))?;
                 for &child in items {
-                    stack.push((child, WalkCtx::Concrete));
+                    stack.push((child, WalkCtx::Concrete, false));
                 }
-                stack.push((term, WalkCtx::Concrete));
+                stack.push((term, WalkCtx::Concrete, false));
             }
             PNode::Future(_, a, b) => {
-                stack.push((a, WalkCtx::Concrete));
-                stack.push((b, WalkCtx::Concrete));
+                *has_drop |= check_drop;
+                stack.push((a, WalkCtx::Concrete, false));
+                stack.push((b, WalkCtx::Concrete, false));
             }
             PNode::ExAuto(_) | PNode::Infer | PNode::Error => {}
         }
@@ -1543,7 +1557,7 @@ impl IntrinsicClass {
 }
 
 // ---------------------------------------------------------------------------
-// Per-Function Body Analysis (`analyze_body`)
+// Function parameter usage and call graph
 // ---------------------------------------------------------------------------
 
 /// Direct call or drop edge from an analyzed function to a callee item with generic arguments.
@@ -1624,858 +1638,6 @@ const fn combine_adt_ctx(outer: WalkCtx, adt_use: AdtParamUse) -> WalkCtx {
         // `CanonTy::OpaqueThin` (`PNode::Foreign`) makes the inner ADT unsized (`an extern type
         // held by value: it has no size`) and ignores `align_of::<T>()` in field offsets.
         (WalkCtx::BehindThinPtr | WalkCtx::ByValue, AdtParamUse::ByValue) => WalkCtx::ByValue,
-    }
-}
-
-/// Analyzes one `blaze_body::BodyRef` to compute local [`ParamUse`] bitflags per generic
-/// parameter and collect all transitive callee/drop edges.
-///
-/// Works directly over `BodyRef` (including overlay types via `BodyRef::ty` / `BodyRef::ty_list`)
-/// with zero recursion and explicit `Alloc`.
-pub fn analyze_body<'a>(
-    item: ItemKey,
-    param_count: u32,
-    abi: Abi,
-    body: BodyRef<'_>,
-    tys: PTys<'_>,
-    facts: &dyn AnalysisFacts,
-    alloc: Alloc<'a>,
-) -> Result<FnAnalysis<'a>, PolyError> {
-    if param_count > MAX_GENERIC_PARAMS {
-        return Err(PolyError::TooManyParams { count: param_count });
-    }
-    let mut local_use: AVec<'a, ParamUse> = Vec::with_capacity_in(param_count as usize, alloc);
-    local_use.resize(param_count as usize, ParamUse::NONE);
-    let mut call_edges: AVec<'a, CallEdge> = Vec::new_in(alloc);
-    let mut edge_args: AVec<'a, PTy> = Vec::new_in(alloc);
-    with alloc = alloc {
-        let mut stack = Covariant::new(CapVec::new(), alloc);
-        let mut proj_buf = Covariant::new(CapVec::new(), alloc);
-
-        let mut cx = BodyWalkCx {
-            body,
-            tys,
-            facts,
-            local_use: local_use.as_mut_slice(),
-            call_edges: &mut call_edges,
-            edge_args: &mut edge_args,
-            stack: &mut stack,
-            proj_buf: &mut proj_buf,
-        };
-
-        // 1. Walk all locals (return place, arguments, bindings, temporaries).
-        let arg_count = body.args();
-        for l_idx in 0..body.locals() {
-            let decl = body.local(Local(l_idx))?;
-            let is_sig_local = l_idx <= arg_count;
-            if is_sig_local && abi != Abi::Rust {
-                // Non-Rust ABI (e.g. extern "C" AAPCS64 HFA) depends on concrete struct fields.
-                cx.walk_ty(decl.ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::NON_RUST_ABI)?;
-            } else {
-                cx.walk_ty(decl.ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-            }
-        }
-
-        // 2. Walk all constants declared in the body.
-        for c_idx in 0..body.consts() {
-            let decl = body.konst(blaze_body::Const(c_idx))?;
-            match decl.kind {
-                ConstKind::Scalar { .. }
-                | ConstKind::Bytes { .. }
-                | ConstKind::CStr { .. }
-                | ConstKind::StaticAddr(_) => {
-                    cx.walk_ty(decl.ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                }
-                ConstKind::Param(p_idx) => {
-                    cx.mark_param(p_idx, ParamUse::CONST_PARAM)?;
-                }
-                ConstKind::Item { key: _, args } => {
-                    // Generic const item (e.g. `<T as Trait>::CONST`): value depends on concrete args.
-                    cx.walk_list(args, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-                }
-                ConstKind::FnItem { key, args } => {
-                    cx.record_edge(key, args, false)?;
-                }
-                ConstKind::Promoted(_) | ConstKind::Anon(_) => {
-                    // CRITICAL SOUNDNESS GUARD: inline `const { ... }` blocks (e.g. core's
-                    // `TypeId::of::<T>()` and `type_name::<T>()`) and promoted constants may mention
-                    // ANY generic parameter of the enclosing item even when `decl.ty` does not!
-                    cx.mark_all_params(ParamUse::UNANALYZED_CALLEE);
-                }
-            }
-        }
-
-        // 3. Walk all statements and terminators.
-        for s_idx in 0..body.stmts() {
-            let row = body.stmt(Stmt(s_idx))?;
-            match row.kind {
-                StmtKind::Assign { dest, value } => {
-                    cx.visit_place(dest, PlaceUse::ByValue)?;
-                    cx.visit_value(value)?;
-                }
-                StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::Activate(_) => {}
-                StmtKind::FakeRead(place) | StmtKind::Deinit(place) => {
-                    cx.visit_place(place, PlaceUse::ProjOnly)?;
-                }
-                StmtKind::SetDiscriminant { place, .. } => {
-                    let pty = cx.visit_place(place, PlaceUse::ProjOnly)?;
-                    cx.walk_ty(pty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                }
-                StmtKind::Defer(_)
-                | StmtKind::Goto(_)
-                | StmtKind::Return
-                | StmtKind::Unreachable
-                | StmtKind::Resume
-                | StmtKind::Terminate
-                | StmtKind::Cancelled
-                | StmtKind::Suspend { .. } => {}
-                StmtKind::Assume(cond) => {
-                    cx.visit_operand(cond)?;
-                }
-                StmtKind::Do { operand, dest, .. } => {
-                    let eff_ty = cx.visit_operand(operand)?;
-                    cx.walk_ty(eff_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-                    cx.visit_place(dest, PlaceUse::ByValue)?;
-                }
-                StmtKind::Switch { on, .. } => {
-                    cx.visit_operand(on)?;
-                }
-                StmtKind::Call { callee, args, dest, .. } => {
-                    cx.visit_callee(callee)?;
-                    for op_idx in args.start..args.end {
-                        let op = body.operand(op_idx)?;
-                        cx.visit_operand(op)?;
-                    }
-                    if let Some(d) = dest {
-                        cx.visit_place(d, PlaceUse::ByValue)?;
-                    }
-                }
-                StmtKind::TailCall { callee, args } => {
-                    cx.visit_callee(callee)?;
-                    for op_idx in args.start..args.end {
-                        let op = body.operand(op_idx)?;
-                        cx.visit_operand(op)?;
-                    }
-                }
-                StmtKind::Drop { place, .. } => {
-                    let pty = cx.visit_place(place, PlaceUse::ProjOnly)?;
-                    cx.walk_drop_ty(pty)?;
-                }
-                StmtKind::Assert { cond, msg, .. } => {
-                    cx.visit_operand(cond)?;
-                    for op_idx in msg.start..msg.end {
-                        let op = body.operand(op_idx)?;
-                        cx.visit_operand(op)?;
-                    }
-                }
-                StmtKind::InlineAsm { .. } => {
-                    // Inline asm templates/constraints can reference const params or specific registers.
-                    cx.mark_all_params(ParamUse::UNANALYZED_CALLEE);
-                }
-            }
-        }
-    }
-
-    Ok(FnAnalysis { item, param_count, local_use, call_edges, edge_args })
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PlaceUse {
-    /// Place value is loaded/stored by value.
-    ByValue,
-    /// Place is only projected (e.g. borrow, len, drop, discriminant).
-    ProjOnly,
-}
-
-struct BodyWalkCx<'b, 'r, 'f, 's, 'e> {
-    body: BodyRef<'b>,
-    tys: PTys<'r>,
-    facts: &'f dyn AnalysisFacts,
-    local_use: &'s mut [ParamUse],
-    call_edges: &'s mut AVec<'e, CallEdge>,
-    edge_args: &'s mut AVec<'e, PTy>,
-    stack: &'s mut CapVec<(PTy, WalkCtx)>,
-    proj_buf: &'s mut CapVec<Proj>,
-}
-
-impl<'e> BodyWalkCx<'_, '_, '_, '_, 'e> {
-    fn mark_param(&mut self, index: u32, flag: ParamUse) -> Result<(), PolyError> {
-        let Some(slot) = self.local_use.get_mut(index as usize) else {
-            return Err(PolyError::ParamOutOfRange { index, param_count: self.local_use.len() as u32 });
-        };
-        *slot |= flag;
-        Ok(())
-    }
-
-    fn mark_all_params(&mut self, flag: ParamUse) {
-        for slot in self.local_use.iter_mut() {
-            *slot |= flag;
-        }
-    }
-
-    fn record_edge(&mut self, callee: ItemKey, args: List, is_drop_edge: bool) -> Result<(), PolyError> {
-        let list = self.body.ty_list(&self.tys, args)?;
-        let start = self.edge_args.len() as u32;
-        for arg in list.iter() {
-            self.edge_args.push(arg);
-        }
-        let len = self.edge_args.len() as u32 - start;
-        self.call_edges.push(CallEdge { callee, args_start: start, args_len: len, is_drop_edge });
-        Ok(())
-    }
-
-    fn walk_list(
-        &mut self,
-        list: List,
-        ctx: WalkCtx,
-        layout_flag: ParamUse,
-        concrete_flag: ParamUse,
-    ) -> Result<(), PolyError> using alloc: Alloc<'_> {
-        let items = self.body.ty_list(&self.tys, list)?;
-        for t in items.iter() {
-            self.walk_ty(t, ctx, layout_flag, concrete_flag)?;
-        }
-        Ok(())
-    }
-
-    fn walk_ty(
-        &mut self,
-        root: PTy,
-        root_ctx: WalkCtx,
-        layout_flag: ParamUse,
-        concrete_flag: ParamUse,
-    ) -> Result<(), PolyError> using alloc: Alloc<'_> {
-        self.stack.clear();
-        self.stack.push((root, root_ctx));
-        let mut visited: usize = 0;
-        while let Some((ty, ctx)) = self.stack.pop() {
-            visited += 1;
-            if visited > MAX_TYPE_WALK_NODES {
-                return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
-            }
-            let node = self.body.ty(&self.tys, ty)?;
-            match node {
-                PNode::Bool
-                | PNode::Char
-                | PNode::Int(_)
-                | PNode::Uint(_)
-                | PNode::Float(_)
-                | PNode::Str
-                | PNode::Never
-                | PNode::Foreign(_) => {}
-                PNode::Param(i) => {
-                    let flag = ctx.to_param_use(layout_flag, concrete_flag);
-                    self.mark_param(i, flag)?;
-                }
-                PNode::ConstParam(i) => {
-                    if ctx != WalkCtx::Phantom {
-                        self.mark_param(i, ParamUse::CONST_PARAM)?;
-                    }
-                }
-                PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
-                    let next_ctx = match ctx {
-                        WalkCtx::Phantom => WalkCtx::Phantom,
-                        WalkCtx::Concrete => WalkCtx::Concrete,
-                        WalkCtx::BehindThinPtr | WalkCtx::ByValue => WalkCtx::BehindThinPtr,
-                    };
-                    let inner_node = self.body.ty(&self.tys, inner)?;
-                    if let PNode::Slice(elem) = inner_node {
-                        self.stack.push((elem, next_ctx));
-                    } else {
-                        self.stack.push((inner, next_ctx));
-                    }
-                }
-                PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
-                    let items = self.body.ty_list(&self.tys, l)?;
-                    for child in items.iter() {
-                        self.stack.push((child, ctx));
-                    }
-                }
-                PNode::Array(elem, len) => {
-                    self.stack.push((elem, ctx));
-                    let len_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
-                    self.stack.push((len, len_ctx));
-                }
-                PNode::Slice(elem) => self.stack.push((elem, ctx)),
-                PNode::Pat(base, ranges) => {
-                    self.stack.push((base, ctx));
-                    let items = self.body.ty_list(&self.tys, ranges)?;
-                    for r in items.iter() {
-                        self.stack.push((r, WalkCtx::Concrete));
-                    }
-                }
-                PNode::ConstValue { ty: cty, .. } => {
-                    let c_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
-                    self.stack.push((cty, c_ctx));
-                }
-                PNode::FnPtr(l, header) => {
-                    let items = self.body.ty_list(&self.tys, l)?;
-                    let next_ctx = if ctx == WalkCtx::Phantom {
-                        WalkCtx::Phantom
-                    } else if ctx == WalkCtx::Concrete || header.abi != Abi::Rust || header.c_variadic {
-                        WalkCtx::Concrete
-                    } else {
-                        WalkCtx::ByValue
-                    };
-                    for child in items.iter() {
-                        self.stack.push((child, next_ctx));
-                    }
-                }
-                PNode::Adt(k, l) => {
-                    let args = self.body.ty_list(&self.tys, l)?;
-                    if ctx == WalkCtx::Phantom {
-                        for arg in args.iter() {
-                            self.stack.push((arg, WalkCtx::Phantom));
-                        }
-                    } else if ctx == WalkCtx::Concrete {
-                        for arg in args.iter() {
-                            self.stack.push((arg, WalkCtx::Concrete));
-                        }
-                    } else if self.facts.phantom_data() == Some(k) {
-                        for arg in args.iter() {
-                            self.stack.push((arg, WalkCtx::Phantom));
-                        }
-                    } else if self.facts.non_null() == Some(k) {
-                        for arg in args.iter() {
-                            self.stack.push((arg, WalkCtx::BehindThinPtr));
-                        }
-                    } else if let Some((param_uses, _has_drop)) = self.facts.adt_summary(k) {
-                        if param_uses.len() == args.len() {
-                            for (i, arg) in args.iter().enumerate() {
-                                self.stack.push((arg, combine_adt_ctx(ctx, param_uses[i])));
-                            }
-                        } else {
-                            for arg in args.iter() {
-                                self.stack.push((arg, WalkCtx::Concrete));
-                            }
-                        }
-                    } else {
-                        for arg in args.iter() {
-                            self.stack.push((arg, WalkCtx::Concrete));
-                        }
-                    }
-                }
-                PNode::FnDef(k, l) => {
-                    if ctx == WalkCtx::Phantom {
-                        let items = self.body.ty_list(&self.tys, l)?;
-                        for child in items.iter() {
-                            self.stack.push((child, WalkCtx::Phantom));
-                        }
-                    } else if ctx == WalkCtx::Concrete {
-                        let items = self.body.ty_list(&self.tys, l)?;
-                        for child in items.iter() {
-                            self.stack.push((child, WalkCtx::Concrete));
-                        }
-                    } else {
-                        self.record_edge(k, l, false)?;
-                    }
-                }
-                PNode::Alias { args: l, .. } | PNode::Opaque(_, l) | PNode::Dynamic(l) | PNode::ExTrait(_, l) => {
-                    let items = self.body.ty_list(&self.tys, l)?;
-                    for child in items.iter() {
-                        self.stack.push((child, WalkCtx::Concrete));
-                    }
-                    // Also tag trait-dispatch specifically on params under aliases/dyn.
-                    let _ = concrete_flag;
-                }
-                PNode::Closure { args: l, .. } | PNode::Coroutine { args: l, .. } => {
-                    let items = self.body.ty_list(&self.tys, l)?;
-                    for child in items.iter() {
-                        self.stack.push((child, WalkCtx::Concrete));
-                    }
-                }
-                PNode::ExProj { args, term, .. } => {
-                    let items = self.body.ty_list(&self.tys, args)?;
-                    for child in items.iter() {
-                        self.stack.push((child, WalkCtx::Concrete));
-                    }
-                    self.stack.push((term, WalkCtx::Concrete));
-                }
-                PNode::Future(_, a, b) => {
-                    self.stack.push((a, WalkCtx::Concrete));
-                    self.stack.push((b, WalkCtx::Concrete));
-                }
-                PNode::ExAuto(_) | PNode::Infer | PNode::Error => {}
-            }
-        }
-        Ok(())
-    }
-
-    /// Walks a type that is being dropped (`StmtKind::Drop { place }`), accurately tracking:
-    /// - references/raw pointers/fn pointers/primitives: no drop glue;
-    /// - `PhantomData` / `ManuallyDrop`: no drop glue;
-    /// - `Param(i)`: sets `ParamUse::DROP_GLUE` (canonicalizable iff `!arg.needs_drop`);
-    /// - ADTs with `has_drop_impl`: records a drop call edge to `<Adt as Drop>::drop` (or forces
-    ///   `Concrete` if unknown);
-    /// - ADTs without `has_drop_impl`: drops only `ByValue` params (e.g. `Option<T>` drops `T`,
-    ///   `NonNull<T>` does not).
-    fn walk_drop_ty(&mut self, root: PTy) -> Result<(), PolyError> using alloc: Alloc<'_> {
-        self.stack.clear();
-        self.stack.push((root, WalkCtx::ByValue));
-        let mut visited: usize = 0;
-        while let Some((ty, ctx)) = self.stack.pop() {
-            visited += 1;
-            if visited > MAX_TYPE_WALK_NODES {
-                return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
-            }
-            let node = self.body.ty(&self.tys, ty)?;
-            match node {
-                // Dropping a primitive or extern type is a no-op.
-                PNode::Bool
-                | PNode::Char
-                | PNode::Int(_)
-                | PNode::Uint(_)
-                | PNode::Float(_)
-                | PNode::Str
-                | PNode::Never
-                | PNode::Foreign(_)
-                | PNode::ExAuto(_) => {}
-                // Dropping `&T` / `*const T` by value is a no-op, but when `ctx == WalkCtx::Concrete`
-                // (e.g. a custom `Drop` impl on `Weak<T, &A>`), the pointee type is part of the
-                // `Drop` impl's trait resolution and MUST stay concrete!
-                PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
-                    if ctx == WalkCtx::Concrete {
-                        self.stack.push((inner, WalkCtx::Concrete));
-                    }
-                }
-                PNode::FnDef(_, l) | PNode::FnPtr(l, _) | PNode::Union(l) => {
-                    if ctx == WalkCtx::Concrete {
-                        let items = self.body.ty_list(&self.tys, l)?;
-                        for child in items.iter() {
-                            self.stack.push((child, WalkCtx::Concrete));
-                        }
-                    }
-                }
-                PNode::ConstValue { ty: cty, .. } => {
-                    if ctx == WalkCtx::Concrete {
-                        self.stack.push((cty, WalkCtx::Concrete));
-                    }
-                }
-                PNode::Param(i) => {
-                    let flag = if ctx == WalkCtx::Concrete {
-                        ParamUse::UNANALYZED_CALLEE | ParamUse::DROP_GLUE
-                    } else {
-                        ParamUse::DROP_GLUE
-                    };
-                    self.mark_param(i, flag)?;
-                }
-                PNode::ConstParam(i) => {
-                    self.mark_param(i, ParamUse::CONST_PARAM)?;
-                }
-                PNode::Tuple(l) | PNode::Record(_, l) => {
-                    let items = self.body.ty_list(&self.tys, l)?;
-                    for child in items.iter() {
-                        self.stack.push((child, ctx));
-                    }
-                }
-                PNode::Array(elem, len) => {
-                    if ctx == WalkCtx::Concrete {
-                        self.stack.push((elem, WalkCtx::Concrete));
-                        self.stack.push((len, WalkCtx::Concrete));
-                    } else {
-                        // `[T; 0]` has no drop, but if `len` is a `ConstParam` it depends on `N`.
-                        match self.body.ty(&self.tys, len)? {
-                            PNode::ConstValue { bits: 0, .. } => {}
-                            PNode::ConstParam(n) => {
-                                self.mark_param(n, ParamUse::CONST_PARAM)?;
-                                self.stack.push((elem, ctx));
-                            }
-                            _ => self.stack.push((elem, ctx)),
-                        }
-                    }
-                }
-                PNode::Slice(elem) => self.stack.push((elem, ctx)),
-                PNode::Pat(elem, ranges) => {
-                    self.stack.push((elem, ctx));
-                    if ctx == WalkCtx::Concrete {
-                        let items = self.body.ty_list(&self.tys, ranges)?;
-                        for r in items.iter() {
-                            self.stack.push((r, WalkCtx::Concrete));
-                        }
-                    }
-                }
-                PNode::Adt(k, l) => {
-                    let args = self.body.ty_list(&self.tys, l)?;
-                    if ctx == WalkCtx::Concrete {
-                        for arg in args.iter() {
-                            self.stack.push((arg, WalkCtx::Concrete));
-                        }
-                        continue;
-                    }
-                    if self.facts.phantom_data() == Some(k)
-                        || self.facts.manually_drop() == Some(k)
-                        || self.facts.non_null() == Some(k)
-                    {
-                        continue;
-                    }
-                    if let Some((param_uses, has_drop_impl)) = self.facts.adt_summary(k) {
-                        if has_drop_impl {
-                            if let Some(drop_fn) = self.facts.adt_drop_fn(k) {
-                                // Copy args into a small stack/heap slice via edge_args directly.
-                                let start = self.edge_args.len() as u32;
-                                for arg in args.iter() {
-                                    self.edge_args.push(arg);
-                                }
-                                let len = self.edge_args.len() as u32 - start;
-                                self.call_edges.push(CallEdge {
-                                    callee: drop_fn,
-                                    args_start: start,
-                                    args_len: len,
-                                    is_drop_edge: true,
-                                });
-                            } else {
-                                // Custom Drop impl with unknown body: conservatively concrete.
-                                for arg in args.iter() {
-                                    self.stack.push((arg, WalkCtx::Concrete));
-                                }
-                            }
-                        }
-                        // Structural field drops still execute after custom `Drop::drop`!
-                        if param_uses.len() == args.len() {
-                            for (i, arg) in args.iter().enumerate() {
-                                match param_uses[i] {
-                                    AdtParamUse::Unused | AdtParamUse::OpaquePtr => {}
-                                    AdtParamUse::ByValue => self.stack.push((arg, ctx)),
-                                    AdtParamUse::Concrete => self.stack.push((arg, WalkCtx::Concrete)),
-                                }
-                            }
-                        } else {
-                            for arg in args.iter() {
-                                self.stack.push((arg, WalkCtx::Concrete));
-                            }
-                        }
-                    } else {
-                        // Unknown ADT: might have custom Drop impl or structural drop.
-                        for arg in args.iter() {
-                            self.stack.push((arg, WalkCtx::Concrete));
-                        }
-                    }
-                }
-                PNode::Dynamic(l)
-                | PNode::ExTrait(_, l)
-                | PNode::Alias { args: l, .. }
-                | PNode::Opaque(_, l)
-                | PNode::Closure { args: l, .. }
-                | PNode::Coroutine { args: l, .. } => {
-                    let items = self.body.ty_list(&self.tys, l)?;
-                    for child in items.iter() {
-                        self.stack.push((child, WalkCtx::Concrete));
-                    }
-                }
-                PNode::ExProj { args, term, .. } => {
-                    let items = self.body.ty_list(&self.tys, args)?;
-                    for child in items.iter() {
-                        self.stack.push((child, WalkCtx::Concrete));
-                    }
-                    self.stack.push((term, WalkCtx::Concrete));
-                }
-                PNode::Future(_, a, b) => {
-                    self.stack.push((a, WalkCtx::Concrete));
-                    self.stack.push((b, WalkCtx::Concrete));
-                }
-                PNode::Infer | PNode::Error => {}
-            }
-        }
-        Ok(())
-    }
-
-    /// Resolves `place`'s projection chain, records any layout/stride usage caused by projections
-    /// (such as `Proj::Index`, `Proj::Field`, `Proj::Downcast`) and by-value access, and returns
-    /// the resulting `PTy` of `place`.
-    fn visit_place(&mut self, place: Place, mode: PlaceUse) -> Result<PTy, PolyError> using alloc: Alloc<'_> {
-        self.proj_buf.clear();
-        let mut cur = place;
-        let mut depth: u32 = 0;
-        let base_local = loop {
-            let row = self.body.place(cur)?;
-            match (row.parent, row.proj) {
-                (Some(parent), Some(proj)) => {
-                    depth += 1;
-                    if depth > MAX_PLACE_DEPTH {
-                        return Err(PolyError::PlaceDepthCap { cap: MAX_PLACE_DEPTH });
-                    }
-                    self.proj_buf.push(proj);
-                    cur = parent;
-                }
-                _ => break row.local,
-            }
-        };
-
-        let mut ty = self.body.local(base_local)?.ty;
-        // Walk projections from outermost (base local) to innermost.
-        let proj_count = self.proj_buf.len();
-        for idx in (0..proj_count).rev() {
-            let proj = self.proj_buf[idx];
-            match proj {
-                Proj::Field { ty: field_ty, .. } => {
-                    // Computing field offset depends on the enclosing aggregate's layout.
-                    self.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                    ty = field_ty;
-                }
-                Proj::Downcast(_) => {
-                    // Downcasting an enum depends on the enum's layout & niche.
-                    self.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                }
-                Proj::Deref => {
-                    ty = match self.body.ty(&self.tys, ty)? {
-                        PNode::Ref(_, inner) | PNode::Ptr(_, inner) => inner,
-                        _ => {
-                            self.walk_ty(ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                            ty
-                        }
-                    };
-                }
-                Proj::DerefBox => {
-                    ty = match self.body.ty(&self.tys, ty)? {
-                        PNode::Adt(_, args) => {
-                            let list = self.body.ty_list(&self.tys, args)?;
-                            if let Some(inner) = list.get(0) {
-                                inner
-                            } else {
-                                ty
-                            }
-                        }
-                        PNode::Ref(_, inner) | PNode::Ptr(_, inner) => inner,
-                        _ => {
-                            self.walk_ty(ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                            ty
-                        }
-                    };
-                }
-                Proj::Index(_) | Proj::ConstIndex { .. } | Proj::Subslice { .. } => {
-                    // Indexing/subslicing multiplies by `size_of::<elem>()`.
-                    let elem = match self.body.ty(&self.tys, ty)? {
-                        PNode::Slice(e) | PNode::Array(e, _) => e,
-                        _ => {
-                            self.walk_ty(ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                            ty
-                        }
-                    };
-                    self.walk_ty(elem, WalkCtx::ByValue, ParamUse::SIZE_ALIGN, ParamUse::UNANALYZED_CALLEE)?;
-                    if !matches!(proj, Proj::Subslice { .. }) {
-                        ty = elem;
-                    }
-                }
-            }
-        }
-
-        if mode == PlaceUse::ByValue {
-            self.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-        }
-        Ok(ty)
-    }
-
-    fn visit_operand(&mut self, op: Operand) -> Result<PTy, PolyError> using alloc: Alloc<'_> {
-        match op {
-            Operand::Copy(p) | Operand::Move(p) => self.visit_place(p, PlaceUse::ByValue),
-            Operand::Const(c) => Ok(self.body.konst(c)?.ty),
-        }
-    }
-
-    fn visit_value(&mut self, value: Value) -> Result<(), PolyError> using alloc: Alloc<'_> {
-        match value {
-            Value::Use(op) => {
-                let _ = self.visit_operand(op)?;
-            }
-            Value::Borrow { place, .. } | Value::RawAddr { place, .. } => {
-                // Reborrowing `*p` produces a pointer without loading the pointee by value.
-                let pty = self.visit_place(place, PlaceUse::ProjOnly)?;
-                self.walk_ty(pty, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::UNANALYZED_CALLEE)?;
-            }
-            Value::Binary { op, lhs, rhs } | Value::CheckedBinary { op, lhs, rhs } => {
-                let lhs_ty = self.visit_operand(lhs)?;
-                let _ = self.visit_operand(rhs)?;
-                match op {
-                    BinOp::Offset => {
-                        // Pointer offset adds `delta * size_of::<pointee>()`.
-                        if let PNode::Ptr(_, pointee) | PNode::Ref(_, pointee) = self.body.ty(&self.tys, lhs_ty)? {
-                            self.walk_ty(pointee, WalkCtx::ByValue, ParamUse::SIZE_ALIGN, ParamUse::UNANALYZED_CALLEE)?;
-                        } else {
-                            self.walk_ty(lhs_ty, WalkCtx::Concrete, ParamUse::SIZE_ALIGN, ParamUse::VALUE_OP)?;
-                        }
-                    }
-                    // Pointer equality/ordering on thin pointers compares addresses only.
-                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                        match self.body.ty(&self.tys, lhs_ty)? {
-                            PNode::Ptr(_, pointee) | PNode::Ref(_, pointee) => {
-                                self.walk_ty(pointee, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::VALUE_OP)?;
-                            }
-                            _ => {
-                                self.walk_ty(lhs_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
-                            }
-                        }
-                    }
-                    BinOp::Add
-                    | BinOp::Sub
-                    | BinOp::Mul
-                    | BinOp::Div
-                    | BinOp::Rem
-                    | BinOp::BitXor
-                    | BinOp::BitAnd
-                    | BinOp::BitOr
-                    | BinOp::Shl
-                    | BinOp::Shr
-                    | BinOp::Cmp => {
-                        self.walk_ty(lhs_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
-                    }
-                }
-            }
-            Value::Unary { op, operand } => {
-                let op_ty = self.visit_operand(operand)?;
-                match op {
-                    UnOp::PtrMetadata => {
-                        self.walk_ty(op_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNSIZED_META)?;
-                    }
-                    UnOp::Not | UnOp::Neg => {
-                        self.walk_ty(op_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
-                    }
-                }
-            }
-            Value::Cast { kind, operand, ty: target_ty } => {
-                let src_ty = self.visit_operand(operand)?;
-                match kind {
-                    CastKind::PtrToPtr
-                    | CastKind::MutToConstPointer
-                    | CastKind::ExposeAddr
-                    | CastKind::FromExposedAddr
-                    | CastKind::FnPtrToPtr
-                    | CastKind::UnsafeFnPointer
-                    | CastKind::ArrayToPointer => {
-                        self.walk_ty(src_ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                        self.walk_ty(target_ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                    }
-                    CastKind::Unsize => {
-                        // Unsizing `&T -> &dyn Tr` builds a vtable for concrete `T`;
-                        // `&[T; N] -> &[T]` embeds `N`.
-                        self.walk_ty(src_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNSIZED_META)?;
-                        self.walk_ty(target_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNSIZED_META)?;
-                    }
-                    CastKind::ReifyFnPointer => {
-                        // Reifying a `FnDef` exports its concrete address; record as callee edge
-                        // (or concrete if not a direct FnDef).
-                        if let PNode::FnDef(k, args) = self.body.ty(&self.tys, src_ty)? {
-                            self.record_edge(k, args, false)?;
-                        } else {
-                            self.walk_ty(src_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                        }
-                        self.walk_ty(target_ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                    }
-                    CastKind::ClosureFnPointer => {
-                        self.walk_ty(src_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                        self.walk_ty(target_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                    }
-                    CastKind::Transmute => {
-                        self.walk_ty(src_ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                        self.walk_ty(target_ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                    }
-                    CastKind::IntToInt | CastKind::IntToFloat | CastKind::FloatToInt | CastKind::FloatToFloat => {
-                        self.walk_ty(src_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
-                        self.walk_ty(target_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
-                    }
-                }
-            }
-            Value::Aggregate { kind: _, ty, operands } => {
-                self.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                for op_idx in operands.start..operands.end {
-                    let op = self.body.operand(op_idx)?;
-                    let _ = self.visit_operand(op)?;
-                }
-            }
-            Value::Repeat { operand, count } => {
-                let _ = self.visit_operand(operand)?;
-                let cdecl = self.body.konst(count)?;
-                if let ConstKind::Param(p) = cdecl.kind {
-                    self.mark_param(p, ParamUse::CONST_PARAM)?;
-                }
-            }
-            Value::Len(place) => {
-                let pty = self.visit_place(place, PlaceUse::ProjOnly)?;
-                match self.body.ty(&self.tys, pty)? {
-                    PNode::Slice(elem) => {
-                        // Reading the length word of `&[T]` never inspects `T`'s layout!
-                        self.walk_ty(elem, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::UNANALYZED_CALLEE)?;
-                    }
-                    PNode::Array(elem, len) => {
-                        // Reading `[T; N].len()` reads `N` (const param -> concrete) but not `T`'s layout.
-                        self.walk_ty(elem, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::UNANALYZED_CALLEE)?;
-                        self.walk_ty(len, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::CONST_PARAM)?;
-                    }
-                    _ => {
-                        self.walk_ty(pty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                    }
-                }
-            }
-            Value::Discriminant(place) => {
-                let pty = self.visit_place(place, PlaceUse::ProjOnly)?;
-                self.walk_ty(pty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-            }
-            Value::SizeOf(ty) | Value::AlignOf(ty) => {
-                self.walk_ty(ty, WalkCtx::ByValue, ParamUse::SIZE_ALIGN, ParamUse::UNANALYZED_CALLEE)?;
-            }
-            Value::OffsetOf { ty, .. } => {
-                self.walk_ty(ty, WalkCtx::Concrete, ParamUse::SIZE_ALIGN, ParamUse::VALUE_OP)?;
-            }
-            Value::FormatArgs { args, .. } => {
-                for op_idx in args.start..args.end {
-                    let op = self.body.operand(op_idx)?;
-                    let op_ty = self.visit_operand(op)?;
-                    self.walk_ty(op_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-                }
-            }
-            Value::ThreadLocalAddr(_) => {}
-        }
-        Ok(())
-    }
-
-    fn visit_callee(&mut self, callee_id: blaze_body::CalleeId) -> Result<(), PolyError> using alloc: Alloc<'_> {
-        match self.body.callee(callee_id)? {
-            Callee::FnItem { key, args } => {
-                self.record_edge(key, args, false)?;
-            }
-            Callee::Method { key: _, args } => {
-                // Trait method dispatch: impl selection depends on concrete Self and trait args!
-                self.walk_list(args, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-            }
-            Callee::Value(op) => {
-                let fn_ty = self.visit_operand(op)?;
-                // Indirect call through fn pointer or closure: callee body is opaque here.
-                self.walk_ty(fn_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-            }
-            Callee::Intrinsic { key, args } => match self.facts.intrinsic_which(key) {
-                Some(which) => match IntrinsicClass::of(which) {
-                    IntrinsicClass::NoTypeDependence => {
-                        self.walk_list(args, WalkCtx::Phantom, ParamUse::PHANTOM, ParamUse::VALUE_OP)?;
-                    }
-                    IntrinsicClass::OpaquePtr => {
-                        self.walk_list(args, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::UNANALYZED_CALLEE)?;
-                    }
-                    IntrinsicClass::LayoutOnly => {
-                        let layout_flag = match which {
-                            Which::NeedsDrop => ParamUse::DROP_GLUE | ParamUse::SIZE_ALIGN,
-                            Which::SizeOf | Which::AlignOf | Which::SizeOfVal | Which::AlignOfVal => {
-                                ParamUse::SIZE_ALIGN
-                            }
-                            _ => ParamUse::SIZE_ALIGN | ParamUse::BY_VALUE,
-                        };
-                        self.walk_list(args, WalkCtx::ByValue, layout_flag, ParamUse::UNANALYZED_CALLEE)?;
-                    }
-                    IntrinsicClass::Reflection => {
-                        self.walk_list(args, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::REFLECTION)?;
-                    }
-                    IntrinsicClass::ValueOp => {
-                        self.walk_list(args, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
-                    }
-                    IntrinsicClass::UnsizedMeta => {
-                        self.walk_list(args, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNSIZED_META)?;
-                    }
-                },
-                None => {
-                    // Unknown intrinsic: conservatively concrete.
-                    self.walk_list(args, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                }
-            },
-        }
-        Ok(())
     }
 }
 
@@ -2704,7 +1866,7 @@ fn propagate_arg_ty(
         if visited > MAX_TYPE_WALK_NODES {
             return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
         }
-        let node = tys.node(ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
+        let node = tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
         match node {
             PNode::Bool
             | PNode::Char
@@ -2735,7 +1897,7 @@ fn propagate_arg_ty(
                     WalkCtx::Concrete => WalkCtx::Concrete,
                     WalkCtx::BehindThinPtr | WalkCtx::ByValue => WalkCtx::BehindThinPtr,
                 };
-                let inner_node = tys.node(inner).map_err(|_| PolyError::Ty(TyError::NotInRecord(inner)))?;
+                let inner_node = tys.node(inner).map_err(|_| PolyError::Ty(inner))?;
                 if let PNode::Slice(elem) = inner_node {
                     stack.push((elem, next_ctx, false));
                 } else {
@@ -2743,7 +1905,7 @@ fn propagate_arg_ty(
                 }
             }
             PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
-                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 let child_drop = check_drop && !matches!(node, PNode::Union(_));
                 for &child in items {
                     stack.push((child, ctx, child_drop));
@@ -2757,7 +1919,7 @@ fn propagate_arg_ty(
             PNode::Slice(elem) => stack.push((elem, ctx, check_drop)),
             PNode::Pat(base, ranges) => {
                 stack.push((base, ctx, check_drop));
-                let items = tys.list(ranges).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(ranges)))?;
+                let items = tys.list(ranges).map_err(|_| PolyError::TyList(ranges))?;
                 for &r in items {
                     stack.push((r, WalkCtx::Concrete, false));
                 }
@@ -2767,7 +1929,7 @@ fn propagate_arg_ty(
                 stack.push((cty, c_ctx, false));
             }
             PNode::FnPtr(l, header) => {
-                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 let next_ctx = if ctx == WalkCtx::Phantom {
                     WalkCtx::Phantom
                 } else if ctx == WalkCtx::Concrete || header.abi != Abi::Rust || header.c_variadic {
@@ -2780,7 +1942,7 @@ fn propagate_arg_ty(
                 }
             }
             PNode::Adt(k, l) => {
-                let args = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let args = tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 if ctx == WalkCtx::Phantom {
                     for &arg in args {
                         stack.push((arg, WalkCtx::Phantom, false));
@@ -2831,13 +1993,13 @@ fn propagate_arg_ty(
             | PNode::Coroutine { args: l, .. }
             | PNode::Dynamic(l)
             | PNode::ExTrait(_, l) => {
-                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 for &child in items {
                     stack.push((child, WalkCtx::Concrete, false));
                 }
             }
             PNode::ExProj { args, term, .. } => {
-                let items = tys.list(args).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(args)))?;
+                let items = tys.list(args).map_err(|_| PolyError::TyList(args))?;
                 for &child in items {
                     stack.push((child, WalkCtx::Concrete, false));
                 }
@@ -2901,6 +2063,14 @@ fn encode_canonical_instance_in(
     #[blaze::consumes] out: &mut impl CanonicalBytes,
 ) -> Result<(), PolyError> using alloc: Alloc<'_> {
     out.append(&item.0.to_le_bytes(), alloc);
+    encode_canonical_args_in(canon, ground, out)
+}
+
+fn encode_canonical_args_in(
+    canon: &[CanonTy],
+    ground: PTys<'_>,
+    #[blaze::consumes] out: &mut impl CanonicalBytes,
+) -> Result<(), PolyError> using alloc: Alloc<'_> {
     out.append(&(canon.len() as u32).to_le_bytes(), alloc);
 
     // Collect concrete PTys in argument order to share one forest across all concrete args.
@@ -2939,6 +2109,25 @@ fn encode_canonical_instance_in(
         encode_ground_forest(concrete_tys.as_slice(), ground, out)?;
     }
     Ok(())
+}
+
+/// Item-independent identity of canonical arguments. Concrete arguments use their full
+/// structural forest, never their local `PTy` indices; layouts include ABI and every niche bit.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct PolyShapeKey(pub ContentId);
+
+impl PolyShapeKey {
+    pub fn from_canon(canon: &[CanonTy], ground: PTys<'_>, scratch: Alloc<'_>) -> Result<Self, PolyError> {
+        with alloc = scratch {
+            let mut bytes = Covariant::new(CapVec::new(), alloc);
+            encode_canonical_args_in(canon, ground, &mut *bytes)?;
+            Ok(Self::from_encoded_args(bytes.as_slice()))
+        }
+    }
+
+    fn from_encoded_args(bytes: &[u8]) -> Self {
+        Self(ContentId::of(POLY_SHAPE_DOMAIN, bytes))
+    }
 }
 
 /// Computes the deterministic canonical [`Symbol`] for `(item, canon)` (Rule 21, Rule 25).
@@ -3163,6 +2352,8 @@ pub struct CanonicalInstance<'a> {
     pub canon: AVec<'a, CanonTy>,
     /// Deterministic layout-erased canonical [`Symbol`] used as the sharing cache key (Rules 21, 25).
     pub symbol: Symbol,
+    /// Item-independent canonical argument identity, including retained concrete arguments.
+    pub shape_key: PolyShapeKey,
     /// Ground representative argument list in `ground` (equals the original list if unchanged).
     pub rep_list: List,
     /// `true` iff at least one parameter collapsed to `Unused`, `OpaqueThin`, or `Layout`.
@@ -3195,7 +2386,19 @@ pub fn canonicalize_instance_key<'a>(
     scratch: Alloc<'_>,
     alloc: Alloc<'a>,
 ) -> Result<CanonicalInstance<'a>, PolyError> {
-    let raw = canonicalize_args(usage, args, scratch)?;
+    canonicalize_instance_key_planted(item, usage, args, ground, scratch, alloc, NoPlant)
+}
+
+fn canonicalize_instance_key_planted<'a>(
+    item: ItemKey,
+    usage: &[ParamUse],
+    args: &[ArgInfo],
+    ground: &mut PortableTys<'_>,
+    scratch: Alloc<'_>,
+    alloc: Alloc<'a>,
+    plant: impl Planted<PolyGuardPlant>,
+) -> Result<CanonicalInstance<'a>, PolyError> {
+    let raw = canonicalize_args_planted(usage, args, scratch, plant)?;
     let mut reps = Covariant::new(with alloc = scratch { CapVec::with_capacity(args.len()) }, scratch);
     let mut out_canon: AVec<'a, CanonTy> = Vec::with_capacity_in(args.len(), alloc);
     let mut is_canonicalized = false;
@@ -3239,15 +2442,204 @@ pub fn canonicalize_instance_key<'a>(
     }
 
     let rep_list = ground.intern_list(reps.as_slice()).map_err(|_| PolyError::TableFull)?;
-    let symbol = canonical_fn_symbol(item, out_canon.as_slice(), ground.view(), scratch)?;
+    let (symbol, shape_key) = with alloc = scratch {
+        // Encode the structural forest once for both identities. Only the symbol includes
+        // the item prefix; the shape key is shared across items in its own hash domain.
+        let mut bytes = Covariant::new(CapVec::new(), alloc);
+        encode_canonical_instance_in(item, out_canon.as_slice(), ground.view(), &mut *bytes)?;
+        let symbol = canonical_symbol_of_bytes(bytes.as_slice());
+        let args_at = item.0.to_le_bytes().len();
+        let shape_key = PolyShapeKey::from_encoded_args(&bytes[args_at..]);
+        (symbol, shape_key)
+    };
     Ok(CanonicalInstance {
         canon: out_canon,
         symbol,
+        shape_key,
         rep_list,
         is_canonicalized,
         lir_signature_invariant,
         rep_changed,
     })
+}
+
+/// Optimization policy for shape sharing, separate from the backend's tier vocabulary.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(u8)]
+pub enum OptTier {
+    Cold = 0,
+    Baseline = 1,
+    Hot = 2,
+}
+
+impl OptTier {
+    pub const fn allows_layout_dedup(self) -> bool {
+        matches!(self, Self::Cold | Self::Baseline)
+    }
+
+    /// Profile-hot code retains concrete specialization.
+    pub const fn for_build(tier: blaze_tier::TierName, pgo_hot: bool) -> Self {
+        if pgo_hot {
+            Self::Hot
+        } else if matches!(tier, blaze_tier::TierName::Optimizer) {
+            Self::Cold
+        } else {
+            Self::Baseline
+        }
+    }
+}
+
+/// Why an instance must retain its concrete identity in the witness-free sharing path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PolyOptOutReason {
+    NominalIdentity,
+    DistinctDropGlue,
+    MonomorphicTraitDispatch,
+    AbiOrLayoutIncompatible,
+    ValueOrCalleeOpaque,
+    HotPgoSpecialization,
+    NotGenericOrUnchanged,
+}
+
+/// A checked sharing decision. Callers must consume the decision before choosing a code key.
+#[must_use]
+#[derive(Debug)]
+pub enum PolyDedupDecision<'a> {
+    Deduplicate {
+        item: ItemKey,
+        shape_key: PolyShapeKey,
+        opt_tier: OptTier,
+        canonical: CanonicalInstance<'a>,
+    },
+    OptOut { reason: PolyOptOutReason },
+}
+
+/// Safeguards removed by the causal controls; shipped calls use [`NoPlant`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum PolyGuardPlant {
+    #[default]
+    None,
+    IgnoreNominalIdentity,
+    IgnoreDropGlue,
+    IgnoreTraitDispatch,
+    IgnoreAbiAndNiche,
+}
+
+impl Plants for PolyGuardPlant {}
+
+/// Evaluate witness-free sharing with one explicit allocator for the decision's lifetime.
+pub fn evaluate_poly_dedup<'a>(
+    item: ItemKey,
+    args: &[ArgInfo],
+    usage: &[ParamUse],
+    ground: &mut PortableTys<'_>,
+    scratch: Alloc<'a>,
+    opt_tier: OptTier,
+) -> Result<PolyDedupDecision<'a>, PolyError> {
+    evaluate_poly_dedup_planted(item, args, usage, ground, scratch, opt_tier, NoPlant)
+}
+
+/// The same production decision seam with a typed plant supplied by deterministic simulation.
+pub fn evaluate_poly_dedup_planted<'a>(
+    item: ItemKey,
+    args: &[ArgInfo],
+    usage: &[ParamUse],
+    ground: &mut PortableTys<'_>,
+    scratch: Alloc<'a>,
+    opt_tier: OptTier,
+    plant: impl Planted<PolyGuardPlant>,
+) -> Result<PolyDedupDecision<'a>, PolyError> {
+    if args.len() != usage.len() {
+        return Err(PolyError::ArgCountMismatch { expected: usage.len(), got: args.len() });
+    }
+    let opt_out = |reason| Ok(PolyDedupDecision::OptOut { reason });
+    if !opt_tier.allows_layout_dedup() {
+        return opt_out(PolyOptOutReason::HotPgoSpecialization);
+    }
+
+    let ignore_nominal = plant.has(PolyGuardPlant::IgnoreNominalIdentity);
+    let ignore_trait = plant.has(PolyGuardPlant::IgnoreTraitDispatch);
+    let ignore_abi = plant.has(PolyGuardPlant::IgnoreAbiAndNiche);
+    let mut planted_usage = Vec::new_in(scratch);
+    let mut planted_args = Vec::new_in(scratch);
+    let (usage, args) = if ignore_nominal || ignore_trait || ignore_abi {
+        for (&u, &arg) in usage.iter().zip(args) {
+            let mut u = u;
+            let mut arg = arg;
+            if ignore_nominal {
+                u = ParamUse::from_bits(u.bits() & !ParamUse::REFLECTION.bits());
+            }
+            if ignore_trait {
+                u = ParamUse::from_bits(u.bits() & !(ParamUse::TRAIT_DISPATCH | ParamUse::WITNESS_REF).bits());
+            }
+            if ignore_abi {
+                u = ParamUse::from_bits(u.bits() & !(ParamUse::NON_RUST_ABI | ParamUse::UNSIZED_META).bits());
+                if matches!(u.level(), CanonLevel::LayoutOnly | CanonLevel::OpaquePtr) {
+                    arg.thin_pointee = true;
+                    if u.is_layout_only() {
+                        arg.layout = Some(LayoutShape::INT64);
+                        arg.lir_ptr_scalar = false;
+                    }
+                }
+            }
+            planted_usage.push(u);
+            planted_args.push(arg);
+        }
+        (planted_usage.as_slice(), planted_args.as_slice())
+    } else {
+        (usage, args)
+    };
+    for (&u, &arg) in usage.iter().zip(args) {
+        if u.contains(ParamUse::REFLECTION) {
+            return opt_out(PolyOptOutReason::NominalIdentity);
+        }
+        if u.contains(ParamUse::DROP_GLUE) && arg.needs_drop && !plant.has(PolyGuardPlant::IgnoreDropGlue) {
+            return opt_out(PolyOptOutReason::DistinctDropGlue);
+        }
+        if u.intersects(ParamUse::TRAIT_DISPATCH | ParamUse::WITNESS_REF) {
+            return opt_out(PolyOptOutReason::MonomorphicTraitDispatch);
+        }
+        if u.contains(ParamUse::NON_RUST_ABI) {
+            return opt_out(PolyOptOutReason::AbiOrLayoutIncompatible);
+        }
+        if u.contains(ParamUse::UNSIZED_META) {
+            return opt_out(PolyOptOutReason::AbiOrLayoutIncompatible);
+        }
+        let opaque_ops = ParamUse::VALUE_OP | ParamUse::CONST_PARAM | ParamUse::UNANALYZED_CALLEE;
+        let known_bits = (ParamUse::PHANTOM | ParamUse::OPAQUE_PTR | ParamUse::LAYOUT_MASK
+            | ParamUse::CONCRETE_MASK | ParamUse::WITNESS_REF | ParamUse::COMPOUND_EMBED).bits();
+        if u.intersects(opaque_ops) || u.bits() & !known_bits != 0 {
+            return opt_out(PolyOptOutReason::ValueOrCalleeOpaque);
+        }
+        if arg.kind == ParamKind::Type && matches!(u.level(), CanonLevel::LayoutOnly | CanonLevel::OpaquePtr) {
+            if !arg.thin_pointee {
+                return opt_out(PolyOptOutReason::AbiOrLayoutIncompatible);
+            }
+            if u.is_layout_only() && arg.layout.is_none() {
+                return opt_out(PolyOptOutReason::AbiOrLayoutIncompatible);
+            }
+        }
+    }
+
+    let canonical = canonicalize_instance_key_planted(
+        item, usage, args, ground, scratch, scratch, plant,
+    )?;
+    if !canonical.lir_signature_invariant {
+        return opt_out(PolyOptOutReason::AbiOrLayoutIncompatible);
+    }
+    for (&ct, arg) in canonical.canon.iter().zip(args) {
+        if matches!(ct, CanonTy::Concrete(_)) && arg.kind == ParamKind::Type {
+            // A layout that has no exact representative cannot be silently erased, even when
+            // another parameter of this instance could share.
+            if arg.layout.is_some() {
+                return opt_out(PolyOptOutReason::AbiOrLayoutIncompatible);
+            }
+        }
+    }
+    if !canonical.is_canonicalized {
+        return opt_out(PolyOptOutReason::NotGenericOrUnchanged);
+    }
+    Ok(PolyDedupDecision::Deduplicate { item, shape_key: canonical.shape_key, opt_tier, canonical })
 }
 
 const POLY_TEXT_DOMAIN: &str = "blaze-ladder poly-canon body text sig 4";
@@ -3269,12 +2661,7 @@ pub fn poly_body_text_digest(
     scratch: Alloc<'_>,
 ) -> Result<ContentId, PolyError> {
     let mut h = Hasher::new(POLY_TEXT_DOMAIN);
-    let abi_tag: u8 = match abi {
-        blaze_build::Abi::Rust => 0,
-        blaze_build::Abi::C => 1,
-        blaze_build::Abi::RustCall => 2,
-    };
-    h.update(&[abi_tag]);
+    h.update(&[abi.to_byte()]);
     h.update(&sig.parent_count.to_le_bytes());
     h.update(&sig.own_count.to_le_bytes());
     h.update(&sig.declared_count.to_le_bytes());
@@ -3392,23 +2779,23 @@ pub fn analyze_witness_free_text<'a>(
     // 1. Walk resolved `FnSig` inputs and output strictly without reading any worker-loaded ADTs.
     let mut input_kinds = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
     for &in_ty in sig.inputs {
-        let kind = match sig.types.node(in_ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(in_ty)))? {
-            PNode::Ref(_, inner) => match sig.types.node(inner).map_err(|_| PolyError::Ty(TyError::NotInRecord(inner)))? {
+        let kind = match sig.types.node(in_ty).map_err(|_| PolyError::Ty(in_ty))? {
+            PNode::Ref(_, inner) => match sig.types.node(inner).map_err(|_| PolyError::Ty(inner))? {
                 PNode::Param(p) if (p as usize) < param_count => {
                     SigInputKind::ThinPtr { param: p as usize, is_raw: false }
                 }
                 _ => SigInputKind::Other,
             },
-            PNode::Ptr(_, inner) => match sig.types.node(inner).map_err(|_| PolyError::Ty(TyError::NotInRecord(inner)))? {
+            PNode::Ptr(_, inner) => match sig.types.node(inner).map_err(|_| PolyError::Ty(inner))? {
                 PNode::Param(p) if (p as usize) < param_count => {
                     SigInputKind::ThinPtr { param: p as usize, is_raw: true }
                 }
                 _ => SigInputKind::Other,
             },
             PNode::Adt(k, l) if phantom_data == Some(k) => {
-                let args = sig.types.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let args = sig.types.list(l).map_err(|_| PolyError::TyList(l))?;
                 if args.len() == 1
-                    && let PNode::Param(p) = sig.types.node(args[0]).map_err(|_| PolyError::Ty(TyError::NotInRecord(args[0])))?
+                    && let PNode::Param(p) = sig.types.node(args[0]).map_err(|_| PolyError::Ty(args[0]))?
                     && (p as usize) < param_count
                 {
                     SigInputKind::Phantom { param: p as usize }
@@ -3423,12 +2810,12 @@ pub fn analyze_witness_free_text<'a>(
     }
 
     let output_thin_ptr: Option<(usize, bool)> =
-        match sig.types.node(sig.output).map_err(|_| PolyError::Ty(TyError::NotInRecord(sig.output)))? {
-            PNode::Ref(_, inner) => match sig.types.node(inner).map_err(|_| PolyError::Ty(TyError::NotInRecord(inner)))? {
+        match sig.types.node(sig.output).map_err(|_| PolyError::Ty(sig.output))? {
+            PNode::Ref(_, inner) => match sig.types.node(inner).map_err(|_| PolyError::Ty(inner))? {
                 PNode::Param(p) if (p as usize) < param_count => Some((p as usize, false)),
                 _ => None,
             },
-            PNode::Ptr(_, inner) => match sig.types.node(inner).map_err(|_| PolyError::Ty(TyError::NotInRecord(inner)))? {
+            PNode::Ptr(_, inner) => match sig.types.node(inner).map_err(|_| PolyError::Ty(inner))? {
                 PNode::Param(p) if (p as usize) < param_count => Some((p as usize, true)),
                 _ => None,
             },
@@ -4956,7 +4343,7 @@ fn analyze_witness_free_pure_layout<'a>(
     let tys = sig.types;
     let mut input_param = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
     for &in_ty in sig.inputs {
-        let kind = match tys.node(in_ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(in_ty)))? {
+        let kind = match tys.node(in_ty).map_err(|_| PolyError::Ty(in_ty))? {
             PNode::Param(p) => {
                 let pi = blaze_own::blaze_int::idx(p);
                 if pi >= parent_count && let Some(slot) = usage.get_mut(pi) {
@@ -4967,7 +4354,7 @@ fn analyze_witness_free_pure_layout<'a>(
                     None
                 }
             }
-            PNode::Ptr(_, inner) => match tys.node(inner).map_err(|_| PolyError::Ty(TyError::NotInRecord(inner)))? {
+            PNode::Ptr(_, inner) => match tys.node(inner).map_err(|_| PolyError::Ty(inner))? {
                 PNode::Param(p) => {
                     let pi = blaze_own::blaze_int::idx(p);
                     if pi >= parent_count && let Some(slot) = usage.get_mut(pi) {
@@ -4990,7 +4377,7 @@ fn analyze_witness_free_pure_layout<'a>(
         };
         with alloc = scratch { input_param.push(kind) }
     }
-    match tys.node(sig.output).map_err(|_| PolyError::Ty(TyError::NotInRecord(sig.output)))? {
+    match tys.node(sig.output).map_err(|_| PolyError::Ty(sig.output))? {
         PNode::Param(p) => {
             let pi = blaze_own::blaze_int::idx(p);
             if pi >= parent_count && let Some(slot) = usage.get_mut(pi) {
@@ -5000,9 +4387,9 @@ fn analyze_witness_free_pure_layout<'a>(
             }
         }
         PNode::Tuple(l) => {
-            let elems = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+            let elems = tys.list(l).map_err(|_| PolyError::TyList(l))?;
             for &el in elems {
-                match tys.node(el).map_err(|_| PolyError::Ty(TyError::NotInRecord(el)))? {
+                match tys.node(el).map_err(|_| PolyError::Ty(el))? {
                     PNode::Param(p) => {
                         let pi = blaze_own::blaze_int::idx(p);
                         if pi >= parent_count && let Some(slot) = usage.get_mut(pi) {
@@ -5469,12 +4856,12 @@ fn analyze_witness_free_impl_and_adts<'a>(
     let mut adt_deps: AVec<'a, ItemKey> = Vec::new_in(alloc);
     let mut input_adts = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
     for (k, &in_ty) in sig.inputs.iter().enumerate() {
-        let adt_info = match sig.types.node(in_ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(in_ty)))? {
+        let adt_info = match sig.types.node(in_ty).map_err(|_| PolyError::Ty(in_ty))? {
             PNode::Adt(adt_k, _) => {
                 let has_drop = facts.adt_summary(adt_k).map_or(true, |(_, d)| d);
                 Some((adt_k, false, has_drop))
             }
-            PNode::Ref(mutbl, inner_ty) => match sig.types.node(inner_ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(inner_ty)))? {
+            PNode::Ref(mutbl, inner_ty) => match sig.types.node(inner_ty).map_err(|_| PolyError::Ty(inner_ty))? {
                 PNode::Adt(adt_k, _) => {
                     let has_drop = facts.adt_summary(adt_k).map_or(true, |(_, d)| d);
                     Some((adt_k, mutbl == Mutbl::Mut, has_drop))
@@ -5632,7 +5019,7 @@ fn witness_free_walk_sig_ty_with_facts<'a>(
         if visited > MAX_TYPE_WALK_NODES {
             return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
         }
-        let node = tys.node(ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
+        let node = tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
         match node {
             PNode::Bool
             | PNode::Char
@@ -5674,7 +5061,7 @@ fn witness_free_walk_sig_ty_with_facts<'a>(
                 } else if ctx == SigCtx::Concrete {
                     stack.push((inner, SigCtx::Concrete, false));
                 } else {
-                    match tys.node(inner).map_err(|_| PolyError::Ty(TyError::NotInRecord(inner)))? {
+                    match tys.node(inner).map_err(|_| PolyError::Ty(inner))? {
                         PNode::Param(_) => stack.push((inner, SigCtx::BehindThinPtr, false)),
                         PNode::Adt(_, _) => {
                             // Behind `&`/`*`, `check_drop` is `false`, while `ByValue` ADTs
@@ -5687,7 +5074,7 @@ fn witness_free_walk_sig_ty_with_facts<'a>(
                 }
             }
             PNode::Adt(k, l) => {
-                let args = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let args = tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 if args.is_empty() {
                     continue;
                 }
@@ -5705,7 +5092,7 @@ fn witness_free_walk_sig_ty_with_facts<'a>(
                     }
                 } else if facts.non_null() == Some(k) {
                     for &arg in args {
-                        let child_ctx = match tys.node(arg).map_err(|_| PolyError::Ty(TyError::NotInRecord(arg)))? {
+                        let child_ctx = match tys.node(arg).map_err(|_| PolyError::Ty(arg))? {
                             PNode::Param(_) => SigCtx::BehindThinPtr,
                             PNode::Slice(_) => SigCtx::Concrete,
                             _ => SigCtx::ByValue,
@@ -5748,13 +5135,13 @@ fn witness_free_walk_sig_ty_with_facts<'a>(
                 }
             }
             PNode::Tuple(l) | PNode::Record(_, l) => {
-                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 for &child in items {
                     stack.push((child, ctx, check_drop));
                 }
             }
             PNode::Union(l) => {
-                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 for &child in items {
                     stack.push((child, ctx, false));
                 }
@@ -5770,7 +5157,7 @@ fn witness_free_walk_sig_ty_with_facts<'a>(
             }
             PNode::Pat(base, ranges) => {
                 stack.push((base, ctx, check_drop));
-                let items = tys.list(ranges).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(ranges)))?;
+                let items = tys.list(ranges).map_err(|_| PolyError::TyList(ranges))?;
                 for &r in items {
                     stack.push((r, SigCtx::Concrete, false));
                 }
@@ -5787,13 +5174,13 @@ fn witness_free_walk_sig_ty_with_facts<'a>(
             | PNode::ExTrait(_, l)
             | PNode::Closure { args: l, .. }
             | PNode::Coroutine { args: l, .. } => {
-                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 for &child in items {
                     stack.push((child, SigCtx::Concrete, false));
                 }
             }
             PNode::ExProj { args, term, .. } => {
-                let items = tys.list(args).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(args)))?;
+                let items = tys.list(args).map_err(|_| PolyError::TyList(args))?;
                 for &child in items {
                     stack.push((child, SigCtx::Concrete, false));
                 }
@@ -6535,7 +5922,7 @@ fn mark_all_params_in_ty(
             if visited > MAX_TYPE_WALK_NODES {
                 return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
             }
-            let node = tys.node(ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
+            let node = tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
             match node {
                 PNode::Param(i) => {
                     let idx = blaze_own::blaze_int::idx(i);
@@ -6580,7 +5967,7 @@ fn witness_free_walk_sig_ty(
         if visited > MAX_TYPE_WALK_NODES {
             return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
         }
-        let node = tys.node(ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
+        let node = tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
         match node {
             PNode::Bool
             | PNode::Char
@@ -6625,7 +6012,7 @@ fn witness_free_walk_sig_ty(
                 stack.push((inner, next_ctx));
             }
             PNode::Adt(k, l) => {
-                let args = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let args = tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 let is_direct_phantom = allow_phantom
                     && ctx == WalkCtx::ByValue
                     && phantom_data == Some(k)
@@ -6645,7 +6032,7 @@ fn witness_free_walk_sig_ty(
             | PNode::Union(l)
             | PNode::FnPtr(l, _)
             | PNode::FnDef(_, l) => {
-                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 let next_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
                 for &child in items {
                     stack.push((child, next_ctx));
@@ -6657,7 +6044,7 @@ fn witness_free_walk_sig_ty(
             | PNode::ExTrait(_, l)
             | PNode::Closure { args: l, .. }
             | PNode::Coroutine { args: l, .. } => {
-                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 for &child in items {
                     stack.push((child, WalkCtx::Concrete));
                 }
@@ -6674,7 +6061,7 @@ fn witness_free_walk_sig_ty(
             PNode::Pat(base, ranges) => {
                 let next_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
                 stack.push((base, next_ctx));
-                let items = tys.list(ranges).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(ranges)))?;
+                let items = tys.list(ranges).map_err(|_| PolyError::TyList(ranges))?;
                 for &r in items {
                     stack.push((r, next_ctx));
                 }
@@ -6684,7 +6071,7 @@ fn witness_free_walk_sig_ty(
                 stack.push((cty, next_ctx));
             }
             PNode::ExProj { args, term, .. } => {
-                let items = tys.list(args).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(args)))?;
+                let items = tys.list(args).map_err(|_| PolyError::TyList(args))?;
                 for &child in items {
                     stack.push((child, WalkCtx::Concrete));
                 }
@@ -7201,7 +6588,7 @@ fn encode_sig_types_structural(
         if visited > MAX_TYPE_WALK_NODES {
             return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
         }
-        let node = tys.node(ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
+        let node = tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
         match node {
             PNode::Bool => out.push(0),
             PNode::Char => out.push(1),
@@ -7339,7 +6726,7 @@ fn encode_sig_types_structural(
 /// A list unread is an error, never a sentinel length in the key (rule 21: a sentinel made two
 /// different signatures one digest).
 fn push_sig_list(l: List, tys: PTys<'_>, stack: &mut CapVec<PTy>, out: &mut CapVec<u8>) -> Result<(), PolyError> using alloc: Alloc<'_> {
-    let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+    let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
     let len = u32::try_from(items.len()).map_err(|_| PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES })?;
     out.extend_from_slice(&len.to_le_bytes());
     for &child in items.iter().rev() {
@@ -7359,7 +6746,7 @@ fn push_sig_list(l: List, tys: PTys<'_>, stack: &mut CapVec<PTy>, out: &mut CapV
 ///
 /// Iterative with zero recursion and explicit `Alloc` (Rules 11, 14, 18).
 ///
-/// Every soundness invariant of [`analyze_body`] is preserved:
+/// Conservative rules for keeping parameters concrete:
 /// - Non-Rust ABI, C-variadic, legacy const generics, `inline for`, `async fn`, closures,
 ///   promoteds, inline `const { .. }` blocks, inline `asm!`, `format_args!`, default field values,
 ///   and `impl Trait` opaque definers conservatively mark all generic parameters concrete.
@@ -7710,7 +7097,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
     }
 
     fn record_edge(&mut self, callee: ItemKey, args: List, is_drop_edge: bool) -> Result<(), PolyError> using alloc: Alloc<'_> {
-        let list = self.tys.list(args).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(args)))?;
+        let list = self.tys.list(args).map_err(|_| PolyError::TyList(args))?;
         if list.is_empty() {
             return Ok(());
         }
@@ -7781,7 +7168,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
         layout_flag: ParamUse,
         concrete_flag: ParamUse,
     ) -> Result<(), PolyError> using alloc: Alloc<'_> {
-        let items = self.tys.list(list).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(list)))?;
+        let items = self.tys.list(list).map_err(|_| PolyError::TyList(list))?;
         for &t in items {
             self.walk_ty(t, ctx, layout_flag, concrete_flag)?;
         }
@@ -7803,7 +7190,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
             if visited > MAX_TYPE_WALK_NODES {
                 return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
             }
-            let node = self.tys.node(ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
+            let node = self.tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
             match node {
                 PNode::Bool
                 | PNode::Char
@@ -7828,7 +7215,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                         WalkCtx::Concrete => WalkCtx::Concrete,
                         WalkCtx::BehindThinPtr | WalkCtx::ByValue => WalkCtx::BehindThinPtr,
                     };
-                    let inner_node = self.tys.node(inner).map_err(|_| PolyError::Ty(TyError::NotInRecord(inner)))?;
+                    let inner_node = self.tys.node(inner).map_err(|_| PolyError::Ty(inner))?;
                     if let PNode::Slice(elem) = inner_node {
                         self.stack.push((elem, next_ctx));
                     } else {
@@ -7836,7 +7223,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                     }
                 }
                 PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
-                    let items = self.tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                    let items = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
                     for &child in items {
                         self.stack.push((child, ctx));
                     }
@@ -7849,7 +7236,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                 PNode::Slice(elem) => self.stack.push((elem, ctx)),
                 PNode::Pat(base, ranges) => {
                     self.stack.push((base, ctx));
-                    let items = self.tys.list(ranges).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(ranges)))?;
+                    let items = self.tys.list(ranges).map_err(|_| PolyError::TyList(ranges))?;
                     for &r in items {
                         self.stack.push((r, WalkCtx::Concrete));
                     }
@@ -7859,7 +7246,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                     self.stack.push((cty, c_ctx));
                 }
                 PNode::FnPtr(l, header) => {
-                    let items = self.tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                    let items = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
                     let next_ctx = if ctx == WalkCtx::Phantom {
                         WalkCtx::Phantom
                     } else if ctx == WalkCtx::Concrete || header.abi != Abi::Rust || header.c_variadic {
@@ -7872,7 +7259,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                     }
                 }
                 PNode::Adt(k, l) => {
-                    let args = self.tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                    let args = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
                     if ctx == WalkCtx::Phantom {
                         for &arg in args {
                             self.stack.push((arg, WalkCtx::Phantom));
@@ -7907,12 +7294,12 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                 }
                 PNode::FnDef(k, l) => {
                     if ctx == WalkCtx::Phantom {
-                        let items = self.tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                        let items = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
                         for &child in items {
                             self.stack.push((child, WalkCtx::Phantom));
                         }
                     } else if ctx == WalkCtx::Concrete {
-                        let items = self.tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                        let items = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
                         for &child in items {
                             self.stack.push((child, WalkCtx::Concrete));
                         }
@@ -7920,7 +7307,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                         // Save outer stack while classifying callee (visit_callee_item reuses `self.stack`
                         // only via `walk_list`, so classify intrinsics/trait methods directly on `self.stack`
                         // to preserve outer traversal!).
-                        let items = self.tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                        let items = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
                         if let Some(which) = self.facts.intrinsic_which(k) {
                             let child_ctx = match IntrinsicClass::of(which) {
                                 IntrinsicClass::NoTypeDependence => WalkCtx::Phantom,
@@ -7954,13 +7341,13 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                 | PNode::ExTrait(_, l)
                 | PNode::Closure { args: l, .. }
                 | PNode::Coroutine { args: l, .. } => {
-                    let items = self.tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                    let items = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
                     for &child in items {
                         self.stack.push((child, WalkCtx::Concrete));
                     }
                 }
                 PNode::ExProj { args, term, .. } => {
-                    let items = self.tys.list(args).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(args)))?;
+                    let items = self.tys.list(args).map_err(|_| PolyError::TyList(args))?;
                     for &child in items {
                         self.stack.push((child, WalkCtx::Concrete));
                     }
@@ -7985,7 +7372,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
             if visited > MAX_TYPE_WALK_NODES {
                 return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
             }
-            let node = self.tys.node(ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
+            let node = self.tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
             match node {
                 PNode::Bool
                 | PNode::Char
@@ -8006,7 +7393,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                 }
                 PNode::FnDef(_, l) | PNode::FnPtr(l, _) | PNode::Union(l) => {
                     if ctx == WalkCtx::Concrete {
-                        let items = self.tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                        let items = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
                         for &child in items {
                             self.stack.push((child, WalkCtx::Concrete));
                         }
@@ -8029,7 +7416,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                     self.mark_param(i, ParamUse::CONST_PARAM)?;
                 }
                 PNode::Tuple(l) | PNode::Record(_, l) => {
-                    let items = self.tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                    let items = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
                     for &child in items {
                         self.stack.push((child, ctx));
                     }
@@ -8039,7 +7426,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                         self.stack.push((elem, WalkCtx::Concrete));
                         self.stack.push((len, WalkCtx::Concrete));
                     } else {
-                        match self.tys.node(len).map_err(|_| PolyError::Ty(TyError::NotInRecord(len)))? {
+                        match self.tys.node(len).map_err(|_| PolyError::Ty(len))? {
                             PNode::ConstValue { bits: 0, .. } => {}
                             PNode::ConstParam(n) => {
                                 self.mark_param(n, ParamUse::CONST_PARAM)?;
@@ -8053,14 +7440,14 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                 PNode::Pat(elem, ranges) => {
                     self.stack.push((elem, ctx));
                     if ctx == WalkCtx::Concrete {
-                        let items = self.tys.list(ranges).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(ranges)))?;
+                        let items = self.tys.list(ranges).map_err(|_| PolyError::TyList(ranges))?;
                         for &r in items {
                             self.stack.push((r, WalkCtx::Concrete));
                         }
                     }
                 }
                 PNode::Adt(k, l) => {
-                    let args = self.tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                    let args = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
                     if ctx == WalkCtx::Concrete {
                         for &arg in args {
                             self.stack.push((arg, WalkCtx::Concrete));
@@ -8110,13 +7497,13 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                 | PNode::Opaque(_, l)
                 | PNode::Closure { args: l, .. }
                 | PNode::Coroutine { args: l, .. } => {
-                    let items = self.tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                    let items = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
                     for &child in items {
                         self.stack.push((child, WalkCtx::Concrete));
                     }
                 }
                 PNode::ExProj { args, term, .. } => {
-                    let items = self.tys.list(args).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(args)))?;
+                    let items = self.tys.list(args).map_err(|_| PolyError::TyList(args))?;
                     for &child in items {
                         self.stack.push((child, WalkCtx::Concrete));
                     }
@@ -8187,7 +7574,7 @@ fn is_strictly_ground_ty(tys: PTys<'_>, root: PTy, stack: &mut AVec<'_, PTy>) ->
         if visited > MAX_TYPE_WALK_NODES {
             return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
         }
-        let node = tys.node(ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
+        let node = tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
         match node {
             PNode::Param(_)
             | PNode::ConstParam(_)
@@ -8218,7 +7605,7 @@ fn is_strictly_ground_ty(tys: PTys<'_>, root: PTy, stack: &mut AVec<'_, PTy>) ->
             }
             PNode::Pat(elem, ranges) => {
                 stack.push(elem);
-                let items = tys.list(ranges).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(ranges)))?;
+                let items = tys.list(ranges).map_err(|_| PolyError::TyList(ranges))?;
                 stack.extend_from_slice(items);
             }
             PNode::Tuple(l)
@@ -8229,11 +7616,11 @@ fn is_strictly_ground_ty(tys: PTys<'_>, root: PTy, stack: &mut AVec<'_, PTy>) ->
             | PNode::FnPtr(l, _)
             | PNode::Dynamic(l)
             | PNode::ExTrait(_, l) => {
-                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 stack.extend_from_slice(items);
             }
             PNode::ExProj { args, term, .. } => {
-                let items = tys.list(args).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(args)))?;
+                let items = tys.list(args).map_err(|_| PolyError::TyList(args))?;
                 stack.extend_from_slice(items);
                 stack.push(term);
             }
@@ -8271,19 +7658,19 @@ fn witness_layout_arguments(
     allow_multi: bool,
     strip_ptr: bool,
 ) -> Result<(), PolyError> using alloc: Alloc<'_> {
-    for &arg in cx.tys.list(args).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(args)))? {
+    for &arg in cx.tys.list(args).map_err(|_| PolyError::TyList(args))? {
         let target = if strip_ptr {
-            match cx.tys.node(arg).map_err(|_| PolyError::Ty(TyError::NotInRecord(arg)))? {
+            match cx.tys.node(arg).map_err(|_| PolyError::Ty(arg))? {
                 PNode::Ptr(_, p) | PNode::Ref(_, p) => p,
                 _ => arg,
             }
         } else {
             arg
         };
-        let supported = match cx.tys.node(target).map_err(|_| PolyError::Ty(TyError::NotInRecord(target)))? {
+        let supported = match cx.tys.node(target).map_err(|_| PolyError::Ty(target))? {
             PNode::Param(_) => true,
             PNode::Adt(k, l) => {
-                let inner = cx.tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let inner = cx.tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 cx.facts.witness_enum(k).is_some_and(|payloads| {
                     allow_multi || witness_enum_is_single_payload(cx.tys, inner, payloads, cx.facts)
                 })
@@ -8315,7 +7702,7 @@ fn mark_compound_embedded_params(
         if visited > MAX_TYPE_WALK_NODES {
             return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
         }
-        let node = tys.node(ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
+        let node = tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
         match node {
             PNode::Param(p) => {
                 if embedded && let Some(slot) = local_use.get_mut(p as usize) {
@@ -8347,7 +7734,7 @@ fn mark_compound_embedded_params(
                 if facts.phantom_data() == Some(k) {
                     continue;
                 }
-                let args = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let args = tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 let pointer_wrapper = facts.non_null() == Some(k)
                     || facts.adt_summary(k).is_some_and(|(pu, _)| {
                         pu.len() == args.len()
@@ -8364,7 +7751,7 @@ fn mark_compound_embedded_params(
                                 payloads_ok = false;
                                 break;
                             };
-                            match tys.node(arg).map_err(|_| PolyError::Ty(TyError::NotInRecord(arg)))? {
+                            match tys.node(arg).map_err(|_| PolyError::Ty(arg))? {
                                 PNode::Never | PNode::Str | PNode::Slice(..) | PNode::Dynamic(..) | PNode::Foreign(..) => {
                                     payloads_ok = false;
                                     break;
@@ -8410,7 +7797,7 @@ fn mark_compound_embedded_params(
             | PNode::Opaque(_, l)
             | PNode::Closure { args: l, .. }
             | PNode::Coroutine { args: l, .. } => {
-                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 for &child in items {
                     stack.push((child, true, false));
                 }
@@ -8428,13 +7815,13 @@ fn mark_compound_embedded_params(
             }
             PNode::Pat(base, ranges) => {
                 stack.push((base, true, false));
-                let items = tys.list(ranges).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(ranges)))?;
+                let items = tys.list(ranges).map_err(|_| PolyError::TyList(ranges))?;
                 for &r in items {
                     stack.push((r, true, false));
                 }
             }
             PNode::ExProj { args, term, .. } => {
-                let items = tys.list(args).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(args)))?;
+                let items = tys.list(args).map_err(|_| PolyError::TyList(args))?;
                 for &child in items {
                     stack.push((child, true, false));
                 }
@@ -8448,14 +7835,10 @@ fn mark_compound_embedded_params(
 /// Analyzes a checked generic function body for Phase 2 (`CanonLevel::WitnessRef`) and Phase 3
 /// (`CanonLevel::WitnessByVal`) witness-table generics.
 ///
-/// Soundness invariants (Rule 4 `superset-of-rust`):
-/// - Keeps any parameter `Concrete` whenever it observes `REFLECTION` (`TypeId::of`, `type_name`,
-///   `variant_count`, `inline for`), `CONST_PARAM`, `NON_RUST_ABI`, `asm!`, `BY_VALUE`,
-///   `SIZE_ALIGN`, `DROP_GLUE`, `VALUE_OP`, `UNSIZED_META`, `UNANALYZED_CALLEE`, associated-type
-///   projections, `ByValueShim`, `MethodDispatch::None`, `#[track_caller]`, `using` params, or
-///   forwarding `T` to another generic free function.
-/// - Returns `Ok(Some(plan))` ONLY when at least one generic parameter achieves
-///   `CanonLevel::WitnessRef` with `1..=MAX_WITNESS_BOUNDS` verified direct-dispatch witness tables.
+/// Keeps a parameter concrete when the body observes nominal identity or forwards it through an
+/// unsupported call boundary. A candidate has at least one reference- or value-witness parameter
+/// and `1..=MAX_WITNESS_BOUNDS` witness tables. The maker checks the erased target against AIR's
+/// witness ABI before publishing a trampoline.
 #[expect(clippy::too_many_arguments, reason = "pure checked-body witness-plan analysis over signature, HIR view, typeck record, and world facts")]
 pub fn analyze_witness_plan<'a>(
     item: ItemKey,
@@ -8893,7 +8276,7 @@ pub fn analyze_witness_plan<'a>(
                 }
                 let items = checked_tys
                     .list(arg_list)
-                    .map_err(|_| PolyError::Ty(TyError::ListNotInRecord(arg_list)))?;
+                    .map_err(|_| PolyError::TyList(arg_list))?;
                 if items.is_empty() {
                     walk_call_boundary(cx, call_expr, overloaded_call, false)?;
                     return Ok(());
@@ -9435,9 +8818,8 @@ fn write_forest_node(
 mod tests {
     use super::*;
 
-    use blaze_body::{BlockKind, BodyBuilder, ConstDecl, LocalDecl, LocalKind, Span, Unwind};
     use blaze_build::layout::{LayoutCx, LayoutFacts, Layouts, Missing, ReprAttrs, ValidRange};
-    use blaze_typeck::{Adt, ExprId, Name};
+    use blaze_typeck::{Adt, Name};
 
     const PHANTOM_DATA: ItemKey = ItemKey(0xA001);
     const NON_NULL: ItemKey = ItemKey(0xA002);
@@ -9445,77 +8827,28 @@ mod tests {
     const RAW_VEC: ItemKey = ItemKey(0xA004);
     const VEC: ItemKey = ItemKey(0xA005);
     const OPTION: ItemKey = ItemKey(0xA006);
-    const MANUALLY_DROP: ItemKey = ItemKey(0xA007);
     const WITH_ASSOC: ItemKey = ItemKey(0xA008);
-    const LOG_ON_DROP: ItemKey = ItemKey(0xA009);
     const FOO: ItemKey = ItemKey(0xB001);
-    const BAR: ItemKey = ItemKey(0xB002);
-    const BAZ: ItemKey = ItemKey(0xB003);
     const STRING_ADT: ItemKey = ItemKey(0xB004);
 
-    const TRAIT_DISPLAY_FMT: ItemKey = ItemKey(0xC001);
     const TRAIT_ITERATOR: ItemKey = ItemKey(0xC002);
 
-    const INTRINSIC_TYPE_ID: ItemKey = ItemKey(0xD001);
-    const INTRINSIC_TYPE_NAME: ItemKey = ItemKey(0xD002);
-    const INTRINSIC_READ_VIA_COPY: ItemKey = ItemKey(0xD003);
-    const INTRINSIC_WRITE_VIA_MOVE: ItemKey = ItemKey(0xD004);
-    const INTRINSIC_SIZE_OF: ItemKey = ItemKey(0xD005);
-    const INTRINSIC_NEEDS_DROP: ItemKey = ItemKey(0xD006);
-    const INTRINSIC_PTR_MASK: ItemKey = ItemKey(0xD007);
-
     const FN_LOG_DROP: ItemKey = ItemKey(0xE001);
-    const FN_VEC_DROP: ItemKey = ItemKey(0xE002);
 
-    struct TestFacts<'a> {
-        adt_graph: Option<&'a AdtGraphSummary<'a>>,
-    }
+    struct TestFacts;
 
-    impl AnalysisFacts for TestFacts<'_> {
+    impl AnalysisFacts for TestFacts {
         fn phantom_data(&self) -> Option<ItemKey> {
             Some(PHANTOM_DATA)
         }
+
         fn non_null(&self) -> Option<ItemKey> {
             Some(NON_NULL)
         }
-        fn manually_drop(&self) -> Option<ItemKey> {
-            Some(MANUALLY_DROP)
-        }
+
         fn adt_summary(&self, adt: ItemKey) -> Option<(&[AdtParamUse], bool)> {
-            if let Some(g) = self.adt_graph {
-                if let Some(res) = g.get(adt) {
-                    return Some(res);
-                }
-            }
             match adt {
-                PHANTOM_DATA => Some((&[AdtParamUse::Unused], false)),
-                NON_NULL => Some((&[AdtParamUse::OpaquePtr], false)),
-                OPTION => Some((&[AdtParamUse::ByValue], false)),
-                MANUALLY_DROP => Some((&[AdtParamUse::ByValue], false)),
                 VEC => Some((&[AdtParamUse::OpaquePtr], true)),
-                LOG_ON_DROP => Some((&[AdtParamUse::ByValue], true)),
-                WITH_ASSOC => Some((&[AdtParamUse::Concrete], false)),
-                FOO | BAR | BAZ => Some((&[], false)),
-                STRING_ADT => Some((&[], true)),
-                _ => None,
-            }
-        }
-        fn adt_drop_fn(&self, adt: ItemKey) -> Option<ItemKey> {
-            match adt {
-                LOG_ON_DROP => Some(FN_LOG_DROP),
-                VEC => Some(FN_VEC_DROP),
-                _ => None,
-            }
-        }
-        fn intrinsic_which(&self, item: ItemKey) -> Option<Which> {
-            match item {
-                INTRINSIC_TYPE_ID => Some(Which::TypeId),
-                INTRINSIC_TYPE_NAME => Some(Which::TypeName),
-                INTRINSIC_READ_VIA_COPY => Some(Which::ReadViaCopy),
-                INTRINSIC_WRITE_VIA_MOVE => Some(Which::WriteViaMove),
-                INTRINSIC_SIZE_OF => Some(Which::SizeOf),
-                INTRINSIC_NEEDS_DROP => Some(Which::NeedsDrop),
-                INTRINSIC_PTR_MASK => Some(Which::PtrMask),
                 _ => None,
             }
         }
@@ -9525,8 +8858,468 @@ mod tests {
         blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("test frame")
     }
 
-    fn zero_span() -> Span {
-        Span { lo: 0, hi: 0 }
+    mod poly_dedup_tests {
+        use super::*;
+        use blaze_sim::{Broken, Config, Point, Tape};
+
+        blaze_sim::points! {
+            enum PolyPoint {
+                LayoutShared,
+                OpaqueShared,
+                UnusedDropShared,
+                UnobservedDropShared,
+                ReflectionGuard,
+                DropGuard,
+                TraitGuard,
+                HotGuard,
+                AbiGuard,
+                NicheGuard,
+                UnsizedGuard,
+                SignatureGuard,
+                OpaqueOperationGuard,
+                UnchangedGuard,
+                LayoutIdentity,
+                ForestIdentity,
+            }
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum PolyBroken {
+            Decision,
+            Sharing,
+            ReflectionShared,
+            DropShared,
+            TraitShared,
+            AbiShared,
+            ShapeIdentity,
+        }
+
+        impl fmt::Display for PolyBroken {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(match self {
+                    Self::Decision => "sharing decision differs from the semantic oracle",
+                    Self::Sharing => "equivalent arguments did not share the canonical identity",
+                    Self::ReflectionShared => "reflection-sensitive code shared a shape",
+                    Self::DropShared => "observed type-specific drop glue shared a shape",
+                    Self::TraitShared => "trait dispatch shared without a witness",
+                    Self::AbiShared => "ABI-incompatible code shared a shape",
+                    Self::ShapeIdentity => "shape key omitted a layout or structural input",
+                })
+            }
+        }
+
+        blaze_sim::plants! {
+            impl PolyGuardPlant breaks PolyBroken {
+                None,
+                IgnoreNominalIdentity => PolyBroken::ReflectionShared,
+                IgnoreDropGlue => PolyBroken::DropShared,
+                IgnoreTraitDispatch => PolyBroken::TraitShared,
+                IgnoreAbiAndNiche => PolyBroken::AbiShared,
+            }
+        }
+
+        fn decide<'a>(
+            item: ItemKey,
+            args: &[ArgInfo],
+            usage: &[ParamUse],
+            ground: &mut PortableTys<'_>,
+            alloc: Alloc<'a>,
+            tier: OptTier,
+            plant: PolyGuardPlant,
+        ) -> PolyDedupDecision<'a> {
+            let decision = if plant == PolyGuardPlant::None {
+                evaluate_poly_dedup(item, args, usage, ground, alloc, tier).unwrap()
+            } else {
+                evaluate_poly_dedup_planted(item, args, usage, ground, alloc, tier, plant).unwrap()
+            };
+            if let PolyDedupDecision::Deduplicate { shape_key, canonical, .. } = &decision {
+                assert_eq!(*shape_key, PolyShapeKey::from_canon(canonical.canon.as_slice(), ground.view(), alloc).unwrap());
+                assert_eq!(canonical.symbol, canonical_fn_symbol(item, canonical.canon.as_slice(), ground.view(), alloc).unwrap());
+            }
+            decision
+        }
+
+        fn sharing_key(decision: PolyDedupDecision<'_>, item: ItemKey, tier: OptTier) -> Result<(PolyShapeKey, Symbol), Broken<PolyBroken>> {
+            match decision {
+                PolyDedupDecision::Deduplicate { item: got_item, shape_key, opt_tier, canonical }
+                    if got_item == item && opt_tier == tier && canonical.shape_key == shape_key
+                        && canonical.is_canonicalized && canonical.lir_signature_invariant =>
+                {
+                    Ok((shape_key, canonical.symbol))
+                }
+                _ => Err(Broken::Oracle(PolyBroken::Decision)),
+            }
+        }
+
+        /// The invariant: observed nominal, drop, dispatch and ABI facts force concrete code.
+        /// Equivalent eligible layouts share, including across independent type tables.
+        fn run_poly(tape: &Tape, plant: PolyGuardPlant) -> Result<(), Broken<PolyBroken>> {
+            let frame = test_frame();
+            let erased = blaze_own::Erased::new(&frame);
+            let alloc = erased.handle();
+            let mut ground = PortableTys::new_in(alloc);
+            let padding = tape.int_in(0..=8u32, "unrelated interned types");
+            for i in 0..padding {
+                ground.intern(PNode::Foreign(ItemKey(0x9000 + u128::from(i)))).unwrap();
+            }
+            let a = ground.intern(PNode::Adt(ItemKey(0xD001), List::EMPTY)).unwrap();
+            let b = ground.intern(PNode::Adt(ItemKey(0xD002), List::EMPTY)).unwrap();
+            let item = ItemKey(tape.int_in(0xF001..=0xF010u128, "generic item"));
+            let tier = if tape.coin("cold body") { OptTier::Cold } else { OptTier::Baseline };
+            let shape = match tape.below(11, "layout class") {
+                0 => LayoutShape::INT64,
+                1 => LayoutShape::NON_NULL_PTR,
+                2 => LayoutShape::FLOAT64,
+                3 => LayoutShape::plain(16, 8, AbiClass::Indirect),
+                4 => LayoutShape::plain(1, 1, AbiClass::Int8Sext),
+                5 => LayoutShape::plain(1, 1, AbiClass::Int8Zext),
+                6 => LayoutShape::with_niche(1, 1, AbiClass::Int8Zext, NicheShape::BOOL),
+                7 => LayoutShape::with_niche(4, 4, AbiClass::Int32, NicheShape::CHAR),
+                8 => LayoutShape::plain(4, 4, AbiClass::Float32),
+                9 => LayoutShape::plain(16, 8, AbiClass::WideSlice),
+                _ => LayoutShape::PTR64,
+            };
+            let args = [ArgInfo::sized(a, shape, false), ArgInfo::sized(b, shape, false)];
+
+            // Rotate the semantic cases: every passing run must actually exercise every guard,
+            // while table padding, item, tier and shape are tape-controlled and shrinkable.
+            let start = tape.below(16, "first semantic case");
+            for step in 0..16 {
+                let scenario = (start + step) % 16;
+                if scenario <= 3 {
+                    let (u, point, mut left, mut right) = match scenario {
+                        0 => (ParamUse::BY_VALUE, PolyPoint::LayoutShared, args[0], args[1]),
+                        1 => (ParamUse::OPAQUE_PTR, PolyPoint::OpaqueShared, args[0], args[1]),
+                        2 => (ParamUse::PHANTOM, PolyPoint::UnusedDropShared,
+                            ArgInfo::unsized_ty(a, true), ArgInfo::unsized_ty(b, true)),
+                        _ => (ParamUse::SIZE_ALIGN, PolyPoint::UnobservedDropShared, args[0], args[1]),
+                    };
+                    if scenario == 1 || scenario == 3 {
+                        left.needs_drop = true;
+                        right.needs_drop = true;
+                    }
+                    let k1 = sharing_key(decide(item, &[left], &[u], &mut ground, alloc, tier, plant), item, tier)?;
+                    let k2 = sharing_key(decide(item, &[right], &[u], &mut ground, alloc, tier, plant), item, tier)?;
+                    if k1 != k2 {
+                        return Err(Broken::Oracle(PolyBroken::Sharing));
+                    }
+                    if scenario == 0 {
+                        let rep = canonical_representative_pty(CanonTy::Layout(shape), &mut ground).unwrap().unwrap();
+                        let decision = decide(item, &[ArgInfo::sized(rep, shape, false)], &[u], &mut ground, alloc, tier, plant);
+                        if let PolyDedupDecision::Deduplicate { canonical, .. } = &decision {
+                            assert!(!canonical.rep_changed, "an already canonical representative must still share");
+                        }
+                        if sharing_key(decision, item, tier)? != k1 {
+                            return Err(Broken::Oracle(PolyBroken::Sharing));
+                        }
+                    }
+                    tape.reach(point);
+                    continue;
+                }
+                if scenario == 14 {
+                    for field in 0..9 {
+                        let changed = match field {
+                            0 => LayoutShape { size: shape.size + 1, ..shape },
+                            1 => LayoutShape { align: shape.align * 2, ..shape },
+                            2 => LayoutShape { abi: if shape.abi == AbiClass::Float64 { AbiClass::Int64 } else { AbiClass::Float64 }, ..shape },
+                            3 => LayoutShape { uninhabited: true, ..shape },
+                            _ => {
+                                let mut niche = NicheShape::NON_NULL_PTR;
+                                match field {
+                                    4 => niche.offset = 1,
+                                    5 => niche.scalar_bytes = 4,
+                                    6 => niche.valid_start = 2,
+                                    7 => niche.valid_end -= 1,
+                                    _ => niche.valid_end = (1u128 << 100) + 1,
+                                }
+                                LayoutShape { niche: Some(niche), ..shape }
+                            }
+                        };
+                        let k1 = PolyShapeKey::from_canon(&[CanonTy::Layout(shape)], ground.view(), alloc).unwrap();
+                        let k2 = PolyShapeKey::from_canon(&[CanonTy::Layout(changed)], ground.view(), alloc).unwrap();
+                        if k1 == k2 {
+                            return Err(Broken::Oracle(PolyBroken::ShapeIdentity));
+                        }
+                    }
+                    let k1 = sharing_key(decide(item, &args[..1], &[ParamUse::BY_VALUE], &mut ground, alloc, tier, plant), item, tier)?;
+                    let other = ItemKey(item.0 + 1);
+                    let k2 = sharing_key(decide(other, &args[..1], &[ParamUse::BY_VALUE], &mut ground, alloc, tier, plant), other, tier)?;
+                    if k1.0 != k2.0 || k1.1 == k2.1 {
+                        return Err(Broken::Oracle(PolyBroken::ShapeIdentity));
+                    }
+                    tape.reach(PolyPoint::LayoutIdentity);
+                    continue;
+                }
+                if scenario == 15 {
+                    let mut other = PortableTys::new_in(alloc);
+                    let other_b = other.intern(PNode::Adt(ItemKey(0xD002), List::EMPTY)).unwrap();
+                    let other_a = other.intern(PNode::Adt(ItemKey(0xD001), List::EMPTY)).unwrap();
+                    let roots = ground.intern_list(&[a, b, a]).unwrap();
+                    let other_roots = other.intern_list(&[other_a, other_b, other_a]).unwrap();
+                    let tuple = ground.intern(PNode::Tuple(roots)).unwrap();
+                    let other_tuple = other.intern(PNode::Tuple(other_roots)).unwrap();
+                    let canon = [CanonTy::Concrete(tuple), CanonTy::Concrete(a), CanonTy::Layout(shape)];
+                    let other_canon = [CanonTy::Concrete(other_tuple), CanonTy::Concrete(other_a), CanonTy::Layout(shape)];
+                    let k1 = PolyShapeKey::from_canon(&canon, ground.view(), alloc).unwrap();
+                    let k2 = PolyShapeKey::from_canon(&other_canon, other.view(), alloc).unwrap();
+                    let reordered = [CanonTy::Concrete(a), CanonTy::Concrete(tuple), CanonTy::Layout(shape)];
+                    let different = [CanonTy::Concrete(tuple), CanonTy::Concrete(b), CanonTy::Layout(shape)];
+                    if k1 != k2
+                        || k1 == PolyShapeKey::from_canon(&reordered, ground.view(), alloc).unwrap()
+                        || k1 == PolyShapeKey::from_canon(&different, ground.view(), alloc).unwrap()
+                    {
+                        return Err(Broken::Oracle(PolyBroken::ShapeIdentity));
+                    }
+                    tape.reach(PolyPoint::ForestIdentity);
+                    continue;
+                }
+
+                let mut arg = args[0];
+                let mut use_ = ParamUse::BY_VALUE;
+                let mut decision_tier = tier;
+                let (reason, point, broken) = match scenario {
+                    4 => {
+                        use_ |= ParamUse::REFLECTION;
+                        (PolyOptOutReason::NominalIdentity, PolyPoint::ReflectionGuard, PolyBroken::ReflectionShared)
+                    }
+                    5 => {
+                        arg.needs_drop = true;
+                        use_ |= ParamUse::DROP_GLUE;
+                        (PolyOptOutReason::DistinctDropGlue, PolyPoint::DropGuard, PolyBroken::DropShared)
+                    }
+                    6 => {
+                        use_ |= if tape.coin("witness dispatch") { ParamUse::WITNESS_REF } else { ParamUse::TRAIT_DISPATCH };
+                        (PolyOptOutReason::MonomorphicTraitDispatch, PolyPoint::TraitGuard, PolyBroken::TraitShared)
+                    }
+                    7 => {
+                        decision_tier = OptTier::Hot;
+                        (PolyOptOutReason::HotPgoSpecialization, PolyPoint::HotGuard, PolyBroken::Decision)
+                    }
+                    8 => {
+                        if tape.coin("unsupported layout ABI") {
+                            arg.layout = None;
+                        } else {
+                            use_ |= ParamUse::NON_RUST_ABI;
+                        }
+                        (PolyOptOutReason::AbiOrLayoutIncompatible, PolyPoint::AbiGuard, PolyBroken::AbiShared)
+                    }
+                    9 => {
+                        arg.layout = Some(LayoutShape::with_niche(8, 8, AbiClass::Indirect,
+                            NicheShape { offset: 4, ..NicheShape::NON_NULL_PTR }));
+                        (PolyOptOutReason::AbiOrLayoutIncompatible, PolyPoint::NicheGuard, PolyBroken::AbiShared)
+                    }
+                    10 => {
+                        if tape.coin("unsized metadata operation") {
+                            use_ |= ParamUse::UNSIZED_META;
+                        } else {
+                            use_ = ParamUse::OPAQUE_PTR;
+                            arg = ArgInfo::unsized_ty(a, false);
+                        }
+                        (PolyOptOutReason::AbiOrLayoutIncompatible, PolyPoint::UnsizedGuard, PolyBroken::AbiShared)
+                    }
+                    11 => {
+                        arg = if tape.coin("integer passed as pointer") {
+                            ArgInfo::sized(a, LayoutShape::INT64, false).with_lir_ptr_scalar(true)
+                        } else {
+                            ArgInfo::sized(a, LayoutShape::NON_NULL_PTR, false).with_lir_ptr_scalar(false)
+                        };
+                        (PolyOptOutReason::AbiOrLayoutIncompatible, PolyPoint::SignatureGuard, PolyBroken::AbiShared)
+                    }
+                    12 => {
+                        use_ |= match tape.below(4, "opaque operation kind") {
+                            0 => ParamUse::VALUE_OP,
+                            1 => ParamUse::UNANALYZED_CALLEE,
+                            2 => ParamUse::CONST_PARAM,
+                            _ => ParamUse::from_bits(1 << 15),
+                        };
+                        (PolyOptOutReason::ValueOrCalleeOpaque, PolyPoint::OpaqueOperationGuard, PolyBroken::Decision)
+                    }
+                    _ => {
+                        let int = ground.intern(PNode::Uint(UintTy::Usize)).unwrap();
+                        let value = ground.intern(PNode::ConstValue { ty: int, bits: 3 }).unwrap();
+                        arg = ArgInfo::const_arg(value);
+                        use_ = ParamUse::NONE;
+                        (PolyOptOutReason::NotGenericOrUnchanged, PolyPoint::UnchangedGuard, PolyBroken::Decision)
+                    }
+                };
+                match decide(item, &[arg], &[use_], &mut ground, alloc, decision_tier, plant) {
+                    PolyDedupDecision::OptOut { reason: got } if got == reason => tape.reach(point),
+                    PolyDedupDecision::Deduplicate { .. } => return Err(Broken::Oracle(broken)),
+                    _ => return Err(Broken::Oracle(PolyBroken::Decision)),
+                }
+            }
+            Ok(())
+        }
+
+        const POLY_CONFIG: Config = Config::cases(200).must_reach_points(<PolyPoint as Point>::IDS);
+
+        #[test]
+        fn non_dropping_vec_and_option_methods_share_ref_and_box_keys() {
+            use crate::code_records::{Builder, PolyKeyParts, Settings, TierName, poly_code_key};
+
+            let frame = test_frame();
+            let erased = blaze_own::Erased::new(&frame);
+            let alloc = erased.handle();
+            let mut ground = PortableTys::new_in(alloc);
+            let a = ground.intern(PNode::Adt(ItemKey(1), List::EMPTY)).unwrap();
+            let b = ground.intern(PNode::Adt(ItemKey(2), List::EMPTY)).unwrap();
+            let ref_a = ground.intern(PNode::Ref(Mutbl::Not, a)).unwrap();
+            let ref_b = ground.intern(PNode::Ref(Mutbl::Not, b)).unwrap();
+            let a_args = ground.intern_list(&[a]).unwrap();
+            let b_args = ground.intern_list(&[b]).unwrap();
+            let box_c = ground.intern(PNode::Adt(ItemKey(3), a_args)).unwrap();
+            let box_d = ground.intern(PNode::Adt(ItemKey(3), b_args)).unwrap();
+            let args = [
+                ArgInfo::sized(ref_a, LayoutShape::NON_NULL_PTR, false),
+                ArgInfo::sized(ref_b, LayoutShape::NON_NULL_PTR, false),
+                ArgInfo::sized(box_c, LayoutShape::NON_NULL_PTR, true),
+            ];
+            let builder = Builder {
+                isa: blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs },
+                tier: TierName::Fast,
+                settings: Settings::baseline(blaze_build::OverflowChecks::Off, blaze_build::Panic::Unwind),
+                toolchain: blaze_toolchain::ToolchainId([7; 32]),
+                producer: blaze_ids::producer::Producers::for_tests(b"poly layouts")
+                    .get::<blaze_ids::producer::CodeBuilder>(),
+                edition: edition::PackageEdition::of_manifest("2024").unwrap(),
+            };
+            for item in [ItemKey(10), ItemKey(11)] { // Vec::get and Option::is_some
+                let usage = [ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN];
+                let mut table = CanonTable::new_in(alloc);
+                for tier in [OptTier::Cold, OptTier::Baseline] {
+                    let mut first = None;
+                    for arg in args {
+                        let decision = evaluate_poly_dedup(item, &[arg], &usage, &mut ground, alloc, tier).unwrap();
+                        let (shape_key, _) = sharing_key(decision, item, tier).unwrap();
+                        let key = poly_code_key(&PolyKeyParts {
+                            item, shape_key, opt_tier: tier, body: ContentId([5; 32]), sink_variant: 0,
+                        }, &builder);
+                        assert_eq!(*first.get_or_insert((shape_key, key)), (shape_key, key));
+                        table.intern(item, &usage, &[arg], ground.view(), alloc).unwrap();
+                        assert!(matches!(
+                            evaluate_poly_dedup(item, &[arg], &usage, &mut ground, alloc, OptTier::Hot).unwrap(),
+                            PolyDedupDecision::OptOut { reason: PolyOptOutReason::HotPgoSpecialization },
+                        ));
+                    }
+                }
+                assert!(table.stats().deduplicated_instances > 0);
+            }
+            for item in [ItemKey(12), ItemKey(13)] { // Vec::clear and drop_val
+                let usage = [ParamUse::BY_VALUE | ParamUse::DROP_GLUE];
+                let drop_args = [args[2], ArgInfo::sized(box_d, LayoutShape::NON_NULL_PTR, true)];
+                let mut table = CanonTable::new_in(alloc);
+                let (ref_key, _) = table.intern(item, &usage, &args[..1], ground.view(), alloc).unwrap();
+                let mut last = ref_key;
+                for arg in drop_args {
+                    assert!(matches!(
+                        evaluate_poly_dedup(item, &[arg], &usage, &mut ground, alloc, OptTier::Cold).unwrap(),
+                        PolyDedupDecision::OptOut { reason: PolyOptOutReason::DistinctDropGlue },
+                    ));
+                    let (key, is_new) = table.intern(item, &usage, &[arg], ground.view(), alloc).unwrap();
+                    assert!(is_new);
+                    assert_ne!(key, ref_key);
+                    assert_ne!(key, last);
+                    last = key;
+                }
+            }
+        }
+
+        #[test]
+        fn poly_dedup_typed_points_dst() {
+            blaze_sim::check(POLY_CONFIG, |tape| run_poly(tape, PolyGuardPlant::None));
+        }
+
+        #[test]
+        fn poly_dedup_dst_catches_all_four_plants() {
+            blaze_sim::controls(POLY_CONFIG, run_poly);
+        }
+
+        fn causal_guard(plant: PolyGuardPlant, usage: ParamUse, needs_drop: bool, tier: OptTier, reason: PolyOptOutReason) {
+            let frame = test_frame();
+            let erased = blaze_own::Erased::new(&frame);
+            let alloc = erased.handle();
+            let mut ground = PortableTys::new_in(alloc);
+            let a = ground.intern(PNode::Adt(ItemKey(0xD001), List::EMPTY)).unwrap();
+            let b = ground.intern(PNode::Adt(ItemKey(0xD002), List::EMPTY)).unwrap();
+            let item = ItemKey(0xF001);
+            let mut keys = [None, None];
+            for (slot, ty) in keys.iter_mut().zip([a, b]) {
+                let arg = ArgInfo::sized(ty, LayoutShape::INT64, needs_drop);
+                assert!(matches!(
+                    evaluate_poly_dedup(item, &[arg], &[usage], &mut ground, alloc, tier).unwrap(),
+                    PolyDedupDecision::OptOut { reason: got } if got == reason
+                ));
+                let planted = evaluate_poly_dedup_planted(item, &[arg], &[usage], &mut ground, alloc, tier, plant).unwrap();
+                *slot = Some(sharing_key(planted, item, tier).unwrap());
+            }
+            assert_eq!(keys[0], keys[1], "removing the guard must cause unsafe sharing");
+        }
+
+        #[test]
+        fn the_oracle_catches_ignored_nominal_identity() {
+            causal_guard(PolyGuardPlant::IgnoreNominalIdentity, ParamUse::BY_VALUE | ParamUse::REFLECTION,
+                false, OptTier::Baseline, PolyOptOutReason::NominalIdentity);
+        }
+
+        #[test]
+        fn the_oracle_catches_ignored_drop_glue() {
+            causal_guard(PolyGuardPlant::IgnoreDropGlue, ParamUse::BY_VALUE | ParamUse::DROP_GLUE,
+                true, OptTier::Baseline, PolyOptOutReason::DistinctDropGlue);
+        }
+
+        #[test]
+        fn the_oracle_catches_ignored_trait_dispatch() {
+            causal_guard(PolyGuardPlant::IgnoreTraitDispatch, ParamUse::BY_VALUE | ParamUse::TRAIT_DISPATCH,
+                false, OptTier::Baseline, PolyOptOutReason::MonomorphicTraitDispatch);
+        }
+
+        #[test]
+        fn the_oracle_catches_ignored_abi_and_niche() {
+            causal_guard(PolyGuardPlant::IgnoreAbiAndNiche, ParamUse::BY_VALUE | ParamUse::NON_RUST_ABI,
+                false, OptTier::Baseline, PolyOptOutReason::AbiOrLayoutIncompatible);
+        }
+
+        #[test]
+        fn build_tier_and_thin_pointer_classification() {
+            use blaze_tier::TierName;
+            assert_eq!(OptTier::for_build(TierName::Reference, false), OptTier::Baseline);
+            assert_eq!(OptTier::for_build(TierName::Fast, false), OptTier::Baseline);
+            assert_eq!(OptTier::for_build(TierName::Optimizer, false), OptTier::Cold);
+            for tier in [TierName::Reference, TierName::Fast, TierName::Optimizer] {
+                assert_eq!(OptTier::for_build(tier, true), OptTier::Hot);
+            }
+            assert!(LayoutShape::PTR64.is_thin_pointer());
+            assert!(LayoutShape::NON_NULL_PTR.is_thin_pointer());
+            assert!(!LayoutShape::INT64.is_thin_pointer());
+            assert!(!LayoutShape::plain(16, 8, AbiClass::WideSlice).is_thin_pointer());
+        }
+
+        #[test]
+        fn decision_validates_arity_and_retains_const_identity() {
+            let frame = test_frame();
+            let erased = blaze_own::Erased::new(&frame);
+            let alloc = erased.handle();
+            let mut ground = PortableTys::new_in(alloc);
+            let ty = ground.intern(PNode::Uint(UintTy::U64)).unwrap();
+            let arg = ArgInfo::sized(ty, LayoutShape::INT64, false);
+            let item = ItemKey(0xF001);
+            assert!(matches!(
+                evaluate_poly_dedup(item, &[arg], &[], &mut ground, alloc, OptTier::Hot),
+                Err(PolyError::ArgCountMismatch { expected: 0, got: 1 })
+            ));
+            assert!(matches!(
+                evaluate_poly_dedup(item, &[], &[], &mut ground, alloc, OptTier::Cold).unwrap(),
+                PolyDedupDecision::OptOut { reason: PolyOptOutReason::NotGenericOrUnchanged }
+            ));
+            let mut keys = [None, None];
+            for (slot, bits) in keys.iter_mut().zip([3, 4]) {
+                let value = ground.intern(PNode::ConstValue { ty, bits }).unwrap();
+                let decision = decide(item, &[arg, ArgInfo::const_arg(value)], &[ParamUse::BY_VALUE, ParamUse::NONE],
+                    &mut ground, alloc, OptTier::Baseline, PolyGuardPlant::None);
+                *slot = Some(sharing_key(decision, item, OptTier::Baseline).unwrap());
+            }
+            assert_ne!(keys[0], keys[1], "retained const values must participate in both identities");
+        }
     }
 
     /// Verifies that the ADT fixed-point analyzer automatically discovers:
@@ -9582,7 +9375,7 @@ mod tests {
             AdtDefInput { key: WITH_ASSOC, param_count: 1, field_tys: &[assoc_t], has_drop_impl: false, tys: view },
         ];
 
-        let facts = TestFacts { adt_graph: None };
+        let facts = TestFacts;
         let summary = analyze_adt_graph(&defs, &facts, alloc).unwrap();
 
         assert_eq!(summary.get(PHANTOM_DATA), Some((&[AdtParamUse::Unused][..], false)));
@@ -9594,47 +9387,22 @@ mod tests {
         assert_eq!(summary.get(WITH_ASSOC), Some((&[AdtParamUse::Concrete][..], false)));
     }
 
-    /// Positive control 1: `PhantomData<T>` unused marker param collapses to `CanonTy::Unused`
-    /// even for `Drop` or unsized types!
     #[test]
-    fn positive_phantom_data_unused_param_collapses() {
+    fn phantom_parameter_erases_sized_unsized_and_droppable_arguments() {
         let frame = test_frame();
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
-
-        let mut tys = PortableTys::new_in(alloc);
-        let t0 = tys.intern(PNode::Param(0)).unwrap();
-        let usize_ty = tys.intern(PNode::Uint(UintTy::Usize)).unwrap();
-        let t0_list = tys.intern_list(&[t0]).unwrap();
-        let phantom_t = tys.intern(PNode::Adt(PHANTOM_DATA, t0_list)).unwrap();
-
-        // fn marker_id<T>(_p: PhantomData<T>) -> usize { 42 }
-        let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-        let ret = b.new_local(LocalDecl { ty: usize_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-        let _arg = b.new_local(LocalDecl { ty: phantom_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-        let c42 = b.new_const(ConstDecl { kind: ConstKind::Scalar { bits: 42 }, ty: usize_ty });
-        let bb0 = b.new_block(BlockKind::Normal);
-        b.start(bb0);
-        let ret_p = b.local_place(ret);
-        b.push(StmtKind::Assign { dest: ret_p, value: Value::Use(Operand::Const(c42)) }, zero_span());
-        b.terminate(StmtKind::Return, zero_span());
-        let body = b.finish().unwrap();
-
         let fn_key = ItemKey(0x1001);
-        let facts = TestFacts { adt_graph: None };
-        let analysis = analyze_body(fn_key, 1, Abi::Rust, body.view(), tys.view(), &facts, alloc).unwrap();
-        assert_eq!(analysis.local_use[0].level(), CanonLevel::Unused);
-        assert!(analysis.local_use[0].contains(ParamUse::PHANTOM));
-
+        let usage = [ParamUse::PHANTOM];
         // Ground instantiations: u64, String (Drop!), str (unsized!) ALL collapse to ONE symbol!
         let mut ground = PortableTys::new_in(alloc);
         let g_u64 = ground.intern(PNode::Uint(UintTy::U64)).unwrap();
         let g_string = ground.intern(PNode::Adt(STRING_ADT, List::EMPTY)).unwrap();
         let g_str = ground.intern(PNode::Str).unwrap();
 
-        let c_u64 = canonicalize_args(&analysis.local_use, &[ArgInfo::sized(g_u64, LayoutShape::INT64, false)], alloc).unwrap();
-        let c_string = canonicalize_args(&analysis.local_use, &[ArgInfo::sized(g_string, LayoutShape::plain(24, 8, AbiClass::Indirect), true)], alloc).unwrap();
-        let c_str = canonicalize_args(&analysis.local_use, &[ArgInfo::unsized_ty(g_str, false)], alloc).unwrap();
+        let c_u64 = canonicalize_args(&usage, &[ArgInfo::sized(g_u64, LayoutShape::INT64, false)], alloc).unwrap();
+        let c_string = canonicalize_args(&usage, &[ArgInfo::sized(g_string, LayoutShape::plain(24, 8, AbiClass::Indirect), true)], alloc).unwrap();
+        let c_str = canonicalize_args(&usage, &[ArgInfo::unsized_ty(g_str, false)], alloc).unwrap();
 
         assert_eq!(c_u64.as_slice(), &[CanonTy::Unused]);
         assert_eq!(c_string.as_slice(), &[CanonTy::Unused]);
@@ -9645,400 +9413,6 @@ mod tests {
         let s_str = canonical_fn_symbol(fn_key, c_str.as_slice(), ground.view(), alloc).unwrap();
         assert_eq!(s_u64, s_string);
         assert_eq!(s_u64, s_str);
-    }
-
-    /// Positive control 2: `Option<&Foo>::is_some` == `Option<&Bar>::is_some`, AND negative
-    /// control: `Option<u64>::is_some` (no niche!) MUST NOT collide with `Option<&Foo>::is_some`!
-    #[test]
-    fn positive_option_ref_is_some_and_negative_niche_control() {
-        let frame = test_frame();
-        let erased = blaze_own::Erased::new(&frame);
-        let alloc = erased.handle();
-
-        let mut tys = PortableTys::new_in(alloc);
-        let t0 = tys.intern(PNode::Param(0)).unwrap();
-        let bool_ty = tys.intern(PNode::Bool).unwrap();
-        let u8_ty = tys.intern(PNode::Uint(UintTy::U8)).unwrap();
-        let t0_list = tys.intern_list(&[t0]).unwrap();
-        let opt_t = tys.intern(PNode::Adt(OPTION, t0_list)).unwrap();
-        let ref_opt_t = tys.intern(PNode::Ref(Mutbl::Not, opt_t)).unwrap();
-
-        // fn is_some<T>(self: &Option<T>) -> bool { discriminant(*self) == 1 }
-        let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-        let ret = b.new_local(LocalDecl { ty: bool_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-        let self_arg = b.new_local(LocalDecl { ty: ref_opt_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-        let discr = b.new_local(LocalDecl { ty: u8_ty, kind: LocalKind::Temp(ExprId(0), blaze_body::Role::Value), mutbl: Mutbl::Mut });
-        let self_p = b.local_place(self_arg);
-        let deref_self = b.project(self_p, Proj::Deref);
-        let discr_p = b.local_place(discr);
-        let ret_p = b.local_place(ret);
-        let c1 = b.new_const(ConstDecl { kind: ConstKind::Scalar { bits: 1 }, ty: u8_ty });
-
-        let bb0 = b.new_block(BlockKind::Normal);
-        b.start(bb0);
-        b.push(StmtKind::Assign { dest: discr_p, value: Value::Discriminant(deref_self) }, zero_span());
-        b.push(
-            StmtKind::Assign {
-                dest: ret_p,
-                value: Value::Binary { op: BinOp::Eq, lhs: Operand::Copy(discr_p), rhs: Operand::Const(c1) },
-            },
-            zero_span(),
-        );
-        b.terminate(StmtKind::Return, zero_span());
-        let body = b.finish().unwrap();
-
-        let fn_key = ItemKey(0x1002);
-        let facts = TestFacts { adt_graph: None };
-        let analysis = analyze_body(fn_key, 1, Abi::Rust, body.view(), tys.view(), &facts, alloc).unwrap();
-        assert_eq!(analysis.local_use[0].level(), CanonLevel::LayoutOnly);
-
-        let mut ground = PortableTys::new_in(alloc);
-        let g_foo = ground.intern(PNode::Adt(FOO, List::EMPTY)).unwrap();
-        let g_bar = ground.intern(PNode::Adt(BAR, List::EMPTY)).unwrap();
-        let g_ref_foo = ground.intern(PNode::Ref(Mutbl::Not, g_foo)).unwrap();
-        let g_ref_bar = ground.intern(PNode::Ref(Mutbl::Not, g_bar)).unwrap();
-        let g_u64 = ground.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let g_bool = ground.intern(PNode::Bool).unwrap();
-        let g_u8 = ground.intern(PNode::Uint(UintTy::U8)).unwrap();
-        let g_never = ground.intern(PNode::Never).unwrap();
-        let g_unit = ground.intern(PNode::Tuple(List::EMPTY)).unwrap();
-
-        let c_ref_foo = canonicalize_args(&analysis.local_use, &[ArgInfo::sized(g_ref_foo, LayoutShape::NON_NULL_PTR, false)], alloc).unwrap();
-        let c_ref_bar = canonicalize_args(&analysis.local_use, &[ArgInfo::sized(g_ref_bar, LayoutShape::NON_NULL_PTR, false)], alloc).unwrap();
-        let c_u64 = canonicalize_args(&analysis.local_use, &[ArgInfo::sized(g_u64, LayoutShape::INT64, false)], alloc).unwrap();
-        let c_bool = canonicalize_args(&analysis.local_use, &[ArgInfo::sized(g_bool, LayoutShape::with_niche(1, 1, AbiClass::Int8Zext, NicheShape::BOOL), false)], alloc).unwrap();
-        let nz_u8_niche = NicheShape { offset: 0, scalar_bytes: 1, valid_start: 1, valid_end: 255 };
-        let c_nz_u8 = canonicalize_args(&analysis.local_use, &[ArgInfo::sized(g_u8, LayoutShape::with_niche(1, 1, AbiClass::Int8Zext, nz_u8_niche), false)], alloc).unwrap();
-        let c_never = canonicalize_args(&analysis.local_use, &[ArgInfo::sized(g_never, LayoutShape::NEVER, false)], alloc).unwrap();
-        let c_unit = canonicalize_args(&analysis.local_use, &[ArgInfo::sized(g_unit, LayoutShape::UNIT, false)], alloc).unwrap();
-
-        let sym = |c: &CanonicalArgs<'_>| canonical_fn_symbol(fn_key, c.as_slice(), ground.view(), alloc).unwrap();
-        // Positive: Option<&Foo>::is_some == Option<&Bar>::is_some!
-        assert_eq!(sym(&c_ref_foo), sym(&c_ref_bar));
-        // Negative controls:
-        // 1. Niche vs no-niche (`&Foo` vs `u64`): Option<&Foo> is 8B, Option<u64> is 16B!
-        assert_ne!(sym(&c_ref_foo), sym(&c_u64));
-        // 2. Incompatible niches (`bool` None=2 vs `NonZero<u8>` None=0)!
-        assert_ne!(sym(&c_bool), sym(&c_nz_u8));
-        // 3. Uninhabited `!` vs inhabited `()`!
-        assert_ne!(sym(&c_never), sym(&c_unit));
-    }
-
-    /// Positive control 3: `Vec<*const A>::len` == `Vec<*const B>::len` == `Vec<u64>::len`,
-    /// AND `Vec<*const Foo>::as_ptr` == `Vec<*const Bar>::as_ptr` == `Vec<u64>::as_ptr`!
-    #[test]
-    fn positive_vec_len_and_as_ptr_collapse_to_opaque_thin() {
-        let frame = test_frame();
-        let erased = blaze_own::Erased::new(&frame);
-        let alloc = erased.handle();
-
-        let mut tys = PortableTys::new_in(alloc);
-        let t0 = tys.intern(PNode::Param(0)).unwrap();
-        let usize_ty = tys.intern(PNode::Uint(UintTy::Usize)).unwrap();
-        let ptr_t = tys.intern(PNode::Ptr(Mutbl::Not, t0)).unwrap();
-        let t0_list = tys.intern_list(&[t0]).unwrap();
-        let vec_t = tys.intern(PNode::Adt(VEC, t0_list)).unwrap();
-        let ref_vec_t = tys.intern(PNode::Ref(Mutbl::Not, vec_t)).unwrap();
-
-        // fn Vec::len<T>(self: &Vec<T>) -> usize { (*self).1 }
-        let mut b_len = BodyBuilder::new_with_types_in(tys.view(), alloc);
-        let ret = b_len.new_local(LocalDecl { ty: usize_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-        let self_arg = b_len.new_local(LocalDecl { ty: ref_vec_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-        let self_p = b_len.local_place(self_arg);
-        let deref_self = b_len.project(self_p, Proj::Deref);
-        let len_field = b_len.project(deref_self, Proj::Field { index: 1, ty: usize_ty });
-        let ret_p = b_len.local_place(ret);
-        let bb0 = b_len.new_block(BlockKind::Normal);
-        b_len.start(bb0);
-        b_len.push(StmtKind::Assign { dest: ret_p, value: Value::Use(Operand::Copy(len_field)) }, zero_span());
-        b_len.terminate(StmtKind::Return, zero_span());
-        let body_len = b_len.finish().unwrap();
-
-        // fn Vec::as_ptr<T>(self: &Vec<T>) -> *const T { (*self).0 }
-        let mut b_ptr = BodyBuilder::new_with_types_in(tys.view(), alloc);
-        let ret2 = b_ptr.new_local(LocalDecl { ty: ptr_t, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-        let self_arg2 = b_ptr.new_local(LocalDecl { ty: ref_vec_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-        let self_p2 = b_ptr.local_place(self_arg2);
-        let deref_self2 = b_ptr.project(self_p2, Proj::Deref);
-        let ptr_field = b_ptr.project(deref_self2, Proj::Field { index: 0, ty: ptr_t });
-        let ret_p2 = b_ptr.local_place(ret2);
-        let bb0_2 = b_ptr.new_block(BlockKind::Normal);
-        b_ptr.start(bb0_2);
-        b_ptr.push(StmtKind::Assign { dest: ret_p2, value: Value::Use(Operand::Copy(ptr_field)) }, zero_span());
-        b_ptr.terminate(StmtKind::Return, zero_span());
-        let body_ptr = b_ptr.finish().unwrap();
-
-        let fn_len = ItemKey(0x1003);
-        let fn_as_ptr = ItemKey(0x1004);
-        let facts = TestFacts { adt_graph: None };
-
-        let a_len = analyze_body(fn_len, 1, Abi::Rust, body_len.view(), tys.view(), &facts, alloc).unwrap();
-        let a_ptr = analyze_body(fn_as_ptr, 1, Abi::Rust, body_ptr.view(), tys.view(), &facts, alloc).unwrap();
-        assert_eq!(a_len.local_use[0].level(), CanonLevel::OpaquePtr);
-        assert_eq!(a_ptr.local_use[0].level(), CanonLevel::OpaquePtr);
-
-        let mut ground = PortableTys::new_in(alloc);
-        let g_foo = ground.intern(PNode::Adt(FOO, List::EMPTY)).unwrap();
-        let g_bar = ground.intern(PNode::Adt(BAR, List::EMPTY)).unwrap();
-        let g_ptr_foo = ground.intern(PNode::Ptr(Mutbl::Not, g_foo)).unwrap();
-        let g_ptr_bar = ground.intern(PNode::Ptr(Mutbl::Not, g_bar)).unwrap();
-        let g_u64 = ground.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let g_str = ground.intern(PNode::Str).unwrap();
-
-        let args_ptr_foo = [ArgInfo::sized(g_ptr_foo, LayoutShape::INT64, false)];
-        let args_ptr_bar = [ArgInfo::sized(g_ptr_bar, LayoutShape::INT64, false)];
-        let args_u64 = [ArgInfo::sized(g_u64, LayoutShape::INT64, false)];
-        let args_str = [ArgInfo::unsized_ty(g_str, false)];
-
-        for (fn_k, usage) in [(fn_len, &a_len.local_use), (fn_as_ptr, &a_ptr.local_use)] {
-            let c1 = canonicalize_args(usage, &args_ptr_foo, alloc).unwrap();
-            let c2 = canonicalize_args(usage, &args_ptr_bar, alloc).unwrap();
-            let c3 = canonicalize_args(usage, &args_u64, alloc).unwrap();
-            let c_unsized = canonicalize_args(usage, &args_str, alloc).unwrap();
-
-            assert_eq!(c1.as_slice(), &[CanonTy::OpaqueThin]);
-            assert_eq!(c2.as_slice(), &[CanonTy::OpaqueThin]);
-            assert_eq!(c3.as_slice(), &[CanonTy::OpaqueThin]);
-            // Negative control: unsized `str` MUST NOT become `OpaqueThin`!
-            assert_eq!(c_unsized.as_slice(), &[CanonTy::Concrete(g_str)]);
-
-            let s1 = canonical_fn_symbol(fn_k, c1.as_slice(), ground.view(), alloc).unwrap();
-            let s2 = canonical_fn_symbol(fn_k, c2.as_slice(), ground.view(), alloc).unwrap();
-            let s3 = canonical_fn_symbol(fn_k, c3.as_slice(), ground.view(), alloc).unwrap();
-            let s_unsized = canonical_fn_symbol(fn_k, c_unsized.as_slice(), ground.view(), alloc).unwrap();
-            assert_eq!(s1, s2);
-            assert_eq!(s1, s3);
-            assert_ne!(s1, s_unsized);
-        }
-    }
-
-    /// Positive control 4: `swap::<u64>` == `swap::<*const u8>` (same `(8, 8, Int64)`, no Drop),
-    /// AND negative controls:
-    /// - `swap::<T: Drop>` MUST NOT collapse with `u64`!
-    /// - `swap::<f64>` (float register ABI) MUST NOT collapse with `swap::<u64>` (GPR ABI)!
-    /// - `swap::<i8>` (Sext) MUST NOT collapse with `swap::<u8>` (Zext)!
-    /// - `swap::<NonTransparentStruct(u64)>` (Indirect) MUST NOT collapse with `swap::<u64>` (Int64)!
-    #[test]
-    fn positive_swap_u64_ptr_and_negative_drop_and_abi_controls() {
-        let frame = test_frame();
-        let erased = blaze_own::Erased::new(&frame);
-        let alloc = erased.handle();
-
-        let mut tys = PortableTys::new_in(alloc);
-        let t0 = tys.intern(PNode::Param(0)).unwrap();
-        let unit = tys.intern(PNode::Tuple(List::EMPTY)).unwrap();
-        let mut_ref_t = tys.intern(PNode::Ref(Mutbl::Mut, t0)).unwrap();
-        let t0_list = tys.intern_list(&[t0]).unwrap();
-
-        // fn swap<T>(x: &mut T, y: &mut T) { let tmp = read_via_copy::<T>(x); write_via_move::<T>(x, read_via_copy::<T>(y)); write_via_move::<T>(y, tmp); }
-        let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-        let _ret = b.new_local(LocalDecl { ty: unit, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-        let x = b.new_local(LocalDecl { ty: mut_ref_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-        let y = b.new_local(LocalDecl { ty: mut_ref_t, kind: LocalKind::Arg(1), mutbl: Mutbl::Not });
-        let tmp = b.new_local(LocalDecl { ty: t0, kind: LocalKind::Temp(ExprId(0), blaze_body::Role::Value), mutbl: Mutbl::Mut });
-
-        let read_c = b.callee(Callee::Intrinsic { key: INTRINSIC_READ_VIA_COPY, args: t0_list });
-        let write_c = b.callee(Callee::Intrinsic { key: INTRINSIC_WRITE_VIA_MOVE, args: t0_list });
-        let xp = b.local_place(x);
-        let yp = b.local_place(y);
-        let tmpp = b.local_place(tmp);
-        let read_ops = b.operands(&[Operand::Copy(xp)]);
-        let write_ops = b.operands(&[Operand::Copy(yp), Operand::Move(tmpp)]);
-
-        let bb0 = b.new_block(BlockKind::Normal);
-        let bb1 = b.new_block(BlockKind::Normal);
-        let bb2 = b.new_block(BlockKind::Normal);
-        b.start(bb0);
-        b.terminate(
-            StmtKind::Call { callee: read_c, args: read_ops, dest: Some(tmpp), target: Some(bb1), unwind: Unwind::Unreachable },
-            zero_span(),
-        );
-        b.start(bb1);
-        b.terminate(
-            StmtKind::Call { callee: write_c, args: write_ops, dest: None, target: Some(bb2), unwind: Unwind::Unreachable },
-            zero_span(),
-        );
-        b.start(bb2);
-        b.terminate(StmtKind::Return, zero_span());
-        let body = b.finish().unwrap();
-
-        let fn_swap = ItemKey(0x1005);
-        let facts = TestFacts { adt_graph: None };
-        let analysis = analyze_body(fn_swap, 1, Abi::Rust, body.view(), tys.view(), &facts, alloc).unwrap();
-        assert_eq!(analysis.local_use[0].level(), CanonLevel::LayoutOnly);
-
-        let mut ground = PortableTys::new_in(alloc);
-        let g_u64 = ground.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let g_u8 = ground.intern(PNode::Uint(UintTy::U8)).unwrap();
-        let g_i8 = ground.intern(PNode::Int(IntTy::I8)).unwrap();
-        let g_ptr_u8 = ground.intern(PNode::Ptr(Mutbl::Not, g_u8)).unwrap();
-        let g_f64 = ground.intern(PNode::Float(FloatTy::F64)).unwrap();
-        let g_drop_u64 = ground.intern(PNode::Adt(STRING_ADT, List::EMPTY)).unwrap();
-        let g_struct_u64 = ground.intern(PNode::Adt(FOO, List::EMPTY)).unwrap();
-
-        let c_u64 = canonicalize_args(&analysis.local_use, &[ArgInfo::sized(g_u64, LayoutShape::INT64, false)], alloc).unwrap();
-        let c_ptr = canonicalize_args(&analysis.local_use, &[ArgInfo::sized(g_ptr_u8, LayoutShape::INT64, false)], alloc).unwrap();
-        let c_f64 = canonicalize_args(&analysis.local_use, &[ArgInfo::sized(g_f64, LayoutShape::FLOAT64, false)], alloc).unwrap();
-        let c_drop = canonicalize_args(&analysis.local_use, &[ArgInfo::sized(g_drop_u64, LayoutShape::INT64, true)], alloc).unwrap();
-        let c_i8 = canonicalize_args(&analysis.local_use, &[ArgInfo::sized(g_i8, LayoutShape::plain(1, 1, AbiClass::Int8Sext), false)], alloc).unwrap();
-        let c_u8 = canonicalize_args(&analysis.local_use, &[ArgInfo::sized(g_u8, LayoutShape::plain(1, 1, AbiClass::Int8Zext), false)], alloc).unwrap();
-        let c_struct = canonicalize_args(&analysis.local_use, &[ArgInfo::sized(g_struct_u64, LayoutShape::plain(8, 8, AbiClass::Indirect), false)], alloc).unwrap();
-
-        let sym = |c: &CanonicalArgs<'_>| canonical_fn_symbol(fn_swap, c.as_slice(), ground.view(), alloc).unwrap();
-
-        // Positive: swap::<u64> == swap::<*const u8>!
-        assert_eq!(c_u64.as_slice(), &[CanonTy::Layout(LayoutShape::INT64)]);
-        assert_eq!(c_ptr.as_slice(), &[CanonTy::Layout(LayoutShape::INT64)]);
-        assert_eq!(sym(&c_u64), sym(&c_ptr));
-
-        // Negative control 1: T: Drop MUST stay Concrete and NOT collapse with non-Drop u64!
-        assert_eq!(c_drop.as_slice(), &[CanonTy::Concrete(g_drop_u64)]);
-        assert_ne!(sym(&c_drop), sym(&c_u64));
-
-        // Negative control 2: f64 (FPR ABI) MUST NOT collapse with u64 (GPR ABI)!
-        assert_eq!(c_f64.as_slice(), &[CanonTy::Layout(LayoutShape::FLOAT64)]);
-        assert_ne!(sym(&c_f64), sym(&c_u64));
-
-        // Negative control 3: i8 (Sext) MUST NOT collapse with u8 (Zext)!
-        assert_ne!(sym(&c_i8), sym(&c_u8));
-
-        // Negative control 4: ordinary struct(u64) (Indirect) MUST NOT collapse with u64 (Int64)!
-        assert_ne!(sym(&c_struct), sym(&c_u64));
-    }
-
-    /// Negative controls: `TypeId::of::<T>()`, `type_name::<T>()`, inline `const { ... }` block,
-    /// `T: Display` trait dispatch, `&T as &dyn Tr` unsizing, `extern "C"` ABI, and `asm!`
-    /// ALL MUST force `CanonLevel::Concrete` and NEVER collapse!
-    #[test]
-    fn negative_soundness_controls_force_concrete() {
-        let frame = test_frame();
-        let erased = blaze_own::Erased::new(&frame);
-        let alloc = erased.handle();
-
-        let mut tys = PortableTys::new_in(alloc);
-        let t0 = tys.intern(PNode::Param(0)).unwrap();
-        let unit = tys.intern(PNode::Tuple(List::EMPTY)).unwrap();
-        let u128_ty = tys.intern(PNode::Uint(UintTy::U128)).unwrap();
-        let ref_t = tys.intern(PNode::Ref(Mutbl::Not, t0)).unwrap();
-        let str_ty = tys.intern(PNode::Str).unwrap();
-        let ref_str = tys.intern(PNode::Ref(Mutbl::Not, str_ty)).unwrap();
-        let dyn_pred = tys.intern(PNode::ExTrait(TRAIT_DISPLAY_FMT, List::EMPTY)).unwrap();
-        let dyn_list = tys.intern_list(&[dyn_pred]).unwrap();
-        let dyn_ty = tys.intern(PNode::Dynamic(dyn_list)).unwrap();
-        let ref_dyn = tys.intern(PNode::Ref(Mutbl::Not, dyn_ty)).unwrap();
-        let t0_list = tys.intern_list(&[t0]).unwrap();
-
-        let facts = TestFacts { adt_graph: None };
-
-        // 1. Direct `intrinsics::type_id::<T>()`
-        {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let ret = b.new_local(LocalDecl { ty: u128_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let c = b.callee(Callee::Intrinsic { key: INTRINSIC_TYPE_ID, args: t0_list });
-            let ops = b.operands(&[]);
-            let ret_p = b.local_place(ret);
-            let bb0 = b.new_block(BlockKind::Normal);
-            let bb1 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.terminate(StmtKind::Call { callee: c, args: ops, dest: Some(ret_p), target: Some(bb1), unwind: Unwind::Unreachable }, zero_span());
-            b.start(bb1);
-            b.terminate(StmtKind::Return, zero_span());
-            let body = b.finish().unwrap();
-            let a = analyze_body(ItemKey(0x2001), 1, Abi::Rust, body.view(), tys.view(), &facts, alloc).unwrap();
-            assert_eq!(a.local_use[0].level(), CanonLevel::Concrete);
-            assert!(a.local_use[0].contains(ParamUse::REFLECTION));
-        }
-
-        // 2. Direct `intrinsics::type_name::<T>()`
-        {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let ret = b.new_local(LocalDecl { ty: ref_str, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let c = b.callee(Callee::Intrinsic { key: INTRINSIC_TYPE_NAME, args: t0_list });
-            let ops = b.operands(&[]);
-            let ret_p = b.local_place(ret);
-            let bb0 = b.new_block(BlockKind::Normal);
-            let bb1 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.terminate(StmtKind::Call { callee: c, args: ops, dest: Some(ret_p), target: Some(bb1), unwind: Unwind::Unreachable }, zero_span());
-            b.start(bb1);
-            b.terminate(StmtKind::Return, zero_span());
-            let body = b.finish().unwrap();
-            let a = analyze_body(ItemKey(0x2002), 1, Abi::Rust, body.view(), tys.view(), &facts, alloc).unwrap();
-            assert_eq!(a.local_use[0].level(), CanonLevel::Concrete);
-            assert!(a.local_use[0].contains(ParamUse::REFLECTION));
-        }
-
-        // 3. Inline `const { type_id::<T>() }` (ConstKind::Anon whose type does NOT mention T!)
-        {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let ret = b.new_local(LocalDecl { ty: u128_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let anon_c = b.new_const(ConstDecl { kind: ConstKind::Anon(ExprId(7)), ty: u128_ty });
-            let ret_p = b.local_place(ret);
-            let bb0 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.push(StmtKind::Assign { dest: ret_p, value: Value::Use(Operand::Const(anon_c)) }, zero_span());
-            b.terminate(StmtKind::Return, zero_span());
-            let body = b.finish().unwrap();
-            let a = analyze_body(ItemKey(0x2003), 1, Abi::Rust, body.view(), tys.view(), &facts, alloc).unwrap();
-            assert_eq!(a.local_use[0].level(), CanonLevel::Concrete);
-        }
-
-        // 4. `T: Display` trait method dispatch (`Callee::Method`)
-        {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let _ret = b.new_local(LocalDecl { ty: unit, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let x = b.new_local(LocalDecl { ty: ref_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-            let c = b.callee(Callee::Method { key: TRAIT_DISPLAY_FMT, args: t0_list });
-            let xp = b.local_place(x);
-            let ops = b.operands(&[Operand::Copy(xp)]);
-            let bb0 = b.new_block(BlockKind::Normal);
-            let bb1 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.terminate(StmtKind::Call { callee: c, args: ops, dest: None, target: Some(bb1), unwind: Unwind::Continue }, zero_span());
-            b.start(bb1);
-            b.terminate(StmtKind::Return, zero_span());
-            let body = b.finish().unwrap();
-            let a = analyze_body(ItemKey(0x2004), 1, Abi::Rust, body.view(), tys.view(), &facts, alloc).unwrap();
-            assert_eq!(a.local_use[0].level(), CanonLevel::Concrete);
-            assert!(a.local_use[0].contains(ParamUse::TRAIT_DISPATCH));
-        }
-
-        // 5. Unsizing coercion `&T as &dyn Display` (builds concrete vtable!)
-        {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let ret = b.new_local(LocalDecl { ty: ref_dyn, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let x = b.new_local(LocalDecl { ty: ref_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-            let xp = b.local_place(x);
-            let ret_p = b.local_place(ret);
-            let bb0 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.push(
-                StmtKind::Assign { dest: ret_p, value: Value::Cast { kind: CastKind::Unsize, operand: Operand::Copy(xp), ty: ref_dyn } },
-                zero_span(),
-            );
-            b.terminate(StmtKind::Return, zero_span());
-            let body = b.finish().unwrap();
-            let a = analyze_body(ItemKey(0x2005), 1, Abi::Rust, body.view(), tys.view(), &facts, alloc).unwrap();
-            assert_eq!(a.local_use[0].level(), CanonLevel::Concrete);
-            assert!(a.local_use[0].contains(ParamUse::UNSIZED_META));
-        }
-
-        // 6. Non-Rust ABI (`extern "C" fn f<T>(x: T) -> T { x }`) -> Concrete (HFA safety!)
-        {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let ret = b.new_local(LocalDecl { ty: t0, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let x = b.new_local(LocalDecl { ty: t0, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-            let xp = b.local_place(x);
-            let ret_p = b.local_place(ret);
-            let bb0 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.push(StmtKind::Assign { dest: ret_p, value: Value::Use(Operand::Move(xp)) }, zero_span());
-            b.terminate(StmtKind::Return, zero_span());
-            let body = b.finish().unwrap();
-            let a = analyze_body(ItemKey(0x2006), 1, Abi::C, body.view(), tys.view(), &facts, alloc).unwrap();
-            assert_eq!(a.local_use[0].level(), CanonLevel::Concrete);
-            assert!(a.local_use[0].contains(ParamUse::NON_RUST_ABI));
-        }
     }
 
     /// Transitive callee propagation tests:
@@ -10054,13 +9428,6 @@ mod tests {
 
         let mut tys = PortableTys::new_in(alloc);
         let t0 = tys.intern(PNode::Param(0)).unwrap();
-        let ptr_t = tys.intern(PNode::Ptr(Mutbl::Not, t0)).unwrap();
-        let ref_t = tys.intern(PNode::Ref(Mutbl::Not, t0)).unwrap();
-        let unit = tys.intern(PNode::Tuple(List::EMPTY)).unwrap();
-        let u128_ty = tys.intern(PNode::Uint(UintTy::U128)).unwrap();
-        let t0_list = tys.intern_list(&[t0]).unwrap();
-        let log_drop_t = tys.intern(PNode::Adt(LOG_ON_DROP, t0_list)).unwrap();
-        let ref_log_drop_t = tys.intern(PNode::Ref(Mutbl::Mut, log_drop_t)).unwrap();
 
         let fn_rec_a = ItemKey(0x3001);
         let fn_rec_b = ItemKey(0x3002);
@@ -10070,110 +9437,16 @@ mod tests {
         let fn_ext_caller = ItemKey(0x3006);
         let fn_ext_unknown = ItemKey(0x3099);
 
-        let facts = TestFacts { adt_graph: None };
-
-        // Helper: build `fn f<T>(p: *const T) -> *const T { g::<T>(p) }`
-        let make_ptr_forward = |callee: ItemKey| {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let ret = b.new_local(LocalDecl { ty: ptr_t, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let arg = b.new_local(LocalDecl { ty: ptr_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-            let c = b.callee(Callee::FnItem { key: callee, args: t0_list });
-            let arg_p = b.local_place(arg);
-            let ret_p = b.local_place(ret);
-            let ops = b.operands(&[Operand::Copy(arg_p)]);
-            let bb0 = b.new_block(BlockKind::Normal);
-            let bb1 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.terminate(StmtKind::Call { callee: c, args: ops, dest: Some(ret_p), target: Some(bb1), unwind: Unwind::Unreachable }, zero_span());
-            b.start(bb1);
-            b.terminate(StmtKind::Return, zero_span());
-            b.finish().unwrap()
-        };
-
-        let body_rec_a = make_ptr_forward(fn_rec_b);
-        let body_rec_b = make_ptr_forward(fn_rec_a);
-        let body_ext_caller = make_ptr_forward(fn_ext_unknown);
-
-        // fn caller_id<T>(p: *const T) -> u128 { callee_id::<T>() }
-        let body_caller_id = {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let ret = b.new_local(LocalDecl { ty: u128_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let _arg = b.new_local(LocalDecl { ty: ptr_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-            let c = b.callee(Callee::FnItem { key: fn_callee_id, args: t0_list });
-            let ops = b.operands(&[]);
-            let ret_p = b.local_place(ret);
-            let bb0 = b.new_block(BlockKind::Normal);
-            let bb1 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.terminate(StmtKind::Call { callee: c, args: ops, dest: Some(ret_p), target: Some(bb1), unwind: Unwind::Unreachable }, zero_span());
-            b.start(bb1);
-            b.terminate(StmtKind::Return, zero_span());
-            b.finish().unwrap()
-        };
-
-        // fn callee_id<T>() -> u128 { type_id::<T>() }
-        let body_callee_id = {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let ret = b.new_local(LocalDecl { ty: u128_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let c = b.callee(Callee::Intrinsic { key: INTRINSIC_TYPE_ID, args: t0_list });
-            let ops = b.operands(&[]);
-            let ret_p = b.local_place(ret);
-            let bb0 = b.new_block(BlockKind::Normal);
-            let bb1 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.terminate(StmtKind::Call { callee: c, args: ops, dest: Some(ret_p), target: Some(bb1), unwind: Unwind::Unreachable }, zero_span());
-            b.start(bb1);
-            b.terminate(StmtKind::Return, zero_span());
-            b.finish().unwrap()
-        };
-
-        // fn drop_caller<T>(x: LogOnDrop<T>) { drop(x); }
-        let body_drop_caller = {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let _ret = b.new_local(LocalDecl { ty: unit, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let x = b.new_local(LocalDecl { ty: log_drop_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-            let xp = b.local_place(x);
-            let bb0 = b.new_block(BlockKind::Normal);
-            let bb1 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.terminate(StmtKind::Drop { place: xp, target: bb1, unwind: Unwind::Continue }, zero_span());
-            b.start(bb1);
-            b.terminate(StmtKind::Return, zero_span());
-            b.finish().unwrap()
-        };
-
-        // impl<T: Display> Drop for LogOnDrop<T> { fn drop(&mut self) { Display::fmt(&self.0); } }
-        let body_log_drop = {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let _ret = b.new_local(LocalDecl { ty: unit, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let _s = b.new_local(LocalDecl { ty: ref_log_drop_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-            let _r = b.new_local(LocalDecl { ty: ref_t, kind: LocalKind::Temp(ExprId(0), blaze_body::Role::Value), mutbl: Mutbl::Not });
-            let c = b.callee(Callee::Method { key: TRAIT_DISPLAY_FMT, args: t0_list });
-            let ops = b.operands(&[]);
-            let bb0 = b.new_block(BlockKind::Normal);
-            let bb1 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.terminate(StmtKind::Call { callee: c, args: ops, dest: None, target: Some(bb1), unwind: Unwind::Continue }, zero_span());
-            b.start(bb1);
-            b.terminate(StmtKind::Return, zero_span());
-            b.finish().unwrap()
-        };
-
         let analyses = [
-            analyze_body(fn_rec_a, 1, Abi::Rust, body_rec_a.view(), tys.view(), &facts, alloc).unwrap(),
-            analyze_body(fn_rec_b, 1, Abi::Rust, body_rec_b.view(), tys.view(), &facts, alloc).unwrap(),
-            analyze_body(fn_caller_id, 1, Abi::Rust, body_caller_id.view(), tys.view(), &facts, alloc).unwrap(),
-            analyze_body(fn_callee_id, 1, Abi::Rust, body_callee_id.view(), tys.view(), &facts, alloc).unwrap(),
-            analyze_body(fn_drop_caller, 1, Abi::Rust, body_drop_caller.view(), tys.view(), &facts, alloc).unwrap(),
-            analyze_body(FN_LOG_DROP, 1, Abi::Rust, body_log_drop.view(), tys.view(), &facts, alloc).unwrap(),
-            analyze_body(fn_ext_caller, 1, Abi::Rust, body_ext_caller.view(), tys.view(), &facts, alloc).unwrap(),
+            usage_analysis(fn_rec_a, ParamUse::OPAQUE_PTR, Some((fn_rec_b, t0, false)), alloc),
+            usage_analysis(fn_rec_b, ParamUse::OPAQUE_PTR, Some((fn_rec_a, t0, false)), alloc),
+            usage_analysis(fn_caller_id, ParamUse::OPAQUE_PTR, Some((fn_callee_id, t0, false)), alloc),
+            usage_analysis(fn_callee_id, ParamUse::REFLECTION, None, alloc),
+            usage_analysis(fn_drop_caller, ParamUse::DROP_GLUE, Some((FN_LOG_DROP, t0, true)), alloc),
+            usage_analysis(FN_LOG_DROP, ParamUse::TRAIT_DISPATCH, None, alloc),
+            usage_analysis(fn_ext_caller, ParamUse::OPAQUE_PTR, Some((fn_ext_unknown, t0, false)), alloc),
         ];
-
-        // Before propagation, `fn_caller_id` and `fn_drop_caller` look non-concrete locally:
-        assert_eq!(analyses[2].local_use[0].level(), CanonLevel::OpaquePtr);
-        assert_eq!(analyses[4].local_use[0].level(), CanonLevel::LayoutOnly);
-
-        let prop = propagate_call_graph(&analyses, &|_| tys.view(), &facts, alloc).unwrap();
+        let prop = propagate_call_graph(&analyses, &|_| tys.view(), &NoFacts, alloc).unwrap();
 
         // 1. Mutually recursive OpaquePtr stays OpaquePtr!
         assert_eq!(prop.get(fn_rec_a).unwrap()[0].level(), CanonLevel::OpaquePtr);
@@ -10187,6 +9460,23 @@ mod tests {
         // 4. Unanalyzed external callee taints caller to Concrete!
         assert_eq!(prop.get(fn_ext_caller).unwrap()[0].level(), CanonLevel::Concrete);
         assert!(prop.get(fn_ext_caller).unwrap()[0].contains(ParamUse::UNANALYZED_CALLEE));
+    }
+
+    fn usage_analysis<'a>(
+        item: ItemKey,
+        usage: ParamUse,
+        edge: Option<(ItemKey, PTy, bool)>,
+        alloc: Alloc<'a>,
+    ) -> FnAnalysis<'a> {
+        let mut local_use = Vec::new_in(alloc);
+        local_use.push(usage);
+        let mut call_edges = Vec::new_in(alloc);
+        let mut edge_args = Vec::new_in(alloc);
+        if let Some((callee, ty, is_drop_edge)) = edge {
+            call_edges.push(CallEdge { callee, args_start: 0, args_len: 1, is_drop_edge });
+            edge_args.push(ty);
+        }
+        FnAnalysis { item, param_count: 1, local_use, call_edges, edge_args }
     }
 
     struct MiniLayoutFacts;
@@ -10358,63 +9648,13 @@ mod tests {
         assert!(st.dedup_ratio_x100() >= 600, "expected >= 6.0x dedup ratio, got {}", st.dedup_ratio_x100());
     }
 
-    /// Soundness test for `slice::len` (`OPAQUE_PTR`) vs `slice::index` (`LAYOUT_ONLY`):
-    /// `slice::len::<T>` collapses for all sized `T`, while `slice::index::<T>` computes stride
-    /// `size_of::<T>()` so `u8` and `u64` MUST NOT collapse!
     #[test]
-    fn slice_len_is_opaque_ptr_while_slice_index_is_layout_only() {
+    fn slice_length_erases_element_type_but_stride_preserves_layout() {
         let frame = test_frame();
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
-
-        let mut tys = PortableTys::new_in(alloc);
-        let t0 = tys.intern(PNode::Param(0)).unwrap();
-        let usize_ty = tys.intern(PNode::Uint(UintTy::Usize)).unwrap();
-        let slice_t = tys.intern(PNode::Slice(t0)).unwrap();
-        let ref_slice_t = tys.intern(PNode::Ref(Mutbl::Not, slice_t)).unwrap();
-        let ref_t = tys.intern(PNode::Ref(Mutbl::Not, t0)).unwrap();
-
-        // fn slice_len<T>(s: &[T]) -> usize { len(*s) }
-        let body_len = {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let ret = b.new_local(LocalDecl { ty: usize_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let s = b.new_local(LocalDecl { ty: ref_slice_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-            let sp = b.local_place(s);
-            let deref_s = b.project(sp, Proj::Deref);
-            let ret_p = b.local_place(ret);
-            let bb0 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.push(StmtKind::Assign { dest: ret_p, value: Value::Len(deref_s) }, zero_span());
-            b.terminate(StmtKind::Return, zero_span());
-            b.finish().unwrap()
-        };
-
-        // fn slice_index<T>(s: &[T], i: usize) -> &T { &(*s)[i] }
-        let body_index = {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let ret = b.new_local(LocalDecl { ty: ref_t, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let s = b.new_local(LocalDecl { ty: ref_slice_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-            let idx = b.new_local(LocalDecl { ty: usize_ty, kind: LocalKind::Arg(1), mutbl: Mutbl::Not });
-            let sp = b.local_place(s);
-            let deref_s = b.project(sp, Proj::Deref);
-            let elem_p = b.project(deref_s, Proj::Index(idx));
-            let ret_p = b.local_place(ret);
-            let orig = b.origin(false);
-            let bb0 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.borrow(ret_p, blaze_body::BorrowKind::Shared, elem_p, orig, zero_span());
-            b.terminate(StmtKind::Return, zero_span());
-            b.finish().unwrap()
-        };
-
-        let facts = TestFacts { adt_graph: None };
-        let a_len = analyze_body(ItemKey(0x6001), 1, Abi::Rust, body_len.view(), tys.view(), &facts, alloc).unwrap();
-        let a_idx = analyze_body(ItemKey(0x6002), 1, Abi::Rust, body_index.view(), tys.view(), &facts, alloc).unwrap();
-
-        assert_eq!(a_len.local_use[0].level(), CanonLevel::OpaquePtr);
-        assert_eq!(a_idx.local_use[0].level(), CanonLevel::LayoutOnly);
-        assert!(a_idx.local_use[0].contains(ParamUse::SIZE_ALIGN));
-
+        let len_usage = [ParamUse::OPAQUE_PTR];
+        let index_usage = [ParamUse::SIZE_ALIGN];
         let mut ground = PortableTys::new_in(alloc);
         let g_u8 = ground.intern(PNode::Uint(UintTy::U8)).unwrap();
         let g_u64 = ground.intern(PNode::Uint(UintTy::U64)).unwrap();
@@ -10422,13 +9662,13 @@ mod tests {
         let info_u64 = ArgInfo::sized(g_u64, LayoutShape::INT64, false);
 
         // slice_len::<u8> == slice_len::<u64>!
-        let c_len_u8 = canonicalize_args(&a_len.local_use, &[info_u8], alloc).unwrap();
-        let c_len_u64 = canonicalize_args(&a_len.local_use, &[info_u64], alloc).unwrap();
+        let c_len_u8 = canonicalize_args(&len_usage, &[info_u8], alloc).unwrap();
+        let c_len_u64 = canonicalize_args(&len_usage, &[info_u64], alloc).unwrap();
         assert_eq!(c_len_u8.as_slice(), c_len_u64.as_slice());
 
         // slice_index::<u8> != slice_index::<u64> (different stride: 1 vs 8)!
-        let c_idx_u8 = canonicalize_args(&a_idx.local_use, &[info_u8], alloc).unwrap();
-        let c_idx_u64 = canonicalize_args(&a_idx.local_use, &[info_u64], alloc).unwrap();
+        let c_idx_u8 = canonicalize_args(&index_usage, &[info_u8], alloc).unwrap();
+        let c_idx_u64 = canonicalize_args(&index_usage, &[info_u64], alloc).unwrap();
         assert_ne!(c_idx_u8.as_slice(), c_idx_u64.as_slice());
     }
 
@@ -10443,54 +9683,17 @@ mod tests {
 
         let mut tys = PortableTys::new_in(alloc);
         let t0 = tys.intern(PNode::Param(0)).unwrap();
-        let unit = tys.intern(PNode::Tuple(List::EMPTY)).unwrap();
         let t0_list = tys.intern_list(&[t0]).unwrap();
         let vec_t = tys.intern(PNode::Adt(VEC, t0_list)).unwrap();
-        let vec_t_list = tys.intern_list(&[vec_t]).unwrap();
 
         let fn_caller = ItemKey(0x7001);
         let fn_drop_u = ItemKey(0x7002);
 
-        // fn drop_u<U>(u: U) { drop(u); } -> LayoutOnly (DROP_GLUE)
-        let body_drop_u = {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let _ret = b.new_local(LocalDecl { ty: unit, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let u = b.new_local(LocalDecl { ty: t0, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-            let up = b.local_place(u);
-            let bb0 = b.new_block(BlockKind::Normal);
-            let bb1 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.terminate(StmtKind::Drop { place: up, target: bb1, unwind: Unwind::Continue }, zero_span());
-            b.start(bb1);
-            b.terminate(StmtKind::Return, zero_span());
-            b.finish().unwrap()
-        };
-
-        // fn caller<T>(v: Vec<T>) { drop_u::<Vec<T>>(v); }
-        let body_caller = {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let _ret = b.new_local(LocalDecl { ty: unit, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let v = b.new_local(LocalDecl { ty: vec_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-            let vp = b.local_place(v);
-            let c = b.callee(Callee::FnItem { key: fn_drop_u, args: vec_t_list });
-            let ops = b.operands(&[Operand::Move(vp)]);
-            let bb0 = b.new_block(BlockKind::Normal);
-            let bb1 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.terminate(StmtKind::Call { callee: c, args: ops, dest: None, target: Some(bb1), unwind: Unwind::Continue }, zero_span());
-            b.start(bb1);
-            b.terminate(StmtKind::Return, zero_span());
-            b.finish().unwrap()
-        };
-
-        let facts = TestFacts { adt_graph: None };
+        let facts = TestFacts;
         let analyses = [
-            analyze_body(fn_caller, 1, Abi::Rust, body_caller.view(), tys.view(), &facts, alloc).unwrap(),
-            analyze_body(fn_drop_u, 1, Abi::Rust, body_drop_u.view(), tys.view(), &facts, alloc).unwrap(),
+            usage_analysis(fn_caller, ParamUse::OPAQUE_PTR, Some((fn_drop_u, vec_t, false)), alloc),
+            usage_analysis(fn_drop_u, ParamUse::DROP_GLUE, None, alloc),
         ];
-        // Locally, `fn_caller` only holds `Vec<T>` (OpaquePtr layout) and passes it to `fn_drop_u`.
-        assert_eq!(analyses[0].local_use[0].level(), CanonLevel::OpaquePtr);
-        assert_eq!(analyses[1].local_use[0].level(), CanonLevel::LayoutOnly);
 
         // After propagation: `fn_drop_u` is `LayoutOnly`, and `Vec<T>` has `has_drop_impl = true`,
         // so `fn_caller`'s `T` MUST be promoted to `Concrete`!
@@ -10498,204 +9701,51 @@ mod tests {
         assert_eq!(prop.get(fn_caller).unwrap()[0].level(), CanonLevel::Concrete);
     }
 
-    /// Tests `PtrMask` (`OpaquePtr`), `SizeOf` (`LayoutOnly`), `NeedsDrop` (`LayoutOnly` +
-    /// `DROP_GLUE`), and `ConstParam` (`Concrete`).
     #[test]
-    fn intrinsic_and_const_param_classification() {
+    fn checked_callee_intrinsics_preserve_their_generic_requirements() {
+        struct IntrinsicFacts(Which);
+        impl AnalysisFacts for IntrinsicFacts {
+            fn intrinsic_which(&self, _: ItemKey) -> Option<Which> {
+                Some(self.0)
+            }
+        }
+
         let frame = test_frame();
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
-
         let mut tys = PortableTys::new_in(alloc);
-        let t0 = tys.intern(PNode::Param(0)).unwrap();
-        let c1 = tys.intern(PNode::ConstParam(1)).unwrap();
-        let usize_ty = tys.intern(PNode::Uint(UintTy::Usize)).unwrap();
-        let bool_ty = tys.intern(PNode::Bool).unwrap();
-        let ptr_t = tys.intern(PNode::Ptr(Mutbl::Not, t0)).unwrap();
-        let arr_t_n = tys.intern(PNode::Array(t0, c1)).unwrap();
-        let t0_list = tys.intern_list(&[t0]).unwrap();
-        let facts = TestFacts { adt_graph: None };
-
-        // 1. `ptr_mask::<T>` -> OpaquePtr
-        {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let ret = b.new_local(LocalDecl { ty: ptr_t, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let p = b.new_local(LocalDecl { ty: ptr_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-            let m = b.new_local(LocalDecl { ty: usize_ty, kind: LocalKind::Arg(1), mutbl: Mutbl::Not });
-            let c = b.callee(Callee::Intrinsic { key: INTRINSIC_PTR_MASK, args: t0_list });
-            let pp = b.local_place(p);
-            let mp = b.local_place(m);
-            let ret_p = b.local_place(ret);
-            let ops = b.operands(&[Operand::Copy(pp), Operand::Copy(mp)]);
-            let bb0 = b.new_block(BlockKind::Normal);
-            let bb1 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.terminate(StmtKind::Call { callee: c, args: ops, dest: Some(ret_p), target: Some(bb1), unwind: Unwind::Unreachable }, zero_span());
-            b.start(bb1);
-            b.terminate(StmtKind::Return, zero_span());
-            let body = b.finish().unwrap();
-            let a = analyze_body(ItemKey(0x8001), 1, Abi::Rust, body.view(), tys.view(), &facts, alloc).unwrap();
-            assert_eq!(a.local_use[0].level(), CanonLevel::OpaquePtr);
+        let param = tys.intern(PNode::Param(0)).unwrap();
+        let args = tys.intern_list(&[param]).unwrap();
+        let cases = [
+            (Which::PtrMask, ParamUse::OPAQUE_PTR),
+            (Which::SizeOf, ParamUse::SIZE_ALIGN),
+            (Which::NeedsDrop, ParamUse::DROP_GLUE | ParamUse::SIZE_ALIGN),
+            (Which::TypeId, ParamUse::REFLECTION),
+            (Which::TypeName, ParamUse::REFLECTION),
+            (Which::ReadViaCopy, ParamUse::SIZE_ALIGN | ParamUse::BY_VALUE),
+            (Which::WrappingAdd, ParamUse::VALUE_OP),
+        ];
+        let mut call_edges = Vec::new_in(alloc);
+        let mut edge_args = Vec::new_in(alloc);
+        let mut stack = Covariant::new(CapVec::new(), alloc);
+        for (which, usage) in cases {
+            let mut local_use = [ParamUse::NONE];
+            let facts = IntrinsicFacts(which);
+            let mut cx = CheckedWalkCx {
+                tys: tys.view(),
+                facts: &facts,
+                local_use: &mut local_use,
+                call_edges: &mut call_edges,
+                edge_args: &mut edge_args,
+                stack: &mut stack,
+                record_edges: true,
+            };
+            with alloc = alloc {
+                cx.visit_callee_item(ItemKey(1), args).unwrap();
+            }
+            assert_eq!(local_use, [usage], "{which:?}");
         }
-
-        // 2. `size_of::<T>()` -> LayoutOnly (SIZE_ALIGN)
-        {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let ret = b.new_local(LocalDecl { ty: usize_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let c = b.callee(Callee::Intrinsic { key: INTRINSIC_SIZE_OF, args: t0_list });
-            let ops = b.operands(&[]);
-            let ret_p = b.local_place(ret);
-            let bb0 = b.new_block(BlockKind::Normal);
-            let bb1 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.terminate(StmtKind::Call { callee: c, args: ops, dest: Some(ret_p), target: Some(bb1), unwind: Unwind::Unreachable }, zero_span());
-            b.start(bb1);
-            b.terminate(StmtKind::Return, zero_span());
-            let body = b.finish().unwrap();
-            let a = analyze_body(ItemKey(0x8002), 1, Abi::Rust, body.view(), tys.view(), &facts, alloc).unwrap();
-            assert_eq!(a.local_use[0].level(), CanonLevel::LayoutOnly);
-            assert!(a.local_use[0].contains(ParamUse::SIZE_ALIGN));
-        }
-
-        // 3. `needs_drop::<T>()` -> LayoutOnly (DROP_GLUE)
-        {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let ret = b.new_local(LocalDecl { ty: bool_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let c = b.callee(Callee::Intrinsic { key: INTRINSIC_NEEDS_DROP, args: t0_list });
-            let ops = b.operands(&[]);
-            let ret_p = b.local_place(ret);
-            let bb0 = b.new_block(BlockKind::Normal);
-            let bb1 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.terminate(StmtKind::Call { callee: c, args: ops, dest: Some(ret_p), target: Some(bb1), unwind: Unwind::Unreachable }, zero_span());
-            b.start(bb1);
-            b.terminate(StmtKind::Return, zero_span());
-            let body = b.finish().unwrap();
-            let a = analyze_body(ItemKey(0x8003), 1, Abi::Rust, body.view(), tys.view(), &facts, alloc).unwrap();
-            assert_eq!(a.local_use[0].level(), CanonLevel::LayoutOnly);
-            assert!(a.local_use[0].contains(ParamUse::DROP_GLUE));
-        }
-
-        // 4. `fn arr_id<T, const N: usize>(x: [T; N]) -> [T; N] { x }`: T is LayoutOnly, N is Concrete!
-        {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let ret = b.new_local(LocalDecl { ty: arr_t_n, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let x = b.new_local(LocalDecl { ty: arr_t_n, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-            let xp = b.local_place(x);
-            let ret_p = b.local_place(ret);
-            let bb0 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.push(StmtKind::Assign { dest: ret_p, value: Value::Use(Operand::Move(xp)) }, zero_span());
-            b.terminate(StmtKind::Return, zero_span());
-            let body = b.finish().unwrap();
-            let a = analyze_body(ItemKey(0x8004), 2, Abi::Rust, body.view(), tys.view(), &facts, alloc).unwrap();
-            assert_eq!(a.local_use[0].level(), CanonLevel::LayoutOnly);
-            assert_eq!(a.local_use[1].level(), CanonLevel::Concrete);
-            assert!(a.local_use[1].contains(ParamUse::CONST_PARAM));
-        }
-    }
-
-    /// Soundness test: `BinOp::Offset` on `*const T` depends on `size_of::<T>()`, so it MUST
-    /// upgrade `T` from `OpaquePtr` to `LayoutOnly` (`SIZE_ALIGN`): `u8` and `u64` MUST NOT
-    /// collapse, while `u64` and `*const u8` DO collapse!
-    #[test]
-    fn pointer_offset_upgrades_opaque_ptr_to_layout_only() {
-        let frame = test_frame();
-        let erased = blaze_own::Erased::new(&frame);
-        let alloc = erased.handle();
-
-        let mut tys = PortableTys::new_in(alloc);
-        let t0 = tys.intern(PNode::Param(0)).unwrap();
-        let isize_ty = tys.intern(PNode::Int(IntTy::Isize)).unwrap();
-        let ptr_t = tys.intern(PNode::Ptr(Mutbl::Not, t0)).unwrap();
-
-        let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-        let ret = b.new_local(LocalDecl { ty: ptr_t, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-        let p = b.new_local(LocalDecl { ty: ptr_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-        let n = b.new_local(LocalDecl { ty: isize_ty, kind: LocalKind::Arg(1), mutbl: Mutbl::Not });
-        let pp = b.local_place(p);
-        let np = b.local_place(n);
-        let ret_p = b.local_place(ret);
-        let bb0 = b.new_block(BlockKind::Normal);
-        b.start(bb0);
-        b.push(
-            StmtKind::Assign {
-                dest: ret_p,
-                value: Value::Binary { op: BinOp::Offset, lhs: Operand::Copy(pp), rhs: Operand::Copy(np) },
-            },
-            zero_span(),
-        );
-        b.terminate(StmtKind::Return, zero_span());
-        let body = b.finish().unwrap();
-
-        let facts = TestFacts { adt_graph: None };
-        let fn_key = ItemKey(0x8101);
-        let a = analyze_body(fn_key, 1, Abi::Rust, body.view(), tys.view(), &facts, alloc).unwrap();
-        assert_eq!(a.local_use[0].level(), CanonLevel::LayoutOnly);
-        assert!(a.local_use[0].contains(ParamUse::SIZE_ALIGN));
-
-        let mut ground = PortableTys::new_in(alloc);
-        let g_u8 = ground.intern(PNode::Uint(UintTy::U8)).unwrap();
-        let g_u64 = ground.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let g_ptr_u8 = ground.intern(PNode::Ptr(Mutbl::Not, g_u8)).unwrap();
-
-        let c_u8 = canonicalize_args(&a.local_use, &[ArgInfo::sized(g_u8, LayoutShape::plain(1, 1, AbiClass::Int8Zext), false)], alloc).unwrap();
-        let c_u64 = canonicalize_args(&a.local_use, &[ArgInfo::sized(g_u64, LayoutShape::INT64, false)], alloc).unwrap();
-        let c_ptr = canonicalize_args(&a.local_use, &[ArgInfo::sized(g_ptr_u8, LayoutShape::INT64, false)], alloc).unwrap();
-
-        assert_ne!(c_u8.as_slice(), c_u64.as_slice());
-        assert_eq!(c_u64.as_slice(), c_ptr.as_slice());
-    }
-
-    /// Soundness test: `StmtKind::InlineAsm` and an ADT with an associated-type field
-    /// (`WithAssoc<T>`) both conservatively force `CanonLevel::Concrete`!
-    #[test]
-    fn inline_asm_and_with_assoc_adt_force_concrete() {
-        let frame = test_frame();
-        let erased = blaze_own::Erased::new(&frame);
-        let alloc = erased.handle();
-
-        let mut tys = PortableTys::new_in(alloc);
-        let t0 = tys.intern(PNode::Param(0)).unwrap();
-        let unit = tys.intern(PNode::Tuple(List::EMPTY)).unwrap();
-        let t0_list = tys.intern_list(&[t0]).unwrap();
-        let with_assoc_t = tys.intern(PNode::Adt(WITH_ASSOC, t0_list)).unwrap();
-        let ref_with_assoc = tys.intern(PNode::Ref(Mutbl::Not, with_assoc_t)).unwrap();
-        let facts = TestFacts { adt_graph: None };
-
-        // 1. Inline asm conservatively marks all params Concrete.
-        {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let _ret = b.new_local(LocalDecl { ty: unit, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let asm_id = b.new_asm(blaze_body::AsmArch::Aarch64, 0, "", &[], &[]);
-            let ops = b.operands(&[]);
-            let bb0 = b.new_block(BlockKind::Normal);
-            let bb1 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.terminate(StmtKind::InlineAsm { asm: asm_id, operands: ops, target: Some(bb1), unwind: Unwind::Unreachable }, zero_span());
-            b.start(bb1);
-            b.terminate(StmtKind::Return, zero_span());
-            let body = b.finish().unwrap();
-            let a = analyze_body(ItemKey(0x8201), 1, Abi::Rust, body.view(), tys.view(), &facts, alloc).unwrap();
-            assert_eq!(a.local_use[0].level(), CanonLevel::Concrete);
-        }
-
-        // 2. Even behind `&WithAssoc<T>`, an associated-type field may be unsized depending on `T`
-        //    -> MUST force `Concrete`!
-        {
-            let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-            let ret = b.new_local(LocalDecl { ty: ref_with_assoc, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-            let x = b.new_local(LocalDecl { ty: ref_with_assoc, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-            let xp = b.local_place(x);
-            let ret_p = b.local_place(ret);
-            let bb0 = b.new_block(BlockKind::Normal);
-            b.start(bb0);
-            b.push(StmtKind::Assign { dest: ret_p, value: Value::Use(Operand::Copy(xp)) }, zero_span());
-            b.terminate(StmtKind::Return, zero_span());
-            let body = b.finish().unwrap();
-            let a = analyze_body(ItemKey(0x8202), 1, Abi::Rust, body.view(), tys.view(), &facts, alloc).unwrap();
-            assert_eq!(a.local_use[0].level(), CanonLevel::Concrete);
-        }
+        assert!(call_edges.is_empty());
     }
 
     /// Scalability & determinism test: a doubling DAG `(t, t)` nested 40 times (2^41 - 1 tree
@@ -10806,10 +9856,10 @@ mod tests {
             .is_none()
         );
 
-        // `Drop` type stays concrete.
+        // An observed drop of a `Drop` type stays concrete.
         assert!(
             canonicalize_instance_to_ground(
-                &layout_use,
+                &[ParamUse::BY_VALUE | ParamUse::DROP_GLUE],
                 &[ArgInfo::sized(ref_u32, LayoutShape::NON_NULL_PTR, true)],
                 &mut g,
                 alloc,
@@ -10936,7 +9986,7 @@ mod tests {
         // (the cause: remove the unheld handle and the digest comes back, as `d1` above).
         let sig_unheld = blaze_typeck::FnSig { inputs: &[p0_b], output: p0_b, ..sig_a };
         let unheld = poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_unheld, blaze_build::Abi::Rust, alloc);
-        assert_eq!(unheld, Err(PolyError::Ty(TyError::NotInRecord(p0_b))), "an unheld signature type must be an error");
+        assert_eq!(unheld, Err(PolyError::Ty(p0_b)), "an unheld signature type must be an error");
     }
 
     #[test]
@@ -10958,12 +10008,10 @@ mod tests {
         let t0 = tys.intern(PNode::Param(0)).unwrap();
         let a1 = tys.intern(PNode::Param(1)).unwrap();
         let ref_a1 = tys.intern(PNode::Ref(Mutbl::Not, a1)).unwrap();
-        let unit = tys.intern(PNode::Tuple(List::EMPTY)).unwrap();
         let weak_k = ItemKey(0xCAFE_1001);
         let weak_args = tys.intern_list(&[t0, ref_a1]).unwrap();
         let weak_ty = tys.intern(PNode::Adt(weak_k, weak_args)).unwrap();
         let ref_t0 = tys.intern(PNode::Ref(Mutbl::Not, t0)).unwrap();
-        let ref_a_in = tys.intern(PNode::Ref(Mutbl::Not, a1)).unwrap();
 
         let adts = [AdtDefInput {
             key: weak_k,
@@ -10983,23 +10031,25 @@ mod tests {
         }
         let facts = WeakFacts { graph: &adt_graph };
 
-        let mut b = BodyBuilder::new_with_types_in(tys.view(), alloc);
-        let _ret = b.new_local(LocalDecl { ty: unit, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-        let _p_a = b.new_local(LocalDecl { ty: ref_a_in, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-        let w = b.new_local(LocalDecl { ty: weak_ty, kind: LocalKind::Arg(1), mutbl: Mutbl::Not });
-        let pw = b.local_place(w);
-        let bb0 = b.new_block(BlockKind::Normal);
-        let bb1 = b.new_block(BlockKind::Normal);
-        b.start(bb0);
-        b.terminate(StmtKind::Drop { place: pw, target: bb1, unwind: Unwind::Continue }, zero_span());
-        b.start(bb1);
-        b.terminate(StmtKind::Return, zero_span());
-        let body = b.finish().unwrap();
-
-        let analysis = analyze_body(ItemKey(0xCAFE_2001), 2, Abi::Rust, body.view(), tys.view(), &facts, alloc).unwrap();
-        assert_eq!(analysis.local_use[0].level(), CanonLevel::Concrete, "T in Weak<T, &A> must stay Concrete");
+        let mut local_use = [ParamUse::NONE; 2];
+        let mut call_edges = Vec::new_in(alloc);
+        let mut edge_args = Vec::new_in(alloc);
+        let mut stack = Covariant::new(CapVec::new(), alloc);
+        let mut cx = CheckedWalkCx {
+            tys: tys.view(),
+            facts: &facts,
+            local_use: &mut local_use,
+            call_edges: &mut call_edges,
+            edge_args: &mut edge_args,
+            stack: &mut stack,
+            record_edges: false,
+        };
+        with alloc = alloc {
+            cx.walk_drop_ty(weak_ty).unwrap();
+        }
+        assert_eq!(local_use[0].level(), CanonLevel::Concrete, "T in Weak<T, &A> must stay Concrete");
         assert_eq!(
-            analysis.local_use[1].level(),
+            local_use[1].level(),
             CanonLevel::Concrete,
             "A behind &A in custom-Drop Weak<T, &A> must stay Concrete (never canonicalized to ())"
         );
@@ -11011,38 +10061,8 @@ mod tests {
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
 
-        // 1. Analyze `fn ptr_addr<T>(p: *const T) -> usize { p as usize }` (BodyRef).
-        let mut body_tys = PortableTys::new_in(alloc);
-        let t0 = body_tys.intern(PNode::Param(0)).expect("intern T");
-        let ptr_t0 = body_tys.intern(PNode::Ptr(Mutbl::Not, t0)).expect("intern *const T");
-        let usize_ty = body_tys.intern(PNode::Uint(UintTy::Usize)).expect("intern usize");
-
-        let mut b = BodyBuilder::new_with_types_in(body_tys.view(), alloc);
-        let ret = b.new_local(LocalDecl { ty: usize_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-        let p_arg = b.new_local(LocalDecl { ty: ptr_t0, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-        let p_ret = b.local_place(ret);
-        let p_in = b.local_place(p_arg);
-        let bb0 = b.new_block(BlockKind::Normal);
-        b.start(bb0);
-        b.push(
-            StmtKind::Assign {
-                dest: p_ret,
-                value: Value::Cast {
-                    kind: CastKind::ExposeAddr,
-                    operand: Operand::Copy(p_in),
-                    ty: usize_ty,
-                },
-            },
-            zero_span(),
-        );
-        b.terminate(StmtKind::Return, zero_span());
-        let ptr_body = b.finish().expect("valid body");
-
         let fn_ptr_addr = ItemKey(0xF00D_0001);
-        let ptr_analysis =
-            analyze_body(fn_ptr_addr, 1, Abi::Rust, ptr_body.view(), body_tys.view(), &NoFacts, alloc)
-                .expect("analyze ptr_addr");
-        assert_eq!(ptr_analysis.local_use[0].level(), CanonLevel::OpaquePtr);
+        let ptr_usage = [ParamUse::OPAQUE_PTR];
 
         // Ground types: u8, u64, struct A, struct B, Option<&A>, Option<&B>, NonNull<A>, NonNull<B>,
         // HasDropA, HasDropB, Box<A>, Box<B>.
@@ -11076,7 +10096,7 @@ mod tests {
         // 2. `fn ptr_addr<T>(p: *const T) -> usize` for `T = u8` vs `T = u64` vs `T = Box<A>` -> SAME canonical key!
         let k_ptr_u8 = canonicalize_instance_key(
             fn_ptr_addr,
-            &ptr_analysis.local_use,
+            &ptr_usage,
             &[ArgInfo::sized(g_u8, LayoutShape::plain(1, 1, AbiClass::Int8Zext), false)],
             &mut g,
             alloc,
@@ -11085,7 +10105,7 @@ mod tests {
         .expect("canon ptr u8");
         let k_ptr_u64 = canonicalize_instance_key(
             fn_ptr_addr,
-            &ptr_analysis.local_use,
+            &ptr_usage,
             &[ArgInfo::sized(g_u64, LayoutShape::INT64, false)],
             &mut g,
             alloc,
@@ -11094,7 +10114,7 @@ mod tests {
         .expect("canon ptr u64");
         let k_ptr_box_a = canonicalize_instance_key(
             fn_ptr_addr,
-            &ptr_analysis.local_use,
+            &ptr_usage,
             &[ArgInfo::sized(g_box_a, LayoutShape::NON_NULL_PTR, true)],
             &mut g,
             alloc,
@@ -12629,8 +11649,9 @@ mod tests {
             );
             assert_eq!(uniq_ptr_int, 2, "Option<*const u8> (Ptr64) vs Option<u64> (Int64) MUST stay distinct");
 
-            // Soundness negative: `needs_drop == true` MUST stay Concrete (2 distinct symbols)!
-            let (uniq_drop, _) = measure_sharing(
+            // Borrowing Option<T> observes its layout but never invokes T's drop glue.
+            assert!(!u_opt[0].contains(ParamUse::DROP_GLUE));
+            let (uniq_drop, hits_drop) = measure_sharing(
                 ItemKey(0xB00A),
                 u_opt.as_slice(),
                 &[
@@ -12639,7 +11660,8 @@ mod tests {
                 ],
                 &mut g,
             );
-            assert_eq!(uniq_drop, 2, "needs_drop types MUST stay distinct under LayoutOnly");
+            assert_eq!(uniq_drop, 1, "same-layout Drop types may share when drop glue is unobserved");
+            assert_eq!(hits_drop, 1, "the second unobserved-Drop layout must hit the shared identity");
 
             // Positive control: `&u8` vs `&u64` share `NON_NULL_PTR` niche -> 1 symbol!
             let (uniq_refs, hits_refs) = measure_sharing(

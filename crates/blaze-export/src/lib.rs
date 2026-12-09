@@ -35,14 +35,13 @@ pub mod elf;
 pub mod error;
 pub mod export;
 pub mod input;
-#[path = "incremental_host.rs"]
-pub mod incremental;
 pub mod layout;
 pub mod macho;
 pub mod native_dylib;
 pub mod native_so;
 pub mod native_merge;
 pub mod par;
+mod patch;
 pub mod pe;
 mod plant;
 pub mod sign;
@@ -55,23 +54,29 @@ pub use blaze_tier::record::{
     read as read_record, seal as seal_record, seal_x86_64 as seal_x86_64_record,
 };
 pub use error::ExportError;
-#[allow(unused_imports, reason = "The incremental path API is empty on hosts without the Unix writer.")]
-pub use incremental::api::*;
 pub use export::{
     DeltaRefusal, DeltaResult, Exported, MaterializeRecordError, MaterializedRecord, Panics,
     export_records, export_records_dylib, export_records_dylib_par,
     export_records_dylib_par_with_sections, export_records_dylib_with_sections,
-    export_records_macho_delta, export_records_par, export_records_par_macho_delta,
+    export_records_macho_delta, export_records_par, export_records_par_into_sink_with_slots,
+    export_records_par_into_sink_with_slots_and_link_mode, export_records_par_into_slices_with_slots,
+    export_records_par_into_slices_with_slots_and_link_mode, export_records_par_macho_delta,
     export_records_par_with_link_mode, export_records_par_with_sections,
     export_records_par_with_slots, export_records_with_link_mode, export_records_with_sections,
     export_records_with_slots, materialize_record_bytes, raw_record_digest, read_macho_uuid,
-    read_producer, records_delta_inputs_digest, summarize_records_macho_delta,
+    read_producer, records_delta_inputs_digest, summarize_records_incremental, summarize_records_macho_delta,
 };
 pub use layout::{
-    DeltaPlan, GotSlot, PatchOutcome, PatchSkipReason, PatchedSlot, PlacedSection,
-    SLOT_TABLE_MAGIC, SlotEntry, SlotMeta, SlotTable, SlotTableCodecError, parse_link_section,
+    DeltaPlan, FileStamp, FreeHole, GotSlot, IncrementalLayoutConfig, IncrementalPatchResult,
+    PatchBatch, PatchCommitState, PatchOutcome, PatchSkipReason, PatchSpan, PatchedSlot, PlacedSection,
+    SLOT_TABLE_MAGIC, SlotEntry, SlotMeta, SlotTable, SlotTableCodecError, apply_patch_batch_to_slice, parse_link_section,
 };
-pub use par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
+pub use par::{
+    BulkIoBackend, BulkSliceWriter, ExportLinkTimes, ExportRunner, ImageSink, MemSliceSink,
+    MemSliceWriter, SequentialExportRunner, SliceOutOfBounds, SliceOutputSink, VecImageSink,
+    flush_patch_batch_to_writer,
+};
+pub use patch::plan_records_par_incremental_patch;
 pub use input::{
     CExport, DEFAULT_PRODUCER, Data, DataPlace, DataWord, ElfLinkMode, Entry, InitStatic, Panic,
     Platform, Profile, RecordFunction, RecordsProgramIn, SectionStatic, Tier, TlsRuntime,

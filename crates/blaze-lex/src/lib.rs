@@ -7,8 +7,8 @@
 //!   per pair; a byte is in a class when its low nibble's row and high nibble's row share the
 //!   class's bit.
 //! - [`lexer`]: [`tokenize`], `rustc_lexer::tokenize`'s exact tokens (kinds, lengths, error
-//!   kinds), with identifier, whitespace and digit runs taken by mask and `trailing_ones`, and
-//!   comments and strings by byte search.
+//!   kinds), with the shared byte scanner taking identifier, whitespace and digit runs and
+//!   finding comment and string delimiters.
 //! - [`skip`]: [`skip_body`], the offset of the `}` that closes the `{` a text starts with.
 //!   Clean chunks use brace summaries. Structural masks and the exact lexer handle hazards.
 //! - [`monoid`]: Ordered delimiter summaries and [`scan_brackets`], which validates mixed
@@ -16,9 +16,9 @@
 //! - [`utf8`]: [`validate`], Keiser and Lemire's three-table check with all-ASCII blocks taken
 //!   by one test, the one proof from `&[u8]` to `&str` ([`Utf8`]).
 //!
-//! The vector width is the caller's [`Cpu`]: the scalar twin, the target's baseline vectors
-//! (NEON on aarch64, SSE2 on x86-64), or AVX2, which the caller detects once and passes in
-//! (rule 75); nothing here detects anything.
+//! [`Cpu`] selects the scalar twin, baseline vectors, or caller-detected AVX2 for classification
+//! and UTF-8 validation. The shared byte scanner selects its backend at compile time. The
+//! scalar lexer uses byte-at-a-time implementations for its runs and delimiter searches.
 //!
 //! The floor aimed at (rule 67), on one core of an Apple M-series or a Zen 4 at about 3.5 GHz:
 //! - UTF-8: memory bandwidth on ASCII (one load and one OR per 16 bytes, about 0.1 cycle a
@@ -27,7 +27,7 @@
 //!   16 bytes, about 0.3 cycle a byte) plus one scalar step per byte that can open or close
 //!   anything, about one in twelve bytes of Rust; about 1 cycle a byte in all.
 //! - The lexer: one token every 4 to 5 bytes of real Rust, each a dispatch on its first byte, a
-//!   run by `trailing_ones` and a store: about 12 cycles a token, 3 cycles a byte (about 1 GB/s).
+//!   byte scan and a store: about 12 cycles a token, 3 cycles a byte (about 1 GB/s).
 //!
 //! `examples/cost.rs` prints each piece's MB/s and ns per line over `library/`.
 //!
@@ -66,6 +66,7 @@ mod vector;
 #[cfg(test)]
 mod tests;
 
+pub use blaze_memchr::simd::{count_newlines, for_each_newline, simd_backend_name};
 pub use classify::{Masks, classify};
 pub use cpu::Cpu;
 pub use lexer::{Base, DocStyle, FrontmatterAllowed, LiteralKind, Token, TokenKind, Tokens, tokenize};

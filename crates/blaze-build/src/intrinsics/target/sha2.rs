@@ -55,7 +55,8 @@ use core::alloc::Allocator;
 
 use blaze_lir::builder::{Param, Variadic};
 use blaze_lir::func::Conv;
-use blaze_lir::{Builder, Flags, Full, Op, Ty, Value};
+use blaze_lir::builder::Sink;
+use blaze_lir::{Builder, Flags, Op, Ty, Value};
 
 use super::neon::IntShape;
 
@@ -120,12 +121,12 @@ impl Sha2Fn {
 }
 
 /// Scalar operations at one lane type, appended to the builder.
-struct Lanes<'b, A: Allocator + Clone> {
-    b: &'b mut Builder<A, Full>,
+struct Lanes<'b, A: Allocator + Clone, S: Sink<A>> {
+    b: &'b mut Builder<A, S>,
     ty: Ty,
 }
 
-impl<A: Allocator + Clone> Lanes<'_, A> {
+impl<A: Allocator + Clone, S: Sink<A>> Lanes<'_, A, S> {
     fn op(&mut self, op: Op, x: Value, y: Value) -> Value {
         self.b.binary(op, Flags::NONE, x, y)
     }
@@ -192,7 +193,7 @@ impl<A: Allocator + Clone> Lanes<'_, A> {
 /// `f` of `ops` (its [`Sha2Fn::vectors`] LIR vectors of its shape, `Vd` first): the result, an
 /// LIR vector of its shape. See the module doc for each rule. `None` (nothing built) when `ops`
 /// is not [`Sha2Fn::vectors`] long.
-pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, f: Sha2Fn, ops: &[Value]) -> Option<Value> {
+pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, f: Sha2Fn, ops: &[Value]) -> Option<Value> {
     if ops.len() != f.vectors() {
         return None;
     }

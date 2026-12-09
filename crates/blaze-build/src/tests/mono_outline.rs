@@ -1,5 +1,5 @@
 //! Rule 23 causal & E2E native execution tests for Phase 1A General MIR/Body Monomorphic Region
-//! Outlining (`walk/mono_outline.rs` + `build_mono_outline`).
+//! Outlining through `plan_mono_outlines` and `build_mono_outline`.
 //!
 //! Proves:
 //! 1. A generic function with a conversion prefix (`convert(&p)` — modeling `AsRef<Path>` /
@@ -202,7 +202,7 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
     // Check plan directly (Rule 23).
     let checked = check_body(&w, &b, PROCESS_FN, proc_root);
     let proc_sig = w.sig(PROCESS_FN).unwrap();
-    let opts = blaze_body::OutlineOpts::for_generic(1);
+    let opts = crate::OutlineOpts::for_generic(1);
     let plan = crate::plan_mono_outlines(&b.view(PROCESS_FN, proc_root), &checked, &proc_sig, &opts, Global);
     assert_eq!(plan.stats.outlined_regions, 1, "must outline 1 monomorphic suffix");
     assert_eq!(plan.regions[0].live_ins.len(), 2, "live-ins: (base: i32, extracted: i32)");
@@ -226,6 +226,28 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
     assert_eq!(mono_refs_a, mono_refs_b, "WrapA and WrapB must share the EXACT same monomorphic helper");
     assert_eq!(mono_refs_b, mono_refs_c, "WrapB and WrapC must share the EXACT same monomorphic helper");
 
+    // Symbolic AIR lowering (effect checking with `PNode::Param(0)`) must NOT outline into
+    // `MONO_OUTLINE_ITEM`, so cold-branch effects stay inline and no synthetic key leaks into reads.
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut sym_ground = PortableTys::new_in(alloc);
+    let sym_p = sym_ground.intern(PNode::Param(0)).unwrap();
+    let mut sym_subst = crate::Subst { args: &[sym_p], ground: &mut sym_ground, scratch: alloc };
+    let sym_air = crate::lower_checked_to_air(
+        &b.view(PROCESS_FN, proc_root),
+        &checked,
+        &proc_sig,
+        &mut sym_subst,
+        &TestAdts { world: &w, body: &b },
+        alloc,
+    )
+    .expect("symbolic AIR lowering succeeds");
+    let sym_air = blaze_own::LinearGuard::new(sym_air, |air| blaze_own::DropWith::drop_with(air, alloc));
+    assert!(
+        !sym_air.refs.contains(&crate::MONO_OUTLINE_ITEM),
+        "symbolic AIR lowering must never emit synthetic MONO_OUTLINE_ITEM callees"
+    );
+    drop(sym_air);
+
     let shared_inst = mono_refs_a[0];
     let target = crate::mono_outline_of(shared_inst, ground.view()).expect("valid mono_outline target");
     assert_eq!(target.owner, PROCESS_FN);
@@ -233,17 +255,34 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
     assert_eq!(target.region_key, plan.regions[0].key);
 
     // Build the ONE shared monomorphic body with ZERO generic args (`subst.args = &[]`)!
-    let mut empty_subst = Subst { args: &[], ground: &mut ground, scratch: blaze_own::testing::heap().alloc() };
-    let shared_mono = crate::build_mono_outline(
-        &b.view(PROCESS_FN, proc_root),
-        &checked,
-        &proc_sig,
-        target.region_index,
-        &mut empty_subst,
-        &TestAdts { world: &w, body: &b },
-        Global,
-    )
-    .expect("build_mono_outline succeeds with empty subst");
+    let shared_mono = {
+        let mut empty_subst = Subst { args: &[], ground: &mut ground, scratch: blaze_own::testing::heap().alloc() };
+        let scratch = empty_subst.scratch;
+        let lowered = crate::mono_outline::lower_region(
+            &b.view(PROCESS_FN, proc_root),
+            &checked,
+            &proc_sig,
+            target.region_index,
+            &mut empty_subst,
+            &TestAdts { world: &w, body: &b },
+            Global,
+        )
+        .expect("the shared outline lowers with empty subst");
+        let lowered = blaze_own::LinearGuard::new(lowered, |air| blaze_own::DropWith::drop_with(air, scratch));
+        assert_eq!(lowered.owner, PROCESS_FN, "the outline retains its source owner");
+        assert!(lowered.entry.is_none(), "the outline does not retain the owner's entry ABI");
+        drop(lowered);
+        crate::build_mono_outline(
+            &b.view(PROCESS_FN, proc_root),
+            &checked,
+            &proc_sig,
+            target.region_index,
+            &mut empty_subst,
+            &TestAdts { world: &w, body: &b },
+            Global,
+        )
+        .expect("build_mono_outline succeeds with empty subst")
+    };
     emits(&shared_mono, &[]);
 
     // Native ARM64 E2E execution proving return values AND exact drop order `[100, 1001, 100, 2002, 100, 3003]`!
@@ -393,7 +432,7 @@ fn cold_concrete_panic_suffix_outlines_1x_across_three_types() {
 
     let checked = check_body(&w, &b, COLD_CHECK_FN, root);
     let sig = w.sig(COLD_CHECK_FN).unwrap();
-    let opts = blaze_body::OutlineOpts::for_generic(1);
+    let opts = crate::OutlineOpts::for_generic(1);
     let plan = crate::plan_mono_outlines(&b.view(COLD_CHECK_FN, root), &checked, &sig, &opts, Global);
     assert_eq!(plan.stats.outlined_regions, 1);
     assert_eq!(plan.stats.cold_regions, 1);
@@ -450,7 +489,7 @@ fn negative_soundness_rejects_generic_use_type_id_and_mid_region_drop() {
     w.generic_func(ItemKey(731).0, "calls_type_id", 1, &[PNode::Param(0), I32], I32);
     w.generic_func(ItemKey(732).0, "drops_t_mid_region", 1, &[PNode::Param(0), I32], I32);
 
-    let opts = blaze_body::OutlineOpts::for_generic(1);
+    let opts = crate::OutlineOpts::for_generic(1);
 
     // 1. Uses T throughout (returns T).
     {

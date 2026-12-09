@@ -1,6 +1,5 @@
-//! A fn's body, ready for the check loop (step 2's rest): its text lowered by blaze-lower's
-//! `lower_body_expanding`, each macro call resolved by the names library (blaze-lower's
-//! [`Scoped`] over `Names::macro_definition`), then converted by `to_typeck` with its written
+//! A fn's body, ready for the check loop (step 2's rest). ZIR lowers its text with macro calls
+//! resolved by [`ScopedBy`], then `to_typeck` converts the body with its written
 //! types built by [`Builder`] into the store's table. A head the builder needs first
 //! ([`Why::Need`]) is made by [`Store::ensure`] and the body converted again, at most
 //! [`MOST_ROUNDS`] times. Its [`BodyScope`]: the fn's module, its generic parameters (from its
@@ -21,15 +20,15 @@ use std::vec::Vec;
 
 use blaze_expand::{ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place, PlaceOf, ProcCall, Produced, TokenStream};
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::by_name::ByName;
-use blaze_lower::form as lf;
-use blaze_lower::scoped::Prepares;
-use blaze_lower::typeck::{ArgAt, ConstGapWhy, ConstTerm, LetLayer, LetPeel, Refused, TypeckBody, Types, to_typeck};
-use blaze_lower::{Lowered, View};
 use blaze_own::{Alloc, cap::Vec as CapVec};
+use blaze_scope::body_macros::Prepares;
 use blaze_scope::crate_roots::TextMarks;
 use blaze_surface::Range;
+use blaze_typeck::zir::{ArgAt, ConstGapWhy, ConstTerm, LetLayer, LetPeel, Refused, TypeckBody, Types, to_typeck};
 use blaze_typeck::{ExprId, ItemKey, Name, OwnTys, PTy, PortableTys};
+use blaze_zir::body::by_name::{ByName, NoMacro, NotExpanded};
+use blaze_zir::body::expand::MacroLookupError;
+use blaze_zir::body::{ZirBody, ZirBodyView, form as lf};
 
 use super::check::{BodyScope, MOST_PROGRESS_ROUNDS, MOST_ROUNDS};
 use super::const_words::identifiers;
@@ -51,8 +50,8 @@ pub enum BodyFinding {
     /// rendered: the expander's finding borrows its frame, which ends with the lowering.
     /// `cause` is the typed why's variant chain (`Failed(Expand(Host`), what a census counts by.
     Macro { at: Range, path: Box<str, Global>, why: Box<str, Global>, cause: Box<str, Global> },
-    /// A construct blaze-lower does not lower yet.
-    Unhandled { syntax: blaze_file_items::SyntaxKind, why: lf::Why, range: Range },
+    /// A construct ZIR does not lower yet.
+    Unhandled { syntax: blaze_zir::SyntaxKind, why: lf::Why, range: Range },
     /// An error the lowering found in the text.
     Diag { kind: lf::DiagKind, range: Range },
     /// The fn is turned off by a `cfg`.
@@ -63,7 +62,7 @@ pub enum BodyFinding {
 /// `compile_error!` "causes compilation to fail with the given error message"; `env!` of an
 /// unset variable and `include_str!`/`include_bytes!` of a file that is not there, not UTF-8 or
 /// does not lex fail "at compile time" at the call): an error of the program at the call, as
-/// rustc reports it there, with the expander's words (blaze-lower by_name.rs
+/// rustc reports it there, with the expander's words (ZIR's `by_name`
 /// `Failure::Diagnostic`'s display, "including `x.json`: no such file").
 #[derive(Debug)]
 pub struct CallError {
@@ -80,9 +79,9 @@ pub struct CallError {
 /// the call naming the path and D60, blaze-cli include_outside_tests.rs), `compile_error!`, an
 /// unset `env!`. Every include failure is named (no `..`), so a new kind is decided. A rule
 /// that did not match may be the expander's own gap: it stays a finding of a refused body.
-pub fn call_error(why: &blaze_lower::by_name::NotExpanded<'_>) -> bool {
+pub fn call_error(why: &blaze_zir::body::by_name::NotExpanded<'_>) -> bool {
     use blaze_expand::{Diagnostic as D, IncludeFailure as I};
-    use blaze_lower::by_name::{Failure, NotExpanded};
+    use blaze_zir::body::by_name::{Failure, NotExpanded};
     matches!(
         why,
         NotExpanded::Failed(Failure::Diagnostic {
@@ -114,7 +113,7 @@ pub enum BodyError {
     /// A lowering with any other finding is [`BodyError::Lowered`], these among its findings.
     Calls { item: LibKey, errors: Vec<CallError, Global> },
     /// `to_typeck` refused it; `why` is the type builder's reason when a written type did.
-    Convert { item: LibKey, refused: Refused, why: Option<Why>, expanded_type: Option<Result<Box<str>, blaze_lower::TextAt>> },
+    Convert { item: LibKey, refused: Refused, why: Option<Why>, expanded_type: Option<Result<Box<str>, blaze_zir::body::TextAt>> },
     /// A head the body's types need could not be made.
     Head { item: LibKey, error: HeadError },
     /// Still needing heads after [`MOST_ROUNDS`] conversions.
@@ -199,7 +198,7 @@ enum ValuesFail {
 }
 
 /// The module's answer for an identifier pattern of a body lowered in `module`
-/// ([`blaze_lower::ValueNames`]): the name resolved as a one-segment value path written there,
+/// ([`blaze_zir::body::ValueNames`]): the name resolved as a one-segment value path written there,
 /// through the same [`Resolver::path`] a body's paths take (its `use`s, globs and the
 /// prelude), and a constructor's shape from its ADT's head in the store. The first failure is
 /// kept and the lowering's `Need` turned into it.
@@ -222,8 +221,8 @@ struct ModuleValues<'n, 's, S> {
 
 impl<'n, S: NamesSource<'n>> ModuleValues<'n, '_, S> {
     /// The shape of `adt`'s variant `index` (0 for a struct), its head made when not yet.
-    fn shape(&mut self, adt: LibKey, index: u32, unit: blaze_lower::ValueName) -> Result<blaze_lower::ValueName, ValuesFail> {
-        use blaze_lower::ValueName as V;
+    fn shape(&mut self, adt: LibKey, index: u32, unit: blaze_zir::body::ValueName) -> Result<blaze_zir::body::ValueName, ValuesFail> {
+        use blaze_zir::body::ValueName as V;
         use blaze_typeck::CtorKind;
         let k = checker_of(adt);
         if !self.store.adts.contains_key(&k) {
@@ -236,11 +235,11 @@ impl<'n, S: NamesSource<'n>> ModuleValues<'n, '_, S> {
             Some(CtorKind::Braces) | None => V::Nothing,
         })
     }
-    /// Maps a resolved value target to the pattern lowering's [`blaze_lower::ValueName`], loading
+    /// Maps a resolved value target to the pattern lowering's [`blaze_zir::body::ValueName`], loading
     /// an ADT head if needed for unit vs tuple constructors.
-    fn target_value_name(&mut self, target: crate::resolve::Target) -> blaze_lower::ValueName {
+    fn target_value_name(&mut self, target: crate::resolve::Target) -> blaze_zir::body::ValueName {
         use crate::resolve::Kind;
-        use blaze_lower::ValueName as V;
+        use blaze_zir::body::ValueName as V;
         let answer = match target.kind {
             Kind::Const => Ok(V::Const),
             Kind::Static => Ok(V::Static),
@@ -255,13 +254,13 @@ impl<'n, S: NamesSource<'n>> ModuleValues<'n, '_, S> {
     }
 }
 
-impl<'n, S: NamesSource<'n>> blaze_lower::ValueNames for ModuleValues<'n, '_, S> {
+impl<'n, S: NamesSource<'n>> blaze_zir::body::ValueNames for ModuleValues<'n, '_, S> {
     /// The name through the `use` items of the blocks around the pattern: a named import's
     /// path, or a glob import's (`use E::*;` makes `A` the variant `E::A`), read by
     /// [`super::glob_uses::by_uses`], where the rules are quoted; its shape as
     /// [`Self::value_name`] gives a module's. A refusal there is the body's, by its name.
-    fn value_name_by_uses(&mut self, view: &blaze_lower::View<'_>, name: &str, uses: &[blaze_lower::block_uses::BlockUse<'_>], locals: &[&str]) -> Option<blaze_lower::ValueName> {
-        use blaze_lower::ValueName as V;
+    fn value_name_by_uses(&mut self, view: &ZirBodyView<'_>, name: &str, uses: &[blaze_zir::body::block_uses::BlockUse<'_>], locals: &[&str]) -> Option<blaze_zir::body::ValueName> {
+        use blaze_zir::body::ValueName as V;
         if self.failed.is_some() {
             return Some(V::Need);
         }
@@ -282,10 +281,10 @@ impl<'n, S: NamesSource<'n>> blaze_lower::ValueNames for ModuleValues<'n, '_, S>
         Some(self.target_value_name(target))
     }
 
-    fn value_name(&mut self, name: &str) -> blaze_lower::ValueName {
+    fn value_name(&mut self, name: &str) -> blaze_zir::body::ValueName {
         use super::locals::LocalKind;
         use crate::resolve::{Ns, ResolveError};
-        use blaze_lower::ValueName as V;
+        use blaze_zir::body::ValueName as V;
         if self.failed.is_some() {
             return V::Need;
         }
@@ -400,7 +399,7 @@ pub struct Body<'n> {
     pub owner: ItemKey,
     pub module: LibKey,
     /// The body's lowering: its view spells the body's names ([`Spelling::of`]).
-    pub lowered: Lowered<'static, 'n>,
+    pub lowered: ZirBody<'static, 'n>,
     pub typeck: TypeckBody<'static>,
     /// The body's own types (closures, futures, holes, written types the records' table
     /// lacked), numbered after the records' table (`Store::tys`) as it stood when the body was
@@ -481,7 +480,7 @@ struct BodyTypes<'b, S> {
     env: Env<'b>,
     failed: Option<Why>,
     /// The expanded spelling for a refusal whose item-relative range points to the call.
-    expanded_type: Option<blaze_lower::BodyRange>,
+    expanded_type: Option<blaze_zir::body::BodyRange>,
     /// The item's text, which a written type's range is relative to: a [`TypeMiss`] reads its
     /// path there.
     text: &'b str,
@@ -537,7 +536,7 @@ impl LegacyPositions for super::rows::Rows<ItemKey, FnHead<'_>, Alloc<'static>> 
 }
 
 impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
-    fn ty(&mut self, view: &View<'_>, t: lf::TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
+    fn ty(&mut self, view: &ZirBodyView<'_>, t: lf::TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
         if let Some((at, out)) = self.async_ret {
             if at == t {
                 return Ok(out);
@@ -607,7 +606,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
 
     /// `[x; N]`'s length, as a written array type's ([`Builder::array_len`]): a literal, or a
     /// constant item's value once evaluated ([`Why::NeedConst`] until then).
-    fn repeat_len(&mut self, view: &View<'_>, len: ExprId) -> Result<u64, Refused> {
+    fn repeat_len(&mut self, view: &ZirBodyView<'_>, len: ExprId) -> Result<u64, Refused> {
         let at = view.expr_range(len)?;
         let range = view.site(at)?;
         let text = view.text_at(at)?.trim();
@@ -627,11 +626,11 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
     /// value ([`PortableTys::variant_value`]). OWED: a variant of a generic enum, or one with
     /// fields, is taken as a unit variant of a plain enum; the checker's equality with the
     /// parameter's type is what refuses it.
-    fn const_arg(&mut self, view: &View<'_>, c: lf::ConstIdx, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
+    fn const_arg(&mut self, view: &ZirBodyView<'_>, c: lf::ConstIdx, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
         self.const_arg_in(view, c, tys, None, None)
     }
 
-    fn method_const_term(&mut self, view: &View<'_>, c: lf::ConstIdx, scope: lf::ScopeId, tys: &mut PortableTys<'_>) -> Result<ConstTerm, Refused> {
+    fn method_const_term(&mut self, view: &ZirBodyView<'_>, c: lf::ConstIdx, scope: lf::ScopeId, tys: &mut PortableTys<'_>) -> Result<ConstTerm, Refused> {
         let made = self.const_arg_in(view, c, tys, None, Some(scope));
         self.arg_term(made, view, c, None)
     }
@@ -644,7 +643,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
     /// once, where the checker's hole took any value. A parameter whose type is not known
     /// here (a method's, an associated fn's, a path a block of the body may name) is the
     /// checker's, as before.
-    fn const_term_at(&mut self, view: &View<'_>, c: lf::ConstIdx, at: ArgAt, tys: &mut PortableTys<'_>) -> Result<ConstTerm, Refused> {
+    fn const_term_at(&mut self, view: &ZirBodyView<'_>, c: lf::ConstIdx, at: ArgAt, tys: &mut PortableTys<'_>) -> Result<ConstTerm, Refused> {
         let range = view.site(view.const_range(c)?)?;
         let made = match self.arg_param(view, at) {
             Ok(want) => {
@@ -669,7 +668,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
     /// generics on such a fn: blaze-diagnostics checks/attrs/check.rs). A callee this does not
     /// resolve to a fn with that position listed is `None`, and the checker refuses the
     /// argument by name (blaze-typeck rules/legacy_const.rs).
-    fn legacy_term(&mut self, view: &View<'_>, path: blaze_typeck::PathIdx, position: u32, arg: ExprId, tys: &mut PortableTys<'_>) -> Result<Option<ConstTerm>, Refused> {
+    fn legacy_term(&mut self, view: &ZirBodyView<'_>, path: blaze_typeck::PathIdx, position: u32, arg: ExprId, tys: &mut PortableTys<'_>) -> Result<Option<ConstTerm>, Refused> {
         let at = view.expr_range(arg)?;
         let range = view.site(at)?;
         let callee = match self.legacy_callee(view, path) {
@@ -722,7 +721,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
     /// is converted with a hole there and goes on to its check, which reports the gap
     /// (check.rs, `Gap::BodyConst`). Every other refusal stays one (`Why::Need`,
     /// `Why::NeedConst`: the driver makes the record and converts again; a program's error).
-    fn const_term(&mut self, view: &View<'_>, c: lf::ConstIdx, tys: &mut PortableTys<'_>) -> Result<ConstTerm, Refused> {
+    fn const_term(&mut self, view: &ZirBodyView<'_>, c: lf::ConstIdx, tys: &mut PortableTys<'_>) -> Result<ConstTerm, Refused> {
         let made = self.const_arg(view, c, tys);
         self.arg_term(made, view, c, None)
     }
@@ -733,7 +732,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
     /// value a `ConstValue` ([`Why::NeedConst`] until the driver has evaluated it), an
     /// expression naming an item of the body a constant of the body ([`BodyTypes::body_anon`]),
     /// and a gap for an expression over a generic parameter (`[0u8; N * 2]`).
-    fn repeat_term(&mut self, view: &View<'_>, len: ExprId, tys: &mut PortableTys<'_>) -> Result<ConstTerm, Refused> {
+    fn repeat_term(&mut self, view: &ZirBodyView<'_>, len: ExprId, tys: &mut PortableTys<'_>) -> Result<ConstTerm, Refused> {
         let at = view.expr_range(len)?;
         let range = view.site(at)?;
         let text = view.text_at(at)?.trim();
@@ -779,7 +778,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
     /// type, then a type parameter or the module's type), and only a name that is no type is
     /// tried as a `const` of the body, before the fn's const parameters and the module's
     /// values, which a block's item shadows.
-    fn name_arg(&mut self, view: &View<'_>, t: lf::TypeId, name: &str, tys: &mut PortableTys<'_>) -> Result<ConstTerm, Refused> {
+    fn name_arg(&mut self, view: &ZirBodyView<'_>, t: lf::TypeId, name: &str, tys: &mut PortableTys<'_>) -> Result<ConstTerm, Refused> {
         use crate::resolve::{Kind, Ns};
         use super::const_open::LocalArg;
         let range = view.site(view.type_range(t)?)?;
@@ -842,9 +841,9 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
     /// is, as for a written type.
     fn alias_args(
         &mut self,
-        view: &View<'_>,
+        view: &ZirBodyView<'_>,
         path: blaze_typeck::PathIdx,
-        ns: blaze_lower::typeck::PathNs,
+        ns: blaze_typeck::zir::PathNs,
         written: &[&[blaze_typeck::PTy]],
         tys: &mut PortableTys<'_>,
         out: &mut dyn FnMut(blaze_typeck::PTy),
@@ -867,7 +866,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
 
     fn closure_param_regions(
         &mut self,
-        view: &View<'_>,
+        view: &ZirBodyView<'_>,
         t: lf::TypeId,
         tys: &mut PortableTys<'_>,
         closure: blaze_typeck::ExprId,
@@ -879,7 +878,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
 
     fn let_closure_regions(
         &mut self,
-        view: &View<'_>,
+        view: &ZirBodyView<'_>,
         t: lf::TypeId,
         peel: LetPeel,
         tys: &mut PortableTys<'_>,
@@ -920,7 +919,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
     #[expect(clippy::too_many_arguments, reason = "the written type, its table, the closure, the parameter, the layers and the sink")]
     fn written_regions(
         &mut self,
-        view: &View<'_>,
+        view: &ZirBodyView<'_>,
         t: lf::TypeId,
         tys: &mut PortableTys<'_>,
         closure: blaze_typeck::ExprId,
@@ -1295,7 +1294,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
 fn const_gap(why: &Why, written: &str) -> Option<ConstGapWhy> {
     match why {
         Why::Unsupported(what, _) if *what == "a constant expression over a generic parameter" => Some(ConstGapWhy::OverGeneric),
-        Why::ConstPath(text, _) => blaze_lower::typeck::GapText::quote(written, text).map(ConstGapWhy::AnonInBody),
+        Why::ConstPath(text, _) => blaze_typeck::zir::GapText::quote(written, text).map(ConstGapWhy::AnonInBody),
         _ => None,
     }
 }
@@ -1319,14 +1318,14 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
     /// A made const argument as a term: the term, its gap when the builder's reason is one
     /// ([`const_gap`]), or the refusal. A GAT receiver needs its value for the projection,
     /// so a gap there retains the evaluator's reason and the argument's site.
-    fn arg_term(&mut self, made: Result<PTy, Refused>, view: &View<'_>, c: lf::ConstIdx, at: Option<ArgAt>) -> Result<ConstTerm, Refused> {
+    fn arg_term(&mut self, made: Result<PTy, Refused>, view: &ZirBodyView<'_>, c: lf::ConstIdx, at: Option<ArgAt>) -> Result<ConstTerm, Refused> {
         let written = view.const_range(c)?;
         self.written_term(made, view, written, at)
     }
 
     /// [`BodyTypes::arg_term`] of a constant written at `written` of the body (a const
     /// argument's text, or a legacy const generic argument's expression).
-    fn written_term(&mut self, made: Result<PTy, Refused>, view: &View<'_>, written: blaze_lower::BodyRange, at: Option<ArgAt>) -> Result<ConstTerm, Refused> {
+    fn written_term(&mut self, made: Result<PTy, Refused>, view: &ZirBodyView<'_>, written: blaze_zir::body::BodyRange, at: Option<ArgAt>) -> Result<ConstTerm, Refused> {
         let refused = match made {
             Ok(t) => return Ok(ConstTerm::Is(t)),
             Err(refused) => refused,
@@ -1352,7 +1351,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
     /// a hole the checker fills), and `scope`, the block its path is written in when known
     /// (an expression naming an item of the body is then a constant of the body,
     /// [`BodyTypes::body_anon`]).
-    fn const_arg_in(&mut self, view: &View<'_>, c: lf::ConstIdx, tys: &mut PortableTys<'_>, want: Option<PTy>, scope: Option<lf::ScopeId>) -> Result<PTy, Refused> {
+    fn const_arg_in(&mut self, view: &ZirBodyView<'_>, c: lf::ConstIdx, tys: &mut PortableTys<'_>, want: Option<PTy>, scope: Option<lf::ScopeId>) -> Result<PTy, Refused> {
         self.const_text_in(view, view.const_range(c)?, tys, want, scope, "a const argument")
     }
 
@@ -1361,7 +1360,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
     /// `what`. One home for both, so `f::<{ 32 - 12 }>(a)` and `f(a, 32 - 12)` under
     /// `#[rustc_legacy_const_generics(1)]` are valued alike, as rustc lowers the second to the
     /// first.
-    fn const_text_in(&mut self, view: &View<'_>, at: blaze_lower::BodyRange, tys: &mut PortableTys<'_>, want: Option<PTy>, scope: Option<lf::ScopeId>, what: &'static str) -> Result<PTy, Refused> {
+    fn const_text_in(&mut self, view: &ZirBodyView<'_>, at: blaze_zir::body::BodyRange, tys: &mut PortableTys<'_>, want: Option<PTy>, scope: Option<lf::ScopeId>, what: &'static str) -> Result<PTy, Refused> {
         let range = view.site(at)?;
         let source = view.text_at(at)?;
         let marks = view.marks_in(at, self.mark_alloc)?;
@@ -1382,7 +1381,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                     None => None,
                 };
                 // A braced pointer-sized literal (`{ 1usize }`, `{ -1isize }`) skipped the
-                // target-unaware `blaze-lower` literal fast path. When its explicit suffix
+                // target-unaware ZIR literal fast path. When its explicit suffix
                 // disagrees with the expected parameter type (e.g. `{ 1usize }` for `const B:
                 // bool`), evaluate it at its own inferred type so `blaze-typeck` reports E0308
                 // while preserving target-aware overflow checking.
@@ -1426,7 +1425,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         &self,
         source: &str,
         text: &str,
-        marks: &[(u32, blaze_lower::mark_site::TextMark)],
+        marks: &[(u32, blaze_zir::body::mark_site::TextMark)],
         scope: Option<lf::ScopeId>,
         range: Range,
     ) -> Result<Option<(LibKey, u32)>, Why> {
@@ -1487,7 +1486,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
 
     /// File a constant with its enclosing scope when it refers to a block item or carries
     /// expansion marks. The marks start relative to `source`, including its whitespace.
-    fn body_anon(&self, source: &str, mut marks: blaze_own::AVec<'static, (u32, blaze_lower::mark_site::TextMark)>, scope: Option<lf::ScopeId>, ty: blaze_typeck::PNode, range: Range, tys: &mut PortableTys<'_>) -> Option<Result<PTy, Why>> {
+    fn body_anon(&self, source: &str, mut marks: blaze_own::AVec<'static, (u32, blaze_zir::body::mark_site::TextMark)>, scope: Option<lf::ScopeId>, ty: blaze_typeck::PNode, range: Range, tys: &mut PortableTys<'_>) -> Option<Result<PTy, Why>> {
         let edition = super::const_words::module_edition(self.builder.resolver.names, self.env.module);
         let text = source.trim();
         let inner = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')).map_or(text, str::trim);
@@ -1558,7 +1557,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
     /// any other item, a path a generic parameter or a block of the body may name, or a path
     /// the module does not resolve whole. Those are the checker's to read (blaze-typeck
     /// rules/legacy_const.rs reads its own callee).
-    fn legacy_callee(&self, view: &View<'_>, path: blaze_typeck::PathIdx) -> Result<Option<LibKey>, Why> {
+    fn legacy_callee(&self, view: &ZirBodyView<'_>, path: blaze_typeck::PathIdx) -> Result<Option<LibKey>, Why> {
         use crate::resolve::{Kind, Ns};
         let Ok((abs, texts, segs, range)) = super::types::path_texts_of(view, path, false) else { return Ok(None) };
         if texts.is_empty() || segs.iter().any(|s| !matches!(s.kind, lf::SegKind::Ident | lf::SegKind::Crate | lf::SegKind::DollarCrate | lf::SegKind::SelfMod | lf::SegKind::Super)) {
@@ -1592,7 +1591,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
     /// the checker's to find: a value member after an anchor or a generic parameter, an associated
     /// item (`Ty::f::<{..}>`), or a path whose first segment a block of the body may name (a
     /// local item, a named or glob import), which the module's names do not see.
-    fn arg_param(&self, view: &View<'_>, at: ArgAt) -> Result<Option<PTy>, Why> {
+    fn arg_param(&self, view: &ZirBodyView<'_>, at: ArgAt) -> Result<Option<PTy>, Why> {
         use crate::resolve::{Kind, Ns};
         use super::types::{Bounded, Heads};
         // Resolve the anchor's trait at its own spelling, including a macro's `$crate`.
@@ -1660,7 +1659,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
 }
 
 /// The trait path and associated type of an argument on `Out` in `<T as Tr>::Out::<A>::x`.
-fn gat_segment(view: &View<'_>, at: ArgAt) -> Result<Option<(blaze_typeck::PathIdx, Name)>, lf::BadRow> {
+fn gat_segment(view: &ZirBodyView<'_>, at: ArgAt) -> Result<Option<(blaze_typeck::PathIdx, Name)>, lf::BadRow> {
     if at.segment == 1
         && let [first, assoc, _] = view.segments(view.path(at.path)?)?
         && let lf::Segment { kind: lf::SegKind::Anchor, trait_: Some(tr), .. } = lf::Segment::decode(*first)?
@@ -1675,7 +1674,7 @@ fn gat_segment(view: &View<'_>, at: ArgAt) -> Result<Option<(blaze_typeck::PathI
 /// The block of the first path written inside `at` (an expression's range), which is the
 /// block the expression's names are read in; `None` when no path is written there (the
 /// expression names nothing).
-fn scope_within(view: &View<'_>, at: blaze_lower::BodyRange) -> Result<Option<lf::ScopeId>, Refused> {
+fn scope_within(view: &ZirBodyView<'_>, at: blaze_zir::body::BodyRange) -> Result<Option<lf::ScopeId>, Refused> {
     for p in 0..view.paths.len() {
         let p = blaze_typeck::PathIdx(p as u32);
         let r = view.path_range(p)?;
@@ -2094,7 +2093,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     // Proved once that `text` is a slice of the text its marks are of (rule 74): the lowering
     // takes its text from the proof.
     let marks = match marks {
-        Some(m) => Some(blaze_lower::mark_site::ItemMarks::of(text, m).map_err(|miss| BodyError::Record { item, owner, why: Why::Program(format!("{miss}").into_boxed_str(), Range::new(0, 0)) })?),
+        Some(m) => Some(blaze_zir::body::mark_site::ItemMarks::of(text, m).map_err(|miss| BodyError::Record { item, owner, why: Why::Program(format!("{miss}").into_boxed_str(), Range::new(0, 0)) })?),
         None => None,
     };
     // The store's per-body work allocator: the body, its types and its block traits are kept for the check.
@@ -2108,7 +2107,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     // (`Locals::library_twin`), AND head-level anonymous constants mapped onto their enclosing item
     // all resolve block-local items and macro imports.
     let blocks = names.crate_key(krate).and_then(|crate_key| {
-        let nested = blaze_file_items::nested::scan(text, alloc);
+        let nested = blaze_zir::nested::scan(text, alloc);
         let (hand, _) = store.locals.body_block_modules(names, keys, crate_key, item, owner, text, &nested, alloc);
         hand.map(|hand| super::scoped::body_blocks_from(crate_key, nested, hand, alloc))
     });
@@ -2125,14 +2124,14 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     let mut values = ModuleValues { names, module, store: &mut *store, keys: &mut *keys, failed: None, krate, item, owner, text, blocks: None };
     let extensions = names.blaze_extensions(krate).with(extra_extensions);
     let context = if matches!(self_, SelfTy::Trait(_)) {
-        blaze_lower::ItemContext::Trait
+        blaze_zir::body::ItemContext::Trait
     } else {
-        blaze_lower::ItemContext::TopLevel
+        blaze_zir::body::ItemContext::TopLevel
     };
     let mut crate_cfg = CrateCfg::of(names, krate, atoms);
     let lowered = match marks {
-        Some(marks) => blaze_lower::lower_body_expanding_marked_in_context_with_extensions(marks, edition, context, extensions, &mut crate_cfg, &mut values, &mut expand, alloc),
-        None => blaze_lower::lower_body_expanding_in_context_with_extensions(text, edition, context, extensions, &mut crate_cfg, &mut values, &mut expand, alloc),
+        Some(marks) => blaze_zir::body::lower_body_expanding_marked_in_context_with_extensions(marks, edition, context, extensions, &mut crate_cfg, &mut values, &mut expand, alloc),
+        None => blaze_zir::body::lower_body_expanding_in_context_with_extensions(text, edition, context, extensions, &mut crate_cfg, &mut values, &mut expand, alloc),
     };
     // D111: a body call's proc-macro read outside the member is a finding at the call, filed
     // through the item host's one filing (body_left.rs), whatever the body's own outcome.
@@ -2167,13 +2166,20 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             let at = view.call_site(m.at).map_err(|t| BodyError::Record { item, owner, why: Why::from(t) })?;
             calls.push(CallError { at, path: Box::from(m.path.as_str()), why: format!("{}", m.why).into_boxed_str() });
         }
-        let debug = format!("{:?}", m.why);
-        // The chain, then the host's ask when a host refused (`HostError { ask: ProcMacro, .. }`).
-        let ask = debug.split_once("ask: ").map(|(_, rest)| crate::class_chain::class_chain(rest, 1));
-        let chain = crate::class_chain::class_chain(&debug, 4);
-        let cause = match ask {
-            Some(ask) => format!("{chain} {ask}").into_boxed_str(),
-            None => chain,
+        let cause = match &m.why {
+            NotExpanded::NoMacro(NoMacro::Names(MacroLookupError::Refused { category, .. })) => {
+                format!("NoMacro(Names(Refused({category}").into_boxed_str()
+            }
+            why => {
+                let debug = format!("{why:?}");
+                // The host's ask follows the variant chain when a host refused.
+                let ask = debug.split_once("ask: ").map(|(_, rest)| crate::class_chain::class_chain(rest, 1));
+                let chain = crate::class_chain::class_chain(&debug, 4);
+                match ask {
+                    Some(ask) => format!("{chain} {ask}").into_boxed_str(),
+                    None => chain,
+                }
+            }
         };
         findings.push(BodyFinding::Macro { at: m.at, path: Box::from(m.path.as_str()), why: format!("{}", m.why).into_boxed_str(), cause });
     }
@@ -2188,7 +2194,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
         if u.why == lf::Why::ExpansionFailed && calls.iter().any(|c| c.at == range) {
             continue;
         }
-        findings.push(BodyFinding::Unhandled { syntax: blaze_file_items::syntax_kind(u.syntax), why: u.why, range });
+        findings.push(BodyFinding::Unhandled { syntax: blaze_zir::syntax_kind(u.syntax), why: u.why, range });
     }
     for d in view.diags() {
         let d = d.map_err(|b| record(Why::from(b)))?;
@@ -2308,7 +2314,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
         };
         let mut types = BodyTypes {
             mark_alloc: alloc,
-            // Every word's mark is in the lowered record (`View::mark_of_path`): an expansion's
+            // Every word's mark is in the lowered record (`ZirBodyView::mark_of_path`): an expansion's
             // lowered into the body, and the item's own when a macro wrote it
             // (`lower_body_expanding_marked`), so the builder needs no second copy of them.
             builder: Builder { resolver: Paths { names }, heads: &store.maps, marks: None, owner: None, owner_key: Some(owner), expanded: None, expanded_marks: None },
@@ -2505,14 +2511,14 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
 /// Records the field name spellings of every structural record literal and record pattern in
 /// `view` into `maps.record_field_names` so `inline for` unrolling can spell anonymous record
 /// fields even across function boundaries.
-fn note_body_record_field_names(view: &View<'_>, maps: &super::heads::Maps) {
+fn note_body_record_field_names(view: &ZirBodyView<'_>, maps: &super::heads::Maps) {
     use super::types::Heads as _;
     for i in 0..view.exprs.len() {
         let Ok(idx) = u32::try_from(i) else { break };
-        let Ok(blaze_lower::Expr::Record { fields, .. }) = view.expr(ExprId(idx)) else { continue };
+        let Ok(blaze_zir::body::Expr::Record { fields, .. }) = view.expr(ExprId(idx)) else { continue };
         let Ok(rows) = view.rows(fields) else { continue };
         for &row in rows {
-            let Ok(fi) = blaze_lower::form::FieldInit::decode(row) else { continue };
+            let Ok(fi) = blaze_zir::body::form::FieldInit::decode(row) else { continue };
             let Ok(hash) = view.name(fi.name) else { continue };
             let Ok(r) = view.name_range(fi.name) else { continue };
             let Ok(raw) = view.text_at(r) else { continue };
@@ -2524,10 +2530,10 @@ fn note_body_record_field_names(view: &View<'_>, maps: &super::heads::Maps) {
     }
     for i in 0..view.pats.len() {
         let Ok(idx) = u32::try_from(i) else { break };
-        let Ok(blaze_lower::Pat::Record { fields, .. }) = view.pat(blaze_lower::PatId(idx)) else { continue };
+        let Ok(blaze_zir::body::Pat::Record { fields, .. }) = view.pat(blaze_zir::body::PatId(idx)) else { continue };
         let Ok(rows) = view.rows(fields) else { continue };
         for &row in rows {
-            let Ok(fp) = blaze_lower::form::FieldPat::decode(row) else { continue };
+            let Ok(fp) = blaze_zir::body::form::FieldPat::decode(row) else { continue };
             let Ok(hash) = view.name(fp.name) else { continue };
             let Ok(r) = view.name_range(fp.name) else { continue };
             let Ok(raw) = view.text_at(r) else { continue };
@@ -2738,7 +2744,7 @@ fn is_raw_string_prefix(bytes: &[u8], at: usize) -> bool {
 
 #[cfg(test)]
 mod legacy_const_read_tests {
-    use blaze_lower::scoped::Prepares;
+    use blaze_scope::body_macros::Prepares;
 
     use super::{has_legacy_const_attr_in_prefix, lower_fn};
     use crate::front2::heads::Store;
@@ -2835,7 +2841,7 @@ pub fn caller_legacy(a: u32) -> u32 { legacy_callee(a, { 8 }) }
 #[cfg(test)]
 mod closure_param_regions_tests {
     use blaze_id::{ContentId, CrateItemKey};
-    use blaze_lower::scoped::Prepares;
+    use blaze_scope::body_macros::Prepares;
     use blaze_mem::Frame;
     use blaze_scope::graph::Sysroot;
     use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
@@ -3303,7 +3309,7 @@ pub fn make_from() {
     /// (`written_regions` with a peel, keyed `(closure, u32::MAX)`): input `i` at `step(ROOT,
     /// i)`, the output at `step(ROOT, n_inputs)`, every region recorded (a whole record): one
     /// the object's `for<..>` binds (elided in `Fn` sugar, or written) `Late`, the enclosing
-    /// fn's `'a` `Named`. blaze-flow-lower closure.rs `lay_let_sig_part` reads these.
+    /// fn's `'a` `Named`. blaze-borrow closure.rs `lay_let_sig_part` reads these.
     ///
     /// CONTROLS (the coordinator runs them): make `written_regions`' `PNode::Dynamic(preds)`
     /// root arm `return false`: the three object rows are empty (`fn_ptr` stays); delete its
@@ -3380,7 +3386,7 @@ pub fn hrtb_output<'a>() {
 
     /// `|k: &str, v: Value<_>|` (`crates/blaze-std/src/pointer.rs:1434` shape): a `_` type hole
     /// inside a written closure parameter annotation records `WrittenRegion::Inferred` at the
-    /// hole's structural path so `blaze-flow-lower` lays its inferred lifetimes as owner regions.
+    /// hole's structural path so `blaze-borrow` lays its inferred lifetimes as owner regions.
     #[test]
     fn front2_closure_param_regions_records_inferred_hole() {
         let src = r#"

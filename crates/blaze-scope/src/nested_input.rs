@@ -8,7 +8,7 @@
 //! The key: [`blaze_expand::call_key`] hashes the call's input stream with every token's
 //! context and the whole context table (`Call::encode`), so two inputs of equal text and other
 //! contexts are two keys (rule 21). The outer expansion's own marks are sealed first
-//! ([`TokenStream::seal`] with the outer call's key, as the body layer does in blaze-lower
+//! ([`TokenStream::seal`] with the outer call's key, as the body layer does in blaze-zir
 //! `by_name.rs`), so the key names the expansion each mark came from and `Call::check` takes
 //! the stream.
 
@@ -133,7 +133,7 @@ impl<'t> ExpansionTokens<'t> {
                 for place in inside {
                     lo = lo.min(place.2);
                     // A `$`+`crate` pair is placed at its `$`: its `crate` is in the item too.
-                    let span = if is_dollar_crate(self.stream, place.2 as usize) { 2 } else { 1 };
+                    let span = self.stream.dollar_crate_len(place.2 as usize).unwrap_or(1) as u32;
                     hi = hi.max(place.2 + span);
                 }
                 if lo == u32::MAX {
@@ -183,12 +183,6 @@ impl<'t> ExpansionTokens<'t> {
         }
         ExpansionTokens { stream: self.stream, text, places: places.into_bump_slice(), words: self.words }
     }
-}
-
-/// Whether stream token `at` is a `$` the renderer wrote as one `$crate` with the next.
-fn is_dollar_crate(stream: &TokenStream<'_>, at: usize) -> bool {
-    matches!(stream.tokens().get(at).map(|t| t.kind), Some(TokenKind::Punct { char: '$', .. }))
-        && stream.tokens().get(at + 1).is_some_and(|next| stream.text_of(next) == "crate")
 }
 
 /// `lo..hi` widened over the invisible delimiters its visible tokens sit in (an invisible

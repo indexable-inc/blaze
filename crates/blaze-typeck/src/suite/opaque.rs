@@ -366,7 +366,7 @@ fn async_world(name: &str) -> (Fx, ItemKey) {
 
 /// The Reference, "Async functions": "async fn example<'a>(x: &'a str) -> usize { .. } is
 /// roughly equivalent to: fn example<'a>(x: &'a str) -> impl Future<Output = usize> + 'a {
-/// async move { .. } }". `async fn af(x: u8) -> u8 { x }` in the form blaze-lower makes (the
+/// async move { .. } }". `async fn af(x: u8) -> u8 { x }` in the form blaze-zir makes (the
 /// root is the `async move` block): the block's output is the written `u8`, its future is the
 /// opaque's hidden type and has `Future<Output = u8>`: clean, one hidden type recorded.
 /// Without the rule (control.rs `start_body` checking the root against the written type) the

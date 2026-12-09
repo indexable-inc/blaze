@@ -553,17 +553,6 @@ fn is_colons(stream: &TokenStream<'_>, at: usize) -> bool {
     is_punct(stream, at, ':') && is_punct(stream, at + 1, ':')
 }
 
-/// `$crate` at `at`: a `$` and the word `crate`. Its token count.
-fn dollar_crate(stream: &TokenStream<'_>, at: usize) -> Option<usize> {
-    if is_punct(stream, at, '$') && at + 1 < stream.len() && stream.text_at(at + 1) == "crate" {
-        return Some(2);
-    }
-    match stream.tokens().get(at).map(|t| t.kind) {
-        Some(TokenKind::Ident { .. }) if stream.text_at(at) == "$crate" => Some(1),
-        _ => None,
-    }
-}
-
 /// The stream as ONE function-like call `path!(..)` (any delimiter; the path's segments words
 /// or `$crate`, joined by `::`, a leading `::` allowed), or `None`.
 fn one_call(stream: &TokenStream<'_>) -> Option<CallAt> {
@@ -574,7 +563,7 @@ fn one_call(stream: &TokenStream<'_>) -> Option<CallAt> {
         i += 2;
     }
     loop {
-        match (dollar_crate(stream, i), tokens.get(i).map(|t| t.kind)) {
+        match (stream.dollar_crate_len(i), tokens.get(i).map(|t| t.kind)) {
             (Some(n), _) => i += n,
             (None, Some(TokenKind::Ident { .. })) => i += 1,
             _ => return None,
@@ -678,7 +667,7 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
             .map(TextMark::of);
         let mut i = start;
         while i < end {
-            if let Some(n) = dollar_crate(stream, i) {
+            if let Some(n) = stream.dollar_crate_len(i) {
                 segments.push("$crate");
                 i += n;
                 continue;

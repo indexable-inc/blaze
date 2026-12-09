@@ -21,6 +21,7 @@
 use blaze_drive::profile::Profile;
 use blaze_drive::record::Stored;
 use blaze_drive::{Key, Kind, Name};
+use blaze_ladder::code_records::CodeKey;
 use blaze_ids::ContentId;
 
 use core::fmt;
@@ -215,6 +216,17 @@ pub(crate) struct StoreSnapshot {
 pub(crate) type SharedSnapshot = Arc<StoreSnapshot, blaze_mem::Kept>;
 
 impl StoreSnapshot {
+    pub(crate) fn from_lent(lent: &CommandLent) -> Result<SharedSnapshot, blaze_cas::plain::SnapshotError> {
+        let alloc = blaze_mem::Kept(blaze_mem::Tag::Store);
+        let inner = lent.snapshot_in(alloc)?;
+        Ok(Arc::new_in(Self { inner, expansion_demands: bstd::sync::CachePadded::new(AtomicU64::new(0)) }, alloc))
+    }
+
+    pub(crate) fn get_pointed_code(&self, key: CodeKey) -> Result<Option<(CodeKey, &[u8])>, blaze_cas::plain::SnapshotError> {
+        self.inner.get_pointed(blaze_keyed::kind::ReservedTag::Code.tag(), &blaze_cas::Key(key.0))
+            .map(|found| found.map(|(target, proved)| (CodeKey(target.0), proved.bytes)))
+    }
+
     /// A regular snapshot read. It is not an expansion-text demand and therefore does not enter
     /// the Bodies expansion diagnostic.
     pub(crate) fn get(&self, key: Key) -> Result<Option<&[u8]>, blaze_cas::plain::SnapshotError> {
@@ -1463,6 +1475,34 @@ pub(crate) fn draw_nonce(rng: &mut bstd::rng::Rng, plant: NoncePlant) -> u64 {
 }
 
 impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
+    /// Publish this request's head independently of any older equal record, so a phase flip
+    /// can adopt a concurrent GC manifest while Bodies still reads the head by its overlay key.
+    pub(crate) fn put_head_parts(&mut self, cx: &Cx, key: Key, parts: &[&[u8]]) -> Result<(), CliError> {
+        self.stage_drive_parts(cx, key, parts, true)
+    }
+
+    fn stage_drive_parts(&mut self, cx: &Cx, key: Key, parts: &[&[u8]], refresh: bool) -> Result<(), CliError> {
+        let public = self.place.is_public_writer() && self.sharing.all_names_public(parts);
+        let par = CxPar::new(cx);
+        match self.place.stage_drive_parts(key, public, parts, &par, refresh) {
+            Ok(()) => {
+                self.note_remote_cas_produced(key, parts);
+                Ok(())
+            }
+            Err(PlaceError::Lent(lent @ blaze_cas::plain::LentError::TwoValues { .. })) => {
+                let held = self.place.get(key)?;
+                // A refusal alone joins the parts, to name the first differing byte.
+                let mut bytes = Vec::new_in(*self.place.lent().alloc());
+                for part in parts {
+                    bytes.extend_from_slice(part);
+                }
+                let clash = Clash::of(held.map(|held| held.bytes), &bytes);
+                Err(CliError::Store(StoreFailure::TwoValues { key, lent, clash }))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Attaches a live streaming Remote CAS handle (`--remote-cache` / `BLAZE_REMOTE_CACHE`) to
     /// hydrate local misses (respecting the `BLZBLM01` Bloom Have-Index) and track delta puts.
     pub(crate) fn set_remote_cas(
@@ -1894,25 +1934,7 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
     }
 
     fn put_parts(&mut self, cx: &Cx, key: Key, parts: &[&[u8]]) -> Result<(), CliError> {
-        let public = self.place.is_public_writer() && self.sharing.all_names_public(parts);
-        let par = CxPar::new(cx);
-        match self.place.put_parts_par(key, public, parts, &par) {
-            Ok(()) => {
-                self.note_remote_cas_produced(key, parts);
-                Ok(())
-            }
-            Err(PlaceError::Lent(lent @ blaze_cas::plain::LentError::TwoValues { .. })) => {
-                let held = self.place.get(key)?;
-                // A refusal alone joins the parts, to name the first differing byte.
-                let mut bytes = Vec::new_in(*self.place.lent().alloc());
-                for part in parts {
-                    bytes.extend_from_slice(part);
-                }
-                let clash = Clash::of(held.map(|held| held.bytes), &bytes);
-                Err(CliError::Store(StoreFailure::TwoValues { key, lent, clash }))
-            }
-            Err(error) => Err(error.into()),
-        }
+        self.stage_drive_parts(cx, key, parts, false)
     }
 
     fn put_record(&mut self, cx: &Cx, key: Key, tag: blaze_keyed::kind::Tag, owner: &[&[u8]], bytes: &[u8]) -> Result<blaze_keyed::store::Put, CliError> {

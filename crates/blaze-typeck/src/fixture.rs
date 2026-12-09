@@ -1517,7 +1517,7 @@ impl Bb {
 
     /// The anonymous record literal `{ a: x, .. }` (no base). With `file_schema` its canonical
     /// schema (the names sorted) is registered in the body's table and filed for the literal,
-    /// as blaze-lower typeck.rs does; without, the literal has none (a lowering's bug).
+    /// as the ZIR conversion does; without, the literal has none (a lowering's bug).
     pub fn record_lit(&mut self, fields: &[(&str, ExprId)], file_schema: bool) -> ExprId {
         let fstart = self.field_inits.len() as u32;
         for &(name, expr) in fields {
@@ -1779,7 +1779,7 @@ impl Bb {
         self.e(Expr::Become { value })
     }
 
-    /// `e?` as rustc lowers it (blaze-lower's `try_op`):
+    /// `e?` as rustc lowers it (blaze-zir's `try_op`):
     /// `match Try::branch(e) { ControlFlow::Break(r) => return FromResidual::from_residual(r),
     /// ControlFlow::Continue(v) => v }`. Returns the match.
     pub fn try_op(&mut self, e: ExprId) -> ExprId {

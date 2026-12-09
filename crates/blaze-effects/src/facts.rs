@@ -1,7 +1,8 @@
 //! The seam: what the walk asks of the type table and the resolver. The crate names no front
 //! end; a driver implements [`EffectFacts`] for one body instance (its type arguments applied:
 //! a `Param` type is answered as the instance's argument), over the checked record's type table
-//! and the trait solver.
+//! and the trait solver. `AirTy`, `ItemId`, and the argument ranges in a `Callee` are all local
+//! to the scanned body. Read them through that body's `VerifiedAirBody::view()`.
 //!
 //! Every answer is `Result<Answer<T, Need>, Error>`: the error is the driver's, terminal and
 //! reported; the need says a record is not made yet (the driver makes it and scans again), and
@@ -12,8 +13,7 @@
 
 use core::fmt;
 
-use blaze_body::Callee;
-use blaze_body::body::{ItemKey, Mutbl, PTy};
+use blaze_air::tys::{AirTy, Callee, ItemId};
 use blaze_ty::effect_ty::EffectSet;
 
 /// A fact, or what must be made before it is known.
@@ -42,13 +42,13 @@ impl Mode {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Shape {
     /// `&T` or `&mut T`.
-    Ref { mutbl: Mutbl, pointee: PTy },
+    Ref { mutable: bool, pointee: AirTy },
     /// `*const T` or `*mut T`.
-    Ptr { mutbl: Mutbl, pointee: PTy },
+    Ptr { mutable: bool, pointee: AirTy },
     /// `Box<T>` (its deref is the body's `DerefBox` projection): an owned hop.
-    Boxed { pointee: PTy },
+    Boxed { pointee: AirTy },
     /// An array or a slice, and its element type.
-    Elem(PTy),
+    Elem(AirTy),
     /// A value that holds no pointer: an integer, a float, `bool`, `char`, `!`, a fn item, `()`.
     Scalar,
     /// Anything else (an ADT, a tuple, a closure, a fn pointer, a `dyn`): may hold pointers in
@@ -60,28 +60,30 @@ impl Shape {
     /// The hop a deref through this type makes; `None` for a type that is no pointer.
     pub fn hop(self) -> Option<Mode> {
         match self {
-            Shape::Ref { mutbl: Mutbl::Mut, .. } | Shape::Boxed { .. } => Some(Mode::Excl),
-            Shape::Ref { mutbl: Mutbl::Not, .. } | Shape::Ptr { .. } => Some(Mode::Shared),
+            Shape::Ref { mutable: true, .. } | Shape::Boxed { .. } => Some(Mode::Excl),
+            Shape::Ref { mutable: false, .. } | Shape::Ptr { .. } => Some(Mode::Shared),
             Shape::Elem(_) | Shape::Scalar | Shape::Other => None,
         }
     }
 
     /// The type a deref through this type reaches; `None` for a type that is no pointer.
-    pub fn pointee(self) -> Option<PTy> {
+    pub fn pointee(self) -> Option<AirTy> {
         match self {
-            Shape::Ref { pointee, .. } | Shape::Ptr { pointee, .. } | Shape::Boxed { pointee } => Some(pointee),
+            Shape::Ref { pointee, .. } | Shape::Ptr { pointee, .. } | Shape::Boxed { pointee } => {
+                Some(pointee)
+            }
             Shape::Elem(_) | Shape::Scalar | Shape::Other => None,
         }
     }
 
     /// A shared pointer (`&T`, `*const T`): what the shared-to-mutable primitive starts from.
     pub fn is_shared_pointer(self) -> bool {
-        matches!(self, Shape::Ref { mutbl: Mutbl::Not, .. } | Shape::Ptr { mutbl: Mutbl::Not, .. })
+        matches!(self, Shape::Ref { mutable: false, .. } | Shape::Ptr { mutable: false, .. })
     }
 
     /// A mutable pointer (`&mut T`, `*mut T`): what the shared-to-mutable primitive makes.
     pub fn is_mut_pointer(self) -> bool {
-        matches!(self, Shape::Ref { mutbl: Mutbl::Mut, .. } | Shape::Ptr { mutbl: Mutbl::Mut, .. })
+        matches!(self, Shape::Ref { mutable: true, .. } | Shape::Ptr { mutable: true, .. })
     }
 }
 
@@ -142,6 +144,13 @@ pub enum Unseen {
     Generic,
 }
 
+/// Which destructor is called and whether the context permits an elided drop.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum DropStyle {
+    Ordinary,
+    Contextual { context: AirTy, is_bump_alloc: bool, needs_drop: bool },
+}
+
 impl fmt::Display for Unseen {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -150,7 +159,9 @@ impl fmt::Display for Unseen {
             Unseen::Dyn => "a call through a `dyn` whose method declares no `expect(..)` row",
             Unseen::NoBody => "a callee whose body did not lower",
             Unseen::Asm => "inline assembly",
-            Unseen::Generic => "a method of a type parameter whose bound declares no `expect(..)` row",
+            Unseen::Generic => {
+                "a method of a type parameter whose bound declares no `expect(..)` row"
+            }
         })
     }
 }
@@ -165,38 +176,51 @@ pub trait EffectFacts {
     type Error: fmt::Debug;
 
     /// What type `ty` (a handle of the body's table) is to the walk.
-    fn shape(&self, ty: PTy) -> Result<Answer<Shape, Self::Need>, Self::Error>;
+    fn shape(&self, ty: AirTy) -> Result<Answer<Shape, Self::Need>, Self::Error>;
 
-    /// What the static `key` is to `state`.
-    fn static_kind(&self, key: ItemKey) -> Result<Answer<StaticKind, Self::Need>, Self::Error>;
+    /// What the static in the scanned body's reference directory is to `state`.
+    fn static_kind(&self, item: ItemId) -> Result<Answer<StaticKind, Self::Need>, Self::Error>;
 
-    /// What a call of a fn item, a method or an intrinsic calls (a [`Callee::Value`] is asked
-    /// through [`Self::callable`] with the value's type).
-    fn callee(&self, callee: Callee) -> Result<Answer<Target<Self::Inst>, Self::Need>, Self::Error>;
+    /// What a direct or witness-dispatched call calls. A [`Callee::Value`] is asked through
+    /// [`Self::callable`] with the value's type.
+    fn callee(&self, callee: Callee)
+    -> Result<Answer<Target<Self::Inst>, Self::Need>, Self::Error>;
 
     /// What calling a value of type `ty` calls: a closure's body, a fn item's, a fn pointer's
     /// declared row, or unseen.
-    fn callable(&self, ty: PTy) -> Result<Answer<Target<Self::Inst>, Self::Need>, Self::Error>;
+    fn callable(&self, ty: AirTy) -> Result<Answer<Target<Self::Inst>, Self::Need>, Self::Error>;
 
-    /// The drop glue of `ty`; `None` when dropping it runs nothing.
-    fn drop_glue(&self, ty: PTy) -> Result<Answer<Option<Target<Self::Inst>>, Self::Need>, Self::Error>;
+    /// The drop glue of `ty`. A contextual destructor takes the place's address followed by
+    /// the context. Return `None` when the selected drop runs nothing.
+    fn drop_glue(
+        &self,
+        ty: AirTy,
+        style: DropStyle,
+    ) -> Result<Answer<Option<Target<Self::Inst>>, Self::Need>, Self::Error>;
 
-    /// The row the callee's parameter `arg` (0-based, in call order) demands of the value passed
+    /// The row the callee's explicit parameter `arg` (0-based) demands of the value passed
     /// to it: the `#[blaze::pure]` or `#[blaze::expect(..)]` on the type parameter it is of
     /// (effect-check.md, "The bound a library writes"); `None` when it demands none.
-    fn bound(&self, callee: Callee, arg: u32) -> Result<Answer<Option<EffectSet>, Self::Need>, Self::Error>;
+    fn bound(
+        &self,
+        callee: Callee,
+        arg: u32,
+    ) -> Result<Answer<Option<EffectSet>, Self::Need>, Self::Error>;
 
     /// Signedness and bit width `(is_signed, bits)` of a primitive integer type `ty`, if known.
     /// Used by the scanner to fold provably-non-panicking constant shift/division/arithmetic
     /// asserts (e.g. `x / 8`, `x >> 3`, `Self::BITS - 1`).
-    fn int_width(&self, _ty: PTy) -> Option<(bool, u32)> {
+    fn int_width(&self, _ty: AirTy) -> Option<(bool, u32)> {
         None
     }
 
     /// Scalar bit pattern of a `const` item (`ConstKind::Item`) if statically known, for folding
     /// provably-non-panicking constant asserts and dead constant branches (e.g. `Self::BITS - 1`,
     /// `i32::MIN as i128 <= u16::MIN as i128`, `EMULATE_ATOMIC_BOOL`).
-    fn const_item_scalar(&self, _key: ItemKey) -> Result<Answer<Option<u128>, Self::Need>, Self::Error> {
+    fn const_item_scalar(
+        &self,
+        _item: ItemId,
+    ) -> Result<Answer<Option<u128>, Self::Need>, Self::Error> {
         Ok(Answer::Have(None))
     }
 
@@ -207,7 +231,7 @@ pub trait EffectFacts {
     }
 
     /// Byte size of `ty` (`Value::SizeOf`) if statically known (e.g. `size_of::<i32>() == 4`).
-    fn type_size(&self, _ty: PTy) -> Option<u64> {
+    fn type_size(&self, _ty: AirTy) -> Option<u64> {
         None
     }
 }
@@ -772,31 +796,11 @@ pub fn foreign_effect_row(name: &str) -> Option<EffectSet> {
 pub fn core_arch_intrinsic_effect_row(name: &str) -> Option<EffectSet> {
     match name {
         // Hardware CRC32 / CRC32C register instructions (aarch64 & x86_64 SSE4.2).
-        "___crc32b"
-        | "___crc32h"
-        | "___crc32w"
-        | "___crc32d"
-        | "___crc32cb"
-        | "___crc32ch"
-        | "___crc32cw"
-        | "___crc32cd"
-        | "__crc32b"
-        | "__crc32h"
-        | "__crc32w"
-        | "__crc32d"
-        | "__crc32cb"
-        | "__crc32ch"
-        | "__crc32cw"
-        | "__crc32cd"
-        | "crc32_32_8"
-        | "crc32_32_16"
-        | "crc32_32_32"
-        | "crc32_64_64"
-        | "_mm_crc32_u8"
-        | "_mm_crc32_u16"
-        | "_mm_crc32_u32"
-        | "_mm_crc32_u64"
-        | "___jcvt" => Some(EffectSet::PURE),
+        "___crc32b" | "___crc32h" | "___crc32w" | "___crc32d" | "___crc32cb" | "___crc32ch"
+        | "___crc32cw" | "___crc32cd" | "__crc32b" | "__crc32h" | "__crc32w" | "__crc32d"
+        | "__crc32cb" | "__crc32ch" | "__crc32cw" | "__crc32cd" | "crc32_32_8" | "crc32_32_16"
+        | "crc32_32_32" | "crc32_64_64" | "_mm_crc32_u8" | "_mm_crc32_u16" | "_mm_crc32_u32"
+        | "_mm_crc32_u64" | "___jcvt" => Some(EffectSet::PURE),
         n if n.starts_with("llvm.aarch64.crc32")
             || n.starts_with("llvm.x86.sse42.crc32")
             || n == "llvm.x86.avx2.pshuf.b"
@@ -810,19 +814,10 @@ pub fn core_arch_intrinsic_effect_row(name: &str) -> Option<EffectSet> {
         }
         // CPU memory barriers, pause, and yield hints touch architectural ordering state but never
         // allocate, panic, or block.
-        "__isb"
-        | "__dsb"
-        | "__dmb"
-        | "__yield"
-        | "__wfe"
-        | "__wfi"
-        | "__sev"
-        | "__sevl"
-        | "__nop"
-        | "_mm_pause"
-        | "_mm_lfence"
-        | "_mm_sfence"
-        | "_mm_mfence" => Some(EffectSet::STATE),
+        "__isb" | "__dsb" | "__dmb" | "__yield" | "__wfe" | "__wfi" | "__sev" | "__sevl"
+        | "__nop" | "_mm_pause" | "_mm_lfence" | "_mm_sfence" | "_mm_mfence" => {
+            Some(EffectSet::STATE)
+        }
         _ => None,
     }
 }

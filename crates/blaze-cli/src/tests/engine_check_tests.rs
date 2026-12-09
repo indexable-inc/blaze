@@ -67,6 +67,7 @@ pub(super) fn opts(io: &Io, workers: u32, fresh: bool) -> engine_check::Opts<'st
         origin: None,
         remote_cas: None,
         names_oracle: crate::engine_names::NamesOracle::Off,
+        reflect_patches: blaze_proc_macro::hook::ComptimePatch::On,
         driver: Some(crate::engine_ready_edit::Driver::Phases),
         ready_plant: crate::engine_ready_edit::CommitPlant::None,
         scope: crate::engine_check::CheckScope::Whole,
@@ -3350,21 +3351,13 @@ fn scoped_check_and_export_reuse_prior_own_scoped_base() {
     );
 }
 
-/// Proves `--target` end-to-end through `engine_check` + `graph::target_of_for` (`target_desc_for`)
-/// + `names::world_with_mapped` (`blaze_world::open_list`): checking from any host (e.g. macOS)
-/// with `target = TargetTriple::Aarch64UnknownLinuxGnu` or `X86_64UnknownLinuxGnu` evaluates
-/// `#[cfg(target_os = "linux")]` and `#[cfg(target_arch = "...")]` accurately, keeps cross-target
-/// answer roots disjoint from host roots, and rejects code that fails under the target's cfg.
+/// A three-target check reads and outlines each checkout file once. Each target's answer is
+/// byte-identical to its solo answer, including the names and bodies selected by its cfg.
 #[test]
-fn cross_target_check_evaluates_target_os_and_target_arch_cfg_for_non_host_triple() {
+fn multi_target_check_reuses_outlines_and_preserves_each_cfg_answer() {
     use crate::graph::TargetTriple;
 
-    let io = Io::simulated(SimWorld::new(919, Limits::USUAL));
-    let alloc = blaze_own::testing::heap().alloc();
-
-    // Install a fixture shelf cut for `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu`
-    // (as well as `aarch64-apple-darwin`) so the simulated world can check any cross-target.
-    let linux_arm64_cfg: &[(&str, Option<&str>)] = &[
+    const LINUX_ARM64_CFG: &[(&str, Option<&str>)] = &[
         ("panic", Some("unwind")),
         ("target_arch", Some("aarch64")),
         ("target_os", Some("linux")),
@@ -3372,7 +3365,7 @@ fn cross_target_check_evaluates_target_os_and_target_arch_cfg_for_non_host_tripl
         ("target_family", Some("unix")),
         ("unix", None),
     ];
-    let linux_x64_cfg: &[(&str, Option<&str>)] = &[
+    const LINUX_X64_CFG: &[(&str, Option<&str>)] = &[
         ("panic", Some("unwind")),
         ("target_arch", Some("x86_64")),
         ("target_os", Some("linux")),
@@ -3380,7 +3373,7 @@ fn cross_target_check_evaluates_target_os_and_target_arch_cfg_for_non_host_tripl
         ("target_family", Some("unix")),
         ("unix", None),
     ];
-    let darwin_arm64_cfg: &[(&str, Option<&str>)] = &[
+    const DARWIN_ARM64_CFG: &[(&str, Option<&str>)] = &[
         ("panic", Some("unwind")),
         ("target_arch", Some("aarch64")),
         ("target_os", Some("macos")),
@@ -3389,67 +3382,120 @@ fn cross_target_check_evaluates_target_os_and_target_arch_cfg_for_non_host_tripl
         ("unix", None),
     ];
 
-    let multi_tc = install_shelf(
-        &io,
-        blaze_world::fixture::shelf_with_targets(
-            &[
-                ("aarch64-unknown-linux-gnu", linux_arm64_cfg),
-                ("x86_64-unknown-linux-gnu", linux_x64_cfg),
-                ("aarch64-apple-darwin", darwin_arm64_cfg),
-            ],
-            blaze_world::fixture::STD,
-            alloc,
-        ),
-    );
+    const TARGETS: [(TargetTriple, &[(&str, Option<&str>)]); 3] = [
+        (TargetTriple::Aarch64UnknownLinuxGnu, LINUX_ARM64_CFG),
+        (TargetTriple::X86_64UnknownLinuxGnu, LINUX_X64_CFG),
+        (TargetTriple::Aarch64AppleDarwin, DARWIN_ARM64_CFG),
+    ];
+    let heap = blaze_own::testing::heap();
+    let fixture = || {
+        let mut world = SimWorld::new(919, Limits::USUAL);
+        world.env.push(("HOME".into(), "/h".into()));
+        let io = Io::simulated(world);
+        let toolchain = install_shelf(
+            &io,
+            blaze_world::fixture::shelf_with_targets(
+                &TARGETS.map(|(target, cfg)| (target.as_str(), cfg)),
+                blaze_world::fixture::STD,
+                heap.alloc(),
+            ),
+        );
+        write(
+            &io,
+            "Cargo.toml",
+            "[package]\nname = \"cross-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write(&io, "src/shared.rs", "pub fn one() -> u32 { 1 }");
+        write(
+            &io,
+            "src/lib.rs",
+            r#"#![no_std]
+mod shared;
 
-    write(
-        &io,
-        "Cargo.toml",
-        "[package]\nname = \"cross-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    );
-    // Only the active target's branch typechecks cleanly; the other OS/arch branches would fail
-    // with a type error if evaluated.
-    write(
-        &io,
-        "src/lib.rs",
-        r#"
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub fn pick() -> u32 { 1 }
+pub fn pick_linux_arm64() -> u32 { shared::one() }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub fn pick() -> u32 { 2 }
+pub fn pick_linux_x64() -> u64 { 2 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub fn pick() -> u32 { 3 }
+pub fn pick_darwin_arm64() -> u16 { 3 }
 
 #[cfg(target_os = "windows")]
-pub fn pick() -> u32 { "not-a-u32" }
-
-pub fn use_pick() -> u32 { pick() }
+pub fn unsupported() -> u32 { "not-a-u32" }
 "#,
-    );
+        );
+        (io, toolchain)
+    };
 
-    for target in [
-        TargetTriple::Aarch64UnknownLinuxGnu,
-        TargetTriple::X86_64UnknownLinuxGnu,
-        TargetTriple::Aarch64AppleDarwin,
-    ] {
-        let mut o = opts(&io, 1, false);
-        o.toolchain = multi_tc;
-        o.place.target = target;
-        o.place.target_given = true;
-        let (findings, rep) = engine_opts(&io, o);
-        assert!(
-            findings.is_empty(),
-            "cross-target check for {} must pass with 0 findings, got {findings:?}",
-            target.as_str()
-        );
-        assert!(
-            rep.status == bstd::entry::Status::OK,
-            "expected Status::OK for {}, got {:?}",
-            target.as_str(),
-            rep.status
-        );
+    let run = |io: &Io, toolchain, targets: &[TargetTriple]| {
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+        let mut argv = blaze_own::Vec::new_in(cx.frame());
+        argv.extend(["blaze", "check", "ws", "--offline", "--stats", "--workers", "1"]);
+        for target in targets {
+            argv.extend(["--target", target.as_str()]);
+        }
+        let args = bstd::args::Args::from_list(bstd::args::ArgList::from_slices_in(argv.as_slice(), heap.shared()));
+        let fs = io.need_fs().expect("files");
+        let host = io.need_host().expect("host");
+        let clock = io.need_clock().expect("clock");
+        let mut rng = io.need_rng().expect("rng");
+        let out = io.need_out().expect("stdout");
+        let err = io.need_err().expect("stderr");
+        let mut phases = boxed(|| Phases::new(clock.clone()));
+        let status = engine_check::run_with_toolchain(
+            &cx, &args, &fs, io.env().as_ref(), None, &host, &clock, &mut rng, &out, &err, &mut phases, heap, toolchain,
+        ).expect("check completes");
+        out.flush(&cx).expect("flush stdout");
+        err.flush(&cx).expect("flush stderr");
+        let stderr = io.script(|host| core::mem::take(&mut host.err)).expect("simulated host");
+        let stderr = std::string::String::from_utf8(stderr).expect("UTF-8 diagnostics");
+        let target_names = targets.iter().map(|target| target.as_str()).collect::<std::vec::Vec<_>>().join(", ");
+        assert_eq!(status, bstd::entry::Status::OK, "targets {target_names}\n{}\n{stderr}", stdout(io));
+        (phases.multi_target, stderr)
+    };
+    let digest = |io: &Io, target| {
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+        let fs = io.need_fs().expect("files");
+        let host = io.need_host().expect("host");
+        let err = io.need_err().expect("stderr");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
+        let boot = crate::store::boot_or_said(&cx, &host, &err).expect("boot fact");
+        let facts = crate::store::Facts { boot, nonce: 98 };
+        let lent = home.open_store(&blaze_cas::plain::Settings::default(), facts, heap.alloc()).expect("open store");
+        let root = crate::engine_answer::root_name_for_target("ws", target, cx.frame());
+        crate::engine_answer::load_pointer_from_lent(&lent, root.as_str())
+            .expect("read answer")
+            .expect("answer exists")
+            .expect("answer decodes")
+            .root
+    };
+
+    let (multi, toolchain) = fixture();
+    let targets = TARGETS.map(|(target, _)| target);
+    let (stats, stderr) = run(&multi, toolchain, &targets);
+    let stats = stats.expect("multi-target stats");
+    assert_eq!(stats.multi_target_count, 3);
+    assert_eq!(stats.multi_target_source_reads, 2, "one read per workspace source");
+    assert_eq!(stats.multi_target_shared_zir_hits, 4, "two cached outlines on each later target");
+    let stats_line = std::format!("{stats}");
+    assert!(stderr.contains(&stats_line), "{stderr}");
+    assert!(profile(&multi).contains(&stats_line), "the profile records invocation-wide reuse");
+
+    let (solo, solo_toolchain) = fixture();
+    let answers = targets.map(|target| {
+        let (stats, _) = run(&solo, solo_toolchain, &[target]);
+        assert!(stats.is_none(), "solo check uses the ordinary profile");
+        let answer = digest(&multi, target);
+        assert_eq!(answer, digest(&solo, target), "target {} matches its solo answer", target.as_str());
+        answer
+    });
+    assert!(answers[0] != answers[1] && answers[0] != answers[2] && answers[1] != answers[2], "target cfgs produced distinct answers");
+
+    let (_, warm_stderr) = run(&multi, toolchain, &targets);
+    assert_eq!(warm_stderr.matches("certificate stood").count(), targets.len(), "{warm_stderr}");
+    for (target, answer) in targets.into_iter().zip(answers) {
+        assert_eq!(digest(&multi, target), answer, "the warm answer for {}", target.as_str());
     }
 
     // Verify cross-target answer root names are disjoint from the host root name while remaining

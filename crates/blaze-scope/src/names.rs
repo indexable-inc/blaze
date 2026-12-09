@@ -158,9 +158,9 @@ pub struct PathError {
     pub why: Why,
 }
 
-impl fmt::Display for PathError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let why = match self.why {
+impl Why {
+    pub(crate) fn text(self) -> &'static str {
+        match self {
             Why::NotFound => "not found",
             Why::Private => "private",
             Why::Ambiguous => "ambiguous",
@@ -170,11 +170,16 @@ impl fmt::Display for PathError {
             Why::Unbounded => "a lookup through globs past its bound",
             Why::Empty => "no segments",
             Why::Refused { why, .. } => why.text(),
-        };
+        }
+    }
+}
+
+impl fmt::Display for PathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // No module or call key in the words (D191: one body's note in two views, whose block
         // modules have two keys, prints once; rules 19 and 25: the note names the body and the
         // path as written, and a key names nothing a reader can find and differs per unit).
-        write!(f, "a path in module where it is written: segment {}: {why}", self.at)?;
+        write!(f, "a path in module where it is written: segment {}: {}", self.at, self.why.text())?;
         if let Why::Refused { .. } = self.why {
             f.write_str(" (a macro call of a module the path passes through was refused)")?;
         }

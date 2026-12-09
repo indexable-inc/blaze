@@ -29,13 +29,14 @@ extern crate std;
 pub mod eval;
 pub mod index;
 pub mod parser;
+mod search;
 
 #[cfg(test)]
 mod tests;
 
 pub use eval::{
-    EvalContext, EvalError, QueryResult, evaluate, format_json_into, format_names_into,
-    format_text_into,
+    EvalContext, EvalError, QueryResult, evaluate, evaluate_with_stats, format_json_into,
+    format_names_into, format_text_into,
 };
 pub use index::{
     CallerHit, FieldHit, ItemHit, PkgHit, SigHit, SourceFile, TestHit, TestKind, WorkspaceGraph,
@@ -43,3 +44,4 @@ pub use index::{
     parse_workspace_members,
 };
 pub use parser::{QueryError, QueryExpr, TestFilter, parse_query};
+pub use search::{FmQueryStats, SubstringHit, SymbolSearchHit, search_substrings, search_symbols};

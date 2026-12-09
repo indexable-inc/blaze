@@ -333,6 +333,63 @@ fn every_path_is_the_same_on_a_sample_of_the_trees() {
 
 // ---- The corpus: every string and comment form, around every block boundary.
 
+#[test]
+fn shared_byte_scanner_preserves_tokens_and_newline_offsets() {
+    use blaze_memchr::simd::{count_newlines_with_stats, is_hardware_simd_active, simd_width};
+
+    let expected_backend = if cfg!(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")) {
+        "neon-16"
+    } else if cfg!(all(target_arch = "x86_64", target_feature = "avx2")) {
+        "avx2-32"
+    } else if cfg!(all(target_arch = "x86_64", target_feature = "sse2")) {
+        "sse2-16"
+    } else {
+        "swar-8"
+    };
+    assert_eq!(crate::simd_backend_name(), expected_backend);
+    assert_eq!(is_hardware_simd_active(), expected_backend != "swar-8");
+
+    let ident = "Ab9_".repeat(33);
+    let whitespace = " \t\r\n\x0b\x0c".repeat(17) + "\u{2028}\n";
+    let hashes = "#".repeat(37);
+    let digits = "1234_5678".repeat(33);
+    let text = format!(
+        "{{{whitespace}{ident}; {ident}é{ident}漢{ident}; {digits}; '{ident};\n\
+         // {ident}é {{ }}\n/* {ident}\n /* nested */ {ident}漢 */\n\
+         \"{ident}é\\\"{ident}\n{ident}\"; r{hashes}\"{ident}\"#\n{ident}漢\"{hashes};\n}}"
+    );
+    let expected_tokens = reference(&text, FrontmatterAllowed::No);
+    let expected_body = counted(&text);
+    let unterminated = format!("\"{ident}漢{ident}\\");
+    let expected_unterminated = reference(&unterminated, FrontmatterAllowed::No);
+    for cpu in cpus() {
+        assert_eq!(tokenize(&text, FrontmatterAllowed::No, cpu).collect::<Vec<_>>(), expected_tokens);
+        assert_eq!(skip_body(cpu, &text), expected_body);
+        assert_eq!(
+            tokenize(&unterminated, FrontmatterAllowed::No, cpu).collect::<Vec<_>>(),
+            expected_unterminated,
+        );
+    }
+
+    let mut expected_newlines = Vec::new();
+    let mut at = 0;
+    for token in &expected_tokens {
+        let end = at + token.len.widen_to::<usize>();
+        expected_newlines.extend(text[at..end].match_indices('\n').map(|(index, _)| at + index));
+        at = end;
+    }
+    assert_eq!(at, text.len());
+    let mut newlines = Vec::new();
+    crate::for_each_newline(text.as_bytes(), |offset| newlines.push(offset));
+    assert_eq!(newlines, expected_newlines);
+    assert_eq!(crate::count_newlines(text.as_bytes()), expected_newlines.len());
+    let counted = count_newlines_with_stats(text.as_bytes());
+    assert_eq!(counted.count, expected_newlines.len());
+    assert!(text.len() >= simd_width());
+    assert_eq!(counted.stats.vector_chunks > 0, is_hardware_simd_active());
+    assert_eq!(counted.stats.vector_chunks * simd_width() + counted.stats.tail_bytes, text.len());
+}
+
 const PIECES: &[&str] = &[
     "r", "b", "c", "k", "br", "cr", "r#", "k#", "r#a", "k#fn", "r#_", "#", "##", "#\"", "##\"a\"##", "\"", "\"a\"",
     "\"\\\"\"", "\"\\\\\"", "\"\\\\\\\"\"", "\"a\\\nb\"", "\"{\"", "\"}\"", "\"//\"", "\"/*\"", "'", "'a", "'a'", "'\\''",

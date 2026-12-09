@@ -2011,6 +2011,15 @@ mod par_tests {
             assert_eq!(&sealed.footer[..4], &expected_magic);
             assert_eq!(u32_at(&sealed.header, 4), SEGMENT_FORMAT);
             assert_eq!(u32_at(&sealed.footer, 4), 0);
+            let mut stale = Vec::new_in(Global);
+            stale.extend_from_slice(&sealed.header);
+            stale.extend_from_slice(&sealed.footer);
+            let old = MIN_SEGMENT_FORMAT_FOR_EOF_FOOTER - 1;
+            stale[4..8].copy_from_slice(&old.to_le_bytes());
+            assert_eq!(
+                check_segment(&stale),
+                Err(StoreError::Format { what: "a plain store's segment", found: old, wanted: SEGMENT_FORMAT }),
+            );
         }
     }
 

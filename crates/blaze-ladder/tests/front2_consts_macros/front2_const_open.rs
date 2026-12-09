@@ -32,7 +32,7 @@ use blaze_ladder::front2::heads::{HeadError, Store};
 use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::front2::types::Why;
 use blaze_ladder::refusal::SourceFile;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_own::Alloc;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};
@@ -461,7 +461,7 @@ fn main() {}
 /// JulianDay = ..;` then `ensure_ranged!(JulianDay: julian_day)` (`k` mirrors it). The
 /// Reference, "Macros By Example", "Hygiene": macro_rules! "local variables are looked up at
 /// the macro definition site while other symbols are looked up at the macro invocation site",
-/// so the type is read at the call's block (front2/body.rs `env_at` through `View::site`);
+/// so the type is read at the call's block (front2/body.rs `env_at` through `ZirBodyView::site`);
 /// read at the body's module, `S` and `T` were `NotFound`. A version that made the type a hole
 /// makes `k_wide` clean. Expected lines: "expansion type: h: clean", "expansion type: k:
 /// clean", "expansion type: k_wide: diags [..]" (a `u8` where `u32` is written).

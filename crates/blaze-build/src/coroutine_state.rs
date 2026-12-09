@@ -1,10 +1,10 @@
 //! A coroutine's state layout as a pure function of TYPES' sizes (ASYNC.md P8, option (b) as main
 //! decided it, 2026-11-16): the upvars first, then one field per saved local of the block's
-//! flow (blaze-flow-lower state_recipe.rs), then one drop flag byte per saved local whose type
+//! flow (blaze-borrow lower/state_recipe.rs), then one drop flag byte per saved local whose type
 //! needs drop, then the tag. Made BEFORE any LIR.
 //!
 //! Each saved local has its OWN offset ([`Laid::field`], [`Laid::flag`]), keyed by its identity
-//! in the flow (blaze-flow-lower identity.rs) through [`StateName`]: the builder looks a slot it
+//! in the flow (`blaze_typeck::borrow_air::identity`) through [`StateName`]: the builder looks a slot it
 //! keeps across a suspension up by that key and the LIR split places the slot at that offset
 //! (blaze-lir coroutine_region.rs). The flow layer is the one owner of which locals cross a
 //! suspension (main's ruling, async-P8-4); nothing here or in the split decides it again.
@@ -22,9 +22,9 @@
 
 use core::alloc::Allocator;
 
-use blaze_flow_lower::identity::Identity;
 use blaze_lir::Ty;
 use blaze_own::{Alloc, Vec};
+use blaze_typeck::borrow_air::identity::Identity;
 
 use crate::{BuildError, StateShape};
 
@@ -149,7 +149,7 @@ fn align_up(at: u64, align: u8) -> u64 {
 /// The state of a coroutine whose upvars' tuple is `env` (size, log2 align), whose saved
 /// locals' ground types have the layouts `saved` (size, log2 align; the recipe's order), of
 /// which those `needs_flag` marks need drop (one `u8` drop flag each, after the saved fields:
-/// main's ruling (ii), blaze-flow-lower state_recipe.rs), and whose body has `points`
+/// main's ruling (ii), blaze-borrow lower/state_recipe.rs), and whose body has `points`
 /// suspensions; the offsets in `alloc`. Refused by name: `needs_flag` not one row per saved
 /// local, an alignment past 2^31, a state past `u32::MAX` bytes, more points than an `i32` tag
 /// numbers.

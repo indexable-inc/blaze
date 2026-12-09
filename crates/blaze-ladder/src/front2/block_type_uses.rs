@@ -15,7 +15,7 @@
 //! is converted by the type builder (super::types), which read the body's module, or the
 //! module of a block that declares a struct, enum, union, alias, trait, `mod` or `extern
 //! crate` (body.rs `BodyTypes::env_at`): a block that holds only `use` items (and `fn`s,
-//! `const`s, `static`s) is no module of the names library (blaze-file-items
+//! `const`s, `static`s) is no module of the names library (blaze-zir
 //! `NestedKind::makes_module`), so its import was never asked and the type named nothing
 //! there: the body was refused E0412. Here the builder asks the block chain for a written
 //! path's first segment first ([`through_use`], called by `Builder::resolve_at`): when
@@ -32,7 +32,7 @@
 //! binding ([`NAMED_TYPE_TARGET`]).
 
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::View;
+use blaze_zir::body::ZirBodyView;
 use blaze_own::{Alloc, cap::Vec};
 
 use crate::guarded::guard;
@@ -119,7 +119,7 @@ pub fn through_use<'n, S: NamesSource<'n>>(
     marks: Option<TextMarks<'_>>,
     body: &BodyScope<'_>,
     scope: u32,
-    v: &View<'_>,
+    v: &ZirBodyView<'_>,
     p: PathIdx,
     abs: bool,
     texts: &[&str],

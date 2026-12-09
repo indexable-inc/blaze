@@ -15,7 +15,7 @@ use blaze_ids::ContentId;
 use bstd::cx::Cx;
 
 use crate::CliError;
-use crate::store::Store;
+use crate::store::{CommandStore, Store};
 use crate::work::{Extras, Record};
 
 /// The domain of the engine's per-kind tools: every kind's tool (home.rs `tools`) hashed under
@@ -147,7 +147,7 @@ impl<'r> Listing<'r> {
 
 /// Puts every record in key order, borrowing a prepared header or building one in `alloc`.
 /// Counts each put in `ledger` under `stage` and returns the number of records.
-pub(crate) fn put_all(cx: &Cx, store: &mut dyn Store<'_>, puts: &mut [Put<'_>], stage: Stage, ledger: &mut Ledger, alloc: blaze_own::Alloc<'_>) -> Result<u32, CliError> {
+pub(crate) fn put_all(cx: &Cx, store: &mut CommandStore<'_, '_, impl blaze_core::Driver>, puts: &mut [Put<'_>], stage: Stage, ledger: &mut Ledger, alloc: blaze_own::Alloc<'_>) -> Result<u32, CliError> {
     let cx = cx.span("engine: a phase's records put");
     puts.sort_unstable_by_key(|put| put.key);
     let mut workspace = if stage == Stage::Units {
@@ -224,7 +224,11 @@ pub(crate) fn put_all(cx: &Cx, store: &mut dyn Store<'_>, puts: &mut [Put<'_>], 
             }
         }
         ledger.put(stage, put.key, &parts, put.payload.len());
-        store.put_parts(&cx, put.key, &parts)?;
+        if matches!(stage, Stage::Units | Stage::Outlines | Stage::Names | Stage::Heads) {
+            store.put_head_parts(&cx, put.key, &parts)?;
+        } else {
+            store.put_parts(&cx, put.key, &parts)?;
+        }
         // Their keys filed beside their owner after both children and owner are in the store:
         // a root naming the owner keeps them (store.rs `CommandStore::pin_through`).
         if !beside.is_empty() {

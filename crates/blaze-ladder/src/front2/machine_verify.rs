@@ -1,4 +1,4 @@
-//! Front-end driver bridging parsed & lowered `machine Name { ... }` items (`blaze-lower`)
+//! Front-end driver bridging parsed & lowered `machine Name { ... }` items (`blaze-zir`)
 //! to `blaze-typeck::rules::machine_check` -> `blaze-machine::{MachineGraph, myhill_nerode, buchi}`.
 //!
 //! Pure sans-IO, zero `core::fmt`, zero `as` casts, zero `unsafe`, bounded by
@@ -6,8 +6,8 @@
 
 #![blaze::sans_io]
 
-use blaze_lower::form::BadRow;
-use blaze_lower::{Cfg, CfgAnswer, Edition, TextAt, View, lower_signature};
+use blaze_zir::body::form::BadRow;
+use blaze_zir::body::{Cfg, CfgAnswer, Edition, TextAt, ZirBodyView, lower_signature};
 use blaze_own::Alloc;
 use blaze_typeck::Name;
 use blaze_typeck::machine_check::{
@@ -98,10 +98,10 @@ struct LoweredStateMeta {
     tr_len: usize,
 }
 
-/// Verifies an already-lowered `machine Name { ... }` signature [`View`] via `blaze-typeck` ->
+/// Verifies an already-lowered `machine Name { ... }` signature [`ZirBodyView`] via `blaze-typeck` ->
 /// `blaze-machine` (`MachineGraph` + `myhill_nerode` + `buchi`), returning a Rule-74
 /// [`VerifiedMachine`] proof witness on success.
-pub fn verify_lowered_machine(view: &View<'_>) -> Result<VerifiedMachine, MachineFrontError> {
+pub fn verify_lowered_machine(view: &ZirBodyView<'_>) -> Result<VerifiedMachine, MachineFrontError> {
     let Some(item) = view.machine_item()? else {
         return Err(MachineFrontError::NotAMachine);
     };
@@ -264,7 +264,7 @@ impl Cfg for NoCfg {
 }
 
 /// Parses, lowers, and verifies a `machine Name { ... }` source item end-to-end through
-/// `parser` -> `blaze-lower` -> `front2` -> `blaze-typeck` -> `blaze-machine`.
+/// `parser` -> `blaze-zir` -> `front2` -> `blaze-typeck` -> `blaze-machine`.
 pub fn verify_machine_source(
     text: &str,
     alloc: Alloc<'_>,

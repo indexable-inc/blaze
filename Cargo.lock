@@ -37,9 +37,9 @@ dependencies = [
 name = "blaze-air"
 version = "0.0.0"
 dependencies = [
- "blaze-code",
  "blaze-emit",
  "blaze-format",
+ "blaze-ids",
  "blaze-launch-rt",
  "blaze-lir",
  "blaze-own",
@@ -165,81 +165,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-body"
-version = "0.0.0"
-dependencies = [
- "blaze-format-core",
- "blaze-hash",
- "blaze-hex",
- "blaze-own",
- "blaze-typeck",
-]
-
-[[package]]
-name = "blaze-body-build"
-version = "0.0.0"
-dependencies = [
- "blaze-body",
- "blaze-build",
- "blaze-ids",
- "blaze-lir",
- "blaze-own",
- "blaze-typeck",
-]
-
-[[package]]
-name = "blaze-body-drops"
-version = "0.0.0"
-dependencies = [
- "blaze-body",
- "blaze-own",
-]
-
-[[package]]
-name = "blaze-body-eval"
-version = "0.0.0"
-dependencies = [
- "blaze-body",
- "blaze-build",
- "blaze-consteval",
- "blaze-ids",
- "blaze-own",
- "blaze-typeck",
-]
-
-[[package]]
-name = "blaze-body-flow"
-version = "0.0.0"
-dependencies = [
- "blaze-algebra",
- "blaze-body",
- "blaze-body-build",
- "blaze-body-lower",
- "blaze-build",
- "blaze-emit",
- "blaze-flow",
- "blaze-flow-lower",
- "blaze-lir",
- "blaze-math",
- "blaze-own",
- "blaze-sim",
- "blaze-typeck",
-]
-
-[[package]]
-name = "blaze-body-lower"
-version = "0.0.0"
-dependencies = [
- "blaze-body",
- "blaze-flow-lower",
- "blaze-own",
- "blaze-typeck",
-]
-
-[[package]]
 name = "blaze-borrow"
 version = "0.0.0"
 dependencies = [
+ "blaze-air",
  "blaze-flow",
  "blaze-own",
  "blaze-query",
@@ -250,10 +179,11 @@ dependencies = [
 name = "blaze-build"
 version = "0.0.0"
 dependencies = [
- "blaze-body",
+ "blaze-air",
+ "blaze-borrow",
  "blaze-code",
  "blaze-emit",
- "blaze-flow-lower",
+ "blaze-flow",
  "blaze-format-core",
  "blaze-ids",
  "blaze-launch-rt",
@@ -506,24 +436,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-cir"
-version = "0.0.0"
-dependencies = [
- "blaze-hw-probe",
- "blaze-ids",
- "blaze-lir",
- "blaze-own",
-]
-
-[[package]]
 name = "blaze-cli"
 version = "0.0.0"
 dependencies = [
+ "blaze-air",
  "blaze-answer",
  "blaze-api",
  "blaze-apple-sdk",
  "blaze-blake3",
- "blaze-body",
  "blaze-build-script",
  "blaze-cap",
  "blaze-cas",
@@ -545,7 +465,7 @@ dependencies = [
  "blaze-expand",
  "blaze-export",
  "blaze-fetch",
- "blaze-file-items",
+ "blaze-format",
  "blaze-git",
  "blaze-git-fetch",
  "blaze-h1",
@@ -557,6 +477,7 @@ dependencies = [
  "blaze-keyed",
  "blaze-ladder",
  "blaze-launch",
+ "blaze-launch-rt",
  "blaze-lex",
  "blaze-lint",
  "blaze-lir",
@@ -574,6 +495,7 @@ dependencies = [
  "blaze-run",
  "blaze-scope",
  "blaze-screen",
+ "blaze-sfi-verify",
  "blaze-sha1",
  "blaze-sha256",
  "blaze-sim",
@@ -589,6 +511,7 @@ dependencies = [
  "blaze-unit-graph",
  "blaze-world",
  "blaze-ws-query",
+ "blaze-zir",
  "edition",
  "parser",
 ]
@@ -617,7 +540,6 @@ version = "0.0.0"
 dependencies = [
  "blaze-blake3",
  "blaze-codemod",
- "blaze-file-items",
  "blaze-git",
  "blaze-git-fetch",
  "blaze-id",
@@ -628,6 +550,7 @@ dependencies = [
  "blaze-std",
  "blaze-surface",
  "blaze-world",
+ "blaze-zir",
 ]
 
 [[package]]
@@ -701,17 +624,16 @@ dependencies = [
  "blaze-build",
  "blaze-consteval",
  "blaze-expand",
- "blaze-file-items",
  "blaze-hash",
  "blaze-id",
  "blaze-ids",
- "blaze-lower",
  "blaze-mem",
  "blaze-own",
  "blaze-sim",
  "blaze-std",
  "blaze-surface",
  "blaze-typeck",
+ "blaze-zir",
 ]
 
 [[package]]
@@ -800,8 +722,9 @@ dependencies = [
 name = "blaze-effects"
 version = "0.0.0"
 dependencies = [
- "blaze-body",
+ "blaze-air",
  "blaze-cap",
+ "blaze-ids",
  "blaze-int",
  "blaze-own",
  "blaze-ty",
@@ -886,6 +809,7 @@ dependencies = [
  "blaze-paths",
  "blaze-pins",
  "blaze-sha256",
+ "blaze-sim",
  "blaze-text",
  "blaze-tier",
 ]
@@ -921,6 +845,7 @@ dependencies = [
  "blaze-manifest",
  "blaze-mem",
  "blaze-own",
+ "blaze-pqc",
  "blaze-semver",
  "blaze-sha1",
  "blaze-sha256",
@@ -932,27 +857,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-file-items"
-version = "0.0.0"
-dependencies = [
- "blaze-blake3",
- "blaze-expand",
- "blaze-format",
- "blaze-hash",
- "blaze-hex",
- "blaze-ids",
- "blaze-leb128",
- "blaze-lex",
- "blaze-mem",
- "blaze-memchr",
- "blaze-own",
- "blaze-sim",
- "blaze-surface",
- "blaze-tokens",
- "parser",
-]
-
-[[package]]
 name = "blaze-fixed"
 version = "0.0.0"
 
@@ -960,19 +864,9 @@ version = "0.0.0"
 name = "blaze-flow"
 version = "0.0.0"
 dependencies = [
+ "blaze-air",
  "blaze-own",
  "blaze-sim",
-]
-
-[[package]]
-name = "blaze-flow-lower"
-version = "0.0.0"
-dependencies = [
- "blaze-borrow",
- "blaze-flow",
- "blaze-own",
- "blaze-query",
- "blaze-typeck",
 ]
 
 [[package]]
@@ -1048,9 +942,13 @@ dependencies = [
 name = "blaze-gpu-emit"
 version = "0.0.0"
 dependencies = [
+ "blaze-air",
  "blaze-blake3",
- "blaze-hlir",
+ "blaze-hw-probe",
+ "blaze-ids",
+ "blaze-lir",
  "blaze-own",
+ "blaze-sim",
 ]
 
 [[package]]
@@ -1098,15 +996,6 @@ version = "0.0.0"
 dependencies = [
  "blaze-own",
  "blaze-sim",
-]
-
-[[package]]
-name = "blaze-hlir"
-version = "0.0.0"
-dependencies = [
- "blaze-blake3",
- "blaze-lir",
- "blaze-own",
 ]
 
 [[package]]
@@ -1210,6 +1099,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-base64",
  "blaze-data",
+ "blaze-memchr",
  "blaze-own",
  "blaze-sim",
  "blaze-text",
@@ -1240,14 +1130,10 @@ dependencies = [
 name = "blaze-ladder"
 version = "0.0.0"
 dependencies = [
+ "blaze-air",
  "blaze-alloc-count",
  "blaze-ask",
- "blaze-body",
- "blaze-body-build",
- "blaze-body-drops",
- "blaze-body-eval",
- "blaze-body-flow",
- "blaze-body-lower",
+ "blaze-borrow",
  "blaze-build",
  "blaze-build-script",
  "blaze-cas",
@@ -1261,9 +1147,8 @@ dependencies = [
  "blaze-expand",
  "blaze-export",
  "blaze-fetch",
- "blaze-file-items",
  "blaze-flow",
- "blaze-flow-lower",
+ "blaze-format",
  "blaze-hash",
  "blaze-hex",
  "blaze-id",
@@ -1273,7 +1158,6 @@ dependencies = [
  "blaze-launch",
  "blaze-launch-rt",
  "blaze-lir",
- "blaze-lower",
  "blaze-manifest",
  "blaze-mem",
  "blaze-native",
@@ -1291,6 +1175,7 @@ dependencies = [
  "blaze-ty",
  "blaze-typeck",
  "blaze-unit-graph",
+ "blaze-zir",
  "edition",
  "parser",
 ]
@@ -1327,6 +1212,7 @@ dependencies = [
  "blaze-paths",
  "blaze-queue",
  "blaze-run",
+ "blaze-sfi-verify",
  "blaze-sha1",
  "blaze-sim",
  "blaze-sys",
@@ -1379,7 +1265,6 @@ name = "blaze-lint"
 version = "0.0.0"
 dependencies = [
  "blaze-blake3",
- "blaze-file-items",
  "blaze-hash",
  "blaze-lex",
  "blaze-lint-defs",
@@ -1389,6 +1274,7 @@ dependencies = [
  "blaze-std",
  "blaze-surface",
  "blaze-text",
+ "blaze-zir",
 ]
 
 [[package]]
@@ -1414,27 +1300,6 @@ dependencies = [
  "blaze-ids",
  "blaze-own",
  "blaze-sim",
-]
-
-[[package]]
-name = "blaze-lower"
-version = "0.0.0"
-dependencies = [
- "blaze-build-script",
- "blaze-expand",
- "blaze-file-items",
- "blaze-format-core",
- "blaze-hash",
- "blaze-id",
- "blaze-ids",
- "blaze-own",
- "blaze-scope",
- "blaze-sim",
- "blaze-surface",
- "blaze-typeck",
- "blaze-unit-graph",
- "edition",
- "parser",
 ]
 
 [[package]]
@@ -1601,14 +1466,12 @@ dependencies = [
  "blaze-expand",
  "blaze-fact-shim",
  "blaze-fetch",
- "blaze-file-items",
  "blaze-format",
  "blaze-hex",
  "blaze-http",
  "blaze-id",
  "blaze-ids",
  "blaze-lex",
- "blaze-lower",
  "blaze-manifest",
  "blaze-mem",
  "blaze-own",
@@ -1627,6 +1490,7 @@ dependencies = [
  "blaze-typeck",
  "blaze-unit-graph",
  "blaze-world",
+ "blaze-zir",
  "edition",
 ]
 
@@ -1784,7 +1648,6 @@ dependencies = [
  "blaze-core",
  "blaze-expand",
  "blaze-fetch",
- "blaze-file-items",
  "blaze-format",
  "blaze-hash",
  "blaze-hex",
@@ -1801,6 +1664,7 @@ dependencies = [
  "blaze-toolchain",
  "blaze-unicode",
  "blaze-unit-graph",
+ "blaze-zir",
  "blaze-zstd",
  "edition",
  "target-features",
@@ -2148,8 +2012,8 @@ dependencies = [
 name = "blaze-tts"
 version = "0.0.0"
 dependencies = [
+ "blaze-air",
  "blaze-gpu-emit",
- "blaze-hlir",
  "blaze-own",
  "blaze-std",
 ]
@@ -2168,7 +2032,9 @@ dependencies = [
 name = "blaze-typeck"
 version = "0.0.0"
 dependencies = [
+ "blaze-air",
  "blaze-code-db",
+ "blaze-expand",
  "blaze-formal",
  "blaze-format-core",
  "blaze-hash",
@@ -2180,8 +2046,10 @@ dependencies = [
  "blaze-phf",
  "blaze-sim",
  "blaze-solve",
+ "blaze-surface",
  "blaze-ty",
  "blaze-typeck",
+ "blaze-zir",
  "edition",
 ]
 
@@ -2244,7 +2112,6 @@ dependencies = [
  "blaze-core",
  "blaze-expand",
  "blaze-fetch",
- "blaze-file-items",
  "blaze-hex",
  "blaze-id",
  "blaze-ids",
@@ -2259,6 +2126,7 @@ dependencies = [
  "blaze-toolchain",
  "blaze-unit-graph",
  "blaze-world",
+ "blaze-zir",
  "edition",
 ]
 
@@ -2266,6 +2134,7 @@ dependencies = [
 name = "blaze-ws-query"
 version = "0.0.0"
 dependencies = [
+ "blaze-code-db",
  "blaze-lex",
  "blaze-own",
 ]
@@ -2275,9 +2144,17 @@ name = "blaze-zir"
 version = "0.0.0"
 dependencies = [
  "blaze-blake3",
- "blaze-file-items",
+ "blaze-expand",
  "blaze-format",
+ "blaze-hash",
+ "blaze-ids",
+ "blaze-leb128",
+ "blaze-lex",
+ "blaze-memchr",
  "blaze-own",
+ "blaze-sim",
+ "blaze-surface",
+ "blaze-tokens",
  "parser",
 ]
 
@@ -2708,7 +2585,10 @@ dependencies = [
  "blaze-pins",
  "blaze-script",
  "blaze-sha256",
+ "blaze-sim",
+ "blaze-surface",
  "blaze-text",
+ "blaze-zir",
  "edition",
 ]
 

@@ -1,6 +1,6 @@
 //! The value of an `.await` is the future's `Output`, related by what the callee's head says
 //! of it; where nothing read says it and the value carries a lifetime, it is made equal to the
-//! future's positions, a STRICTER relation (blaze-flow-lower coroutine.rs `await_unrelated`,
+//! future's positions, a STRICTER relation (blaze-borrow coroutine.rs `await_unrelated`,
 //! noted `Form::AwaitValueUnrelated` in `Lowered::coarse`): STRICT RELATIONS REFUSE ONLY ON A
 //! FINDING, so a body clean under it stands checked, and one with a finding is refused by that
 //! name, the finding dropped (blaze-ladder borrows.rs `check_borrows`).

@@ -7,7 +7,7 @@
 //! tracing 0.1.44's `event!` writes, inside the fn body that calls `debug!`, `static
 //! __CALLSITE: $crate::callsite::DefaultCallsite = $crate::callsite2! { name: .., kind:
 //! $crate::metadata::Kind::EVENT, target: module_path!(), level: $crate::Level::DEBUG, fields:
-//! .. };`. The static is a body-local item lowered from its text (blaze-lower
+//! .. };`. The static is a body-local item lowered from its text (blaze-zir body
 //! `lower_body_expanding_marked`), and its call's input was lexed again by `lex`, so each
 //! `$crate` was `$` and `crate`, and `kind: $kind:expr` met a `$`: tempo t1500, 14 tests NOT RUN
 //! under tempo-payload-types `ValidationLatencyEstimator::observe` (src/budget.rs:192): "Macro {
@@ -133,7 +133,7 @@ const FIELDSET: &str = "
 ";
 
 /// The input of the static's `callsite2!` call as the body-local copy writes it (words with a
-/// space between, `$crate` spelled whole: blaze-lower `ExpansionWords::of`), for the reduced
+/// space between, `$crate` spelled whole), for the reduced
 /// call `debug!(x = ?self.f(), n = self.v.len(), "m")`.
 const COPIED: &str = "{ name : concat ! ( \"event src/budget.rs:206\" ) , kind : $crate :: metadata :: Kind :: EVENT , \
     target : module_path ! ( ) , level : $crate :: Level :: DEBUG , fields : x = ? self . f ( ) , n = self . v . len ( ) , \"m\" }";
@@ -191,7 +191,7 @@ fn tracing_mark() -> TextMark {
     TextMark { site: tracing_site(), transparency: Transparency::SemiOpaque, edition: Edition::E2021, local_inner: false, hygiene: 0 }
 }
 
-/// The tokens inside the tree `text` (delimiters included), lexed as blaze-lower's `ByName::input`
+/// The tokens inside the tree `text` (delimiters included), lexed as blaze-zir's `ByName::input`
 /// cuts a call's input: by `lex`, or by `lex_marked` with a mark at each offset of `marked`.
 fn input(text: &str, marked: Option<&[u32]>) -> TokenStream<'static> {
     let whole = match marked {

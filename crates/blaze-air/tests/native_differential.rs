@@ -5,7 +5,8 @@ use core::fmt;
 use blaze_air::native::{NativeError, NativeFunction};
 use blaze_air::{compile, AirFunc, StageB};
 use blaze_sim::{Broken, Config, Planted, Tape};
-use blaze_zir::{DropWith, Heap, LinearGuard, ZirFile};
+use blaze_own::{DropWith, Heap, LinearGuard};
+use blaze_zir::ZirFile;
 
 type Check = Result<(), Broken<Divergence>>;
 
@@ -31,7 +32,7 @@ blaze_sim::plants! {
     }
 }
 
-fn program(source: &str) -> AirFunc<StageB> {
+fn program(source: &str) -> LinearGuard<AirFunc<StageB>, impl FnOnce(AirFunc<StageB>)> {
     let source = format!("#![no_std]\n{source}");
     let alloc = Heap::process().alloc();
     let file = LinearGuard::new(
@@ -40,11 +41,11 @@ fn program(source: &str) -> AirFunc<StageB> {
     );
     let item = (0..file.item_count()).find(|&i| file.item_name_text(i) == "fixture")
         .expect("fixture item");
-    let stage_a = compile(&file, item).expect("lower real source to AIR");
+    let stage_a = with alloc = alloc { compile(&file, item) }.expect("lower real source to AIR");
     let identity = stage_a.buffer_identity();
-    let stage_b = stage_a.lower().expect("check Stage A ownership and lower in place");
+    let stage_b = with alloc = alloc { stage_a.lower() }.expect("check Stage A ownership and lower in place");
     assert_eq!(identity, stage_b.buffer_identity());
-    stage_b
+    LinearGuard::new(stage_b, move |air: AirFunc<StageB>| air.drop_with(alloc))
 }
 
 fn compare(
@@ -53,13 +54,16 @@ fn compare(
     expected: i64,
     plant: impl Planted<NativePlant>,
 ) -> Check {
-    let proof = air.verify().map_err(|why| Broken::Harness(format!("verify Stage B: {why}")))?;
-    let native = NativeFunction::new(&proof, Heap::process().alloc())
+    let alloc = Heap::process().alloc();
+    let proof = with alloc = alloc { air.verify() }
+        .map_err(|why| why.describe(alloc, |why| Broken::Harness(format!("verify Stage B: {why}"))))?;
+    let native = NativeFunction::new(&proof, alloc)
         .map_err(|why| Broken::Harness(format!("emit and map AArch64: {why}")))?;
     assert_eq!(native.stats().lir_op_allocs, 0);
     assert!(native.stats().lir_ops_streamed > 0);
-    let interpreted = proof.evaluate(args)
-        .map_err(|why| Broken::Harness(format!("interpret Stage B: {why}")))?;
+    let interpreted = with alloc = alloc { proof.evaluate(args) }
+        .map_err(|why| why.describe(alloc, |why| Broken::Harness(format!("interpret Stage B: {why}"))))?;
+    let interpreted = LinearGuard::new(interpreted, |outcome: blaze_air::Outcome| outcome.drop_with(alloc));
     assert!(interpreted.drops.is_empty());
     let mut native = native.call(args)
         .map_err(|why| Broken::Harness(format!("execute AArch64: {why}")))?;
@@ -201,6 +205,7 @@ fn shared_and_mutable_local_borrows() {
 
 #[test]
 fn scalar_abi_and_checked_errors() {
+    let alloc = Heap::process().alloc();
     let sum = program("
         fn fixture(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
             a + b + c + d + e + f + g + h
@@ -216,14 +221,24 @@ fn scalar_abi_and_checked_errors() {
         ("x >> y", [[1, -1], [1, 64]]),
         ("x + y", [[i64::MAX, 1], [i64::MIN, -1]]),
     ] {
-        let air = program(&format!("fn fixture(x: i64, y: i64) -> i64 {{ {expression} }}"));
-        let proof = air.verify().expect("verified checked arithmetic");
-        let native = NativeFunction::new(&proof, Heap::process().alloc()).expect("native checked arithmetic");
+        let source = format!("fn fixture(x: i64, y: i64) -> i64 {{ {expression} }}");
+        let air = program(&source);
+        let proof = with alloc = alloc { air.verify() }.expect("verified checked arithmetic");
+        let native = NativeFunction::new(&proof, alloc).expect("native checked arithmetic");
         assert_eq!(native.stats().lir_op_allocs, 0);
         for args in inputs {
-            let Err(blaze_air::Error::Arithmetic { inst }) = proof.evaluate(&args) else {
-                panic!("{expression} {args:?}: expected an AIR arithmetic error");
+            let result = with alloc = alloc { proof.evaluate(&args) };
+            let error = match result {
+                Err(error) => error,
+                Ok(outcome) => {
+                    outcome.drop_with(alloc);
+                    panic!("{expression} {args:?}: expected an AIR arithmetic error");
+                }
             };
+            let inst = error.describe(alloc, |error| match error {
+                blaze_air::Error::Arithmetic { inst } => *inst,
+                _ => panic!("{expression} {args:?}: expected an AIR arithmetic error, got {error}"),
+            });
             assert!(matches!(native.call(&args), Err(NativeError::Arithmetic { inst: site }) if site as usize == inst),
                 "{expression} {args:?}: expected a native arithmetic error at {inst}");
         }

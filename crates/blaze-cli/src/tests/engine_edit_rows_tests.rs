@@ -431,10 +431,10 @@ fn r2_a_comment_in_a_body_enters_its_outline_alone() {
     let now = request(&io, false);
     let row = settle(&io, "R2 a comment inside a fn body", &now, Oracle::Equal);
     // FLOOR (1, 0, 0, 0): a comment is not a token (X4, token-keys.md). Since lane K1 the outline's
-    // digests are of tokens (blaze-file-items, "Identity"): `base`'s body key and its head task's
+    // digests are of tokens (blaze-zir, "Identity"): `base`'s body key and its head task's
     // key (which holds the body's source, engine_heads.rs `plan_items`) stand. It was (1, 0, 1, 1)
     // when the keys were bytes: 1 head and 1 body entered, both identical. The control (bytes
-    // put back move `base`'s key) is blaze-file-items tests/outline/token_keys.rs.
+    // put back move `base`'s key) is covered by ZIR's digest tests.
     assert_eq!((row.outlines, row.names, row.heads, row.bodies), (1, 0, 0, 0), "R2: 1 outline, 0 names, 0 heads, 0 bodies: {FLOOR}");
 }
 
@@ -561,7 +561,7 @@ fn r5_a_refused_async_method_uses_its_signature_range() {
     const AFTER: &str = "pub trait T { async fn f() { () } }";
     let io = head_body_world(BEFORE);
     let _ = cold(&io, "R5 refused async method");
-    let outline = blaze_file_items::outline(BEFORE, blaze_surface::Edition::E2024, blaze_own::testing::heap().alloc());
+    let outline = blaze_zir::file_items::outline(BEFORE, blaze_surface::Edition::E2024, blaze_own::testing::heap().alloc());
     let name = crate::signature::signature_name(crate::signature::file_subject("src/lib.rs"), &outline, &outline.items()[0], BEFORE);
     let (_, before) = super::engine_heads_once_tests::frozen_runs(&io, name);
     let reason = b"an `async fn` in a program with no `Sized`";
@@ -828,7 +828,7 @@ fn identical_bytes_moved_between_module_forms_equal_fresh() {
         write(&io, path, SOURCE);
         io
     };
-    let outline = blaze_file_items::outline(SOURCE, blaze_surface::Edition::E2024, blaze_own::testing::heap().alloc());
+    let outline = blaze_zir::file_items::outline(SOURCE, blaze_surface::Edition::E2024, blaze_own::testing::heap().alloc());
     let signature = |path| crate::signature::signature_name(crate::signature::file_subject(path), &outline, &outline.items()[0], SOURCE);
     assert_ne!(signature(FLAT), signature(DIR));
 
@@ -1005,9 +1005,9 @@ fn directory_module_head_edit_rechecks_dependents() {
     };
 
     let alloc = blaze_own::testing::heap().alloc();
-    let outline = blaze_file_items::outline(B_ROOT, blaze_surface::Edition::E2024, alloc);
+    let outline = blaze_zir::file_items::outline(B_ROOT, blaze_surface::Edition::E2024, alloc);
     let caller = crate::work::body_name(blaze_drive::Name::file(b"b/src/lib.rs"), &outline, &outline.items()[0], B_ROOT);
-    let outline = blaze_file_items::outline(VALUE_U8, blaze_surface::Edition::E2024, alloc);
+    let outline = blaze_zir::file_items::outline(VALUE_U8, blaze_surface::Edition::E2024, alloc);
     let value = crate::signature::signature_name(crate::signature::file_subject(STORAGE), &outline, &outline.items()[0], VALUE_U8);
 
     let io = make(VALUE_U8);

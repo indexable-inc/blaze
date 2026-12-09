@@ -8,7 +8,7 @@
 //! reachability: a call is rejected when a local origin (a borrow of a local) reaches a
 //! universal or `'static`, or a universal reaches another universal or `'static`.
 
-use blaze_flow::Origin;
+use blaze_air::borrow::Origin;
 use blaze_own::{Alloc, CollectIn as _};
 use blaze_typeck::region_facts::{Outlives, ParamsView};
 use blaze_typeck::regions::{self, Arity, Count, LifetimeParams, Region};

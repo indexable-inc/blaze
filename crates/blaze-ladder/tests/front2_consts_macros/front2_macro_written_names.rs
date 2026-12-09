@@ -12,7 +12,7 @@ use blaze_ladder::front2::heads::{Store, Want};
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records};
 use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::resolve::Ns;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_mem::Frame;
 use blaze_own::{AVec, Alloc};
 use blaze_scope::expansion_records::{self, Directory, ExpansionRecord, Split};

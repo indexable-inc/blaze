@@ -1,0 +1,942 @@
+//! Lowering from checked Rust into portable, item-relative AIR.
+
+use core::alloc::Allocator;
+
+use blaze_air::tys::{
+    AggregateKind, AirBody, AirBodyBuilder, AirTy, Block, BlockDecl, BlockKind, BorrowKind, Callee, CalleeId,
+    ConstDecl, ConstId, ConstKind, DropContext, LoanDecl, Local, LocalDecl, LocalKind, Operand,
+    Place, PlaceId, PortableTy, PortableTys, Range, Span, Statement, StmtKind, Unwind, Value,
+};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec};
+use blaze_typeck::{
+    BodyView, Checked, Expr, ExprId, FnSig, ItemKey, List, Mutbl, PNode, PTy, Pat, PatId,
+};
+
+use crate::guarded::{Guarded, guard};
+use crate::{Adts, BuildError, FnTrait, Instance, Subst, ground, ground_own};
+
+mod asm;
+mod closure;
+mod control;
+mod expr;
+mod outline;
+mod types;
+
+pub use crate::air_stage_b::build_air_stage_b;
+
+/// AIR with the world-specific type and item identities the native builder uses.
+pub struct LoweredAir<A: Allocator> {
+    pub body: AirBody,
+    /// Source owner for item-relative positions, including bodies with synthetic ABIs.
+    pub owner: ItemKey,
+    /// The source function's instance when AIR retains its written entry ABI.
+    pub entry: Option<Instance>,
+    /// Hidden witness pointers at the tail of the AIR entry parameters.
+    pub witness_params: u32,
+    /// One ground type in `Subst::ground` per portable AIR type.
+    pub ground_types: Vec<PTy, A>,
+    /// One identity per AIR reference directory row.
+    pub refs: Vec<ItemKey, A>,
+    /// One grounded instance per statically resolved AIR callee.
+    pub callees: Vec<Option<Instance>, A>,
+}
+
+impl<A: Allocator> DropWith<Alloc<'_>> for LoweredAir<A> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        // Keep `A` concrete under bootstrap compilers that do not propagate transitive Drop through `LoweredAir<A>`.
+        let _ = core::any::type_name::<A>();
+        self.body.drop_with(alloc);
+        core::mem::drop(self.ground_types);
+        core::mem::drop(self.refs);
+        core::mem::drop(self.callees);
+    }
+}
+
+/// Lower a checked function instance into Stage A AIR in `alloc`.
+pub fn lower_checked_to_air<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &FnSig<'_>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<LoweredAir<A>, BuildError> {
+    lower_function_to_air(body, checked, sig, subst, adts, alloc, true)
+}
+
+pub(crate) fn lower_function_to_air<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &FnSig<'_>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+    source_entry: bool,
+) -> Result<LoweredAir<A>, BuildError> {
+    if !checked.diags.is_empty() {
+        return Err(BuildError::Diagnostics {
+            count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
+        });
+    }
+    let generics = sig.parent_count.checked_add(sig.own_count).ok_or(malformed("generic count"))?;
+    let variadic = adts.c_variadic(body.owner);
+    if subst.args.len() != generics as usize
+        || sig.inputs.len() + usize::from(variadic.is_some()) != body.params.len()
+        || variadic.is_some_and(|fixed| fixed as usize != sig.inputs.len())
+    {
+        return Err(malformed("checked AIR function parameter count"));
+    }
+    let erased = Erased::new(&alloc);
+    let arena = erased.handle();
+    let backing = alloc;
+    with alloc = arena
+    {
+        let mut cx = Lower::new(body, checked, subst, adts, backing, arena);
+        cx.function(sig)?;
+        cx.finish(source_entry)
+    }
+}
+
+/// Lower a closure's principal implementation using its checked environment and call trait.
+pub fn lower_closure_to_air<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    closure: ExprId,
+    which: FnTrait,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<LoweredAir<A>, BuildError> {
+    if !checked.diags.is_empty() {
+        return Err(BuildError::Diagnostics {
+            count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
+        });
+    }
+    let erased = Erased::new(&alloc);
+    let arena = erased.handle();
+    let backing = alloc;
+    with alloc = arena
+    {
+        let mut cx = Lower::new(body, checked, subst, adts, backing, arena);
+        cx.closure(closure, which)?;
+        cx.finish(false)
+    }
+}
+
+pub(crate) struct ReadyCoroutine<A: Allocator> {
+    pub air: LoweredAir<A>,
+    pub state_pointer: AirTy,
+    pub unresumed: Block,
+    pub poll: PTy,
+}
+
+pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    root: ExprId,
+    output: PTy,
+    items: crate::AsyncItems,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    backing: A,
+) -> Result<ReadyCoroutine<A>, BuildError> {
+    let erased = Erased::new(backing);
+    let arena = erased.handle();
+    with alloc = arena
+    {
+        let mut cx = Lower::new(body, checked, subst, adts, backing, arena);
+        cx.is_closure = true;
+        let entry = cx.block(BlockKind::Normal)?;
+        cx.begin(entry)?;
+        let unit = cx.new_type(PNode::Tuple(List::EMPTY))?;
+        cx.local(unit, LocalKind::Return, true)?;
+        let unit_ground = cx.ground_types[unit.index()];
+        let pointer = cx.new_type(PNode::Ptr(Mutbl::Mut, unit_ground))?;
+        let output = cx.check_type(output)?;
+        let output_ground = cx.ground_types[output.index()];
+        let args = cx
+            .subst
+            .ground
+            .intern_list(&[output_ground])
+            .map_err(|_| malformed("a coroutine's Poll argument list"))?;
+        let poll = cx.new_type(PNode::Adt(items.poll, args))?;
+        let poll_ground = cx.ground_types[poll.index()];
+        let result = cx.new_type(PNode::Ptr(Mutbl::Mut, poll_ground))?;
+        let result = cx.local(result, LocalKind::Param(0), false)?;
+        cx.local(pointer, LocalKind::Param(1), false)?;
+        cx.local(pointer, LocalKind::Param(2), false)?;
+        let dest = cx.project(result, blaze_air::tys::Proj::Deref, poll)?;
+        let ret = cx.local(output, LocalKind::Temp(root.0), true)?;
+        cx.ret = Some(ret);
+        cx.ready = Some((dest, poll, items.ready));
+        cx.lower_into(root, ret)?;
+        if cx.current.is_some() {
+            cx.return_now(cx.span(root))?;
+        }
+        let unresumed = cx.block(BlockKind::Normal)?;
+        cx.begin(unresumed)?;
+        cx.emit(StmtKind::Cancelled, cx.span(root))?;
+        Ok(ReadyCoroutine {
+            air: cx.finish(false)?,
+            state_pointer: pointer,
+            unresumed,
+            poll: poll_ground,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingBlock {
+    kind: BlockKind,
+    first: Option<u32>,
+    last: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct PendingStmt {
+    row: Statement,
+    next: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct Live {
+    place: PlaceId,
+    drop: DropAction,
+    storage: bool,
+    cleanup: Option<Block>,
+    super_block: Option<ExprId>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DropAction {
+    None,
+    Ordinary,
+    Context { binding: Local, needs_drop: bool },
+}
+
+impl DropAction {
+    fn statement(self, place: PlaceId, next: Block, unwind: Unwind) -> Option<StmtKind> {
+        Some(match self {
+            Self::None => return None,
+            Self::Ordinary => StmtKind::DropPlace { place, next, unwind },
+            Self::Context { binding, needs_drop } => StmtKind::DropWith {
+                place,
+                ctx: binding,
+                is_bump_alloc: false,
+                needs_drop,
+                next,
+                unwind,
+            },
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Target {
+    expr: ExprId,
+    dest: PlaceId,
+    head: Option<Block>,
+    exit: Block,
+    mark: usize,
+    defer_mark: usize,
+}
+
+struct Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
+    body: &'b BodyView<'v>,
+    checked: &'b Checked<'c>,
+    subst: &'g mut Subst<'s, 't>,
+    adts: &'b dyn Adts,
+    air: Guarded<'a, AirBodyBuilder>,
+    blocks: Vec<PendingBlock, A>,
+    statements: Vec<PendingStmt, A>,
+    current: Option<Block>,
+    roots: Vec<PlaceId, A>,
+    ground_types: Vec<PTy, A>,
+    air_types: crate::instance::PtyMap<AirTy, A>,
+    refs: Vec<ItemKey, A>,
+    callees: Vec<Option<Instance>, A>,
+    bindings: Vec<Option<PlaceId>, A>,
+    capture_fields: Vec<blaze_typeck::EnvField, A>,
+    captures: Vec<closure::CapturePlace, A>,
+    is_closure: bool,
+    live: Vec<Live, A>,
+    defers: Vec<ExprId, A>,
+    in_defer: bool,
+    targets: Vec<Target, A>,
+    outline_plan: crate::MonoOutlinePlan<A>,
+    resume: Option<Block>,
+    ret: Option<PlaceId>,
+    ready: Option<(PlaceId, AirTy, u32)>,
+    depth: u32,
+    backing: A,
+}
+
+fn malformed(what: &'static str) -> BuildError {
+    BuildError::Malformed { what }
+}
+
+fn ix(len: usize) -> Result<u32, BuildError> {
+    u32::try_from(len).map_err(|_| malformed("an AIR column past u32"))
+}
+
+impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A> {
+    fn new(
+        body: &'b BodyView<'v>,
+        checked: &'b Checked<'c>,
+        subst: &'g mut Subst<'s, 't>,
+        adts: &'b dyn Adts,
+        backing: A,
+        arena: Alloc<'a>,
+    ) -> Self {
+        let mut bindings = Vec::new_in(backing);
+        bindings.resize(body.pats.len(), None);
+        Self {
+            body,
+            checked,
+            subst,
+            adts,
+            air: guard(AirBodyBuilder::new(PortableTys::new()), arena),
+            blocks: Vec::new_in(backing),
+            statements: Vec::new_in(backing),
+            current: None,
+            roots: Vec::new_in(backing),
+            ground_types: Vec::new_in(backing),
+            air_types: crate::instance::PtyMap::new_in(backing),
+            refs: Vec::new_in(backing),
+            callees: Vec::new_in(backing),
+            bindings,
+            capture_fields: Vec::new_in(backing),
+            captures: Vec::new_in(backing),
+            is_closure: false,
+            live: Vec::new_in(backing),
+            defers: Vec::new_in(backing),
+            in_defer: false,
+            targets: Vec::new_in(backing),
+            outline_plan: crate::MonoOutlinePlan::empty_in(backing),
+            resume: None,
+            ret: None,
+            ready: None,
+            depth: 0,
+            backing,
+        }
+    }
+
+    fn function(&mut self, sig: &FnSig<'_>) -> Result<(), BuildError> using alloc: Alloc<'a>
+    {
+        let entry = self.block(BlockKind::Normal)?;
+        self.begin(entry)?;
+        let output = self.sig_type(sig, sig.output)?;
+        let ret = self.local(output, LocalKind::Return, true)?;
+        self.ret = Some(ret);
+        let naked = self.adts.fn_attrs(self.body.owner).0 & blaze_lir::func::FnAttrs::NAKED != 0;
+        let spread = if self.adts.abi(self.body.owner) == Some(crate::Abi::RustCall) {
+            Some(sig.explicit_input_count().checked_sub(1)
+                .ok_or(malformed("a rust-call entry without a tuple parameter"))?)
+        } else {
+            None
+        };
+        let mut parameters = Vec::with_capacity_in(self.body.params.len(), self.backing);
+        let mut tuple = None;
+        let mut param = 0;
+        for (i, &ty) in sig.inputs.iter().enumerate() {
+            let ty = self.sig_type(sig, ty)?;
+            if spread == Some(i) {
+                let PNode::Tuple(fields) = self.node(ty)? else {
+                    return Err(malformed("a rust-call entry with a non-tuple final argument"));
+                };
+                let mut field_types = Vec::new_in(self.backing);
+                field_types.extend_from_slice(self.subst.ground.view().list(fields)
+                    .map_err(|_| malformed("a rust-call entry tuple outside the ground table"))?);
+                let mut values = Vec::with_capacity_in(field_types.len(), self.backing);
+                for field in field_types {
+                    let ty = self.air_type(field)?;
+                    let place = self.local(ty, LocalKind::Param(param), false)?;
+                    param += 1;
+                    if !naked {
+                        values.push(self.consume(place)?);
+                    }
+                }
+                if !naked {
+                    tuple = Some((i, ty, self.ops(&values)?));
+                }
+                parameters.push(None);
+            } else {
+                parameters.push(Some(self.local(ty, LocalKind::Param(param), true)?));
+                param += 1;
+            }
+        }
+        if let Some(&pat) = self.body.params.get(sig.inputs.len()) {
+            let ty = *self.checked.pat_ty.get(pat.ix()).ok_or(malformed("a variadic parameter type"))?;
+            let ty = self.check_type(ty)?;
+            parameters.push(Some(self.local(ty, LocalKind::Param(param), true)?));
+        }
+        if naked {
+            return self.lower_into(self.body.root, ret);
+        }
+        if let Some((index, ty, operands)) = tuple {
+            let place = self.local(ty, LocalKind::Temp(self.body.root.0), true)?;
+            let value = Value::Aggregate { kind: AggregateKind::Tuple, ty, operands };
+            self.assign(place, value, self.pat_span(self.body.params[index]))?;
+            parameters[index] = Some(place);
+        }
+        for (i, &pat) in self.body.params.iter().enumerate() {
+            let place = parameters[i].ok_or(malformed("a source parameter without an AIR place"))?;
+            self.schedule(place, false, self.pat_span(pat))?;
+            if matches!(self.pat(pat)?, Pat::Bind { ann, sub: None, .. } if ann.by_ref.is_none())
+                && self.binding_type(pat)? == self.air.0.places[place.index()].ty
+            {
+                self.bind(pat, place)?;
+            } else {
+                self.bind_pattern(pat, place)?;
+            }
+        }
+        for &require in self.body.requires {
+            let value = self.operand(require)?;
+            self.emit(StmtKind::Assume(value), self.span(require))?;
+        }
+        self.plan_outlines(sig)?;
+        self.lower_into(self.body.root, ret)?;
+        if self.current.is_some() {
+            self.return_now(self.span(self.body.root))?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, source_entry: bool) -> Result<LoweredAir<A>, BuildError> using alloc: Alloc<'a>
+    {
+        self.finish_refs()?;
+        let entry = if source_entry {
+            let args = self
+                .subst
+                .ground
+                .intern_list(self.subst.args)
+                .map_err(|_| malformed("the source entry's instance arguments"))?;
+            Some(Instance { item: self.body.owner, args })
+        } else {
+            None
+        };
+        for (index, block) in self.blocks.iter().copied().enumerate() {
+            let start = ix(self.air.0.statements.len())?;
+            let mut next = block.first;
+            while let Some(at) = next {
+                let pending = self.statements[at as usize];
+                if let StmtKind::BorrowPlace { loan, .. } = pending.row.kind {
+                    self.air.0.loans[loan as usize].statement = ix(self.air.0.statements.len())?;
+                }
+                self.air.0.statements.push(pending.row);
+                next = pending.next;
+            }
+            if block.first.is_none() {
+                let block = Block(ix(index)?);
+                if index == 0
+                    || self.statements.iter().any(|stmt| self.reaches(stmt.row.kind, block))
+                {
+                    return Err(malformed(
+                        "an AIR control-flow edge targeting an unfinished block",
+                    ));
+                }
+                self.air
+                    .0
+                    .statements
+                    .push(Statement { kind: StmtKind::Unreachable, span: Span::default() });
+            }
+            let end = ix(self.air.0.statements.len())?;
+            self.air.0.blocks.push(BlockDecl { stmts: Range { start, end }, kind: block.kind });
+        }
+        self.air.0.origins = ix(self.air.0.loans.len())?;
+        let (builder, backing) = LinearGuard::dismiss(self.air);
+        let mut air = guard(builder.finish(), backing);
+        air.0.check().map_err(BuildError::AirBody)?;
+        let (body, _) = LinearGuard::dismiss(air);
+        Ok(LoweredAir {
+            body,
+            owner: self.body.owner,
+            entry,
+            witness_params: 0,
+            ground_types: self.ground_types,
+            refs: self.refs,
+            callees: self.callees,
+        })
+    }
+
+    fn reaches(&self, stmt: StmtKind, target: Block) -> bool {
+        let unwinds_to_target = |unwind| unwind == Unwind::Cleanup(target);
+        match stmt {
+            StmtKind::Goto(next) | StmtKind::Defer(next) => next == target,
+            StmtKind::SwitchInt { cases, otherwise, .. } => {
+                otherwise == target
+                    || self.air.0.cases[cases.range()].iter().any(|case| case.target == target)
+            }
+            StmtKind::Suspend { resume, drop, .. } => resume == target || drop == target,
+            StmtKind::DropPlace { next, unwind, .. }
+            | StmtKind::DropWith { next, unwind, .. }
+            | StmtKind::Assert { next, unwind, .. }
+            | StmtKind::RefineCheck { next, unwind, .. } => {
+                next == target || unwinds_to_target(unwind)
+            }
+            StmtKind::CallPoly { next, unwind, .. }
+            | StmtKind::Intrinsic { next, unwind, .. }
+            | StmtKind::InlineAsm { next, unwind, .. } => {
+                next == Some(target) || unwinds_to_target(unwind)
+            }
+            _ => false,
+        }
+    }
+
+    fn sig_type(&mut self, sig: &FnSig<'_>, ty: PTy) -> Result<AirTy, BuildError>
+using alloc: Alloc<'a> {
+        let ground = ground(
+            sig.types,
+            ty,
+            self.subst.args,
+            self.subst.ground,
+            self.subst.scratch,
+            self.adts.facts(),
+        )?;
+        self.air_type(ground)
+    }
+
+    fn check_type(&mut self, ty: PTy) -> Result<AirTy, BuildError> using alloc: Alloc<'a>
+    {
+        let ty = self.ground_type(ty)?;
+        self.air_type(ty)
+    }
+
+    fn ground_type(&mut self, ty: PTy) -> Result<PTy, BuildError> {
+        ground_own(
+            self.checked.types.view(),
+            ty,
+            self.subst.args,
+            self.body,
+            self.subst.ground,
+            self.subst.scratch,
+            self.adts.facts(),
+        )
+    }
+
+    fn node(&self, ty: AirTy) -> Result<PNode, BuildError> {
+        self.subst
+            .ground
+            .view()
+            .node(self.ground_types[ty.index()])
+            .map_err(|_| malformed("a type absent from the ground table"))
+    }
+
+    fn new_type(&mut self, node: PNode) -> Result<AirTy, BuildError> using alloc: Alloc<'a>
+    {
+        let ty =
+            self.subst.ground.intern(node).map_err(|_| malformed("ground type table capacity"))?;
+        self.air_type(ty)
+    }
+
+    fn raw_ty(&self, expr: ExprId) -> Result<PTy, BuildError> {
+        self.checked
+            .expr_ty
+            .get(expr.ix())
+            .copied()
+            .ok_or(malformed("an expression's checked type"))
+    }
+
+    fn expr(&self, expr: ExprId) -> Result<Expr, BuildError> {
+        self.body.exprs.get(expr.ix()).copied().ok_or(malformed("an expression index"))
+    }
+
+    fn pat(&self, pat: PatId) -> Result<Pat, BuildError> {
+        self.body.pats.get(pat.ix()).copied().ok_or(malformed("a pattern index"))
+    }
+
+    fn binding_type(&mut self, pat: PatId) -> Result<AirTy, BuildError> using alloc: Alloc<'a>
+    {
+        let ty = self.checked.local_ty.get(pat.ix()).copied().ok_or(malformed("a binding type"))?;
+        self.check_type(ty)
+    }
+
+    fn span(&self, expr: ExprId) -> Span {
+        self.body
+            .expr_ranges
+            .get(expr.ix())
+            .map_or(Span::default(), |r| Span { lo: r.start, hi: r.end })
+    }
+
+    fn pat_span(&self, pat: PatId) -> Span {
+        self.body
+            .pat_ranges
+            .get(pat.ix())
+            .map_or(Span::default(), |r| Span { lo: r.start, hi: r.end })
+    }
+
+    fn unsupported(&self, expr: ExprId, what: &'static str) -> BuildError {
+        BuildError::Unsupported { expr, what }
+    }
+
+    fn local(&mut self, ty: AirTy, kind: LocalKind, mutable: bool) -> Result<PlaceId, BuildError>
+using alloc: Alloc<'a> {
+        let local = Local(ix(self.air.0.locals.len())?);
+        let place = PlaceId(ix(self.air.0.places.len())?);
+        self.air.0.locals.push(LocalDecl {
+            ty,
+            kind,
+            mutable,
+            drop_context: None,
+            region_alloc: false,
+        });
+        self.air.0.places.push(Place { local, parent: None, projection: None, ty });
+        self.roots.push(place);
+        Ok(place)
+    }
+
+    fn project(
+        &mut self,
+        base: PlaceId,
+        projection: blaze_air::tys::Proj,
+        ty: AirTy,
+    ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
+        use blaze_air::tys::Proj;
+        // Partial drops need all fields of the product or selected enum variant.
+        if matches!(projection, Proj::Field(_))
+            && !self.air.0.places.iter().any(|place| {
+                place.parent == Some(base) && matches!(place.projection, Some(Proj::Field(_)))
+            })
+        {
+            let base_row = self.air.0.places[base.index()];
+            let base_ty = base_row.ty;
+            let variant = match base_row.projection {
+                Some(Proj::Downcast(variant)) => Some(variant),
+                _ => None,
+            };
+            let count = match self.node(base_ty)? {
+                PNode::Tuple(fields) | PNode::Record(_, fields) => fields.len,
+                PNode::Adt(item, _) => {
+                    let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
+                    match (adt.kind, variant) {
+                        (blaze_typeck::AdtKind::Struct, None)
+                        | (blaze_typeck::AdtKind::Enum, Some(_)) => adt.variants
+                            .get(variant.unwrap_or(0) as usize)
+                            .ok_or(malformed("an ADT variant index for sibling fields"))?
+                            .fields.len,
+                        _ => 0,
+                    }
+                }
+                _ => 0,
+            };
+            for index in 0..count {
+                let field_ty = self.field_type(base_ty, variant.unwrap_or(0), index)?;
+                self.intern_projection(base, Proj::Field(index), field_ty)?;
+            }
+        }
+        self.intern_projection(base, projection, ty)
+    }
+
+    fn intern_projection(
+        &mut self,
+        base: PlaceId,
+        projection: blaze_air::tys::Proj,
+        ty: AirTy,
+    ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
+        let local = self.air.0.places[base.index()].local;
+        if let Some(i) =
+            self.air.0.places.iter().position(|p| {
+                p.parent == Some(base) && p.projection == Some(projection) && p.ty == ty
+            })
+        {
+            return Ok(PlaceId(ix(i)?));
+        }
+        let place = PlaceId(ix(self.air.0.places.len())?);
+        self.air.0.places.push(Place {
+            local,
+            parent: Some(base),
+            projection: Some(projection),
+            ty,
+        });
+        Ok(place)
+    }
+
+    fn place_needs_drop(&mut self, place: PlaceId) -> Result<bool, BuildError> {
+        let air_ty = self.air.0.places[place.index()].ty;
+        if self.adts.symbolic_air() {
+            Ok(match self.node(air_ty)? {
+                PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+                | PNode::Never | PNode::Ref(..) | PNode::Ptr(..) | PNode::FnPtr(..)
+                | PNode::FnDef(..) => false,
+                PNode::Tuple(fields) => fields.len != 0,
+                _ => true,
+            })
+        } else {
+            let ty = self.ground_types[air_ty.index()];
+            crate::drop_facts::needs_drop(
+                ty,
+                self.subst.ground,
+                self.adts.facts(),
+                self.adts.lang_adt(blaze_typeck::LangItem::ManuallyDrop),
+                &mut |ty, ground| self.adts.drop_impl(ty, ground),
+                self.subst.scratch,
+            )
+            .map_err(crate::shims::needs_drop_error)
+        }
+    }
+
+    fn schedule(&mut self, place: PlaceId, storage: bool, span: Span) -> Result<(), BuildError> {
+        let local = self.air.0.places[place.index()].local;
+        let needs_drop = self.place_needs_drop(place)?;
+        let kind = self.air.0.locals[local.index()].kind;
+        let context = if let LocalKind::Var(pat) = kind {
+            self.checked
+                .local_region_owners
+                .iter()
+                .find(|&(source, _)| source.0 == pat)
+                .map(|&(_, context)| self.binding(context))
+                .transpose()?
+        } else {
+            None
+        };
+        let drop = if let Some(context) = context {
+            let binding = self.air.0.places[context.index()].local;
+            self.air.0.locals[local.index()].drop_context =
+                Some(DropContext { binding, slot: binding.0 });
+            self.air.0.locals[binding.index()].region_alloc = true;
+            DropAction::Context { binding, needs_drop }
+        } else if needs_drop {
+            DropAction::Ordinary
+        } else {
+            DropAction::None
+        };
+        if storage {
+            self.emit(StmtKind::StorageLive(local), span)?;
+        }
+        self.live.push(Live { place, drop, storage, cleanup: None, super_block: None });
+        Ok(())
+    }
+
+    fn temp(&mut self, ty: AirTy, expr: ExprId) -> Result<PlaceId, BuildError> using alloc: Alloc<'a>
+    {
+        let temp = self.local(ty, LocalKind::Temp(expr.0), true)?;
+        self.schedule(temp, true, self.span(expr))?;
+        Ok(temp)
+    }
+
+    fn bind(&mut self, pat: PatId, place: PlaceId) -> Result<(), BuildError> {
+        *self.bindings.get_mut(pat.ix()).ok_or(malformed("a binding index"))? = Some(place);
+        Ok(())
+    }
+
+    fn binding(&self, pat: PatId) -> Result<PlaceId, BuildError> {
+        self.bindings.get(pat.ix()).copied().flatten().ok_or(malformed("a local used before its binding"))
+    }
+
+    fn block(&mut self, kind: BlockKind) -> Result<Block, BuildError> {
+        let id = Block(ix(self.blocks.len())?);
+        self.blocks.push(PendingBlock { kind, first: None, last: None });
+        Ok(id)
+    }
+
+    fn begin(&mut self, block: Block) -> Result<(), BuildError> {
+        if self.current.is_some() || self.blocks[block.index()].first.is_some() {
+            return Err(malformed("an AIR block begun before its predecessor ended"));
+        }
+        self.current = Some(block);
+        Ok(())
+    }
+
+    fn emit(&mut self, kind: StmtKind, span: Span) -> Result<(), BuildError> {
+        let block = self.current.ok_or(malformed("an AIR statement outside a block"))?;
+        let at = ix(self.statements.len())?;
+        self.statements.push(PendingStmt { row: Statement { kind, span }, next: None });
+        let pending = &mut self.blocks[block.index()];
+        if let Some(last) = pending.last {
+            self.statements[last as usize].next = Some(at);
+        } else {
+            pending.first = Some(at);
+        }
+        pending.last = Some(at);
+        if kind.is_terminator() {
+            self.current = None;
+        }
+        Ok(())
+    }
+
+    fn assign(&mut self, dest: PlaceId, value: Value, span: Span) -> Result<(), BuildError> {
+        self.emit(StmtKind::Assign { dest, value }, span)
+    }
+
+    fn constant(&mut self, ty: AirTy, kind: ConstKind) -> Result<Operand, BuildError> using alloc: Alloc<'a>
+    {
+        let id = ConstId(ix(self.air.0.consts.len())?);
+        self.air.0.consts.push(ConstDecl { ty, kind });
+        Ok(Operand::Const(id))
+    }
+
+    fn borrow(
+        &mut self,
+        dest: PlaceId,
+        place: PlaceId,
+        kind: BorrowKind,
+        span: Span,
+    ) -> Result<u32, BuildError> using alloc: Alloc<'a> {
+        let loan = ix(self.air.0.loans.len())?;
+        self.air.0.loans.push(LoanDecl { place, kind, origin: loan, statement: 0 });
+        self.emit(StmtKind::BorrowPlace { dest, place, kind, loan }, span)?;
+        Ok(loan)
+    }
+
+    fn ops(&mut self, ops: &[Operand]) -> Result<Range, BuildError> using alloc: Alloc<'a>
+    {
+        let start = ix(self.air.0.operands.len())?;
+        self.air.0.operands.extend_from_slice(ops);
+        Ok(Range { start, end: ix(self.air.0.operands.len())? })
+    }
+
+    fn callee(&mut self, row: Callee, instance: Option<Instance>) -> Result<CalleeId, BuildError>
+using alloc: Alloc<'a> {
+        let id = CalleeId(ix(self.air.0.callees.len())?);
+        self.air.0.callees.push(row);
+        self.callees.push(instance);
+        Ok(id)
+    }
+
+    fn exit_scope(&mut self, mark: usize, defer_mark: usize, span: Span) -> Result<(), BuildError>
+using alloc: Alloc<'a> {
+        self.run_defers(defer_mark, span)?;
+        self.drop_entries(mark, span)
+    }
+
+    fn run_defers(&mut self, defer_mark: usize, span: Span) -> Result<(), BuildError> using alloc: Alloc<'a>
+    {
+        if self.in_defer || defer_mark == self.defers.len() {
+            return Ok(());
+        }
+        self.in_defer = true;
+        for i in (defer_mark..self.defers.len()).rev() {
+            let cleanup = self.defers[i];
+            let local_mark = self.live.len();
+            self.discard(cleanup)?;
+            if self.current.is_none() {
+                return Err(
+                    self.unsupported(cleanup, "an AIR defer that leaves its cleanup continuation")
+                );
+            }
+            self.drop_entries(local_mark, span)?;
+            self.live.truncate(local_mark);
+        }
+        self.in_defer = false;
+        Ok(())
+    }
+
+    fn drop_entries(&mut self, mark: usize, span: Span) -> Result<(), BuildError> {
+        self.drop_range(mark, self.live.len(), span)
+    }
+
+    fn drop_range(&mut self, start: usize, end: usize, span: Span) -> Result<(), BuildError> {
+        for i in (start..end).rev() {
+            let live = self.live[i];
+            if live.drop != DropAction::None {
+                let next = self.block(BlockKind::Normal)?;
+                // Later entries in this range have already been dropped. The
+                // entries above the range are still live on the unwind edge.
+                let unwind = self.unwind_ranges(i, end, span)?;
+                let stmt = live
+                    .drop
+                    .statement(live.place, next, unwind)
+                    .ok_or(malformed("an AIR drop action without a statement"))?;
+                self.emit(stmt, span)?;
+                self.begin(next)?;
+            }
+            if live.storage {
+                let local = self.air.0.places[live.place.index()].local;
+                self.emit(StmtKind::StorageDead(local), span)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_live_range(&mut self, start: usize, end: usize) {
+        drop(self.live.drain(start..end));
+        for entry in &mut self.live[start..] {
+            entry.cleanup = None;
+        }
+    }
+
+    fn unwind(&mut self, limit: usize, span: Span) -> Result<Unwind, BuildError> {
+        self.unwind_ranges(limit, self.live.len(), span)
+    }
+
+    fn unwind_ranges(&mut self, prefix: usize, suffix: usize, span: Span) -> Result<Unwind, BuildError> {
+        if self.adts.panic() == crate::Panic::Abort {
+            return Ok(Unwind::Unreachable);
+        }
+        if !self.defers.is_empty() {
+            return Err(BuildError::NoCleanup { what: "AIR unwind with an active defer" });
+        }
+        let current = self.current.take();
+        let mut head = None;
+        for i in (0..prefix).chain(suffix..self.live.len()) {
+            let live = self.live[i];
+            if live.drop == DropAction::None {
+                continue;
+            }
+            if i < prefix && let Some(block) = live.cleanup {
+                head = Some(block);
+                continue;
+            }
+            let next = if let Some(head) = head {
+                head
+            } else {
+                self.resume_block(span)?
+            };
+            let block = self.block(BlockKind::Cleanup)?;
+            self.begin(block)?;
+            let statement = live
+                .drop
+                .statement(live.place, next, Unwind::Terminate)
+                .ok_or(malformed("an AIR cleanup without a drop action"))?;
+            self.emit(statement, span)?;
+            if i < prefix {
+                self.live[i].cleanup = Some(block);
+            }
+            head = Some(block);
+        }
+        self.current = current;
+        Ok(head.map_or(Unwind::Continue, Unwind::Cleanup))
+    }
+
+    fn resume_block(&mut self, span: Span) -> Result<Block, BuildError> {
+        if let Some(resume) = self.resume {
+            return Ok(resume);
+        }
+        let resume = self.block(BlockKind::Cleanup)?;
+        self.begin(resume)?;
+        self.emit(StmtKind::Resume, span)?;
+        self.resume = Some(resume);
+        Ok(resume)
+    }
+
+    fn return_now(&mut self, span: Span) -> Result<(), BuildError> using alloc: Alloc<'a>
+    {
+        if !self.is_closure {
+            if let Some(pat) = self.body.ensures_ret {
+                self.bind(pat, self.ret.ok_or(malformed("missing AIR return place"))?)?;
+            }
+            for &ensure in self.body.ensures {
+                let cond = self.operand(ensure)?;
+                self.emit(StmtKind::Assume(cond), self.span(ensure))?;
+            }
+        }
+        self.exit_scope(0, 0, span)?;
+        if let Some((dest, ty, ready)) = self.ready {
+            let ret = self.ret.ok_or(malformed("missing coroutine return place"))?;
+            let operands = self.ops(&[Operand::Move(ret)])?;
+            self.assign(
+                dest,
+                Value::Aggregate { kind: blaze_air::tys::AggregateKind::Adt(ready), ty, operands },
+                span,
+            )?;
+        }
+        self.emit(StmtKind::Return, span)
+    }
+
+    fn borrow_kind(mutbl: Mutbl) -> BorrowKind {
+        match mutbl {
+            Mutbl::Not => BorrowKind::Shared,
+            Mutbl::Mut => BorrowKind::Mut,
+        }
+    }
+}

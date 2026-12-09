@@ -12,12 +12,6 @@ blaze-answer	4
 blaze-apple-sdk	2
 blaze-arrow-ipc	18
 blaze-audit	27
-blaze-body	56
-blaze-body-build	64
-blaze-body-drops	12
-blaze-body-eval	68
-blaze-body-flow	24
-blaze-body-lower	23
 blaze-borrow	67
 blaze-bstd-convert	355
 blaze-build	143
@@ -39,7 +33,6 @@ blaze-causal	1
 blaze-cbor	3
 blaze-cert	162
 blaze-check	2
-blaze-cir	8
 blaze-cli	2654
 blaze-cli-spec	17
 blaze-code	3
@@ -68,9 +61,7 @@ blaze-expand	59
 blaze-export	221
 blaze-fact-shim	11
 blaze-fetch	106
-blaze-file-items	32
 blaze-flow	88
-blaze-flow-lower	209
 blaze-fmt	150
 blaze-formal	35
 blaze-format	2
@@ -97,7 +88,6 @@ blaze-leb128	2
 blaze-lex	4
 blaze-lint	30
 blaze-lir	489
-blaze-lower	59
 blaze-machine	52
 blaze-manifest	9
 blaze-mcp	5

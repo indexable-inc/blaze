@@ -15,7 +15,7 @@
 //! in a local item's body", every one a `tokio::select!`): the body lowering keeps `$crate` as
 //! written in an expansion's text (blaze-expand body.rs `body_words`), the names library writes
 //! `crate` there (blaze-scope resolve.rs `render_with`), and the block scan
-//! (blaze-file-items nested.rs `scan`) listed a statement call only when its path began with a
+//! (blaze-zir nested.rs `scan`) listed a statement call only when its path began with a
 //! word or `::`. front2's scope table (front2/scope_table.rs `build`) found no statement call
 //! at the recursive call's place, so no expansion after it had a call key and the last one's
 //! block was `ScopeAt::Unfiled`: its `mod` was refused by name.
@@ -39,7 +39,7 @@ use blaze_ladder::front2::heads::{Store, Want};
 use blaze_ladder::front2::scope_table::Planted;
 use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::refusal::SourceFile;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};
 

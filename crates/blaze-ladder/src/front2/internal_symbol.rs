@@ -103,7 +103,7 @@
 //! is, and the process lookup refuses it by name).
 
 use blaze_build::Panic;
-use blaze_lower::head;
+use blaze_zir::body::head;
 use blaze_own::Alloc;
 use blaze_scope::resolve::Names;
 use blaze_typeck::ItemKey;
@@ -230,9 +230,9 @@ fn carries<'n, S: NamesSource<'n>>(names: S, krate: usize, text: &str, role: Rol
         return Ok(false);
     }
     let atoms = names.cfg_atoms(krate).ok_or(())?;
-    let sig = blaze_lower::lower_signature(text, names.edition_of(krate).ok_or(())?, &mut CrateCfg::of(names, krate, atoms), alloc).map_err(|_| ())?;
+    let sig = blaze_zir::body::lower_signature(text, names.edition_of(krate).ok_or(())?, &mut CrateCfg::of(names, krate, atoms), alloc).map_err(|_| ())?;
     let v = sig.view();
-    if role == Role::Definition && v.head[head::FLAGS] & blaze_lower::machine::sig::HAS_BODY == 0 {
+    if role == Role::Definition && v.head[head::FLAGS] & blaze_zir::body::machine::sig::HAS_BODY == 0 {
         return Ok(false);
     }
     for &n in v.rows(v.list(head::ATTRS)).map_err(|_| ())? {
@@ -254,7 +254,7 @@ fn renamed<'n, S: NamesSource<'n>>(names: S, krate: usize, lib: LibKey, text: &s
     }
     let atoms = names.cfg_atoms(krate).ok_or(())?;
     let edition = names.edition_of(krate).ok_or(())?;
-    let sig = blaze_lower::lower_signature(text, edition, &mut CrateCfg::of(names, krate, atoms), alloc).map_err(|_| ())?;
+    let sig = blaze_zir::body::lower_signature(text, edition, &mut CrateCfg::of(names, krate, atoms), alloc).map_err(|_| ())?;
     let v = sig.view();
     for &n in v.rows(v.list(head::ATTRS)).map_err(|_| ())? {
         let a = v.attr(n).map_err(|_| ())?;
@@ -278,7 +278,7 @@ pub fn is_panic_runtime(names: &Names<'_>, krate: usize) -> bool {
     runtime_attr(root.text, &root.outline)
 }
 
-fn runtime_attr(text: &str, outline: &blaze_file_items::Outline<'_>) -> bool {
+fn runtime_attr(text: &str, outline: &blaze_zir::file_items::Outline<'_>) -> bool {
     outline.file_attrs().iter().any(|a| {
         if !a.inner {
             return false;
@@ -295,7 +295,7 @@ fn marked_runtime<'n, S: NamesSource<'n>>(names: S, krate: usize, alloc: Alloc<'
     }
     let text = names.file_text(krate, 0)?;
     let edition = names.edition_of(krate)?;
-    Some(runtime_attr(text, &blaze_file_items::outline(text, edition, alloc)))
+    Some(runtime_attr(text, &blaze_zir::file_items::outline(text, edition, alloc)))
 }
 
 /// The definition a call of the std-internal declaration named `name` runs, under the

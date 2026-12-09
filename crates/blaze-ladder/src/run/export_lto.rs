@@ -17,6 +17,7 @@ use blaze_hash::{FixedState, Map};
 use blaze_hex::Hex;
 use blaze_lir::{
     Block, BlockKind, Field, Flags, Layout, Op, Ty, VerifyError,
+    body::BodyId,
     func::{Conv, FnAttrs, Inline, ParamKind, RefId, RefKind, SigId, SigRec},
     inline::InlinePolicy,
     op::{Word, walk},
@@ -167,6 +168,8 @@ pub struct ExportLtoOpts<'b> {
     /// Optional persisted `BPG1` PGO binary record merged with static cold-start estimates
     /// via exponential decay before LTO inlining and hot-function layout ranking.
     pub pgo_bytes: Option<&'b [u8]>,
+    /// Sorted body identities whose persisted profile weights the PGO guard admitted for Stage B.
+    pub stage_b_admitted: &'b [BodyId],
     /// Tiering policy selecting `EmitProfile::Fast` vs full ThinLTO + Zero-ABI +
     /// `EmitProfile::Opt` per body (default: [`AotTierPolicy::pgo_gated_default`]).
     pub tier_policy: AotTierPolicy,
@@ -198,6 +201,7 @@ impl ExportLtoOpts<'static> {
                 allow_loops: true,
             },
             pgo_bytes: None,
+            stage_b_admitted: &[],
             tier_policy: AotTierPolicy::pgo_gated_default(),
             in_memory_lir: None,
         }
@@ -215,6 +219,8 @@ pub enum ExportLtoError {
     PgoRecord(PgoRecordError),
     /// `blaze_lir::lto::lto_optimize_module` refused the module.
     Optimize(SimplifyError),
+    /// Stage B optimization refused the pre-LTO body.
+    StageB { symbol: [u8; 32], error: blaze_air::opt::StageBOptError },
     /// A post-LTO function failed LIR verification.
     Verify { symbol: [u8; 32], error: VerifyError },
     /// An `ImportedRef` pointed to a body not present in the LTO module.
@@ -261,6 +267,9 @@ impl fmt::Display for ExportLtoError {
             }
             ExportLtoError::Optimize(error) => {
                 write!(f, "export LTO: module inlining failed: {error} (export_lto.rs)")
+            }
+            ExportLtoError::StageB { symbol, error } => {
+                write!(f, "export LTO: Stage B optimization failed for {}: {error}", Hex(symbol))
             }
             ExportLtoError::Verify { symbol, error } => {
                 write!(f, "export LTO: post-LTO LIR failed verify for {}: {error} (export_lto.rs)", Hex(symbol))
@@ -340,11 +349,10 @@ pub struct ExportLtoTimes {
     pub mid_opt_bodies: usize,
     /// Bodies emitted through `EmitProfile::Fast` (`mra_fast`).
     pub cold_fast_bodies: usize,
-    /// Cold AArch64 (`EmitProfile::Fast`) bodies emitted directly through `DirectFastIselSink`
+    /// Cold AArch64 (`EmitProfile::Fast`) bodies streamed through `AirToSink` to `DirectFastIselSink`
     /// (`allocate_mfunc_fast` -> `mverify(PostRa)` -> `mencode_preverified`, Unlock #3 Phase 2).
     pub direct_isel_hits: usize,
-    /// Cold AArch64 (`EmitProfile::Fast`) bodies that fell through from `DirectFastIselSink` to
-    /// standard `misel_fast` (`UnsupportedOp`, forward-ref block order, soft-float, or `internal_fast_callees`).
+    /// Cold AArch64 (`EmitProfile::Fast`) bodies sent to the general sink by tier policy.
     pub direct_isel_unsupported: usize,
     /// Singleton SCC duplicates folded before SCC optimization & codegen via canonical BLAKE3
     /// pre-emit LIR content hashing (Unlock #1 Phase 1).
@@ -609,7 +617,7 @@ const SEC_C_TEXT: usize = 8;
 const SEC_DECLARED: usize = 9;
 pub use all_crates::LTO_SCC_CACHE_MAGIC;
 /// Hash domain for canonical [`LtoProducerId`] derivation (Rule 21, Rule 54).
-const LTO_ID_DOMAIN: &str = "blaze v2 lto producer id 1";
+const LTO_ID_DOMAIN: &str = "blaze v2 lto producer id 2";
 /// Hash domain for cached pre-LTO [`BuiltLir`] keys (Rule 21, Rule 54; v2 binds strongly-typed
 /// [`LtoProducerId`] and `blaze_tier::record::MAGIC` so cross-version `HomeLtoCache` records can
 /// never collide).
@@ -661,6 +669,8 @@ impl LtoProducerId {
     ) -> Self {
         let mut h = blaze_ids::Hasher::new(LTO_ID_DOMAIN);
         h.part(&builder_digest);
+        h.part(&blaze_air::tys::BZAIR_MAGIC);
+        h.part(&blaze_air::tys::BZAIR_VERSION.to_le_bytes());
         h.part(&blaze_tier::record::MAGIC);
         h.part(BUILT_LIR_CACHE_MAGIC);
         h.part(LTO_SCC_CACHE_MAGIC);

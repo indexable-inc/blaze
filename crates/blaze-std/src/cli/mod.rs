@@ -133,6 +133,9 @@ pub struct OptSpec<'a> {
     pub required: bool = false,
     /// Whether the option may be repeated (`--opt a --opt b`).
     pub multiple: bool = false,
+    /// Split each ordinary option occurrence at this delimiter, trimming whitespace and
+    /// validating each value separately. Empty values are rejected.
+    pub value_delimiter: Option<char> = None,
     /// Fallback value returned by [`Matches::opt`] when not passed on the command line.
     pub default: Option<&'a str> = None,
     /// Value recorded when the option is passed bare without an attached value (`--opt` or `-o`),
@@ -971,7 +974,9 @@ fn record_opt<'a, A: Allocator>(
     spec: &'a OptSpec<'a>,
     value: &'a str,
 ) -> Result<(), CliError<'a>> {
-    validate_possible_value(spec.long, value, spec.possible_values)?;
+    if spec.value_delimiter.is_none() {
+        validate_possible_value(spec.long, value, spec.possible_values)?;
+    }
     if !spec.multiple {
         for &(name, _) in opts.as_slice() {
             if name == spec.long {
@@ -979,7 +984,18 @@ fn record_opt<'a, A: Allocator>(
             }
         }
     }
-    opts.try_push((spec.long, value)).map_err(|r| CliError::Alloc(r.why))
+    if let Some(delimiter) = spec.value_delimiter {
+        for part in value.split(delimiter).map(str::trim) {
+            if part.is_empty() {
+                return Err(CliError::InvalidValue { opt: spec.long, value: part });
+            }
+            validate_possible_value(spec.long, part, spec.possible_values)?;
+            opts.try_push((spec.long, part)).map_err(|r| CliError::Alloc(r.why))?;
+        }
+    } else {
+        opts.try_push((spec.long, value)).map_err(|r| CliError::Alloc(r.why))?;
+    }
+    Ok(())
 }
 
 fn validate_positionals<'a>(

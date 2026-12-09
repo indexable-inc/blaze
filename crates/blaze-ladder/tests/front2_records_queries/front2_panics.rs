@@ -22,8 +22,8 @@ use blaze_ladder::front2::heads::{Store, Want};
 use blaze_ladder::front2::keys::{MemberKind, checker_of};
 use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::refusal::SourceFile;
-use blaze_lower::scoped::Prepares;
 use blaze_own::Alloc;
+use blaze_scope::body_macros::Prepares;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};
 use blaze_typeck::{CheckError, Recorded};
@@ -158,9 +158,14 @@ fn panics_through_front2() {
             }
         }
         if failed.last() == Some(name) && std::env::var("FRONT2_PANICS_DUMP").is_ok() {
-            let mut out = String::new();
-            let _ = blaze_lower::dump::dump(&view, Alloc::global(), &mut out);
-            println!("{name}'s lowered body:\n{out}");
+            println!("{name}'s ZIR body {:?}", view.body());
+            for i in 0..u32::try_from(view.exprs.len()).expect("expression indices fit in u32") {
+                let id = blaze_zir::body::ExprId(i);
+                let kind = view.expr(id);
+                let range = view.expr_range(id).map_err(blaze_zir::body::TextAt::Row);
+                let text = range.and_then(|r| view.text_at(r));
+                println!("  {id:?} {kind:?} {text:?}");
+            }
         }
     }
     println!("clean: {clean:?}");

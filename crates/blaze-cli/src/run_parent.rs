@@ -54,7 +54,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_code::record::Symbol as CodeSymbol;
+use blaze_code::record::{Space, Symbol as CodeSymbol};
 use blaze_emit::{Isa, Os};
 use blaze_hash::{BuildKeyHasher, ByHash, Set, SetOpts};
 use blaze_hex::Hex;
@@ -77,6 +77,7 @@ use bstd::fs::{Content, Dir, Durable, FsError, ReadWrite};
 use bstd::path::{Path, PathError};
 use bstd::procs::Exit;
 
+use crate::code_pool::LIR_SCRATCH_FRAME_RESERVE;
 use crate::guarded::Scratch as CapScratch;
 use crate::run_bytes::{Kept, Sent, SentWhy};
 use crate::run_ids::{NotRunnable, ReadableRunIds, Runnable};
@@ -174,8 +175,6 @@ enum Ignore {
     OptTierUp,
     /// A `BZBI01` static table entry read failed inside `0..view.static_count()`.
     BootImageStaticEntry,
-    /// Optional `BZIR01` unified fast-path CAS or body-IR decode failed; `Maker` lowers the body.
-    UnifiedFastPathFallback,
 }
 
 impl bstd::error::Why for Ignore {
@@ -186,7 +185,6 @@ impl bstd::error::Why for Ignore {
             Ignore::SpeculativeOverlay => "speculative-overlay: speculative overlay pre-collection skipped a symbol that did not resolve cleanly from CAS; it stays stubbed and resolves on demand if called",
             Ignore::OptTierUp => "opt-tier-up: background optimizing LIR build or CAS lookup/put failed; the function continues running at -O0",
             Ignore::BootImageStaticEntry => "boot-image-static-entry: reading a validated BZBI01 static entry within static_count failed; the static will be sent on demand if referenced",
-            Ignore::UnifiedFastPathFallback => "unified-fast-path-fallback: probing CAS or decoding BZIR01 on the optional unified fast path failed; lowering falls back to the standard Maker path",
         }
     }
 }
@@ -227,7 +225,9 @@ pub enum ParentError {
     /// The code record of `symbol` does not read as a code record (asked whether it lands).
     Decode { symbol: [u8; 32], why: blaze_tier::record::FormError },
     /// An item-relative slot of this code record could not be filled from today's source.
-    Position { symbol: [u8; 32], row: blaze_code::record::PositionRow, why: blaze_ladder::seam::PositionGap },
+    /// `detail`: the first logged `Records` source error (e.g. `ItemsRecordError::Stale` when a
+    /// pinned `blaze jit-exec` binary runs after checkout files changed on disk), when any.
+    Position { symbol: [u8; 32], row: blaze_code::record::PositionRow, why: blaze_ladder::seam::PositionGap, detail: Option<Box<str>> },
     /// The code record of `symbol` has unwind rows that do not read (asked whether it lands).
     Unwind { symbol: [u8; 32], why: blaze_code::unwind::UnwindError },
     /// The resolver was asked twice for `symbol` (`Needs` asks once: a bug).
@@ -480,7 +480,13 @@ impl fmt::Display for ParentError {
                 )
             }
             ParentError::Decode { symbol, why } => write!(f, "{rule}: the code record of symbol {} does not read: {why}", Hex(symbol)),
-            ParentError::Position { symbol, row, why } => write!(f, "{rule}: symbol {}, {:?} offset {} needs the {:?} of item {:#x} at byte {}: {why}", Hex(symbol), row.part, row.at, row.field, row.item, row.site),
+            ParentError::Position { symbol, row, why, detail } => {
+                write!(f, "{rule}: symbol {}, {:?} offset {} needs the {:?} of item {:#x} at byte {}: {why}", Hex(symbol), row.part, row.at, row.field, row.item, row.site)?;
+                if let Some(detail) = detail {
+                    write!(f, " ({detail}; if running a pinned `blaze build` JIT binary after editing the checkout, rebuild it)")?;
+                }
+                Ok(())
+            }
             ParentError::Unwind { symbol, why } => write!(f, "{rule}: the unwind rows of the code record of symbol {}: {why}", Hex(symbol)),
             ParentError::ResolvedTwice { symbol } => write!(f, "{rule}: the symbol {} was resolved twice (run_parent.rs `Needs` asks once a symbol)", Hex(symbol)),
             ParentError::SpecialStatic { symbol } => write!(f, "{rule}: the run's special record {} names a static, and the specials are made over no program (run.md, \"Statics in the run\")", Hex(symbol)),
@@ -966,45 +972,6 @@ const _: fn() = || {
     assert_send_sync::<PrefetchContext<'static>>();
 };
 
-impl<'h> PrefetchContext<'h> {
-    /// `Sync` helper for parallel Tier-0 workers (`own_process.rs` / `CodePool`) to invoke Pillar #1
-    /// `UnifiedCatalog` / `MonoWorker` (`BZIR01`) fast-path lowering directly from the lock-free
-    /// post-check [`StoreSnapshot`](crate::store::StoreSnapshot) before falling back to the worker's
-    /// `Maker`.
-    ///
-    /// Takes a per-worker reusable `fn_frame` (lazily reserved at [`UNIFIED_MONO_FRAME_RESERVE`]
-    /// and reset in O(1) per function) and updates `stats`. Returns `true` when `entry` holds a
-    /// verified `bzcent01` form-10 code entry.
-    #[allow(dead_code, reason = "wired into Tier-0 workers / CodePool in Wave 3b")]
-    pub(crate) fn try_make_unified(
-        &self,
-        fn_frame: &mut Option<bstd::mem::Frame>,
-        tabled: ItemKey,
-        name: &[u8],
-        entry: &mut AVec<'_, u8>,
-        stats: &mut UnifiedFastPathStats,
-    ) -> bool {
-        let snapshot = self.crates.snapshot();
-        try_make_unified_with(
-            self.typed.ids,
-            self.typed.records,
-            &self.builder,
-            fn_frame,
-            tabled,
-            name,
-            entry,
-            stats,
-            |key| match snapshot.get(key) {
-                Ok(found) => found,
-                Err(why) => {
-                    bstd::error::ignored(why, Ignore::UnifiedFastPathFallback);
-                    None
-                }
-            },
-        )
-    }
-}
-
 /// A code record that lands, refused when the run names no personality routine
 /// ([`ParentError::NoPersonality`]): `personality` is the run's head's; `function`, the record's
 /// fn (`None`: a special record). The same decoded record supplies the position values.
@@ -1046,6 +1013,8 @@ pub(crate) struct CommandFront<'h, 'c, 'r> {
     shared_front: Option<blaze_ladder::front2::program::lazy::SharedLazyFrontHandle>,
     /// Check's standing frozen `BZFZ` dependency head store attached to `SharedLazyFront`.
     backing_heads: Option<blaze_ladder::front2::program::lazy::BackingHeadsHandle>,
+    /// Canonical poly code from the command's immutable store snapshot.
+    backing_poly_code: Option<blaze_ladder::front2::program::lazy::BackingPolyCodeHandle>,
     /// Paged pre-built impl tables over check's stored `CrateImpls` rows.
     impl_shelf: Option<&'h dyn blaze_ladder::front2::buckets::ShelfSource>,
 }
@@ -1079,6 +1048,7 @@ impl<'h, 'c, 'r> CommandFront<'h, 'c, 'r> {
         make_watch: MakeWatch<'static>,
         verified: Option<crate::test_cache::VerifiedCache>,
         backing_heads: Option<blaze_ladder::front2::program::lazy::BackingHeadsHandle>,
+        backing_poly_code: Option<blaze_ladder::front2::program::lazy::BackingPolyCodeHandle>,
         impl_shelf: Option<&'h dyn blaze_ladder::front2::buckets::ShelfSource>,
     ) -> CommandFront<'h, 'c, 'r> {
         CommandFront {
@@ -1096,6 +1066,7 @@ impl<'h, 'c, 'r> CommandFront<'h, 'c, 'r> {
             verified,
             shared_front: None,
             backing_heads,
+            backing_poly_code,
             impl_shelf,
         }
     }
@@ -1122,405 +1093,12 @@ impl<'h, 'c, 'r> CommandFront<'h, 'c, 'r> {
 /// line (engine_body_record.rs `StoreTyped`).
 pub(crate) type RunMaker<'h> = crate::code_pool::SerialMaker<'h, Runnable, ByKind<crate::engine_body_record::StoreTyped<'h>>>;
 
-// ---- Pillar #1: UnifiedCatalog / MonoWorker (`BZIR01`) Fast Path -------------------------
-
-/// Telemetry counters for Pillar #1 `UnifiedCatalog` / `MonoWorker` (`BZIR01`) fast-path lowering
-/// vs. legacy `Maker` fallback (Rule 16 & Rule 61: exact measured proof).
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub(crate) struct UnifiedFastPathStats {
-    pub(crate) unified_hits: u64,
-    pub(crate) legacy_fallback: u64,
-}
-
-impl UnifiedFastPathStats {
-    #[inline]
-    pub(crate) fn record_hit(&mut self) {
-        self.unified_hits = self.unified_hits.saturating_add(1);
-    }
-
-    #[inline]
-    pub(crate) fn record_fallback(&mut self) {
-        self.legacy_fallback = self.legacy_fallback.saturating_add(1);
-    }
-
-    #[inline]
-    pub(crate) fn merge(&mut self, other: UnifiedFastPathStats) {
-        self.unified_hits = self.unified_hits.saturating_add(other.unified_hits);
-        self.legacy_fallback = self.legacy_fallback.saturating_add(other.legacy_fallback);
-    }
-}
-
-use crate::code_pool::unified::{
-    UNIFIED_CATALOG_FRAME_RESERVE, UNIFIED_MONO_FRAME_RESERVE, reset_and_trim_scratch,
-};
-
-/// Zero-copy CAS lookup for a reachable item's persisted `BZIR01` unified body IR record:
-/// - `Grain::Workspace`: reads `BodyFacts::body_ir` from the body's `BodyCheck` facts record and
-///   verifies the referenced CAS record via `engine_body_record::open_body_ir`.
-/// - `Grain::Dependency | Grain::Toolchain`: probes `IdsLookup::dep_body_ir_key(tabled)` and
-///   verifies the record via `blaze_body::unified::open`.
-pub(crate) fn lookup_verified_unified<'m>(
-    ids: crate::run_ids::IdsLookup<'_>,
-    records: &dyn crate::engine_run_answer::Records,
-    tabled: ItemKey,
-    mut get_cas: impl FnMut(blaze_drive::Key) -> Option<&'m [u8]>,
-) -> Option<blaze_body::VerifiedUnified<'m>> {
-    use blaze_ladder::front2::program::lazy::typed::is_local;
-    use crate::run_ids::Grain;
-
-    if is_local(tabled) {
-        return None;
-    }
-    match ids.grain(tabled)? {
-        Grain::Workspace => {
-            let check = ids.check_of(tabled)?;
-            let facts_at = records.record(check).ok()??;
-            let facts_rec = get_cas(facts_at)?;
-            let blaze_drive::record::Stored::Whole(whole) = blaze_drive::record::open(facts_rec).ok()? else {
-                return None;
-            };
-            let facts_payload = crate::engine_run_answer::facts_of(check, whole.payload).ok()?;
-            let body_ir = crate::engine_body_facts::read(facts_payload).ok()?.body_ir?;
-            let ir_bytes = get_cas(blaze_drive::Key(body_ir.0))?;
-            let verified = match crate::engine_body_record::open_body_ir(check, body_ir, ir_bytes) {
-                Ok(v) => v,
-                Err(why) => {
-                    bstd::error::ignored(why, Ignore::UnifiedFastPathFallback);
-                    return None;
-                }
-            };
-            (verified.owner() == tabled).then_some(verified)
-        }
-        Grain::Toolchain | Grain::Dependency => {
-            let (body_ir, _class) = ids.dep_body_ir_key(tabled)?;
-            let ir_bytes = get_cas(blaze_drive::Key(body_ir.0))?;
-            let verified = blaze_body::unified::open(ir_bytes).ok()?;
-            (verified.owner() == tabled).then_some(verified)
-        }
-    }
-}
-
-/// Extracts a verified zero-copy extended `BZHV` [`HeadView<'m>`] for `key` from either raw
-/// `BZHV` bytes or a `BZFZ` frozen-head container (`FrozenHead::read`).
-pub(crate) fn open_extended_head_from_bzfz<'m>(
-    bytes: &'m [u8],
-    key: ItemKey,
-) -> Option<blaze_ladder::front2::head_record::HeadView<'m>> {
-    use blaze_ladder::front2::head_record::{EXTENDED_HEAD_MAGIC, HeadView};
-
-    if bytes.starts_with(EXTENDED_HEAD_MAGIC.as_slice()) {
-        let view = HeadView::open_extended(bytes).ok()?;
-        return (view.key() == key).then_some(view);
-    }
-    let frozen = blaze_ladder::front2::tables::head::FrozenHead::read(bytes).ok()?;
-    for entry in frozen.heads() {
-        if entry.record.starts_with(EXTENDED_HEAD_MAGIC.as_slice())
-            && let Ok(view) = HeadView::open_extended(entry.record)
-            && view.key() == key
-        {
-            return Some(view);
-        }
-    }
-    None
-}
-
-/// Probes CAS zero-copy for an extended `BZHV` [`HeadView<'m>`] stored in `key`'s `Signature`
-/// task record (if present).
-pub(crate) fn probe_cas_extended_head<'m>(
-    ids: crate::run_ids::IdsLookup<'_>,
-    records: &dyn crate::engine_run_answer::Records,
-    key: ItemKey,
-    mut get_cas: impl FnMut(blaze_drive::Key) -> Option<&'m [u8]>,
-) -> Option<blaze_ladder::front2::head_record::HeadView<'m>> {
-    let check = ids.check_of(key)?;
-    if check.kind != blaze_drive::Kind::Signature {
-        return None;
-    }
-    let rec_key = records.record(check).ok()??;
-    let rec_bytes = get_cas(rec_key)?;
-    let blaze_drive::record::Stored::Whole(whole) = blaze_drive::record::open(rec_bytes).ok()? else {
-        return None;
-    };
-    if let Some(view) = open_extended_head_from_bzfz(whole.payload, key) {
-        return Some(view);
-    }
-    let mut found = None;
-    let _ = crate::engine_seeds::each_run(whole.payload, &mut |_, _, from, len| {
-        if found.is_none()
-            && let Some(end) = from.checked_add(len)
-            && let Some(slice) = whole.payload.get(from..end)
-            && let Some(view) = open_extended_head_from_bzfz(slice, key)
-        {
-            found = Some(view);
-        }
-    });
-    found
-}
-
-/// Returns `true` iff `name` decodes to `(tabled, List::EMPTY)` (monomorphic instance with zero
-/// generic type arguments, safe for `MonoWorker`'s fresh ground type table).
-pub(crate) fn is_monomorphic_instance(tabled: ItemKey, name: &[u8], scratch: Alloc<'_>) -> bool {
-    let mut ground = blaze_typeck::PortableTys::new_in(scratch);
-    matches!(
-        blaze_ladder::symbols::decode_instance(name, &mut ground, scratch),
-        Ok((item, args)) if item == tabled && args == blaze_typeck::List::EMPTY
-    )
-}
-
-/// Wraps a sealed self-contained `CodeRecord` (0 outside targets, 0 source positions) emitted by
-/// `MonoWorker::build_mono_code_record` into a canonical `bzcent01` form-10 code entry.
-///
-/// Returns `false` (leaving `entry` unchanged) if the record carries outside targets or source
-/// positions or fails `CodeView::read` invariants.
-pub(crate) fn encode_unified_code_entry(code_bytes: &[u8], entry: &mut AVec<'_, u8>) -> bool {
-    let Ok(view) = blaze_tier::record::read(code_bytes) else {
-        return false;
-    };
-    if view.targets() != 0 || view.position_slots() != 0 {
-        return false;
-    }
-    let Ok(insts) = u32::try_from(view.code().len()) else {
-        return false;
-    };
-    if !view.is_x86_64() && !insts.is_multiple_of(4) {
-        return false;
-    }
-    let Ok(code_len) = u32::try_from(code_bytes.len()) else {
-        return false;
-    };
-    entry.clear();
-    entry.reserve(8 + 4 + 4 + 4 + code_bytes.len() + 20);
-    entry.extend_from_slice(&blaze_ladder::code_records::ENTRY_MAGIC);
-    entry.extend_from_slice(&blaze_ladder::code_records::ENTRY_FORM.to_le_bytes());
-    entry.extend_from_slice(&insts.to_le_bytes());
-    entry.extend_from_slice(&code_len.to_le_bytes());
-    entry.extend_from_slice(code_bytes);
-    // 0 declared instances, 0 statics, 0 thread-locals, 0 vtables, 0 read-list rows.
-    entry.extend_from_slice(&[0u8; 20]);
-    true
-}
-
-/// Collects `ir.owner()`, every `RefEntry::item_key()` in `ir.refs()`, and every nominal
-/// `PNode::Adt` key in `ir.tys()`, sorted and deduplicated deterministically (Rule 25).
-pub(crate) fn collect_unified_head_keys(
-    ir: blaze_body::VerifiedUnified<'_>,
-    out: &mut AVec<'_, ItemKey>,
-) {
-    out.push(ir.owner());
-    for r in ir.refs() {
-        out.push(r.item_key());
-    }
-    let view = ir.tys();
-    for i in 0..view.len() {
-        let Ok(idx) = u32::try_from(i) else { break };
-        if let Some(blaze_typeck::PNode::Adt(adt_key, _)) = view.get(blaze_typeck::PTy(idx)) {
-            out.push(adt_key);
-        }
-    }
-    out.sort_unstable_by_key(|k| k.0);
-    out.dedup();
-}
-
-/// Attempts the Pillar #1 `UnifiedCatalog` / `MonoWorker` (`BZIR01`) fast path to lower
-/// `(tabled, name)` into a canonical `bzcent01` code entry directly from mmap'd `BZIR01` bytes.
-///
-/// Succeeds ONLY when `catalog.body(tabled)` and `catalog.head(tabled)` exist, `(tabled, name)`
-/// is monomorphic, EVERY `RefEntry` head in `ir.refs()` resolves in `catalog`, and
-/// `MonoWorker::build_mono_code_record` produces a self-contained sealed `CodeRecord`.
-pub(crate) fn try_lower_unified_code_entry<'m>(
-    catalog: &'m blaze_ladder::unified::UnifiedCatalog<'m>,
-    builder: &Builder,
-    fn_frame: &mut bstd::mem::Frame,
-    tabled: ItemKey,
-    name: &[u8],
-    entry: &mut AVec<'_, u8>,
-    stats: &mut UnifiedFastPathStats,
-) -> bool {
-    let Some(ir) = catalog.body(tabled) else {
-        stats.record_fallback();
-        return false;
-    };
-    if catalog.head(tabled).is_none() {
-        stats.record_fallback();
-        return false;
-    }
-    {
-        fn_frame.reset();
-        let scratch_erased = blaze_own::Erased::new(&*fn_frame);
-        let scratch = scratch_erased.handle();
-        if !is_monomorphic_instance(tabled, name, scratch) {
-            stats.record_fallback();
-            return false;
-        }
-        if catalog.resolve_body_refs(ir, scratch).is_err() {
-            stats.record_fallback();
-            return false;
-        }
-    }
-    let config = blaze_ladder::unified::UnifiedAdtsConfig::from_settings(builder.settings);
-    let mut worker = blaze_ladder::unified::MonoWorker::new(catalog, config, fn_frame);
-    let out_alloc = *entry.allocator();
-    let Ok(code_bytes) = worker.build_mono_code_record(tabled, &[], builder.isa, out_alloc) else {
-        stats.record_fallback();
-        return false;
-    };
-    if encode_unified_code_entry(code_bytes.as_slice(), entry) {
-        stats.record_hit();
-        true
-    } else {
-        stats.record_fallback();
-        false
-    }
-}
-
-/// Attempts the Pillar #1 `UnifiedCatalog` / `MonoWorker` (`BZIR01`) fast path to lower
-/// `(tabled, name)` directly into a verified [`blaze_ladder::run::make_one::BuiltLir`] with zero
-/// `LazyProgram` / `Store` / `Keys` overhead.
-///
-/// Succeeds ONLY when `catalog.body(tabled)` and `catalog.head(tabled)` exist, `(tabled, name)`
-/// is monomorphic, EVERY `RefEntry` head in `ir.refs()` resolves in `catalog`, and
-/// `MonoWorker::build_mono_lir` produces verified LIR with 0 external symbol refs.
-pub(crate) fn try_lower_unified_built_lir<'m>(
-    catalog: &'m blaze_ladder::unified::UnifiedCatalog<'m>,
-    settings: Settings,
-    fn_frame: &mut bstd::mem::Frame,
-    tabled: ItemKey,
-    name: &[u8],
-    shared: blaze_own::SharedAlloc<'static>,
-    stats: &mut UnifiedFastPathStats,
-) -> Option<blaze_ladder::run::make_one::BuiltLir<blaze_own::SharedAlloc<'static>>> {
-    let Some(ir) = catalog.body(tabled) else {
-        stats.record_fallback();
-        return None;
-    };
-    if catalog.head(tabled).is_none() {
-        stats.record_fallback();
-        return None;
-    }
-    {
-        fn_frame.reset();
-        let scratch_erased = blaze_own::Erased::new(&*fn_frame);
-        let scratch = scratch_erased.handle();
-        if !is_monomorphic_instance(tabled, name, scratch) {
-            stats.record_fallback();
-            return None;
-        }
-        if catalog.resolve_body_refs(ir, scratch).is_err() {
-            stats.record_fallback();
-            return None;
-        }
-    }
-    let config = blaze_ladder::unified::UnifiedAdtsConfig::from_settings(settings);
-    let mut worker = blaze_ladder::unified::MonoWorker::new(catalog, config, fn_frame);
-    let Ok(out) = worker.build_mono_lir(tabled, &[], shared) else {
-        stats.record_fallback();
-        return None;
-    };
-    if out.ref_count != 0 || out.static_count != 0 || out.tls_count != 0 || out.vtable_count != 0 {
-        stats.record_fallback();
-        return None;
-    }
-    let Ok(func) = blaze_lir::persist::read_to_func_in(out.lir_bytes.as_slice(), shared) else {
-        stats.record_fallback();
-        return None;
-    };
-    stats.record_hit();
-    Some(blaze_ladder::run::make_one::BuiltLir {
-        func,
-        funcs: Vec::new_in(shared),
-        statics: Vec::new_in(shared),
-        c_statics: Vec::new_in(shared),
-        vtables: Vec::new_in(shared),
-        vtable_data: Vec::new_in(shared),
-        tls: Vec::new_in(shared),
-        traps: Vec::new_in(shared),
-        c_text: Vec::new_in(shared),
-    })
-}
-
-/// Encodes a verified, libm-prepared [`blaze_ladder::run::make_one::BuiltLir`] and its reached
-/// `declared` instances into the canonical 16-byte-aligned `BLZLIR03` wire format via the one home
-/// in `blaze_ladder::run::make_one::export_lto` (Rule 11, Rule 30).
-pub(crate) fn encode_built_lir_in<A: core::alloc::Allocator>(
-    built: &blaze_ladder::run::make_one::BuiltLir<A>,
-    declared: &DeclaredList<'_>,
-    scratch: Alloc<'_>,
-    out: &mut AVec<'_, u8>,
-) -> Option<()> {
-    blaze_ladder::run::make_one::export_lto::encode_built_lir_with_declared_into(
-        built,
-        declared.len(),
-        |i| declared.row(i),
-        scratch,
-        out,
-    )
-}
-
-/// Shared lock-free `UnifiedCatalog` / `MonoWorker` (`BZIR01`) lowering core (Rule 30) used by
-/// both main-thread [`VerifiedRunMaker::try_make_unified`] (via `Lent::get`) and parallel Tier-0
-/// workers via [`PrefetchContext::try_make_unified`] (via `StoreSnapshot::get`).
-#[expect(clippy::too_many_arguments, reason = "shared BZIR01 unified lowering core over any CAS reader")]
-fn try_make_unified_with<'m>(
-    ids_lookup: crate::run_ids::IdsLookup<'_>,
-    records: &dyn crate::engine_run_answer::Records,
-    builder: &Builder,
-    fn_frame: &mut Option<bstd::mem::Frame>,
-    tabled: ItemKey,
-    name: &[u8],
-    entry: &mut AVec<'_, u8>,
-    stats: &mut UnifiedFastPathStats,
-    mut get_cas: impl FnMut(blaze_drive::Key) -> Option<&'m [u8]>,
-) -> bool {
-    let Some(ir) = lookup_verified_unified(ids_lookup, records, tabled, &mut get_cas) else {
-        stats.record_fallback();
-        return false;
-    };
-    let Ok(cat_frame) = bstd::mem::Frame::with_reserve(UNIFIED_CATALOG_FRAME_RESERVE, bstd::mem::Tag::Other) else {
-        stats.record_fallback();
-        return false;
-    };
-    let cat_erased = blaze_own::Erased::new(&cat_frame);
-    let cat_alloc = cat_erased.handle();
-    let mut head_keys: AVec<'_, ItemKey> = Vec::new_in(cat_alloc);
-    collect_unified_head_keys(ir, &mut head_keys);
-    let mut cat_builder = blaze_ladder::unified::UnifiedCatalogBuilder::new_in(cat_alloc);
-    cat_builder.add_verified_body(ir);
-    for &hk in head_keys.iter() {
-        if let Some(head) = probe_cas_extended_head(ids_lookup, records, hk, &mut get_cas) {
-            cat_builder.add_head_view(hk, head);
-        }
-    }
-    let Ok(catalog) = cat_builder.build() else {
-        stats.record_fallback();
-        return false;
-    };
-    let frame = match fn_frame.as_mut() {
-        Some(frame) => frame,
-        None => {
-            let Ok(frame) = bstd::mem::Frame::with_reserve(UNIFIED_MONO_FRAME_RESERVE, bstd::mem::Tag::Other) else {
-                stats.record_fallback();
-                return false;
-            };
-            fn_frame.insert(frame)
-        }
-    };
-    let ok = try_lower_unified_code_entry(&catalog, builder, frame, tabled, name, entry, stats);
-    reset_and_trim_scratch(frame);
-    ok
-}
-
-/// Wraps [`RunMaker`] with persisted `BZTV` [`crate::test_cache::VerifiedCache`] O(1) verification
-/// and recording (shared with `blaze test` and `blaze build`, rule 30), Pillar #1 `UnifiedCatalog`
-/// / `MonoWorker` (`BZIR01`) zero-copy fast-path lowering when `BodyFacts::body_ir` and all
-/// `RefEntry` heads are present, and deferred `prepare_local` until a `verify_keyed` miss or
-/// legacy `make` so `BZTV` and `BZIR01` hits never construct `RecordsProgram`.
+/// Checks and records persisted BZTV verification, deferring local preparation until
+/// a cache miss or a request for the canonical AIR maker.
 pub(crate) struct VerifiedRunMaker<'h> {
     inner: RunMaker<'h>,
     ids: ReadableRunIds<'h>,
-    typed: crate::engine_body_record::TypedFrom<'h>,
-    builder: Builder,
-    unified_frame: Option<bstd::mem::Frame>,
-    unified_stats: UnifiedFastPathStats,
+    lir_frame: Option<bstd::mem::Frame>,
     verified: Option<crate::test_cache::VerifiedCache>,
     pending_enclosers: crate::test_drive::suite_cache::LocalEnclosers,
     clock: Option<blaze_core::wait::Monotonic>,
@@ -1552,40 +1130,6 @@ impl<'h> VerifiedRunMaker<'h> {
 
     pub(crate) fn prefetch_context(&self) -> Option<PrefetchContext<'h>> {
         self.prefetch.clone()
-    }
-
-    /// Measured Pillar #1 `UnifiedCatalog` / `MonoWorker` (`BZIR01`) fast-path hits vs. legacy
-    /// `Maker` fallbacks recorded by this run maker.
-    #[allow(dead_code, reason = "telemetry accessor for Pillar #1 BZIR01 cutover stats")]
-    pub(crate) fn unified_stats(&self) -> UnifiedFastPathStats {
-        self.unified_stats
-    }
-
-    /// Attempts to lower `(tabled, name)` directly from zero-copy mmap'd `BZIR01` bytes via
-    /// `UnifiedCatalog` + `MonoWorker::build_mono_code_record` before touching legacy `Maker`.
-    fn try_make_unified(&mut self, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> bool {
-        if self.prefetch.as_ref().is_some_and(|p| p.shared_front.profiles_witness_calls()) {
-            return false;
-        }
-        let lent = self.typed.lent;
-        try_make_unified_with(
-            self.ids.lookup(),
-            self.typed.records,
-            &self.builder,
-            &mut self.unified_frame,
-            tabled,
-            name,
-            entry,
-            &mut self.unified_stats,
-            |key| match lent.get(&blaze_cas::Key(key.0)) {
-                Ok(Some(lend)) => Some(lend.bytes),
-                Ok(None) => None,
-                Err(why) => {
-                    bstd::error::ignored(why, Ignore::UnifiedFastPathFallback);
-                    None
-                }
-            },
-        )
     }
 
     fn instance_shown(&self, tabled: ItemKey, name: &[u8]) -> Option<blaze_ladder::run::make_one::InstanceShown> {
@@ -1623,40 +1167,16 @@ impl<'h> VerifiedRunMaker<'h> {
         out: &mut AVec<'_, u8>,
     ) -> bool {
         self.flush_pending_local();
-        let fn_frame = match self.unified_frame.as_mut() {
-            Some(frame) => {
-                frame.reset();
-                frame
-            }
+        let fn_frame = match self.lir_frame.as_mut() {
+            Some(frame) => frame,
             None => {
-                let Ok(frame) = bstd::mem::Frame::with_reserve(UNIFIED_MONO_FRAME_RESERVE, bstd::mem::Tag::Other) else {
+                let Ok(frame) = bstd::mem::Frame::with_reserve(LIR_SCRATCH_FRAME_RESERVE, bstd::mem::Tag::Other) else {
                     return false;
                 };
-                self.unified_frame.insert(frame)
+                self.lir_frame.insert(frame)
             }
         };
-        let ok = {
-            let scratch_erased = blaze_own::Erased::new(&*fn_frame);
-            let scratch = scratch_erased.handle();
-            let mut declared = DeclaredList::new_in(scratch);
-            match self.inner.build_lir_with_reach_in(grant, tabled, name, Some(&mut declared), scratch) {
-                Ok(mut built) => {
-                    let is_noreturn = (built.func.view().head.attrs & blaze_lir::func::FnAttrs::NORETURN) != 0;
-                    if is_noreturn {
-                        false
-                    } else if blaze_ladder::run::make_one::export_lto::prepare_built_lir_in_place(&mut built, machine, scratch).is_err() {
-                        false
-                    } else if blaze_lir::verify::verify_in(built.func.view(), scratch).is_err() {
-                        false
-                    } else {
-                        encode_built_lir_in(&built, &declared, scratch, out).is_some()
-                    }
-                }
-                Err(_) => false,
-            }
-        };
-        reset_and_trim_scratch(fn_frame);
-        ok
+        self.inner.capture_blzlir_in(grant, tabled, name, machine, fn_frame, out)
     }
 }
 
@@ -1664,16 +1184,18 @@ impl Make for VerifiedRunMaker<'_> {
     type Error = RunError;
     type Grant = crate::code_pool::PoolGrant<Runnable>;
 
+    fn take_poly_artifact(&mut self) -> Option<blaze_ladder::code_records::PolyCanonicalArtifact> {
+        self.inner.take_poly_artifact()
+    }
+
+    fn set_checked_body_digest(&mut self, digest: Option<blaze_ids::ContentId>) {
+        self.inner.set_checked_body_digest(digest);
+    }
+
     fn make(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
         let began = self.clock.map(|c| blaze_core::wait::Clock::now(&c));
-        let res = if self.try_make_unified(tabled, name, entry) {
-            let _ = self.inner.take_captured_lir();
-            self.pending_enclosers = crate::test_drive::suite_cache::LocalEnclosers::default();
-            Ok(())
-        } else {
-            self.flush_pending_local();
-            self.inner.make(grant, tabled, name, entry)
-        };
+        self.flush_pending_local();
+        let res = self.inner.make(grant, tabled, name, entry);
         if let (Some(t0), Some(c)) = (began, self.clock) {
             let ns = u64::try_from(blaze_core::wait::Clock::now(&c).saturating_sub(t0).as_nanos()).unwrap_or(u64::MAX);
             self.make_ns = self.make_ns.saturating_add(ns);
@@ -1755,6 +1277,7 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
         self.shared_front = Some(std::sync::Arc::new_in(
             blaze_ladder::front2::program::lazy::SharedLazyFront::new_in(shared)
                 .with_backing_heads(self.backing_heads.clone())
+                .with_backing_poly_code(self.backing_poly_code.clone())
                 .with_witness_profiling()
                 .with_witness_specializations(selected),
             shared,
@@ -1780,7 +1303,8 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
             .get_or_insert_with(|| {
                 std::sync::Arc::new_in(
                     blaze_ladder::front2::program::lazy::SharedLazyFront::new_in(shared)
-                        .with_backing_heads(self.backing_heads.clone()),
+                        .with_backing_heads(self.backing_heads.clone())
+                        .with_backing_poly_code(self.backing_poly_code.clone()),
                     shared,
                 )
             })
@@ -1817,10 +1341,7 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
         Ok(VerifiedRunMaker {
             inner,
             ids: *ids,
-            typed: self.typed,
-            builder: self.builder,
-            unified_frame: None,
-            unified_stats: UnifiedFastPathStats::default(),
+            lir_frame: None,
             verified: self.verified.take(),
             pending_enclosers: crate::test_drive::suite_cache::LocalEnclosers::default(),
             clock: Some(self.make_watch.clock),
@@ -1973,9 +1494,23 @@ pub(crate) fn record_publication<'h>(
         // today's names records needs neither a body check nor a maker.
         let records = names()?.records;
         let alloc = *values.allocator();
-        position_values(&view, symbol, values, |item, site| records.source_position(item, site, alloc))?;
+        position_values(&view, symbol, values, |item, site| records.source_position(item, site, alloc))
+            .map_err(|err| attach_position_source_error(err, records))?;
     }
     Ok(false)
+}
+
+fn attach_position_source_error(
+    err: ParentError,
+    records: &blaze_ladder::front2::source::Records<'_>,
+) -> ParentError {
+    match err {
+        ParentError::Position { symbol, row, why, detail: None } => {
+            let detail = records.errors().first().map(|first| std::format!("{first}").into_boxed_str());
+            ParentError::Position { symbol, row, why, detail }
+        }
+        other => other,
+    }
 }
 
 fn position_values(
@@ -1991,7 +1526,7 @@ fn position_values(
         let answer = match previous {
             Some((last, answer)) if last == site => answer,
             _ => {
-                let answer = source(site.0, site.1).map_err(|why| ParentError::Position { symbol, row, why })?;
+                let answer = source(site.0, site.1).map_err(|why| ParentError::Position { symbol, row, why, detail: None })?;
                 previous = Some((site, answer));
                 answer
             }
@@ -2888,35 +2423,40 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             return Ok(PooledLookup::Ready);
         }
 
-        // 3. Forward walk from roots up to `MOST_WALKED` when the start-list cap broke the chain.
-        let mut walked = 0usize;
-        let mut at = 0usize;
+        // 3. Expand cached edges when the start-list cap broke the chain. A miss leaves
+        // the row waiting. Only the requested row and its data dependencies may start work.
+        // Step placed rows again here if a cache hit has just made them reachable.
+        at = 0;
         while row.is_none() && at < started.walk.len() {
             if started.walk.how(at) == How::Waiting {
-                if walked == MOST_WALKED {
-                    return Err(ParentError::TooFar { symbol: symbol.0, most: MOST_WALKED });
-                }
-                walked += 1;
-                let cleared = clear(front, started, at)?;
-                let (WalkRow(r), proof) = cleared.into_parts();
-                if let Some(job) = begin_row_pooled(
-                    cx,
-                    front,
-                    started,
-                    &mut **store,
-                    &builder,
-                    ahead,
-                    in_flight,
-                    next_flight_seq,
-                    top_compile,
-                    r,
-                    proof,
-                    FlightKind::Demand,
-                    true,
-                    *alloc,
-                    shared,
-                )? {
-                    return Ok(PooledLookup::Begun(job));
+                let sym = started.walk.symbol(at).0;
+                let placed_key = Cleared::placed(&started.walk, placed.as_slice(), at)
+                    .and_then(|cleared| cleared.into_placed_parts().2);
+                if let Some(key) = placed_key {
+                    started.walk.step_placed::<RunError>(at, key, &**store, front.form(), MOST_WALKED, &mut started.scratch)
+                        .map_err(|why| ParentError::Walk { symbol: sym, why })?;
+                } else {
+                    let tabled = started.walk.tabled(at);
+                    let enclosers = crate::test_drive::suite_cache::local_enclosers_of(&started.walk, at, tabled);
+                    let heavy = heavy(front, &mut started.heavy, &started.start)?;
+                    let _cleared = Cleared::gated(&started.walk, &heavy.ids, at)?;
+                    front.set_local_enclosers(&mut heavy.maker, enclosers);
+                    let begun = started.walk.begin(
+                        at, &heavy.ids, &mut **store, &builder, &builder.producer,
+                        &mut heavy.maker, front.form(), MOST_WALKED, &mut started.scratch,
+                    ).map_err(|why| ParentError::Walk { symbol: sym, why })?;
+                    match begun {
+                        body_ids::Begun::Stepped(one) => {
+                            let body_ids::Stepped::Found(key) = one.stepped else {
+                                unreachable!("Walk::begin on a waiting row can only step a cache hit");
+                            };
+                            ahead.push(Ahead::Found { row: WalkRow(at), key });
+                        }
+                        body_ids::Begun::Make(pending) => {
+                            started.walk.abandon::<RunError>(pending)
+                                .map_err(|why| ParentError::Walk { symbol: sym, why })?;
+                        }
+                    }
                 }
                 row = started.walk.row_of(&code);
             }
@@ -3537,6 +3077,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         symbol: [u8; 32],
         entry: &[u8],
         lir: Option<&[u8]>,
+        poly_artifact: Option<&blaze_ladder::code_records::PolyCanonicalArtifact>,
         pgo_weights: Option<&dyn PgoWeights>,
         spec_limit: usize,
         shared: blaze_own::SharedAlloc<'static>,
@@ -3554,9 +3095,10 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         let heavy = started.heavy.as_mut().ok_or_else(|| ParentError::NothingAsked)?;
         let row = pending.row();
         let tabled = started.walk.tabled(row);
-        let one = match started.walk.finish::<RunError>(
+        let one = match started.walk.finish_with_poly::<RunError>(
             pending,
             entry,
+            poly_artifact,
             &heavy.ids,
             &mut *self.store,
             self.front.form(),
@@ -3677,7 +3219,11 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
     /// a worker ([`body_ids::Order::make`]). The walk finishes the row (puts the entry under its
     /// key, reaches what it declares), and the row is kept to be served when its need is asked
     /// again, as a row stepped ahead is.
-    pub(crate) fn made(&mut self, entry: &[u8]) -> Result<(), ParentError> {
+    pub(crate) fn made(
+        &mut self,
+        entry: &[u8],
+        poly_artifact: Option<&blaze_ladder::code_records::PolyCanonicalArtifact>,
+    ) -> Result<(), ParentError> {
         let sym = self.last_asked.take().ok_or_else(|| ParentError::NothingAsked)?;
         let pos = self.in_flight.iter().position(|f| f.symbol == sym).ok_or_else(|| ParentError::NothingAsked)?;
         let InFlight { pending, symbol, .. } = self.in_flight.remove_swap(pos);
@@ -3686,7 +3232,9 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         let row = pending.row();
         let one = started
             .walk
-            .finish::<RunError>(pending, entry, &heavy.ids, &mut *self.store, self.front.form(), MOST_WALKED, &mut started.scratch)
+            .finish_with_poly::<RunError>(
+                pending, entry, poly_artifact, &heavy.ids, &mut *self.store, self.front.form(), MOST_WALKED, &mut started.scratch,
+            )
             .map_err(|why| ParentError::Walk { symbol, why })?;
         let stepped = match one.stepped {
             body_ids::Stepped::Found(key) => Stepped::Found(key),
@@ -3763,6 +3311,11 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         self.started.is_none()
     }
 
+    /// A reached function has enough instance information to answer its first call.
+    pub(crate) fn has_function_row(&self, symbol: CodeSymbol) -> bool {
+        self.started.as_ref().is_some_and(|started| started.walk.row_of(&symbol).is_some())
+    }
+
     /// Whether the body ids and the maker have been made.
     pub(crate) fn is_heavy(&self) -> bool {
         self.started.as_ref().is_some_and(|started| started.heavy.is_some())
@@ -3818,18 +3371,6 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         F: Front<Maker = VerifiedRunMaker<'h>>,
     {
         self.started.as_ref().and_then(|s| s.heavy.as_ref()).map_or_else(LoweringCounts::default, |heavy| heavy.maker.lowering_counts())
-    }
-
-    /// Measured Pillar #1 `UnifiedCatalog` / `MonoWorker` (`BZIR01`) fast-path telemetry for this run.
-    #[allow(dead_code, reason = "telemetry accessor for Pillar #1 BZIR01 cutover stats")]
-    pub(crate) fn unified_stats<'h>(&self) -> UnifiedFastPathStats
-    where
-        F: Front<Maker = VerifiedRunMaker<'h>>,
-    {
-        self.started
-            .as_ref()
-            .and_then(|s| s.heavy.as_ref())
-            .map_or_else(UnifiedFastPathStats::default, |heavy| heavy.maker.unified_stats())
     }
 
     pub(crate) fn verified_closed_contents<'v>(&self, alloc: Alloc<'v>) -> crate::test_cache::VerifiedClosedContents<'v> {
@@ -4977,14 +4518,30 @@ fn stored(served: &Served<'_>) -> Option<CodeKey> {
     }
 }
 
-/// A cached optimized record can use data that inlining added, but cannot bring new data of
-/// its own. Return the exact targets checked by the wire writer, only if they can all stand.
+/// Inlining can import function targets from a callee whose baseline was never walked.
+/// Every function target must already be resolvable before the optimized bytes can be sent.
+pub(crate) fn opt_functions_known(
+    view: &blaze_tier::record::RecordView<'_>,
+    mut known: impl FnMut(CodeSymbol) -> bool,
+) -> bool {
+    (0..view.targets()).all(|i| {
+        let target = view.target(i);
+        target.space != Space::Func || known(target.symbol)
+    })
+}
+
+/// A cached optimized record may use data already available to the child and functions the
+/// parent can resolve. Return the exact data targets checked by the wire writer.
 fn opt_publication<'b>(
     bytes: &'b [u8],
+    function_known: impl FnMut(CodeSymbol) -> bool,
     mut placed: impl FnMut(Symbol) -> bool,
     mut named: impl FnMut(Symbol),
 ) -> Option<blaze_tier::record::RecordView<'b>> {
     let view = blaze_tier::record::read(bytes).ok()?;
+    if !opt_functions_known(&view, function_known) {
+        return None;
+    }
     let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
     let mut ready = true;
     blaze_ladder::code_records::statics::each_code_static_named(&view, |target| {
@@ -5029,6 +4586,12 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
             flight.spec_depth = 0;
             *last_asked = Some(symbol.0);
             return Ok(Resolved::Waiting);
+        }
+        // The pooled lookup already exhausted cached reachability for this need. In
+        // particular, don't enter the single-ask forward walk to compile unrelated rows.
+        if let Some(pos) = settled_unknown.iter().position(|s| *s == symbol.0) {
+            settled_unknown.remove_swap(pos);
+            return Ok(Resolved::Unknown);
         }
         // The forward walk's bound is the need's: under `Pooled` it is kept across the need's
         // waits, and set back once the need is reached or unknown.
@@ -5123,12 +4686,6 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
         }
         *walked = 0;
         let Some(row) = row else {
-            // If `begin_pooled_demand` already settled `symbol` as `Unknown`, settle immediately
-            // even while unrelated speculative jobs remain in `in_flight`.
-            if let Some(pos) = settled_unknown.iter().position(|s| *s == symbol.0) {
-                settled_unknown.remove_swap(pos);
-                return Ok(Resolved::Unknown);
-            }
             // Otherwise wait only within the bounded in-flight window (`pick_unknown_in_flight`).
             if codes == Codes::Pooled
                 && let Some(waiting_on) =
@@ -5218,7 +4775,12 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
         // The entire baseline data batch is now filed. An optimized record can use any of it
         // or previously sent data. Keep exact names for the wire, and baseline names for replay.
         let opt_hit = opt_candidate
-            && opt_publication(opt_buf.as_slice(), |target| told.contains(&target.0), |target| last_start_named.push(target)).is_some();
+            && opt_publication(
+                opt_buf.as_slice(),
+                |target| started.walk.row_of(&target).is_some(),
+                |target| told.contains(&target.0),
+                |target| last_start_named.push(target),
+            ).is_some();
         let record_to_send = if opt_hit {
             last_start_named.extend_from_slice(&named[datum_names..]);
             core::mem::swap(named, last_start_named);
@@ -5519,7 +5081,12 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
             opt_buf.clear();
             if front.opt_record_for(code.symbol, code.key, opt_buf) {
                 let mut named = Vec::new_in(alloc);
-                if let Some(opt_view) = opt_publication(opt_buf.as_slice(), stands, |target| named.push(target)) {
+                if let Some(opt_view) = opt_publication(
+                    opt_buf.as_slice(),
+                    |target| needs.published_record(&target.0).is_some(),
+                    stands,
+                    |target| named.push(target),
+                ) {
                     // The certified canonical names already verify the data batch. Preserve its
                     // descriptor setup even when the opt record itself does not use it.
                     if view.named().any(|target| target.0 == descriptor) {
@@ -6715,6 +6282,101 @@ pub(crate) fn compile_osr_variant_in<'a>(
 #[path = "run_parent_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[test]
+fn opt_publication_requires_walk_rows_for_every_function_target() {
+    use blaze_code::record::{Target, Word};
+    use blaze_ladder::symbols::fn_symbol_of_name;
+    use blaze_tier::record::{DeclaredKind, DeclaredRow, Emitted, encode, seal};
+
+    let frame = bstd::mem::Frame::with_reserve(1 << 17, bstd::mem::Tag::Other).expect("the test's frame");
+    let erased = blaze_own::Erased::new(&frame);
+    let alloc = erased.handle();
+    // Instance names with no type arguments contain the item and a zero argument count.
+    let names = [1u128, 2].map(|item| {
+        let mut name = [0u8; 20];
+        name[..16].copy_from_slice(&item.to_le_bytes());
+        name
+    });
+    let targets = names.each_ref().map(|name| fn_symbol_of_name(name));
+    let mut record = Emitted::new_in(alloc);
+    record.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+    record.relro.resize(16, 0);
+    for ((name, symbol), (index, item)) in names.iter().zip(targets).zip([(0u32, 1u128), (1, 2)]) {
+        record.targets.push(Target { space: Space::Func, symbol });
+        record.words.push(Word { at: index * 8, target: index, addend: 0 });
+        record.declared.push(DeclaredRow {
+            symbol,
+            kind: DeclaredKind::Instance,
+            item,
+            at: index * 20,
+            len: 20,
+        });
+        record.text.extend_from_slice(name);
+    }
+    let mut bytes = Vec::new_in(alloc);
+    encode(&seal(record).expect("both function targets have declared instance metadata"), &mut bytes);
+
+    let mut walk = Walk::new_in(alloc);
+    walk.root::<RunError>((ItemKey(1), &names[0]), MOST_WALKED).expect("root the first target");
+    assert!(walk.row_of(&targets[0]).is_some());
+    assert!(walk.row_of(&targets[1]).is_none());
+    assert!(
+        opt_publication(&bytes, |target| walk.row_of(&target).is_some(), |_| false, |_| {}).is_none(),
+        "an optimized record cannot publish a function target absent from the walk"
+    );
+
+    walk.root::<RunError>((ItemKey(2), &names[1]), MOST_WALKED).expect("root the missing target");
+    assert!(
+        opt_publication(&bytes, |target| walk.row_of(&target).is_some(), |_| false, |_| {}).is_some(),
+        "the same sealed record can publish once both function targets have walk rows"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn pooled_demand_walks_past_a_cas_miss_without_compiling_it() {
+    use core::cell::Cell;
+    use blaze_ladder::code_records::MemoryStore;
+    use bstd::io::{Io, Limits, SimWorld};
+    use bstd::mem::TASK_FRAME;
+    use bstd::test::BUDGET;
+    use tests::{ECHO, HUB, LEAF, SHOUT, ToyFolder, ToyFront, builder, symbol_of};
+
+    let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+    let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("the test's frame");
+    let erased = blaze_own::Erased::new(&frame);
+    let alloc = erased.handle();
+    let mut store = MemoryStore::new_in(alloc);
+    let (calls, starts) = (Cell::new(0), Cell::new(0));
+    let front = || ToyFront { calls: &calls, starts: &starts, clean: true, root: HUB };
+    let leaf = symbol_of(LEAF);
+    {
+        let mut folder = ToyFolder::default();
+        let mut lazy = Lazy::new(&cx, front(), &mut folder, &mut store, builder(), alloc);
+        for item in [HUB, SHOUT, LEAF] {
+            assert!(matches!(lazy.resolve(&symbol_of(item)).expect("seed the cached path"), Resolved::Record { .. }));
+        }
+    }
+
+    calls.set(0);
+    let mut folder = ToyFolder::default();
+    let mut lazy = Lazy::new(&cx, front(), &mut folder, &mut store, builder(), alloc);
+    lazy.make_by(Codes::Pooled);
+    let shared = blaze_own::testing::heap().shared();
+    assert!(matches!(lazy.begin_pooled_demand(&leaf, shared).expect("find the cached path"), PooledLookup::Ready));
+
+    let unknown = Symbol([0xfe; 32]);
+    assert!(matches!(lazy.begin_pooled_demand(&unknown, shared).expect("probe an unknown symbol"), PooledLookup::Unknown));
+    assert!(matches!(lazy.resolve(&unknown).expect("publish the lookup result"), Resolved::Unknown));
+    let walk = &lazy.started.as_ref().expect("started").walk;
+    let echo = walk.row_of(&CodeSymbol(symbol_of(ECHO).0)).expect("the uncached sibling was reached");
+    assert_eq!(walk.how(echo), How::Waiting);
+    assert_eq!(lazy.in_flight_len(), 0);
+    assert_eq!(calls.get(), 0);
+}
+
 /// A warm run replayed from today's list: every first call answered with no resolve, statics
 /// included, and the control without the static-naming groups (run_replay_tests.rs).
 #[cfg(test)]
@@ -6870,7 +6532,7 @@ fn positioned_groups_are_listed_with_their_values_and_replayed_under_todays_cert
     let mut out = std::vec::Vec::new();
     // Matched by variant, so the error is ended here (any other variant panics, shown).
     let error = bstd::test::expect_err(needs.answer(Needed::Symbol(FUNCTION), &mut front, &mut out));
-    let ParentError::Position { symbol, row, why: PositionGap::Unanswered } = error else { panic!("no resolver: not the position refusal: {error:?}") };
+    let ParentError::Position { symbol, row, why: PositionGap::Unanswered, detail: None } = error else { panic!("no resolver: not the position refusal: {error:?}") };
     assert!(symbol == FUNCTION.0 && row == line);
     assert!(out.is_empty() && needs.first().is_empty());
     std::println!("positions: (11, 7) then (14, 7); today's list replays (11, 7) with no lookup; another certificate's resolves (14, 7); missing source refused");
@@ -6878,189 +6540,23 @@ fn positioned_groups_are_listed_with_their_values_and_replayed_under_todays_cert
 
 #[cfg(test)]
 #[test]
-fn unified_catalog_fast_path_lowers_bzir01_and_counts_hits_vs_legacy_fallback() {
-    use blaze_body::{
-        BinOp, BlockKind, BodyBuilder, Callee, ConstDecl, ConstKind, LocalDecl, LocalKind, Operand, RefEntry, Span,
-        StmtKind, UnifiedInput, Unwind, Value, ref_kind, unified_flags,
+fn position_error_surfaces_logged_records_detail() {
+    use blaze_code::record::{PositionField, PositionPart, PositionRow};
+    use blaze_ladder::seam::PositionGap;
+
+    let row = PositionRow { part: PositionPart::Relro, at: 8, item: 0xdead_beef, site: 1203, field: PositionField::Line };
+    let bare = ParentError::Position { symbol: [0xaa; 32], row, why: PositionGap::NoItem, detail: None };
+    let bare_text = std::format!("{bare}");
+    assert!(bare_text.contains("item 0xdeadbeef at byte 1203"), "{bare_text}");
+    assert!(!bare_text.contains("rebuild it"), "{bare_text}");
+
+    let stale = ParentError::Position {
+        symbol: [0xaa; 32],
+        row,
+        why: PositionGap::NoItem,
+        detail: Some(Box::from("stale file surface")),
     };
-    use blaze_ids::ContentId;
-    use blaze_ids::producer::{CodeBuilder, Producers};
-    use blaze_ladder::code_records::EntryView;
-    use blaze_ladder::front2::head_record::{
-        DefOrigin, ExtendedHeadInput, FnRowFacts, FnRowKind, HeadViewKind, encode_extended_head,
-    };
-    use blaze_ladder::symbols::encode_instance;
-    use blaze_ladder::unified::UnifiedCatalogBuilder;
-    use blaze_typeck::{List, Mutbl, PNode, PTy, PTys, UintTy};
-
-    const TABLE: [PNode; 2] = [PNode::Bool, PNode::Uint(UintTy::U32)];
-    const NO_LISTS: [PTy; 0] = [];
-    const U32_TY: PTy = PTy(1);
-    const K_ADD: ItemKey = ItemKey(0x2222_0000_0000_0000_0000_0000_0000_0001);
-    const K_CALLER: ItemKey = ItemKey(0x2222_0000_0000_0000_0000_0000_0000_0002);
-    const K_MISSING: ItemKey = ItemKey(0x2222_0000_0000_0000_0000_0000_0000_0099);
-
-    let heap = blaze_own::testing::heap();
-    let alloc = heap.alloc();
-    let shared = heap.shared();
-
-    let make_head = |key: ItemKey| {
-        let mut lib = [0u8; 32];
-        lib[..16].copy_from_slice(&key.0.to_be_bytes());
-        let input = ExtendedHeadInput {
-            key,
-            kind: HeadViewKind::Fn,
-            origin: DefOrigin::Item(blaze_id::ItemKey(ContentId(lib))),
-            fn_facts: Some(FnRowFacts::new_rust(FnRowKind::Free)),
-            export_symbol: None,
-            link_symbol: None,
-            object_trait: None,
-            adt: None,
-            raw_bzhd: &[],
-        };
-        encode_extended_head(&input, alloc).unwrap_or_else(|e| panic!("encode BZHV head: {e}"))
-    };
-
-    // Build `fn add_one(x: u32) -> u32 { x + 1 }` as `BZIR01`.
-    let tys = PTys::flat(&TABLE, &NO_LISTS);
-    let mut b = BodyBuilder::new_with_types_in(tys, alloc);
-    let ret = b.new_local(LocalDecl { ty: U32_TY, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-    let arg = b.new_local(LocalDecl { ty: U32_TY, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
-    let entry_bb = b.new_block(BlockKind::Normal);
-    b.start(entry_bb);
-    let one = b.new_const(ConstDecl { kind: ConstKind::Scalar { bits: 1 }, ty: U32_TY });
-    let p_ret = b.local_place(ret);
-    let p_arg = b.local_place(arg);
-    b.assign(
-        p_ret,
-        Value::Binary {
-            op: BinOp::Add,
-            lhs: Operand::Copy(p_arg),
-            rhs: Operand::Const(one),
-        },
-        Span::default(),
-    );
-    b.terminate(StmtKind::Return, Span::default());
-    let add_body = b.finish().unwrap_or_else(|e| panic!("finish add_one: {e:?}"));
-    let add_bzir = blaze_body::unified::encode(
-        &UnifiedInput {
-            owner: K_ADD,
-            flags: unified_flags::DROP_ELABORATED,
-            tys,
-            record_schemas: &[],
-            record_names: &[],
-            root_body: add_body.view(),
-            sub_bodies: &[],
-            refs: &[],
-            ref_strings: &[],
-            closures: &[],
-            coroutines: &[],
-            sub_consts: &[],
-            local_items: &[],
-            opaques: &[],
-            fmt_templates: &[],
-            fmt_data: &[],
-            item_sites: &[],
-            poly_usage: &[],
-            inline_for_tpl: &[],
-        },
-        alloc,
-    )
-    .unwrap_or_else(|e| panic!("encode add_one BZIR01: {e:?}"));
-
-    // Planted control: body referencing `K_MISSING` whose head is absent from catalog.
-    let mut cb = BodyBuilder::new_with_types_in(tys, alloc);
-    let cret = cb.new_local(LocalDecl { ty: U32_TY, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-    let c0 = cb.new_block(BlockKind::Normal);
-    let c1 = cb.new_block(BlockKind::Normal);
-    cb.start(c0);
-    let c41 = cb.new_const(ConstDecl { kind: ConstKind::Scalar { bits: 41 }, ty: U32_TY });
-    let callee = cb.callee(Callee::FnItem { key: K_MISSING, args: List::EMPTY });
-    let ops = cb.operands(&[Operand::Const(c41)]);
-    let p_cret = cb.local_place(cret);
-    cb.terminate(StmtKind::Call { callee, args: ops, dest: Some(p_cret), target: Some(c1), unwind: Unwind::Continue }, Span::default());
-    cb.start(c1);
-    cb.terminate(StmtKind::Return, Span::default());
-    let caller_body = cb.finish().unwrap_or_else(|e| panic!("finish caller: {e:?}"));
-    let ref_name = b"missing";
-    let refs = [RefEntry::new(K_MISSING, 0, u32::try_from(ref_name.len()).unwrap_or(0), ref_kind::FN, 0, 1)];
-    let caller_bzir = blaze_body::unified::encode(
-        &UnifiedInput {
-            owner: K_CALLER,
-            flags: unified_flags::DROP_ELABORATED,
-            tys,
-            record_schemas: &[],
-            record_names: &[],
-            root_body: caller_body.view(),
-            sub_bodies: &[],
-            refs: &refs,
-            ref_strings: ref_name,
-            closures: &[],
-            coroutines: &[],
-            sub_consts: &[],
-            local_items: &[],
-            opaques: &[],
-            fmt_templates: &[],
-            fmt_data: &[],
-            item_sites: &[],
-            poly_usage: &[],
-            inline_for_tpl: &[],
-        },
-        alloc,
-    )
-    .unwrap_or_else(|e| panic!("encode caller BZIR01: {e:?}"));
-
-    let h_add = make_head(K_ADD);
-    let h_caller = make_head(K_CALLER);
-    let mut cat_builder = UnifiedCatalogBuilder::new_in(alloc);
-    assert!(cat_builder.add_body_bytes(add_bzir.as_slice()).is_ok());
-    assert!(cat_builder.add_body_bytes(caller_bzir.as_slice()).is_ok());
-    assert!(cat_builder.add_head_bytes(h_add.as_slice()).is_ok());
-    assert!(cat_builder.add_head_bytes(h_caller.as_slice()).is_ok());
-    let catalog = cat_builder.build().unwrap_or_else(|e| panic!("build catalog: {e}"));
-
-    let producer = Producers::for_tests(b"unified-fast-path").get::<CodeBuilder>();
-    let builder = builder_for(
-        "2021",
-        OverflowChecks::Off,
-        blaze_ladder::run::Panic::Abort,
-        producer,
-        Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs },
-    )
-    .unwrap_or_else(|e| panic!("builder_for: {e}"));
-    assert_eq!(builder.tier, TierName::Fast, "cold JIT builder must record TierName::Fast");
-
-    let mut add_name = Vec::new_in(alloc);
-    encode_instance(K_ADD, List::EMPTY, PTys::EMPTY, alloc, &mut add_name)
-        .unwrap_or_else(|e| panic!("encode add name: {e:?}"));
-    let mut caller_name = Vec::new_in(alloc);
-    encode_instance(K_CALLER, List::EMPTY, PTys::EMPTY, alloc, &mut caller_name)
-        .unwrap_or_else(|e| panic!("encode caller name: {e:?}"));
-
-    let mut fn_frame = bstd::mem::Frame::with_reserve(UNIFIED_MONO_FRAME_RESERVE, bstd::mem::Tag::Other)
-        .unwrap_or_else(|e| panic!("fn_frame: {e:?}"));
-    let mut stats = UnifiedFastPathStats::default();
-
-    // 1. CodeRecord fast path: hits twice deterministically and produces valid `bzcent01` form-10 entries.
-    let mut entry1 = Vec::new_in(alloc);
-    let mut entry2 = Vec::new_in(alloc);
-    assert!(try_lower_unified_code_entry(&catalog, &builder, &mut fn_frame, K_ADD, add_name.as_slice(), &mut entry1, &mut stats));
-    assert!(try_lower_unified_code_entry(&catalog, &builder, &mut fn_frame, K_ADD, add_name.as_slice(), &mut entry2, &mut stats));
-    assert_eq!(entry1.as_slice(), entry2.as_slice(), "unified CodeRecord fast path must be deterministic");
-    assert!(EntryView::read(entry1.as_slice()).is_ok(), "unified code entry must verify as bzcent01 form 10");
-
-    // 2. Planted control: missing `RefEntry` head cleanly falls back to legacy without panicking.
-    let mut fallback_entry = Vec::new_in(alloc);
-    assert!(!try_lower_unified_code_entry(&catalog, &builder, &mut fn_frame, K_CALLER, caller_name.as_slice(), &mut fallback_entry, &mut stats));
-    assert!(fallback_entry.is_empty());
-
-    // 3. BuiltLir fast path: lowers directly to verified LIR and counts hits vs. missing-ref fallback.
-    let built = try_lower_unified_built_lir(&catalog, builder.settings, &mut fn_frame, K_ADD, add_name.as_slice(), shared, &mut stats);
-    let Some(built) = built else { panic!("expected unified BuiltLir hit for K_ADD") };
-    assert!(blaze_lir::verify(built.func.view()).is_ok(), "unified BuiltLir must pass LIR verify");
-    assert!(
-        try_lower_unified_built_lir(&catalog, builder.settings, &mut fn_frame, K_CALLER, caller_name.as_slice(), shared, &mut stats).is_none(),
-        "missing RefEntry head must fall back to legacy BuiltLir"
-    );
-    assert_eq!(stats, UnifiedFastPathStats { unified_hits: 3, legacy_fallback: 2 });
+    let stale_text = std::format!("{stale}");
+    assert!(stale_text.contains("stale file surface"), "{stale_text}");
+    assert!(stale_text.contains("rebuild it"), "{stale_text}");
 }

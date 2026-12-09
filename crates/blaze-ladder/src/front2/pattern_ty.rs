@@ -4,7 +4,7 @@
 //!
 //! A body is lowered expanding, so its pattern types arrive as that form. A signature is lowered
 //! unexpanded: a type macro in it ([`lf::TypeRef::Macro`]) is expanded here, its own text
-//! lowered through `blaze_lower::lower_type_text_expanding` with the names of the module it is
+//! lowered through `blaze_zir::body::lower_type_text_expanding` with the names of the module it is
 //! written in, and the result read as any type (a pattern type's base and pattern included).
 //! An expansion that leaves a macro call is refused, so a head's type macro is expanded once
 //! (bounded; no recursion past one level).
@@ -19,9 +19,9 @@ use std::format;
 use std::string::String;
 use std::vec::Vec;
 
-use blaze_lower::form as lf;
-use blaze_lower::typeck::{Refused, parse_pattern_type, pattern_type};
-use blaze_lower::View;
+use blaze_zir::body::form as lf;
+use blaze_typeck::zir::{Refused, parse_pattern_type, pattern_type};
+use blaze_zir::body::ZirBodyView;
 use blaze_surface::Range;
 use blaze_typeck::{PTy, PortableTys};
 
@@ -40,7 +40,7 @@ impl<'n, H: Heads, S: NamesSource<'n>> Builder<'_, H, S> {
         &self,
         tys: &mut PortableTys<'_>,
         env: &Env<'_>,
-        v: &View<'_>,
+        v: &ZirBodyView<'_>,
         t: lf::TypeId,
         r: Range,
         sink: Option<&mut super::types::RegionSink<'_>>,
@@ -61,7 +61,7 @@ impl<'n, H: Heads, S: NamesSource<'n>> Builder<'_, H, S> {
         }
         // The expansion is a text of its own, read at `env.module`. Its words' marks (the
         // item's words its input passed on, and the ones the macros wrote) are in its own
-        // view, which `resolve_at` reads first (`View::mark_of_path`; type_expand.rs
+        // view, which `resolve_at` reads first (`ZirBodyView::mark_of_path`; type_expand.rs
         // `expand_type_text`).
         // `marks` stays strictly for the view's non-expansion buffer (`text`, covered by
         // `text_marks` when `text` came from an enclosing macro expansion), while `expanded_marks`
@@ -98,7 +98,7 @@ impl<'n, H: Heads, S: NamesSource<'n>> Builder<'_, H, S> {
     }
 
     /// The pattern type over `base` (already built) with the pattern `pat` of `v`.
-    pub(super) fn pat_ty(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, base: PTy, pat: lf::TyPat, r: Range) -> Result<PTy, Why> {
+    pub(super) fn pat_ty(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, base: PTy, pat: lf::TyPat, r: Range) -> Result<PTy, Why> {
         let written = match pat {
             lf::TyPat::NotNull => String::from("_ is !null"),
             lf::TyPat::Of(p) => format!("_ is {}", v.text_at(v.pat_range(p)?)?),
