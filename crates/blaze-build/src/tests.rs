@@ -1270,6 +1270,124 @@ fn air_stage_b_drops_only_on_the_initializing_branch() {
 }
 
 #[test]
+fn union_widen_lowers_and_remaps_tags_via_air_interp() {
+    use blaze_air::interp::{EvalMem, EvalOutcome, SimVal, eval_stage_b};
+    use blaze_air::opt::NoCallees;
+    use blaze_typeck::AdjustKind;
+
+    let run_case = |reversed_source: bool| {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut world = TestWorld::new();
+        let w_u32 = world.ty(PNode::Uint(UintTy::U32));
+        let w_u8 = world.ty(PNode::Uint(UintTy::U8));
+        let w_bool = world.ty(PNode::Bool);
+        let w_abc = world.types.intern_list(&[w_u32, w_u8, w_bool]).expect("abc list");
+        world.func(MAIN.0, "main", &[PNode::Bool], PNode::Union(w_abc));
+
+        let mut body = BodyBuf::new();
+        let cond_pat = body.bind("cond");
+        with alloc = alloc { body.params.0.push(cond_pat); }
+        let b_u32 = body.types.intern(PNode::Uint(UintTy::U32)).expect("b u32");
+        let b_u8 = body.types.intern(PNode::Uint(UintTy::U8)).expect("b u8");
+        let src_members = if reversed_source { [b_u8, b_u32] } else { [b_u32, b_u8] };
+        let b_src_list = body.types.intern_list(&src_members).expect("src union list");
+        let b_src_ty = body.types.intern(PNode::Union(b_src_list)).expect("src union ty");
+
+        let x_pat = body.bind("x");
+        let cond_e = body.local(cond_pat);
+        let lit_u32 = body.int(0x1234_5678, Some(IntSuffix::Uint(UintTy::U32)));
+        let lit_u8 = body.int(0x5A, Some(IntSuffix::Uint(UintTy::U8)));
+        let (then_val, else_val) = if reversed_source { (lit_u8, lit_u32) } else { (lit_u32, lit_u8) };
+        let then_blk = body.block(&[], Some(then_val));
+        let else_blk = body.block(&[], Some(else_val));
+        let if_expr = body.e(Expr::If { cond: cond_e, then: then_blk, else_: Some(else_blk) });
+        let ret_x = body.local(x_pat);
+        let root = body.block(
+            &[Stmt::Let { pat: x_pat, ty: Some(b_src_ty), init: Some(if_expr), else_: None }],
+            Some(ret_x),
+        );
+
+        let view = body.view(MAIN, root);
+        let mut infer = InferCtx::new_in(alloc);
+        let Outcome::Done(checked) =
+            blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc)
+                .expect("type check")
+        else {
+            panic!("union widen fixture needs additional facts");
+        };
+        assert!(checked.diags.is_empty(), "diags: {:?}", checked.diags);
+        assert!(
+            checked.adjusts.column::<1>().iter().any(|k| matches!(k, AdjustKind::UnionWiden)),
+            "expected AdjustKind::UnionWiden in {:?}",
+            checked.adjusts.column::<1>()
+        );
+
+        let sig = world.sig(MAIN).expect("fixture signature");
+        let mut ground = PortableTys::new_in(alloc);
+        let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+        let adts = TestAdts { world: &world, body: &body };
+        let air = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, Global)
+            .expect("UnionWiden lowers cleanly to verified Stage A AIR");
+        let air = blaze_own::LinearGuard::new(air, |air| blaze_own::DropWith::drop_with(air, alloc));
+        let stage = crate::build_air_stage_b(&air, &mut subst, &adts, None, alloc, Global)
+            .expect("UnionWiden lowers cleanly to verified Stage B LIR");
+
+        let g_u32 = subst.ground.intern(PNode::Uint(UintTy::U32)).expect("g u32");
+        let g_u8 = subst.ground.intern(PNode::Uint(UintTy::U8)).expect("g u8");
+        let g_bool = subst.ground.intern(PNode::Bool).expect("g bool");
+        let g_abc = subst.ground.intern_list(&[g_u32, g_u8, g_bool]).expect("g abc");
+        let g_abc_ty = subst.ground.intern(PNode::Union(g_abc)).expect("g abc ty");
+        let mut layouts = crate::layout::Layouts::new_in(Global);
+        let mut lcx = crate::layout::LayoutCx { ground: subst.ground, facts: &world, scratch: alloc };
+        let abc_lay = layouts.of(g_abc_ty, &mut lcx).expect("abc layout");
+        let abc_size = layouts.get(abc_lay).size as usize;
+        let abc_align = layouts.get(abc_lay).align;
+        let v0_lay = layouts.variant(abc_lay, 0).expect("variant 0");
+        let v1_lay = layouts.variant(abc_lay, 1).expect("variant 1");
+        let u32_off = layouts.field_offset(v0_lay, 0).expect("u32 offset") as usize;
+        let u8_off = layouts.field_offset(v1_lay, 0).expect("u8 offset") as usize;
+        let tag0 = layouts.tag_write(abc_lay, 0).expect("tag 0");
+        let tag1 = layouts.tag_write(abc_lay, 1).expect("tag 1");
+
+        // Evaluate `cond = true` and `cond = false` via `blaze_air::interp::eval_stage_b`.
+        for cond_val in [1u128, 0u128] {
+            let mut mem = blaze_own::LinearGuard::new(EvalMem::new(), |m| {
+                blaze_own::DropWith::drop_with(m, alloc)
+            });
+            let sret_buf = [0u8; 16];
+            let sret = mem.alloc_bytes(&sret_buf[..abc_size], false, abc_align, alloc);
+            let report = eval_stage_b(
+                stage.lir.view(),
+                &[SimVal::Ptr { alloc: sret.0, offset: 0 }, SimVal::Scalar(cond_val)],
+                &mut mem,
+                &NoCallees,
+                alloc,
+            );
+            assert!(
+                matches!(report.outcome, EvalOutcome::Returned(_, 0)),
+                "reversed={reversed_source} cond={cond_val}: unexpected outcome {:?}",
+                report.outcome
+            );
+            let bytes = mem.bytes(sret).expect("sret bytes");
+            let expect_u32 = (!reversed_source && cond_val == 1) || (reversed_source && cond_val == 0);
+            if expect_u32 {
+                assert_eq!(u128::from(bytes[tag0.offset as usize]), tag0.value);
+                let payload = u32::from_le_bytes(bytes[u32_off..u32_off + 4].try_into().unwrap());
+                assert_eq!(payload, 0x1234_5678);
+            } else {
+                assert_eq!(u128::from(bytes[tag1.offset as usize]), tag1.value);
+                assert_eq!(bytes[u8_off], 0x5A);
+            }
+        }
+    };
+
+    // 1. Order-preserving widening: `u32 | u8` -> `u32 | u8 | bool`.
+    run_case(false);
+    // 2. Order-independent tag-remapping widening: `u8 | u32` -> `u32 | u8 | bool` (`0 -> 1`, `1 -> 0`).
+    run_case(true);
+}
+
+#[test]
 fn cold_air_preplans_generated_references_and_streams_the_same_record() {
     use blaze_air::sink_bridge::{DirectIselOpts, select_stage_b_cold_direct_isel};
     use blaze_emit::opt::CallMode;

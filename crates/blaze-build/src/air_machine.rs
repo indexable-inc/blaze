@@ -307,9 +307,9 @@ pub(crate) fn add_witness_params<A: Allocator + Copy>(
             ));
         }
         for (index, callee) in body.callees.iter_mut().enumerate() {
-            let Some(instance) = callees[index] else {
+            let crate::CalleeTarget::Direct(instance) = callees[index] else {
                 return Err(BuildError::UnsupportedSig {
-                    what: "an indirect callee in a shared AIR witness body",
+                    what: "an indirect or witness callee in a shared AIR witness body",
                 });
             };
             if instance.args.len == 0 {
@@ -325,7 +325,7 @@ pub(crate) fn add_witness_params<A: Allocator + Copy>(
             }
             let (table, slot) = witness_slot(instance, bounds, subst, adts)?;
             *callee = Callee::WitnessMethod { witness: Operand::Copy(roots[table]), method: slot };
-            callees[index] = None;
+            callees[index] = crate::CalleeTarget::WitnessSlot { table: table as u32, slot };
         }
         let body = LinearGuard::dismiss(body).finish();
         Ok(LoweredAir {

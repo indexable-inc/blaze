@@ -174,7 +174,10 @@ mod tests {
             let it = implicit(blaze, &kind);
             assert_eq!(it.std, StdIs::Bstd(BlazeEdition::Blaze2026_11));
             assert_eq!(it.std.blaze_edition(), Some(BlazeEdition::Blaze2026_11));
-            assert_eq!(it.std.default_extensions(), Extensions::RECORDS.with(Extensions::ENUM_LITERALS));
+            assert_eq!(
+                it.std.default_extensions(),
+                Extensions::RECORDS.with(Extensions::ENUM_LITERALS).with(Extensions::ERROR_UNIONS)
+            );
             assert_eq!(it.prelude.module(), "blaze_2026_11");
             assert_eq!(externs("blaze-2026.11", &kind), [("core", 0), ("std", 4)]);
             // No name reaches Rust's std (unit 2).

@@ -1406,3 +1406,75 @@ fn bit_packed_header_and_arbitrary_bit_width_layouts() {
     assert_eq!(ls.get(lay(&w, &mut g, &mut ls, opt_u1).unwrap()).size, 1, "Option<u1> niche must fit in 1 byte");
     assert_eq!(ls.get(lay(&w, &mut g, &mut ls, opt_i5).unwrap()).size, 1, "Option<i5> niche must fit in 1 byte");
 }
+
+#[test]
+fn union_layout_is_canonical_and_order_independent() {
+    let w = World::default();
+    let mut g = G::new();
+    let h = blaze_own::testing::heap();
+    let mut ls = Layouts::new_in(h.alloc());
+
+    let unit_t = g.tuple(&[]);
+    let bool_t = g.n(PNode::Bool);
+    let u8_t = g.n(U8);
+    let u16_t = g.n(PNode::Uint(UintTy::U16));
+    let u32_t = g.n(PNode::Uint(UintTy::U32));
+    let u64_t = g.n(PNode::Uint(UintTy::U64));
+    let never_t = g.n(PNode::Never);
+    let ref_u64_t = g.r(u64_t);
+
+    // Direct-tagged pairs: `u64 | u8` vs `u8 | u64` have identical size, align, and tag width.
+    let ab = g.t.intern_list(&[u64_t, u8_t]).unwrap();
+    let ba = g.t.intern_list(&[u8_t, u64_t]).unwrap();
+    let ab_ty = g.n(PNode::Union(ab));
+    let ba_ty = g.n(PNode::Union(ba));
+    let lay_ab = lay(&w, &mut g, &mut ls, ab_ty).unwrap();
+    let lay_ba = lay(&w, &mut g, &mut ls, ba_ty).unwrap();
+    assert_eq!(size_align(&ls, lay_ab), (16, 8));
+    assert_eq!(size_align(&ls, lay_ba), size_align(&ls, lay_ab));
+    assert_eq!(ls.discriminant(lay_ab, 0), Some(0));
+    assert_eq!(ls.discriminant(lay_ab, 1), Some(1));
+    assert_eq!(ls.discriminant(lay_ba, 0), Some(0));
+    assert_eq!(ls.discriminant(lay_ba, 1), Some(1));
+
+    // 3-member direct-tagged unions: `u32 | u16 | u8` vs `u8 | u16 | u32`.
+    let abc = g.t.intern_list(&[u32_t, u16_t, u8_t]).unwrap();
+    let cba = g.t.intern_list(&[u8_t, u16_t, u32_t]).unwrap();
+    let abc_ty = g.n(PNode::Union(abc));
+    let cba_ty = g.n(PNode::Union(cba));
+    let lay_abc = lay(&w, &mut g, &mut ls, abc_ty).unwrap();
+    let lay_cba = lay(&w, &mut g, &mut ls, cba_ty).unwrap();
+    assert_eq!(size_align(&ls, lay_abc), (8, 4));
+    assert_eq!(size_align(&ls, lay_cba), size_align(&ls, lay_abc));
+
+    // Niche-optimized pairs: `bool | ()` vs `() | bool` and `&u64 | ()` vs `() | &u64`.
+    let bu = g.t.intern_list(&[bool_t, unit_t]).unwrap();
+    let ub = g.t.intern_list(&[unit_t, bool_t]).unwrap();
+    let bu_ty = g.n(PNode::Union(bu));
+    let ub_ty = g.n(PNode::Union(ub));
+    let lay_bu = lay(&w, &mut g, &mut ls, bu_ty).unwrap();
+    let lay_ub = lay(&w, &mut g, &mut ls, ub_ty).unwrap();
+    assert_eq!(size_align(&ls, lay_bu), (1, 1));
+    assert_eq!(size_align(&ls, lay_ub), (1, 1));
+
+    let ru = g.t.intern_list(&[ref_u64_t, unit_t]).unwrap();
+    let ur = g.t.intern_list(&[unit_t, ref_u64_t]).unwrap();
+    let ru_ty = g.n(PNode::Union(ru));
+    let ur_ty = g.n(PNode::Union(ur));
+    let lay_ru = lay(&w, &mut g, &mut ls, ru_ty).unwrap();
+    let lay_ur = lay(&w, &mut g, &mut ls, ur_ty).unwrap();
+    assert_eq!(size_align(&ls, lay_ru), (8, 8));
+    assert_eq!(size_align(&ls, lay_ur), (8, 8));
+
+    // Uninhabited collapse: `u64 | !` vs `! | u64`.
+    let un = g.t.intern_list(&[u64_t, never_t]).unwrap();
+    let nu = g.t.intern_list(&[never_t, u64_t]).unwrap();
+    let un_ty = g.n(PNode::Union(un));
+    let nu_ty = g.n(PNode::Union(nu));
+    let lay_un = lay(&w, &mut g, &mut ls, un_ty).unwrap();
+    let lay_nu = lay(&w, &mut g, &mut ls, nu_ty).unwrap();
+    assert_eq!(size_align(&ls, lay_un), (8, 8));
+    assert_eq!(size_align(&ls, lay_nu), (8, 8));
+    assert_eq!(ls.get(lay_un).variants, Variants::Single { index: 0 });
+    assert_eq!(ls.get(lay_nu).variants, Variants::Single { index: 1 });
+}

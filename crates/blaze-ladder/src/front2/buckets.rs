@@ -32,8 +32,8 @@ use blaze_zir::body::machine::sig;
 use blaze_zir::body::{ZirBodyView, form as lf, head};
 use blaze_scope::items_record::{ImplRow, SelfHead};
 use blaze_scope::resolve::Names;
-use blaze_surface::ImplFlags;
-use blaze_typeck::{AssocItem, AssocKind, ItemKey, Mutbl, Name, PNode, PTy, PTys, Shape};
+use blaze_surface::{FloatWidth, ImplFlags, IntWidth, UintWidth};
+use blaze_typeck::{AssocItem, AssocKind, FloatTy, IntTy, ItemKey, Mutbl, Name, PNode, PTy, PTys, Shape, UintTy};
 
 use super::heads::{CoherenceMarks, HeadError, Store, Want, with_lowered};
 use super::tables::view::BodyHeadFacts;
@@ -229,6 +229,226 @@ impl core::fmt::Display for Unfilled {
             Unfilled::Fn(k) => write!(f, "the inherent impl fn {k:?} has no `self` flag in its impl's head when its question is answered"),
             Unfilled::Sight(why) => write!(f, "{why}"),
         }
+    }
+}
+
+/// A concrete fixed-width primitive self-type head shared by `buckets/asked.rs` and
+/// `buckets/records.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PrimShape {
+    Bool,
+    Char,
+    Str,
+    Int(IntWidth),
+    Uint(UintWidth),
+    Float(FloatWidth),
+}
+
+impl PrimShape {
+    /// Every fixed-width signed and unsigned integer primitive (`Shape::AnyInt`).
+    pub(super) const ALL_INTS: [PrimShape; 12] = [
+        PrimShape::Int(IntWidth::Isize),
+        PrimShape::Int(IntWidth::I8),
+        PrimShape::Int(IntWidth::I16),
+        PrimShape::Int(IntWidth::I32),
+        PrimShape::Int(IntWidth::I64),
+        PrimShape::Int(IntWidth::I128),
+        PrimShape::Uint(UintWidth::Usize),
+        PrimShape::Uint(UintWidth::U8),
+        PrimShape::Uint(UintWidth::U16),
+        PrimShape::Uint(UintWidth::U32),
+        PrimShape::Uint(UintWidth::U64),
+        PrimShape::Uint(UintWidth::U128),
+    ];
+
+    /// Every fixed-width floating-point primitive (`Shape::AnyFloat`).
+    pub(super) const ALL_FLOATS: [PrimShape; 4] = [
+        PrimShape::Float(FloatWidth::F16),
+        PrimShape::Float(FloatWidth::F32),
+        PrimShape::Float(FloatWidth::F64),
+        PrimShape::Float(FloatWidth::F128),
+    ];
+
+    /// The builtin type name looked up in `blaze_scope::builtin_type`.
+    pub(super) const fn builtin_name(self) -> &'static str {
+        match self {
+            PrimShape::Bool => "bool",
+            PrimShape::Char => "char",
+            PrimShape::Str => "str",
+            PrimShape::Int(w) => match w {
+                IntWidth::Isize => "isize",
+                IntWidth::I8 => "i8",
+                IntWidth::I16 => "i16",
+                IntWidth::I32 => "i32",
+                IntWidth::I64 => "i64",
+                IntWidth::I128 => "i128",
+            },
+            PrimShape::Uint(w) => match w {
+                UintWidth::Usize => "usize",
+                UintWidth::U8 => "u8",
+                UintWidth::U16 => "u16",
+                UintWidth::U32 => "u32",
+                UintWidth::U64 => "u64",
+                UintWidth::U128 => "u128",
+            },
+            PrimShape::Float(w) => match w {
+                FloatWidth::F16 => "f16",
+                FloatWidth::F32 => "f32",
+                FloatWidth::F64 => "f64",
+                FloatWidth::F128 => "f128",
+            },
+        }
+    }
+
+    /// The checker [`Shape`] for this primitive.
+    pub(super) const fn checker_shape(self) -> Shape {
+        match self {
+            PrimShape::Bool => Shape::Bool,
+            PrimShape::Char => Shape::Char,
+            PrimShape::Str => Shape::Str,
+            PrimShape::Int(w) => Shape::Int(match w {
+                IntWidth::Isize => IntTy::Isize,
+                IntWidth::I8 => IntTy::I8,
+                IntWidth::I16 => IntTy::I16,
+                IntWidth::I32 => IntTy::I32,
+                IntWidth::I64 => IntTy::I64,
+                IntWidth::I128 => IntTy::I128,
+            }),
+            PrimShape::Uint(w) => Shape::Uint(match w {
+                UintWidth::Usize => UintTy::Usize,
+                UintWidth::U8 => UintTy::U8,
+                UintWidth::U16 => UintTy::U16,
+                UintWidth::U32 => UintTy::U32,
+                UintWidth::U64 => UintTy::U64,
+                UintWidth::U128 => UintTy::U128,
+            }),
+            PrimShape::Float(w) => Shape::Float(match w {
+                FloatWidth::F16 => FloatTy::F16,
+                FloatWidth::F32 => FloatTy::F32,
+                FloatWidth::F64 => FloatTy::F64,
+                FloatWidth::F128 => FloatTy::F128,
+            }),
+        }
+    }
+
+    /// The impl-table [`blaze_surface::Shape`] for this primitive.
+    pub(super) const fn surface_shape(self) -> blaze_surface::Shape {
+        match self {
+            PrimShape::Bool => blaze_surface::Shape::Bool,
+            PrimShape::Char => blaze_surface::Shape::Char,
+            PrimShape::Str => blaze_surface::Shape::Str,
+            PrimShape::Int(w) => blaze_surface::Shape::Int(w),
+            PrimShape::Uint(w) => blaze_surface::Shape::Uint(w),
+            PrimShape::Float(w) => blaze_surface::Shape::Float(w),
+        }
+    }
+}
+
+/// Non-nominal concrete shapes that have a dedicated impl-table bucket (`blaze_surface::Shape`)
+/// but no items-record `Head` constructor (`asked.rs` answers them via `Head::Any` + unfiled).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TableOnlyShape {
+    Pat,
+    FnPtr(u32),
+    Closure,
+    DynMarker,
+}
+
+impl TableOnlyShape {
+    pub(super) const fn surface_shape(self) -> blaze_surface::Shape {
+        match self {
+            TableOnlyShape::Pat => blaze_surface::Shape::Pat,
+            TableOnlyShape::FnPtr(n) => blaze_surface::Shape::FnPtr(n),
+            TableOnlyShape::Closure => blaze_surface::Shape::Closure,
+            TableOnlyShape::DynMarker => blaze_surface::Shape::DynMarker,
+        }
+    }
+}
+
+/// Canonical exhaustive head classification of a checker [`Shape`] shared by both
+/// `buckets/asked.rs` (items-record bucket lookup) and `buckets/records.rs` (impl-table writing
+/// and lookup) so the two paths can never drift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShapeHead {
+    /// A concrete fixed-width primitive (`bool`, `char`, `str`, `i*`, `u*`, `f*`).
+    Primitive(PrimShape),
+    /// `{integer}`: expands to [`PrimShape::ALL_INTS`].
+    AnyInt,
+    /// `{float}`: expands to [`PrimShape::ALL_FLOATS`].
+    AnyFloat,
+    /// `!`.
+    Never,
+    /// `(T0, ..., Tn-1)`.
+    Tuple(u32),
+    /// `&T` / `&mut T`.
+    Ref(Mutbl),
+    /// `*const T` / `*mut T`.
+    Ptr(Mutbl),
+    /// `[T; N]`.
+    Array,
+    /// `[T]`.
+    Slice,
+    /// A definition-headed shape keyed by its item's library key: nominal ADTs (`Shape::Adt`),
+    /// extern types (`Shape::Foreign`), and principal trait objects (`Shape::Dynamic(Some)`).
+    Def(ItemKey),
+    /// A concrete shape with an impl-table bucket but no items-record `Head` constructor.
+    TableOnly(TableOnlyShape),
+    /// A shape with no dedicated bucket in either index (`FnDef`, `Param`, `Opaque`, structural
+    /// `Record`/`Union`, `OutRef`, or arbitrary-width `Int(Bits(_))`/`Uint(Bits(_))`).
+    Placeholder,
+}
+
+/// Exhaustively classifies a checker [`Shape`] into its canonical [`ShapeHead`] (zero `_ =>`
+/// wildcard; any new [`Shape`] variant is a compile error here so `asked.rs` and `records.rs`
+/// stay in lockstep).
+pub(super) fn classify_shape_head(shape: &Shape) -> ShapeHead {
+    match *shape {
+        Shape::Bool => ShapeHead::Primitive(PrimShape::Bool),
+        Shape::Char => ShapeHead::Primitive(PrimShape::Char),
+        Shape::Str => ShapeHead::Primitive(PrimShape::Str),
+        Shape::Int(i) => match i {
+            IntTy::Isize => ShapeHead::Primitive(PrimShape::Int(IntWidth::Isize)),
+            IntTy::I8 => ShapeHead::Primitive(PrimShape::Int(IntWidth::I8)),
+            IntTy::I16 => ShapeHead::Primitive(PrimShape::Int(IntWidth::I16)),
+            IntTy::I32 => ShapeHead::Primitive(PrimShape::Int(IntWidth::I32)),
+            IntTy::I64 => ShapeHead::Primitive(PrimShape::Int(IntWidth::I64)),
+            IntTy::I128 => ShapeHead::Primitive(PrimShape::Int(IntWidth::I128)),
+            IntTy::Bits(_) => ShapeHead::Placeholder,
+        },
+        Shape::Uint(u) => match u {
+            UintTy::Usize => ShapeHead::Primitive(PrimShape::Uint(UintWidth::Usize)),
+            UintTy::U8 => ShapeHead::Primitive(PrimShape::Uint(UintWidth::U8)),
+            UintTy::U16 => ShapeHead::Primitive(PrimShape::Uint(UintWidth::U16)),
+            UintTy::U32 => ShapeHead::Primitive(PrimShape::Uint(UintWidth::U32)),
+            UintTy::U64 => ShapeHead::Primitive(PrimShape::Uint(UintWidth::U64)),
+            UintTy::U128 => ShapeHead::Primitive(PrimShape::Uint(UintWidth::U128)),
+            UintTy::Bits(_) => ShapeHead::Placeholder,
+        },
+        Shape::Float(f) => ShapeHead::Primitive(PrimShape::Float(match f {
+            FloatTy::F16 => FloatWidth::F16,
+            FloatTy::F32 => FloatWidth::F32,
+            FloatTy::F64 => FloatWidth::F64,
+            FloatTy::F128 => FloatWidth::F128,
+        })),
+        Shape::AnyInt => ShapeHead::AnyInt,
+        Shape::AnyFloat => ShapeHead::AnyFloat,
+        Shape::Never => ShapeHead::Never,
+        Shape::Tuple(n) => ShapeHead::Tuple(n),
+        Shape::Ref(m) => ShapeHead::Ref(m),
+        Shape::Ptr(m) => ShapeHead::Ptr(m),
+        Shape::Array => ShapeHead::Array,
+        Shape::Slice => ShapeHead::Slice,
+        Shape::Adt(k) | Shape::Foreign(k) | Shape::Dynamic(Some(k)) => ShapeHead::Def(k),
+        Shape::Pat => ShapeHead::TableOnly(TableOnlyShape::Pat),
+        Shape::FnPtr(n) => ShapeHead::TableOnly(TableOnlyShape::FnPtr(n)),
+        Shape::Closure => ShapeHead::TableOnly(TableOnlyShape::Closure),
+        Shape::Dynamic(None) => ShapeHead::TableOnly(TableOnlyShape::DynMarker),
+        Shape::FnDef(_)
+        | Shape::Param
+        | Shape::Opaque(_)
+        | Shape::Record(..)
+        | Shape::Union(_)
+        | Shape::OutRef => ShapeHead::Placeholder,
     }
 }
 
@@ -2557,5 +2777,65 @@ mod trait_crates_tests {
         // References remain fundamental -> wide (`Home::Any`) for `all` and `bare`.
         let rf = trait_crates(home, Shape::Ref(Mutbl::Not), Local::Any, one_param);
         assert_eq!(rf, Homes { all: Home::Any, bare: Home::Any, blanket: only_home, local: Local::Any });
+    }
+
+    #[test]
+    fn classify_shape_head_handles_foreign_and_dynamic_identically_in_asked_and_records() {
+        use blaze_id::{ContentId, ItemKey as LibKey};
+        use blaze_scope::items_record::buckets::Head;
+        use blaze_surface::{SelfShape, Shape as S};
+
+        use super::{ShapeHead, TableOnlyShape, asked, classify_shape_head, records};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let k = ItemKey(42);
+        let lib_key = LibKey(ContentId([0xAB; 32]));
+        let lookup = |q: ItemKey| (q == k).then_some(lib_key);
+
+        // `Adt(k)`, `Foreign(k)`, and `Dynamic(Some(k))` MUST classify identically as `Def(k)`
+        // and produce matching definition heads/shapes in BOTH `asked.rs` and `records.rs`.
+        for shape in [Shape::Adt(k), Shape::Foreign(k), Shape::Dynamic(Some(k))] {
+            assert_eq!(classify_shape_head(&shape), ShapeHead::Def(k), "{shape:?}");
+
+            let asked_heads = asked::heads_of_with_lib(shape, &lookup, alloc)
+                .expect("asked heads_of must resolve Def(k)");
+            assert_eq!(
+                asked_heads.as_slice(),
+                &[(Head::Named(lib_key), shape)],
+                "asked.rs must emit Head::Named(lib) for {shape:?}"
+            );
+
+            let rec_shape = records::self_shape(shape, &lookup)
+                .expect("records self_shape must resolve Def(k)");
+            assert_eq!(rec_shape, SelfShape::new(S::Def(lib_key)).unwrap(), "{shape:?}");
+
+            let rec_asked = records::asked_shapes_with_lib(shape, &lookup, alloc)
+                .expect("records asked_shapes must resolve Def(k)");
+            assert_eq!(rec_asked.as_slice(), &[rec_shape], "{shape:?}");
+        }
+
+        // Marker-only `Dynamic(None)` classifies as `TableOnly(DynMarker)`: empty in `asked.rs`
+        // (covered by `Head::Any` + unfiled), `S::DynMarker` in `records.rs`.
+        assert_eq!(classify_shape_head(&Shape::Dynamic(None)), ShapeHead::TableOnly(TableOnlyShape::DynMarker));
+        let dyn_none_asked = asked::heads_of_with_lib(Shape::Dynamic(None), &lookup, alloc).unwrap();
+        assert!(dyn_none_asked.is_empty());
+        let dyn_none_rec = records::asked_shapes_with_lib(Shape::Dynamic(None), &lookup, alloc).unwrap();
+        assert_eq!(dyn_none_rec.as_slice(), &[SelfShape::new(S::DynMarker).unwrap()]);
+
+        // Placeholder shapes (`OutRef`, `Union`, `Record`, `Param`, `FnDef`, `Opaque`) agree too.
+        for placeholder in [
+            Shape::OutRef,
+            Shape::Union(2),
+            Shape::Record(1, 2),
+            Shape::Param,
+            Shape::FnDef(k),
+            Shape::Opaque(k),
+        ] {
+            assert_eq!(classify_shape_head(&placeholder), ShapeHead::Placeholder, "{placeholder:?}");
+            let a = asked::heads_of_with_lib(placeholder, &lookup, alloc).unwrap();
+            assert!(a.is_empty(), "{placeholder:?}");
+            let r = records::asked_shapes_with_lib(placeholder, &lookup, alloc).unwrap();
+            assert_eq!(r.as_slice(), &[SelfShape::PLACEHOLDER], "{placeholder:?}");
+        }
     }
 }

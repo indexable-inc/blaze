@@ -166,45 +166,67 @@ fn first16(id: ContentId) -> u128 {
     u128::from_be_bytes(first)
 }
 
-/// The heads the index files an impl at `shape` under, each with the shape such an impl has
-/// (`AnyInt` is every integer type's head). Empty for a shape the index names no head for (a
-/// fn item, a fn pointer, an opaque type, a closure, a trait object, a pattern type: an impl
-/// on one is unfiled or under "any"). Refused: a nominal type whose library key the key map
-/// and the records do not give.
-fn heads_of<'n, S: NamesSource<'n>>(names: S, keys: &Keys, shape: Shape, alloc: blaze_own::Alloc<'static>) -> Result<Covariant<'static, CapVec<(Head, Shape)>>, ImplQuestionError> {
-    let mut out = Covariant::new(CapVec::new(), alloc);
-    with alloc = alloc {
-        match shape {
-            Shape::Bool | Shape::Char | Shape::Str | Shape::Int(_) | Shape::Uint(_) | Shape::Float(_) | Shape::AnyInt | Shape::AnyFloat => {
-                for (name, _) in PRIMS.iter() {
-                    let Some(of) = prim_shape(name) else { continue };
-                    if fits(Some(of), shape) {
-                        if let Some(def) = blaze_scope::builtin_type(name) {
-                            out.push((Head::Named(def.key), of));
-                        }
-                    }
-                }
-            }
-            Shape::Never => out.push((Head::Never, shape)),
-            Shape::Tuple(n) => {
-                if let Ok(n) = u16::try_from(n) {
-                    out.push((Head::Tuple(n), shape));
-                }
-            }
-            Shape::Ref(Mutbl::Not) => out.push((Head::Ref, shape)),
-            Shape::Ref(Mutbl::Mut) => out.push((Head::RefMut, shape)),
-            Shape::Ptr(Mutbl::Not) => out.push((Head::PtrConst, shape)),
-            Shape::Ptr(Mutbl::Mut) => out.push((Head::PtrMut, shape)),
-            Shape::Array => out.push((Head::Array, shape)),
-            Shape::Slice => out.push((Head::Slice, shape)),
-            Shape::Adt(k) => {
-                let lib = keys.library_in(names, k).ok_or(ImplQuestionError::NoLibraryKey { of: "the nominal type an impl question is about", key: k })?;
-                out.push((Head::Named(lib), shape));
-            }
-            _ => {}
+fn push_prim_head(
+    out: &mut Covariant<'static, CapVec<(Head, Shape)>>,
+    prim: PrimShape,
+    alloc: blaze_own::Alloc<'static>,
+) {
+    if let Some(def) = blaze_scope::builtin_type(prim.builtin_name()) {
+        with alloc = alloc {
+            out.push((Head::Named(def.key), prim.checker_shape()));
         }
     }
+}
+
+/// The heads the index files an impl at `shape` under, each with the shape such an impl has
+/// (`AnyInt` is every integer type's head), backed by the canonical [`classify_shape_head`]
+/// classification shared with `buckets/records.rs`. Empty for table-only and placeholder shapes
+/// (an impl on one is unfiled or under "any"). Refused: a definition-headed type (`Adt`,
+/// `Foreign`, or principal `Dynamic(Some)`) whose library key `lib` does not give.
+pub(super) fn heads_of_with_lib(
+    shape: Shape,
+    lib: &dyn Fn(ItemKey) -> Option<LibKey>,
+    alloc: blaze_own::Alloc<'static>,
+) -> Result<Covariant<'static, CapVec<(Head, Shape)>>, ImplQuestionError> {
+    let mut out = Covariant::new(CapVec::new(), alloc);
+    match classify_shape_head(&shape) {
+        ShapeHead::Primitive(prim) => push_prim_head(&mut out, prim, alloc),
+        ShapeHead::AnyInt => {
+            for prim in PrimShape::ALL_INTS {
+                push_prim_head(&mut out, prim, alloc);
+            }
+        }
+        ShapeHead::AnyFloat => {
+            for prim in PrimShape::ALL_FLOATS {
+                push_prim_head(&mut out, prim, alloc);
+            }
+        }
+        ShapeHead::Never => with alloc = alloc { out.push((Head::Never, shape)); },
+        ShapeHead::Tuple(n) => {
+            if let Ok(n) = u16::try_from(n) {
+                with alloc = alloc { out.push((Head::Tuple(n), shape)); }
+            }
+        }
+        ShapeHead::Ref(Mutbl::Not) => with alloc = alloc { out.push((Head::Ref, shape)); },
+        ShapeHead::Ref(Mutbl::Mut) => with alloc = alloc { out.push((Head::RefMut, shape)); },
+        ShapeHead::Ptr(Mutbl::Not) => with alloc = alloc { out.push((Head::PtrConst, shape)); },
+        ShapeHead::Ptr(Mutbl::Mut) => with alloc = alloc { out.push((Head::PtrMut, shape)); },
+        ShapeHead::Array => with alloc = alloc { out.push((Head::Array, shape)); },
+        ShapeHead::Slice => with alloc = alloc { out.push((Head::Slice, shape)); },
+        ShapeHead::Def(k) => {
+            let lib = lib(k).ok_or(ImplQuestionError::NoLibraryKey {
+                of: "the nominal type an impl question is about",
+                key: k,
+            })?;
+            with alloc = alloc { out.push((Head::Named(lib), shape)); }
+        }
+        ShapeHead::TableOnly(_) | ShapeHead::Placeholder => {}
+    }
     Ok(out)
+}
+
+fn heads_of<'n, S: NamesSource<'n>>(names: S, keys: &Keys, shape: Shape, alloc: blaze_own::Alloc<'static>) -> Result<Covariant<'static, CapVec<(Head, Shape)>>, ImplQuestionError> {
+    heads_of_with_lib(shape, &|k| keys.library_in(names, k), alloc)
 }
 
 impl BucketIndex {

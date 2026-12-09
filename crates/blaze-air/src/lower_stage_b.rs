@@ -134,6 +134,164 @@ impl<'a> TypeLayout<'a> {
     }
 }
 
+/// Standalone canonical tagged-enum Stage B layout for a [`PortableTy::Union`], reusing Stage B's
+/// exact [`LayoutKind::FlatEnum`] / [`EnumTag`] path with zero duplicate codegen.
+///
+/// Direct-tagged canonical layout rules (matching `blaze_ty::union_ty::UnionLayout`; full compiler
+/// builds via `blaze-build::air_stage_b` additionally apply niche & uninhabited optimizations over
+/// the exact same [`LayoutKind::FlatEnum`] representation):
+/// - `0` members -> ZST (`size = 0, align = 1`, `LayoutKind::Aggregate`)
+/// - `1` member -> transparent single-variant (`EnumTag::Single { variant: 0, discriminant: 0 }`)
+/// - `2..=256` members -> compact `u8` (`Ty::I8`) tag at offset `0` + max-aligned payload union
+/// - `257..=65536` members -> compact `u16` (`Ty::I16`) tag at offset `0` + max-aligned payload union
+///
+/// Because `(tag_ty, payload_offset, size, align)` depend only on member count and the
+/// commutative maximum of member sizes/alignments, `A | B` and `B | A` compute identical
+/// physical layouts deterministically.
+pub struct UnionStageBLayout {
+    pub size: u64,
+    pub align: u64,
+    pub tag_ty: Option<Ty>,
+    pub payload_offset: u64,
+    fields: Vec<FieldLayout>,
+    variants: Vec<core::ops::Range<usize>>,
+    tags: Vec<u128>,
+}
+
+impl DropWith<Alloc<'_>> for UnionStageBLayout {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.fields.drop_with(alloc);
+        self.variants.drop_with(alloc);
+        self.tags.drop_with(alloc);
+    }
+}
+
+impl UnionStageBLayout {
+    /// Computes the canonical tagged-enum Stage B layout for `ty` (must be [`PortableTy::Union`])
+    /// given each member's `(size, align)` pair.
+    pub fn compute(
+        ty: AirTy,
+        tys: &PortableTys,
+        mut member_layout: impl FnMut(AirTy) -> Result<(u64, u64), StageBError>,
+    ) -> Result<Self, StageBError> using alloc: Alloc<'_> {
+        let Some(PortableTy::Union(range)) = tys.get(ty) else {
+            return Err(StageBError::Layout { ty });
+        };
+        let Some(members) = tys.view().list(range) else {
+            return Err(StageBError::Layout { ty });
+        };
+        let count = members.len();
+        if count > 65_536 {
+            return Err(StageBError::Layout { ty });
+        }
+        let mut fields = LinearGuard::new(Vec::with_capacity(count), |v: Vec<FieldLayout>| v.drop_with(alloc));
+        let mut variants = LinearGuard::new(Vec::with_capacity(count), |v: Vec<core::ops::Range<usize>>| v.drop_with(alloc));
+        let mut tags = LinearGuard::new(Vec::with_capacity(count), |v: Vec<u128>| v.drop_with(alloc));
+
+        if count == 0 {
+            return Ok(Self {
+                size: 0,
+                align: 1,
+                tag_ty: None,
+                payload_offset: 0,
+                fields: LinearGuard::dismiss(fields),
+                variants: LinearGuard::dismiss(variants),
+                tags: LinearGuard::dismiss(tags),
+            });
+        }
+
+        let mut max_payload_size = 0u64;
+        let mut max_payload_align = 1u64;
+        let mut member_ids = LinearGuard::new(Vec::with_capacity(count), |v: Vec<AirTy>| v.drop_with(alloc));
+        for member in members {
+            let (m_size, m_align) = member_layout(member)?;
+            if align_log(m_align).is_none() {
+                return Err(StageBError::Layout { ty });
+            }
+            max_payload_size = max_payload_size.max(m_size);
+            max_payload_align = max_payload_align.max(m_align);
+            member_ids.push(member);
+        }
+
+        if count == 1 {
+            let mask = max_payload_align - 1;
+            let size = max_payload_size
+                .checked_add(mask)
+                .ok_or(StageBError::Layout { ty })?
+                & !mask;
+            fields.push(FieldLayout::byte(Some(member_ids[0]), 0));
+            return Ok(Self {
+                size,
+                align: max_payload_align,
+                tag_ty: None,
+                payload_offset: 0,
+                fields: LinearGuard::dismiss(fields),
+                variants: LinearGuard::dismiss(variants),
+                tags: LinearGuard::dismiss(tags),
+            });
+        }
+
+        let (tag_bytes, tag_ty) = if count <= 256 { (1u64, Ty::I8) } else { (2u64, Ty::I16) };
+        let align = tag_bytes.max(max_payload_align);
+        let payload_offset = if max_payload_size == 0 {
+            0
+        } else {
+            let mask = max_payload_align - 1;
+            tag_bytes.checked_add(mask).ok_or(StageBError::Layout { ty })? & !mask
+        };
+        let raw_size = if max_payload_size == 0 {
+            tag_bytes
+        } else {
+            payload_offset.checked_add(max_payload_size).ok_or(StageBError::Layout { ty })?
+        };
+        let align_mask = align - 1;
+        let size = raw_size.checked_add(align_mask).ok_or(StageBError::Layout { ty })? & !align_mask;
+
+        for (index, &member) in member_ids.iter().enumerate() {
+            fields.push(FieldLayout::byte(Some(member), payload_offset));
+            variants.push(index..index + 1);
+            tags.push(index as u128);
+        }
+        Ok(Self {
+            size,
+            align,
+            tag_ty: Some(tag_ty),
+            payload_offset,
+            fields: LinearGuard::dismiss(fields),
+            variants: LinearGuard::dismiss(variants),
+            tags: LinearGuard::dismiss(tags),
+        })
+    }
+
+    /// Borrows this union layout as a [`TypeLayout`] wired directly into Stage B's
+    /// [`LayoutKind::FlatEnum`] / [`EnumTag`] lowering.
+    pub fn as_type_layout(&self) -> TypeLayout<'_> {
+        let kind = match self.tag_ty {
+            Some(ty) => LayoutKind::FlatEnum {
+                tag: EnumTag::Explicit {
+                    offset: 0,
+                    ty,
+                    signed: false,
+                    values: self.tags.as_slice(),
+                },
+                variants: self.variants.as_slice(),
+            },
+            None if self.fields.len() == 1 => LayoutKind::FlatEnum {
+                tag: EnumTag::Single { variant: 0, discriminant: 0 },
+                variants: &[],
+            },
+            None => LayoutKind::Aggregate,
+        };
+        TypeLayout {
+            size: self.size,
+            align: self.align,
+            stride: self.size,
+            kind,
+            fields: self.fields.as_slice(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NeedsDrop {
     No,
@@ -1250,6 +1408,10 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                     self.builder.unreachable();
                     break;
                 }
+                if self.reads_absent_single_variant(row.kind)? {
+                    self.builder.unreachable();
+                    break;
+                }
                 self.emit_statement(row.kind, &returns, return_pass)?;
             }
         }
@@ -1259,6 +1421,52 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             self.builder.trap(0xfe12);
         }
         Ok(())
+    }
+
+    fn place_uses_absent_single_variant(&mut self, mut id: PlaceId) -> Result<bool, StageBError> {
+        loop {
+            let row = self.view.places[id.index()];
+            let Some(parent) = row.parent else {
+                return Ok(false);
+            };
+            if let Some(Proj::Downcast(variant)) = row.projection {
+                let base_ty = self.view.places[parent.index()].ty;
+                if let Some(EnumTag::Single { variant: present, .. }) =
+                    self.cx.layout_of(base_ty, self.tys)?.enum_tag()
+                    && present != variant
+                {
+                    return Ok(true);
+                }
+            }
+            id = parent;
+        }
+    }
+
+    fn operand_uses_absent_single_variant(&mut self, op: Operand) -> Result<bool, StageBError> {
+        match op {
+            Operand::Copy(place) | Operand::Move(place) => self.place_uses_absent_single_variant(place),
+            Operand::Const(_) => Ok(false),
+        }
+    }
+
+    fn reads_absent_single_variant(&mut self, kind: StmtKind) -> Result<bool, StageBError> {
+        match kind {
+            StmtKind::Assign { value: Value::Use(op), .. } => {
+                self.operand_uses_absent_single_variant(op)
+            }
+            StmtKind::Assign { value: Value::Aggregate { operands, .. }, .. } => {
+                for index in index_range(operands) {
+                    if self.operand_uses_absent_single_variant(self.view.operands[index])? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            StmtKind::LoadPlace { place, .. } | StmtKind::MovePlace { place, .. } => {
+                self.place_uses_absent_single_variant(place)
+            }
+            _ => Ok(false),
+        }
     }
 
     fn slot_address(&mut self, local: Local) -> Option<Ssa> {
@@ -4706,6 +4914,190 @@ mod tests {
             assert!(
                 matches!(err, StageBError::UnalignedBitfieldRef { place } if place == p_dscp),
                 "expected UnalignedBitfieldRef({p_dscp:?}), got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn portable_ty_union_canonical_layout_is_order_independent_and_lowers_via_flat_enum() {
+        use crate::interp::{EvalMem, EvalOutcome, eval_stage_b};
+        use crate::opt::NoCallees;
+
+        struct UnionFacts<'a> {
+            union_ab: (AirTy, &'a UnionStageBLayout),
+            union_ba: (AirTy, &'a UnionStageBLayout),
+        }
+
+        impl StageBLowerCx for UnionFacts<'_> {
+            fn layout_of(&mut self, ty: AirTy, tys: &PortableTys) -> Result<TypeLayout<'_>, StageBError> {
+                if ty == self.union_ab.0 {
+                    return Ok(self.union_ab.1.as_type_layout());
+                }
+                if ty == self.union_ba.0 {
+                    return Ok(self.union_ba.1.as_type_layout());
+                }
+                let (size, align, kind) = match tys.get(ty) {
+                    Some(PortableTy::Unit) => (0, 1, LayoutKind::Scalar(Ty::NONE)),
+                    Some(PortableTy::Bool) => (1, 1, LayoutKind::Scalar(Ty::I1)),
+                    Some(PortableTy::U8) => (1, 1, LayoutKind::Scalar(Ty::I8)),
+                    Some(PortableTy::U32) => (4, 4, LayoutKind::Scalar(Ty::I32)),
+                    Some(PortableTy::U64 | PortableTy::Usize) => (8, 8, LayoutKind::Scalar(Ty::I64)),
+                    _ => return Err(StageBError::Layout { ty }),
+                };
+                Ok(TypeLayout { size, align, stride: size, kind, fields: &[] })
+            }
+
+            fn call_pass(&mut self, ty: AirTy, tys: &PortableTys, _: CallAbi) -> Result<CallPass, StageBError> {
+                Ok(match tys.get(ty) {
+                    Some(PortableTy::Unit) => CallPass::Ignore,
+                    Some(PortableTy::U8) => CallPass::Scalar { ty: Ty::I8, ext: Ext::Zext, aggregate: false },
+                    Some(PortableTy::U32) => CallPass::Scalar { ty: Ty::I32, ext: Ext::Zext, aggregate: false },
+                    Some(PortableTy::U64 | PortableTy::Usize) => {
+                        CallPass::Scalar { ty: Ty::I64, ext: Ext::None, aggregate: false }
+                    }
+                    Some(PortableTy::Union(_)) => CallPass::Indirect,
+                    _ => return Err(StageBError::Layout { ty }),
+                })
+            }
+
+            fn needs_drop(&mut self, _: AirTy, _: &PortableTys) -> NeedsDrop {
+                NeedsDrop::No
+            }
+
+            fn witness_for(&mut self, _: CalleeId, _: &PortableTys) -> WitnessPlan {
+                WitnessPlan::Unavailable
+            }
+
+            fn coroutine_layout(&mut self, _: AirTy, _: &PortableTys) -> Result<CoroutinePlan, StageBError> {
+                Err(StageBError::CoroutineLayout)
+            }
+        }
+
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut types = PortableTys::new();
+            let u8_ty = types.push(PortableTy::U8);
+            let u64_ty = types.push(PortableTy::U64);
+            let ab_list = types.push_list(&[u64_ty, u8_ty]);
+            let ba_list = types.push_list(&[u8_ty, u64_ty]);
+            let u_ab = types.push(PortableTy::Union(ab_list));
+            let u_ba = types.push(PortableTy::Union(ba_list));
+
+            let size_align_of = |member: AirTy| -> Result<(u64, u64), StageBError> {
+                Ok(match types.get(member) {
+                    Some(PortableTy::U8) => (1, 1),
+                    Some(PortableTy::U64) => (8, 8),
+                    _ => return Err(StageBError::Layout { ty: member }),
+                })
+            };
+            let lay_ab = LinearGuard::new(
+                UnionStageBLayout::compute(u_ab, &types, size_align_of).unwrap(),
+                |l| l.drop_with(alloc),
+            );
+            let lay_ba = LinearGuard::new(
+                UnionStageBLayout::compute(u_ba, &types, size_align_of).unwrap(),
+                |l| l.drop_with(alloc),
+            );
+
+            // Deterministic order-independent canonical layout: `u64 | u8` == `u8 | u64`.
+            assert_eq!(lay_ab.size, 16);
+            assert_eq!(lay_ab.align, 8);
+            assert_eq!(lay_ab.tag_ty, Some(Ty::I8));
+            assert_eq!(lay_ab.payload_offset, 8);
+            assert_eq!(lay_ba.size, lay_ab.size);
+            assert_eq!(lay_ba.align, lay_ab.align);
+            assert_eq!(lay_ba.tag_ty, lay_ab.tag_ty);
+            assert_eq!(lay_ba.payload_offset, lay_ab.payload_offset);
+
+            // 257-member union upgrades compact discriminant tag from `u8` (`Ty::I8`) to `u16` (`Ty::I16`).
+            let mut wide_members = LinearGuard::new(Vec::with_capacity(257), |v: Vec<AirTy>| v.drop_with(alloc));
+            for _ in 0..257 {
+                wide_members.push(u8_ty);
+            }
+            let wide_list = types.push_list(wide_members.as_slice());
+            let u_wide = types.push(PortableTy::Union(wide_list));
+            let lay_wide = LinearGuard::new(
+                UnionStageBLayout::compute(u_wide, &types, |m| {
+                    Ok(if m == u8_ty { (1, 1) } else { (8, 8) })
+                }).unwrap(),
+                |l| l.drop_with(alloc),
+            );
+            assert_eq!(lay_wide.tag_ty, Some(Ty::I16));
+            assert_eq!(lay_wide.align, 2);
+            assert_eq!(lay_wide.payload_offset, 2);
+            assert_eq!(lay_wide.size, 4);
+
+            // Build a Stage A AIR body constructing `u_ab` variant 1 (`u8 = 0x5A`), reading its
+            // discriminant and downcast payload, and returning `(tag << 8) | payload`.
+            let mut body = AirBodyBuilder::new(types);
+            let ret = add_local(&mut body, u64_ty, LocalKind::Return);
+            let slot = add_local(&mut body, u_ab, LocalKind::Var(0));
+            let tag_local = add_local(&mut body, u64_ty, LocalKind::Temp(0));
+            let pay_u64 = add_local(&mut body, u64_ty, LocalKind::Temp(1));
+            let shifted = add_local(&mut body, u64_ty, LocalKind::Temp(2));
+
+            let down = PlaceId(body.places.len() as u32);
+            body.places.push(Place {
+                local: Local(1),
+                parent: Some(slot),
+                projection: Some(Proj::Downcast(1)),
+                ty: u_ab,
+            });
+            let pay_field = PlaceId(body.places.len() as u32);
+            body.places.push(Place {
+                local: Local(1),
+                parent: Some(down),
+                projection: Some(Proj::Field(0)),
+                ty: u8_ty,
+            });
+
+            body.consts.extend_from_slice(&[
+                ConstDecl { ty: u8_ty, kind: ConstKind::Scalar { bits: 0x5A } },
+                ConstDecl { ty: u64_ty, kind: ConstKind::Scalar { bits: 8 } },
+            ]);
+            let ops = Range { start: body.operands.len() as u32, end: body.operands.len() as u32 + 1 };
+            body.operands.push(Operand::Const(ConstId(0)));
+            add_statement(&mut body, StmtKind::Assign {
+                dest: slot,
+                value: Value::Aggregate { kind: AggregateKind::Adt(1), ty: u_ab, operands: ops },
+            });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: tag_local,
+                value: Value::Discriminant(slot),
+            });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: shifted,
+                value: Value::Binary {
+                    op: BinOp::Shl,
+                    lhs: Operand::Copy(tag_local),
+                    rhs: Operand::Const(ConstId(1)),
+                },
+            });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: pay_u64,
+                value: Value::Cast { kind: CastKind::IntToInt, operand: Operand::Copy(pay_field), ty: u64_ty },
+            });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: ret,
+                value: Value::Binary {
+                    op: BinOp::BitOr,
+                    lhs: Operand::Copy(shifted),
+                    rhs: Operand::Copy(pay_u64),
+                },
+            });
+            add_statement(&mut body, StmtKind::Return);
+            end_block(&mut body, 0);
+
+            let body = LinearGuard::new(body.finish(), |b| b.drop_with(alloc));
+            let checked = body.verify().unwrap();
+            let mut facts = UnionFacts { union_ab: (u_ab, &lay_ab), union_ba: (u_ba, &lay_ba) };
+            let lowered = lower_stage_a_to_b(&checked, &mut facts, OPTS).unwrap();
+            let mut mem = LinearGuard::new(EvalMem::new(), |m| m.drop_with(alloc));
+            let report = eval_stage_b(lowered.view(), &[], &mut mem, &NoCallees, alloc);
+            assert!(
+                matches!(report.outcome, EvalOutcome::Returned([val, _], 1) if val == 0x015A),
+                "expected tag=1, payload=0x5A (0x015A), got {:?}",
+                report.outcome
             );
         }
     }
