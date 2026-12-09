@@ -6,10 +6,6 @@
 //!
 //! Never compiled by its writer (rule 0c): the BUILDER INTEGRATOR runs it.
 
-extern crate std;
-
-use std::println;
-
 use blaze_code::record::{Space, Symbol, Target, Word};
 use blaze_own::{AVec, Alloc, Vec};
 
@@ -111,7 +107,6 @@ fn declared_section_round_trips_and_is_canonical() {
     assert_eq!(view.name(Symbol::of_name("puts")), Some("puts"), "the C names keep their place in the text");
     let again = bytes_of(view.to_emitted(alloc), alloc);
     assert_eq!(&first[..], &again[..], "read, back in memory, sealed again: equal bytes");
-    println!("bzcode03: the declared section round-trips; two insertion orders write equal bytes");
 }
 
 /// Prints `bzcode03: every truncation and 4096 seeded bit flips are refused by a typed error`.
@@ -138,7 +133,6 @@ fn truncations_and_bit_flips_are_refused() {
         flipped[bit / 8] ^= 1 << (bit % 8);
     }
     assert!(read(&flipped).is_ok(), "the control: the unflipped bytes read");
-    println!("bzcode03: every truncation and 4096 seeded bit flips are refused by a typed error");
 }
 
 /// Prints `bzcode08: a bzcode03 and a bzcode07 record are refused naming both numbers`. Fails
@@ -156,7 +150,6 @@ fn an_old_form_is_refused_by_both_numbers() {
     assert_eq!(read(&bytes).err(), Some(FormError::OtherForm { found: 9, reads: 10 }));
     bytes[..8].copy_from_slice(b"notacode");
     assert_eq!(read(&bytes).err(), Some(FormError::Magic));
-    println!("bzcode10: a bzcode03, bzcode08 and bzcode09 record are refused naming both numbers");
 }
 
 /// Prints `bzcode03: the seal refuses an unused row and an undeclared target by symbol`. Fails
@@ -211,5 +204,4 @@ fn the_seal_refuses_a_section_that_disagrees_with_the_targets() {
     e.code.extend_from_slice(&RET.to_le_bytes());
     e.targets.push(target(Space::Func, "callee"));
     assert_eq!(declare(&mut e, &Nobody).err(), Some(FormError::DeclaredMissing { symbol: Symbol::of_name("callee"), space: Space::Func }));
-    println!("bzcode03: the seal refuses an unused row and an undeclared target by symbol");
 }

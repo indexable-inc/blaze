@@ -102,6 +102,7 @@ pub struct Difference<'b> {
     pub column: Column,
 }
 
+#[derive(Clone, Copy)]
 struct At<'b> {
     table: Table,
     row: u32,
@@ -119,17 +120,17 @@ impl<'b> At<'b> {
     }
 }
 
-/// `return Some(difference)` when the two values differ.
-macro_rules! same {
-    ($at:expr, $column:expr, $x:expr, $y:expr) => {
-        if $x != $y {
-            return Some($at.at($column));
-        }
-    };
+/// Returns `Err(difference)` when the two values differ.
+fn check_same<'b, T: PartialEq>(at: At<'b>, column: Column, x: T, y: T) -> Result<(), Difference<'b>> {
+    if x != y { Err(at.at(column)) } else { Ok(()) }
 }
 
 /// The first difference of `a` from `b`, `None` when they hold the same declarations.
 pub fn first_difference<'b>(a: &DeclsView<'b>, b: &DeclsView<'b>, plant: impl Planted<DifferPlant>) -> Option<Difference<'b>> {
+    first_difference_inner(a, b, plant).err()
+}
+
+fn first_difference_inner<'b>(a: &DeclsView<'b>, b: &DeclsView<'b>, plant: impl Planted<DifferPlant>) -> Result<(), Difference<'b>> {
     let row = |table: Table, k: usize, name_a: u32, name_b: u32| At {
         table,
         row: narrow(k).unwrap_or(NONE),
@@ -139,175 +140,175 @@ pub fn first_difference<'b>(a: &DeclsView<'b>, b: &DeclsView<'b>, plant: impl Pl
     let count = |table: Table| At { table, row: NONE, decl: None, part: None };
 
     let abi = count(Table::Abi);
-    same!(abi, Column::PointerSize, a.abi.pointer_size, b.abi.pointer_size);
-    same!(abi, Column::PointerAlign, a.abi.pointer_align, b.abi.pointer_align);
-    same!(abi, Column::Endian, a.abi.little_endian, b.abi.little_endian);
-    same!(abi, Column::CharSigned, a.abi.char_signed, b.abi.char_signed);
+    check_same(abi, Column::PointerSize, a.abi.pointer_size, b.abi.pointer_size)?;
+    check_same(abi, Column::PointerAlign, a.abi.pointer_align, b.abi.pointer_align)?;
+    check_same(abi, Column::Endian, a.abi.little_endian, b.abi.little_endian)?;
+    check_same(abi, Column::CharSigned, a.abi.char_signed, b.abi.char_signed)?;
 
-    same!(count(Table::Headers), Column::Count, a.headers.len(), b.headers.len());
+    check_same(count(Table::Headers), Column::Count, a.headers.len(), b.headers.len())?;
     for (k, (x, y)) in a.headers.iter().zip(b.headers).enumerate() {
         let at = row(Table::Headers, k, NONE, NONE);
-        same!(at, Column::Root, x.root, y.root);
-        same!(at, Column::Path, x.path, y.path);
+        check_same(at, Column::Root, x.root, y.root)?;
+        check_same(at, Column::Path, x.path, y.path)?;
     }
 
-    same!(count(Table::Namespaces), Column::Count, a.namespaces.len(), b.namespaces.len());
+    check_same(count(Table::Namespaces), Column::Count, a.namespaces.len(), b.namespaces.len())?;
     for (k, (x, y)) in a.namespaces.iter().zip(b.namespaces).enumerate() {
         let at = row(Table::Namespaces, k, x.name, y.name);
-        same!(at, Column::Name, a.opt_name(x.name), b.opt_name(y.name));
-        same!(at, Column::Parent, x.parent, y.parent);
+        check_same(at, Column::Name, a.opt_name(x.name), b.opt_name(y.name))?;
+        check_same(at, Column::Parent, x.parent, y.parent)?;
     }
 
-    same!(count(Table::Records), Column::Count, a.records.len(), b.records.len());
+    check_same(count(Table::Records), Column::Count, a.records.len(), b.records.len())?;
     for (k, (x, y)) in a.records.iter().zip(b.records).enumerate() {
         let at = row(Table::Records, k, x.name, y.name);
-        same!(at, Column::Name, a.opt_name(x.name), b.opt_name(y.name));
-        same!(at, Column::Namespace, x.ns, y.ns);
-        same!(at, Column::Kind, x.kind, y.kind);
-        same!(at, Column::Complete, x.complete, y.complete);
-        same!(at, Column::Size, x.size, y.size);
-        same!(at, Column::Align, x.align, y.align);
-        same!(at, Column::Pack, x.pack, y.pack);
-        same!(at, Column::Relocation, x.relocation, y.relocation);
+        check_same(at, Column::Name, a.opt_name(x.name), b.opt_name(y.name))?;
+        check_same(at, Column::Namespace, x.ns, y.ns)?;
+        check_same(at, Column::Kind, x.kind, y.kind)?;
+        check_same(at, Column::Complete, x.complete, y.complete)?;
+        check_same(at, Column::Size, x.size, y.size)?;
+        check_same(at, Column::Align, x.align, y.align)?;
+        check_same(at, Column::Pack, x.pack, y.pack)?;
+        check_same(at, Column::Relocation, x.relocation, y.relocation)?;
         let (fa, fb) = (a.fields_of(x), b.fields_of(y));
-        same!(at, Column::Count, fa.len(), fb.len());
+        check_same(at, Column::Count, fa.len(), fb.len())?;
         for (j, (f, g)) in fa.iter().zip(fb).enumerate() {
             let part = at.part(j, a.opt_name(f.name).or(b.opt_name(g.name)));
-            same!(part, Column::Name, a.opt_name(f.name), b.opt_name(g.name));
-            same!(part, Column::Type, f.ty, g.ty);
+            check_same(part, Column::Name, a.opt_name(f.name), b.opt_name(g.name))?;
+            check_same(part, Column::Type, f.ty, g.ty)?;
             if !plant.has(DifferPlant::IgnoresFieldOffsets) {
-                same!(part, Column::Offset, f.offset_bits, g.offset_bits);
+                check_same(part, Column::Offset, f.offset_bits, g.offset_bits)?;
             }
-            same!(part, Column::Bitfield, f.bitfield, g.bitfield);
-            same!(part, Column::Width, f.width, g.width);
+            check_same(part, Column::Bitfield, f.bitfield, g.bitfield)?;
+            check_same(part, Column::Width, f.width, g.width)?;
             let unit = |u: u32, start: u32| if u == NONE { NONE } else { u.wrapping_sub(start) };
-            same!(part, Column::Unit, unit(f.unit, x.units_start), unit(g.unit, y.units_start));
+            check_same(part, Column::Unit, unit(f.unit, x.units_start), unit(g.unit, y.units_start))?;
         }
         let (ua, ub) = (a.units_of(x), b.units_of(y));
-        same!(at, Column::Count, ua.len(), ub.len());
+        check_same(at, Column::Count, ua.len(), ub.len())?;
         for (j, (u, w)) in ua.iter().zip(ub).enumerate() {
             let part = at.part(j, None);
-            same!(part, Column::Offset, u.offset, w.offset);
-            same!(part, Column::Size, u.size, w.size);
+            check_same(part, Column::Offset, u.offset, w.offset)?;
+            check_same(part, Column::Size, u.size, w.size)?;
         }
         let (ba, bb) = (a.bases_of(x), b.bases_of(y));
-        same!(at, Column::Count, ba.len(), bb.len());
+        check_same(at, Column::Count, ba.len(), bb.len())?;
         for (j, (u, w)) in ba.iter().zip(bb).enumerate() {
             let part = at.part(j, None);
-            same!(part, Column::Base, u.record, w.record);
-            same!(part, Column::Offset, u.offset, w.offset);
-            same!(part, Column::Flags, u.flags, w.flags);
+            check_same(part, Column::Base, u.record, w.record)?;
+            check_same(part, Column::Offset, u.offset, w.offset)?;
+            check_same(part, Column::Flags, u.flags, w.flags)?;
         }
-        same!(at, Column::Position, (x.header, x.at, x.len), (y.header, y.at, y.len));
+        check_same(at, Column::Position, (x.header, x.at, x.len), (y.header, y.at, y.len))?;
     }
 
-    same!(count(Table::Enums), Column::Count, a.enums.len(), b.enums.len());
+    check_same(count(Table::Enums), Column::Count, a.enums.len(), b.enums.len())?;
     for (k, (x, y)) in a.enums.iter().zip(b.enums).enumerate() {
         let at = row(Table::Enums, k, x.name, y.name);
-        same!(at, Column::Name, a.opt_name(x.name), b.opt_name(y.name));
-        same!(at, Column::Namespace, x.ns, y.ns);
-        same!(at, Column::Complete, x.complete, y.complete);
-        same!(at, Column::Scoped, x.scoped, y.scoped);
-        same!(at, Column::Underlying, x.underlying, y.underlying);
+        check_same(at, Column::Name, a.opt_name(x.name), b.opt_name(y.name))?;
+        check_same(at, Column::Namespace, x.ns, y.ns)?;
+        check_same(at, Column::Complete, x.complete, y.complete)?;
+        check_same(at, Column::Scoped, x.scoped, y.scoped)?;
+        check_same(at, Column::Underlying, x.underlying, y.underlying)?;
         let (ca, cb) = (a.consts_of(x), b.consts_of(y));
-        same!(at, Column::Count, ca.len(), cb.len());
+        check_same(at, Column::Count, ca.len(), cb.len())?;
         for (j, (c, d)) in ca.iter().zip(cb).enumerate() {
             let part = at.part(j, a.opt_name(c.name));
-            same!(part, Column::Name, a.opt_name(c.name), b.opt_name(d.name));
-            same!(part, Column::Value, c.value, d.value);
-            same!(part, Column::Position, (c.at, c.len), (d.at, d.len));
+            check_same(part, Column::Name, a.opt_name(c.name), b.opt_name(d.name))?;
+            check_same(part, Column::Value, c.value, d.value)?;
+            check_same(part, Column::Position, (c.at, c.len), (d.at, d.len))?;
         }
-        same!(at, Column::Position, (x.header, x.at, x.len), (y.header, y.at, y.len));
+        check_same(at, Column::Position, (x.header, x.at, x.len), (y.header, y.at, y.len))?;
     }
 
-    same!(count(Table::Typedefs), Column::Count, a.typedefs.len(), b.typedefs.len());
+    check_same(count(Table::Typedefs), Column::Count, a.typedefs.len(), b.typedefs.len())?;
     for (k, (x, y)) in a.typedefs.iter().zip(b.typedefs).enumerate() {
         let at = row(Table::Typedefs, k, x.name, y.name);
-        same!(at, Column::Name, a.opt_name(x.name), b.opt_name(y.name));
-        same!(at, Column::Namespace, x.ns, y.ns);
-        same!(at, Column::Type, x.ty, y.ty);
-        same!(at, Column::Position, (x.header, x.at, x.len), (y.header, y.at, y.len));
+        check_same(at, Column::Name, a.opt_name(x.name), b.opt_name(y.name))?;
+        check_same(at, Column::Namespace, x.ns, y.ns)?;
+        check_same(at, Column::Type, x.ty, y.ty)?;
+        check_same(at, Column::Position, (x.header, x.at, x.len), (y.header, y.at, y.len))?;
     }
 
-    same!(count(Table::Fns), Column::Count, a.fns.len(), b.fns.len());
+    check_same(count(Table::Fns), Column::Count, a.fns.len(), b.fns.len())?;
     for (k, (x, y)) in a.fns.iter().zip(b.fns).enumerate() {
         let at = row(Table::Fns, k, x.name, y.name);
-        same!(at, Column::Name, a.opt_name(x.name), b.opt_name(y.name));
-        same!(at, Column::Namespace, x.ns, y.ns);
-        same!(at, Column::Symbol, a.opt_name(x.symbol), b.opt_name(y.symbol));
-        same!(at, Column::Type, x.ty, y.ty);
-        same!(at, Column::Owner, x.owner, y.owner);
-        same!(at, Column::Method, x.method, y.method);
-        same!(at, Column::Attrs, x.attrs, y.attrs);
-        same!(at, Column::Linkage, x.linkage, y.linkage);
-        same!(at, Column::Body, x.body, y.body);
+        check_same(at, Column::Name, a.opt_name(x.name), b.opt_name(y.name))?;
+        check_same(at, Column::Namespace, x.ns, y.ns)?;
+        check_same(at, Column::Symbol, a.opt_name(x.symbol), b.opt_name(y.symbol))?;
+        check_same(at, Column::Type, x.ty, y.ty)?;
+        check_same(at, Column::Owner, x.owner, y.owner)?;
+        check_same(at, Column::Method, x.method, y.method)?;
+        check_same(at, Column::Attrs, x.attrs, y.attrs)?;
+        check_same(at, Column::Linkage, x.linkage, y.linkage)?;
+        check_same(at, Column::Body, x.body, y.body)?;
         let (pa, pb) = (a.param_names(x), b.param_names(y));
-        same!(at, Column::Count, pa.len(), pb.len());
+        check_same(at, Column::Count, pa.len(), pb.len())?;
         for (j, (p, q)) in pa.iter().zip(pb).enumerate() {
             let part = at.part(j, a.opt_name(*p));
-            same!(part, Column::Name, a.opt_name(*p), b.opt_name(*q));
+            check_same(part, Column::Name, a.opt_name(*p), b.opt_name(*q))?;
         }
-        same!(at, Column::Position, (x.header, x.at, x.len), (y.header, y.at, y.len));
+        check_same(at, Column::Position, (x.header, x.at, x.len), (y.header, y.at, y.len))?;
     }
 
-    same!(count(Table::Vars), Column::Count, a.vars.len(), b.vars.len());
+    check_same(count(Table::Vars), Column::Count, a.vars.len(), b.vars.len())?;
     for (k, (x, y)) in a.vars.iter().zip(b.vars).enumerate() {
         let at = row(Table::Vars, k, x.name, y.name);
-        same!(at, Column::Name, a.opt_name(x.name), b.opt_name(y.name));
-        same!(at, Column::Namespace, x.ns, y.ns);
-        same!(at, Column::Symbol, a.opt_name(x.symbol), b.opt_name(y.symbol));
-        same!(at, Column::Type, x.ty, y.ty);
-        same!(at, Column::Attrs, x.attrs, y.attrs);
-        same!(at, Column::Linkage, x.linkage, y.linkage);
-        same!(at, Column::Init, (x.init, x.init_bits), (y.init, y.init_bits));
-        same!(at, Column::Position, (x.header, x.at, x.len), (y.header, y.at, y.len));
+        check_same(at, Column::Name, a.opt_name(x.name), b.opt_name(y.name))?;
+        check_same(at, Column::Namespace, x.ns, y.ns)?;
+        check_same(at, Column::Symbol, a.opt_name(x.symbol), b.opt_name(y.symbol))?;
+        check_same(at, Column::Type, x.ty, y.ty)?;
+        check_same(at, Column::Attrs, x.attrs, y.attrs)?;
+        check_same(at, Column::Linkage, x.linkage, y.linkage)?;
+        check_same(at, Column::Init, (x.init, x.init_bits), (y.init, y.init_bits))?;
+        check_same(at, Column::Position, (x.header, x.at, x.len), (y.header, y.at, y.len))?;
     }
 
-    same!(count(Table::Macros), Column::Count, a.macros.len(), b.macros.len());
+    check_same(count(Table::Macros), Column::Count, a.macros.len(), b.macros.len())?;
     for (k, (x, y)) in a.macros.iter().zip(b.macros).enumerate() {
         let at = row(Table::Macros, k, x.name, y.name);
-        same!(at, Column::Name, a.opt_name(x.name), b.opt_name(y.name));
-        same!(at, Column::Kind, x.kind, y.kind);
-        same!(at, Column::Type, x.ty, y.ty);
-        same!(at, Column::Variable, x.var, y.var);
-        same!(at, Column::Flags, x.deref, y.deref);
+        check_same(at, Column::Name, a.opt_name(x.name), b.opt_name(y.name))?;
+        check_same(at, Column::Kind, x.kind, y.kind)?;
+        check_same(at, Column::Type, x.ty, y.ty)?;
+        check_same(at, Column::Variable, x.var, y.var)?;
+        check_same(at, Column::Flags, x.deref, y.deref)?;
         if !plant.has(DifferPlant::IgnoresMacroValues) {
-            same!(at, Column::Value, x.value, y.value);
-            same!(at, Column::Text, a.string_of(x), b.string_of(y));
+            check_same(at, Column::Value, x.value, y.value)?;
+            check_same(at, Column::Text, a.string_of(x), b.string_of(y))?;
         }
-        same!(at, Column::Position, (x.header, x.at, x.len), (y.header, y.at, y.len));
+        check_same(at, Column::Position, (x.header, x.at, x.len), (y.header, y.at, y.len))?;
     }
 
-    same!(count(Table::Unexpressed), Column::Count, a.unexpressed.len(), b.unexpressed.len());
+    check_same(count(Table::Unexpressed), Column::Count, a.unexpressed.len(), b.unexpressed.len())?;
     for (k, (x, y)) in a.unexpressed.iter().zip(b.unexpressed).enumerate() {
         let at = row(Table::Unexpressed, k, x.name, y.name);
-        same!(at, Column::Name, a.opt_name(x.name), b.opt_name(y.name));
-        same!(at, Column::Namespace, x.ns, y.ns);
-        same!(at, Column::Kind, x.kind, y.kind);
-        same!(at, Column::Cause, x.cause, y.cause);
-        same!(at, Column::Position, (x.header, x.at, x.len), (y.header, y.at, y.len));
+        check_same(at, Column::Name, a.opt_name(x.name), b.opt_name(y.name))?;
+        check_same(at, Column::Namespace, x.ns, y.ns)?;
+        check_same(at, Column::Kind, x.kind, y.kind)?;
+        check_same(at, Column::Cause, x.cause, y.cause)?;
+        check_same(at, Column::Position, (x.header, x.at, x.len), (y.header, y.at, y.len))?;
     }
 
     if !plant.has(DifferPlant::IgnoresTypes) {
-        same!(count(Table::Types), Column::Count, a.types.len(), b.types.len());
+        check_same(count(Table::Types), Column::Count, a.types.len(), b.types.len())?;
         for (k, (x, y)) in a.types.iter().zip(b.types).enumerate() {
             let at = row(Table::Types, k, NONE, NONE);
-            same!(at, Column::Kind, x.kind, y.kind);
-            same!(at, Column::Quals, x.quals, y.quals);
-            same!(at, Column::Flags, x.flags, y.flags);
-            same!(at, Column::Extra, x.extra, y.extra);
+            check_same(at, Column::Kind, x.kind, y.kind)?;
+            check_same(at, Column::Quals, x.quals, y.quals)?;
+            check_same(at, Column::Flags, x.flags, y.flags)?;
+            check_same(at, Column::Extra, x.extra, y.extra)?;
             // A function type's list start is where its parameters were written, not what it is.
             if x.kind == crate::model::tag::FUNCTION {
-                same!(at, Column::Operand, x.a, y.a);
+                check_same(at, Column::Operand, x.a, y.a)?;
                 let (pa, pb) = (a.params_of(x), b.params_of(y));
-                same!(at, Column::Count, pa.len(), pb.len());
+                check_same(at, Column::Count, pa.len(), pb.len())?;
                 for (j, (p, q)) in pa.iter().zip(pb).enumerate() {
-                    same!(at.part(j, None), Column::Type, p, q);
+                    check_same(at.part(j, None), Column::Type, p, q)?;
                 }
             } else {
-                same!(at, Column::Operand, (x.a, x.b, x.c), (y.a, y.b, y.c));
+                check_same(at, Column::Operand, (x.a, x.b, x.c), (y.a, y.b, y.c))?;
             }
         }
     }
-    None
+    Ok(())
 }

@@ -690,7 +690,7 @@ mod tests {
             findings: 0,
             record: Key(ContentId([4; 32])),
         };
-        let cells: std::vec::Vec<_> = (0..UNCHANGED + 2)
+        let cells: alloc::vec::Vec<_> = (0..UNCHANGED + 2)
             .map(|i| first.cell(producer, Cell(u128::from(i).to_le_bytes())).unwrap())
             .collect();
         let (removed, added) = (cells[0], cells[cells.len() - 1]);
@@ -706,7 +706,6 @@ mod tests {
         let mut reorder = RunWriter::new(Serial(2), alloc);
         reorder.row_reads(reader, Some(old), &reads);
         assert!(reorder.finish().unwrap().is_none(), "observation order leaves posting membership unchanged");
-        std::println!("reorder posting writes 0");
 
         *reads.last_mut().unwrap() = added;
         let mut next = Commit::new(&last, Plant::None, alloc);
@@ -714,9 +713,8 @@ mod tests {
         next.put_row(reader, &row, &reads, &[]).unwrap();
         writer.row_reads(reader, Some(old), &reads);
         let run = writer.finish().unwrap().unwrap();
-        let changes: std::vec::Vec<_> = RunView::open(&run, SegmentKind::Run, INPUT).unwrap().all().collect();
+        let changes: alloc::vec::Vec<_> = RunView::open(&run, SegmentKind::Run, INPUT).unwrap().all().collect();
         assert_eq!(changes, [(removed.0, reader.0, -1), (added.0, reader.0, 1)]);
-        std::println!("edit posting writes {}", changes.len());
         next.add_run(&run).unwrap();
         let edited = next.finish(&TreeDigest([2; 32]), &[], &LinesKey([0; 32])).unwrap();
         let reopened = AnswerView::open(edited.root(), |at| segment(&edited, at.id).or_else(|| segment(&base, at.id)), Plant::None, heap.shared()).unwrap();

@@ -84,7 +84,6 @@ fn a_datum_round_trips_and_fills() {
     let word = |i: usize| u64::from_le_bytes(out[i..i + 8].try_into().expect("8 bytes"));
     assert_eq!((word(0), word(8), word(16)), (S_AT, F_THUNK, at + 25));
     assert_eq!(&out[24..], &[7, 8], "the bytes past the words are copied");
-    println!("datum: plain and worded data round-trip and fill");
 }
 
 /// Each rule refuses by name, and a control that keeps the rule seals: a word past the bytes,
@@ -154,7 +153,6 @@ fn a_datum_that_breaks_the_form_is_refused_by_name() {
         fill(&view, sym, 0x1008, &mut Run, &mut out),
         Err(FillError::Word { symbol: sym, why: ImageError::Unbound { target: static_("gone") } })
     );
-    println!("datum: 9 refusals, each with its control");
 }
 
 /// Bytes from a store are checked once on read: a cut datum, an unknown place, a target of a
@@ -186,7 +184,6 @@ fn bytes_that_are_no_datum_do_not_read() {
     let (one, two) = swapped[first..first + 80].split_at_mut(40);
     one.swap_with_slice(two);
     assert_eq!(DatumView::read(&swapped).err(), Some(DatumError::TargetsOrder));
-    println!("datum: every cut refused; a forged space and order refused");
 }
 
 /// The address the C name test's run binds `puts` to.
@@ -284,7 +281,6 @@ fn a_datum_names_a_c_name_by_its_text() {
     forged[36] = 8;
     forged.extend_from_slice(&[0; 8]);
     assert!(matches!(DatumView::read(&forged), Err(DatumError::Names { .. })), "a section with no C name is refused");
-    println!("datum: C names seal, read, fill; 4 refusals");
 }
 
 /// `Space::WeakOutside` targets in a datum seal into `bzdata02`, coexist with strong

@@ -22,7 +22,7 @@
 //! `declare_lint!`s, `register_builtins` and `register_internals`; `tests` holds their counts
 //! and hashes to rustc's.
 
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![forbid(unsafe_code)]
 
 

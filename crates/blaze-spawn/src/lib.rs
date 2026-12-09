@@ -22,9 +22,6 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod answer;
 /// The digests a request and an answer hold: one home for the proc-macro route and the sandbox.
 pub mod digest;

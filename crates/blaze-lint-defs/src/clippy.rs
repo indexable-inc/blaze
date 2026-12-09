@@ -74,855 +74,875 @@ pub(super) const MEMBER_COUNT: usize = {
     count
 };
 
-macro_rules! registry {
-    ($($name:literal, $category:ident, $desc:literal $(, $flag:ident)?;)*) => {
-        pub(super) const CLIPPY: &[Lint] = &[
-            $(Lint::new($name, Category::$category.default_level(), $desc)
-                .external()
-                .externally_loaded()
-                $(.$flag())?,)*
-        ];
-        const CATEGORIES: &[Category] = &[$(Category::$category),*];
-    };
+const fn entry(name: &'static str, category: Category, desc: &'static str) -> (Lint, Category) {
+    (Lint::new(name, category.default_level(), desc).external().externally_loaded(), category)
 }
 
-registry! {
-    "clippy::absolute_paths", Restriction, "checks for usage of an item without a `use` statement";
-    "clippy::absurd_extreme_comparisons", Correctness, "a comparison with a maximum or minimum value that is always true or false";
-    "clippy::alloc_instead_of_core", Restriction, "type is imported from alloc when available in core";
-    "clippy::allow_attributes", Restriction, "`#[allow]` will not trigger if a warning isn't found. `#[expect]` triggers if there are no warnings.";
-    "clippy::allow_attributes_without_reason", Restriction, "ensures that all `allow` and `expect` attributes have a reason";
-    "clippy::almost_complete_range", Suspicious, "almost complete range";
-    "clippy::almost_swapped", Correctness, "`foo = bar; bar = foo` sequence";
-    "clippy::approx_constant", Correctness, "the approximate of a known float constant (in `std::fXX::consts`)";
-    "clippy::arbitrary_source_item_ordering", Restriction, "arbitrary source item ordering";
-    "clippy::arc_with_non_send_sync", Suspicious, "using `Arc` with a type that does not implement `Send` and `Sync`";
-    "clippy::arithmetic_side_effects", Restriction, "any arithmetic expression that can cause side effects like overflows or panics";
-    "clippy::as_conversions", Restriction, "using a potentially dangerous silent `as` conversion";
-    "clippy::as_pointer_underscore", Restriction, "detects `as *mut _` and `as *const _` conversion";
-    "clippy::as_ptr_cast_mut", Nursery, "casting the result of the `&self`-taking `as_ptr` to a mutable pointer";
-    "clippy::as_underscore", Restriction, "detects `as _` conversion";
-    "clippy::assert_is_empty", Pedantic, "asserting on emptiness without showing the asserted value on failure";
-    "clippy::assertions_on_constants", Style, "`assert!(true)` / `assert!(false)` will be optimized out by the compiler, and should probably be replaced by a `panic!()` or `unreachable!()`";
-    "clippy::assertions_on_result_states", Restriction, "`assert!(r.is_ok())` or `assert!(r.is_err())` gives worse panic messages than directly calling `r.unwrap()` or `r.unwrap_err()`";
-    "clippy::assign_op_pattern", Style, "assigning the result of an operation on a variable to that same variable";
-    "clippy::assigning_clones", Pedantic, "assigning the result of cloning may be inefficient";
-    "clippy::async_yields_async", Correctness, "async blocks that return a type that can be awaited";
-    "clippy::await_holding_invalid_type", Suspicious, "holding a type across an await point which is not allowed to be held as per the configuration";
-    "clippy::await_holding_lock", Suspicious, "inside an async function, holding a `MutexGuard` while calling `await`";
-    "clippy::await_holding_refcell_ref", Suspicious, "inside an async function, holding a `RefCell` ref while calling `await`";
-    "clippy::bad_bit_mask", Correctness, "expressions of the form `_ & mask == select` that will only ever return `true` or `false`";
-    "clippy::big_endian_bytes", Restriction, "disallows usage of the `to_be_bytes` method";
-    "clippy::bind_instead_of_map", Complexity, "using `Option.and_then(|x| Some(y))`, which is more succinctly expressed as `map(|x| y)`";
-    "clippy::blanket_clippy_restriction_lints", Suspicious, "enabling the complete restriction group";
-    "clippy::block_scrutinee", Suspicious, "warns when the scrutinee is wrapped in a block in older editions";
-    "clippy::blocks_in_conditions", Style, "useless or complex blocks that can be eliminated in conditions";
-    "clippy::bool_assert_comparison", Style, "Using a boolean as comparison value in an assert_* macro when there is no need";
-    "clippy::bool_comparison", Complexity, "comparing a variable to a boolean, e.g., `if x == true` or `if x != true`";
-    "clippy::bool_to_int_with_if", Pedantic, "using if to convert bool to int";
-    "clippy::borrow_as_ptr", Pedantic, "borrowing just to cast to a raw pointer";
-    "clippy::borrow_deref_ref", Complexity, "deref on an immutable reference returns the same type as itself";
-    "clippy::borrow_interior_mutable_const", Style, "referencing `const` with interior mutability";
-    "clippy::borrowed_box", Complexity, "a borrow of a boxed type";
-    "clippy::box_collection", Perf, "usage of `Box<Vec<T>>`, vector elements are already on the heap";
-    "clippy::box_default", Style, "Using Box::new(T::default()) instead of Box::default()";
-    "clippy::boxed_local", Perf, "using `Box<T>` where unnecessary";
-    "clippy::branches_sharing_code", Nursery, "`if` statement with shared code in all blocks";
-    "clippy::builtin_type_shadow", Style, "shadowing a builtin type";
-    "clippy::by_ref_peekable_peek", Suspicious, "Using `.by_ref().peekable().peek()` on an iterator";
-    "clippy::byte_char_slices", Style, "hard to read byte char slice";
-    "clippy::bytes_count_to_len", Complexity, "Using `bytes().count()` when `len()` performs the same functionality";
-    "clippy::bytes_nth", Style, "replace `.bytes().nth()` with `.as_bytes().get()`";
-    "clippy::cargo_common_metadata", Cargo, "common metadata is defined in `Cargo.toml`";
-    "clippy::case_sensitive_file_extension_comparisons", Pedantic, "Checks for calls to ends_with with case-sensitive file extensions";
-    "clippy::cast_abs_to_unsigned", Suspicious, "casting the result of `abs()` to an unsigned integer can panic";
-    "clippy::cast_enum_constructor", Suspicious, "casts from an enum tuple constructor to an integer";
-    "clippy::cast_enum_truncation", Suspicious, "casts from an enum type to an integral type that will truncate the value";
-    "clippy::cast_lossless", Pedantic, "casts using `as` that are known to be lossless, e.g., `x as u64` where `x: u8`";
-    "clippy::cast_nan_to_int", Suspicious, "casting a known floating-point NaN into an integer";
-    "clippy::cast_possible_truncation", Pedantic, "casts that may cause truncation of the value, e.g., `x as u8` where `x: u32`, or `x as i32` where `x: f32`";
-    "clippy::cast_possible_wrap", Pedantic, "casts that may cause wrapping around the value, e.g., `x as i32` where `x: u32` and `x > i32::MAX`";
-    "clippy::cast_precision_loss", Pedantic, "casts that cause loss of precision, e.g., `x as f32` where `x: u64`";
-    "clippy::cast_ptr_alignment", Pedantic, "cast from a pointer to a more strictly aligned pointer";
-    "clippy::cast_sign_loss", Pedantic, "casts from signed types to unsigned types, e.g., `x as u32` where `x: i32`";
-    "clippy::cast_slice_different_sizes", Correctness, "casting using `as` between raw pointers to slices of types with different sizes";
-    "clippy::cast_slice_from_raw_parts", Suspicious, "casting a slice created from a pointer and length to a slice pointer";
-    "clippy::cfg_not_test", Restriction, "enforce against excluding code from test builds";
-    "clippy::char_indices_as_byte_indices", Correctness, "using the character position yielded by `.chars().enumerate()` in a context where a byte index is expected";
-    "clippy::char_lit_as_u8", Complexity, "casting a character literal to `u8` truncates";
-    "clippy::chars_last_cmp", Style, "using `.chars().last()` or `.chars().next_back()` to check if a string ends with a char";
-    "clippy::chars_next_cmp", Style, "using `.chars().next()` to check if a string starts with a char";
-    "clippy::checked_conversions", Pedantic, "`try_from` could replace manual bounds checking when casting";
-    "clippy::chunks_exact_to_as_chunks", Style, "using `chunks_exact` with constant when `as_chunks` is more ergonomic";
-    "clippy::clear_with_drain", Nursery, "calling `drain` in order to `clear` a container";
-    "clippy::clone_on_copy", Complexity, "using `clone` on a `Copy` type";
-    "clippy::clone_on_ref_ptr", Restriction, "using `clone` on a ref-counted pointer";
-    "clippy::cloned_instead_of_copied", Pedantic, "used `cloned` where `copied` could be used instead";
-    "clippy::cloned_ref_to_slice_refs", Perf, "cloning a reference for slice references";
-    "clippy::cmp_null", Style, "comparing a pointer to a null pointer, suggesting to use `.is_null()` instead";
-    "clippy::cmp_owned", Perf, "creating owned instances for comparing with others, e.g., `x == \"foo\".to_string()`";
-    "clippy::coerce_container_to_any", Nursery, "coercing to `&dyn Any` when dereferencing could produce a `dyn Any` without coercion is usually not intended";
-    "clippy::cognitive_complexity", Restriction, "functions that should be split up into multiple functions", eval_always;
-    "clippy::collapsible_else_if", Pedantic, "nested `else`-`if` expressions that can be collapsed (e.g., `else { if x { ... } }`)";
-    "clippy::collapsible_if", Style, "nested `if`s that can be collapsed (e.g., `if x { if y { ... } }`";
-    "clippy::collapsible_match", Style, "Nested `match` or `if let` expressions where the patterns may be \"collapsed\" together.";
-    "clippy::collapsible_str_replace", Perf, "collapse consecutive calls to str::replace (2 or more) into a single call";
-    "clippy::collection_is_never_read", Nursery, "a collection is never queried";
-    "clippy::comparison_chain", Pedantic, "`if`s that can be rewritten with `match` and `cmp`";
-    "clippy::comparison_to_empty", Style, "checking `x == \"\"` or `x == []` (or similar) when `.is_empty()` could be used instead";
-    "clippy::confusing_method_to_numeric_cast", Suspicious, "casting a primitive method pointer to any integer type";
-    "clippy::const_is_empty", Suspicious, "is_empty() called on strings known at compile time";
-    "clippy::copy_iterator", Pedantic, "implementing `Iterator` on a `Copy` type";
-    "clippy::crate_in_macro_def", Suspicious, "using `crate` in a macro definition";
-    "clippy::create_dir", Restriction, "calling `std::fs::create_dir` instead of `std::fs::create_dir_all`";
-    "clippy::crosspointer_transmute", Suspicious, "transmutes that have to or from types that are a pointer to the other";
-    "clippy::dbg_macro", Restriction, "`dbg!` macro is intended as a debugging tool";
-    "clippy::debug_assert_with_mut_call", Nursery, "mutable arguments in `debug_assert{,_ne,_eq}!`";
-    "clippy::decimal_bitwise_operands", Pedantic, "use binary, hex, or octal literals for bitwise operations";
-    "clippy::decimal_literal_representation", Restriction, "using decimal representation when hexadecimal would be better";
-    "clippy::declare_interior_mutable_const", Suspicious, "declaring `const` with interior mutability";
-    "clippy::default_constructed_unit_structs", Complexity, "unit structs can be constructed without calling `default`";
-    "clippy::default_instead_of_iter_empty", Style, "check `std::iter::Empty::default()` and replace with `std::iter::empty()`";
-    "clippy::default_numeric_fallback", Restriction, "usage of unconstrained numeric literals which may cause default numeric fallback.";
-    "clippy::default_trait_access", Pedantic, "checks for literal calls to `Default::default()`";
-    "clippy::default_union_representation", Restriction, "unions without a `#[repr(C)]` attribute";
-    "clippy::definition_in_module_root", Restriction, "definitions in `mod.rs` should be in named files";
-    "clippy::deprecated_attributes_without_note", Restriction, "ensures that all `deprecated` attributes have a `note` field";
-    "clippy::deprecated_attributes_without_since", Pedantic, "ensures that all `deprecated` attributes have a `since` field";
-    "clippy::deprecated_cfg_attr", Complexity, "usage of `cfg_attr(rustfmt)` instead of tool attributes";
-    "clippy::deprecated_clippy_cfg_attr", Suspicious, "usage of `cfg(feature = \"cargo-clippy\")` instead of `cfg(clippy)`";
-    "clippy::deprecated_semver", Correctness, "use of `#[deprecated(since = \"x\")]` where x is not semver";
-    "clippy::deref_addrof", Complexity, "use of `*&` or `*&mut` in an expression";
-    "clippy::deref_by_slicing", Restriction, "slicing instead of dereferencing";
-    "clippy::derivable_impls", Complexity, "manual implementation of the `Default` trait which is equal to a derive";
-    "clippy::derive_ord_xor_partial_ord", Correctness, "deriving `Ord` but implementing `PartialOrd` explicitly";
-    "clippy::derive_partial_eq_without_eq", Nursery, "deriving `PartialEq` on a type that can implement `Eq`, without implementing `Eq`";
-    "clippy::derived_hash_with_manual_eq", Correctness, "deriving `Hash` but implementing `PartialEq` explicitly";
-    "clippy::disallowed_fields", Style, "declaration of a disallowed field use";
-    "clippy::disallowed_macros", Style, "use of a disallowed macro";
-    "clippy::disallowed_methods", Style, "use of a disallowed method call";
-    "clippy::disallowed_names", Style, "usage of a disallowed/placeholder name";
-    "clippy::disallowed_script_idents", Restriction, "usage of non-allowed Unicode scripts";
-    "clippy::disallowed_types", Style, "use of disallowed types";
-    "clippy::diverging_sub_expression", Complexity, "whether an expression contains a diverging sub expression";
-    "clippy::doc_broken_link", Pedantic, "broken document link";
-    "clippy::doc_comment_double_space_linebreaks", Pedantic, "double space used for doc comment hard line break instead of `\\`";
-    "clippy::doc_include_without_cfg", Restriction, "check if files included in documentation are behind `cfg(doc)`";
-    "clippy::doc_lazy_continuation", Style, "require every line of a paragraph to be indented and marked";
-    "clippy::doc_link_code", Nursery, "link with code back-to-back with other code";
-    "clippy::doc_link_with_quotes", Pedantic, "possible typo for an intra-doc link";
-    "clippy::doc_markdown", Pedantic, "presence of `_`, `::` or camel-case outside backticks in documentation";
-    "clippy::doc_nested_refdefs", Suspicious, "link reference defined in list item or quote";
-    "clippy::doc_overindented_list_items", Style, "ensure list items are not overindented";
-    "clippy::doc_paragraphs_missing_punctuation", Restriction, "missing terminal punctuation in doc comments";
-    "clippy::doc_suspicious_footnotes", Suspicious, "looks like a link or footnote ref, but with no definition";
-    "clippy::double_comparisons", Complexity, "unnecessary double comparisons that can be simplified";
-    "clippy::double_ended_iterator_last", Perf, "using `Iterator::last` on a `DoubleEndedIterator`";
-    "clippy::double_must_use", Style, "`#[must_use]` attribute on a `#[must_use]`-returning function / method";
-    "clippy::double_parens", Complexity, "Warn on unnecessary double parentheses";
-    "clippy::drain_collect", Perf, "calling `.drain(..).collect()` to move all elements into a new collection";
-    "clippy::drop_non_drop", Suspicious, "call to `std::mem::drop` with a value which does not implement `Drop`";
-    "clippy::duplicate_mod", Suspicious, "file loaded as module multiple times";
-    "clippy::duplicate_underscore_argument", Style, "function arguments having names which only differ by an underscore";
-    "clippy::duplicated_attributes", Suspicious, "duplicated attribute";
-    "clippy::duration_suboptimal_units", Pedantic, "constructing a `Duration` using a smaller unit when a larger unit would be more readable";
-    "clippy::duration_subsec", Complexity, "checks for calculation of subsecond microseconds or milliseconds";
-    "clippy::eager_transmute", Correctness, "eager evaluation of `transmute`";
-    "clippy::elidable_lifetime_names", Pedantic, "lifetime name that can be replaced with the anonymous lifetime";
-    "clippy::else_if_without_else", Restriction, "`if` expression with an `else if`, but without a final `else` branch";
-    "clippy::empty_docs", Suspicious, "docstrings exist but documentation is empty";
-    "clippy::empty_drop", Restriction, "empty `Drop` implementations";
-    "clippy::empty_enum_variants_with_brackets", Restriction, "finds enum variants with empty brackets";
-    "clippy::empty_enums", Nursery, "enum with no variants";
-    "clippy::empty_line_after_doc_comments", Suspicious, "empty line after doc comments";
-    "clippy::empty_line_after_outer_attr", Suspicious, "empty line after outer attribute";
-    "clippy::empty_loop", Suspicious, "empty `loop {}`, which should block or sleep";
-    "clippy::empty_structs_with_brackets", Restriction, "finds struct declarations with empty brackets";
-    "clippy::enum_clike_unportable_variant", Correctness, "C-like enums that are `repr(isize/usize)` and have values that don't fit into an `i32`";
-    "clippy::enum_glob_use", Pedantic, "use items that import all variants of an enum";
-    "clippy::enum_variant_names", Style, "enums where all variants share a prefix/postfix";
-    "clippy::eq_op", Correctness, "equal operands on both sides of a comparison or bitwise combination (e.g., `x == x`)";
-    "clippy::equatable_if_let", Nursery, "using pattern matching instead of equality";
-    "clippy::erasing_op", Correctness, "using erasing operations, e.g., `x * 0` or `y & 0`";
-    "clippy::err_expect", Style, r#"using `.err().expect("")` when `.expect_err("")` can be used"#;
-    "clippy::error_impl_error", Restriction, "exported types named `Error` that implement `Error`";
-    "clippy::excessive_nesting", Complexity, "checks for blocks nested beyond a certain threshold";
-    "clippy::excessive_precision", Style, "excessive precision for float literal";
-    "clippy::exhaustive_enums", Restriction, "detects exported enums that have not been marked #[non_exhaustive]";
-    "clippy::exhaustive_structs", Restriction, "detects exported structs that have not been marked #[non_exhaustive]";
-    "clippy::exit", Restriction, "detects `std::process::exit` calls outside of `main`";
-    "clippy::expect_fun_call", Perf, "using any `expect` method with a function call";
-    "clippy::expect_used", Restriction, "using `.expect()` on `Result` or `Option`, which might be better handled";
-    "clippy::expl_impl_clone_on_copy", Pedantic, "implementing `Clone` explicitly on `Copy` types";
-    "clippy::explicit_auto_deref", Complexity, "dereferencing when the compiler would automatically dereference";
-    "clippy::explicit_counter_loop", Complexity, "for-looping with an explicit counter when `_.enumerate()` would do";
-    "clippy::explicit_deref_methods", Pedantic, "Explicit use of deref or deref_mut method while not in a method chain.";
-    "clippy::explicit_into_iter_loop", Pedantic, "for-looping over `_.into_iter()` when `_` would do";
-    "clippy::explicit_iter_loop", Pedantic, "for-looping over `_.iter()` or `_.iter_mut()` when `&_` or `&mut _` would do";
-    "clippy::explicit_write", Complexity, "using the `write!()` family of functions instead of the `print!()` family of functions, when using the latter would work";
-    "clippy::extend_with_drain", Perf, "use of `extend(other.drain())` to move the contents of a collection is inefficient";
-    "clippy::extra_unused_lifetimes", Complexity, "unused lifetimes in function definitions";
-    "clippy::extra_unused_type_parameters", Complexity, "unused type parameters in function definitions";
-    "clippy::fallible_impl_from", Nursery, "Warn on impls of `From<..>` that contain `panic!()` or `unwrap()`";
-    "clippy::field_reassign_with_default", Style, "binding initialized with Default should have its fields set in the initializer";
-    "clippy::field_scoped_visibility_modifiers", Restriction, "checks for usage of a scoped visibility modifier, like `pub(crate)`, on fields";
-    "clippy::filetype_is_file", Restriction, "`FileType::is_file` is not recommended to test for readable file type";
-    "clippy::filter_map_bool_then", Style, "checks for usage of `bool::then` in `Iterator::filter_map`";
-    "clippy::filter_map_identity", Complexity, "call to `filter_map` where `flatten` is sufficient";
-    "clippy::filter_map_next", Pedantic, "using combination of `filter_map` and `next` which can usually be written as a single method call";
-    "clippy::filter_next", Complexity, "using `filter(p).next()`, which is more succinctly expressed as `.find(p)`";
-    "clippy::flat_map_identity", Complexity, "call to `flat_map` where `flatten` is sufficient";
-    "clippy::flat_map_option", Pedantic, "used `flat_map` where `filter_map` could be used instead";
-    "clippy::float_arithmetic", Restriction, "any floating-point arithmetic statement";
-    "clippy::float_cmp", Pedantic, "using `==` or `!=` on float values instead of comparing difference with an allowed error";
-    "clippy::float_cmp_const", Restriction, "using `==` or `!=` on float constants instead of comparing difference with an allowed error";
-    "clippy::float_equality_without_abs", Suspicious, "float equality check without `.abs()`";
-    "clippy::fn_params_excessive_bools", Pedantic, "using too many bools in function parameters";
-    "clippy::fn_to_numeric_cast", Style, "casting a function pointer to a numeric type other than `usize`";
-    "clippy::fn_to_numeric_cast_any", Restriction, "casting a function pointer to any integer type";
-    "clippy::fn_to_numeric_cast_with_truncation", Style, "casting a function pointer to a numeric type not wide enough to store the address";
-    "clippy::for_kv_map", Style, "looping on a map using `iter` when `keys` or `values` would do";
-    "clippy::for_unbounded_range", Suspicious, "using a for loop over unbounded range such as `0..`";
-    "clippy::forget_non_drop", Suspicious, "call to `std::mem::forget` with a value which does not implement `Drop`";
-    "clippy::format_collect", Pedantic, "`format!`ing every element in a collection, then collecting the strings into a new `String`";
-    "clippy::format_in_format_args", Perf, "`format!` used in a macro that does formatting";
-    "clippy::format_push_string", Pedantic, "`format!(..)` appended to existing `String`";
-    "clippy::four_forward_slashes", Suspicious, "comments with 4 forward slashes (`////`) likely intended to be doc comments (`///`)";
-    "clippy::from_over_into", Style, "Warns on implementations of `Into<..>` to use `From<..>`";
-    "clippy::from_raw_with_void_ptr", Suspicious, "creating a `Box` from a void raw pointer";
-    "clippy::from_str_radix_10", Style, "from_str_radix with radix 10";
-    "clippy::future_not_send", Nursery, "public Futures must be Send";
-    "clippy::get_first", Style, "Using `x.get(0)` when `x.first()` or `x.front()` is simpler";
-    "clippy::get_last_with_len", Complexity, "Using `x.get(x.len() - 1)` when `x.last()` is correct and simpler";
-    "clippy::get_unwrap", Restriction, "using `.get().unwrap()` or `.get_mut().unwrap()` when using `[]` would work instead";
-    "clippy::host_endian_bytes", Restriction, "disallows usage of the `to_ne_bytes` method";
-    "clippy::identity_op", Complexity, "using identity operations, e.g., `x + 0` or `y / 1`";
-    "clippy::if_let_mutex", Correctness, "locking a `Mutex` in an `if let` block can cause deadlocks";
-    "clippy::if_not_else", Pedantic, "`if` branches that could be swapped so no negation operation is necessary on the condition";
-    "clippy::if_same_then_else", Style, "`if` with the same `then` and `else` blocks";
-    "clippy::if_then_some_else_none", Restriction, "Finds if-else that could be written using either `bool::then` or `bool::then_some`";
-    "clippy::ifs_same_cond", Correctness, "consecutive `if`s with the same condition";
-    "clippy::ignore_without_reason", Pedantic, "ignored tests without messages";
-    "clippy::ignored_unit_patterns", Pedantic, "suggest replacing `_` by `()` in patterns where appropriate";
-    "clippy::impl_hash_borrow_with_str_and_bytes", Correctness, "ensures that the semantics of `Borrow` for `Hash` are satisfied when `Borrow<str>` and `Borrow<[u8]>` are implemented";
-    "clippy::impl_trait_in_params", Restriction, "`impl Trait` is used in the function's parameters";
-    "clippy::implicit_clone", Pedantic, "implicitly cloning a value by invoking a function on its dereferenced type";
-    "clippy::implicit_hasher", Pedantic, "missing generalization over different hashers";
-    "clippy::implicit_return", Restriction, "use a return statement like `return expr` instead of an expression";
-    "clippy::implicit_saturating_add", Style, "Perform saturating addition instead of implicitly checking max bound of data type";
-    "clippy::implicit_saturating_sub", Style, "Perform saturating subtraction instead of implicitly checking lower bound of data type";
-    "clippy::implied_bounds_in_impls", Complexity, "specifying bounds that are implied by other bounds in `impl Trait` type";
-    "clippy::impossible_comparisons", Correctness, "double comparisons that will never evaluate to `true`";
-    "clippy::imprecise_flops", Nursery, "usage of imprecise floating point operations";
-    "clippy::incompatible_msrv", Suspicious, "ensures that all items used in the crate are available for the current MSRV";
-    "clippy::inconsistent_digit_grouping", Style, "integer literals with digits grouped inconsistently";
-    "clippy::inconsistent_struct_constructor", Pedantic, "the order of the field init is inconsistent with the order in the struct definition";
-    "clippy::index_refutable_slice", Pedantic, "avoid indexing on slices which could be destructed";
-    "clippy::indexing_slicing", Restriction, "indexing/slicing usage";
-    "clippy::ineffective_bit_mask", Correctness, "expressions where a bit mask will be rendered useless by a comparison, e.g., `(x | 1) > 2`";
-    "clippy::ineffective_open_options", Suspicious, "usage of both `write(true)` and `append(true)` on same `OpenOptions`";
-    "clippy::inefficient_to_string", Pedantic, "using `to_string` on `&&T` where `T: ToString`";
-    "clippy::infallible_destructuring_match", Style, "a `match` statement with a single infallible arm instead of a `let`";
-    "clippy::infallible_try_from", Suspicious, "TryFrom with infallible Error type";
-    "clippy::infinite_iter", Correctness, "infinite iteration";
-    "clippy::infinite_loop", Restriction, "possibly unintended infinite loop";
-    "clippy::inherent_to_string", Style, "type implements inherent method `to_string()`, but should instead implement the `Display` trait";
-    "clippy::inherent_to_string_shadow_display", Correctness, "type implements inherent method `to_string()`, which gets shadowed by the implementation of the `Display` trait";
-    "clippy::init_numbered_fields", Style, "numbered fields in tuple struct initializer";
-    "clippy::inline_always", Pedantic, "use of `#[inline(always)]`";
-    "clippy::inline_asm_x86_att_syntax", Restriction, "prefer Intel x86 assembly syntax";
-    "clippy::inline_asm_x86_intel_syntax", Restriction, "prefer AT&T x86 assembly syntax";
-    "clippy::inline_fn_without_body", Correctness, "use of `#[inline]` on trait methods without bodies";
-    "clippy::inline_modules", Restriction, "checks that module layout does not use inline modules";
-    "clippy::inline_trait_bounds", Restriction, "enforce that `where` bounds are used for all trait bounds";
-    "clippy::inspect_for_each", Complexity, "using `.inspect().for_each()`, which can be replaced with `.for_each()`";
-    "clippy::int_plus_one", Complexity, "instead of using `x >= y + 1`, use `x > y`";
-    "clippy::integer_division", Restriction, "integer division may cause loss of precision";
-    "clippy::integer_division_remainder_used", Restriction, "use of disallowed default division and remainder operations";
-    "clippy::into_iter_on_ref", Style, "using `.into_iter()` on a reference";
-    "clippy::into_iter_without_iter", Pedantic, "implementing `IntoIterator for (&|&mut) Type` without an inherent `iter(_mut)` method";
-    "clippy::invalid_regex", Correctness, "invalid regular expressions";
-    "clippy::invalid_upcast_comparisons", Pedantic, "a comparison involving an upcast which is always true or false";
-    "clippy::inverted_saturating_sub", Correctness, "Check if a variable is smaller than another one and still subtract from it even if smaller";
-    "clippy::invisible_characters", Correctness, "using an invisible character in a string literal, which is confusing";
-    "clippy::io_other_error", Style, "calling `std::io::Error::new(std::io::ErrorKind::Other, _)`";
-    "clippy::ip_constant", Pedantic, "hardcoded localhost IP address";
-    "clippy::is_digit_ascii_radix", Style, "use of `char::is_digit(..)` with literal radix of 10 or 16";
-    "clippy::items_after_statements", Pedantic, "blocks where an item comes after a statement";
-    "clippy::items_after_test_module", Style, "An item was found after the testing module `tests`";
-    "clippy::iter_cloned_collect", Style, "using `.cloned().collect()` on slice to create a `Vec`";
-    "clippy::iter_count", Complexity, "replace `.iter().count()` with `.len()`";
-    "clippy::iter_filter_is_ok", Pedantic, "filtering an iterator over `Result`s for `Ok` can be achieved with `flatten`";
-    "clippy::iter_filter_is_some", Pedantic, "filtering an iterator over `Option`s for `Some` can be achieved with `flatten`";
-    "clippy::iter_kv_map", Complexity, "iterating on map using `iter` when `keys` or `values` would do";
-    "clippy::iter_next_loop", Correctness, "for-looping over `_.next()` which is probably not intended";
-    "clippy::iter_next_slice", Style, "using `.iter().next()` or `.iter_mut().next()` on a sliced array, which can be shortened to just `.first()` or `.first_mut()`";
-    "clippy::iter_not_returning_iterator", Pedantic, "methods named `iter` or `iter_mut` that do not return an `Iterator`";
-    "clippy::iter_nth", Style, "using `.iter().nth()` on a standard library type with O(1) element access";
-    "clippy::iter_nth_zero", Style, "replace `iter.nth(0)` with `iter.next()`";
-    "clippy::iter_on_empty_collections", Nursery, "Iterator for empty array";
-    "clippy::iter_on_single_items", Nursery, "Iterator for array of length 1";
-    "clippy::iter_out_of_bounds", Suspicious, "calls to `.take()` or `.skip()` that are out of bounds";
-    "clippy::iter_over_hash_type", Restriction, "iterating over unordered hash-based types (`HashMap` and `HashSet`)";
-    "clippy::iter_overeager_cloned", Perf, "using `cloned()` early with `Iterator::iter()` can lead to some performance inefficiencies";
-    "clippy::iter_skip_next", Style, "using `.skip(x).next()` on an iterator";
-    "clippy::iter_skip_zero", Correctness, "disallows `.skip(0)`";
-    "clippy::iter_with_drain", Nursery, "replace `.drain(..)` with `.into_iter()`";
-    "clippy::iter_without_into_iter", Pedantic, "implementing `iter(_mut)` without an associated `IntoIterator for (&|&mut) Type` impl";
-    "clippy::iterator_step_by_zero", Correctness, "using `Iterator::step_by(0)`, which will panic at runtime";
-    "clippy::join_absolute_paths", Suspicious, "calls to `Path::join` which will overwrite the original path";
-    "clippy::just_underscores_and_digits", Style, "unclear name";
-    "clippy::large_const_arrays", Perf, "large non-scalar const array may cause performance overhead";
-    "clippy::large_digit_groups", Pedantic, "grouping digits into groups that are too large";
-    "clippy::large_enum_variant", Perf, "large size difference between variants on an enum";
-    "clippy::large_futures", Pedantic, "large future may lead to unexpected stack overflows";
-    "clippy::large_include_file", Restriction, "including a large file";
-    "clippy::large_stack_arrays", Pedantic, "allocating large arrays on stack may cause stack overflow";
-    "clippy::large_stack_frames", Nursery, "checks for functions that allocate a lot of stack space";
-    "clippy::large_types_passed_by_value", Pedantic, "functions taking large arguments by value";
-    "clippy::legacy_numeric_constants", Style, "checks for usage of legacy std numeric constants and methods";
-    "clippy::len_without_is_empty", Style, "traits or impls with a public `len` method but no corresponding `is_empty` method";
-    "clippy::len_zero", Style, "checking `.len() == 0` or `.len() > 0` (or similar) when `.is_empty()` could be used instead";
-    "clippy::let_and_return", Style, "creating a let-binding and then immediately returning it like `let x = expr; x` at the end of a block";
-    "clippy::let_underscore_future", Suspicious, "non-binding `let` on a future";
-    "clippy::let_underscore_lock", Correctness, "non-binding `let` on a synchronization lock";
-    "clippy::let_underscore_must_use", Restriction, "non-binding `let` on a `#[must_use]` expression";
-    "clippy::let_underscore_untyped", Restriction, "non-binding `let` without a type annotation";
-    "clippy::let_unit_value", Style, "creating a `let` binding to a value of unit type, which usually can't be used afterwards";
-    "clippy::let_with_type_underscore", Complexity, "unneeded underscore type (`_`) in a variable declaration";
-    "clippy::lines_filter_map_ok", Suspicious, "filtering `std::io::Lines` with `filter_map()`, `flat_map()`, or `flatten()` might cause an infinite loop";
-    "clippy::linkedlist", Pedantic, "usage of LinkedList, usually a vector is faster, or a more specialized data structure like a `VecDeque`";
-    "clippy::lint_groups_priority", Correctness, "a lint group in `Cargo.toml` at the same priority as a lint";
-    "clippy::literal_string_with_formatting_args", Nursery, "Checks if string literals have formatting arguments";
-    "clippy::little_endian_bytes", Restriction, "disallows usage of the `to_le_bytes` method";
-    "clippy::lossy_float_literal", Restriction, "lossy whole number float literals";
-    "clippy::macro_metavars_in_unsafe", Suspicious, "expanding macro metavariables in an unsafe block";
-    "clippy::macro_use_imports", Pedantic, "#[macro_use] is no longer needed";
-    "clippy::main_recursion", Style, "recursion using the entrypoint";
-    "clippy::manual_abs_diff", Complexity, "using an if-else pattern instead of `abs_diff`";
-    "clippy::manual_assert", Pedantic, "`panic!` and only a `panic!` in `if`-then statement";
-    "clippy::manual_assert_eq", Pedantic, "checks for assertions consisting of an (in)equality check";
-    "clippy::manual_async_fn", Style, "manual implementations of `async` functions can be simplified using the dedicated syntax";
-    "clippy::manual_bit_width", Pedantic, "manually reimplementing `bit_width`";
-    "clippy::manual_bits", Style, "manual implementation of `size_of::<T>() * 8` can be simplified with `T::BITS`";
-    "clippy::manual_c_str_literals", Complexity, r#"creating a `CStr` through functions when `c""` literals can be used"#;
-    "clippy::manual_checked_ops", Complexity, "manual zero checks before dividing integers";
-    "clippy::manual_clamp", Complexity, "using a clamp pattern instead of the clamp function";
-    "clippy::manual_clear", Perf, "using `truncate(0)` instead of `clear()`";
-    "clippy::manual_contains", Perf, "unnecessary `iter().any()` on slices that can be replaced with `contains()`";
-    "clippy::manual_dangling_ptr", Style, "casting small constant literals to pointers to create dangling pointers";
-    "clippy::manual_div_ceil", Complexity, "manually reimplementing `div_ceil`";
-    "clippy::manual_filter", Complexity, "reimplementation of `filter`";
-    "clippy::manual_filter_map", Complexity, "using `_.filter(_).map(_)` in a way that can be written more simply as `filter_map(_)`";
-    "clippy::manual_find", Complexity, "manual implementation of `Iterator::find`";
-    "clippy::manual_find_map", Complexity, "using `_.find(_).map(_)` in a way that can be written more simply as `find_map(_)`";
-    "clippy::manual_flatten", Complexity, "for loops over `Option`s or `Result`s with a single expression can be simplified";
-    "clippy::manual_hash_one", Complexity, "manual implementations of `BuildHasher::hash_one`";
-    "clippy::manual_ignore_case_cmp", Perf, "manual case-insensitive ASCII comparison";
-    "clippy::manual_ilog2", Pedantic, "manually reimplementing `ilog2`";
-    "clippy::manual_inspect", Complexity, "use of `map` returning the original item";
-    "clippy::manual_instant_elapsed", Pedantic, "subtraction between `Instant::now()` and previous `Instant`";
-    "clippy::manual_is_ascii_check", Style, "use dedicated method to check ascii range";
-    "clippy::manual_is_finite", Style, "use dedicated method to check if a float is finite";
-    "clippy::manual_is_infinite", Style, "use dedicated method to check if a float is infinite";
-    "clippy::manual_is_multiple_of", Complexity, "manual implementation of `.is_multiple_of()`";
-    "clippy::manual_is_power_of_two", Pedantic, "manually reimplementing `is_power_of_two`";
-    "clippy::manual_is_variant_and", Pedantic, "using `.map(f).unwrap_or_default()` or `.map(f) == Some/Ok(true)`, which are more succinctly expressed as `is_some_and(f)` or `is_ok_and(f)`";
-    "clippy::manual_isolate_lowest_one", Complexity, "manual implementation of `isolate_lowest_one`";
-    "clippy::manual_let_else", Pedantic, "manual implementation of a let...else statement";
-    "clippy::manual_main_separator_str", Complexity, "`&std::path::MAIN_SEPARATOR.to_string()` can be replaced by `std::path::MAIN_SEPARATOR_STR`";
-    "clippy::manual_map", Style, "reimplementation of `map`";
-    "clippy::manual_memcpy", Perf, "manually copying items between slices";
-    "clippy::manual_midpoint", Pedantic, "manual implementation of `midpoint` which can overflow";
-    "clippy::manual_next_back", Style, "manual reverse iteration of `DoubleEndedIterator`";
-    "clippy::manual_non_exhaustive", Style, "manual implementations of the non-exhaustive pattern can be simplified using #[non_exhaustive]";
-    "clippy::manual_noop_waker", Complexity, "manual implementations of noop wakers can be simplified using Waker::noop()";
-    "clippy::manual_ok_err", Complexity, "find manual implementations of `.ok()` or `.err()` on `Result`";
-    "clippy::manual_ok_or", Style, "finds patterns that can be encoded more concisely with `Option::ok_or`";
-    "clippy::manual_option_as_slice", Complexity, "manual `Option::as_slice`";
-    "clippy::manual_option_zip", Complexity, "manual reimplementation of `Option::zip`";
-    "clippy::manual_pattern_char_comparison", Style, "manual char comparison in string patterns";
-    "clippy::manual_pop_if", Complexity, "manual implementation of `pop_if` methods";
-    "clippy::manual_range_contains", Style, "manually reimplementing {`Range`, `RangeInclusive`}`::contains`";
-    "clippy::manual_range_patterns", Complexity, "manually writing range patterns using a combined OR pattern (`|`)";
-    "clippy::manual_rem_euclid", Complexity, "manually reimplementing `rem_euclid`";
-    "clippy::manual_repeat_n", Style, "detect `repeat().take()` that can be replaced with `repeat_n()`";
-    "clippy::manual_retain", Perf, "`retain()` is simpler and the same functionalities";
-    "clippy::manual_rotate", Style, "using bit shifts to rotate integers";
-    "clippy::manual_saturating_arithmetic", Style, "`.checked_add/sub(x).unwrap_or(MAX/MIN)`";
-    "clippy::manual_slice_fill", Style, "manually filling a slice with a value";
-    "clippy::manual_slice_size_calculation", Complexity, "manual slice size calculation";
-    "clippy::manual_split_once", Complexity, "replace `.splitn(2, pat)` with `.split_once(pat)`";
-    "clippy::manual_str_repeat", Perf, "manual implementation of `str::repeat`";
-    "clippy::manual_string_new", Pedantic, "empty String is being created manually";
-    "clippy::manual_strip", Complexity, "suggests using `strip_{prefix,suffix}` over `str::{starts,ends}_with` and slicing";
-    "clippy::manual_swap", Complexity, "manual swap of two variables";
-    "clippy::manual_take", Complexity, "manual `mem::take` implementation";
-    "clippy::manual_try_fold", Perf, "checks for usage of `Iterator::fold` with a type that implements `Try`";
-    "clippy::manual_unwrap_or", Complexity, "finds patterns that can be encoded more concisely with `Option::unwrap_or` or `Result::unwrap_or`";
-    "clippy::manual_unwrap_or_default", Suspicious, "check if a `match` or `if let` can be simplified with `unwrap_or_default`";
-    "clippy::manual_while_let_some", Style, "checking for emptiness of a `Vec` in the loop condition and popping an element in the body";
-    "clippy::many_single_char_names", Pedantic, "too many single character bindings";
-    "clippy::map_all_any_identity", Complexity, "combine `.map(_)` followed by `.all(identity)`/`.any(identity)` into a single call";
-    "clippy::map_clone", Style, "using `iterator.map(|x| x.clone())`, or dereferencing closures for `Copy` types";
-    "clippy::map_collect_result_unit", Style, "using `.map(_).collect::<Result<(),_>()`, which can be replaced with `try_for_each`";
-    "clippy::map_entry", Perf, "use of `contains_key` followed by `insert` on a `HashMap` or `BTreeMap`";
-    "clippy::map_err_ignore", Restriction, "`map_err` should not ignore the original error";
-    "clippy::map_flatten", Complexity, "using combinations of `flatten` and `map` which can usually be written as a single method call";
-    "clippy::map_identity", Complexity, "using iterator.map(|x| x)";
-    "clippy::map_or_identity", Complexity, "using an identity function when mapping with `.map_or(|err| ..., |x| x)`";
-    "clippy::map_unwrap_or", Pedantic, "using `.map(f).unwrap_or(a)`, `map(f).unwrap_or_default()` or `.map(f).unwrap_or_else(func)`, which are more succinctly expressed as `map_or(a, f)`, `map_or_default(f)` or `map_or_else(a, f)`";
-    "clippy::map_with_unused_argument_over_ranges", Restriction, "map of a trivial closure (not dependent on parameter) over a range";
-    "clippy::match_as_ref", Complexity, "a `match` on an Option value instead of using `as_ref()` or `as_mut`";
-    "clippy::match_bool", Pedantic, "a `match` on a boolean expression instead of an `if..else` block";
-    "clippy::match_like_matches_macro", Style, "a match that could be written with the matches! macro";
-    "clippy::match_overlapping_arm", Style, "a `match` with overlapping arms";
-    "clippy::match_ref_pats", Style, "a `match` or `if let` with all arms prefixed with `&` instead of deref-ing the match expression";
-    "clippy::match_result_ok", Style, "usage of `ok()` in `let Some(pat)` statements is unnecessary, match on `Ok(pat)` instead";
-    "clippy::match_same_arms", Pedantic, "`match` with identical arm bodies";
-    "clippy::match_single_binding", Complexity, "a match with a single binding instead of using `let` statement";
-    "clippy::match_str_case_mismatch", Correctness, "creation of a case altering match expression with non-compliant arms";
-    "clippy::match_wild_err_arm", Pedantic, "a `match` with `Err(_)` arm and take drastic actions";
-    "clippy::match_wildcard_for_single_variants", Pedantic, "a wildcard enum match for a single variant";
-    "clippy::maybe_infinite_iter", Pedantic, "possible infinite iteration";
-    "clippy::mem_forget", Restriction, "`mem::forget` usage on `Drop` types, likely to cause memory leaks";
-    "clippy::mem_replace_option_with_none", Style, "replacing an `Option` with `None` instead of `take()`";
-    "clippy::mem_replace_option_with_some", Style, "replacing an `Option` with `Some` instead of `replace()`";
-    "clippy::mem_replace_with_default", Style, "replacing a value of type `T` with `T::default()` instead of using `std::mem::take`";
-    "clippy::mem_replace_with_uninit", Correctness, "`mem::replace(&mut _, mem::uninitialized())` or `mem::replace(&mut _, mem::zeroed())`";
-    "clippy::min_ident_chars", Restriction, "disallows idents that are too short";
-    "clippy::min_max", Correctness, "`min(_, max(_, _))` (or vice versa) with bounds clamping the result to a constant";
-    "clippy::mismatched_bit_width_type", Suspicious, "type mismatch in bit width calculation";
-    "clippy::mismatching_type_param_order", Pedantic, "type parameter positioned inconsistently between type def and impl block";
-    "clippy::misnamed_getters", Suspicious, "getter method returning the wrong field";
-    "clippy::misrefactored_assign_op", Suspicious, "having a variable on both sides of an assign op";
-    "clippy::missing_assert_message", Restriction, "checks assertions without a custom panic message";
-    "clippy::missing_asserts_for_indexing", Restriction, "indexing into a slice multiple times without an `assert`";
-    "clippy::missing_const_for_fn", Nursery, "Lint functions definitions that could be made `const fn`";
-    "clippy::missing_const_for_thread_local", Perf, "suggest using `const` in `thread_local!` macro";
-    "clippy::missing_docs_in_private_items", Restriction, "detects missing documentation for private members";
-    "clippy::missing_enforced_import_renames", Style, "enforce import renames";
-    "clippy::missing_errors_doc", Pedantic, "`pub fn` returns `Result` without `# Errors` in doc comment";
-    "clippy::missing_fields_in_debug", Pedantic, "missing fields in manual `Debug` implementation";
-    "clippy::missing_inline_in_public_items", Restriction, "detects missing `#[inline]` attribute for public callables (functions, trait methods, methods...)";
-    "clippy::missing_panics_doc", Pedantic, "`pub fn` may panic without `# Panics` in doc comment";
-    "clippy::missing_safety_doc", Style, "`pub unsafe fn` without `# Safety` docs";
-    "clippy::missing_spin_loop", Perf, "An empty busy waiting loop";
-    "clippy::missing_trait_methods", Restriction, "trait implementation uses default provided method";
-    "clippy::missing_transmute_annotations", Suspicious, "warns if a transmute call doesn't have all generics specified";
-    "clippy::mistyped_literal_suffixes", Correctness, "mistyped literal suffix";
-    "clippy::mixed_attributes_style", Style, "item has both inner and outer attributes";
-    "clippy::mixed_case_hex_literals", Style, "hex literals whose letter digits are not consistently upper- or lowercased";
-    "clippy::mixed_read_write_in_expression", Restriction, "whether a variable read occurs before a write depends on sub-expression evaluation order";
-    "clippy::mod_module_files", Restriction, "checks that module layout is consistent";
-    "clippy::module_inception", Style, "modules that have the same name as their parent module";
-    "clippy::module_name_repetitions", Restriction, "type names prefixed/postfixed with their containing module's name";
-    "clippy::modulo_arithmetic", Restriction, "any modulo arithmetic statement";
-    "clippy::modulo_one", Correctness, "taking an integer modulo +/-1, which can either panic/overflow or always returns 0";
-    "clippy::multi_assignments", Suspicious, "instead of using `a = b = c;` use `a = c; b = c;`";
-    "clippy::multiple_bound_locations", Style, "defining generic bounds in multiple locations";
-    "clippy::multiple_crate_versions", Cargo, "multiple versions of the same crate being used";
-    "clippy::multiple_inherent_impl", Restriction, "Multiple inherent impl that could be grouped";
-    "clippy::multiple_unsafe_ops_per_block", Restriction, "more than one unsafe operation per `unsafe` block";
-    "clippy::must_use_candidate", Pedantic, "function or method that could take a `#[must_use]` attribute";
-    "clippy::must_use_unit", Style, "`#[must_use]` attribute on a unit-returning function / method";
-    "clippy::must_use_without_reason", Restriction, "`#[must_use]` attribute without a reason";
-    "clippy::mut_from_ref", Correctness, "fns that create mutable refs from immutable ref args";
-    "clippy::mut_mut", Pedantic, "usage of double mut-refs, e.g., `&mut &mut ...`";
-    "clippy::mut_mutex_lock", Style, "`&mut Mutex::lock` does unnecessary locking";
-    "clippy::mut_range_bound", Suspicious, "for loop over a range where one of the bounds is a mutable variable";
-    "clippy::mutable_key_type", Suspicious, "Check for mutable `Map`/`Set` key type";
-    "clippy::mutex_atomic", Restriction, "using a mutex where an atomic value could be used instead.";
-    "clippy::mutex_integer", Restriction, "using a mutex for an integer type";
-    "clippy::naive_bytecount", Pedantic, "use of naive `<slice>.filter(|&x| x == y).count()` to count byte values";
-    "clippy::needless_arbitrary_self_type", Complexity, "type of `self` parameter is already by default `Self`";
-    "clippy::needless_as_bytes", Complexity, "detect useless calls to `as_bytes()`";
-    "clippy::needless_bitwise_bool", Pedantic, "Boolean expressions that use bitwise rather than lazy operators";
-    "clippy::needless_bool", Complexity, "if-statements with plain booleans in the then- and else-clause, e.g., `if p { true } else { false }`";
-    "clippy::needless_bool_assign", Complexity, "setting the same boolean variable in both branches of an if-statement";
-    "clippy::needless_borrow", Style, "taking a reference that is going to be automatically dereferenced";
-    "clippy::needless_borrowed_reference", Complexity, "destructuring a reference and borrowing the inner value";
-    "clippy::needless_borrows_for_generic_args", Style, "taking a reference that is going to be automatically dereferenced";
-    "clippy::needless_character_iteration", Suspicious, "is_ascii() called on a char iterator";
-    "clippy::needless_collect", Nursery, "collecting an iterator when collect is not needed";
-    "clippy::needless_continue", Pedantic, "`continue` statements that can be replaced by a rearrangement of code";
-    "clippy::needless_doctest_main", Style, "presence of `fn main() {` in code examples";
-    "clippy::needless_else", Style, "empty else branch";
-    "clippy::needless_for_each", Pedantic, "using `for_each` where a `for` loop would be simpler";
-    "clippy::needless_ifs", Complexity, "checks for empty if branches";
-    "clippy::needless_late_init", Style, "late initializations that can be replaced by a `let` statement with an initializer";
-    "clippy::needless_lifetimes", Complexity, "using explicit lifetimes for references in function arguments when elision rules would allow omitting them";
-    "clippy::needless_match", Complexity, "`match` or match-like `if let` that are unnecessary";
-    "clippy::needless_maybe_sized", Suspicious, "a `?Sized` bound that is unusable due to a `Sized` requirement";
-    "clippy::needless_nonzero_get", Complexity, "unnecessary `NonZero::get` call";
-    "clippy::needless_option_as_deref", Complexity, "no-op use of `deref` or `deref_mut` method to `Option`.";
-    "clippy::needless_option_take", Complexity, "using `.as_ref().take()` on a temporary value";
-    "clippy::needless_parens_on_range_literals", Style, "needless parenthesis on range literals can be removed";
-    "clippy::needless_pass_by_ref_mut", Nursery, "using a `&mut` argument when it's not mutated";
-    "clippy::needless_pass_by_value", Pedantic, "functions taking arguments by value, but not consuming them in its body";
-    "clippy::needless_pub_self", Style, "checks for usage of `pub(self)` and `pub(in self)`.";
-    "clippy::needless_question_mark", Complexity, "using `Ok(x?)` or `Some(x?)` where `x` would be equivalent";
-    "clippy::needless_range_loop", Style, "for-looping over a range of indices where an iterator over items would do";
-    "clippy::needless_raw_string_hashes", Pedantic, "suggests reducing the number of hashes around a raw string literal";
-    "clippy::needless_raw_strings", Restriction, "suggests using a string literal when a raw string literal is unnecessary";
-    "clippy::needless_return", Style, "using a return statement like `return expr;` where an expression would suffice";
-    "clippy::needless_return_with_question_mark", Style, "using a return statement like `return Err(expr)?;` where removing it would suffice";
-    "clippy::needless_splitn", Complexity, "usages of `str::splitn` that can be replaced with `str::split`";
-    "clippy::needless_type_cast", Nursery, "binding defined with one type but always cast to another";
-    "clippy::needless_update", Complexity, "using `Foo { ..base }` when there are no missing fields";
-    "clippy::neg_cmp_op_on_partial_ord", Complexity, "The use of negated comparison operators on partially ordered types may produce confusing code.";
-    "clippy::neg_multiply", Style, "multiplying integers by `-1`";
-    "clippy::negative_feature_names", Cargo, "usage of a negative feature name";
-    "clippy::never_loop", Correctness, "any loop that will always `break` or `return`";
-    "clippy::new_ret_no_self", Style, "not returning type containing `Self` in a `new` method";
-    "clippy::new_without_default", Style, "`pub fn new() -> Self` method without `Default` implementation";
-    "clippy::no_effect", Complexity, "statements with no effect";
-    "clippy::no_effect_replace", Suspicious, "replace with no effect";
-    "clippy::no_effect_underscore_binding", Pedantic, "binding to `_` prefixed variable with no side-effect";
-    "clippy::no_mangle_with_rust_abi", Pedantic, "convert Rust ABI functions to C ABI";
-    "clippy::non_ascii_literal", Restriction, "using any literal non-ASCII chars in a string literal instead of using the `\\u` escape";
-    "clippy::non_canonical_clone_impl", Suspicious, "non-canonical implementation of `Clone` on a `Copy` type";
-    "clippy::non_canonical_partial_ord_impl", Suspicious, "non-canonical implementation of `PartialOrd` on an `Ord` type";
-    "clippy::non_minimal_cfg", Style, "ensure that all `cfg(any())` and `cfg(all())` have more than one condition";
-    "clippy::non_octal_unix_permissions", Correctness, "use of non-octal value to set unix file permissions, which will be translated into octal";
-    "clippy::non_send_fields_in_send_ty", Nursery, "there is a field that is not safe to be sent to another thread in a `Send` struct";
-    "clippy::non_std_lazy_statics", Pedantic, "lazy static that could be replaced by `std::sync::LazyLock`";
-    "clippy::non_zero_suggestions", Restriction, "suggests using `NonZero#` from `u#` or `i#` for more efficient and type-safe conversions";
-    "clippy::nonminimal_bool", Pedantic, "boolean expressions that can be written more concisely";
-    "clippy::nonnull_unchecked_on_box_ptr", Complexity, "checks for uses of `NonNull::new_unchecked` with `Box::into_raw`";
-    "clippy::nonsensical_open_options", Correctness, "nonsensical combination of options for opening a file";
-    "clippy::nonstandard_macro_braces", Style, "check consistent use of braces in macro";
-    "clippy::not_unsafe_ptr_arg_deref", Correctness, "public functions dereferencing raw pointer arguments but not marked `unsafe`";
-    "clippy::obfuscated_if_else", Style, "use of `.then_some(..).unwrap_or(..)` can be written more clearly with `if .. else ..`";
-    "clippy::octal_escapes", Suspicious, "string escape sequences looking like octal characters";
-    "clippy::ok_expect", Style, "using `ok().expect()`, which gives worse error messages than calling `expect` directly on the Result";
-    "clippy::only_used_in_recursion", Complexity, "arguments that is only used in recursion can be removed";
-    "clippy::op_ref", Style, "taking a reference to satisfy the type constraints on `==`";
-    "clippy::option_as_ref_cloned", Pedantic, "cloning an `Option` via `as_ref().cloned()`";
-    "clippy::option_as_ref_deref", Complexity, "using `as_ref().map(Deref::deref)`, which is more succinctly expressed as `as_deref()`";
-    "clippy::option_env_unwrap", Correctness, "using `option_env!(...).unwrap()` to get environment variable";
-    "clippy::option_filter_map", Complexity, "filtering `Option` for `Some` then force-unwrapping, which can be one type-safe operation";
-    "clippy::option_if_let_else", Nursery, "reimplementation of Option::map_or";
-    "clippy::option_map_or_none", Style, "using `Option.map_or(None, f)`, which is more succinctly expressed as `and_then(f)`";
-    "clippy::option_map_unit_fn", Complexity, "using `option.map(f)`, where `f` is a function or closure that returns `()`";
-    "clippy::option_option", Pedantic, "usage of `Option<Option<T>>`";
-    "clippy::option_zip_none", Suspicious, "calling `.zip(None)` on an `Option` always returns `None`";
-    "clippy::or_fun_call", Nursery, "using any `*or` method with a function call, which suggests `*or_else`";
-    "clippy::or_then_unwrap", Complexity, "checks for `.or(…).unwrap()` calls to Options and Results.";
-    "clippy::out_of_bounds_indexing", Correctness, "out of bounds constant indexing";
-    "clippy::overly_complex_bool_expr", Pedantic, "boolean expressions that contain terminals which can be eliminated";
-    "clippy::owned_cow", Style, "needlessly owned Cow type";
-    "clippy::panic", Restriction, "usage of the `panic!` macro";
-    "clippy::panic_in_result_fn", Restriction, "functions of type `Result<..>` that contain `panic!()` or assertion";
-    "clippy::panicking_overflow_checks", Correctness, "overflow checks which will panic in debug mode";
-    "clippy::panicking_unwrap", Correctness, "checks for calls of `unwrap[_err]()` that will always fail";
-    "clippy::partial_pub_fields", Restriction, "partial fields of a struct are public";
-    "clippy::partialeq_ne_impl", Complexity, "re-implementing `PartialEq::ne`";
-    "clippy::partialeq_to_none", Style, "Binary comparison to `Option<T>::None` relies on `T: PartialEq`, which is unneeded";
-    "clippy::path_buf_push_overwrite", Nursery, "calling `push` with file system root on `PathBuf` can overwrite it";
-    "clippy::path_ends_with_ext", Suspicious, "attempting to compare file extensions using `Path::ends_with`";
-    "clippy::pathbuf_init_then_push", Restriction, "`push` immediately after `PathBuf` creation";
-    "clippy::pattern_type_mismatch", Restriction, "type of pattern does not match the expression type";
-    "clippy::permissions_set_readonly_false", Suspicious, "Checks for calls to `std::fs::Permissions.set_readonly` with argument `false`";
-    "clippy::pointer_format", Restriction, "formatting a pointer";
-    "clippy::pointers_in_nomem_asm_block", Suspicious, "pointers in nomem asm block";
-    "clippy::possible_missing_comma", Correctness, "possible missing comma in array";
-    "clippy::possible_missing_else", Suspicious, "possibly missing `else`";
-    "clippy::precedence", Complexity, "operations where precedence may be unclear";
-    "clippy::precedence_bits", Restriction, "operations mixing bit shifting with bit combining/masking";
-    "clippy::print_in_format_impl", Suspicious, "use of a print macro in a formatting trait impl";
-    "clippy::print_literal", Style, "printing a literal with a format string";
-    "clippy::print_stderr", Restriction, "printing on stderr";
-    "clippy::print_stdout", Restriction, "printing on stdout";
-    "clippy::print_with_newline", Style, "using `print!()` with a format string that ends in a single newline";
-    "clippy::println_empty_string", Style, "using `println!(\"\")` with an empty string";
-    "clippy::ptr_arg", Style, "fn arguments of the type `&Vec<...>` or `&String`, suggesting to use `&[...]` or `&str` instead, respectively";
-    "clippy::ptr_as_ptr", Pedantic, "casting using `as` between raw pointers that doesn't change their constness, where `pointer::cast` could take the place of `as`";
-    "clippy::ptr_cast_constness", Pedantic, "casting using `as` on raw pointers to change constness when specialized methods apply";
-    "clippy::ptr_eq", Style, "use `std::ptr::eq` when comparing raw pointers";
-    "clippy::ptr_offset_by_literal", Pedantic, "unneeded pointer offset";
-    "clippy::ptr_offset_with_cast", Complexity, "unneeded pointer offset cast";
-    "clippy::pub_underscore_fields", Pedantic, "struct field prefixed with underscore and marked public";
-    "clippy::pub_use", Restriction, "restricts the usage of `pub use`";
-    "clippy::pub_with_shorthand", Restriction, "disallows usage of `pub(<loc>)`, without `in`";
-    "clippy::pub_without_shorthand", Restriction, "disallows usage of `pub(in <loc>)` with `in`";
-    "clippy::question_mark", Style, "checks for expressions that could be replaced by the `?` operator";
-    "clippy::question_mark_used", Restriction, "checks if the `?` operator is used";
-    "clippy::range_minus_one", Pedantic, "`x..=(y-1)` reads better as `x..y`";
-    "clippy::range_plus_one", Pedantic, "`x..(y+1)` reads better as `x..=y`";
-    "clippy::range_zip_with_len", Complexity, "zipping iterator with a range when `enumerate()` would do";
-    "clippy::rc_buffer", Restriction, "shared ownership of a buffer type";
-    "clippy::rc_clone_in_vec_init", Suspicious, "initializing reference-counted pointer in `vec![elem; len]`";
-    "clippy::rc_mutex", Restriction, "usage of `Rc<Mutex<T>>`";
-    "clippy::read_line_without_trim", Correctness, "calling `Stdin::read_line`, then trying to parse it without first trimming";
-    "clippy::read_zero_byte_vec", Nursery, "checks for reads into a zero-length `Vec`";
-    "clippy::readonly_write_lock", Perf, "acquiring a write lock when a read lock would work";
-    "clippy::recursive_format_impl", Correctness, "Format trait method called while implementing the same Format trait";
-    "clippy::redundant_allocation", Perf, "redundant allocation";
-    "clippy::redundant_as_str", Complexity, "`as_str` used to call a method on `str` that is also available on `String`";
-    "clippy::redundant_async_block", Complexity, "`async { future.await }` can be replaced by `future`";
-    "clippy::redundant_at_rest_pattern", Complexity, "checks for `[all @ ..]` where `all` would suffice";
-    "clippy::redundant_clone", Nursery, "`clone()` of an owned value that is going to be dropped immediately";
-    "clippy::redundant_closure", Style, "redundant closures, i.e., `|a| foo(a)` (which can be written as just `foo`)";
-    "clippy::redundant_closure_call", Complexity, "throwaway closures called in the expression they are defined";
-    "clippy::redundant_closure_for_method_calls", Pedantic, "redundant closures for method calls";
-    "clippy::redundant_comparisons", Correctness, "double comparisons where one of them can be removed";
-    "clippy::redundant_else", Pedantic, "`else` branch that can be removed without changing semantics";
-    "clippy::redundant_feature_names", Cargo, "usage of a redundant feature name";
-    "clippy::redundant_field_names", Style, "checks for fields in struct literals where shorthands could be used";
-    "clippy::redundant_guards", Complexity, "checks for unnecessary guards in match expressions";
-    "clippy::redundant_iter_cloned", Perf, "detects redundant calls to `Iterator::cloned`";
-    "clippy::redundant_locals", Suspicious, "redundant redefinition of a local binding";
-    "clippy::redundant_pattern", Style, "using `name @ _` in a pattern";
-    "clippy::redundant_pattern_matching", Style, "use the proper utility function avoiding an `if let`";
-    "clippy::redundant_pub_crate", Nursery, "Using `pub(crate)` visibility on items that are not crate visible due to the visibility of the module that contains them.";
-    "clippy::redundant_slicing", Complexity, "redundant slicing of the whole range of a type";
-    "clippy::redundant_static_lifetimes", Style, "Using explicit `'static` lifetime for constants or statics when elision rules would allow omitting them.";
-    "clippy::redundant_test_prefix", Restriction, "redundant `test_` prefix in test function name";
-    "clippy::redundant_type_annotations", Restriction, "warns about needless / redundant type annotations.";
-    "clippy::ref_as_ptr", Pedantic, "using `as` to cast a reference to pointer";
-    "clippy::ref_binding_to_reference", Pedantic, "`ref` binding to a reference";
-    "clippy::ref_option", Pedantic, "function signature uses `&Option<T>` instead of `Option<&T>`";
-    "clippy::ref_option_ref", Pedantic, "use `Option<&T>` instead of `&Option<&T>`";
-    "clippy::ref_patterns", Restriction, "use of a ref pattern, e.g. Some(ref value)";
-    "clippy::regex_creation_in_loops", Perf, "regular expression compilation performed in a loop";
-    "clippy::renamed_function_params", Restriction, "renamed function parameters in trait implementation";
-    "clippy::repeat_once", Complexity, "using `.repeat(1)` instead of `String.clone()`, `str.to_string()` or `slice.to_vec()` ";
-    "clippy::repeat_vec_with_capacity", Suspicious, "repeating a `Vec::with_capacity` expression which does not retain capacity";
-    "clippy::replace_box", Perf, "assigning a newly created box to `Box<T>` is inefficient";
-    "clippy::repr_packed_without_abi", Suspicious, "ensures that `repr(packed)` always comes with a qualified ABI";
-    "clippy::reserve_after_initialization", Complexity, "`reserve` called immediately after `Vec` creation";
-    "clippy::rest_pat_in_fully_bound_structs", Restriction, "a match on a struct that binds all fields but still uses the wildcard pattern";
-    "clippy::rest_pattern_accessible_field", Restriction, "rest pattern (`..`) used for accessible field";
-    "clippy::result_filter_map", Complexity, "filtering `Result` for `Ok` then force-unwrapping, which can be one type-safe operation";
-    "clippy::result_large_err", Perf, "function returning `Result` with large `Err` type";
-    "clippy::result_map_or_into_option", Style, "using `Result.map_or(None, Some)`, which is more succinctly expressed as `ok()`";
-    "clippy::result_map_unit_fn", Complexity, "using `result.map(f)`, where `f` is a function or closure that returns `()`";
-    "clippy::result_unit_err", Style, "public function returning `Result` with an `Err` type of `()`";
-    "clippy::return_and_then", Restriction, "using `Option::and_then` or `Result::and_then` to chain a computation that returns an `Option` or a `Result`";
-    "clippy::return_self_not_must_use", Pedantic, "missing `#[must_use]` annotation on a method returning `Self`";
-    "clippy::reversed_empty_ranges", Correctness, "reversing the limits of range expressions, resulting in empty ranges";
-    "clippy::same_functions_in_if_condition", Pedantic, "consecutive `if`s with the same function call";
-    "clippy::same_item_push", Style, "the same item is pushed inside of a for loop";
-    "clippy::same_length_and_capacity", Pedantic, "`from_raw_parts` with same length and capacity";
-    "clippy::same_name_method", Restriction, "two method with same name";
-    "clippy::search_is_some", Nursery, "using an iterator or string search followed by `is_some()` or `is_none()`, which is more succinctly expressed as a call to `any()` or `contains()` (with negation in case of `is_none()`)";
-    "clippy::seek_from_current", Complexity, "use dedicated method for seek from current position";
-    "clippy::seek_to_start_instead_of_rewind", Complexity, "jumping to the start of stream using `seek` method";
-    "clippy::self_assignment", Correctness, "explicit self-assignment";
-    "clippy::self_named_constructors", Style, "method should not have the same name as the type it is implemented for";
-    "clippy::self_named_module_files", Restriction, "checks that module layout is consistent";
-    "clippy::self_only_used_in_recursion", Pedantic, "self receiver only used to recursively call method can be removed";
-    "clippy::semicolon_if_nothing_returned", Pedantic, "add a semicolon if nothing is returned";
-    "clippy::semicolon_inside_block", Restriction, "add a semicolon inside the block";
-    "clippy::semicolon_outside_block", Restriction, "add a semicolon outside the block";
-    "clippy::separated_literal_suffix", Restriction, "literals whose suffix is separated by an underscore";
-    "clippy::serde_api_misuse", Correctness, "various things that will negatively affect your serde experience";
-    "clippy::set_contains_or_insert", Nursery, "call to `<set>::contains` followed by `<set>::insert`";
-    "clippy::shadow_reuse", Restriction, "rebinding a name to an expression that reuses the original value, e.g., `let x = x + 1`";
-    "clippy::shadow_same", Restriction, "rebinding a name to itself, e.g., `let mut x = &mut x`";
-    "clippy::shadow_unrelated", Restriction, "rebinding a name without even using the original value";
-    "clippy::short_circuit_statement", Complexity, "using a short circuit boolean condition as a statement";
-    "clippy::should_implement_trait", Style, "defining a method that should be implementing a std trait";
-    "clippy::should_panic_without_expect", Pedantic, "ensures that all `should_panic` attributes specify its expected panic message";
-    "clippy::significant_drop_in_scrutinee", Nursery, "warns when a temporary of a type with a drop with a significant side-effect might have a surprising lifetime";
-    "clippy::significant_drop_tightening", Nursery, "Searches for elements marked with `#[clippy::has_significant_drop]` that could be early dropped but are in fact dropped at the end of their scopes";
-    "clippy::similar_names", Pedantic, "similarly named items and bindings";
-    "clippy::single_call_fn", Restriction, "checks for functions that are only used once";
-    "clippy::single_char_add_str", Style, "`push_str()` or `insert_str()` used with a single-character string literal as parameter";
-    "clippy::single_char_lifetime_names", Restriction, "warns against single-character lifetime names";
-    "clippy::single_char_pattern", Pedantic, "using a single-character str where a char could be used, e.g., `_.split(\"x\")`";
-    "clippy::single_component_path_imports", Style, "imports with single component path are redundant";
-    "clippy::single_element_loop", Complexity, "there is no reason to have a single element loop";
-    "clippy::single_match", Style, "a `match` statement with a single nontrivial arm (i.e., where the other arm is `_ => {}`) instead of `if let`";
-    "clippy::single_match_else", Pedantic, "a `match` statement with two arms where the second arm's pattern is a placeholder instead of a specific match pattern";
-    "clippy::single_option_map", Nursery, "Checks for functions with method calls to `.map(_)` on an arg of type `Option` as the outermost expression.";
-    "clippy::single_range_in_vec_init", Suspicious, "checks for initialization of `Vec` or arrays which consist of a single range";
-    "clippy::size_of_in_element_count", Correctness, "using `size_of::<T>` or `size_of_val::<T>` where a count of elements of `T` is expected";
-    "clippy::size_of_ref", Suspicious, "Argument to `size_of_val()` is a double-reference, which is almost certainly unintended";
-    "clippy::skip_while_next", Complexity, "using `skip_while(p).next()`, which is more succinctly expressed as `.find(!p)`";
-    "clippy::sliced_string_as_bytes", Perf, "slicing a string and immediately calling as_bytes is less efficient and can lead to panics";
-    "clippy::slow_vector_initialization", Perf, "slow vector initialization";
-    "clippy::some_filter", Complexity, "using `Some(x).filter(|_| predicate)`, which is more succinctly expressed as `predicate.then(x)`";
-    "clippy::stable_sort_primitive", Pedantic, "use of sort() when sort_unstable() is equivalent";
-    "clippy::std_instead_of_alloc", Restriction, "type is imported from std when available in alloc";
-    "clippy::std_instead_of_core", Restriction, "type is imported from std when available in core";
-    "clippy::str_split_at_newline", Pedantic, "splitting a trimmed string at hard-coded newlines";
-    "clippy::str_to_string", Restriction, "using `to_string()` on a `&str`, which should be `to_owned()`";
-    "clippy::string_add", Restriction, "using `x + ..` where x is a `String` instead of `push_str()`";
-    "clippy::string_add_assign", Pedantic, "using `x = x + ..` where x is a `String` instead of `push_str()`";
-    "clippy::string_extend_chars", Style, "using `x.extend(s.chars())` where s is a `&str` or `String`";
-    "clippy::string_from_utf8_as_bytes", Complexity, "casting string slices to byte slices and back";
-    "clippy::string_lit_as_bytes", Nursery, "calling `as_bytes` on a string literal instead of using a byte string literal";
-    "clippy::string_lit_chars_any", Restriction, "checks for `<string_lit>.chars().any(|i| i == c)`";
-    "clippy::string_slice", Restriction, "slicing a string";
-    "clippy::strlen_on_c_strings", Complexity, "using `libc::strlen` on a `CString` or `CStr` value, while `count_bytes()` can be used instead";
-    "clippy::struct_excessive_bools", Pedantic, "using too many bools in a struct";
-    "clippy::struct_field_names", Pedantic, "structs where all fields share a prefix/postfix or contain the name of the struct";
-    "clippy::suboptimal_flops", Nursery, "usage of sub-optimal floating point operations";
-    "clippy::suspicious_arithmetic_impl", Suspicious, "suspicious use of operators in impl of arithmetic trait";
-    "clippy::suspicious_assignment_formatting", Suspicious, "suspicious formatting of `*=`, `-=` or `!=`";
-    "clippy::suspicious_command_arg_space", Suspicious, "single command line argument that looks like it should be multiple arguments";
-    "clippy::suspicious_doc_comments", Suspicious, "suspicious usage of (outer) doc comments";
-    "clippy::suspicious_else_formatting", Suspicious, "suspicious formatting of `else`";
-    "clippy::suspicious_map", Suspicious, "suspicious usage of map";
-    "clippy::suspicious_op_assign_impl", Suspicious, "suspicious use of operators in impl of OpAssign trait";
-    "clippy::suspicious_open_options", Suspicious, "suspicious combination of options for opening a file";
-    "clippy::suspicious_operation_groupings", Nursery, "groupings of binary operations that look suspiciously like typos";
-    "clippy::suspicious_splitn", Correctness, "checks for `.splitn(0, ..)` and `.splitn(1, ..)`";
-    "clippy::suspicious_to_owned", Suspicious, "calls to `to_owned` on a `Cow<'_, _>` might not do what they are expected";
-    "clippy::suspicious_unary_op_formatting", Suspicious, "suspicious formatting of unary `-` or `!` on the RHS of a BinOp";
-    "clippy::suspicious_xor_used_as_pow", Restriction, "XOR (`^`) operator possibly used as exponentiation operator";
-    "clippy::swap_ptr_to_ref", Suspicious, "call to `mem::swap` using pointer derived references";
-    "clippy::swap_with_temporary", Complexity, "detect swap with a temporary value";
-    "clippy::tabs_in_doc_comments", Style, "using tabs in doc comments is not recommended";
-    "clippy::temporary_assignment", Complexity, "assignments to temporaries";
-    "clippy::test_attr_in_doctest", Suspicious, "presence of `#[test]` in code examples";
-    "clippy::tests_outside_test_module", Restriction, "A test function is outside the testing module.";
-    "clippy::to_digit_is_some", Style, "`char.is_digit()` is clearer";
-    "clippy::to_string_in_format_args", Perf, "`to_string` applied to a type that implements `Display` in format args";
-    "clippy::to_string_trait_impl", Style, "check for direct implementations of `ToString`";
-    "clippy::todo", Restriction, "`todo!` should not be present in production code";
-    "clippy::too_long_first_doc_paragraph", Nursery, "ensure the first documentation paragraph is short";
-    "clippy::too_many_arguments", Complexity, "functions with too many arguments";
-    "clippy::too_many_lines", Pedantic, "functions with too many lines";
-    "clippy::toplevel_ref_arg", Style, "an entire binding declared as `ref`, in a function argument or a `let` statement";
-    "clippy::trailing_empty_array", Nursery, "struct with a trailing zero-sized array but without `#[repr(C)]` or another `repr` attribute";
-    "clippy::trait_duplication_in_bounds", Nursery, "check if the same trait bounds are specified more than once during a generic declaration";
-    "clippy::transmute_bytes_to_str", Complexity, "transmutes from a `&[u8]` to a `&str`";
-    "clippy::transmute_int_to_bool", Complexity, "transmutes from an integer to a `bool`";
-    "clippy::transmute_int_to_non_zero", Complexity, "transmutes from an integer to a non-zero wrapper";
-    "clippy::transmute_null_to_fn", Correctness, "transmute results in a null function pointer, which is undefined behavior";
-    "clippy::transmute_ptr_to_ptr", Pedantic, "transmutes from a pointer to a pointer / a reference to a reference";
-    "clippy::transmute_ptr_to_ref", Complexity, "transmutes from a pointer to a reference type";
-    "clippy::transmute_undefined_repr", Nursery, "transmute to or from a type with an undefined representation";
-    "clippy::transmutes_expressible_as_ptr_casts", Complexity, "transmutes that could be a pointer cast";
-    "clippy::transmuting_null", Correctness, "transmutes from a null pointer to a reference, which is undefined behavior";
-    "clippy::trim_split_whitespace", Style, "using `str::trim()` or alike before `str::split_whitespace`";
-    "clippy::trivial_regex", Nursery, "trivial regular expressions";
-    "clippy::trivially_copy_pass_by_ref", Pedantic, "functions taking small copyable arguments by reference";
-    "clippy::try_err", Restriction, "return errors explicitly rather than hiding them behind a `?`";
-    "clippy::try_from_instead_of_from_str", Style, "TryFrom<str> instead of FromStr";
-    "clippy::tuple_array_conversions", Nursery, "checks for tuple<=>array conversions that are not done with `.into()`";
-    "clippy::type_complexity", Complexity, "usage of very complex types that might be better factored into `type` definitions";
-    "clippy::type_id_on_box", Suspicious, "calling `.type_id()` on a boxed trait object";
-    "clippy::type_repetition_in_bounds", Nursery, "types are repeated unnecessarily in trait bounds, use `+` instead of using `T: _, T: _`";
-    "clippy::unbuffered_bytes", Perf, "calling .bytes() is very inefficient when data is not in memory";
-    "clippy::unchecked_time_subtraction", Pedantic, "finds unchecked subtraction involving 'Duration' or 'Instant'";
-    "clippy::unconditional_recursion", Suspicious, "detect unconditional recursion in some traits implementation";
-    "clippy::undocumented_unsafe_blocks", Restriction, "creating an unsafe block without explaining why it is safe";
-    "clippy::unicode_not_nfc", Pedantic, "using a Unicode literal not in NFC normal form (see [Unicode tr15](http://www.unicode.org/reports/tr15/) for further information)";
-    "clippy::unimplemented", Restriction, "`unimplemented!` should not be present in production code";
-    "clippy::uninhabited_references", Nursery, "reference to uninhabited type";
-    "clippy::uninit_assumed_init", Correctness, "`MaybeUninit::uninit().assume_init()`";
-    "clippy::uninit_vec", Correctness, "Vec with uninitialized data";
-    "clippy::uninlined_format_args", Pedantic, "using non-inlined variables in `format!` calls";
-    "clippy::unit_arg", Complexity, "passing unit to a function";
-    "clippy::unit_cmp", Correctness, "comparing unit values";
-    "clippy::unit_hash", Correctness, "hashing a unit value, which does nothing";
-    "clippy::unit_return_expecting_ord", Correctness, "fn arguments of type Fn(...) -> Ord returning the unit type ().";
-    "clippy::unnecessary_as_slice", Complexity, "using `as_slice()` on a `Vec` when it is not necessary";
-    "clippy::unnecessary_box_pin", Perf, "using `Box::pin` where `pin!` suffices";
-    "clippy::unnecessary_box_returns", Pedantic, "Needlessly returning a Box";
-    "clippy::unnecessary_cast", Complexity, "cast to the same type, e.g., `x as i32` where `x: i32`";
-    "clippy::unnecessary_clippy_cfg", Suspicious, "usage of `cfg_attr(clippy, allow(clippy::lint))` instead of `allow(clippy::lint)`";
-    "clippy::unnecessary_debug_formatting", Pedantic, "`Debug` formatting applied to an `OsStr` or `Path` when `.display()` is available";
-    "clippy::unnecessary_fallible_conversions", Style, "calling the `try_from` and `try_into` trait methods when `From`/`Into` is implemented";
-    "clippy::unnecessary_filter_map", Complexity, "using `filter_map` when a more succinct alternative exists";
-    "clippy::unnecessary_find_map", Complexity, "using `find_map` when a more succinct alternative exists";
-    "clippy::unnecessary_first_then_check", Complexity, "calling `.first().is_some()` or `.first().is_none()` instead of `.is_empty()`";
-    "clippy::unnecessary_fold", Style, "using `fold` when a more succinct alternative exists";
-    "clippy::unnecessary_get_then_check", Complexity, "calling `.get().is_some()` or `.get().is_none()` instead of `.contains()` or `.contains_key()`";
-    "clippy::unnecessary_join", Pedantic, "using `.collect::<Vec<String>>().join(\"\")` on an iterator";
-    "clippy::unnecessary_lazy_evaluations", Style, "using unnecessary lazy evaluation, which can be replaced with simpler eager evaluation";
-    "clippy::unnecessary_literal_bound", Pedantic, "detects &str that could be &'static str in function return types";
-    "clippy::unnecessary_literal_unwrap", Complexity, "using `unwrap()` related calls on `Result` and `Option` constructors";
-    "clippy::unnecessary_map_on_constructor", Complexity, "using `map`/`map_err` on `Option` or `Result` constructors";
-    "clippy::unnecessary_map_or", Style, "reduce unnecessary calls to `.map_or(bool, …)` and `.map_or_else(…, …)`";
-    "clippy::unnecessary_min_or_max", Complexity, "using 'min()/max()' when there is no need for it";
-    "clippy::unnecessary_mut_passed", Style, "an argument passed as a mutable reference although the callee only demands an immutable reference";
-    "clippy::unnecessary_operation", Complexity, "outer expressions with no effect";
-    "clippy::unnecessary_option_map_or_else", Suspicious, "making no use of the \"map closure\" when calling `.map_or_else(|| 2 * k, |n| n)`";
-    "clippy::unnecessary_owned_empty_strings", Style, "detects cases of references to owned empty strings being passed as an argument to a function expecting `&str`";
-    "clippy::unnecessary_rest_pattern", Restriction, "unnecessary rest pattern (`..`) in destructuring expression";
-    "clippy::unnecessary_result_map_or_else", Suspicious, "making no use of the \"map closure\" when calling `.map_or_else(|err| handle_error(err), |n| n)`";
-    "clippy::unnecessary_safety_comment", Restriction, "annotating safe code with a safety comment";
-    "clippy::unnecessary_safety_doc", Restriction, "`pub fn` or `pub trait` with `# Safety` docs";
-    "clippy::unnecessary_self_imports", Restriction, "imports ending in `::{self}`, which can be omitted";
-    "clippy::unnecessary_semicolon", Pedantic, "unnecessary semicolon after expression returning `()`";
-    "clippy::unnecessary_sort_by", Complexity, "Use of `Vec::sort_by` when `Vec::sort_by_key` or `Vec::sort` would be clearer";
-    "clippy::unnecessary_struct_initialization", Nursery, "struct built from a base that can be written mode concisely";
-    "clippy::unnecessary_to_owned", Perf, "unnecessary calls to `to_owned`-like functions";
-    "clippy::unnecessary_trailing_comma", Pedantic, "unnecessary trailing comma before closing parenthesis";
-    "clippy::unnecessary_unwrap", Complexity, "checks for calls of `unwrap[_err]()` that cannot fail";
-    "clippy::unnecessary_unwrap_unchecked", Complexity, "calling `unwrap_unchecked` on a function which has an `_unchecked` variant";
-    "clippy::unnecessary_wraps", Pedantic, "functions that only return `Ok` or `Some`";
-    "clippy::unneeded_field_pattern", Restriction, "struct fields bound to a wildcard instead of using `..`";
-    "clippy::unneeded_struct_pattern", Style, "using struct pattern to match against unit variant";
-    "clippy::unneeded_wildcard_pattern", Complexity, "tuple and struct patterns with a wildcard pattern (`_`) is next to a rest pattern (`..`)";
-    "clippy::unnested_or_patterns", Pedantic, "unnested or-patterns, e.g., `Foo(Bar) | Foo(Baz) instead of `Foo(Bar | Baz)`";
-    "clippy::unreachable", Restriction, "usage of the `unreachable!` macro";
-    "clippy::unreadable_literal", Pedantic, "long literal without underscores";
-    "clippy::unsafe_derive_deserialize", Pedantic, "deriving `serde::Deserialize` on a type that has methods using `unsafe`";
-    "clippy::unsafe_removed_from_name", Style, "`unsafe` removed from API names on import";
-    "clippy::unseparated_literal_suffix", Restriction, "literals whose suffix is not separated by an underscore";
-    "clippy::unsound_collection_transmute", Correctness, "transmute between collections of layout-incompatible types";
-    "clippy::unused_async", Pedantic, "finds async functions with no await statements";
-    "clippy::unused_async_trait_impl", Pedantic, "finds async trait impl functions with no await statements";
-    "clippy::unused_enumerate_index", Style, "using `.enumerate()` and immediately dropping the index";
-    "clippy::unused_format_specs", Complexity, "use of a format specifier that has no effect";
-    "clippy::unused_io_amount", Correctness, "unused written/read amount";
-    "clippy::unused_peekable", Nursery, "creating a peekable iterator without using any of its methods";
-    "clippy::unused_result_ok", Restriction, "Use of `.ok()` to silence `Result`'s `#[must_use]` is misleading. Use `let _ =` instead.";
-    "clippy::unused_rounding", Nursery, "Uselessly rounding a whole number floating-point literal";
-    "clippy::unused_self", Pedantic, "methods that contain a `self` argument but don't use it";
-    "clippy::unused_trait_names", Restriction, "use items that import a trait but only use it anonymously";
-    "clippy::unused_unit", Style, "needless unit expression";
-    "clippy::unusual_byte_groupings", Style, "binary or hex literals that aren't grouped by four";
-    "clippy::unwrap_in_result", Restriction, "functions of type `Result<..>` or `Option`<...> that contain `expect()` or `unwrap()`";
-    "clippy::unwrap_or_default", Style, "using `.unwrap_or`, etc. with an argument that constructs a default value";
-    "clippy::unwrap_used", Restriction, "using `.unwrap()` on `Result` or `Option`, which should at least get a better message using `expect()`";
-    "clippy::upper_case_acronyms", Style, "capitalized acronyms are against the naming convention";
-    "clippy::use_debug", Restriction, "use of `Debug`-based formatting";
-    "clippy::use_self", Nursery, "unnecessary structure name repetition whereas `Self` is applicable";
-    "clippy::used_underscore_binding", Pedantic, "using a binding which is prefixed with an underscore";
-    "clippy::used_underscore_items", Pedantic, "using a item which is prefixed with an underscore";
-    "clippy::useless_asref", Complexity, "using `as_ref` where the types before and after the call are the same";
-    "clippy::useless_attribute", Correctness, "use of lint attributes on `extern crate` items";
-    "clippy::useless_borrows_in_formatting", Perf, "redundant reference in format args causes double reference";
-    "clippy::useless_concat", Complexity, "checks that the `concat` macro has at least two arguments";
-    "clippy::useless_conversion", Complexity, "calls to `Into`, `TryInto`, `From`, `TryFrom`, or `IntoIterator` which perform useless conversions to the same type";
-    "clippy::useless_format", Complexity, "useless use of `format!`";
-    "clippy::useless_let_if_seq", Nursery, "unidiomatic `let mut` declaration followed by initialization in `if`";
-    "clippy::useless_nonzero_new_unchecked", Complexity, "using `NonZero::new_unchecked()` in a `const` context";
-    "clippy::useless_transmute", Complexity, "transmutes that have the same to and from types or could be a cast/coercion";
-    "clippy::useless_vec", Perf, "useless `vec!`";
-    "clippy::vec_box", Complexity, "usage of `Vec<Box<T>>` where T: Sized, vector elements are already on the heap";
-    "clippy::vec_init_then_push", Perf, "`push` immediately after `Vec` creation";
-    "clippy::vec_resize_to_zero", Correctness, "emptying a vector with `resize(0, an_int)` instead of `clear()` is probably an argument inversion mistake";
-    "clippy::verbose_bit_mask", Pedantic, "expressions where a bit mask is less readable than the corresponding method call";
-    "clippy::verbose_file_reads", Restriction, "use of `File::read_to_end` or `File::read_to_string`";
-    "clippy::volatile_composites", Nursery, "warn about volatile read/write applied to composite types";
-    "clippy::waker_clone_wake", Perf, "cloning a `Waker` only to wake it";
-    "clippy::while_float", Nursery, "while loops comparing floating point values";
-    "clippy::while_immutable_condition", Correctness, "variables used within while expression are not mutated in the body";
-    "clippy::while_let_loop", Complexity, "`loop { if let { ... } else break }`, which can be written as a `while let` loop";
-    "clippy::while_let_on_iterator", Style, "using a `while let` loop instead of a for loop on an iterator";
-    "clippy::wildcard_dependencies", Cargo, "wildcard dependencies being used";
-    "clippy::wildcard_enum_match_arm", Restriction, "a wildcard enum match arm using `_`";
-    "clippy::wildcard_imports", Pedantic, "lint `use _::*` statements";
-    "clippy::wildcard_in_or_patterns", Complexity, "a wildcard pattern used with others patterns in same match arm";
-    "clippy::with_capacity_zero", Pedantic, "calling `with_capacity(0)` which is equivalent to `new()`";
-    "clippy::write_literal", Style, "writing a literal with a format string";
-    "clippy::write_with_newline", Style, "using `write!()` with a format string that ends in a single newline";
-    "clippy::writeln_empty_string", Style, "using `writeln!(buf, \"\")` with an empty string";
-    "clippy::wrong_self_convention", Style, "defining a method named with an established prefix (like \"into_\") that takes `self` with the wrong convention";
-    "clippy::wrong_transmute", Correctness, "transmutes that are confusing at best, undefined behavior at worst and always useless";
-    "clippy::zero_divided_by_zero", Complexity, "usage of `0.0 / 0.0` to obtain NaN instead of `f32::NAN` or `f64::NAN`";
-    "clippy::zero_prefixed_literal", Complexity, "integer literals starting with `0`";
-    "clippy::zero_ptr", Style, "using `0 as *{const, mut} T`";
-    "clippy::zero_repeat_side_effects", Suspicious, "usage of zero-sized initializations of arrays or vecs causing side effects";
-    "clippy::zero_sized_map_values", Pedantic, "usage of map with zero-sized value type";
-    "clippy::zombie_processes", Suspicious, "not waiting on a spawned child process";
-    "clippy::zst_offset", Correctness, "Check for offset calculations on raw pointers to zero-sized types";
+const fn entry_eval_always(name: &'static str, category: Category, desc: &'static str) -> (Lint, Category) {
+    let (lint, category) = entry(name, category, desc);
+    (lint.eval_always(), category)
 }
+
+const ENTRIES: &[(Lint, Category)] = &[
+    entry("clippy::absolute_paths", Category::Restriction, "checks for usage of an item without a `use` statement"),
+    entry("clippy::absurd_extreme_comparisons", Category::Correctness, "a comparison with a maximum or minimum value that is always true or false"),
+    entry("clippy::alloc_instead_of_core", Category::Restriction, "type is imported from alloc when available in core"),
+    entry("clippy::allow_attributes", Category::Restriction, "`#[allow]` will not trigger if a warning isn't found. `#[expect]` triggers if there are no warnings."),
+    entry("clippy::allow_attributes_without_reason", Category::Restriction, "ensures that all `allow` and `expect` attributes have a reason"),
+    entry("clippy::almost_complete_range", Category::Suspicious, "almost complete range"),
+    entry("clippy::almost_swapped", Category::Correctness, "`foo = bar; bar = foo` sequence"),
+    entry("clippy::approx_constant", Category::Correctness, "the approximate of a known float constant (in `std::fXX::consts`)"),
+    entry("clippy::arbitrary_source_item_ordering", Category::Restriction, "arbitrary source item ordering"),
+    entry("clippy::arc_with_non_send_sync", Category::Suspicious, "using `Arc` with a type that does not implement `Send` and `Sync`"),
+    entry("clippy::arithmetic_side_effects", Category::Restriction, "any arithmetic expression that can cause side effects like overflows or panics"),
+    entry("clippy::as_conversions", Category::Restriction, "using a potentially dangerous silent `as` conversion"),
+    entry("clippy::as_pointer_underscore", Category::Restriction, "detects `as *mut _` and `as *const _` conversion"),
+    entry("clippy::as_ptr_cast_mut", Category::Nursery, "casting the result of the `&self`-taking `as_ptr` to a mutable pointer"),
+    entry("clippy::as_underscore", Category::Restriction, "detects `as _` conversion"),
+    entry("clippy::assert_is_empty", Category::Pedantic, "asserting on emptiness without showing the asserted value on failure"),
+    entry("clippy::assertions_on_constants", Category::Style, "`assert!(true)` / `assert!(false)` will be optimized out by the compiler, and should probably be replaced by a `panic!()` or `unreachable!()`"),
+    entry("clippy::assertions_on_result_states", Category::Restriction, "`assert!(r.is_ok())` or `assert!(r.is_err())` gives worse panic messages than directly calling `r.unwrap()` or `r.unwrap_err()`"),
+    entry("clippy::assign_op_pattern", Category::Style, "assigning the result of an operation on a variable to that same variable"),
+    entry("clippy::assigning_clones", Category::Pedantic, "assigning the result of cloning may be inefficient"),
+    entry("clippy::async_yields_async", Category::Correctness, "async blocks that return a type that can be awaited"),
+    entry("clippy::await_holding_invalid_type", Category::Suspicious, "holding a type across an await point which is not allowed to be held as per the configuration"),
+    entry("clippy::await_holding_lock", Category::Suspicious, "inside an async function, holding a `MutexGuard` while calling `await`"),
+    entry("clippy::await_holding_refcell_ref", Category::Suspicious, "inside an async function, holding a `RefCell` ref while calling `await`"),
+    entry("clippy::bad_bit_mask", Category::Correctness, "expressions of the form `_ & mask == select` that will only ever return `true` or `false`"),
+    entry("clippy::big_endian_bytes", Category::Restriction, "disallows usage of the `to_be_bytes` method"),
+    entry("clippy::bind_instead_of_map", Category::Complexity, "using `Option.and_then(|x| Some(y))`, which is more succinctly expressed as `map(|x| y)`"),
+    entry("clippy::blanket_clippy_restriction_lints", Category::Suspicious, "enabling the complete restriction group"),
+    entry("clippy::block_scrutinee", Category::Suspicious, "warns when the scrutinee is wrapped in a block in older editions"),
+    entry("clippy::blocks_in_conditions", Category::Style, "useless or complex blocks that can be eliminated in conditions"),
+    entry("clippy::bool_assert_comparison", Category::Style, "Using a boolean as comparison value in an assert_* macro when there is no need"),
+    entry("clippy::bool_comparison", Category::Complexity, "comparing a variable to a boolean, e.g., `if x == true` or `if x != true`"),
+    entry("clippy::bool_to_int_with_if", Category::Pedantic, "using if to convert bool to int"),
+    entry("clippy::borrow_as_ptr", Category::Pedantic, "borrowing just to cast to a raw pointer"),
+    entry("clippy::borrow_deref_ref", Category::Complexity, "deref on an immutable reference returns the same type as itself"),
+    entry("clippy::borrow_interior_mutable_const", Category::Style, "referencing `const` with interior mutability"),
+    entry("clippy::borrowed_box", Category::Complexity, "a borrow of a boxed type"),
+    entry("clippy::box_collection", Category::Perf, "usage of `Box<Vec<T>>`, vector elements are already on the heap"),
+    entry("clippy::box_default", Category::Style, "Using Box::new(T::default()) instead of Box::default()"),
+    entry("clippy::boxed_local", Category::Perf, "using `Box<T>` where unnecessary"),
+    entry("clippy::branches_sharing_code", Category::Nursery, "`if` statement with shared code in all blocks"),
+    entry("clippy::builtin_type_shadow", Category::Style, "shadowing a builtin type"),
+    entry("clippy::by_ref_peekable_peek", Category::Suspicious, "Using `.by_ref().peekable().peek()` on an iterator"),
+    entry("clippy::byte_char_slices", Category::Style, "hard to read byte char slice"),
+    entry("clippy::bytes_count_to_len", Category::Complexity, "Using `bytes().count()` when `len()` performs the same functionality"),
+    entry("clippy::bytes_nth", Category::Style, "replace `.bytes().nth()` with `.as_bytes().get()`"),
+    entry("clippy::cargo_common_metadata", Category::Cargo, "common metadata is defined in `Cargo.toml`"),
+    entry("clippy::case_sensitive_file_extension_comparisons", Category::Pedantic, "Checks for calls to ends_with with case-sensitive file extensions"),
+    entry("clippy::cast_abs_to_unsigned", Category::Suspicious, "casting the result of `abs()` to an unsigned integer can panic"),
+    entry("clippy::cast_enum_constructor", Category::Suspicious, "casts from an enum tuple constructor to an integer"),
+    entry("clippy::cast_enum_truncation", Category::Suspicious, "casts from an enum type to an integral type that will truncate the value"),
+    entry("clippy::cast_lossless", Category::Pedantic, "casts using `as` that are known to be lossless, e.g., `x as u64` where `x: u8`"),
+    entry("clippy::cast_nan_to_int", Category::Suspicious, "casting a known floating-point NaN into an integer"),
+    entry("clippy::cast_possible_truncation", Category::Pedantic, "casts that may cause truncation of the value, e.g., `x as u8` where `x: u32`, or `x as i32` where `x: f32`"),
+    entry("clippy::cast_possible_wrap", Category::Pedantic, "casts that may cause wrapping around the value, e.g., `x as i32` where `x: u32` and `x > i32::MAX`"),
+    entry("clippy::cast_precision_loss", Category::Pedantic, "casts that cause loss of precision, e.g., `x as f32` where `x: u64`"),
+    entry("clippy::cast_ptr_alignment", Category::Pedantic, "cast from a pointer to a more strictly aligned pointer"),
+    entry("clippy::cast_sign_loss", Category::Pedantic, "casts from signed types to unsigned types, e.g., `x as u32` where `x: i32`"),
+    entry("clippy::cast_slice_different_sizes", Category::Correctness, "casting using `as` between raw pointers to slices of types with different sizes"),
+    entry("clippy::cast_slice_from_raw_parts", Category::Suspicious, "casting a slice created from a pointer and length to a slice pointer"),
+    entry("clippy::cfg_not_test", Category::Restriction, "enforce against excluding code from test builds"),
+    entry("clippy::char_indices_as_byte_indices", Category::Correctness, "using the character position yielded by `.chars().enumerate()` in a context where a byte index is expected"),
+    entry("clippy::char_lit_as_u8", Category::Complexity, "casting a character literal to `u8` truncates"),
+    entry("clippy::chars_last_cmp", Category::Style, "using `.chars().last()` or `.chars().next_back()` to check if a string ends with a char"),
+    entry("clippy::chars_next_cmp", Category::Style, "using `.chars().next()` to check if a string starts with a char"),
+    entry("clippy::checked_conversions", Category::Pedantic, "`try_from` could replace manual bounds checking when casting"),
+    entry("clippy::chunks_exact_to_as_chunks", Category::Style, "using `chunks_exact` with constant when `as_chunks` is more ergonomic"),
+    entry("clippy::clear_with_drain", Category::Nursery, "calling `drain` in order to `clear` a container"),
+    entry("clippy::clone_on_copy", Category::Complexity, "using `clone` on a `Copy` type"),
+    entry("clippy::clone_on_ref_ptr", Category::Restriction, "using `clone` on a ref-counted pointer"),
+    entry("clippy::cloned_instead_of_copied", Category::Pedantic, "used `cloned` where `copied` could be used instead"),
+    entry("clippy::cloned_ref_to_slice_refs", Category::Perf, "cloning a reference for slice references"),
+    entry("clippy::cmp_null", Category::Style, "comparing a pointer to a null pointer, suggesting to use `.is_null()` instead"),
+    entry("clippy::cmp_owned", Category::Perf, "creating owned instances for comparing with others, e.g., `x == \"foo\".to_string()`"),
+    entry("clippy::coerce_container_to_any", Category::Nursery, "coercing to `&dyn Any` when dereferencing could produce a `dyn Any` without coercion is usually not intended"),
+    entry_eval_always("clippy::cognitive_complexity", Category::Restriction, "functions that should be split up into multiple functions"),
+    entry("clippy::collapsible_else_if", Category::Pedantic, "nested `else`-`if` expressions that can be collapsed (e.g., `else { if x { ... } }`)"),
+    entry("clippy::collapsible_if", Category::Style, "nested `if`s that can be collapsed (e.g., `if x { if y { ... } }`"),
+    entry("clippy::collapsible_match", Category::Style, "Nested `match` or `if let` expressions where the patterns may be \"collapsed\" together."),
+    entry("clippy::collapsible_str_replace", Category::Perf, "collapse consecutive calls to str::replace (2 or more) into a single call"),
+    entry("clippy::collection_is_never_read", Category::Nursery, "a collection is never queried"),
+    entry("clippy::comparison_chain", Category::Pedantic, "`if`s that can be rewritten with `match` and `cmp`"),
+    entry("clippy::comparison_to_empty", Category::Style, "checking `x == \"\"` or `x == []` (or similar) when `.is_empty()` could be used instead"),
+    entry("clippy::confusing_method_to_numeric_cast", Category::Suspicious, "casting a primitive method pointer to any integer type"),
+    entry("clippy::const_is_empty", Category::Suspicious, "is_empty() called on strings known at compile time"),
+    entry("clippy::copy_iterator", Category::Pedantic, "implementing `Iterator` on a `Copy` type"),
+    entry("clippy::crate_in_macro_def", Category::Suspicious, "using `crate` in a macro definition"),
+    entry("clippy::create_dir", Category::Restriction, "calling `std::fs::create_dir` instead of `std::fs::create_dir_all`"),
+    entry("clippy::crosspointer_transmute", Category::Suspicious, "transmutes that have to or from types that are a pointer to the other"),
+    entry("clippy::dbg_macro", Category::Restriction, "`dbg!` macro is intended as a debugging tool"),
+    entry("clippy::debug_assert_with_mut_call", Category::Nursery, "mutable arguments in `debug_assert{,_ne,_eq}!`"),
+    entry("clippy::decimal_bitwise_operands", Category::Pedantic, "use binary, hex, or octal literals for bitwise operations"),
+    entry("clippy::decimal_literal_representation", Category::Restriction, "using decimal representation when hexadecimal would be better"),
+    entry("clippy::declare_interior_mutable_const", Category::Suspicious, "declaring `const` with interior mutability"),
+    entry("clippy::default_constructed_unit_structs", Category::Complexity, "unit structs can be constructed without calling `default`"),
+    entry("clippy::default_instead_of_iter_empty", Category::Style, "check `std::iter::Empty::default()` and replace with `std::iter::empty()`"),
+    entry("clippy::default_numeric_fallback", Category::Restriction, "usage of unconstrained numeric literals which may cause default numeric fallback."),
+    entry("clippy::default_trait_access", Category::Pedantic, "checks for literal calls to `Default::default()`"),
+    entry("clippy::default_union_representation", Category::Restriction, "unions without a `#[repr(C)]` attribute"),
+    entry("clippy::definition_in_module_root", Category::Restriction, "definitions in `mod.rs` should be in named files"),
+    entry("clippy::deprecated_attributes_without_note", Category::Restriction, "ensures that all `deprecated` attributes have a `note` field"),
+    entry("clippy::deprecated_attributes_without_since", Category::Pedantic, "ensures that all `deprecated` attributes have a `since` field"),
+    entry("clippy::deprecated_cfg_attr", Category::Complexity, "usage of `cfg_attr(rustfmt)` instead of tool attributes"),
+    entry("clippy::deprecated_clippy_cfg_attr", Category::Suspicious, "usage of `cfg(feature = \"cargo-clippy\")` instead of `cfg(clippy)`"),
+    entry("clippy::deprecated_semver", Category::Correctness, "use of `#[deprecated(since = \"x\")]` where x is not semver"),
+    entry("clippy::deref_addrof", Category::Complexity, "use of `*&` or `*&mut` in an expression"),
+    entry("clippy::deref_by_slicing", Category::Restriction, "slicing instead of dereferencing"),
+    entry("clippy::derivable_impls", Category::Complexity, "manual implementation of the `Default` trait which is equal to a derive"),
+    entry("clippy::derive_ord_xor_partial_ord", Category::Correctness, "deriving `Ord` but implementing `PartialOrd` explicitly"),
+    entry("clippy::derive_partial_eq_without_eq", Category::Nursery, "deriving `PartialEq` on a type that can implement `Eq`, without implementing `Eq`"),
+    entry("clippy::derived_hash_with_manual_eq", Category::Correctness, "deriving `Hash` but implementing `PartialEq` explicitly"),
+    entry("clippy::disallowed_fields", Category::Style, "declaration of a disallowed field use"),
+    entry("clippy::disallowed_macros", Category::Style, "use of a disallowed macro"),
+    entry("clippy::disallowed_methods", Category::Style, "use of a disallowed method call"),
+    entry("clippy::disallowed_names", Category::Style, "usage of a disallowed/placeholder name"),
+    entry("clippy::disallowed_script_idents", Category::Restriction, "usage of non-allowed Unicode scripts"),
+    entry("clippy::disallowed_types", Category::Style, "use of disallowed types"),
+    entry("clippy::diverging_sub_expression", Category::Complexity, "whether an expression contains a diverging sub expression"),
+    entry("clippy::doc_broken_link", Category::Pedantic, "broken document link"),
+    entry("clippy::doc_comment_double_space_linebreaks", Category::Pedantic, "double space used for doc comment hard line break instead of `\\`"),
+    entry("clippy::doc_include_without_cfg", Category::Restriction, "check if files included in documentation are behind `cfg(doc)`"),
+    entry("clippy::doc_lazy_continuation", Category::Style, "require every line of a paragraph to be indented and marked"),
+    entry("clippy::doc_link_code", Category::Nursery, "link with code back-to-back with other code"),
+    entry("clippy::doc_link_with_quotes", Category::Pedantic, "possible typo for an intra-doc link"),
+    entry("clippy::doc_markdown", Category::Pedantic, "presence of `_`, `::` or camel-case outside backticks in documentation"),
+    entry("clippy::doc_nested_refdefs", Category::Suspicious, "link reference defined in list item or quote"),
+    entry("clippy::doc_overindented_list_items", Category::Style, "ensure list items are not overindented"),
+    entry("clippy::doc_paragraphs_missing_punctuation", Category::Restriction, "missing terminal punctuation in doc comments"),
+    entry("clippy::doc_suspicious_footnotes", Category::Suspicious, "looks like a link or footnote ref, but with no definition"),
+    entry("clippy::double_comparisons", Category::Complexity, "unnecessary double comparisons that can be simplified"),
+    entry("clippy::double_ended_iterator_last", Category::Perf, "using `Iterator::last` on a `DoubleEndedIterator`"),
+    entry("clippy::double_must_use", Category::Style, "`#[must_use]` attribute on a `#[must_use]`-returning function / method"),
+    entry("clippy::double_parens", Category::Complexity, "Warn on unnecessary double parentheses"),
+    entry("clippy::drain_collect", Category::Perf, "calling `.drain(..).collect()` to move all elements into a new collection"),
+    entry("clippy::drop_non_drop", Category::Suspicious, "call to `std::mem::drop` with a value which does not implement `Drop`"),
+    entry("clippy::duplicate_mod", Category::Suspicious, "file loaded as module multiple times"),
+    entry("clippy::duplicate_underscore_argument", Category::Style, "function arguments having names which only differ by an underscore"),
+    entry("clippy::duplicated_attributes", Category::Suspicious, "duplicated attribute"),
+    entry("clippy::duration_suboptimal_units", Category::Pedantic, "constructing a `Duration` using a smaller unit when a larger unit would be more readable"),
+    entry("clippy::duration_subsec", Category::Complexity, "checks for calculation of subsecond microseconds or milliseconds"),
+    entry("clippy::eager_transmute", Category::Correctness, "eager evaluation of `transmute`"),
+    entry("clippy::elidable_lifetime_names", Category::Pedantic, "lifetime name that can be replaced with the anonymous lifetime"),
+    entry("clippy::else_if_without_else", Category::Restriction, "`if` expression with an `else if`, but without a final `else` branch"),
+    entry("clippy::empty_docs", Category::Suspicious, "docstrings exist but documentation is empty"),
+    entry("clippy::empty_drop", Category::Restriction, "empty `Drop` implementations"),
+    entry("clippy::empty_enum_variants_with_brackets", Category::Restriction, "finds enum variants with empty brackets"),
+    entry("clippy::empty_enums", Category::Nursery, "enum with no variants"),
+    entry("clippy::empty_line_after_doc_comments", Category::Suspicious, "empty line after doc comments"),
+    entry("clippy::empty_line_after_outer_attr", Category::Suspicious, "empty line after outer attribute"),
+    entry("clippy::empty_loop", Category::Suspicious, "empty `loop {}`, which should block or sleep"),
+    entry("clippy::empty_structs_with_brackets", Category::Restriction, "finds struct declarations with empty brackets"),
+    entry("clippy::enum_clike_unportable_variant", Category::Correctness, "C-like enums that are `repr(isize/usize)` and have values that don't fit into an `i32`"),
+    entry("clippy::enum_glob_use", Category::Pedantic, "use items that import all variants of an enum"),
+    entry("clippy::enum_variant_names", Category::Style, "enums where all variants share a prefix/postfix"),
+    entry("clippy::eq_op", Category::Correctness, "equal operands on both sides of a comparison or bitwise combination (e.g., `x == x`)"),
+    entry("clippy::equatable_if_let", Category::Nursery, "using pattern matching instead of equality"),
+    entry("clippy::erasing_op", Category::Correctness, "using erasing operations, e.g., `x * 0` or `y & 0`"),
+    entry("clippy::err_expect", Category::Style, r#"using `.err().expect("")` when `.expect_err("")` can be used"#),
+    entry("clippy::error_impl_error", Category::Restriction, "exported types named `Error` that implement `Error`"),
+    entry("clippy::excessive_nesting", Category::Complexity, "checks for blocks nested beyond a certain threshold"),
+    entry("clippy::excessive_precision", Category::Style, "excessive precision for float literal"),
+    entry("clippy::exhaustive_enums", Category::Restriction, "detects exported enums that have not been marked #[non_exhaustive]"),
+    entry("clippy::exhaustive_structs", Category::Restriction, "detects exported structs that have not been marked #[non_exhaustive]"),
+    entry("clippy::exit", Category::Restriction, "detects `std::process::exit` calls outside of `main`"),
+    entry("clippy::expect_fun_call", Category::Perf, "using any `expect` method with a function call"),
+    entry("clippy::expect_used", Category::Restriction, "using `.expect()` on `Result` or `Option`, which might be better handled"),
+    entry("clippy::expl_impl_clone_on_copy", Category::Pedantic, "implementing `Clone` explicitly on `Copy` types"),
+    entry("clippy::explicit_auto_deref", Category::Complexity, "dereferencing when the compiler would automatically dereference"),
+    entry("clippy::explicit_counter_loop", Category::Complexity, "for-looping with an explicit counter when `_.enumerate()` would do"),
+    entry("clippy::explicit_deref_methods", Category::Pedantic, "Explicit use of deref or deref_mut method while not in a method chain."),
+    entry("clippy::explicit_into_iter_loop", Category::Pedantic, "for-looping over `_.into_iter()` when `_` would do"),
+    entry("clippy::explicit_iter_loop", Category::Pedantic, "for-looping over `_.iter()` or `_.iter_mut()` when `&_` or `&mut _` would do"),
+    entry("clippy::explicit_write", Category::Complexity, "using the `write!()` family of functions instead of the `print!()` family of functions, when using the latter would work"),
+    entry("clippy::extend_with_drain", Category::Perf, "use of `extend(other.drain())` to move the contents of a collection is inefficient"),
+    entry("clippy::extra_unused_lifetimes", Category::Complexity, "unused lifetimes in function definitions"),
+    entry("clippy::extra_unused_type_parameters", Category::Complexity, "unused type parameters in function definitions"),
+    entry("clippy::fallible_impl_from", Category::Nursery, "Warn on impls of `From<..>` that contain `panic!()` or `unwrap()`"),
+    entry("clippy::field_reassign_with_default", Category::Style, "binding initialized with Default should have its fields set in the initializer"),
+    entry("clippy::field_scoped_visibility_modifiers", Category::Restriction, "checks for usage of a scoped visibility modifier, like `pub(crate)`, on fields"),
+    entry("clippy::filetype_is_file", Category::Restriction, "`FileType::is_file` is not recommended to test for readable file type"),
+    entry("clippy::filter_map_bool_then", Category::Style, "checks for usage of `bool::then` in `Iterator::filter_map`"),
+    entry("clippy::filter_map_identity", Category::Complexity, "call to `filter_map` where `flatten` is sufficient"),
+    entry("clippy::filter_map_next", Category::Pedantic, "using combination of `filter_map` and `next` which can usually be written as a single method call"),
+    entry("clippy::filter_next", Category::Complexity, "using `filter(p).next()`, which is more succinctly expressed as `.find(p)`"),
+    entry("clippy::flat_map_identity", Category::Complexity, "call to `flat_map` where `flatten` is sufficient"),
+    entry("clippy::flat_map_option", Category::Pedantic, "used `flat_map` where `filter_map` could be used instead"),
+    entry("clippy::float_arithmetic", Category::Restriction, "any floating-point arithmetic statement"),
+    entry("clippy::float_cmp", Category::Pedantic, "using `==` or `!=` on float values instead of comparing difference with an allowed error"),
+    entry("clippy::float_cmp_const", Category::Restriction, "using `==` or `!=` on float constants instead of comparing difference with an allowed error"),
+    entry("clippy::float_equality_without_abs", Category::Suspicious, "float equality check without `.abs()`"),
+    entry("clippy::fn_params_excessive_bools", Category::Pedantic, "using too many bools in function parameters"),
+    entry("clippy::fn_to_numeric_cast", Category::Style, "casting a function pointer to a numeric type other than `usize`"),
+    entry("clippy::fn_to_numeric_cast_any", Category::Restriction, "casting a function pointer to any integer type"),
+    entry("clippy::fn_to_numeric_cast_with_truncation", Category::Style, "casting a function pointer to a numeric type not wide enough to store the address"),
+    entry("clippy::for_kv_map", Category::Style, "looping on a map using `iter` when `keys` or `values` would do"),
+    entry("clippy::for_unbounded_range", Category::Suspicious, "using a for loop over unbounded range such as `0..`"),
+    entry("clippy::forget_non_drop", Category::Suspicious, "call to `std::mem::forget` with a value which does not implement `Drop`"),
+    entry("clippy::format_collect", Category::Pedantic, "`format!`ing every element in a collection, then collecting the strings into a new `String`"),
+    entry("clippy::format_in_format_args", Category::Perf, "`format!` used in a macro that does formatting"),
+    entry("clippy::format_push_string", Category::Pedantic, "`format!(..)` appended to existing `String`"),
+    entry("clippy::four_forward_slashes", Category::Suspicious, "comments with 4 forward slashes (`////`) likely intended to be doc comments (`///`)"),
+    entry("clippy::from_over_into", Category::Style, "Warns on implementations of `Into<..>` to use `From<..>`"),
+    entry("clippy::from_raw_with_void_ptr", Category::Suspicious, "creating a `Box` from a void raw pointer"),
+    entry("clippy::from_str_radix_10", Category::Style, "from_str_radix with radix 10"),
+    entry("clippy::future_not_send", Category::Nursery, "public Futures must be Send"),
+    entry("clippy::get_first", Category::Style, "Using `x.get(0)` when `x.first()` or `x.front()` is simpler"),
+    entry("clippy::get_last_with_len", Category::Complexity, "Using `x.get(x.len() - 1)` when `x.last()` is correct and simpler"),
+    entry("clippy::get_unwrap", Category::Restriction, "using `.get().unwrap()` or `.get_mut().unwrap()` when using `[]` would work instead"),
+    entry("clippy::host_endian_bytes", Category::Restriction, "disallows usage of the `to_ne_bytes` method"),
+    entry("clippy::identity_op", Category::Complexity, "using identity operations, e.g., `x + 0` or `y / 1`"),
+    entry("clippy::if_let_mutex", Category::Correctness, "locking a `Mutex` in an `if let` block can cause deadlocks"),
+    entry("clippy::if_not_else", Category::Pedantic, "`if` branches that could be swapped so no negation operation is necessary on the condition"),
+    entry("clippy::if_same_then_else", Category::Style, "`if` with the same `then` and `else` blocks"),
+    entry("clippy::if_then_some_else_none", Category::Restriction, "Finds if-else that could be written using either `bool::then` or `bool::then_some`"),
+    entry("clippy::ifs_same_cond", Category::Correctness, "consecutive `if`s with the same condition"),
+    entry("clippy::ignore_without_reason", Category::Pedantic, "ignored tests without messages"),
+    entry("clippy::ignored_unit_patterns", Category::Pedantic, "suggest replacing `_` by `()` in patterns where appropriate"),
+    entry("clippy::impl_hash_borrow_with_str_and_bytes", Category::Correctness, "ensures that the semantics of `Borrow` for `Hash` are satisfied when `Borrow<str>` and `Borrow<[u8]>` are implemented"),
+    entry("clippy::impl_trait_in_params", Category::Restriction, "`impl Trait` is used in the function's parameters"),
+    entry("clippy::implicit_clone", Category::Pedantic, "implicitly cloning a value by invoking a function on its dereferenced type"),
+    entry("clippy::implicit_hasher", Category::Pedantic, "missing generalization over different hashers"),
+    entry("clippy::implicit_return", Category::Restriction, "use a return statement like `return expr` instead of an expression"),
+    entry("clippy::implicit_saturating_add", Category::Style, "Perform saturating addition instead of implicitly checking max bound of data type"),
+    entry("clippy::implicit_saturating_sub", Category::Style, "Perform saturating subtraction instead of implicitly checking lower bound of data type"),
+    entry("clippy::implied_bounds_in_impls", Category::Complexity, "specifying bounds that are implied by other bounds in `impl Trait` type"),
+    entry("clippy::impossible_comparisons", Category::Correctness, "double comparisons that will never evaluate to `true`"),
+    entry("clippy::imprecise_flops", Category::Nursery, "usage of imprecise floating point operations"),
+    entry("clippy::incompatible_msrv", Category::Suspicious, "ensures that all items used in the crate are available for the current MSRV"),
+    entry("clippy::inconsistent_digit_grouping", Category::Style, "integer literals with digits grouped inconsistently"),
+    entry("clippy::inconsistent_struct_constructor", Category::Pedantic, "the order of the field init is inconsistent with the order in the struct definition"),
+    entry("clippy::index_refutable_slice", Category::Pedantic, "avoid indexing on slices which could be destructed"),
+    entry("clippy::indexing_slicing", Category::Restriction, "indexing/slicing usage"),
+    entry("clippy::ineffective_bit_mask", Category::Correctness, "expressions where a bit mask will be rendered useless by a comparison, e.g., `(x | 1) > 2`"),
+    entry("clippy::ineffective_open_options", Category::Suspicious, "usage of both `write(true)` and `append(true)` on same `OpenOptions`"),
+    entry("clippy::inefficient_to_string", Category::Pedantic, "using `to_string` on `&&T` where `T: ToString`"),
+    entry("clippy::infallible_destructuring_match", Category::Style, "a `match` statement with a single infallible arm instead of a `let`"),
+    entry("clippy::infallible_try_from", Category::Suspicious, "TryFrom with infallible Error type"),
+    entry("clippy::infinite_iter", Category::Correctness, "infinite iteration"),
+    entry("clippy::infinite_loop", Category::Restriction, "possibly unintended infinite loop"),
+    entry("clippy::inherent_to_string", Category::Style, "type implements inherent method `to_string()`, but should instead implement the `Display` trait"),
+    entry("clippy::inherent_to_string_shadow_display", Category::Correctness, "type implements inherent method `to_string()`, which gets shadowed by the implementation of the `Display` trait"),
+    entry("clippy::init_numbered_fields", Category::Style, "numbered fields in tuple struct initializer"),
+    entry("clippy::inline_always", Category::Pedantic, "use of `#[inline(always)]`"),
+    entry("clippy::inline_asm_x86_att_syntax", Category::Restriction, "prefer Intel x86 assembly syntax"),
+    entry("clippy::inline_asm_x86_intel_syntax", Category::Restriction, "prefer AT&T x86 assembly syntax"),
+    entry("clippy::inline_fn_without_body", Category::Correctness, "use of `#[inline]` on trait methods without bodies"),
+    entry("clippy::inline_modules", Category::Restriction, "checks that module layout does not use inline modules"),
+    entry("clippy::inline_trait_bounds", Category::Restriction, "enforce that `where` bounds are used for all trait bounds"),
+    entry("clippy::inspect_for_each", Category::Complexity, "using `.inspect().for_each()`, which can be replaced with `.for_each()`"),
+    entry("clippy::int_plus_one", Category::Complexity, "instead of using `x >= y + 1`, use `x > y`"),
+    entry("clippy::integer_division", Category::Restriction, "integer division may cause loss of precision"),
+    entry("clippy::integer_division_remainder_used", Category::Restriction, "use of disallowed default division and remainder operations"),
+    entry("clippy::into_iter_on_ref", Category::Style, "using `.into_iter()` on a reference"),
+    entry("clippy::into_iter_without_iter", Category::Pedantic, "implementing `IntoIterator for (&|&mut) Type` without an inherent `iter(_mut)` method"),
+    entry("clippy::invalid_regex", Category::Correctness, "invalid regular expressions"),
+    entry("clippy::invalid_upcast_comparisons", Category::Pedantic, "a comparison involving an upcast which is always true or false"),
+    entry("clippy::inverted_saturating_sub", Category::Correctness, "Check if a variable is smaller than another one and still subtract from it even if smaller"),
+    entry("clippy::invisible_characters", Category::Correctness, "using an invisible character in a string literal, which is confusing"),
+    entry("clippy::io_other_error", Category::Style, "calling `std::io::Error::new(std::io::ErrorKind::Other, _)`"),
+    entry("clippy::ip_constant", Category::Pedantic, "hardcoded localhost IP address"),
+    entry("clippy::is_digit_ascii_radix", Category::Style, "use of `char::is_digit(..)` with literal radix of 10 or 16"),
+    entry("clippy::items_after_statements", Category::Pedantic, "blocks where an item comes after a statement"),
+    entry("clippy::items_after_test_module", Category::Style, "An item was found after the testing module `tests`"),
+    entry("clippy::iter_cloned_collect", Category::Style, "using `.cloned().collect()` on slice to create a `Vec`"),
+    entry("clippy::iter_count", Category::Complexity, "replace `.iter().count()` with `.len()`"),
+    entry("clippy::iter_filter_is_ok", Category::Pedantic, "filtering an iterator over `Result`s for `Ok` can be achieved with `flatten`"),
+    entry("clippy::iter_filter_is_some", Category::Pedantic, "filtering an iterator over `Option`s for `Some` can be achieved with `flatten`"),
+    entry("clippy::iter_kv_map", Category::Complexity, "iterating on map using `iter` when `keys` or `values` would do"),
+    entry("clippy::iter_next_loop", Category::Correctness, "for-looping over `_.next()` which is probably not intended"),
+    entry("clippy::iter_next_slice", Category::Style, "using `.iter().next()` or `.iter_mut().next()` on a sliced array, which can be shortened to just `.first()` or `.first_mut()`"),
+    entry("clippy::iter_not_returning_iterator", Category::Pedantic, "methods named `iter` or `iter_mut` that do not return an `Iterator`"),
+    entry("clippy::iter_nth", Category::Style, "using `.iter().nth()` on a standard library type with O(1) element access"),
+    entry("clippy::iter_nth_zero", Category::Style, "replace `iter.nth(0)` with `iter.next()`"),
+    entry("clippy::iter_on_empty_collections", Category::Nursery, "Iterator for empty array"),
+    entry("clippy::iter_on_single_items", Category::Nursery, "Iterator for array of length 1"),
+    entry("clippy::iter_out_of_bounds", Category::Suspicious, "calls to `.take()` or `.skip()` that are out of bounds"),
+    entry("clippy::iter_over_hash_type", Category::Restriction, "iterating over unordered hash-based types (`HashMap` and `HashSet`)"),
+    entry("clippy::iter_overeager_cloned", Category::Perf, "using `cloned()` early with `Iterator::iter()` can lead to some performance inefficiencies"),
+    entry("clippy::iter_skip_next", Category::Style, "using `.skip(x).next()` on an iterator"),
+    entry("clippy::iter_skip_zero", Category::Correctness, "disallows `.skip(0)`"),
+    entry("clippy::iter_with_drain", Category::Nursery, "replace `.drain(..)` with `.into_iter()`"),
+    entry("clippy::iter_without_into_iter", Category::Pedantic, "implementing `iter(_mut)` without an associated `IntoIterator for (&|&mut) Type` impl"),
+    entry("clippy::iterator_step_by_zero", Category::Correctness, "using `Iterator::step_by(0)`, which will panic at runtime"),
+    entry("clippy::join_absolute_paths", Category::Suspicious, "calls to `Path::join` which will overwrite the original path"),
+    entry("clippy::just_underscores_and_digits", Category::Style, "unclear name"),
+    entry("clippy::large_const_arrays", Category::Perf, "large non-scalar const array may cause performance overhead"),
+    entry("clippy::large_digit_groups", Category::Pedantic, "grouping digits into groups that are too large"),
+    entry("clippy::large_enum_variant", Category::Perf, "large size difference between variants on an enum"),
+    entry("clippy::large_futures", Category::Pedantic, "large future may lead to unexpected stack overflows"),
+    entry("clippy::large_include_file", Category::Restriction, "including a large file"),
+    entry("clippy::large_stack_arrays", Category::Pedantic, "allocating large arrays on stack may cause stack overflow"),
+    entry("clippy::large_stack_frames", Category::Nursery, "checks for functions that allocate a lot of stack space"),
+    entry("clippy::large_types_passed_by_value", Category::Pedantic, "functions taking large arguments by value"),
+    entry("clippy::legacy_numeric_constants", Category::Style, "checks for usage of legacy std numeric constants and methods"),
+    entry("clippy::len_without_is_empty", Category::Style, "traits or impls with a public `len` method but no corresponding `is_empty` method"),
+    entry("clippy::len_zero", Category::Style, "checking `.len() == 0` or `.len() > 0` (or similar) when `.is_empty()` could be used instead"),
+    entry("clippy::let_and_return", Category::Style, "creating a let-binding and then immediately returning it like `let x = expr; x` at the end of a block"),
+    entry("clippy::let_underscore_future", Category::Suspicious, "non-binding `let` on a future"),
+    entry("clippy::let_underscore_lock", Category::Correctness, "non-binding `let` on a synchronization lock"),
+    entry("clippy::let_underscore_must_use", Category::Restriction, "non-binding `let` on a `#[must_use]` expression"),
+    entry("clippy::let_underscore_untyped", Category::Restriction, "non-binding `let` without a type annotation"),
+    entry("clippy::let_unit_value", Category::Style, "creating a `let` binding to a value of unit type, which usually can't be used afterwards"),
+    entry("clippy::let_with_type_underscore", Category::Complexity, "unneeded underscore type (`_`) in a variable declaration"),
+    entry("clippy::lines_filter_map_ok", Category::Suspicious, "filtering `std::io::Lines` with `filter_map()`, `flat_map()`, or `flatten()` might cause an infinite loop"),
+    entry("clippy::linkedlist", Category::Pedantic, "usage of LinkedList, usually a vector is faster, or a more specialized data structure like a `VecDeque`"),
+    entry("clippy::lint_groups_priority", Category::Correctness, "a lint group in `Cargo.toml` at the same priority as a lint"),
+    entry("clippy::literal_string_with_formatting_args", Category::Nursery, "Checks if string literals have formatting arguments"),
+    entry("clippy::little_endian_bytes", Category::Restriction, "disallows usage of the `to_le_bytes` method"),
+    entry("clippy::lossy_float_literal", Category::Restriction, "lossy whole number float literals"),
+    entry("clippy::macro_metavars_in_unsafe", Category::Suspicious, "expanding macro metavariables in an unsafe block"),
+    entry("clippy::macro_use_imports", Category::Pedantic, "#[macro_use] is no longer needed"),
+    entry("clippy::main_recursion", Category::Style, "recursion using the entrypoint"),
+    entry("clippy::manual_abs_diff", Category::Complexity, "using an if-else pattern instead of `abs_diff`"),
+    entry("clippy::manual_assert", Category::Pedantic, "`panic!` and only a `panic!` in `if`-then statement"),
+    entry("clippy::manual_assert_eq", Category::Pedantic, "checks for assertions consisting of an (in)equality check"),
+    entry("clippy::manual_async_fn", Category::Style, "manual implementations of `async` functions can be simplified using the dedicated syntax"),
+    entry("clippy::manual_bit_width", Category::Pedantic, "manually reimplementing `bit_width`"),
+    entry("clippy::manual_bits", Category::Style, "manual implementation of `size_of::<T>() * 8` can be simplified with `T::BITS`"),
+    entry("clippy::manual_c_str_literals", Category::Complexity, r#"creating a `CStr` through functions when `c""` literals can be used"#),
+    entry("clippy::manual_checked_ops", Category::Complexity, "manual zero checks before dividing integers"),
+    entry("clippy::manual_clamp", Category::Complexity, "using a clamp pattern instead of the clamp function"),
+    entry("clippy::manual_clear", Category::Perf, "using `truncate(0)` instead of `clear()`"),
+    entry("clippy::manual_contains", Category::Perf, "unnecessary `iter().any()` on slices that can be replaced with `contains()`"),
+    entry("clippy::manual_dangling_ptr", Category::Style, "casting small constant literals to pointers to create dangling pointers"),
+    entry("clippy::manual_div_ceil", Category::Complexity, "manually reimplementing `div_ceil`"),
+    entry("clippy::manual_filter", Category::Complexity, "reimplementation of `filter`"),
+    entry("clippy::manual_filter_map", Category::Complexity, "using `_.filter(_).map(_)` in a way that can be written more simply as `filter_map(_)`"),
+    entry("clippy::manual_find", Category::Complexity, "manual implementation of `Iterator::find`"),
+    entry("clippy::manual_find_map", Category::Complexity, "using `_.find(_).map(_)` in a way that can be written more simply as `find_map(_)`"),
+    entry("clippy::manual_flatten", Category::Complexity, "for loops over `Option`s or `Result`s with a single expression can be simplified"),
+    entry("clippy::manual_hash_one", Category::Complexity, "manual implementations of `BuildHasher::hash_one`"),
+    entry("clippy::manual_ignore_case_cmp", Category::Perf, "manual case-insensitive ASCII comparison"),
+    entry("clippy::manual_ilog2", Category::Pedantic, "manually reimplementing `ilog2`"),
+    entry("clippy::manual_inspect", Category::Complexity, "use of `map` returning the original item"),
+    entry("clippy::manual_instant_elapsed", Category::Pedantic, "subtraction between `Instant::now()` and previous `Instant`"),
+    entry("clippy::manual_is_ascii_check", Category::Style, "use dedicated method to check ascii range"),
+    entry("clippy::manual_is_finite", Category::Style, "use dedicated method to check if a float is finite"),
+    entry("clippy::manual_is_infinite", Category::Style, "use dedicated method to check if a float is infinite"),
+    entry("clippy::manual_is_multiple_of", Category::Complexity, "manual implementation of `.is_multiple_of()`"),
+    entry("clippy::manual_is_power_of_two", Category::Pedantic, "manually reimplementing `is_power_of_two`"),
+    entry("clippy::manual_is_variant_and", Category::Pedantic, "using `.map(f).unwrap_or_default()` or `.map(f) == Some/Ok(true)`, which are more succinctly expressed as `is_some_and(f)` or `is_ok_and(f)`"),
+    entry("clippy::manual_isolate_lowest_one", Category::Complexity, "manual implementation of `isolate_lowest_one`"),
+    entry("clippy::manual_let_else", Category::Pedantic, "manual implementation of a let...else statement"),
+    entry("clippy::manual_main_separator_str", Category::Complexity, "`&std::path::MAIN_SEPARATOR.to_string()` can be replaced by `std::path::MAIN_SEPARATOR_STR`"),
+    entry("clippy::manual_map", Category::Style, "reimplementation of `map`"),
+    entry("clippy::manual_memcpy", Category::Perf, "manually copying items between slices"),
+    entry("clippy::manual_midpoint", Category::Pedantic, "manual implementation of `midpoint` which can overflow"),
+    entry("clippy::manual_next_back", Category::Style, "manual reverse iteration of `DoubleEndedIterator`"),
+    entry("clippy::manual_non_exhaustive", Category::Style, "manual implementations of the non-exhaustive pattern can be simplified using #[non_exhaustive]"),
+    entry("clippy::manual_noop_waker", Category::Complexity, "manual implementations of noop wakers can be simplified using Waker::noop()"),
+    entry("clippy::manual_ok_err", Category::Complexity, "find manual implementations of `.ok()` or `.err()` on `Result`"),
+    entry("clippy::manual_ok_or", Category::Style, "finds patterns that can be encoded more concisely with `Option::ok_or`"),
+    entry("clippy::manual_option_as_slice", Category::Complexity, "manual `Option::as_slice`"),
+    entry("clippy::manual_option_zip", Category::Complexity, "manual reimplementation of `Option::zip`"),
+    entry("clippy::manual_pattern_char_comparison", Category::Style, "manual char comparison in string patterns"),
+    entry("clippy::manual_pop_if", Category::Complexity, "manual implementation of `pop_if` methods"),
+    entry("clippy::manual_range_contains", Category::Style, "manually reimplementing {`Range`, `RangeInclusive`}`::contains`"),
+    entry("clippy::manual_range_patterns", Category::Complexity, "manually writing range patterns using a combined OR pattern (`|`)"),
+    entry("clippy::manual_rem_euclid", Category::Complexity, "manually reimplementing `rem_euclid`"),
+    entry("clippy::manual_repeat_n", Category::Style, "detect `repeat().take()` that can be replaced with `repeat_n()`"),
+    entry("clippy::manual_retain", Category::Perf, "`retain()` is simpler and the same functionalities"),
+    entry("clippy::manual_rotate", Category::Style, "using bit shifts to rotate integers"),
+    entry("clippy::manual_saturating_arithmetic", Category::Style, "`.checked_add/sub(x).unwrap_or(MAX/MIN)`"),
+    entry("clippy::manual_slice_fill", Category::Style, "manually filling a slice with a value"),
+    entry("clippy::manual_slice_size_calculation", Category::Complexity, "manual slice size calculation"),
+    entry("clippy::manual_split_once", Category::Complexity, "replace `.splitn(2, pat)` with `.split_once(pat)`"),
+    entry("clippy::manual_str_repeat", Category::Perf, "manual implementation of `str::repeat`"),
+    entry("clippy::manual_string_new", Category::Pedantic, "empty String is being created manually"),
+    entry("clippy::manual_strip", Category::Complexity, "suggests using `strip_{prefix,suffix}` over `str::{starts,ends}_with` and slicing"),
+    entry("clippy::manual_swap", Category::Complexity, "manual swap of two variables"),
+    entry("clippy::manual_take", Category::Complexity, "manual `mem::take` implementation"),
+    entry("clippy::manual_try_fold", Category::Perf, "checks for usage of `Iterator::fold` with a type that implements `Try`"),
+    entry("clippy::manual_unwrap_or", Category::Complexity, "finds patterns that can be encoded more concisely with `Option::unwrap_or` or `Result::unwrap_or`"),
+    entry("clippy::manual_unwrap_or_default", Category::Suspicious, "check if a `match` or `if let` can be simplified with `unwrap_or_default`"),
+    entry("clippy::manual_while_let_some", Category::Style, "checking for emptiness of a `Vec` in the loop condition and popping an element in the body"),
+    entry("clippy::many_single_char_names", Category::Pedantic, "too many single character bindings"),
+    entry("clippy::map_all_any_identity", Category::Complexity, "combine `.map(_)` followed by `.all(identity)`/`.any(identity)` into a single call"),
+    entry("clippy::map_clone", Category::Style, "using `iterator.map(|x| x.clone())`, or dereferencing closures for `Copy` types"),
+    entry("clippy::map_collect_result_unit", Category::Style, "using `.map(_).collect::<Result<(),_>()`, which can be replaced with `try_for_each`"),
+    entry("clippy::map_entry", Category::Perf, "use of `contains_key` followed by `insert` on a `HashMap` or `BTreeMap`"),
+    entry("clippy::map_err_ignore", Category::Restriction, "`map_err` should not ignore the original error"),
+    entry("clippy::map_flatten", Category::Complexity, "using combinations of `flatten` and `map` which can usually be written as a single method call"),
+    entry("clippy::map_identity", Category::Complexity, "using iterator.map(|x| x)"),
+    entry("clippy::map_or_identity", Category::Complexity, "using an identity function when mapping with `.map_or(|err| ..., |x| x)`"),
+    entry("clippy::map_unwrap_or", Category::Pedantic, "using `.map(f).unwrap_or(a)`, `map(f).unwrap_or_default()` or `.map(f).unwrap_or_else(func)`, which are more succinctly expressed as `map_or(a, f)`, `map_or_default(f)` or `map_or_else(a, f)`"),
+    entry("clippy::map_with_unused_argument_over_ranges", Category::Restriction, "map of a trivial closure (not dependent on parameter) over a range"),
+    entry("clippy::match_as_ref", Category::Complexity, "a `match` on an Option value instead of using `as_ref()` or `as_mut`"),
+    entry("clippy::match_bool", Category::Pedantic, "a `match` on a boolean expression instead of an `if..else` block"),
+    entry("clippy::match_like_matches_macro", Category::Style, "a match that could be written with the matches! macro"),
+    entry("clippy::match_overlapping_arm", Category::Style, "a `match` with overlapping arms"),
+    entry("clippy::match_ref_pats", Category::Style, "a `match` or `if let` with all arms prefixed with `&` instead of deref-ing the match expression"),
+    entry("clippy::match_result_ok", Category::Style, "usage of `ok()` in `let Some(pat)` statements is unnecessary, match on `Ok(pat)` instead"),
+    entry("clippy::match_same_arms", Category::Pedantic, "`match` with identical arm bodies"),
+    entry("clippy::match_single_binding", Category::Complexity, "a match with a single binding instead of using `let` statement"),
+    entry("clippy::match_str_case_mismatch", Category::Correctness, "creation of a case altering match expression with non-compliant arms"),
+    entry("clippy::match_wild_err_arm", Category::Pedantic, "a `match` with `Err(_)` arm and take drastic actions"),
+    entry("clippy::match_wildcard_for_single_variants", Category::Pedantic, "a wildcard enum match for a single variant"),
+    entry("clippy::maybe_infinite_iter", Category::Pedantic, "possible infinite iteration"),
+    entry("clippy::mem_forget", Category::Restriction, "`mem::forget` usage on `Drop` types, likely to cause memory leaks"),
+    entry("clippy::mem_replace_option_with_none", Category::Style, "replacing an `Option` with `None` instead of `take()`"),
+    entry("clippy::mem_replace_option_with_some", Category::Style, "replacing an `Option` with `Some` instead of `replace()`"),
+    entry("clippy::mem_replace_with_default", Category::Style, "replacing a value of type `T` with `T::default()` instead of using `std::mem::take`"),
+    entry("clippy::mem_replace_with_uninit", Category::Correctness, "`mem::replace(&mut _, mem::uninitialized())` or `mem::replace(&mut _, mem::zeroed())`"),
+    entry("clippy::min_ident_chars", Category::Restriction, "disallows idents that are too short"),
+    entry("clippy::min_max", Category::Correctness, "`min(_, max(_, _))` (or vice versa) with bounds clamping the result to a constant"),
+    entry("clippy::mismatched_bit_width_type", Category::Suspicious, "type mismatch in bit width calculation"),
+    entry("clippy::mismatching_type_param_order", Category::Pedantic, "type parameter positioned inconsistently between type def and impl block"),
+    entry("clippy::misnamed_getters", Category::Suspicious, "getter method returning the wrong field"),
+    entry("clippy::misrefactored_assign_op", Category::Suspicious, "having a variable on both sides of an assign op"),
+    entry("clippy::missing_assert_message", Category::Restriction, "checks assertions without a custom panic message"),
+    entry("clippy::missing_asserts_for_indexing", Category::Restriction, "indexing into a slice multiple times without an `assert`"),
+    entry("clippy::missing_const_for_fn", Category::Nursery, "Lint functions definitions that could be made `const fn`"),
+    entry("clippy::missing_const_for_thread_local", Category::Perf, "suggest using `const` in `thread_local!` macro"),
+    entry("clippy::missing_docs_in_private_items", Category::Restriction, "detects missing documentation for private members"),
+    entry("clippy::missing_enforced_import_renames", Category::Style, "enforce import renames"),
+    entry("clippy::missing_errors_doc", Category::Pedantic, "`pub fn` returns `Result` without `# Errors` in doc comment"),
+    entry("clippy::missing_fields_in_debug", Category::Pedantic, "missing fields in manual `Debug` implementation"),
+    entry("clippy::missing_inline_in_public_items", Category::Restriction, "detects missing `#[inline]` attribute for public callables (functions, trait methods, methods...)"),
+    entry("clippy::missing_panics_doc", Category::Pedantic, "`pub fn` may panic without `# Panics` in doc comment"),
+    entry("clippy::missing_safety_doc", Category::Style, "`pub unsafe fn` without `# Safety` docs"),
+    entry("clippy::missing_spin_loop", Category::Perf, "An empty busy waiting loop"),
+    entry("clippy::missing_trait_methods", Category::Restriction, "trait implementation uses default provided method"),
+    entry("clippy::missing_transmute_annotations", Category::Suspicious, "warns if a transmute call doesn't have all generics specified"),
+    entry("clippy::mistyped_literal_suffixes", Category::Correctness, "mistyped literal suffix"),
+    entry("clippy::mixed_attributes_style", Category::Style, "item has both inner and outer attributes"),
+    entry("clippy::mixed_case_hex_literals", Category::Style, "hex literals whose letter digits are not consistently upper- or lowercased"),
+    entry("clippy::mixed_read_write_in_expression", Category::Restriction, "whether a variable read occurs before a write depends on sub-expression evaluation order"),
+    entry("clippy::mod_module_files", Category::Restriction, "checks that module layout is consistent"),
+    entry("clippy::module_inception", Category::Style, "modules that have the same name as their parent module"),
+    entry("clippy::module_name_repetitions", Category::Restriction, "type names prefixed/postfixed with their containing module's name"),
+    entry("clippy::modulo_arithmetic", Category::Restriction, "any modulo arithmetic statement"),
+    entry("clippy::modulo_one", Category::Correctness, "taking an integer modulo +/-1, which can either panic/overflow or always returns 0"),
+    entry("clippy::multi_assignments", Category::Suspicious, "instead of using `a = b = c;` use `a = c; b = c;`"),
+    entry("clippy::multiple_bound_locations", Category::Style, "defining generic bounds in multiple locations"),
+    entry("clippy::multiple_crate_versions", Category::Cargo, "multiple versions of the same crate being used"),
+    entry("clippy::multiple_inherent_impl", Category::Restriction, "Multiple inherent impl that could be grouped"),
+    entry("clippy::multiple_unsafe_ops_per_block", Category::Restriction, "more than one unsafe operation per `unsafe` block"),
+    entry("clippy::must_use_candidate", Category::Pedantic, "function or method that could take a `#[must_use]` attribute"),
+    entry("clippy::must_use_unit", Category::Style, "`#[must_use]` attribute on a unit-returning function / method"),
+    entry("clippy::must_use_without_reason", Category::Restriction, "`#[must_use]` attribute without a reason"),
+    entry("clippy::mut_from_ref", Category::Correctness, "fns that create mutable refs from immutable ref args"),
+    entry("clippy::mut_mut", Category::Pedantic, "usage of double mut-refs, e.g., `&mut &mut ...`"),
+    entry("clippy::mut_mutex_lock", Category::Style, "`&mut Mutex::lock` does unnecessary locking"),
+    entry("clippy::mut_range_bound", Category::Suspicious, "for loop over a range where one of the bounds is a mutable variable"),
+    entry("clippy::mutable_key_type", Category::Suspicious, "Check for mutable `Map`/`Set` key type"),
+    entry("clippy::mutex_atomic", Category::Restriction, "using a mutex where an atomic value could be used instead."),
+    entry("clippy::mutex_integer", Category::Restriction, "using a mutex for an integer type"),
+    entry("clippy::naive_bytecount", Category::Pedantic, "use of naive `<slice>.filter(|&x| x == y).count()` to count byte values"),
+    entry("clippy::needless_arbitrary_self_type", Category::Complexity, "type of `self` parameter is already by default `Self`"),
+    entry("clippy::needless_as_bytes", Category::Complexity, "detect useless calls to `as_bytes()`"),
+    entry("clippy::needless_bitwise_bool", Category::Pedantic, "Boolean expressions that use bitwise rather than lazy operators"),
+    entry("clippy::needless_bool", Category::Complexity, "if-statements with plain booleans in the then- and else-clause, e.g., `if p { true } else { false }`"),
+    entry("clippy::needless_bool_assign", Category::Complexity, "setting the same boolean variable in both branches of an if-statement"),
+    entry("clippy::needless_borrow", Category::Style, "taking a reference that is going to be automatically dereferenced"),
+    entry("clippy::needless_borrowed_reference", Category::Complexity, "destructuring a reference and borrowing the inner value"),
+    entry("clippy::needless_borrows_for_generic_args", Category::Style, "taking a reference that is going to be automatically dereferenced"),
+    entry("clippy::needless_character_iteration", Category::Suspicious, "is_ascii() called on a char iterator"),
+    entry("clippy::needless_collect", Category::Nursery, "collecting an iterator when collect is not needed"),
+    entry("clippy::needless_continue", Category::Pedantic, "`continue` statements that can be replaced by a rearrangement of code"),
+    entry("clippy::needless_doctest_main", Category::Style, "presence of `fn main() {` in code examples"),
+    entry("clippy::needless_else", Category::Style, "empty else branch"),
+    entry("clippy::needless_for_each", Category::Pedantic, "using `for_each` where a `for` loop would be simpler"),
+    entry("clippy::needless_ifs", Category::Complexity, "checks for empty if branches"),
+    entry("clippy::needless_late_init", Category::Style, "late initializations that can be replaced by a `let` statement with an initializer"),
+    entry("clippy::needless_lifetimes", Category::Complexity, "using explicit lifetimes for references in function arguments when elision rules would allow omitting them"),
+    entry("clippy::needless_match", Category::Complexity, "`match` or match-like `if let` that are unnecessary"),
+    entry("clippy::needless_maybe_sized", Category::Suspicious, "a `?Sized` bound that is unusable due to a `Sized` requirement"),
+    entry("clippy::needless_nonzero_get", Category::Complexity, "unnecessary `NonZero::get` call"),
+    entry("clippy::needless_option_as_deref", Category::Complexity, "no-op use of `deref` or `deref_mut` method to `Option`."),
+    entry("clippy::needless_option_take", Category::Complexity, "using `.as_ref().take()` on a temporary value"),
+    entry("clippy::needless_parens_on_range_literals", Category::Style, "needless parenthesis on range literals can be removed"),
+    entry("clippy::needless_pass_by_ref_mut", Category::Nursery, "using a `&mut` argument when it's not mutated"),
+    entry("clippy::needless_pass_by_value", Category::Pedantic, "functions taking arguments by value, but not consuming them in its body"),
+    entry("clippy::needless_pub_self", Category::Style, "checks for usage of `pub(self)` and `pub(in self)`."),
+    entry("clippy::needless_question_mark", Category::Complexity, "using `Ok(x?)` or `Some(x?)` where `x` would be equivalent"),
+    entry("clippy::needless_range_loop", Category::Style, "for-looping over a range of indices where an iterator over items would do"),
+    entry("clippy::needless_raw_string_hashes", Category::Pedantic, "suggests reducing the number of hashes around a raw string literal"),
+    entry("clippy::needless_raw_strings", Category::Restriction, "suggests using a string literal when a raw string literal is unnecessary"),
+    entry("clippy::needless_return", Category::Style, "using a return statement like `return expr;` where an expression would suffice"),
+    entry("clippy::needless_return_with_question_mark", Category::Style, "using a return statement like `return Err(expr)?;` where removing it would suffice"),
+    entry("clippy::needless_splitn", Category::Complexity, "usages of `str::splitn` that can be replaced with `str::split`"),
+    entry("clippy::needless_type_cast", Category::Nursery, "binding defined with one type but always cast to another"),
+    entry("clippy::needless_update", Category::Complexity, "using `Foo { ..base }` when there are no missing fields"),
+    entry("clippy::neg_cmp_op_on_partial_ord", Category::Complexity, "The use of negated comparison operators on partially ordered types may produce confusing code."),
+    entry("clippy::neg_multiply", Category::Style, "multiplying integers by `-1`"),
+    entry("clippy::negative_feature_names", Category::Cargo, "usage of a negative feature name"),
+    entry("clippy::never_loop", Category::Correctness, "any loop that will always `break` or `return`"),
+    entry("clippy::new_ret_no_self", Category::Style, "not returning type containing `Self` in a `new` method"),
+    entry("clippy::new_without_default", Category::Style, "`pub fn new() -> Self` method without `Default` implementation"),
+    entry("clippy::no_effect", Category::Complexity, "statements with no effect"),
+    entry("clippy::no_effect_replace", Category::Suspicious, "replace with no effect"),
+    entry("clippy::no_effect_underscore_binding", Category::Pedantic, "binding to `_` prefixed variable with no side-effect"),
+    entry("clippy::no_mangle_with_rust_abi", Category::Pedantic, "convert Rust ABI functions to C ABI"),
+    entry("clippy::non_ascii_literal", Category::Restriction, "using any literal non-ASCII chars in a string literal instead of using the `\\u` escape"),
+    entry("clippy::non_canonical_clone_impl", Category::Suspicious, "non-canonical implementation of `Clone` on a `Copy` type"),
+    entry("clippy::non_canonical_partial_ord_impl", Category::Suspicious, "non-canonical implementation of `PartialOrd` on an `Ord` type"),
+    entry("clippy::non_minimal_cfg", Category::Style, "ensure that all `cfg(any())` and `cfg(all())` have more than one condition"),
+    entry("clippy::non_octal_unix_permissions", Category::Correctness, "use of non-octal value to set unix file permissions, which will be translated into octal"),
+    entry("clippy::non_send_fields_in_send_ty", Category::Nursery, "there is a field that is not safe to be sent to another thread in a `Send` struct"),
+    entry("clippy::non_std_lazy_statics", Category::Pedantic, "lazy static that could be replaced by `std::sync::LazyLock`"),
+    entry("clippy::non_zero_suggestions", Category::Restriction, "suggests using `NonZero#` from `u#` or `i#` for more efficient and type-safe conversions"),
+    entry("clippy::nonminimal_bool", Category::Pedantic, "boolean expressions that can be written more concisely"),
+    entry("clippy::nonnull_unchecked_on_box_ptr", Category::Complexity, "checks for uses of `NonNull::new_unchecked` with `Box::into_raw`"),
+    entry("clippy::nonsensical_open_options", Category::Correctness, "nonsensical combination of options for opening a file"),
+    entry("clippy::nonstandard_macro_braces", Category::Style, "check consistent use of braces in macro"),
+    entry("clippy::not_unsafe_ptr_arg_deref", Category::Correctness, "public functions dereferencing raw pointer arguments but not marked `unsafe`"),
+    entry("clippy::obfuscated_if_else", Category::Style, "use of `.then_some(..).unwrap_or(..)` can be written more clearly with `if .. else ..`"),
+    entry("clippy::octal_escapes", Category::Suspicious, "string escape sequences looking like octal characters"),
+    entry("clippy::ok_expect", Category::Style, "using `ok().expect()`, which gives worse error messages than calling `expect` directly on the Result"),
+    entry("clippy::only_used_in_recursion", Category::Complexity, "arguments that is only used in recursion can be removed"),
+    entry("clippy::op_ref", Category::Style, "taking a reference to satisfy the type constraints on `==`"),
+    entry("clippy::option_as_ref_cloned", Category::Pedantic, "cloning an `Option` via `as_ref().cloned()`"),
+    entry("clippy::option_as_ref_deref", Category::Complexity, "using `as_ref().map(Deref::deref)`, which is more succinctly expressed as `as_deref()`"),
+    entry("clippy::option_env_unwrap", Category::Correctness, "using `option_env!(...).unwrap()` to get environment variable"),
+    entry("clippy::option_filter_map", Category::Complexity, "filtering `Option` for `Some` then force-unwrapping, which can be one type-safe operation"),
+    entry("clippy::option_if_let_else", Category::Nursery, "reimplementation of Option::map_or"),
+    entry("clippy::option_map_or_none", Category::Style, "using `Option.map_or(None, f)`, which is more succinctly expressed as `and_then(f)`"),
+    entry("clippy::option_map_unit_fn", Category::Complexity, "using `option.map(f)`, where `f` is a function or closure that returns `()`"),
+    entry("clippy::option_option", Category::Pedantic, "usage of `Option<Option<T>>`"),
+    entry("clippy::option_zip_none", Category::Suspicious, "calling `.zip(None)` on an `Option` always returns `None`"),
+    entry("clippy::or_fun_call", Category::Nursery, "using any `*or` method with a function call, which suggests `*or_else`"),
+    entry("clippy::or_then_unwrap", Category::Complexity, "checks for `.or(…).unwrap()` calls to Options and Results."),
+    entry("clippy::out_of_bounds_indexing", Category::Correctness, "out of bounds constant indexing"),
+    entry("clippy::overly_complex_bool_expr", Category::Pedantic, "boolean expressions that contain terminals which can be eliminated"),
+    entry("clippy::owned_cow", Category::Style, "needlessly owned Cow type"),
+    entry("clippy::panic", Category::Restriction, "usage of the `panic!` macro"),
+    entry("clippy::panic_in_result_fn", Category::Restriction, "functions of type `Result<..>` that contain `panic!()` or assertion"),
+    entry("clippy::panicking_overflow_checks", Category::Correctness, "overflow checks which will panic in debug mode"),
+    entry("clippy::panicking_unwrap", Category::Correctness, "checks for calls of `unwrap[_err]()` that will always fail"),
+    entry("clippy::partial_pub_fields", Category::Restriction, "partial fields of a struct are public"),
+    entry("clippy::partialeq_ne_impl", Category::Complexity, "re-implementing `PartialEq::ne`"),
+    entry("clippy::partialeq_to_none", Category::Style, "Binary comparison to `Option<T>::None` relies on `T: PartialEq`, which is unneeded"),
+    entry("clippy::path_buf_push_overwrite", Category::Nursery, "calling `push` with file system root on `PathBuf` can overwrite it"),
+    entry("clippy::path_ends_with_ext", Category::Suspicious, "attempting to compare file extensions using `Path::ends_with`"),
+    entry("clippy::pathbuf_init_then_push", Category::Restriction, "`push` immediately after `PathBuf` creation"),
+    entry("clippy::pattern_type_mismatch", Category::Restriction, "type of pattern does not match the expression type"),
+    entry("clippy::permissions_set_readonly_false", Category::Suspicious, "Checks for calls to `std::fs::Permissions.set_readonly` with argument `false`"),
+    entry("clippy::pointer_format", Category::Restriction, "formatting a pointer"),
+    entry("clippy::pointers_in_nomem_asm_block", Category::Suspicious, "pointers in nomem asm block"),
+    entry("clippy::possible_missing_comma", Category::Correctness, "possible missing comma in array"),
+    entry("clippy::possible_missing_else", Category::Suspicious, "possibly missing `else`"),
+    entry("clippy::precedence", Category::Complexity, "operations where precedence may be unclear"),
+    entry("clippy::precedence_bits", Category::Restriction, "operations mixing bit shifting with bit combining/masking"),
+    entry("clippy::print_in_format_impl", Category::Suspicious, "use of a print macro in a formatting trait impl"),
+    entry("clippy::print_literal", Category::Style, "printing a literal with a format string"),
+    entry("clippy::print_stderr", Category::Restriction, "printing on stderr"),
+    entry("clippy::print_stdout", Category::Restriction, "printing on stdout"),
+    entry("clippy::print_with_newline", Category::Style, "using `print!()` with a format string that ends in a single newline"),
+    entry("clippy::println_empty_string", Category::Style, "using `println!(\"\")` with an empty string"),
+    entry("clippy::ptr_arg", Category::Style, "fn arguments of the type `&Vec<...>` or `&String`, suggesting to use `&[...]` or `&str` instead, respectively"),
+    entry("clippy::ptr_as_ptr", Category::Pedantic, "casting using `as` between raw pointers that doesn't change their constness, where `pointer::cast` could take the place of `as`"),
+    entry("clippy::ptr_cast_constness", Category::Pedantic, "casting using `as` on raw pointers to change constness when specialized methods apply"),
+    entry("clippy::ptr_eq", Category::Style, "use `std::ptr::eq` when comparing raw pointers"),
+    entry("clippy::ptr_offset_by_literal", Category::Pedantic, "unneeded pointer offset"),
+    entry("clippy::ptr_offset_with_cast", Category::Complexity, "unneeded pointer offset cast"),
+    entry("clippy::pub_underscore_fields", Category::Pedantic, "struct field prefixed with underscore and marked public"),
+    entry("clippy::pub_use", Category::Restriction, "restricts the usage of `pub use`"),
+    entry("clippy::pub_with_shorthand", Category::Restriction, "disallows usage of `pub(<loc>)`, without `in`"),
+    entry("clippy::pub_without_shorthand", Category::Restriction, "disallows usage of `pub(in <loc>)` with `in`"),
+    entry("clippy::question_mark", Category::Style, "checks for expressions that could be replaced by the `?` operator"),
+    entry("clippy::question_mark_used", Category::Restriction, "checks if the `?` operator is used"),
+    entry("clippy::range_minus_one", Category::Pedantic, "`x..=(y-1)` reads better as `x..y`"),
+    entry("clippy::range_plus_one", Category::Pedantic, "`x..(y+1)` reads better as `x..=y`"),
+    entry("clippy::range_zip_with_len", Category::Complexity, "zipping iterator with a range when `enumerate()` would do"),
+    entry("clippy::rc_buffer", Category::Restriction, "shared ownership of a buffer type"),
+    entry("clippy::rc_clone_in_vec_init", Category::Suspicious, "initializing reference-counted pointer in `vec![elem; len]`"),
+    entry("clippy::rc_mutex", Category::Restriction, "usage of `Rc<Mutex<T>>`"),
+    entry("clippy::read_line_without_trim", Category::Correctness, "calling `Stdin::read_line`, then trying to parse it without first trimming"),
+    entry("clippy::read_zero_byte_vec", Category::Nursery, "checks for reads into a zero-length `Vec`"),
+    entry("clippy::readonly_write_lock", Category::Perf, "acquiring a write lock when a read lock would work"),
+    entry("clippy::recursive_format_impl", Category::Correctness, "Format trait method called while implementing the same Format trait"),
+    entry("clippy::redundant_allocation", Category::Perf, "redundant allocation"),
+    entry("clippy::redundant_as_str", Category::Complexity, "`as_str` used to call a method on `str` that is also available on `String`"),
+    entry("clippy::redundant_async_block", Category::Complexity, "`async { future.await }` can be replaced by `future`"),
+    entry("clippy::redundant_at_rest_pattern", Category::Complexity, "checks for `[all @ ..]` where `all` would suffice"),
+    entry("clippy::redundant_clone", Category::Nursery, "`clone()` of an owned value that is going to be dropped immediately"),
+    entry("clippy::redundant_closure", Category::Style, "redundant closures, i.e., `|a| foo(a)` (which can be written as just `foo`)"),
+    entry("clippy::redundant_closure_call", Category::Complexity, "throwaway closures called in the expression they are defined"),
+    entry("clippy::redundant_closure_for_method_calls", Category::Pedantic, "redundant closures for method calls"),
+    entry("clippy::redundant_comparisons", Category::Correctness, "double comparisons where one of them can be removed"),
+    entry("clippy::redundant_else", Category::Pedantic, "`else` branch that can be removed without changing semantics"),
+    entry("clippy::redundant_feature_names", Category::Cargo, "usage of a redundant feature name"),
+    entry("clippy::redundant_field_names", Category::Style, "checks for fields in struct literals where shorthands could be used"),
+    entry("clippy::redundant_guards", Category::Complexity, "checks for unnecessary guards in match expressions"),
+    entry("clippy::redundant_iter_cloned", Category::Perf, "detects redundant calls to `Iterator::cloned`"),
+    entry("clippy::redundant_locals", Category::Suspicious, "redundant redefinition of a local binding"),
+    entry("clippy::redundant_pattern", Category::Style, "using `name @ _` in a pattern"),
+    entry("clippy::redundant_pattern_matching", Category::Style, "use the proper utility function avoiding an `if let`"),
+    entry("clippy::redundant_pub_crate", Category::Nursery, "Using `pub(crate)` visibility on items that are not crate visible due to the visibility of the module that contains them."),
+    entry("clippy::redundant_slicing", Category::Complexity, "redundant slicing of the whole range of a type"),
+    entry("clippy::redundant_static_lifetimes", Category::Style, "Using explicit `'static` lifetime for constants or statics when elision rules would allow omitting them."),
+    entry("clippy::redundant_test_prefix", Category::Restriction, "redundant `test_` prefix in test function name"),
+    entry("clippy::redundant_type_annotations", Category::Restriction, "warns about needless / redundant type annotations."),
+    entry("clippy::ref_as_ptr", Category::Pedantic, "using `as` to cast a reference to pointer"),
+    entry("clippy::ref_binding_to_reference", Category::Pedantic, "`ref` binding to a reference"),
+    entry("clippy::ref_option", Category::Pedantic, "function signature uses `&Option<T>` instead of `Option<&T>`"),
+    entry("clippy::ref_option_ref", Category::Pedantic, "use `Option<&T>` instead of `&Option<&T>`"),
+    entry("clippy::ref_patterns", Category::Restriction, "use of a ref pattern, e.g. Some(ref value)"),
+    entry("clippy::regex_creation_in_loops", Category::Perf, "regular expression compilation performed in a loop"),
+    entry("clippy::renamed_function_params", Category::Restriction, "renamed function parameters in trait implementation"),
+    entry("clippy::repeat_once", Category::Complexity, "using `.repeat(1)` instead of `String.clone()`, `str.to_string()` or `slice.to_vec()` "),
+    entry("clippy::repeat_vec_with_capacity", Category::Suspicious, "repeating a `Vec::with_capacity` expression which does not retain capacity"),
+    entry("clippy::replace_box", Category::Perf, "assigning a newly created box to `Box<T>` is inefficient"),
+    entry("clippy::repr_packed_without_abi", Category::Suspicious, "ensures that `repr(packed)` always comes with a qualified ABI"),
+    entry("clippy::reserve_after_initialization", Category::Complexity, "`reserve` called immediately after `Vec` creation"),
+    entry("clippy::rest_pat_in_fully_bound_structs", Category::Restriction, "a match on a struct that binds all fields but still uses the wildcard pattern"),
+    entry("clippy::rest_pattern_accessible_field", Category::Restriction, "rest pattern (`..`) used for accessible field"),
+    entry("clippy::result_filter_map", Category::Complexity, "filtering `Result` for `Ok` then force-unwrapping, which can be one type-safe operation"),
+    entry("clippy::result_large_err", Category::Perf, "function returning `Result` with large `Err` type"),
+    entry("clippy::result_map_or_into_option", Category::Style, "using `Result.map_or(None, Some)`, which is more succinctly expressed as `ok()`"),
+    entry("clippy::result_map_unit_fn", Category::Complexity, "using `result.map(f)`, where `f` is a function or closure that returns `()`"),
+    entry("clippy::result_unit_err", Category::Style, "public function returning `Result` with an `Err` type of `()`"),
+    entry("clippy::return_and_then", Category::Restriction, "using `Option::and_then` or `Result::and_then` to chain a computation that returns an `Option` or a `Result`"),
+    entry("clippy::return_self_not_must_use", Category::Pedantic, "missing `#[must_use]` annotation on a method returning `Self`"),
+    entry("clippy::reversed_empty_ranges", Category::Correctness, "reversing the limits of range expressions, resulting in empty ranges"),
+    entry("clippy::same_functions_in_if_condition", Category::Pedantic, "consecutive `if`s with the same function call"),
+    entry("clippy::same_item_push", Category::Style, "the same item is pushed inside of a for loop"),
+    entry("clippy::same_length_and_capacity", Category::Pedantic, "`from_raw_parts` with same length and capacity"),
+    entry("clippy::same_name_method", Category::Restriction, "two method with same name"),
+    entry("clippy::search_is_some", Category::Nursery, "using an iterator or string search followed by `is_some()` or `is_none()`, which is more succinctly expressed as a call to `any()` or `contains()` (with negation in case of `is_none()`)"),
+    entry("clippy::seek_from_current", Category::Complexity, "use dedicated method for seek from current position"),
+    entry("clippy::seek_to_start_instead_of_rewind", Category::Complexity, "jumping to the start of stream using `seek` method"),
+    entry("clippy::self_assignment", Category::Correctness, "explicit self-assignment"),
+    entry("clippy::self_named_constructors", Category::Style, "method should not have the same name as the type it is implemented for"),
+    entry("clippy::self_named_module_files", Category::Restriction, "checks that module layout is consistent"),
+    entry("clippy::self_only_used_in_recursion", Category::Pedantic, "self receiver only used to recursively call method can be removed"),
+    entry("clippy::semicolon_if_nothing_returned", Category::Pedantic, "add a semicolon if nothing is returned"),
+    entry("clippy::semicolon_inside_block", Category::Restriction, "add a semicolon inside the block"),
+    entry("clippy::semicolon_outside_block", Category::Restriction, "add a semicolon outside the block"),
+    entry("clippy::separated_literal_suffix", Category::Restriction, "literals whose suffix is separated by an underscore"),
+    entry("clippy::serde_api_misuse", Category::Correctness, "various things that will negatively affect your serde experience"),
+    entry("clippy::set_contains_or_insert", Category::Nursery, "call to `<set>::contains` followed by `<set>::insert`"),
+    entry("clippy::shadow_reuse", Category::Restriction, "rebinding a name to an expression that reuses the original value, e.g., `let x = x + 1`"),
+    entry("clippy::shadow_same", Category::Restriction, "rebinding a name to itself, e.g., `let mut x = &mut x`"),
+    entry("clippy::shadow_unrelated", Category::Restriction, "rebinding a name without even using the original value"),
+    entry("clippy::short_circuit_statement", Category::Complexity, "using a short circuit boolean condition as a statement"),
+    entry("clippy::should_implement_trait", Category::Style, "defining a method that should be implementing a std trait"),
+    entry("clippy::should_panic_without_expect", Category::Pedantic, "ensures that all `should_panic` attributes specify its expected panic message"),
+    entry("clippy::significant_drop_in_scrutinee", Category::Nursery, "warns when a temporary of a type with a drop with a significant side-effect might have a surprising lifetime"),
+    entry("clippy::significant_drop_tightening", Category::Nursery, "Searches for elements marked with `#[clippy::has_significant_drop]` that could be early dropped but are in fact dropped at the end of their scopes"),
+    entry("clippy::similar_names", Category::Pedantic, "similarly named items and bindings"),
+    entry("clippy::single_call_fn", Category::Restriction, "checks for functions that are only used once"),
+    entry("clippy::single_char_add_str", Category::Style, "`push_str()` or `insert_str()` used with a single-character string literal as parameter"),
+    entry("clippy::single_char_lifetime_names", Category::Restriction, "warns against single-character lifetime names"),
+    entry("clippy::single_char_pattern", Category::Pedantic, "using a single-character str where a char could be used, e.g., `_.split(\"x\")`"),
+    entry("clippy::single_component_path_imports", Category::Style, "imports with single component path are redundant"),
+    entry("clippy::single_element_loop", Category::Complexity, "there is no reason to have a single element loop"),
+    entry("clippy::single_match", Category::Style, "a `match` statement with a single nontrivial arm (i.e., where the other arm is `_ => {}`) instead of `if let`"),
+    entry("clippy::single_match_else", Category::Pedantic, "a `match` statement with two arms where the second arm's pattern is a placeholder instead of a specific match pattern"),
+    entry("clippy::single_option_map", Category::Nursery, "Checks for functions with method calls to `.map(_)` on an arg of type `Option` as the outermost expression."),
+    entry("clippy::single_range_in_vec_init", Category::Suspicious, "checks for initialization of `Vec` or arrays which consist of a single range"),
+    entry("clippy::size_of_in_element_count", Category::Correctness, "using `size_of::<T>` or `size_of_val::<T>` where a count of elements of `T` is expected"),
+    entry("clippy::size_of_ref", Category::Suspicious, "Argument to `size_of_val()` is a double-reference, which is almost certainly unintended"),
+    entry("clippy::skip_while_next", Category::Complexity, "using `skip_while(p).next()`, which is more succinctly expressed as `.find(!p)`"),
+    entry("clippy::sliced_string_as_bytes", Category::Perf, "slicing a string and immediately calling as_bytes is less efficient and can lead to panics"),
+    entry("clippy::slow_vector_initialization", Category::Perf, "slow vector initialization"),
+    entry("clippy::some_filter", Category::Complexity, "using `Some(x).filter(|_| predicate)`, which is more succinctly expressed as `predicate.then(x)`"),
+    entry("clippy::stable_sort_primitive", Category::Pedantic, "use of sort() when sort_unstable() is equivalent"),
+    entry("clippy::std_instead_of_alloc", Category::Restriction, "type is imported from std when available in alloc"),
+    entry("clippy::std_instead_of_core", Category::Restriction, "type is imported from std when available in core"),
+    entry("clippy::str_split_at_newline", Category::Pedantic, "splitting a trimmed string at hard-coded newlines"),
+    entry("clippy::str_to_string", Category::Restriction, "using `to_string()` on a `&str`, which should be `to_owned()`"),
+    entry("clippy::string_add", Category::Restriction, "using `x + ..` where x is a `String` instead of `push_str()`"),
+    entry("clippy::string_add_assign", Category::Pedantic, "using `x = x + ..` where x is a `String` instead of `push_str()`"),
+    entry("clippy::string_extend_chars", Category::Style, "using `x.extend(s.chars())` where s is a `&str` or `String`"),
+    entry("clippy::string_from_utf8_as_bytes", Category::Complexity, "casting string slices to byte slices and back"),
+    entry("clippy::string_lit_as_bytes", Category::Nursery, "calling `as_bytes` on a string literal instead of using a byte string literal"),
+    entry("clippy::string_lit_chars_any", Category::Restriction, "checks for `<string_lit>.chars().any(|i| i == c)`"),
+    entry("clippy::string_slice", Category::Restriction, "slicing a string"),
+    entry("clippy::strlen_on_c_strings", Category::Complexity, "using `libc::strlen` on a `CString` or `CStr` value, while `count_bytes()` can be used instead"),
+    entry("clippy::struct_excessive_bools", Category::Pedantic, "using too many bools in a struct"),
+    entry("clippy::struct_field_names", Category::Pedantic, "structs where all fields share a prefix/postfix or contain the name of the struct"),
+    entry("clippy::suboptimal_flops", Category::Nursery, "usage of sub-optimal floating point operations"),
+    entry("clippy::suspicious_arithmetic_impl", Category::Suspicious, "suspicious use of operators in impl of arithmetic trait"),
+    entry("clippy::suspicious_assignment_formatting", Category::Suspicious, "suspicious formatting of `*=`, `-=` or `!=`"),
+    entry("clippy::suspicious_command_arg_space", Category::Suspicious, "single command line argument that looks like it should be multiple arguments"),
+    entry("clippy::suspicious_doc_comments", Category::Suspicious, "suspicious usage of (outer) doc comments"),
+    entry("clippy::suspicious_else_formatting", Category::Suspicious, "suspicious formatting of `else`"),
+    entry("clippy::suspicious_map", Category::Suspicious, "suspicious usage of map"),
+    entry("clippy::suspicious_op_assign_impl", Category::Suspicious, "suspicious use of operators in impl of OpAssign trait"),
+    entry("clippy::suspicious_open_options", Category::Suspicious, "suspicious combination of options for opening a file"),
+    entry("clippy::suspicious_operation_groupings", Category::Nursery, "groupings of binary operations that look suspiciously like typos"),
+    entry("clippy::suspicious_splitn", Category::Correctness, "checks for `.splitn(0, ..)` and `.splitn(1, ..)`"),
+    entry("clippy::suspicious_to_owned", Category::Suspicious, "calls to `to_owned` on a `Cow<'_, _>` might not do what they are expected"),
+    entry("clippy::suspicious_unary_op_formatting", Category::Suspicious, "suspicious formatting of unary `-` or `!` on the RHS of a BinOp"),
+    entry("clippy::suspicious_xor_used_as_pow", Category::Restriction, "XOR (`^`) operator possibly used as exponentiation operator"),
+    entry("clippy::swap_ptr_to_ref", Category::Suspicious, "call to `mem::swap` using pointer derived references"),
+    entry("clippy::swap_with_temporary", Category::Complexity, "detect swap with a temporary value"),
+    entry("clippy::tabs_in_doc_comments", Category::Style, "using tabs in doc comments is not recommended"),
+    entry("clippy::temporary_assignment", Category::Complexity, "assignments to temporaries"),
+    entry("clippy::test_attr_in_doctest", Category::Suspicious, "presence of `#[test]` in code examples"),
+    entry("clippy::tests_outside_test_module", Category::Restriction, "A test function is outside the testing module."),
+    entry("clippy::to_digit_is_some", Category::Style, "`char.is_digit()` is clearer"),
+    entry("clippy::to_string_in_format_args", Category::Perf, "`to_string` applied to a type that implements `Display` in format args"),
+    entry("clippy::to_string_trait_impl", Category::Style, "check for direct implementations of `ToString`"),
+    entry("clippy::todo", Category::Restriction, "`todo!` should not be present in production code"),
+    entry("clippy::too_long_first_doc_paragraph", Category::Nursery, "ensure the first documentation paragraph is short"),
+    entry("clippy::too_many_arguments", Category::Complexity, "functions with too many arguments"),
+    entry("clippy::too_many_lines", Category::Pedantic, "functions with too many lines"),
+    entry("clippy::toplevel_ref_arg", Category::Style, "an entire binding declared as `ref`, in a function argument or a `let` statement"),
+    entry("clippy::trailing_empty_array", Category::Nursery, "struct with a trailing zero-sized array but without `#[repr(C)]` or another `repr` attribute"),
+    entry("clippy::trait_duplication_in_bounds", Category::Nursery, "check if the same trait bounds are specified more than once during a generic declaration"),
+    entry("clippy::transmute_bytes_to_str", Category::Complexity, "transmutes from a `&[u8]` to a `&str`"),
+    entry("clippy::transmute_int_to_bool", Category::Complexity, "transmutes from an integer to a `bool`"),
+    entry("clippy::transmute_int_to_non_zero", Category::Complexity, "transmutes from an integer to a non-zero wrapper"),
+    entry("clippy::transmute_null_to_fn", Category::Correctness, "transmute results in a null function pointer, which is undefined behavior"),
+    entry("clippy::transmute_ptr_to_ptr", Category::Pedantic, "transmutes from a pointer to a pointer / a reference to a reference"),
+    entry("clippy::transmute_ptr_to_ref", Category::Complexity, "transmutes from a pointer to a reference type"),
+    entry("clippy::transmute_undefined_repr", Category::Nursery, "transmute to or from a type with an undefined representation"),
+    entry("clippy::transmutes_expressible_as_ptr_casts", Category::Complexity, "transmutes that could be a pointer cast"),
+    entry("clippy::transmuting_null", Category::Correctness, "transmutes from a null pointer to a reference, which is undefined behavior"),
+    entry("clippy::trim_split_whitespace", Category::Style, "using `str::trim()` or alike before `str::split_whitespace`"),
+    entry("clippy::trivial_regex", Category::Nursery, "trivial regular expressions"),
+    entry("clippy::trivially_copy_pass_by_ref", Category::Pedantic, "functions taking small copyable arguments by reference"),
+    entry("clippy::try_err", Category::Restriction, "return errors explicitly rather than hiding them behind a `?`"),
+    entry("clippy::try_from_instead_of_from_str", Category::Style, "TryFrom<str> instead of FromStr"),
+    entry("clippy::tuple_array_conversions", Category::Nursery, "checks for tuple<=>array conversions that are not done with `.into()`"),
+    entry("clippy::type_complexity", Category::Complexity, "usage of very complex types that might be better factored into `type` definitions"),
+    entry("clippy::type_id_on_box", Category::Suspicious, "calling `.type_id()` on a boxed trait object"),
+    entry("clippy::type_repetition_in_bounds", Category::Nursery, "types are repeated unnecessarily in trait bounds, use `+` instead of using `T: _, T: _`"),
+    entry("clippy::unbuffered_bytes", Category::Perf, "calling .bytes() is very inefficient when data is not in memory"),
+    entry("clippy::unchecked_time_subtraction", Category::Pedantic, "finds unchecked subtraction involving 'Duration' or 'Instant'"),
+    entry("clippy::unconditional_recursion", Category::Suspicious, "detect unconditional recursion in some traits implementation"),
+    entry("clippy::undocumented_unsafe_blocks", Category::Restriction, "creating an unsafe block without explaining why it is safe"),
+    entry("clippy::unicode_not_nfc", Category::Pedantic, "using a Unicode literal not in NFC normal form (see [Unicode tr15](http://www.unicode.org/reports/tr15/) for further information)"),
+    entry("clippy::unimplemented", Category::Restriction, "`unimplemented!` should not be present in production code"),
+    entry("clippy::uninhabited_references", Category::Nursery, "reference to uninhabited type"),
+    entry("clippy::uninit_assumed_init", Category::Correctness, "`MaybeUninit::uninit().assume_init()`"),
+    entry("clippy::uninit_vec", Category::Correctness, "Vec with uninitialized data"),
+    entry("clippy::uninlined_format_args", Category::Pedantic, "using non-inlined variables in `format!` calls"),
+    entry("clippy::unit_arg", Category::Complexity, "passing unit to a function"),
+    entry("clippy::unit_cmp", Category::Correctness, "comparing unit values"),
+    entry("clippy::unit_hash", Category::Correctness, "hashing a unit value, which does nothing"),
+    entry("clippy::unit_return_expecting_ord", Category::Correctness, "fn arguments of type Fn(...) -> Ord returning the unit type ()."),
+    entry("clippy::unnecessary_as_slice", Category::Complexity, "using `as_slice()` on a `Vec` when it is not necessary"),
+    entry("clippy::unnecessary_box_pin", Category::Perf, "using `Box::pin` where `pin!` suffices"),
+    entry("clippy::unnecessary_box_returns", Category::Pedantic, "Needlessly returning a Box"),
+    entry("clippy::unnecessary_cast", Category::Complexity, "cast to the same type, e.g., `x as i32` where `x: i32`"),
+    entry("clippy::unnecessary_clippy_cfg", Category::Suspicious, "usage of `cfg_attr(clippy, allow(clippy::lint))` instead of `allow(clippy::lint)`"),
+    entry("clippy::unnecessary_debug_formatting", Category::Pedantic, "`Debug` formatting applied to an `OsStr` or `Path` when `.display()` is available"),
+    entry("clippy::unnecessary_fallible_conversions", Category::Style, "calling the `try_from` and `try_into` trait methods when `From`/`Into` is implemented"),
+    entry("clippy::unnecessary_filter_map", Category::Complexity, "using `filter_map` when a more succinct alternative exists"),
+    entry("clippy::unnecessary_find_map", Category::Complexity, "using `find_map` when a more succinct alternative exists"),
+    entry("clippy::unnecessary_first_then_check", Category::Complexity, "calling `.first().is_some()` or `.first().is_none()` instead of `.is_empty()`"),
+    entry("clippy::unnecessary_fold", Category::Style, "using `fold` when a more succinct alternative exists"),
+    entry("clippy::unnecessary_get_then_check", Category::Complexity, "calling `.get().is_some()` or `.get().is_none()` instead of `.contains()` or `.contains_key()`"),
+    entry("clippy::unnecessary_join", Category::Pedantic, "using `.collect::<Vec<String>>().join(\"\")` on an iterator"),
+    entry("clippy::unnecessary_lazy_evaluations", Category::Style, "using unnecessary lazy evaluation, which can be replaced with simpler eager evaluation"),
+    entry("clippy::unnecessary_literal_bound", Category::Pedantic, "detects &str that could be &'static str in function return types"),
+    entry("clippy::unnecessary_literal_unwrap", Category::Complexity, "using `unwrap()` related calls on `Result` and `Option` constructors"),
+    entry("clippy::unnecessary_map_on_constructor", Category::Complexity, "using `map`/`map_err` on `Option` or `Result` constructors"),
+    entry("clippy::unnecessary_map_or", Category::Style, "reduce unnecessary calls to `.map_or(bool, …)` and `.map_or_else(…, …)`"),
+    entry("clippy::unnecessary_min_or_max", Category::Complexity, "using 'min()/max()' when there is no need for it"),
+    entry("clippy::unnecessary_mut_passed", Category::Style, "an argument passed as a mutable reference although the callee only demands an immutable reference"),
+    entry("clippy::unnecessary_operation", Category::Complexity, "outer expressions with no effect"),
+    entry("clippy::unnecessary_option_map_or_else", Category::Suspicious, "making no use of the \"map closure\" when calling `.map_or_else(|| 2 * k, |n| n)`"),
+    entry("clippy::unnecessary_owned_empty_strings", Category::Style, "detects cases of references to owned empty strings being passed as an argument to a function expecting `&str`"),
+    entry("clippy::unnecessary_rest_pattern", Category::Restriction, "unnecessary rest pattern (`..`) in destructuring expression"),
+    entry("clippy::unnecessary_result_map_or_else", Category::Suspicious, "making no use of the \"map closure\" when calling `.map_or_else(|err| handle_error(err), |n| n)`"),
+    entry("clippy::unnecessary_safety_comment", Category::Restriction, "annotating safe code with a safety comment"),
+    entry("clippy::unnecessary_safety_doc", Category::Restriction, "`pub fn` or `pub trait` with `# Safety` docs"),
+    entry("clippy::unnecessary_self_imports", Category::Restriction, "imports ending in `::{self}`, which can be omitted"),
+    entry("clippy::unnecessary_semicolon", Category::Pedantic, "unnecessary semicolon after expression returning `()`"),
+    entry("clippy::unnecessary_sort_by", Category::Complexity, "Use of `Vec::sort_by` when `Vec::sort_by_key` or `Vec::sort` would be clearer"),
+    entry("clippy::unnecessary_struct_initialization", Category::Nursery, "struct built from a base that can be written mode concisely"),
+    entry("clippy::unnecessary_to_owned", Category::Perf, "unnecessary calls to `to_owned`-like functions"),
+    entry("clippy::unnecessary_trailing_comma", Category::Pedantic, "unnecessary trailing comma before closing parenthesis"),
+    entry("clippy::unnecessary_unwrap", Category::Complexity, "checks for calls of `unwrap[_err]()` that cannot fail"),
+    entry("clippy::unnecessary_unwrap_unchecked", Category::Complexity, "calling `unwrap_unchecked` on a function which has an `_unchecked` variant"),
+    entry("clippy::unnecessary_wraps", Category::Pedantic, "functions that only return `Ok` or `Some`"),
+    entry("clippy::unneeded_field_pattern", Category::Restriction, "struct fields bound to a wildcard instead of using `..`"),
+    entry("clippy::unneeded_struct_pattern", Category::Style, "using struct pattern to match against unit variant"),
+    entry("clippy::unneeded_wildcard_pattern", Category::Complexity, "tuple and struct patterns with a wildcard pattern (`_`) is next to a rest pattern (`..`)"),
+    entry("clippy::unnested_or_patterns", Category::Pedantic, "unnested or-patterns, e.g., `Foo(Bar) | Foo(Baz) instead of `Foo(Bar | Baz)`"),
+    entry("clippy::unreachable", Category::Restriction, "usage of the `unreachable!` macro"),
+    entry("clippy::unreadable_literal", Category::Pedantic, "long literal without underscores"),
+    entry("clippy::unsafe_derive_deserialize", Category::Pedantic, "deriving `serde::Deserialize` on a type that has methods using `unsafe`"),
+    entry("clippy::unsafe_removed_from_name", Category::Style, "`unsafe` removed from API names on import"),
+    entry("clippy::unseparated_literal_suffix", Category::Restriction, "literals whose suffix is not separated by an underscore"),
+    entry("clippy::unsound_collection_transmute", Category::Correctness, "transmute between collections of layout-incompatible types"),
+    entry("clippy::unused_async", Category::Pedantic, "finds async functions with no await statements"),
+    entry("clippy::unused_async_trait_impl", Category::Pedantic, "finds async trait impl functions with no await statements"),
+    entry("clippy::unused_enumerate_index", Category::Style, "using `.enumerate()` and immediately dropping the index"),
+    entry("clippy::unused_format_specs", Category::Complexity, "use of a format specifier that has no effect"),
+    entry("clippy::unused_io_amount", Category::Correctness, "unused written/read amount"),
+    entry("clippy::unused_peekable", Category::Nursery, "creating a peekable iterator without using any of its methods"),
+    entry("clippy::unused_result_ok", Category::Restriction, "Use of `.ok()` to silence `Result`'s `#[must_use]` is misleading. Use `let _ =` instead."),
+    entry("clippy::unused_rounding", Category::Nursery, "Uselessly rounding a whole number floating-point literal"),
+    entry("clippy::unused_self", Category::Pedantic, "methods that contain a `self` argument but don't use it"),
+    entry("clippy::unused_trait_names", Category::Restriction, "use items that import a trait but only use it anonymously"),
+    entry("clippy::unused_unit", Category::Style, "needless unit expression"),
+    entry("clippy::unusual_byte_groupings", Category::Style, "binary or hex literals that aren't grouped by four"),
+    entry("clippy::unwrap_in_result", Category::Restriction, "functions of type `Result<..>` or `Option`<...> that contain `expect()` or `unwrap()`"),
+    entry("clippy::unwrap_or_default", Category::Style, "using `.unwrap_or`, etc. with an argument that constructs a default value"),
+    entry("clippy::unwrap_used", Category::Restriction, "using `.unwrap()` on `Result` or `Option`, which should at least get a better message using `expect()`"),
+    entry("clippy::upper_case_acronyms", Category::Style, "capitalized acronyms are against the naming convention"),
+    entry("clippy::use_debug", Category::Restriction, "use of `Debug`-based formatting"),
+    entry("clippy::use_self", Category::Nursery, "unnecessary structure name repetition whereas `Self` is applicable"),
+    entry("clippy::used_underscore_binding", Category::Pedantic, "using a binding which is prefixed with an underscore"),
+    entry("clippy::used_underscore_items", Category::Pedantic, "using a item which is prefixed with an underscore"),
+    entry("clippy::useless_asref", Category::Complexity, "using `as_ref` where the types before and after the call are the same"),
+    entry("clippy::useless_attribute", Category::Correctness, "use of lint attributes on `extern crate` items"),
+    entry("clippy::useless_borrows_in_formatting", Category::Perf, "redundant reference in format args causes double reference"),
+    entry("clippy::useless_concat", Category::Complexity, "checks that the `concat` macro has at least two arguments"),
+    entry("clippy::useless_conversion", Category::Complexity, "calls to `Into`, `TryInto`, `From`, `TryFrom`, or `IntoIterator` which perform useless conversions to the same type"),
+    entry("clippy::useless_format", Category::Complexity, "useless use of `format!`"),
+    entry("clippy::useless_let_if_seq", Category::Nursery, "unidiomatic `let mut` declaration followed by initialization in `if`"),
+    entry("clippy::useless_nonzero_new_unchecked", Category::Complexity, "using `NonZero::new_unchecked()` in a `const` context"),
+    entry("clippy::useless_transmute", Category::Complexity, "transmutes that have the same to and from types or could be a cast/coercion"),
+    entry("clippy::useless_vec", Category::Perf, "useless `vec!`"),
+    entry("clippy::vec_box", Category::Complexity, "usage of `Vec<Box<T>>` where T: Sized, vector elements are already on the heap"),
+    entry("clippy::vec_init_then_push", Category::Perf, "`push` immediately after `Vec` creation"),
+    entry("clippy::vec_resize_to_zero", Category::Correctness, "emptying a vector with `resize(0, an_int)` instead of `clear()` is probably an argument inversion mistake"),
+    entry("clippy::verbose_bit_mask", Category::Pedantic, "expressions where a bit mask is less readable than the corresponding method call"),
+    entry("clippy::verbose_file_reads", Category::Restriction, "use of `File::read_to_end` or `File::read_to_string`"),
+    entry("clippy::volatile_composites", Category::Nursery, "warn about volatile read/write applied to composite types"),
+    entry("clippy::waker_clone_wake", Category::Perf, "cloning a `Waker` only to wake it"),
+    entry("clippy::while_float", Category::Nursery, "while loops comparing floating point values"),
+    entry("clippy::while_immutable_condition", Category::Correctness, "variables used within while expression are not mutated in the body"),
+    entry("clippy::while_let_loop", Category::Complexity, "`loop { if let { ... } else break }`, which can be written as a `while let` loop"),
+    entry("clippy::while_let_on_iterator", Category::Style, "using a `while let` loop instead of a for loop on an iterator"),
+    entry("clippy::wildcard_dependencies", Category::Cargo, "wildcard dependencies being used"),
+    entry("clippy::wildcard_enum_match_arm", Category::Restriction, "a wildcard enum match arm using `_`"),
+    entry("clippy::wildcard_imports", Category::Pedantic, "lint `use _::*` statements"),
+    entry("clippy::wildcard_in_or_patterns", Category::Complexity, "a wildcard pattern used with others patterns in same match arm"),
+    entry("clippy::with_capacity_zero", Category::Pedantic, "calling `with_capacity(0)` which is equivalent to `new()`"),
+    entry("clippy::write_literal", Category::Style, "writing a literal with a format string"),
+    entry("clippy::write_with_newline", Category::Style, "using `write!()` with a format string that ends in a single newline"),
+    entry("clippy::writeln_empty_string", Category::Style, "using `writeln!(buf, \"\")` with an empty string"),
+    entry("clippy::wrong_self_convention", Category::Style, "defining a method named with an established prefix (like \"into_\") that takes `self` with the wrong convention"),
+    entry("clippy::wrong_transmute", Category::Correctness, "transmutes that are confusing at best, undefined behavior at worst and always useless"),
+    entry("clippy::zero_divided_by_zero", Category::Complexity, "usage of `0.0 / 0.0` to obtain NaN instead of `f32::NAN` or `f64::NAN`"),
+    entry("clippy::zero_prefixed_literal", Category::Complexity, "integer literals starting with `0`"),
+    entry("clippy::zero_ptr", Category::Style, "using `0 as *{const, mut} T`"),
+    entry("clippy::zero_repeat_side_effects", Category::Suspicious, "usage of zero-sized initializations of arrays or vecs causing side effects"),
+    entry("clippy::zero_sized_map_values", Category::Pedantic, "usage of map with zero-sized value type"),
+    entry("clippy::zombie_processes", Category::Suspicious, "not waiting on a spawned child process"),
+    entry("clippy::zst_offset", Category::Correctness, "Check for offset calculations on raw pointers to zero-sized types"),
+];
+
+const CLIPPY_STORAGE: [Lint; ENTRIES.len()] = {
+    let mut lints = [ENTRIES[0].0; ENTRIES.len()];
+    let mut at = 0;
+    while at < ENTRIES.len() {
+        lints[at] = ENTRIES[at].0;
+        at += 1;
+    }
+    lints
+};
+
+const CATEGORIES_STORAGE: [Category; ENTRIES.len()] = {
+    let mut categories = [ENTRIES[0].1; ENTRIES.len()];
+    let mut at = 0;
+    while at < ENTRIES.len() {
+        categories[at] = ENTRIES[at].1;
+        at += 1;
+    }
+    categories
+};
+
+pub(super) const CLIPPY: &[Lint] = &CLIPPY_STORAGE;
+const CATEGORIES: &[Category] = &CATEGORIES_STORAGE;

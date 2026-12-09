@@ -1,3 +1,12 @@
+use alloc::{
+    borrow::ToOwned,
+    collections::BTreeSet,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+
 use edition::Edition;
 
 use super::*;
@@ -16,8 +25,8 @@ fn lint_ids_are_dense_and_round_trip() {
         assert_eq!(usize::from(id.0), at, "{}", lint.name);
         assert_eq!(id.index(), at, "{}", lint.name);
         assert_eq!(lint.id(), id, "{}", lint.name);
-        assert!(std::ptr::eq(id.lint(), lint), "{}", lint.name);
-        assert!(std::ptr::eq(id.alone()[0], lint), "{}", lint.name);
+        assert!(core::ptr::eq(id.lint(), lint), "{}", lint.name);
+        assert!(core::ptr::eq(id.alone()[0], lint), "{}", lint.name);
         assert_eq!(id.alone().len(), 1);
         // A copy of a lint keeps its id.
         let copy = *lint;
@@ -48,7 +57,7 @@ fn named_ids_are_the_lints_of_their_names() {
     ];
     for (id, name) in named {
         let found = lints().iter().find(|it| it.name == name).expect("a builtin lint");
-        assert!(std::ptr::eq(id.lint(), found), "{name}");
+        assert!(core::ptr::eq(id.lint(), found), "{name}");
         assert_eq!(id.lint().name, name);
     }
 }
@@ -242,7 +251,7 @@ fn the_proc_macro_lints_are_a_group_of_the_edition_lints() {
         ["blaze::proc_macro_derive", "blaze::proc_macro_attribute", "blaze::proc_macro_fn_like"]
     );
     for it in macros.lints.iter() {
-        assert!(edition.lints.iter().any(|m| std::ptr::eq(*m, *it)), "{}", it.name);
+        assert!(edition.lints.iter().any(|m| core::ptr::eq(*m, *it)), "{}", it.name);
         assert!(it.is_externally_loaded, "{}: blaze-lints gives it", it.name);
     }
     assert_eq!(store.check("proc_macro", Some(BLAZE_TOOL)), Checked::Tool(macros.lints, None));
@@ -343,7 +352,7 @@ fn counts_are_rustcs() {
 
 #[test]
 fn names_are_unique_and_lowercase() {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = BTreeSet::new();
     for lint in all() {
         assert!(seen.insert(lint.name), "`{}` twice", lint.name);
         assert_eq!(lint.name, lint.name.to_lowercase());
@@ -818,7 +827,7 @@ fn every_name_is_found_as_by_a_scan() {
         let name = name.as_str();
         assert_eq!(lint(name).map(|it| it.name), by_scan::lint(name).map(|it| it.name), "{name:?}");
         assert!(
-            lint(name).zip(by_scan::lint(name)).is_none_or(|(a, b)| std::ptr::eq(a, b)),
+            lint(name).zip(by_scan::lint(name)).is_none_or(|(a, b)| core::ptr::eq(a, b)),
             "{name:?}"
         );
         assert_eq!(
@@ -827,13 +836,13 @@ fn every_name_is_found_as_by_a_scan() {
             "{name:?}"
         );
         assert!(
-            declared(name).zip(by_scan::declared(name)).is_none_or(|(a, b)| std::ptr::eq(a, b)),
+            declared(name).zip(by_scan::declared(name)).is_none_or(|(a, b)| core::ptr::eq(a, b)),
             "{name:?}"
         );
         let group = group(name);
         assert_eq!(group.map(|it| it.name), by_scan::group(name).map(|it| it.name), "{name:?}");
         assert!(
-            group.zip(by_scan::group(name)).is_none_or(|(a, b)| std::ptr::eq(a, b)),
+            group.zip(by_scan::group(name)).is_none_or(|(a, b)| core::ptr::eq(a, b)),
             "{name:?}"
         );
         assert_eq!(named(name), by_scan::named(name), "{name:?}");
@@ -934,12 +943,12 @@ fn groups_are_as_built_by_name() {
         assert_eq!(group.alias_of, *alias_of);
         assert_eq!(group.lints.len(), lints.len(), "{name}");
         for (a, b) in group.lints.iter().zip(lints) {
-            assert!(std::ptr::eq(*a, *b), "{name}: {} and {}", a.name, b.name);
+            assert!(core::ptr::eq(*a, *b), "{name}: {} and {}", a.name, b.name);
         }
     }
     for group in groups().iter().chain([internal_group()]) {
         for lint in all() {
-            let listed = group.lints.iter().any(|it| std::ptr::eq(*it, lint));
+            let listed = group.lints.iter().any(|it| core::ptr::eq(*it, lint));
             assert_eq!(group.has(lint.id()), listed, "{} of {}", lint.name, group.name);
         }
         assert_eq!(group.members().iter().count(), group.lints.len(), "{}", group.name);
@@ -953,7 +962,7 @@ fn group_of_an_internal_lint() {
         let first = internal_group()
             .lints
             .iter()
-            .any(|it| std::ptr::eq(*it, lint))
+            .any(|it| core::ptr::eq(*it, lint))
             .then_some("rustc::internal");
         assert_eq!(store.group_of(lint), first, "{}", lint.name);
         assert_eq!(Store::default().group_of(lint), None, "{}", lint.name);
@@ -1031,7 +1040,7 @@ fn level_attrs_are_as_matched() {
 fn lint_sets_are_as_sets() {
     let mut rng = blaze_ids::rng::SplitMix64::new(0x6c69_6e74_7365_74);
     let mut set = LintSet::EMPTY;
-    let mut reference = std::collections::BTreeSet::new();
+    let mut reference = BTreeSet::new();
     for _ in 0..10_000 {
         let id = LintId(rng.index(index::LINT_COUNT) as u16);
         match rng.below(3) {

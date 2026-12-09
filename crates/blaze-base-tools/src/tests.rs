@@ -1,6 +1,6 @@
 //! The reader, the set and the sandbox's text, against the checked-in file and fake sets.
 
-use std::{
+use alloc::{
     borrow::ToOwned,
     string::{String as StdString, ToString},
     vec::Vec as StdVec,
@@ -102,7 +102,7 @@ fn the_checked_in_file_is_the_spec_table_and_pending() {
         answers.as_str(),
         "hostname=localhost\nuname.m=arm64\nuname.n=localhost\nuname.o=Darwin\nuname.p=arm\nuname.r=20.0.0\nuname.s=Darwin\nuname.v=Darwin Kernel Version 20.0.0\n"
     );
-    std::println!("{}: 3 platforms PENDING; aarch64-apple-darwin {} programs", crate::pins::PATH, mac.programs(alloc).len());
+    assert_eq!(mac.programs(alloc).len(), 62);
 }
 
 /// A PENDING digest is the named refusal, for the checked-in file and a fake one; a digest
@@ -131,7 +131,6 @@ fn a_pending_set_is_the_named_refusal() {
         let text = fake(&half);
         assert_eq!(PinsFile::parse(&text, alloc).map(|_| ()).map_err(|e| e.why), Err(PinsWhy::HalfPinned));
     }
-    std::println!("{error}");
 }
 
 /// The schema round trip: read, written, read again gives the same file, and writing that gives

@@ -833,56 +833,61 @@ fn build_online_attention<'id, A: Allocator>(
     const WRITE: EffectMask = EffectMask::WRITE_MEM;
     const READ_WRITE: EffectMask = READ.union(WRITE);
 
-    macro_rules! scalar {
-        ($module:expr, $nodes:expr, $kind:expr, $ty:expr) => {
-            append_node($module, $nodes, alloc, $kind, policy, EffectMask::PURE, [$ty])[0]
-        };
-    }
-    macro_rules! binary {
-        ($module:expr, $nodes:expr, $op:ident, $lhs:expr, $rhs:expr, $ty:expr) => {
-            scalar!(
-                $module,
-                $nodes,
-                NodeKind::Binary { op: BinaryOp::$op, lhs: $lhs, rhs: $rhs },
-                $ty
-            )
-        };
-    }
-    macro_rules! load {
-        ($module:expr, $nodes:expr, $buf:expr, $idx:expr, $state:expr) => {
-            append_node(
-                $module,
-                $nodes,
-                alloc,
-                NodeKind::Load { buf: $buf, idx: $idx, state: $state },
-                policy,
-                READ,
-                [AirGpuTy::F32, AirGpuTy::State],
-            )
-        };
-    }
-    macro_rules! store {
-        ($module:expr, $nodes:expr, $idx:expr, $val:expr, $state:expr) => {
-            append_node(
-                $module,
-                $nodes,
-                alloc,
-                NodeKind::Store { buf: out_buf, idx: $idx, val: $val, state: $state },
-                policy,
-                WRITE,
-                [AirGpuTy::State],
-            )
-        };
-    }
+    let scalar = |module: &mut AirGpuModule<'id>,
+                  nodes: &mut UnmanagedVec<'id, NodeId>,
+                  kind: NodeKind,
+                  ty: AirGpuTy|
+     -> ValId {
+        append_node(module, nodes, alloc, kind, policy, EffectMask::PURE, [ty])[0]
+    };
+    let binary = |module: &mut AirGpuModule<'id>,
+                  nodes: &mut UnmanagedVec<'id, NodeId>,
+                  op: BinaryOp,
+                  lhs: ValId,
+                  rhs: ValId,
+                  ty: AirGpuTy|
+     -> ValId { scalar(module, nodes, NodeKind::Binary { op, lhs, rhs }, ty) };
+    let load = |module: &mut AirGpuModule<'id>,
+                nodes: &mut UnmanagedVec<'id, NodeId>,
+                buf: ValId,
+                idx: ValId,
+                state: ValId|
+     -> [ValId; 2] {
+        append_node(
+            module,
+            nodes,
+            alloc,
+            NodeKind::Load { buf, idx, state },
+            policy,
+            READ,
+            [AirGpuTy::F32, AirGpuTy::State],
+        )
+    };
+    let store = |module: &mut AirGpuModule<'id>,
+                 nodes: &mut UnmanagedVec<'id, NodeId>,
+                 idx: ValId,
+                 val: ValId,
+                 state: ValId|
+     -> [ValId; 1] {
+        append_node(
+            module,
+            nodes,
+            alloc,
+            NodeKind::Store { buf: out_buf, idx, val, state },
+            policy,
+            WRITE,
+            [AirGpuTy::State],
+        )
+    };
 
-    let zero = scalar!(module, root_nodes, NodeKind::ConstU32(0), AirGpuTy::U32);
-    let one = scalar!(module, root_nodes, NodeKind::ConstU32(1), AirGpuTy::U32);
-    let rows = scalar!(module, root_nodes, NodeKind::ConstU32(seq_len), AirGpuTy::U32);
-    let width = scalar!(module, root_nodes, NodeKind::ConstU32(head_dim), AirGpuTy::U32);
-    let zero_f = scalar!(module, root_nodes, NodeKind::ConstF32(0.0_f32.to_bits()), AirGpuTy::F32);
+    let zero = scalar(module, root_nodes, NodeKind::ConstU32(0), AirGpuTy::U32);
+    let one = scalar(module, root_nodes, NodeKind::ConstU32(1), AirGpuTy::U32);
+    let rows = scalar(module, root_nodes, NodeKind::ConstU32(seq_len), AirGpuTy::U32);
+    let width = scalar(module, root_nodes, NodeKind::ConstU32(head_dim), AirGpuTy::U32);
+    let zero_f = scalar(module, root_nodes, NodeKind::ConstF32(0.0_f32.to_bits()), AirGpuTy::F32);
     let neg_inf =
-        scalar!(module, root_nodes, NodeKind::ConstF32(f32::NEG_INFINITY.to_bits()), AirGpuTy::F32);
-    let scale = scalar!(module, root_nodes, NodeKind::ConstF32(scale_bits), AirGpuTy::F32);
+        scalar(module, root_nodes, NodeKind::ConstF32(f32::NEG_INFINITY.to_bits()), AirGpuTy::F32);
+    let scale = scalar(module, root_nodes, NodeKind::ConstF32(scale_bits), AirGpuTy::F32);
     let cols = [zero, width, one];
 
     append_for(
@@ -895,7 +900,7 @@ fn build_online_attention<'id, A: Allocator>(
         [AirGpuTy::State],
         READ_WRITE,
         |module, row_nodes, row, [state]| {
-            let query = binary!(module, row_nodes, Mul, row, width, AirGpuTy::U32);
+            let query = binary(module, row_nodes, BinaryOp::Mul, row, width, AirGpuTy::U32);
             let [state] = append_for(
                 module,
                 row_nodes,
@@ -906,12 +911,12 @@ fn build_online_attention<'id, A: Allocator>(
                 [AirGpuTy::State],
                 WRITE,
                 |module, nodes, col, [state]| {
-                    let idx = binary!(module, nodes, Add, query, col, AirGpuTy::U32);
-                    store!(module, nodes, idx, zero_f, state)
+                    let idx = binary(module, nodes, BinaryOp::Add, query, col, AirGpuTy::U32);
+                    store(module, nodes, idx, zero_f, state)
                 },
             );
             let key_end = if causal {
-                binary!(module, row_nodes, Add, row, one, AirGpuTy::U32)
+                binary(module, row_nodes, BinaryOp::Add, row, one, AirGpuTy::U32)
             } else {
                 rows
             };
@@ -925,7 +930,8 @@ fn build_online_attention<'id, A: Allocator>(
                 [AirGpuTy::F32, AirGpuTy::F32, AirGpuTy::State],
                 READ_WRITE,
                 |module, key_nodes, key, [max, sum, state]| {
-                    let key_row = binary!(module, key_nodes, Mul, key, width, AirGpuTy::U32);
+                    let key_row =
+                        binary(module, key_nodes, BinaryOp::Mul, key, width, AirGpuTy::U32);
                     let [dot, state] = append_for(
                         module,
                         key_nodes,
@@ -936,33 +942,46 @@ fn build_online_attention<'id, A: Allocator>(
                         [AirGpuTy::F32, AirGpuTy::State],
                         READ,
                         |module, nodes, col, [dot, state]| {
-                            let qi = binary!(module, nodes, Add, query, col, AirGpuTy::U32);
-                            let ki = binary!(module, nodes, Add, key_row, col, AirGpuTy::U32);
-                            let [q, state] = load!(module, nodes, q_buf, qi, state);
-                            let [k, state] = load!(module, nodes, k_buf, ki, state);
-                            let prod = binary!(module, nodes, Mul, q, k, AirGpuTy::F32);
-                            [binary!(module, nodes, Add, dot, prod, AirGpuTy::F32), state]
+                            let qi =
+                                binary(module, nodes, BinaryOp::Add, query, col, AirGpuTy::U32);
+                            let ki =
+                                binary(module, nodes, BinaryOp::Add, key_row, col, AirGpuTy::U32);
+                            let [q, state] = load(module, nodes, q_buf, qi, state);
+                            let [k, state] = load(module, nodes, k_buf, ki, state);
+                            let prod = binary(module, nodes, BinaryOp::Mul, q, k, AirGpuTy::F32);
+                            [binary(module, nodes, BinaryOp::Add, dot, prod, AirGpuTy::F32), state]
                         },
                     );
-                    let logit = binary!(module, key_nodes, Mul, dot, scale, AirGpuTy::F32);
-                    let next_max = binary!(module, key_nodes, Max, max, logit, AirGpuTy::F32);
-                    let delta = binary!(module, key_nodes, Sub, max, next_max, AirGpuTy::F32);
-                    let alpha = scalar!(
+                    let logit =
+                        binary(module, key_nodes, BinaryOp::Mul, dot, scale, AirGpuTy::F32);
+                    let next_max =
+                        binary(module, key_nodes, BinaryOp::Max, max, logit, AirGpuTy::F32);
+                    let delta =
+                        binary(module, key_nodes, BinaryOp::Sub, max, next_max, AirGpuTy::F32);
+                    let alpha = scalar(
                         module,
                         key_nodes,
                         NodeKind::Unary { op: UnaryOp::Exp, arg: delta },
-                        AirGpuTy::F32
+                        AirGpuTy::F32,
                     );
-                    let delta = binary!(module, key_nodes, Sub, logit, next_max, AirGpuTy::F32);
-                    let beta = scalar!(
+                    let delta =
+                        binary(module, key_nodes, BinaryOp::Sub, logit, next_max, AirGpuTy::F32);
+                    let beta = scalar(
                         module,
                         key_nodes,
                         NodeKind::Unary { op: UnaryOp::Exp, arg: delta },
-                        AirGpuTy::F32
+                        AirGpuTy::F32,
                     );
-                    let rescaled_sum = binary!(module, key_nodes, Mul, sum, alpha, AirGpuTy::F32);
-                    let next_sum =
-                        binary!(module, key_nodes, Add, rescaled_sum, beta, AirGpuTy::F32);
+                    let rescaled_sum =
+                        binary(module, key_nodes, BinaryOp::Mul, sum, alpha, AirGpuTy::F32);
+                    let next_sum = binary(
+                        module,
+                        key_nodes,
+                        BinaryOp::Add,
+                        rescaled_sum,
+                        beta,
+                        AirGpuTy::F32,
+                    );
                     let [state] = append_for(
                         module,
                         key_nodes,
@@ -973,14 +992,18 @@ fn build_online_attention<'id, A: Allocator>(
                         [AirGpuTy::State],
                         READ_WRITE,
                         |module, nodes, col, [state]| {
-                            let oi = binary!(module, nodes, Add, query, col, AirGpuTy::U32);
-                            let vi = binary!(module, nodes, Add, key_row, col, AirGpuTy::U32);
-                            let [prev, state] = load!(module, nodes, out_buf, oi, state);
-                            let [v, state] = load!(module, nodes, v_buf, vi, state);
-                            let old = binary!(module, nodes, Mul, prev, alpha, AirGpuTy::F32);
-                            let new = binary!(module, nodes, Mul, v, beta, AirGpuTy::F32);
-                            let next = binary!(module, nodes, Add, old, new, AirGpuTy::F32);
-                            store!(module, nodes, oi, next, state)
+                            let oi =
+                                binary(module, nodes, BinaryOp::Add, query, col, AirGpuTy::U32);
+                            let vi =
+                                binary(module, nodes, BinaryOp::Add, key_row, col, AirGpuTy::U32);
+                            let [prev, state] = load(module, nodes, out_buf, oi, state);
+                            let [v, state] = load(module, nodes, v_buf, vi, state);
+                            let old =
+                                binary(module, nodes, BinaryOp::Mul, prev, alpha, AirGpuTy::F32);
+                            let new = binary(module, nodes, BinaryOp::Mul, v, beta, AirGpuTy::F32);
+                            let next =
+                                binary(module, nodes, BinaryOp::Add, old, new, AirGpuTy::F32);
+                            store(module, nodes, oi, next, state)
                         },
                     );
                     [next_max, next_sum, state]
@@ -996,10 +1019,11 @@ fn build_online_attention<'id, A: Allocator>(
                 [AirGpuTy::State],
                 READ_WRITE,
                 |module, nodes, col, [state]| {
-                    let idx = binary!(module, nodes, Add, query, col, AirGpuTy::U32);
-                    let [numerator, state] = load!(module, nodes, out_buf, idx, state);
-                    let result = binary!(module, nodes, Div, numerator, sum, AirGpuTy::F32);
-                    store!(module, nodes, idx, result, state)
+                    let idx = binary(module, nodes, BinaryOp::Add, query, col, AirGpuTy::U32);
+                    let [numerator, state] = load(module, nodes, out_buf, idx, state);
+                    let result =
+                        binary(module, nodes, BinaryOp::Div, numerator, sum, AirGpuTy::F32);
+                    store(module, nodes, idx, result, state)
                 },
             )
         },

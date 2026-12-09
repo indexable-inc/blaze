@@ -65,7 +65,6 @@ fn rows_round_trip_and_every_break_is_refused() {
         let got = unwind::from_raw_rows(*frame, &bytes, 8 * 4, false).err();
         assert_eq!(got, Some(*want), "rows {pads:?}");
     }
-    println!("unwind rows: frame and 3 rows back as written; 3 broken words and {} broken rows refused", cases.len());
 }
 
 // The reader: DWARF 5 section 6.4 and the LSB's `.eh_frame`, then `find_eh_action`'s steps.
@@ -343,7 +342,6 @@ fn three_functions_read_back() {
     let one_row = [row(20, 40, Action::Cleanup)];
     let read = unwind::of_rows(Some(Frame::PLAIN), &one_row, 16 * 4).unwrap();
     assert_eq!(eh::entry(&read, placed, &mut out), Err(EhError::NoPersonality));
-    println!("eh: 3 functions' CIE, FDE and LSDA read back as the personality reads them");
 }
 
 #[test]
@@ -375,5 +373,4 @@ fn a_pad_one_instruction_late_is_caught() {
     check(16, Frame::PLAIN, &rows, &rows, &[]).unwrap();
     let caught = check(16, Frame::PLAIN, &rows, &late, &[]).unwrap_err();
     assert!(caught.contains("the call at 20 finds Terminate, not Cleanup("), "{caught}");
-    println!("eh: a pad one instruction late is caught: {caught}");
 }

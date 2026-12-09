@@ -9,7 +9,7 @@
 //! memory.
 
 use core::cell::{Cell, RefCell};
-use std::{collections::BTreeMap, format, string::String, vec, vec::Vec};
+use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 
 use blaze_ids::ContentId;
 use blaze_own::{Alloc, Vec as OwnVec};

@@ -90,37 +90,59 @@ impl From<TextSize> for usize {
     }
 }
 
-macro_rules! size_ops {
-    ($Op:ident, $f:ident, $op:tt) => {
-        impl $Op<TextSize> for TextSize {
-            type Output = TextSize;
-            #[inline]
-            fn $f(self, other: TextSize) -> TextSize {
-                TextSize { raw: self.raw $op other.raw }
-            }
-        }
-        impl $Op<&TextSize> for TextSize {
-            type Output = TextSize;
-            #[inline]
-            fn $f(self, other: &TextSize) -> TextSize {
-                self $op *other
-            }
-        }
-        impl<T> $Op<T> for &TextSize
-        where
-            TextSize: $Op<T, Output = TextSize>,
-        {
-            type Output = TextSize;
-            #[inline]
-            fn $f(self, other: T) -> TextSize {
-                *self $op other
-            }
-        }
-    };
+impl Add<TextSize> for TextSize {
+    type Output = TextSize;
+    #[inline]
+    fn add(self, other: TextSize) -> TextSize {
+        TextSize { raw: self.raw + other.raw }
+    }
 }
 
-size_ops!(Add, add, +);
-size_ops!(Sub, sub, -);
+impl Add<&TextSize> for TextSize {
+    type Output = TextSize;
+    #[inline]
+    fn add(self, other: &TextSize) -> TextSize {
+        self + *other
+    }
+}
+
+impl<T> Add<T> for &TextSize
+where
+    TextSize: Add<T, Output = TextSize>,
+{
+    type Output = TextSize;
+    #[inline]
+    fn add(self, other: T) -> TextSize {
+        *self + other
+    }
+}
+
+impl Sub<TextSize> for TextSize {
+    type Output = TextSize;
+    #[inline]
+    fn sub(self, other: TextSize) -> TextSize {
+        TextSize { raw: self.raw - other.raw }
+    }
+}
+
+impl Sub<&TextSize> for TextSize {
+    type Output = TextSize;
+    #[inline]
+    fn sub(self, other: &TextSize) -> TextSize {
+        self - *other
+    }
+}
+
+impl<T> Sub<T> for &TextSize
+where
+    TextSize: Sub<T, Output = TextSize>,
+{
+    type Output = TextSize;
+    #[inline]
+    fn sub(self, other: T) -> TextSize {
+        *self - other
+    }
+}
 
 impl<A> AddAssign<A> for TextSize
 where
@@ -383,30 +405,43 @@ impl Sub<TextSize> for TextRange {
     }
 }
 
-macro_rules! range_ops {
-    ($Op:ident, $f:ident, $op:tt) => {
-        impl $Op<&TextSize> for TextRange {
-            type Output = TextRange;
-            #[inline]
-            fn $f(self, other: &TextSize) -> TextRange {
-                self $op *other
-            }
-        }
-        impl<T> $Op<T> for &TextRange
-        where
-            TextRange: $Op<T, Output = TextRange>,
-        {
-            type Output = TextRange;
-            #[inline]
-            fn $f(self, other: T) -> TextRange {
-                *self $op other
-            }
-        }
-    };
+impl Add<&TextSize> for TextRange {
+    type Output = TextRange;
+    #[inline]
+    fn add(self, other: &TextSize) -> TextRange {
+        self + *other
+    }
 }
 
-range_ops!(Add, add, +);
-range_ops!(Sub, sub, -);
+impl<T> Add<T> for &TextRange
+where
+    TextRange: Add<T, Output = TextRange>,
+{
+    type Output = TextRange;
+    #[inline]
+    fn add(self, other: T) -> TextRange {
+        *self + other
+    }
+}
+
+impl Sub<&TextSize> for TextRange {
+    type Output = TextRange;
+    #[inline]
+    fn sub(self, other: &TextSize) -> TextRange {
+        self - *other
+    }
+}
+
+impl<T> Sub<T> for &TextRange
+where
+    TextRange: Sub<T, Output = TextRange>,
+{
+    type Output = TextRange;
+    #[inline]
+    fn sub(self, other: T) -> TextRange {
+        *self - other
+    }
+}
 
 impl<A> AddAssign<A> for TextRange
 where
