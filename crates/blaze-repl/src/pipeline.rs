@@ -108,8 +108,64 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ActionExecuti
     }
 }
 
+/// Grouping mode for `store.usage(.{ by: ... })` and `blaze store --by ...`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StoreUsageBy {
+    /// Top-level `$BLAZE_HOME` buckets (`store`, `bin`, `cache`, `repl`, ...) with `store/`
+    /// expanded internally by semantic record kind (`CodeRecord`, `AIR`, `ZIR`, `Checked`, ...)
+    /// and reclaimable bytes.
+    #[default]
+    Hybrid,
+    /// Aggregate storage usage by semantic record kind across store segments and home buckets.
+    Kind,
+    /// Raw filesystem directory/file hierarchy under `$BLAZE_HOME`.
+    Path,
+    /// Group store, source, and PGO usage by crate or shelf bucket.
+    Crate,
+}
+
+impl StoreUsageBy {
+    /// Canonical lowercase CLI/wire spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hybrid => "hybrid",
+            Self::Kind => "kind",
+            Self::Path => "path",
+            Self::Crate => "crate",
+        }
+    }
+
+    /// Strict parser accepting canonical lowercase or PascalCase variant names.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "hybrid" | "Hybrid" => Some(Self::Hybrid),
+            "kind" | "Kind" => Some(Self::Kind),
+            "path" | "Path" => Some(Self::Path),
+            "crate" | "Crate" => Some(Self::Crate),
+            _ => None,
+        }
+    }
+}
+
+/// Typed options for `store.usage(...)` in `blaze repl` / `blaze eval` / `blaze mcp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StoreUsageQuery {
+    /// Maximum tree expansion depth (default: 2).
+    pub depth: usize,
+    /// Maximum visible rows before folding small entries into `(other)` (default: 24).
+    pub top: usize,
+    /// Grouping mode (default: [`StoreUsageBy::Hybrid`]).
+    pub by: StoreUsageBy,
+}
+
+impl Default for StoreUsageQuery {
+    fn default() -> Self {
+        Self { depth: 2, top: 24, by: StoreUsageBy::Hybrid }
+    }
+}
+
 /// Sans-IO execution host invoked by pipeline `.changed(...)`, `.check(...)`, `.build(...)`,
-/// and `.test(...)`.
+/// `.test(...)`, and `store.usage(...)`.
 pub trait PipelineHost<'id, A: Allocator> {
     /// Resolve changed workspace-relative file paths (or crate names) since `git_ref` (`None` =
     /// dirty working tree).
@@ -139,6 +195,16 @@ pub trait PipelineHost<'id, A: Allocator> {
         spec: &TestSpec<Alloc<'_>>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> ActionExecution<'id>;
+
+    /// Inspect `$BLAZE_HOME` and store disk usage read-only, returning a typed [`TableValue`]
+    /// (`path`, `kind`, `bytes`, `human`, `pct`, `records`, `reclaimable_bytes`), optionally
+    /// carrying a pre-rendered `dust`-style TTY view when `format == OutputFormat::Tty`.
+    fn store_usage(
+        &mut self,
+        query: &StoreUsageQuery,
+        format: OutputFormat,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<TableValue<'id>, UnmanagedString<'id>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -622,6 +688,9 @@ fn is_pipeline_tokens(toks: &[Tok<'_>], env: &PipelineEnv<'_>) -> bool {
         if matches!(first.text, "crates" | "edges" | "fixpoint" | "reachable_from") {
             return true;
         }
+        if first.text == "store" && toks.get(1).is_some_and(|t| t.kind == TokKind::Punct && t.text == ".") {
+            return true;
+        }
         if first.text == "let" {
             // `let <name> = <rhs>` where `<rhs>` starts with a pipeline root, `.{`, `|`, or
             // `BuildSpec`/`TestSpec`/`CheckSpec` or an existing pipeline variable.
@@ -762,6 +831,7 @@ pub fn eval_pipeline<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
         catalog,
         env,
         host,
+        format,
         locals: UnmanagedVec::new(),
         action_log: &mut action_log,
         all_actions_ok: &mut all_actions_ok,
@@ -869,7 +939,7 @@ fn build_action_report_table<'id, A: Allocator>(
         row.push(alloc, CellValue::Text(entry.summary.clone_in(alloc)));
         rows.push(alloc, row);
     }
-    TableValue { columns, rows }
+    TableValue::new(columns, rows)
 }
 
 /// Render any [`PipelineValue`] into compact `blaze-tab` (non-TTY/MCP) or aligned TTY table.
@@ -1010,6 +1080,7 @@ struct EvalCtx<'a, 'id, A: Allocator, H: PipelineHost<'id, A>> {
     catalog: &'a WorkspaceCatalog<'id>,
     env: &'a PipelineEnv<'id>,
     host: &'a mut H,
+    format: OutputFormat,
     locals: UnmanagedVec<'id, LocalBinding<'id>>,
     action_log: &'a mut UnmanagedVec<'id, ActionLogRow<'id>>,
     all_actions_ok: &'a mut bool,
@@ -1280,6 +1351,16 @@ fn eval_primary<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
         return parse_record_body(None, p, ctx, alloc);
     }
 
+    // Leading-dot enum variant shorthand (`.Kind`, `.Path`, `.Hybrid`, `.Crate`, `.Precompiled`, ...).
+    if tok.kind == TokKind::Punct
+        && tok.text == "."
+        && p.peek_at(1).is_some_and(|t| t.kind == TokKind::Ident)
+    {
+        let _ = p.bump();
+        let variant = p.bump().expect("peeked enum variant ident");
+        return Ok(PipelineValue::Text(UnmanagedString::from_str_in(alloc, variant.text)));
+    }
+
     // List literal `[a, b, ...]`.
     if tok.kind == TokKind::OpenDelim && tok.text == "[" {
         let _ = p.bump();
@@ -1359,6 +1440,25 @@ fn eval_primary<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
             "false" => return Ok(PipelineValue::Bool(false)),
             "null" | "None" => return Ok(PipelineValue::Null),
             "crates" => return Ok(PipelineValue::CrateSet(CrateSet::all(ctx.catalog, alloc))),
+            "store" if p.peek().is_some_and(|t| t.kind == TokKind::Punct && t.text == ".") => {
+                let _ = p.bump(); // '.'
+                let Some(method) = p.bump().filter(|t| t.kind == TokKind::Ident) else {
+                    return Err(PipelineError::new_in(
+                        "expected method name after `store.` (known: `store.usage(...)`)",
+                        alloc,
+                    ));
+                };
+                if method.text == "usage" {
+                    return eval_store_usage_call(p, ctx, alloc);
+                }
+                let mut msg = UnmanagedString::from_str_in(alloc, "unknown `store` method `.");
+                msg.push_str(alloc, method.text);
+                msg.push_str(
+                    alloc,
+                    "` (known: `store.usage()`, `store.usage(.{ depth: 2, by: .Kind, top: 24 })`)",
+                );
+                return Err(PipelineError { message: msg });
+            }
             "edges" => {
                 let all = CrateSet::all(ctx.catalog, alloc);
                 let tbl = edges_table(ctx.catalog, &all, alloc);
@@ -1375,17 +1475,32 @@ fn eval_primary<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
             "BuildSpec" | "TestSpec" | "CheckSpec" if p.peek().is_some_and(|t| t.text == "{") => {
                 return parse_record_body(Some(tok.text), p, ctx, alloc);
             }
-            // Enum path qualification (`EmitMode::Precompiled`, `Profile::Release`, `LinkMode::Full`).
-            "EmitMode" | "Profile" | "LinkMode" if p.eat_punct("::") => {
+            // Enum path qualification (`EmitMode::Precompiled`, `Profile::Release`, `LinkMode::Full`, `StoreUsageBy::Kind`).
+            "EmitMode" | "Profile" | "LinkMode" | "StoreUsageBy" if p.eat_punct("::") => {
                 let Some(variant) = p.bump().filter(|t| t.kind == TokKind::Ident) else {
                     return Err(PipelineError::new_in("expected enum variant after `::`", alloc));
                 };
+                if tok.text == "StoreUsageBy" {
+                    if let Some(by) = StoreUsageBy::parse(variant.text) {
+                        return Ok(PipelineValue::Text(UnmanagedString::from_str_in(
+                            alloc,
+                            by.as_str(),
+                        )));
+                    }
+                    return Err(PipelineError::new_in(
+                        "unknown `StoreUsageBy` variant (valid: `Hybrid`, `Kind`, `Path`, `Crate`)",
+                        alloc,
+                    ));
+                }
                 return eval_enum_variant(Some(tok.text), variant.text, p, ctx, alloc);
             }
             // Unqualified canonical enum variants.
             "Jit" | "Precompiled" | "Bundle" | "Standalone" | "Dev" | "Release" | "Full"
             | "Incremental" => {
                 return eval_enum_variant(None, tok.text, p, ctx, alloc);
+            }
+            "Hybrid" | "Kind" | "Path" | "Crate" => {
+                return Ok(PipelineValue::Text(UnmanagedString::from_str_in(alloc, tok.text)));
             }
             other => {
                 if let Some(local) = ctx.lookup_local(other) {
@@ -2104,7 +2219,104 @@ fn filter_cycle_rows<'id, A: Allocator>(
         }
     }
     table.free(alloc);
-    TableValue { columns, rows }
+    TableValue::new(columns, rows)
+}
+
+fn eval_store_usage_call<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
+    p: &mut Parser<'_, '_>,
+    ctx: &mut EvalCtx<'_, 'id, A, H>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<PipelineValue<'id>, PipelineError<'id>> {
+    if ctx.in_pure_callback {
+        return Err(PipelineError::new_in(
+            "`store.usage(...)` cannot be called inside a pure `.where(...)` / `.fixpoint(...)` callback",
+            alloc,
+        ));
+    }
+    let args = parse_call_args(p, ctx, alloc)?;
+    let query_res = if args.is_empty() {
+        Ok(StoreUsageQuery::default())
+    } else if args.len() == 1 {
+        decode_store_usage_query(&args[0], alloc)
+    } else {
+        Err(PipelineError::new_in(
+            "`store.usage(...)` expects 0 or 1 options record (e.g. `store.usage(.{ depth: 2, by: .Kind })`)",
+            alloc,
+        ))
+    };
+    args.free_elements_with(alloc);
+    let query = query_res?;
+    ctx.host
+        .store_usage(&query, ctx.format, alloc)
+        .map(PipelineValue::Table)
+        .map_err(|message| PipelineError { message })
+}
+
+fn decode_store_usage_query<'id, A: Allocator>(
+    val: &PipelineValue<'id>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<StoreUsageQuery, PipelineError<'id>> {
+    let PipelineValue::Record { type_tag, fields } = val else {
+        return Err(PipelineError::new_in(
+            "`store.usage(...)` expects an options record `.{ depth: 2, by: .Kind, top: 24 }`",
+            alloc,
+        ));
+    };
+    if let Some(tag) = type_tag
+        && tag.as_str() != "StoreUsageQuery"
+    {
+        return Err(PipelineError::new_in(
+            "`store.usage(...)` expects an untagged record `.{ ... }` or `StoreUsageQuery { ... }`",
+            alloc,
+        ));
+    }
+    let mut query = StoreUsageQuery::default();
+    for f in fields.iter() {
+        match f.key.as_str() {
+            "depth" => match f.value {
+                PipelineValue::Int(n) if (0..=16).contains(&n) => query.depth = n as usize,
+                _ => {
+                    return Err(PipelineError::new_in(
+                        "`store.usage` `depth` must be an integer in 0..=16",
+                        alloc,
+                    ));
+                }
+            },
+            "top" => match f.value {
+                PipelineValue::Int(n) if (1..=256).contains(&n) => query.top = n as usize,
+                _ => {
+                    return Err(PipelineError::new_in(
+                        "`store.usage` `top` must be an integer in 1..=256",
+                        alloc,
+                    ));
+                }
+            },
+            "by" => match &f.value {
+                PipelineValue::Text(s) => match StoreUsageBy::parse(s.as_str()) {
+                    Some(by) => query.by = by,
+                    None => {
+                        return Err(PipelineError::new_in(
+                            "invalid `store.usage` `by` mode (valid: `.Hybrid`, `.Kind`, `.Path`, `.Crate`)",
+                            alloc,
+                        ));
+                    }
+                },
+                _ => {
+                    return Err(PipelineError::new_in(
+                        "`store.usage` `by` must be `.Hybrid`, `.Kind`, `.Path`, or `.Crate`",
+                        alloc,
+                    ));
+                }
+            },
+            unknown => {
+                let mut msg = UnmanagedString::from_str_in(alloc, "unknown `store.usage` option `");
+                msg.push_str(alloc, unknown);
+                msg.push_str(alloc, "` (known: depth, top, by)");
+                return Err(PipelineError { message: msg });
+            }
+        }
+    }
+    Ok(query)
 }
 
 fn eval_fixpoint_call<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
@@ -2431,7 +2643,7 @@ fn eval_table_method<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
                     msg.push(alloc, '`');
                     Err(PipelineError { message: msg })
                 } else {
-                    Ok(PipelineValue::Table(tb.clone_in(alloc)))
+                    Ok(PipelineValue::Table(tb.clone_rows_in(alloc)))
                 }
             } else {
                 Err(PipelineError::new_in("`sort_by(col)` expects a column name string", alloc))
@@ -2444,7 +2656,7 @@ fn eval_table_method<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
                 match usize::try_from(n) {
                     Ok(count) => {
                         tb.take_rows(count, alloc);
-                        Ok(PipelineValue::Table(tb.clone_in(alloc)))
+                        Ok(PipelineValue::Table(tb.clone_rows_in(alloc)))
                     }
                     Err(_) => Err(PipelineError::new_in(
                         "`take(n)` expects a non-negative integer within usize range",
@@ -2621,7 +2833,7 @@ fn eval_table_where<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
         }
     }
 
-    Ok(TableValue { columns, rows })
+    Ok(TableValue::new(columns, rows))
 }
 
 fn eval_snippet_expr<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
@@ -3610,7 +3822,7 @@ fn decode_pipeline_value<'id, A: Allocator + Clone>(
                     }
                     rows.push(alloc, row);
                 }
-                PipelineValue::Table(TableValue { columns, rows })
+                PipelineValue::Table(TableValue::new(columns, rows))
             }
             8 => {
                 // Validate all field cursors BEFORE allocating unmanaged buffers (zero leak on `?`).

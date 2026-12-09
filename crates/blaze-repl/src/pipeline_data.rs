@@ -815,7 +815,7 @@ impl<'id> CrateSet<'id> {
                 rows.push(alloc, row);
             }
         }
-        TableValue { columns, rows }
+        TableValue::new(columns, rows)
     }
 
     #[blaze::consumes]
@@ -1069,7 +1069,7 @@ pub fn tarjan_sccs_table<'id, A: Allocator>(
     adj.free_elements_with(alloc);
     in_subset.free(alloc);
 
-    TableValue { columns, rows }
+    TableValue::new(columns, rows)
 }
 
 /// Binary dependency relation `(from, to)` over workspace edges incident on `subset`.
@@ -1094,7 +1094,7 @@ pub fn edges_table<'id, A: Allocator>(
             }
         }
     }
-    TableValue { columns, rows }
+    TableValue::new(columns, rows)
 }
 
 // ---------------------------------------------------------------------------
@@ -1238,14 +1238,35 @@ impl fmt::Debug for CellValue<'_> {
 }
 
 /// First-class typed columnar table returned by `.inspect()`, `.table()`, `.sccs()`, `.edges()`,
-/// and action batch reports.
+/// `store.usage(...)`, and action batch reports.
 #[blaze::linear]
 pub struct TableValue<'id> {
     pub columns: UnmanagedVec<'id, UnmanagedString<'id>>,
     pub rows: UnmanagedVec<'id, UnmanagedVec<'id, CellValue<'id>>>,
+    /// Optional pre-rendered rich TTY view (e.g. `dust`-style inverted shaded bar tree for
+    /// `store.usage(...)`). Used only in [`OutputFormat::Tty`] when the table is returned
+    /// untransformed; ignored in [`OutputFormat::Tab`] and cleared by row transformations.
+    pub tty_view: Option<UnmanagedString<'id>>,
 }
 
 impl<'id> TableValue<'id> {
+    /// Construct a plain typed table without a custom TTY view.
+    pub const fn new(
+        columns: UnmanagedVec<'id, UnmanagedString<'id>>,
+        rows: UnmanagedVec<'id, UnmanagedVec<'id, CellValue<'id>>>,
+    ) -> Self {
+        Self { columns, rows, tty_view: None }
+    }
+
+    /// Construct a typed table carrying a pre-rendered custom TTY visualization.
+    pub const fn with_tty_view(
+        columns: UnmanagedVec<'id, UnmanagedString<'id>>,
+        rows: UnmanagedVec<'id, UnmanagedVec<'id, CellValue<'id>>>,
+        tty_view: Option<UnmanagedString<'id>>,
+    ) -> Self {
+        Self { columns, rows, tty_view }
+    }
+
     pub fn col_index(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.as_str() == name)
     }
@@ -1255,6 +1276,14 @@ impl<'id> TableValue<'id> {
     }
 
     pub fn clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self {
+        let mut out = self.clone_rows_in(alloc);
+        out.tty_view = self.tty_view.as_ref().map(|v| v.clone_in(alloc));
+        out
+    }
+
+    /// Deep-clone columns and rows without carrying any pre-rendered custom TTY view
+    /// (used after `.sort_by`, `.sort_by_desc`, `.take`, etc. alter the rows).
+    pub fn clone_rows_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self {
         let mut columns = UnmanagedVec::with_capacity_in(alloc, self.columns.len());
         for c in self.columns.iter() {
             columns.push(alloc, c.clone_in(alloc));
@@ -1267,7 +1296,7 @@ impl<'id> TableValue<'id> {
             }
             rows.push(alloc, row);
         }
-        Self { columns, rows }
+        Self { columns, rows, tty_view: None }
     }
 
     /// Sort rows by column `col_name` (ascending or descending), returning `false` if column absent.
@@ -1315,7 +1344,7 @@ impl<'id> TableValue<'id> {
                 rows.push(alloc, row);
             }
         }
-        Self { columns, rows }
+        Self::new(columns, rows)
     }
 
     /// Project a subset of columns by name (rejecting unknown or duplicate column names).
@@ -1353,7 +1382,7 @@ impl<'id> TableValue<'id> {
             rows.push(alloc, row);
         }
         col_indices.free(alloc);
-        Some(Self { columns, rows })
+        Some(Self::new(columns, rows))
     }
 
     /// Equi-join `self` with `other` on `self[left_col] == other[right_col]` (full relational join!).
@@ -1414,7 +1443,7 @@ impl<'id> TableValue<'id> {
                 rows.push(alloc, joined);
             }
         }
-        Some(Self { columns, rows })
+        Some(Self::new(columns, rows))
     }
 
     /// Convert to `blaze_data::Value::List` of row maps (preserving column order via `blaze-tab`).
@@ -1577,7 +1606,10 @@ impl<'id> TableValue<'id> {
     ) -> UnmanagedString<'id> {
         match format {
             OutputFormat::Tab => self.render_tab_in(alloc),
-            OutputFormat::Tty => self.render_tty_table_in(alloc),
+            OutputFormat::Tty => match &self.tty_view {
+                Some(view) => view.clone_in(alloc),
+                None => self.render_tty_table_in(alloc),
+            },
         }
     }
 
@@ -1589,6 +1621,7 @@ impl<'id> TableValue<'id> {
             row.free_elements_with(alloc);
         }
         rows.free(alloc);
+        self.tty_view.drop_with(alloc);
     }
 }
 

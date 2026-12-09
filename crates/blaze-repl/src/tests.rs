@@ -699,6 +699,8 @@ struct RecordingHost<'id> {
     last_build_profile: Option<blaze_api::Profile>,
     last_test_packages: UnmanagedVec<'id, UnmanagedString<'id>>,
     last_test_filter: Option<UnmanagedString<'id>>,
+    store_usage_calls: usize,
+    last_store_query: Option<crate::StoreUsageQuery>,
     fail_build: bool,
 }
 
@@ -714,6 +716,8 @@ impl<'id> RecordingHost<'id> {
             last_build_profile: None,
             last_test_packages: UnmanagedVec::new(),
             last_test_filter: None,
+            store_usage_calls: 0,
+            last_store_query: None,
             fail_build: false,
         }
     }
@@ -790,6 +794,50 @@ impl<'id, A: core::alloc::Allocator> crate::PipelineHost<'id, A> for RecordingHo
             .as_ref()
             .map(|f| UnmanagedString::from_str_in(alloc, f.as_str()));
         crate::ActionExecution::ok_in("all dst tests passed", 9, alloc)
+    }
+
+    fn store_usage(
+        &mut self,
+        query: &crate::StoreUsageQuery,
+        format: crate::OutputFormat,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<crate::TableValue<'id>, UnmanagedString<'id>> {
+        self.store_usage_calls += 1;
+        self.last_store_query = Some(*query);
+
+        let cols = ["path", "kind", "bytes", "human", "pct", "records", "reclaimable_bytes"];
+        let mut columns = UnmanagedVec::with_capacity_in(alloc, cols.len());
+        for c in cols {
+            columns.push(alloc, UnmanagedString::from_str_in(alloc, c));
+        }
+
+        let seed_rows: &[(&str, &str, i64, &str, i64, i64, i64)] = &[
+            ("store/CodeRecord", "CodeRecord", 120_000, "117K", 60, 42, 0),
+            ("store/AIR", "AIR", 40_000, "39K", 20, 18, 0),
+            ("store/reclaimable", "reclaimable", 20_000, "20K", 10, 5, 20_000),
+            ("bin", "dir", 20_000, "20K", 10, 2, 0),
+            ("repl", "dir", 0, "0B", 0, 0, 0),
+        ];
+        let mut rows = UnmanagedVec::with_capacity_in(alloc, seed_rows.len());
+        for &(path, kind, bytes, human, pct, records, reclaimable) in seed_rows {
+            let mut row = UnmanagedVec::with_capacity_in(alloc, cols.len());
+            row.push(alloc, crate::CellValue::Text(UnmanagedString::from_str_in(alloc, path)));
+            row.push(alloc, crate::CellValue::Text(UnmanagedString::from_str_in(alloc, kind)));
+            row.push(alloc, crate::CellValue::Int(bytes));
+            row.push(alloc, crate::CellValue::Text(UnmanagedString::from_str_in(alloc, human)));
+            row.push(alloc, crate::CellValue::Int(pct));
+            row.push(alloc, crate::CellValue::Int(records));
+            row.push(alloc, crate::CellValue::Int(reclaimable));
+            rows.push(alloc, row);
+        }
+
+        let tty_view = (format == crate::OutputFormat::Tty).then(|| {
+            UnmanagedString::from_str_in(
+                alloc,
+                " 117K ┌── CodeRecord │████████████▒▒▒▒▒▒▒▒│  60%\n 195K └── ~/.blaze   │████████████████████│ 100%",
+            )
+        });
+        Ok(crate::TableValue::with_tty_view(columns, rows, tty_view))
     }
 }
 
@@ -1262,6 +1310,132 @@ fn session_wire_validates_names_paths_and_round_trips_frames() {
             crate::SessionReply::Pong { turn: 3, bindings: 2, items: 1, idle_secs: 42 }
         ));
         dec_pong.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn pipeline_store_usage_options_filter_sort_and_dual_rendering() {
+    let counting = CountingAlloc::new();
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let catalog = sample_workspace(&alloc);
+        let mut env = crate::PipelineEnv::new();
+        let mut host = RecordingHost::new();
+
+        assert!(crate::is_pipeline_snippet("store.usage()", &env, &alloc));
+        assert!(crate::is_pipeline_snippet(
+            "store.usage(.{ depth: 2, by: .Kind })",
+            &env,
+            &alloc
+        ));
+        assert!(crate::is_pipeline_snippet(
+            "let u = store.usage(.{ depth: 2 }).where(|r| r.bytes > 0).sort_by_desc(\"bytes\")",
+            &env,
+            &alloc
+        ));
+
+        // 1. Non-TTY / MCP (`OutputFormat::Tab`) emits pure `blaze-tab` with zero ANSI/box chrome.
+        let tab_out = crate::eval_pipeline(
+            "store.usage(.{ depth: 2, by: .Kind, top: 16 })",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("store.usage tab");
+        assert!(tab_out.ok);
+        assert_eq!(host.store_usage_calls, 1);
+        assert_eq!(
+            host.last_store_query,
+            Some(crate::StoreUsageQuery { depth: 2, top: 16, by: crate::StoreUsageBy::Kind })
+        );
+        let tab_s = tab_out.rendered.as_str();
+        assert!(!tab_s.contains('\x1b'), "Tab mode must contain zero ANSI: {tab_s}");
+        assert!(!tab_s.contains('█'), "Tab mode must not draw TTY bar blocks: {tab_s}");
+        assert!(tab_s.contains("path") && tab_s.contains("reclaimable_bytes"), "{tab_s}");
+        assert!(tab_s.contains("CodeRecord") && tab_s.contains("120000"), "{tab_s}");
+        tab_out.free(&alloc);
+
+        // 2. Interactive TTY (`OutputFormat::Tty`) renders the `dust`-style bar tree view directly.
+        let tty_out = crate::eval_pipeline(
+            "store.usage()",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tty,
+            &alloc,
+        )
+        .expect("store.usage tty");
+        assert!(tty_out.ok);
+        assert_eq!(host.last_store_query, Some(crate::StoreUsageQuery::default()));
+        assert!(tty_out.rendered.as_str().contains("└── ~/.blaze"), "{}", tty_out.rendered.as_str());
+        assert!(tty_out.rendered.as_str().contains('█'), "{}", tty_out.rendered.as_str());
+        tty_out.free(&alloc);
+
+        // 3. Filtering & sorting via `.where(|r| r.bytes > 0).sort_by_desc("bytes")` works as a
+        //    first-class TableValue and drops the raw-tree tty_view so filtered rows render!
+        let filtered = crate::eval_pipeline(
+            "let u = store.usage(.{ depth: 2 }).where(|r| r.bytes > 0).sort_by_desc(\"bytes\")",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("filtered store.usage");
+        assert!(filtered.ok);
+        assert_eq!(filtered.bound_name.as_ref().map(|s| s.as_str()), Some("u"));
+        let fs = filtered.rendered.as_str();
+        assert!(!fs.contains("repl"), "zero-byte row should be filtered out: {fs}");
+        let pos_code = fs.find("CodeRecord").expect("CodeRecord present");
+        let pos_air = fs.find("AIR").expect("AIR present");
+        assert!(pos_code < pos_air, "expected bytes descending order: {fs}");
+        filtered.free(&alloc);
+
+        // Bound `u` in TTY renders the filtered table, NOT the unfiltered dust tree.
+        let bound_tty = crate::eval_pipeline(
+            "u",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tty,
+            &alloc,
+        )
+        .expect("bound u in tty");
+        assert!(!bound_tty.rendered.as_str().contains("└── ~/.blaze"));
+        assert!(bound_tty.rendered.as_str().contains("CodeRecord"));
+        bound_tty.free(&alloc);
+
+        // 4. Strict option validation refuses unknown keys and invalid `by` modes.
+        let bad_key = crate::eval_pipeline(
+            "store.usage(.{ bogus: 1 })",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect_err("unknown option key must fail");
+        assert!(bad_key.message.as_str().contains("bogus"));
+        bad_key.free(&alloc);
+
+        let bad_by = crate::eval_pipeline(
+            "store.usage(.{ by: .Invalid })",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect_err("invalid by mode must fail");
+        assert!(bad_by.message.as_str().contains("by"));
+        bad_by.free(&alloc);
+
+        host.free(&alloc);
+        env.free(&alloc);
+        catalog.free(&alloc);
     });
     counting.assert_empty();
 }

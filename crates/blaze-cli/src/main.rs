@@ -130,6 +130,7 @@ mod single_file;
 mod source_io;
 mod source_tree;
 mod store;
+mod store_usage;
 mod sweep;
 // The sweep's change detection from the system's journal of changes (plan row S1).
 mod journal_sweep;
@@ -1912,7 +1913,13 @@ fn command(
             Ok(Status::OK)
         }
         "warm-toolchain" => engine_check::warm_toolchain(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
-        "store" => store::publish_command::run(cx, args, fs, env, &clock, host, rng, out, err, heap),
+        "store" => {
+            if args.get(2) == Some("publish") {
+                store::publish_command::run(cx, args, fs, env, &clock, host, rng, out, err, heap)
+            } else {
+                store_usage::run(cx, args, fs, env, out, heap)
+            }
+        }
         "peer" => peer::run(cx, args, fs, env, net, &clock, rng, out),
         "completions" => shell_assets::completions(cx, args, fs, env, out, heap),
         "man" => shell_assets::man(cx, args, fs, env, out, heap),

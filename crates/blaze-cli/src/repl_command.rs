@@ -28,8 +28,8 @@ use blaze_own::{
 use blaze_repl::{
     ActionExecution, CellValue, CrateRecord, EvalDiagnostic, EvalResponse, MAX_SESSION_FRAME_BYTES,
     OutputFormat, PipelineEnv, PipelineHost, REPL_SESSION_FOLDER, ReplEdition,
-    SESSION_IDLE_TIMEOUT_SECS, SessionReply, SessionRequest, TableValue, WorkspaceCatalog,
-    decode_session_reply, decode_session_request, decode_session_snapshot_json,
+    SESSION_IDLE_TIMEOUT_SECS, SessionReply, SessionRequest, StoreUsageQuery, TableValue,
+    WorkspaceCatalog, decode_session_reply, decode_session_request, decode_session_snapshot_json,
     encode_eval_response_json, encode_session_reply, encode_session_request,
     encode_session_snapshot_json, eval_pipeline, parse_cargo_toml_crate_record,
     parse_workspace_edition, session_snapshot_rel, session_socket_rel, validate_session_name,
@@ -310,6 +310,17 @@ impl<'id> PipelineHost<'id, Alloc<'static>> for CliPipelineHost<'_> {
         let raw_alloc = self.heap.alloc();
         let argv = spec.to_cli_argv_in(raw_alloc);
         self.dispatch_single_batch(argv.as_slice(), BatchKind::Test, alloc)
+    }
+
+    fn store_usage(
+        &mut self,
+        query: &StoreUsageQuery,
+        format: OutputFormat,
+        alloc: &BrandedAlloc<'id, Alloc<'static>>,
+    ) -> Result<TableValue<'id>, UnmanagedString<'id>> {
+        crate::store_usage::collect_for_repl(
+            self.cx, self.fs, self.env, query, format, self.heap, alloc,
+        )
     }
 }
 
@@ -1701,7 +1712,7 @@ fn list_sessions(
         }
         names.free_elements_with(&alloc);
 
-        let tbl = TableValue { columns, rows };
+        let tbl = TableValue::new(columns, rows);
         let write_res = if json_mode {
             let val = tbl.to_data_value(raw_alloc);
             let rendered = blaze_json::to_string_in(
