@@ -103,21 +103,27 @@ target component's measured share (Amdahl bound).
 ## sharpen-your-tools (rule 88)
 
 **`Any% No-Reset RSG` & Expected-Wall-Time Discipline (compiler dev, CI/releases, debugging, and
-agent orchestration):** (1) **Expected-time gate & fast-loop-first (`E[T] = T / P(pass)`):** Before
-launching ANY `> 2 min` command (full build, `--aot-experimental`, CI, release, long benchmark),
-compute expected wall time `E[T] = T / P(pass)` — never launch a long command with low or zero
-`P(pass)` when a cheaper falsifier or fix raises `P(pass)` first. **Memoize `forbid(binary, mode)`
-traps (`P = 0`):** once a `(binary, mode)` combination is known broken/dead, record it immediately
-so no lane re-burns minutes on a `P = 0` run. **Fix the broken fast inner loop instead of routing
-around it:** when a ~2m fast inner loop (lazy-JIT build, targeted unit/DST test) breaks, fix that
-fast inner loop directly rather than routing around it with a 10× slower outer loop
-(`--aot-experimental`, full workspace rebuild, or remote CI). **Attach explicit `at <t>` soft-budget
-checkpoints:** every `> 2 min` run declares concrete `at <t>` checkpoints (e.g. `at 30s`, `at 2m`)
-to verify live spans/progress or kill and pivot early instead of blindly waiting out the hard
-timeout. (2) **Zero idle waiting & zero-queue disjoint dispatch (`Max`, never `Sum`):** while any
-unavoidable slow loop runs, dispatch zero-CPU coding workers on disjoint files/temp worktrees in
-that same turn (`agents-are-a-cost`), audit seams (`every-command-has-a-timeout`), or pre-stage the
-next wave in parallel — never idle behind a phase barrier (`pipeline-dont-barrier`). (3) **No-reset
+agent orchestration):** (1) **Expected-time gate, fast-loop-first & `E[bugs_left] >= 2` Inner-Oracle
+Pre-Flight (`E[T] = T / P(pass)`):** Before launching ANY `> 2 min` command (full build,
+`--aot-experimental`, CI, release, long benchmark), compute expected wall time `E[T] = T / P(pass)`
+— never launch a long command with low or zero `P(pass)` when a cheaper falsifier or fix raises
+`P(pass)` first. **Memoize `forbid(binary, mode)` traps (`P = 0`):** once a `(binary, mode)`
+combination is known broken/dead, record it immediately so no lane re-burns minutes on a `P = 0`
+run. **Fix the broken fast inner loop instead of routing around it:** when a ~2m fast inner loop
+(lazy-JIT build, targeted unit/DST test) breaks, fix that fast inner loop directly rather than
+routing around it with a 10× slower outer loop (`--aot-experimental`, full workspace rebuild, or
+remote CI). **Attach explicit `at <t>` soft-budget checkpoints:** every `> 2 min` run declares
+concrete `at <t>` checkpoints (e.g. `at 30s`, `at 2m`) to verify live spans/progress or kill and
+pivot early instead of blindly waiting out the hard timeout. **After any bug in a `> 5m` outer loop,
+assume `E[bugs_left] >= 2` + `< 30s` inner-oracle pre-flight:** NEVER assume "that was the last bug"
+— do 5-Whys to find the failure class, and build/run the cheapest `< 30s` in-process inner oracle
+(e.g. `blaze test -p blaze-ladder --test canary_ladder` or a targeted unit/DST repro) covering the
+remaining surface BEFORE re-entering the slow loop. (2) **Zero idle waiting, zero-queue disjoint
+dispatch & Conflict-Witness (`Max`, never `Sum`):** while any unavoidable slow loop runs, dispatch
+zero-CPU coding workers on disjoint files/temp worktrees in that same turn (`agents-are-a-cost`),
+audit seams (`every-command-has-a-timeout`), or pre-stage the next wave in parallel — never idle
+behind a phase barrier (`pipeline-dont-barrier`) and never defer work for vague conflict risk
+without a named `(active_worker, file_path)` collision or unbuilt runtime dependency. (3) **No-reset
 recovery:** recover from failures in place — fix the failing seam, drop only the failing branch from
 a batch, or repair the broken local binary via local recovery (`blaze-builds-blaze`) — rather than
 throwing away valid work, wiping warm caches/worktrees, or waiting hours on slow remote CI.
@@ -132,10 +138,11 @@ check, standalone AOT/release binary) when a smaller loop (`#![no_std]` fixture,
 filtered unit/DST/E2E check) proves the exact seam in ms/s; escalate only *after* cheaper falsifiers
 and the tight loop are green. If verifying a single change takes minutes, STOP immediately and build
 a faster loop first — **even when doing so requires a substantial rearchitecture up front**. Reach
-for `blaze query` (`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze
-codemod`, and `blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT`
-function symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual
-IR dumpers (`mfmt`), and wire single-function diff/regression harnesses before grinding.
+for `blaze repl`/`blaze eval --session`, `blaze query`
+(`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`, and
+`blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT` function symbols
+so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual IR dumpers
+(`mfmt`), and wire single-function diff/regression harnesses before grinding.
 
 ## alarm-on-any-compile-failure (rule 90)
 
