@@ -933,8 +933,8 @@ pub struct Home {
     dir: Dir<ReadWrite>,
     bg_gc: crate::gc::BgGc,
     simulated: bool,
-    #[cfg(target_os = "macos")]
     host_store_root: Option<std::path::PathBuf>,
+    session_lease: core::cell::RefCell<Option<crate::gc::SessionLease>>,
 }
 
 impl Home {
@@ -949,11 +949,11 @@ impl Home {
                 dir,
                 bg_gc: crate::gc::BgGc::None,
                 simulated: cx.is_simulated(),
-                #[cfg(target_os = "macos")]
                 host_store_root: (!cx.is_simulated()).then(|| {
                     let base = root.format_subpath(blaze_paths::home::names::STORE, cx.frame());
                     std::path::PathBuf::from(base.as_str())
                 }),
+                session_lease: core::cell::RefCell::new(None),
             }),
             Err(error) => Err(CliError::Store(StoreFailure::Home(error))),
         }
@@ -976,13 +976,41 @@ impl Home {
     }
 
     pub(crate) fn host_store_root(&self) -> Option<&std::path::Path> {
-        #[cfg(target_os = "macos")]
-        {
-            self.host_store_root.as_deref()
+        self.host_store_root.as_deref()
+    }
+
+    /// Acquires a live-process session lease under `<HOME>/.blaze/store/locks/` so concurrent
+    /// background GC never unlinks store segments or recently written records while this process
+    /// is warming up or reading them.
+    pub(crate) fn acquire_session_lease(
+        &self,
+        cx: &Cx,
+        pid: u32,
+        nonce: u64,
+        opened_ns: u64,
+        alloc: StoreAlloc,
+    ) -> Result<(), CliError> {
+        let lease = crate::gc::acquire_session_lease(
+            cx,
+            &self.dir,
+            self.host_store_root().and_then(|p| p.to_str()),
+            pid,
+            nonce,
+            opened_ns,
+            alloc,
+        )?;
+        let mut slot = self.session_lease.borrow_mut();
+        if let Some(mut old) = slot.replace(lease) {
+            old.release(cx, &self.dir);
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            None
+        Ok(())
+    }
+
+    /// Releases this process's session lease file cleanly through `bstd::fs` (called right before
+    /// spawning detached background GC at command exit).
+    pub(crate) fn release_session_lease(&self, cx: &Cx) {
+        if let Some(mut lease) = self.session_lease.borrow_mut().take() {
+            lease.release(cx, &self.dir);
         }
     }
 
@@ -1276,9 +1304,20 @@ pub fn open_for_command(
     // A trusted builder's store may name the public namespace ([`TRUSTED_BUILDER`]); a
     // developer's only its own. Budget defaults to 32 GiB unless overridden via env.
     let settings = Settings { max_store_bytes, trusted_writer: TRUSTED_BUILDER, ..Settings::default() };
+    // Publish a live-process session lease BEFORE opening the store so any concurrent background
+    // GC sees our open timestamp and never unlinks segments or freshly written records mid-run.
+    let session_pinned = if !cx.is_simulated() && host.pid() > 0 {
+        home.acquire_session_lease(cx, host.pid(), nonce, clock.wall().as_ns(), heap.alloc())?;
+        true
+    } else {
+        false
+    };
     let lent = home.open_store_par(cx, &settings, Facts { boot, nonce }, heap.alloc())?;
     if !cx.is_simulated() {
         lent.set_pid(host.pid());
+    }
+    if session_pinned {
+        lent.set_session_pinned(true);
     }
     let open_ns = ns(clock).saturating_sub(began);
     old_home(cx, &home, checkout_root, checkout, &lent, err)?;
@@ -1428,6 +1467,9 @@ pub fn after_answer_printed_with(
         };
         (after, commit_ns, spawn_bg)
     };
+    // Release our own process's session lease now that `lent` has committed and closed, before
+    // spawning detached background GC (other live `blaze` processes keep their own leases active).
+    home.release_session_lease(cx);
     if spawn_bg {
         let cx = cx.span("store after answer: spawn detached background gc");
         let _ = home.bg_gc.spawn(&cx, home.dir(), err);

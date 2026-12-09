@@ -1432,11 +1432,7 @@ pub(crate) fn main() {
     }
     let shared = driver.shared();
     blaze_launch_rt::table::register_exit_quiesce();
-    let me = match blaze_launch_rt::threads::adopt(&shared) {
-        Ok(me) => me,
-        Err(errno) => stop(CANNOT_RUN, &format!("pthread_key_create failed with errno {errno}")),
-    };
-    let _exit_quiesce = shared.arm_exit_quiesce();
+    let force_main = env::var_os("BLAZE_JIT_MAIN_THREAD").is_some_and(|v| v == "1");
     let (ready, start) = blaze_launch_rt::ready();
     // The control thread: the one writer of code, for the life of the process. It is never
     // joined: the process ends through the program's `main` or an `exit` of its own.
@@ -1480,22 +1476,43 @@ pub(crate) fn main() {
     let argv = args.leak().as_ptr();
     // SAFETY: reads the C library's pointer to the environment, as a program's start does.
     let envp = unsafe { environ };
-    for init in &start.inits {
-        // SAFETY: `init` is the address of a static of the program's initializer section,
-        // which the launcher placed and never unmaps: one word, the address of a function
-        // (its entry thunk) that takes what the system's loader passes an initializer.
-        let function: extern "C" fn(c_int, *const *const c_char, *const *const c_char) =
-            unsafe { core::mem::transmute((*init as *const usize).read()) };
-        function(argc, argv, envp);
-    }
-    // SAFETY: `start.entry` is the entry slot's thunk, in a mapping that is never unmapped:
-    // the program's C `main`, compiled when this first call fires its stub.
-    let entry: extern "C" fn(c_int, *const *const c_char) -> c_int =
-        unsafe { core::mem::transmute(start.entry) };
-    let status = entry(argc, argv);
-    // The main thread stays a mutator to the end: `exit` runs the program's `atexit`
-    // functions, which are its code.
-    core::mem::forget(me);
+
+    struct SendEnv(*const *const c_char, *const *const c_char);
+    // SAFETY: `argv` (leaked process argv) and `envp` (process environ) live for the entire
+    // process while the caller waits in `run_with_jit_stack`.
+    unsafe impl Send for SendEnv {}
+
+    let _exit_quiesce = shared.arm_exit_quiesce();
+    let shared_ref = &shared;
+    let start_ref = &start;
+    let send_env = SendEnv(argv, envp);
+    let status = match blaze_launch_rt::run_mode::run_with_jit_stack(!force_main, move || {
+        let SendEnv(argv_ptr, envp_ptr) = send_env;
+        let me = match blaze_launch_rt::threads::adopt(shared_ref) {
+            Ok(me) => me,
+            Err(errno) => stop(CANNOT_RUN, &format!("pthread_key_create failed with errno {errno}")),
+        };
+        for init in &start_ref.inits {
+            // SAFETY: `init` is the address of a static of the program's initializer section,
+            // which the launcher placed and never unmaps: one word, the address of a function
+            // (its entry thunk) that takes what the system's loader passes an initializer.
+            let function: extern "C" fn(c_int, *const *const c_char, *const *const c_char) =
+                unsafe { core::mem::transmute((*init as *const usize).read()) };
+            function(argc, argv_ptr, envp_ptr);
+        }
+        // SAFETY: `start_ref.entry` is the entry slot's thunk, in a mapping that is never unmapped:
+        // the program's C `main`, compiled when this first call fires its stub.
+        let entry: extern "C" fn(c_int, *const *const c_char) -> c_int =
+            unsafe { core::mem::transmute(start_ref.entry) };
+        let status = entry(argc, argv_ptr);
+        // Keep the entry thread registered as a mutator to the end: `exit` runs the program's
+        // `atexit` functions, which are its code.
+        core::mem::forget(me);
+        status
+    }) {
+        Ok(status) => status,
+        Err(why) => stop(CANNOT_RUN, &format!("the launcher could not start the 64 MiB JIT entry thread: {why}")),
+    };
     #[cfg(target_os = "macos")]
     {
         blaze_sys::posix::signal::exit(status)

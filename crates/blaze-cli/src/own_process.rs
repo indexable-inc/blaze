@@ -459,6 +459,8 @@ pub enum OwnError {
     Grants(GrantsError),
     /// The start list could not be read from the store (the store's own refusal).
     StartList(crate::start_list::ListError),
+    /// Pinning the store's open-generation segments via `map_all` failed before JIT execution.
+    StoreMap(blaze_cas::plain::LentError),
     /// The persisted `BPG1` PGO profile could not be read or failed integrity verification (Rule 3).
     Pgo(crate::pgo_store::PgoStoreError),
     FleetJumpStart(&'static str),
@@ -502,6 +504,7 @@ impl fmt::Display for OwnError {
             OwnError::HostGrant(error) => write!(f, "{rule}: {error}"),
             OwnError::Grants(error) => write!(f, "{rule}: {error}"),
             OwnError::StartList(error) => write!(f, "`blaze run` did not start the program (run.md stage 7): {error}"),
+            OwnError::StoreMap(error) => write!(f, "{rule}: mapping store segments before JIT launch: {error}"),
             OwnError::Pgo(error) => write!(f, "{rule}: {error}"),
             OwnError::OpenWithoutTelemetry { why } => write!(f, "{rule}: `--open` needs live telemetry, and {why}"),
             OwnError::Out(error) => write!(f, "`blaze run`: the error stream: {error}"),
@@ -1095,6 +1098,11 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     };
     let records = Path::new(RECORDS).map_err(|why| OwnError::Parent(ParentError::Path(why)))?;
     let folder = fs.home(cx, home, &records).map_err(|why| OwnError::Parent(ParentError::Home(why)))?;
+    // Pin every segment in this command's open store generation via `mmap` before entering the
+    // long-lived JIT demand loop (fulfilling `blaze-cas` `probe.rs`'s long-lived holder invariant):
+    // POSIX keeps mapped inodes readable even if a concurrent GC compacts later, and prevents
+    // `StoreError::Lost` (`LATE_MAP`) during multi-minute JIT warmups.
+    lent.map_all_par(&crate::store::CxPar::new(cx)).map_err(OwnError::StoreMap)?;
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
     with_brand(move |brand| {

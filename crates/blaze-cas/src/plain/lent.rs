@@ -1600,6 +1600,17 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         self.inner.borrow_mut().store.set_staged_owner_check(check);
     }
 
+    /// Sets the earliest active external session timestamp (`min(oldest_session_opened_ns,
+    /// now_ns - ACTIVE_SESSION_GRACE_NS)`) so GC never unlinks segments while live readers exist.
+    pub fn set_external_reader_since(&self, since_ns: Option<u64>) {
+        self.inner.borrow_mut().store.set_external_reader_since(since_ns);
+    }
+
+    /// Marks whether this process holds an active on-disk session lease acquired before open.
+    pub fn set_session_pinned(&self, pinned: bool) {
+        self.inner.borrow_mut().store.set_session_pinned(pinned);
+    }
+
     /// Probes same-boot leases via `check` and marks provably dead-PID leases for immediate GC
     /// reclamation ([`super::core::Plain::reclaim_dead_leases`]).
     pub fn reclaim_dead_leases(&self, check: &dyn PidCheck) -> u32 {

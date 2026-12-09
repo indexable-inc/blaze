@@ -677,9 +677,24 @@ using alloc: Alloc<'_> {
 /// packed frame reaches `frame_limit`.
 ///
 /// Reused by `pass.rs` (Reference tier), `opt/misel.rs` (AArch64 opt/fast), and `opt/x86_64.rs`
-/// (x86-64 opt/fast).
-pub(crate) fn pack_slots<A: Allocator + Copy>(
-    view: View<'_>,
+/// Computes compact, lifetime-colored stack-slot offsets from pre-collected per-block slot
+/// `Live`/`Dead` events and an arbitrary CFG successor oracle (`succs_of`).
+///
+/// Shared by [`pack_slots`] (LIR `View` callers: `pass.rs`, `misel.rs`, `x86_64.rs`) and
+/// `DirectFastIselSink::pack_slots_colored` (`opt/direct_isel.rs`, Rule 30: one concept, one home).
+///
+/// Each entry in `events[event_start[b]..event_start[b + 1]]` encodes `(slot_idx << 1)` for a
+/// `Live` event or `(slot_idx << 1) | 1` for a `Dead` event. `never_kill[slot_idx]` disables
+/// `Dead` kills for slots whose address escaped to a `Select` or block-parameter/terminator edge.
+#[expect(clippy::too_many_arguments, reason = "shared slot coloring core parameterized by slots, CFG, events, and layout bounds")]
+pub(crate) fn pack_slots_from_events<A: Allocator + Copy>(
+    slots: &[blaze_lir::func::SlotRec],
+    blocks: usize,
+    rpo: &[u32],
+    succs_of: impl Fn(usize, &mut dyn FnMut(usize)),
+    event_start: &[u32],
+    events: &[u32],
+    never_kill: &[bool],
     base_offset: u64,
     frame_limit: u64,
     alloc: A,
@@ -687,9 +702,9 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
     let output_alloc = alloc;
     let erased = blaze_own::Erased::new(output_alloc);
     let scratch = erased.handle();
-    let slot_count = view.slots.len();
+    let slot_count = slots.len();
     let mut most_align: u64 = 16;
-    for slot in view.slots {
+    for slot in slots {
         if slot.align > MOST_SLOT_ALIGN {
             return Err(EmitError::TooLarge { what: "a stack slot's alignment (past 4 KiB)" });
         }
@@ -701,33 +716,30 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
     if slot_count == 0 {
         return Ok(SlotLayout { slot_at, end: base_offset, most_align });
     }
-    if let Some(&slot) = view.slots.first() {
-        if slot_count == 1 {
-            let align = 1u64 << slot.align;
-            let off = base_offset.next_multiple_of(align);
-            let end = off + u64::from(slot.size);
-            if end >= frame_limit {
-                return Err(EmitError::TooLarge { what: "the frame (16 MiB)" });
-            }
-            set_u32(&mut slot_at, 0, u32_of_u64(off));
-            return Ok(SlotLayout { slot_at, end, most_align });
+    if let Some(&slot) = slots.first()
+        && slot_count == 1
+    {
+        let align = 1u64 << slot.align;
+        let off = base_offset.next_multiple_of(align);
+        let end = off + u64::from(slot.size);
+        if end >= frame_limit {
+            return Err(EmitError::TooLarge { what: "the frame (16 MiB)" });
         }
+        set_u32(&mut slot_at, 0, u32_of_u64(off));
+        return Ok(SlotLayout { slot_at, end, most_align });
     }
-
-    let blocks = view.blocks();
-    let n = view.len();
 
     // 1. Select tracked non-zero slots within the bounded bitset memory budget.
     let mut nonzero = with alloc = scratch {
         super::scratch_vec(cap::Vec::<u32>::with_capacity(slot_count))
     };
-    for (i, s) in view.slots.iter().enumerate() {
+    for (i, s) in slots.iter().enumerate() {
         if s.size > 0 {
             with alloc = scratch { nonzero.push(u32_of(i)); }
         }
     }
     nonzero.sort_unstable_by_key(|&s| {
-        let (size, align) = view.slots.get(idx(s)).map_or((0, 0), |rec| (rec.size, rec.align));
+        let (size, align) = slots.get(idx(s)).map_or((0, 0), |rec| (rec.size, rec.align));
         (Reverse(size), Reverse(align), s)
     });
 
@@ -740,7 +752,7 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
 
     if tracked_count <= 1 || blocks == 0 {
         let mut cursor = base_offset;
-        for (i, slot) in view.slots.iter().enumerate() {
+        for (i, slot) in slots.iter().enumerate() {
             let align = 1u64 << slot.align;
             cursor = cursor.next_multiple_of(align);
             if cursor >= frame_limit {
@@ -756,109 +768,23 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
     }
 
     let mut bit_of = with alloc = scratch { filled(slot_count, NONE) };
+    let mut tracked_never_kill = with alloc = scratch { filled(tracked_count, false) };
     for (bit, &s) in tracked.iter().enumerate() {
-        set_u32(&mut bit_of, idx(s), u32_of(bit));
-    }
-
-    // 2. Compute RPO, then propagate single-slot pointer provenance
-    //    (`SlotAddr` -> `PtrAdd` / `Freeze` / `PtrWithAddr`) in RPO order.
-    let rpo = with alloc = scratch { super::scratch_vec(block_rpo(view, output_alloc)) };
-    let mut val_bit = with alloc = scratch { filled(n, NONE) };
-
-    for &b_u32 in rpo.iter() {
-        let range = view.block(Block(b_u32));
-        for inst in range.start..range.end {
-            let op = view.op(inst);
-            match op {
-                Op::SlotAddr => {
-                    if let Some(&s_raw) = view.data.get(inst) {
-                        let s = idx(s_raw);
-                        if s < slot_count {
-                            set_u32(&mut val_bit, inst, get_u32(&bit_of, s));
-                        }
-                    }
-                }
-                Op::PtrAdd | Op::Freeze | Op::PtrWithAddr => {
-                    let mut first_val = NONE;
-                    walk_operands(view, inst, &mut |w| {
-                        if first_val == NONE {
-                            if let Word::Value(v) = w {
-                                first_val = v;
-                            }
-                        }
-                    });
-                    let fv = idx(first_val);
-                    if fv < n {
-                        let inherited = get_u32(&val_bit, fv);
-                        set_u32(&mut val_bit, inst, inherited);
-                    }
-                }
-                _ => {}
-            }
+        let s_idx = idx(s);
+        set_u32(&mut bit_of, s_idx, u32_of(bit));
+        if never_kill.get(s_idx).copied().unwrap_or(false)
+            && let Some(dst) = tracked_never_kill.get_mut(bit)
+        {
+            *dst = true;
         }
     }
 
-    // 3. Collect per-block slot live/dead events in block index order.
-    let mut never_kill = with alloc = scratch { filled(tracked_count, false) };
-    let mut event_start = with alloc = scratch {
-        super::scratch_vec(cap::Vec::with_capacity(blocks + 1))
-    };
-    let mut events = with alloc = scratch { super::scratch_vec(cap::Vec::<u32>::new()) };
-
-    for b in 0..blocks {
-        with alloc = scratch { event_start.push(u32_of(events.len())); }
-        let range = view.block(Block(u32_of(b)));
-        for inst in range.start..range.end {
-            let op = view.op(inst);
-            match op {
-                Op::SlotLive => {
-                    if let Some(&s_raw) = view.data.get(inst) {
-                        let bit = get_u32(&bit_of, idx(s_raw));
-                        if bit != NONE {
-                            with alloc = scratch { events.push(bit << 1); }
-                        }
-                    }
-                }
-                Op::SlotDead => {
-                    if let Some(&s_raw) = view.data.get(inst) {
-                        let bit = get_u32(&bit_of, idx(s_raw));
-                        if bit != NONE {
-                            with alloc = scratch { events.push((bit << 1) | 1); }
-                        }
-                    }
-                }
-                Op::SlotAddr | Op::PtrAdd | Op::Freeze | Op::PtrWithAddr => {}
-                _ => {
-                    let escapes_to_phi_or_select = op == Op::Select || op.is_terminator();
-                    walk_operands(view, inst, &mut |w| {
-                        if let Word::Value(v) = w {
-                            let vi = idx(v);
-                            if vi < n {
-                                let bit = get_u32(&val_bit, vi);
-                                if bit != NONE {
-                                    with alloc = scratch { events.push(bit << 1); }
-                                    if escapes_to_phi_or_select {
-                                        if let Some(nk) = never_kill.get_mut(idx(bit)) {
-                                            *nk = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    });
-                }
-            }
-        }
-    }
-    with alloc = scratch { event_start.push(u32_of(events.len())); }
-
-    // 4. Forward may-addressed fixed-point dataflow in RPO worklist order.
+    // 2. Forward may-addressed fixed-point dataflow in RPO worklist order.
     let mut at_start = with alloc = scratch { filled(blocks * words, 0u64) };
     let mut cur = with alloc = scratch { filled(words, 0u64) };
 
     let mut queued = with alloc = scratch { filled(blocks, true) };
     let mut work = with alloc = scratch { super::scratch_vec(cap::Vec::with_capacity(blocks)) };
-    // Push reverse RPO so pop() visits blocks in RPO order (1 pass on DAGs).
     for &b in rpo.iter().rev() {
         with alloc = scratch { work.push(b); }
     }
@@ -873,17 +799,22 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
             cur.copy_from_slice(src);
         }
 
-        let ev_s = idx(get_u32(&event_start, b));
-        let ev_e = idx(get_u32(&event_start, b + 1));
+        let ev_s = idx(get_u32(event_start, b));
+        let ev_e = idx(get_u32(event_start, b + 1));
         if let Some(ev_slice) = events.get(ev_s..ev_e) {
             for &ev in ev_slice {
-                let bit = idx(ev >> 1);
+                let s_idx = idx(ev >> 1);
+                let bit_u32 = get_u32(&bit_of, s_idx);
+                if bit_u32 == NONE {
+                    continue;
+                }
+                let bit = idx(bit_u32);
                 let is_dead = (ev & 1) != 0;
                 let w = bit / 64;
                 let m = 1u64 << (bit % 64);
                 if let Some(cw) = cur.get_mut(w) {
                     if is_dead {
-                        if !never_kill.get(bit).copied().unwrap_or(false) {
+                        if !tracked_never_kill.get(bit).copied().unwrap_or(false) {
                             *cw &= !m;
                         }
                     } else {
@@ -893,50 +824,36 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
             }
         }
 
-        let range = view.block(Block(b_u32));
-        if range.is_empty() {
-            continue;
-        }
-        let term = range.end - 1;
-        walk_operands(view, term, &mut |w| {
-            if let Word::Block(to) = w {
-                let to_usize = idx(to);
-                if to_usize < blocks {
-                    let to_base = to_usize * words;
-                    let mut grew = false;
-                    if let Some(dst_slice) = at_start.get_mut(to_base..to_base + words) {
-                        for (dst, &out) in dst_slice.iter_mut().zip(cur.iter()) {
-                            if (out & !*dst) != 0 {
-                                *dst |= out;
-                                grew = true;
-                            }
+        succs_of(b, &mut |to_usize| {
+            if to_usize < blocks {
+                let to_base = to_usize * words;
+                let mut grew = false;
+                if let Some(dst_slice) = at_start.get_mut(to_base..to_base + words) {
+                    for (dst, &out) in dst_slice.iter_mut().zip(cur.iter()) {
+                        if (out & !*dst) != 0 {
+                            *dst |= out;
+                            grew = true;
                         }
                     }
-                    if grew {
-                        if let Some(q) = queued.get_mut(to_usize) {
-                            if !*q {
-                                *q = true;
-                                with alloc = scratch { work.push(to); }
-                            }
-                        }
-                    }
+                }
+                if grew
+                    && let Some(q) = queued.get_mut(to_usize)
+                    && !*q
+                {
+                    *q = true;
+                    with alloc = scratch { work.push(u32_of(to_usize)); }
                 }
             }
         });
     }
 
-    // 5. Build symmetric conflict matrix over tracked slots.
-    //    Soundness theorem: along any dynamic path from entry (empty live set) where two slots
-    //    `i` and `j` are simultaneously live, one must become `Live` while the other is already
-    //    live (and thus present in the forward may-live set `cur`). Recording conflicts on EVERY
-    //    `Live(bit)` event (even when `bit` is already in `cur` via a loop back-edge) captures
-    //    every true conflict with ZERO false merge-block conflicts between disjoint `if/else` arms.
+    // 3. Build symmetric conflict matrix over tracked slots.
     let mut conflict = with alloc = scratch { filled(tracked_count * words, 0u64) };
 
     for b in 0..blocks {
         let base = b * words;
-        let ev_s = idx(get_u32(&event_start, b));
-        let ev_e = idx(get_u32(&event_start, b + 1));
+        let ev_s = idx(get_u32(event_start, b));
+        let ev_e = idx(get_u32(event_start, b + 1));
         if ev_s == ev_e {
             continue;
         }
@@ -945,15 +862,20 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
         }
         if let Some(ev_slice) = events.get(ev_s..ev_e) {
             for &ev in ev_slice {
-                let bit = idx(ev >> 1);
+                let s_idx = idx(ev >> 1);
+                let bit_u32 = get_u32(&bit_of, s_idx);
+                if bit_u32 == NONE {
+                    continue;
+                }
+                let bit = idx(bit_u32);
                 let is_dead = (ev & 1) != 0;
                 let w = bit / 64;
                 let m = 1u64 << (bit % 64);
                 if is_dead {
-                    if !never_kill.get(bit).copied().unwrap_or(false) {
-                        if let Some(cw) = cur.get_mut(w) {
-                            *cw &= !m;
-                        }
+                    if !tracked_never_kill.get(bit).copied().unwrap_or(false)
+                        && let Some(cw) = cur.get_mut(w)
+                    {
+                        *cw &= !m;
                     }
                 } else {
                     if let Some(row) = conflict.get_mut(bit * words..(bit + 1) * words) {
@@ -974,13 +896,7 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
         }
     }
 
-    // 6. Greedy deterministic placement (`tracked` is already sorted by descending size,
-    //    descending align, ascending slot index).
-    //    For each slot `t`, collect the already-placed conflicting intervals `[u_s, u_e)` (`u < t`)
-    //    into a reusable scratch buffer, sort by start offset (skipped when already non-decreasing),
-    //    and scan once to find the lowest aligned offset `>= base_offset` disjoint from all of them.
-    //    Produces the exact same first-fit layout as repeated rescanning while eliminating the O(S^3)
-    //    blowup on large mutually-interfering frames (O(S^2) / O(S log S) when sorted / sparse).
+    // 4. Greedy deterministic placement (`tracked` sorted by descending size, align, slot index).
     let mut placed_start = with alloc = scratch { filled(tracked_count, 0u32) };
     let mut placed_end = with alloc = scratch { filled(tracked_count, 0u32) };
     let mut blocked = with alloc = scratch {
@@ -990,7 +906,7 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
 
     for (t, &s_u32) in tracked.iter().enumerate() {
         let s = idx(s_u32);
-        let Some(&rec) = view.slots.get(s) else { continue };
+        let Some(&rec) = slots.get(s) else { continue };
         let align = 1u64 << rec.align;
         let size = u64::from(rec.size);
         let row = conflict.get(t * words..(t + 1) * words).unwrap_or(&[]);
@@ -1051,7 +967,7 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
     }
 
     // Place zero-sized slots at aligned `base_offset`.
-    for (i, rec) in view.slots.iter().enumerate() {
+    for (i, rec) in slots.iter().enumerate() {
         if rec.size == 0 {
             let align = 1u64 << rec.align;
             let off = base_offset.next_multiple_of(align);
@@ -1068,7 +984,7 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
     // Place any untracked non-zero slots disjointly after `max_end`.
     for &s_u32 in untracked {
         let s = idx(s_u32);
-        let Some(&rec) = view.slots.get(s) else { continue };
+        let Some(&rec) = slots.get(s) else { continue };
         let align = 1u64 << rec.align;
         let off = max_end.next_multiple_of(align);
         let end = off + u64::from(rec.size);
@@ -1080,6 +996,149 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
     }
 
     Ok(SlotLayout { slot_at, end: max_end, most_align })
+}
+
+/// (x86-64 opt/fast).
+pub(crate) fn pack_slots<A: Allocator + Copy>(
+    view: View<'_>,
+    base_offset: u64,
+    frame_limit: u64,
+    alloc: A,
+) -> Result<SlotLayout<A>, EmitError> {
+    let output_alloc = alloc;
+    let erased = blaze_own::Erased::new(output_alloc);
+    let scratch = erased.handle();
+    let slot_count = view.slots.len();
+    let blocks = view.blocks();
+    let n = view.len();
+
+    if slot_count <= 1 || blocks == 0 {
+        return pack_slots_from_events(
+            view.slots,
+            blocks,
+            &[],
+            |_, _| {},
+            &[],
+            &[],
+            &[],
+            base_offset,
+            frame_limit,
+            output_alloc,
+        );
+    }
+
+    // 1. Compute RPO, then propagate single-slot pointer provenance
+    //    (`SlotAddr` -> `PtrAdd` / `Freeze` / `PtrWithAddr`) in RPO order.
+    let rpo = with alloc = scratch { super::scratch_vec(block_rpo(view, output_alloc)) };
+    let mut val_slot = with alloc = scratch { filled(n, NONE) };
+
+    for &b_u32 in rpo.iter() {
+        let range = view.block(Block(b_u32));
+        for inst in range.start..range.end {
+            let op = view.op(inst);
+            match op {
+                Op::SlotAddr => {
+                    if let Some(&s_raw) = view.data.get(inst)
+                        && idx(s_raw) < slot_count
+                    {
+                        set_u32(&mut val_slot, inst, s_raw);
+                    }
+                }
+                Op::PtrAdd | Op::Freeze | Op::PtrWithAddr => {
+                    let mut first_val = NONE;
+                    walk_operands(view, inst, &mut |w| {
+                        if first_val == NONE
+                            && let Word::Value(v) = w
+                        {
+                            first_val = v;
+                        }
+                    });
+                    let fv = idx(first_val);
+                    if fv < n {
+                        let inherited = get_u32(&val_slot, fv);
+                        set_u32(&mut val_slot, inst, inherited);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 2. Collect per-block slot live/dead events in block index order.
+    let mut never_kill = with alloc = scratch { filled(slot_count, false) };
+    let mut event_start = with alloc = scratch {
+        super::scratch_vec(cap::Vec::with_capacity(blocks + 1))
+    };
+    let mut events = with alloc = scratch { super::scratch_vec(cap::Vec::<u32>::new()) };
+
+    for b in 0..blocks {
+        with alloc = scratch { event_start.push(u32_of(events.len())); }
+        let range = view.block(Block(u32_of(b)));
+        for inst in range.start..range.end {
+            let op = view.op(inst);
+            match op {
+                Op::SlotLive => {
+                    if let Some(&s_raw) = view.data.get(inst)
+                        && idx(s_raw) < slot_count
+                    {
+                        with alloc = scratch { events.push(s_raw << 1); }
+                    }
+                }
+                Op::SlotDead => {
+                    if let Some(&s_raw) = view.data.get(inst)
+                        && idx(s_raw) < slot_count
+                    {
+                        with alloc = scratch { events.push((s_raw << 1) | 1); }
+                    }
+                }
+                Op::SlotAddr | Op::PtrAdd | Op::Freeze | Op::PtrWithAddr => {}
+                _ => {
+                    let escapes_to_phi_or_select = op == Op::Select || op.is_terminator();
+                    walk_operands(view, inst, &mut |w| {
+                        if let Word::Value(v) = w {
+                            let vi = idx(v);
+                            if vi < n {
+                                let s_raw = get_u32(&val_slot, vi);
+                                if s_raw != NONE {
+                                    with alloc = scratch { events.push(s_raw << 1); }
+                                    if escapes_to_phi_or_select
+                                        && let Some(nk) = never_kill.get_mut(idx(s_raw))
+                                    {
+                                        *nk = true;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+    with alloc = scratch { event_start.push(u32_of(events.len())); }
+
+    pack_slots_from_events(
+        view.slots,
+        blocks,
+        &rpo,
+        |b, visit| {
+            let range = view.block(Block(u32_of(b)));
+            if range.is_empty() {
+                return;
+            }
+            let term = range.end - 1;
+            walk_operands(view, term, &mut |w| {
+                if let Word::Block(to) = w {
+                    visit(idx(to));
+                }
+            });
+        },
+        &event_start,
+        &events,
+        &never_kill,
+        base_offset,
+        frame_limit,
+        output_alloc,
+    )
 }
 
 /// Precomputes in one O(B) pass, for every block `b`, the `Op::Switch` terminator instruction

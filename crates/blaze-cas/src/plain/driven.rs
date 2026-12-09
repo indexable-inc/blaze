@@ -1056,6 +1056,16 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         self.core.set_staged_owner_check(check);
     }
 
+    /// [`Plain::set_external_reader_since`].
+    pub fn set_external_reader_since(&mut self, since_ns: Option<u64>) {
+        self.core.set_external_reader_since(since_ns);
+    }
+
+    /// [`Plain::set_session_pinned`].
+    pub fn set_session_pinned(&mut self, pinned: bool) {
+        self.core.set_session_pinned(pinned);
+    }
+
     /// [`Plain::reclaim_dead_leases`].
     pub fn reclaim_dead_leases(&mut self, check: &dyn PidCheck) -> u32 {
         self.core.reclaim_dead_leases(check)

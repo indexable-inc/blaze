@@ -2792,6 +2792,15 @@ pub struct Plain<A: Allocator + Clone> {
     /// This process's OS PID (`0` when unknown/simulated), recorded in committed [`Lease`] rows.
     pid: u32,
     staged_owner_check: &'static (dyn PidCheck + Sync),
+    /// Earliest wall-clock timestamp (`opened_ns` or `now_ns - ACTIVE_SESSION_GRACE_NS`) of any
+    /// live external `blaze` process holding a session lease under `~/.blaze/store/locks/`.
+    /// Prevents GC from unlinking retired segments or staged temp files whose grace window
+    /// overlaps a live reader that has not yet committed a manifest lease.
+    external_reader_since: Option<u64>,
+    /// True when this process published an active on-disk session lease before opening the store
+    /// (guaranteeing concurrent GC will not unlink segments named by our open generation past
+    /// `GRACE_NS`).
+    session_pinned: bool,
     /// Lease holder nonces proven dead on this boot by [`Plain::reclaim_dead_leases`].
     reclaimed_leases: blaze_own::Vec<u64, A>,
     /// The slice [`Plain::fold_slice`] wrote, for the next commit's flip; then, being flipped.
@@ -3286,6 +3295,8 @@ impl<A: Allocator + Clone> Plain<A> {
             released: false,
             pid: 0,
             staged_owner_check: &NoPidCheck,
+            external_reader_since: None,
+            session_pinned: false,
             reclaimed_leases: blaze_own::Vec::new_in(a()),
             folding: None,
             fold_asked: false,
@@ -3333,6 +3344,29 @@ impl<A: Allocator + Clone> Plain<A> {
 
     pub(super) fn set_staged_owner_check(&mut self, check: &'static (dyn PidCheck + Sync)) {
         self.staged_owner_check = check;
+    }
+
+    /// Sets the external live-reader floor (`min(oldest_active_session_opened_ns,
+    /// now_ns - ACTIVE_SESSION_GRACE_NS)`) discovered from `<HOME>/.blaze/store/locks/`.
+    /// When `Some(floor_ns)`, retired files whose `retired_at + GRACE_NS > floor_ns` are never
+    /// unlinked, protecting live readers and freshly written records mid-warmup.
+    pub fn set_external_reader_since(&mut self, since_ns: Option<u64>) {
+        self.external_reader_since = since_ns;
+    }
+
+    /// Marks whether this process holds an active on-disk session lease acquired before open.
+    pub fn set_session_pinned(&mut self, pinned: bool) {
+        self.session_pinned = pinned;
+    }
+
+    /// Earliest open timestamp across live manifest leases and any active external session lease.
+    fn oldest_reader_open_ns(&self, leases: &[Lease], now_ns: u64) -> Option<u64> {
+        leases
+            .iter()
+            .filter(|lease| self.lease_live(lease, now_ns))
+            .map(|lease| lease.opened_ns)
+            .chain(self.external_reader_since)
+            .min()
     }
 
     /// This process's recorded OS PID (`0` when unknown/simulated).
@@ -5050,12 +5084,10 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     /// Whether any retired file is past `GRACE_NS`, unmarked as lost, and not held by any active
-    /// lease opened before its grace window elapsed (matching the unlink rule in [`Plain::build`]).
+    /// lease or external session opened before its grace window elapsed (matching the unlink rule
+    /// in [`Plain::build`]).
     fn has_unlinkable_retired(&self, now_ns: u64) -> bool {
-        let oldest_open = self.manifest.leases.iter()
-            .filter(|lease| self.lease_live(lease, now_ns))
-            .map(|lease| lease.opened_ns)
-            .min();
+        let oldest_open = self.oldest_reader_open_ns(&self.manifest.leases, now_ns);
         self.manifest.retired.iter().any(|it| {
             let deadline = it.since_ns.saturating_add(GRACE_NS);
             it.lost.is_none() && deadline <= now_ns && oldest_open.is_none_or(|opened| opened >= deadline)
@@ -5296,7 +5328,7 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         let all_ns = self.plant() == Plant::IgnoresNamespace;
         let trust_corrupt = self.plant() == Plant::TrustsCorruptSidecar;
-        let late = now_ns.saturating_sub(self.opened_ns) > GRACE_NS;
+        let late = !self.session_pinned && now_ns.saturating_sub(self.opened_ns) > GRACE_NS;
         let mut to_check_parked: blaze_own::Vec<u64, A> = self.own_vec();
         let mut to_map_rows: blaze_own::Vec<(usize, u64, bool), A> = self.own_vec();
         for (row, seg) in self.manifest.segments.iter().enumerate() {
@@ -7938,16 +7970,15 @@ impl<A: Allocator + Clone> Plain<A> {
         };
         let expired_roots = self.manifest.roots.iter().filter(|it| it.expires_ns != NEVER && it.expires_ns <= now_ns).count().saturate::<u32>();
         let evict_roots = evict.as_ref().map_or(0, |it| it.len().saturate::<u32>());
+        let oldest_open = self.oldest_reader_open_ns(&self.manifest.leases, now_ns);
         let retired_ready = self.manifest
             .retired
             .iter()
             .filter(|it| {
+                let deadline = it.since_ns.saturating_add(GRACE_NS);
                 it.lost.is_none()
-                    && it.since_ns.saturating_add(GRACE_NS) <= now_ns
-                    && !self.manifest.leases.iter().any(|lease| {
-                        self.lease_live(lease, now_ns)
-                            && lease.opened_ns < it.since_ns.saturating_add(GRACE_NS)
-                    })
+                    && deadline <= now_ns
+                    && oldest_open.is_none_or(|opened| opened >= deadline)
             })
             .count().saturate::<u32>();
         let reclaimable_bytes = total_bytes.saturating_sub(surviving_live);
@@ -9168,7 +9199,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 checked = true;
                 continue;
             }
-            if now_ns.max(self.now_ns).saturating_sub(self.opened_ns) > GRACE_NS {
+            if !self.session_pinned && now_ns.max(self.now_ns).saturating_sub(self.opened_ns) > GRACE_NS {
                 return Err(StoreError::Lost {
                     segment: seg.id,
                     generation: self.manifest.generation,
@@ -9251,8 +9282,10 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             if parse_sidecar_temp(leaf) {
                 // A staged file can belong to a live writer. Give it the same grace as
-                // retired objects. If it is still in use, its rename can fail safely.
-                if !meta.dir && meta.modified_ns.saturating_add(GRACE_NS) <= now_ns {
+                // retired objects, and also keep it while any live external session pins it.
+                let deadline = meta.modified_ns.saturating_add(GRACE_NS);
+                let held_by_session = self.external_reader_since.is_some_and(|opened| opened < deadline);
+                if !meta.dir && deadline <= now_ns && !held_by_session {
                     effects.push(Effect::Remove { file: name.share(), tag: self.tag(SIDECAR_CLEANUP, 0) });
                 }
                 continue;
@@ -10390,7 +10423,7 @@ impl<A: Allocator + Clone> Plain<A> {
         // kernel drops the pages only with the last reference), so a reader that mapped a
         // segment is never hurt by the unlink, and one that has not is held off by the rule.
         let mut removals = Vec::new_in(self.alloc.clone());
-        let oldest_open = m.leases.iter().map(|it| it.opened_ns).min();
+        let oldest_open = m.leases.iter().map(|it| it.opened_ns).chain(self.external_reader_since).min();
         if let Some(slice) = folded.as_ref()
             && slice.stats.aborted
             && let Some((_, file)) = slice.seg.as_ref()

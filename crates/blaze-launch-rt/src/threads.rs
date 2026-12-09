@@ -84,10 +84,24 @@ struct Ending {
 /// The rounds a thread's end waits through: the program's destructors run in the earlier.
 const ROUNDS: u8 = 4;
 
-/// Makes this process's launcher the one [`create`] tells of new threads, and gives the
-/// calling thread (the program's main thread) its [`Mutator`], which it keeps until the
-/// process ends. Called once, before any of the program's code runs.
-pub fn adopt(shared: &Arc<Shared>) -> Result<Mutator, i32> {
+/// Scoped primary-thread adoption handle returned by [`adopt_scoped`]: leaves the sampler
+/// strictly before dropping its [`Mutator`] (matching [`ended`]), or keeps both alive until
+/// process exit when forgotten via `core::mem::forget` (`End::Exit`).
+pub struct AdoptedMain {
+    sampled: Option<crate::sample::register::Entered>,
+    mutator: Option<Mutator>,
+}
+
+impl Drop for AdoptedMain {
+    fn drop(&mut self) {
+        if let Some(entered) = self.sampled.take() {
+            crate::sample::register::leave(entered);
+        }
+        drop(self.mutator.take());
+    }
+}
+
+fn adopt_parts(shared: &Arc<Shared>) -> Result<(Mutator, Option<crate::sample::register::Entered>), i32> {
     #[cfg(target_os = "macos")]
     let key = thread::key_create(Some(ended)).map_err(|error| i32::from(error.raw()))?;
     #[cfg(not(target_os = "macos"))]
@@ -105,8 +119,27 @@ pub fn adopt(shared: &Arc<Shared>) -> Result<Mutator, i32> {
     // One count of the `Arc` is leaked: threads announce to it for the life of the process.
     STATE.shared.store(Arc::into_raw(Arc::clone(shared)).cast_mut(), Ordering::Release);
     let me = shared.birth().begin();
+    let sampled = crate::sample::register::enter(me.thread().0);
+    Ok((me, sampled))
+}
+
+/// Like [`adopt`], returning an [`AdoptedMain`] guard that cleanly unregisters the calling thread
+/// from the sampler on drop (used when `run_mode` executes guest `main()` on a dedicated 64 MiB
+/// stack thread and returns via `End::Return`).
+pub fn adopt_scoped(shared: &Arc<Shared>) -> Result<AdoptedMain, i32> {
+    let (me, sampled) = adopt_parts(shared)?;
+    Ok(AdoptedMain { sampled, mutator: Some(me) })
+}
+
+/// Makes this process's launcher the one [`create`] tells of new threads, and gives the
+/// calling thread (the program's main thread) its [`Mutator`], which it keeps until the
+/// process ends. Called once, before any of the program's code runs.
+pub fn adopt(shared: &Arc<Shared>) -> Result<Mutator, i32> {
+    let (me, sampled) = adopt_parts(shared)?;
     // The main thread is sampled for the life of the process (D100 point 4).
-    crate::sample::register::enter_main(me.thread().0);
+    if let Some(entered) = sampled {
+        core::mem::forget(entered);
+    }
     Ok(me)
 }
 

@@ -12,10 +12,12 @@ use bstd::path::Path;
 use bstd::test::BUDGET;
 
 use super::{
-    AUX_EXPIRY_NS, AuxCaps, AuxLimits, AuxSweepPlant, CACHE_EXPIRY_NS, DEFAULT_BUDGET, GcError, GcOpts,
-    ORPHAN_GRACE_NS, PidProbe, PidState, VIEWER_DEAD_GRACE_NS, parse_args, parse_budget_values,
-    parse_meta_pid, parse_native_work_pid, parse_pid_prefix, run_with, should_sweep_run,
-    sweep_aux_for_budget, sweep_aux_with, sweep_aux_with_caps, sweep_aux_with_limits, sweep_toolchain_packs, try_acquire_gc_lock,
+    ACTIVE_SESSION_GRACE_NS, AUX_EXPIRY_NS, AuxCaps, AuxLimits, AuxSweepPlant, CACHE_EXPIRY_NS,
+    DEFAULT_BUDGET, GcError, GcOpts, ORPHAN_GRACE_NS, PidProbe, PidState, VIEWER_DEAD_GRACE_NS,
+    acquire_session_lease, parse_args, parse_budget_values, parse_meta_pid, parse_native_work_pid,
+    parse_pid_prefix, parse_session_lease, run_with, run_with_probe, scan_session_leases,
+    should_sweep_run, sweep_aux_for_budget, sweep_aux_with, sweep_aux_with_caps,
+    sweep_aux_with_limits, sweep_toolchain_packs, try_acquire_gc_lock,
 };
 use crate::CliError;
 use crate::store::plain_place::{Facts, STORE_DIR, STORE_ROOT};
@@ -729,6 +731,150 @@ fn a_variable_the_env_may_not_read_is_an_error_never_unset() {
         Err(CliError::EnvName(_)) => {}
         other => panic!("a name that is no variable's must be refused, got {other:?}"),
     }
+}
+
+/// Causal test (Rule 23, Rule 43): while a live `blaze` / `blaze jit-exec` process holds a
+/// session lease under `store/locks/`, GC MUST NEVER unlink retired plain-store segments or
+/// recently-written `run/records/` / `build-script/files/` records (even past `GRACE_NS` and
+/// over byte caps), MUST reap dead-PID lease files, and MUST immediately reclaim expired
+/// unreferenced records once the live session lease drops.
+#[test]
+fn gc_session_lease_pins_live_store_and_aux_records_and_reclaims_after_release() {
+    use core::time::Duration;
+    use blaze_cas::plain::GRACE_NS;
+
+    assert_eq!(parse_session_lease(b"pid=1001\nopened_ns=42000\n"), Some((1001, 42_000)));
+    assert_eq!(parse_session_lease(b"pid=0\nopened_ns=42000\n"), None);
+    assert_eq!(parse_session_lease(b"pid=1001\n"), None);
+
+    let io = Io::simulated(SimWorld::new(81, Limits::USUAL));
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+    let fs = io.need_fs().expect("fs");
+    let host = io.need_host().expect("host");
+    let clock = io.need_clock().expect("clock");
+    let mut rng = io.need_rng().expect("rng");
+    let out = io.need_out().expect("out");
+    let err = io.need_err().expect("err");
+    let heap = blaze_own::testing::heap();
+
+    let home = Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
+    let put = |rel: &str, bytes: &[u8]| {
+        home.dir().publish(&cx, &Path::new(rel).expect("path"), Content::bytes(bytes), Durable::No).expect("publish");
+    };
+
+    // 1. Seed ancient aux entries (> 10 minutes older than the live session).
+    put("run/records/ancient-stale", &[1u8; 200]);
+    put("build-script/files/ancient.a", &[2u8; 200]);
+    clock.sleep(&cx, Duration::from_nanos(ACTIVE_SESSION_GRACE_NS + 60_000_000_000)).expect("sleep ancient");
+
+    // 2. Seed 6 small unleased segments in the plain store (so tier-0 compaction retires them)
+    //    plus 1 rooted live record.
+    {
+        let lent = home.open_store(&Settings::default(), Facts { boot: Some(1), nonce: 10 }, heap.alloc()).expect("open seed");
+        let live_k = key(900);
+        let live_bytes = payload(900, 1024);
+        lent.put(&live_k, Namespace::LOCAL, TEST_TAG, &live_bytes).expect("put live");
+        lent.root_for("ans.live", &[live_k], ROOT_LIFE_NS).expect("root live");
+        lent.release_lease();
+        lent.commit().expect("commit live");
+        for i in 0..6u32 {
+            let k = key(910 + i);
+            let b = payload(910 + i, 1024);
+            lent.put(&k, Namespace::LOCAL, TEST_TAG, &b).expect("put seg");
+            lent.release_lease();
+            lent.commit().expect("commit seg");
+        }
+    }
+
+    // 3. Acquire a live session lease (PID 1001) and a dead crashed process lease (PID 2002).
+    let live_opened_ns = clock.wall().as_ns();
+    let mut live_lease = acquire_session_lease(&cx, home.dir(), None, 1001, 0xaa, live_opened_ns, heap.alloc()).expect("live lease");
+    let dead_lease = acquire_session_lease(&cx, home.dir(), None, 2002, 0xbb, live_opened_ns, heap.alloc()).expect("dead lease");
+    let dead_rel = bstd::mem::format_in!(cx.frame(), "{}", dead_lease.rel_path());
+
+    // Write freshly materialized JIT records while live PID 1001 is warming up.
+    put("run/records/ecff0416.bzbi", &[7u8; 200]);
+    put("build-script/files/df4ad3a3.a", &[8u8; 200]);
+
+    let probe = FixedPids(&[1001]);
+
+    // 4. First GC compacts the 6 tier-0 segments into 1 merged segment (retiring the 6 originals),
+    //    reaps dead PID 2002's lease, and keeps live PID 1001's lease intact.
+    let pass1 = run_with_probe(
+        &cx,
+        &fs,
+        &host,
+        &clock,
+        &mut rng,
+        Some(crate::store::HomeRoot::UserHome("/h")),
+        GcOpts { max_store_bytes: None, dry_run: false, all_formats: false, background: true },
+        &probe,
+        &out,
+        &err,
+        heap,
+    )
+    .expect("gc pass 1");
+    assert_eq!(pass1.files_unlinked, 0, "freshly retired segments must not unlink on pass 1");
+    assert!(home.dir().stat(&cx, &Path::new(dead_rel.as_str()).expect("p")).expect("s").is_none(), "dead-PID lease must be reaped");
+    assert!(home.dir().stat(&cx, &Path::new(live_lease.rel_path()).expect("p")).expect("s").is_some(), "live-PID lease must survive");
+
+    // 5. Advance past `GRACE_NS` (90s) while live PID 1001 STILL holds its session lease:
+    //    GC MUST NOT unlink retired store segments and MUST NOT LRU-evict freshly written aux records!
+    clock.sleep(&cx, Duration::from_nanos(GRACE_NS + 30_000_000_000)).expect("sleep past grace");
+    let now_live = clock.wall().as_ns();
+    let sessions = scan_session_leases(&cx, home.dir(), now_live, None, &probe, true);
+    assert_eq!(sessions.live_count, 1, "live session 1001 must be detected");
+    assert!(sessions.pin_cutoff_ns(now_live).is_some_and(|c| c <= live_opened_ns));
+
+    let pass2 = run_with_probe(
+        &cx,
+        &fs,
+        &host,
+        &clock,
+        &mut rng,
+        Some(crate::store::HomeRoot::UserHome("/h")),
+        GcOpts { max_store_bytes: None, dry_run: false, all_formats: false, background: true },
+        &probe,
+        &out,
+        &err,
+        heap,
+    )
+    .expect("gc pass 2 while pinned");
+    assert_eq!(pass2.files_unlinked, 0, "active session lease MUST prevent unlinking retired segments past GRACE_NS: {pass2:?}");
+
+    // Tight 50-byte aux cap while live PID 1001 holds its lease: ancient entries (>10m before
+    // session) evict cleanly, while freshly written JIT/build-script records STAY PROTECTED!
+    let tight = AuxCaps { build_script_files: 50, native_work: 0, run_records: 50 };
+    let aux_pinned = sweep_aux_with_caps(&cx, home.dir(), now_live, tight, &probe, false, AuxSweepPlant::None);
+    assert_eq!(aux_pinned.files, 2, "only the 2 ancient pre-session entries should evict under tight cap: {aux_pinned:?}");
+    assert!(home.dir().stat(&cx, &Path::new("run/records/ancient-stale").expect("p")).expect("s").is_none());
+    assert!(home.dir().stat(&cx, &Path::new("build-script/files/ancient.a").expect("p")).expect("s").is_none());
+    assert!(home.dir().stat(&cx, &Path::new("run/records/ecff0416.bzbi").expect("p")).expect("s").is_some(), "active JIT record must survive GC");
+    assert!(home.dir().stat(&cx, &Path::new("build-script/files/df4ad3a3.a").expect("p")).expect("s").is_some(), "active build-script record must survive GC");
+
+    // 6. Planted-bug control (Rule 43): ignoring session leases deletes the active JIT records!
+    let planted_dry = sweep_aux_with_caps(&cx, home.dir(), now_live, tight, &probe, true, AuxSweepPlant::IgnoreSessionLease);
+    assert_eq!(planted_dry.files, 2, "planted IgnoreSessionLease must flag both active records for deletion");
+
+    // 7. Release live PID 1001's session lease -> GC immediately unlinks retired segments & over-cap aux files!
+    live_lease.release(&cx, home.dir());
+    let pass3 = run_with_probe(
+        &cx,
+        &fs,
+        &host,
+        &clock,
+        &mut rng,
+        Some(crate::store::HomeRoot::UserHome("/h")),
+        GcOpts { max_store_bytes: None, dry_run: false, all_formats: false, background: true },
+        &probe,
+        &out,
+        &err,
+        heap,
+    )
+    .expect("gc pass 3 after release");
+    assert!(pass3.files_unlinked >= 5, "dropping session lease must unblock unlinking retired segments: {pass3:?}");
+    let aux_after = sweep_aux_with_caps(&cx, home.dir(), clock.wall().as_ns(), tight, &probe, false, AuxSweepPlant::None);
+    assert_eq!(aux_after.files, 2, "dropping session lease must unblock over-cap aux LRU eviction: {aux_after:?}");
 }
 
 /// The `v2/runs/` sweep's DST (rule 43, the change of c9159d8762 to what it deletes):

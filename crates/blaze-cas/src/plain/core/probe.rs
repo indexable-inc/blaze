@@ -415,10 +415,11 @@ impl<A: Allocator + Clone> Plain<A> {
         Some(Placed { key: found.key, tag: entry.tag, namespace: mapped.seg().namespace, segment: mapped.seg().digest, file: mapped.file().share(), at: entry.at, len: entry.len })
     }
 
-    /// One row's map asked, within the grace of the open (see the module's docs).
+    /// One row's map asked, within the grace of the open (see the module's docs) or while this
+    /// process holds an active on-disk session lease pinning its open generation against GC.
     fn ask_map(&mut self, row: usize, now_ns: u64, effects: &mut Vec<Effect>) -> Result<(), StoreError> {
         let seg = self.manifest.segments[row];
-        if now_ns.saturating_sub(self.opened_ns) > GRACE_NS {
+        if !self.session_pinned && now_ns.saturating_sub(self.opened_ns) > GRACE_NS {
             return Err(StoreError::Lost { segment: seg.id, generation: self.manifest.generation, what: LATE_MAP });
         }
         self.queue_map(row, seg.id, effects);
@@ -506,7 +507,7 @@ impl<A: Allocator + Clone> Plain<A> {
         if self.eager {
             return Ok(false);
         }
-        let late = now_ns.saturating_sub(self.opened_ns) > GRACE_NS;
+        let late = !self.session_pinned && now_ns.saturating_sub(self.opened_ns) > GRACE_NS;
         let mut to_map = 0usize;
         let mut sealed_to_map = 0usize;
         for seg in &self.manifest.segments {

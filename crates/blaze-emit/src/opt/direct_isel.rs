@@ -22,6 +22,7 @@ use blaze_lir::{
     AtomicRmw, Block, BlockKind, BuildError, Flags, FloatCond, IntCond, LirSink, LirTables,
     LirTablesView, Op, Sink, Ty, Value,
     func::{Conv, DataId, FnAttrs, ParamKind, RefId, RefKind, Sig, SigId, SigRec, SlotId, SlotKind, SlotRec},
+    op::{Layout, Word, walk},
 };
 use blaze_own::{Alloc, Vec};
 use blaze_tier::{CallClobbers, Emitted, Machine, Names, Os, Outside, TierError, TierName};
@@ -602,6 +603,13 @@ pub struct DirectFastIselSink<'a> {
 
     // Stack slots & running outgoing call argument high-water mark.
     slot_rel_offs: Vec<u32, Alloc<'a>>,
+    slot_recs: Vec<SlotRec, Alloc<'a>>,
+    val_slot_prov: Vec<u32, Alloc<'a>>,
+    slot_events: Vec<(u32, u32), Alloc<'a>>,
+    slot_never_kill: Vec<bool, Alloc<'a>>,
+    first_event_slot: u32,
+    multi_event_slots: bool,
+    slot_prov_incomplete: bool,
     slots_cursor: u32,
     most_slot_align: u32,
     max_outgoing_args: u32,
@@ -665,6 +673,13 @@ impl<'a> DirectFastIselSink<'a> {
             ret_gpr_mask: 0,
             ret_fp_mask: 0,
             slot_rel_offs: Vec::new_in(alloc),
+            slot_recs: Vec::new_in(alloc),
+            val_slot_prov: Vec::new_in(alloc),
+            slot_events: Vec::new_in(alloc),
+            slot_never_kill: Vec::new_in(alloc),
+            first_event_slot: NONE_U32,
+            multi_event_slots: false,
+            slot_prov_incomplete: false,
             slots_cursor: 0,
             most_slot_align: 16,
             max_outgoing_args: 0,
@@ -1762,6 +1777,264 @@ impl<'a> DirectFastIselSink<'a> {
         }
     }
 
+    #[inline]
+    fn push_slot_event(&mut self, mblk: u32, slot_raw: u32, dead: bool) {
+        if self.first_event_slot == NONE_U32 {
+            self.first_event_slot = slot_raw;
+        } else if self.first_event_slot != slot_raw {
+            self.multi_event_slots = true;
+        }
+        self.slot_events.push((mblk, (slot_raw << 1) | u32::from(dead)));
+    }
+
+    /// Records LIR stack-slot provenance (`SlotAddr` -> `PtrAdd`/`Freeze`/`PtrWithAddr`) and
+    /// per-`MBlock` `Live`/`Dead` events while streaming so [`Self::pack_slots_colored`] can
+    /// color disjoint/dead local stack slots before [`Self::resolve_deferred_defs`] patches them.
+    fn record_slot_op_events(&mut self, val: Value, op: Op, ty: Ty, data: u32, extra: &[u32]) {
+        if self.slot_recs.is_empty() || self.slot_prov_incomplete {
+            return;
+        }
+        let v_idx = val.index();
+        if self.val_slot_prov.len() <= v_idx {
+            self.val_slot_prov.resize(v_idx.saturating_add(1), NONE_U32);
+        }
+        let slot_count = self.slot_recs.len();
+        let mblk = self.cur_mblk.0;
+        if op == Op::SlotLive {
+            if to_idx(data) < slot_count {
+                self.push_slot_event(mblk, data, false);
+            }
+        } else if op == Op::SlotDead {
+            if to_idx(data) < slot_count {
+                self.push_slot_event(mblk, data, true);
+            }
+        } else if op == Op::SlotAddr {
+            if to_idx(data) < slot_count {
+                self.val_slot_prov[v_idx] = data;
+            }
+        } else if op == Op::PtrAdd || op == Op::PtrWithAddr {
+            if let Some(&src_raw) = extra.first() {
+                let src_idx = to_idx(src_raw);
+                if let Some(&inherited) = self.val_slot_prov.get(src_idx) {
+                    self.val_slot_prov[v_idx] = inherited;
+                } else {
+                    self.slot_prov_incomplete = true;
+                }
+            }
+        } else if op == Op::Freeze {
+            let src_idx = to_idx(data);
+            if let Some(&inherited) = self.val_slot_prov.get(src_idx) {
+                self.val_slot_prov[v_idx] = inherited;
+            } else {
+                self.slot_prov_incomplete = true;
+            }
+        } else if op == Op::Switch {
+            let scrut = Value(extra.first().copied().unwrap_or(0));
+            let scrut_ty = self.vals.get(scrut.index()).map_or(Ty::NONE, |e| e.ty);
+            let scrut_words = to_idx(scrut_ty.const_words());
+            let mut mark_use = |this: &mut Self, v_raw: u32| {
+                let vi = to_idx(v_raw);
+                if let Some(&s_raw) = this.val_slot_prov.get(vi) {
+                    if s_raw != NONE_U32 {
+                        this.push_slot_event(mblk, s_raw, false);
+                        if let Some(nk) = this.slot_never_kill.get_mut(to_idx(s_raw)) {
+                            *nk = true;
+                        }
+                    }
+                } else {
+                    this.slot_prov_incomplete = true;
+                }
+            };
+            mark_use(self, scrut.0);
+            let def_argc = to_idx(extra.get(2).copied().unwrap_or(0));
+            if let Some(def_args) = extra.get(3..3 + def_argc) {
+                for &arg in def_args {
+                    mark_use(self, arg);
+                }
+            }
+            let mut pos = 3 + def_argc;
+            let n_cases = to_idx(extra.get(pos).copied().unwrap_or(0));
+            pos += 1;
+            for _ in 0..n_cases {
+                pos = pos.saturating_add(scrut_words).saturating_add(1);
+                let c_argc = to_idx(extra.get(pos).copied().unwrap_or(0));
+                pos += 1;
+                if let Some(c_args) = extra.get(pos..pos + c_argc) {
+                    for &arg in c_args {
+                        mark_use(self, arg);
+                    }
+                }
+                pos = pos.saturating_add(c_argc);
+            }
+        } else {
+            let layout = op.info().layout;
+            let words: &[u32] = match layout {
+                Layout::None => &[],
+                Layout::Data(_) => core::slice::from_ref(&data),
+                Layout::Extra(_) => extra,
+            };
+            let escapes = op == Op::Select || op.is_terminator();
+            let mut incomplete = false;
+            let val_slot_prov = &self.val_slot_prov;
+            let slot_events = &mut self.slot_events;
+            let slot_never_kill = &mut self.slot_never_kill;
+            let first_event_slot = &mut self.first_event_slot;
+            let multi_event_slots = &mut self.multi_event_slots;
+            let walked = walk::<()>(words, layout.fields(), ty, &[], &mut |w| {
+                if let Word::Value(v_raw) = w {
+                    let vi = to_idx(v_raw);
+                    if let Some(&s_raw) = val_slot_prov.get(vi) {
+                        if s_raw != NONE_U32 {
+                            if *first_event_slot == NONE_U32 {
+                                *first_event_slot = s_raw;
+                            } else if *first_event_slot != s_raw {
+                                *multi_event_slots = true;
+                            }
+                            slot_events.push((mblk, s_raw << 1));
+                            if escapes
+                                && let Some(nk) = slot_never_kill.get_mut(to_idx(s_raw))
+                            {
+                                *nk = true;
+                            }
+                        }
+                    } else {
+                        incomplete = true;
+                    }
+                }
+                Ok(())
+            });
+            if incomplete || walked.is_err() {
+                self.slot_prov_incomplete = true;
+            }
+        }
+    }
+
+    /// Runs lifetime-colored stack-slot packing (`crate::pass::frame::pack_slots_from_events`)
+    /// over `self.mfunc` for multi-slot frames > 1 KiB before [`Self::resolve_deferred_defs`]
+    /// patches `SlotAddr` and `slot_mem_fixups`, reclaiming disjoint/dead local stack bytes.
+    fn pack_slots_colored(&mut self) -> Result<(), DirectIselError> {
+        if self.slot_prov_incomplete
+            || !self.multi_event_slots
+            || self.slot_recs.len() <= 1
+            || self.slots_cursor <= 1024
+            || self.mfunc.block_order.is_empty()
+        {
+            return Ok(());
+        }
+        self.mfunc.rebuild_cfg(self.alloc);
+        let blocks = self.mfunc.block_order.len();
+        let total_mblocks = self.mfunc.block_insts.len();
+        let mut mblk_to_dense: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(total_mblocks, self.alloc);
+        mblk_to_dense.resize(total_mblocks, NONE_U32);
+        for (dense, &mb) in self.mfunc.block_order.iter().enumerate() {
+            if let Some(slot) = mblk_to_dense.get_mut(to_idx(mb.0)) {
+                *slot = u32_of(dense).unwrap_or(NONE_U32);
+            }
+        }
+
+        // Compute dense RPO over reachable `block_order` starting at block 0.
+        let mut visited: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(blocks, self.alloc);
+        visited.resize(blocks, false);
+        let mut postorder: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(blocks, self.alloc);
+        let mut stack: Vec<(usize, usize), Alloc<'a>> = Vec::with_capacity_in(blocks, self.alloc);
+        visited[0] = true;
+        stack.push((0, 0));
+        while let Some((b, next_s)) = stack.pop() {
+            let mb = self.mfunc.block_order[b];
+            let succs = self.mfunc.block_succs(mb);
+            if next_s < succs.len() {
+                stack.push((b, next_s + 1));
+                let succ_mb = succs[next_s];
+                if let Some(&succ_dense) = mblk_to_dense.get(to_idx(succ_mb.0))
+                    && succ_dense != NONE_U32
+                {
+                    let sd = to_idx(succ_dense);
+                    if !visited[sd] {
+                        visited[sd] = true;
+                        stack.push((sd, 0));
+                    }
+                }
+            } else {
+                postorder.push(u32_of(b).unwrap_or(0));
+            }
+        }
+        postorder.reverse();
+
+        // Counting-sort recorded `(mblk, event)` pairs by dense block index preserving intra-block order.
+        let mut counts: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(blocks, self.alloc);
+        counts.resize(blocks, 0);
+        let mut total_events = 0usize;
+        for &(mb_raw, _) in self.slot_events.iter() {
+            if let Some(&dense) = mblk_to_dense.get(to_idx(mb_raw))
+                && dense != NONE_U32
+            {
+                counts[to_idx(dense)] = counts[to_idx(dense)].saturating_add(1);
+                total_events = total_events.saturating_add(1);
+            }
+        }
+        let mut event_start: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(blocks + 1, self.alloc);
+        let mut cursor: u32 = 0;
+        for &c in counts.iter() {
+            event_start.push(cursor);
+            cursor = cursor.saturating_add(c);
+        }
+        event_start.push(cursor);
+
+        let mut write_at: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(blocks, self.alloc);
+        write_at.extend_from_slice(&event_start[..blocks]);
+        let mut events: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(total_events, self.alloc);
+        events.resize(total_events, 0);
+        for &(mb_raw, ev) in self.slot_events.iter() {
+            if let Some(&dense) = mblk_to_dense.get(to_idx(mb_raw))
+                && dense != NONE_U32
+            {
+                let d = to_idx(dense);
+                let pos = to_idx(write_at[d]);
+                write_at[d] = write_at[d].saturating_add(1);
+                if let Some(dst) = events.get_mut(pos) {
+                    *dst = ev;
+                }
+            }
+        }
+
+        let mfunc = &self.mfunc;
+        let packed = crate::pass::frame::pack_slots_from_events(
+            &self.slot_recs,
+            blocks,
+            &postorder,
+            |b, visit| {
+                let mb = mfunc.block_order[b];
+                for &succ_mb in mfunc.block_succs(mb) {
+                    if let Some(&sd) = mblk_to_dense.get(to_idx(succ_mb.0))
+                        && sd != NONE_U32
+                    {
+                        visit(to_idx(sd));
+                    }
+                }
+            },
+            &event_start,
+            &events,
+            &self.slot_never_kill,
+            0,
+            crate::pass::FRAME_LIMIT,
+            self.alloc,
+        )
+        .map_err(|_| DirectIselError::Tier(TierError::TooLarge {
+            tier: TierName::Optimizer,
+            what: "local stack slots",
+        }))?;
+        let packed_end = u32::try_from(packed.end).map_err(|_| {
+            DirectIselError::Tier(TierError::TooLarge {
+                tier: TierName::Optimizer,
+                what: "local stack slots",
+            })
+        })?;
+        self.slot_rel_offs.clear();
+        self.slot_rel_offs.extend_from_slice(&packed.slot_at);
+        self.slots_cursor = packed_end;
+        Ok(())
+    }
+
     fn stack_recipe_off(&self, slot: SlotId, disp: i64) -> i64 {
         // Recipe displacement is a wrapping machine pointer offset.
         (i64::from(self.max_outgoing_args) + i64::from(self.slot_rel_offs[slot.index()])).wrapping_add(disp)
@@ -1933,6 +2206,8 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
 
     fn push_slot(&mut self, rec: SlotRec) -> SlotId {
         let id = u32_of(self.slot_rel_offs.len()).unwrap_or(u32::MAX);
+        self.slot_recs.push(rec);
+        self.slot_never_kill.push(false);
         if !direct_slot_admitted(rec) {
             self.fail(DirectIselError::UnsupportedOp {
                 op: Op::SlotAddr,
@@ -2007,6 +2282,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             self.fail_unsupported(op, val, what);
             return;
         }
+        self.record_slot_op_events(val, op, ty, data, extra);
 
         if op != Op::Param {
             self.flush_entry_params();
@@ -3905,9 +4181,11 @@ impl<'a> DirectFastIselSink<'a> {
             });
         }
 
-        // 1. Finalize blocks and deferred address recipes with the outgoing argument area known.
+        // 1. Finalize blocks, color disjoint/dead local stack slots, and resolve deferred address
+        //    recipes with both the colored slot layout and the outgoing argument area known.
         self.emit_deferred_blocks();
         self.prune_unreachable_mblocks();
+        self.pack_slots_colored()?;
         let slot_fixups_patched = self.resolve_deferred_defs();
         self.mfunc.rebuild_cfg(self.alloc);
 
@@ -4050,7 +4328,7 @@ mod tests {
     use blaze_lir::{
         BlockKind, Builder, Flags, Full, IntCond, Op, Sink, Ty, Value, VerifiedFunc,
         builder::{MemAttrs, Param, Variadic},
-        func::{Conv, Head, LirTables, ParamFactsRec, ParamKind, ParamRec, RefKind, Sig, SlotKind, SlotRec},
+        func::{Conv, Head, LirTables, ParamFactsRec, ParamKind, ParamRec, RefKind, Sig, SlotId, SlotKind, SlotRec},
     };
     use blaze_own::{Alloc, testing::heap};
     use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RoutinePlaces};
@@ -6455,5 +6733,98 @@ mod tests {
         );
         assert!(dir_allocs.get() < func_allocs.get(), "DirectFastIselSink must cut end-to-end allocations");
         assert!(dir_bytes.get() < func_bytes.get(), "DirectFastIselSink must cut end-to-end bytes");
+    }
+
+    /// Causal proof (Bug 2 / Rule 23): `DirectFastIselSink` MUST color disjoint large stack slots
+    /// so sequential 1 MiB temporaries (12 MiB total uncolored — exceeding macOS's 8 MiB main
+    /// stack!) fold into a single ~1 MiB stack frame, while simultaneously-live overlapping slots
+    /// remain disjoint and execute bit-identically to the reference tier.
+    #[test]
+    fn direct_isel_colors_disjoint_large_stack_slots_and_preserves_overlapping_live_slots() {
+        let alloc = heap().alloc();
+
+        // 12 sequential disjoint 1 MiB slots = 12 MiB uncolored -> MUST color to < 2 MiB!
+        fn emit_disjoint_12mib_slots<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>) {
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let mut slots = [SlotId(0); 12];
+            for s in &mut slots {
+                *s = b.slot(1 << 20, 4, SlotKind::Temp);
+            }
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let mut acc = b.param(Ty::I64);
+            for (i, &slot) in slots.iter().enumerate() {
+                b.slot_live(slot);
+                let p = b.slot_addr(slot);
+                let k = b.iconst(Ty::I64, i64::try_from(i).unwrap_or(0) + 1);
+                let val = b.binary(Op::Add, Flags::NONE, acc, k);
+                b.store(Flags::NONE, val, p, 0, MemAttrs::aligned(3));
+                let loaded = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3));
+                b.slot_dead(slot);
+                acc = loaded;
+            }
+            b.ret(&[acc]);
+        }
+
+        // 2 overlapping 2 KiB slots live at the same time -> MUST stay disjoint (>= 4 KiB frame)!
+        fn emit_overlapping_live_slots<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>) {
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let s0 = b.slot(2048, 4, SlotKind::Named);
+            let s1 = b.slot(2048, 4, SlotKind::Named);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let a = b.param(Ty::I64);
+            let b_val = b.param(Ty::I64);
+            b.slot_live(s0);
+            b.slot_live(s1);
+            let p0 = b.slot_addr(s0);
+            let p1 = b.slot_addr(s1);
+            b.store(Flags::NONE, a, p0, 0, MemAttrs::aligned(3));
+            b.store(Flags::NONE, b_val, p1, 0, MemAttrs::aligned(3));
+            let r0 = b.load(Ty::I64, Flags::NONE, p0, 0, MemAttrs::aligned(3));
+            let r1 = b.load(Ty::I64, Flags::NONE, p1, 0, MemAttrs::aligned(3));
+            b.slot_dead(s0);
+            b.slot_dead(s1);
+            let sum = b.binary(Op::Add, Flags::NONE, r0, r1);
+            b.ret(&[sum]);
+        }
+
+        let dir_disjoint = compile_via_direct_sink(emit_disjoint_12mib_slots, alloc);
+        assert!(
+            dir_disjoint.emitted.frame < (2 << 20),
+            "12 sequential disjoint 1 MiB slots must color to < 2 MiB (got {} bytes)",
+            dir_disjoint.emitted.frame
+        );
+        assert!(
+            dir_disjoint.emitted.frame >= (1 << 20),
+            "colored frame must still hold one 1 MiB slot (got {} bytes)",
+            dir_disjoint.emitted.frame
+        );
+
+        let dir_overlap = compile_via_direct_sink(emit_overlapping_live_slots, alloc);
+        assert!(
+            dir_overlap.emitted.frame >= 4096,
+            "simultaneously-live 2 KiB slots must remain disjoint (got {} bytes)",
+            dir_overlap.emitted.frame
+        );
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[expect(unsafe_code, reason = "native ARM64 JIT verification of colored stack slots")]
+        unsafe {
+            let e_dis = blaze_launch_rt::exec::Executable::new(&dir_disjoint.emitted.code, 0).expect("map disjoint");
+            let f_dis: extern "C" fn(i64) -> i64 = e_dis.as_fn();
+            assert_eq!(f_dis(100), 100 + 78, "12 disjoint 1 MiB slots must execute without overflowing 8 MiB stack");
+
+            let e_ov = blaze_launch_rt::exec::Executable::new(&dir_overlap.emitted.code, 0).expect("map overlap");
+            let f_ov: extern "C" fn(i64, i64) -> i64 = e_ov.as_fn();
+            assert_eq!(f_ov(0x1111_2222, 0x3333_4444), 0x4444_6666);
+        }
     }
 }

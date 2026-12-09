@@ -1722,3 +1722,160 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
         "reader oracle MUST catch Plant::CommitSkipsUnlinkGuard flipping an unlinked segment!"
     );
 }
+
+/// External session leases (`set_external_reader_since`) protect retired segments past `GRACE_NS`
+/// even when a live reader opened lazily without committing a manifest lease, and `set_session_pinned`
+/// lets that live reader map those segments past `GRACE_NS` without false `StoreError::Lost`.
+/// Once the session lease clears, GC immediately unlinks the retired segments.
+#[test]
+fn external_session_lease_pins_retired_segments_and_late_reads_until_released() {
+    use core::time::Duration;
+    use blaze_core::{Driver, wait::Deadline};
+    use super::core::{EffectList, GRACE_NS, Plain, Probe, ROOT_LIFE_NS};
+
+    let settle = |sim: &mut Sim, store: &mut Plain<&Frame>, effects: &mut EffectList| {
+        let mut done = core::iter::empty().collect();
+        for _ in 0..100_000u32 {
+            if !effects.is_empty() {
+                sim.submit(effects);
+            }
+            if store.ready() && effects.is_empty() && sim.in_flight() == 0 {
+                return;
+            }
+            let now = sim.now();
+            sim.poll(&mut done, Deadline::after(now, Duration::from_secs(1)));
+            let wall = sim.wall_ns();
+            for c in done.drain(..) {
+                if store.owns(c.tag) {
+                    store.complete(c, wall, effects);
+                }
+            }
+            if store.broken().is_some() {
+                return;
+            }
+        }
+        panic!("store did not settle (phase={})", store.what());
+    };
+
+    let root = test_root();
+    let mut sim = Sim::new(457, Faults::default());
+
+    // 1. Seed 6 small unleased segments (so a tier-0 merge retires them) + 1 rooted record.
+    let live_k = record(457_001);
+    {
+        let mut w = Plain::new(reached_cfg(1, &root), &root);
+        let mut effects = EffectList::new();
+        w.open(&mut effects);
+        settle(&mut sim, &mut w, &mut effects);
+        w.map_all(sim.wall_ns(), &mut effects).expect("w map_all");
+        settle(&mut sim, &mut w, &mut effects);
+        w.put(live_k, Namespace::LOCAL, TAG, &value(457_001)).expect("live put");
+        w.root_for("live.root", &[live_k], ROOT_LIFE_NS).expect("live root");
+        w.release_lease();
+        w.commit(&[], sim.wall_ns(), &mut effects).expect("live commit");
+        settle(&mut sim, &mut w, &mut effects);
+        w.take_committed().expect("live committed").expect("live ok");
+        for i in 0..6u32 {
+            let n = 457_100 + i;
+            w.put(record(n), Namespace::LOCAL, TAG, &value(n)).expect("seg put");
+            w.release_lease();
+            w.commit(&[], sim.wall_ns(), &mut effects).expect("seg commit");
+            settle(&mut sim, &mut w, &mut effects);
+            w.take_committed().expect("seg committed").expect("seg ok");
+        }
+    }
+
+    // 2. A live read-only process opens lazily (no manifest lease committed) at `reader_opened_ns`.
+    let reader_opened_ns = sim.wall_ns();
+    let mut reader = Plain::new(reached_cfg(2, &root), &root);
+    let mut re = EffectList::new();
+    reader.open(&mut re);
+    settle(&mut sim, &mut reader, &mut re);
+    reader.set_session_pinned(true);
+
+    // 3. Background GC compacts the 6 segments, retiring the originals.
+    {
+        let mut gc = Plain::new(reached_cfg(3, &root), &root);
+        let mut ge = EffectList::new();
+        gc.open(&mut ge);
+        settle(&mut sim, &mut gc, &mut ge);
+        gc.map_all(sim.wall_ns(), &mut ge).expect("gc1 map_all");
+        settle(&mut sim, &mut gc, &mut ge);
+        let mut retired_any = false;
+        for _ in 0..4u32 {
+            if !gc.compact(&mut ge) {
+                break;
+            }
+            settle(&mut sim, &mut gc, &mut ge);
+            if let Some(s) = gc.take_sliced()
+                && s.segments >= 5
+                && !s.aborted
+            {
+                retired_any = true;
+            }
+        }
+        assert!(retired_any, "tier-0 merge must retire originals");
+    }
+
+    // 4. Advance past `GRACE_NS` (90s): with the live session floor set, GC MUST NOT unlink.
+    sim.advance(Duration::from_nanos(GRACE_NS + 30_000_000_000));
+    {
+        let mut gc = Plain::new(reached_cfg(4, &root), &root);
+        let mut ge = EffectList::new();
+        gc.open(&mut ge);
+        settle(&mut sim, &mut gc, &mut ge);
+        gc.map_all(sim.wall_ns(), &mut ge).expect("gc2 map_all");
+        settle(&mut sim, &mut gc, &mut ge);
+        gc.set_external_reader_since(Some(reader_opened_ns));
+        let plan = gc.plan_gc(sim.wall_ns()).expect("plan while pinned");
+        assert_eq!(plan.retired_ready, 0, "external session lease must keep retired_ready == 0 past GRACE_NS");
+        let mut removed_pinned = 0u32;
+        for _ in 0..2u32 {
+            if !gc.compact(&mut ge) {
+                break;
+            }
+            settle(&mut sim, &mut gc, &mut ge);
+            if let Some(s) = gc.take_sliced() {
+                removed_pinned += s.removed;
+            }
+        }
+        assert_eq!(removed_pinned, 0, "external session lease must prevent unlinking retired segments");
+    }
+
+    // 5. The pinned lazy reader maps and reads its original segment cleanly past `GRACE_NS`.
+    let target = record(457_100);
+    let found = loop {
+        match reader.find_read(&target, sim.wall_ns(), &mut re).expect("pinned lazy read past GRACE_NS must succeed") {
+            Probe::Hit(hit) => break Some(hit),
+            Probe::Absent => break None,
+            Probe::Map => settle(&mut sim, &mut reader, &mut re),
+        }
+    };
+    let hit = found.expect("original record must still be readable on disk past GRACE_NS");
+    assert_eq!(reader.got(hit).bytes, value(457_100).as_slice());
+    drop(reader);
+
+    // 6. Once the live session lease drops (`None`), GC immediately unlinks the retired segments.
+    {
+        let mut gc = Plain::new(reached_cfg(5, &root), &root);
+        let mut ge = EffectList::new();
+        gc.open(&mut ge);
+        settle(&mut sim, &mut gc, &mut ge);
+        gc.map_all(sim.wall_ns(), &mut ge).expect("gc3 map_all");
+        settle(&mut sim, &mut gc, &mut ge);
+        gc.set_external_reader_since(None);
+        let plan = gc.plan_gc(sim.wall_ns()).expect("plan after release");
+        assert!(plan.retired_ready >= 5, "dropping external session lease must expose retired segments (got {})", plan.retired_ready);
+        let mut removed_after = 0u32;
+        for _ in 0..2u32 {
+            if !gc.compact(&mut ge) {
+                break;
+            }
+            settle(&mut sim, &mut gc, &mut ge);
+            if let Some(s) = gc.take_sliced() {
+                removed_after += s.removed;
+            }
+        }
+        assert!(removed_after >= 5, "GC must unlink retired segments once external session lease drops (got {removed_after})");
+    }
+}
