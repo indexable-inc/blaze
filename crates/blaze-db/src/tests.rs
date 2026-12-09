@@ -531,7 +531,9 @@ fn secondary_index_seek_causal_assertion() {
 #[test]
 fn rollback_and_time_travel_sql_snapshots() {
     let alloc = TestHeap;
-    let mut vol = TimeTravelVolume::new(128, alloc).expect("time travel vol");
+    let mut backing = boxed_sim::<256, 64>(alloc);
+    let mut vol =
+        TimeTravelVolume::format(DriverRef(&mut *backing), 64).ok().expect("time travel vol");
 
     with_shop_schema(|schema| {
         let snap1;
@@ -562,8 +564,8 @@ fn rollback_and_time_travel_sql_snapshots() {
             assert_eq!(check1.rows[0].get(1).unwrap().as_value_ref(), ValueRef::Integer(10));
         }
 
-        // Capture historical snapshot 1.
-        snap1 = vol.snapshot().expect("snapshot 1");
+        // Capture O(1) historical snapshot 1 on the canonical `bstd::storage::TimeTravelVolume`.
+        snap1 = vol.checkpoint(b"v1", 1_000, 0).ok().expect("snapshot 1");
 
         // Mutate in generation 2 and capture snapshot 2.
         {
@@ -583,11 +585,11 @@ fn rollback_and_time_travel_sql_snapshots() {
                 )
                 .expect("insert 2");
         }
-        snap2 = vol.snapshot().expect("snapshot 2");
+        snap2 = vol.checkpoint(b"v2", 2_000, 0).ok().expect("snapshot 2");
 
         // Time-travel read-only SQL queries against BOTH historical snapshots!
-        let view1 = vol.view_snapshot(snap1).expect("view snap1");
-        let mut db_t1 = Database::open_readonly(view1, alloc).expect("open snap1");
+        let view1 = vol.open_at(snap1).ok().expect("open snap1");
+        let mut db_t1 = Database::open_readonly(view1, alloc).expect("open_readonly snap1");
         let r1 = db_t1
             .query_sql(schema, "select id, name, score from users order by id asc", &[])
             .expect("query snap1");
@@ -599,8 +601,8 @@ fn rollback_and_time_travel_sql_snapshots() {
         let write_err = db_t1.query_sql(schema, "delete from users where id = 1", &[]);
         assert_eq!(write_err.unwrap_err(), DbError::ReadOnlyVolume);
 
-        let view2 = vol.view_snapshot(snap2).expect("view snap2");
-        let mut db_t2 = Database::open_readonly(view2, alloc).expect("open snap2");
+        let view2 = vol.open_at(snap2).ok().expect("open snap2");
+        let mut db_t2 = Database::open_readonly(view2, alloc).expect("open_readonly snap2");
         let r2 = db_t2
             .query_sql(schema, "select id, name, score from users order by id asc", &[])
             .expect("query snap2");

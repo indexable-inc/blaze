@@ -9,7 +9,7 @@ use super::{
 use crate::block_fs::BlockFs;
 use crate::io::Io;
 use crate::mem::TASK_FRAME;
-use crate::storage::SimBlockVol;
+use crate::storage::{SimBlockVol, TimeTravelVolume};
 
 fn p(raw: &str) -> VfsPath<'_> {
     VfsPath::parse(raw).expect("valid test VfsPath")
@@ -348,4 +348,32 @@ fn os_fs_smoke_over_sim_io() {
     assert_eq!(os_fs.read_all(p("sim/dir/moved.txt")).expect("sim read moved"), b"sim-world");
     os_fs.remove_file(p("sim/dir/moved.txt")).expect("sim remove");
     os_fs.sync().expect("sim sync");
+}
+
+#[test]
+fn block_fs_over_time_travel_volume_reads_historical_snapshot() {
+    let backing = SimBlockVol::<160, 32>::new();
+    let ttv = TimeTravelVolume::format(backing, 32).expect("format TimeTravelVolume");
+    let mut fs = BlockFs::format(ttv).expect("format BlockFs over TimeTravelVolume");
+
+    fs.write_all(p("history.txt"), b"snapshot-v1-payload").expect("write historical file");
+    let snap = fs
+        .driver_mut()
+        .expect("writable BlockFs driver")
+        .checkpoint(b"v1", 1_000, 0)
+        .expect("checkpoint v1");
+
+    // Mutate and delete the file on the live filesystem.
+    fs.write_all(p("history.txt"), b"mutated-v2").expect("overwrite live file");
+    fs.remove_file(p("history.txt")).expect("delete live file");
+    assert_eq!(fs.stat(p("history.txt")), Err(FsError::NotFound));
+
+    // Mount the O(1) read-only historical block snapshot directly via `BlockFs::open_read_only`.
+    let mut hist_fs = BlockFs::open_read_only(fs.driver().open_at(snap).expect("open_at snap"))
+        .expect("open_read_only BlockFs on TimeTravelVolume snapshot");
+    assert_eq!(
+        hist_fs.read_all(p("history.txt")).expect("read historical file"),
+        b"snapshot-v1-payload"
+    );
+    assert_eq!(hist_fs.write_all(p("history.txt"), b"nope"), Err(FsError::ReadOnly));
 }

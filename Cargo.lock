@@ -653,6 +653,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-db"
+version = "0.0.0"
+dependencies = [
+ "blaze-int",
+ "blaze-own",
+ "blaze-sim",
+ "blaze-sql",
+ "blaze-std",
+]
+
+[[package]]
 name = "blaze-deflate"
 version = "0.0.0"
 dependencies = [
@@ -1770,6 +1781,14 @@ version = "0.0.0"
 dependencies = [
  "blaze-check",
  "blaze-sys",
+]
+
+[[package]]
+name = "blaze-sql"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
+ "blaze-sim",
 ]
 
 [[package]]

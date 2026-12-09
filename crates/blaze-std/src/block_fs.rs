@@ -738,8 +738,15 @@ fn map_storage_err(err: StorageError) -> FsError {
         StorageError::TableFull => FsError::OutOfSpace,
         StorageError::PayloadTooLarge { .. } => FsError::FileTooLarge,
         StorageError::InvalidKeyLen { .. } => FsError::Corrupt("invalid storage key length"),
-        StorageError::InvalidSlot { .. } => FsError::Io(String::from("invalid storage DMA slot")),
+        StorageError::InvalidSlot { slot, .. } => {
+            FsError::Io(alloc::format!("invalid storage DMA slot {slot}"))
+        }
         StorageError::UnexpectedPageKind { .. } => FsError::Corrupt("unexpected storage page kind"),
+        StorageError::ReadOnly => FsError::ReadOnly,
+        StorageError::IoError { lba, op, errno } => FsError::Io(alloc::format!(
+            "block driver {op:?} failed at LBA {} (errno={errno})",
+            lba.as_u64()
+        )),
     }
 }
 

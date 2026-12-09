@@ -141,6 +141,12 @@ fn fmt_storage_error(err: StorageError, f: &mut fmt::Formatter<'_>) -> fmt::Resu
             page_kind_name(expected),
             page_kind_name(found)
         ),
+        StorageError::ReadOnly => f.write_str("storage volume is read-only"),
+        StorageError::IoError { lba, op, errno } => write!(
+            f,
+            "storage block {op:?} I/O error at LBA {} (errno={errno})",
+            lba.as_u64()
+        ),
     }
 }
 

@@ -45,9 +45,9 @@ pub use crate::catalog::{Catalog, CatalogColumn, CatalogIndex, CatalogTable};
 pub use crate::error::DbError;
 pub use crate::exec::{NullsOrder, ParamBind, ParamValue, ResultSet, Row};
 pub use crate::pager::{
-    BlockIoAdapter, DEFAULT_CACHE_SLOTS, DriverRef, MAX_BITMAP_BLOCKS, MIN_VOLUME_BLOCKS, Pager,
-    PagerCommitPhase, PagerPlant, PagerStats, PreparedPagerCommit, SUPERBLOCK_MAGIC,
-    SUPERBLOCK_VERSION, SnapshotBlockView, SnapshotId, Superblock, TimeTravelVolume,
+    BlockIoDriver, DEFAULT_CACHE_SLOTS, DriverRef, MAX_BITMAP_BLOCKS, MIN_VOLUME_BLOCKS, Pager,
+    PagerCommitPhase, PagerPlant, PagerStats, PreparedPagerCommit, ReadOnlySnapshot,
+    SUPERBLOCK_MAGIC, SUPERBLOCK_VERSION, SnapId, Superblock, TimeTravelVolume,
 };
 pub use crate::plan::{AccessKind, ExecStats, JoinStrategy, QueryPlan};
 pub use crate::record::{MAX_KEY_BYTES, MAX_ROW_BYTES, ROW_MAGIC, Value};
@@ -85,7 +85,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
     }
 
     /// Opens an existing formatted database in read-only mode (ideal for historical
-    /// [`SnapshotBlockView`] SQL time-travel queries!).
+    /// [`ReadOnlySnapshot`] SQL time-travel queries!).
     pub fn open_readonly(driver: D, alloc: A) -> Result<Self, DbError> {
         Self::open_with_options(driver, true, DEFAULT_CACHE_SLOTS, alloc)
     }

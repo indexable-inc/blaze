@@ -9,25 +9,25 @@
 //! - **Bounded clock page cache**: single-owner `&mut` actor-native cache (zero `Arc<Mutex>`).
 //! - **Adapters**:
 //!   - [`DriverRef`]: borrows `&mut D` as a `BlockDriver` for reopen tests.
-//!   - [`BlockIoAdapter`]: adapts any [`bstd::block::BlockIo`] (`MappedFileIo`, `DirectIo`,
-//!     `SimBlockIo`) into a [`BlockDriver`].
-//!   - [`TimeTravelVolume`] / [`SnapshotBlockView`]: CoW snapshot block driver unlocking read-only
-//!     SQL time-travel queries at any historical committed snapshot.
+//!   - [`BlockIoDriver`] (canonical from [`bstd::storage`]): adapts any [`bstd::block::BlockIo`]
+//!     (`MappedFileIo`, `DirectIo`, `SimBlockIo`) into a [`BlockDriver`].
+//!   - [`TimeTravelVolume`] / [`ReadOnlySnapshot`] / [`SnapId`] (canonical from [`bstd::storage`]):
+//!     power-loss-safe CoW snapshot block driver unlocking read-only SQL time-travel queries at
+//!     any historical committed snapshot.
 
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
-use core::cell::RefCell;
 
 use blaze_int::Int;
 use blaze_own::Vec;
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use bstd::block::{BlockIo, PageBuf};
 use bstd::digest::Blake3;
 use bstd::storage::{
     BLOCK_SIZE, BatchDone, Block4K, BlockBatchReq, BlockDriver, BlockSyncReq, BlockTrimReq,
-    BlockVol, IoBatch, IoOp, Lba, StorageError,
+    BlockVol, IoBatch, Lba, StorageError,
 };
+pub use bstd::storage::{BlockIoDriver, ReadOnlySnapshot, SnapId, TimeTravelVolume};
 
 use crate::error::DbError;
 
@@ -1073,7 +1073,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
 }
 
 // ============================================================================
-// BlockDriver Adapters (`DriverRef`, `BlockIoAdapter`, `TimeTravelVolume`)
+// BlockDriver Adapters (`DriverRef`; `BlockIoDriver` & `TimeTravelVolume` re-exported from `bstd::storage`)
 // ============================================================================
 
 /// Non-owning `&mut D` adapter implementing [`BlockDriver`] so a database can be closed and
@@ -1108,323 +1108,6 @@ impl<D: BlockDriver> BlockDriver for DriverRef<'_, D> {
     #[inline]
     fn execute_trim(&mut self, req: BlockTrimReq) -> Result<u32, StorageError> {
         self.0.execute_trim(req)
-    }
-}
-
-/// Adapts any [`bstd::block::BlockIo`] (`MappedFileIo`, `DirectIo`, `SimBlockIo`, `DeviceBlockIo`)
-/// into a [`bstd::storage::BlockDriver`] with zero `unsafe` and zero `Arc<Mutex>`.
-pub struct BlockIoAdapter<I: BlockIo> {
-    inner: RefCell<I>,
-    capacity: u64,
-}
-
-impl<I: BlockIo> BlockIoAdapter<I> {
-    /// Wraps `inner` with declared capacity in 4 KiB blocks.
-    #[inline]
-    #[must_use]
-    pub const fn new(inner: I, capacity_blocks: u64) -> Self {
-        Self { inner: RefCell::new(inner), capacity: capacity_blocks }
-    }
-
-    /// Consumes the adapter and returns the underlying [`BlockIo`].
-    #[inline]
-    pub fn into_inner(self) -> I {
-        self.inner.into_inner()
-    }
-}
-
-impl<I: BlockIo> BlockDriver for BlockIoAdapter<I> {
-    fn capacity_blocks(&self) -> u64 {
-        self.capacity
-    }
-
-    fn read_block(&self, lba: Lba, dst: &mut Block4K) -> Result<(), StorageError> {
-        if lba.as_u64() >= self.capacity {
-            return Err(StorageError::OutOfBounds);
-        }
-        let mut inner = self.inner.try_borrow_mut().map_err(|_| StorageError::BatchFull)?;
-        let mut buf = PageBuf::zeroed();
-        inner
-            .read_blocks(bstd::block::Lba(lba.as_u64()), buf.as_aligned_mut())
-            .map_err(|_| StorageError::OutOfBounds)?;
-        dst.as_bytes_mut().copy_from_slice(buf.as_slice());
-        Ok(())
-    }
-
-    fn execute_batch<const CAP: usize>(
-        &mut self,
-        req: BlockBatchReq<CAP>,
-        slots: &mut [Block4K],
-    ) -> Result<BatchDone, StorageError> {
-        let batch = req.into_batch();
-        let mut inner = self.inner.try_borrow_mut().map_err(|_| StorageError::BatchFull)?;
-        let mut completed = 0u16;
-        for &op in batch.as_slice() {
-            match op {
-                IoOp::Read { lba, slot } => {
-                    if lba.as_u64() >= self.capacity {
-                        return Err(StorageError::OutOfBounds);
-                    }
-                    let Some(dst) = slots.get_mut(usize::from(slot)) else {
-                        return Err(StorageError::InvalidSlot { slot, slots: slots.len() });
-                    };
-                    let mut buf = PageBuf::zeroed();
-                    inner
-                        .read_blocks(bstd::block::Lba(lba.as_u64()), buf.as_aligned_mut())
-                        .map_err(|_| StorageError::OutOfBounds)?;
-                    dst.as_bytes_mut().copy_from_slice(buf.as_slice());
-                }
-                IoOp::Write { lba, slot } => {
-                    if lba.as_u64() >= self.capacity {
-                        return Err(StorageError::OutOfBounds);
-                    }
-                    let Some(src) = slots.get(usize::from(slot)) else {
-                        return Err(StorageError::InvalidSlot { slot, slots: slots.len() });
-                    };
-                    let mut buf = PageBuf::zeroed();
-                    buf.as_mut_slice().copy_from_slice(src.as_bytes());
-                    inner
-                        .write_blocks(bstd::block::Lba(lba.as_u64()), buf.as_aligned())
-                        .map_err(|_| StorageError::OutOfBounds)?;
-                }
-                IoOp::Trim { start, count } => {
-                    let end = start
-                        .as_u64()
-                        .checked_add(u64::from(count))
-                        .ok_or(StorageError::OutOfBounds)?;
-                    if end > self.capacity {
-                        return Err(StorageError::OutOfBounds);
-                    }
-                }
-            }
-            completed = completed.saturating_add(1);
-        }
-        Ok(BatchDone { completed })
-    }
-
-    fn execute_sync(&mut self, req: BlockSyncReq) -> Result<(), StorageError> {
-        req.consume();
-        let mut inner = self.inner.try_borrow_mut().map_err(|_| StorageError::BatchFull)?;
-        inner.sync_all().map_err(|_| StorageError::OutOfBounds)
-    }
-
-    fn execute_trim(&mut self, req: BlockTrimReq) -> Result<u32, StorageError> {
-        let (start, count) = req.into_parts();
-        let end = start
-            .as_u64()
-            .checked_add(u64::from(count))
-            .ok_or(StorageError::OutOfBounds)?;
-        if end > self.capacity {
-            return Err(StorageError::OutOfBounds);
-        }
-        Ok(count)
-    }
-}
-
-/// Snapshot identifier returned by [`TimeTravelVolume::snapshot`].
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct SnapshotId(pub usize);
-
-/// Copy-on-Write snapshot-capable [`BlockDriver`] unlocking read-only SQL time-travel queries at
-/// any historical snapshot point with zero extra database code.
-///
-/// Every snapshot captures an immutable copy of the durable platter state at that moment; opening
-/// a [`SnapshotBlockView`] with [`crate::Database::open_readonly`] lets callers run arbitrary SQL
-/// `SELECT` / `JOIN` / `GROUP BY` queries directly against historical points in time!
-pub struct TimeTravelVolume<A: Allocator + Copy> {
-    alloc: A,
-    capacity: usize,
-    live: Vec<Block4K, A>,
-    unsynced: Vec<(usize, Block4K), A>,
-    snapshots: Vec<Vec<Block4K, A>, A>,
-}
-
-impl<A: Allocator + Copy> TimeTravelVolume<A> {
-    /// Creates an all-zero CoW time-travel volume with `capacity_blocks` 4 KiB blocks.
-    pub fn new(capacity_blocks: usize, alloc: A) -> Result<Self, DbError> {
-        let mut live = Vec::try_with_capacity_in(capacity_blocks, alloc)?;
-        live.resize(capacity_blocks, Block4K::ZERO);
-        Ok(Self {
-            alloc,
-            capacity: capacity_blocks,
-            live,
-            unsynced: Vec::new_in(alloc),
-            snapshots: Vec::new_in(alloc),
-        })
-    }
-
-    /// Captures a durable historical snapshot of the current synced platter state.
-    pub fn snapshot(&mut self) -> Result<SnapshotId, DbError> {
-        let copy = Vec::from_slice_in(self.live.as_slice(), self.alloc);
-        let id = SnapshotId(self.snapshots.len());
-        self.snapshots.try_push(copy).map_err(|_| DbError::AllocFailed)?;
-        Ok(id)
-    }
-
-    /// Number of captured historical snapshots.
-    #[inline]
-    #[must_use]
-    pub fn snapshot_count(&self) -> usize {
-        self.snapshots.len()
-    }
-
-    /// Opens a read-only [`SnapshotBlockView`] for historical snapshot `id`.
-    #[must_use]
-    pub fn view_snapshot(&self, id: SnapshotId) -> Option<SnapshotBlockView<'_>> {
-        let blocks = self.snapshots.get(id.0)?.as_slice();
-        Some(SnapshotBlockView { blocks })
-    }
-}
-
-impl<A: Allocator + Copy> BlockDriver for TimeTravelVolume<A> {
-    fn capacity_blocks(&self) -> u64 {
-        self.capacity.widen_to::<u64>()
-    }
-
-    fn read_block(&self, lba: Lba, dst: &mut Block4K) -> Result<(), StorageError> {
-        let idx = usize::try_from(lba.as_u64()).map_err(|_| StorageError::OutOfBounds)?;
-        if idx >= self.capacity {
-            return Err(StorageError::OutOfBounds);
-        }
-        for &(u_idx, ref blk) in self.unsynced.as_slice().iter().rev() {
-            if u_idx == idx {
-                *dst = *blk;
-                return Ok(());
-            }
-        }
-        let Some(blk) = self.live.get(idx) else {
-            return Err(StorageError::OutOfBounds);
-        };
-        *dst = *blk;
-        Ok(())
-    }
-
-    fn execute_batch<const CAP: usize>(
-        &mut self,
-        req: BlockBatchReq<CAP>,
-        slots: &mut [Block4K],
-    ) -> Result<BatchDone, StorageError> {
-        let batch = req.into_batch();
-        let mut completed = 0u16;
-        for &op in batch.as_slice() {
-            match op {
-                IoOp::Read { lba, slot } => {
-                    let Some(dst) = slots.get_mut(usize::from(slot)) else {
-                        return Err(StorageError::InvalidSlot { slot, slots: slots.len() });
-                    };
-                    self.read_block(lba, dst)?;
-                }
-                IoOp::Write { lba, slot } => {
-                    let idx =
-                        usize::try_from(lba.as_u64()).map_err(|_| StorageError::OutOfBounds)?;
-                    if idx >= self.capacity {
-                        return Err(StorageError::OutOfBounds);
-                    }
-                    let Some(src) = slots.get(usize::from(slot)) else {
-                        return Err(StorageError::InvalidSlot { slot, slots: slots.len() });
-                    };
-                    self.unsynced.try_push((idx, *src)).map_err(|_| StorageError::BatchFull)?;
-                }
-                IoOp::Trim { start, count } => {
-                    let start_idx =
-                        usize::try_from(start.as_u64()).map_err(|_| StorageError::OutOfBounds)?;
-                    let count_usize = count.widen_to::<usize>();
-                    let end = start_idx.checked_add(count_usize).ok_or(StorageError::OutOfBounds)?;
-                    if end > self.capacity {
-                        return Err(StorageError::OutOfBounds);
-                    }
-                    for idx in start_idx..end {
-                        if let Some(slot) = self.live.get_mut(idx) {
-                            *slot = Block4K::ZERO;
-                        }
-                    }
-                }
-            }
-            completed = completed.saturating_add(1);
-        }
-        Ok(BatchDone { completed })
-    }
-
-    fn execute_sync(&mut self, req: BlockSyncReq) -> Result<(), StorageError> {
-        req.consume();
-        for &(idx, blk) in self.unsynced.as_slice() {
-            if let Some(slot) = self.live.get_mut(idx) {
-                *slot = blk;
-            }
-        }
-        self.unsynced.clear();
-        Ok(())
-    }
-
-    fn execute_trim(&mut self, req: BlockTrimReq) -> Result<u32, StorageError> {
-        let (start, count) = req.into_parts();
-        let start_idx = usize::try_from(start.as_u64()).map_err(|_| StorageError::OutOfBounds)?;
-        let count_usize = count.widen_to::<usize>();
-        let end = start_idx.checked_add(count_usize).ok_or(StorageError::OutOfBounds)?;
-        if end > self.capacity {
-            return Err(StorageError::OutOfBounds);
-        }
-        for idx in start_idx..end {
-            if let Some(slot) = self.live.get_mut(idx) {
-                *slot = Block4K::ZERO;
-            }
-        }
-        Ok(count)
-    }
-}
-
-/// Immutable read-only [`BlockDriver`] view over one historical [`TimeTravelVolume`] snapshot.
-#[derive(Clone, Copy)]
-pub struct SnapshotBlockView<'a> {
-    blocks: &'a [Block4K],
-}
-
-impl BlockDriver for SnapshotBlockView<'_> {
-    fn capacity_blocks(&self) -> u64 {
-        self.blocks.len().widen_to::<u64>()
-    }
-
-    fn read_block(&self, lba: Lba, dst: &mut Block4K) -> Result<(), StorageError> {
-        let idx = usize::try_from(lba.as_u64()).map_err(|_| StorageError::OutOfBounds)?;
-        let Some(blk) = self.blocks.get(idx) else {
-            return Err(StorageError::OutOfBounds);
-        };
-        *dst = *blk;
-        Ok(())
-    }
-
-    fn execute_batch<const CAP: usize>(
-        &mut self,
-        req: BlockBatchReq<CAP>,
-        slots: &mut [Block4K],
-    ) -> Result<BatchDone, StorageError> {
-        let batch = req.into_batch();
-        let mut completed = 0u16;
-        for &op in batch.as_slice() {
-            match op {
-                IoOp::Read { lba, slot } => {
-                    let Some(dst) = slots.get_mut(usize::from(slot)) else {
-                        return Err(StorageError::InvalidSlot { slot, slots: slots.len() });
-                    };
-                    self.read_block(lba, dst)?;
-                }
-                IoOp::Write { .. } | IoOp::Trim { .. } => {
-                    return Err(StorageError::OutOfBounds);
-                }
-            }
-            completed = completed.saturating_add(1);
-        }
-        Ok(BatchDone { completed })
-    }
-
-    fn execute_sync(&mut self, req: BlockSyncReq) -> Result<(), StorageError> {
-        req.consume();
-        Err(StorageError::OutOfBounds)
-    }
-
-    fn execute_trim(&mut self, req: BlockTrimReq) -> Result<u32, StorageError> {
-        let _ = req.into_parts();
-        Err(StorageError::OutOfBounds)
     }
 }
 
