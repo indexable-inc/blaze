@@ -130,7 +130,7 @@ impl Facts for World {
 
 /// The findings of one body, the heads laid into the checked record's own table.
 fn run(fx: &Fx, b: &Bb, owner: ItemKey, root: ExprId, facts: &World, plant: Plant) -> Result<vec::Vec<String>, Refusal> {
-    region_fixture::run(fx, &b.view(owner, root), facts, &facts.heads.0, plant)
+    region_fixture::run(fx, &b.view(owner, root), facts, &facts.heads.0, plant).map(|r| r.lines)
 }
 
 /// The three bodies, each of owner `f(t: S)` or `f(s: S)`:
