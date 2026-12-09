@@ -559,6 +559,8 @@ struct ExportSummary<'f> {
     shared_front_stats: SharedLazyFrontStats,
     completeness: completeness::Stats,
     eager_target_bodies_skipped: usize,
+    bodies_checked: usize,
+    bodies_skipped_unreachable: usize,
 }
 
 /// Independent front-phase disk I/O prefetched concurrently with `map_all` / `export_native_for` /
@@ -631,19 +633,25 @@ fn load_export_pgo<D: blaze_core::Driver>(
     }))
 }
 
-/// Runs Lane A (whole-program reachability walk + codegen) and Lane B (target-package
-/// completeness drain) concurrently over one shared `SharedLazyFront` singleflight cache,
-/// joining Lane B before returning so no target type/borrow error can slip past linking.
+/// Runs Lane A (whole-program reachability walk + codegen) and, under
+/// [`crate::engine_check::CheckDemand::AllWorkspaceBodies`], Lane B (target-package completeness
+/// drain) concurrently over one shared `SharedLazyFront` singleflight cache. Under
+/// [`crate::engine_check::CheckDemand::ReachableFromEntry`] (default for `blaze build`), Lane A
+/// already checks every body reachable from `run_roots` (`main`, `#[start]`, `#[no_mangle]`,
+/// `#[export_name]`, `#[used]`, `#[global_allocator]`, `#[panic_handler]`), skipping dead bodies.
 fn run_walk_and_completeness<'r, 'f, 'p, 'n, 's, 'a, 'm, D: blaze_core::Driver>(
     walk_inputs: &WalkInputs<'r, 'f, 'p, 'n, 's>,
     walk_state: &mut WalkState<'a, 'm, 'n, D>,
     package: &'r str,
     defer_target_bodies: bool,
+    demand: crate::engine_check::CheckDemand<'r>,
     err: &'r Out,
 ) -> Result<(completeness::Stats, u64), CliError> {
     let cx = walk_inputs.cx;
     let heap = walk_inputs.heap;
     let completeness_error = |shown| box_err(ExportCliError::Completeness { shown }, heap);
+    let drain_all_target_bodies =
+        defer_target_bodies && matches!(demand, crate::engine_check::CheckDemand::AllWorkspaceBodies);
     let drain = completeness::Drain {
         root: walk_inputs.root,
         crates: walk_inputs.crates,
@@ -653,10 +661,10 @@ fn run_walk_and_completeness<'r, 'f, 'p, 'n, 's, 'a, 'm, D: blaze_core::Driver>(
         err,
         heap,
     };
-    let overlap = defer_target_bodies && cx.workers() > 1;
+    let overlap = drain_all_target_bodies && cx.workers() > 1;
     // The runner is coordinator-owned. Resolve it only for a graph with proc macros,
     // then lend the same answer to the walk and the drain.
-    let runner = if defer_target_bodies {
+    let runner = if drain_all_target_bodies {
         walk_inputs.list.macros().next().map(|_| walk_inputs.maker_procs.procs())
     } else {
         None
@@ -693,7 +701,7 @@ fn run_walk_and_completeness<'r, 'f, 'p, 'n, 's, 'a, 'm, D: blaze_core::Driver>(
         (completeness, walk_result)
     } else {
         let walk_result = run_export_walk_phase(walk_inputs, walk_state);
-        let completeness = if defer_target_bodies {
+        let completeness = if drain_all_target_bodies {
             let drained = match runner {
                 Some(runner) => {
                     let supplied = crate::job_texts::MadeOnce::new(|| runner);
@@ -1239,6 +1247,7 @@ fn export_program_core<'f>(
             &mut walk_state,
             picked.package,
             standing.defer_target_bodies,
+            standing.demand,
             standing.err,
         )?
     };
@@ -1440,6 +1449,25 @@ fn export_program_core<'f>(
         heap,
     )?;
     let edge_cache_hits = walk.edge_cache_hits();
+    let walked_target_bodies = if standing.defer_target_bodies {
+        let crate_count = blaze_world::crate_list::CrateGraph::len(list);
+        let mut walked_target_items: blaze_own::Vec<blaze_typeck::ItemKey, _> = blaze_own::Vec::new_in(alloc);
+        for row in 0..walk.len() {
+            let item = walk.tabled(row);
+            let b = item.0.to_be_bytes();
+            let prefix = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
+            if (0..crate_count).any(|at| {
+                list.member(at) && list.package(at) == picked.package && list.key(at).prefix() == prefix
+            }) {
+                walked_target_items.push(item);
+            }
+        }
+        walked_target_items.sort_unstable();
+        walked_target_items.dedup();
+        walked_target_items.len()
+    } else {
+        0
+    };
     drop(walk);
     let has_late_tls = !assembled.late_tls_program_roots.is_empty() || !assembled.late_tls_toolchain_roots.is_empty();
     if has_late_tls {
@@ -1636,6 +1664,23 @@ fn export_program_core<'f>(
     if let Some((replay, key, output, frozen)) = pending_replay {
         replay.store_build(key, output, &frozen);
     }
+    let shared_front_stats = shared_front.stats();
+    let (bodies_checked, bodies_skipped_unreachable) = if standing.defer_target_bodies {
+        if matches!(standing.demand, crate::engine_check::CheckDemand::AllWorkspaceBodies) {
+            let drained = completeness.claimed_and_typed.saturating_add(completeness.reused);
+            let checked = (standing.bodies_checked as usize)
+                .saturating_add((shared_front_stats.typed_misses as usize).max(drained));
+            (checked, standing.bodies_skipped_unreachable as usize)
+        } else {
+            let target_skipped =
+                (standing.eager_target_bodies_skipped as usize).saturating_sub(walked_target_bodies);
+            let checked = (standing.bodies_checked as usize)
+                .saturating_add((shared_front_stats.typed_misses as usize).max(walked_target_bodies));
+            (checked, (standing.bodies_skipped_unreachable as usize).saturating_add(target_skipped))
+        }
+    } else {
+        (standing.bodies_checked as usize, standing.bodies_skipped_unreachable as usize)
+    };
     Ok(ExportOutcome::Linked(ExportSummary {
         output: output_path,
         exported: linked.exported,
@@ -1651,9 +1696,11 @@ fn export_program_core<'f>(
         lto_hot,
         delta_report: linked.delta_report,
         phase_times,
-        shared_front_stats: shared_front.stats(),
+        shared_front_stats,
         completeness,
         eager_target_bodies_skipped: standing.eager_target_bodies_skipped as usize,
+        bodies_checked,
+        bodies_skipped_unreachable,
     }))
 }
 
@@ -1787,7 +1834,7 @@ fn print_summary(
         err.line(
             cx,
             format_args!(
-                "build stats: functions={} folded={} stubs={} data={} tls={} compiled={} cached={} edge_hits={} unkeyed={} lto={} inlined={} hot={} bytes={} wall={}ms",
+                "build stats: functions={} folded={} stubs={} data={} tls={} compiled={} cached={} edge_hits={} unkeyed={} lto={} inlined={} hot={} bodies_checked={} bodies_skipped_unreachable={} bytes={} wall={}ms",
                 summary.exported.functions,
                 summary.exported.folded,
                 summary.stubs,
@@ -1800,6 +1847,8 @@ fn print_summary(
                 summary.lto_bodies,
                 summary.lto_inlined,
                 summary.lto_hot,
+                summary.bodies_checked,
+                summary.bodies_skipped_unreachable,
                 summary.exported.len,
                 wall_ms
             ),

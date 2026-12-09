@@ -866,6 +866,8 @@ pub(super) struct JitBuildSummary<'f> {
     has_pgo: bool,
     body_ids_ns: u64,
     emit_ns: u64,
+    bodies_checked: u32,
+    bodies_skipped_unreachable: u32,
     stub_walk: Option<StubCheckWalkSummary>,
     pgo_prewarm: Option<PgoPrewarmSummary>,
 }
@@ -889,6 +891,8 @@ pub(super) fn build_jit_program<'f>(
     watch: &dyn blaze_screen::Watch,
 ) -> Result<JitBuildSummary<'f>, CliError> {
     let (frame, heap) = (standing.frame, standing.heap);
+    let bodies_checked = standing.bodies_checked;
+    let bodies_skipped_unreachable = standing.bodies_skipped_unreachable;
     let erased = Erased::new(frame);
     let bump = erased.bump();
     let alloc = bump.alloc();
@@ -1446,6 +1450,8 @@ pub(super) fn build_jit_program<'f>(
         has_pgo,
         body_ids_ns: ids_ns,
         emit_ns,
+        bodies_checked,
+        bodies_skipped_unreachable,
         stub_walk,
         pgo_prewarm,
     })
@@ -1476,13 +1482,15 @@ pub(super) fn print_jit_summary(
             err.line(
                 cx,
                 format_args!(
-                    "build stats: mode=jit-on-call unchanged={} pgo={} compiled={} cached={} edge_hits={} unkeyed={} stubs=0 bytes={} body_ids={}ms walk={}ms emit={}ms wall={}ms",
+                    "build stats: mode=jit-on-call unchanged={} pgo={} compiled={} cached={} edge_hits={} unkeyed={} stubs=0 bodies_checked={} bodies_skipped_unreachable={} bytes={} body_ids={}ms walk={}ms emit={}ms wall={}ms",
                     summary.unchanged,
                     summary.has_pgo,
                     walk.compiled,
                     walk.cached,
                     walk.edge_hits,
                     walk.unkeyed,
+                    summary.bodies_checked,
+                    summary.bodies_skipped_unreachable,
                     summary.bytes,
                     summary.body_ids_ns / 1_000_000,
                     walk.walk_ns / 1_000_000,
@@ -1494,13 +1502,15 @@ pub(super) fn print_jit_summary(
             err.line(
                 cx,
                 format_args!(
-                    "build stats: mode=jit-on-call unchanged={} pgo={} pgo_warmed={}/{} compiled={} cached={} bytes={} body_ids={}ms warm={}ms emit={}ms wall={}ms",
+                    "build stats: mode=jit-on-call unchanged={} pgo={} pgo_warmed={}/{} compiled={} cached={} bodies_checked={} bodies_skipped_unreachable={} bytes={} body_ids={}ms warm={}ms emit={}ms wall={}ms",
                     summary.unchanged,
                     summary.has_pgo,
                     warm.warmed,
                     warm.planned,
                     warm.compiled,
                     warm.cached,
+                    summary.bodies_checked,
+                    summary.bodies_skipped_unreachable,
                     summary.bytes,
                     summary.body_ids_ns / 1_000_000,
                     warm.walk_ns / 1_000_000,
@@ -1512,9 +1522,11 @@ pub(super) fn print_jit_summary(
             err.line(
                 cx,
                 format_args!(
-                    "build stats: mode=jit-on-call unchanged={} pgo={} bytes={} body_ids={}ms emit={}ms wall={}ms",
+                    "build stats: mode=jit-on-call unchanged={} pgo={} bodies_checked={} bodies_skipped_unreachable={} bytes={} body_ids={}ms emit={}ms wall={}ms",
                     summary.unchanged,
                     summary.has_pgo,
+                    summary.bodies_checked,
+                    summary.bodies_skipped_unreachable,
                     summary.bytes,
                     summary.body_ids_ns / 1_000_000,
                     summary.emit_ns / 1_000_000,
