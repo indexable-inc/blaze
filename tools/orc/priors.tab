@@ -1,0 +1,13 @@
+# Committed repo baseline priors for `.orc` jobs (`from_history("<job_key>")`).
+# Layered underneath local `~/.blaze/orc/history.tab` so fresh checkouts start empirically calibrated.
+# Includes empirical Amdahl parallel fraction `p_par` in [0, 1] for moldable core allocation.
+# Regenerate from local empirical runs via:
+#   blaze run -q -p scripts --bin swarm -- calibrate --export tools/orc/priors.tab
+[[job_key expected_s sigma p_hang p_par samples pass_rate note];
+  [blaze_cli_aot_stage0 2726.0 0.25 0.08 0.90 4 0.75 "measured full blaze-cli AOT stage0 rebuild"]
+  [blaze_fact_shim_aot 168.0 0.22 0.05 0.78 6 0.90 "measured blaze-fact-shim --aot-experimental smoke"]
+  [blaze_launcher_aot 254.0 0.22 0.05 0.80 5 0.90 "measured blaze-launcher AOT rebuild"]
+  [hello_world_cold 21.0 0.20 0.03 0.65 10 0.98 "measured cold hello_world build"]
+  [hello_world_warm 0.14 0.18 0.01 0.15 25 0.99 "measured warm incremental hello_world build"]
+  [rules_write_check 28.0 0.20 0.03 0.35 8 0.95 "measured rules write + verification check"]
+  [scripts_changed_compile_all 32.0 0.20 0.04 0.72 8 0.95 "measured scripts/changed --compile-all"]]

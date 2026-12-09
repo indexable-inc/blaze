@@ -1,0 +1,10 @@
+# Committed repo KPI baseline ledger (`tools/orc/kpis.tab`).
+# Layered underneath local `~/.blaze/orc/kpis.tab` for BOCPD changepoint detection and Pearl back-door stratification.
+[[revision_id crate cold_ms warm_ms inc_ms rss_mb binary_bytes fsyncs inlines parallelism brier_score cores cpu_load_milli warm_vs_cold thermal ts_epoch_s];
+  [r20261208-01 hello_world 21400.0 145.0 140.0 112.0 3481600 18 1420 5.4 0.04 16 120 warm nominal 1796780000]
+  [r20261208-02 hello_world 21100.0 142.0 138.0 111.0 3481600 18 1425 5.5 0.04 16 115 warm nominal 1796783600]
+  [r20261208-03 hello_world 20950.0 139.0 136.0 110.5 3479552 17 1430 5.6 0.03 16 110 warm nominal 1796787200]
+  [r20261209-01 hello_world 21000.0 140.0 135.0 110.0 3479552 17 1432 5.6 0.03 16 125 warm nominal 1796790800]
+  [r20261209-01 blaze_fact_shim 168000.0 1920.0 840.0 420.0 6291456 34 8920 7.2 0.06 16 140 cold nominal 1796791200]
+  [r20261209-01 blaze_launcher 254000.0 2450.0 1120.0 510.0 7340032 42 12400 7.8 0.06 16 150 cold nominal 1796791600]
+  [r20261209-01 blaze_cli 2726000.0 18400.0 4200.0 1840.0 48234496 96 595000 11.2 0.08 16 160 cold nominal 1796792000]]
