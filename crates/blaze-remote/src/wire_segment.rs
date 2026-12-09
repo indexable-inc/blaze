@@ -1,47 +1,56 @@
 //! `BZS1`: OpenZL-style structured, columnar, tag-partitioned wire transport for plain store
-//! segments (`BLPS` format 4).
+//! segments (`BLPS` format 4), backed by Blaze's ONE unified structured wire codec
+//! ([`blaze_format::wire_codec`], `BZWC01`).
 //!
 //! Why not monolithic Zstd over raw `BLPS`:
 //! - `BLPS` lays payloads in ascending 32-byte BLAKE3 key order, shuffling unrelated record types
-//!   (`ItemsRecord`, `NamesRecord`, `CodeRecord`, `Expansion`, ...) together and destroying
-//!   cross-record LZ77 locality.
+//!   (`FileImage`, `Surface`, `Body`, `CodeRecord`, `SpanTable`, ...) together and destroying
+//!   cross-record locality.
 //! - Each record carries up to 15 bytes of 16-byte alignment zero padding.
 //! - Each 48-byte index entry carries 32 bytes of incompressible BLAKE3 key, an 8-byte monotonic
 //!   payload offset derivable from lengths, and a 4-byte CRC-32C derivable from `(key, tag,
 //!   payload)` at hardware CRC-32C speed.
 //!
-//! `BZS1` is a deterministic, lossless byte-for-byte bijection for canonical `BLPS` segments
+//! `BZS1` v3 is a deterministic, lossless byte-for-byte bijection for canonical `BLPS` segments
 //! (`decode(encode(seg)) == seg`):
-//! 1. 65-byte header (`BZS1`, version 2, namespace, record count, tag stream count, exact raw
+//! 1. 65-byte header (`BZS1`, version 3, namespace, record count, tag stream count, exact raw
 //!    `BLPS` length, claimed 32-byte `BLPS` digest, and temperature byte).
 //! 2. Raw sorted 32-byte keys (incompressible BLAKE3 hashes stored uncompressed: zero wasted
 //!    compression CPU).
-//! 3. Compressed `tags` (`[u16]`) and `lens` (`[u32]`) columns (each independently `Raw` or
-//!    `Zstd`, picking `Raw` when Zstd would not shrink).
+//! 3. Structured `tags` (`[u16]`, [`PayloadKind::Tags`]) and `lens` (`[u32]`,
+//!    [`PayloadKind::SymbolIds`]) columns encoded via `BZWC01` (or `Raw` when `BZWC01` would not
+//!    shrink).
 //! 4. Sorted tag stream directory (strictly ascending by `Tag`, 24 bytes per distinct tag) and
-//!    one homogeneous `blaze-zstd` (or `Raw`) stream per tag, restoring cross-record LZ77
-//!    locality within every record schema.
+//!    one homogeneous `BZWC01` (or `Raw`) stream per tag, dispatching each `Tag` to its exact
+//!    schema-aware [`PayloadKind`] (`CodeRecord` -> `Aarch64Code`, `SpanTable` -> `MonotonicU32`,
+//!    ID tables -> `SymbolIds`, general records -> `RawBytes`).
 //! 5. Decoding reconstructs the exact `BLPS` bytes under strict caller bounds without hashing;
 //!    the caller verifies every reconstructed byte ONCE via `blaze_cas::plain::check_segment`
-//!    against the signed manifest row's `segment` digest (rule 74).
+//!    (or streaming via [`decode_wire_segment_verified`]) against the authenticated manifest row's
+//!    `segment` digest (rule 74).
 
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
+#![blaze::wire_codec_impl]
 
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_cas::plain::{ALIGN, Described, ENTRY, Entry, FOOTER, HEADER, Namespace, SEGMENT_MOST, Temperature, check_segment, footer, footer_head, footer_temperature, header, record_crc};
+use blaze_cas::plain::{
+    ALIGN, Described, ENTRY, Entry, FOOTER, HEADER, Namespace, SEGMENT_DIGEST as BLPS_SEGMENT_DIGEST,
+    SEGMENT_MOST, Temperature, check_segment, footer, footer_head, footer_temperature, header,
+    record_crc,
+};
+use blaze_format::wire_codec::{self, PayloadKind, WireCodecError};
 use blaze_ids::{ContentId, Hasher};
-use blaze_keyed::kind::Tag;
+use blaze_keyed::kind::{CodeRecord, ItemRows, Kind as _, SpanTable, Tag, TestIndex, TestPostings};
 use blaze_keyed::store::StoreError;
 use blaze_own::{AllocFailure, Vec};
-use blaze_zstd::{CompressOpts, Level, ZstdDecoder, ZstdEncoder, ZstdError, ZstdLimits};
 
 /// Wire segment magic (`BZS1`).
 pub const MAGIC: [u8; 4] = *b"BZS1";
-/// Wire segment format version.
-pub const VERSION: u32 = 2;
+/// Wire segment format version (v3: unified `BZWC01` structured wire codec).
+pub const VERSION: u32 = 3;
 /// Fixed header size in bytes.
 pub const WIRE_HEADER: usize = 65;
 /// Per-tag stream directory entry size in bytes.
@@ -50,37 +59,45 @@ pub const STREAM_DIR_ENTRY: usize = 24;
 pub const WIRE_MIN_LEN: u64 = 75;
 /// Maximum valid wire segment length bounded above `SEGMENT_MOST` for raw fallback framing.
 pub const WIRE_MOST: u64 = SEGMENT_MOST + (64 << 20);
-/// Maximum Zstd window accepted on decode (8 MiB, matching `ZstdLimits::USUAL`).
-const WINDOW_MOST: usize = 8 << 20;
 /// Maximum record count accepted on decode (matching `read::form::COUNT_MOST`).
 const COUNT_MOST: u32 = 1 << 26;
 /// Zero padding bytes for 16-byte `BLPS` payload alignment.
 const ZEROS: [u8; 16] = [0; 16];
-/// Domain tag of `blaze_cas::plain::check_segment`'s segment BLAKE3 digest (format 4).
-use blaze_cas::plain::SEGMENT_DIGEST as BLPS_SEGMENT_DIGEST;
 
 /// Per-stream codec selector: `Raw` avoids expansion on incompressible or tiny streams.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 enum Codec {
     Raw = 0,
-    Zstd = 1,
+    Bzwc01 = 1,
 }
 
 impl Codec {
     const fn to_byte(self) -> u8 {
         match self {
             Self::Raw => 0,
-            Self::Zstd => 1,
+            Self::Bzwc01 => 1,
         }
     }
 
     fn decode(byte: u8) -> Option<Self> {
         match byte {
             0 => Some(Self::Raw),
-            1 => Some(Self::Zstd),
+            1 => Some(Self::Bzwc01),
             _ => None,
         }
+    }
+}
+
+/// Choose the schema-aware [`PayloadKind`] for a homogeneous `Tag` stream.
+const fn payload_kind_for_tag(tag: Tag) -> PayloadKind {
+    match tag.0 {
+        t if t == CodeRecord::TAG.0 => PayloadKind::Aarch64Code,
+        t if t == SpanTable::TAG.0 => PayloadKind::MonotonicU32,
+        t if t == ItemRows::TAG.0 || t == TestIndex::TAG.0 || t == TestPostings::TAG.0 => {
+            PayloadKind::SymbolIds
+        }
+        _ => PayloadKind::RawBytes,
     }
 }
 
@@ -100,8 +117,8 @@ pub enum WireSegmentError {
     TooLarge { what: &'static str, len: u64, most: u64 },
     /// Wire structure, lengths, or stream directory failed validation.
     Malformed { what: &'static str, at: u64 },
-    /// `blaze-zstd` failed compressing or decompressing a column or tag stream.
-    Codec { stream: &'static str, error: ZstdError },
+    /// `BZWC01` unified wire codec failed encoding or decoding a column or tag stream.
+    Codec { stream: &'static str, error: WireCodecError },
     /// Reconstructed canonical `BLPS` BLAKE3 digest did not match the segment's header digest.
     DigestMismatch { claimed: ContentId, computed: ContentId },
     /// Allocator refused an allocation.
@@ -175,27 +192,23 @@ enum StreamSlice {
     Decoded { buf_start: usize, len: usize },
 }
 
-fn compress_column_lazy<A: Allocator + Copy>(
-    encoder: &mut Option<ZstdEncoder<A>>,
+fn compress_column<A: Allocator + Copy>(
     alloc: A,
+    kind: PayloadKind,
     raw: &[u8],
     stream_name: &'static str,
     scratch: &mut Vec<u8, A>,
     out: &mut Vec<u8, A>,
 ) -> Result<(), WireSegmentError> {
-    let opts = CompressOpts { level: Level::Default, checksum: false };
     scratch.clear();
-    let use_zstd = if raw.len() >= 16 {
-        let enc = match encoder.as_mut() {
-            Some(enc) => enc,
-            None => encoder.insert(ZstdEncoder::try_new_in(alloc).map_err(|error| WireSegmentError::Codec { stream: "encoder init", error })?),
-        };
-        enc.compress_into(raw, opts, scratch).map_err(|error| WireSegmentError::Codec { stream: stream_name, error })?;
+    let use_bzwc = if raw.len() > wire_codec::HEADER_LEN {
+        wire_codec::encode_payload(kind, raw, scratch, alloc)
+            .map_err(|error| WireSegmentError::Codec { stream: stream_name, error })?;
         scratch.len() < raw.len()
     } else {
         false
     };
-    let (codec, bytes) = if use_zstd { (Codec::Zstd, scratch.as_slice()) } else { (Codec::Raw, raw) };
+    let (codec, bytes) = if use_bzwc { (Codec::Bzwc01, scratch.as_slice()) } else { (Codec::Raw, raw) };
     let wire_len = u32::try_from(bytes.len()).map_err(|_| WireSegmentError::TooLarge {
         what: "compressed column length",
         len: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
@@ -208,8 +221,9 @@ fn compress_column_lazy<A: Allocator + Copy>(
 }
 
 fn decode_column<A: Allocator + Copy>(
-    decoder: &mut ZstdDecoder<A>,
+    alloc: A,
     codec: Codec,
+    expected_kind: PayloadKind,
     wire: &[u8],
     expected_len: usize,
     stream_name: &'static str,
@@ -223,9 +237,13 @@ fn decode_column<A: Allocator + Copy>(
             }
             out.try_extend_from_slice(wire)?;
         }
-        Codec::Zstd => {
-            let limits = ZstdLimits { most_output_bytes: expected_len, most_window_bytes: WINDOW_MOST, most_frames: 1 };
-            decoder.decompress_into(wire, limits, out).map_err(|error| WireSegmentError::Codec { stream: stream_name, error })?;
+        Codec::Bzwc01 => {
+            let max_bytes = u64::try_from(expected_len).unwrap_or(u64::MAX);
+            let hdr = wire_codec::decode_payload(wire, max_bytes, out, alloc)
+                .map_err(|error| WireSegmentError::Codec { stream: stream_name, error })?;
+            if hdr.kind != expected_kind {
+                return Err(WireSegmentError::Malformed { what: "column BZWC01 payload kind disagrees with schema", at: 0 });
+            }
             if out.len() != expected_len {
                 return Err(WireSegmentError::Malformed { what: "decompressed column length disagrees with record count", at: 0 });
             }
@@ -234,12 +252,11 @@ fn decode_column<A: Allocator + Copy>(
     Ok(())
 }
 
-/// Reusable `BZS1` wire segment encoder: allocates its `ZstdEncoder` hash table and working
-/// scratch buffers at most once across all segments in a publish batch (zero per-segment
+/// Reusable `BZS1` wire segment encoder backed by [`blaze_format::wire_codec`] (`BZWC01`):
+/// reuses its working scratch buffers across all segments in a publish batch (zero per-segment
 /// allocation churn on bump allocators).
 pub struct WireSegmentEncoder<A: Allocator + Copy> {
     alloc: A,
-    zstd: Option<ZstdEncoder<A>>,
     keys_raw: Vec<u8, A>,
     tags_raw: Vec<u8, A>,
     lens_raw: Vec<u8, A>,
@@ -256,12 +273,10 @@ pub struct WireSegmentEncoder<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> WireSegmentEncoder<A> {
-    /// Create a reusable encoder backed by `alloc` (Zstd tables allocated lazily on first
-    /// compressible stream).
+    /// Create a reusable encoder backed by `alloc`.
     pub fn new_in(alloc: A) -> Self {
         Self {
             alloc,
-            zstd: None,
             keys_raw: Vec::new_in(alloc),
             tags_raw: Vec::new_in(alloc),
             lens_raw: Vec::new_in(alloc),
@@ -278,7 +293,8 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
         }
     }
 
-    /// Encode a canonical `BLPS` format-4 plain segment into `BZS1` columnar wire bytes.
+    /// Encode a canonical `BLPS` format-4 plain segment into `BZS1` v3 (`BZWC01`) columnar wire
+    /// bytes.
     ///
     /// Deterministic: identical `BLPS` bytes always produce byte-identical `BZS1` output.
     pub fn encode(&mut self, raw_blps: &[u8], out: &mut Vec<u8, A>) -> Result<(), WireSegmentError> {
@@ -464,11 +480,10 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
         out.try_push(temperature as u8).map_err(|r| r.why)?;
 
         out.try_extend_from_slice(self.keys_raw.as_slice())?;
-        compress_column_lazy(&mut self.zstd, self.alloc, self.tags_raw.as_slice(), "tags", &mut self.scratch, out)?;
-        compress_column_lazy(&mut self.zstd, self.alloc, self.lens_raw.as_slice(), "lens", &mut self.scratch, out)?;
+        compress_column(self.alloc, PayloadKind::Tags, self.tags_raw.as_slice(), "tags", &mut self.scratch, out)?;
+        compress_column(self.alloc, PayloadKind::SymbolIds, self.lens_raw.as_slice(), "lens", &mut self.scratch, out)?;
 
-        // Compress each homogeneous tag stream into one payload block and record its directory entry.
-        let opts = CompressOpts { level: Level::Default, checksum: false };
+        // Compress each homogeneous tag stream with schema-aware `BZWC01` and record its directory entry.
         self.dir_bytes.clear();
         self.dir_bytes.try_reserve(stream_count.saturating_mul(STREAM_DIR_ENTRY))?;
         self.stream_blobs.clear();
@@ -481,17 +496,15 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
             })?;
             let raw_stream = self.grouped.as_slice().get(meta.group_start..meta.group_start.saturating_add(len)).ok_or(WireSegmentError::Malformed { what: "grouped stream slice", at: 0 })?;
             self.scratch.clear();
-            let use_zstd = if raw_stream.len() >= 16 {
-                let enc = match self.zstd.as_mut() {
-                    Some(enc) => enc,
-                    None => self.zstd.insert(ZstdEncoder::try_new_in(self.alloc).map_err(|error| WireSegmentError::Codec { stream: "encoder init", error })?),
-                };
-                enc.compress_into(raw_stream, opts, &mut self.scratch).map_err(|error| WireSegmentError::Codec { stream: "payload", error })?;
+            let kind = payload_kind_for_tag(Tag(meta.tag));
+            let use_bzwc = if raw_stream.len() > wire_codec::HEADER_LEN {
+                wire_codec::encode_payload(kind, raw_stream, &mut self.scratch, self.alloc)
+                    .map_err(|error| WireSegmentError::Codec { stream: "payload", error })?;
                 self.scratch.len() < raw_stream.len()
             } else {
                 false
             };
-            let (codec, blob) = if use_zstd { (Codec::Zstd, self.scratch.as_slice()) } else { (Codec::Raw, raw_stream) };
+            let (codec, blob) = if use_bzwc { (Codec::Bzwc01, self.scratch.as_slice()) } else { (Codec::Raw, raw_stream) };
             let wire_bytes = u64::try_from(blob.len()).map_err(|_| WireSegmentError::TooLarge {
                 what: "compressed stream length",
                 len: u64::MAX,
@@ -513,7 +526,7 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
     }
 }
 
-/// Encode a canonical `BLPS` format-4 plain segment into `BZS1` columnar wire bytes.
+/// Encode a canonical `BLPS` format-4 plain segment into `BZS1` v3 (`BZWC01`) columnar wire bytes.
 ///
 /// Deterministic: identical `BLPS` bytes always produce byte-identical `BZS1` output.
 pub fn encode_wire_segment<A: Allocator + Copy>(raw_blps: &[u8], out: &mut Vec<u8, A>, alloc: A) -> Result<(), WireSegmentError> {
@@ -564,6 +577,12 @@ pub fn decode_wire_segment<A: Allocator + Copy>(
     }
     if count_u32 > COUNT_MOST {
         return Err(WireSegmentError::TooLarge { what: "record count", len: u64::from(count_u32), most: u64::from(COUNT_MOST) });
+    }
+    let min_for_count = min_blps
+        .checked_add(u64::from(count_u32).saturating_mul(u64::try_from(ENTRY).unwrap_or(48)))
+        .ok_or(WireSegmentError::TooLarge { what: "index bytes", len: u64::MAX, most: raw_len })?;
+    if min_for_count > raw_len {
+        return Err(WireSegmentError::Malformed { what: "record count exceeds raw_len budget", at: 16 });
     }
     if stream_count_u32 > count_u32 || stream_count_u32 > u32::from(u16::MAX) + 1 {
         return Err(WireSegmentError::Malformed { what: "stream count exceeds record count or Tag domain", at: 20 });
@@ -616,7 +635,7 @@ pub fn decode_wire_segment<A: Allocator + Copy>(
     let mut stream_wire_cursor = dir_end;
     let mut dir_record_sum: u64 = 0;
     let mut dir_raw_sum: u64 = 0;
-    let mut zstd_decoded_total: usize = 0;
+    let mut decoded_total: usize = 0;
     let max_payload_budget = raw_len.saturating_sub(min_blps);
 
     for s in 0..stream_count {
@@ -656,13 +675,13 @@ pub fn decode_wire_segment<A: Allocator + Copy>(
         if wire_end > wire.len() {
             return Err(WireSegmentError::Malformed { what: "wire truncated inside tag payload stream", at: u64::try_from(stream_wire_cursor).unwrap_or(u64::MAX) });
         }
-        if codec == Codec::Zstd {
+        if codec == Codec::Bzwc01 {
             let raw_usize = usize::try_from(raw_bytes).map_err(|_| WireSegmentError::TooLarge {
                 what: "tag stream raw bytes",
                 len: raw_bytes,
                 most: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
             })?;
-            zstd_decoded_total = zstd_decoded_total.checked_add(raw_usize).ok_or(WireSegmentError::TooLarge {
+            decoded_total = decoded_total.checked_add(raw_usize).ok_or(WireSegmentError::TooLarge {
                 what: "decoded streams buffer",
                 len: u64::MAX,
                 most: max_payload_budget,
@@ -680,15 +699,14 @@ pub fn decode_wire_segment<A: Allocator + Copy>(
     }
 
     // Decode tags and lengths columns.
-    let mut decoder = ZstdDecoder::new_in(alloc);
     let expected_tags_bytes = count.checked_mul(2).ok_or(WireSegmentError::Malformed { what: "tags byte length overflow", at: 16 })?;
     let expected_lens_bytes = count.checked_mul(4).ok_or(WireSegmentError::Malformed { what: "lens byte length overflow", at: 16 })?;
 
     let mut tags_buf: Vec<u8, A> = Vec::try_with_capacity_in(expected_tags_bytes, alloc)?;
-    decode_column(&mut decoder, tags_codec, tags_wire, expected_tags_bytes, "tags", &mut tags_buf)?;
+    decode_column(alloc, tags_codec, PayloadKind::Tags, tags_wire, expected_tags_bytes, "tags", &mut tags_buf)?;
 
     let mut lens_buf: Vec<u8, A> = Vec::try_with_capacity_in(expected_lens_bytes, alloc)?;
-    decode_column(&mut decoder, lens_codec, lens_wire, expected_lens_bytes, "lens", &mut lens_buf)?;
+    decode_column(alloc, lens_codec, PayloadKind::SymbolIds, lens_wire, expected_lens_bytes, "lens", &mut lens_buf)?;
 
     // Validate tags + lengths against directory and compute exact `index_at`.
     let mut record_stream: Vec<u16, A> = Vec::try_with_capacity_in(count, alloc)?;
@@ -730,8 +748,9 @@ pub fn decode_wire_segment<A: Allocator + Copy>(
         }
     }
 
-    // Decompress all Zstd tag streams into one flat buffer (Raw streams stay zero-copy in `wire`).
-    let mut decoded_streams: Vec<u8, A> = Vec::try_with_capacity_in(zstd_decoded_total, alloc)?;
+    // Decompress all `BZWC01` tag streams into one flat buffer (Raw streams stay zero-copy in `wire`).
+    let mut decoded_streams: Vec<u8, A> = Vec::try_with_capacity_in(decoded_total, alloc)?;
+    let mut stream_scratch: Vec<u8, A> = Vec::new_in(alloc);
     let mut stream_slices: Vec<StreamSlice, A> = Vec::try_with_capacity_in(stream_count, alloc)?;
     for dir in streams.as_slice() {
         let raw_usize = usize::try_from(dir.raw_bytes).map_err(|_| WireSegmentError::TooLarge {
@@ -748,23 +767,26 @@ pub fn decode_wire_segment<A: Allocator + Copy>(
             Codec::Raw => {
                 stream_slices.try_push(StreamSlice::Raw { wire_start: dir.wire_start, len: raw_usize }).map_err(|r| r.why)?;
             }
-            Codec::Zstd => {
+            Codec::Bzwc01 => {
                 let buf_start = decoded_streams.len();
                 let wire_slice = wire
                     .get(dir.wire_start..dir.wire_start.saturating_add(wire_usize))
                     .ok_or(WireSegmentError::Malformed { what: "tag stream wire slice", at: u64::try_from(dir.wire_start).unwrap_or(u64::MAX) })?;
-                let limits = ZstdLimits { most_output_bytes: raw_usize, most_window_bytes: WINDOW_MOST, most_frames: 1 };
-                decoder.decompress_into(wire_slice, limits, &mut decoded_streams).map_err(|error| WireSegmentError::Codec { stream: "payload", error })?;
-                let got = decoded_streams.len().saturating_sub(buf_start);
-                if got != raw_usize {
+                let hdr = wire_codec::decode_payload(wire_slice, dir.raw_bytes, &mut stream_scratch, alloc)
+                    .map_err(|error| WireSegmentError::Codec { stream: "payload", error })?;
+                if hdr.kind != payload_kind_for_tag(Tag(dir.tag)) {
+                    return Err(WireSegmentError::Malformed { what: "tag stream BZWC01 payload kind disagrees with tag schema", at: u64::try_from(dir.wire_start).unwrap_or(u64::MAX) });
+                }
+                if stream_scratch.len() != raw_usize {
                     return Err(WireSegmentError::Malformed { what: "decompressed tag stream length disagrees with directory", at: u64::try_from(dir.wire_start).unwrap_or(u64::MAX) });
                 }
+                decoded_streams.try_extend_from_slice(stream_scratch.as_slice())?;
                 stream_slices.try_push(StreamSlice::Decoded { buf_start, len: raw_usize }).map_err(|r| r.why)?;
             }
         }
     }
 
-    // Reconstruct the exact `BLPS` format-3 segment in `out`.
+    // Reconstruct the exact `BLPS` format-4 segment in `out`.
     let raw_len_usize = usize::try_from(raw_len).map_err(|_| WireSegmentError::TooLarge {
         what: "raw segment length",
         len: raw_len,
@@ -839,7 +861,7 @@ pub fn decode_wire_segment<A: Allocator + Copy>(
     Ok(())
 }
 
-/// Where a verified wire record's payload bytes live (zero-copy into the Zstd-decoded buffer or
+/// Where a verified wire record's payload bytes live (zero-copy into the decoded buffer or
 /// the raw wire buffer, avoiding a second whole-segment `BLPS` RAM copy).
 #[derive(Clone, Copy)]
 enum PayloadLoc {
@@ -937,6 +959,12 @@ pub fn decode_wire_segment_verified<'w, A: Allocator + Copy>(
     if count_u32 > COUNT_MOST {
         return Err(WireSegmentError::TooLarge { what: "record count", len: u64::from(count_u32), most: u64::from(COUNT_MOST) });
     }
+    let min_for_count = min_blps
+        .checked_add(u64::from(count_u32).saturating_mul(u64::try_from(ENTRY).unwrap_or(48)))
+        .ok_or(WireSegmentError::TooLarge { what: "index bytes", len: u64::MAX, most: raw_len })?;
+    if min_for_count > raw_len {
+        return Err(WireSegmentError::Malformed { what: "record count exceeds raw_len budget", at: 16 });
+    }
     if stream_count_u32 > count_u32 || stream_count_u32 > u32::from(u16::MAX) + 1 {
         return Err(WireSegmentError::Malformed { what: "stream count exceeds record count or Tag domain", at: 20 });
     }
@@ -993,7 +1021,7 @@ pub fn decode_wire_segment_verified<'w, A: Allocator + Copy>(
     let mut stream_wire_cursor = dir_end;
     let mut dir_record_sum: u64 = 0;
     let mut dir_raw_sum: u64 = 0;
-    let mut zstd_decoded_total: usize = 0;
+    let mut decoded_total: usize = 0;
     let max_payload_budget = raw_len.saturating_sub(min_blps);
 
     for s in 0..stream_count {
@@ -1033,13 +1061,13 @@ pub fn decode_wire_segment_verified<'w, A: Allocator + Copy>(
         if wire_end > wire.len() {
             return Err(WireSegmentError::Malformed { what: "wire truncated inside tag payload stream", at: u64::try_from(stream_wire_cursor).unwrap_or(u64::MAX) });
         }
-        if codec == Codec::Zstd {
+        if codec == Codec::Bzwc01 {
             let raw_usize = usize::try_from(raw_bytes).map_err(|_| WireSegmentError::TooLarge {
                 what: "tag stream raw bytes",
                 len: raw_bytes,
                 most: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
             })?;
-            zstd_decoded_total = zstd_decoded_total.checked_add(raw_usize).ok_or(WireSegmentError::TooLarge {
+            decoded_total = decoded_total.checked_add(raw_usize).ok_or(WireSegmentError::TooLarge {
                 what: "decoded streams buffer",
                 len: u64::MAX,
                 most: max_payload_budget,
@@ -1056,15 +1084,14 @@ pub fn decode_wire_segment_verified<'w, A: Allocator + Copy>(
         return Err(WireSegmentError::Malformed { what: "trailing bytes after tag payload streams", at: u64::try_from(stream_wire_cursor).unwrap_or(u64::MAX) });
     }
 
-    let mut decoder = ZstdDecoder::new_in(alloc);
     let expected_tags_bytes = count.checked_mul(2).ok_or(WireSegmentError::Malformed { what: "tags byte length overflow", at: 16 })?;
     let expected_lens_bytes = count.checked_mul(4).ok_or(WireSegmentError::Malformed { what: "lens byte length overflow", at: 16 })?;
 
     let mut tags_buf: Vec<u8, A> = Vec::try_with_capacity_in(expected_tags_bytes, alloc)?;
-    decode_column(&mut decoder, tags_codec, tags_wire, expected_tags_bytes, "tags", &mut tags_buf)?;
+    decode_column(alloc, tags_codec, PayloadKind::Tags, tags_wire, expected_tags_bytes, "tags", &mut tags_buf)?;
 
     let mut lens_buf: Vec<u8, A> = Vec::try_with_capacity_in(expected_lens_bytes, alloc)?;
-    decode_column(&mut decoder, lens_codec, lens_wire, expected_lens_bytes, "lens", &mut lens_buf)?;
+    decode_column(alloc, lens_codec, PayloadKind::SymbolIds, lens_wire, expected_lens_bytes, "lens", &mut lens_buf)?;
 
     let mut record_stream: Vec<u16, A> = Vec::try_with_capacity_in(count, alloc)?;
     let mut seen_records: Vec<u32, A> = Vec::try_with_capacity_in(stream_count, alloc)?;
@@ -1105,7 +1132,8 @@ pub fn decode_wire_segment_verified<'w, A: Allocator + Copy>(
         }
     }
 
-    let mut decoded_streams: Vec<u8, A> = Vec::try_with_capacity_in(zstd_decoded_total, alloc)?;
+    let mut decoded_streams: Vec<u8, A> = Vec::try_with_capacity_in(decoded_total, alloc)?;
+    let mut stream_scratch: Vec<u8, A> = Vec::new_in(alloc);
     let mut stream_slices: Vec<StreamSlice, A> = Vec::try_with_capacity_in(stream_count, alloc)?;
     for dir in streams.as_slice() {
         let raw_usize = usize::try_from(dir.raw_bytes).map_err(|_| WireSegmentError::TooLarge {
@@ -1122,17 +1150,20 @@ pub fn decode_wire_segment_verified<'w, A: Allocator + Copy>(
             Codec::Raw => {
                 stream_slices.try_push(StreamSlice::Raw { wire_start: dir.wire_start, len: raw_usize }).map_err(|r| r.why)?;
             }
-            Codec::Zstd => {
+            Codec::Bzwc01 => {
                 let buf_start = decoded_streams.len();
                 let wire_slice = wire
                     .get(dir.wire_start..dir.wire_start.saturating_add(wire_usize))
                     .ok_or(WireSegmentError::Malformed { what: "tag stream wire slice", at: u64::try_from(dir.wire_start).unwrap_or(u64::MAX) })?;
-                let limits = ZstdLimits { most_output_bytes: raw_usize, most_window_bytes: WINDOW_MOST, most_frames: 1 };
-                decoder.decompress_into(wire_slice, limits, &mut decoded_streams).map_err(|error| WireSegmentError::Codec { stream: "payload", error })?;
-                let got = decoded_streams.len().saturating_sub(buf_start);
-                if got != raw_usize {
+                let hdr = wire_codec::decode_payload(wire_slice, dir.raw_bytes, &mut stream_scratch, alloc)
+                    .map_err(|error| WireSegmentError::Codec { stream: "payload", error })?;
+                if hdr.kind != payload_kind_for_tag(Tag(dir.tag)) {
+                    return Err(WireSegmentError::Malformed { what: "tag stream BZWC01 payload kind disagrees with tag schema", at: u64::try_from(dir.wire_start).unwrap_or(u64::MAX) });
+                }
+                if stream_scratch.len() != raw_usize {
                     return Err(WireSegmentError::Malformed { what: "decompressed tag stream length disagrees with directory", at: u64::try_from(dir.wire_start).unwrap_or(u64::MAX) });
                 }
+                decoded_streams.try_extend_from_slice(stream_scratch.as_slice())?;
                 stream_slices.try_push(StreamSlice::Decoded { buf_start, len: raw_usize }).map_err(|r| r.why)?;
             }
         }
@@ -1228,9 +1259,10 @@ mod tests {
     use blaze_cas::plain::{Namespace, check_segment, seal_segment};
     use blaze_ids::ContentId;
     use blaze_keyed::exec::RecordRef;
-    use blaze_keyed::kind::Tag;
+    use blaze_keyed::kind::{CodeRecord, Kind as _, SpanTable, Tag};
     use blaze_own::Vec as OwnVec;
     use blaze_sim::Config;
+    use blaze_zstd::{CompressOpts, Level};
 
     use super::*;
 
@@ -1243,7 +1275,7 @@ mod tests {
             let key = ContentId::of("wire segment test key", &seed);
             refs.push((RecordRef { key, tag }, payload));
         }
-        let mut raw = [0u8; 0].to_vec();
+        let mut raw = std::vec::Vec::new_in(alloc);
         seal_segment(Namespace::PUBLIC, refs.as_slice(), &mut raw).expect("seal segment");
         let mut out = OwnVec::with_capacity_in(raw.len(), alloc);
         out.extend_from_slice(&raw);
@@ -1319,21 +1351,21 @@ mod tests {
         let mut out = OwnVec::new_in(alloc);
         assert!(matches!(decode_wire_segment(bad_magic.as_slice(), SEGMENT_MOST, &mut out, alloc), Err(WireSegmentError::BadMagic { found: [b'B', b'Z', b'S', b'0'] })));
 
-        let mut bad_v0 = OwnVec::new_in(alloc);
-        bad_v0.extend_from_slice(wire.as_slice());
-        bad_v0.as_mut_slice()[4..8].copy_from_slice(&0u32.to_le_bytes());
-        assert!(matches!(decode_wire_segment(bad_v0.as_slice(), SEGMENT_MOST, &mut out, alloc), Err(WireSegmentError::UnsupportedVersion { found: 0, wanted: VERSION })));
-
-        let mut bad_v1 = OwnVec::new_in(alloc);
-        bad_v1.extend_from_slice(wire.as_slice());
-        bad_v1.as_mut_slice()[4..8].copy_from_slice(&1u32.to_le_bytes());
-        assert!(matches!(decode_wire_segment(bad_v1.as_slice(), SEGMENT_MOST, &mut out, alloc), Err(WireSegmentError::UnsupportedVersion { found: 1, wanted: VERSION })));
+        for old_ver in [0u32, 1, 2] {
+            let mut bad_v = OwnVec::new_in(alloc);
+            bad_v.extend_from_slice(wire.as_slice());
+            bad_v.as_mut_slice()[4..8].copy_from_slice(&old_ver.to_le_bytes());
+            assert!(matches!(
+                decode_wire_segment(bad_v.as_slice(), SEGMENT_MOST, &mut out, alloc),
+                Err(WireSegmentError::UnsupportedVersion { found, wanted: VERSION }) if found == old_ver
+            ));
+        }
     }
 
     #[test]
     fn tag_partitioned_wire_beats_monolithic_zstd_and_round_trips() {
         let alloc = blaze_own::testing::heap().alloc();
-        // Interleave three structurally distinct record schemas (sorted by random BLAKE3 keys in BLPS).
+        // Interleave structurally distinct record schemas including `CodeRecord` & `SpanTable`.
         let mut payloads: OwnVec<(Tag, OwnVec<u8, _>), _> = OwnVec::new_in(alloc);
         for i in 0..90u32 {
             // Schema A: Rust-like items text with shared symbols.
@@ -1342,21 +1374,24 @@ mod tests {
             a.extend_from_slice(&i.to_le_bytes());
             a.extend_from_slice(b"(ctx: &Context, alloc: Alloc<'_>) -> Result<ItemsRecord, Error> { /* body */ }\n");
             payloads.push((Tag(10), a));
-            // Schema B: Structured columnar header + monotonic u32 table.
+            // Schema B: Monotonic span table (`SpanTable::TAG` -> FastLanesDelta).
             let mut b = OwnVec::with_capacity_in(128, alloc);
-            b.extend_from_slice(b"BLIT\x0e\x00\x00\x00");
-            for j in 0..30u32 {
-                b.extend_from_slice(&(i * 16 + j).to_le_bytes());
+            for j in 0..32u32 {
+                b.extend_from_slice(&(i * 64 + j * 4).to_le_bytes());
             }
-            payloads.push((Tag(20), b));
-            // Schema C: Repetitive name-path record.
-            let mut c = OwnVec::new_in(alloc);
-            c.extend_from_slice(b"core::ops::function::FnOnce::call_once::<crate::module_");
-            c.push(b'0' + (i % 5) as u8);
-            c.extend_from_slice(b"::Item_");
-            c.extend_from_slice(&i.to_le_bytes());
-            c.extend_from_slice(b">\0");
-            payloads.push((Tag(30), c));
+            payloads.push((SpanTable::TAG, b));
+            // Schema C: AArch64 `CodeRecord` instructions (`CodeRecord::TAG` -> BCJ + transpose + LZ+rANS).
+            let mut c = OwnVec::with_capacity_in(64, alloc);
+            let base_pc = (i as usize) * 16;
+            for k in 0..4usize {
+                let pc = base_pc + k * 4;
+                let rel_bl = ((0x4000_isize - (pc + 1) as isize) as i32 as u32) & 0x03FF_FFFF;
+                c.extend_from_slice(&0xA9BF_7BFD_u32.to_le_bytes());
+                c.extend_from_slice(&(0x9400_0000_u32 | rel_bl).to_le_bytes());
+                c.extend_from_slice(&0xA8C1_7BFD_u32.to_le_bytes());
+                c.extend_from_slice(&0xD65F_03C0_u32.to_le_bytes());
+            }
+            payloads.push((CodeRecord::TAG, c));
         }
         let mut borrowed: OwnVec<(Tag, &[u8]), _> = OwnVec::with_capacity_in(payloads.len(), alloc);
         for (t, b) in payloads.as_slice() {
@@ -1368,8 +1403,8 @@ mod tests {
         encode_wire_segment(raw.as_slice(), &mut wire, alloc).expect("encode multi-tag");
 
         let mono = blaze_zstd::compress_in(raw.as_slice(), CompressOpts { level: Level::Default, checksum: false }, alloc).expect("mono zstd");
-        assert!(wire.len() < raw.len() / 2, "BZS1 did not achieve >2x compression on structured records: wire={} raw={}", wire.len(), raw.len());
-        assert!(wire.len() < mono.len(), "BZS1 ({}) should beat monolithic Zstd ({}) on multi-tag BLPS", wire.len(), mono.len());
+        assert!(wire.len() < raw.len() / 2, "BZS1/BZWC01 did not achieve >2x compression on structured records: wire={} raw={}", wire.len(), raw.len());
+        assert!(wire.len() < mono.len(), "BZS1/BZWC01 ({}) should beat monolithic Zstd ({}) on multi-tag BLPS", wire.len(), mono.len());
 
         let mut decoded = OwnVec::new_in(alloc);
         decode_wire_segment(wire.as_slice(), SEGMENT_MOST, &mut decoded, alloc).expect("decode multi-tag");
@@ -1439,9 +1474,9 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let raw = make_segment(
             &[
-                (Tag(1), b"alpha payload alpha payload alpha payload alpha payload"),
-                (Tag(2), b"beta payload beta payload beta payload beta payload"),
-                (Tag(1), b"gamma payload gamma payload gamma payload gamma payload"),
+                (Tag(1), b"alpha payload alpha payload alpha payload alpha payload alpha payload alpha payload"),
+                (Tag(2), b"beta payload beta payload beta payload beta payload beta payload beta payload"),
+                (Tag(1), b"gamma payload gamma payload gamma payload gamma payload gamma payload gamma payload"),
             ],
             alloc,
         );
@@ -1473,9 +1508,9 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let raw = make_segment(
             &[
-                (Tag(1), b"alpha payload alpha payload alpha payload alpha payload"),
-                (Tag(2), b"beta payload beta payload beta payload beta payload"),
-                (Tag(1), b"gamma payload gamma payload gamma payload gamma payload"),
+                (Tag(1), b"alpha payload alpha payload alpha payload alpha payload alpha payload alpha payload"),
+                (Tag(2), b"beta payload beta payload beta payload beta payload beta payload beta payload"),
+                (Tag(1), b"gamma payload gamma payload gamma payload gamma payload gamma payload gamma payload"),
                 (Tag(9), b"tiny"),
             ],
             alloc,

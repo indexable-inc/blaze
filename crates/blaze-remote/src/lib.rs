@@ -148,6 +148,7 @@ pub mod segment;
 #[cfg(feature = "sign")]
 pub mod settings;
 pub mod shard;
+pub mod store_bundle;
 pub mod trust;
 mod wire;
 pub mod wire_segment;
@@ -160,6 +161,11 @@ mod http3_tests;
 mod tests;
 
 pub use bucket::{Bucket, Failure, Machine, Misuse, Step, drive::drive};
+pub use store_bundle::{
+    StoreBundleError, StoreBundleExpect, StoreBundleHeader, StoreBundleLimits, StoreBundleMeta,
+    StoreBundleSummary, inspect_store_bundle, pack_store_bundle, unpack_store_bundle,
+    unpack_store_bundle_checked,
+};
 #[cfg(feature = "sign")]
 pub use trust::Signer;
 pub use trust::{PublicKey, Refusal, Trusted, Why};
