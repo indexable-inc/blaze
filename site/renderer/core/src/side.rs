@@ -223,22 +223,8 @@ pub fn picture(world: &World, site: Id, served: &Served, class: &str, alt: &str)
     picture_of(world, site, served, ("dark", "light"), class, alt)
 }
 
-/// The logo where it is small (the sidebar, the phone bar): the still first frame, and the fire only while the
-/// pointer is on it or it has keyboard focus (shell.css swaps `.still` for `.anim`). Without `Brand`'s still files
-/// it is the animated logo.
-pub fn hover_picture(world: &World, site: Id, served: &Served) -> String {
-    if field(world.get(site), "Brand", "still_dark").is_empty() {
-        return picture(world, site, served, "logo", "");
-    }
-    format!(
-        "{}{}",
-        picture_of(world, site, served, ("still_dark", "still_light"), "logo still", ""),
-        picture(world, site, served, "logo anim", "")
-    )
-}
-
-/// The logo's still frame, the word already burning: what the front door shows until client/intro.ts draws it live
-/// (and all it shows without JS). Without `Brand`'s still files it is the animated logo.
+/// The logo's still frame, the word already burning: what the sidebar, mobile bar and front door show (static only).
+/// Without `Brand`'s still files it falls back to the primary brand asset.
 pub fn still_picture(world: &World, site: Id, served: &Served) -> String {
     if field(world.get(site), "Brand", "still_dark").is_empty() {
         return picture(world, site, served, "logo", "");
@@ -354,7 +340,7 @@ pub fn sidebar(groups: &[Group], page: &Page, served: &Served, world: &World, si
 </aside>
 <a class=\"scrim\" href=\"#\" aria-label=\"Close the menu\" tabindex=\"-1\"></a>",
         home = esc(&served.href("/")),
-        logo = hover_picture(world, site, served),
+        logo = still_picture(world, site, served),
         close = svg("close"),
         search = svg("search"),
     )
@@ -372,7 +358,7 @@ pub fn mobile_bar(served: &Served, world: &World, site: Id) -> String {
         "<div class=\"mbar\"><a class=\"menubtn\" href=\"#menu\" aria-controls=\"menu\">{}<span>Menu</span></a><a class=\"mbrand\" href=\"{}\" aria-label=\"blaze, home\">{}</a><button type=\"button\" class=\"menubtn msearch\" data-search hidden aria-label=\"Search\">{}</button></div>",
         svg("menu"),
         esc(&served.href("/")),
-        hover_picture(world, site, served),
+        still_picture(world, site, served),
         svg("search")
     )
 }
