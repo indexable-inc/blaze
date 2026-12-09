@@ -25,9 +25,9 @@ struct Link(label: string, href: string, order: i32) // a sidebar row that goes 
 struct Group(title: string, order: i32) // a sidebar section, top to bottom by order
 FoldOnPhone {}                          // a sidebar section that starts folded in the phone drawer
 struct Icon(name: string)               // a row's or section's icon: a key of renderer/core/src/icons.rs
-// The logo, set on `site`: animated pixel-fire WebP, the dark file on a dark page, the light one on a light page.
-// The still files are its first frame, which the sidebar shows until the pointer is on it.
-struct Brand(dark: string, light: string, width: i32, height: i32, still_dark: string, still_light: string)
+// The logo, set on `site`: the lockup (crates/blaze-brand), the dark file on a dark page, the light one on a light
+// page; width and height are its cells, one pixel each (CSS scales it whole).
+struct Brand(dark: string, light: string, width: i32, height: i32)
 // Where the site is served, set on `site`: the origin and the path every page sits under (no trailing slash, or
 // empty for the root). A link written /rfcs/x becomes <base>/rfcs/x; canonical and og:url are origin + base + path.
 struct Served(origin: string, base: string)

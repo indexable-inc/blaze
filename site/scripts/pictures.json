@@ -1281,17 +1281,17 @@
 			]
 		},
 		"inputs": {
-			"scripts/og-card.ts": "ff01d5d61a9f20265ca8d994dbd0c000e461fddbfbcb6bd2dc609f7c265c7ba9",
-			"scripts/world-art.ts": "9908eca9a809d90a04d4121db72aca92f28c19bf954f2d141460b3a12b99e426",
+			"scripts/og-card.ts": "72d322dccca6d6c551d1289301c3f0c33abfe4922268e17e7682f33e79c3276d",
+			"scripts/world-art.ts": "af15902e82e0ade773eb537261a63b7b7bb5c9798d05c608b6aed665cee333f3",
 			"static/brand/first-fire-night.webp": "a60ffca727ba34762db29f8e57daa30257f0ec031ff6f08af453821b5ce2bbb9",
+			"static/brand/lockup-dark.png": "5e7ef0c2a37461858f641d0be029cee188b42823b5c8cff6a36be77bf4cedd8b",
 			"static/fonts/DepartureMono-Regular-subset.woff2": "4cd9614dadb7092b6c4b76fd0e3c83d71c09c50152438dbad1ffba2731e4d93a",
 			"static/fonts/InterVariable-latin.woff2": "f99923527d2ddaf2650aa3c77716fb6f3ee5891fbbb0d0ee10501f86e4a2f97c",
-			"static/fonts/Jersey10-Regular-subset.woff2": "fb9a73fb30e2bab7a5627512f0235cecc97e0e09b798802c35807a9a49caf42e",
-			"gen/home.ts#flameSvg()": "50a621c8015cf7e08c10efad0fd39f36ede2632c7ebd0f4aaf39f27d92bd5bac"
+			"static/fonts/Jersey10-Regular-subset.woff2": "fb9a73fb30e2bab7a5627512f0235cecc97e0e09b798802c35807a9a49caf42e"
 		},
-		"digest": "1539bb49a5e9e2858bb8b7bdd0973edab64862bfd7d3a8bc755f19a28ef82482",
-		"sha256": "eea6787bed94037573bfa7f187f3c91630dede8330a95da0d4c38055d7cda44d",
-		"bytes": 249650
+		"digest": "fbce36d84c2da1005a71f87c86f570e399f5a5ec284e4ed076e1a75542817af9",
+		"sha256": "f047809c6c84fd7fe13f8baf7c3f3b4c0acdaf0239e554b341c37c0823fcc679",
+		"bytes": 248610
 	},
 	"og-video": {
 		"file": "static/og.mp4",

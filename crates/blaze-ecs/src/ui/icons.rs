@@ -2,26 +2,9 @@
 //! aesthetic, MIT) plus the Blaze pixel-art flame mark. Zero external requests, zero `std`, zero
 //! `unsafe`.
 
-/// Crisp 20x20 Blaze pixel-art flame logo (adapted from `/site/static/brand/blaze-icon-dark.svg`).
-pub const BLAZE_LOGO_SVG: &str = concat!(
-    r##"<svg class="brand-logo" width="18" height="18" viewBox="0 0 26 26" shape-rendering="crispEdges" aria-hidden="true">"##,
-    r##"<rect width="26" height="26" rx="6" fill="#151517"/>"##,
-    r##"<rect x="12" y="3" width="1" height="1" fill="#a8240f"/>"##,
-    r##"<rect x="11" y="4" width="1" height="1" fill="#a8240f"/><rect x="12" y="4" width="1" height="1" fill="#e0461a"/>"##,
-    r##"<rect x="11" y="5" width="2" height="1" fill="#e0461a"/><rect x="13" y="5" width="1" height="1" fill="#a8240f"/>"##,
-    r##"<rect x="10" y="6" width="1" height="1" fill="#a8240f"/><rect x="11" y="6" width="1" height="1" fill="#ff8f1f"/><rect x="12" y="6" width="1" height="1" fill="#e0461a"/><rect x="13" y="6" width="1" height="1" fill="#a8240f"/>"##,
-    r##"<rect x="10" y="7" width="1" height="1" fill="#e0461a"/><rect x="11" y="7" width="2" height="1" fill="#ff8f1f"/><rect x="13" y="7" width="1" height="1" fill="#e0461a"/>"##,
-    r##"<rect x="10" y="8" width="1" height="1" fill="#e0461a"/><rect x="11" y="8" width="1" height="1" fill="#ffd43b"/><rect x="12" y="8" width="1" height="1" fill="#ff8f1f"/><rect x="13" y="8" width="1" height="1" fill="#e0461a"/><rect x="16" y="8" width="1" height="1" fill="#a8240f"/>"##,
-    r##"<rect x="9" y="9" width="1" height="1" fill="#a8240f"/><rect x="10" y="9" width="1" height="1" fill="#ff8f1f"/><rect x="11" y="9" width="2" height="1" fill="#ffd43b"/><rect x="13" y="9" width="1" height="1" fill="#e0461a"/><rect x="15" y="9" width="1" height="1" fill="#a8240f"/><rect x="16" y="9" width="1" height="1" fill="#e0461a"/>"##,
-    r##"<rect x="9" y="10" width="1" height="1" fill="#a8240f"/><rect x="10" y="10" width="1" height="1" fill="#ff8f1f"/><rect x="11" y="10" width="1" height="1" fill="#fff6c2"/><rect x="12" y="10" width="1" height="1" fill="#ffd43b"/><rect x="13" y="10" width="1" height="1" fill="#ff8f1f"/><rect x="15" y="10" width="1" height="1" fill="#e0461a"/><rect x="16" y="10" width="1" height="1" fill="#ff8f1f"/><rect x="17" y="10" width="1" height="1" fill="#a8240f"/>"##,
-    r##"<rect x="10" y="11" width="1" height="1" fill="#e0461a"/><rect x="11" y="11" width="2" height="1" fill="#f0f6fc"/><rect x="13" y="11" width="1" height="1" fill="#ff8f1f"/><rect x="14" y="11" width="1" height="1" fill="#e0461a"/><rect x="15" y="11" width="2" height="1" fill="#ff8f1f"/><rect x="17" y="11" width="1" height="1" fill="#e0461a"/>"##,
-    r##"<rect x="11" y="12" width="2" height="11" fill="#f0f6fc"/><rect x="13" y="12" width="1" height="1" fill="#ffd43b"/><rect x="14" y="12" width="1" height="1" fill="#ff8f1f"/><rect x="15" y="12" width="2" height="1" fill="#ffd43b"/><rect x="17" y="12" width="1" height="1" fill="#e0461a"/>"##,
-    r##"<rect x="13" y="13" width="2" height="1" fill="#ffd43b"/><rect x="15" y="13" width="1" height="1" fill="#fff6c2"/><rect x="16" y="13" width="1" height="1" fill="#ffd43b"/><rect x="17" y="13" width="1" height="1" fill="#ff8f1f"/>"##,
-    r##"<rect x="13" y="14" width="4" height="1" fill="#fff6c2"/><rect x="17" y="14" width="1" height="1" fill="#ffd43b"/>"##,
-    r##"<rect x="13" y="15" width="4" height="1" fill="#f0f6fc"/><rect x="13" y="16" width="4" height="1" fill="#f0f6fc"/><rect x="16" y="17" width="2" height="5" fill="#f0f6fc"/><rect x="13" y="21" width="4" height="2" fill="#f0f6fc"/>"##,
-    r##"<rect x="13" y="17" width="3" height="4" fill="#151517"/>"##,
-    r##"</svg>"##,
-);
+/// The blaze flame at its 16-cell favicon grid (crates/blaze-brand), written to `logo.svg` by
+/// `blaze run -q -p scripts --bin brand`; the gate's `brand` check refuses a hand edit.
+pub const BLAZE_LOGO_SVG: &str = include_str!("logo.svg");
 
 /// Named crisp geometric icons in uniform 24x24 thin-stroke style (matching Blaze site's Phosphor Light).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

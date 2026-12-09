@@ -45,7 +45,6 @@ import { layWorld } from '../client/lib/hero/scene';
 import { weatherAt } from '../client/lib/hero/sky';
 import { CLICKS, FPS, REST, at, holdFire } from '../client/lib/hero/story';
 import { DESK } from '../client/lib/hero/world';
-import { flameSvg } from '../gen/home';
 import { STILL_Y, cardHtml } from './og-card';
 import { PICTURES, type Video, record, snapshot } from './pictures';
 import { heavyProcess } from './heavy';
@@ -172,7 +171,7 @@ async function card(out: string): Promise<void> {
 		// The page's origin is the server's, as og.png's is: fonts from another origin than the page's are refused.
 		await page.goto(`${base}/`, { waitUntil: 'load', timeout: 30_000 });
 		const fonts = V.fonts.map((f) => `${base}/${path.relative('static', f)}`);
-		await page.setContent(cardHtml({ size: V.size, fonts, flame: flameSvg() }), { waitUntil: 'load', timeout: 30_000 });
+		await page.setContent(cardHtml({ size: V.size, fonts, logo: `${base}/brand/lockup-dark.png` }), { waitUntil: 'load', timeout: 30_000 });
 		const faces = await page.evaluate(async () => {
 			await document.fonts.ready;
 			return [...document.fonts].map((f) => `${f.family} ${f.status}`);

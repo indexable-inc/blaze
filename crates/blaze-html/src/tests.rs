@@ -21,8 +21,8 @@ fn renders_readme_hero_picture_dark_and_light() {
     let html = r##"
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/fire/header-dark.webp">
-    <img alt="blaze" src="docs/brand/fire/header-light.webp" width="344" height="184">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/readme-dark.gif">
+    <img alt="blaze" src="docs/brand/readme-light.gif" width="344" height="184">
   </picture>
 </p>
 <h3 align="center">Rebuild Rust in milliseconds.</h3>
@@ -38,13 +38,13 @@ fn renders_readme_hero_picture_dark_and_light() {
     assert!(matches!(
         dark.first(),
         Some(RenderBlock::Image { src, alt, width: Some(344), height: Some(184), align: TextAlign::Center })
-            if src.as_str() == "docs/brand/fire/header-dark.webp" && alt.as_str() == "blaze"
+            if src.as_str() == "docs/brand/readme-dark.gif" && alt.as_str() == "blaze"
     ));
 
     let light = render_html(html, ColorScheme::Light, HtmlLimits::SHIPPED, 64, a);
     assert!(matches!(
         light.first(),
-        Some(RenderBlock::Image { src, .. }) if src.as_str() == "docs/brand/fire/header-light.webp"
+        Some(RenderBlock::Image { src, .. }) if src.as_str() == "docs/brand/readme-light.gif"
     ));
 
     // Centered heading.

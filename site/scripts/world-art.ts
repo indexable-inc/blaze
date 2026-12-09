@@ -24,7 +24,6 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
-import { flameSvg } from '../gen/home';
 import type { Shot } from './hero-shot';
 import { cardHtml } from './og-card';
 import { type Art, type Og, PICTURES, record, snapshot } from './pictures';
@@ -129,10 +128,10 @@ try {
 		const before = await snapshot(root, ['og']);
 		const fonts = OG.fonts.map((f) => `${base}/${path.relative('static', f)}`);
 		// The link preview: the ending's night still under the card (scripts/og-card.ts, which og.mp4 shares).
-		await page.setContent(cardHtml({ size: OG.size, fonts, flame: flameSvg(), still: `${base}/${path.relative('static', OG.still)}` }), { waitUntil: 'load' });
+		await page.setContent(cardHtml({ size: OG.size, fonts, logo: `${base}/brand/lockup-dark.png`, still: `${base}/${path.relative('static', OG.still)}` }), { waitUntil: 'load' });
 		await page.evaluate(async () => {
 			await document.fonts.ready;
-			await (document.querySelector('img') as HTMLImageElement).decode();
+			await Promise.all([...document.images].map((i) => i.decode()));
 		});
 		const raw = path.join(tmp, 'og-raw.png');
 		await page.screenshot({ path: raw, type: 'png' });

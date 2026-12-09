@@ -1,6 +1,6 @@
 //! The blaze wordmark: "blaze" in pixel letters, set on fire.
 //!
-//! Copied from indexable-inc/anim's `src/blaze.rs` (itself a port of `docs/brand/fire/gen.py`, the README header), with
+//! Copied from indexable-inc/anim's `src/blaze.rs` (itself a port of the old README header's generator), with
 //! its frames drawn into plain RGBA instead of a tiny-skia pixmap. Same
 //! letters, palettes and automaton, but run live instead of as a baked loop:
 //! the letters drop in one by one, then the fire catches from the `b` to
