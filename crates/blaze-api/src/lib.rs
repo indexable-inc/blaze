@@ -45,11 +45,11 @@ mod build_spec;
 mod tests;
 
 pub use build_spec::{
-    ABuildSpec, ACheckSpec, ARunSpec, ATestSpec, BuildSpec, CheckSpec, EmitMode, LinkMode, Profile,
-    RunSpec, TestSpec, decode_build_spec_json, decode_build_spec_tab, decode_check_spec_json,
-    decode_emit_mode_json, decode_run_spec_json, decode_test_spec_json, decode_test_spec_tab,
-    encode_build_spec_json, encode_build_spec_tab, encode_check_spec_json, encode_emit_mode_json,
-    encode_run_spec_json, encode_test_spec_json, encode_test_spec_tab,
+    ABuildSpec, ACheckSpec, ARunSpec, ATestSpec, BuildSpec, CheckSpec, EmitMode, LinkMode, LtoMode,
+    Profile, RunSpec, TestSpec, decode_build_spec_json, decode_build_spec_tab,
+    decode_check_spec_json, decode_emit_mode_json, decode_run_spec_json, decode_test_spec_json,
+    decode_test_spec_tab, encode_build_spec_json, encode_build_spec_tab, encode_check_spec_json,
+    encode_emit_mode_json, encode_run_spec_json, encode_test_spec_json, encode_test_spec_tab,
 };
 
 /// Default row/root limit for [`WhyQuery::Summary`], [`WhyQuery::Top`], and [`WhyQuery::Wasted`]

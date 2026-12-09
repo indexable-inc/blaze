@@ -131,6 +131,19 @@ const EMIT_VALUES: &[PossibleValue<'static>] = &[
     },
 ];
 
+const LTO_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue {
+        name: "thin",
+        help: "Item-incremental ThinLTO reusing cached optimized CodeRecords for unchanged functions (default)",
+        ..
+    },
+    PossibleValue {
+        name: "full",
+        help: "Whole-program LTO + ICF across all reachable functions (for explicit releases/benchmarks)",
+        ..
+    },
+];
+
 const REPL_EDITION_VALUES: &[PossibleValue<'static>] = &[
     PossibleValue { name: "blaze-2026.11", help: "Blaze 2026.11 edition (implicit bstd prelude)", .. },
     PossibleValue { name: "2024", help: "Standard Rust 2024 edition", .. },
@@ -408,6 +421,13 @@ const BUILD_OPTS: &[OptSpec<'static>] = &[
         value_name: "MODE",
         help: "Canonical build output mode (`jit`, `precompiled`, `bundle`, `standalone`); prefer `blaze repl` / `blaze eval` for multi-crate pipelines",
         possible_values: EMIT_VALUES,
+        ..
+    },
+    OptSpec {
+        long: "lto",
+        value_name: "MODE",
+        help: "Standalone AOT LTO mode (`thin` default item-incremental, `full` whole-program LTO + ICF)",
+        possible_values: LTO_VALUES,
         ..
     },
     OptSpec {

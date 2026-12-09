@@ -976,9 +976,101 @@ fn pipeline_rdeps_where_build_test_dispatches_single_parallel_batch() {
         assert_eq!(host.test_calls, 1, "test must be skipped when chained build failed");
         assert_eq!(
             host.last_build_emit,
-            Some(blaze_api::EmitMode::Standalone { link: blaze_api::LinkMode::Full })
+            Some(blaze_api::EmitMode::Standalone {
+                link: blaze_api::LinkMode::Full,
+                lto: blaze_api::LtoMode::Thin,
+            })
         );
         fail_out.free(&alloc);
+
+        // Leading-dot shorthand: `.Standalone` defaults to `LtoMode::Thin`, while
+        // `.Standalone(.{ link: .Full, lto: .Full })` and `LtoMode::Full` select whole-program LTO.
+        host.fail_build = false;
+        let thin_default = crate::eval_pipeline(
+            r#"crates.package("blaze-air").build(.{ emit: .Standalone, profile: .Release })"#,
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("standalone default thin lto");
+        assert!(thin_default.ok);
+        assert_eq!(
+            host.last_build_emit,
+            Some(blaze_api::EmitMode::Standalone {
+                link: blaze_api::LinkMode::Full,
+                lto: blaze_api::LtoMode::Thin,
+            })
+        );
+        thin_default.free(&alloc);
+
+        let full_explicit = crate::eval_pipeline(
+            r#"crates.package("blaze-air").build(.{ emit: .Standalone(.{ link: .Full, lto: .Full }), profile: .Release })"#,
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("standalone explicit full lto");
+        assert!(full_explicit.ok);
+        assert_eq!(
+            host.last_build_emit,
+            Some(blaze_api::EmitMode::Standalone {
+                link: blaze_api::LinkMode::Full,
+                lto: blaze_api::LtoMode::Full,
+            })
+        );
+        full_explicit.free(&alloc);
+
+        let qualified_lto = crate::eval_pipeline(
+            r#"crates.package("blaze-air").build(.{ emit: Standalone { link: Incremental, lto: LtoMode::Full } })"#,
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("qualified LtoMode::Full");
+        assert!(qualified_lto.ok);
+        assert_eq!(
+            host.last_build_emit,
+            Some(blaze_api::EmitMode::Standalone {
+                link: blaze_api::LinkMode::Incremental,
+                lto: blaze_api::LtoMode::Full,
+            })
+        );
+        qualified_lto.free(&alloc);
+
+        // Invalid lto string and invalid qualified LtoMode variant must be refused strictly.
+        let bad_lto = crate::eval_pipeline(
+            r#"crates.package("blaze-air").build(.{ emit: .Standalone(.{ lto: "turbo" }) })"#,
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect_err("invalid lto string must be refused");
+        assert!(bad_lto.message.as_str().contains("invalid `lto` mode"), "{}", bad_lto.message.as_str());
+        bad_lto.free(&alloc);
+
+        let bad_qual = crate::eval_pipeline(
+            r#"crates.package("blaze-air").build(.{ emit: Standalone { lto: LtoMode::Incremental } })"#,
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect_err("LtoMode::Incremental must be refused");
+        assert!(
+            bad_qual.message.as_str().contains("LtoMode::Incremental"),
+            "{}",
+            bad_qual.message.as_str()
+        );
+        bad_qual.free(&alloc);
 
         host.free(&alloc);
         env.free(&alloc);

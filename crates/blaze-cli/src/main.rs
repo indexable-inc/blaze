@@ -708,6 +708,9 @@ pub(crate) struct Flags<'a> {
     pub(crate) emit: Option<blaze_api::EmitMode>,
     /// Link mode for `EmitMode::Standalone` (`Full` default on `--release`, `Incremental` on dev).
     pub(crate) link_mode: Option<blaze_api::LinkMode>,
+    /// `--lto=thin|full`: LTO mode for `EmitMode::Standalone` (`Thin` default item-incremental,
+    /// `Full` whole-program LTO + ICF).
+    pub(crate) lto_mode: Option<blaze_api::LtoMode>,
     /// `--allow-unsafe`: allow `unsafe` code in capability-checked builds/runs/tests/checks.
     pub(crate) allow_unsafe: bool,
     /// `--from-source` / `--require-attested`: prebuilt policy for remote `blaze run` (`prebuilt_run.rs`).
@@ -805,6 +808,7 @@ impl<'a> Flags<'a> {
             bundle: false,
             emit: None,
             link_mode: None,
+            lto_mode: None,
             allow_unsafe: false,
             prebuilt_policy: blaze_fetch::attested::PrebuiltPolicy::PreferPrebuilt,
             pgo_profile: None,
@@ -859,6 +863,7 @@ impl<'a> Flags<'a> {
             || self.remote_cache.is_some()
             || self.jit
             || self.aot_experimental
+            || self.lto_mode.is_some()
             || self.opt_all
             || self.compile_all
             || self.bundle
@@ -948,6 +953,10 @@ impl<'a> Flags<'a> {
             if self.bundle {
                 out.push_str(" --bundle");
             }
+        }
+        if let Some(lto) = self.lto_mode {
+            out.push_str(" --lto=");
+            out.push_str(lto.as_str());
         }
         if self.opt_all {
             out.push_str(" --opt-all");
@@ -1231,6 +1240,11 @@ pub(crate) fn parse_flags_in<'a>(
     if parsed.flag("bundle") {
         flags.bundle = true;
     }
+    if let Some(lto_raw) = parsed.opt("lto") {
+        let lto = blaze_api::LtoMode::parse(lto_raw)
+            .ok_or(CliError::Usage("invalid `--lto` mode (valid: `thin`, `full`)"))?;
+        flags.lto_mode = Some(lto);
+    }
     if let Some(emit_raw) = parsed.opt("emit") {
         let profile = if flags.release { blaze_api::Profile::Release } else { blaze_api::Profile::Dev };
         let emit_mode = blaze_api::EmitMode::parse_cli_shorthand(emit_raw, profile)
@@ -1240,24 +1254,30 @@ pub(crate) fn parse_flags_in<'a>(
                 "pass either `--emit=<mode>` or legacy `--jit`/`--compile-all`/`--bundle`/`--aot-experimental`, not both",
             ));
         }
-        flags.emit = Some(emit_mode);
-        match emit_mode {
+        let emit_mode = match emit_mode {
+            blaze_api::EmitMode::Standalone { link, lto } => {
+                let effective_lto = flags.lto_mode.unwrap_or(lto);
+                flags.aot_experimental = true;
+                flags.link_mode = Some(link);
+                flags.lto_mode = Some(effective_lto);
+                blaze_api::EmitMode::Standalone { link, lto: effective_lto }
+            }
             blaze_api::EmitMode::Jit => {
                 flags.jit = true;
+                blaze_api::EmitMode::Jit
             }
             blaze_api::EmitMode::Precompiled => {
                 flags.jit = true;
                 flags.compile_all = true;
+                blaze_api::EmitMode::Precompiled
             }
             blaze_api::EmitMode::Bundle => {
                 flags.jit = true;
                 flags.bundle = true;
+                blaze_api::EmitMode::Bundle
             }
-            blaze_api::EmitMode::Standalone { link } => {
-                flags.aot_experimental = true;
-                flags.link_mode = Some(link);
-            }
-        }
+        };
+        flags.emit = Some(emit_mode);
     }
     if parsed.flag("allow-unsafe") {
         flags.allow_unsafe = true;
@@ -4545,18 +4565,42 @@ mod tests {
         let sa_dev = flags(&sa_dev_args).expect("--emit=standalone dev");
         assert_eq!(
             sa_dev.emit,
-            Some(blaze_api::EmitMode::Standalone { link: blaze_api::LinkMode::Incremental })
+            Some(blaze_api::EmitMode::Standalone {
+                link: blaze_api::LinkMode::Incremental,
+                lto: blaze_api::LtoMode::Thin,
+            })
         );
         assert!(sa_dev.aot_experimental);
         assert_eq!(sa_dev.link_mode, Some(blaze_api::LinkMode::Incremental));
+        assert_eq!(sa_dev.lto_mode, Some(blaze_api::LtoMode::Thin));
 
         let sa_rel_args = make_args(&["blaze", "build", "--emit=standalone", "--release"]);
         let sa_rel = flags(&sa_rel_args).expect("--emit=standalone --release");
         assert_eq!(
             sa_rel.emit,
-            Some(blaze_api::EmitMode::Standalone { link: blaze_api::LinkMode::Full })
+            Some(blaze_api::EmitMode::Standalone {
+                link: blaze_api::LinkMode::Full,
+                lto: blaze_api::LtoMode::Thin,
+            })
         );
         assert_eq!(sa_rel.link_mode, Some(blaze_api::LinkMode::Full));
+        assert_eq!(sa_rel.lto_mode, Some(blaze_api::LtoMode::Thin));
+
+        let sa_full_lto_args = make_args(&["blaze", "build", "--emit=standalone", "--release", "--lto=full"]);
+        let sa_full_lto = flags(&sa_full_lto_args).expect("--emit=standalone --release --lto=full");
+        assert_eq!(
+            sa_full_lto.emit,
+            Some(blaze_api::EmitMode::Standalone {
+                link: blaze_api::LinkMode::Full,
+                lto: blaze_api::LtoMode::Full,
+            })
+        );
+        assert_eq!(sa_full_lto.lto_mode, Some(blaze_api::LtoMode::Full));
+        let sa_full_rerun = sa_full_lto.rerun_command_in(&frame);
+        assert!(sa_full_rerun.contains("--lto=full"), "{sa_full_rerun}");
+
+        let bad_lto_args = make_args(&["blaze", "build", "--emit=standalone", "--lto=ultra"]);
+        assert!(flags(&bad_lto_args).is_err(), "invalid --lto must be refused strictly");
 
         // Mixing `--emit=...` with legacy `--aot-experimental` / `--compile-all` is refused!
         let mix1 = make_args(&["blaze", "build", "--emit=jit", "--aot-experimental"]);
@@ -4583,6 +4627,29 @@ mod tests {
                 assert_eq!(parsed.packages, vec!["blaze-api", "blaze-repl"]);
             }
             _ => panic!("expected Expanded for valid BuildSpec JSON"),
+        }
+
+        let standalone_full_json = make_args(&[
+            "blaze",
+            "build",
+            r#"{"emit":{"standalone":{"link":"full","lto":"full"}},"profile":"release"}"#,
+        ]);
+        match expand_json_spec_args(&cx, "build", &standalone_full_json, &err_out, heap)
+            .expect("expand standalone full json")
+        {
+            JsonSpecExpansion::Expanded(synth) => {
+                let parsed = flags(&synth).expect("expanded standalone full args must parse cleanly");
+                assert_eq!(
+                    parsed.emit,
+                    Some(blaze_api::EmitMode::Standalone {
+                        link: blaze_api::LinkMode::Full,
+                        lto: blaze_api::LtoMode::Full,
+                    })
+                );
+                assert_eq!(parsed.lto_mode, Some(blaze_api::LtoMode::Full));
+                assert!(parsed.release);
+            }
+            _ => panic!("expected Expanded for valid standalone full BuildSpec JSON"),
         }
 
         let bad_args = make_args(&["blaze", "build", r#"{"emit":"lazy","bogus":1}"#]);

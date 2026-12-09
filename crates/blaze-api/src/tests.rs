@@ -8,8 +8,8 @@ use blaze_own::{Alloc, String, Vec, format_in};
 
 use crate::{
     ApiDecodeError, BuildSpec, CheckSpec, CommandStats, CompileMode, DEFAULT_WHY_LIMIT, DebugOpts,
-    Diagnostic, DiagnosticSeverity, EmitMode, LinkMode, Profile, Request, Response, ResponseError,
-    RunSpec, SafetyPolicy, Target, TestSpec, WhyQuery, decode_build_spec_json,
+    Diagnostic, DiagnosticSeverity, EmitMode, LinkMode, LtoMode, Profile, Request, Response,
+    ResponseError, RunSpec, SafetyPolicy, Target, TestSpec, WhyQuery, decode_build_spec_json,
     decode_build_spec_tab, decode_check_spec_json, decode_compile_mode_json,
     decode_emit_mode_json, decode_request_json, decode_request_tab, decode_response_json,
     decode_run_spec_json, decode_test_spec_json, decode_test_spec_tab, encode_build_spec_json,
@@ -454,45 +454,101 @@ fn build_spec_and_emit_mode_strict_json_and_tab_round_trip() {
     assert_eq!(bundle.emit, EmitMode::Bundle);
     assert_eq!(bundle.pgo_profile.as_ref().map(|s| s.as_str()), Some("ci.blzpgo"));
 
-    // 4. Standalone defaults link=Incremental on Dev, link=Full on Release!
+    // 4. Standalone defaults link=Incremental on Dev, link=Full on Release, and lto=Thin on both!
     let sa_dev = decode_build_spec_json(r#"{"emit":"standalone"}"#, a).expect("standalone dev");
-    assert_eq!(sa_dev.emit, EmitMode::Standalone { link: LinkMode::Incremental });
+    assert_eq!(sa_dev.emit, EmitMode::Standalone { link: LinkMode::Incremental, lto: LtoMode::Thin });
 
     let sa_rel = decode_build_spec_json(
         r#"{"emit":"standalone","profile":"release"}"#,
         a,
     )
     .expect("standalone release");
-    assert_eq!(sa_rel.emit, EmitMode::Standalone { link: LinkMode::Full });
+    assert_eq!(sa_rel.emit, EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Thin });
 
-    // 5. Explicit standalone link object form overrides profile default.
+    // 5. Explicit standalone link/lto object forms override defaults cleanly.
     let sa_explicit = decode_build_spec_json(
         r#"{"emit":{"kind":"standalone","link":"incremental"},"profile":"release","opt_all":true}"#,
         a,
     )
     .expect("standalone explicit incremental");
-    assert_eq!(sa_explicit.emit, EmitMode::Standalone { link: LinkMode::Incremental });
+    assert_eq!(
+        sa_explicit.emit,
+        EmitMode::Standalone { link: LinkMode::Incremental, lto: LtoMode::Thin }
+    );
     assert!(sa_explicit.opt_all);
+
+    let sa_full_lto = decode_build_spec_json(
+        r#"{"emit":{"standalone":{"link":"full","lto":"full"}},"profile":"release"}"#,
+        a,
+    )
+    .expect("standalone explicit full lto");
+    assert_eq!(sa_full_lto.emit, EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Full });
+    let sa_full_json = encode_build_spec_json(&sa_full_lto, a);
+    assert_eq!(
+        decode_build_spec_json(sa_full_json.as_str(), a).expect("rt standalone full json"),
+        sa_full_lto
+    );
+    let sa_full_tab = encode_build_spec_tab(&sa_full_lto, a);
+    assert_eq!(
+        decode_build_spec_tab(sa_full_tab.as_str(), a).expect("rt standalone full tab"),
+        sa_full_lto
+    );
+
+    let sa_nested_default = decode_build_spec_json(
+        r#"{"emit":{"standalone":{}},"profile":"release"}"#,
+        a,
+    )
+    .expect("standalone nested default");
+    assert_eq!(
+        sa_nested_default.emit,
+        EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Thin }
+    );
 
     // 6. Standalone EmitMode JSON codec and CLI shorthand parser.
     assert_eq!(decode_emit_mode_json(r#""precompiled""#, a).expect("emit pre"), EmitMode::Precompiled);
     assert_eq!(
-        encode_emit_mode_json(EmitMode::Standalone { link: LinkMode::Full }, a).as_str(),
-        r#"{"kind":"standalone","link":"full"}"#
+        encode_emit_mode_json(
+            EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Thin },
+            a,
+        )
+        .as_str(),
+        r#"{"kind":"standalone","link":"full","lto":"thin"}"#
+    );
+    assert_eq!(
+        encode_emit_mode_json(
+            EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Full },
+            a,
+        )
+        .as_str(),
+        r#"{"kind":"standalone","link":"full","lto":"full"}"#
     );
     assert_eq!(
         EmitMode::parse_cli_shorthand("standalone", Profile::Release).expect("cli rel"),
-        EmitMode::Standalone { link: LinkMode::Full }
+        EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Thin }
     );
     assert_eq!(
         EmitMode::parse_cli_shorthand("standalone", Profile::Dev).expect("cli dev"),
-        EmitMode::Standalone { link: LinkMode::Incremental }
+        EmitMode::Standalone { link: LinkMode::Incremental, lto: LtoMode::Thin }
     );
     assert_eq!(
         EmitMode::parse_cli_shorthand("precompiled", Profile::Dev).expect("cli pre"),
         EmitMode::Precompiled
     );
     assert!(EmitMode::parse_cli_shorthand("lazy", Profile::Dev).is_err());
+
+    // Standalone CLI argv carries canonical `--emit` + `--lto`.
+    let sa_argv = sa_full_lto.to_cli_argv_in(a);
+    let sa_slices: Vec<&str, _> = {
+        let mut v = Vec::with_capacity_in(sa_argv.len(), a);
+        for s in sa_argv.iter() {
+            v.push(s.as_str());
+        }
+        v
+    };
+    assert_eq!(
+        sa_slices.as_slice(),
+        &["blaze", "build", "--emit", "standalone:full", "--lto", "full", "--release"]
+    );
 
     // 7. Single-invocation batched CLI argv conversion.
     let argv = pre.to_cli_argv_in(a);
@@ -563,9 +619,31 @@ fn build_spec_rejects_unknown_keys_and_illegal_combinations() {
     assert!(msg.as_str().contains(r#""full""#), "{msg}");
     assert!(msg.as_str().contains(r#""incremental""#), "{msg}");
 
-    // `link` on non-standalone emit mode is refused as unknown field.
+    // Bogus lto mode on standalone (both internally and externally tagged forms) refused strictly.
+    let err = decode_build_spec_json(r#"{"emit":{"kind":"standalone","lto":"ultra"}}"#, a)
+        .expect_err("invalid lto mode must be refused");
+    assert_eq!(err.path(), Some("emit.lto"));
+    assert_eq!(err.shape(), Some(Shape::UnknownVariant));
+    let msg = format_in!(a, "{err}");
+    assert!(msg.as_str().contains(r#""thin""#), "{msg}");
+    assert!(msg.as_str().contains(r#""full""#), "{msg}");
+
+    let err = decode_build_spec_json(
+        r#"{"emit":{"standalone":{"link":"full","lto":"fat"}}}"#,
+        a,
+    )
+    .expect_err("invalid nested lto mode must be refused");
+    assert_eq!(err.path(), Some("emit.standalone.lto"));
+    assert_eq!(err.shape(), Some(Shape::UnknownVariant));
+
+    // `link` or `lto` on non-standalone emit mode is refused as unknown field.
     let err = decode_build_spec_json(r#"{"emit":{"kind":"jit","link":"full"}}"#, a)
         .expect_err("link on jit must be refused");
+    assert_eq!(err.path(), Some("emit"));
+    assert_eq!(err.shape(), Some(Shape::UnknownFields { count: 1 }));
+
+    let err = decode_build_spec_json(r#"{"emit":{"kind":"jit","lto":"full"}}"#, a)
+        .expect_err("lto on jit must be refused");
     assert_eq!(err.path(), Some("emit"));
     assert_eq!(err.shape(), Some(Shape::UnknownFields { count: 1 }));
 

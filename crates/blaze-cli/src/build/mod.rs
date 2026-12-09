@@ -232,8 +232,18 @@ pub(crate) fn command(
         return Err(CliError::Usage("--bundle requires the Unix host launcher and cannot be combined with --aot-experimental"));
     }
     let mode = select_build_mode(target, flags.jit, flags.aot_experimental, flags.release)?;
+    if mode == BuildMode::JitOnCall && flags.lto_mode.is_some() {
+        return Err(CliError::Usage(
+            "`--lto` requires standalone AOT mode (`--emit=standalone` or `--aot-experimental`)",
+        ));
+    }
     for &target in flags.targets().iter().skip(1) {
-        select_build_mode(target, flags.jit, flags.aot_experimental, flags.release)?;
+        let m = select_build_mode(target, flags.jit, flags.aot_experimental, flags.release)?;
+        if m == BuildMode::JitOnCall && flags.lto_mode.is_some() {
+            return Err(CliError::Usage(
+                "`--lto` requires standalone AOT mode (`--emit=standalone` or `--aot-experimental`)",
+            ));
+        }
     }
     if !flags.quiet {
         crate::print_blaze_version(cx, out)?;
@@ -426,11 +436,12 @@ fn build_target(
                         blaze_api::LinkMode::Incremental => select_incremental_layout(false, true),
                         blaze_api::LinkMode::Full => select_incremental_layout(true, false),
                     };
+                    let lto_mode = flags.lto_mode.unwrap_or(blaze_api::LtoMode::Thin);
                     let replay = replay.map(|replay| replay.with_workers(standing.workers));
                     let Some(summary) = export_program(
                         cx, standing, &picked, fs, output_flag, target, flags.opt_all,
-                        incremental_layout, link_mode, flags.pgo_profile, started_ns, phases, bg,
-                        replay.as_ref(),
+                        incremental_layout, link_mode, lto_mode, flags.pgo_profile, started_ns,
+                        phases, bg, replay.as_ref(),
                     )? else {
                         write_start_profile(cx, root, phases, frame)?;
                         watch.see(blaze_screen::Step::Says);
@@ -732,6 +743,7 @@ fn export_program<'f>(
     opt_all: bool,
     incremental_layout: blaze_export::IncrementalLayoutConfig,
     link_mode: blaze_api::LinkMode,
+    lto_mode: blaze_api::LtoMode,
     pgo_profile: Option<&str>,
     started_at: bstd::clock::Instant,
     phases: &mut Phases,
@@ -746,6 +758,7 @@ fn export_program<'f>(
         output_flag,
         target,
         opt_all,
+        lto_mode,
         pgo_profile,
         started_at,
         phases,
@@ -831,6 +844,7 @@ pub(crate) fn emit_overlay_for_workspace(
                 Some(req.target_bin),
                 target,
                 flags.opt_all,
+                flags.lto_mode.unwrap_or(blaze_api::LtoMode::Thin),
                 flags.pgo_profile,
                 started_ns,
                 phases,
@@ -872,6 +886,7 @@ fn export_program_core<'f>(
     output_flag: Option<&str>,
     target: TargetTriple,
     opt_all: bool,
+    lto_mode: blaze_api::LtoMode,
     pgo_profile: Option<&str>,
     started_at: bstd::clock::Instant,
     phases: &mut Phases,
@@ -1102,12 +1117,16 @@ fn export_program_core<'f>(
         && cfg!(unix)
     {
         let output = std::path::Path::new(output_path);
-        let mut frozen = blaze_ids::Hasher::new("blaze-cli git replay export inputs 1");
+        let lto_mode_byte: u8 = match lto_mode {
+            blaze_api::LtoMode::Thin => 0,
+            blaze_api::LtoMode::Full => 1,
+        };
+        let mut frozen = blaze_ids::Hasher::new("blaze-cli git replay export inputs 2");
         frozen
             .update(today.certificate.bytes())
             .update(&closed_crates_digest)
             .update(&build_shape.0)
-            .update(&[u8::from(incremental_layout.enabled)])
+            .update(&[u8::from(incremental_layout.enabled), lto_mode_byte])
             .update(&incremental_layout.min_slot_cap.to_le_bytes())
             .update(&incremental_layout.overflow_pool_bytes.to_le_bytes())
             .opt_part(persisted_pgo.as_deref());
@@ -1287,6 +1306,7 @@ fn export_program_core<'f>(
         &builder,
         isa,
         opt_all,
+        lto_mode,
         maker_entry,
         roots.maker_start,
         roots.entry,
@@ -1680,9 +1700,11 @@ fn format_lto_phases_line(out: &mut impl fmt::Write, t: ExportLtoTimes) {
     let direct_total = t.direct_isel_hits.saturating_add(t.direct_isel_unsupported);
     let _ = write!(
         out,
-        "lto phases: bfs={bfs_ms}ms pgo={pgo_ms}ms inline={inline_ms}ms prep={prep_ms}ms emit={emit_ms}ms (lir_hit={}/{lir_total} emit_hit={}/{emit_total} hot_opt={} mid_opt={} cold_fast={} direct_isel={}/{direct_total} lir_dedup={})",
+        "lto phases: bfs={bfs_ms}ms pgo={pgo_ms}ms inline={inline_ms}ms prep={prep_ms}ms emit={emit_ms}ms (lir_hit={}/{lir_total} emit_hit={}/{emit_total} lto_thin_cache_hits={} lto_thin_recompiled={} hot_opt={} mid_opt={} cold_fast={} direct_isel={}/{direct_total} lir_dedup={})",
         t.lir_hits,
         t.emit_hits,
+        t.lto_thin_cache_hits,
+        t.lto_thin_recompiled,
         t.hot_pgo_opt_bodies,
         t.mid_opt_bodies,
         t.cold_fast_bodies,

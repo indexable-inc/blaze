@@ -11,10 +11,10 @@ use blaze_ladder::front2::source::NamesSource as _;
 use blaze_ladder::run::RunError;
 use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::export_lto::{
-    ExportLirBuilder, ExportLtoCache, ExportLtoDagOutputs, ExportLtoMachine,
-    ExportLtoSyncReader, ExportLtoTimes, LtoProducerId, LtoProgressSink, LtoRowResult, built_lir_cache_key,
-    decode_lto_scc_header, export_lto_run_dag_sequential, extract_direct_calls,
-    optimize_export_all_par_with_calls,
+    ExportLirBuilder, ExportLtoCache, ExportLtoDagOutputs, ExportLtoMachine, ExportLtoMode,
+    ExportLtoSyncReader, ExportLtoTimes, LtoProducerId, LtoProgressSink, LtoRowResult,
+    built_lir_cache_key, decode_lto_scc_header, export_lto_run_dag_sequential,
+    extract_direct_calls, optimize_export_all_par_with_calls,
 };
 use blaze_ladder::run::make_one::{EmitMode, MOST_WALKED};
 use blaze_own::{AVec, Alloc, Erased, SharedAlloc, Vec};
@@ -1691,6 +1691,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     builder: &blaze_ladder::code_records::Builder,
     isa: blaze_emit::Isa,
     opt_all: bool,
+    lto_mode: blaze_api::LtoMode,
     maker_entry: Option<ItemKey>,
     maker_start: blaze_ladder::run::special::MakerStart,
     roots_entry: CodeSymbol,
@@ -1731,13 +1732,17 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     // `HomeCodeStore`).
     let lto_workers = usize::try_from(workers.get().min(cx.workers())).unwrap_or(1).max(1);
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Lto));
+    let lto_hint = match lto_mode {
+        blaze_api::LtoMode::Thin => "thin-lto",
+        blaze_api::LtoMode::Full => "full-lto",
+    };
     report_build_activity(
         watch,
         "lto",
         bin_label,
         Some((0, outcomes.len())),
         lto_workers,
-        "thin-lto",
+        lto_hint,
         0,
     );
     let alloc = heap.alloc();
@@ -1800,6 +1805,10 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     drop(current_pgo_identities);
     let _ = (prepared_pgo.stale_stats.total_stale_hits(), prepared_pgo.bpg2_loaded);
     let mut lto_opts = blaze_ladder::run::make_one::export_lto::ExportLtoOpts::for_export(isa);
+    lto_opts.lto_mode = match lto_mode {
+        blaze_api::LtoMode::Thin => ExportLtoMode::Thin,
+        blaze_api::LtoMode::Full => ExportLtoMode::Full,
+    };
     lto_opts.tier_policy = select_export_tier_policy(opt_all, prepared_pgo.bpg1.is_some());
     lto_opts.machine = export_lto_machine(isa);
     let lto_machine_features = lto_opts.machine.features;

@@ -875,6 +875,7 @@ pub(crate) fn classify_toolchain_record(tag: Tag, bytes: &[u8]) -> ToolchainReco
         }
         if bytes.starts_with(&blaze_ladder::code_records::ENTRY_MAGIC)
             || bytes.starts_with(blaze_ladder::run::make_one::export_lto::LTO_SCC_CACHE_MAGIC)
+            || bytes.starts_with(blaze_ladder::run::make_one::export_lto::LTO_THIN_SUMMARY_MAGIC)
         {
             return ToolchainRecordKind::CodeEntry;
         }

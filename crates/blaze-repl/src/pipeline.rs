@@ -31,7 +31,7 @@ use core::fmt;
 use core::marker::PhantomData;
 
 use blaze_api::{
-    BuildSpec, CheckSpec, DebugOpts, EmitMode, LinkMode, Profile, TestSpec,
+    BuildSpec, CheckSpec, DebugOpts, EmitMode, LinkMode, LtoMode, Profile, TestSpec,
 };
 use blaze_data::{Cursor, Int, Map, ShapeError, Value};
 use blaze_json::{
@@ -1351,13 +1351,28 @@ fn eval_primary<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
         return parse_record_body(None, p, ctx, alloc);
     }
 
-    // Leading-dot enum variant shorthand (`.Kind`, `.Path`, `.Hybrid`, `.Crate`, `.Precompiled`, ...).
+    // Leading-dot enum variant shorthand (`.Kind`, `.Path`, `.Hybrid`, `.Crate`, `.Precompiled`,
+    // `.Standalone`, `.Standalone(.{ link: .Full, lto: .Full })`, `.Thin`, `.Full`, `.Release`, ...).
     if tok.kind == TokKind::Punct
         && tok.text == "."
         && p.peek_at(1).is_some_and(|t| t.kind == TokKind::Ident)
     {
         let _ = p.bump();
         let variant = p.bump().expect("peeked enum variant ident");
+        if matches!(
+            variant.text,
+            "Jit"
+                | "Precompiled"
+                | "Bundle"
+                | "Standalone"
+                | "Dev"
+                | "Release"
+                | "Full"
+                | "Incremental"
+                | "Thin"
+        ) {
+            return eval_enum_variant(None, variant.text, p, ctx, alloc);
+        }
         return Ok(PipelineValue::Text(UnmanagedString::from_str_in(alloc, variant.text)));
     }
 
@@ -1475,8 +1490,8 @@ fn eval_primary<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
             "BuildSpec" | "TestSpec" | "CheckSpec" if p.peek().is_some_and(|t| t.text == "{") => {
                 return parse_record_body(Some(tok.text), p, ctx, alloc);
             }
-            // Enum path qualification (`EmitMode::Precompiled`, `Profile::Release`, `LinkMode::Full`, `StoreUsageBy::Kind`).
-            "EmitMode" | "Profile" | "LinkMode" | "StoreUsageBy" if p.eat_punct("::") => {
+            // Enum path qualification (`EmitMode::Precompiled`, `Profile::Release`, `LinkMode::Full`, `LtoMode::Thin`, `StoreUsageBy::Kind`).
+            "EmitMode" | "Profile" | "LinkMode" | "LtoMode" | "StoreUsageBy" if p.eat_punct("::") => {
                 let Some(variant) = p.bump().filter(|t| t.kind == TokKind::Ident) else {
                     return Err(PipelineError::new_in("expected enum variant after `::`", alloc));
                 };
@@ -1496,7 +1511,7 @@ fn eval_primary<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
             }
             // Unqualified canonical enum variants.
             "Jit" | "Precompiled" | "Bundle" | "Standalone" | "Dev" | "Release" | "Full"
-            | "Incremental" => {
+            | "Incremental" | "Thin" => {
                 return eval_enum_variant(None, tok.text, p, ctx, alloc);
             }
             "Hybrid" | "Kind" | "Path" | "Crate" => {
@@ -1553,6 +1568,7 @@ fn eval_enum_variant<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
             "EmitMode" => matches!(variant, "Jit" | "Precompiled" | "Bundle" | "Standalone"),
             "Profile" => matches!(variant, "Dev" | "Release"),
             "LinkMode" => matches!(variant, "Full" | "Incremental"),
+            "LtoMode" => matches!(variant, "Thin" | "Full"),
             _ => false,
         };
         if !valid {
@@ -1572,28 +1588,37 @@ fn eval_enum_variant<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
         "Release" => Ok(PipelineValue::Text(UnmanagedString::from_str_in(alloc, "release"))),
         "Full" => Ok(PipelineValue::Text(UnmanagedString::from_str_in(alloc, "full"))),
         "Incremental" => Ok(PipelineValue::Text(UnmanagedString::from_str_in(alloc, "incremental"))),
+        "Thin" => Ok(PipelineValue::Text(UnmanagedString::from_str_in(alloc, "thin"))),
         "Standalone" => {
             if p.peek().is_some_and(|t| t.text == "{") {
                 let rec = parse_record_body(Some("Standalone"), p, ctx, alloc)?;
                 Ok(rec)
             } else if p.eat_punct("(") {
-                let link_val = eval_expr(p, ctx, alloc)?;
+                let arg_val = eval_expr(p, ctx, alloc)?;
                 if let Err(e) = p.expect_delim(")", alloc) {
-                    link_val.free(alloc);
+                    arg_val.free(alloc);
                     return Err(e);
                 }
-                let mut fields = UnmanagedVec::with_capacity_in(alloc, 1);
-                fields.push(
-                    alloc,
-                    RecordField {
-                        key: UnmanagedString::from_str_in(alloc, "link"),
-                        value: link_val,
-                    },
-                );
-                Ok(PipelineValue::Record {
-                    type_tag: Some(UnmanagedString::from_str_in(alloc, "Standalone")),
-                    fields,
-                })
+                match arg_val {
+                    PipelineValue::Record { type_tag: None, fields } => Ok(PipelineValue::Record {
+                        type_tag: Some(UnmanagedString::from_str_in(alloc, "Standalone")),
+                        fields,
+                    }),
+                    other => {
+                        let mut fields = UnmanagedVec::with_capacity_in(alloc, 1);
+                        fields.push(
+                            alloc,
+                            RecordField {
+                                key: UnmanagedString::from_str_in(alloc, "link"),
+                                value: other,
+                            },
+                        );
+                        Ok(PipelineValue::Record {
+                            type_tag: Some(UnmanagedString::from_str_in(alloc, "Standalone")),
+                            fields,
+                        })
+                    }
+                }
             } else {
                 Ok(PipelineValue::Text(UnmanagedString::from_str_in(alloc, "standalone")))
             }
@@ -1603,7 +1628,7 @@ fn eval_enum_variant<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
             msg.push_str(alloc, other);
             msg.push_str(
                 alloc,
-                "` (valid EmitMode: Jit, Precompiled, Bundle, Standalone; Profile: Dev, Release; LinkMode: Full, Incremental)",
+                "` (valid EmitMode: Jit, Precompiled, Bundle, Standalone; Profile: Dev, Release; LinkMode: Full, Incremental; LtoMode: Thin, Full)",
             );
             Err(PipelineError { message: msg })
         }
@@ -3185,11 +3210,12 @@ fn decode_emit_from_pipeline_value<'id, A: Allocator>(
             }
             if !tag_is_standalone && !kind_is_standalone {
                 return Err(PipelineError::new_in(
-                    "invalid `emit` record (expected `Jit`, `Precompiled`, `Bundle`, or `Standalone { link: Full | Incremental }`)",
+                    "invalid `emit` record (expected `Jit`, `Precompiled`, `Bundle`, or `Standalone { link: Full | Incremental, lto: Thin | Full }`)",
                     alloc,
                 ));
             }
             let mut link = LinkMode::default_for_profile(profile);
+            let mut lto = LtoMode::Thin;
             for f in fields.iter() {
                 match f.key.as_str() {
                     "kind" => {}
@@ -3201,18 +3227,26 @@ fn decode_emit_from_pipeline_value<'id, A: Allocator>(
                             PipelineError::new_in("invalid `link` mode (valid: `Full`, `Incremental`)", alloc)
                         })?;
                     }
+                    "lto" => {
+                        let PipelineValue::Text(ref ls) = f.value else {
+                            return Err(PipelineError::new_in("`Standalone.lto` must be `Thin` or `Full`", alloc));
+                        };
+                        lto = LtoMode::parse(ls.as_str()).ok_or_else(|| {
+                            PipelineError::new_in("invalid `lto` mode (valid: `Thin`, `Full`)", alloc)
+                        })?;
+                    }
                     unknown => {
                         let mut msg = UnmanagedString::from_str_in(alloc, "unknown Standalone field `");
                         msg.push_str(alloc, unknown);
-                        msg.push_str(alloc, "` (known: link)");
+                        msg.push_str(alloc, "` (known: link, lto)");
                         return Err(PipelineError { message: msg });
                     }
                 }
             }
-            Ok(EmitMode::Standalone { link })
+            Ok(EmitMode::Standalone { link, lto })
         }
         _ => Err(PipelineError::new_in(
-            "`emit` must be `Jit`, `Precompiled`, `Bundle`, or `Standalone { link: Full | Incremental }`",
+            "`emit` must be `Jit`, `Precompiled`, `Bundle`, or `Standalone { link: Full | Incremental, lto: Thin | Full }`",
             alloc,
         )),
     }

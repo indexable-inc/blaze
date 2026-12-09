@@ -1,17 +1,18 @@
-//! Canonical `BuildSpec`, `EmitMode`, `LinkMode`, `Profile`, `TestSpec`, `CheckSpec`, and
-//! `RunSpec` ADTs for `blaze` (ONE home — shared by `blaze repl`, `blaze eval`, `blaze mcp`,
-//! `blaze rpc`, and the thin CLI wrapper `blaze build '{...}'` / `--emit=...`).
+//! Canonical `BuildSpec`, `EmitMode`, `LinkMode`, `LtoMode`, `Profile`, `TestSpec`, `CheckSpec`,
+//! and `RunSpec` ADTs for `blaze` (ONE home — shared by `blaze repl`, `blaze eval`, `blaze mcp`,
+//! `blaze rpc`, and the thin CLI wrapper `blaze build '{...}'` / `--emit=...` / `--lto=...`).
 //!
 //! Design invariants:
 //! - **Illegal combinations unrepresentable or strictly refused**:
-//!   - `EmitMode`: `Jit | Precompiled | Bundle | Standalone { link: LinkMode }`.
-//!   - `link` exists ONLY on `EmitMode::Standalone`; passing `"link"` on `"jit"`, `"precompiled"`,
-//!     or `"bundle"` is refused with exact dotted path and known fields.
+//!   - `EmitMode`: `Jit | Precompiled | Bundle | Standalone { link: LinkMode, lto: LtoMode }`.
+//!   - `link` and `lto` exist ONLY on `EmitMode::Standalone`; passing `"link"` or `"lto"` on
+//!     `"jit"`, `"precompiled"`, or `"bundle"` is refused with exact dotted path and known fields.
 //!   - `opt_all` is valid ONLY on `EmitMode::Standalone`.
 //!   - `out` and `out_dir` cannot both be set; `out` requires at most one target; `bundle`
 //!     requires at most one (host) target; `workers` must be `>= 1`.
 //!   - On `Standalone`, omitted `link` defaults cleanly to `LinkMode::Full` for `Profile::Release`
-//!     and `LinkMode::Incremental` for `Profile::Dev`.
+//!     and `LinkMode::Incremental` for `Profile::Dev`, and omitted `lto` defaults to
+//!     [`LtoMode::Thin`] (item-incremental cached `CodeRecord` reuse).
 //! - **Strict decoding via `blaze_data::decode_strict`**: unknown keys and invalid enum variants
 //!   fail loudly with exact dotted paths, typo hints, and known valid variants.
 
@@ -84,6 +85,44 @@ impl fmt::Display for LinkMode {
     }
 }
 
+/// Cross-function LTO strategy for [`EmitMode::Standalone`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LtoMode {
+    /// Item-incremental ThinLTO (default for `--release` standalone AOT): reuses cached optimized
+    /// `CodeRecord`s for unchanged functions and re-optimizes only edited functions plus direct
+    /// callers whose inline summaries changed.
+    #[default]
+    Thin,
+    /// Whole-program LTO + ICF across all reachable functions (for explicit final releases and
+    /// peak-throughput benchmarks).
+    Full,
+}
+
+impl LtoMode {
+    /// Canonical lowercase wire spelling (`"thin"` or `"full"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Thin => "thin",
+            Self::Full => "full",
+        }
+    }
+
+    /// Strict parser accepting only `"thin"` or `"full"`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "thin" => Some(Self::Thin),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for LtoMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Optimization & release profile for [`BuildSpec`] and [`RunSpec`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Profile {
@@ -130,9 +169,10 @@ pub enum EmitMode {
     Precompiled,
     /// Self-contained portable `CodeRecord` bundle + PGO hot tier (canonical name for `--bundle`).
     Bundle,
-    /// Standalone native Mach-O/ELF executable via ThinLTO + native link (canonical name for
-    /// `--aot-experimental`, with explicit [`LinkMode::Full`] or [`LinkMode::Incremental`]).
-    Standalone { link: LinkMode },
+    /// Standalone native Mach-O/ELF executable via LTO + native link (canonical name for
+    /// `--aot-experimental`, with explicit [`LinkMode::Full`] or [`LinkMode::Incremental`] and
+    /// [`LtoMode::Thin`] (default) or [`LtoMode::Full`]).
+    Standalone { link: LinkMode, lto: LtoMode },
 }
 
 impl EmitMode {
@@ -152,23 +192,29 @@ impl EmitMode {
             Self::Jit => "jit",
             Self::Precompiled => "precompiled",
             Self::Bundle => "bundle",
-            Self::Standalone { link: LinkMode::Full } => "standalone:full",
-            Self::Standalone { link: LinkMode::Incremental } => "standalone:incremental",
+            Self::Standalone { link: LinkMode::Full, .. } => "standalone:full",
+            Self::Standalone { link: LinkMode::Incremental, .. } => "standalone:incremental",
         }
     }
 
     /// Strict parser for `--emit=<MODE>` CLI shorthand.
     ///
     /// Accepts `"jit"`, `"precompiled"`, `"bundle"`, `"standalone"` (resolving `link` from
-    /// `profile`), `"standalone:full"`, and `"standalone:incremental"`.
+    /// `profile` and defaulting `lto` to [`LtoMode::Thin`]), `"standalone:full"`, and
+    /// `"standalone:incremental"`.
     pub fn parse_cli_shorthand(s: &str, profile: Profile) -> Result<Self, &'static str> {
         match s {
             "jit" => Ok(Self::Jit),
             "precompiled" => Ok(Self::Precompiled),
             "bundle" => Ok(Self::Bundle),
-            "standalone" => Ok(Self::Standalone { link: LinkMode::default_for_profile(profile) }),
-            "standalone:full" => Ok(Self::Standalone { link: LinkMode::Full }),
-            "standalone:incremental" => Ok(Self::Standalone { link: LinkMode::Incremental }),
+            "standalone" => Ok(Self::Standalone {
+                link: LinkMode::default_for_profile(profile),
+                lto: LtoMode::Thin,
+            }),
+            "standalone:full" => Ok(Self::Standalone { link: LinkMode::Full, lto: LtoMode::Thin }),
+            "standalone:incremental" => {
+                Ok(Self::Standalone { link: LinkMode::Incremental, lto: LtoMode::Thin })
+            }
             _ => Err(
                 "invalid `--emit` mode (valid: `jit`, `precompiled`, `bundle`, `standalone`, `standalone:full`, `standalone:incremental`)",
             ),
@@ -189,9 +235,10 @@ impl EmitMode {
         match mode {
             CompileMode::Jit { eager: false } => Self::Jit,
             CompileMode::Jit { eager: true } => Self::Precompiled,
-            CompileMode::ExperimentalAot { .. } => {
-                Self::Standalone { link: LinkMode::default_for_profile(profile) }
-            }
+            CompileMode::ExperimentalAot { .. } => Self::Standalone {
+                link: LinkMode::default_for_profile(profile),
+                lto: LtoMode::Thin,
+            },
         }
     }
 }
@@ -202,7 +249,7 @@ impl fmt::Display for EmitMode {
             Self::Jit => f.write_str("jit"),
             Self::Precompiled => f.write_str("precompiled"),
             Self::Bundle => f.write_str("bundle"),
-            Self::Standalone { link } => write!(f, "standalone({link})"),
+            Self::Standalone { link, lto } => write!(f, "standalone({link}, lto={lto})"),
         }
     }
 }
@@ -308,7 +355,7 @@ impl<A: Allocator> BuildSpec<A> {
     /// Note: `Request::Build` is the lightweight RPC envelope (`target`, `mode`, `out`, `safety`,
     /// `debug`). Use [`Self::to_cli_argv_in`] or pass [`BuildSpec`] directly when preserving
     /// `profile`, multi-target `targets`, `out_dir`, `pgo_profile`, `workers`, or standalone
-    /// [`LinkMode`].
+    /// [`LinkMode`] / [`LtoMode`].
     pub fn to_request_in<B: Allocator + Clone>(&self, alloc: B) -> Request<B> {
         let target = if let Some(bin) = &self.bin {
             let pkg = self.packages.first().map(|p| p.as_str());
@@ -347,6 +394,10 @@ impl<A: Allocator> BuildSpec<A> {
         }
         push_s(&mut argv, "--emit", &alloc);
         push_s(&mut argv, self.emit.cli_str(), &alloc);
+        if let EmitMode::Standalone { lto, .. } = self.emit {
+            push_s(&mut argv, "--lto", &alloc);
+            push_s(&mut argv, lto.as_str(), &alloc);
+        }
         if self.profile == Profile::Release {
             push_s(&mut argv, "--release", &alloc);
         }
@@ -785,6 +836,22 @@ impl<B: Allocator + Clone> ToValue<B> for LinkMode {
     }
 }
 
+impl<A: Allocator + Clone> FromValue<A> for LtoMode {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        match c.one_of(&["thin", "full"])? {
+            0 => Ok(Self::Thin),
+            1 => Ok(Self::Full),
+            _ => unreachable!("`one_of` returns an index into the 2-element slice"),
+        }
+    }
+}
+
+impl<B: Allocator + Clone> ToValue<B> for LtoMode {
+    fn to_value(&self, alloc: B) -> Value<B> {
+        self.as_str().to_value(alloc)
+    }
+}
+
 impl<A: Allocator + Clone> FromValue<A> for Profile {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
         match c.one_of(&["dev", "release"])? {
@@ -801,6 +868,21 @@ impl<B: Allocator + Clone> ToValue<B> for Profile {
     }
 }
 
+fn decode_standalone_fields<A: Allocator + Clone>(
+    f: &Fields<'_, '_, '_, A>,
+    profile: Profile,
+) -> Result<EmitMode, ShapeError<A>> {
+    let link = match f.cursor_opt("link")? {
+        Some(lc) => lc.get::<LinkMode>()?,
+        None => LinkMode::default_for_profile(profile),
+    };
+    let lto = match f.cursor_opt("lto")? {
+        Some(lc) => lc.get::<LtoMode>()?,
+        None => LtoMode::Thin,
+    };
+    Ok(EmitMode::Standalone { link, lto })
+}
+
 fn decode_emit_mode_with_profile<A: Allocator + Clone>(
     c: &Cursor<'_, '_, A>,
     profile: Profile,
@@ -810,21 +892,21 @@ fn decode_emit_mode_with_profile<A: Allocator + Clone>(
             0 => Ok(EmitMode::Jit),
             1 => Ok(EmitMode::Precompiled),
             2 => Ok(EmitMode::Bundle),
-            3 => Ok(EmitMode::Standalone { link: LinkMode::default_for_profile(profile) }),
+            3 => Ok(EmitMode::Standalone {
+                link: LinkMode::default_for_profile(profile),
+                lto: LtoMode::Thin,
+            }),
             _ => unreachable!("`one_of` returns an index into the 4-element slice"),
         },
         Kind::Map => c.fields(|f| {
+            if let Some(sc) = f.cursor_opt("standalone")? {
+                return sc.fields(|sf| decode_standalone_fields(sf, profile));
+            }
             match f.cursor("kind")?.one_of(&["jit", "precompiled", "bundle", "standalone"])? {
                 0 => Ok(EmitMode::Jit),
                 1 => Ok(EmitMode::Precompiled),
                 2 => Ok(EmitMode::Bundle),
-                3 => {
-                    let link = match f.cursor_opt("link")? {
-                        Some(lc) => lc.get::<LinkMode>()?,
-                        None => LinkMode::default_for_profile(profile),
-                    };
-                    Ok(EmitMode::Standalone { link })
-                }
+                3 => decode_standalone_fields(f, profile),
                 _ => unreachable!("`one_of` returns an index into the 4-element slice"),
             }
         }),
@@ -844,10 +926,11 @@ impl<B: Allocator + Clone> ToValue<B> for EmitMode {
             Self::Jit => "jit".to_value(alloc),
             Self::Precompiled => "precompiled".to_value(alloc),
             Self::Bundle => "bundle".to_value(alloc),
-            Self::Standalone { link } => {
+            Self::Standalone { link, lto } => {
                 let mut map = Map::new_in(alloc.clone());
                 put(&mut map, "kind", "standalone", &alloc);
                 put(&mut map, "link", &link, &alloc);
+                put(&mut map, "lto", &lto, &alloc);
                 Value::Map(map)
             }
         }

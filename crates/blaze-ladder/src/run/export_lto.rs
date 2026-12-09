@@ -194,11 +194,28 @@ pub fn pgo_cumulative_hot_cutoff(
     min_pgo_weight
 }
 
+/// LTO strategy for standalone native export (`LtoMode::Thin` default vs `LtoMode::Full`).
+#[derive(Clone, Copy, PartialEq, Eq, Default, Hash, Debug)]
+pub enum ExportLtoMode {
+    /// Default item-incremental ThinLTO: keys each optimized function's store `CodeRecord`
+    /// strictly by `(item_lir_hash, direct_callee_inline_summaries, opt_tier, target)` with
+    /// 1-hop summary-tracked inlining and zero global whole-program state invalidation.
+    #[default]
+    Thin,
+    /// Whole-program LTO + ICF across all reachable functions (bottom-up Tarjan SCC Merkle cache,
+    /// multi-hop inlining, cross-SCC Zero-ABI / `CallClobbers` / escape propagation, deferred
+    /// dead-stripping, and pre-emit ICF dedup) for explicit releases and benchmarks.
+    Full,
+}
+
 /// Configuration for [`optimize_export_all_par_cached`] (Rule 83: one options struct).
 #[derive(Clone, Copy, Debug)]
 pub struct ExportLtoOpts<'b> {
     /// Target host machine features (typically from [`export_machine`]).
     pub machine: Machine,
+    /// Standalone LTO mode: [`ExportLtoMode::Thin`] (default item-incremental) or
+    /// [`ExportLtoMode::Full`] (explicit whole-program LTO + ICF).
+    pub lto_mode: ExportLtoMode,
     /// Maximum LIR instruction count for keeping a non-workspace callee in the LTO module.
     pub max_callee_insts: usize,
     /// Maximum LIR instruction count for keeping a `#[inline(always)]` non-workspace callee.
@@ -225,13 +242,12 @@ pub struct ExportLtoOpts<'b> {
 }
 
 impl ExportLtoOpts<'static> {
-    /// Release export defaults: non-cold library callers kept up to `32_768` pre-SROA LIR insts
-    /// and aggressive cross-function inlining (`lto_optimize_module_par` enforces `Inline::Never`
-    /// and `policy.max_callee_insts` when deciding whether a body may be inlined into its own
-    /// callers).
+    /// Release export defaults: item-incremental [`ExportLtoMode::Thin`] with non-cold library
+    /// callers kept up to `32_768` pre-SROA LIR insts and summary-tracked cross-function inlining.
     pub fn for_export(isa: Isa) -> Self {
         Self {
             machine: export_machine(isa),
+            lto_mode: ExportLtoMode::Thin,
             max_callee_insts: 512,
             max_always_inline_insts: 1024,
             max_caller_insts: 32_768,
@@ -250,6 +266,12 @@ impl ExportLtoOpts<'static> {
             tier_policy: AotTierPolicy::pgo_gated_default(),
             in_memory_lir: None,
         }
+    }
+
+    /// Explicit whole-program LTO + ICF export configuration ([`ExportLtoMode::Full`]) for final
+    /// milestone releases and benchmarks.
+    pub fn for_export_full(isa: Isa) -> Self {
+        Self { lto_mode: ExportLtoMode::Full, ..Self::for_export(isa) }
     }
 }
 
@@ -388,6 +410,10 @@ pub struct ExportLtoTimes {
     pub lir_misses: usize,
     pub emit_hits: usize,
     pub emit_misses: usize,
+    /// Item-incremental ThinLTO (`LtoMode::Thin`) cached `CodeRecord` hits (0 ms re-opt).
+    pub lto_thin_cache_hits: usize,
+    /// Item-incremental ThinLTO (`LtoMode::Thin`) functions re-optimized & recompiled.
+    pub lto_thin_recompiled: usize,
     /// Bodies emitted through full 25-pass `EmitProfile::Opt`.
     pub hot_pgo_opt_bodies: usize,
     /// Bodies emitted through lean `EmitProfile::MidOpt` (`aegraph` + LICM + BCE + `mra`).
@@ -665,7 +691,7 @@ const SEC_TLS: usize = 6;
 const SEC_TRAPS: usize = 7;
 const SEC_C_TEXT: usize = 8;
 const SEC_DECLARED: usize = 9;
-pub use all_crates::LTO_SCC_CACHE_MAGIC;
+pub use all_crates::{LTO_SCC_CACHE_MAGIC, LTO_THIN_SUMMARY_MAGIC};
 /// Hash domain for canonical [`LtoProducerId`] derivation (Rule 21, Rule 54).
 const LTO_ID_DOMAIN: &str = "blaze v2 lto producer id 2";
 /// Hash domain for cached pre-LTO [`BuiltLir`] keys (Rule 21, Rule 54; v2 binds strongly-typed
