@@ -62,6 +62,7 @@ pub mod pod_ty;
 pub mod product_row;
 pub mod quant_ty;
 pub mod record_ty;
+pub mod region_lattice;
 pub mod region_ty;
 pub mod soa_ty;
 pub mod syscall_ty;
@@ -103,4 +104,10 @@ pub use numeric_contract::{
 };
 pub use print::{DefaultNames, Names, Out, decimal, print};
 pub use quant_ty::{CastKind, NumericTy, SmallFloat, SubByteInt, classify_cast};
+pub use region_lattice::{
+    ActorRegionAlias, ActorScopeId, EditionRegionLint, MAX_LATTICE_DEPTH, ModuleRegionAlias,
+    ModuleScopeId, OwnedCheck, OwnershipClass, ParentRegion, RegionEscapeDiagnostic,
+    RegionLattice, RegionLatticeError, RegionName, RegionParseError, RegionTier,
+    StaticUsageContext,
+};
 pub use tys::{AliasKind, ConstKind, FnHeader, PredKind, RegionKind, TyKind, Tys};
