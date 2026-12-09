@@ -172,6 +172,8 @@ pub mod args;
 pub mod ansi;
 /// Sound: `AudioOut` and `AudioIn`, PCM streams pulled by the device.
 pub mod audio;
+/// Library-based symbolic autodiff (`ReverseGrad`, `ForwardJvp`) and `IntervalBounds` over `PureIrV1`.
+pub mod autodiff;
 /// Zero-alloc `const fn` multi-pattern automaton compiler (equivalence-class Glushkov `ByteDfa`
 /// and Tarjan-Yao comb-compressed Aho-Corasick `TokenDfa`, L1-resident).
 pub mod automaton;
