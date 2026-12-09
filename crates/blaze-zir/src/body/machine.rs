@@ -2812,6 +2812,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 return;
             }
             RECORD_EXPR => {
+                // A leading dot disambiguates anonymous syntax in the parser. Only a
+                // path child makes this expression a nominal struct literal.
                 let path = self.first(f, V::Path);
                 let fields = self.first(f, V::List(L::Inits));
                 self.done(f);

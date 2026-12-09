@@ -2152,7 +2152,14 @@ impl<'a> CurrentFile<'a> {
     }
 
     pub fn from_text(file: u32, text: &'a str, edition: Edition, alloc: Bump<'a>) -> Result<Self, ItemsRecordError> {
-        let outline = blaze_zir::file_items::outline(text, edition, alloc.alloc());
+        Self::from_text_with_edition(file, text, edition, None, alloc)
+    }
+
+    pub fn from_text_with_edition(file: u32, text: &'a str, edition: Edition, blaze: Option<edition::BlazeEdition>, alloc: Bump<'a>) -> Result<Self, ItemsRecordError> {
+        let extensions = blaze.map_or(blaze_zir::Extensions::NONE, |blaze| {
+            blaze.default_extensions().with(blaze_zir::detect_blaze_extensions(text))
+        });
+        let outline = blaze_zir::file_items::outline_with_extensions(text, edition, blaze_zir::Bodies::Skipped, extensions, alloc.alloc());
         Self::from_outline(file, text, &outline, alloc)
     }
 }
@@ -2369,7 +2376,7 @@ enum Seen<'a> {
     Gone,
 }
 
-type FileSource<'a> = dyn Fn(u32, PackagePath<'a>, ContentId, Edition) -> Result<Option<CurrentFile<'a>>, ItemsRecordError> + 'a;
+type FileSource<'a> = dyn Fn(u32, PackagePath<'a>, ContentId, Edition, Option<edition::BlazeEdition>) -> Result<Option<CurrentFile<'a>>, ItemsRecordError> + 'a;
 
 /// Result of looking up item rows by their 16-byte checker prefix (`key.0.0[..16]`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2753,7 +2760,7 @@ impl<'a> ItemsRecord<'a> {
     pub fn from_verified_with_files(
         proof: VerifiedItems<'a>,
         alloc: Alloc<'a>,
-        source: impl Fn(u32, PackagePath<'a>, ContentId, Edition) -> Result<Option<CurrentFile<'a>>, ItemsRecordError> + 'a,
+        source: impl Fn(u32, PackagePath<'a>, ContentId, Edition, Option<edition::BlazeEdition>) -> Result<Option<CurrentFile<'a>>, ItemsRecordError> + 'a,
     ) -> ItemsRecord<'a> {
         let mut record = Self::from_parts(proof, 0, alloc);
         record.source = Some(Box::new_in(source, alloc));
@@ -2783,7 +2790,7 @@ impl<'a> ItemsRecord<'a> {
     }
 
     /// Open a reader that can answer file positions and text from the caller's snapshot.
-    pub fn open_with_files(bytes: &'a [u8], alloc: Alloc<'a>, source: impl Fn(u32, PackagePath<'a>, ContentId, Edition) -> Result<Option<CurrentFile<'a>>, ItemsRecordError> + 'a) -> Result<Self, ItemsRecordError> {
+    pub fn open_with_files(bytes: &'a [u8], alloc: Alloc<'a>, source: impl Fn(u32, PackagePath<'a>, ContentId, Edition, Option<edition::BlazeEdition>) -> Result<Option<CurrentFile<'a>>, ItemsRecordError> + 'a) -> Result<Self, ItemsRecordError> {
         let mut record = Self::open(bytes, alloc)?;
         record.source = Some(Box::new_in(source, alloc));
         Ok(record)
@@ -3080,7 +3087,7 @@ impl<'a> ItemsRecord<'a> {
         let gone = || ItemsRecordError::Gone { krate: self.key, file: Some(index), call: None };
         let answer = (|| {
             let source = self.source.as_ref().ok_or_else(gone)?;
-            let current = source(index, row.path, row.surface, self.edition())?.ok_or_else(gone)?;
+            let current = source(index, row.path, row.surface, self.edition(), self.std_is().blaze_edition())?.ok_or_else(gone)?;
             let mut decoded = self.decoded.get();
             decoded.texts += 1;
             decoded.text_bytes += current.text.len();
@@ -3593,8 +3600,9 @@ pub trait LoadItems<'a>: 'a {
 
     /// Return the FileItems and surface for this file of the snapshot. A text-backed loader
     /// produces the view once per file. A record-backed loader lends its already opened view.
-    fn file_items(&self, krate: usize, index: u32, path: PackagePath<'_>, _surface: ContentId, edition: Edition, alloc: Bump<'a>) -> Result<Option<CurrentFile<'a>>, ItemsRecordError> {
-        self.file(krate, path).map(|text| CurrentFile::from_text(index, text, edition, alloc)).transpose()
+    #[expect(clippy::too_many_arguments, reason = "a file snapshot's identity, syntax and allocator")]
+    fn file_items(&self, krate: usize, index: u32, path: PackagePath<'_>, _surface: ContentId, edition: Edition, blaze: Option<edition::BlazeEdition>, alloc: Bump<'a>) -> Result<Option<CurrentFile<'a>>, ItemsRecordError> {
+        self.file(krate, path).map(|text| CurrentFile::from_text_with_edition(index, text, edition, blaze, alloc)).transpose()
     }
 }
 
@@ -3643,7 +3651,7 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
                 let load = self.load.clone();
                 let alloc = self.alloc;
                 let bump = self.bump;
-                let source = move |index, path, surface, edition| load.file_items(krate, index, path, surface, edition, bump);
+                let source = move |index, path, surface, edition, blaze| load.file_items(krate, index, path, surface, edition, blaze, bump);
                 if let Some(proof) = verified {
                     Some(ItemsRecord::from_verified_with_files(proof, alloc, source))
                 } else {

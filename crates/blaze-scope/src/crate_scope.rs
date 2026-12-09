@@ -1457,8 +1457,8 @@ impl<P: Par> Par for OfMembers<'_, P> {
         self.par.map(n, f, out);
     }
 
-    fn outline_files<'a>(&self, krate: &'a str, files: &[(&'a str, &'a str)], edition: blaze_surface::Edition, alloc: Alloc<'a>, out: &mut AVec<'a, blaze_zir::file_items::Outline<'a>>) -> Result<(), NamesError<'a>> {
-        self.par.outline_files(krate, files, edition, alloc, out)
+    fn outline_files<'a>(&self, krate: &'a str, files: &[(&'a str, &'a str)], edition: blaze_surface::Edition, defaults: blaze_zir::Extensions, alloc: Alloc<'a>, out: &mut AVec<'a, blaze_zir::file_items::Outline<'a>>) -> Result<(), NamesError<'a>> {
+        self.par.outline_files(krate, files, edition, defaults, alloc, out)
     }
 
     fn stage(&self, stage: crate::task::Stage) {
@@ -1514,8 +1514,8 @@ impl<P: Par> Par for Strategy<'_, P> {
         self.par.map(n, f, out);
     }
 
-    fn outline_files<'a>(&self, krate: &'a str, files: &[(&'a str, &'a str)], edition: blaze_surface::Edition, alloc: Alloc<'a>, out: &mut AVec<'a, blaze_zir::file_items::Outline<'a>>) -> Result<(), NamesError<'a>> {
-        self.par.outline_files(krate, files, edition, alloc, out)
+    fn outline_files<'a>(&self, krate: &'a str, files: &[(&'a str, &'a str)], edition: blaze_surface::Edition, defaults: blaze_zir::Extensions, alloc: Alloc<'a>, out: &mut AVec<'a, blaze_zir::file_items::Outline<'a>>) -> Result<(), NamesError<'a>> {
+        self.par.outline_files(krate, files, edition, defaults, alloc, out)
     }
 
     fn stage(&self, stage: crate::task::Stage) {

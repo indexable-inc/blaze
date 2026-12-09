@@ -8,6 +8,101 @@ impl body::Cfg for TestCfg {
 }
 
 #[test]
+fn blaze_edition_records_lower_from_deferred_bodies() {
+    use body::{Expr, ExprId, FieldInit, StructBase};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let extensions = parser::BlazeEdition::Blaze2026_11.default_extensions();
+    let file = with alloc = alloc {
+        lower_file(
+            br#"fn literals(a: u32, b: &str, base: ()) {
+                    .{ a: 1, b: "hi" };
+                    .{ a, b };
+                    .{ a: 1, ..base };
+                    .{ .. };
+                    .{};
+                    { a: 1 };
+                }"#,
+            Edition::Edition2024,
+            extensions,
+        )
+    }.expect("record literals outline");
+    let lowered = file.lower_item_body(0, &mut TestCfg, &mut body::NoModule, alloc)
+        .expect("record literals lower");
+    let view = lowered.view();
+    assert!(view.diags.is_empty(), "{:?}", view.diags);
+    let mut records = (0..view.exprs.len()).filter_map(|i| {
+        match view.expr(ExprId(i as u32)).expect("expression row") {
+            Expr::Record { fields, base } => Some((fields, base)),
+            _ => None,
+        }
+    });
+    for (names, shorthand, rest) in [
+        (&["a", "b"][..], false, ""),
+        (&["a", "b"][..], true, ""),
+        (&["a"][..], false, "base"),
+        (&[][..], false, ".."),
+        (&[][..], false, ""),
+        (&["a"][..], false, ""),
+    ] {
+        let (fields, base) = records.next().expect("record expression");
+        assert_eq!(fields.len as usize, names.len());
+        if !names.is_empty() {
+            for (&row, expected_name) in view.rows(fields).unwrap().iter().zip(names) {
+                let field = FieldInit::decode(row).unwrap();
+                assert_eq!(view.name_text(field.name).unwrap(), *expected_name);
+                assert_eq!(field.shorthand, shorthand);
+            }
+        }
+        match (rest, base) {
+            ("", StructBase::None) | ("..", StructBase::Defaults) => {}
+            ("base", StructBase::Expr(id)) => {
+                assert_eq!(view.text_at(view.expr_range(id).unwrap()).unwrap(), "base");
+            }
+            other => panic!("unexpected record rest: {other:?}"),
+        }
+    }
+    assert!(records.next().is_none());
+    drop(lowered);
+    file.drop_with(alloc);
+}
+
+#[test]
+fn typed_comptime_string_signatures_and_bodies_lower() {
+    use body::{Param, TypeId, TypeRef, head, machine::sig};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let extensions = parser::BlazeEdition::Blaze2026_11.default_extensions();
+    for (text, comptime_param, ret) in [
+        ("comptime fn route_id(s: &str) -> u32 { 1 }", false, "u32"),
+        ("comptime fn parse_tag(comptime tag: &str) -> usize { 0 }", true, "usize"),
+    ] {
+        let signature = body::lower_signature_with_extensions(
+            text, body::Edition::E2024, extensions, &mut TestCfg, alloc,
+        ).expect("typed comptime signature");
+        let view = signature.view();
+        assert!(view.diags.is_empty(), "{:?}", view.diags);
+        assert_ne!(view.head[head::FLAGS] & sig::COMPTIME, 0);
+        let [row] = view.rows(view.list(head::PARAMS)).unwrap() else { panic!("one parameter") };
+        let param = Param::decode(*row).unwrap();
+        assert_eq!(param.flags.is_comptime(), comptime_param);
+        let TypeRef::Ref { inner, .. } = view.ty(param.ty.unwrap()).unwrap() else {
+            panic!("reference parameter");
+        };
+        assert_eq!(view.text_at(view.type_range(inner).unwrap()).unwrap(), "str");
+        let ret_ty = TypeId(view.head_opt(head::TY).unwrap());
+        assert_eq!(view.text_at(view.type_range(ret_ty).unwrap()).unwrap(), ret);
+
+        let lowered = body::lower_body_with_extensions(
+            text, body::Edition::E2024, extensions, &mut TestCfg, &mut body::NoModule, alloc,
+        ).expect("typed comptime body");
+        let body = lowered.view();
+        assert!(body.diags.is_empty(), "{:?}", body.diags);
+        assert_ne!(body.head[head::FLAGS] & sig::COMPTIME, 0);
+    }
+}
+
+#[test]
 fn item_body_feed_matches_eager_outlined_and_text_inputs() {
     #[derive(Default)]
     struct Calls(u32);

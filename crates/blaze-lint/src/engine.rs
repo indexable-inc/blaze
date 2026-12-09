@@ -560,7 +560,7 @@ fn run<'a>(
         (false, true) => pass.walk::<false, true>(false, wave1),
         (true, true) => pass.walk::<true, true>(false, wave1),
     }
-    crate::rules::record_cost(rules, &mut pass.cost);
+    crate::rules::record_cost(rules, unit.scope, &mut pass.cost);
     let test_at_end = pass.test_at(unit.text.len().saturating_sub(1) as u32);
     let from = count(out.list.len())?;
     pass.emit(out)?;
@@ -1484,6 +1484,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let run_fmt_idiom = !self.scope.in_fmt_impl && self.rules.runs(Rule::FmtIdiom);
         let run_battery = self.rules.runs(Rule::PreferBstdBattery);
         let run_module_stream = !top_level_imports && crate::rules::Stream::enabled(self.rules);
+        let run_edition = !top_level_imports && self.scope.blaze_edition
+            && self.rules.runs_any(RuleSet::BLAZE_EDITION_MASK);
         let mut module_stream = crate::rules::Stream::new(self.saw, run_module_stream);
         let run_mut_borrows = self.saw_let_mut && (self.saw & SAW_AMP) != 0
             && self.rules.runs(Rule::MutForUniqBorrow);
@@ -1556,7 +1558,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     deferred.push(cand);
                 }
             }
-            if run_module_stream {
+            if run_module_stream || run_edition {
                 let view = crate::rules::View {
                     text: self.text,
                     toks: &self.toks[..],
@@ -1564,7 +1566,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     saw_allow_attr: self.saw_allow_attr,
                     scope: self.scope,
                 };
-                module_stream.token(self.rules, &view, self.cands, i);
+                if run_module_stream {
+                    module_stream.token(self.rules, &view, self.cands, i);
+                }
+                if run_edition {
+                    crate::rules::edition_token(self.rules, &view, self.cands, i, self.in_use);
+                }
             }
             if run_seqs && i >= seq_skip_until {
                 if seq_state == 0 {
@@ -1954,6 +1961,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             in_module: self.in_module(),
             bin_root: self.scope.bin_root,
             build_script: self.scope.build_script,
+            blaze_edition: self.scope.blaze_edition,
             sans_io: self.scope.sans_io,
             own_heads: self.scope.own_heads,
             statics: self.scope.statics,
@@ -2007,8 +2015,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if class & WC_DISPATCHED != 0 {
             match word_id {
                 W_USE => {
-                    self.in_use = true;
-                    if !t.in_attr() && !t.after_dot() && !t.after_colons() {
+                    // A precise capture bound (`impl Trait + use<...>`) does not start an import.
+                    if !t.in_attr() && !t.after_dot() && !t.after_colons()
+                        && !self.tok(i + 1).is_some_and(|next| next.k == K::P(b'<'))
+                    {
+                        self.in_use = true;
                         if rules.runs(Rule::PreferBstdBattery) {
                             let in_test = self.test_at(t.start) != TestBits::NONE;
                             let view = crate::rules::View {

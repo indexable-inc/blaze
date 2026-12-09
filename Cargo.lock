@@ -1275,6 +1275,7 @@ dependencies = [
  "blaze-surface",
  "blaze-text",
  "blaze-zir",
+ "edition",
 ]
 
 [[package]]

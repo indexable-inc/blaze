@@ -1,6 +1,7 @@
 //! The views of a finding that are not drawn for eyes (decision D70): `agent`, one or two plain
-//! lines a finding with nothing decorative, and `json`, the same fields as data, one object a
-//! line. Both read the same facts the frame does ([`Plain`]); the caller picks the view once,
+//! lines a finding with nothing decorative, plus migration guidance for hard edition gates, and
+//! `json`, the same fields as data, one object a line. Both read the same facts the frame does
+//! ([`Plain`]); the caller picks the view once,
 //! at the command's edge ([`view`]).
 //!
 //! The agent view, exactly, for a finding with a fix and its closing line:
@@ -13,13 +14,14 @@
 //!
 //! JSON fields, in this order: `id`, `severity`, `code`, `path`, `line`, `col`, `end_line`,
 //! `end_col`, `message`, `fix` (`null`, or `start_line`, `start_col`, `end_line`, `end_col`,
-//! `replace`, `with`, `reason`). A note is `{"note": ..}`; the closing object's fields are
-//! `errors`, `warnings`, `fixes`, `command`, `not_checked`.
+//! `replace`, `with`, `reason`). Hard edition gates add `guidance`, an array of remedy options.
+//! A note is `{"note": ..}`; the closing object's fields are `errors`, `warnings`, `fixes`,
+//! `command`, `not_checked`.
 
 use blaze_own::AString;
 use blaze_text::Writes;
 
-use super::{Counts, Coverage, Edit, line_col};
+use super::{Caps, Counts, Coverage, Edit, edition_fix_box, fix_box, line_col};
 use crate::Severity;
 
 /// Which view a command prints its findings in (`--view person|agent|json`).
@@ -116,6 +118,7 @@ fn at(out: &mut AString<'_>, (line, col): (u32, u32)) {
 /// One finding in the agent view: `<id>  error[<code>]  <file:line:col>  <message>`, then, for a
 /// fix, `fix: replace `x` with `y` (l:c-l:c): <reason>` under the code (`delete` and `insert`
 /// where one side is empty; a replaced text that ends a line is shown without its newline).
+/// An edition gate also lists its migration options as plain `fix` lines.
 pub fn agent(out: &mut AString<'_>, plain: &Plain<'_>) -> Result<(), PlainError> {
     // The fix's words first, so nothing is written for a fix that does not fit.
     let fix = match (plain.fix, plain.text) {
@@ -163,6 +166,9 @@ pub fn agent(out: &mut AString<'_>, plain: &Plain<'_>) -> Result<(), PlainError>
         out.str("): ");
         plain_str(out, reason);
         out.str("\n");
+    }
+    if let Some(guidance) = edition_fix_box(plain.code) {
+        fix_box(out, &guidance, Caps::LINES);
     }
     Ok(())
 }
@@ -237,6 +243,29 @@ pub fn json(out: &mut AString<'_>, plain: &Plain<'_>) -> Result<(), PlainError> 
             json_str(out, reason);
             out.str("}");
         }
+    }
+    if let Some(guidance) = edition_fix_box(plain.code) {
+        out.str(",\"guidance\":[");
+        for (index, option) in guidance.options.iter().enumerate() {
+            if index != 0 {
+                out.push(',');
+            }
+            out.str("{\"label\":");
+            json_str(out, option.label);
+            out.str(",\"file_hint\":");
+            json_str(out, option.file_hint);
+            out.str(",\"command\":");
+            json_str(out, option.command);
+            out.str(",\"code_lines\":[");
+            for (index, line) in option.code_lines.iter().enumerate() {
+                if index != 0 {
+                    out.push(',');
+                }
+                json_str(out, line);
+            }
+            out.str("]}");
+        }
+        out.push(']');
     }
     out.str("}\n");
     Ok(())

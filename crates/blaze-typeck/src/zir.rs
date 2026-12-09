@@ -660,6 +660,7 @@ impl<'a> TypeckBody<'a> {
         tc::BodyView {
             owner: self.owner,
             edition: self.edition,
+            blaze_edition: None,
             params: &self.params,
             root: self.root,
             exprs: &self.exprs,

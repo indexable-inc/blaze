@@ -336,6 +336,8 @@ pub enum LangItem {
     /// conversion trait (`fn provide(&self) -> C`) for `using` clauses. Last, so earlier items
     /// keep their content hashes.
     Provide,
+    /// The standard library function `core::mem::forget`, including its re-exports.
+    MemForget,
 }
 
 impl LangItem {
@@ -371,7 +373,7 @@ impl LangItem {
     /// and the checked-body record ([`crate::checked_record`]) write. The one home of the list
     /// (blaze-ladder's front2/langs.rs `ALL` names this one; tests/front2_bounds.rs checks its
     /// length against `variant_count` and its order, so a new variant cannot be left out).
-    pub const ALL: [LangItem; 111] = {
+    pub const ALL: [LangItem; 112] = {
         use LangItem::*;
         [
             Sized, Copy, Deref, DerefMut, Add, Sub, Mul, Div, Rem, BitAnd, BitOr, BitXor, Shl, Shr, AddAssign, SubAssign, MulAssign, DivAssign, RemAssign, BitAndAssign, BitOrAssign,
@@ -384,7 +386,7 @@ impl LangItem {
             AsyncFn, AsyncFnMut, AsyncFnOnce, AsyncFnOnceOutput, CallOnceFuture, CallRefFuture,
             From, Enum, UnitEnum, TryAsDyn, VaList, Request,
             GpuUniform, GpuSubgroupUniform, GpuVarying,
-            Soa, UnmanagedSoa, DropWith, Provide,
+            Soa, UnmanagedSoa, DropWith, Provide, MemForget,
         ]
     };
 

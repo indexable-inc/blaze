@@ -282,7 +282,7 @@ impl crate::front_load::OpenByNeed for HeadsScopeRecords<'_, '_, '_, '_> {
         nfiles: usize,
         file: u32,
         expected_surface: ContentId,
-        edition: blaze_surface::Edition,
+        edition: crate::work::FileEdition,
         text: &'s str,
         verify_digest: bool,
         bump: blaze_own::Bump<'s>,
@@ -297,7 +297,7 @@ impl crate::front_load::OpenByNeed for HeadsScopeRecords<'_, '_, '_, '_> {
         nfiles: usize,
         file: u32,
         expected_surface: ContentId,
-        edition: blaze_surface::Edition,
+        edition: crate::work::FileEdition,
         text: &'s str,
         known_digest: Option<ContentId>,
         verify_digest: bool,
@@ -3556,7 +3556,10 @@ impl Listings {
     ) -> Result<&'static Listing, ListingError> {
         let g = self.heap.alloc();
         let prefix = key.prefix();
-        let edition = NamesSource::edition_of(records, k);
+        let edition = records.edition_of(k).map(|syntax| crate::work::FileEdition {
+            syntax,
+            blaze: records.blaze_edition(k),
+        });
         let krate = listing_record::CrateFacts { tool: self.tool, krate: key.0, edition: edition.map(|one| one.byte()), plant: self.plant.key_tag() };
         let from = subjects.partition_point(|one| one.prefix < prefix);
         let mine = &subjects[from..from + subjects[from..].iter().take_while(|one| one.prefix == prefix).count()];
@@ -3850,7 +3853,7 @@ impl Listings {
         records: &'n Records<'n>,
         k: usize,
         subject: &Subject,
-        edition: Option<blaze_surface::Edition>,
+        edition: Option<crate::work::FileEdition>,
         heads: &[(u32, listing_record::PlacedHead<'n>)],
         calls: &[(u32, listing_record::PlacedCall)],
         key: Option<Key>,
@@ -4295,7 +4298,7 @@ const NO_DIRECTORY_ROW_DOMAIN: &str = "blaze-cli engine heads: a call with no di
 #[expect(clippy::too_many_arguments, reason = "pure file-part encoder over pre-fetched text and module paths")]
 fn encode_part_pure<'n>(
     text: Option<&'n str>,
-    edition: Option<blaze_surface::Edition>,
+    edition: Option<crate::work::FileEdition>,
     subject: &Subject,
     heads: &[(u32, listing_record::PlacedHead<'n>)],
     module_paths: &[Option<&'n str>],
@@ -4332,7 +4335,7 @@ fn encode_part_pure<'n>(
 #[expect(clippy::too_many_arguments, reason = "a part's inputs: each one of its key's")]
 fn file_rows_over<'n>(
     text: Option<&'n str>,
-    edition: Option<blaze_surface::Edition>,
+    edition: Option<crate::work::FileEdition>,
     subject: &Subject,
     heads: &[(u32, listing_record::PlacedHead<'n>)],
     module_paths: &[Option<&'n str>],
@@ -4344,7 +4347,9 @@ fn file_rows_over<'n>(
     #[cfg(not(test))]
     let _ = plant;
     let (Some(text), Some(edition)) = (text, edition) else { return };
-    let outline = blaze_zir::file_items::outline(text, edition, g);
+    let outline = blaze_zir::file_items::outline_with_extensions(
+        text, edition.syntax, blaze_zir::Bodies::Skipped, edition.extensions(text), g,
+    );
     let entry_of = |top: u32| {
         let cover = crate::signature::covering_entry(&outline, ItemIndex(top))?;
         let item = outline.item(cover);
@@ -4396,7 +4401,7 @@ fn file_rows<'n>(
     records: &'n Records<'n>,
     k: usize,
     subject: &Subject,
-    edition: Option<blaze_surface::Edition>,
+    edition: Option<crate::work::FileEdition>,
     heads: &[(u32, listing_record::PlacedHead<'n>)],
     at_calls: &[(u32, listing_record::PlacedCall)],
     plant: ListingsPlant,

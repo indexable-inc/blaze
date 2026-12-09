@@ -215,6 +215,7 @@ mod tests {
         BodyView {
             owner: w.owner,
             edition: Edition::E2021,
+            blaze_edition: None,
             params: &PARAMS,
             root: ExprId(2),
             exprs: &EXPRS,

@@ -162,6 +162,11 @@ pub trait NamesSource<'n>: Copy {
     /// bstd under a blaze edition. What an E0425 after a written `std` notes (std_is_bstd.rs).
     fn std_is(self, krate: usize) -> Option<blaze_unit_graph::StdIs>;
 
+    /// A Blaze edition selected for this unit by its package.
+    fn blaze_edition(self, krate: usize) -> Option<edition::BlazeEdition> {
+        self.std_is(krate)?.blaze_edition()
+    }
+
     /// The crate root's own attributes that change what is injected (`#![no_std]`,
     /// `#![no_core]`, `#![blaze::arbitrary_ints]`), as the solve read them (blaze-scope
     /// `CrateNames::root_attrs`; the names record's crate-root head holds the same three).
@@ -171,14 +176,16 @@ pub trait NamesSource<'n>: Copy {
     /// the crate root record's sorted `features` (blaze-surface `CrateRootView::has_feature`).
     fn has_feature(self, krate: usize, name: &str) -> Option<bool>;
 
-    /// The crate root's `#![blaze::...]` syntax extension flags
-    /// (`blaze_zir::detect_blaze_extensions` on the root file): answered via
+    /// The crate's default syntax extensions and the root's `#![blaze::...]` flags
+    /// (`blaze_zir::detect_blaze_extensions` on the root file). Answered via
     /// `NameCell::Extensions` on `Tables` so adding or editing items in any file never records
     /// `NameCell::Whole { section: Items }`.
     fn blaze_extensions(self, krate: usize) -> parser::Extensions {
-        self.file_text(krate, 0)
+        let defaults = self.std_is(krate).unwrap_or(blaze_unit_graph::StdIs::Rust).default_extensions();
+        let written = self.file_text(krate, 0)
             .map(blaze_zir::detect_blaze_extensions)
-            .unwrap_or(parser::Extensions::NONE)
+            .unwrap_or(parser::Extensions::NONE);
+        defaults.with(written)
     }
 
     /// The crates the programs of `roots` link (front2 linked.rs, the one reading of the link
@@ -1062,8 +1069,9 @@ pub trait Load<'n> {
     /// the items memo that had the text already.
     fn expansion(&self, krate: usize, call: ItemKey) -> Option<LoadedExpansion<'n>>;
     /// The current FileItems snapshot. Text-backed sources produce it once per file.
-    fn file_items(&self, krate: usize, index: u32, path: PackagePath<'_>, _surface: blaze_id::ContentId, edition: Edition, bump: Bump<'n>) -> Result<Option<CurrentFile<'n>>, ItemsRecordError> {
-        self.file(krate, path).map(|text| CurrentFile::from_text(index, text, edition, bump)).transpose()
+    #[expect(clippy::too_many_arguments, reason = "a file snapshot's identity, syntax and allocator")]
+    fn file_items(&self, krate: usize, index: u32, path: PackagePath<'_>, _surface: blaze_id::ContentId, edition: Edition, blaze: Option<edition::BlazeEdition>, bump: Bump<'n>) -> Result<Option<CurrentFile<'n>>, ItemsRecordError> {
+        self.file(krate, path).map(|text| CurrentFile::from_text_with_edition(index, text, edition, blaze, bump)).transpose()
     }
     /// An already-verified names record proof for crate `krate` (rule 74), avoiding redundant
     /// `Verified::check` per stretch when the caller verified the record once at load time.
@@ -1247,8 +1255,8 @@ impl<'n> LoadItems<'n> for Loader<'n> {
         Some(read.text)
     }
 
-    fn file_items(&self, krate: usize, index: u32, path: PackagePath<'_>, surface: blaze_id::ContentId, edition: Edition, bump: Bump<'n>) -> Result<Option<CurrentFile<'n>>, ItemsRecordError> {
-        self.load.file_items(krate, index, path, surface, edition, bump)
+    fn file_items(&self, krate: usize, index: u32, path: PackagePath<'_>, surface: blaze_id::ContentId, edition: Edition, blaze: Option<edition::BlazeEdition>, bump: Bump<'n>) -> Result<Option<CurrentFile<'n>>, ItemsRecordError> {
+        self.load.file_items(krate, index, path, surface, edition, blaze, bump)
     }
 }
 
@@ -1924,13 +1932,14 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         if let Some(found) = self.extensions.get(&krate) {
             return *found;
         }
+        let defaults = self.std_is(krate).unwrap_or(blaze_unit_graph::StdIs::Rust).default_extensions();
         // The read is outside the memo: a root that did not read files its error here and is not
-        // kept as "no extensions" for every later asker.
+        // kept as "default extensions only" for every later asker.
         let Some(text) = self.file_text(krate, 0) else {
-            return parser::Extensions::NONE;
+            return defaults;
         };
-        // Pure by type: it captures only the root's text.
-        match self.extensions.get_or_compute(krate, move |_: &usize| blaze_zir::detect_blaze_extensions(text)) {
+        // Pure by type: it captures only the unit's defaults and the root's text.
+        match self.extensions.get_or_compute(krate, move |_: &usize| defaults.with(blaze_zir::detect_blaze_extensions(text))) {
             Ok(found) => *found,
             Err(_) => {
                 self.gap("a crate's `#![blaze::...]` extensions: the extensions memo is past its bound or its allocator refused", None);

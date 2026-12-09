@@ -17,6 +17,7 @@
 use core::iter::Peekable;
 
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, Tokens, tokenize};
+use edition::BlazeEdition;
 
 use crate::{FileMarks, Level, Levels, Rule, RuleSet, Scope, TestBits};
 
@@ -158,7 +159,7 @@ impl CrateMarks {
 pub struct MarksKey(pub [u8; MarksKey::BYTES]);
 
 impl MarksKey {
-    /// The levels ([`LintLevels::key`]), the six flags in one byte, the file marks (two bytes).
+    /// The levels ([`LintLevels::key`]), eight flags in one byte, the file marks (two bytes).
     pub const BYTES: usize = LintLevels::KEY_BYTES + 1 + 2;
 }
 
@@ -177,6 +178,8 @@ pub struct RootMarks {
     pub uniq: bool,
     /// `#![blaze::constant_time]`: code under it is verified constant-time (enables `blaze::constant_time`).
     pub constant_time: bool,
+    /// The manifest or a recognized `#![blaze::edition = "..."]` opts into Blaze.
+    pub blaze_edition: bool,
     /// The module was declared in test code by its parent ([`CrateMarks::in_test`]): never read
     /// from a text, a fact of where the file is.
     pub declared_test: bool,
@@ -196,10 +199,16 @@ impl RootMarks {
         trust_unsafe: false,
         uniq: false,
         constant_time: false,
+        blaze_edition: false,
         declared_test: false,
         levels: LintLevels::NONE,
         file_marks: FileMarks::NONE,
     };
+
+    /// Sets the edition fact supplied by the package layout or source reader.
+    pub const fn with_blaze_edition(self, blaze_edition: bool) -> RootMarks {
+        RootMarks { blaze_edition, ..self }
+    }
 
     /// The marks `text`'s leading inner attributes give. Comments and doc comments between them
     /// are passed over; the first token that does not start an inner attribute ends the read.
@@ -231,6 +240,7 @@ impl RootMarks {
             trust_unsafe: self.trust_unsafe || file.trust_unsafe,
             uniq: self.uniq || file.uniq,
             constant_time: self.constant_time || file.constant_time,
+            blaze_edition: self.blaze_edition || file.blaze_edition,
             declared_test: self.declared_test,
             levels: self.levels.under(file.levels),
             // A file mark is the file's own: a crate root's escapes the root file alone, never
@@ -263,7 +273,8 @@ impl RootMarks {
             | (self.driver as u8) << 3
             | (self.trust_unsafe as u8) << 4
             | (self.declared_test as u8) << 5
-            | (self.constant_time as u8) << 6;
+            | (self.constant_time as u8) << 6
+            | (self.blaze_edition as u8) << 7;
         let file_marks = self.file_marks.0.to_le_bytes();
         out[LintLevels::KEY_BYTES + 1] = file_marks[0];
         out[LintLevels::KEY_BYTES + 2] = file_marks[1];
@@ -284,6 +295,7 @@ impl RootMarks {
         let scope = if self.declared_test { Scope { test: scope.test.union(TestBits::CFG), ..scope } } else { scope };
         let scope = scope.with_marks(scope.marks.union(self.file_marks));
         let scope = if self.trust_unsafe { scope.with_trust_unsafe() } else { scope };
+        let scope = if self.blaze_edition { scope.in_blaze_edition() } else { scope };
         if self.constant_time { scope.in_constant_time() } else { scope }
     }
 
@@ -311,7 +323,7 @@ impl RootMarks {
         if self.constant_time {
             rules = rules.with(Rule::ConstantTime);
         }
-        rules
+        rules.with_edition(self.blaze_edition)
     }
 
     /// `base` with each level the marks set: a denied or forbidden rule an error, a warned one
@@ -321,11 +333,16 @@ impl RootMarks {
         let mut at = 0;
         // Bounded: one turn per rule.
         while at < Rule::ALL.len() {
-            match self.levels.of(Rule::ALL[at]) {
-                Some(LevelSet::Deny | LevelSet::Forbid) => levels[at] = Level::Error,
-                Some(LevelSet::Warn) => levels[at] = Level::Advice,
-                Some(LevelSet::Allow) => levels[at] = Level::Off,
-                None => {}
+            let rule = Rule::ALL[at];
+            if rule.is_blaze_edition_gate() {
+                levels[at] = if self.blaze_edition { Level::Error } else { Level::Off };
+            } else {
+                match self.levels.of(rule) {
+                    Some(LevelSet::Deny | LevelSet::Forbid) => levels[at] = Level::Error,
+                    Some(LevelSet::Warn) => levels[at] = Level::Advice,
+                    Some(LevelSet::Allow) => levels[at] = Level::Off,
+                    None => {}
+                }
             }
             at += 1;
         }
@@ -349,6 +366,8 @@ impl RootMarks {
                 Some("driver") if peek_is(sig, TokenKind::CloseBracket) => self.driver = true,
                 Some("uniq") if peek_is(sig, TokenKind::CloseBracket) => self.uniq = true,
                 Some("constant_time") if peek_is(sig, TokenKind::CloseBracket) => self.constant_time = true,
+                Some("edition") if edition_mark(sig) => self.blaze_edition = true,
+                Some("edition") => {}
                 Some("trust") if peek_is(sig, TokenKind::OpenParen) => {
                     if trust_unsafe(sig) {
                         self.trust_unsafe = true;
@@ -526,6 +545,21 @@ fn mark_reason(sig: &mut Peekable<Sig<'_>>) -> bool {
         Some((TokenKind::Literal { .. }, value)) => crate::engine::says_something(value) && peek_is(sig, TokenKind::CloseBracket),
         _ => false,
     }
+}
+
+/// The quoted version in a Blaze edition attribute. Leave the closing bracket to the caller.
+fn edition_mark(sig: &mut Peekable<Sig<'_>>) -> bool {
+    if !peek_is(sig, TokenKind::Eq) {
+        return false;
+    }
+    sig.next();
+    let Some(&(TokenKind::Literal { .. }, value)) = sig.peek() else { return false };
+    let version = value.strip_prefix('"').and_then(|value| value.strip_suffix('"'));
+    if version.and_then(BlazeEdition::from_version).is_none() {
+        return false;
+    }
+    sig.next();
+    peek_is(sig, TokenKind::CloseBracket)
 }
 
 /// `(blaze::a, blaze::b, other, reason = "..")` after a lint level (`allow`, `expect`, `warn`,

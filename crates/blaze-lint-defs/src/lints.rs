@@ -693,4 +693,15 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::prefer_expect_over_allow", Deny, "detects `#[allow(...)]` / `#![allow(...)]` attributes and `#[expect(...)]` / `#![expect(...)]` attributes omitting a non-empty `reason = \"...\"` in first-party code; use `#[expect(..., reason = \"...\")]` so every suppression documents why and self-deletes when the lint stops firing")
         .externally_loaded(),
+    // The source gates of Blaze editions. The token pass enforces their levels by edition.
+    l("blaze::blaze_edition_forget", Allow, "forbids `mem::forget` in Blaze editions")
+        .externally_loaded(),
+    l("blaze::blaze_edition_proc_macro", Allow, "forbids procedural macro definitions and the `proc_macro` crate in Blaze editions")
+        .externally_loaded(),
+    l("blaze::blaze_edition_macro_rules", Allow, "forbids `macro_rules!` definitions in Blaze editions")
+        .externally_loaded(),
+    l("blaze::blaze_edition_deref_impl", Allow, "forbids user implementations of `Deref` and `DerefMut` in Blaze editions")
+        .externally_loaded(),
+    l("blaze::blaze_edition_manual_future", Allow, "forbids manual future and pinning machinery in Blaze editions")
+        .externally_loaded(),
 ];

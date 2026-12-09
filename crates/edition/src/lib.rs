@@ -229,7 +229,7 @@ impl BlazeEdition {
     /// The blaze syntax extensions enabled by default for crates on this edition.
     pub const fn default_extensions(self) -> Extensions {
         match self {
-            BlazeEdition::Blaze2026_11 => Extensions::NONE,
+            BlazeEdition::Blaze2026_11 => Extensions::RECORDS,
             BlazeEdition::Blaze2027 => Extensions::BLAZE_2027,
         }
     }
@@ -298,6 +298,11 @@ impl core::error::Error for NoEdition {}
 impl PackageEdition {
     /// A package with no `edition`: 2015, as cargo reads it.
     pub const DEFAULT: PackageEdition = PackageEdition { syntax: Edition::Edition2015, blaze: None };
+
+    /// Whether this package uses a Blaze edition.
+    pub const fn is_blaze(self) -> bool {
+        self.blaze.is_some()
+    }
 
     /// The edition a manifest's `edition = "..."` names: a Rust edition's year, or a blaze
     /// edition's spelling ([`BlazeEdition::manifest`], `blaze-2026.11`), whose syntax is its
@@ -472,6 +477,7 @@ mod blaze_edition_tests {
             assert_eq!(BlazeEdition::from_version(it.version()), Some(it));
             assert_eq!(BlazeEdition::of_manifest(it.manifest()), Ok(Some(it)));
             assert_eq!(BlazeEdition::from_manifest(it.manifest()), Ok(Some(it)));
+            assert!(PackageEdition::of_manifest(it.manifest()).unwrap().is_blaze());
             assert_eq!(
                 PackageEdition::of_manifest(it.manifest()),
                 Ok(PackageEdition { syntax: it.rust(), blaze: Some(it) })
@@ -490,13 +496,13 @@ mod blaze_edition_tests {
     }
 
     /// `Blaze2027` enables closed effects by default and turns on all 6 syntax extensions;
-    /// `Blaze2026_11` keeps open effects and no default extensions.
+    /// `Blaze2026_11` keeps open effects and enables records by default.
     #[test]
     fn blaze_2027_closed_effects_and_default_extensions() {
         assert!(!BlazeEdition::Blaze2026_11.closed_effects_by_default());
         assert!(BlazeEdition::Blaze2027.closed_effects_by_default());
 
-        assert_eq!(BlazeEdition::Blaze2026_11.default_extensions(), Extensions::NONE);
+        assert_eq!(BlazeEdition::Blaze2026_11.default_extensions(), Extensions::RECORDS);
         assert_eq!(BlazeEdition::Blaze2027.default_extensions(), Extensions::BLAZE_2027);
 
         let all = Extensions::ALL.into_iter().fold(Extensions::NONE, Extensions::with);

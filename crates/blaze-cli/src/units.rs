@@ -41,6 +41,10 @@ pub const TARGET_REFUSED: u16 = 15;
 /// `[workspace.metadata.blaze] std = "bstd"` requires bstd. Its arguments: the member's package
 /// name and its current Rust edition (`2015`, `2018`, `2021`, `2024`).
 pub const STD_NOT_BSTD: u16 = 49;
+/// A build script in a Blaze-edition package. Its arguments are the package and script path.
+pub const BLAZE_EDITION_BUILD_SCRIPT: u16 = 52;
+/// A proc-macro target in a Blaze-edition package. Its argument is the package name.
+pub const BLAZE_EDITION_PROC_MACRO: u16 = 53;
 /// The workspace's manifest and lock, at its root.
 const MANIFEST: &str = "Cargo.toml";
 const LOCK: &str = "Cargo.lock";
@@ -408,7 +412,7 @@ impl<'a> WorkspaceUnits<'a> {
 pub struct Laid<'f> {
     pub root: Made<'f>,
     pub members: Vec<(Name, Made<'f>), &'f Frame>,
-    /// Each non-member checkout path package's crate root path (checkout-relative) and syntax
+    /// Each non-member checkout path package's crate root path (checkout-relative) and source
     /// edition byte, from `[patch.*]` and excluded/transitive path dependencies: used to outline
     /// reached non-member checkout crates as sweep leaves without checking them as members.
     pub path_roots: Vec<(&'f str, u8), &'f Frame>,
@@ -608,7 +612,7 @@ pub fn lay_with_manifest<'f, 'l>(
             }
             // Non-member path packages: keep each target root's edition for the file walk.
             for pkg in units.path_packages.iter() {
-                let edition = syntax_of(pkg.edition.syntax).byte();
+                let edition = crate::work::FileEdition::of_package(pkg.edition).byte();
                 for target in pkg.lib.iter().chain(pkg.bins.iter()).chain(pkg.build.iter()) {
                     path_roots.push((frame.alloc_str(target.root.as_str()), edition));
                 }
@@ -619,14 +623,22 @@ pub fn lay_with_manifest<'f, 'l>(
         // units then hold it.
         Err(error) => {
             let (manifest, span) = place_of(&error);
-            let message = refusal(&error, frame);
             let at = span.map_or((0, 0), |span| (span.start, span.end));
+            let emit = |made: &mut Made<'f>| match &error {
+                LayoutError::BlazeEditionBuildScript { package, root, .. } => {
+                    made.find(BLAZE_EDITION_BUILD_SCRIPT, at, &[package.as_str(), "\x1f", root.as_str()]);
+                }
+                LayoutError::BlazeEditionProcMacro { package, .. } => {
+                    made.find(BLAZE_EDITION_PROC_MACRO, at, &[package.as_str()]);
+                }
+                _ => made.find(UNREAD, at, &[refusal(&error, frame).as_str()]),
+            };
             match manifest.filter(|id| *id != 0 && (*id as usize) < present.len() && present[*id as usize]) {
-                None => root_made.find(UNREAD, at, &[message.as_str()]),
+                None => emit(&mut root_made),
                 Some(id) => {
                     let name = Name::manifest(paths.text(id as usize).as_bytes());
                     let mut made = Made::new_in(name, frame);
-                    made.find(UNREAD, at, &[message.as_str()]);
+                    emit(&mut made);
                     made.out = parts_out(&made.parts);
                     root_made.parts.push(Part { name, locate: Locate::Source(member_source(&made)), place: 0 });
                     members.push((name, made));
@@ -1431,6 +1443,8 @@ fn place_of(error: &LayoutError<'_>) -> (Option<u32>, Option<Span>) {
         | LayoutError::NoPackageName { at }
         | LayoutError::NotARoot { at }
         | LayoutError::Edition { at, .. }
+        | LayoutError::BlazeEditionBuildScript { at, .. }
+        | LayoutError::BlazeEditionProcMacro { at, .. }
         | LayoutError::NotInherited { at, .. }
         | LayoutError::OutsideAnchor { at }
         | LayoutError::Pattern { at, .. }
@@ -1864,7 +1878,7 @@ fn member_units<'f>(
     frame: &'f Frame,
 ) -> Made<'f> {
     let mut made = Made::new_in(name, frame);
-    let edition = syntax_of(member.edition.syntax).byte();
+    let edition = crate::work::FileEdition::of_package(member.edition).byte();
     // Every crate root the graph makes a unit of is a part: the library, the binaries, and the
     // integration tests, examples and benches the layout read (`extras`: a unit whose root no
     // units record lists is `DriveError::NoPart` at its first want).
@@ -2120,7 +2134,8 @@ mod tests {
         assert!(laid.parts.is_some(), "the member is matched to its own lock");
         let [(name, member)] = laid.members.as_slice() else { panic!("one member: {}", laid.members.len()) };
         assert_eq!(*name, Name::manifest(b"Cargo.toml"));
-        assert_eq!(member.parts.as_slice(), [Part { name: Name::file(b"src/main.rs"), locate: Locate::File { edition: Edition::E2024.byte() }, place: 0 }]);
+        let edition = crate::work::FileEdition::of_package(edition::PackageEdition::of_manifest("blaze-2026.11").unwrap()).byte();
+        assert_eq!(member.parts.as_slice(), [Part { name: Name::file(b"src/main.rs"), locate: Locate::File { edition }, place: 0 }]);
         let [(rule, start, end, at, to)] = member.findings.as_slice() else { panic!("one finding") };
         // Under the blaze edition the line naming bstd is the toolchain's crate named again: the
         // finding is the whole line with its newline, which its fix deletes.
@@ -2195,6 +2210,85 @@ mod tests {
         let mut rows = Rows::new_in(frame);
         let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), frame, erased.handle()).expect("laid");
         check(&laid);
+    }
+
+    #[test]
+    fn blaze_target_refusals_are_structured_findings_on_their_manifests() {
+        let cases = [
+            ("", Some("build.rs"), Some(BLAZE_EDITION_BUILD_SCRIPT), "[package]"),
+            ("build = \"gen.rs\"\n", Some("gen.rs"), Some(BLAZE_EDITION_BUILD_SCRIPT), "build = \"gen.rs\""),
+            ("\n[lib]\nproc-macro = true\n", None, Some(BLAZE_EDITION_PROC_MACRO), "[lib]"),
+            ("build = false\n", Some("build.rs"), None, ""),
+        ];
+        for (tail, script, rule, line) in cases {
+            for edition in ["blaze-2026.11", "2024"] {
+                let manifest = format!("[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n{tail}");
+                let expected_rule = rule.filter(|_| edition == "blaze-2026.11");
+                let check = |made: &Made<'_>, script: Option<&str>| {
+                    if let Some(expected_rule) = expected_rule {
+                        let [(rule, start, end, at, to)] = made.findings.as_slice() else {
+                            panic!("expected one finding, got {:?}", made.findings);
+                        };
+                        let message = script.map_or_else(|| "pkg".to_owned(), |path| format!("pkg\x1f{path}"));
+                        assert_eq!(*rule, expected_rule);
+                        assert_eq!(&manifest[*start as usize..*end as usize], line);
+                        assert_eq!(&made.messages[*at..*to], message.as_bytes());
+                    } else {
+                        assert!(made.findings.is_empty(), "{:?}", core::str::from_utf8(&made.messages));
+                    }
+                };
+                let mut files = std::vec![("Cargo.toml", manifest.as_str()), ("src/lib.rs", "")];
+                if let Some(script_path) = script {
+                    files.push((script_path, "fn main() {}"));
+                }
+                laid_of(&files, |laid| {
+                    if expected_rule.is_some() {
+                        check(&laid.root, script);
+                        assert!(laid.members.is_empty());
+                    } else {
+                        assert!(laid.root.findings.is_empty());
+                        let [(_, member)] = laid.members.as_slice() else { panic!("expected one member") };
+                        check(member, script);
+                    }
+                    assert_eq!(laid.has_graph(), expected_rule.is_none());
+                });
+                let mut files = std::vec![
+                    ("Cargo.toml", "[workspace]\nmembers = [\"pkg\"]\n"),
+                    ("pkg/Cargo.toml", manifest.as_str()),
+                    ("pkg/src/lib.rs", ""),
+                ];
+                let nested_script = script.map(|path| format!("pkg/{path}"));
+                if let Some(script_path) = nested_script.as_deref() {
+                    files.push((script_path, "fn main() {}"));
+                }
+                laid_of(&files, |laid| {
+                    assert!(laid.root.findings.is_empty());
+                    let [(name, member)] = laid.members.as_slice() else { panic!("expected one member") };
+                    assert_eq!(*name, Name::manifest(b"pkg/Cargo.toml"));
+                    check(member, nested_script.as_deref());
+                    assert_eq!(laid.has_graph(), expected_rule.is_none());
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn blaze_build_script_fix_pins_a_native_input_in_the_manifest_schema() {
+        let callout = blaze_report::frame::lint_fix_box("blaze-edition-build-script").expect("build-script fix");
+        let code = callout
+            .options
+            .iter()
+            .find(|option| option.code_lines.first().is_some_and(|line| line.starts_with("[workspace.metadata.blaze.native.")))
+            .expect("native input option");
+        let text = code.code_lines.join("\n");
+        let alloc = blaze_own::testing::heap().alloc();
+        let inputs = blaze_toml::Document::with_parsed(&text, blaze_toml::Limits::CARGO, alloc, |doc| {
+            blaze_manifest::native::NativeInputs::read(doc, alloc)
+        })
+        .expect("the fix is valid TOML")
+        .expect("the fix is valid native-input metadata");
+        assert_eq!(inputs.inputs.len(), 1);
+        assert!(!inputs.inputs[0].grants.is_empty());
     }
 
     /// The `Units` parts of the member whose manifest is at `path`.

@@ -110,6 +110,53 @@ fn spanned<'t>(units: &Units<'_>, tree: &Tree<'t>, span: super::Span) -> &'t str
 }
 
 #[test]
+fn build_scripts_and_proc_macros_are_refused_only_in_blaze_editions() {
+    let cases = [
+        ("", Some("build.rs"), false, "[package]"),
+        ("build = \"gen.rs\"\n", Some("gen.rs"), false, "build = \"gen.rs\""),
+        ("build = false\n", None, false, ""),
+        ("build = false\n\n[lib]\nproc-macro = true\n", None, true, "[lib]"),
+        ("build = false\n\n[lib]\ncrate-type = [\"proc-macro\"]\n", None, true, "[lib]"),
+    ];
+    for (tail, script, proc_macro, line) in cases {
+        for edition in ["2015", "2018", "2021", "2024", "blaze-2026.11", "blaze-2027"] {
+            let manifest = format!("[package]\nname = \"pkg\"\nedition = \"{edition}\"\n{tail}");
+            let tree = Tree {
+                files: &[
+                    ("Cargo.toml", manifest.as_str()),
+                    ("src/lib.rs", ""),
+                    ("build.rs", ""),
+                    ("gen.rs", ""),
+                ],
+            };
+            let result = tree.read("");
+            if edition.starts_with("blaze-") && (script.is_some() || proc_macro) {
+                match (result, script) {
+                    (Err(LayoutError::BlazeEditionBuildScript { package, root, at }), Some(path)) => {
+                        assert_eq!(package.as_str(), "pkg");
+                        assert_eq!(root.as_str(), path);
+                        assert_eq!(at.manifest.0, 0);
+                        assert_eq!(&manifest[at.range()], line);
+                    }
+                    (Err(LayoutError::BlazeEditionProcMacro { package, at }), None) => {
+                        assert_eq!(package.as_str(), "pkg");
+                        assert_eq!(at.manifest.0, 0);
+                        assert_eq!(&manifest[at.range()], line);
+                    }
+                    (Err(error), _) => panic!("unexpected error for {manifest}: {error}"),
+                    (Ok(_), _) => panic!("expected edition refusal for {manifest}"),
+                }
+            } else {
+                let (units, _) = result.expect("the targets are permitted");
+                let member = &units.members[0];
+                assert_eq!(member.build.as_ref().map(|build| build.root.as_str()), script);
+                assert_eq!(member.lib.as_ref().unwrap().proc_macro, proc_macro);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_workspace_from_a_member() {
     let tree = tree();
     let (units, passes) = tree.read("ws/crates/app").unwrap();

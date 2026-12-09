@@ -34,6 +34,11 @@ use crate::{Arg, Rule, RuleSet, Scope, Span, Template, TestBits};
 pub(crate) mod alloc_in_loop;
 pub(crate) mod aos_hot_traversal;
 pub(crate) mod assert_instead_of_refinement;
+mod blaze_edition_deref_impl;
+mod blaze_edition_forget;
+mod blaze_edition_macro_rules;
+mod blaze_edition_manual_future;
+mod blaze_edition_proc_macro;
 pub(crate) mod branch_divergent_inner_loop;
 pub(crate) mod capability_shadowed;
 pub(crate) mod clone_in_loop;
@@ -79,7 +84,7 @@ pub(crate) mod zip_truncating;
 /// told apart by the finding's first argument ([`Sink::report`]).
 pub const TEMPLATE_BASE: u16 = 1000;
 
-/// Every module rule, in id order (the ids after lib.rs's built-in rules, without a gap).
+/// Every module rule, in id order. [`Rule::ALL`] fills the intervening built-in ids.
 pub(crate) const MODULES: &[&Module] = &[
     &discarded_error::RULE,
     &path_by_spelling::RULE,
@@ -122,6 +127,11 @@ pub(crate) const MODULES: &[&Module] = &[
     &impure_combinator_capture::RULE,
     &manual_option_result_combinator::RULE,
     &prefer_expect_over_allow::RULE,
+    &blaze_edition_forget::RULE,
+    &blaze_edition_proc_macro::RULE,
+    &blaze_edition_macro_rules::RULE,
+    &blaze_edition_deref_impl::RULE,
+    &blaze_edition_manual_future::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
@@ -191,6 +201,7 @@ const _: () = {
     let mut at = 0;
     // Bounded: one turn per module rule.
     while at < MODULES.len() {
+        assert!(at == 0 || (MODULES[at - 1].rule as u16) < MODULES[at].rule as u16, "module rules are in ascending id order");
         assert!(MODULES[at].template as u16 == TEMPLATE_BASE + MODULES[at].rule as u16, "a module rule's template is its id plus TEMPLATE_BASE");
         assert!(!MODULES[at].kinds.is_empty(), "a module rule has a kind");
         at += 1;
@@ -301,6 +312,28 @@ impl<'u, 't> View<'u, 't> {
             Some(t) if t.k == K::Ident => Some(&self.text[t.start as usize..t.end as usize]),
             _ => None,
         }
+    }
+
+    /// An identifier as a path segment, including raw identifier spellings.
+    fn path_ident(&self, i: usize) -> Option<&'u str> {
+        match self.kind(i) {
+            Some(K::Ident) => Some(self.str_at(i)),
+            Some(K::Raw) => self.str_at(i).strip_prefix("r#").or_else(|| self.str_at(i).strip_prefix("k#")),
+            _ => None,
+        }
+    }
+
+    /// True if the path segment at `i` follows a preceding segment's `::`.
+    fn has_path_prefix(&self, i: usize) -> bool {
+        if i < 3 || !self.colons(i - 2) {
+            return false;
+        }
+        let previous = i - 3;
+        self.path_ident(previous).is_some() && !matches!(
+            self.ident(previous),
+            Some("as" | "break" | "dyn" | "for" | "if" | "impl" | "in" | "match" | "return"
+                | "use" | "while" | "yield")
+        )
     }
 
     #[inline]
@@ -418,12 +451,101 @@ impl Sink<'_, '_> {
 }
 
 /// Charge each enabled module rule once per unit, independently of token events.
-pub(crate) fn record_cost(rules: &RuleSet, cost: &mut crate::Cost) {
-    let mut enabled = rules.enabled_bits() & MODULE_RULES_MASK;
+pub(crate) fn record_cost(rules: &RuleSet, scope: Scope, cost: &mut crate::Cost) {
+    let flags = if scope.blaze_edition { u128::MAX } else { !RuleSet::BLAZE_EDITION_MASK };
+    let mut enabled = rules.enabled_bits() & MODULE_RULES_MASK & flags;
     while enabled != 0 {
         let bit = enabled.trailing_zeros() as usize;
         cost.0[bit - 1] = cost.0[bit - 1].saturating_add(1);
         enabled &= enabled - 1;
+    }
+}
+
+/// Dispatches the Blaze edition rules during the normal item walk.
+pub(crate) fn edition_token(
+    rules: &RuleSet,
+    view: &View<'_, '_>,
+    cands: &mut Vec<Cand>,
+    i: usize,
+    in_use: bool,
+) using alloc: Alloc<'_> {
+    let Some(tok) = view.tok(i) else { return };
+    let mut sink = Sink { cands, template: Template::BlazeEditionProcMacro, alloc };
+    if tok.k == K::P(b'#') && rules.runs(Rule::BlazeEditionProcMacro) {
+        blaze_edition_proc_macro::check_at(view, &mut sink, i);
+    }
+    if tok.in_attr() {
+        return;
+    }
+    match view.path_ident(i) {
+        Some("mem") if rules.runs(Rule::BlazeEditionForget) => {
+            sink.template = Template::BlazeEditionForget;
+            blaze_edition_forget::check_at(view, &mut sink, i, in_use);
+        }
+        Some("proc_macro") if rules.runs(Rule::BlazeEditionProcMacro) => {
+            blaze_edition_proc_macro::check_at(view, &mut sink, i);
+        }
+        Some("macro_rules") if rules.runs(Rule::BlazeEditionMacroRules) => {
+            sink.template = Template::BlazeEditionMacroRules;
+            blaze_edition_macro_rules::check_at(view, &mut sink, i);
+        }
+        Some("impl") if tok.k == K::Ident => {
+            if let Some(trait_name) = implemented_trait(view, i) {
+                if rules.runs(Rule::BlazeEditionDerefImpl) {
+                    sink.template = Template::BlazeEditionDerefImpl;
+                    blaze_edition_deref_impl::check_at(view, &mut sink, i, trait_name);
+                }
+                if rules.runs(Rule::BlazeEditionManualFuture) {
+                    sink.template = Template::BlazeEditionManualFuture;
+                    blaze_edition_manual_future::check_impl(view, &mut sink, i, trait_name);
+                }
+            }
+        }
+        Some("Pin" | "fn") if rules.runs(Rule::BlazeEditionManualFuture) => {
+            sink.template = Template::BlazeEditionManualFuture;
+            blaze_edition_manual_future::check_at(view, &mut sink, i);
+        }
+        _ => {}
+    }
+}
+
+/// Returns the final trait segment in a trait impl header. An inherent impl, a bound in its
+/// generic parameters, or a return-position `impl Trait` has no trait segment followed by `for`.
+fn implemented_trait(view: &View<'_, '_>, start: usize) -> Option<usize> {
+    let mut at = start + 1;
+    if view.punct(at, b'<') {
+        at = scope_track::matching_angle_close(view, at)? + 1;
+    }
+    if view.is_ident(at, "const") {
+        at += 1;
+    }
+    if view.punct(at, b'!') {
+        at += 1;
+    }
+    let (name, end) = path_end(view, at)?;
+    view.is_ident(end, "for").then_some(name)
+}
+
+/// Returns the last segment and first token past an identifier path, including generic arguments.
+fn path_end(view: &View<'_, '_>, mut at: usize) -> Option<(usize, usize)> {
+    if view.colons(at) {
+        at += 2;
+    }
+    // Bounded: each turn consumes a segment and any arguments following it.
+    loop {
+        view.path_ident(at)?;
+        let name = at;
+        at += 1;
+        if view.colons(at) && view.punct(at + 2, b'<') {
+            at += 2;
+        }
+        if view.punct(at, b'<') {
+            at = scope_track::matching_angle_close(view, at)? + 1;
+        }
+        if !view.colons(at) {
+            return Some((name, at));
+        }
+        at += 2;
     }
 }
 

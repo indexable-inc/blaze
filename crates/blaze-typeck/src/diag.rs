@@ -299,6 +299,8 @@ pub enum DiagCode {
     /// Rule-74 `#[blaze::verified_by(verifier_fn)]` proof-token violation (`rules/verified_by.rs`):
     /// constructing a verified proof struct outside its sole authorized `verifier_fn`.
     VerifiedByViolation,
+    /// The value path resolves to the standard library's `mem::forget` in a Blaze edition.
+    BlazeEditionForget,
 }
 
 impl DiagCode {
@@ -415,6 +417,7 @@ impl DiagCode {
             DiagCode::MachineVerificationFailed
             | DiagCode::ContractViolated
             | DiagCode::VerifiedByViolation => "E0000",
+            DiagCode::BlazeEditionForget => "blaze-edition-forget",
         }
     }
 }

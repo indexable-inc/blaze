@@ -184,6 +184,13 @@ pub(super) fn atom_expr<S: Sink>(
             stmt_list(p);
             m.complete(p, BLOCK_EXPR)
         }
+        // An explicit record value, including forms that also have a block spelling.
+        T![.] if la == T!['{'] && p.records_gate() => {
+            let m = p.start();
+            p.bump(T![.]);
+            record_expr_field_list(p);
+            m.complete(p, RECORD_EXPR)
+        }
         // blaze, under `#![blaze::records]`: `fn f() { open(p, { create: true, .. }); }`
         //
         // A record value: a struct literal's field list with no path before it.

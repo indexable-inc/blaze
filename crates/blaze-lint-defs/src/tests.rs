@@ -82,8 +82,9 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     // Then blaze-lint's 30 module rules (`blaze::discarded_error` .. `blaze::unproven_unsafe`),
     // less the unimplemented `blaze::dropped_error` that `blaze::discarded_error` replaced, plus
     // the 6 functional-style lints (`blaze::manual_any_all_find` ..
-    // `blaze::manual_option_result_combinator`), plus `blaze::prefer_expect_over_allow`.
-    assert_eq!(blaze_lints().len(), 310);
+    // `blaze::manual_option_result_combinator`), plus `blaze::prefer_expect_over_allow`
+    // and the five Blaze edition source gates.
+    assert_eq!(blaze_lints().len(), 315);
     assert_eq!(crate::lint("blaze::unused_dependency").expect("blaze::unused_dependency").default_level, Level::Deny);
     assert!(!lint.is_externally_loaded);
     // The compiler's own and the release build's; blaze-lints loads every other.
@@ -126,7 +127,13 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         // `program_lifetime` is `deny` where it fires (below); the two that say where it would
         // pay are `blaze::suggest`'s.
         ("blaze::program_lifetime", false),
+        ("blaze::blaze_edition_forget", false),
+        ("blaze::blaze_edition_proc_macro", false),
+        ("blaze::blaze_edition_macro_rules", false),
+        ("blaze::blaze_edition_deref_impl", false),
+        ("blaze::blaze_edition_manual_future", false),
     ];
+    assert_eq!(edition.lints.len(), warns.len());
     for it in edition.lints.iter() {
         assert!(warns.iter().any(|(name, _)| *name == it.name), "`{}` says when it warns", it.name);
     }

@@ -307,3 +307,58 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::fixture::{Bb, Fx};
+    use crate::ids::FnPtrHeader;
+    use crate::portable::PNode;
+    use crate::{BodyView, Def, DiagCode, Edition, InferCtx, LangItem, Needs, Outcome, check};
+    use edition::PackageEdition;
+
+    #[test]
+    fn blaze_edition_refuses_the_resolved_forget_even_under_another_name() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut world = Fx::new();
+        let unit = world.unit();
+        let signature = world.list(&[unit, unit]);
+        let pointer = world.ty(PNode::FnPtr(signature, FnPtrHeader::RUST));
+        world.func("take_pointer", 0, &[pointer], unit, std::vec![]);
+        let forget = world.func("core_mem_forget", 0, &[unit], unit, std::vec![]);
+        world.use_path("alias", Def::Fn(forget));
+        world.func("forget", 0, &[unit], unit, std::vec![]);
+        let owner = world.func("caller", 0, &[], unit, std::vec![]);
+        world.lang(LangItem::MemForget, forget);
+        world.finish();
+
+        for (written, manifest_edition, as_value, refused) in [
+            ("alias", "blaze-2026.11", false, true),
+            ("alias", "blaze-2027", false, true),
+            ("alias", "2024", false, false),
+            ("forget", "blaze-2026.11", false, false),
+            ("alias", "blaze-2026.11", true, true),
+            ("alias", "2024", true, false),
+        ] {
+            let edition = PackageEdition::of_manifest(manifest_edition).expect("package edition");
+            let mut body = Bb::new();
+            body.body_edition(Edition::E2024);
+            let callee = body.path(&[written]);
+            let root = if as_value {
+                let take_pointer = body.path(&["take_pointer"]);
+                body.call(take_pointer, &[callee])
+            } else {
+                let argument = body.tuple(&[]);
+                body.call(callee, &[argument])
+            };
+            let view = BodyView { blaze_edition: edition.blaze, ..body.view(owner, root) };
+            let mut types = InferCtx::new_in(alloc);
+            let Outcome::Done(checked) = check(&view, &world, &mut types, &Needs::new_in(alloc), alloc).expect("check") else {
+                panic!("fixture has all facts");
+            };
+            assert_eq!(checked.diags.len(), usize::from(refused), "{written}, {manifest_edition}, as value: {as_value}");
+            if refused {
+                assert_eq!(checked.diags[0].code, DiagCode::BlazeEditionForget);
+            }
+        }
+    }
+}

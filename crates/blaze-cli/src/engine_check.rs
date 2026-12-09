@@ -5292,7 +5292,7 @@ pub(crate) struct Opts<'f> {
     /// Which workspace units to check (`Whole` for `blaze check` / `blaze ci`, or the selected
     /// target's transitive closure for scoped `blaze test` / `blaze run` / `blaze export`).
     pub(crate) scope: CheckScope<'f>,
-    /// Skip `Stage::Lints` planning and execution when downstream consumers use `Lints::NONE`
+    /// Skip optional lints when downstream consumers use `Lints::NONE`
     /// (`check_for_start` in `blaze build`/`run`/`test`/`export`), while recording
     /// `Printed::lints_skipped = true` so `blaze check` (`skip_lints = false`) never falsely
     /// certifies from a lint-skipped answer.
@@ -7715,11 +7715,11 @@ fn checking<'f, 's: 'f>(
     let eager_dep_bodies_skipped = setup.eager_dep_bodies_skipped;
     let eager_target_bodies_skipped = setup.eager_target_bodies_skipped;
     let resplit_sidecars = &setup.resplit_sidecars;
-    let mut lints = made_boxed(heap, || crate::engine_lints::LintsStage::new(linting.rules, tools.0[blaze_drive::Kind::Lint.index()].0));
-    if skip_lints {
-        setup.lint_texts.clear();
-    } else {
-        for (file, source, bytes) in setup.lint_texts.drain(..) {
+    let mut lints = made_boxed(heap, || crate::engine_lints::LintsStage::new((!skip_lints).then_some(linting.rules), tools.0[blaze_drive::Kind::Lint.index()].0));
+    for (file, source, bytes) in setup.lint_texts.drain(..) {
+        if !skip_lints || outlined.binary_search_by_key(&file, |one| one.name).ok().is_some_and(|at| {
+            work::FileEdition::from_byte(outlined[at].edition).is_some_and(|edition| edition.blaze.is_some())
+        }) {
             lints.keep_text(file, source, bytes);
         }
     }
@@ -9503,15 +9503,14 @@ struct Drive<'d, 'f, 'r, 's, 'w> {
 /// and where it leaves its answer ([`Served`]) for the drive and the answer's tail. One reference
 /// in [`Drive`], so the drive stays small.
 struct ServeFound<'d, 'r> {
-    /// The lint rules a file's plan names (engine_ready_edit.rs `file_tasks`), or `None` when
-    /// `Stage::Lints` is skipped (`check_for_start`).
+    /// The optional lint rules a file's plan names (engine_ready_edit.rs `file_tasks`).
     rules: Option<blaze_lint::RuleSet>,
     /// Policy governing `unsafe` blocks/items in dynamically found `BodyCheck` tasks (Rule 21).
     unsafe_policy: crate::names::UnsafePolicy,
     /// The files of skipped targets only, sorted (their bodies are not planned).
     skipped: &'d [Name],
     /// The files of non-member checkout path packages only, sorted (outlined for `CrateScope`,
-    /// never planned for bodies, heads or lints).
+    /// never planned for bodies or heads).
     external: &'d [Name],
     /// Each file's place from the walk ([`plan`]): a found file's names its last flags.
     places: &'d [(Name, blaze_engine::pages::FilePlace)],
@@ -16968,7 +16967,8 @@ fn outline_one_extra<'h>(
         let outline_source = want.outline_source(source, flags);
         return Ok((Outlined { name: want.name, path, source, outline_source, edition: want.edition, made: Ok(made) }, probed, OutlineExtra::default()));
     }
-    let effective_lints = if want.external { None } else { lints };
+    let blaze_edition = work::FileEdition::from_byte(want.edition).is_some_and(|edition| edition.blaze.is_some());
+    let effective_lints = if want.external && !blaze_edition { None } else { lints };
     let edition_source_id = crate::engine_tasks::edition_source(raw_source, want.edition);
     let outline_source = want.outline_source(edition_source_id, flags);
     let mut extra = OutlineExtra::default();
@@ -16997,9 +16997,11 @@ fn outline_one_extra<'h>(
         }
         if let Ok(text) = core::str::from_utf8(bytes.as_slice())
             && u32::try_from(text.len()).is_ok()
-            && let Some(edition) = blaze_surface::Edition::from_byte(want.edition)
+            && let Some(file_edition) = work::FileEdition::from_byte(want.edition)
         {
-            let plain_rust = blaze_zir::detect_blaze_extensions(text) == blaze_zir::Extensions::NONE;
+            let edition = file_edition.syntax;
+            let plain_rust = file_edition.blaze.is_none()
+                && blaze_zir::detect_blaze_extensions(text) == blaze_zir::Extensions::NONE;
             if text.len() >= HUGE_FILE_RESPLIT_BYTES && plain_rust {
                 // Isolate large-file fast-path scratch allocations from the task's bump frame so
                 // a `None` fallthrough (e.g., `mod foo;` / `include`) or unwind never leaks frame

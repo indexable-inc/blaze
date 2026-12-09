@@ -176,6 +176,11 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::mut_for_uniq_borrow",
             // Code written the way the edition wants it (docs/plan/design/facts.md).
             "blaze::program_lifetime",
+            "blaze::blaze_edition_forget",
+            "blaze::blaze_edition_proc_macro",
+            "blaze::blaze_edition_macro_rules",
+            "blaze::blaze_edition_deref_impl",
+            "blaze::blaze_edition_manual_future",
         ],
     ),
     (

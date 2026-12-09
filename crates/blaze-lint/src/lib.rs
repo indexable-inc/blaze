@@ -534,9 +534,27 @@ pub enum Rule {
     /// first-party code (deny-by-default): `blaze::prefer_expect_over_allow`,
     /// rules/prefer_expect_over_allow.rs.
     PreferExpectOverAllow = 98,
+    BlazeEditionForget = 99,
+    BlazeEditionProcMacro = 100,
+    BlazeEditionMacroRules = 101,
+    BlazeEditionDerefImpl = 102,
+    BlazeEditionManualFuture = 103,
 }
 
 impl Rule {
+    /// Language restrictions that apply to every Blaze edition, independent of lint settings.
+    pub const BLAZE_EDITION: [Rule; 5] = [
+        Rule::BlazeEditionForget,
+        Rule::BlazeEditionProcMacro,
+        Rule::BlazeEditionMacroRules,
+        Rule::BlazeEditionDerefImpl,
+        Rule::BlazeEditionManualFuture,
+    ];
+
+    pub const fn is_blaze_edition_gate(self) -> bool {
+        self.bit() & RuleSet::BLAZE_EDITION_MASK != 0
+    }
+
     /// How many rules there are: the largest id.
     pub const COUNT: usize = core::mem::variant_count::<Rule>();
 
@@ -1109,6 +1127,11 @@ pub enum Template {
     ImpureCombinatorCapture = 1096,
     ManualOptionResultCombinator = 1097,
     PreferExpectOverAllow = 1098,
+    BlazeEditionForget = 1099,
+    BlazeEditionProcMacro = 1100,
+    BlazeEditionMacroRules = 1101,
+    BlazeEditionDerefImpl = 1102,
+    BlazeEditionManualFuture = 1103,
 }
 
 impl Template {
@@ -1514,6 +1537,8 @@ pub struct Scope {
     pub bin_root: bool,
     /// The file is a build script (`build.rs` outside `src`).
     pub build_script: bool,
+    /// The package edition or source root explicitly opts into Blaze.
+    pub blaze_edition: bool,
     /// The file is in a sans-IO core: its crate's root, or the file's own top, says
     /// `#![blaze::sans_io]` ([`RootMarks`]). What `sans-io-core` reads.
     pub sans_io: bool,
@@ -1610,6 +1635,7 @@ impl Scope {
             in_module: false,
             bin_root,
             build_script,
+            blaze_edition: false,
             sans_io: false,
             own_heads: OwnHeads::NONE,
             statics: 0,
@@ -1638,6 +1664,11 @@ impl Scope {
     /// says `#![blaze::sans_io]` ([`RootMarks::scope`]).
     pub const fn in_core(self) -> Scope {
         Scope { sans_io: true, ..self }
+    }
+
+    /// The same scope with the Blaze edition language gates enabled.
+    pub const fn in_blaze_edition(self) -> Scope {
+        Scope { blaze_edition: true, ..self }
     }
 
     /// The same scope with a valid `#![blaze::trust(unsafe, reason = "..")]` grant
@@ -1754,7 +1785,8 @@ impl Scope {
             | (self.marks.0 as u128) << 64
             | (self.query as u128) << 80
             | (self.in_fmt_impl as u128) << 81
-            | (self.unsafe_proven as u128) << 82;
+            | (self.unsafe_proven as u128) << 82
+            | (self.blaze_edition as u128) << 83;
         let lo = base.to_le_bytes();
         let hi = self.battery_bound.to_le_bytes();
         let mut out = [0u8; ScopeKey::BYTES];
@@ -1839,6 +1871,8 @@ pub struct RuleSet {
 }
 
 impl RuleSet {
+    pub(crate) const BLAZE_EDITION_MASK: u128 = RuleSet::only(&Rule::BLAZE_EDITION).enabled;
+
     /// Every rule, with [`RENAMES`].
     pub const ALL: RuleSet = RuleSet { enabled: u128::MAX, renames: &RENAMES };
 
@@ -1862,6 +1896,13 @@ impl RuleSet {
     /// `self` and `rule`: how a workspace adds a rule its step does not run.
     pub const fn with(self, rule: Rule) -> RuleSet {
         RuleSet { enabled: self.enabled | rule.bit(), renames: self.renames }
+    }
+
+    /// The same set with its Blaze edition gates made consistent with the active edition.
+    pub(crate) const fn with_edition(self, blaze_edition: bool) -> RuleSet {
+        let gates = Self::BLAZE_EDITION_MASK;
+        let enabled = if blaze_edition { self.enabled | gates } else { self.enabled & !gates };
+        RuleSet { enabled, ..self }
     }
 
     #[inline]

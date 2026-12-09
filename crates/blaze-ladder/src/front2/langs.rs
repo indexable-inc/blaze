@@ -91,6 +91,8 @@ pub enum Mark {
     /// (`crate::fmt::Display`), which the names library resolves from the module of core's
     /// `#[lang = "sized"]`.
     CorePath(&'static [&'static str]),
+    /// A compiler-recognized function reached through its value path in core.
+    CoreFn(&'static [&'static str]),
     /// Either `#[lang = "name"]` (e.g. `#![no_core]` tests) or `core::<path>` (real `core`).
     LangOrCorePath(&'static str, &'static [&'static str]),
 }
@@ -99,7 +101,7 @@ pub enum Mark {
 pub fn lang_name(item: LangItem) -> Option<&'static str> {
     match mark(item) {
         Mark::Lang(n) | Mark::LangOrCorePath(n, _) => Some(n),
-        Mark::CorePath(_) => None,
+        Mark::CorePath(_) | Mark::CoreFn(_) => None,
     }
 }
 
@@ -125,6 +127,10 @@ pub fn find<'n, S: super::source::NamesSource<'n>>(index: &Index<'_>, resolver: 
     let path = match mark(item) {
         Mark::Lang(n) => return Ok(index.lang(n)),
         Mark::CorePath(p) => p,
+        Mark::CoreFn(p) => {
+            let Some(sized) = index.lang("sized") else { return Ok(None) };
+            return in_core_kind(resolver, sized, p, Ns::Value, Kind::Fn);
+        }
         Mark::LangOrCorePath(n, p) => {
             if let Some(found) = index.lang(n) {
                 return Ok(Some(found));
@@ -148,6 +154,10 @@ pub fn future_trait<'n, S: super::source::NamesSource<'n>>(resolver: crate::reso
 
 /// The trait at `path` in the crate of `sized` (core), resolved by the names library.
 fn in_core<'n, S: super::source::NamesSource<'n>>(resolver: crate::resolve::Paths<S>, sized: LibKey, path: &[&str]) -> Result<Option<LibKey>, NoAnswer> {
+    in_core_kind(resolver, sized, path, Ns::Type, Kind::Trait)
+}
+
+fn in_core_kind<'n, S: super::source::NamesSource<'n>>(resolver: crate::resolve::Paths<S>, sized: LibKey, path: &[&str], ns: Ns, kind: Kind) -> Result<Option<LibKey>, NoAnswer> {
     let module = resolver.names.home_of(sized).ok_or("core's `Sized` is in no module the names library knows")?;
     let mut texts: [&str; 4] = ["crate"; 4];
     let n = path.len() + 1;
@@ -155,9 +165,12 @@ fn in_core<'n, S: super::source::NamesSource<'n>>(resolver: crate::resolve::Path
         return Err("its path in core is longer than three segments");
     }
     texts[1..n].copy_from_slice(path);
-    let found = resolver.path(module, false, &texts[..n], Ns::Type).map_err(|_| "its path in core does not resolve")?;
-    if found.consumed as usize != n || found.kind != Kind::Trait {
-        return Err("its path in core names no trait");
+    let found = resolver.path(module, false, &texts[..n], ns).map_err(|_| "its path in core does not resolve")?;
+    if found.consumed as usize != n || found.kind != kind {
+        return Err(match kind {
+            Kind::Trait => "its path in core names no trait",
+            _ => "its path in core names no function",
+        });
     }
     Ok(Some(found.key))
 }
@@ -278,6 +291,7 @@ pub fn mark(item: LangItem) -> Mark {
         LangItem::UnmanagedSoa => "blaze_unmanaged_soa",
         LangItem::DropWith => "blaze_drop_with",
         LangItem::Provide => "blaze_provide",
+        LangItem::MemForget => return Mark::CoreFn(&["mem", "forget"]),
     })
 }
 
@@ -286,4 +300,4 @@ pub fn mark(item: LangItem) -> Mark {
 /// `core::mem::variant_count::<LangItem>()` and its order, so a new variant cannot be left out).
 /// The list's one home is blaze-typeck's `LangItem::ALL` (the checked-body record decodes a
 /// lang item by it).
-pub const ALL: [LangItem; 111] = LangItem::ALL;
+pub const ALL: [LangItem; 112] = LangItem::ALL;

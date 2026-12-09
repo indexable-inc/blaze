@@ -162,6 +162,7 @@ mod tests {
         let bv = tc::BodyView {
             owner: tc::ItemKey(1),
             edition: tc::Edition::E2024,
+            blaze_edition: None,
             coroutine: None,
             super_lets: &[],
             root: tc::ExprId(5),
