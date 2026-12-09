@@ -955,7 +955,28 @@ pub(crate) fn clone_and_patch_launcher(
             with_cstr_path(tmp.as_str(), |to| blaze_sys::posix::proc::clone_file(from, to))
         });
         match res {
-            Ok(Ok(Ok(()))) => true,
+            Ok(Ok(Ok(()))) => {
+                // `clonefile` preserves read-only `0o555` mode from promoted `blaze self`
+                // generation binaries; make the staged clone writable before `O_RDWR`.
+                match with_cstr_path(tmp.as_str(), |p| openat(CWD, p, OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0)) {
+                    Ok(Ok(ro)) => {
+                        if let Err(errno) = change_mode(ro.fd(), 0o755) {
+                            drop(ro);
+                            cleanup(tmp.as_str());
+                            return Err(ClonePatchError::Chmod(errno));
+                        }
+                    }
+                    Ok(Err(errno)) => {
+                        cleanup(tmp.as_str());
+                        return Err(ClonePatchError::Open(errno));
+                    }
+                    Err(_) => {
+                        cleanup(tmp.as_str());
+                        return Err(ClonePatchError::InvalidPath);
+                    }
+                }
+                true
+            }
             Ok(Ok(Err(Errno::XDev | Errno::NotSup | Errno::OpNotSupp))) => {
                 copy_file_streaming(launcher_path, tmp.as_str())?;
                 false
