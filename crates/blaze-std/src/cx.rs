@@ -48,7 +48,7 @@ use crate::{
     io::{Ends, Io},
     mem::Bytes,
     task::{
-        Layout, Scope, TaskError,
+        Layout, Scope, SupervisorScope, TaskError,
         threads::{Class, Pool},
     },
     trace::RecordKind,
@@ -351,6 +351,8 @@ const _: () = {
     crosses::<Seed>();
     crosses::<Io>();
     shares::<CxBound>();
+    shares::<CancelSource>();
+    shares::<CancelToken>();
 };
 
 /// A `Send + Sync` handle carrying a caller [`Cx`]'s cancellation lineage and deadline across
@@ -502,27 +504,354 @@ impl Canceller {
     }
 }
 
-/// A scope's cancellation: set, or set in a scope it is inside.
+/// A cooperative cancellation node: set on itself, or set in its lexical `outer` chain or
+/// an attached `linked` [`CancelToken`] chain.
 struct Cancel {
     set: AtomicBool,
     outer: Option<Arc<Cancel>>,
+    linked: Option<Arc<Cancel>>,
 }
 
 impl Cancel {
     fn new(outer: Option<Arc<Cancel>>) -> Arc<Cancel> {
-        // alloc: once per scope, its cancellation.
-        Arc::new(Cancel { set: AtomicBool::new(false), outer })
+        Self::new_linked(outer, None)
     }
 
+    fn new_linked(outer: Option<Arc<Cancel>>, linked: Option<Arc<Cancel>>) -> Arc<Cancel> {
+        // alloc: once per scope or CancelSource/with_cancel_token attachment.
+        Arc::new(Cancel { set: AtomicBool::new(false), outer, linked })
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     fn is_set(&self) -> bool {
-        let mut at = Some(self);
-        while let Some(cancel) = at {
-            if cancel.set.load(Ordering::Acquire) {
+        // Fast path: check this node once with a single Acquire load.
+        if self.set.load(Ordering::Acquire) {
+            return true;
+        }
+        // Iterative traversal with a bounded branch stack: pure `outer` chains (scopes and
+        // `CancelToken::child` trees) and `linked` token trees attached via `with_cancel_token`
+        // walk in O(1) stack with zero allocation and zero recursion.
+        const MAX_BRANCH_STACK: usize = 64;
+        let mut stack: [Option<&Cancel>; MAX_BRANCH_STACK] = [None; MAX_BRANCH_STACK];
+        let mut sp: usize = 0;
+        let mut cur: Option<&Cancel> = match (self.outer.as_deref(), self.linked.as_deref()) {
+            (Some(o), Some(l)) => {
+                let mut l_cur = Some(l);
+                while let Some(ln) = l_cur {
+                    if ln.set.load(Ordering::Acquire) {
+                        return true;
+                    }
+                    if let Some(ll) = ln.linked.as_deref() {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = Some(ll);
+                            sp += 1;
+                        } else if ll.is_set() {
+                            return true;
+                        }
+                    }
+                    l_cur = ln.outer.as_deref();
+                }
+                Some(o)
+            }
+            (Some(next), None) | (None, Some(next)) => Some(next),
+            (None, None) => return false,
+        };
+        loop {
+            let Some(node) = cur else {
+                if sp == 0 {
+                    return false;
+                }
+                sp -= 1;
+                cur = stack.get(sp).copied().flatten();
+                continue;
+            };
+            if node.set.load(Ordering::Acquire) {
                 return true;
             }
-            at = cancel.outer.as_deref();
+            let outer = node.outer.as_deref();
+            let linked = node.linked.as_deref();
+            match (outer, linked) {
+                (Some(o), Some(l)) => {
+                    let mut l_cur = Some(l);
+                    while let Some(ln) = l_cur {
+                        if ln.set.load(Ordering::Acquire) {
+                            return true;
+                        }
+                        if let Some(ll) = ln.linked.as_deref() {
+                            if let Some(slot) = stack.get_mut(sp) {
+                                *slot = Some(ll);
+                                sp += 1;
+                            } else if ll.is_set() {
+                                return true;
+                            }
+                        }
+                        l_cur = ln.outer.as_deref();
+                    }
+                    cur = Some(o);
+                }
+                (Some(next), None) | (None, Some(next)) => {
+                    cur = Some(next);
+                }
+                (None, None) => {
+                    cur = None;
+                }
+            }
         }
-        false
+    }
+}
+
+/// Public cooperative cancellation authority: creates read-only [`CancelToken`] handles and
+/// triggers cooperative cancellation across all tokens, child sources, [`Cx`] contexts, and
+/// [`crate::actors::ActorScope`]s linked beneath it without leaking internal `Scope` handles.
+///
+/// Tree propagation is strictly downward: cancelling a parent [`CancelSource`] cancels every
+/// descendant token and source, while cancelling a child [`CancelSource`] never cancels its
+/// parent.
+#[derive(Clone)]
+pub struct CancelSource {
+    cancel: Arc<Cancel>,
+}
+
+impl blaze_own::Share for CancelSource {}
+
+impl CancelSource {
+    /// Creates a new root cooperative cancellation source.
+    pub fn new() -> Self {
+        Self { cancel: Cancel::new(None) }
+    }
+
+    /// Creates a child [`CancelSource`] linked beneath `parent`: cancelling `parent` cancels
+    /// this child source and its descendants, while cancelling this child never cancels `parent`.
+    pub fn child_of(parent: &CancelToken) -> Self {
+        Self { cancel: Cancel::new(parent.cancel.as_ref().map(Arc::clone)) }
+    }
+
+    /// Creates a child [`CancelSource`] linked beneath this source.
+    pub fn child(&self) -> Self {
+        Self { cancel: Cancel::new(Some(Arc::clone(&self.cancel))) }
+    }
+
+    /// Returns a read-only [`CancelToken`] observing this source and its ancestor chain.
+    pub fn token(&self) -> CancelToken {
+        CancelToken { cancel: Some(Arc::clone(&self.cancel)) }
+    }
+
+    /// Cooperatively cancels this source, its [`CancelToken`], and all descendant tokens/scopes.
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn cancel(&self) {
+        self.cancel.set.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if this source or any ancestor in its tree has been cancelled.
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_set()
+    }
+}
+
+impl Default for CancelSource {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl core::fmt::Debug for CancelSource {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CancelSource")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+/// Read-only cooperative cancellation observer (`Send + Sync + Clone`), composable across
+/// [`Cx::with_cancel_token`], services, and [`crate::actors::ActorScope`] without exposing
+/// cancellation write authority or internal `Scope` handles.
+#[derive(Clone)]
+pub struct CancelToken {
+    cancel: Option<Arc<Cancel>>,
+}
+
+impl blaze_own::Share for CancelToken {}
+
+impl CancelToken {
+    /// A zero-allocation token that is never cancelled.
+    #[blaze::pure]
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub const fn never() -> Self {
+        Self { cancel: None }
+    }
+
+    /// Returns `true` once this token's source or any ancestor source has been cancelled.
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn is_cancelled(&self) -> bool {
+        match &self.cancel {
+            Some(cancel) => cancel.is_set(),
+            None => false,
+        }
+    }
+
+    /// Returns [`Stopped::Cancelled`] naming `span` once this token is cancelled.
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn check(&self, span: &'static str) -> Result<(), Stopped> {
+        if self.is_cancelled() {
+            Err(Stopped::Cancelled { span })
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Creates an independently cancellable child [`CancelSource`] beneath this token:
+    /// cancelling the returned child does NOT cancel `self`, while cancelling `self`'s ancestor
+    /// source cancels the child and all of its descendants.
+    pub fn child(&self) -> CancelSource {
+        CancelSource::child_of(self)
+    }
+
+    /// Consumes this token and creates an independently cancellable child [`CancelSource`]
+    /// beneath it with zero extra atomic reference-count clone.
+    pub fn into_child(self) -> CancelSource {
+        CancelSource { cancel: Cancel::new(self.cancel) }
+    }
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::never()
+    }
+}
+
+impl core::fmt::Debug for CancelToken {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CancelToken")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+/// Typed failure returned by [`with_timeout`] when a narrowed deadline passes (or another
+/// [`Stopped`] cause halts the bounded operation without losing provenance, rule 19).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum TimeoutError {
+    /// The effective deadline (`min(parent_deadline, now + requested)`) elapsed first.
+    Elapsed {
+        /// Span of the context that timed out.
+        span: &'static str,
+        /// The relative timeout duration requested by the caller.
+        requested: core::time::Duration,
+        /// The effective monotonic deadline that expired.
+        at: core::time::Duration,
+        /// Whether the enclosing parent context already had a tighter deadline than `now + requested`.
+        parent_tighter: bool,
+    },
+    /// A non-deadline stop (`Stopped::Cancelled`, `Stopped::OutOfMemory`, or `Stopped::Stalled`)
+    /// halted the operation; preserved losslessly.
+    Stopped(Stopped),
+}
+
+impl TimeoutError {
+    /// Maps a [`Stopped`] stop into [`TimeoutError`], turning [`Stopped::Deadline`] into
+    /// [`TimeoutError::Elapsed`] and preserving every other variant losslessly.
+    #[blaze::pure]
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub const fn from_stopped(
+        stopped: Stopped,
+        requested: core::time::Duration,
+        parent_tighter: bool,
+    ) -> Self {
+        match stopped {
+            Stopped::Deadline { span, at } => {
+                Self::Elapsed { span, requested, at, parent_tighter }
+            }
+            other @ (Stopped::Cancelled { .. }
+            | Stopped::OutOfMemory { .. }
+            | Stopped::Stalled { .. }) => Self::Stopped(other),
+        }
+    }
+
+    /// Returns `true` when this error is [`TimeoutError::Elapsed`].
+    #[blaze::pure]
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub const fn is_elapsed(&self) -> bool {
+        matches!(self, Self::Elapsed { .. })
+    }
+}
+
+impl core::fmt::Display for TimeoutError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            TimeoutError::Elapsed { span, requested, at, parent_tighter } => {
+                if *parent_tighter {
+                    write!(
+                        f,
+                        "bstd::cx {span}: timed out at {at:?} (enclosing parent deadline was tighter than requested {requested:?})"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "bstd::cx {span}: timed out after {requested:?} (deadline {at:?} passed)"
+                    )
+                }
+            }
+            TimeoutError::Stopped(stopped) => write!(f, "bstd::cx timeout stopped: {stopped}"),
+        }
+    }
+}
+
+impl core::error::Error for TimeoutError {}
+
+/// Runs `f` under a child [`Cx`] whose deadline is monotonically narrowed to
+/// `min(cx.deadline(), now + dur)` (never extending a tighter parent deadline) and maps
+/// [`Stopped::Deadline`] cleanly to [`TimeoutError::Elapsed`].
+pub fn with_timeout<T>(
+    cx: &Cx,
+    dur: core::time::Duration,
+    f: impl FnOnce(&Cx) -> Result<T, Stopped>,
+) -> Result<T, TimeoutError> {
+    let now = cx.io().now();
+    let requested = Deadline::after(now, dur);
+    let parent_tighter = cx.deadline() < requested;
+    let child = cx.until(requested);
+    if let Err(stopped) = child.stopped(child.io()) {
+        return Err(TimeoutError::from_stopped(stopped, dur, parent_tighter));
+    }
+    match f(&child) {
+        Ok(val) => Ok(val),
+        Err(stopped) => Err(TimeoutError::from_stopped(stopped, dur, parent_tighter)),
+    }
+}
+
+/// Kotlin-style `withTimeoutOrNull`: runs `f` under a child [`Cx`] whose deadline is
+/// monotonically narrowed to `min(cx.deadline(), now + dur)`, returning `Some(val)` on
+/// completion or `None` when stopped (`Stopped::Deadline`, `Stopped::Cancelled`,
+/// `Stopped::OutOfMemory`, or `Stopped::Stalled`). Use [`with_timeout`] when callers need to
+/// distinguish deadline expiry from cancellation or resource stops losslessly.
+pub fn with_timeout_or_none<T>(
+    cx: &Cx,
+    dur: core::time::Duration,
+    f: impl FnOnce(&Cx) -> Result<T, Stopped>,
+) -> Option<T> {
+    match with_timeout(cx, dur, f) {
+        Ok(val) => Some(val),
+        Err(
+            TimeoutError::Elapsed { .. }
+            | TimeoutError::Stopped(
+                Stopped::Deadline { .. }
+                | Stopped::Cancelled { .. }
+                | Stopped::OutOfMemory { .. }
+                | Stopped::Stalled { .. },
+            ),
+        ) => None,
     }
 }
 
@@ -766,11 +1095,52 @@ impl Cx {
         self.io().is_sim()
     }
 
+    /// Returns a read-only [`CancelToken`] observing this context's cancellation chain, or
+    /// [`CancelToken::never`] for a root context that cannot be cancelled.
+    pub fn cancel_token(&self) -> CancelToken {
+        CancelToken { cancel: self.cancel.as_ref().map(|c| Arc::clone(c.arc())) }
+    }
+
+    /// Derives a child [`Cx`] cooperatively cancelled when EITHER this context's existing chain
+    /// OR `token` (or any ancestor of `token`) is cancelled. Cancelling scopes created beneath the
+    /// returned child never mutates `token`.
+    pub fn with_cancel_token(&self, token: &CancelToken) -> Cx {
+        let Some(tok_arc) = token.cancel.as_ref() else {
+            return self.child();
+        };
+        let outer = self.cancel.as_ref().map(|c| Arc::clone(c.arc()));
+        let combined = match outer {
+            Some(parent_arc) => Cancel::new_linked(Some(parent_arc), Some(Arc::clone(tok_arc))),
+            None => Cancel::new(Some(Arc::clone(tok_arc))),
+        };
+        Cx { cancel: Some(LocalCancel::new(combined)), ..self.child() }
+    }
+
+    /// Runs `f` under a monotonically narrowed deadline (`min(self.deadline(), now + dur)`),
+    /// mapping [`Stopped::Deadline`] cleanly to [`TimeoutError::Elapsed`].
+    pub fn with_timeout<T>(
+        &self,
+        dur: core::time::Duration,
+        f: impl FnOnce(&Cx) -> Result<T, Stopped>,
+    ) -> Result<T, TimeoutError> {
+        with_timeout(self, dur, f)
+    }
+
+    /// Kotlin-style `withTimeoutOrNull`: runs `f` under a monotonically narrowed deadline
+    /// (`min(self.deadline(), now + dur)`), returning `Some(val)` on success or `None` on timeout.
+    pub fn with_timeout_or_none<T>(
+        &self,
+        dur: core::time::Duration,
+        f: impl FnOnce(&Cx) -> Result<T, Stopped>,
+    ) -> Option<T> {
+        with_timeout_or_none(self, dur, f)
+    }
+
     /// A scope of tasks inside this one: spawn its tasks with [`Scope::spawn`], then
     /// [`Scope::join`] it, which returns once each has ended, with the first that failed. A
     /// task may borrow from the frame that holds the scope. The scope is linear: leaving it
     /// unjoined is a compile error (docs/plan/design/std.md, "Tasks and waiting").
-        #[track_caller]
+    #[track_caller]
     pub fn scope(&self) -> Scope<'_> {
         Scope::new(self.scoped())
     }
@@ -780,6 +1150,33 @@ impl Cx {
     #[track_caller]
     pub fn scope_with<'p, R>(&'p self, body: impl FnOnce(&Scope<'p>) -> R) -> Result<R, TaskError> {
         let scope = self.scope();
+        let made = body(&scope);
+        match scope.join(self) {
+            Ok(()) => Ok(made),
+            Err(failed) => Err(failed),
+        }
+    }
+
+    /// A supervisor scope of tasks inside this one (Kotlin `supervisorScope`): a linear lexical
+    /// child scope that cannot end until every spawned child finishes and runs cleanup, while
+    /// isolating each child's error or panic so healthy siblings are NOT cancelled.
+    ///
+    /// Parent cancellation or an explicit [`SupervisorScope::cancel`] call still propagates
+    /// cooperatively down to all children.
+    #[track_caller]
+    pub fn supervisor_scope(&self) -> SupervisorScope<'_> {
+        SupervisorScope::new(self.scoped())
+    }
+
+    /// Runs `body` inside a lexical [`SupervisorScope`] and waits for every spawned child to
+    /// finish and clean up before returning. Individual child errors/panics stay isolated on
+    /// their [`crate::task::Task::join`] handles without cancelling siblings.
+    #[track_caller]
+    pub fn supervisor_scope_with<'p, R>(
+        &'p self,
+        body: impl FnOnce(&SupervisorScope<'p>) -> R,
+    ) -> Result<R, TaskError> {
+        let scope = self.supervisor_scope();
         let made = body(&scope);
         match scope.join(self) {
             Ok(()) => Ok(made),
@@ -1936,6 +2333,313 @@ mod drive_machine_tests {
                 Err(super::RunError::Stopped(Stopped { reason: CancelReason::Cancelled, .. }))
             ),
             "expected handler Stopped propagation, got {stopped_res:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod structured_cx_tests {
+    use core::time::Duration;
+
+    use blaze_core::wait::Deadline;
+    use blaze_sim::{Broke, Config, Tape, check, control};
+
+    use super::{CancelSource, CancelToken, TimeoutError, with_timeout, with_timeout_or_none};
+    use crate::{
+        Plant, Stopped,
+        clock::SleepError,
+        io::{Io, Limits, SimWorld},
+        mem::{TASK_FRAME, format_in},
+    };
+
+    #[test]
+    fn cancel_token_tree_propagates_downward_only() {
+        let root_src = CancelSource::new();
+        let root_tok = root_src.token();
+        let child_a_src = root_tok.child();
+        let child_a_tok = child_a_src.token();
+        let child_b_src = root_tok.child();
+        let child_b_tok = child_b_src.token();
+        let grandchild_b1_src = child_b_tok.child();
+        let grandchild_b1_tok = grandchild_b1_src.token();
+        let grandchild_b2_src = child_b_src.child();
+        let grandchild_b2_tok = grandchild_b2_src.token();
+
+        assert!(!root_tok.is_cancelled());
+        assert!(!child_a_tok.is_cancelled());
+        assert!(!child_b_tok.is_cancelled());
+        assert!(!grandchild_b1_tok.is_cancelled());
+        assert!(!grandchild_b2_tok.is_cancelled());
+
+        // Cancelling child A must NOT cancel parent or sibling B / grandchildren.
+        child_a_src.cancel();
+        assert!(child_a_src.is_cancelled());
+        assert!(child_a_tok.is_cancelled());
+        assert!(matches!(child_a_tok.check("child_a"), Err(Stopped::Cancelled { span: "child_a" })));
+        assert!(!root_src.is_cancelled());
+        assert!(!root_tok.is_cancelled());
+        assert!(!child_b_tok.is_cancelled());
+        assert!(!grandchild_b1_tok.is_cancelled());
+        assert!(!grandchild_b2_tok.is_cancelled());
+
+        // Cancelling parent MUST cancel all descendants (child B, grandchildren B1 & B2).
+        root_src.cancel();
+        assert!(root_tok.is_cancelled());
+        assert!(child_b_src.is_cancelled());
+        assert!(child_b_tok.is_cancelled());
+        assert!(grandchild_b1_src.is_cancelled());
+        assert!(grandchild_b1_tok.is_cancelled());
+        assert!(grandchild_b2_src.is_cancelled());
+        assert!(grandchild_b2_tok.is_cancelled());
+
+        // `CancelToken::never()` never cancels, while its child cancels independently.
+        let never = CancelToken::never();
+        let never_child = never.child();
+        assert!(!never.is_cancelled());
+        assert!(!never_child.is_cancelled());
+        never_child.cancel();
+        assert!(never_child.is_cancelled());
+        assert!(!never.is_cancelled());
+    }
+
+    #[test]
+    fn cx_with_cancel_token_composes_parent_scope_and_external_tokens() {
+        let io = Io::simulated(SimWorld::new(23, Limits::USUAL));
+        let root = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
+        assert!(!root.cancel_token().is_cancelled());
+
+        // 1. External token attached to a root Cx cancels derived Cx and its child scopes,
+        //    while cancelling a child scope does NOT cancel the external token.
+        let ext_a = CancelSource::new();
+        let ext_b = CancelSource::new();
+        let cx_a = root.with_cancel_token(&ext_a.token());
+        let cx_ab = cx_a.with_cancel_token(&ext_b.token());
+
+        cx_ab
+            .scope_with(|inner| {
+                assert!(!inner.cx().cancelled());
+                inner.cancel();
+                assert!(inner.cx().cancelled());
+            })
+            .expect("inner scope settled");
+        assert!(!ext_a.is_cancelled(), "inner scope cancel must not mutate external token A");
+        assert!(!ext_b.is_cancelled(), "inner scope cancel must not mutate external token B");
+        assert!(!cx_ab.cancelled());
+
+        ext_b.cancel();
+        assert!(cx_ab.cancelled(), "external token B must cancel derived Cx");
+        assert!(!cx_a.cancelled(), "sibling Cx without token B stays live");
+        assert!(!root.cancelled(), "root Cx stays live");
+
+        // 2. Inside a cancellable parent Scope, cancelling EITHER parent scope OR external token
+        //    cancels the composed Cx.
+        let ext_c = CancelSource::new();
+        root.scope_with(|outer| {
+            let composed = outer.cx().with_cancel_token(&ext_c.token());
+            let observed = composed.cancel_token();
+            assert!(!composed.cancelled());
+            assert!(!observed.is_cancelled());
+            outer.cancel();
+            assert!(composed.cancelled(), "outer scope cancel must propagate through with_cancel_token");
+            assert!(observed.is_cancelled(), "derived CancelToken must observe outer cancel");
+            assert!(!ext_c.is_cancelled(), "outer scope cancel must not mutate external token C");
+        })
+        .expect("outer scope settled");
+    }
+
+    /// Deterministic `blaze_sim` model check for `with_timeout` and `with_timeout_or_none`:
+    /// verifies monotonic deadline narrowing (`min(parent, now + dur)`), exact `TimeoutError`
+    /// mapping, and `with_timeout_or_none` behavior across randomized parent/child budgets.
+    fn timeout_monotonic_schedule(tape: &Tape, plant: Plant) -> Result<(), Broke> {
+        let seed = *tape.one_of(&[3u64, 17, 41, 89, 131], "seed");
+        let parent_ms = *tape.one_of(&[15u64, 40, 100, 250], "parent_ms");
+        let req_ms = *tape.one_of(&[5u64, 20, 60, 150, 500], "req_ms");
+        let work_ms = *tape.one_of(&[0u64, 10, 30, 90, 300], "work_ms");
+        let advance_before_ms = *tape.one_of(&[0u64, 5, 25, 120], "advance_before_ms");
+
+        let io = Io::planted(SimWorld::new(seed, Limits::USUAL), plant);
+        let root = io
+            .cx(Duration::from_secs(60), TASK_FRAME)
+            .map_err(|e| Broke::Oracle(alloc::format!("root cx failed: {}", e)))?;
+        let clock = io
+            .need_clock()
+            .map_err(|e| Broke::Oracle(format_in!(root.frame(), "missing clock: {}", e).as_str().into()))?;
+
+        let parent_deadline = Deadline::after(io.now(), Duration::from_millis(parent_ms));
+        let parent_cx = root.until(parent_deadline);
+
+        if advance_before_ms > 0 {
+            let _ = clock.sleep(&root, Duration::from_millis(advance_before_ms));
+        }
+
+        let now_before = io.now();
+        let req_dur = Duration::from_millis(req_ms);
+        let expected_deadline = parent_deadline.min(Deadline::after(now_before, req_dur));
+        let expected_parent_tighter = parent_deadline < Deadline::after(now_before, req_dur);
+
+        let mut observed_child_deadline: Option<Deadline> = None;
+        let res = with_timeout(&parent_cx, req_dur, |child| {
+            observed_child_deadline = Some(child.deadline());
+            if work_ms == 0 {
+                Ok(77u32)
+            } else {
+                match clock.sleep(child, Duration::from_millis(work_ms)) {
+                    Ok(()) => Ok(77u32),
+                    Err(SleepError::Stopped(stopped)) => Err(stopped),
+                    Err(SleepError::Driver { .. }) => Err(Stopped::Stalled { span: child.name(), polls: 0 }),
+                }
+            }
+        });
+
+        if let Some(got_deadline) = observed_child_deadline
+            && got_deadline > parent_deadline
+        {
+            return Err(Broke::Oracle(
+                format_in!(
+                    root.frame(),
+                    "with_timeout widened child deadline {got_deadline:?} past parent {parent_deadline:?}"
+                )
+                .as_str()
+                .into(),
+            ));
+        }
+
+        if let Some(got_deadline) = observed_child_deadline
+            && got_deadline != expected_deadline
+        {
+            return Err(Broke::Oracle(
+                format_in!(
+                    root.frame(),
+                    "with_timeout deadline {got_deadline:?} != expected min(parent, now+dur) {expected_deadline:?}"
+                )
+                .as_str()
+                .into(),
+            ));
+        }
+
+        if expected_deadline.passed(now_before) {
+            match res {
+                Err(TimeoutError::Elapsed { parent_tighter, .. })
+                    if parent_tighter == expected_parent_tighter => {}
+                other => {
+                    return Err(Broke::Oracle(
+                        format_in!(
+                            root.frame(),
+                            "already-expired deadline must fail with TimeoutError::Elapsed, got {other:?}"
+                        )
+                        .as_str()
+                        .into(),
+                    ));
+                }
+            }
+        } else if now_before.saturating_add(Duration::from_millis(work_ms)) > expected_deadline.get()
+        {
+            match res {
+                Err(TimeoutError::Elapsed { at, parent_tighter, .. })
+                    if at == expected_deadline.get() && parent_tighter == expected_parent_tighter => {}
+                other => {
+                    return Err(Broke::Oracle(
+                        format_in!(
+                            root.frame(),
+                            "work exceeding {expected_deadline:?} must fail with TimeoutError::Elapsed, got {other:?}"
+                        )
+                        .as_str()
+                        .into(),
+                    ));
+                }
+            }
+        } else if now_before.saturating_add(Duration::from_millis(work_ms)) < expected_deadline.get()
+            && res != Ok(77u32)
+        {
+            return Err(Broke::Oracle(
+                format_in!(
+                    root.frame(),
+                    "work finishing before {expected_deadline:?} must succeed, got {res:?}"
+                )
+                .as_str()
+                .into(),
+            ));
+        }
+
+        // Verify `with_timeout_or_none` returns `None` when past deadline and `Some` when within.
+        let fresh_io = Io::planted(SimWorld::new(seed.wrapping_add(5), Limits::USUAL), plant);
+        let fresh_clock = fresh_io
+            .need_clock()
+            .map_err(|e| Broke::Oracle(format_in!(root.frame(), "missing fresh clock: {}", e).as_str().into()))?;
+        let fresh_root = fresh_io
+            .cx(Duration::from_secs(60), TASK_FRAME)
+            .map_err(|e| Broke::Oracle(format_in!(root.frame(), "fresh root cx failed: {}", e).as_str().into()))?;
+        let tight_parent = fresh_root.until(Deadline::after(fresh_io.now(), Duration::from_millis(20)));
+
+        let timed_out = with_timeout_or_none(&tight_parent, Duration::from_millis(500), |child| {
+            if child.deadline() > tight_parent.deadline() {
+                return Ok(999u32);
+            }
+            match fresh_clock.sleep(child, Duration::from_millis(50)) {
+                Ok(()) => Ok(1u32),
+                Err(SleepError::Stopped(stopped)) => Err(stopped),
+                Err(SleepError::Driver { .. }) => Err(Stopped::Stalled { span: child.name(), polls: 0 }),
+            }
+        });
+        if timed_out.is_some() {
+            return Err(Broke::Oracle(
+                "with_timeout_or_none widened past tighter parent deadline instead of returning None".into(),
+            ));
+        }
+
+        let quick_io = Io::planted(SimWorld::new(seed.wrapping_add(9), Limits::USUAL), plant);
+        let quick_clock = quick_io
+            .need_clock()
+            .map_err(|e| Broke::Oracle(format_in!(root.frame(), "missing quick clock: {}", e).as_str().into()))?;
+        let quick_root = quick_io
+            .cx(Duration::from_secs(60), TASK_FRAME)
+            .map_err(|e| Broke::Oracle(format_in!(root.frame(), "quick root cx failed: {}", e).as_str().into()))?;
+        let quick_ok = with_timeout_or_none(&quick_root, Duration::from_millis(100), |child| {
+            match quick_clock.sleep(child, Duration::from_millis(10)) {
+                Ok(()) => Ok(42u32),
+                Err(SleepError::Stopped(stopped)) => Err(stopped),
+                Err(SleepError::Driver { .. }) => Err(Stopped::Stalled { span: child.name(), polls: 0 }),
+            }
+        });
+        if quick_ok != Some(42u32) {
+            return Err(Broke::Oracle(
+                format_in!(
+                    root.frame(),
+                    "with_timeout_or_none quick op expected Some(42), got {quick_ok:?}"
+                )
+                .as_str()
+                .into(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn with_timeout_dst_is_monotonic_and_maps_errors_losslessly() {
+        check(Config::cases(300), |tape| timeout_monotonic_schedule(tape, Plant::None));
+
+        // Verify cancellation inside `with_timeout` is preserved losslessly as `TimeoutError::Stopped`.
+        let io = Io::simulated(SimWorld::new(31, Limits::USUAL));
+        let root = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
+        let cancel_src = CancelSource::new();
+        cancel_src.cancel();
+        let cancelled_cx = root.with_cancel_token(&cancel_src.token());
+        let err = with_timeout(&cancelled_cx, Duration::from_secs(5), |_cx| Ok::<u32, Stopped>(1));
+        assert!(
+            matches!(err, Err(TimeoutError::Stopped(Stopped::Cancelled { .. }))),
+            "cancellation must be preserved losslessly in TimeoutError::Stopped, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn with_timeout_dst_negative_control_catches_widening_deadline() {
+        control(
+            Config::cases(300),
+            Plant::None,
+            Plant::UntilWidens,
+            "widened",
+            timeout_monotonic_schedule,
         );
     }
 }

@@ -250,6 +250,9 @@ pub(crate) struct Tally {
     /// tasks in spawn order (so a scope fails the same under every layout).
     failed: Lock<Option<(u32, TaskError)>>,
     cancel: Canceller,
+    /// Whether child failures cancel siblings (`CancelSiblings`) or stay isolated to each child
+    /// (`IsolateChildren`, for [`super::SupervisorScope`]).
+    policy: super::FailurePolicy,
     /// The scope's thread parks here while it waits for a task; only that thread parks on it,
     /// isolated onto its own 128-byte line away from `joins`.
     owner: Padded<Parker>,
@@ -263,11 +266,19 @@ const _: () = assert!(core::mem::offset_of!(Tally, joins) % LINE == 0);
 
 impl Tally {
     pub(crate) fn new(cancel: Canceller) -> Arc<Tally, Global> {
+        Self::new_with_policy(cancel, super::FailurePolicy::CancelSiblings)
+    }
+
+    pub(crate) fn new_with_policy(
+        cancel: Canceller,
+        policy: super::FailurePolicy,
+    ) -> Arc<Tally, Global> {
         Arc::new_in(
             Tally {
                 running: Padded(AtomicUsize::new(0)),
                 failed: Lock::new("bstd.task.failed", None),
                 cancel,
+                policy,
                 owner: Padded(Parker::new()),
                 joins: Padded(super::help::Joins::new()),
             },
@@ -280,16 +291,23 @@ impl Tally {
         &self.joins.0
     }
 
-    /// Task `index` failed: the scope is cancelled, and the failure kept if it is the lowest.
+    /// Task `index` failed: under `CancelSiblings`, the scope is cancelled and the failure of the
+    /// lowest index is kept; under `IsolateChildren` (supervisor scope), sibling tasks keep
+    /// running and the failure stays on that child's `Task` handle alone.
     pub(crate) fn fail(&self, index: u32, error: TaskError) {
-        self.cancel.cancel();
-        let mut failed = self.failed.lock();
-        let keep = match &*failed {
-            Some((kept, _)) => index < *kept,
-            None => true,
-        };
-        if keep {
-            *failed = Some((index, error));
+        match self.policy {
+            super::FailurePolicy::CancelSiblings => {
+                self.cancel.cancel();
+                let mut failed = self.failed.lock();
+                let keep = match &*failed {
+                    Some((kept, _)) => index < *kept,
+                    None => true,
+                };
+                if keep {
+                    *failed = Some((index, error));
+                }
+            }
+            super::FailurePolicy::IsolateChildren => {}
         }
     }
 

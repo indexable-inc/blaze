@@ -63,12 +63,18 @@
 #![forbid(unsafe_code)]
 #![blaze::sans_io]
 
-use core::{hash, marker::PhantomData, mem::size_of};
+use core::{hash, marker::PhantomData, mem::size_of, time::Duration};
 
+use blaze_core::wait::Deadline;
 use blaze_int::Int as _;
 use blaze_machine::{Handler, Perform, Request};
 use blaze_own::FixedVec;
 use blaze_text::{Put, Show, Writes as _};
+
+use crate::{
+    cx::{CancelSource, CancelToken},
+    unfinished::Unfinished,
+};
 
 /// Default maximum byte slice length requested by [`Tcp::recv`].
 pub const DEFAULT_TCP_RECV_MAX: usize = 4096;
@@ -291,6 +297,10 @@ pub enum ActorError {
     ActorNotHibernated { actor: ActorId },
     /// Durable checkpoint write exceeded [`ActorBlockVol`]'s inline capacity (rule 18).
     CheckpointTooLarge { actor: ActorId, len: usize, max: usize },
+    /// Spawn refused because the enclosing [`ActorScope`] or its parent [`CancelToken`] is cancelled.
+    ScopeCancelled,
+    /// Spawn refused because the enclosing [`ActorScope`]'s inherited [`Deadline`] already passed.
+    ScopeDeadlinePassed { at_ms: u64 },
 }
 
 impl Show for ActorError {
@@ -331,6 +341,12 @@ impl Show for ActorError {
                     .str(" > ")
                     .int(max)
                     .str(" B)");
+            }
+            ActorError::ScopeCancelled => {
+                out.str("actor scope cancelled: spawn refused");
+            }
+            ActorError::ScopeDeadlinePassed { at_ms } => {
+                out.str("actor scope deadline passed at ").int(at_ms).str("ms: spawn refused");
             }
         }
     }
@@ -471,6 +487,63 @@ impl Actors {
     #[inline]
     pub fn monitor(self, target: impl Into<ActorId>) -> MonitorReq {
         MonitorReq { target: target.into() }
+    }
+
+    /// Runs `body` inside a lexical [`ActorScope`] bound to `runtime` that inherits `opts`'s
+    /// parent [`Deadline`] and [`CancelToken`], signalling cooperative shutdown and waiting for
+    /// clean actor drain on scope exit while keeping detached [`Actors::spawn`] lifecycles
+    /// unchanged.
+    #[track_caller]
+    pub fn scope<
+        E,
+        R,
+        const MAX_ACTORS: usize,
+        const MAILBOX_CAP: usize,
+        const MAX_CONNS: usize,
+        const BUF_CAP: usize,
+    >(
+        self,
+        runtime: &mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
+        opts: ActorScopeOpts,
+        body: impl FnOnce(
+            &mut ActorScope<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
+        ) -> R,
+    ) -> ActorScopeOutcome<R> {
+        let mut actor_scope = ActorScope::open_parts(runtime, opts.deadline, opts.cancel);
+        let value = body(&mut actor_scope);
+        let report = actor_scope.close();
+        ActorScopeOutcome { value, report }
+    }
+
+    /// Like [`Actors::scope`], additionally invoking `drain` on normal scope exit for each
+    /// still-live scoped child actor during cooperative teardown so actors can flush checkpoints
+    /// or close resources before stopping. (If `body` panics and unwinds, teardown skips user
+    /// `drain` callbacks to avoid double-panic aborts and stops all live children directly.)
+    #[track_caller]
+    pub fn scope_with_drain<
+        E,
+        R,
+        const MAX_ACTORS: usize,
+        const MAILBOX_CAP: usize,
+        const MAX_CONNS: usize,
+        const BUF_CAP: usize,
+    >(
+        self,
+        runtime: &mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
+        opts: ActorScopeOpts,
+        body: impl FnOnce(
+            &mut ActorScope<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
+        ) -> R,
+        drain: impl FnMut(
+            &mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
+            ActorId,
+            ScopeShutdownReason,
+        ),
+    ) -> ActorScopeOutcome<R> {
+        let mut actor_scope = ActorScope::open_parts(runtime, opts.deadline, opts.cancel);
+        let value = body(&mut actor_scope);
+        let report = actor_scope.close_with_drain(drain);
+        ActorScopeOutcome { value, report }
     }
 }
 
@@ -3150,6 +3223,9 @@ struct SimActorSlot<E, const MAILBOX_CAP: usize> {
     block_vol: ActorBlockVol,
     next_batch_seq: u64,
     staged_swap: Option<HotSwapInfo>,
+    deadline: Option<Deadline>,
+    cancel: CancelToken,
+    shutdown_reason: Option<ScopeShutdownReason>,
     inbox: InlineQueue<E, MAILBOX_CAP>,
     exit_inbox: InlineQueue<ActorExit, SIM_DEFAULT_MAX_EXITS>,
     timer_queue: TimerQueue<SIM_DEFAULT_MAX_TIMERS>,
@@ -3349,6 +3425,15 @@ impl<
 
     /// Registers a root actor (for example, `main`) directly in the runtime actor table.
     pub fn register_actor<M>(&mut self, program_id: u64) -> Result<ActorRef<M>, ActorError> {
+        self.register_actor_with_scope(program_id, None, CancelToken::never())
+    }
+
+    fn register_actor_with_scope<M>(
+        &mut self,
+        program_id: u64,
+        deadline: Option<Deadline>,
+        cancel: CancelToken,
+    ) -> Result<ActorRef<M>, ActorError> {
         let slot = self
             .actors
             .iter_mut()
@@ -3366,6 +3451,9 @@ impl<
             block_vol: ActorBlockVol::new(instance_id),
             next_batch_seq: 1,
             staged_swap: None,
+            deadline,
+            cancel,
+            shutdown_reason: None,
             inbox: InlineQueue::new(),
             exit_inbox: InlineQueue::new(),
             timer_queue: TimerQueue::new(),
@@ -3453,10 +3541,145 @@ impl<
         self.find_actor(actor).map_or(0, |a| a.inbox.len())
     }
 
-    /// Returns the number of active actors currently registered in this runtime.
+    /// Returns the total number of actors registered in this runtime (including stopped actors
+    /// kept for lifecycle/monitor inspection).
     #[inline]
     pub const fn actor_count(&self) -> usize {
         self.actor_count
+    }
+
+    /// Returns the number of currently live (`Running` or `Hibernated`) actors in this runtime.
+    pub fn active_actor_count(&self) -> usize {
+        self.actors
+            .iter()
+            .flatten()
+            .filter(|a| !matches!(a.lifecycle, ActorLifecycle::Stopped(_)))
+            .count()
+    }
+
+    /// Returns the inherited [`Deadline`] bound to `actor` by its enclosing [`ActorScope`], or
+    /// `None` for detached or unbounded actors.
+    pub fn actor_deadline(&self, actor: ActorId) -> Result<Option<Deadline>, ActorError> {
+        self.find_actor(actor).map(|s| s.deadline)
+    }
+
+    /// Returns a read-only [`CancelToken`] observing `actor`'s enclosing [`ActorScope`] lineage.
+    pub fn actor_cancel_token(&self, actor: ActorId) -> Result<CancelToken, ActorError> {
+        self.find_actor(actor).map(|s| s.cancel.clone())
+    }
+
+    /// Returns `true` if `actor`'s inherited [`CancelToken`] is cancelled or its enclosing
+    /// [`ActorScope`] has signalled cooperative shutdown.
+    pub fn actor_is_cancelled(&self, actor: ActorId) -> Result<bool, ActorError> {
+        self.find_actor(actor)
+            .map(|s| s.cancel.is_cancelled() || s.shutdown_reason.is_some())
+    }
+
+    /// Returns `true` if `actor` has an inherited [`Deadline`] that has already elapsed on this
+    /// runtime's virtual clock (`now_ms`).
+    pub fn actor_deadline_passed(&self, actor: ActorId) -> Result<bool, ActorError> {
+        let now = Duration::from_millis(self.now_ms);
+        self.find_actor(actor)
+            .map(|s| s.deadline.is_some_and(|d| d.passed(now)))
+    }
+
+    /// Cooperative shutdown poll for `actor`: returns `Some(reason)` if `actor` should drain and
+    /// exit due to lexical [`ActorScope`] shutdown, cancellation, or deadline expiry, or `None`
+    /// while live and within budget.
+    pub fn actor_should_stop(
+        &self,
+        actor: ActorId,
+    ) -> Result<Option<ScopeShutdownReason>, ActorError> {
+        let now = Duration::from_millis(self.now_ms);
+        let slot = self.find_actor(actor)?;
+        if let Some(reason) = slot.shutdown_reason {
+            Ok(Some(reason))
+        } else if slot.cancel.is_cancelled() {
+            Ok(Some(ScopeShutdownReason::Cancelled))
+        } else if let Some(deadline) = slot.deadline
+            && deadline.passed(now)
+        {
+            Ok(Some(ScopeShutdownReason::Deadline { at_ms: deadline_to_ms(deadline) }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Executes a scoped actor spawn bound to `deadline` and `cancel`.
+    fn exec_spawn_scoped<M>(
+        &mut self,
+        program_id: u64,
+        initial_msg: Option<M>,
+        deadline: Option<Deadline>,
+        cancel: CancelToken,
+    ) -> Result<ActorRef<M>, ActorError>
+    where
+        E: From<M>,
+    {
+        if program_id == 0 {
+            return Err(ActorError::UnknownProgram { program_id });
+        }
+        if initial_msg.is_some() && MAILBOX_CAP == 0 {
+            let pending_id = ActorId::new(program_id, self.next_instance_id);
+            return Err(ActorError::MailboxFull { actor: pending_id, capacity: MAILBOX_CAP });
+        }
+        let actor_ref = self.register_actor_with_scope::<M>(program_id, deadline, cancel)?;
+        if let Some(msg) = initial_msg {
+            let slot = self.find_actor_mut(actor_ref.raw_id())?;
+            if slot.inbox.push(E::from(msg)).is_err() {
+                let _stopped: bool = self.stop_if_live(actor_ref.raw_id());
+                return Err(ActorError::MailboxFull {
+                    actor: actor_ref.raw_id(),
+                    capacity: MAILBOX_CAP,
+                });
+            }
+        }
+        Ok(actor_ref)
+    }
+
+    fn actor_lifecycle_opt(&self, actor: ActorId) -> Option<ActorLifecycle> {
+        self.actors
+            .iter()
+            .flatten()
+            .find(|a| a.id == actor)
+            .map(|a| a.lifecycle)
+    }
+
+    fn signal_actor_shutdown(&mut self, actor: ActorId, reason: ScopeShutdownReason) {
+        if let Some(slot) = self.actors.iter_mut().flatten().find(|a| a.id == actor)
+            && slot.shutdown_reason.is_none()
+        {
+            slot.shutdown_reason = Some(reason);
+        }
+    }
+
+    /// Stops `actor` cleanly if it exists and is currently `Running` or `Hibernated`, notifying
+    /// monitors and reclaiming volatile RAM. Returns `true` if a live actor was transitioned.
+    fn stop_if_live(&mut self, actor: ActorId) -> bool {
+        let is_live = matches!(
+            self.actor_lifecycle_opt(actor),
+            Some(ActorLifecycle::Running | ActorLifecycle::Hibernated)
+        );
+        if !is_live {
+            return false;
+        }
+        match self.transition_actor_exit(actor, ExitReason::Stopped) {
+            Ok(_) => true,
+            Err(
+                ActorError::UnknownProgram { .. }
+                | ActorError::UnknownActor { .. }
+                | ActorError::ActorTableFull { .. }
+                | ActorError::MailboxFull { .. }
+                | ActorError::MailboxEmpty { .. }
+                | ActorError::ActorStopped { .. }
+                | ActorError::MessageTypeMismatch { .. }
+                | ActorError::MonitorTableFull { .. }
+                | ActorError::ActorNotHibernated { .. }
+                | ActorError::CheckpointTooLarge { .. }
+                | ActorError::ScopeCancelled
+                | ActorError::ScopeDeadlinePassed { .. },
+            ) => false,
+        }
     }
 
     /// Executes a [`SpawnReq<M>`], allocating a fresh actor slot and optionally enqueueing its
@@ -4736,6 +4959,466 @@ impl<
 }
 
 // ---------------------------------------------------------------------------
+// 5b. Lexical Structured Concurrency for Actors (`ActorScope`, `actors::scope`)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn deadline_to_ms(deadline: Deadline) -> u64 {
+    blaze_int::Cast::<u128, u64>::saturate(deadline.get().as_millis())
+}
+
+/// Cooperative reason why an [`ActorScope`] or scoped child actor is shutting down.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScopeShutdownReason {
+    /// Lexical scope body returned normally and is draining its scoped children.
+    ScopeExit,
+    /// Parent [`CancelToken`] or explicit [`ActorScope::cancel`] triggered cancellation.
+    Cancelled,
+    /// Inherited [`Deadline`] passed at `at_ms` on the runtime's monotonic clock.
+    Deadline { at_ms: u64 },
+}
+
+impl Show for ScopeShutdownReason {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match *self {
+            ScopeShutdownReason::ScopeExit => out.str("scope-exit"),
+            ScopeShutdownReason::Cancelled => out.str("cancelled"),
+            ScopeShutdownReason::Deadline { at_ms } => {
+                out.str("deadline(").int(at_ms).str("ms)")
+            }
+        };
+    }
+}
+
+/// Options for opening a lexical [`ActorScope`] (`#[blaze::args]`, rule 83 `options-struct`,
+/// rule 75 `nothing-ambient`).
+#[blaze::args]
+pub struct ActorScopeOpts {
+    /// Inherited monotonic deadline (`Deadline::NEVER` for unbounded). Nested scopes narrow
+    /// monotonically via `min(parent, child)` and never widen.
+    pub deadline: Deadline,
+    /// Inherited cooperative [`CancelToken`] (`CancelToken::never()` for none). Cancelling the
+    /// parent token cancels all scoped actors; cancelling or exiting the scope never cancels the
+    /// parent token.
+    pub cancel: CancelToken,
+}
+
+/// Deterministic teardown summary produced when a lexical [`ActorScope`] closes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ActorScopeReport {
+    /// Total child actors spawned directly within this scope.
+    pub spawned: usize,
+    /// Scoped children that had already transitioned to `ActorLifecycle::Stopped(_)` before teardown.
+    pub already_stopped: usize,
+    /// Scoped children that transitioned to `ActorLifecycle::Stopped(_)` inside the cooperative
+    /// drain hook.
+    pub drained_by_actor: usize,
+    /// Remaining live scoped children stopped cleanly via [`StopReq`] on scope exit.
+    pub stopped_on_exit: usize,
+    /// Cooperative reason recorded at scope teardown.
+    pub shutdown_reason: ScopeShutdownReason,
+}
+
+impl Show for ActorScopeReport {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("actor-scope(spawned=")
+            .int(self.spawned)
+            .str(", already_stopped=")
+            .int(self.already_stopped)
+            .str(", drained=")
+            .int(self.drained_by_actor)
+            .str(", stopped_on_exit=")
+            .int(self.stopped_on_exit)
+            .str(", reason=")
+            .show(&self.shutdown_reason)
+            .byte(b')');
+    }
+}
+
+/// Named result of [`scope`] / [`scope_with_drain`] (Rule 73: no anonymous tuple returns).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ActorScopeOutcome<R> {
+    /// Value returned by the scoped body closure.
+    pub value: R,
+    /// Teardown report proving every scoped child actor drained and stopped cleanly.
+    pub report: ActorScopeReport,
+}
+
+/// Private inner state of [`ActorScope`] implementing [`Drop`] for unwind-safe teardown without
+/// preventing linear destructuring of [`ActorScope`] in [`ActorScope::close`].
+struct ActorScopeLive<
+    'rt,
+    E,
+    const MAX_ACTORS: usize,
+    const MAILBOX_CAP: usize,
+    const MAX_CONNS: usize,
+    const BUF_CAP: usize,
+> {
+    runtime: &'rt mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
+    deadline: Deadline,
+    source: CancelSource,
+    children: FixedVec<ActorId, MAX_ACTORS>,
+    armed: bool,
+}
+
+impl<
+    E,
+    const MAX_ACTORS: usize,
+    const MAILBOX_CAP: usize,
+    const MAX_CONNS: usize,
+    const BUF_CAP: usize,
+> ActorScopeLive<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+{
+    fn shutdown_reason(&self) -> ScopeShutdownReason {
+        if self.source.is_cancelled() {
+            ScopeShutdownReason::Cancelled
+        } else if self.deadline.passed(Duration::from_millis(self.runtime.now_ms())) {
+            ScopeShutdownReason::Deadline { at_ms: deadline_to_ms(self.deadline) }
+        } else {
+            ScopeShutdownReason::ScopeExit
+        }
+    }
+
+    fn teardown(
+        &mut self,
+        mut drain: impl FnMut(
+            &mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
+            ActorId,
+            ScopeShutdownReason,
+        ),
+    ) -> ActorScopeReport {
+        let reason = self.shutdown_reason();
+
+        // Mark cooperative shutdown with the exact `reason` on every scoped child in deterministic
+        // reverse-spawn (LIFO) order BEFORE calling `drain` so `actor_is_cancelled(child)` is
+        // `true` and `actor_should_stop(child)` reports the exact matching `reason`.
+        for &child in self.children.as_slice().iter().rev() {
+            self.runtime.signal_actor_shutdown(child, reason);
+        }
+
+        let mut already_stopped = 0usize;
+        let mut drained_by_actor = 0usize;
+        let mut stopped_on_exit = 0usize;
+
+        for &child in self.children.as_slice().iter().rev() {
+            match self.runtime.actor_lifecycle_opt(child) {
+                Some(ActorLifecycle::Stopped(_)) | None => {
+                    already_stopped += 1;
+                }
+                Some(ActorLifecycle::Running | ActorLifecycle::Hibernated) => {
+                    drain(self.runtime, child, reason);
+                    match self.runtime.actor_lifecycle_opt(child) {
+                        Some(ActorLifecycle::Stopped(_)) | None => {
+                            drained_by_actor += 1;
+                        }
+                        Some(ActorLifecycle::Running | ActorLifecycle::Hibernated) => {
+                            let _stopped: bool = self.runtime.stop_if_live(child);
+                            stopped_on_exit += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cancel this scope's child source once teardown finishes so any external observer holding
+        // `scope.token()` observes cancellation after scope exit without ever cancelling the
+        // enclosing parent `CancelToken`.
+        self.source.cancel();
+        self.armed = false;
+        ActorScopeReport {
+            spawned: self.children.len(),
+            already_stopped,
+            drained_by_actor,
+            stopped_on_exit,
+            shutdown_reason: reason,
+        }
+    }
+}
+
+impl<
+    E,
+    const MAX_ACTORS: usize,
+    const MAILBOX_CAP: usize,
+    const MAX_CONNS: usize,
+    const BUF_CAP: usize,
+> Drop for ActorScopeLive<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+{
+    fn drop(&mut self) {
+        if self.armed {
+            let _report: ActorScopeReport = self.teardown(|_, _, _| {});
+        }
+    }
+}
+
+/// Linear lexical structured-concurrency scope for actors (`#[blaze::linear]`).
+///
+/// Inherits a parent [`Deadline`] and [`CancelToken`], attaches them to every actor spawned inside
+/// the scope, and cooperatively signals shutdown + drains every child actor in reverse-spawn
+/// (LIFO) order before leaving scope — eliminating leaked background actors while keeping
+/// detached [`Actors::spawn`] lifecycles unchanged.
+#[blaze::linear]
+#[must_use = "an actor scope is finished with close() (or use actors::scope)"]
+pub struct ActorScope<
+    'rt,
+    E,
+    const MAX_ACTORS: usize = SIM_DEFAULT_MAX_ACTORS,
+    const MAILBOX_CAP: usize = SIM_DEFAULT_MAILBOX_CAP,
+    const MAX_CONNS: usize = SIM_DEFAULT_MAX_CONNS,
+    const BUF_CAP: usize = SIM_DEFAULT_TCP_BUF_CAP,
+> {
+    live: ActorScopeLive<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
+    unfinished: Unfinished,
+}
+
+impl<
+    'rt,
+    E,
+    const MAX_ACTORS: usize,
+    const MAILBOX_CAP: usize,
+    const MAX_CONNS: usize,
+    const BUF_CAP: usize,
+> ActorScope<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+{
+    /// Opens a linear [`ActorScope`] bound to `runtime` inheriting `opts.deadline` and
+    /// `opts.cancel`. Finish with [`ActorScope::close`] or [`ActorScope::close_with_drain`].
+    #[track_caller]
+    pub fn open(
+        runtime: &'rt mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
+        opts: ActorScopeOpts,
+    ) -> Self {
+        Self::open_parts(runtime, opts.deadline, opts.cancel)
+    }
+
+    #[track_caller]
+    fn open_parts(
+        runtime: &'rt mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
+        deadline: Deadline,
+        cancel: CancelToken,
+    ) -> Self {
+        let source = cancel.into_child();
+        Self {
+            live: ActorScopeLive {
+                runtime,
+                deadline,
+                source,
+                children: FixedVec::new(),
+                armed: true,
+            },
+            unfinished: Unfinished::new("actors::ActorScope", "close()"),
+        }
+    }
+
+    /// Returns the monotonic [`Deadline`] inherited by every actor spawned in this scope.
+    #[inline]
+    pub const fn deadline(&self) -> Deadline {
+        self.live.deadline
+    }
+
+    /// Returns a read-only [`CancelToken`] observing this scope and its ancestor cancellation tree.
+    #[inline]
+    pub fn token(&self) -> CancelToken {
+        self.live.source.token()
+    }
+
+    /// Cooperatively cancels this scope and all child actors inside it without cancelling the
+    /// enclosing parent [`CancelToken`].
+    #[inline]
+    pub fn cancel(&self) {
+        self.live.source.cancel();
+    }
+
+    /// Returns `true` if this scope or any ancestor [`CancelToken`] has been cancelled.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.live.source.is_cancelled()
+    }
+
+    /// Returns `true` if this scope's [`Deadline`] has already passed on the runtime clock.
+    #[inline]
+    pub fn is_deadline_passed(&self) -> bool {
+        self.live
+            .deadline
+            .passed(Duration::from_millis(self.live.runtime.now_ms()))
+    }
+
+    /// Borrows the slice of [`ActorId`]s spawned directly inside this scope, in spawn order.
+    #[inline]
+    pub fn children(&self) -> &[ActorId] {
+        self.live.children.as_slice()
+    }
+
+    /// Borrows the underlying [`SimActorRuntime`] read-only.
+    #[inline]
+    pub fn runtime(
+        &self,
+    ) -> &SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP> {
+        self.live.runtime
+    }
+
+    /// Mutably borrows the underlying [`SimActorRuntime`] to send/receive messages or advance
+    /// virtual time within the scope body.
+    #[inline]
+    pub fn runtime_mut(
+        &mut self,
+    ) -> &mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP> {
+        self.live.runtime
+    }
+
+    /// Spawns a scoped actor running `program_id` with an empty mailbox, inheriting this scope's
+    /// [`Deadline`] and [`CancelToken`].
+    pub fn spawn<M>(&mut self, program_id: u64) -> Result<ActorRef<M>, ActorError>
+    where
+        E: From<M>,
+    {
+        let req = self.live.runtime.actors().spawn::<M>(program_id);
+        self.exec_spawn(req)
+    }
+
+    /// Spawns a scoped actor running `program_id` seeded with `initial_msg`, inheriting this
+    /// scope's [`Deadline`] and [`CancelToken`].
+    pub fn spawn_with<M>(
+        &mut self,
+        program_id: u64,
+        initial_msg: M,
+    ) -> Result<ActorRef<M>, ActorError>
+    where
+        E: From<M>,
+    {
+        let req = self.live.runtime.actors().spawn_with::<M>(program_id, initial_msg);
+        self.exec_spawn(req)
+    }
+
+    /// Executes a linear [`SpawnReq<M>`] (built from `actors.spawn` / `actors.spawn_with`) inside
+    /// this lexical [`ActorScope`], attaching the scope's deadline and [`CancelToken`].
+    pub fn exec_spawn<M>(
+        &mut self,
+        #[blaze::consumes] req: SpawnReq<M>,
+    ) -> Result<ActorRef<M>, ActorError>
+    where
+        E: From<M>,
+    {
+        // Consume linear `SpawnReq` upfront so every error branch stays linearly sound.
+        let (program_id, initial_msg) = req.into_parts();
+        if self.is_cancelled() {
+            return Err(ActorError::ScopeCancelled);
+        }
+        if self.is_deadline_passed() {
+            return Err(ActorError::ScopeDeadlinePassed {
+                at_ms: deadline_to_ms(self.live.deadline),
+            });
+        }
+        if self.live.children.is_full() {
+            return Err(ActorError::ActorTableFull { max_actors: MAX_ACTORS });
+        }
+        let actor_ref = self.live.runtime.exec_spawn_scoped::<M>(
+            program_id,
+            initial_msg,
+            self.live.deadline.finite(),
+            self.live.source.token(),
+        )?;
+        if self.live.children.try_push(actor_ref.raw_id()).is_err() {
+            let _stopped: bool = self.live.runtime.stop_if_live(actor_ref.raw_id());
+            return Err(ActorError::ActorTableFull { max_actors: MAX_ACTORS });
+        }
+        Ok(actor_ref)
+    }
+
+    /// Opens a nested lexical child [`ActorScope`] whose deadline is monotonically narrowed to
+    /// `min(self.deadline(), deadline)` and whose [`CancelToken`] descends from this scope.
+    #[track_caller]
+    pub fn child_scope<R>(
+        &mut self,
+        deadline: Deadline,
+        body: impl FnOnce(
+            &mut ActorScope<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
+        ) -> R,
+    ) -> ActorScopeOutcome<R> {
+        let narrowed = self.live.deadline.min(deadline);
+        let parent_token = self.live.source.token();
+        scope(
+            self.live.runtime,
+            ActorScopeOpts { deadline: narrowed, cancel: parent_token },
+            body,
+        )
+    }
+
+    /// Cooperatively signals shutdown to every scoped child actor, stops all still-live children
+    /// cleanly in reverse-spawn order, and consumes this linear scope.
+    #[blaze::consumes]
+    pub fn close(mut self) -> ActorScopeReport {
+        self.unfinished.finished();
+        self.live.teardown(|_, _, _| {})
+    }
+
+    /// Cooperatively signals shutdown to every scoped child actor, runs `drain` for each
+    /// still-live child in reverse-spawn order so it can flush checkpoints or close sockets,
+    /// stops any child that remains live, and consumes this linear scope.
+    #[blaze::consumes]
+    pub fn close_with_drain(
+        mut self,
+        drain: impl FnMut(
+            &mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
+            ActorId,
+            ScopeShutdownReason,
+        ),
+    ) -> ActorScopeReport {
+        self.unfinished.finished();
+        self.live.teardown(drain)
+    }
+}
+
+/// Runs `body` inside a lexical [`ActorScope`] bound to `runtime` inheriting `opts.deadline` and
+/// `opts.cancel`. On exit (or panic unwind), every scoped child actor receives cooperative
+/// shutdown and drains cleanly — leaving zero leaked actors while keeping detached
+/// [`Actors::spawn`] actors untouched.
+#[track_caller]
+pub fn scope<
+    E,
+    R,
+    const MAX_ACTORS: usize,
+    const MAILBOX_CAP: usize,
+    const MAX_CONNS: usize,
+    const BUF_CAP: usize,
+>(
+    runtime: &mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
+    opts: ActorScopeOpts,
+    body: impl FnOnce(&mut ActorScope<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>) -> R,
+) -> ActorScopeOutcome<R> {
+    let mut actor_scope = ActorScope::open_parts(runtime, opts.deadline, opts.cancel);
+    let value = body(&mut actor_scope);
+    let report = actor_scope.close();
+    ActorScopeOutcome { value, report }
+}
+
+/// Like [`scope`], additionally invoking `drain` on normal scope exit for each still-live scoped
+/// child actor during cooperative teardown before stopping any remaining live children. (If `body`
+/// panics and unwinds, `ActorScopeLive::drop` skips user `drain` callbacks to avoid double-panic
+/// aborts and stops all live children directly.)
+#[track_caller]
+pub fn scope_with_drain<
+    E,
+    R,
+    const MAX_ACTORS: usize,
+    const MAILBOX_CAP: usize,
+    const MAX_CONNS: usize,
+    const BUF_CAP: usize,
+>(
+    runtime: &mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
+    opts: ActorScopeOpts,
+    body: impl FnOnce(&mut ActorScope<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>) -> R,
+    drain: impl FnMut(
+        &mut SimActorRuntime<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
+        ActorId,
+        ScopeShutdownReason,
+    ),
+) -> ActorScopeOutcome<R> {
+    let mut actor_scope = ActorScope::open_parts(runtime, opts.deadline, opts.cancel);
+    let value = body(&mut actor_scope);
+    let report = actor_scope.close_with_drain(drain);
+    ActorScopeOutcome { value, report }
+}
+
+// ---------------------------------------------------------------------------
 // 6. Zero-Heap Deterministic Unit Tests (`actors::tests`)
 // ---------------------------------------------------------------------------
 
@@ -4746,16 +5429,17 @@ mod tests {
     use blaze_machine::{DriveOpts, Handler, Machine, Perform, Request, Turn, drive};
 
     use super::{
-        AcceptReq, ActorBlockVol, ActorError, ActorExit, ActorId, ActorLifecycle, ActorRef, Actors,
-        ConnHandle, DueBatch, DueTimer, EventBatch, EventQueue, ExitReason, HandoffTicket,
-        HibernateReq, HotSafepoint, HotSwapInfo, Inbox, Join, KillReq, LatticeEntry, LatticeMap,
-        LatticeTable, MaxU8, MonitorId, MonitorReq, Outbox, QueueFull, Ready2, Ready3,
-        RebindConnReq, RecvNeed, Reply, ReplyError, ReplyOnce, ReplySlot, RestartDecision,
-        RestartPolicy, SIM_DEFAULT_SLICE_RAM_BYTES, SendReq, SimActorRuntime, SourcePower,
+        AcceptReq, ActorBlockVol, ActorError, ActorExit, ActorId, ActorLifecycle, ActorRef,
+        ActorScopeOpts, ActorScopeOutcome, ActorScopeReport, Actors, ConnHandle, DueBatch,
+        DueTimer, EventBatch, EventQueue, ExitReason, HandoffTicket, HibernateReq, HotSafepoint,
+        HotSwapInfo, Inbox, Join, KillReq, LatticeEntry, LatticeMap, LatticeTable, MaxU8,
+        MonitorId, MonitorReq, Outbox, QueueFull, Ready2, Ready3, RebindConnReq, RecvNeed, Reply,
+        ReplyError, ReplyOnce, ReplySlot, RestartDecision, RestartPolicy,
+        SIM_DEFAULT_SLICE_RAM_BYTES, ScopeShutdownReason, SendReq, SimActorRuntime, SourcePower,
         SpawnReq, StopReq, SuperstepBudget, SuperstepBudgetExceeded, SuperstepClock,
         SupervisorBudget, TableFull, Tcp, TcpCloseReq, TcpError, TcpListen, TcpRecvReq,
         TcpSendReq, Timer, TimerError, TimerId, TimerQueue, WaitError, WaitSource, Waitable,
-        hot_safepoint, wait_any2, wait_any3, wait_batch,
+        hot_safepoint, scope, scope_with_drain, wait_any2, wait_any3, wait_batch,
     };
 
     impl fmt::Debug for ActorId {
@@ -4984,6 +5668,27 @@ mod tests {
     impl fmt::Debug for SuperstepClock {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl fmt::Debug for ScopeShutdownReason {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl fmt::Debug for ActorScopeReport {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&blaze_text::Shown(self), f)
+        }
+    }
+
+    impl<R: fmt::Debug> fmt::Debug for ActorScopeOutcome<R> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("ActorScopeOutcome")
+                .field("value", &self.value)
+                .field("report", &self.report)
+                .finish()
         }
     }
 
@@ -6783,5 +7488,221 @@ mod tests {
         for key in 0..KEY_SPACE {
             assert_eq!(combined.get(&key), reference.get(&key));
         }
+    }
+
+    #[test]
+    fn actor_scope_propagates_deadline_cancel_and_drains_zero_leaks() {
+        use core::time::Duration;
+
+        use blaze_core::wait::Deadline;
+        use blaze_own::FixedVec;
+
+        use crate::cx::{CancelSource, CancelToken};
+
+        let mut rt: SimActorRuntime<u32, 8, 8, 2, 32> = SimActorRuntime::new(1);
+        let actors = rt.actors();
+
+        // 1. Detached actor spawned via `actors.spawn` keeps its independent lifecycle untouched.
+        let detached: ActorRef<u32> = rt
+            .exec_spawn(actors.spawn_with(WORLD_COORDINATOR_PROGRAM, 10))
+            .expect("spawn detached actor");
+        assert_eq!(rt.active_actor_count(), 1);
+        assert_eq!(rt.actor_deadline(detached.raw_id()), Ok(None));
+        assert_eq!(rt.actor_is_cancelled(detached.raw_id()), Ok(false));
+
+        // 2. Lexical `actors::scope_with_drain`: inherits parent Deadline + CancelToken,
+        //    narrows nested child scopes monotonically (never widens), runs cooperative drain
+        //    hooks in reverse-spawn (LIFO) order, and stops all scoped actors on exit with 0 leaks.
+        let parent_src = CancelSource::new();
+        let parent_tok = parent_src.token();
+        let parent_deadline = Deadline::at(Duration::from_millis(500));
+        let mut drained_order: FixedVec<ActorId, 4> = FixedVec::new();
+
+        let scoped_outcome = scope_with_drain(
+            &mut rt,
+            ActorScopeOpts { deadline: parent_deadline, cancel: parent_tok.clone() },
+            |actor_scope| {
+                let w1: ActorRef<u32> = actor_scope
+                    .spawn(REGION_SHARD_PROGRAM)
+                    .expect("spawn scoped worker 1");
+                let w2: ActorRef<u32> = actor_scope
+                    .exec_spawn(actors.spawn_with(PLAYER_CONN_PROGRAM, 42))
+                    .expect("spawn scoped worker 2 via actors.spawn_with");
+
+                assert_eq!(actor_scope.children(), &[w1.raw_id(), w2.raw_id()]);
+                assert_eq!(actor_scope.runtime().active_actor_count(), 3);
+                assert_eq!(
+                    actor_scope.runtime().actor_deadline(w1.raw_id()),
+                    Ok(Some(parent_deadline))
+                );
+                assert_eq!(
+                    actor_scope.runtime().actor_deadline(w2.raw_id()),
+                    Ok(Some(parent_deadline))
+                );
+                assert_eq!(actor_scope.runtime().actor_is_cancelled(w1.raw_id()), Ok(false));
+                assert_eq!(actor_scope.runtime().actor_should_stop(w1.raw_id()), Ok(None));
+
+                // Nested child scope asking for 900ms MUST clamp monotonically to parent 500ms!
+                let nested = actor_scope.child_scope(Deadline::at(Duration::from_millis(900)), |sub| {
+                    let sub_worker: ActorRef<u32> =
+                        sub.spawn(REGION_SHARD_PROGRAM).expect("spawn nested worker");
+                    assert_eq!(
+                        sub.deadline(),
+                        parent_deadline,
+                        "child ActorScope must never widen past parent deadline"
+                    );
+                    assert_eq!(
+                        sub.runtime().actor_deadline(sub_worker.raw_id()),
+                        Ok(Some(parent_deadline))
+                    );
+                    sub_worker.raw_id()
+                });
+                assert_eq!(nested.report.spawned, 1);
+                assert_eq!(nested.report.stopped_on_exit, 1);
+                assert_eq!(
+                    actor_scope.runtime().actor_lifecycle(nested.value),
+                    Ok(ActorLifecycle::Stopped(ExitReason::Stopped))
+                );
+                // Exiting child scope MUST NOT cancel parent scope or parent CancelToken!
+                assert!(!actor_scope.is_cancelled());
+                assert!(!parent_tok.is_cancelled());
+
+                (w1.raw_id(), w2.raw_id())
+            },
+            |rt_drain, child_id, reason| {
+                assert_eq!(reason, ScopeShutdownReason::ScopeExit);
+                assert_eq!(
+                    rt_drain.actor_is_cancelled(child_id),
+                    Ok(true),
+                    "child must observe cooperative cancel during drain"
+                );
+                assert_eq!(
+                    rt_drain.actor_should_stop(child_id),
+                    Ok(Some(ScopeShutdownReason::ScopeExit))
+                );
+                let _ = rt_drain.write_actor_block_vol(child_id, b"drained-clean");
+                let _ = drained_order.try_push(child_id);
+            },
+        );
+
+        let (w1_id, w2_id) = scoped_outcome.value;
+        assert_eq!(
+            drained_order.as_slice(),
+            &[w2_id, w1_id],
+            "scoped actors must drain in deterministic reverse-spawn (LIFO) order"
+        );
+        assert_eq!(
+            scoped_outcome.report,
+            ActorScopeReport {
+                spawned: 2,
+                already_stopped: 0,
+                drained_by_actor: 0,
+                stopped_on_exit: 2,
+                shutdown_reason: ScopeShutdownReason::ScopeExit,
+            }
+        );
+        // Zero leaked scoped actors; volatile RAM reclaimed to 0; durable checkpoint preserved!
+        assert_eq!(rt.active_actor_count(), 1, "only detached actor remains live");
+        assert_eq!(rt.actor_lifecycle(w1_id), Ok(ActorLifecycle::Stopped(ExitReason::Stopped)));
+        assert_eq!(rt.actor_lifecycle(w2_id), Ok(ActorLifecycle::Stopped(ExitReason::Stopped)));
+        assert_eq!(rt.actor_slice_ram_bytes(w1_id), Ok(0));
+        assert_eq!(rt.actor_slice_ram_bytes(w2_id), Ok(0));
+        assert_eq!(
+            rt.actor_block_vol(w1_id).expect("w1 vol").as_bytes(),
+            b"drained-clean"
+        );
+        assert_eq!(
+            rt.actor_block_vol(w2_id).expect("w2 vol").as_bytes(),
+            b"drained-clean"
+        );
+        // Detached actor is still Running untouched, and parent CancelToken was NOT mutated!
+        assert_eq!(rt.actor_lifecycle(detached.raw_id()), Ok(ActorLifecycle::Running));
+        assert!(!parent_tok.is_cancelled());
+
+        // 3. Parent CancelToken cancellation propagates immediately into scoped children and
+        //    refuses subsequent spawns with `ActorError::ScopeCancelled`.
+        let cancel_outcome = actors.scope(
+            &mut rt,
+            ActorScopeOpts { deadline: Deadline::NEVER, cancel: parent_tok.clone() },
+            |actor_scope| {
+                let live_child: ActorRef<u32> =
+                    actor_scope.spawn(REGION_SHARD_PROGRAM).expect("spawn before cancel");
+                assert_eq!(actor_scope.runtime().actor_is_cancelled(live_child.raw_id()), Ok(false));
+
+                parent_src.cancel();
+                assert!(actor_scope.is_cancelled());
+                assert_eq!(actor_scope.runtime().actor_is_cancelled(live_child.raw_id()), Ok(true));
+                assert_eq!(
+                    actor_scope.runtime().actor_should_stop(live_child.raw_id()),
+                    Ok(Some(ScopeShutdownReason::Cancelled))
+                );
+                assert_eq!(
+                    actor_scope.spawn::<u32>(REGION_SHARD_PROGRAM),
+                    Err(ActorError::ScopeCancelled)
+                );
+                live_child.raw_id()
+            },
+        );
+        assert_eq!(cancel_outcome.report.shutdown_reason, ScopeShutdownReason::Cancelled);
+        assert_eq!(cancel_outcome.report.stopped_on_exit, 1);
+        assert_eq!(rt.active_actor_count(), 1);
+
+        // 4. Advancing virtual clock past inherited deadline reports `actor_deadline_passed`,
+        //    `ScopeShutdownReason::Deadline`, and refuses new spawns with `ScopeDeadlinePassed`.
+        let deadline_outcome = scope(
+            &mut rt,
+            ActorScopeOpts {
+                deadline: Deadline::at(Duration::from_millis(250)),
+                cancel: CancelToken::never(),
+            },
+            |actor_scope| {
+                let timed: ActorRef<u32> =
+                    actor_scope.spawn(PLAYER_CONN_PROGRAM).expect("spawn before deadline");
+                assert_eq!(actor_scope.runtime().actor_deadline_passed(timed.raw_id()), Ok(false));
+
+                let _ = actor_scope.runtime_mut().advance_clock_ms(250);
+                assert!(actor_scope.is_deadline_passed());
+                assert_eq!(actor_scope.runtime().actor_deadline_passed(timed.raw_id()), Ok(true));
+                assert_eq!(
+                    actor_scope.runtime().actor_should_stop(timed.raw_id()),
+                    Ok(Some(ScopeShutdownReason::Deadline { at_ms: 250 }))
+                );
+                assert_eq!(
+                    actor_scope.spawn::<u32>(PLAYER_CONN_PROGRAM),
+                    Err(ActorError::ScopeDeadlinePassed { at_ms: 250 })
+                );
+                timed.raw_id()
+            },
+        );
+        assert_eq!(
+            deadline_outcome.report.shutdown_reason,
+            ScopeShutdownReason::Deadline { at_ms: 250 }
+        );
+        assert_eq!(deadline_outcome.report.stopped_on_exit, 1);
+        assert_eq!(rt.active_actor_count(), 1, "zero leaked actors after deadline teardown");
+        assert_eq!(rt.actor_lifecycle(detached.raw_id()), Ok(ActorLifecycle::Running));
+
+        // 5. Panic unwind inside `actors::scope` STILL stops all scoped children via
+        //    `ActorScopeLive::drop`, leaving zero leaked actors!
+        let unwind_res = crate::rt::catch_unwind(core::panic::AssertUnwindSafe(|| {
+            let _ = scope(
+                &mut rt,
+                ActorScopeOpts { deadline: Deadline::NEVER, cancel: CancelToken::never() },
+                |actor_scope| {
+                    let _ephemeral: ActorRef<u32> = actor_scope
+                        .spawn(REGION_SHARD_PROGRAM)
+                        .expect("spawn before unwind");
+                    assert_eq!(actor_scope.runtime().active_actor_count(), 2);
+                    panic!("simulated body unwind inside ActorScope");
+                },
+            );
+        }));
+        assert!(unwind_res.is_err(), "body panic must propagate after scope teardown");
+        assert_eq!(
+            rt.active_actor_count(),
+            1,
+            "unwind teardown must leave zero leaked scoped actors"
+        );
+        assert_eq!(rt.actor_lifecycle(detached.raw_id()), Ok(ActorLifecycle::Running));
     }
 }
