@@ -63,6 +63,7 @@ use crate::compile_stats::{CompileTopStats, format_top_fn_tables};
 use crate::engine_check::{Standing, StoreMapped, check_for_start};
 use crate::engine_records::EngineRecords;
 use crate::engine_start::{RunProcs, StartError, body_ids, end_procs, start_facts, write_start_profile};
+use crate::git_replay::{CommandReplay, ReplayCommandKind, ReplayVerdict};
 use crate::guarded::format_into;
 use crate::graph::TargetTriple;
 use crate::job_texts::ProcsByNeed as _;
@@ -313,6 +314,17 @@ fn build_target(
     let started_ns = phases.now();
     let stats = flags.stats;
     let multi = shared_store.is_some();
+    // A standalone artifact carries no live launcher/store references. Its PGO and checked
+    // inputs are included after standing has opened and validated their current snapshots.
+    let replay = if mode == BuildMode::StandaloneAot
+        && flags.emit_stream_bundle.is_none()
+        && !multi
+        && flags.output.is_some()
+    {
+        CommandReplay::open(cx, args, fs, env, host, rng, flags, ReplayCommandKind::Build)
+    } else {
+        None
+    };
     let view = flags.view.unwrap_or(blaze_report::frame::plain::View::Person);
     let status_every = flags.status_every.map(|s| core::time::Duration::from_secs(u64::from(s.get())));
     let line = crate::run_line::LineOpts::from_env(env, err, flags.color, blaze_screen::Command::Build, view, status_every.is_some())?;
@@ -375,7 +387,18 @@ fn build_target(
                     Ok(Status::OK)
                 }
                 BuildMode::StandaloneAot => {
-                    let summary = export_program(cx, standing, &picked, fs, output_flag, target, flags.opt_all, flags.pgo_profile, started_ns, phases, bg)?;
+                    let replay = replay.map(|replay| replay.with_workers(standing.workers));
+                    let Some(summary) = export_program(
+                        cx, standing, &picked, fs, output_flag, target, flags.opt_all,
+                        flags.pgo_profile, started_ns, phases, bg, replay.as_ref(),
+                    )? else {
+                        write_start_profile(cx, root, phases, frame)?;
+                        watch.see(blaze_screen::Step::Says);
+                        if !flags.quiet && let Some(output) = output_flag {
+                            out.line(cx, format_args!("built {output} (replayed)"))?;
+                        }
+                        return Ok(Status::OK);
+                    };
                     if let Some(bundle_dir) = bundle_dir {
                         emit_built_stream_bundle(cx, fs, bundle_dir, &picked, target, summary.output, flags.quiet, out, frame, heap)?;
                     }
@@ -671,7 +694,8 @@ fn export_program<'f>(
     started_at: bstd::clock::Instant,
     phases: &mut Phases,
     watch: &(dyn blaze_screen::Watch + Sync),
-) -> Result<ExportSummary<'f>, CliError> {
+    replay: Option<&CommandReplay>,
+) -> Result<Option<ExportSummary<'f>>, CliError> {
     let (frame, heap) = (standing.frame, standing.heap);
     let link_platform = crate::native_image::link_platform(target);
     let Some(platform) = link_platform.export_platform() else {
@@ -868,7 +892,7 @@ fn export_program<'f>(
         None,
         heap.alloc(),
     );
-    let codes = HomeCodeStore::new(lent);
+    let codes = HomeCodeStore::new(lent).with_flight_home(cx, standing.place.home_root());
 
     // Whole-program reachability closure from all roots (entry, C-called Rust exports, personality,
     // and Rust `.init_array` / `__mod_init_func` initializer statics). Seed roots in deterministic
@@ -886,6 +910,37 @@ fn export_program<'f>(
     let persisted_pgo = load_export_pgo(lent, build_shape, prefetched_ext_pgo.as_deref(), &mut dep_typed_program, heap)?;
     drop(prefetched_ext_pgo);
     let closed_crates_digest = crate::test_cache::closed_crates_digest_of_list(&builder, list, &ids, &standing.tools, heap.alloc());
+    let pending_replay = if let Some(replay) = replay
+        && native_export.image.is_none()
+        && native_export.exports.is_empty()
+        && native_export.items.is_empty()
+        && native_export.inits.is_empty()
+        && cfg!(unix)
+    {
+        let output = std::path::Path::new(output_path);
+        let mut frozen = blaze_ids::Hasher::new("blaze-cli git replay export inputs 1");
+        frozen
+            .update(today.certificate.bytes())
+            .update(&closed_crates_digest)
+            .update(&build_shape.0)
+            .opt_part(persisted_pgo.as_deref());
+        let frozen = frozen.finish().0;
+        match replay.probe(&frozen) {
+            ReplayVerdict::Hit(key, receipt) => {
+                crate::check_cancelled()?;
+                if link::with_output_lock(cx, fs, output_path, heap, || {
+                    replay.materialize(&receipt, output)
+                }) {
+                    return Ok(None);
+                }
+                Some((replay, key, output, frozen))
+            }
+            ReplayVerdict::Miss(key) => Some((replay, key, output, frozen)),
+            ReplayVerdict::Bypass(_) => None,
+        }
+    } else {
+        None
+    };
     let export_verified_id = blaze_ids::ContentId::of(EXPORT_VERIFIED_DOMAIN, &today.name.id().0);
     let mut verified = crate::test_cache::VerifiedCache::new(heap.alloc());
     verified
@@ -1330,7 +1385,12 @@ fn export_program<'f>(
         link_times: phase_times.link_times,
     });
     phases.top_compile = top_stats.filter(|t| !t.is_empty());
-    Ok(ExportSummary {
+    // LinkedExport retains the same output lock used by normal publishing and replay, so the
+    // bytes stored here belong to this completed export even with another writer to -o.
+    if let Some((replay, key, output, frozen)) = pending_replay {
+        replay.store_build(key, output, &frozen);
+    }
+    Ok(Some(ExportSummary {
         output: output_path,
         exported: linked.exported,
         data_count,
@@ -1348,7 +1408,7 @@ fn export_program<'f>(
         shared_front_stats: shared_front.stats(),
         completeness,
         eager_target_bodies_skipped: standing.eager_target_bodies_skipped as usize,
-    })
+    }))
 }
 
 /// Formats the per-phase wall-clock summary line (and optional peak RSS / footprint in MiB).

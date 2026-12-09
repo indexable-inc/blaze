@@ -47,6 +47,7 @@
 #![blaze::sans_io]
 
 use blaze_ids::{ContentId, Hasher};
+use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 
 use crate::guarded::{Scratch, dedup_sorted};
@@ -910,11 +911,29 @@ pub struct Toolchain<'t> {
 
 /// The object's inputs known before the work.
 pub fn pre_key(unit: &Compile<'_, '_>, source: [u8; 32], toolchain: &Toolchain<'_>) -> ContentId {
+    pre_key_planted(unit, source, toolchain, NoPlant)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CcKeyPlant {
+    SkipCompilerIdInKey,
+}
+
+/// The object key with the same compiler-identity seam exercised by the cache simulation.
+pub fn pre_key_planted(
+    unit: &Compile<'_, '_>,
+    source: [u8; 32],
+    toolchain: &Toolchain<'_>,
+    plant: impl Planted<CcKeyPlant>,
+) -> ContentId {
     let mut hasher = Hasher::new(FORM);
     hasher
         .part(b"object pre")
-        .update(&[toolchain.kind as u8])
-        .part(&toolchain.compiler)
+        .update(&[toolchain.kind as u8]);
+    if !plant.has(CcKeyPlant::SkipCompilerIdInKey) {
+        hasher.part(&toolchain.compiler);
+    }
+    hasher
         .part(toolchain.sdk)
         .part(toolchain.target.as_bytes())
         .update(&[unit.driver as u8, unit.lang as u8])

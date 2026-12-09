@@ -2213,6 +2213,29 @@ pub(crate) enum SelfCompileError {
     Failed(std::string::String),
 }
 
+pub(crate) fn single_flight_proc_macro<T>(
+    store: &Path,
+    key: &str,
+    mut probe: impl FnMut() -> Result<Option<T>, SelfCompileError>,
+    compile: impl FnOnce() -> Result<T, SelfCompileError>,
+) -> Result<T, SelfCompileError> {
+    use crate::single_flight::{FlightKey, FlightKind, FlightRunError, OsSingleFlight};
+
+    let flight = OsSingleFlight::new(store.to_path_buf(), Default::default());
+    let flight_key = FlightKey {
+        kind: FlightKind::ProcMacroKey,
+        digest: ContentId::of("blaze-cli proc macro flight 1", key.as_bytes()).0,
+    };
+    flight.execute_or_wait(
+        flight_key,
+        || probe().map_err(FlightRunError::Compile),
+        || compile().map_err(FlightRunError::Compile),
+    ).map_err(|error| match error {
+        FlightRunError::Compile(error) => error,
+        FlightRunError::Flight(error) => SelfCompileError::StoreError(error.to_string()),
+    })
+}
+
 impl SelfCompileError {
     pub(crate) fn is_tier2(&self) -> bool {
         matches!(self, SelfCompileError::Tier2Unsupported { .. })
@@ -2515,28 +2538,6 @@ fn ensure_build_script_unit(
         return Ok(std::string::String::from(cached.as_str()));
     }
 
-    let built = compile_unit_to_native(
-        cx,
-        clock,
-        store,
-        graph,
-        lock,
-        checkout,
-        members,
-        producers,
-        heap,
-        dep_probes.with_expected(frozen_probes),
-        slot,
-        None,
-        script_id,
-        CompileMode::BuildScript,
-        depth,
-    )?;
-
-    if let (Some(shared), Some(expected)) = (dep_probes.shared, frozen_probes) {
-        revalidate_dep_probes(cx, shared, expected, unit.name.as_str(), heap.alloc())?;
-    }
-
     let mut id_text = std::string::String::new();
     let _ = writeln!(id_text, "{}", script_unit::NATIVE_BOOTSTRAP_HEADER);
     let _ = writeln!(id_text, "name {}", unit.name.as_str());
@@ -2556,10 +2557,40 @@ fn ensure_build_script_unit(
     let _ = writeln!(id_text, "{}", script_unit::NATIVE_SELF_LINE);
 
     let key = sha256_hex(id_text.as_bytes());
-    let bin_sha256 = sha256_hex(&built.bytes);
-    publish_build_script_module(store, &key, &id_text, &built.bytes, &bin_sha256, built.safety)
-        .map_err(|e| std::format!("{e}"))?;
-    Ok(bin_sha256)
+    use crate::single_flight::{FlightKey, FlightKind, FlightRunError, OsSingleFlight};
+    let flight = OsSingleFlight::new(store.to_path_buf(), Default::default());
+    let flight_key = FlightKey {
+        kind: FlightKind::ScriptKey,
+        digest: ContentId::of("blaze-cli build script flight 1", key.as_bytes()).0,
+    };
+    let record = store.join("build-script/modules").join(&key);
+    flight.execute_or_wait(
+        flight_key,
+        || {
+            if std::fs::read_to_string(record.join("identity")).as_deref().ok() != Some(id_text.as_str())
+                || !record.join("script.bin").is_file()
+            {
+                return Ok(None);
+            }
+            Ok(std::fs::read_to_string(record.join("bin-sha256")).ok().map(|digest| digest.trim().to_owned()))
+        },
+        || (|| -> Result<_, SelfCompileError> {
+            let built = compile_unit_to_native(
+                cx, clock, store, graph, lock, checkout, members, producers, heap,
+                dep_probes.with_expected(frozen_probes), slot, None, script_id, CompileMode::BuildScript, depth,
+            )?;
+            if let (Some(shared), Some(expected)) = (dep_probes.shared, frozen_probes) {
+                revalidate_dep_probes(cx, shared, expected, unit.name.as_str(), heap.alloc())?;
+            }
+            let bin_sha256 = sha256_hex(&built.bytes);
+            publish_build_script_module(store, &key, &id_text, &built.bytes, &bin_sha256, built.safety)
+                .map_err(|e| std::format!("{e}"))?;
+            Ok(bin_sha256)
+        })().map_err(FlightRunError::Compile),
+    ).map_err(|error| match error {
+        FlightRunError::Compile(error) => error,
+        FlightRunError::Flight(error) => SelfCompileError::StoreError(error.to_string()),
+    })
 }
 
 #[expect(clippy::too_many_arguments, reason = "recursive native proc-macro dependency compilation")]
@@ -2666,48 +2697,57 @@ fn ensure_proc_macro_unit(
     let pm_key = blaze_proc_macro::hook::crate_key(&mod_key);
     let record = match existing {
         Ok(rec) => rec,
-        Err(blaze_proc_macro::module::ModuleError::Missing { .. }) => {
-            let built = compile_unit_to_native(
-                cx,
-                clock,
-                store,
-                graph,
-                lock,
-                checkout,
-                members,
-                producers,
-                heap,
-                dep_probes.with_expected(frozen_probes),
-                slot,
-                None,
-                pm_id,
-                CompileMode::ProcMacro,
-                depth,
-            )?;
-            if let (Some(shared), Some(expected)) = (dep_probes.shared, frozen_probes) {
-                revalidate_dep_probes(cx, shared, expected, unit.name.as_str(), heap.alloc())?;
-            }
-            let module_sha256 = sha256_hex(&built.bytes);
-            publish_proc_macro_module(
-                store,
-                &mod_key,
-                &id_text,
-                &built.bytes,
-                &module_sha256,
-                &built.macros,
-                PROC_MACRO_DECLS_GLOBAL,
-                built.safety,
-            )
-            .map_err(|e| std::format!("{e}"))?;
-            identity
-                .with_id(|id| blaze_proc_macro::module::read_module(store, id))
-                .map_err(|e| {
-                    std::format!(
-                        "reading newly published proc-macro dep {} {}: {e}",
-                        identity.package, identity.version
-                    )
-                })?
-        }
+        Err(blaze_proc_macro::module::ModuleError::Missing { .. }) => single_flight_proc_macro(
+            store,
+            &mod_key,
+            || match identity.with_id(|id| blaze_proc_macro::module::read_module(store, id)) {
+                Ok(record) => Ok(Some(record)),
+                Err(blaze_proc_macro::module::ModuleError::Missing { .. }) => Ok(None),
+                Err(error) => Err(SelfCompileError::StoreError(std::format!("reading proc-macro dep {mod_key}: {error}"))),
+            },
+            || {
+                let built = compile_unit_to_native(
+                    cx,
+                    clock,
+                    store,
+                    graph,
+                    lock,
+                    checkout,
+                    members,
+                    producers,
+                    heap,
+                    dep_probes.with_expected(frozen_probes),
+                    slot,
+                    None,
+                    pm_id,
+                    CompileMode::ProcMacro,
+                    depth,
+                )?;
+                if let (Some(shared), Some(expected)) = (dep_probes.shared, frozen_probes) {
+                    revalidate_dep_probes(cx, shared, expected, unit.name.as_str(), heap.alloc())?;
+                }
+                let module_sha256 = sha256_hex(&built.bytes);
+                publish_proc_macro_module(
+                    store,
+                    &mod_key,
+                    &id_text,
+                    &built.bytes,
+                    &module_sha256,
+                    &built.macros,
+                    PROC_MACRO_DECLS_GLOBAL,
+                    built.safety,
+                )
+                .map_err(|e| std::format!("{e}"))?;
+                identity
+                    .with_id(|id| blaze_proc_macro::module::read_module(store, id))
+                    .map_err(|e| {
+                        SelfCompileError::StoreError(std::format!(
+                            "reading newly published proc-macro dep {} {}: {e}",
+                            identity.package, identity.version
+                        ))
+                    })
+            },
+        )?,
         Err(e) => {
             return Err(SelfCompileError::Failed(std::format!(
                 "reading proc-macro dep {} {}: {e}",
@@ -5881,6 +5921,7 @@ impl crate::code_pool::BatchWalkHost<SelfCompileGrant, ()> for NativeSelfWalkHos
                 }
                 Ok(crate::code_pool::BatchWalkBegin::Dispatch(
                     crate::code_pool::CompileRequest {
+                        code_flight: None,
                         row,
                         symbol: symbol.0,
                         order,

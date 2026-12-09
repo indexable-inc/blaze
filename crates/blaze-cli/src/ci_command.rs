@@ -76,6 +76,7 @@ pub(crate) enum TodoKindFormat {
 pub(crate) struct CiArgs<'a> {
     pub(crate) dir: Option<&'a str>,
     pub(crate) workers: Option<NonZeroU32>,
+    pub(crate) power: blaze_core::cores::PowerMode,
     pub(crate) style: OutputStyle,
     pub(crate) color: Choice,
     pub(crate) todo_path: Option<&'a str>,
@@ -91,6 +92,7 @@ impl<'a> CiArgs<'a> {
         CiArgs {
             dir: None,
             workers: None,
+            power: blaze_core::cores::PowerMode::Auto,
             style: OutputStyle::Auto,
             color: Choice::Never,
             todo_path: None,
@@ -180,6 +182,8 @@ pub(crate) fn parse_ci_args(args: &bstd::args::Args) -> Result<CiArgs<'_>, CliEr
             _ if let Some(raw) = arg.strip_prefix("--workers=") => {
                 parsed.workers = Some(raw.parse::<NonZeroU32>().map_err(|_| CliError::Usage("--workers takes a count of at least 1"))?);
             }
+            "--power" => parsed.power = crate::parse_power(next_val("--power takes auto, eco, or max")?)?,
+            _ if let Some(raw) = arg.strip_prefix("--power=") => parsed.power = crate::parse_power(raw)?,
             "--format" => parsed.style = parse_style(next_val("--format is auto, plain or github")?)?,
             _ if let Some(raw) = arg.strip_prefix("--format=") => parsed.style = parse_style(raw)?,
             "--todo" => parsed.todo_path = Some(next_val("--todo takes a file path")?),
@@ -974,6 +978,7 @@ pub(crate) fn run(
     let mut flags = crate::Flags::empty();
     flags.dir = ci_args.dir;
     flags.workers = ci_args.workers;
+    flags.power = ci_args.power;
     flags.color = ci_args.color;
     flags.view = Some(blaze_report::frame::plain::View::Agent);
 

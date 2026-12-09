@@ -271,6 +271,8 @@ pub mod home {
         pub const RUN: &str = "run";
         pub const RUN_RECORDS: &str = "records";
         pub const SDK_ANSWERS: &str = "sdk-answers";
+        pub const SLOTS: &str = "slots";
+        pub const INFLIGHT: &str = "inflight";
         pub const SOURCES: &str = "sources";
         pub const STORE: &str = "store";
         pub const TOOLCHAIN: &str = "toolchain";
@@ -303,6 +305,8 @@ pub mod home {
         pub const REMOTE_CHECKOUTS: &ConstPath = &ROOT.join(names::REMOTE_CHECKOUTS);
         pub const RUN: &ConstPath = &ROOT.join(names::RUN);
         pub const RUN_RECORDS: &ConstPath = &RUN.join(names::RUN_RECORDS);
+        pub const SLOTS: &ConstPath = &ROOT.join(names::SLOTS);
+        pub const INFLIGHT: &ConstPath = &ROOT.join(names::INFLIGHT);
         pub const C_CACHE: &ConstPath = &ROOT.join(names::C_CACHE);
         pub const COMPLETIONS: &ConstPath = &ROOT.join(names::COMPLETIONS);
         pub const ENV_SECRET: &ConstPath = &ROOT.join(names::ENV_SECRET);
@@ -332,6 +336,8 @@ pub mod home {
     pub const REMOTE_CHECKOUTS: &str = paths::REMOTE_CHECKOUTS.as_str();
     pub const RUN: &str = paths::RUN.as_str();
     pub const RUN_RECORDS: &str = paths::RUN_RECORDS.as_str();
+    pub const SLOTS: &str = paths::SLOTS.as_str();
+    pub const INFLIGHT: &str = paths::INFLIGHT.as_str();
     pub const C_CACHE: &str = paths::C_CACHE.as_str();
     pub const COMPLETIONS: &str = paths::COMPLETIONS.as_str();
     pub const ENV_SECRET: &str = paths::ENV_SECRET.as_str();

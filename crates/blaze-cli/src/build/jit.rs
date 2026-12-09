@@ -252,7 +252,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
         None,
         heap.alloc(),
     );
-    let codes = HomeCodeStore::new(lent);
+    let codes = HomeCodeStore::new(lent).with_flight_home(cx, standing.place.home_root());
 
     let (walk, _rust_inits) = seed_export_walk_roots(&roots, &[], frame, heap)?;
     let scratch = Scratch::new_in(heap.alloc());
@@ -499,7 +499,7 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
         None,
         heap.alloc(),
     );
-    let mut codes = HomeCodeStore::new(lent);
+    let mut codes = HomeCodeStore::new(lent).with_flight_home(cx, standing.place.home_root());
 
     let (mut walk, _rust_inits) = seed_export_walk_roots(&roots, &[], frame, heap)?;
     let mut scratch = Scratch::new_in(heap.alloc());
@@ -599,18 +599,23 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
                 MOST_WALKED,
                 &mut scratch,
                 &mut serial_made_buf,
+                heap.shared(),
             );
             drop(verify_maker);
             match step {
-                Ok((Stepped::Found(_), _, _, _)) => {
+                Ok((Stepped::Found(_), _, _, _, _)) => {
                     cached += 1;
                     if wanted.remove(&symbol.0) {
                         warmed += 1;
                     }
                 }
-                Ok((Stepped::Made(key), _, _, _)) => {
-                    compiled += 1;
-                    if walk.kind(cur) == RowKind::Instance {
+                Ok((Stepped::Made(key), _, _, _, adopted_handoff)) => {
+                    if adopted_handoff {
+                        cached += 1;
+                    } else {
+                        compiled += 1;
+                    }
+                    if !adopted_handoff && walk.kind(cur) == RowKind::Instance {
                         match dep_air_pool.keep(ids.lookup(), crates.snapshot(), tabled, || {
                             maker.encode_air_in(tabled, heap.shared())
                         }) {
@@ -637,7 +642,7 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
                         warmed += 1;
                     }
                 }
-                Ok((Stepped::Unkeyed(_), _, _, _)) => {
+                Ok((Stepped::Unkeyed(_), _, _, _, _)) => {
                     if wanted.remove(&symbol.0) {
                         warmed += 1;
                     }

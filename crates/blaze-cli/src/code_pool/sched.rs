@@ -1879,6 +1879,7 @@ mod tests {
                 enclosers: LocalEnclosers::default(),
                 lir_key_spec: None,
                 verify_candidate: None,
+                code_flight: None,
             };
 
             // Out-of-range Tier-0 worker MUST error loudly instead of silently wrapping with `%`.

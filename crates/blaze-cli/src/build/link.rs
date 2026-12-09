@@ -461,7 +461,7 @@ struct OutputLock {
 impl OutputLock {
     fn acquire(sidecar_path: &str, shared: SharedAlloc<'static>) -> Result<Self, OutputIoWorkerError> {
         use blaze_sys::Errno;
-        use blaze_sys::posix::io::{FlockOp, OpenFlags, flock, open};
+        use blaze_sys::posix::io::{LockOp, OpenFlags, flock, open};
 
         let path = crate::guarded::format_scratch(shared.local(), format_args!("{sidecar_path}.lock"));
         let path = path.0.as_str();
@@ -471,7 +471,7 @@ impl OutputLock {
         let fd = open(sys_path, flags, 0o644)
             .map_err(|errno| executable_io(path, "open output lock", errno, shared))?;
         loop {
-            match flock(fd.fd(), FlockOp::Exclusive) {
+            match flock(fd.fd(), LockOp::EXCLUSIVE) {
                 Ok(()) => return Ok(Self { _fd: fd }),
                 Err(Errno::Intr) => continue,
                 Err(errno) => return Err(executable_io(path, "lock output", errno, shared)),
@@ -1079,6 +1079,34 @@ pub(super) fn ensure_output_parent_dir(cx: &Cx, fs: &Fs, output_path: &str, heap
     })?;
     ensure_output_parent_dir_send(cx, fs, target, heap.shared())
         .map_err(|err| err.into_cli_error(heap))
+}
+
+pub(super) fn with_output_lock(
+    cx: &Cx,
+    fs: &Fs,
+    output_path: &str,
+    heap: &'static blaze_own::Heap,
+    publish: impl FnOnce() -> bool,
+) -> bool {
+    #[cfg(unix)]
+    {
+        if ensure_output_parent_dir(cx, fs, output_path, heap).is_err() {
+            return false;
+        }
+        let sidecar = crate::guarded::format_scratch(
+            heap.alloc(),
+            format_args!("{output_path}{SLOTS_SIDECAR_SUFFIX}"),
+        );
+        let Ok(_lock) = OutputLock::acquire(sidecar.0.as_str(), heap.shared()) else {
+            return false;
+        };
+        publish()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (cx, fs, output_path, heap, publish);
+        false
+    }
 }
 
 /// Atomically publishes a JIT or bundle executable and sets its executable mode on Unix.

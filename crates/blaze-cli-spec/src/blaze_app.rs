@@ -29,6 +29,12 @@ const VIEW_VALUES: &[PossibleValue<'static>] = &[
     PossibleValue { name: "json", help: "Machine-readable JSON output", .. },
 ];
 
+const POWER_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue { name: "auto", help: "Automatic power and QoS policy", .. },
+    PossibleValue { name: "eco", help: "Energy-saving power and QoS policy", .. },
+    PossibleValue { name: "max", help: "Maximum-performance power and QoS policy", .. },
+];
+
 const CI_FORMAT_VALUES: &[PossibleValue<'static>] = &[
     PossibleValue { name: "auto", help: "Detect CI environment automatically", .. },
     PossibleValue { name: "plain", help: "Plain text CI report", .. },
@@ -227,6 +233,13 @@ const CHECK_OPTS: &[OptSpec<'static>] = &[
     },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
     OptSpec {
+        long: "power",
+        value_name: "MODE",
+        help: "Power and QoS policy (auto, eco, max)",
+        possible_values: POWER_VALUES,
+        ..
+    },
+    OptSpec {
         long: "status-every",
         value_name: "SECS",
         help: "Emit periodic progress lines",
@@ -410,6 +423,13 @@ const BUILD_OPTS: &[OptSpec<'static>] = &[
         ..
     },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
+    OptSpec {
+        long: "power",
+        value_name: "MODE",
+        help: "Power and QoS policy (auto, eco, max)",
+        possible_values: POWER_VALUES,
+        ..
+    },
     OptSpec { long: "status-every", value_name: "SECS", help: "Emit periodic non-TTY build progress lines", .. },
     OptSpec {
         long: "color",
@@ -624,6 +644,13 @@ const RUN_OPTS: &[OptSpec<'static>] = &[
     },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
     OptSpec {
+        long: "power",
+        value_name: "MODE",
+        help: "Power and QoS policy (auto, eco, max)",
+        possible_values: POWER_VALUES,
+        ..
+    },
+    OptSpec {
         long: "color",
         value_name: "WHEN",
         help: "Colorize diagnostics",
@@ -778,6 +805,13 @@ const TEST_OPTS: &[OptSpec<'static>] = &[
     },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
     OptSpec {
+        long: "power",
+        value_name: "MODE",
+        help: "Power and QoS policy (auto, eco, max)",
+        possible_values: POWER_VALUES,
+        ..
+    },
+    OptSpec {
         long: "color",
         value_name: "WHEN",
         help: "Colorize diagnostics",
@@ -881,6 +915,13 @@ const CI_OPTS: &[OptSpec<'static>] = &[
         ..
     },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
+    OptSpec {
+        long: "power",
+        value_name: "MODE",
+        help: "Power and QoS policy (auto, eco, max)",
+        possible_values: POWER_VALUES,
+        ..
+    },
 ];
 
 const CI_CMD: CommandSpec<'static> = CommandSpec {
@@ -1183,6 +1224,13 @@ const WARM_TOOLCHAIN_FLAGS: &[FlagSpec<'static>] = &[
 const WARM_TOOLCHAIN_OPTS: &[OptSpec<'static>] = &[
     OptSpec { long: "target", value_name: "TRIPLE", help: "Target triple to pre-warm (defaults to host)", .. },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
+    OptSpec {
+        long: "power",
+        value_name: "MODE",
+        help: "Power and QoS policy (auto, eco, max)",
+        possible_values: POWER_VALUES,
+        ..
+    },
     OptSpec {
         long: "origin",
         value_name: "ORIGIN",

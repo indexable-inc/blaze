@@ -53,6 +53,7 @@
 use core::fmt::{self, Display};
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::io::{Read as _, Write as _};
+use std::path::Path;
 
 use blaze_build_script::c_tasks::{self, CStore, CompilerKind, GuestRoots, StoreFailed, Toolchain};
 use blaze_build_script::c_tasks_built::{self, Pinned, Report};
@@ -74,6 +75,9 @@ use bstd::mem::Frame;
 use crate::CliError;
 use crate::body_types::{PackDirs, PackHome, open_row};
 use crate::engine_native::ScriptIn;
+use crate::native_cc_cache::{
+    self, Cacheability, CcArtifactKind, CcCachePlant, CcObjectKey, CcRoots, OsCcCache,
+};
 use crate::run_ids::{CrateTable, Place};
 use crate::store::Store;
 
@@ -523,43 +527,80 @@ fn set_up<'w>(
 struct OnCStore<'x, 'm, 'a> {
     store: &'x mut dyn Store<'m>,
     cx: &'x Cx,
-    failed: Option<CliError>,
+    failed: Option<CStoreError>,
+    cc_cache: Option<OsCcCache>,
     pending: Option<(Alloc<'a>, AVec<'a, (ContentId, AVec<'a, u8>)>)>,
 }
 
+enum CStoreError {
+    Plain(CliError),
+    Cache(std::io::Error),
+}
+
+impl Display for CStoreError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plain(error) => Display::fmt(error, out),
+            Self::Cache(error) => write!(out, "the native C cache: {error}"),
+        }
+    }
+}
+
+impl CStoreError {
+    fn accounted_for(self, why: Ignore) {
+        if let Self::Plain(error) = self {
+            bstd::error::ignored(error, why);
+        }
+    }
+}
+
 impl<'x, 'm, 'a> OnCStore<'x, 'm, 'a> {
-    fn new(store: &'x mut dyn Store<'m>, cx: &'x Cx, buffered: bool, alloc: Alloc<'a>) -> Self {
+    fn new(store: &'x mut dyn Store<'m>, cx: &'x Cx, cc_cache: Option<OsCcCache>, buffered: bool, alloc: Alloc<'a>) -> Self {
         let pending = buffered.then(|| (alloc, Vec::new_in(alloc)));
-        Self { store, cx, failed: None, pending }
+        Self { store, cx, failed: None, cc_cache, pending }
     }
 
     /// Commits any buffered intermediate C records to `store` after post-run sysroot revalidation.
-    fn flush(self) -> Result<&'x mut dyn Store<'m>, CliError> {
-        let OnCStore { store, cx, failed, pending } = self;
+    fn flush(self) -> Result<&'x mut dyn Store<'m>, CStoreError> {
+        let OnCStore { store, cx, failed, cc_cache, pending } = self;
         if let Some(store_err) = failed {
-            bstd::error::ignored(store_err, Ignore::AfterFirstStore);
+            return Err(store_err);
         }
         if let Some((_, entries)) = pending {
             for (key, bytes) in entries.iter() {
-                store.put(cx, Key(*key), bytes.as_slice())?;
+                Self::publish(store, cx, cc_cache.as_ref(), *key, bytes.as_slice())?;
             }
         }
         Ok(store)
     }
 
+    fn publish(
+        store: &mut dyn Store<'m>,
+        cx: &Cx,
+        cc_cache: Option<&OsCcCache>,
+        key: ContentId,
+        bytes: &[u8],
+    ) -> Result<(), CStoreError> {
+        store.put(cx, Key(key), bytes).map_err(CStoreError::Plain)?;
+        if let Some(cache) = cc_cache {
+            cache.store_bytes(CcObjectKey(key.0), bytes).map_err(CStoreError::Cache)?;
+        }
+        Ok(())
+    }
+
     /// Drops buffered C records without flushing and explicitly records any stashed store error.
     fn discard(self) {
         if let Some(store_err) = self.failed {
-            bstd::error::ignored(store_err, Ignore::AfterFirstStore);
+            store_err.accounted_for(Ignore::AfterFirstStore);
         }
     }
 
     /// Keeps `error` as the run's store failure ([`OnCStore::failed`]): the first one kept, a
     /// later one ignored by name ([`Ignore::AfterFirstStore`]), never written over the first.
-    fn keep_failed(&mut self, error: CliError) {
+    fn keep_failed(&mut self, error: CStoreError) {
         match self.failed {
             None => self.failed = Some(error),
-            Some(_) => bstd::error::ignored(error, Ignore::AfterFirstStore),
+            Some(_) => error.accounted_for(Ignore::AfterFirstStore),
         }
     }
 }
@@ -578,11 +619,21 @@ impl CStore for OnCStore<'_, '_, '_> {
                 into.extend_from_slice(held.bytes);
                 Ok(true)
             }
-            Ok(None) => Ok(false),
             Err(error) => {
-                self.keep_failed(error);
+                self.keep_failed(CStoreError::Plain(error));
                 Err(StoreFailed)
             }
+            Ok(None) => match self.cc_cache.as_ref().map(|cache| cache.load_bytes(CcObjectKey(key.0))) {
+                Some(Ok(Some(bytes))) => {
+                    into.extend_from_slice(&bytes);
+                    Ok(true)
+                }
+                Some(Err(error)) => {
+                    self.keep_failed(CStoreError::Cache(error));
+                    Err(StoreFailed)
+                }
+                Some(Ok(None)) | None => Ok(false),
+            },
         }
     }
 
@@ -597,11 +648,55 @@ impl CStore for OnCStore<'_, '_, '_> {
             }
             return Ok(());
         }
-        self.store.put(self.cx, Key(key), bytes).map_err(|error| {
+        Self::publish(self.store, self.cx, self.cc_cache.as_ref(), key, bytes).map_err(|error| {
             self.keep_failed(error);
             StoreFailed
         })
     }
+}
+
+/// Requests are recorded in the sandbox's stable guest namespace. Keep the runner's CStore
+/// keys, which also cover the pinned toolchain and the files and directories actually read.
+fn cc_cache_for(
+    home: Option<&str>,
+    outputs: &OutputsRef<'_>,
+    guest: GuestRoots<'_>,
+) -> Option<OsCcCache> {
+    let home = Path::new(home?);
+    let roots = CcRoots {
+        worktree_root: Path::new(if guest.package == blaze_expand::seen::PACKAGE_ROOT {
+            blaze_expand::seen::PACKAGE_ROOT
+        } else {
+            blaze_expand::seen::WORKSPACE_ROOT
+        }),
+        target_dir: Path::new("/target"),
+        cwd: Path::new(guest.package),
+    };
+    let mut cacheable = true;
+    for text in outputs.c_requests() {
+        let mut argv = text.split('\0');
+        let program = argv.next().unwrap_or("");
+        let args: std::vec::Vec<_> = argv.collect();
+        let eligible = match native_cc_cache::normalize_cc_request(program, &args, roots, CcCachePlant::None) {
+            Cacheability::Cacheable(request) => {
+                request.output().starts_with(guest.out)
+                    && !request.emits_dependencies()
+                    && request.inputs().iter().all(|path| {
+                        let root = path.to_str().and_then(|path| guest.root_of(path));
+                        match request.kind() {
+                            CcArtifactKind::Object => root.is_some(),
+                            CcArtifactKind::Archive => root == Some(c_tasks::GuestRoot::Out),
+                        }
+                    })
+            }
+            Cacheability::Bypass(_reason) => false,
+        };
+        if !eligible {
+            native_cc_cache::record_bypass();
+            cacheable = false;
+        }
+    }
+    cacheable.then(|| OsCcCache::new(home.join(blaze_paths::home::STORE)))
 }
 
 /// Where a crate's package files come from: either a fetched pack in the sources store, or a
@@ -728,6 +823,12 @@ pub(crate) fn built_for<'s, 'm: 's>(
             return Err(CTaskWhy::Built { words: kept(scratch, format_args!("the record at {key:?} is no built record (c_tasks_built.rs `BUILT_MAGIC`)")) });
         };
         if built_stored_files_present(c.home, payload, alloc) {
+            let setup = c.setup.as_ref().expect("native_runner_c: set up above");
+            if let Some(pin) = setup.linux_pin.as_ref()
+                && let Err(why) = pin.verify_unchanged(crate::graph::TRIPLE, alloc)
+            {
+                return Err(CTaskWhy::Built { words: kept_display(scratch, None, &why) });
+            }
             let report = Report { requests, built_hit: true, ..Report::default() };
             return Ok((ScriptIn { name: script.name, out: key, payload }, Some(report)));
         }
@@ -830,7 +931,8 @@ pub(crate) fn built_for<'s, 'm: 's>(
         });
         return Err(CTaskWhy::Built { words: crate::work::held_str(text.as_str(), scratch) });
     }
-    let mut on = OnCStore::new(store, &cx, setup.linux_pin.is_some(), alloc);
+    let cc_cache = cc_cache_for(c.home, &outputs, roots);
+    let mut on = OnCStore::new(store, &cx, cc_cache, setup.linux_pin.is_some(), alloc);
     let trees = trees.unwrap_or(native_c_tasks::TreeTools { tools: &[], keys: &[], os_build: "" });
     let ran_tasks = native_c_tasks::run_tasks(&setting, package, &outputs, &sources, roots, demand_text.as_slice(), &toolchain, &trees, &mut on, alloc);
     let run = match ran_tasks {
@@ -840,7 +942,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
             let words = match failed {
                 Some(store_err) => {
                     let words = kept(scratch, format_args!("{error}: {store_err}"));
-                    bstd::error::ignored(store_err, Ignore::SaidInWords);
+                    store_err.accounted_for(Ignore::SaidInWords);
                     words
                 }
                 None => kept(scratch, format_args!("{error}")),
@@ -866,7 +968,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
             out.str("the store: ").put_display(&e)
         });
         let words = crate::work::held_str(text.as_str(), scratch);
-        bstd::error::ignored(e, Ignore::BuiltInWords);
+        e.accounted_for(Ignore::BuiltInWords);
         CTaskWhy::Built { words }
     })?;
     let built = c_tasks::built(&outputs, &run.made, &run.tree, alloc).map_err(|e| CTaskWhy::Built { words: kept(scratch, format_args!("its archives as stored files: {e:?}")) })?;
@@ -1996,24 +2098,30 @@ mod checkout_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let k1 = ContentId([0xaa; 32]);
         let k2 = ContentId([0xbb; 32]);
+        let home = TempDir::new("cc-cache");
+        let root = home.path().join(".blaze").join("store");
+        let cache = || OsCcCache::new(root.clone());
 
         // 1. Mid-run sysroot mutation drops buffered `OnCStore` without calling `flush()`:
         //    ZERO intermediate records reach the backing `Store`.
         let mut spy = SpyStore { puts: std::vec::Vec::new() };
         {
-            let mut on = OnCStore::new(&mut spy, &cx, true, alloc);
+            let mut on = OnCStore::new(&mut spy, &cx, Some(cache()), true, alloc);
             on.put(k1, b"obj-v1").expect("buffered put k1");
             on.put(k2, b"archive-v1").expect("buffered put k2");
             let mut got = Vec::new_in(alloc);
             assert!(on.get(k1, &mut got).expect("buffered get k1"), "buffered put must be readable during run");
             assert_eq!(got.as_slice(), b"obj-v1");
-            // Drop without flushing (simulates `pin.verify_unchanged` refusing commit).
+            // Simulate `pin.verify_unchanged` refusing commit.
+            on.discard();
         }
         assert!(spy.puts.is_empty(), "aborted buffered OnCStore must write 0 records to backing store");
+        assert!(cache().load_bytes(CcObjectKey(k1.0)).expect("cache read").is_none());
+        assert!(cache().load_bytes(CcObjectKey(k2.0)).expect("cache read").is_none());
 
         // 2. Control: when sysroot validation succeeds and `flush()` runs, all buffered records commit.
         {
-            let mut on = OnCStore::new(&mut spy, &cx, true, alloc);
+            let mut on = OnCStore::new(&mut spy, &cx, Some(cache()), true, alloc);
             on.put(k1, b"obj-v1").expect("buffered put k1");
             on.put(k1, b"obj-v2").expect("overwrite buffered k1");
             on.put(k2, b"archive-v1").expect("buffered put k2");
@@ -2024,5 +2132,13 @@ mod checkout_tests {
         assert_eq!(spy.puts.len(), 2);
         assert_eq!(spy.puts[0], (Key(k1), b"obj-v2".to_vec()));
         assert_eq!(spy.puts[1], (Key(k2), b"archive-v1".to_vec()));
+
+        let mut peer = SpyStore { puts: std::vec::Vec::new() };
+        let mut on = OnCStore::new(&mut peer, &cx, Some(cache()), false, alloc);
+        let mut got = Vec::new_in(alloc);
+        assert!(on.get(k1, &mut got).expect("peer cache read"));
+        assert_eq!(got.as_slice(), b"obj-v2");
+        assert!(on.get(k2, &mut got).expect("peer cache read"));
+        assert_eq!(got.as_slice(), b"archive-v1");
     }
 }

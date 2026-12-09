@@ -613,7 +613,7 @@ pub(crate) fn why(
     serve(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, Some(mode), blaze_toolchain::PINNED)
 }
 
-const WARM_TOOLCHAIN_USAGE: &str = "blaze warm-toolchain [--target <triple>] [--workers N] [--origin <url|folder>] [--origin-key <hex>] [--fresh] [--offline] [--stats]: warm core/alloc/std/proc_macro (target and wasm32-wasip1 macro side, edition 2024), bstd (edition blaze-2026.11), and the pinned clang toolchain shelf into the shared home store";
+const WARM_TOOLCHAIN_USAGE: &str = "blaze warm-toolchain [--target <triple>] [--workers N] [--power auto|eco|max] [--origin <url|folder>] [--origin-key <hex>] [--fresh] [--offline] [--stats]: warm core/alloc/std/proc_macro (target and wasm32-wasip1 macro side, edition 2024), bstd (edition blaze-2026.11), and the pinned clang toolchain shelf into the shared home store";
 
 const WARM_WORKSPACE_TOML: &[u8] = b"[workspace]\nmembers = [\"std_probe\", \"bstd_probe\", \"pm_probe\"]\nresolver = \"2\"\n";
 const WARM_STD_TOML: &[u8] = b"[package]\nname = \"std_probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
@@ -756,6 +756,12 @@ fn parse_warm_toolchain_args<'a>(args: &'a bstd::args::Args) -> Result<WarmToolc
                 at += 1;
                 let parsed = raw.parse::<NonZeroU32>().map_err(|_| CliError::Usage("--workers takes a positive integer"))?;
                 flags.workers = Some(parsed);
+            }
+            ("power", Some(raw)) => flags.power = crate::parse_power(raw)?,
+            ("power", None) => {
+                let raw = args.get(at).ok_or_else(|| CliError::Usage("--power takes auto, eco, or max"))?;
+                at += 1;
+                flags.power = crate::parse_power(raw)?;
             }
             ("origin", None) => {
                 let raw = args.get(at).ok_or_else(|| CliError::Usage(WARM_TOOLCHAIN_USAGE))?;
@@ -1455,8 +1461,8 @@ fn edge_at<'l, R>(
         std::sync::Arc::new(crate::source_tree::SourceTree::open_local(cx, &root, user_home_dir, frame, heap))
     });
     let _source_tree_guard = crate::source_tree::ActiveSourceTreeGuard::enter(Some(active_source_tree));
-    let cores = u32::try_from(host.cores().get()).unwrap_or(u32::MAX);
-    let workers = flags.workers.unwrap_or(NonZeroU32::new(cores).unwrap_or(NonZeroU32::MIN));
+    let worker_lease = crate::acquire_swarm_workers(cx, fs, flags, host, env, home_root)?;
+    let workers = worker_lease.workers;
     let target = flags.target_triple()?;
     let target_given = flags.target.is_some();
     let darwin_sysroot_env = var("BLAZE_SYSROOT_AARCH64_APPLE_DARWIN")?;
@@ -5140,13 +5146,10 @@ pub(crate) fn stats_line<'f>(checked: &Checked, in_main_ns: u64, frame: &'f Fram
     let micros = (in_main_ns / 1_000) % 1_000;
     bstd::mem::format_in!(
         frame,
-        "blaze: {} of {} task(s) entered, {} record(s) put, {} page(s) written, certificate {certificate}; {ms}.{micros:03} ms in main; {}; {}",
-        checked.entered,
-        checked.tasks,
-        checked.puts,
-        checked.pages_written,
-        print::reflect_patch_stats_line(checked.reflect_patches),
-        print::PROFILE,
+        "blaze: {} of {} task(s) entered, {} record(s) put, {} page(s) written, certificate {certificate}; {ms}.{micros:03} ms in main; {}; {}{}",
+        checked.entered, checked.tasks, checked.puts, checked.pages_written,
+        print::reflect_patch_stats_line(checked.reflect_patches), print::PROFILE,
+        crate::phases::SwarmStats,
     )
 }
 
