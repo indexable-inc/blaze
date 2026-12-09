@@ -1,6 +1,6 @@
 ---
 name: must_read_blaze
-description: "Mandatory orientation guide for blaze. Load BEFORE doing anything wrt Rust or Cargo in this repo: what blaze is, bstd (crates/blaze-std) and its batteries, persistence/evolving schemas & VT snapshots, blaze's Rust language extensions & pattern types, LIR/Optimizer non-LLVM optimizer and slot-based execution, the Rust GPU/UI/PBR/CAD stack, simulation/linting/C-import/blaze-ctx tooling, and logging missing features or strictness wins in agents/feature-requests.md."
+description: "Mandatory orientation guide for blaze. Load BEFORE doing anything wrt Rust or Cargo in this repo: what blaze is, bstd (crates/blaze-std) and its batteries, persistence/evolving schemas & VT snapshots, Instead of Standard Rust -> Use Blaze (edition = \"blaze-2026.11\") language & bstd cheatsheet with 1-line demos, pattern types, LIR/Optimizer non-LLVM optimizer and slot-based execution, the Rust GPU/UI/PBR/CAD stack, simulation/linting/C-import/blaze-ctx tooling, and logging missing features or strictness wins in agents/feature-requests.md."
 ---
 
 # Must-Read Orientation: `blaze`
@@ -14,7 +14,7 @@ Read this before touching Rust, Cargo, or tooling in this repo. Also check [`age
 ## 1. What `blaze` is
 
 - Vertically integrated Rust stack owning every layer: language, `bstd`, MIR/LIR, ABI, JIT/PGO/AOT, exporter, linter, runtime, and bare-metal/unikernel VMs (kernel too). Design in full: [`docs/plan/design/bottom.md`](../../../docs/plan/design/bottom.md).
-- **Workflow:** Pinned nightly `rustc` (`cargo +$(cat pins/toolchain)`) builds/tests the core compiler in seconds; `blaze` compiles everything else (`blaze check`, `blaze build`/`--jit`, `blaze run`, `blaze test`, and Stage-1 dogfooding are 100% JIT-first with persisted `CodeRecord`s + PGO; `--aot-experimental` is opt-in only; full live subcommand & flag list in [`agents/LIVE_REALITY.md`](../../../agents/LIVE_REALITY.md)).
+- **Workflow:** `blaze` builds, checks, tests, and smokes everything (`blaze-cli`, `blaze-launcher`, `scripts`, `bstd`, user crates) with zero `cargo`/`rustc` in normal dev (JIT-first with persisted `CodeRecord`s + PGO; `--bundle` for portable binaries; `--aot-experimental` opt-in only; full live CLI list in [`agents/LIVE_REALITY.md`](../../../agents/LIVE_REALITY.md)).
 - **Storage & incrementality**: Item-grain records keyed from text before work (rule 65), written once, read in place via kernel page cache only; no in-memory dependency graph; restarts re-index nothing. A new checkout is served by the machine's own content-deduplicated store; fetching published records (`--origin`, `blaze store publish`) is built, off unless chosen.
 
 ## 2. `bstd` (`crates/blaze-std`) & Batteries
@@ -45,14 +45,80 @@ Blaze's `#![no_std]` sans-IO, explicit-allocator, capability-based standard libr
   - `decode_versioned_str` validates a finite allowed version-tag list (with typo hints); `decode_list_isolated` decodes collections per item into `ItemOutcome::Ok(T)` | `ItemOutcome::Degraded { index, error, raw }` so one corrupt entry never drops healthy siblings.
 - **Canonical portable VT snapshots ([`crates/blaze-vt/src/snapshot.rs`](../../../crates/blaze-vt/src/snapshot.rs))**: `Terminal::snapshot_vt` / `Terminal::restore_vt_snapshot` (`VtSnapshot`) emit minimal canonical VT restore byte streams (`primary_vt`, optional `alt_vt`) plus compact soft-wrap & alt-screen metadata instead of internal `PageList`/`StyleSet`/`ExtTable` structs — keeping terminal persistence decoupled from internal layout changes.
 
-## 3. Language Additions Relative to Rust
+## 3. Instead of Standard Rust → Use Blaze (`edition = "blaze-2026.11"`)
 
-Check live item-layer status in [`docs/plan/design/extensions.md`](../../../docs/plan/design/extensions.md) and value refinements in [`docs/plan/design/refined-values.md`](../../../docs/plan/design/refined-values.md).
+> **Rollout status (check your binary before assuming syntax):**
+> - **`main` (live):** `bstd` explicit-alloc containers, `Cx`/grants, `bstd::{actors,ecs,cli,data,wire,regex,pat_ty,record_ty,union_ty,view,comptime,reflect,test}`, `crates/{blaze-sim,blaze-verify}`, `edition = "blaze-2026.11"` prelude, `where const { COND }`, `A | B` error unions, `#[blaze::{linear,must_handle,drop_with,sans_io,pure,trust}]`, `#[repr(wire)]`/`#[repr(soa)]`, `requires`/`ensures` parsing, `blaze-lint` (`as_cast`).
+> - **`Wave 3` (landing on `edition = "blaze-2026.11"`):** `using`/`with` DI, `region`/`'self`/`'module`/`'program`/`Owned`, union smartcasts & literal unions, structural record spread/omission/defaults, `.Variant`/`u1..u127`/`bstd::enum_int`/denied `as`, comptime `Type` synthesis + item-level `comptime for` + `PureIr`/`bstd::autodiff`, `by`/`?:`/`|>`/`errdefer`/`f""`/`become`/view borrows, `unsafe fn ... requires` + `#[blaze::proof]`/`blaze::unproven_unsafe`/`blaze prove --tcb-audit`, `law`/`proof`, `PatternDomain<T>`, `re"..."`, `.do`/`machine`/`Cx::scope`/`supervisor_scope`/`with_timeout`/`CancelToken`/`race`/`actors::scope`, `TimeTravelVolume<D>`, `crates/blaze-db`, `bstd::{vfs,program,alloc_stacks,frame,graphql}`.
+> - Item-layer & refinement ledgers: [`docs/plan/design/extensions.md`](../../../docs/plan/design/extensions.md), [`docs/plan/design/refined-values.md`](../../../docs/plan/design/refined-values.md).
 
-- **Comptime reflection**: `#![feature(blaze_comptime)]`, `for const f in fields_of::<T>()`, `x.[f]`, `build`, `#[blaze::reflect]`, `#[blaze::mark(M)]`, `const static {}`, `type_of!`, `fn_info` ([`library/core/src/reflect.rs`](../../../library/core/src/reflect.rs), `bstd::comptime`, `bstd::reflect`). Prefer reflection over proc macros or auto traits (rule 56).
-- **Arbitrary-width ints & contracts**: `u1..u128` / `i1..i128` (`#![blaze::arbitrary_ints]`), `where const { COND }`, relational `#[blaze::invariant(..)]`, `requires`/`ensures`.
-- **Structural types & views**: structural records `{ a: T, b: U = 0 }` (`bstd::record_ty`), `#[blaze::args]` + `default_field_values`, anonymous error unions `A | B` (`bstd::union_ty`), `&uniq`, field views `&self.{a}` (`bstd::view`).
-- **Effects, linearity & proofs**: `#![blaze::sans_io]`, the four effects in function types, `expect(panic, alloc, block, diverge)` ([`crates/blaze-ty/src/effect_ty.rs`](../../../crates/blaze-ty/src/effect_ty.rs)), linear types (`#[blaze::linear]`, `#[blaze::consumes]`), Lean proofs (`#[blaze::theorem]`) as extra evidence on top of a DST, never in place of one (rule 43).
+| Instead of Standard Rust | Use Blaze (`edition = "blaze-2026.11"`) | Status |
+|---|---|---|
+| Globals, thread-locals, `Arc<Mutex>`, extra `<A>`/`<C>` generic params | **Capabilities & Scoped DI (`using` / `with`)**: `using alloc: Alloc<'_>`, `using clock: Clock`, `using ord: Ord<T>` + `with ord = ReverseOrd` | `Wave 3` (`Cx`/grants on `main`) |
+| `ouroboros`, `Pin` self-refs, fake `'static` on dylibs/JIT | **Unified Regions & Lifetimes**: `region tmp = Arena::new()`, `T in r`, `'self`, `'module`, `'program`, `Owned`, `with_loaded_module` | `Wave 3` |
+| Wrapper error enums, lossy `map_err`, nested `match` pyramids, string flags | **Structural Unions, Smartcasts & Literal Unions**: `A \| B`, `if x is Err { return x; }`, `"GET" \| "POST"` (1-byte `u8` tag + `Option` niche) | `A \| B` `main`; smartcast/lit `Wave 3` |
+| Builder boilerplate, duplicate DTO structs | **Structural Records, Multi-Spread, Omission & Defaults**: `{ ..A, ..B, -b }`, `.{ ..a, ..b, port: 443 }`, `port: u16 = 443` | `Wave 3` (`bstd::record_ty` `main`) |
+| `MyLongEnum::Variant`, `as` casts (denied on `blaze-2026.11`), `num_enum`/`strum` | **Inferred Enums & Zero-`as` Ints/Enums**: `.Variant`, `u1..u127`, `bstd::enum_int::{to_int, from_int}` | `Wave 3` (`as_cast` lint `main`) |
+| `macro_rules!` / proc-macros, `rkyv`, manual `Partial`/DTO/AD codegen | **Comptime Type Synthesis & Item-Level `comptime for`**: `comptime fn(T: Type) -> Type`, `Type::struct_from`/`enum_from`, `Partial<T>`/`Pick<T, ...>`/`Omit<T, ...>`/`Required<T>`, `KeyOf<T>` + `T[K]` (`bstd::keyof`), `Borrowed<'a, T>`/`BorrowedExcept`, `Archived<T>` (`bstd::archive` verify-once), `comptime for`, `PureIr` (`bstd::autodiff`) | `Wave 3` (`bstd::{comptime,reflect}` `main`) |
+| Manual forwarding impls, `.unwrap_or_else`, nested calls, RAII rollback guards, `format!`, recursion/loop hacks, split-struct borrows | **Ergonomic Sugar (100% Rust-superset)**: `impl T for W by self.inner`, `try { a?.b?.c } ?: def` (keeps `?.`/`??` untouched), `\|>` pipe, `errdefer`, `f"..."`, `become` tail calls, views `&mut self.{a, b}` / `&self.{.. - cache}` | `Wave 3` (`bstd::view` `main`) |
+| Unaudited `unsafe`, doc-only trait laws, runtime regex compilation | **Safety, Contracts & Patterns**: `unsafe fn ... requires(idx < len)` + `#[blaze::proof(...)]` / `#[blaze::trust(unsafe, reason = "...")]` (`blaze::unproven_unsafe` warns; `blaze prove --tcb-audit`), `law`/`proof` Lawful Traits, `PatternDomain<T>`, compile-time DFA `re"..."` | `Wave 3` (`trust`/`requires` parse `main`) |
+| `tokio`/`select!`, `libsqlite3`, ad-hoc fs/pipes/heaps, hand-rolled framing/ECS/GraphQL | **Direct-Style Concurrency & Composable `bstd`**: `.do` + `machine` + `#[blaze::linear]` + `Cx::{scope,supervisor_scope}`/`with_timeout`/`CancelToken`/`race` + `bstd::actors` (`Inbox` + passive `wait_any` + `actors::scope`); `TimeTravelVolume<D>` + `crates/blaze-db` (pure SQL, 0 `libsqlite3`) + `bstd::vfs` (`BlockFs`/`MountTable`/`WorldFork`); `bstd::program` (`TypedProgram`/`.pipe()`/`run_edge`); `bstd::alloc_stacks` (`SizeClassAlloc`/`DualStackAlloc`/`VirtualStackAlloc`); `#[repr(wire)]`/`#[repr(soa)]` + `bstd::{frame,ecs,graphql}` | `actors`/`ecs`/`linear`/`repr` `main`; rest `Wave 3` |
+
+```rust
+// Capabilities & Scoped DI (zero globals / Arc<Mutex> / allocator generics)
+fn sort_now<T>(xs: &mut [T]) using (alloc: Alloc<'_>, clock: Clock, ord: Ord<T>) { /* ... */ }
+with ord = ReverseOrd { sort_now(&mut items); }
+
+// Unified Regions & Lifetimes (zero ouroboros / Pin / fake 'static)
+region tmp = Arena::new();
+let scratch: Vec<u8> in tmp = Vec::new();
+struct Parsed { buf: Box<[u8]>, toks: Vec<&'self str> }
+with_loaded_module(so, |m: &'module Mod| -> Owned<Summary> { m.run() });
+
+// Structural Unions, Smartcasts & Literal Unions (1-byte u8 tag + Option niche)
+type Method = "GET" | "POST";
+fn load(p: &Path) -> Data | IoErr | ParseErr { let r = read(p); if r is IoErr { return r; } parse(r) }
+
+// Structural Records, Multi-Spread, Omission & Defaults
+type Endpoint = { ..BaseCfg, ..TlsCfg, -legacy_flag, port: u16 = 443 };
+let ep: Endpoint = .{ ..base, ..tls, port: 443 };
+
+// Inferred Enums & Zero-`as` Ints/Enums (`as` denied on blaze-2026.11)
+let mode: Mode = .Fast; let bits: u7 = u7::try_from(n)?;
+let tag: u8 = bstd::enum_int::to_int(mode); let back = bstd::enum_int::from_int::<Mode>(tag)?;
+
+// Comptime Type Synthesis, Item-Level `comptime for` & PureIr (zero macro_rules! / proc-macros)
+comptime fn Patch(T: Type) -> Type { Type::struct_from(Partial::<Omit<T, "id">>::fields()) }
+type UserView<'a> = BorrowedExcept<'a, Pick<User, "id" | "name">, "id">;
+type WireUser = bstd::archive::Archived<Required<User>>; // verify-once zero-copy rkyv
+fn field<K: bstd::keyof::KeyOf<User>>(u: &User) -> &User[K] { &u[K] }
+comptime for T in PRIM_TYPES { impl Marker for T {} }
+const DF: PureIr = bstd::autodiff::grad(loss_ir);
+
+// Ergonomic Sugar (100% Rust-superset; Elvis `?:` leaves `?.` and `??` untouched)
+impl Read for BufWrap by self.inner { fn flush(&mut self) -> Result<()> { self.inner.flush() } }
+let host = try { cfg?.net?.host } ?: "127.0.0.1";
+let out = raw |> parse |> filter(|r| r.ok);
+errdefer { txn.rollback(); }
+let msg = f"user {u.name}: {xs.len()}";
+fn step(s: State) -> Out { become next_step(s) }
+fn sync(&mut self.{a, b}, ro: &Self.{.. - cache}) { /* disjoint field borrows */ }
+
+// Safety, Contracts, Lawful Traits & Compile-Time Patterns
+unsafe fn get_at(p: *const u8, len: usize, idx: usize) -> u8 requires(idx < len) { *p.add(idx) }
+#[blaze::proof(idx < buf.len())] let b = unsafe { get_at(buf.as_ptr(), buf.len(), idx) };
+#[blaze::trust(unsafe, reason = "FFI ABI invariant")] extern "C" { fn ffi_tick(); } // `blaze prove --tcb-audit`
+trait Monoid { fn id() -> Self; fn op(self, r: Self) -> Self; law assoc(a, b, c) { op(op(a,b),c) == op(a,op(b,c)) } }
+impl Monoid for u64 { fn id() -> u64 { 0 } fn op(self, r: u64) -> u64 { self + r } proof assoc(a, b, c) {} }
+const EMAIL: PatternDomain<&str> = re"^[a-z0-9._+-]+@[a-z0-9.-]+$";
+
+// Direct-Style Concurrency & Composable bstd Storage / Allocators / Pipelines
+let res = Cx::scope(|s| race(with_timeout(ms(50), fetch.do), fallback.do)); // machine, CancelToken, supervisor_scope, actors::scope
+let vol = TimeTravelVolume::new(disk); let fs = BlockFs::mount(vol); // + MountTable, WorldFork, crates/blaze-db
+let pipe = TypedProgram::new(parse).pipe(eval).run_edge(input); // + bstd::alloc_stacks, #[repr(wire/soa)], bstd::{frame,ecs,graphql}
+```
+
+- **Effects & verification summary**: `#![blaze::sans_io]`, `#![blaze::pure]`, effect rows `expect(panic, alloc, block, diverge)` ([`crates/blaze-ty/src/effect_ty.rs`](../../../crates/blaze-ty/src/effect_ty.rs)), linear handles (`#[blaze::linear]`, `#[blaze::consumes]`), and Lean theorems (`#[blaze::theorem]`) as extra evidence alongside a DST (rule 43).
 
 ### Pattern & Refinement Types (`T is PAT`)
 
