@@ -18,7 +18,7 @@ use blaze_typeck::{
 };
 
 use crate::instance::{each_child, type_id_hash};
-use crate::{Adts, BuildError, Built, Subst, copy_written};
+use crate::{Adts, BuildError, Subst, copy_written};
 
 /// Outlining policy for checked source. Reflection exclusions use stable item keys because
 /// no AIR item table exists yet.
@@ -226,8 +226,8 @@ impl<A: Allocator> MonoOutlinePlan<A> {
     }
 }
 
-/// Builds the independently callable body of a planned outline through Stage A.
-pub(crate) fn build_region<A: Allocator + Copy>(
+/// Lowers the independently callable body of a planned outline through Stage A.
+pub(crate) fn lower_region<A: Allocator + Copy>(
     body: &BodyView<'_>,
     checked: &Checked<'_>,
     sig: &FnSig<'_>,
@@ -235,7 +235,7 @@ pub(crate) fn build_region<A: Allocator + Copy>(
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
     alloc: A,
-) -> Result<Built<A>, BuildError> {
+) -> Result<crate::LoweredAir<A>, BuildError> {
     let malformed = |what| BuildError::Malformed { what };
     if !subst.args.is_empty() {
         return Err(malformed("an outlined helper with generic arguments"));
@@ -321,7 +321,7 @@ pub(crate) fn build_region<A: Allocator + Copy>(
         ensures_ret: None,
         ..*body
     };
-    crate::build(&outline, checked, &outline_sig, subst, adts, alloc)
+    crate::air_lower::lower_function_to_air(&outline, checked, &outline_sig, subst, adts, alloc, false)
 }
 
 /// Whether moving source into a helper can preserve the owner's contracts and region drops.
@@ -447,7 +447,9 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
         let expr = body.exprs[ix];
 
         // Record address-taken & mutated locals across the body.
-        record_pat_effects(body, checked, e, expr, &mut pat_borrowed, &mut pat_mutated);
+        if record_pat_effects(body, checked, e, expr, &mut pat_borrowed, &mut pat_mutated).is_none() {
+            return MonoOutlinePlan::empty_in(alloc);
+        }
 
         // Compute children stats.
         children.clear();
@@ -720,6 +722,108 @@ fn expr_def(checked: &Checked<'_>, e: ExprId) -> Option<Def> {
     col.binary_search(&e).ok().map(|at| checked.expr_defs.column::<1>()[at])
 }
 
+/// Visit the expressions whose temporaries belong to the enclosing let scope.
+/// A visitor returning true ends the search.
+pub(crate) fn visit_extended_temps(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    mut expr: ExprId,
+    visit: &mut impl FnMut(ExprId) -> bool,
+) -> Option<bool> {
+    let elems = loop {
+        match *body.exprs.get(expr.ix())? {
+            Expr::Paren(inner)
+            | Expr::Cast { operand: inner, .. }
+            | Expr::Block { tail: Some(inner), .. } => expr = inner,
+            Expr::Ref { operand, .. } => {
+                if visit_extended_place(body, operand, visit)? {
+                    return Some(true);
+                }
+                expr = operand;
+            }
+            Expr::Tuple { elems } | Expr::Array { elems } => break elems,
+            Expr::Call { callee, args } => {
+                if matches!(expr_def(checked, callee), Some(Def::Ctor { .. })) {
+                    break args;
+                }
+                return Some(false);
+            }
+            Expr::Struct { fields, .. } | Expr::Record { fields, .. } => {
+                for field in body.field_inits.get(fields.range())? {
+                    if visit_extended_temps(body, checked, field.expr, visit)? {
+                        return Some(true);
+                    }
+                }
+                return Some(false);
+            }
+            // Repeat operands do not extend in Rust. Indexing propagates an
+            // already extended scope to the base, but does not start one.
+            Expr::Repeat { .. }
+            | Expr::Index { .. }
+            | Expr::Field { .. }
+            | Expr::TupleField { .. }
+            | Expr::Unary { .. }
+            | Expr::Missing
+            | Expr::Lit(_)
+            | Expr::Local(_)
+            | Expr::Path(_)
+            | Expr::Block { tail: None, .. }
+            | Expr::If { .. }
+            | Expr::Let { .. }
+            | Expr::Match { .. }
+            | Expr::Loop { .. }
+            | Expr::Break { .. }
+            | Expr::Continue { .. }
+            | Expr::Return { .. }
+            | Expr::Become { .. }
+            | Expr::MethodCall { .. }
+            | Expr::Binary { .. }
+            | Expr::Assign { .. }
+            | Expr::AssignOp { .. }
+            | Expr::Closure { .. }
+            | Expr::FormatArgs { .. }
+            | Expr::Await(_)
+            | Expr::Do(_)
+            | Expr::Defer(_)
+            | Expr::AsyncBlock { .. }
+            | Expr::Underscore
+            | Expr::OffsetOf { .. }
+            | Expr::RawRef { .. }
+            | Expr::OutRef { .. }
+            | Expr::ConstBlock { .. }
+            | Expr::Asm { .. } => return Some(false),
+        }
+    };
+    for &elem in body.expr_lists.get(elems.range())? {
+        if visit_extended_temps(body, checked, elem, visit)? {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+pub(crate) fn visit_extended_place(
+    body: &BodyView<'_>,
+    mut expr: ExprId,
+    visit: &mut impl FnMut(ExprId) -> bool,
+) -> Option<bool> {
+    for _ in 0..body.exprs.len() {
+        if visit(expr) {
+            return Some(true);
+        }
+        expr = match *body.exprs.get(expr.ix())? {
+            Expr::Paren(inner)
+            | Expr::Unary { op: blaze_typeck::UnOp::Deref, operand: inner }
+            | Expr::Ref { operand: inner, .. }
+            | Expr::Field { base: inner, .. }
+            | Expr::TupleField { base: inner, .. }
+            | Expr::Index { base: inner, .. } => inner,
+            _ => return Some(false),
+        };
+    }
+    None
+}
+
 fn is_break_target(body: &BodyView<'_>, block: ExprId) -> bool {
     body.exprs.iter().any(|&ex| matches!(ex, Expr::Break { target, .. } if target == block))
 }
@@ -845,7 +949,7 @@ fn record_pat_effects(
     expr: Expr,
     pat_borrowed: &mut [u8],
     pat_mutated: &mut [u8],
-) {
+) -> Option<()> {
     // Adjustments taking a borrow/raw-borrow of `e` (e.g. method autoref `p.as_ref()`).
     let rows = adjust_rows(checked, e);
     for r in rows {
@@ -853,44 +957,42 @@ fn record_pat_effects(
             checked.adjusts.column::<1>()[r],
             AdjustKind::Borrow { .. } | AdjustKind::Deref { overloaded: Some(_) }
         ) {
-            mark_place_root(body, e, pat_borrowed);
+            mark_place_root(body, e, pat_borrowed)?;
         }
         if matches!(
             checked.adjusts.column::<1>()[r],
             AdjustKind::Borrow { mutbl: blaze_typeck::Mutbl::Mut, .. }
                 | AdjustKind::Deref { overloaded: Some(blaze_typeck::Mutbl::Mut) }
         ) {
-            mark_place_root(body, e, pat_mutated);
+            mark_place_root(body, e, pat_mutated)?;
         }
     }
     match expr {
         Expr::Ref { mutbl, operand } | Expr::RawRef { mutbl, operand } => {
-            mark_place_root(body, operand, pat_borrowed);
+            mark_place_root(body, operand, pat_borrowed)?;
             if mutbl == blaze_typeck::Mutbl::Mut {
-                mark_place_root(body, operand, pat_mutated);
+                mark_place_root(body, operand, pat_mutated)?;
             }
         }
         Expr::OutRef { operand } => {
-            mark_place_root(body, operand, pat_borrowed);
-            mark_place_root(body, operand, pat_mutated);
+            mark_place_root(body, operand, pat_borrowed)?;
+            mark_place_root(body, operand, pat_mutated)?;
         }
         Expr::Assign { lhs, .. } | Expr::AssignOp { lhs, .. } => {
-            mark_place_root(body, lhs, pat_mutated);
+            mark_place_root(body, lhs, pat_mutated)?;
         }
         _ => {}
     }
+    Some(())
 }
 
-fn mark_place_root(body: &BodyView<'_>, mut e: ExprId, set: &mut [u8]) {
-    let mut steps = 0u32;
-    while e.ix() < body.exprs.len() && steps < 64 {
-        steps += 1;
-        match body.exprs[e.ix()] {
+fn mark_place_root(body: &BodyView<'_>, mut e: ExprId, set: &mut [u8]) -> Option<()> {
+    // A valid projection chain cannot visit more nodes than the body contains.
+    for _ in 0..body.exprs.len() {
+        match *body.exprs.get(e.ix())? {
             Expr::Local(p) => {
-                if p.ix() < set.len() {
-                    set[p.ix()] = 1;
-                }
-                break;
+                *set.get_mut(p.ix())? = 1;
+                return Some(());
             }
             Expr::Paren(x)
             | Expr::Field { base: x, .. }
@@ -898,9 +1000,10 @@ fn mark_place_root(body: &BodyView<'_>, mut e: ExprId, set: &mut [u8]) {
             | Expr::Index { base: x, .. } => {
                 e = x;
             }
-            _ => break,
+            _ => return Some(()),
         }
     }
+    None
 }
 
 fn is_expr_own_concrete<A: Allocator + Copy>(
@@ -1389,9 +1492,16 @@ fn collect_root_suffix_live_ins<A: Allocator + Copy>(
     // thunk (which would otherwise drop AFTER the helper instead of BEFORE `s_idx`).
     if let Some(first_moved) = earliest_non_copy_prefix_stmt {
         for &sid in &prefix_stmts[first_moved + 1..] {
-            if let Some(&Stmt::Let { pat, .. }) = body.stmts.get(sid.ix()) {
+            if let Stmt::Let { pat, init, .. } = *body.stmts.get(sid.ix())? {
                 let ix = pat.ix();
                 if ix < pat_copy.len() && pat_copy[ix] == 0 && in_live[ix] == 0 {
+                    return None;
+                }
+                if let Some(init) = init
+                    && visit_extended_temps(body, checked, init, &mut |_| true)?
+                {
+                    // This initializer's extended temporaries stay in the
+                    // thunk and must drop before the earlier moved binding.
                     return None;
                 }
             }

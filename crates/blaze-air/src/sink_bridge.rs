@@ -545,83 +545,12 @@ impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
         &mut self, val: Value, op: Op, _: Flags, ty: Ty, data: u32, extra: &[u32],
         fixups: &[u32], _: u32, _: u32, tables: &LirTablesView<'_>,
     ) {
-        use blaze_lir::op::{Word, walk};
-
         self.tys.push(ty.0);
-        if !self.eligible {
-            return;
+        self.eligible = self.eligible
+            && direct_op_eligible(self.current, val, op, ty, data, extra, &self.tys, tables);
+        if self.eligible {
+            self.edges.extend(fixups.iter().map(|&i| (self.current, Block(extra[i as usize]))));
         }
-        let tys = self.tys.as_slice();
-        let value_ty = |word: u32| tys.get(word as usize).copied().map_or(Ty::NONE, Ty);
-        let operand_ty = |index: usize| extra.get(index).map_or(Ty::NONE, |&word| value_ty(word));
-        let data_ty = value_ty(data);
-        let permits_vectors = match op {
-            Op::Load | Op::Store | Op::Bitcast | Op::Icmp | Op::Select
-            | Op::Param | Op::Freeze | Op::Uninit | Op::Jump | Op::Br | Op::Switch
-            | Op::Vconst | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Bitmask => true,
-            _ => direct_vector_alu(op, ty),
-        };
-        self.eligible = cold_direct_op(op) && !soft_float(ty.0) && (!ty.is_vector() || permits_vectors);
-        self.eligible &= match op {
-            // These are Data(Value) conversions. Load and Store use the selector's
-            // supported value types, which includes Q128 and excludes lane masks.
-            Op::Sext | Op::Zext => direct_integer(data_ty) && direct_wide_integer(ty),
-            Op::Trunc => direct_wide_integer(data_ty) && direct_integer(ty),
-            Op::Load => direct_mem_ty(ty),
-            Op::Store => direct_mem_ty(operand_ty(0)),
-            Op::Bitcast => (direct_q128(data_ty) && direct_q128(ty))
-                || (direct_scalar(data_ty) && direct_scalar(ty)),
-            Op::Icmp => direct_wide_integer(operand_ty(1))
-                || (direct_vector128(operand_ty(1)) && direct_mask(ty)),
-            Op::Select => operand_ty(0) == Ty::I1 && direct_mem_ty(ty),
-            Op::Param if ty.is_vector() => self.current != Block(0) && direct_vector_reg(ty),
-            Op::Freeze | Op::Uninit if ty.is_vector() => direct_vector_reg(ty),
-            Op::Vconst => direct_vector128(ty),
-            Op::Splat | Op::Insert => direct_splat(ty),
-            Op::Extract => direct_splat(operand_ty(0)),
-            Op::Bitmask => direct_mask(data_ty),
-            Op::Shuffle => direct_vector128(ty)
-                && operand_ty(0) == ty && operand_ty(1) == ty
-                && matches!(ty.lanes(), 1 | 2 | 4 | 8 | 16)
-                && extra.get(3..).is_some_and(|mask| {
-                    mask.len() == ty.lanes() as usize && mask.iter().all(|&lane| lane < 2 * ty.lanes())
-                }),
-            Op::Switch => direct_wide_integer(operand_ty(0)),
-            // The prepared direct path does not carry a TLS symbol directory.
-            Op::TlsAddr => false,
-            _ => true,
-        };
-        match op.info().layout {
-            Layout::Data(Field::Value) => self.eligible &= data < val.0 && (!data_ty.is_vector() || permits_vectors),
-            Layout::Extra(fields) => {
-                let mut supported = true;
-                let walked = walk(extra, fields, ty, tys, &mut |word| {
-                    match word {
-                        Word::Value(v) => {
-                            let operand = value_ty(v);
-                            supported &= v < val.0 && (!operand.is_vector()
-                                || (permits_vectors && direct_vector_reg(operand)));
-                        }
-                        Word::Of(Field::Sig, sig) if matches!(
-                            op, Op::Call | Op::CallIndirect | Op::TailCall | Op::TailCallIndirect
-                        ) => {
-                            supported &= tables.sigs.get(sig as usize).is_some_and(|row| {
-                                row.conv == Conv::C as u8 && row.bits & SigRec::VARIADIC == 0
-                            }) && {
-                                let sig = tables.sig(SigId(sig));
-                                sig.params.iter().chain(sig.rets).all(|p| direct_call_ty(Ty(p.ty)))
-                                    && (sig.rets.len() <= 1 || sig.rets.iter().all(|p| Ty(p.ty) != Ty::I128))
-                            };
-                        }
-                        _ => {}
-                    }
-                    Ok::<(), core::convert::Infallible>(())
-                });
-                self.eligible &= supported && walked.is_ok_and(|words| words == extra.len());
-            }
-            _ => {}
-        }
-        self.edges.extend(fixups.iter().map(|&i| (self.current, Block(extra[i as usize]))));
     }
 
     fn value_ty(&self, val: Value) -> Ty {
@@ -634,12 +563,7 @@ impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
 
     fn finish(self, tables: LirTables<Alloc<'a>>, places: &[u32]) -> Result<Self::Out, BuildError> {
         if !self.eligible || self.kinds.is_empty() || places.contains(&NONE)
-            || tables.head.attrs & FnAttrs::NAKED != 0
-            || tables.sigs.get(tables.head.sig as usize).is_none_or(|sig| {
-                sig.conv != Conv::C as u8 || sig.bits & SigRec::VARIADIC != 0
-            })
-            || tables.compound_tys.iter().copied().any(soft_float)
-            || tables.sig_params.iter().any(|param| !direct_call_ty(Ty(param.ty)))
+            || !direct_tables_eligible(&tables.view())
             || has_cycle(places, &self.edges, self.alloc)
         {
             return Ok(None);
@@ -659,6 +583,139 @@ impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
             slots,
             insts: self.value_count(),
         }))
+    }
+}
+
+/// Test the cold direct subset before replaying verified LIR into selection.
+/// The operand scan borrows the LIR columns. Only a layout-backward edge
+/// requires allocating scratch space to distinguish loops from acyclic CFGs.
+pub fn is_verified_lir_direct_eligible(lir: Verified<'_>, alloc: Alloc<'_>) -> bool {
+    let view = lir.view();
+    let tables = view.tables();
+    if view.blocks() == 0 || !direct_tables_eligible(&tables) {
+        return false;
+    }
+
+    let mut backward_edge = false;
+    for index in 0..view.blocks() {
+        let block = Block(index as u32);
+        if view.block_kind(block).is_landing() {
+            return false;
+        }
+        for inst in view.block(block) {
+            let val = Value(inst as u32);
+            let op = view.op(inst);
+            let (data, extra) = match op.info().layout {
+                Layout::None => (0, &[][..]),
+                Layout::Data(_) => (view.data[inst], &[][..]),
+                Layout::Extra(fields) => {
+                    let start = view.data[inst] as usize;
+                    let Ok(len) = extra_words(view, inst, fields, |offset| {
+                        backward_edge |= view.extra[start + offset as usize] <= block.0;
+                    }) else {
+                        return false;
+                    };
+                    (0, &view.extra[start..start + len])
+                }
+            };
+            if !direct_op_eligible(block, val, op, view.ty(val), data, extra, view.tys, &tables) {
+                return false;
+            }
+        }
+    }
+    !backward_edge || !blaze_lir::summary::FnSummary::compute(view, &alloc).has_loops
+}
+
+fn direct_tables_eligible(tables: &LirTablesView<'_>) -> bool {
+    tables.head.ptr_bits == 64
+        && tables.head.attrs & FnAttrs::NAKED == 0
+        && direct_c_signature(tables, SigId(tables.head.sig))
+        && !tables.compound_tys.iter().copied().any(soft_float)
+        && tables.sig_params.iter().all(|param| direct_call_ty(Ty(param.ty)))
+}
+
+fn direct_c_signature(tables: &LirTablesView<'_>, id: SigId) -> bool {
+    tables.sigs.get(id.index()).is_some_and(|sig| {
+        sig.conv == Conv::C as u8 && sig.bits & SigRec::VARIADIC == 0
+    })
+}
+
+fn direct_op_eligible(
+    block: Block, val: Value, op: Op, ty: Ty, data: u32, extra: &[u32],
+    tys: &[u16], tables: &LirTablesView<'_>,
+) -> bool {
+    use blaze_lir::op::{Word, walk};
+
+    let value_ty = |word: u32| tys.get(word as usize).copied().map_or(Ty::NONE, Ty);
+    let operand_ty = |index: usize| extra.get(index).map_or(Ty::NONE, |&word| value_ty(word));
+    let data_ty = value_ty(data);
+    let permits_vectors = match op {
+        Op::Load | Op::Store | Op::Bitcast | Op::Icmp | Op::Select
+        | Op::Param | Op::Freeze | Op::Uninit | Op::Jump | Op::Br | Op::Switch
+        | Op::Vconst | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Bitmask => true,
+        _ => direct_vector_alu(op, ty),
+    };
+    if !cold_direct_op(op) || soft_float(ty.0) || (ty.is_vector() && !permits_vectors) {
+        return false;
+    }
+    let supported = match op {
+        // These are Data(Value) conversions. Load and Store use the selector's
+        // supported value types, which includes Q128 and excludes lane masks.
+        Op::Sext | Op::Zext => direct_integer(data_ty) && direct_wide_integer(ty),
+        Op::Trunc => direct_wide_integer(data_ty) && direct_integer(ty),
+        Op::Load => direct_mem_ty(ty),
+        Op::Store => direct_mem_ty(operand_ty(0)),
+        Op::Bitcast => (direct_q128(data_ty) && direct_q128(ty))
+            || (direct_scalar(data_ty) && direct_scalar(ty)),
+        Op::Icmp => direct_wide_integer(operand_ty(1))
+            || (direct_vector128(operand_ty(1)) && direct_mask(ty)),
+        Op::Select => operand_ty(0) == Ty::I1 && direct_mem_ty(ty),
+        Op::Param if ty.is_vector() => block != Block(0) && direct_vector_reg(ty),
+        Op::Freeze | Op::Uninit if ty.is_vector() => direct_vector_reg(ty),
+        Op::Vconst => direct_vector128(ty),
+        Op::Splat | Op::Insert => direct_splat(ty),
+        Op::Extract => direct_splat(operand_ty(0)),
+        Op::Bitmask => direct_mask(data_ty),
+        Op::Shuffle => direct_vector128(ty)
+            && operand_ty(0) == ty && operand_ty(1) == ty
+            && matches!(ty.lanes(), 1 | 2 | 4 | 8 | 16)
+            && extra.get(3..).is_some_and(|mask| {
+                mask.len() == ty.lanes() as usize && mask.iter().all(|&lane| lane < 2 * ty.lanes())
+            }),
+        Op::Switch => direct_wide_integer(operand_ty(0)),
+        // The prepared direct path does not carry a TLS symbol directory.
+        Op::TlsAddr => false,
+        _ => true,
+    };
+    supported && match op.info().layout {
+        Layout::Data(Field::Value) => data < val.0 && (!data_ty.is_vector() || (permits_vectors && direct_vector_reg(data_ty))),
+        Layout::Extra(fields) => {
+            let mut supported = true;
+            let walked = walk(extra, fields, ty, tys, &mut |word| {
+                match word {
+                    Word::Value(v) => {
+                        let operand = value_ty(v);
+                        supported &= v < val.0 && (!operand.is_vector()
+                            || (permits_vectors && direct_vector_reg(operand)));
+                    }
+                    Word::Of(Field::Sig, sig) if matches!(
+                        op, Op::Call | Op::CallIndirect | Op::TailCall | Op::TailCallIndirect
+                    ) => {
+                        supported &= tables.sigs.get(sig as usize).is_some_and(|row| {
+                            row.conv == Conv::C as u8 && row.bits & SigRec::VARIADIC == 0
+                        }) && {
+                            let sig = tables.sig(SigId(sig));
+                            sig.params.iter().chain(sig.rets).all(|p| direct_call_ty(Ty(p.ty)))
+                                && (sig.rets.len() <= 1 || sig.rets.iter().all(|p| Ty(p.ty) != Ty::I128))
+                        };
+                    }
+                    _ => {}
+                }
+                Ok::<(), core::convert::Infallible>(())
+            });
+            supported && walked.is_ok_and(|words| words == extra.len())
+        }
+        _ => true,
     }
 }
 

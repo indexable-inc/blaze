@@ -1780,13 +1780,38 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
     }
 
     fn binary(&mut self, op: BinOp, lhs: Operand, rhs: Operand) -> Result<Ssa, StageBError> {
-        let signed = self.signed(self.operand_ty(lhs));
+        let operand_ty = self.operand_ty(lhs);
+        let signed = self.signed(operand_ty);
         let lhs = self.operand(lhs)?;
         let rhs = self.operand(rhs)?;
         if lhs == ZST || rhs == ZST {
             return Err(self.unsupported("zero-sized binary operand"));
         }
         let ty = self.builder.ty(lhs);
+        if ty.is_ptr()
+            && let LayoutKind::WidePointer(metadata) = self.cx.storage_layout(operand_ty, self.tys)?.kind
+        {
+            let [lhs_data, lhs_meta] = self.read_wide(lhs, metadata);
+            let [rhs_data, rhs_meta] = self.read_wide(rhs, metadata);
+            let (data_cond, meta_cond, combine) = match op {
+                BinOp::Eq => (IntCond::Eq, IntCond::Eq, Op::And),
+                BinOp::Ne => (IntCond::Ne, IntCond::Ne, Op::Or),
+                BinOp::Lt => (IntCond::Ult, IntCond::Ult, Op::Or),
+                BinOp::Le => (IntCond::Ult, IntCond::Ule, Op::Or),
+                BinOp::Gt => (IntCond::Ugt, IntCond::Ugt, Op::Or),
+                BinOp::Ge => (IntCond::Ugt, IntCond::Uge, Op::Or),
+                _ => return Err(self.unsupported("wide-pointer binary operation")),
+            };
+            let data_cmp = self.builder.icmp(data_cond, lhs_data, rhs_data);
+            let meta_cmp = self.builder.icmp(meta_cond, lhs_meta, rhs_meta);
+            let meta_cmp = if matches!(data_cond, IntCond::Ult | IntCond::Ugt) {
+                let data_eq = self.builder.icmp(IntCond::Eq, lhs_data, rhs_data);
+                self.builder.binary(Op::And, Flags::NONE, data_eq, meta_cmp)
+            } else {
+                meta_cmp
+            };
+            return Ok(self.builder.binary(combine, Flags::NONE, data_cmp, meta_cmp));
+        }
         if ty.is_float() {
             let op = match op {
                 BinOp::Eq => return Ok(self.builder.fcmp(FloatCond::Oeq, lhs, rhs)),
@@ -2096,7 +2121,11 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         if count != array_count || elem_layout.size.checked_mul(count) != Some(layout.size) {
             return Err(StageBError::Layout { ty });
         }
-        if layout.size == 0 {
+        // A zero count leaves the evaluated operand available for AIR's drop.
+        if count == 0 {
+            return Ok(());
+        }
+        if elem_layout.size == 0 {
             self.operand(operand)?;
             return Ok(());
         }
@@ -2471,9 +2500,12 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
 
     fn call_poly(
         &mut self, callee: CalleeId, witness_args: Range, using_args: Range, args: Range,
-        dest: Option<PlaceId>, next: Option<AirBlock>, unwind: Unwind,
+        dest: Option<PlaceId>, next: Option<AirBlock>, unwind: Unwind, tail: Option<CallPass>,
     ) -> Result<(), StageBError> using alloc: Alloc<'_> {
         if matches!(self.view.callees[callee.index()], Callee::Intrinsic { .. }) {
+            if tail.is_some() {
+                return Err(self.unsupported("tail call to an intrinsic"));
+            }
             return self.intrinsic(callee, witness_args, using_args, args, dest, next);
         }
         let plan = self.cx.witness_for(callee, self.tys);
@@ -2522,6 +2554,9 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 (Target::Indirect(method), conv, false)
             }
             WitnessPlan::Dynamic { method_offset, by_value } => {
+                if tail.is_some() && by_value {
+                    return Err(self.unsupported("by-value dynamic tail-call receiver"));
+                }
                 let receiver = *regular.first().ok_or(StageBError::Witness { callee })?;
                 let (method, data) = self.dynamic_receiver(receiver, method_offset, by_value)?;
                 dynamic_receiver = Some(data);
@@ -2530,6 +2565,9 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             WitnessPlan::Unavailable => return Err(StageBError::Witness { callee }),
         };
         let abi = self.cx.callee_abi(callee, conv)?;
+        if tail.is_some() && abi.variadic.is_some() {
+            return Err(self.unsupported("variadic tail call"));
+        }
         let fixed = abi.variadic.map_or(regular.len(), |count| count as usize);
         let tracked = self.cx.call_tracks_caller(callee)?;
         if fixed > regular.len()
@@ -2540,23 +2578,35 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         let mut params = scratch(Vec::new(), alloc);
         let mut arguments = scratch(Vec::new(), alloc);
         let mut float_registers = 0;
-        let ty = dest.map(|place| self.view.places[place.index()].ty);
+        let ty = if tail.is_some() {
+            self.view.locals.iter().find(|local| local.kind == LocalKind::Return).map(|local| local.ty)
+        } else {
+            dest.map(|place| self.view.places[place.index()].ty)
+        };
         let pass = match ty {
             Some(ty) => self.cx.call_pass(ty, self.tys, abi)?,
             None => CallPass::Ignore,
         };
+        if tail.is_some_and(|caller_pass| caller_pass != pass) {
+            return Err(self.unsupported("tail-call result ABI mismatch"));
+        }
         let mut returns = scratch(Vec::new(), alloc);
         let mut indirect = None;
         for param in pass.registers(true).into_iter().filter(|param| !param.ty.is_none()) {
             if pass.indirect() {
-                let ty = ty.ok_or_else(|| self.unsupported("missing indirect result type"))?;
-                let layout = self.local_layout(ty)?;
-                let size = u32::try_from(layout.size).map_err(|_| StageBError::Layout { ty })?;
-                let slot = self.builder.slot(size, layout.align.trailing_zeros() as u8, SlotKind::Temp);
-                let address = self.builder.slot_addr(slot);
+                let address = if tail.is_some() {
+                    self.return_address.ok_or_else(|| self.unsupported("missing result pointer"))?
+                } else {
+                    let ty = ty.ok_or_else(|| self.unsupported("missing indirect result type"))?;
+                    let layout = self.local_layout(ty)?;
+                    let size = u32::try_from(layout.size).map_err(|_| StageBError::Layout { ty })?;
+                    let slot = self.builder.slot(size, layout.align.trailing_zeros() as u8, SlotKind::Temp);
+                    let address = self.builder.slot_addr(slot);
+                    indirect = Some(address);
+                    address
+                };
                 params.push(param);
                 arguments.push(address);
-                indirect = Some(address);
             } else {
                 returns.push(param);
             }
@@ -2578,6 +2628,9 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 continue;
             }
             let pass = self.cx.call_pass(self.operand_ty(arg), self.tys, abi)?;
+            if tail.is_some() && pass.indirect() {
+                return Err(self.unsupported("indirect tail-call argument requires caller storage"));
+            }
             if abi.c_abi && !pass.advance_float_registers(&mut float_registers, self.opts.ptr_bits) {
                 return Err(self.unsupported("C homogeneous float argument crosses the register boundary"));
             }
@@ -2615,8 +2668,15 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 }
             }
         }
-        let unwind = if abi.nounwind { None } else { self.unwind_block(unwind)? };
+        let unwind = if tail.is_some() || abi.nounwind { None } else { self.unwind_block(unwind)? };
         let sig = self.builder.sig(abi.conv, abi.variadic(), &params, &returns);
+        if tail.is_some() {
+            match target {
+                Target::Direct(callee) => self.builder.tail_call(Flags::NONE, callee, sig, &arguments),
+                Target::Indirect(callee) => self.builder.tail_call_indirect(Flags::NONE, callee, sig, &arguments),
+            }
+            return Ok(());
+        }
         let value = self.call_with_sig(target, sig, &arguments, unwind);
         if let Some(dest) = dest {
             let values = core::array::from_fn(|i| match returns.len() {
@@ -3022,7 +3082,13 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 self.drop_place(place, Some(ctx), is_bump_alloc, needs_drop, next, unwind)?;
             }
             StmtKind::CallPoly { callee, witness_args, using_args, args, dest, next, unwind } => {
-                self.call_poly(callee, witness_args, using_args, args, dest, next, unwind)?;
+                self.call_poly(callee, witness_args, using_args, args, dest, next, unwind, None)?;
+            }
+            StmtKind::TailCall { callee, args } => {
+                if self.plan.is_some() {
+                    return Err(StageBError::CoroutineLayout);
+                }
+                self.call_poly(callee, Range::EMPTY, Range::EMPTY, args, None, None, Unwind::Continue, Some(return_pass))?;
             }
             StmtKind::Intrinsic { callee, args, dest, next, .. } => {
                 self.intrinsic(callee, Range::EMPTY, Range::EMPTY, args, dest, next)?;
@@ -3143,7 +3209,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             StmtKind::Terminate => self.builder.trap(0xfe12),
             StmtKind::Deinit(place) => self.set_drop_flags(place, false),
             StmtKind::TwoPhaseActivate(_) | StmtKind::FakeRead(_) | StmtKind::Nop => {}
-            _ => return Err(self.unsupported("statement representation")),
+            StmtKind::Defer(_) => return Err(self.unsupported("defer must be expanded before stage B")),
         }
         Ok(())
     }
@@ -3476,6 +3542,105 @@ mod tests {
 
     const EMPTY: Range = Range { start: 0, end: 0 };
     const OPTS: StageBOpts = StageBOpts { ptr_bits: 64, conv: Conv::C, coroutine_ty: None };
+
+    #[test]
+    fn wide_pointer_comparisons_use_data_and_metadata() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            for op in [BinOp::Eq, BinOp::Ne, BinOp::Lt, BinOp::Le, BinOp::Gt, BinOp::Ge] {
+                let mut types = PortableTys::new();
+                let boolean = types.push(PortableTy::Bool);
+                let byte = types.push(PortableTy::U8);
+                let slice = types.push(PortableTy::Slice(byte));
+                let wide = types.push(PortableTy::SharedRef(slice));
+                let mut body = AirBodyBuilder::new(types);
+                let dest = add_local(&mut body, boolean, LocalKind::Return);
+                let lhs = add_local(&mut body, wide, LocalKind::Param(0));
+                let rhs = add_local(&mut body, wide, LocalKind::Param(1));
+                add_statement(&mut body, StmtKind::Assign {
+                    dest, value: Value::Binary { op, lhs: Operand::Copy(lhs), rhs: Operand::Copy(rhs) },
+                });
+                add_statement(&mut body, StmtKind::Return);
+                end_block(&mut body, 0);
+                let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
+                let mut facts = DispatchFacts {
+                    enum_: None, niche: false, witness: WitnessPlan::Unavailable, captures: &[], coroutine: None,
+                };
+                let lowered = lower_stage_a_to_b(&body.verify().unwrap(), &mut facts, OPTS).unwrap();
+                let ptr = |data: u64| Val::Ptr { slot: Val::NO_SLOT, offset: i128::from(data) };
+                for (lhs, rhs) in [
+                    ((1, 3), (1, 3)),
+                    ((1, 3), (1, u64::MAX)),
+                    ((1, u64::MAX), (1, 3)),
+                    ((1, 3), (u64::MAX, 2)),
+                    ((u64::MAX, 2), (1, 3)),
+                ] {
+                    let expected = match op {
+                        BinOp::Eq => lhs == rhs,
+                        BinOp::Ne => lhs != rhs,
+                        BinOp::Lt => lhs < rhs,
+                        BinOp::Le => lhs <= rhs,
+                        BinOp::Gt => lhs > rhs,
+                        BinOp::Ge => lhs >= rhs,
+                        _ => unreachable!(),
+                    };
+                    let args = [ptr(lhs.0), Val::Int(u128::from(lhs.1)), ptr(rhs.0), Val::Int(u128::from(rhs.1))];
+                    let result = run_in(lowered.view(), &args, 256, alloc).unwrap();
+                    assert!(matches!(result, Outcome::Returned(values)
+                        if values.as_slice() == [Val::Int(u128::from(expected))]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tail_call_lowers_to_direct_or_indirect_terminator() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            for indirect in [false, true] {
+                let mut types = PortableTys::new();
+                let int = types.push(PortableTy::I32);
+                let ptr = types.push(PortableTy::RawConst(int));
+                let mut body = AirBodyBuilder::new(types);
+                add_local(&mut body, int, LocalKind::Return);
+                let arg = add_local(&mut body, int, LocalKind::Param(0));
+                let (callee, witness, expected) = if indirect {
+                    let pointer = add_local(&mut body, ptr, LocalKind::Param(1));
+                    (Callee::Value(Operand::Copy(pointer)), WitnessPlan::Indirect { conv: Conv::C }, Op::TailCallIndirect)
+                } else {
+                    body.refs.push(RefEntry {
+                        key: [0; 4], name_start: 0, name_end: 0, arity: 0, kind: 0, flags: 0,
+                    });
+                    (
+                        Callee::FnItem { item: ItemId(0), args: EMPTY },
+                        WitnessPlan::Monomorphic { reference: 0, pass_witnesses: false, conv: Conv::C },
+                        Op::TailCall,
+                    )
+                };
+                body.callees.push(callee);
+                body.operands.push(Operand::Copy(arg));
+                add_statement(&mut body, StmtKind::TailCall { callee: CalleeId(0), args: Range { start: 0, end: 1 } });
+                end_block(&mut body, 0);
+                let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
+                let mut facts = DispatchFacts { enum_: None, niche: false, witness, captures: &[], coroutine: None };
+                let lowered = lower_stage_a_to_b(&body.verify().unwrap(), &mut facts, OPTS).unwrap();
+                let view = lowered.view();
+                let inst = view.ops.len() - 1;
+                assert_eq!(view.op(inst), expected);
+                let mut operands = view.operands(inst);
+                if indirect {
+                    assert_eq!(view.ty(operands.value()), Ty::PTR);
+                } else {
+                    operands.reference();
+                }
+                let sig = view.sig(operands.sig());
+                assert_eq!(Ty(sig.rets[0].ty), Ty::I32);
+                let args = operands.values();
+                assert_eq!(args.len(), 1);
+                assert_eq!(view.ty(args.get(0)), Ty::I32);
+            }
+        }
+    }
 
     #[test]
     fn address_taken_bool_uses_byte_memory_operations() {

@@ -320,3 +320,53 @@ fn a_nested_unsized_tail_struct_field_projection_is_read_without_by_value_refusa
     assert_eq!(run_native_with(&[], &[(LENGTH, None, &length_built), (MAIN, None, &built)]), 42);
     let _ = (built, length_built);
 }
+
+/// Auto-ref method calls on a `static` (`STATIC.method()`) must borrow the static place directly
+/// via `data_addr` and NEVER materialize a stack-temporary copy of the static.
+#[test]
+fn a_static_method_call_borrows_the_static_place_without_stack_copy() {
+    let mut w = TestWorld::new();
+    let counter_adt = ItemKey(50);
+    let counter_imp = ItemKey(51);
+    let counter_read = ItemKey(52);
+    let counter_static = ItemKey(53);
+    w.strukt(50, "Counter", &[("value", U32)]);
+    let counter_node = PNode::Adt(counter_adt, List::EMPTY);
+    let ref_counter = w.ref_(Mutbl::Not, counter_node);
+    w.func(1, "main", &[], U32);
+    w.func(52, "read", &[ref_counter], U32);
+    w.method(counter_adt, "read", counter_imp, counter_read);
+    w.func(53, "COUNTER", &[], counter_node);
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.statics.0.push((
+            counter_static,
+            StaticItem { thread_local: false, mutable: false, extern_weak: false },
+        ));
+    }
+
+    let mut b = BodyBuf::new();
+    let recv_path = b.path("COUNTER");
+    let recv = b.e(Expr::Path(recv_path));
+    let call = b.e(Expr::MethodCall {
+        receiver: recv,
+        name: Name::of("read"),
+        generic_args: List::EMPTY,
+        args: List::EMPTY,
+        scope: ScopeId(0),
+    });
+    let root = b.block(&[], Some(call));
+
+    let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
+    let text = blaze_lir::print(built.func.view());
+    assert!(text.contains("data_addr"), "expected direct static address:\n{text}");
+    assert!(
+        !text.contains("stack_addr"),
+        "static auto-ref method call must not copy the static to a stack temp:\n{text}"
+    );
+    assert_eq!(
+        text.lines().filter(|l| l.contains("store") || l.contains("memcpy")).count(),
+        0,
+        "static auto-ref method call must not emit a copy store:\n{text}"
+    );
+    assert_eq!(built.statics.as_slice(), &[counter_static]);
+}

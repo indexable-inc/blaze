@@ -8,8 +8,22 @@ use blaze_air::tys::{
 use blaze_own::{Alloc, Vec};
 use blaze_typeck::{
     AdjustKind, AdtKind, BinOp as RustBin, CaptureKind, CtorKind, Def, Expr, ExprId, ItemKey, List,
-    Lit, Mutbl, PNode, PTy, StructBase, UnOp as RustUn, UsingPassMode,
+    Lit, Mutbl, PNode, PTy, PatId, StructBase, UnOp as RustUn, UsingPassMode,
 };
+
+/// Exhaustive syntactic classification of AIR place expressions.
+/// Every place-aware lowering entry (`place`, `raw_operand`, `place_base`, `lower_never`)
+/// routes through `classify_place_expr` so adding a new place form cannot silently diverge
+/// into a temporary value copy.
+#[derive(Clone, Copy)]
+enum PlaceKind {
+    Local(PatId),
+    Static { item: ItemKey, mutbl: Mutbl },
+    Field { base: ExprId },
+    TupleField { base: ExprId, index: u32 },
+    Index { base: ExprId, index: ExprId },
+    Deref { operand: ExprId },
+}
 
 use super::{Lower, ix, malformed};
 use crate::{BecomeRefusal, BuildError, Instance, Intrinsic, WitnessBuiltin, ground, intrinsics::Which};
@@ -156,7 +170,9 @@ using alloc: Alloc<'a> {
         mut current: Operand,
         adjusted: &[(AdjustKind, PTy)],
     ) -> Result<Operand, BuildError> using alloc: Alloc<'a> {
-        for &(kind, ty) in adjusted {
+        let static_expr =
+            matches!(self.classify_place_expr(expr)?, Some(PlaceKind::Static { .. }));
+        for (step, &(kind, ty)) in adjusted.iter().enumerate() {
             let target = self.check_type(ty)?;
             let span = self.span(expr);
             current = match kind {
@@ -167,6 +183,11 @@ using alloc: Alloc<'a> {
                 }
                 AdjustKind::Borrow { mutbl, two_phase, raw } => {
                     let src = self.to_place(current, expr)?;
+                    if step == 0 && static_expr && self.air.0.places[src.index()].parent.is_none() {
+                        return Err(malformed(
+                            "a static borrow materialized a stack temporary instead of borrowing the static place",
+                        ));
+                    }
                     let dest = self.temp(target, expr)?;
                     if raw {
                         self.assign(
@@ -275,18 +296,19 @@ using alloc: Alloc<'a> {
             self.begin(dead)?;
             return Ok(Operand::Move(self.local(ty, LocalKind::Temp(expr.0), true)?));
         }
+        if self.classify_place_expr(expr)?.is_some() {
+            let place = self.place(expr)?;
+            return self.consume(place);
+        }
         match self.expr(expr)? {
-            Expr::Local(_)
-            | Expr::Field { .. }
-            | Expr::TupleField { .. }
-            | Expr::Index { .. }
-            | Expr::Unary { op: RustUn::Deref, .. } => {
-                let place = self.place(expr)?;
-                self.consume(place)
-            }
             Expr::Lit(lit) => self.literal(expr, lit),
             Expr::Paren(inner) => self.operand(inner),
             _ => {
+                if matches!(self.expr_def(expr), Some(Def::Static(..))) {
+                    return Err(malformed(
+                        "a static lowered as a temporary value instead of a place",
+                    ));
+                }
                 let dest = self.temp(ty, expr)?;
                 self.unadjusted(expr, dest)?;
                 if self.current.is_none() {
@@ -298,17 +320,28 @@ using alloc: Alloc<'a> {
         }
     }
 
+    fn classify_place_expr(&self, expr: ExprId) -> Result<Option<PlaceKind>, BuildError> {
+        Ok(match self.expr(expr)? {
+            Expr::Local(pat) => Some(PlaceKind::Local(pat)),
+            Expr::Field { base, .. } => Some(PlaceKind::Field { base }),
+            Expr::TupleField { base, index } => Some(PlaceKind::TupleField { base, index }),
+            Expr::Index { base, index } => Some(PlaceKind::Index { base, index }),
+            Expr::Unary { op: RustUn::Deref, operand } => Some(PlaceKind::Deref { operand }),
+            Expr::Path(_) => match self.expr_def(expr) {
+                Some(Def::Static(item, mutbl)) => Some(PlaceKind::Static { item, mutbl }),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
     fn lower_never(&mut self, expr: ExprId) -> Result<(), BuildError> using alloc: Alloc<'a> {
-        match self.expr(expr)? {
-            Expr::Local(_) | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Index { .. }
-            | Expr::Unary { op: RustUn::Deref, .. } => {
-                self.place(expr)?;
-            }
-            _ => {
-                let ty = self.new_type(PNode::Never)?;
-                let dest = self.local(ty, LocalKind::Temp(expr.0), true)?;
-                self.unadjusted(expr, dest)?;
-            }
+        if self.classify_place_expr(expr)?.is_some() {
+            self.place(expr)?;
+        } else {
+            let ty = self.new_type(PNode::Never)?;
+            let dest = self.local(ty, LocalKind::Temp(expr.0), true)?;
+            self.unadjusted(expr, dest)?;
         }
         if self.current.is_some() {
             self.emit(StmtKind::Unreachable, self.span(expr))?;
@@ -331,16 +364,26 @@ using alloc: Alloc<'a> {
         if let Some(place) = self.captured_place(expr, 0)? {
             return Ok(place);
         }
+        if let Expr::Paren(inner) = self.expr(expr)? {
+            return self.place(inner);
+        }
         let raw = self.raw_ty(expr)?;
         let ty = self.check_type(raw)?;
-        match self.expr(expr)? {
-            Expr::Local(pat) => self.binding(pat),
-            Expr::Paren(inner) => self.place(inner),
-            Expr::TupleField { base, index } => {
+        let Some(kind) = self.classify_place_expr(expr)? else {
+            let msg = if matches!(self.expr(expr)?, Expr::Path(_)) {
+                "an AIR path that does not denote a place"
+            } else {
+                "an expression that is not an AIR place"
+            };
+            return Err(self.unsupported(expr, msg));
+        };
+        match kind {
+            PlaceKind::Local(pat) => self.binding(pat),
+            PlaceKind::TupleField { base, index } => {
                 let base = self.place_base(base)?;
                 self.project(base, Proj::Field(index), ty)
             }
-            Expr::Field { base, .. } => {
+            PlaceKind::Field { base } => {
                 let Some(row) = self.checked.fields.column::<0>().iter().position(|&e| e == expr)
                 else {
                     return Err(malformed("missing checked field projection"));
@@ -351,7 +394,7 @@ using alloc: Alloc<'a> {
                 let base = self.variant_place(base, variant)?;
                 self.project(base, Proj::Field(index), ty)
             }
-            Expr::Index { base, index } => {
+            PlaceKind::Index { base, index } => {
                 let base_expr = base;
                 let base_ty = self.adjusted_type(base_expr)?;
                 let index_ty = self.adjusted_type(index)?;
@@ -443,7 +486,7 @@ using alloc: Alloc<'a> {
                 }
                 self.project(base, Proj::Index(self.air.0.places[idx.index()].local), ty)
             }
-            Expr::Unary { op: RustUn::Deref, operand } => {
+            PlaceKind::Deref { operand } => {
                 let base = self.place_base(operand)?;
                 if self.adjustments(operand).last().is_some_and(|(kind, _)| {
                     matches!(kind, AdjustKind::Deref { overloaded: Some(_) })
@@ -457,10 +500,7 @@ using alloc: Alloc<'a> {
                 }
                 self.project(base, Proj::Deref, ty)
             }
-            Expr::Path(_) => {
-                let Some(Def::Static(item, mutbl)) = self.expr_def(expr) else {
-                    return Err(self.unsupported(expr, "an AIR path that does not denote a place"));
-                };
+            PlaceKind::Static { item, mutbl } => {
                 let facts =
                     self.adts.static_item(item).ok_or(BuildError::NoStatic { expr, item })?;
                 let ground = self.ground_types[ty.index()];
@@ -483,7 +523,6 @@ using alloc: Alloc<'a> {
                 self.assign(tmp, value, self.span(expr))?;
                 self.project(tmp, Proj::Deref, ty)
             }
-            _ => Err(self.unsupported(expr, "an expression that is not an AIR place")),
         }
     }
 
@@ -519,17 +558,7 @@ using alloc: Alloc<'a> {
     pub(super) fn place_base(&mut self, expr: ExprId) -> Result<PlaceId, BuildError>
 using alloc: Alloc<'a> {
         let expr = self.unadjusted_parens(expr)?;
-        let expr_def = self.expr_def(expr);
-        if self.adjustments(expr).is_empty()
-            && (matches!(
-                self.expr(expr)?,
-                Expr::Local(_)
-                    | Expr::Field { .. }
-                    | Expr::TupleField { .. }
-                    | Expr::Index { .. }
-                    | Expr::Unary { op: RustUn::Deref, .. }
-            ) || matches!(expr_def, Some(Def::Static(..))))
-        {
+        if self.adjustments(expr).is_empty() && self.classify_place_expr(expr)?.is_some() {
             self.place(expr)
         } else {
             let operand = self.operand(expr)?;
@@ -1405,6 +1434,7 @@ using alloc: Alloc<'a> {
                     return self.emit_call(callee, &[lhs, rhs], &[], Some(dest), expr);
                 }
                 let rhs = self.operand(rhs)?;
+                let rhs = self.freeze(rhs, expr)?;
                 let lhs = self.place(lhs)?;
                 self.binary(expr, lhs, op, Operand::Copy(lhs), rhs)?;
                 self.unit(dest, span)
@@ -1452,11 +1482,25 @@ using alloc: Alloc<'a> {
                 self.aggregate(expr, dest, elems, kind)
             }
             Expr::Repeat { elem, .. } => {
-                let operand = self.operand(elem)?;
                 let PNode::Array(_, len) = self.node(ty)? else {
                     return Err(malformed("an AIR repeat without an array type"));
                 };
                 let kind = self.const_arg_kind(len)?;
+                if matches!(kind, ConstKind::Scalar { bits: 0 }) {
+                    let elem = self.unadjusted_parens(elem)?;
+                    // Zero repeats leave const operands unevaluated; ordinary values
+                    // still initialize a scheduled temporary for their effects and drop.
+                    if !matches!(self.expr(elem)?, Expr::ConstBlock { .. })
+                        && !matches!(self.expr_def(elem), Some(Def::Const(_)))
+                    {
+                        self.discard(elem)?;
+                    }
+                    if self.current.is_none() {
+                        return Ok(());
+                    }
+                    return self.aggregate(expr, dest, &[], AggregateKind::Array);
+                }
+                let operand = self.operand(elem)?;
                 let count_ty = self.new_type(PNode::Uint(blaze_typeck::UintTy::Usize))?;
                 let Operand::Const(count) = self.constant(count_ty, kind)?
                 else {

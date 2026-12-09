@@ -49,11 +49,13 @@
 use core::fmt;
 use std::boxed::Box;
 
-use blaze_air::sink_bridge::{SinkBridgeError, select_stage_b_cold_direct_isel};
+use blaze_air::sink_bridge::{
+    SinkBridgeError, is_verified_lir_direct_eligible, select_stage_b_cold_direct_isel,
+};
 use blaze_build::PreparedAirStageB;
 use blaze_build::tls;
 use blaze_code::record::{Space, Symbol, Target, TrapRow, TrapSource};
-use blaze_emit::opt::direct_isel::{DirectFastIselSink, DirectIselError, DirectIselOpts, cold_direct_op};
+use blaze_emit::opt::direct_isel::{DirectFastIselSink, DirectIselError, DirectIselOpts};
 use blaze_emit::{AddressWord, CallMode, EmitError, EmitProfile, Isa, Named, Names, Os, Outside, RecordEmitError, emit_opt_record_measured, no_address_word};
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ids::{ContentId, Hasher};
@@ -767,28 +769,6 @@ fn machine_of_isa(isa: Isa) -> Machine {
     Machine { arch: isa.arch, os, features }
 }
 
-#[inline]
-fn has_back_edge_target(view: blaze_lir::View<'_>, inst: usize, op: Op, cur_blk: u32) -> bool {
-    if !matches!(op, Op::Jump | Op::Br | Op::Switch) {
-        return false;
-    }
-    let blaze_lir::op::Layout::Extra(fields) = op.info().layout else {
-        return false;
-    };
-    let start = usize::try_from(view.data[inst]).unwrap_or(view.extra.len());
-    let words = view.extra.get(start..).unwrap_or(&[]);
-    let mut back = false;
-    let _ = blaze_lir::op::walk(words, fields, Ty(view.tys[inst]), view.tys, &mut |word| {
-        if let blaze_lir::op::Word::Block(target) = word
-            && target <= cur_blk
-        {
-            back = true;
-        }
-        Ok::<(), core::convert::Infallible>(())
-    });
-    back
-}
-
 fn is_safe_for_cold_preserve_all_direct(view: blaze_lir::View<'_>) -> bool {
     if (view.head.attrs & blaze_lir::func::FnAttrs::NAKED) != 0
         || (0..view.len()).any(|inst| matches!(view.op(inst), Op::TailCall | Op::TailCallIndirect))
@@ -902,54 +882,13 @@ pub(crate) fn try_emit_direct_fast_isel_a64<'a>(
     opts.call_clobbers = inst_call_clobbers;
     opts.internal_fast = internal_fast;
 
-    let view = func.view();
-    if view.blocks() == 0
-        || view.head.ptr_bits != 64
-        || (view.head.attrs & blaze_lir::func::FnAttrs::NAKED) != 0
-        || crate::run::make_one::func_needs_soft_float(&view)
-    {
-        return Ok(None);
-    }
-    let fn_sig = view.sig(SigId(view.head.sig));
-    if fn_sig.conv != Conv::C as u8 || (fn_sig.bits & SigRec::VARIADIC) != 0 {
+    if !is_verified_lir_direct_eligible(func, alloc) {
         return Ok(None);
     }
 
+    let view = func.view();
     opts.preserve_all_cold =
         preserve_all_cold && !internal_fast && is_safe_for_cold_preserve_all_direct(view);
-
-    let mut backward_edge = false;
-    for index in 0..view.blocks() {
-        let block = Block(index as u32);
-        if view.block_kind(block).is_landing() {
-            return Ok(None);
-        }
-        for inst in view.block(block) {
-            let op = view.op(inst);
-            if !cold_direct_op(op) {
-                return Ok(None);
-            }
-            if op == Op::Select && view.ty(view.operands(inst).value()) != Ty::I1 {
-                return Ok(None);
-            }
-            if matches!(op, Op::Call | Op::CallIndirect) {
-                let mut operands = view.operands(inst);
-                operands.word(); // Direct or indirect callee.
-                if view.sig(operands.sig()).bits & SigRec::VARIADIC != 0 {
-                    return Ok(None);
-                }
-            }
-            backward_edge |= has_back_edge_target(view, inst, op, block.0);
-            let mut forward = false;
-            view.each_value(inst, |v| forward |= v as usize >= inst);
-            if forward {
-                return Ok(None);
-            }
-        }
-    }
-    if backward_edge && blaze_lir::summary::FnSummary::compute(view, &alloc).has_loops {
-        return Ok(None);
-    }
 
     let out = select_stage_b_cold_direct_isel(&func, names, opts, alloc).map_err(sink_error)?;
     finish_direct_record(out, traps, alloc).map(Some)

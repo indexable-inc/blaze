@@ -1620,6 +1620,16 @@ pub fn build<A: Allocator + Copy>(
         });
     }
     let air = lower_checked_to_air(body, checked, sig, subst, adts, alloc)?;
+    build_function_air(air, body, subst, adts, alloc)
+}
+
+fn build_function_air<A: Allocator + Copy>(
+    air: LoweredAir<A>,
+    body: &BodyView<'_>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<Built<A>, BuildError> {
     let erased = blaze_own::Erased::new(alloc);
     let scratch = erased.handle();
     let air = blaze_own::LinearGuard::new(air, |air| blaze_own::DropWith::drop_with(air, scratch));
@@ -1756,7 +1766,8 @@ pub fn build_mono_outline<A: Allocator + Copy>(
             what: "a monomorphic outlined helper built with non-empty generic arguments",
         });
     }
-    mono_outline::build_region(body, checked, sig, region_index, subst, adts, alloc)
+    let air = mono_outline::lower_region(body, checked, sig, region_index, subst, adts, alloc)?;
+    build_function_air(air, body, subst, adts, alloc)
 }
 
 /// Builds the instance of trait method `which` at the `ordinal`-th closure written in `body`

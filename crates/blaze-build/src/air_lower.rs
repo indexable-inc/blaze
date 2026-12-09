@@ -61,6 +61,18 @@ pub fn lower_checked_to_air<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<LoweredAir<A>, BuildError> {
+    lower_function_to_air(body, checked, sig, subst, adts, alloc, true)
+}
+
+pub(crate) fn lower_function_to_air<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &FnSig<'_>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+    source_entry: bool,
+) -> Result<LoweredAir<A>, BuildError> {
     if !checked.diags.is_empty() {
         return Err(BuildError::Diagnostics {
             count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
@@ -81,7 +93,7 @@ pub fn lower_checked_to_air<A: Allocator + Copy>(
     {
         let mut cx = Lower::new(body, checked, subst, adts, backing, arena);
         cx.function(sig)?;
-        cx.finish()
+        cx.finish(source_entry)
     }
 }
 
@@ -107,7 +119,7 @@ pub fn lower_closure_to_air<A: Allocator + Copy>(
     {
         let mut cx = Lower::new(body, checked, subst, adts, backing, arena);
         cx.closure(closure, which)?;
-        cx.finish()
+        cx.finish(false)
     }
 }
 
@@ -165,7 +177,7 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
         cx.begin(unresumed)?;
         cx.emit(StmtKind::Cancelled, cx.span(root))?;
         Ok(ReadyCoroutine {
-            air: cx.finish()?,
+            air: cx.finish(false)?,
             state_pointer: pointer,
             unresumed,
             poll: poll_ground,
@@ -389,18 +401,18 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         Ok(())
     }
 
-    fn finish(mut self) -> Result<LoweredAir<A>, BuildError> using alloc: Alloc<'a>
+    fn finish(mut self, source_entry: bool) -> Result<LoweredAir<A>, BuildError> using alloc: Alloc<'a>
     {
         self.finish_refs()?;
-        let entry = if self.is_closure {
-            None
-        } else {
+        let entry = if source_entry {
             let args = self
                 .subst
                 .ground
                 .intern_list(self.subst.args)
                 .map_err(|_| malformed("the source entry's instance arguments"))?;
             Some(Instance { item: self.body.owner, args })
+        } else {
+            None
         };
         for (index, block) in self.blocks.iter().copied().enumerate() {
             let start = ix(self.air.0.statements.len())?;

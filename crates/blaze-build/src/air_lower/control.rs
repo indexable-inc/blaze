@@ -186,15 +186,14 @@ using alloc: Alloc<'a> {
                 let defers = self.defers.len();
                 self.lower_into(init, place)?;
                 if self.current.is_some() {
-                    if self.extends_temps(init)? {
-                        self.live[mark - 1..].rotate_left(1);
-                        for entry in &mut self.live[mark - 1..] {
-                            entry.cleanup = None;
-                        }
-                    } else {
+                    let extended = self.extended_temps(init, false)?;
+                    if extended.is_empty() {
                         self.exit_scope(mark, defers, self.span(init))?;
                         self.live.truncate(mark);
                         self.defers.truncate(defers);
+                    } else {
+                        self.live[mark - 1..].rotate_left(1);
+                        self.finish_initializer(mark - 1, self.live.len() - 1, &extended, span)?;
                     }
                 }
             }
@@ -203,6 +202,16 @@ using alloc: Alloc<'a> {
         let Some(init) = init else {
             return self.declare_pattern(pat);
         };
+        if else_.is_none() && matches!(self.pat(pat)?, Pat::Wild) {
+            let mut place = init;
+            while let Expr::Paren(inner) = self.expr(place)? {
+                place = inner;
+            }
+            // A bare local is neither read nor captured by a wildcard let.
+            if matches!(self.expr(place)?, Expr::Local(_)) {
+                return Ok(());
+            }
+        }
         let mark = self.live.len();
         let defers = self.defers.len();
         let source = self.place_base(init)?;
@@ -238,11 +247,8 @@ using alloc: Alloc<'a> {
             self.emit(StmtKind::Unreachable, span)?;
             self.begin(matched)?;
         }
-        if !self.pattern_extends_temps(pat)? && !self.extends_temps(init)? {
-            self.drop_range(mark, after_init, span)?;
-            self.remove_live_range(mark, after_init);
-        }
-        Ok(())
+        let extended = self.extended_temps(init, self.pattern_extends_temps(pat)?)?;
+        self.finish_initializer(mark, after_init, &extended, span)
     }
 
     fn pattern_extends_temps(&self, pat: PatId) -> Result<bool, BuildError> {
@@ -282,33 +288,64 @@ using alloc: Alloc<'a> {
                 }
                 Ok(false)
             }
-            _ => Ok(false),
+            // A reference pattern does not extend its initializer. In
+            // `let &ref x = &temp()`, the initializer's borrow does that.
+            Pat::Ref { .. }
+            | Pat::Missing
+            | Pat::Wild
+            | Pat::Lit(_)
+            | Pat::NegLit(_)
+            | Pat::Path(_)
+            | Pat::Range { .. } => Ok(false),
         }
     }
 
-    fn extends_temps(&self, mut expr: ExprId) -> Result<bool, BuildError> {
-        while let Expr::Paren(inner) = self.expr(expr)? {
-            expr = inner;
+    fn extended_temps(&self, expr: ExprId, extend_place: bool) -> Result<Vec<ExprId, A>, BuildError> {
+        let mut extended = Vec::new_in(self.backing);
+        let mut visit = |expr| {
+            extended.push(expr);
+            false
+        };
+        if extend_place {
+            crate::mono_outline::visit_extended_place(self.body, expr, &mut visit)
+                .ok_or(malformed("an extending place expression"))?;
         }
-        Ok(match self.expr(expr)? {
-            Expr::Ref { .. } => true,
-            Expr::Block { tail: Some(inner), .. } => self.extends_temps(inner)?,
-            Expr::Tuple { elems } | Expr::Array { elems } => {
-                let start = elems.start as usize;
-                let elems = self
-                    .body
-                    .expr_lists
-                    .get(start..start + elems.len as usize)
-                    .ok_or(malformed("an extending expression list"))?;
-                for &element in elems {
-                    if self.extends_temps(element)? {
-                        return Ok(true);
-                    }
-                }
-                false
-            }
-            _ => false,
-        })
+        crate::mono_outline::visit_extended_temps(self.body, self.checked, expr, &mut visit)
+            .ok_or(malformed("an extending expression"))?;
+        Ok(extended)
+    }
+
+    fn finish_initializer(
+        &mut self,
+        start: usize,
+        end: usize,
+        extended: &[ExprId],
+        span: Span,
+    ) -> Result<(), BuildError> {
+        if extended.is_empty() {
+            self.drop_range(start, end, span)?;
+            self.remove_live_range(start, end);
+            return Ok(());
+        }
+        let is_extended = |entry: &super::Live| {
+            let local = self.air.0.places[entry.place.index()].local;
+            matches!(self.air.0.locals[local.index()].kind,
+                LocalKind::Temp(expr) if extended.contains(&ExprId(expr)))
+        };
+        // Keep both groups in evaluation order. Only the borrowed places
+        // survive the statement; sibling operands still clean up here.
+        let mut entries = Vec::new_in(self.backing);
+        let temps = &self.live[start..end];
+        entries.extend(temps.iter().filter(|entry| is_extended(entry)).copied());
+        let first_short = start + entries.len();
+        entries.extend(temps.iter().filter(|entry| !is_extended(entry)).copied());
+        self.live[start..end].copy_from_slice(&entries);
+        for entry in &mut self.live[start..] {
+            entry.cleanup = None;
+        }
+        self.drop_range(first_short, end, span)?;
+        self.remove_live_range(first_short, end);
+        Ok(())
     }
 
     fn condition(
@@ -561,14 +598,10 @@ using alloc: Alloc<'a> {
             let arm_fail = self.block(BlockKind::Normal)?;
             let mark = self.live.len();
             let defers = self.defers.len();
-            for attempt in 0.. {
+            let mut nested_combinations = 0;
+            loop {
                 let mut next = choice.clone();
-                let more = self.advance_choices(arm.pat, &mut next)?;
-                if attempt == 63 && more {
-                    return Err(BuildError::UnsupportedPat {
-                        pat: arm.pat, what: "an or-pattern with more than 64 alternative combinations",
-                    });
-                }
+                let more = self.advance_choices(arm.pat, &mut next, &mut nested_combinations)?;
                 let fail = if more { self.block(BlockKind::Normal)? } else { arm_fail };
                 self.test_pattern(arm.pat, scrutinee, fail, expr, &choice)?;
                 if let Some(guard) = arm.guard {
@@ -664,10 +697,23 @@ using alloc: Alloc<'a> {
         Ok(())
     }
 
-    fn advance_choices(&self, root: PatId, choice: &mut Vec<Choice, A>) -> Result<bool, BuildError> {
-        while let Some((_, selected, count)) = choice.last_mut() {
+    fn advance_choices(
+        &self, root: PatId, choice: &mut Vec<Choice, A>, nested_combinations: &mut usize,
+    ) -> Result<bool, BuildError> {
+        while let Some((pat, selected, count)) = choice.last_mut() {
             *selected += 1;
             if *selected < *count {
+                // Advancing the root or-pattern follows a written alternative.
+                // Only expansions below it count toward the combination limit.
+                if *pat != root {
+                    *nested_combinations += 1;
+                    if *nested_combinations == 64 {
+                        return Err(BuildError::UnsupportedPat {
+                            pat: root,
+                            what: "an or-pattern with more than 64 alternative combinations",
+                        });
+                    }
+                }
                 self.complete_choices(root, choice)?;
                 return Ok(true);
             }
@@ -717,15 +763,10 @@ using alloc: Alloc<'a> {
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         self.declare_pattern(pat)?;
         let done = self.block(BlockKind::Normal)?;
-        let mut attempt = 0;
+        let mut nested_combinations = 0;
         loop {
             let mut next = choice.clone();
-            let more = self.advance_choices(pat, &mut next)?;
-            if attempt == 63 && more {
-                return Err(BuildError::UnsupportedPat {
-                    pat, what: "an or-pattern with more than 64 alternative combinations",
-                });
-            }
+            let more = self.advance_choices(pat, &mut next, &mut nested_combinations)?;
             let miss = if more { self.block(BlockKind::Normal)? } else { fail };
             self.test_pattern(pat, source, miss, expr, choice)?;
             self.bind_pattern_phase(pat, source, BindPhase::Existing, choice)?;
@@ -735,7 +776,6 @@ using alloc: Alloc<'a> {
             }
             self.begin(miss)?;
             *choice = next;
-            attempt += 1;
         }
     }
 

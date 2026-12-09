@@ -6,7 +6,7 @@ use core::ops::Range;
 use blaze_air::lower_stage_b::{IntrinsicResult, IntrinsicValue, StageBIntrinsic};
 use blaze_air::lower_stage_b::{DynamicReceiverPlan, IndirectReceiver, UnsizeCopy, UnsizeMetadata, UnsizePlan};
 use blaze_air::lower_stage_b::{
-    BoxDropCall, CallAbi, CallPass, CoroutinePlan, DropFlags, DropState, DropTarget, EnumTag, FieldLayout, LayoutKind, NeedsDrop, StageBAsm,
+    BoxDropCall, CallAbi, CallPass, CoroutinePlan, DropFlags, DropProjection, DropState, DropTarget, EnumTag, FieldLayout, LayoutKind, NeedsDrop, StageBAsm,
     StageBError, StageBLowerCx, StageBOpts, TypeLayout, VerifiedStageB, WitnessPlan,
     lower_do_machine_to_lir_with_allocator, lower_stage_a_to_b_with_allocator,
 };
@@ -352,6 +352,7 @@ struct ColdFactTables {
     drop_targets: CapVec<((AirTy, Option<AirTy>), DropTarget)>,
     box_drops: CapVec<(AirTy, Range<usize>)>,
     box_drop_calls: CapVec<BoxDropCall>,
+    untouched_drops: CapVec<((AirTy, DropProjection), Option<BoxDropCall>)>,
     assertion_targets: CapVec<(u32, DropTarget)>,
     unsizings: CapVec<CachedUnsize>,
     unsize_copies: CapVec<UnsizeCopy>,
@@ -383,6 +384,7 @@ impl ColdFactTables {
             drop_targets: CapVec::new(),
             box_drops: CapVec::new(),
             box_drop_calls: CapVec::new(),
+            untouched_drops: CapVec::new(),
             assertion_targets: CapVec::new(),
             unsizings: CapVec::new(),
             unsize_copies: CapVec::new(),
@@ -503,6 +505,10 @@ impl ColdFactTables {
         self.box_drop_calls.get(calls.clone())
     }
 
+    fn untouched_drop_call(&self, ty: AirTy, projection: DropProjection) -> Option<Option<BoxDropCall>> {
+        self.untouched_drops.iter().find(|row| row.0 == (ty, projection)).map(|row| row.1)
+    }
+
     fn assertion_target(&self, statement: u32) -> Option<DropTarget> {
         let at = self.assertion_targets.binary_search_by_key(&statement, |row| row.0).ok()?;
         Some(self.assertion_targets[at].1)
@@ -557,6 +563,7 @@ impl DropWith<Alloc<'_>> for ColdFactTables {
         self.drop_targets.drop_with(alloc);
         self.box_drops.drop_with(alloc);
         self.box_drop_calls.drop_with(alloc);
+        self.untouched_drops.drop_with(alloc);
         self.assertion_targets.drop_with(alloc);
         self.unsizings.drop_with(alloc);
         self.unsize_copies.drop_with(alloc);
@@ -570,6 +577,19 @@ struct PlanningCx<'p, 'b, 'g, 't, 'a> {
 }
 
 impl StageBLowerCx for PlanningCx<'_, '_, '_, '_, '_> {
+    fn untouched_drop_call(
+        &mut self, ty: AirTy, projection: DropProjection,
+    ) -> Result<Option<BoxDropCall>, StageBError> {
+        if let Some(call) = self.tables.untouched_drop_call(ty, projection) {
+            return Ok(call);
+        }
+        let call = self.live.untouched_drop_call(ty, projection)?;
+        with alloc = self.alloc {
+            self.tables.untouched_drops.push(((ty, projection), call));
+        }
+        Ok(call)
+    }
+
     fn entry_attrs(&self) -> FnAttrs {
         self.live.entry_attrs()
     }
@@ -833,6 +853,12 @@ struct FrozenCx<'a, 'f> {
 }
 
 impl StageBLowerCx for FrozenCx<'_, '_> {
+    fn untouched_drop_call(
+        &mut self, ty: AirTy, projection: DropProjection,
+    ) -> Result<Option<BoxDropCall>, StageBError> {
+        self.tables.untouched_drop_call(ty, projection).ok_or(StageBError::MissingDropTarget { ty })
+    }
+
     fn entry_attrs(&self) -> FnAttrs {
         self.entry_attrs
     }
@@ -1513,6 +1539,66 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         let tracks_caller = name != "drop_in_place"
             && self.adts.track_caller(instance, self.layout_cx.ground)? == Some(true);
         Ok(DropTarget { reference: self.reference(instance), conv: Conv::C, tracks_caller })
+    }
+
+    fn ground_needs_drop(&mut self, ty: PTy) -> Result<bool, BuildError> {
+        crate::drop_facts::needs_drop(
+            ty,
+            self.layout_cx.ground,
+            self.layout_cx.facts,
+            self.adts.lang_adt(LangItem::ManuallyDrop),
+            &mut |ty, ground| self.adts.drop_impl(ty, ground),
+            self.layout_cx.scratch,
+        ).map_err(crate::shims::needs_drop_error)
+    }
+
+    fn drop_in_place_target(&mut self, ty: PTy) -> Result<DropTarget, BuildError> {
+        let args = self.layout_cx.ground.intern_list(&[ty]).map_err(|_| {
+            BuildError::Malformed { what: "the drop_in_place argument table is full" }
+        })?;
+        self.lang_target("drop_in_place", args)
+    }
+
+    fn untouched_field(
+        &mut self, id: LayoutId, projection: DropProjection,
+    ) -> Result<(PTy, u64), BuildError> {
+        let malformed = |what| BuildError::Malformed { what };
+        let mut owner = self.layouts.get(id).ty;
+        while let PNode::Pat(base, _) = self.ground_node(owner)? {
+            owner = base;
+        }
+        let (id, index) = if let Some(variant) = projection.variant {
+            let PNode::Adt(item, _) = self.ground_node(owner)? else {
+                return Err(malformed("an untouched enum field without an ADT"));
+            };
+            let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
+            let fields = adt.variants.get(variant as usize)
+                .filter(|_| adt.kind == AdtKind::Enum)
+                .ok_or_else(|| malformed("an untouched enum field without its variant"))?.fields;
+            let index = fields.start.checked_add(projection.field)
+                .filter(|_| projection.field < fields.len)
+                .ok_or_else(|| malformed("an untouched field outside its enum variant"))?;
+            let id = self.layouts.variant(id, variant)
+                .ok_or_else(|| malformed("an untouched enum field without its variant layout"))?;
+            (id, index)
+        } else {
+            let index = if matches!(self.layouts.get(id).fields, Fields::Array { .. }) {
+                // field_types lists an array's element type once.
+                0
+            } else {
+                projection.field
+            };
+            (id, index)
+        };
+        // Variant layout offsets are already relative to the enum base.
+        let offset = self.layouts.field_offset(id, projection.field)
+            .ok_or_else(|| malformed("an untouched field without a layout offset"))?;
+        self.field_types.clear();
+        self.layouts.field_types(owner, &mut self.layout_cx, &mut self.field_types)
+            .map_err(crate::shims::layout_error)?;
+        let field = self.field_types.get(index as usize).copied()
+            .ok_or_else(|| malformed("an untouched field without a ground type"))?;
+        Ok((field, offset))
     }
 }
 
@@ -2465,18 +2551,11 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                 Some(BuildError::Malformed { what: "a drop without an AIR ground type" });
             return NeedsDrop::MaybePoly;
         };
-        match crate::drop_facts::needs_drop(
-            ground,
-            self.layout_cx.ground,
-            self.layout_cx.facts,
-            self.adts.lang_adt(LangItem::ManuallyDrop),
-            &mut |ty, ground| self.adts.drop_impl(ty, ground),
-            self.layout_cx.scratch,
-        ) {
+        match self.ground_needs_drop(ground) {
             Ok(true) => NeedsDrop::Yes,
             Ok(false) => NeedsDrop::No,
             Err(error) => {
-                self.failure = Some(crate::shims::needs_drop_error(error));
+                self.failure = Some(error);
                 NeedsDrop::MaybePoly
             }
         }
@@ -2573,12 +2652,25 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                 StageBError::MissingDropTarget { ty }
             });
         }
-        let args = self
-            .layout_cx
-            .ground
-            .intern_list(&[ground])
-            .map_err(|_| StageBError::MissingDropTarget { ty })?;
-        self.lang_target("drop_in_place", args).map_err(|error| {
+        self.drop_in_place_target(ground).map_err(|error| {
+            self.failure = Some(error);
+            StageBError::MissingDropTarget { ty }
+        })
+    }
+
+    fn untouched_drop_call(
+        &mut self, ty: AirTy, projection: DropProjection,
+    ) -> Result<Option<BoxDropCall>, StageBError> {
+        let id = self.layout_id(ty)?;
+        let result = (|| {
+            let (field, offset) = self.untouched_field(id, projection)?;
+            if !self.ground_needs_drop(field)? {
+                return Ok(None);
+            }
+            let target = self.drop_in_place_target(field)?;
+            Ok(Some(BoxDropCall { offset, target }))
+        })();
+        result.map_err(|error| {
             self.failure = Some(error);
             StageBError::MissingDropTarget { ty }
         })
@@ -2606,24 +2698,13 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             self.layouts.field_types(ground, &mut self.layout_cx, &mut fields)
                 .map_err(crate::shims::layout_error)?;
             for (index, &field) in fields.iter().enumerate() {
-                let needs_drop = crate::drop_facts::needs_drop(
-                    field,
-                    self.layout_cx.ground,
-                    self.layout_cx.facts,
-                    self.adts.lang_adt(LangItem::ManuallyDrop),
-                    &mut |ty, ground| self.adts.drop_impl(ty, ground),
-                    self.layout_cx.scratch,
-                ).map_err(crate::shims::needs_drop_error)?;
-                if !needs_drop {
+                if !self.ground_needs_drop(field)? {
                     continue;
                 }
                 let offset = self.layouts.field_offset(id, index as u32).ok_or(
                     BuildError::Malformed { what: "a shallow Box drop field without an offset" }
                 )?;
-                let args = self.layout_cx.ground.intern_list(&[field]).map_err(|_| {
-                    BuildError::Malformed { what: "the shallow Box field drop argument table is full" }
-                })?;
-                let target = self.lang_target("drop_in_place", args)?;
+                let target = self.drop_in_place_target(field)?;
                 self.box_drop_calls.push(BoxDropCall { offset, target });
             }
             Ok(())

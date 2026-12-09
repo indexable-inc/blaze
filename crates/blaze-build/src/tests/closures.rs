@@ -1434,12 +1434,34 @@ fn a_reordered_aggregate_is_read_by_declaration_index_in_a_closure() {
     }
 }
 
+/// `let _ = (outer);` does not read or capture the non-ZST outer local.
+#[test]
+fn a_wildcard_let_of_a_parenthesized_outer_local_needs_no_capture() {
+    let w = world();
+    let mut b = Bb::new();
+    let mut lits = StdVec::new();
+    let (s_outer, outer) = let_u64(&mut b, &mut lits, "outer", 9);
+    let use_outer = b.local(outer);
+    let paren = b.int(None);
+    b.exprs[paren.ix()] = Expr::Paren(use_outer);
+    let wild = b.wild();
+    let ignored = b.let_(wild, None, paren);
+    let answer = lit(&mut b, &mut lits, 42);
+    let body = b.block(&[ignored], Some(answer));
+    let clo = b.closure(&[], body);
+    let f = b.bind("f");
+    let sf = b.let_(f, None, clo);
+    let fe = b.local(f);
+    let call = b.call(fe, &[]);
+    let root = b.block(&[s_outer, sf], Some(call));
+    assert_eq!(run(&w, &b, root, &lits), (42, 1));
+}
+
 /// Negative controls for RFC 2229 uncaptured outer place handling (walk/uncaptured.rs):
-/// 1. A fn body using a local before its `let` declaration (both in `let _ = x;` and by value)
+/// 1. A fn body reading a local by value before its `let` declaration
 ///    still returns `BuildError::Malformed { what: "a local used before its binding" }`.
-/// 2. A closure body using a binding declared *inside* the closure before its declaration (even
-///    for a ZST `()` binding or inside `let _ = x;`) still returns `"a local used before its
-///    binding"`.
+/// 2. A closure body reading a binding declared *inside* the closure before its declaration
+///    (even for a ZST `()` binding) still returns `"a local used before its binding"`.
 /// 3. A closure body reading a non-ZST outer local by value when its capture row is missing still
 ///    returns `"a local used before its binding"` (never fabricates uninitialized bytes).
 #[test]
@@ -1459,14 +1481,14 @@ fn malformed_local_before_binding_and_uncaptured_non_zst_read_still_fail() {
         crate::build(view, checked, &sig, &mut subst, &adts, Global)
     };
 
-    // Case 1: fn body using local `x: u64` before its declaration in `let _ = x;`.
+    // Case 1: fn body reading local `x: u64` before its declaration in `let y = x;`.
     {
         let mut b = Bb::new();
         let mut lits = StdVec::new();
         let (s_decl, x) = let_u64(&mut b, &mut lits, "x", 5);
-        let wild = b.wild();
+        let y = b.bind("y");
         let use_x = b.local(x);
-        let s_use = b.let_(wild, None, use_x);
+        let s_use = b.let_(y, None, use_x);
         let ret = lit(&mut b, &mut lits, 0);
         let root = b.block(&[s_decl, s_use], Some(ret));
         let view = b.view(w.main, root);
@@ -1476,7 +1498,7 @@ fn malformed_local_before_binding_and_uncaptured_non_zst_read_still_fail() {
             other => panic!("check failed: {:?}", other.err()),
         };
         assert!(checked.diags.is_empty());
-        // Reorder statements so `let _ = x;` precedes `let x = 5;`.
+        // Reorder statements so `let y = x;` precedes `let x = 5;`.
         let Expr::Block { stmts, .. } = b.exprs[root.ix()] else { panic!("block") };
         let mut bad_stmts = view.stmt_lists.to_vec();
         bad_stmts[stmts.range()].swap(0, 1);
@@ -1488,9 +1510,8 @@ fn malformed_local_before_binding_and_uncaptured_non_zst_read_still_fail() {
         assert!(matches!(err, crate::BuildError::Malformed { what: "a local used before its binding" }), "got {err}");
     }
 
-    // Case 2: closure body using a closure-local ZST `x: ()` before its declaration (both in
-    // `let _ = x;` and by value).
-    for by_value in [false, true] {
+    // Case 2: closure body reading a closure-local ZST `x: ()` before its declaration.
+    {
         let mut b = Bb::new();
         let mut lits = StdVec::new();
         let unit = b.ty(PNode::Tuple(List::EMPTY));
@@ -1498,13 +1519,8 @@ fn malformed_local_before_binding_and_uncaptured_non_zst_read_still_fail() {
         let unit_val = b.tuple(&[]);
         let s_decl = b.let_(x, Some(unit), unit_val);
         let use_x = b.local(x);
-        let s_use = if by_value {
-            let y = b.bind("y");
-            b.let_(y, Some(unit), use_x)
-        } else {
-            let wild = b.wild();
-            b.let_(wild, None, use_x)
-        };
+        let y = b.bind("y");
+        let s_use = b.let_(y, Some(unit), use_x);
         let tail = lit(&mut b, &mut lits, 1);
         let cbody = b.block(&[s_decl, s_use], Some(tail));
         let clo = b.move_closure(&[], cbody);
@@ -1535,10 +1551,7 @@ fn malformed_local_before_binding_and_uncaptured_non_zst_read_still_fail() {
             Err(err) => err,
             Ok(_) => panic!("closure-local ZST use before binding must fail"),
         };
-        assert!(
-            matches!(err, crate::BuildError::Malformed { what: "a local used before its binding" }),
-            "by_value={by_value}: got {err}"
-        );
+        assert!(matches!(err, crate::BuildError::Malformed { what: "a local used before its binding" }), "got {err}");
     }
 
     // Case 3: closure body reading an outer non-ZST `u64` by value when its capture rows were

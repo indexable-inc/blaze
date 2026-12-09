@@ -233,17 +233,34 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
     assert_eq!(target.region_key, plan.regions[0].key);
 
     // Build the ONE shared monomorphic body with ZERO generic args (`subst.args = &[]`)!
-    let mut empty_subst = Subst { args: &[], ground: &mut ground, scratch: blaze_own::testing::heap().alloc() };
-    let shared_mono = crate::build_mono_outline(
-        &b.view(PROCESS_FN, proc_root),
-        &checked,
-        &proc_sig,
-        target.region_index,
-        &mut empty_subst,
-        &TestAdts { world: &w, body: &b },
-        Global,
-    )
-    .expect("build_mono_outline succeeds with empty subst");
+    let shared_mono = {
+        let mut empty_subst = Subst { args: &[], ground: &mut ground, scratch: blaze_own::testing::heap().alloc() };
+        let scratch = empty_subst.scratch;
+        let lowered = crate::mono_outline::lower_region(
+            &b.view(PROCESS_FN, proc_root),
+            &checked,
+            &proc_sig,
+            target.region_index,
+            &mut empty_subst,
+            &TestAdts { world: &w, body: &b },
+            Global,
+        )
+        .expect("the shared outline lowers with empty subst");
+        let lowered = blaze_own::LinearGuard::new(lowered, |air| blaze_own::DropWith::drop_with(air, scratch));
+        assert_eq!(lowered.owner, PROCESS_FN, "the outline retains its source owner");
+        assert!(lowered.entry.is_none(), "the outline does not retain the owner's entry ABI");
+        drop(lowered);
+        crate::build_mono_outline(
+            &b.view(PROCESS_FN, proc_root),
+            &checked,
+            &proc_sig,
+            target.region_index,
+            &mut empty_subst,
+            &TestAdts { world: &w, body: &b },
+            Global,
+        )
+        .expect("build_mono_outline succeeds with empty subst")
+    };
     emits(&shared_mono, &[]);
 
     // Native ARM64 E2E execution proving return values AND exact drop order `[100, 1001, 100, 2002, 100, 3003]`!
