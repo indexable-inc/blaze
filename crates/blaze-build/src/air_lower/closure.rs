@@ -1,11 +1,11 @@
 use core::alloc::Allocator;
 
-use blaze_air::tys::{AirTy, BlockKind, CalleeId, LocalKind, Operand, PlaceId, Proj};
+use blaze_air::tys::{AirTy, BlockKind, CalleeId, Operand, PlaceId, Proj};
 use blaze_own::{Alloc, Vec};
 use blaze_typeck::env_fields::{Cover, Step, cover, use_path};
 use blaze_typeck::{CaptureKind, Expr, ExprId, Mutbl, PNode};
 
-use super::{Lower, ix, malformed};
+use super::{AbiParamTy, Lower, NonParamLocalKind, ix, malformed};
 use crate::{BuildError, FnTrait, instance::closure_method_instance};
 
 #[derive(Clone, Copy)]
@@ -27,7 +27,7 @@ using alloc: Alloc<'a> {
         let entry = self.block(BlockKind::Normal)?;
         self.begin(entry)?;
         let output = self.adjusted_type(body)?;
-        let ret = self.local(output, LocalKind::Return, true)?;
+        let ret = self.local(output, NonParamLocalKind::Return, true)?;
         self.ret = Some(ret);
 
         let closure = self.check_type(self.raw_ty(expr)?)?;
@@ -53,21 +53,39 @@ using alloc: Alloc<'a> {
             FnTrait::FnMut => self.new_type(PNode::Ref(Mutbl::Mut, closure_pty))?,
             FnTrait::FnOnce => closure,
         };
-        let receiver = self.local(receiver, LocalKind::Param(0), false)?;
+        let receiver = self.declare_param(AbiParamTy::from_synthetic(receiver), 0, false)?;
         let pats = self
             .body
             .pat_lists
             .get(params.range())
             .ok_or(malformed("a closure's argument patterns"))?;
-        for (i, &pat) in pats.iter().enumerate() {
-            let ty = self
-                .checked
-                .pat_ty
-                .get(pat.ix())
-                .copied()
-                .ok_or(malformed("a closure argument's checked type"))?;
-            let ty = self.check_type(ty)?;
-            self.local(ty, LocalKind::Param(ix(i + 1)?), false)?;
+        let sig_row = self
+            .checked
+            .closures
+            .column::<0>()
+            .iter()
+            .position(|&e| e == expr)
+            .ok_or(malformed("a closure without a checked signature"))?;
+        let sig = self.check_type(self.checked.closures.column::<2>()[sig_row])?;
+        let PNode::FnPtr(sig_items, _) = self.node(sig)? else {
+            return Err(malformed("a closure's checked signature is not a function pointer"));
+        };
+        let mut param_tys = Vec::with_capacity_in(pats.len(), self.backing);
+        {
+            let list = self
+                .subst
+                .ground
+                .view()
+                .list(sig_items)
+                .map_err(|_| malformed("a closure's signature types outside the ground table"))?;
+            if list.len() != pats.len() + 1 {
+                return Err(malformed("a closure's signature arity does not match its parameters"));
+            }
+            param_tys.extend_from_slice(&list[..pats.len()]);
+        }
+        for (i, &ty) in param_tys.iter().enumerate() {
+            let param_ty = self.ground_param_type(ty)?;
+            self.declare_param(param_ty, ix(i + 1)?, false)?;
         }
         if which == FnTrait::FnOnce {
             self.schedule(receiver, false, self.span(expr))?;

@@ -1744,3 +1744,51 @@ fn issue_2914_fru_closure_runs_and_drops_disjoint_field() {
         assert_eq!(run_counting(&w, &b, root, &lits), (1257, 1, 2));
     }
 }
+
+/// Match-ergonomics tuple pattern on a borrowed closure parameter (`|(d, _)| d.x` taking `&&(D, u64)`)
+/// must declare `Param(1)` with the closure signature's `&&(D, u64)` reference type rather than the
+/// peeled pattern type `(D, u64)` — otherwise `schedule(src)` drops the borrowed referent on return
+/// and causes a double-free when the caller drops its own value (`scripts --bin changed` regression).
+#[test]
+fn a_closure_match_ergonomics_tuple_param_does_not_drop_borrowed_element() {
+    let w = world();
+    let mut b = Bb::new();
+    let mut lits = StdVec::new();
+
+    let mk = b.path(&["mk_d"]);
+    let d_val = b.call(mk, &[]);
+    let seven = lit(&mut b, &mut lits, 7);
+    let pair_expr = b.tuple(&[d_val, seven]);
+    let pair = b.bind("pair");
+    let s0 = b.let_(pair, None, pair_expr);
+
+    // Closure `|(d, _)| d.x` — signature deduced from `f(&&pair)` as `Fn(&&(D, u64)) -> u64`.
+    let d_bind = b.bind("d");
+    let wild = b.wild();
+    let tup_pat = b.tuple_pat(&[d_bind, wild]);
+    let ld = b.local(d_bind);
+    let dx = named_field(&mut b, ld, "x");
+    let clo = b.closure(&[tup_pat], dx);
+    let f = b.bind("f");
+    let s1 = b.let_(f, None, clo);
+
+    let lpair = b.local(pair);
+    let r1 = b.borrow(Mutbl::Not, lpair);
+    let r2 = b.borrow(Mutbl::Not, r1);
+    let lf = b.local(f);
+    let call_f = b.call(lf, &[r2]);
+    let v = b.bind("v");
+    let s2 = b.let_(v, None, call_f);
+
+    // `drops()` right after calling `f(&&pair)` MUST be 0 (not 1!).
+    let (s3, d_after) = let_drops(&mut b, "d_after");
+    let ld_after = b.local(d_after);
+    let k100 = lit(&mut b, &mut lits, 100);
+    let scaled = bin(&mut b, BinOp::Mul, ld_after, k100);
+    let lv = b.local(v);
+    let out = bin(&mut b, BinOp::Add, scaled, lv);
+    let root = b.block(&[s0, s1, s2, s3], Some(out));
+
+    // `d_after == 0`, `v == 5` (`mk_d()` sets `x = 5`), total drops at end of `main` == 1 (never 2!).
+    assert_eq!(run_counting(&w, &b, root, &lits), (5, 1, 1));
+}

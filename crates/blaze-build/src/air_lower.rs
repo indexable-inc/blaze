@@ -4,7 +4,7 @@ use core::alloc::Allocator;
 
 use blaze_air::tys::{
     AggregateKind, AirBody, AirBodyBuilder, AirTy, Block, BlockDecl, BlockKind, BorrowKind, Callee, CalleeId,
-    ConstDecl, ConstId, ConstKind, DropContext, LoanDecl, Local, LocalDecl, LocalKind, Operand,
+    ConstDecl, ConstId, ConstKind, DropContext, LoanDecl, Local, LocalKind, Operand,
     Place, PlaceId, PortableTy, PortableTys, Range, Span, Statement, StmtKind, Unwind, Value,
 };
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec};
@@ -83,6 +83,7 @@ pub(crate) fn lower_function_to_air<A: Allocator + Copy>(
     let variadic = adts.c_variadic(body.owner);
     let input_count = sig.call_inputs().count();
     if subst.args.len() != generics as usize
+        || sig.c_variadic != variadic.is_some()
         || input_count + usize::from(variadic.is_some()) != body.params.len()
         || variadic.is_some_and(|fixed| fixed as usize != input_count)
     {
@@ -151,7 +152,7 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
         let entry = cx.block(BlockKind::Normal)?;
         cx.begin(entry)?;
         let unit = cx.new_type(PNode::Tuple(List::EMPTY))?;
-        cx.local(unit, LocalKind::Return, true)?;
+        cx.local(unit, NonParamLocalKind::Return, true)?;
         let unit_ground = cx.ground_types[unit.index()];
         let pointer = cx.new_type(PNode::Ptr(Mutbl::Mut, unit_ground))?;
         let output = cx.check_type(output)?;
@@ -164,11 +165,11 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
         let poll = cx.new_type(PNode::Adt(items.poll, args))?;
         let poll_ground = cx.ground_types[poll.index()];
         let result = cx.new_type(PNode::Ptr(Mutbl::Mut, poll_ground))?;
-        let result = cx.local(result, LocalKind::Param(0), false)?;
-        cx.local(pointer, LocalKind::Param(1), false)?;
-        cx.local(pointer, LocalKind::Param(2), false)?;
+        let result = cx.declare_param(AbiParamTy::from_synthetic(result), 0, false)?;
+        cx.declare_param(AbiParamTy::from_synthetic(pointer), 1, false)?;
+        cx.declare_param(AbiParamTy::from_synthetic(pointer), 2, false)?;
         let dest = cx.project(result, blaze_air::tys::Proj::Deref, poll)?;
-        let ret = cx.local(output, LocalKind::Temp(root.0), true)?;
+        let ret = cx.local(output, NonParamLocalKind::Temp(root.0), true)?;
         cx.ret = Some(ret);
         cx.ready = Some((dest, poll, items.ready));
         cx.lower_into(root, ret)?;
@@ -185,6 +186,119 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
             poll: poll_ground,
         })
     }
+}
+
+mod local_gate {
+    use core::alloc::Allocator;
+
+    use blaze_air::tys::{AirBodyBuilder, AirTy, Local, LocalDecl, LocalKind, Place, PlaceId};
+    use blaze_own::{Alloc, Vec};
+
+    use super::{NonParamLocalKind, ix};
+    use crate::BuildError;
+
+    /// Wire/caller ABI type of an AIR entry parameter (from `FnSig`, a closure's checked `FnPtr`
+    /// signature, a synthetic receiver/coroutine ABI, or a C-variadic `...` slot).
+    ///
+    /// Kept distinct from [`super::BindingTy`] so peeled match-ergonomics pattern types
+    /// (`checked.pat_ty` / `checked.local_ty`) cannot be passed to [`super::Lower::declare_param`]
+    /// by construction.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    #[repr(transparent)]
+    pub(super) struct AbiParamTy(AirTy);
+
+    impl AbiParamTy {
+        pub(super) const fn from_sig(ty: AirTy) -> Self {
+            Self(ty)
+        }
+
+        pub(super) const fn from_synthetic(ty: AirTy) -> Self {
+            Self(ty)
+        }
+
+        /// Trailing C-variadic `...` (`VaListImpl`) parameter slot, which has no `FnSig::inputs`
+        /// entry and never participates in reference-peeling match ergonomics.
+        pub(super) const fn from_variadic_pat(ty: AirTy) -> Self {
+            Self(ty)
+        }
+
+        pub(super) const fn air_ty(self) -> AirTy {
+            self.0
+        }
+    }
+
+    fn push<A: Allocator>(
+        air: &mut AirBodyBuilder,
+        roots: &mut Vec<PlaceId, A>,
+        ty: AirTy,
+        kind: LocalKind,
+        mutable: bool,
+    ) -> Result<PlaceId, BuildError> using alloc: Alloc<'_> {
+        let local = Local(ix(air.locals.len())?);
+        let place = PlaceId(ix(air.places.len())?);
+        air.locals.push(LocalDecl {
+            ty,
+            kind,
+            mutable,
+            drop_context: None,
+            region_alloc: false,
+        });
+        air.places.push(Place { local, parent: None, projection: None, ty });
+        roots.push(place);
+        Ok(place)
+    }
+
+    pub(super) fn param<A: Allocator>(
+        air: &mut AirBodyBuilder,
+        roots: &mut Vec<PlaceId, A>,
+        ty: AbiParamTy,
+        index: u32,
+        mutable: bool,
+    ) -> Result<PlaceId, BuildError> using alloc: Alloc<'_> {
+        push(air, roots, ty.air_ty(), LocalKind::Param(index), mutable)
+    }
+
+    pub(super) fn non_param<A: Allocator>(
+        air: &mut AirBodyBuilder,
+        roots: &mut Vec<PlaceId, A>,
+        ty: AirTy,
+        kind: NonParamLocalKind,
+        mutable: bool,
+    ) -> Result<PlaceId, BuildError> using alloc: Alloc<'_> {
+        let kind = match kind {
+            NonParamLocalKind::Return => LocalKind::Return,
+            NonParamLocalKind::Var(pat) => LocalKind::Var(pat),
+            NonParamLocalKind::Temp(expr) => LocalKind::Temp(expr),
+        };
+        push(air, roots, ty, kind, mutable)
+    }
+}
+
+use local_gate::AbiParamTy;
+
+/// Checked pattern or binding type from `checked.pat_ty` / `checked.local_ty` (after match
+/// ergonomics reference peeling). Refused by [`Lower::declare_param`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(transparent)]
+pub(super) struct BindingTy(AirTy);
+
+impl BindingTy {
+    pub(super) const fn from_checked(ty: AirTy) -> Self {
+        Self(ty)
+    }
+
+    pub(super) const fn air_ty(self) -> AirTy {
+        self.0
+    }
+}
+
+/// Non-parameter local kinds accepted by [`Lower::local`]; entry parameters must go through
+/// [`Lower::declare_param`] with an [`AbiParamTy`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NonParamLocalKind {
+    Return,
+    Var(u32),
+    Temp(u32),
 }
 
 #[derive(Clone, Copy)]
@@ -330,7 +444,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         let entry = self.block(BlockKind::Normal)?;
         self.begin(entry)?;
         let output = self.sig_type(sig, sig.output)?;
-        let ret = self.local(output, LocalKind::Return, true)?;
+        let ret = self.local(output, NonParamLocalKind::Return, true)?;
         self.ret = Some(ret);
         let naked = self.adts.fn_attrs(self.body.owner).0 & blaze_lir::func::FnAttrs::NAKED != 0;
         let spread = if self.adts.abi(self.body.owner) == Some(crate::Abi::RustCall) {
@@ -343,8 +457,9 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         let mut tuple = None;
         let mut param = 0;
         for (i, ty) in sig.call_inputs().enumerate() {
-            let ty = self.sig_type(sig, ty)?;
+            let param_ty = self.sig_param_type(sig, ty)?;
             if spread == Some(i) {
+                let ty = param_ty.air_ty();
                 let PNode::Tuple(fields) = self.node(ty)? else {
                     return Err(malformed("a rust-call entry with a non-tuple final argument"));
                 };
@@ -353,8 +468,8 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                     .map_err(|_| malformed("a rust-call entry tuple outside the ground table"))?);
                 let mut values = Vec::with_capacity_in(field_types.len(), self.backing);
                 for field in field_types {
-                    let ty = self.air_type(field)?;
-                    let place = self.local(ty, LocalKind::Param(param), false)?;
+                    let field_ty = AbiParamTy::from_sig(self.air_type(field)?);
+                    let place = self.declare_param(field_ty, param, false)?;
                     param += 1;
                     if !naked {
                         values.push(self.consume(place)?);
@@ -365,20 +480,20 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                 }
                 parameters.push(None);
             } else {
-                parameters.push(Some(self.local(ty, LocalKind::Param(param), true)?));
+                parameters.push(Some(self.declare_param(param_ty, param, true)?));
                 param += 1;
             }
         }
         if let Some(&pat) = self.body.params.get(parameters.len()) {
             let ty = *self.checked.pat_ty.get(pat.ix()).ok_or(malformed("a variadic parameter type"))?;
-            let ty = self.check_type(ty)?;
-            parameters.push(Some(self.local(ty, LocalKind::Param(param), true)?));
+            let ty = AbiParamTy::from_variadic_pat(self.check_type(ty)?);
+            parameters.push(Some(self.declare_param(ty, param, true)?));
         }
         if naked {
             return self.lower_into(self.body.root, ret);
         }
         if let Some((index, ty, operands)) = tuple {
-            let place = self.local(ty, LocalKind::Temp(self.body.root.0), true)?;
+            let place = self.local(ty, NonParamLocalKind::Temp(self.body.root.0), true)?;
             let value = Value::Aggregate { kind: AggregateKind::Tuple, ty, operands };
             self.assign(place, value, self.pat_span(self.body.params[index]))?;
             parameters[index] = Some(place);
@@ -387,7 +502,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             let place = parameters[i].ok_or(malformed("a source parameter without an AIR place"))?;
             self.schedule(place, false, self.pat_span(pat))?;
             if matches!(self.pat(pat)?, Pat::Bind { ann, sub: None, .. } if ann.by_ref.is_none())
-                && self.binding_type(pat)? == self.air.0.places[place.index()].ty
+                && self.binding_type(pat)?.air_ty() == self.air.0.places[place.index()].ty
             {
                 self.bind(pat, place)?;
             } else {
@@ -519,6 +634,16 @@ using alloc: Alloc<'a> {
         self.air_type(ground)
     }
 
+    fn sig_param_type(&mut self, sig: &FnSig<'_>, ty: PTy) -> Result<AbiParamTy, BuildError>
+using alloc: Alloc<'a> {
+        self.sig_type(sig, ty).map(AbiParamTy::from_sig)
+    }
+
+    pub(super) fn ground_param_type(&mut self, ty: PTy) -> Result<AbiParamTy, BuildError>
+using alloc: Alloc<'a> {
+        self.air_type(ty).map(AbiParamTy::from_sig)
+    }
+
     fn check_type(&mut self, ty: PTy) -> Result<AirTy, BuildError> using alloc: Alloc<'a>
     {
         let ty = self.ground_type(ty)?;
@@ -568,10 +693,10 @@ using alloc: Alloc<'a> {
         self.body.pats.get(pat.ix()).copied().ok_or(malformed("a pattern index"))
     }
 
-    fn binding_type(&mut self, pat: PatId) -> Result<AirTy, BuildError> using alloc: Alloc<'a>
+    fn binding_type(&mut self, pat: PatId) -> Result<BindingTy, BuildError> using alloc: Alloc<'a>
     {
         let ty = self.checked.local_ty.get(pat.ix()).copied().ok_or(malformed("a binding type"))?;
-        self.check_type(ty)
+        self.check_type(ty).map(BindingTy::from_checked)
     }
 
     fn span(&self, expr: ExprId) -> Span {
@@ -592,20 +717,31 @@ using alloc: Alloc<'a> {
         BuildError::Unsupported { expr, what }
     }
 
-    fn local(&mut self, ty: AirTy, kind: LocalKind, mutable: bool) -> Result<PlaceId, BuildError>
-using alloc: Alloc<'a> {
-        let local = Local(ix(self.air.0.locals.len())?);
-        let place = PlaceId(ix(self.air.0.places.len())?);
-        self.air.0.locals.push(LocalDecl {
-            ty,
-            kind,
-            mutable,
-            drop_context: None,
-            region_alloc: false,
-        });
-        self.air.0.places.push(Place { local, parent: None, projection: None, ty });
-        self.roots.push(place);
-        Ok(place)
+    pub(super) fn declare_param(
+        &mut self,
+        ty: AbiParamTy,
+        index: u32,
+        mutable: bool,
+    ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
+        local_gate::param(&mut self.air.0, &mut self.roots, ty, index, mutable)
+    }
+
+    pub(super) fn declare_var(
+        &mut self,
+        ty: BindingTy,
+        pat: PatId,
+        mutable: bool,
+    ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
+        self.local(ty.air_ty(), NonParamLocalKind::Var(pat.0), mutable)
+    }
+
+    fn local(
+        &mut self,
+        ty: AirTy,
+        kind: NonParamLocalKind,
+        mutable: bool,
+    ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
+        local_gate::non_param(&mut self.air.0, &mut self.roots, ty, kind, mutable)
     }
 
     fn project(
@@ -730,7 +866,7 @@ using alloc: Alloc<'a> {
 
     fn temp(&mut self, ty: AirTy, expr: ExprId) -> Result<PlaceId, BuildError> using alloc: Alloc<'a>
     {
-        let temp = self.local(ty, LocalKind::Temp(expr.0), true)?;
+        let temp = self.local(ty, NonParamLocalKind::Temp(expr.0), true)?;
         self.schedule(temp, true, self.span(expr))?;
         Ok(temp)
     }

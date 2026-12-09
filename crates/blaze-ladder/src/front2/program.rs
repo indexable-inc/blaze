@@ -2228,12 +2228,18 @@ impl FrontEnd for Front2Program<'_> {
     }
 
     fn c_variadic(&self, key: ItemKey) -> Option<u32> {
-        let head = self.store.fns.get(&key)?;
-        head.c_variadic.then_some(head.inputs.len() as u32)
+        let blaze_build::FnSigMeta { c_variadic, legacy_const_generics: _ } =
+            self.store.fns.get(&key)?.sig_meta();
+        c_variadic
     }
 
     fn legacy_const_generics(&self, key: ItemKey) -> &[u32] {
-        self.store.fns.get(&key).map(|head| &head.legacy_const_generics[..]).unwrap_or(&[])
+        let blaze_build::FnSigMeta { c_variadic: _, legacy_const_generics } = self
+            .store
+            .fns
+            .get(&key)
+            .map_or(blaze_build::FnSigMeta::default(), |head| head.sig_meta());
+        legacy_const_generics
     }
 
     /// A tabled fn's row holds its ABI; any other fn's is read from its head (head_abi.rs):
@@ -2355,29 +2361,10 @@ impl FrontEnd for Front2Program<'_> {
         let key = self.fns[i].key;
         // A ctor: a safe Rust fn from its fields to its type, generic over the type's params.
         if let Some(c) = self.store.ctors.get(&key) {
-            let header = tc::FnPtrHeader::RUST;
-            let (inputs, output, types) = (&c.inputs[..], c.output, self.tys.view());
-            return FnSig { parent_count: 0, own_count: c.generics, declared_count: c.generics, self_param: false, header, c_variadic: false, legacy_const_generics: &[], param_views: &[], inputs, output, types, using_params: &[], explicit_empty_using: false, return_region: None, return_regions: &[], param_regions: &[] };
+            return c.fn_sig(self.tys.view());
         }
         let f = &self.store.fns[&key];
-        FnSig {
-            parent_count: f.parent,
-            own_count: f.own,
-            declared_count: f.declared,
-            self_param: f.self_param,
-            header: f.header,
-            c_variadic: false,
-            legacy_const_generics: &[],
-            param_views: &f.param_views,
-            inputs: &f.inputs,
-            output: self.store.fn_output(key).unwrap_or(f.output),
-            types: self.tys.view(),
-            using_params: &f.using_params,
-            explicit_empty_using: f.explicit_empty_using,
-            return_region: f.return_regions.first().copied(),
-            return_regions: &f.return_regions,
-            param_regions: &f.param_regions,
-        }
+        f.fn_sig(self.store.fn_output(key).unwrap_or(f.output), self.tys.view())
     }
 
     fn fn_index(&self, key: ItemKey) -> Option<usize> {

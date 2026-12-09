@@ -454,12 +454,19 @@ impl LayoutFacts for FxAdts<'_> {
 
     /// The blanket impl, read by hand: `<F as IntoFuture>::IntoFuture` is `F`; every future
     /// of this world has `Output = u64`.
-    fn normalize(&self, trait_: ItemKey, name: Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
+    fn normalize(&self, trait_: ItemKey, name: Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<crate::NormStep, BuildError> {
         if trait_ == self.w.into_future_tr && name == Name::of("IntoFuture") {
-            return args.first().copied().ok_or(BuildError::Projection { trait_, name });
+            return args
+                .first()
+                .copied()
+                .map(crate::NormStep::Reduced)
+                .ok_or(BuildError::Projection { trait_, name });
         }
         if name == Name::of("Output") && (trait_ == self.w.into_future_tr || trait_ == self.w.future) {
-            return ground.intern(PNode::Uint(UintTy::U64)).map_err(|_| BuildError::Malformed { what: "the ground table is full" });
+            return ground
+                .intern(PNode::Uint(UintTy::U64))
+                .map(crate::NormStep::Reduced)
+                .map_err(|_| BuildError::Malformed { what: "the ground table is full" });
         }
         Err(BuildError::Projection { trait_, name })
     }

@@ -22,6 +22,31 @@ use crate::layout::LayoutFacts;
 /// refused (rule 18: a count, never a hang).
 pub(crate) const ROUNDS: u32 = 64;
 
+/// Result of normalizing one associated-type projection `<args[0] as trait_<args[1..]>>::name`.
+///
+/// Distinguishing [`NormStep::Reduced`] from [`NormStep::Irreducible`] ensures
+/// [`normalize_ground`] halts in 1 step on intentionally symbolic projections (such as polymorphic
+/// Effect AIR bodies) instead of spinning [`ROUNDS`] rounds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NormStep {
+    /// The projection reduced to a new ground type (which may contain further projections to
+    /// normalize in a subsequent round).
+    Reduced(PTy),
+    /// The projection is intentionally irreducible (for example, a polymorphic symbolic alias in
+    /// Effect AIR): keep this type as-is and do not schedule another normalization round for it.
+    Irreducible(PTy),
+}
+
+impl NormStep {
+    /// The resulting ground type, regardless of whether reduction occurred.
+    #[inline]
+    pub const fn ty(self) -> PTy {
+        match self {
+            Self::Reduced(ty) | Self::Irreducible(ty) => ty,
+        }
+    }
+}
+
 fn full<E>(_: E) -> BuildError {
     BuildError::Malformed { what: "the ground table is full" }
 }
@@ -31,7 +56,7 @@ fn past<E>(_: E) -> BuildError {
 }
 
 /// Ground type `top` with every projection it reaches normalized by `facts`. A projection the
-/// solver does not answer is refused naming it ([`BuildError::Unnormalized`]); one whose
+/// solver does not answer is refused naming it ([`BuildError::Projection`]); one whose
 /// answers do not settle within [`ROUNDS`] is refused naming it too.
 pub(crate) fn normalize_ground(
     ground: &mut PortableTys<'_>,
@@ -39,6 +64,17 @@ pub(crate) fn normalize_ground(
     facts: &dyn LayoutFacts,
     scratch: Alloc<'_>,
 ) -> Result<PTy, BuildError> {
+    normalize_ground_steps(ground, top, facts, scratch).map(|(ty, _)| ty)
+}
+
+/// Core fixed-point driver for [`normalize_ground`], also returning the exact number of rounds
+/// executed so tests can directly assert single-step termination on [`NormStep::Irreducible`].
+fn normalize_ground_steps(
+    ground: &mut PortableTys<'_>,
+    top: PTy,
+    facts: &dyn LayoutFacts,
+    scratch: Alloc<'_>,
+) -> Result<(PTy, u32), BuildError> {
     let mut top = top;
     let mut reached: Vec<u32, Alloc<'_>> = Vec::new_in(scratch);
     let mut walk = crate::instance::SparseReach::new_in(scratch);
@@ -49,8 +85,12 @@ pub(crate) fn normalize_ground(
     let mut dirty: Vec<bool, Alloc<'_>> = Vec::new_in(scratch);
     let mut children: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
     let mut list: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
+    // Ground aliases already proven `NormStep::Irreducible` in an earlier round of this call:
+    // skip re-querying them in O(1) when a sibling projection drives additional rounds.
+    let mut irreducible: crate::instance::PtyMap<(), Alloc<'_>> =
+        crate::instance::PtyMap::new_in(scratch);
     let mut last = None;
-    for _ in 0..ROUNDS {
+    for round in 0..ROUNDS {
         walk.collect(ground.view(), top, &mut reached, |_| false, "a type index past the ground table")?;
         mapped.clear();
         mapped.extend(reached.iter().map(|&id| PTy(id)));
@@ -69,17 +109,29 @@ pub(crate) fn normalize_ground(
                 child_dirty |= dirty[ci];
             }
             if let PNode::Alias { trait_, name, args } = node {
-                met = true;
                 last = Some((trait_, name));
                 let args = if changed { remap_list(ground, args, &reached, &mapped, &mut list)? } else { args };
                 if child_dirty {
+                    met = true;
                     mapped[idx] = ground.intern(PNode::Alias { trait_, name, args }).map_err(full)?;
+                    dirty[idx] = true;
+                } else if !changed && irreducible.get(PTy(at)).is_some() {
+                    mapped[idx] = PTy(at);
                 } else {
                     list.clear();
                     list.extend_from_slice(ground.view().list(args).map_err(past)?);
-                    mapped[idx] = facts.normalize(trait_, name, &list, ground)?;
+                    match facts.normalize(trait_, name, &list, ground)? {
+                        NormStep::Reduced(normalized) => {
+                            mapped[idx] = normalized;
+                            met = true;
+                            dirty[idx] = true;
+                        }
+                        NormStep::Irreducible(kept) => {
+                            mapped[idx] = kept;
+                            irreducible.set(kept, ());
+                        }
+                    }
                 }
-                dirty[idx] = true;
                 continue;
             }
             dirty[idx] = child_dirty;
@@ -117,10 +169,10 @@ pub(crate) fn normalize_ground(
             };
             mapped[idx] = ground.intern(new).map_err(full)?;
         }
-        if !met {
-            return Ok(top);
-        }
         top = *mapped.last().ok_or(BuildError::Malformed { what: "a type index past the ground table" })?;
+        if !met {
+            return Ok((top, round + 1));
+        }
     }
     let (trait_, name) = last.ok_or(BuildError::Malformed { what: "a projection round with no projection" })?;
     Err(BuildError::Projection { trait_, name })
@@ -139,4 +191,183 @@ fn remap_list(
         list.push(mapped[crate::instance::reach_index(reached, t)?]);
     }
     ground.intern_list(list).map_err(full)
+}
+
+#[cfg(test)]
+mod tests {
+    use core::cell::Cell;
+
+    use blaze_typeck::{Adt, ItemKey, Name, PNode, PTy, PortableTys, UintTy};
+
+    use super::{NormStep, normalize_ground_steps};
+    use crate::BuildError;
+    use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
+
+    struct SymbolicFacts {
+        symbolic_trait: ItemKey,
+        step1_trait: ItemKey,
+        step2_trait: ItemKey,
+        calls: Cell<u32>,
+    }
+
+    impl LayoutFacts for SymbolicFacts {
+        fn adt(&self, _: ItemKey) -> Option<Adt<'_>> {
+            None
+        }
+
+        fn repr(&self, _: ItemKey) -> Result<ReprAttrs, Missing> {
+            Ok(ReprAttrs::RUST)
+        }
+
+        fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
+            Ok(None)
+        }
+
+        fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> {
+            Ok(ValidRange::default())
+        }
+
+        fn normalize(
+            &self,
+            trait_: ItemKey,
+            name: Name,
+            args: &[PTy],
+            ground: &mut PortableTys<'_>,
+        ) -> Result<NormStep, BuildError> {
+            self.calls.set(self.calls.get() + 1);
+            if trait_ == self.symbolic_trait {
+                let args = ground.intern_list(args).map_err(super::full)?;
+                let kept = ground.intern(PNode::Alias { trait_, name, args }).map_err(super::full)?;
+                return Ok(NormStep::Irreducible(kept));
+            }
+            if trait_ == self.step1_trait {
+                let args = ground.intern_list(args).map_err(super::full)?;
+                let next = ground
+                    .intern(PNode::Alias { trait_: self.step2_trait, name, args })
+                    .map_err(super::full)?;
+                return Ok(NormStep::Reduced(next));
+            }
+            if trait_ == self.step2_trait {
+                let u64_ty = ground.intern(PNode::Uint(UintTy::U64)).map_err(super::full)?;
+                return Ok(NormStep::Reduced(u64_ty));
+            }
+            Err(BuildError::Projection { trait_, name })
+        }
+    }
+
+    #[test]
+    fn irreducible_symbolic_alias_halts_in_one_step() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut ground = PortableTys::new_in(alloc);
+        let param0 = ground.intern(PNode::Param(0)).expect("param0");
+        let args = ground.intern_list(&[param0]).expect("args");
+        let symbolic_trait = ItemKey(101);
+        let alias = ground
+            .intern(PNode::Alias { trait_: symbolic_trait, name: Name::of("Item"), args })
+            .expect("alias");
+
+        let facts = SymbolicFacts {
+            symbolic_trait,
+            step1_trait: ItemKey(102),
+            step2_trait: ItemKey(103),
+            calls: Cell::new(0),
+        };
+        let (out, steps) = normalize_ground_steps(&mut ground, alias, &facts, alloc)
+            .expect("irreducible symbolic alias succeeds without spinning");
+        assert_eq!(out, alias);
+        assert_eq!(steps, 1, "NormStep::Irreducible must halt in exactly 1 round");
+        assert_eq!(facts.calls.get(), 1, "facts.normalize must be called once per irreducible alias");
+
+        // Nested inside a composite type, an irreducible symbolic alias also halts in 1 step.
+        facts.calls.set(0);
+        let elems = ground.intern_list(&[alias, param0]).expect("tuple elems");
+        let tuple = ground.intern(PNode::Tuple(elems)).expect("tuple");
+        let (tuple_out, tuple_steps) = normalize_ground_steps(&mut ground, tuple, &facts, alloc)
+            .expect("composite over irreducible alias succeeds");
+        assert_eq!(tuple_out, tuple);
+        assert_eq!(tuple_steps, 1, "composite over NormStep::Irreducible must halt in 1 round");
+        assert_eq!(facts.calls.get(), 1);
+    }
+
+    #[test]
+    fn reduced_alias_chain_continues_until_concrete_and_halts_with_symbolic_sibling() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut ground = PortableTys::new_in(alloc);
+        let param0 = ground.intern(PNode::Param(0)).expect("param0");
+        let u64_ty = ground.intern(PNode::Uint(UintTy::U64)).expect("u64");
+        let args = ground.intern_list(&[param0]).expect("args");
+        let symbolic_trait = ItemKey(201);
+        let step1_trait = ItemKey(202);
+        let step2_trait = ItemKey(203);
+
+        let sym_alias = ground
+            .intern(PNode::Alias { trait_: symbolic_trait, name: Name::of("Sym"), args })
+            .expect("sym alias");
+        let red_alias = ground
+            .intern(PNode::Alias { trait_: step1_trait, name: Name::of("Target"), args })
+            .expect("red alias");
+        let pair_args = ground.intern_list(&[sym_alias, red_alias]).expect("pair args");
+        let pair = ground.intern(PNode::Tuple(pair_args)).expect("pair");
+
+        let facts = SymbolicFacts {
+            symbolic_trait,
+            step1_trait,
+            step2_trait,
+            calls: Cell::new(0),
+        };
+        let (out, steps) = normalize_ground_steps(&mut ground, pair, &facts, alloc)
+            .expect("mixed reducible + symbolic tuple settles");
+        let expected_args = ground.intern_list(&[sym_alias, u64_ty]).expect("expected args");
+        let expected = ground.intern(PNode::Tuple(expected_args)).expect("expected");
+        assert_eq!(out, expected);
+        // Round 1: sym_alias (Irreducible, memoized) + red_alias -> step2_alias;
+        // Round 2: sym_alias skipped + step2_alias -> u64;
+        // Round 3: sym_alias skipped -> halt.
+        assert_eq!(steps, 3, "2-link reduction plus 1 verification round with irreducible sibling");
+        assert_eq!(
+            facts.calls.get(),
+            3,
+            "irreducible sibling must be queried once, not re-queried on every subsequent round"
+        );
+    }
+
+    #[test]
+    fn self_returning_reduced_alias_still_trips_round_limit() {
+        struct SelfLoopFacts {
+            calls: Cell<u32>,
+        }
+        impl LayoutFacts for SelfLoopFacts {
+            fn adt(&self, _: ItemKey) -> Option<Adt<'_>> { None }
+            fn repr(&self, _: ItemKey) -> Result<ReprAttrs, Missing> { Ok(ReprAttrs::RUST) }
+            fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> { Ok(None) }
+            fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> { Ok(ValidRange::default()) }
+            fn normalize(
+                &self,
+                trait_: ItemKey,
+                name: Name,
+                args: &[PTy],
+                ground: &mut PortableTys<'_>,
+            ) -> Result<NormStep, BuildError> {
+                self.calls.set(self.calls.get() + 1);
+                let args = ground.intern_list(args).map_err(super::full)?;
+                let same = ground.intern(PNode::Alias { trait_, name, args }).map_err(super::full)?;
+                Ok(NormStep::Reduced(same))
+            }
+        }
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut ground = PortableTys::new_in(alloc);
+        let param0 = ground.intern(PNode::Param(0)).expect("param0");
+        let args = ground.intern_list(&[param0]).expect("args");
+        let loop_trait = ItemKey(301);
+        let alias = ground
+            .intern(PNode::Alias { trait_: loop_trait, name: Name::of("Loop"), args })
+            .expect("alias");
+
+        let facts = SelfLoopFacts { calls: Cell::new(0) };
+        let err = normalize_ground_steps(&mut ground, alias, &facts, alloc)
+            .expect_err("NormStep::Reduced returning the same alias must not silently converge");
+        assert!(matches!(err, BuildError::Projection { trait_, .. } if trait_ == loop_trait));
+        assert_eq!(facts.calls.get(), super::ROUNDS);
+    }
 }

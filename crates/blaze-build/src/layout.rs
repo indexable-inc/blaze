@@ -104,6 +104,8 @@
 use core::alloc::Allocator;
 use core::fmt;
 
+pub use crate::normalize::NormStep;
+
 use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::guard;
@@ -288,13 +290,13 @@ pub trait LayoutFacts {
 
     /// The projection `<args[0] as trait_<args[1..]>>::name` (as `PNode::Alias` holds it) at
     /// concrete arguments, normalized by the front end's solver: `args` are types of `ground`
-    /// with no parameter and no projection inside; the answer is interned in `ground` and holds
-    /// no projection (the build still checks, and normalizes one it meets again: normalize.rs).
+    /// with no parameter and no projection inside; the answer is interned in `ground` and
+    /// distinguishes [`NormStep::Reduced`] from [`NormStep::Irreducible`] (normalize.rs).
     /// The default, and an answer the solver cannot give: [`crate::BuildError::Projection`]
     /// naming it. The Reference, "Associated Items", "Associated types". Here, not on `Adts`,
     /// because layout grounds a field of projection type too and reads only these facts; the
     /// walk reaches it through `Adts::facts`.
-    fn normalize(&self, trait_: ItemKey, name: Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, crate::BuildError> {
+    fn normalize(&self, trait_: ItemKey, name: Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<NormStep, crate::BuildError> {
         let _ = (args, ground);
         Err(crate::BuildError::Projection { trait_, name })
     }

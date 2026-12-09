@@ -882,14 +882,15 @@ impl LayoutFacts for TestWorld {
 
     /// The fixture solver: `<args[0] as Deref>::Target` by the rows of `projs`, compared as
     /// ground types (the ground table interns, so equal types are equal ids).
-    fn normalize(&self, trait_: ItemKey, name: Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
+    fn normalize(&self, trait_: ItemKey, name: Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<crate::NormStep, BuildError> {
         let refused = BuildError::Projection { trait_, name };
         if trait_ != DEREF || name != Name::of("Target") || args.len() != 1 {
             return Err(refused);
         }
         for &(self_, target) in self.projs.0.iter() {
             if crate::ground(self.types.view(), self_, &[], ground, blaze_own::testing::heap().alloc(), self)? == args[0] {
-                return crate::ground(self.types.view(), target, &[], ground, blaze_own::testing::heap().alloc(), self);
+                return crate::ground(self.types.view(), target, &[], ground, blaze_own::testing::heap().alloc(), self)
+                    .map(crate::NormStep::Reduced);
             }
         }
         Err(refused)
@@ -1029,8 +1030,16 @@ impl Adts for TestAdts<'_> {
         })
     }
 
-    fn legacy_const_generics(&self, item: ItemKey) -> &[u32] {
-        self.world.fns.0.iter().find(|f| f.key == item).map(|f| f.legacy_const_generics.0.as_slice()).unwrap_or(&[])
+    fn fn_sig_meta(&self, item: ItemKey) -> crate::FnSigMeta<'_> {
+        let legacy_const_generics = self
+            .world
+            .fns
+            .0
+            .iter()
+            .find(|f| f.key == item)
+            .map(|f| f.legacy_const_generics.0.as_slice())
+            .unwrap_or(&[]);
+        crate::FnSigMeta { c_variadic: None, legacy_const_generics }
     }
 
     /// The world's `extern "C"` fns are "C" (non-unwinding); every other unwinds.

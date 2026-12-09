@@ -644,9 +644,9 @@ fn asks_again(e: &RunError) -> bool {
     }
 }
 
-fn normalized<P: FrontEnd>(program: &P, trait_: ItemKey, name: blaze_typeck::Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
+fn normalized<P: FrontEnd>(program: &P, trait_: ItemKey, name: blaze_typeck::Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<blaze_build::NormStep, BuildError> {
     match program.normalize(trait_, name, args, ground) {
-        Ok(Some(t)) => Ok(t),
+        Ok(Some(t)) => Ok(blaze_build::NormStep::Reduced(t)),
         Ok(None) => Err(BuildError::Projection { trait_, name }),
         // The solver's own refusal (an unmade answer is `Missing`, which the instance loop
         // makes and asks again), never "not normalized".
@@ -824,7 +824,7 @@ impl<P: FrontEnd> LayoutFacts for FrontConsts<'_, P> {
         self.program.valid_range(key)
     }
 
-    fn normalize(&self, trait_: ItemKey, name: blaze_typeck::Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
+    fn normalize(&self, trait_: ItemKey, name: blaze_typeck::Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<blaze_build::NormStep, BuildError> {
         normalized(self.program, trait_, name, args, ground)
     }
 }
@@ -979,7 +979,7 @@ impl<P: FrontEnd> LayoutFacts for FrontAdts<'_, P> {
         self.0.valid_range(key)
     }
 
-    fn normalize(&self, trait_: ItemKey, name: blaze_typeck::Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
+    fn normalize(&self, trait_: ItemKey, name: blaze_typeck::Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<blaze_build::NormStep, BuildError> {
         normalized(self.0, trait_, name, args, ground)
     }
 
@@ -1211,6 +1211,13 @@ impl<P: FrontEnd> Adts for FrontAdts<'_, P> {
     /// From the front end (`FrontEnd::expr_site`): a trap row's site, with no file.
     fn expr_site(&self, owner: ItemKey, expr: ExprId) -> Option<u32> {
         self.0.expr_site(owner, expr)
+    }
+
+    fn fn_sig_meta(&self, item: ItemKey) -> blaze_build::FnSigMeta<'_> {
+        blaze_build::FnSigMeta {
+            c_variadic: self.0.c_variadic(item),
+            legacy_const_generics: self.0.legacy_const_generics(item),
+        }
     }
 
     fn c_variadic(&self, item: ItemKey) -> Option<u32> {

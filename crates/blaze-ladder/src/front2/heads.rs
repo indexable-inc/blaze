@@ -1857,6 +1857,42 @@ pub(super) struct FreeBodyHead<'s, 'n> {
 }
 
 impl FnHead<'_> {
+    /// Canonical lowering signature metadata projected from this function head.
+    ///
+    /// Every `Adts` / `FrontEnd` projection reads signature flags through this single home so
+    /// `EffectLowerFacts`, `Front2Program`, and `LazyProgram` cannot drift on `c_variadic`,
+    /// `legacy_const_generics`, or future signature flags.
+    pub fn sig_meta(&self) -> blaze_build::FnSigMeta<'_> {
+        blaze_build::FnSigMeta {
+            c_variadic: self.c_variadic.then_some(self.inputs.len() as u32),
+            legacy_const_generics: &self.legacy_const_generics,
+        }
+    }
+
+    /// Canonical type-checker [`tc::FnSig`] view of this function head, destructuring
+    /// [`Self::sig_meta`] exhaustively so no signature flag can be silently dropped.
+    pub fn fn_sig<'s>(&'s self, output: PTy, types: tc::PTys<'s>) -> tc::FnSig<'s> {
+        let blaze_build::FnSigMeta { c_variadic, legacy_const_generics } = self.sig_meta();
+        tc::FnSig {
+            parent_count: self.parent,
+            own_count: self.own,
+            declared_count: self.declared,
+            self_param: self.self_param,
+            header: self.header,
+            c_variadic: c_variadic.is_some(),
+            legacy_const_generics,
+            param_views: &self.param_views,
+            inputs: &self.inputs,
+            output,
+            types,
+            using_params: &self.using_params,
+            explicit_empty_using: self.explicit_empty_using,
+            return_region: self.return_regions.first().copied(),
+            return_regions: &self.return_regions,
+            param_regions: &self.param_regions,
+        }
+    }
+
     /// The constant evaluator asks this after resolving the callee. The intrinsic table and
     /// lang-item index supply its identity. Its qualifiers and body flag come from the head.
     pub(super) fn const_call<'n>(&self, names: impl NamesSource<'n>, index: &super::index::Index<'n>) -> blaze_consteval::FnKind {
@@ -1890,6 +1926,32 @@ pub struct CtorSig {
     pub generics: u32,
     pub inputs: blaze_own::Vec<PTy, Alloc<'static>>,
     pub output: PTy,
+}
+
+impl CtorSig {
+    /// Canonical type-checker [`tc::FnSig`] view of this tuple constructor.
+    pub fn fn_sig<'s>(&'s self, types: tc::PTys<'s>) -> tc::FnSig<'s> {
+        let blaze_build::FnSigMeta { c_variadic, legacy_const_generics } =
+            blaze_build::FnSigMeta::default();
+        tc::FnSig {
+            parent_count: 0,
+            own_count: self.generics,
+            declared_count: self.generics,
+            self_param: false,
+            header: tc::FnPtrHeader::RUST,
+            c_variadic: c_variadic.is_some(),
+            legacy_const_generics,
+            param_views: &[],
+            inputs: &self.inputs,
+            output: self.output,
+            types,
+            using_params: &[],
+            explicit_empty_using: false,
+            return_region: None,
+            return_regions: &[],
+            param_regions: &[],
+        }
+    }
 }
 
 /// An impl member fn's visibility as written (the Reference, "Visibility and privacy"), with

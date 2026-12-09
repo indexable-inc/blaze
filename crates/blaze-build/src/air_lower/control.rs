@@ -10,7 +10,7 @@ use blaze_typeck::{
     PatId, Stmt, StmtId, UintTy,
 };
 
-use super::{Lower, Target, ix, malformed};
+use super::{BindingTy, Lower, NonParamLocalKind, Target, ix, malformed};
 use crate::BuildError;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -178,7 +178,7 @@ using alloc: Alloc<'a> {
             && else_.is_none()
         {
             let ty = self.binding_type(pat)?;
-            let place = self.local(ty, LocalKind::Var(pat.0), ann.mutable)?;
+            let place = self.declare_var(ty, pat, ann.mutable)?;
             self.schedule(place, true, span)?;
             if let Some(init) = init {
                 // A reference initializer extends storage through the let scope.
@@ -405,7 +405,7 @@ using alloc: Alloc<'a> {
         let defers = self.defers.len();
         let value = self.operand(cond)?;
         let ty = self.new_type(PNode::Bool)?;
-        let result = self.local(ty, LocalKind::Temp(cond.0), false)?;
+        let result = self.local(ty, NonParamLocalKind::Temp(cond.0), false)?;
         let span = self.span(cond);
         self.assign(result, Value::Use(value), span)?;
         self.exit_scope(mark, defers, span)?;
@@ -806,7 +806,7 @@ using alloc: Alloc<'a> {
                 return Err(malformed("an AIR binding declaration without a binding"));
             };
             let ty = self.binding_type(pat)?;
-            let place = self.local(ty, LocalKind::Var(pat.0), ann.mutable)?;
+            let place = self.declare_var(ty, pat, ann.mutable)?;
             self.schedule(place, true, self.pat_span(pat))?;
             self.bind(pat, place)?;
         }
@@ -823,7 +823,7 @@ using alloc: Alloc<'a> {
             | Pat::Slice { .. }
             | Pat::Range { .. } => true,
             Pat::Path(_) if matches!(self.pat_def(pat), Some(Def::Const(_))) => {
-                let ty = self.pattern_type(pat)?;
+                let ty = self.pattern_type(pat)?.air_ty();
                 !matches!(self.node(ty)?, PNode::Ref(..))
             }
             Pat::Path(_) => true,
@@ -838,7 +838,7 @@ using alloc: Alloc<'a> {
         if !peel {
             return Ok(source);
         }
-        let matched = self.pattern_type(pat)?;
+        let matched = self.pattern_type(pat)?.air_ty();
         loop {
             let ty = self.air.0.places[source.index()].ty;
             if ty == matched {
@@ -894,7 +894,8 @@ using alloc: Alloc<'a> {
         match self.pat(pat)? {
             Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => Ok(()),
             Pat::Bind { ann, sub, .. } => {
-                let ty = self.binding_type(pat)?;
+                let binding_ty = self.binding_type(pat)?;
+                let ty = binding_ty.air_ty();
                 let src_ty = self.air.0.places[source.index()].ty;
                 let by_ref = ann.by_ref.or(if ty != src_ty {
                     match self.node(ty)? {
@@ -912,7 +913,7 @@ using alloc: Alloc<'a> {
                     (BindPhase::Guard, None) => {
                         let source_ty = self.ground_types[src_ty.index()];
                         let ref_ty = self.new_type(PNode::Ref(Mutbl::Not, source_ty))?;
-                        let reference = self.local(ref_ty, LocalKind::Temp(pat.0), false)?;
+                        let reference = self.local(ref_ty, NonParamLocalKind::Temp(pat.0), false)?;
                         self.schedule(reference, true, span)?;
                         self.borrow(reference, source, BorrowKind::Shared, span)?;
                         let guarded = self.project(reference, Proj::Deref, src_ty)?;
@@ -924,7 +925,7 @@ using alloc: Alloc<'a> {
                         let dest = if phase == BindPhase::Existing {
                             self.binding(pat)?
                         } else {
-                            let dest = self.local(ty, LocalKind::Var(pat.0), ann.mutable)?;
+                            let dest = self.declare_var(binding_ty, pat, ann.mutable)?;
                             self.schedule(dest, true, span)?;
                             dest
                         };
@@ -1000,9 +1001,9 @@ using alloc: Alloc<'a> {
         Ok(None)
     }
 
-    fn pattern_type(&mut self, pat: PatId) -> Result<AirTy, BuildError> using alloc: Alloc<'a> {
+    fn pattern_type(&mut self, pat: PatId) -> Result<BindingTy, BuildError> using alloc: Alloc<'a> {
         let ty = self.checked.pat_ty.get(pat.ix()).copied().ok_or(malformed("a pattern type"))?;
-        self.check_type(ty)
+        self.check_type(ty).map(BindingTy::from_checked)
     }
 
     fn pat_def(&self, pat: PatId) -> Option<Def> {
@@ -1089,7 +1090,7 @@ using alloc: Alloc<'a> {
                 if !self.adts.symbolic_air() && matches!(self.node(ty)?, PNode::Float(_)) {
                     self.reject_nan_pattern(pat, ty)?;
                 }
-                let rhs_place = self.local(ty, LocalKind::Temp(expr.0), false)?;
+                let rhs_place = self.local(ty, NonParamLocalKind::Temp(expr.0), false)?;
                 self.assign(rhs_place, Value::Use(rhs), span)?;
                 self.compare_pattern_places(pat, source, rhs_place, fail, expr, 0)?;
             }
@@ -1266,7 +1267,7 @@ using alloc: Alloc<'a> {
     fn pattern_len(&mut self, place: PlaceId, expr: ExprId, span: Span) -> Result<Operand, BuildError>
 using alloc: Alloc<'a> {
         let ty = self.new_type(PNode::Uint(UintTy::Usize))?;
-        let len = self.local(ty, LocalKind::Temp(expr.0), false)?;
+        let len = self.local(ty, NonParamLocalKind::Temp(expr.0), false)?;
         self.assign(len, Value::Len(place), span)?;
         Ok(Operand::Copy(len))
     }
@@ -1362,7 +1363,7 @@ using alloc: Alloc<'a> {
         let same = self.test_value(expr, BinOp::Eq, count, right_count)?;
         self.test_switch(same, 0, fail, span)?;
         let usize_ty = self.operand_type(count);
-        let index = self.local(usize_ty, LocalKind::Temp(expr.0), true)?;
+        let index = self.local(usize_ty, NonParamLocalKind::Temp(expr.0), true)?;
         let zero = self.constant(usize_ty, ConstKind::Scalar { bits: 0 })?;
         self.assign(index, Value::Use(zero), span)?;
         let head = self.block(BlockKind::Normal)?;
@@ -1496,7 +1497,7 @@ using alloc: Alloc<'a> {
                     let j = ix(j)?;
                     if rest == Some(j) {
                         if self.pat(child)? != Pat::Wild {
-                            let ty = self.pattern_type(child)?;
+                            let ty = self.pattern_type(child)?.air_ty();
                             let proj = Proj::Subslice { from: j, to: elems.len - j - 1, from_end: true };
                             out.push((child, self.project(source, proj, ty)?));
                         }
