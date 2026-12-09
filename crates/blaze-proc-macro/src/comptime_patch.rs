@@ -35,19 +35,19 @@
 //! | derive_more `Constructor` | no derive_more attribute [Attribute]; a struct [Shape] |
 //! | derive_more `Display` | no derive_more attribute [Attribute]; a one-field struct or an enum of unit variants [Shape] |
 //! | derive_more `IsVariant` | no derive_more attribute [Attribute]; an enum [Shape] |
-//! | strum `EnumCount` | an enum [Shape]; container strum attribute only `serialize_all = "<rule>"` [Attribute] |
-//! | strum `AsRefStr`, `IntoStaticStr`, `Display` | as `EnumCount`; variant strum attributes only `serialize`/`to_string = ".."` [Attribute] |
+//! | derive_more `Add`, `Sub` | a concrete struct with fields [Shape, Generics]; no derive_more attributes [Attribute] |
+//! | strum `EnumCount`, `VariantNames`, `AsRefStr`, `IntoStaticStr`, `Display` | enums [Shape]; supported serialization names and case rules [Attribute]; literal Display names [Format] |
+//! | strum `EnumString`, `EnumIter`, `FromRepr` | fieldless enums [Shape]; supported name attributes and integer representations [Attribute] |
+//! | clap `Parser`, `Subcommand`, `Args`, `ValueEnum` | concrete command structs and enums, with supported argument types and builder settings [Shape, Generics, Attribute] |
+//! | tokio `main`, `test` | input-free async functions with supported runtime settings [Shape, Generics, Attribute] |
+//! | zerocopy derives | field trait bounds and compile-time layout assertions, with concrete sized layouts for `KnownLayout` and `IntoBytes` [Shape, Generics, Attribute] |
+//! | num_enum derives | fieldless integer-repr enums with at most one default variant [Shape, Generics, Attribute] |
+//! | tracing `instrument` | sync and async functions with supported span fields and return events [Shape, Attribute] |
+//! | `async_trait` | traits with async declarations and trait impls with supported async signatures [Shape, Generics, Attribute] |
+//! | `pin_project` | named or tuple structs with argument-free pin projection [Shape, Attribute] |
 //! | paste `paste!` | each `[< .. >]` group of idents and string or integer literals, each with `:lower`/`:upper`/`:snake`/`:camel` modifiers only, pasting to a non-empty word [PasteSyntax] |
 //!
-//! # Supported Crates (Enabled by Default)
-//! | Crate | Macros |
-//! |---|---|
-//! | `serde_derive` | `#[derive(Serialize)]`, `#[derive(Deserialize)]` (structs, enums, generics, `rename`, `rename_all`, `transparent`, `default`, `skip`, `skip_serializing`, `skip_deserializing`, `deny_unknown_fields`, `crate`) |
-//! | `bytemuck_derive` | `#[derive(Zeroable)]`, `#[derive(Pod)]`, `#[derive(NoUninit)]`, `#[derive(AnyBitPattern)]`, `#[derive(TransparentWrapper)]` |
-//! | `thiserror_impl` | `#[derive(Error)]` (`#[error("...")]`, `#[error(transparent)]`, `#[from]`, `#[source]`, `#[backtrace]`) |
-//! | `derive_more` / `derive_more_impl` | `#[derive(From)]`, `#[derive(Into)]`, `#[derive(Deref)]`, `#[derive(DerefMut)]`, `#[derive(AsRef)]`, `#[derive(AsMut)]`, `#[derive(Constructor)]`, `#[derive(Display)]`, `#[derive(IsVariant)]` |
-//! | `strum_macros` | `#[derive(AsRefStr)]`, `#[derive(IntoStaticStr)]`, `#[derive(EnumCount)]`, `#[derive(Display)]` (`#[strum(serialize = "...")]`, `#[strum(serialize_all = "...")]`) |
-//! | `paste` | `paste! { ... }` (`[<a b>]` concatenation + `:lower`, `:upper`, `:snake`, `:camel`) |
+//! See [`crate::patches::PATCH_REGISTRY`] for the ecosystem patch registry.
 
 #![forbid(unsafe_code)]
 
@@ -55,13 +55,24 @@ use core::fmt::Write as _;
 use std::borrow::Cow;
 
 use blaze_expand::{
-    Delim, Edition, LitKind, ProcCall, ProcKind, Produced, Raw, Reads, Spacing, TokenKind,
+    Delim, Edition, LitKind, ProcCall, ProcKind, Produced, Raw, Reads, Spacing, SyntaxExtents, TokenKind,
     TokenOrigin, TokenStream, Transparency, lex,
 };
 use blaze_own::Alloc;
 
+use crate::patches::{
+    PatchKind, async_trait, proc_macro_version_entry, registry_entry, tracing_attrs,
+    clap_derive::plan_clap,
+    derive_more::{DeriveMoreMacro, emit_derive_more, plan_derive_more},
+    num_enum_derive::{NumEnumPlan, emit_num_enum, plan_num_enum},
+    pin_project::{PinProjectPlan, emit_pin_project, plan_pin_project},
+    strum_macros::{StrumPlan, emit_strum, plan_strum},
+    tokio_macros::{TokioPlan, emit_tokio, plan_tokio},
+    zerocopy_derive::{ZerocopyPlan, emit_zerocopy, plan_zerocopy},
+};
+
 /// Versioned digest domain used when caching pure comptime-patch expansions.
-pub const COMPTIME_PATCH_VERSION: &[u8] = b"blaze-comptime-patch-v6";
+pub const COMPTIME_PATCH_VERSION: &[u8] = b"blaze-comptime-patch-v7";
 
 /// Cumulative telemetry counters for the built-in comptime patch library: each call of a
 /// patched macro is counted once, by the route [`route`] chose for it.
@@ -161,22 +172,29 @@ const fn derive_export(name: &'static str, helpers: &'static [&'static str]) -> 
     PatchedExport { kind: ProcKind::Derive, name, helpers }
 }
 
+const fn attr_export(name: &'static str, helpers: &'static [&'static str]) -> PatchedExport {
+    PatchedExport { kind: ProcKind::Attr, name, helpers }
+}
+
 struct PatchCatalog {
     exports: &'static [PatchedExport],
     unpatched_derives: &'static [&'static str],
+    unpatched_attrs: &'static [&'static str],
 }
 
 macro_rules! patch_catalog {
-    ($($first:literal $(| $alias:literal)* => ($exports:expr, $unpatched:expr)),* $(,)?) => {
+    ($($first:literal $(| $alias:literal)* => ($exports:expr, $unpatched:expr $(, $attrs:expr)?)),* $(,)?) => {
         /// Canonical names shipped in the comptime patch registry.
         pub const SUPPORTED_CRATES: &[&str] = &[$($first, $($alias,)*)*];
 
         fn catalog(normalized: &str) -> Option<&'static PatchCatalog> {
-            match normalized {
+            let registered = registry_entry(PatchKind::ProcMacro, normalized)?;
+            match registered.crate_name {
                 $($first $(| $alias)* => {
                     const ENTRY: PatchCatalog = PatchCatalog {
                         exports: $exports,
                         unpatched_derives: $unpatched,
+                        unpatched_attrs: patch_catalog!(@attrs $($attrs)?),
                     };
                     Some(&ENTRY)
                 },)*
@@ -184,6 +202,8 @@ macro_rules! patch_catalog {
             }
         }
     };
+    (@attrs) => { &[] };
+    (@attrs $attrs:expr) => { $attrs };
 }
 
 patch_catalog! {
@@ -191,7 +211,7 @@ patch_catalog! {
         derive_export("Serialize", &["serde"]),
         derive_export("Deserialize", &["serde"]),
     ], &[]),
-    "thiserror_impl" => (&[
+    "thiserror-impl" | "thiserror_impl" => (&[
         derive_export("Error", &["error", "from", "source", "backtrace"]),
     ], &[]),
     "bytemuck_derive" => (&[
@@ -211,8 +231,10 @@ patch_catalog! {
         derive_export("Constructor", &[]),
         derive_export("Display", &["display"]),
         derive_export("IsVariant", &["is_variant"]),
+        derive_export("Add", &["add"]),
+        derive_export("Sub", &["sub"]),
     ], &[
-        "Add", "Sub", "BitAnd", "BitOr", "BitXor", "AddAssign", "SubAssign",
+        "BitAnd", "BitOr", "BitXor", "AddAssign", "SubAssign",
         "BitAndAssign", "BitOrAssign", "BitXorAssign", "Debug", "Binary", "Octal",
         "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer", "Eq", "PartialEq",
         "Error", "FromStr", "Index", "IndexMut", "IntoIterator", "Mul", "Div", "Rem",
@@ -224,17 +246,64 @@ patch_catalog! {
         derive_export("IntoStaticStr", &["strum"]),
         derive_export("EnumCount", &["strum"]),
         derive_export("Display", &["strum"]),
+        derive_export("EnumString", &["strum"]),
+        derive_export("EnumIter", &["strum"]),
+        derive_export("VariantNames", &["strum"]),
+        derive_export("FromRepr", &["strum"]),
     ], &[
-        "EnumIter", "EnumString", "EnumVariantNames", "EnumMessage", "EnumProperty",
-        "EnumDiscriminants", "FromRepr", "VariantArray", "VariantNames", "AsStaticStr",
+        "EnumVariantNames", "EnumMessage", "EnumProperty",
+        "EnumDiscriminants", "VariantArray", "AsStaticStr",
         "ToString", "EnumIs", "EnumTryAs", "EnumTable",
     ]),
+    "clap_derive" => (&[
+        derive_export("ValueEnum", &["value", "clap"]),
+        derive_export("Parser", &["command", "arg", "group", "clap", "structopt"]),
+        derive_export("Subcommand", &["command", "arg", "group", "clap"]),
+        derive_export("Args", &["command", "arg", "group", "clap"]),
+    ], &[]),
+    "tokio-macros" | "tokio_macros" => (&[
+        attr_export("main", &[]), attr_export("test", &[]),
+        attr_export("main_rt", &[]), attr_export("test_rt", &[]),
+    ], &[], &["main_fail", "test_fail", "select_priv_declare_output_enum", "select_priv_clean_pattern"]),
+    "zerocopy-derive" | "zerocopy_derive" => (&[
+        derive_export("FromBytes", &["zerocopy"]),
+        derive_export("IntoBytes", &["zerocopy"]),
+        derive_export("Immutable", &["zerocopy"]),
+        derive_export("KnownLayout", &["zerocopy"]),
+        derive_export("Unaligned", &["zerocopy"]),
+    ], &["TryFromBytes", "FromZeros", "ByteEq", "ByteHash", "SplitAt"]),
+    "num_enum_derive" => (&[
+        derive_export("TryFromPrimitive", &["num_enum"]),
+        derive_export("IntoPrimitive", &["num_enum"]),
+        derive_export("FromPrimitive", &["num_enum", "default"]),
+    ], &["UnsafeFromPrimitive", "Default"]),
+    "tracing-attributes" | "tracing_attributes" => (&[attr_export("instrument", &[])], &[]),
+    "async-trait" | "async_trait" => (&[attr_export("async_trait", &[])], &[]),
+    "pin-project-internal" | "pin_project_internal" => (
+        &[attr_export("pin_project", &["pin"])], &[], &["pinned_drop"]
+    ),
     "paste" => (&[PatchedExport { kind: ProcKind::FnLike, name: "paste", helpers: &[] }], &[]),
 }
 
 /// Exports implemented by the canonical patch registry.
 pub fn patched_exports(crate_name: &str) -> Option<&'static [PatchedExport]> {
-    Some(catalog(&normalize_crate_name(crate_name))?.exports)
+    let (name, version) = crate_label(crate_name);
+    let exports = catalog(name)?.exports;
+    if let Some(version) = version {
+        // A release can cover a prefix of the crate's exports. Their order is checked against
+        // the registry, so synthetic export indices remain the same for every supported release.
+        let entry = proc_macro_version_entry(name, version)?;
+        return exports.get(..entry.items_or_cfgs.len());
+    }
+    Some(exports)
+}
+
+fn crate_label(label: &str) -> (&str, Option<&str>) {
+    let label = label.trim();
+    match label.split_once(char::is_whitespace) {
+        Some((name, version)) => (name, Some(version.trim())),
+        None => (label, None),
+    }
 }
 
 /// Synthetic module exports with indices in catalog order.
@@ -251,7 +320,7 @@ pub fn patched_module_exports(crate_name: &str) -> Option<Vec<crate::module::Exp
 
 /// Normalize a crate name or `"name version"` label into a canonical underscore-separated crate name.
 pub fn normalize_crate_name(label_or_name: &str) -> String {
-    let base = label_or_name.split_whitespace().next().unwrap_or(label_or_name);
+    let (base, _) = crate_label(label_or_name);
     base.replace('-', "_")
 }
 
@@ -287,6 +356,7 @@ pub enum ElisionVerdict {
 pub enum ElisionPlant {
     None,
     IgnoreUnknownSerdeAttr,
+    IgnoreUnknownAttr,
     ElideBlindly,
 }
 
@@ -309,6 +379,9 @@ pub fn check_sources_elision_with_plant(
     let Some(catalog) = catalog(&normalized) else {
         return ElisionVerdict::Required { reason: ElisionDeclined::NotPatchedCrate };
     };
+    let Some(covered) = patched_exports(crate_name) else {
+        return ElisionVerdict::Required { reason: ElisionDeclined::NotPatchedCrate };
+    };
     if plant == ElisionPlant::ElideBlindly {
         return ElisionVerdict::Elided { checked_calls: 0 };
     }
@@ -319,7 +392,7 @@ pub fn check_sources_elision_with_plant(
                 reason: ElisionDeclined::UnsupportedItem(Declined::Unparsed),
             };
         };
-        match check_source_elision(&normalized, catalog, &tokens, edition, plant, alloc) {
+        match check_source_elision(crate_name, catalog, covered, &tokens, edition, plant, alloc) {
             Ok(calls) => checked_calls += calls,
             Err(reason) => return ElisionVerdict::Required { reason },
         }
@@ -334,14 +407,16 @@ impl PatchCatalog {
                 return false;
             }
             let name = tokens.text_at(at).trim_start_matches("r#");
-            self.unpatched_derives.contains(&name) || self.exports.iter().any(|export| export.name == name)
+            self.unpatched_derives.contains(&name) || self.unpatched_attrs.contains(&name)
+                || self.exports.iter().any(|export| export.name == name)
         })
     }
 }
 
 fn check_source_elision(
-    crate_name: &str,
+    label: &str,
     catalog: &PatchCatalog,
+    covered: &[PatchedExport],
     tokens: &TokenStream<'_>,
     edition: Edition,
     plant: ElisionPlant,
@@ -349,7 +424,12 @@ fn check_source_elision(
 ) -> Result<u64, ElisionDeclined> {
     use ElisionDeclined::{DynamicMacroExpansion, UnpatchedMacro, UnsupportedItem};
     let unparsed = UnsupportedItem(Declined::Unparsed);
+    let crate_name = normalize_crate_name(label);
+    let uncovered_derive = |name| catalog.unpatched_derives.contains(&name)
+        || catalog.exports.iter().any(|export| export.kind == ProcKind::Derive && export.name == name)
+            && !covered.iter().any(|export| export.kind == ProcKind::Derive && export.name == name);
     let mut checked_calls = 0;
+    let mut helper_scope_end = 0;
     let mut at = 0;
     while at < tokens.len() {
         if is_any_ident(tokens, at) && is_punct(tokens, at + 1, '!') {
@@ -360,9 +440,9 @@ fn check_source_elision(
             }
             let open = at + if name == "macro_rules" { 3 } else { 2 };
             if let Some(close) = tokens.close_of(open) {
-                if catalog.exports.iter().any(|export| export.kind == ProcKind::FnLike && export.name == name) {
+                if covered.iter().any(|export| export.kind == ProcKind::FnLike && export.name == name) {
                     let body = tokens.copy_in(open + 1..close, alloc).map_err(|_| unparsed)?;
-                    let planned = plan(crate_name, ProcKind::FnLike, name, &body).map_err(UnsupportedItem)?;
+                    let planned = plan(label, ProcKind::FnLike, name, &body).map_err(UnsupportedItem)?;
                     let expanded = emit(&planned, &body).ok_or(unparsed)?;
                     let output = lex(&expanded, edition, alloc).map_err(|_| unparsed)?;
                     if (0..output.len()).any(|i| is_punct(&output, i, '#') || is_punct(&output, i, '!')) {
@@ -379,9 +459,15 @@ fn check_source_elision(
 
         if is_ident(tokens, at, "use") || is_ident(tokens, at, "extern") {
             let end = (at + 1..tokens.len()).find(|&i| is_punct(tokens, i, ';')).unwrap_or(tokens.len());
+            if (at + 1..end).any(|i| is_any_ident(tokens, i) && {
+                let name = tokens.text_at(i).trim_start_matches("r#");
+                uncovered_derive(name) || catalog.unpatched_attrs.contains(&name)
+            }) {
+                return Err(UnpatchedMacro);
+            }
             if (at + 1..end).any(|i| is_ident(tokens, i, "as"))
                 && (catalog.mentions_macro(tokens, at + 1..end)
-                    || (at + 1..end).any(|i| is_ident(tokens, i, crate_name)))
+                    || (at + 1..end).any(|i| is_ident(tokens, i, &crate_name)))
             {
                 return Err(DynamicMacroExpansion);
             }
@@ -393,7 +479,9 @@ fn check_source_elision(
         }
         let start = at;
         let mut derives = Vec::new();
+        let mut attrs = Vec::new();
         while is_punct(tokens, at, '#') {
+            let attr_start = at;
             let inner = is_punct(tokens, at + 1, '!');
             let open = at + if inner { 2 } else { 1 };
             if !matches!(tokens.tokens().get(open).map(|token| token.kind), Some(TokenKind::Open(Delim::Bracket))) {
@@ -405,49 +493,97 @@ fn check_source_elision(
             }
             if !inner && is_ident(tokens, open + 1, "derive") {
                 let args = open + 2;
+                if !matches!(tokens.tokens().get(args).map(|token| token.kind), Some(TokenKind::Open(Delim::Paren))) {
+                    return Err(unparsed);
+                }
                 let args_end = tokens.close_of(args).filter(|end| *end + 1 == close).ok_or(unparsed)?;
-                for tail in args + 1..args_end {
-                    if !is_any_ident(tokens, tail) || (tail + 1 != args_end && !is_punct(tokens, tail + 1, ',')) {
-                        continue;
+                let mut next = args + 1;
+                while next < args_end {
+                    let (owner, name, tail) = attribute_path(tokens, next, args_end).ok_or(unparsed)?;
+                    if tail != args_end && !is_punct(tokens, tail, ',') {
+                        return Err(unparsed);
                     }
-                    let name = tokens.text_at(tail).trim_start_matches("r#");
-                    if catalog.unpatched_derives.contains(&name) {
+                    if uncovered_derive(name) {
                         return Err(UnpatchedMacro);
                     }
-                    if catalog.exports.iter().any(|export| export.kind == ProcKind::Derive && export.name == name) {
-                        derives.push(name);
-                    } else if is_punct(tokens, tail - 1, ':')
+                    if covered.iter().any(|export| export.kind == ProcKind::Derive && export.name == name) {
+                        derives.push((name, attr_start..close + 1));
+                    } else if owner.is_some()
                         || !matches!(name, "Clone" | "Copy" | "Debug" | "Default" | "Eq" | "Hash"
                             | "Ord" | "PartialEq" | "PartialOrd")
                     {
                         return Err(DynamicMacroExpansion);
                     }
+                    next = tail + 1;
                 }
-            } else if !is_any_ident(tokens, open + 1) || is_punct(tokens, open + 2, ':')
-                || !matches!(tokens.text_at(open + 1), "allow" | "deny" | "expect" | "forbid" | "warn"
-                    | "cfg" | "doc" | "feature" | "no_core" | "no_std" | "no_main" | "repr"
-                    | "inline" | "cold" | "must_use" | "macro_export" | "macro_use"
-                    | "serde" | "bytemuck" | "error" | "source" | "from" | "backtrace"
-                    | "strum" | "default" | "deprecated" | "test" | "ignore" | "should_panic")
-            {
-                return Err(DynamicMacroExpansion);
+            } else {
+                attrs.push((attr_start, open, close, inner));
             }
             at = close + 1;
             if inner {
                 break;
             }
         }
-        if derives.is_empty() {
+        let mut macro_attr = None;
+        for (attr_start, open, close, inner) in attrs {
+            let (owner, name, args_at) = attribute_path(tokens, open + 1, close)
+                .ok_or(DynamicMacroExpansion)?;
+            let builtin_test = owner.is_none() && name == "test" && args_at == close
+                && !async_function(tokens, at);
+            if !inner && !builtin_test && owner.is_none_or(|owner| attr_owner(&crate_name, owner)) {
+                if catalog.unpatched_attrs.contains(&name) {
+                    return Err(UnpatchedMacro);
+                }
+                if covered.iter().any(|export| export.kind == ProcKind::Attr && export.name == name) {
+                    if macro_attr.replace((name, attr_start..close + 1, args_at..close)).is_some() {
+                        return Err(DynamicMacroExpansion);
+                    }
+                    continue;
+                }
+            }
+            let helper = helper_attr(name) && (!derives.is_empty() || attr_start < helper_scope_end);
+            if !(builtin_test || owner.is_none() && (passive_attr(name) || helper))
+                && plant != ElisionPlant::IgnoreUnknownAttr
+            {
+                return Err(DynamicMacroExpansion);
+            }
+        }
+        if derives.is_empty() && macro_attr.is_none() {
             continue;
         }
 
-        let end = derived_item_end(tokens, at).ok_or(unparsed)?;
-        let item = tokens.copy_in(start..end, alloc).map_err(|_| unparsed)?;
-        for name in derives {
+        let end = attributed_item_end(tokens, at).ok_or(unparsed)?;
+        if !derives.is_empty() || macro_attr.as_ref().is_some_and(|(name, _, _)| *name == "pin_project") {
+            helper_scope_end = end.max(helper_scope_end);
+        }
+        if let Some((name, removed, args)) = macro_attr {
+            if !derives.is_empty() {
+                return Err(DynamicMacroExpansion);
+            }
+            let args = if args.is_empty() {
+                None
+            } else {
+                if !matches!(tokens.tokens()[args.start].kind, TokenKind::Open(Delim::Paren))
+                    || tokens.close_of(args.start) != Some(args.end - 1)
+                {
+                    return Err(UnsupportedItem(Declined::Attribute));
+                }
+                let args = tokens.copy_in(args.start + 1..args.end - 1, alloc).map_err(|_| unparsed)?;
+                if (0..args.len()).any(|i| is_any_ident(&args, i) && is_punct(&args, i + 1, '!')) {
+                    return Err(DynamicMacroExpansion);
+                }
+                Some(args)
+            };
+            let item = item_without_attr(tokens, start..end, removed, alloc).ok_or(unparsed)?;
+            plan_with_attr(label, ProcKind::Attr, name, args.as_ref(), &item).map_err(UnsupportedItem)?;
+            checked_calls += 1;
+        }
+        for (name, removed) in derives {
+            let item = item_without_attr(tokens, start..end, removed, alloc).ok_or(unparsed)?;
             if plant == ElisionPlant::IgnoreUnknownSerdeAttr && crate_name == "serde_derive" {
                 plan_serde_with_plant(&item, name == "Deserialize", true).map_err(UnsupportedItem)?;
             } else {
-                plan(crate_name, ProcKind::Derive, name, &item).map_err(UnsupportedItem)?;
+                plan(label, ProcKind::Derive, name, &item).map_err(UnsupportedItem)?;
             }
             checked_calls += 1;
         }
@@ -456,9 +592,108 @@ fn check_source_elision(
     Ok(checked_calls)
 }
 
-fn derived_item_end(tokens: &TokenStream<'_>, mut at: usize) -> Option<usize> {
+fn item_without_attr<'a>(
+    tokens: &TokenStream<'_>,
+    item: core::ops::Range<usize>,
+    removed: core::ops::Range<usize>,
+    alloc: Alloc<'a>,
+) -> Option<TokenStream<'a>> {
+    let mut result = TokenStream::new_in(alloc);
+    for i in (item.start..removed.start).chain(removed.end..item.end) {
+        result.push_from(tokens, i).ok()?;
+    }
+    Some(result)
+}
+
+fn attribute_path<'t>(tokens: &'t TokenStream<'_>, mut at: usize, end: usize) -> Option<(Option<&'t str>, &'t str, usize)> {
+    let absolute = is_punct(tokens, at, ':') && is_punct(tokens, at + 1, ':');
+    if absolute {
+        at += 2;
+    }
+    if at >= end || !is_any_ident(tokens, at) {
+        return None;
+    }
+    let first = tokens.text_at(at).trim_start_matches("r#");
+    let mut name = first;
+    at += 1;
+    let mut qualified = absolute;
+    while at < end && is_punct(tokens, at, ':') {
+        if at + 2 >= end || !is_punct(tokens, at + 1, ':') || !is_any_ident(tokens, at + 2) {
+            return None;
+        }
+        name = tokens.text_at(at + 2).trim_start_matches("r#");
+        at += 3;
+        qualified = true;
+    }
+    Some((qualified.then_some(first), name, at))
+}
+
+fn attr_owner(crate_name: &str, owner: &str) -> bool {
+    owner == crate_name
+        || matches!((crate_name, owner), ("tokio_macros", "tokio")
+            | ("tracing_attributes", "tracing") | ("pin_project_internal", "pin_project"))
+}
+
+fn passive_attr(name: &str) -> bool {
+    matches!(name, "allow" | "deny" | "expect" | "forbid" | "warn"
+        | "cfg" | "doc" | "feature" | "no_core" | "no_std" | "no_main" | "repr"
+        | "inline" | "cold" | "must_use" | "macro_export" | "macro_use"
+        | "deprecated" | "ignore" | "should_panic"
+        | "track_caller" | "non_exhaustive" | "automatically_derived")
+}
+
+fn helper_attr(name: &str) -> bool {
+    matches!(name, "serde" | "bytemuck" | "error" | "source" | "from" | "backtrace"
+        | "strum" | "default"
+        | "arg" | "command" | "value" | "clap" | "group" | "structopt"
+        | "zerocopy" | "num_enum" | "pin" | "add" | "sub" | "into"
+        | "deref" | "deref_mut" | "as_ref" | "as_mut" | "display" | "is_variant" | "constructor"
+        | "zeroable" | "transparent")
+}
+
+fn item_qualifiers(tokens: &TokenStream<'_>, mut at: usize) -> (usize, bool) {
+    parse_visibility(tokens, &mut at, tokens.len());
+    let mut asynchronous = false;
+    while is_any_ident(tokens, at) {
+        match tokens.text_at(at) {
+            "async" => asynchronous = true,
+            "const" | "unsafe" | "default" => {}
+            "extern" => {
+                if matches!(tokens.tokens().get(at + 1).map(|t| t.kind), Some(TokenKind::Literal { .. })) {
+                    at += 1;
+                }
+            }
+            _ => break,
+        }
+        at += 1;
+    }
+    (at, asynchronous)
+}
+
+fn async_function(tokens: &TokenStream<'_>, at: usize) -> bool {
+    let (at, asynchronous) = item_qualifiers(tokens, at);
+    asynchronous && is_ident(tokens, at, "fn")
+}
+
+fn attributed_item_end(tokens: &TokenStream<'_>, at: usize) -> Option<usize> {
+    let (mut at, _) = item_qualifiers(tokens, at);
     let len = tokens.len();
-    parse_visibility(tokens, &mut at, len);
+    if is_any_ident(tokens, at) && matches!(tokens.text_at(at), "fn" | "trait" | "impl") {
+        let mut depth = 0usize;
+        at += 1;
+        while let Some(token) = tokens.tokens().get(at) {
+            match token.kind {
+                TokenKind::Open(Delim::Brace) if depth == 0 => return Some(tokens.close_of(at)? + 1),
+                TokenKind::Open(_) => at = tokens.close_of(at)?,
+                TokenKind::Punct { char: ';', .. } if depth == 0 => return Some(at + 1),
+                TokenKind::Punct { char: '<', .. } => depth += 1,
+                TokenKind::Punct { char: '>', .. } if !arrow_end(tokens, at) => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            at += 1;
+        }
+        return None;
+    }
     if !["struct", "enum", "union"].iter().any(|kind| is_ident(tokens, at, kind))
         || !is_any_ident(tokens, at + 1)
     {
@@ -479,12 +714,14 @@ fn derived_item_end(tokens: &TokenStream<'_>, mut at: usize) -> Option<usize> {
     }
 }
 
-/// Returns `true` if `stream` contains macro-rules hygiene markers (`Delim::Invisible`, `$crate`,
-/// or `crate::` paths that may carry macro-expansion hygiene), in which case re-lexing a generated
-/// string would drop hygiene, so [`plan`] declines the call (the real proc macro's).
-fn has_hygiene_sensitive_tokens(stream: &TokenStream<'_>) -> bool {
+/// Returns `true` for expansion contexts, invisible fragments and crate paths whose hygiene
+/// the patch cannot preserve when it re-lexes output.
+pub(crate) fn has_hygiene_sensitive_tokens(stream: &TokenStream<'_>) -> bool {
     let tokens = stream.tokens();
     for i in 0..tokens.len() {
+        if tokens[i].ctx.node().is_some() {
+            return true;
+        }
         match tokens[i].kind {
             TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible) => return true,
             TokenKind::Ident { .. } if stream.text_at(i) == "$crate" => return true,
@@ -509,6 +746,24 @@ fn has_hygiene_sensitive_tokens(stream: &TokenStream<'_>) -> bool {
     false
 }
 
+fn well_formed_tokens(stream: &TokenStream<'_>) -> bool {
+    let mut groups = Vec::new();
+    for (at, token) in stream.tokens().iter().enumerate() {
+        match token.kind {
+            TokenKind::Open(delim) => groups.push(delim),
+            TokenKind::Close(delim) if groups.pop() != Some(delim) => return false,
+            TokenKind::Literal { suffix_len, .. } => {
+                let text = stream.text_at(at);
+                if !text.len().checked_sub(suffix_len as usize).is_some_and(|split| text.is_char_boundary(split)) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    groups.is_empty()
+}
+
 /// The route of a call of `(crate_name, kind, macro_name)`: the patch's predicate ([`plan`]) is
 /// asked first and alone, over the input's shape; it accepts with a [`Plan`] (the checked
 /// input, rule 74) or declines with a [`Declined`] reason, and nothing has been expanded
@@ -522,7 +777,7 @@ pub fn route<'a>(
     edition: Edition,
     alloc: Alloc<'a>,
 ) -> Result<Route<'a>, PatchBug> {
-    let plan = match plan(crate_name, kind, macro_name, call.input) {
+    let plan = match plan_with_attr(crate_name, kind, macro_name, call.attr_args, call.input) {
         Ok(plan) => plan,
         Err(declined) => return Ok(Route::Real(declined)),
     };
@@ -544,19 +799,42 @@ enum Planned {
     Thiserror(ThiserrorPlan),
     DeriveMore(ParsedAdt, DeriveMoreMacro),
     Strum(StrumPlan),
+    Source(String),
+    Tokio(TokioPlan),
+    Zerocopy(ZerocopyPlan),
+    NumEnum(NumEnumPlan),
+    PinProject(PinProjectPlan),
     Paste(Vec<String>),
 }
 
 /// The patch's predicate: whether it covers `input` for `(crate_name, kind, macro_name)`,
 /// total over every input (see the module docs' table per macro).
 pub fn plan(crate_name: &str, kind: ProcKind, macro_name: &str, input: &TokenStream<'_>) -> Result<Plan, Declined> {
+    plan_with_attr(crate_name, kind, macro_name, None, input)
+}
+
+/// Checks a macro's input and its optional attribute arguments before expansion.
+pub fn plan_with_attr(
+    crate_name: &str,
+    kind: ProcKind,
+    macro_name: &str,
+    attr_args: Option<&TokenStream<'_>>,
+    input: &TokenStream<'_>,
+) -> Result<Plan, Declined> {
     if !has_patch(crate_name, kind, macro_name) {
         return Err(Declined::NotPatched);
     }
-    if has_hygiene_sensitive_tokens(input) {
+    if has_hygiene_sensitive_tokens(input) || attr_args.is_some_and(has_hygiene_sensitive_tokens) {
         return Err(Declined::HygieneSensitive);
     }
+    if !well_formed_tokens(input) {
+        return Err(Declined::Unparsed);
+    }
+    if attr_args.is_some_and(|args| !well_formed_tokens(args)) {
+        return Err(Declined::Attribute);
+    }
     let norm = normalize_crate_name(crate_name);
+    let (_, version) = crate_label(crate_name);
     let what = match (norm.as_str(), kind, macro_name) {
         ("serde_derive", ProcKind::Derive, "Serialize") => Planned::Serde(plan_serde(input, false)?),
         ("serde_derive", ProcKind::Derive, "Deserialize") => Planned::Serde(plan_serde(input, true)?),
@@ -567,6 +845,13 @@ pub fn plan(crate_name: &str, kind: ProcKind, macro_name: &str, input: &TokenStr
             Planned::DeriveMore(adt, which)
         }
         ("strum_macros", ProcKind::Derive, m) => Planned::Strum(plan_strum(input, m)?),
+        ("clap_derive", ProcKind::Derive, m) => Planned::Source(plan_clap(input, m, version)?),
+        ("tokio_macros", ProcKind::Attr, m) => Planned::Tokio(plan_tokio(input, m, attr_args)?),
+        ("zerocopy_derive", ProcKind::Derive, m) => Planned::Zerocopy(plan_zerocopy(input, m, version)?),
+        ("num_enum_derive", ProcKind::Derive, m) => Planned::NumEnum(plan_num_enum(input, m)?),
+        ("tracing_attributes", ProcKind::Attr, "instrument") => Planned::Source(tracing_attrs::plan_instrument(input, attr_args, version)?),
+        ("async_trait", ProcKind::Attr, "async_trait") => Planned::Source(async_trait::plan_async_trait(input, attr_args)?),
+        ("pin_project_internal", ProcKind::Attr, "pin_project") => Planned::PinProject(plan_pin_project(input, attr_args, version)?),
         ("paste", ProcKind::FnLike, "paste") => Planned::Paste(plan_paste(input)?),
         _ => return Err(Declined::NotPatched),
     };
@@ -582,6 +867,11 @@ fn emit(plan: &Plan, input: &TokenStream<'_>) -> Option<String> {
         Planned::Thiserror(p) => emit_thiserror(p, input),
         Planned::DeriveMore(adt, which) => emit_derive_more(adt, *which),
         Planned::Strum(p) => Some(emit_strum(p)),
+        Planned::Source(code) => Some(code.clone()),
+        Planned::Tokio(p) => Some(emit_tokio(p)),
+        Planned::Zerocopy(p) => Some(emit_zerocopy(p)),
+        Planned::NumEnum(p) => Some(emit_num_enum(p)),
+        Planned::PinProject(p) => Some(emit_pin_project(p)),
         Planned::Paste(pasted) => emit_paste(input, pasted),
     }
 }
@@ -605,72 +895,92 @@ fn lex_to_produced<'a>(code: &str, edition: Edition, alloc: Alloc<'a>) -> Option
 // =================================================================================================
 
 #[derive(Clone, Debug)]
-struct RawAttr {
+pub(crate) struct RawAttr {
     /// Leading path segments joined by `::` (e.g. `"serde"`, `"repr"`, `"error"`, `"from"`).
-    path: String,
-    /// Raw text inside `(...)` if parenthesized, or `= ...` if name-value.
-    args: Option<String>,
+    pub(crate) path: String,
+    /// Raw text inside `(...)` if parenthesized, or after `=` if name-value.
+    pub(crate) args: Option<String>,
+    pub(crate) is_list: bool,
+}
+
+impl RawAttr {
+    pub(crate) fn meta_items(&self) -> Option<Vec<&str>> {
+        if !self.is_list {
+            return None;
+        }
+        let args = self.args.as_deref()?.trim();
+        let items = split_meta_items(args);
+        let mut rest = args;
+        for (index, item) in items.iter().enumerate() {
+            if index != 0 {
+                rest = rest.strip_prefix(',')?.trim_start();
+            }
+            rest = rest.strip_prefix(*item)?.trim_start();
+        }
+        (rest.is_empty() || (rest == "," && !items.is_empty())).then_some(items)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AdtKind {
+pub(crate) enum AdtKind {
     Struct,
     Enum,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FieldsShape {
+pub(crate) enum FieldsShape {
     Named,
     Tuple,
     Unit,
 }
 
 #[derive(Clone, Debug)]
-struct ParsedField {
-    attrs: Vec<RawAttr>,
-    name: Option<String>,
-    ty: String,
-    ty_range: (usize, usize),
+pub(crate) struct ParsedField {
+    pub(crate) attrs: Vec<RawAttr>,
+    pub(crate) name: Option<String>,
+    pub(crate) ty: String,
+    pub(crate) ty_range: (usize, usize),
 }
 
 #[derive(Clone, Debug)]
-struct ParsedVariant {
-    attrs: Vec<RawAttr>,
-    name: String,
-    shape: FieldsShape,
-    fields: Vec<ParsedField>,
+pub(crate) struct ParsedVariant {
+    pub(crate) attrs: Vec<RawAttr>,
+    pub(crate) name: String,
+    pub(crate) shape: FieldsShape,
+    pub(crate) fields: Vec<ParsedField>,
+    pub(crate) discriminant: Option<String>,
 }
 
 #[derive(Clone, Debug)]
-struct GenericParam {
+pub(crate) struct GenericParam {
     /// Full parameter declaration without defaults (e.g. `'a`, `T: Clone`, `const N: usize`).
-    decl: String,
+    pub(crate) decl: String,
     /// Argument form for `Type<...>` (e.g. `'a`, `T`, `N`).
-    arg: String,
-    kind: GenericParamKind,
+    pub(crate) arg: String,
+    pub(crate) kind: GenericParamKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GenericParamKind {
+pub(crate) enum GenericParamKind {
     Lifetime,
     Type,
     Const,
 }
 
 #[derive(Clone, Debug)]
-struct ParsedAdt {
-    attrs: Vec<RawAttr>,
-    vis: String,
-    kind: AdtKind,
-    name: String,
-    generics: Vec<GenericParam>,
-    where_predicates: Vec<String>,
+pub(crate) struct ParsedAdt {
+    pub(crate) attrs: Vec<RawAttr>,
+    pub(crate) vis: String,
+    pub(crate) kind: AdtKind,
+    pub(crate) name: String,
+    pub(crate) generics: Vec<GenericParam>,
+    pub(crate) where_predicates: Vec<String>,
     /// For structs: a single variant with `name == adt.name`. For enums: all variants.
-    variants: Vec<ParsedVariant>,
+    pub(crate) variants: Vec<ParsedVariant>,
 }
 
 impl ParsedAdt {
-    fn impl_generics(&self, extra_lifetime: Option<&str>) -> String {
+    pub(crate) fn impl_generics(&self, extra_lifetime: Option<&str>) -> String {
         if self.generics.is_empty() && extra_lifetime.is_none() {
             return String::new();
         }
@@ -691,7 +1001,7 @@ impl ParsedAdt {
         out
     }
 
-    fn ty_generics(&self) -> String {
+    pub(crate) fn ty_generics(&self) -> String {
         if self.generics.is_empty() {
             return String::new();
         }
@@ -706,7 +1016,7 @@ impl ParsedAdt {
         out
     }
 
-    fn where_clause_with_bounds(&self, extra_type_bounds: &[&str]) -> String {
+    pub(crate) fn where_clause_with_bounds(&self, extra_type_bounds: &[&str]) -> String {
         let mut preds: Vec<String> = self.where_predicates.clone();
         for g in &self.generics {
             if g.kind == GenericParamKind::Type {
@@ -722,18 +1032,19 @@ impl ParsedAdt {
         }
     }
 
-    fn has_cfg_on_members(&self) -> bool {
-        for v in &self.variants {
-            if v.attrs.iter().any(|a| a.path == "cfg" || a.path == "cfg_attr") {
-                return true;
-            }
-            for f in &v.fields {
-                if f.attrs.iter().any(|a| a.path == "cfg" || a.path == "cfg_attr") {
-                    return true;
-                }
-            }
+    pub(crate) fn check_attributes(&self) -> Result<(), Declined> {
+        let members = || self.variants.iter().flat_map(|variant| {
+            variant.attrs.iter().chain(variant.fields.iter().flat_map(|field| field.attrs.iter()))
+        });
+        if members().any(|attr| matches!(attr.path.as_str(), "cfg" | "cfg_attr")) {
+            return Err(Declined::CfgOnMembers);
         }
-        false
+        if self.attrs.iter().chain(members()).any(|attr| {
+            attr.path != "derive" && !passive_attr(&attr.path) && !helper_attr(&attr.path)
+        }) {
+            return Err(Declined::Attribute);
+        }
+        Ok(())
     }
 }
 
@@ -777,7 +1088,7 @@ fn write_literal(out: &mut String, kind: LitKind, text: &str, suffix_len: u32) {
 }
 
 /// Render a token slice `[start..end)` back into valid Rust source text.
-fn render_tokens(stream: &TokenStream<'_>, start: usize, end: usize) -> String {
+pub(crate) fn render_tokens(stream: &TokenStream<'_>, start: usize, end: usize) -> String {
     let tokens = stream.tokens();
     let mut out = String::new();
     let mut i = start;
@@ -877,20 +1188,25 @@ fn render_tokens(stream: &TokenStream<'_>, start: usize, end: usize) -> String {
     out.trim().to_owned()
 }
 
-fn is_punct(stream: &TokenStream<'_>, at: usize, ch: char) -> bool {
+pub(crate) fn is_punct(stream: &TokenStream<'_>, at: usize, ch: char) -> bool {
     matches!(stream.tokens().get(at).map(|t| t.kind), Some(TokenKind::Punct { char: c, .. }) if c == ch)
 }
 
-fn is_ident(stream: &TokenStream<'_>, at: usize, want: &str) -> bool {
+fn arrow_end(stream: &TokenStream<'_>, at: usize) -> bool {
+    matches!(at.checked_sub(1).and_then(|before| stream.tokens().get(before)).map(|token| token.kind),
+        Some(TokenKind::Punct { char: '-', spacing: Spacing::Joint }))
+}
+
+pub(crate) fn is_ident(stream: &TokenStream<'_>, at: usize, want: &str) -> bool {
     matches!(stream.tokens().get(at).map(|t| t.kind), Some(TokenKind::Ident { .. }))
         && stream.text_at(at) == want
 }
 
-fn is_any_ident(stream: &TokenStream<'_>, at: usize) -> bool {
+pub(crate) fn is_any_ident(stream: &TokenStream<'_>, at: usize) -> bool {
     matches!(stream.tokens().get(at).map(|t| t.kind), Some(TokenKind::Ident { .. }))
 }
 
-fn parse_attrs(stream: &TokenStream<'_>, i: &mut usize, end: usize) -> Option<Vec<RawAttr>> {
+pub(crate) fn parse_attrs(stream: &TokenStream<'_>, i: &mut usize, end: usize) -> Option<Vec<RawAttr>> {
     let tokens = stream.tokens();
     let mut attrs = Vec::new();
     while *i < end && is_punct(stream, *i, '#') {
@@ -904,37 +1220,32 @@ fn parse_attrs(stream: &TokenStream<'_>, i: &mut usize, end: usize) -> Option<Ve
             return None;
         }
         let open_bracket = *i + 1;
-        let close_bracket = stream.close_of(open_bracket)?;
-        let mut p = open_bracket + 1;
-        // Parse path segments (`serde`, `core::prelude::...`, etc.)
-        let mut path = String::new();
-        while p < close_bracket {
-            if is_punct(stream, p, ':') && p + 1 < close_bracket && is_punct(stream, p + 1, ':') {
-                path.push_str("::");
-                p += 2;
-            } else if is_any_ident(stream, p) {
-                path.push_str(stream.text_at(p));
-                p += 1;
-            } else {
-                break;
-            }
-        }
+        let close_bracket = stream.close_of(open_bracket).filter(|close| *close < end)?;
+        let (_, _, p) = attribute_path(stream, open_bracket + 1, close_bracket)?;
+        let path = render_tokens(stream, open_bracket + 1, p);
         let mut args = None;
+        let mut is_list = false;
         if p < close_bracket {
             if matches!(tokens[p].kind, TokenKind::Open(Delim::Paren)) {
                 let close_p = stream.close_of(p)?;
+                if close_p + 1 != close_bracket {
+                    return None;
+                }
                 args = Some(render_tokens(stream, p + 1, close_p));
-            } else if is_punct(stream, p, '=') {
+                is_list = true;
+            } else if is_punct(stream, p, '=') && p + 1 < close_bracket {
                 args = Some(render_tokens(stream, p + 1, close_bracket));
+            } else {
+                return None;
             }
         }
-        attrs.push(RawAttr { path, args });
+        attrs.push(RawAttr { path, args, is_list });
         *i = close_bracket + 1;
     }
     Some(attrs)
 }
 
-fn parse_visibility(stream: &TokenStream<'_>, i: &mut usize, end: usize) -> String {
+pub(crate) fn parse_visibility(stream: &TokenStream<'_>, i: &mut usize, end: usize) -> String {
     let start = *i;
     if *i < end && is_ident(stream, *i, "pub") {
         *i += 1;
@@ -950,7 +1261,7 @@ fn parse_visibility(stream: &TokenStream<'_>, i: &mut usize, end: usize) -> Stri
 }
 
 /// Skip balanced tokens until top-level stop punctuation or `end`.
-fn find_top_level(stream: &TokenStream<'_>, start: usize, end: usize, stop: &[char]) -> usize {
+pub(crate) fn find_top_level(stream: &TokenStream<'_>, start: usize, end: usize, stop: &[char]) -> usize {
     let tokens = stream.tokens();
     let mut i = start;
     let mut angle_depth: usize = 0;
@@ -965,14 +1276,14 @@ fn find_top_level(stream: &TokenStream<'_>, start: usize, end: usize, stop: &[ch
             TokenKind::Punct { char: '<', .. } => {
                 angle_depth += 1;
             }
-            TokenKind::Punct { char: '>', .. } => {
+            TokenKind::Punct { char: '>', .. } if !arrow_end(stream, i) => {
                 if angle_depth > 0 {
                     angle_depth -= 1;
                 } else if stop.contains(&'>') {
                     return i;
                 }
             }
-            TokenKind::Punct { char: c, .. } if angle_depth == 0 && stop.contains(&c) => {
+            TokenKind::Punct { char: c, .. } if c != '>' && angle_depth == 0 && stop.contains(&c) => {
                 return i;
             }
             _ => {}
@@ -982,7 +1293,7 @@ fn find_top_level(stream: &TokenStream<'_>, start: usize, end: usize, stop: &[ch
     end
 }
 
-fn parse_generics(stream: &TokenStream<'_>, i: &mut usize, end: usize) -> Option<Vec<GenericParam>> {
+pub(crate) fn parse_generics(stream: &TokenStream<'_>, i: &mut usize, end: usize) -> Option<Vec<GenericParam>> {
     if *i >= end || !is_punct(stream, *i, '<') {
         return Some(Vec::new());
     }
@@ -1004,16 +1315,16 @@ fn parse_generics(stream: &TokenStream<'_>, i: &mut usize, end: usize) -> Option
             let eq_pos = find_top_level(stream, p, seg_end, &['=']);
             let decl_end = eq_pos.min(seg_end);
             if is_punct(stream, p, '\'') && p + 1 < decl_end && is_any_ident(stream, p + 1) {
-                let arg = format!("'{}", stream.text_at(p + 1));
+                let arg = render_tokens(stream, p, p + 2);
                 let decl = render_tokens(stream, p, decl_end);
                 params.push(GenericParam { decl, arg, kind: GenericParamKind::Lifetime });
             } else if is_ident(stream, p, "const") && p + 1 < decl_end && is_any_ident(stream, p + 1)
             {
-                let arg = stream.text_at(p + 1).to_owned();
+                let arg = render_tokens(stream, p + 1, p + 2);
                 let decl = render_tokens(stream, p, decl_end);
                 params.push(GenericParam { decl, arg, kind: GenericParamKind::Const });
             } else if is_any_ident(stream, p) {
-                let arg = stream.text_at(p).to_owned();
+                let arg = render_tokens(stream, p, p + 1);
                 let decl = render_tokens(stream, p, decl_end);
                 params.push(GenericParam { decl, arg, kind: GenericParamKind::Type });
             } else {
@@ -1026,7 +1337,7 @@ fn parse_generics(stream: &TokenStream<'_>, i: &mut usize, end: usize) -> Option
     Some(params)
 }
 
-fn parse_where_clause(stream: &TokenStream<'_>, i: &mut usize, end: usize) -> Option<Vec<String>> {
+pub(crate) fn parse_where_clause(stream: &TokenStream<'_>, i: &mut usize, end: usize) -> Option<Vec<String>> {
     if *i >= end || !is_ident(stream, *i, "where") {
         return Some(Vec::new());
     }
@@ -1046,7 +1357,7 @@ fn parse_where_clause(stream: &TokenStream<'_>, i: &mut usize, end: usize) -> Op
             }
             TokenKind::Punct { char: ';', .. } if angle == 0 => break,
             TokenKind::Punct { char: '<', .. } => angle += 1,
-            TokenKind::Punct { char: '>', .. } => angle = angle.saturating_sub(1),
+            TokenKind::Punct { char: '>', .. } if !arrow_end(stream, clause_end) => angle = angle.saturating_sub(1),
             _ => {}
         }
         clause_end += 1;
@@ -1073,13 +1384,13 @@ fn parse_named_fields(stream: &TokenStream<'_>, open_brace: usize) -> Option<Vec
     while p < close {
         let attrs = parse_attrs(stream, &mut p, close)?;
         if p >= close {
-            break;
+            return None;
         }
         let _vis = parse_visibility(stream, &mut p, close);
         if p >= close || !is_any_ident(stream, p) {
             return None;
         }
-        let name = stream.text_at(p).to_owned();
+        let name = render_tokens(stream, p, p + 1);
         p += 1;
         if p >= close || !is_punct(stream, p, ':') {
             return None;
@@ -1106,7 +1417,7 @@ fn parse_tuple_fields(stream: &TokenStream<'_>, open_paren: usize) -> Option<Vec
     while p < close {
         let attrs = parse_attrs(stream, &mut p, close)?;
         if p >= close {
-            break;
+            return None;
         }
         let _vis = parse_visibility(stream, &mut p, close);
         let comma = find_top_level(stream, p, close, &[',']);
@@ -1120,7 +1431,7 @@ fn parse_tuple_fields(stream: &TokenStream<'_>, open_paren: usize) -> Option<Vec
     Some(fields)
 }
 
-fn parse_adt(stream: &TokenStream<'_>) -> Option<ParsedAdt> {
+pub(crate) fn parse_adt(stream: &TokenStream<'_>) -> Option<ParsedAdt> {
     let tokens = stream.tokens();
     let end = tokens.len();
     let mut i = 0;
@@ -1158,11 +1469,15 @@ fn parse_adt(stream: &TokenStream<'_>) -> Option<ParsedAdt> {
                 let fields = parse_tuple_fields(stream, open_p)?;
                 i = close_p + 1;
                 let where_predicates = parse_where_clause(stream, &mut i, end)?;
+                if i + 1 != end || !is_punct(stream, i, ';') {
+                    return None;
+                }
                 let variant = ParsedVariant {
                     attrs: Vec::new(),
                     name: name.clone(),
                     shape: FieldsShape::Tuple,
                     fields,
+                    discriminant: None,
                 };
                 return Some(ParsedAdt {
                     attrs,
@@ -1176,12 +1491,16 @@ fn parse_adt(stream: &TokenStream<'_>) -> Option<ParsedAdt> {
             }
             let where_predicates = parse_where_clause(stream, &mut i, end)?;
             if i < end && matches!(tokens[i].kind, TokenKind::Open(Delim::Brace)) {
+                if stream.close_of(i)? + 1 != end {
+                    return None;
+                }
                 let fields = parse_named_fields(stream, i)?;
                 let variant = ParsedVariant {
                     attrs: Vec::new(),
                     name: name.clone(),
                     shape: FieldsShape::Named,
                     fields,
+                    discriminant: None,
                 };
                 Some(ParsedAdt {
                     attrs,
@@ -1192,12 +1511,13 @@ fn parse_adt(stream: &TokenStream<'_>) -> Option<ParsedAdt> {
                     where_predicates,
                     variants: vec![variant],
                 })
-            } else if i < end && is_punct(stream, i, ';') {
+            } else if i + 1 == end && is_punct(stream, i, ';') {
                 let variant = ParsedVariant {
                     attrs: Vec::new(),
                     name: name.clone(),
                     shape: FieldsShape::Unit,
                     fields: Vec::new(),
+                    discriminant: None,
                 };
                 Some(ParsedAdt {
                     attrs,
@@ -1218,12 +1538,16 @@ fn parse_adt(stream: &TokenStream<'_>) -> Option<ParsedAdt> {
                 return None;
             }
             let close = stream.close_of(i)?;
+            if close + 1 != end {
+                return None;
+            }
             let mut p = i + 1;
             let mut variants = Vec::new();
+            let mut extents = None;
             while p < close {
                 let v_attrs = parse_attrs(stream, &mut p, close)?;
                 if p >= close {
-                    break;
+                    return None;
                 }
                 if !is_any_ident(stream, p) {
                     return None;
@@ -1245,10 +1569,19 @@ fn parse_adt(stream: &TokenStream<'_>) -> Option<ParsedAdt> {
                 } else {
                     (FieldsShape::Unit, Vec::new())
                 };
-                // Skip optional explicit discriminant `= expr` up to `,` or `close`.
-                let comma = find_top_level(stream, p, close, &[',']);
+                let (discriminant, comma) = if is_punct(stream, p, '=') && p + 1 < close {
+                    let alloc = stream.allocator();
+                    let extents = extents.get_or_insert_with(|| SyntaxExtents::new(stream, alloc));
+                    let comma = extents.expression_end(p + 1, alloc).ok()?;
+                    (Some(render_tokens(stream, p + 1, comma)), comma)
+                } else {
+                    (None, p)
+                };
+                if comma > close || (comma != close && !is_punct(stream, comma, ',')) {
+                    return None;
+                }
                 p = if comma < close { comma + 1 } else { close };
-                variants.push(ParsedVariant { attrs: v_attrs, name: v_name, shape, fields });
+                variants.push(ParsedVariant { attrs: v_attrs, name: v_name, shape, fields, discriminant });
             }
             Some(ParsedAdt {
                 attrs,
@@ -1268,7 +1601,7 @@ fn parse_adt(stream: &TokenStream<'_>) -> Option<ParsedAdt> {
 // =================================================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RenameRule {
+pub(crate) enum RenameRule {
     None,
     Lower,
     Upper,
@@ -1281,7 +1614,7 @@ enum RenameRule {
 }
 
 impl RenameRule {
-    fn parse(s: &str) -> Option<Self> {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
         match s {
             "lowercase" => Some(Self::Lower),
             "UPPERCASE" => Some(Self::Upper),
@@ -1295,7 +1628,7 @@ impl RenameRule {
         }
     }
 
-    fn apply(self, ident: &str) -> String {
+    pub(crate) fn apply(self, ident: &str) -> String {
         let ident = ident.strip_prefix("r#").unwrap_or(ident);
         match self {
             Self::None => ident.to_owned(),
@@ -1323,7 +1656,7 @@ impl RenameRule {
     }
 }
 
-fn to_snake_case(s: &str) -> String {
+pub(crate) fn to_snake_case(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 4);
     let chars: Vec<char> = s.chars().collect();
     for (i, &c) in chars.iter().enumerate() {
@@ -1347,7 +1680,7 @@ fn to_snake_case(s: &str) -> String {
     out
 }
 
-fn to_pascal_case(s: &str) -> String {
+pub(crate) fn to_pascal_case(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut cap = true;
     for c in s.chars() {
@@ -1372,7 +1705,7 @@ fn push_non_empty<'a>(items: &mut Vec<&'a str>, raw: &'a str) {
     }
 }
 
-fn split_meta_items(s: &str) -> Vec<&str> {
+pub(crate) fn split_meta_items(s: &str) -> Vec<&str> {
     let mut items = Vec::new();
     let bytes = s.as_bytes();
     let mut start = 0usize;
@@ -1408,7 +1741,7 @@ fn split_meta_items(s: &str) -> Vec<&str> {
     items
 }
 
-fn unquote_str(s: &str) -> Option<String> {
+pub(crate) fn unquote_str(s: &str) -> Option<String> {
     let s = s.trim();
     if s.len() < 2 || !s.starts_with('"') || !s.ends_with('"') {
         return None;
@@ -1428,6 +1761,8 @@ fn unquote_str(s: &str) -> Option<String> {
                 '0' => out.push('\0'),
                 _ => return None, // an escape this reader does not read: declined
             }
+        } else if c == '"' {
+            return None;
         } else {
             out.push(c);
         }
@@ -1435,7 +1770,7 @@ fn unquote_str(s: &str) -> Option<String> {
     Some(out)
 }
 
-fn quote_str(s: &str) -> String {
+pub(crate) fn quote_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -1445,6 +1780,7 @@ fn quote_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
             c => out.push(c),
         }
     }
@@ -1831,9 +2167,7 @@ fn plan_serde(stream: &TokenStream<'_>, is_deserialize: bool) -> Result<SerdePla
 
 fn plan_serde_with_plant(stream: &TokenStream<'_>, is_deserialize: bool, ignore_unknown: bool) -> Result<SerdePlan, Declined> {
     let adt = parse_adt(stream).ok_or(Declined::Unparsed)?;
-    if adt.has_cfg_on_members() {
-        return Err(Declined::CfgOnMembers);
-    }
+    adt.check_attributes()?;
     let cattrs = parse_serde_container_attrs(&adt.attrs, ignore_unknown).ok_or(Declined::Attribute)?;
     if adt.generics.iter().any(|g| {
         matches!(g.arg.as_str(), "'de" | "'__blaze_ser" | "__A" | "__D" | "__E" | "__S"
@@ -2519,12 +2853,12 @@ fn gen_serde_struct_visitor(
         .collect();
 
     // Field enum
-    let _ = writeln!(out, "        #[allow(non_camel_case_types)] enum __Field {{");
+    let _ = writeln!(out, "        enum __Field {{");
     for (idx, _, _) in &active {
-        let _ = writeln!(out, "            __f{idx},");
+        let _ = writeln!(out, "            Field{idx},");
     }
     if !cattrs.deny_unknown_fields {
-        let _ = writeln!(out, "            __ignore,");
+        let _ = writeln!(out, "            Ignore,");
     }
     let _ = writeln!(out, "        }}");
 
@@ -2554,7 +2888,7 @@ fn gen_serde_struct_visitor(
     for (seq_idx, &(idx, _, _)) in active.iter().enumerate() {
         let _ = writeln!(
             out,
-            "                    {seq_idx}u64 => ::core::result::Result::Ok(__Field::__f{idx}),"
+            "                    {seq_idx}u64 => ::core::result::Result::Ok(__Field::Field{idx}),"
         );
     }
     if cattrs.deny_unknown_fields {
@@ -2564,7 +2898,7 @@ fn gen_serde_struct_visitor(
             quote_str(&format!("field index 0 <= i < {}", active.len()))
         );
     } else {
-        let _ = writeln!(out, "                    _ => ::core::result::Result::Ok(__Field::__ignore),");
+        let _ = writeln!(out, "                    _ => ::core::result::Result::Ok(__Field::Ignore),");
     }
     let _ = writeln!(out, "                }} }}");
     let _ = writeln!(
@@ -2575,7 +2909,7 @@ fn gen_serde_struct_visitor(
         let names = core::iter::once(wire.as_ref()).chain(fs[*idx].aliases.iter().map(String::as_str));
         let _ = writeln!(
             out,
-            "                    {} => ::core::result::Result::Ok(__Field::__f{idx}),",
+            "                    {} => ::core::result::Result::Ok(__Field::Field{idx}),",
             names.map(quote_str).collect::<Vec<_>>().join(" | ")
         );
     }
@@ -2585,7 +2919,7 @@ fn gen_serde_struct_visitor(
             "                    _ => ::core::result::Result::Err({sp}::de::Error::unknown_field(__v, __FIELDS)),"
         );
     } else {
-        let _ = writeln!(out, "                    _ => ::core::result::Result::Ok(__Field::__ignore),");
+        let _ = writeln!(out, "                    _ => ::core::result::Result::Ok(__Field::Ignore),");
     }
     let _ = writeln!(out, "                }} }}");
     let _ = writeln!(
@@ -2596,7 +2930,7 @@ fn gen_serde_struct_visitor(
         let names = core::iter::once(wire.as_ref()).chain(fs[*idx].aliases.iter().map(String::as_str));
         let _ = writeln!(
             out,
-            "                    {} => ::core::result::Result::Ok(__Field::__f{idx}),",
+            "                    {} => ::core::result::Result::Ok(__Field::Field{idx}),",
             names.map(quote_bytes).collect::<Vec<_>>().join(" | ")
         );
     }
@@ -2606,7 +2940,7 @@ fn gen_serde_struct_visitor(
             "                    _ => match ::core::str::from_utf8(__v) {{ ::core::result::Result::Ok(__s) => ::core::result::Result::Err({sp}::de::Error::unknown_field(__s, __FIELDS)), ::core::result::Result::Err(_) => ::core::result::Result::Err({sp}::de::Error::invalid_value({sp}::de::Unexpected::Bytes(__v), &self)) }},"
         );
     } else {
-        let _ = writeln!(out, "                    _ => ::core::result::Result::Ok(__Field::__ignore),");
+        let _ = writeln!(out, "                    _ => ::core::result::Result::Ok(__Field::Ignore),");
     }
     let _ = writeln!(out, "                }} }}");
     let _ = writeln!(out, "            }}");
@@ -2706,14 +3040,14 @@ fn gen_serde_struct_visitor(
         };
         let _ = writeln!(
             out,
-            "                        __Field::__f{idx} => {{ if ::core::option::Option::is_some(&__f{idx}) {{ return ::core::result::Result::Err({sp}::de::Error::duplicate_field({})); }} __f{idx} = ::core::option::Option::Some({value}); }}",
+            "                        __Field::Field{idx} => {{ if ::core::option::Option::is_some(&__f{idx}) {{ return ::core::result::Result::Err({sp}::de::Error::duplicate_field({})); }} __f{idx} = ::core::option::Option::Some({value}); }}",
             quote_str(wire)
         );
     }
     if !cattrs.deny_unknown_fields {
         let _ = writeln!(
             out,
-            "                        __Field::__ignore => {{ let _ = {sp}::de::MapAccess::next_value::<{sp}::de::IgnoredAny>(&mut __map)?; }}"
+            "                        __Field::Ignore => {{ let _ = {sp}::de::MapAccess::next_value::<{sp}::de::IgnoredAny>(&mut __map)?; }}"
         );
     }
     let _ = writeln!(out, "                    }}");
@@ -2824,7 +3158,7 @@ fn emit_serde_missing_field_helper(out: &mut impl core::fmt::Write, sp: &str) {
     ];
     let _ = writeln!(
         out,
-        "#[allow(dead_code)] struct __MissingFieldDeserializer<__E>(&'static str, ::core::marker::PhantomData<__E>);"
+        "struct __MissingFieldDeserializer<__E>(&'static str, ::core::marker::PhantomData<__E>);"
     );
     let _ = writeln!(
         out,
@@ -2910,9 +3244,9 @@ fn gen_serde_enum_deserialize(
         "        const __VARIANTS: &'static [&'static str] = &[{}];",
         var_names.join(", ")
     );
-    let _ = writeln!(out, "        #[allow(non_camel_case_types)] enum __Field {{");
+    let _ = writeln!(out, "        enum __Field {{");
     for (vi, _) in &active_vars {
-        let _ = writeln!(out, "            __v{vi},");
+        let _ = writeln!(out, "            Variant{vi},");
     }
     let _ = writeln!(out, "        }}");
     let _ = writeln!(
@@ -2931,7 +3265,7 @@ fn gen_serde_enum_deserialize(
     for (seq_idx, &(vi, _)) in active_vars.iter().enumerate() {
         let _ = writeln!(
             out,
-            "                    {seq_idx}u64 => ::core::result::Result::Ok(__Field::__v{vi}),"
+            "                    {seq_idx}u64 => ::core::result::Result::Ok(__Field::Variant{vi}),"
         );
     }
     let _ = writeln!(
@@ -2948,7 +3282,7 @@ fn gen_serde_enum_deserialize(
         let names = core::iter::once(wire.as_ref()).chain(vattrs[*vi].aliases.iter().map(String::as_str));
         let _ = writeln!(
             out,
-            "                    {} => ::core::result::Result::Ok(__Field::__v{vi}),",
+            "                    {} => ::core::result::Result::Ok(__Field::Variant{vi}),",
             names.map(quote_str).collect::<Vec<_>>().join(" | ")
         );
     }
@@ -2965,7 +3299,7 @@ fn gen_serde_enum_deserialize(
         let names = core::iter::once(wire.as_ref()).chain(vattrs[*vi].aliases.iter().map(String::as_str));
         let _ = writeln!(
             out,
-            "                    {} => ::core::result::Result::Ok(__Field::__v{vi}),",
+            "                    {} => ::core::result::Result::Ok(__Field::Variant{vi}),",
             names.map(quote_bytes).collect::<Vec<_>>().join(" | ")
         );
     }
@@ -3007,7 +3341,7 @@ fn gen_serde_enum_deserialize(
             FieldsShape::Unit => {
                 let _ = writeln!(
                     out,
-                    "                    (__Field::__v{vi}, __variant) => {{ {sp}::de::VariantAccess::unit_variant(__variant)?; ::core::result::Result::Ok({name}::{vname}) }}"
+                    "                    (__Field::Variant{vi}, __variant) => {{ {sp}::de::VariantAccess::unit_variant(__variant)?; ::core::result::Result::Ok({name}::{vname}) }}"
                 );
             }
             FieldsShape::Tuple if v.fields.len() == 1 => {
@@ -3018,13 +3352,13 @@ fn gen_serde_enum_deserialize(
                 };
                 let _ = writeln!(
                     out,
-                    "                    (__Field::__v{vi}, __variant) => ::core::result::Result::Ok({name}::{vname}({sp}::de::VariantAccess::newtype_variant::<{ty}>(__variant)?{access})),"
+                    "                    (__Field::Variant{vi}, __variant) => ::core::result::Result::Ok({name}::{vname}({sp}::de::VariantAccess::newtype_variant::<{ty}>(__variant)?{access})),"
                 );
             }
             FieldsShape::Tuple => {
                 let fs = &fattrs[vi];
                 let n = fs.iter().filter(|fa| !fa.skip_deserializing).count();
-                let _ = writeln!(out, "                    (__Field::__v{vi}, __variant) => {{");
+                let _ = writeln!(out, "                    (__Field::Variant{vi}, __variant) => {{");
                 let _ = writeln!(out, "        {}", serde_visitor_declaration(adt));
                 let _ = writeln!(out, "        impl{impl_g} {sp}::de::Visitor<'de> for __Visitor{ty_g}{where_c} {{");
                 let _ = writeln!(out, "            type Value = {name}{ty_g};");
@@ -3054,7 +3388,7 @@ fn gen_serde_enum_deserialize(
                 let _ = writeln!(out, "        {sp}::de::VariantAccess::tuple_variant(__variant, {n}, {init}) }}");
             }
             FieldsShape::Named => {
-                let _ = writeln!(out, "                    (__Field::__v{vi}, __variant) => {{");
+                let _ = writeln!(out, "                    (__Field::Variant{vi}, __variant) => {{");
                 let mut fields_container = cattrs.clone();
                 fields_container.rename_all = serde_variant_field_rule(cattrs, &vattrs[vi]);
                 gen_serde_struct_visitor(out, adt, &fields_container, v, &fattrs[vi],
@@ -3101,15 +3435,15 @@ struct BytemuckPlan {
 }
 
 #[derive(Default)]
-struct BytemuckRepr {
-    c: bool,
-    transparent: bool,
-    packed: Option<u32>,
-    align: Option<u32>,
-    integer: Option<&'static str>,
+pub(crate) struct BytemuckRepr {
+    pub(crate) c: bool,
+    pub(crate) transparent: bool,
+    pub(crate) packed: Option<u32>,
+    pub(crate) align: Option<u32>,
+    pub(crate) integer: Option<&'static str>,
 }
 
-fn bytemuck_repr(attrs: &[RawAttr]) -> Option<BytemuckRepr> {
+pub(crate) fn bytemuck_repr(attrs: &[RawAttr]) -> Option<BytemuckRepr> {
     let mut repr = BytemuckRepr::default();
     const INTEGERS: &[&str] = &[
         "u8", "u16", "u32", "u64", "u128", "usize",
@@ -3181,9 +3515,7 @@ fn plan_bytemuck(stream: &TokenStream<'_>, macro_name: &str) -> Result<BytemuckP
         _ => return Err(Declined::NotPatched),
     };
     let adt = parse_adt(stream).ok_or(Declined::Unparsed)?;
-    if adt.has_cfg_on_members() {
-        return Err(Declined::CfgOnMembers);
-    }
+    adt.check_attributes()?;
     let unsupported = |attrs: &[RawAttr]| {
         attrs.iter().any(|a| matches!(a.path.as_str(), "bytemuck" | "zeroable" | "transparent"))
     };
@@ -3343,10 +3675,19 @@ fn skip_angle_group(stream: &TokenStream<'_>, start: usize, end: usize) -> Optio
 /// return the inner token range `(arg_start, arg_end)`.
 ///
 /// Matches `thiserror_impl::expand::type_parameter_of_option` directly on tokens.
-fn option_inner_range(
+pub(crate) fn option_inner_range(
     stream: &TokenStream<'_>,
     start: usize,
     end: usize,
+) -> Option<(usize, usize)> {
+    generic_inner_range(stream, start, end, "Option")
+}
+
+pub(crate) fn generic_inner_range(
+    stream: &TokenStream<'_>,
+    start: usize,
+    end: usize,
+    name: &str,
 ) -> Option<(usize, usize)> {
     if start >= end {
         return None;
@@ -3380,7 +3721,7 @@ fn option_inner_range(
             let open = i;
             let after = skip_angle_group(stream, open, end)?;
             if after == end {
-                if ident != "Option" {
+                if ident != name {
                     return None;
                 }
                 break (open + 1, after - 1);
@@ -3478,9 +3819,7 @@ struct ErrVariant {
 /// source chaining, and backtrace capture before emitting their implementations.
 fn plan_thiserror(stream: &TokenStream<'_>) -> Result<ThiserrorPlan, Declined> {
     let adt = parse_adt(stream).ok_or(Declined::Unparsed)?;
-    if adt.has_cfg_on_members() {
-        return Err(Declined::CfgOnMembers);
-    }
+    adt.check_attributes()?;
     // `thiserror` v2 auto-calls `.display()` on `Path`/`PathBuf` fields and uses `AsDynError`
     // autoref specialization for non-`Error` report/boxed-dyn wrappers (`eyre::Report`,
     // `anyhow::Error`, `Box<dyn Error>`).
@@ -3899,8 +4238,11 @@ fn format_thiserror(args: &str, v: &ParsedVariant, is_struct: bool) -> Option<(S
                 }
                 (idx, if is_struct { format!("self.{idx}") } else { format!("__f{idx}") })
             } else {
-                let pos = v.fields.iter().position(|f| f.name.as_deref() == Some(key))?;
-                (pos, if is_struct { format!("self.{key}") } else { format!("__f{pos}") })
+                let (pos, name) = v.fields.iter().enumerate().find_map(|(pos, field)| {
+                    let name = field.name.as_deref()?;
+                    (name == key || name.strip_prefix("r#") == Some(key)).then_some((pos, name))
+                })?;
+                (pos, if is_struct { format!("self.{name}") } else { format!("__f{pos}") })
             };
             display_fields.push(idx);
             new_fmt.push_str("{}");
@@ -3935,414 +4277,6 @@ fn format_thiserror(args: &str, v: &ParsedVariant, is_struct: bool) -> Option<(S
             false,
             display_fields,
         ))
-    }
-}
-
-// =================================================================================================
-// 4. `derive_more` / `derive_more_impl` Comptime Patch
-// =================================================================================================
-
-fn has_derive_more_attr(attrs: &[RawAttr]) -> bool {
-    attrs.iter().any(|a| {
-        matches!(
-            a.path.as_str(),
-            "from" | "into" | "deref" | "deref_mut" | "as_ref" | "as_mut" | "display" | "is_variant" | "constructor"
-        )
-    })
-}
-
-/// The derive_more derives the patch covers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DeriveMoreMacro {
-    From,
-    Into,
-    Deref,
-    DerefMut,
-    AsRef,
-    AsMut,
-    Constructor,
-    Display,
-    IsVariant,
-}
-
-/// derive_more's predicate (module docs' table): no derive_more attribute anywhere, no
-/// `#[cfg]` on members, and the shape each derive's emitter writes.
-fn plan_derive_more(stream: &TokenStream<'_>, macro_name: &str) -> Result<(ParsedAdt, DeriveMoreMacro), Declined> {
-    let which = match macro_name {
-        "From" => DeriveMoreMacro::From,
-        "Into" => DeriveMoreMacro::Into,
-        "Deref" => DeriveMoreMacro::Deref,
-        "DerefMut" => DeriveMoreMacro::DerefMut,
-        "AsRef" => DeriveMoreMacro::AsRef,
-        "AsMut" => DeriveMoreMacro::AsMut,
-        "Constructor" => DeriveMoreMacro::Constructor,
-        "Display" => DeriveMoreMacro::Display,
-        "IsVariant" => DeriveMoreMacro::IsVariant,
-        _ => return Err(Declined::NotPatched),
-    };
-    let adt = parse_adt(stream).ok_or(Declined::Unparsed)?;
-    if adt.has_cfg_on_members() {
-        return Err(Declined::CfgOnMembers);
-    }
-    if has_derive_more_attr(&adt.attrs) || adt.variants.iter().any(|v| has_derive_more_attr(&v.attrs) || v.fields.iter().any(|f| has_derive_more_attr(&f.attrs))) {
-        return Err(Declined::Attribute);
-    }
-    let one_field_struct = adt.kind == AdtKind::Struct && adt.variants[0].fields.len() == 1;
-    let fits = match which {
-        // A one-field struct, or an enum whose variants each hold one field of a type no other
-        // variant holds.
-        DeriveMoreMacro::From => match adt.kind {
-            AdtKind::Struct => one_field_struct,
-            AdtKind::Enum => {
-                let mut seen: Vec<&str> = Vec::new();
-                adt.variants.iter().all(|v| {
-                    let fresh = v.fields.len() == 1 && !seen.contains(&v.fields[0].ty.as_str());
-                    if fresh {
-                        seen.push(v.fields[0].ty.as_str());
-                    }
-                    fresh
-                })
-            }
-        },
-        DeriveMoreMacro::Into | DeriveMoreMacro::Deref | DeriveMoreMacro::DerefMut | DeriveMoreMacro::AsRef | DeriveMoreMacro::AsMut => one_field_struct,
-        DeriveMoreMacro::Constructor => adt.kind == AdtKind::Struct,
-        // A one-field struct, or an enum of unit variants only.
-        DeriveMoreMacro::Display => one_field_struct || (adt.kind == AdtKind::Enum && adt.variants.iter().all(|v| v.shape == FieldsShape::Unit)),
-        DeriveMoreMacro::IsVariant => adt.kind == AdtKind::Enum,
-    };
-    if !fits {
-        return Err(Declined::Shape);
-    }
-    Ok((adt, which))
-}
-
-/// derive_more's emitter over an accepted plan; `None` only for a bug.
-fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Option<String> {
-    let name = &adt.name;
-    let impl_g = adt.impl_generics(None);
-    let ty_g = adt.ty_generics();
-    let where_c = adt.where_clause_with_bounds(&[]);
-
-    match which {
-        DeriveMoreMacro::From => match adt.kind {
-            AdtKind::Struct => {
-                let v = &adt.variants[0];
-                let f = &v.fields[0];
-                let body = match v.shape {
-                    FieldsShape::Tuple => format!("{name}(__v)"),
-                    FieldsShape::Named => format!("{name} {{ {}: __v }}", f.name.as_deref()?),
-                    FieldsShape::Unit => return None,
-                };
-                Some(format!(
-                    "#[automatically_derived] impl{impl_g} ::core::convert::From<{}> for {name}{ty_g}{where_c} {{ #[inline] fn from(__v: {}) -> Self {{ {body} }} }}",
-                    f.ty, f.ty
-                ))
-            }
-            AdtKind::Enum => {
-                // `plan_derive_more`: every variant holds one field of a type no other holds.
-                let mut out = String::new();
-                for v in &adt.variants {
-                    let ty = v.fields.first()?.ty.as_str();
-                    let vname = &v.name;
-                    let body = match v.shape {
-                        FieldsShape::Tuple => format!("{name}::{vname}(__v)"),
-                        FieldsShape::Named => {
-                            format!("{name}::{vname} {{ {}: __v }}", v.fields[0].name.as_deref()?)
-                        }
-                        FieldsShape::Unit => return None,
-                    };
-                    let _ = writeln!(
-                        out,
-                        "#[automatically_derived] impl{impl_g} ::core::convert::From<{ty}> for {name}{ty_g}{where_c} {{ #[inline] fn from(__v: {ty}) -> Self {{ {body} }} }}"
-                    );
-                }
-                Some(out)
-            }
-        },
-        DeriveMoreMacro::Into => {
-            let v = &adt.variants[0];
-            let f = &v.fields[0];
-            let acc = match v.shape {
-                FieldsShape::Tuple => "__v.0".to_owned(),
-                FieldsShape::Named => format!("__v.{}", f.name.as_deref()?),
-                FieldsShape::Unit => return None,
-            };
-            Some(format!(
-                "#[automatically_derived] impl{impl_g} ::core::convert::From<{name}{ty_g}> for {}{where_c} {{ #[inline] fn from(__v: {name}{ty_g}) -> Self {{ {acc} }} }}",
-                f.ty
-            ))
-        }
-        DeriveMoreMacro::Deref => {
-            let v = &adt.variants[0];
-            let f = &v.fields[0];
-            let acc = match v.shape {
-                FieldsShape::Tuple => "&self.0".to_owned(),
-                FieldsShape::Named => format!("&self.{}", f.name.as_deref()?),
-                FieldsShape::Unit => return None,
-            };
-            Some(format!(
-                "#[automatically_derived] impl{impl_g} ::core::ops::Deref for {name}{ty_g}{where_c} {{ type Target = {}; #[inline] fn deref(&self) -> &Self::Target {{ {acc} }} }}",
-                f.ty
-            ))
-        }
-        DeriveMoreMacro::DerefMut => {
-            let v = &adt.variants[0];
-            let acc = match v.shape {
-                FieldsShape::Tuple => "&mut self.0".to_owned(),
-                FieldsShape::Named => format!("&mut self.{}", v.fields[0].name.as_deref()?),
-                FieldsShape::Unit => return None,
-            };
-            Some(format!(
-                "#[automatically_derived] impl{impl_g} ::core::ops::DerefMut for {name}{ty_g}{where_c} {{ #[inline] fn deref_mut(&mut self) -> &mut Self::Target {{ {acc} }} }}"
-            ))
-        }
-        DeriveMoreMacro::AsRef => {
-            let v = &adt.variants[0];
-            let f = &v.fields[0];
-            let acc = match v.shape {
-                FieldsShape::Tuple => "&self.0".to_owned(),
-                FieldsShape::Named => format!("&self.{}", f.name.as_deref()?),
-                FieldsShape::Unit => return None,
-            };
-            Some(format!(
-                "#[automatically_derived] impl{impl_g} ::core::convert::AsRef<{}> for {name}{ty_g}{where_c} {{ #[inline] fn as_ref(&self) -> &{} {{ {acc} }} }}",
-                f.ty, f.ty
-            ))
-        }
-        DeriveMoreMacro::AsMut => {
-            let v = &adt.variants[0];
-            let f = &v.fields[0];
-            let acc = match v.shape {
-                FieldsShape::Tuple => "&mut self.0".to_owned(),
-                FieldsShape::Named => format!("&mut self.{}", f.name.as_deref()?),
-                FieldsShape::Unit => return None,
-            };
-            Some(format!(
-                "#[automatically_derived] impl{impl_g} ::core::convert::AsMut<{}> for {name}{ty_g}{where_c} {{ #[inline] fn as_mut(&mut self) -> &mut {} {{ {acc} }} }}",
-                f.ty, f.ty
-            ))
-        }
-        DeriveMoreMacro::Constructor => {
-            let v = &adt.variants[0];
-            let vis = if adt.vis.is_empty() { "" } else { &adt.vis };
-            let params: Vec<String> = v
-                .fields
-                .iter()
-                .enumerate()
-                .map(|(i, f)| match f.name.as_deref() {
-                    Some(pname) => format!("{pname}: {}", f.ty),
-                    None => format!("__f{i}: {}", f.ty),
-                })
-                .collect();
-            let body: Cow<'_, str> = match v.shape {
-                FieldsShape::Unit => Cow::Borrowed(name.as_str()),
-                FieldsShape::Tuple => {
-                    let mut body = format!("{name}(");
-                    for i in 0..v.fields.len() {
-                        if i > 0 {
-                            body.push_str(", ");
-                        }
-                        let _ = write!(body, "__f{i}");
-                    }
-                    body.push(')');
-                    Cow::Owned(body)
-                }
-                FieldsShape::Named => {
-                    let mut body = format!("{name} {{ ");
-                    for (i, f) in v.fields.iter().enumerate() {
-                        if i > 0 {
-                            body.push_str(", ");
-                        }
-                        body.push_str(f.name.as_deref().unwrap_or(""));
-                    }
-                    body.push_str(" }");
-                    Cow::Owned(body)
-                }
-            };
-            Some(format!(
-                "#[automatically_derived] impl{impl_g} {name}{ty_g}{where_c} {{ #[inline] {vis} const fn new({}) -> Self {{ {body} }} }}",
-                params.join(", ")
-            ))
-        }
-        DeriveMoreMacro::Display => {
-            let disp_where = adt.where_clause_with_bounds(&["::core::fmt::Display"]);
-            match adt.kind {
-                AdtKind::Struct if adt.variants[0].fields.len() == 1 => {
-                    let v = &adt.variants[0];
-                    let acc = match v.shape {
-                        FieldsShape::Tuple => "&self.0".to_owned(),
-                        FieldsShape::Named => format!("&self.{}", v.fields[0].name.as_deref()?),
-                        FieldsShape::Unit => return None,
-                    };
-                    Some(format!(
-                        "#[automatically_derived] impl{impl_g} ::core::fmt::Display for {name}{ty_g}{disp_where} {{ fn fmt(&self, __f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {{ ::core::fmt::Display::fmt({acc}, __f) }} }}"
-                    ))
-                }
-                AdtKind::Enum if adt.variants.iter().all(|v| v.shape == FieldsShape::Unit) => {
-                    let mut arms = String::new();
-                    for v in &adt.variants {
-                        let _ = writeln!(
-                            arms,
-                            "            {name}::{} => ::core::fmt::Formatter::write_str(__f, {}),",
-                            v.name,
-                            quote_str(&v.name)
-                        );
-                    }
-                    Some(format!(
-                        "#[automatically_derived] impl{impl_g} ::core::fmt::Display for {name}{ty_g}{where_c} {{ fn fmt(&self, __f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {{ match self {{\n{arms}        }} }} }}"
-                    ))
-                }
-                _ => None,
-            }
-        }
-        DeriveMoreMacro::IsVariant => {
-            let vis = if adt.vis.is_empty() { "" } else { &adt.vis };
-            let mut methods = String::new();
-            for v in &adt.variants {
-                let fn_name = format!("is_{}", to_snake_case(&v.name));
-                let pat = match v.shape {
-                    FieldsShape::Unit => format!("{name}::{}", v.name),
-                    FieldsShape::Tuple => format!("{name}::{}(..)", v.name),
-                    FieldsShape::Named => format!("{name}::{} {{ .. }}", v.name),
-                };
-                let _ = writeln!(
-                    methods,
-                    "    #[inline] {vis} const fn {fn_name}(&self) -> bool {{ ::core::matches!(self, {pat}) }}"
-                );
-            }
-            Some(format!(
-                "#[automatically_derived] impl{impl_g} {name}{ty_g}{where_c} {{\n{methods}}}"
-            ))
-        }
-    }
-}
-
-// =================================================================================================
-// 5. `strum_macros` Comptime Patch (`AsRefStr`, `IntoStaticStr`, `EnumCount`, `Display`)
-// =================================================================================================
-
-fn parse_strum_container_rule(attrs: &[RawAttr]) -> Option<RenameRule> {
-    let mut rule = RenameRule::None;
-    for a in attrs {
-        if a.path != "strum" {
-            continue;
-        }
-        let args = a.args.as_deref()?;
-        for item in split_meta_items(args) {
-            if let Some((k, v)) = item.split_once('=') {
-                if k.trim() == "serialize_all" {
-                    rule = RenameRule::parse(&unquote_str(v)?)?;
-                } else {
-                    return None;
-                }
-            } else {
-                return None;
-            }
-        }
-    }
-    Some(rule)
-}
-
-fn parse_strum_variant_name(attrs: &[RawAttr], fallback_name: &str, rule: RenameRule) -> Option<String> {
-    let mut custom = None;
-    for a in attrs {
-        if a.path != "strum" {
-            continue;
-        }
-        let args = a.args.as_deref()?;
-        for item in split_meta_items(args) {
-            if let Some((k, v)) = item.split_once('=') {
-                if k.trim() == "serialize" || k.trim() == "to_string" {
-                    custom = Some(unquote_str(v)?);
-                } else {
-                    return None;
-                }
-            } else {
-                return None;
-            }
-        }
-    }
-    Some(custom.unwrap_or_else(|| rule.apply(fallback_name)))
-}
-
-/// The strum derives the patch covers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StrumMacro {
-    AsRefStr,
-    IntoStaticStr,
-    EnumCount,
-    Display,
-}
-
-/// What strum's predicate read of an accepted input: each variant's string.
-struct StrumPlan {
-    adt: ParsedAdt,
-    which: StrumMacro,
-    names: Vec<String>,
-}
-
-/// strum's predicate (module docs' table): an enum, no `#[cfg]` on variants, strum attributes
-/// only `serialize_all = "<rule>"` on the enum and `serialize`/`to_string = "..."` on variants.
-fn plan_strum(stream: &TokenStream<'_>, macro_name: &str) -> Result<StrumPlan, Declined> {
-    let which = match macro_name {
-        "AsRefStr" => StrumMacro::AsRefStr,
-        "IntoStaticStr" => StrumMacro::IntoStaticStr,
-        "EnumCount" => StrumMacro::EnumCount,
-        "Display" => StrumMacro::Display,
-        _ => return Err(Declined::NotPatched),
-    };
-    let adt = parse_adt(stream).ok_or(Declined::Unparsed)?;
-    if adt.kind != AdtKind::Enum {
-        return Err(Declined::Shape);
-    }
-    if adt.has_cfg_on_members() {
-        return Err(Declined::CfgOnMembers);
-    }
-    let rule = parse_strum_container_rule(&adt.attrs).ok_or(Declined::Attribute)?;
-    // EnumCount writes no variant's string, so reads no variant's attributes.
-    let mut names = Vec::with_capacity(adt.variants.len());
-    if which != StrumMacro::EnumCount {
-        for v in &adt.variants {
-            names.push(parse_strum_variant_name(&v.attrs, &v.name, rule).ok_or(Declined::Attribute)?);
-        }
-    }
-    Ok(StrumPlan { adt, which, names })
-}
-
-/// strum's emitter over an accepted plan (it cannot fail).
-fn emit_strum(plan: &StrumPlan) -> String {
-    let adt = &plan.adt;
-    let name = &adt.name;
-    let impl_g = adt.impl_generics(None);
-    let ty_g = adt.ty_generics();
-    let where_c = adt.where_clause_with_bounds(&[]);
-
-    let mut arms = String::new();
-    for (v, s) in adt.variants.iter().zip(plan.names.iter()) {
-        let pat = match v.shape {
-            FieldsShape::Unit => format!("{name}::{}", v.name),
-            FieldsShape::Tuple => format!("{name}::{}(..)", v.name),
-            FieldsShape::Named => format!("{name}::{} {{ .. }}", v.name),
-        };
-        let _ = writeln!(arms, "            {pat} => {},", quote_str(s));
-    }
-
-    match plan.which {
-        StrumMacro::AsRefStr => format!(
-            "#[automatically_derived] impl{impl_g} ::core::convert::AsRef<str> for {name}{ty_g}{where_c} {{ fn as_ref(&self) -> &'static str {{ match self {{\n{arms}        }} }} }}"
-        ),
-        StrumMacro::IntoStaticStr => format!(
-            "#[automatically_derived] impl{impl_g} ::core::convert::From<{name}{ty_g}> for &'static str{where_c} {{ fn from(__v: {name}{ty_g}) -> &'static str {{ match __v {{\n{arms}        }} }} }}\n#[automatically_derived] impl{impl_g} ::core::convert::From<&{name}{ty_g}> for &'static str{where_c} {{ fn from(__v: &{name}{ty_g}) -> &'static str {{ match __v {{\n{arms}        }} }} }}"
-        ),
-        StrumMacro::Display => format!(
-            "#[automatically_derived] impl{impl_g} ::core::fmt::Display for {name}{ty_g}{where_c} {{ fn fmt(&self, __f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {{ ::core::fmt::Formatter::write_str(__f, match self {{\n{arms}        }}) }} }}"
-        ),
-        StrumMacro::EnumCount => {
-            let count = adt.variants.len();
-            format!(
-                "#[automatically_derived] impl{impl_g} ::strum::EnumCount for {name}{ty_g}{where_c} {{ const COUNT: usize = {count}usize; }}"
-            )
-        }
     }
 }
 
@@ -4549,7 +4483,7 @@ mod elision_tests {
         }
         assert_eq!(
             check_sources_elision(
-                "serde-derive 1.0.219",
+                "serde-derive 1.0.228",
                 &[
                     ("#[derive(Serialize)] struct First;", Edition::E2021),
                     ("#[derive(Deserialize)] struct Second { n: u32 }", Edition::E2024),
@@ -4563,8 +4497,8 @@ mod elision_tests {
             ("serde_derive", "#[derive(Serialize)] #[serde(remote = \"X\")] struct S;", ElisionDeclined::UnsupportedItem(Declined::Attribute)),
             ("serde_derive", "#[derive(Deserialize)] struct S { #[serde(getter = \"get\")] n: u8 }", ElisionDeclined::UnsupportedItem(Declined::Attribute)),
             ("bytemuck_derive", "#[derive(bytemuck::CheckedBitPattern)] struct S(u8);", ElisionDeclined::UnpatchedMacro),
-            ("derive_more_impl", "#[derive(derive_more::Add)] struct S(u8);", ElisionDeclined::UnpatchedMacro),
-            ("strum_macros", "#[derive(strum_macros::EnumIter)] enum E { A }", ElisionDeclined::UnpatchedMacro),
+            ("derive_more_impl", "#[derive(derive_more::Mul)] struct S(u8);", ElisionDeclined::UnpatchedMacro),
+            ("strum_macros", "#[derive(strum_macros::EnumMessage)] enum E { A }", ElisionDeclined::UnpatchedMacro),
             ("serde_derive", "macro_rules! gen { () => { #[derive(Serialize)] struct S; } }", ElisionDeclined::DynamicMacroExpansion),
             ("serde_derive", "include!(\"generated.rs\");", ElisionDeclined::DynamicMacroExpansion),
             ("serde_derive", "#[cfg_attr(feature = \"x\", derive(Serialize))] struct S;", ElisionDeclined::DynamicMacroExpansion),
@@ -4593,6 +4527,7 @@ mod elision_tests {
         impl ElisionPlant breaks OracleFailure {
             None,
             IgnoreUnknownSerdeAttr => OracleFailure::UnsupportedAttribute,
+            IgnoreUnknownAttr => OracleFailure::DynamicExpansion,
             ElideBlindly => OracleFailure::DynamicExpansion,
         }
     }
@@ -4616,6 +4551,7 @@ mod elision_tests {
         };
         for (source, reason, failure) in [
             (dynamic, ElisionDeclined::DynamicMacroExpansion, OracleFailure::DynamicExpansion),
+            ("#[custom] fn f() {} #[derive(Serialize)] struct S;", ElisionDeclined::DynamicMacroExpansion, OracleFailure::DynamicExpansion),
             (unsupported, ElisionDeclined::UnsupportedItem(Declined::Attribute), OracleFailure::UnsupportedAttribute),
         ] {
             let actual = scan(source);
@@ -4819,10 +4755,9 @@ mod tests {
     fn comptime_patch_previous_version_is_distinct() {
         assert_ne!(
             COMPTIME_PATCH_VERSION,
-            b"blaze-comptime-patch-v4",
-            "v5 expansion unwraps Option<E> source fields in thiserror_impl and must not share v4's digest domain"
+            b"blaze-comptime-patch-v6",
         );
-        assert_eq!(COMPTIME_PATCH_VERSION, b"blaze-comptime-patch-v6");
+        assert_eq!(COMPTIME_PATCH_VERSION, b"blaze-comptime-patch-v7");
     }
 
     #[test]
@@ -4838,15 +4773,15 @@ mod tests {
             .expect("enum Deserialize expands");
         assert!(
             enum_de.contains("fn visit_u64 <__E>(self, __v: u64)")
-                && enum_de.contains("0u64 =>::core::result::Result::Ok(__Field::__v0)")
-                && enum_de.contains("1u64 =>::core::result::Result::Ok(__Field::__v1)")
-                && enum_de.contains("2u64 =>::core::result::Result::Ok(__Field::__v2)")
+                && enum_de.contains("0u64 =>::core::result::Result::Ok(__Field::Variant0)")
+                && enum_de.contains("1u64 =>::core::result::Result::Ok(__Field::Variant1)")
+                && enum_de.contains("2u64 =>::core::result::Result::Ok(__Field::Variant2)")
                 && enum_de.contains("variant index 0 <= i < 3"),
             "enum __FieldVisitor must implement visit_u64 for binary deserializers (e.g. bincode):\n{enum_de}"
         );
         assert!(
             enum_de.contains("fn visit_bytes <__E>(self, __v:& [u8])")
-                && enum_de.contains("b\"Headers\" =>::core::result::Result::Ok(__Field::__v0)"),
+                && enum_de.contains("b\"Headers\" =>::core::result::Result::Ok(__Field::Variant0)"),
             "enum __FieldVisitor must implement visit_bytes:\n{enum_de}"
         );
 
@@ -4861,14 +4796,14 @@ mod tests {
             .expect("struct Deserialize expands");
         assert!(
             struct_de.contains("fn visit_u64 <__E>(self, __v: u64)")
-                && struct_de.contains("0u64 =>::core::result::Result::Ok(__Field::__f0)")
-                && struct_de.contains("1u64 =>::core::result::Result::Ok(__Field::__f1)")
+                && struct_de.contains("0u64 =>::core::result::Result::Ok(__Field::Field0)")
+                && struct_de.contains("1u64 =>::core::result::Result::Ok(__Field::Field1)")
                 && struct_de.contains("field index 0 <= i < 2"),
             "struct __FieldVisitor must implement visit_u64:\n{struct_de}"
         );
         assert!(
             struct_de.contains("fn visit_bytes <__E>(self, __v:& [u8])")
-                && struct_de.contains("b\"start\" =>::core::result::Result::Ok(__Field::__f0)"),
+                && struct_de.contains("b\"start\" =>::core::result::Result::Ok(__Field::Field0)"),
             "struct __FieldVisitor must implement visit_bytes:\n{struct_de}"
         );
     }

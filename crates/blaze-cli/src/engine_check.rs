@@ -1468,6 +1468,15 @@ fn edge_at<'l, R>(
     let darwin_sysroot_env = var("BLAZE_SYSROOT_AARCH64_APPLE_DARWIN")?;
     let target_sysroot_var = blaze_build_script::toolchain::pinned_sysroot_env_var(target.as_str(), heap.alloc());
     let target_sysroot_env = var(target_sysroot_var.as_str())?;
+    // Keep an explicitly set empty flag variable distinct too. The graph only hashes the cfgs
+    // the flags changed, while their presence alone disables declarative build scripts.
+    let target_rustflags_var = blaze_manifest::rustflags::target_variable(target.as_str(), heap.alloc());
+    let rustflags = blaze_manifest::rustflags::RustflagsEnv {
+        encoded: var("CARGO_ENCODED_RUSTFLAGS")?,
+        plain: var("RUSTFLAGS")?,
+        build: var("CARGO_BUILD_RUSTFLAGS")?,
+        target: var(target_rustflags_var.as_str())?,
+    };
     let producers = crate::producers::table_with_reflect_patches(host.build_id()?.as_bytes(), flags.reflect_patches());
     let tools = tools_with_request_policy(
         crate::engine_store::tools(&crate::home::tools(&producers, crate::lints::Lints::NONE.rules)),
@@ -1475,6 +1484,7 @@ fn edge_at<'l, R>(
         crate::units::active_manifest_path(frame),
         target,
     );
+    let tools = crate::engine_scripts::tools_with_script_patch_policy(tools, flags.reflect_patches(), rustflags);
     phases.mark_cx(cx, "open checkout: the host's facts and the tools' producers", frame);
     // The fetch environment's facts, read at the edge as `check` reads them (main.rs).
     let cargo_home = match (var("CARGO_HOME")?, var("HOME")?) {
@@ -1528,20 +1538,13 @@ fn edge_at<'l, R>(
     // stale). Every served read takes it from `place`.
     let served = crate::engine_script_reads::Served::at_edge(cx.is_simulated(), checkout_at, frame).map_err(EngineCheckError::ServedRoot)?;
     phases.mark_cx(cx, "open checkout: the checkout's root resolved (one realpath)", frame);
-    // cargo's `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` for the requested compilation target (rustflags.rs).
-    let target_rustflags_var = blaze_manifest::rustflags::target_variable(target.as_str(), heap.alloc());
     let max_store_bytes = crate::gc::budget_from_env(env)?;
     let place = Place {
         checkout: served.root_text().unwrap_or(checkout_at),
         served,
         cert_file,
         cert_dir,
-        rustflags: blaze_manifest::rustflags::RustflagsEnv {
-            encoded: var("CARGO_ENCODED_RUSTFLAGS")?,
-            plain: var("RUSTFLAGS")?,
-            build: var("CARGO_BUILD_RUSTFLAGS")?,
-            target: var(target_rustflags_var.as_str())?,
-        },
+        rustflags,
         home: user_home_dir,
         blaze_home: blaze_home_dir,
         max_store_bytes,
@@ -11805,7 +11808,7 @@ fn bodies_phase<'r, 'm, 'p>(
 /// What [`checking`] drives, decided by engine_ready_edit.rs `choose_driver` and `decide_ready`: the phase path's engine
 /// over every task, or the ready path's start, its engine made once the wake has scoped it to
 /// the entering names ([`ready_drive`]).
-#[allow(clippy::large_enum_variant, reason = "one value a request, moved once into its drive")]
+#[expect(clippy::large_enum_variant, reason = "one value a request, moved once into its drive")]
 enum Driving<'r> {
     Phases(BoxedEngine<'r>, crate::engine_ready_edit::PhasesWhy),
     Ready(Answer<'r>),
@@ -11832,7 +11835,7 @@ type BoxedEngine<'r> = blaze_own::Box<Engine<'r, Everything>, blaze_own::Alloc<'
 
 /// What the drive left for [`checking`]'s tail: the phase path's engine, to be finished, or
 /// the ready drive's finished answer.
-#[allow(clippy::large_enum_variant, reason = "one value a request, moved once into the tail")]
+#[expect(clippy::large_enum_variant, reason = "one value a request, moved once into the tail")]
 enum Drove<'r> {
     Phases(BoxedEngine<'r>, crate::engine_ready_edit::PhasesWhy),
     Ready(ReadyDrove<'r>),
@@ -15107,7 +15110,6 @@ fn try_read_back_units_without_graph<'f, 's, 'r, 'q>(
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn plan<'h, 'm>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
