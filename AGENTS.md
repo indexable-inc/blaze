@@ -20,17 +20,17 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
   (`.iter().map/filter/fold`, `zip_exact`, `reduce`, `machine`, `#[repr(wire)]`) -> 0-cost
   (`defunc`/inline/SROA/`PURE`/`stream_fusion`/`bce_hoist`/TCO). (3) **Optimizer** owns silicon
   (regalloc, `NEON/SVE/SME2/AVX`/GPU, unroll, sched; cheap auto-SoA/heap->stack: crates.io only).
-- **Shortest critical path (`Any% No-Reset RSG`, never arch):** Gate `>2m` runs on `E[T]=T/P(pass)`
-  + `at <t>` + `forbid(bin,mode)`; fix fast inner loop first; dispatch disjoint work zero-queue;
-  recover in place. Fast hops ONLY for bootstrap/recovery/release (`pin!=X`), never arch (`62`).
+- **Shortest critical path (`Any% No-Reset RSG`):** Gate `>2m` on `E[T]=T/P(pass)` + `at <t>` +
+  `forbid`; on `>5m` bugs assume `E[bugs_left]>=2` + `<30s` oracle (`canary_ladder`); defer only on
+  named `(worker,file)`/dep; recover in place. Fast hops: bootstrap/release only (`62`).
 - **Tradeoff order:** incremental + lints (huge crates, post-reboot, tests) > remote/P2P (R2/LAN,
   cross-worktree) > memory > cold > non-blocking GC > disk. NEVER cache/alloc/invalidate per crate.
 - **Architecture ([bottom.md](docs/plan/design/bottom.md)):** content-addressed item records written
   once, read in place (page cache only); stateless + expiry helper; forward wake (no dep graph);
   **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`); opt-in `std`; no migration.
-- **LLM-first (not CLI-only):** Typed `blaze-repl`/`blaze-shell` APIs + ADTs, relational/batch
-  queries, `blaze-tab`/Parquet, `mcp`/`rpc` (0 SDKs); non-terminal+terminal (`cd`/`ls`/pipes/TUIs)
-  front ends (1 core, never nerf LLM); use `blaze query`/`inspect`/`codemod`/`prof`.
+- **LLM-first (REPL primary; minimal CLI):** `blaze repl` / stateful `blaze eval --session` /
+  `blaze_eval` MCP (+ `blaze-shell`/ADTs/`blaze-tab`/RPC, 0 SDKs) is the primary typed interface for
+  agents & power workflows; minimal CLI (`check/build/run/test/repl/eval`) for first-time humans.
 - **Scope, stack & FV:** `reth`/`tempo`/`blaze`; `check/build/run/test`; `#![no_std]` sans-IO
   `bstd`+`using alloc`; not now: `watch`, Buck/Bazel, remote runs. `blaze` builds all (0
   `cargo`/`rustc`); T0 `reflect`/`inline for`/`soa`; T1 Lean4 SFI `x26`/`x23` `pal::ix` (`.do`
@@ -80,7 +80,7 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
 
 ### Speed and tracing (skill `perf-and-tracing`)
 - **16. slow-is-p0-traced**: Slow/large is P0: trace vs speed-of-light/HW floor, replace wrong arch; quote cold/warm/inc+cores.
-- **88. sharpen-your-tools**: Any% RSG: gate >2m on E[T]=T/P(pass), forbid(bin,mode), at <t>; fix fast inner loop first; 0 idle.
+- **88. sharpen-your-tools**: Any% RSG: gate >2m on E[T], forbid, at <t>; >5m bug => E[bugs_left]>=2 + <30s oracle first; 0 idle.
 - **100. pipeline-dont-barrier**: Min barriers (Max, not Sum): 0-RTT streams, Bloom deltas, racing, Kahn wake, LPT heaviest-first.
 
 ### Evidence and debugging (skill `debugging`)
@@ -100,7 +100,7 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
 ### Building, lanes and machines (skill `build-and-test`)
 - **2. blaze-builds-blaze**: blaze builds blaze (0 cargo/rustc): JIT/--bundle+PGO; local blaze/stage0 AOT recovers broken bin.
 - **34. work-on-the-mac**: Run agent work on Mac (no VM/AWS); cross-compile all OS targets on 1 fast CI runner (--target).
-- **48. agents-are-a-cost**: Root delegates; zero-queue disjoint dispatch; 1 warm merge train; HOLD lanes on P0/upgrades.
+- **48. agents-are-a-cost**: Root delegates; zero-queue dispatch (defer only on named worker/file or dep); 1 merge train; HOLD.
 - **69. every-command-has-a-timeout**: Timeout every command; skeptical pre-mortem before/during >2m loops; a hang is a bug to report.
 - **105. no-scratch-store-bypass**: Never bypass a broken ~/.blaze/store with scratch /tmp BLAZE_HOME; stop and fix store bugs as P0.
 
