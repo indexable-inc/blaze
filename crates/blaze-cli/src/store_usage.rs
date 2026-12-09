@@ -20,7 +20,7 @@ use blaze_cli_spec::blaze_app::BLAZE_APP;
 use blaze_drive::Kind as DriveKind;
 use blaze_keyed::kind::{self as keyed_kind, Kind as _, ReservedTag, Tag as KeyedTag};
 use blaze_own::{
-    AString, AVec, Alloc, BrandedAlloc, Erased, Heap, UnmanagedString, UnmanagedVec,
+    Alloc, BrandedAlloc, Erased, Heap, String, UnmanagedString, UnmanagedVec, Vec,
 };
 use blaze_repl::{CellValue, OutputFormat, StoreUsageBy, StoreUsageQuery, TableValue};
 use blaze_report::frame::{Background, Caps, Choice, Colour};
@@ -98,14 +98,14 @@ pub(crate) enum NodeKind {
 
 /// Hierarchical storage usage tree node (pure sans-IO, zero stored global allocator).
 pub(crate) struct UsageNode<'a> {
-    pub name: AString<'a>,
-    pub path: AString<'a>,
-    pub kind_label: AString<'a>,
+    pub name: String<Alloc<'a>>,
+    pub path: String<Alloc<'a>>,
+    pub kind_label: String<Alloc<'a>>,
     pub node_kind: NodeKind,
     pub bytes: u64,
     pub records: u64,
     pub reclaimable_bytes: u64,
-    pub children: AVec<'a, UsageNode<'a>>,
+    pub children: Vec<UsageNode<'a>, Alloc<'a>>,
 }
 
 impl<'a> UsageNode<'a> {
@@ -120,14 +120,14 @@ impl<'a> UsageNode<'a> {
         alloc: Alloc<'a>,
     ) -> Self {
         Self {
-            name: AString::from_str_in(name, alloc),
-            path: AString::from_str_in(path, alloc),
-            kind_label: AString::from_str_in(kind_label, alloc),
+            name: String::from_str_in(name, alloc),
+            path: String::from_str_in(path, alloc),
+            kind_label: String::from_str_in(kind_label, alloc),
             node_kind,
             bytes,
             records,
             reclaimable_bytes,
-            children: AVec::new_in(alloc),
+            children: Vec::new_in(alloc),
         }
     }
 
@@ -193,7 +193,7 @@ impl<'a> UsageNode<'a> {
 /// Complete read-only usage snapshot of `$BLAZE_HOME` and its active store.
 pub(crate) struct UsageTree<'a> {
     pub root: UsageNode<'a>,
-    pub active_store_format: Option<AString<'a>>,
+    pub active_store_format: Option<String<Alloc<'a>>>,
     pub active_segments: u64,
     pub retired_segments: u64,
     pub other_form_bytes: u64,
@@ -211,10 +211,10 @@ impl<'a> UsageTree<'a> {
 
 /// One flattened tabular row for `blaze-tab`, `--json`, and `blaze-repl::TableValue`.
 pub(crate) struct UsageRow<'a> {
-    pub path: AString<'a>,
-    pub kind: AString<'a>,
+    pub path: String<Alloc<'a>>,
+    pub kind: String<Alloc<'a>>,
     pub bytes: u64,
-    pub human: AString<'a>,
+    pub human: String<Alloc<'a>>,
     pub pct: u64,
     pub records: u64,
     pub reclaimable_bytes: u64,
@@ -244,11 +244,11 @@ pub(crate) fn prune_to_top<'a>(root: &mut UsageNode<'a>, max_rows: usize, alloc:
         child_count: usize,
         path_order: usize,
     }
-    let mut flat = AVec::<FlatEntry>::new_in(alloc);
+    let mut flat: Vec<FlatEntry, Alloc<'a>> = Vec::new_in(alloc);
     fn collect_flat(
         node: &UsageNode<'_>,
         parent: Option<usize>,
-        out: &mut AVec<'_, FlatEntry>,
+        out: &mut Vec<FlatEntry, Alloc<'_>>,
     ) {
         let id = out.len();
         out.push(FlatEntry {
@@ -264,11 +264,11 @@ pub(crate) fn prune_to_top<'a>(root: &mut UsageNode<'a>, max_rows: usize, alloc:
     collect_flat(root, None, &mut flat);
 
     let n = flat.len();
-    let mut kept = AVec::new_in(alloc);
+    let mut kept = Vec::new_in(alloc);
     kept.resize(n, false);
     kept[0] = true;
 
-    let mut kept_children_of = AVec::new_in(alloc);
+    let mut kept_children_of = Vec::new_in(alloc);
     kept_children_of.resize(n, 0usize);
 
     let mut used_rows = 1usize;
@@ -403,8 +403,8 @@ pub(crate) fn prune_to_top<'a>(root: &mut UsageNode<'a>, max_rows: usize, alloc:
         let my_id = *cursor;
         *cursor += 1;
         let _ = my_id;
-        let old_children = core::mem::replace(&mut node.children, AVec::new_in(alloc));
-        let mut new_children = AVec::new_in(alloc);
+        let old_children = core::mem::replace(&mut node.children, Vec::new_in(alloc));
+        let mut new_children = Vec::new_in(alloc);
         let mut other_bytes = 0u64;
         let mut other_records = 0u64;
         let mut other_reclaimable = 0u64;
@@ -426,24 +426,24 @@ pub(crate) fn prune_to_top<'a>(root: &mut UsageNode<'a>, max_rows: usize, alloc:
         }
 
         if other_count > 0 && !new_children.is_empty() {
-            let mut other_path = AString::new_in(alloc);
+            let mut other_path = String::new_in(alloc);
             if node.node_kind == NodeKind::Root {
                 other_path.push_str("(other)");
             } else {
                 other_path.push_str(node.path.as_str());
                 other_path.push_str("/(other)");
             }
-            let mut label = AString::new_in(alloc);
+            let mut label = String::new_in(alloc);
             let _ = write!(label, "({other_count} other)");
             new_children.push(UsageNode {
                 name: label,
                 path: other_path,
-                kind_label: AString::from_str_in("other", alloc),
+                kind_label: String::from_str_in("other", alloc),
                 node_kind: NodeKind::Other,
                 bytes: other_bytes,
                 records: other_records,
                 reclaimable_bytes: other_reclaimable,
-                children: AVec::new_in(alloc),
+                children: Vec::new_in(alloc),
             });
         }
 
@@ -459,13 +459,13 @@ pub(crate) fn prune_to_top<'a>(root: &mut UsageNode<'a>, max_rows: usize, alloc:
 // ---------------------------------------------------------------------------
 
 /// Format a byte count into `dust`'s crisp compact units (`0B`, `4.0K`, `8.0K`, `32M`, `1.8G`).
-pub(crate) fn fmt_dust_size_in<'a>(bytes: u64, alloc: Alloc<'a>) -> AString<'a> {
+pub(crate) fn fmt_dust_size_in<'a>(bytes: u64, alloc: Alloc<'a>) -> String<Alloc<'a>> {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * KIB;
     const GIB: u64 = 1024 * MIB;
     const TIB: u64 = 1024 * GIB;
 
-    let mut out = AString::with_capacity_in(8, alloc);
+    let mut out = String::with_capacity_in(8, alloc);
     if bytes < KIB {
         let _ = write!(out, "{bytes}B");
     } else if bytes < MIB {
@@ -530,7 +530,7 @@ impl PaintStyle {
         }
     }
 
-    fn push_styled(&self, out: &mut AString<'_>, token: Token, text: &str) {
+    fn push_styled(&self, out: &mut String<Alloc<'_>>, token: Token, text: &str) {
         let code = sgr(token, self.depth, self.ground);
         if code.is_empty() {
             out.push_str(text);
@@ -543,7 +543,7 @@ impl PaintStyle {
         }
     }
 
-    fn push_repeated_styled(&self, out: &mut AString<'_>, token: Token, ch: char, count: usize) {
+    fn push_repeated_styled(&self, out: &mut String<Alloc<'_>>, token: Token, ch: char, count: usize) {
         if count == 0 {
             return;
         }
@@ -566,8 +566,8 @@ struct RenderedRow<'n, 'a> {
     node: &'n UsageNode<'a>,
     depth: usize,
     parent_bytes: u64,
-    size_str: AString<'a>,
-    prefix: AString<'a>,
+    size_str: String<Alloc<'a>>,
+    prefix: String<Alloc<'a>>,
     prefix_cols: usize,
     name_cols: usize,
 }
@@ -579,14 +579,14 @@ fn truncate_cols<'a>(
     max_cols: usize,
     unicode: bool,
     alloc: Alloc<'a>,
-) -> (AString<'a>, usize) {
+) -> (String<Alloc<'a>>, usize) {
     let total_cols = text.chars().count();
     if total_cols <= max_cols {
-        return (AString::from_str_in(text, alloc), total_cols);
+        return (String::from_str_in(text, alloc), total_cols);
     }
     let ellipsis = if unicode { "…" } else { "..." };
     let ell_cols = ellipsis.chars().count();
-    let mut out = AString::with_capacity_in(max_cols + 3, alloc);
+    let mut out = String::with_capacity_in(max_cols + 3, alloc);
     if max_cols <= ell_cols {
         for ch in ellipsis.chars().take(max_cols) {
             out.push(ch);
@@ -610,7 +610,7 @@ pub(crate) fn render_dust_tree<'a>(
     tree: &UsageTree<'a>,
     caps: Caps,
     alloc: Alloc<'a>,
-) -> AString<'a> {
+) -> String<Alloc<'a>> {
     let paint = PaintStyle::from_caps(caps);
     let unicode = caps.unicode;
     let total_width = if caps.width == 0 {
@@ -622,8 +622,8 @@ pub(crate) fn render_dust_tree<'a>(
 
     // 1. Walk tree in exact `dust` inverted bottom-up order (children above parent, smallest at
     //    top, largest right above parent, root `100%` on the very bottom row).
-    let mut rows: AVec<'a, RenderedRow<'_, 'a>> = AVec::new_in(alloc);
-    let mut ancestors: AVec<'a, bool> = AVec::new_in(alloc);
+    let mut rows: Vec<RenderedRow<'_, 'a>, Alloc<'a>> = Vec::new_in(alloc);
+    let mut ancestors: Vec<bool, Alloc<'a>> = Vec::new_in(alloc);
 
     #[expect(clippy::too_many_arguments, reason = "pure bottom-up tree layout walker")]
     fn walk<'n, 'a>(
@@ -631,10 +631,10 @@ pub(crate) fn render_dust_tree<'a>(
         depth: usize,
         sibling_idx: usize,
         parent_bytes: u64,
-        ancestors: &mut AVec<'a, bool>,
+        ancestors: &mut Vec<bool, Alloc<'a>>,
         unicode: bool,
         alloc: Alloc<'a>,
-        rows: &mut AVec<'a, RenderedRow<'n, 'a>>,
+        rows: &mut Vec<RenderedRow<'n, 'a>, Alloc<'a>>,
     ) {
         // Emit children ABOVE this node first.
         if !node.children.is_empty() {
@@ -651,7 +651,7 @@ pub(crate) fn render_dust_tree<'a>(
             }
         }
 
-        let mut prefix = AString::new_in(alloc);
+        let mut prefix = String::new_in(alloc);
         let mut prefix_cols = 0usize;
         if depth == 0 {
             let root_conn = if unicode { "└── " } else { "`-- " };
@@ -723,7 +723,7 @@ pub(crate) fn render_dust_tree<'a>(
     let ch_live = if unicode { '█' } else { '#' };
     let ch_reclaim = if unicode { '▓' } else { '=' };
 
-    let mut out = AString::with_capacity_in(rows.len() * (total_width + 32), alloc);
+    let mut out = String::with_capacity_in(rows.len() * (total_width + 32), alloc);
 
     for row in rows.iter() {
         let is_root = row.depth == 0;
@@ -828,7 +828,7 @@ pub(crate) fn render_dust_tree<'a>(
         // Right column: `│` + right-aligned percentage.
         paint.push_styled(&mut out, Token::Dim, rail);
         out.push(' ');
-        let mut pct_buf = AString::with_capacity_in(5, alloc);
+        let mut pct_buf = String::with_capacity_in(5, alloc);
         let _ = write!(pct_buf, "{pct:>3}%");
         let pct_tok = if is_root || pct >= 25 {
             Some(Token::Emphasis)
@@ -852,7 +852,7 @@ pub(crate) fn render_dust_tree<'a>(
         paint.push_styled(&mut out, Token::Warning, rec_human.as_str());
         paint.push_styled(&mut out, Token::Dim, " reclaimable");
         if tree.retired_segments > 0 {
-            let mut seg_note = AString::new_in(alloc);
+            let mut seg_note = String::new_in(alloc);
             let _ = write!(seg_note, " ({} retired segments)", tree.retired_segments);
             paint.push_styled(&mut out, Token::Dim, seg_note.as_str());
         }
@@ -885,20 +885,20 @@ fn proportional_cols(bytes: u64, total: u64, bar_w: usize, is_root: bool) -> usi
 // ---------------------------------------------------------------------------
 
 /// Flatten visible nodes of `tree` into typed rows sorted root-first, then descending by `(bytes, path)`.
-pub(crate) fn flatten_rows<'a>(tree: &UsageTree<'a>, alloc: Alloc<'a>) -> AVec<'a, UsageRow<'a>> {
+pub(crate) fn flatten_rows<'a>(tree: &UsageTree<'a>, alloc: Alloc<'a>) -> Vec<UsageRow<'a>, Alloc<'a>> {
     let total = tree.root.bytes;
-    let mut rows = AVec::new_in(alloc);
+    let mut rows = Vec::new_in(alloc);
 
     fn visit<'a>(
         node: &UsageNode<'a>,
         total: u64,
         is_root: bool,
         alloc: Alloc<'a>,
-        out: &mut AVec<'a, UsageRow<'a>>,
+        out: &mut Vec<UsageRow<'a>, Alloc<'a>>,
     ) {
         out.push(UsageRow {
-            path: AString::from_str_in(node.path.as_str(), alloc),
-            kind: AString::from_str_in(node.kind_label.as_str(), alloc),
+            path: String::from_str_in(node.path.as_str(), alloc),
+            kind: String::from_str_in(node.kind_label.as_str(), alloc),
             bytes: node.bytes,
             human: fmt_dust_size_in(node.bytes, alloc),
             pct: calc_pct(node.bytes, total, is_root),
@@ -923,17 +923,17 @@ pub(crate) fn flatten_rows<'a>(tree: &UsageTree<'a>, alloc: Alloc<'a>) -> AVec<'
 }
 
 fn rows_to_data_value<'a>(rows: &[UsageRow<'_>], alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-    let mut list = AVec::with_capacity_in(rows.len(), alloc);
+    let mut list = Vec::with_capacity_in(rows.len(), alloc);
     for r in rows {
         let mut map = Map::with_capacity_in(7, alloc);
-        let _ = map.insert(AString::from_str_in("path", alloc), Value::Text(AString::from_str_in(r.path.as_str(), alloc)));
-        let _ = map.insert(AString::from_str_in("kind", alloc), Value::Text(AString::from_str_in(r.kind.as_str(), alloc)));
-        let _ = map.insert(AString::from_str_in("bytes", alloc), Value::Int(Int::from_u64(r.bytes)));
-        let _ = map.insert(AString::from_str_in("human", alloc), Value::Text(AString::from_str_in(r.human.as_str(), alloc)));
-        let _ = map.insert(AString::from_str_in("pct", alloc), Value::Int(Int::from_u64(r.pct)));
-        let _ = map.insert(AString::from_str_in("records", alloc), Value::Int(Int::from_u64(r.records)));
+        let _ = map.insert(String::from_str_in("path", alloc), Value::Text(String::from_str_in(r.path.as_str(), alloc)));
+        let _ = map.insert(String::from_str_in("kind", alloc), Value::Text(String::from_str_in(r.kind.as_str(), alloc)));
+        let _ = map.insert(String::from_str_in("bytes", alloc), Value::Int(Int::from_u64(r.bytes)));
+        let _ = map.insert(String::from_str_in("human", alloc), Value::Text(String::from_str_in(r.human.as_str(), alloc)));
+        let _ = map.insert(String::from_str_in("pct", alloc), Value::Int(Int::from_u64(r.pct)));
+        let _ = map.insert(String::from_str_in("records", alloc), Value::Int(Int::from_u64(r.records)));
         let _ = map.insert(
-            AString::from_str_in("reclaimable_bytes", alloc),
+            String::from_str_in("reclaimable_bytes", alloc),
             Value::Int(Int::from_u64(r.reclaimable_bytes)),
         );
         list.push(Value::Map(map));
@@ -942,7 +942,7 @@ fn rows_to_data_value<'a>(rows: &[UsageRow<'_>], alloc: Alloc<'a>) -> Value<Allo
 }
 
 /// Render `tree` as pure compact `blaze-tab` (ZERO ANSI escapes, ZERO box-drawing chrome).
-pub(crate) fn render_tab<'a>(tree: &UsageTree<'a>, alloc: Alloc<'a>) -> Result<AString<'a>, CliError> {
+pub(crate) fn render_tab<'a>(tree: &UsageTree<'a>, alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, CliError> {
     let rows = flatten_rows(tree, alloc);
     let val = rows_to_data_value(rows.as_slice(), alloc);
     let opts = bstd::tab::WriteOptions {
@@ -958,50 +958,50 @@ pub(crate) fn render_json<'a>(
     tree: &UsageTree<'a>,
     opts: UsageOptions,
     alloc: Alloc<'a>,
-) -> Result<AString<'a>, CliError> {
+) -> Result<String<Alloc<'a>>, CliError> {
     let rows = flatten_rows(tree, alloc);
     let mut root_map = Map::with_capacity_in(10, alloc);
     let _ = root_map.insert(
-        AString::from_str_in("root", alloc),
-        Value::Text(AString::from_str_in(tree.root.path.as_str(), alloc)),
+        String::from_str_in("root", alloc),
+        Value::Text(String::from_str_in(tree.root.path.as_str(), alloc)),
     );
     let _ = root_map.insert(
-        AString::from_str_in("total_bytes", alloc),
+        String::from_str_in("total_bytes", alloc),
         Value::Int(Int::from_u64(tree.root.bytes)),
     );
     let _ = root_map.insert(
-        AString::from_str_in("total_human", alloc),
+        String::from_str_in("total_human", alloc),
         Value::Text(fmt_dust_size_in(tree.root.bytes, alloc)),
     );
     let _ = root_map.insert(
-        AString::from_str_in("reclaimable_bytes", alloc),
+        String::from_str_in("reclaimable_bytes", alloc),
         Value::Int(Int::from_u64(tree.root.reclaimable_bytes)),
     );
     let _ = root_map.insert(
-        AString::from_str_in("active_store_format", alloc),
+        String::from_str_in("active_store_format", alloc),
         match &tree.active_store_format {
-            Some(fmt) => Value::Text(AString::from_str_in(fmt.as_str(), alloc)),
+            Some(fmt) => Value::Text(String::from_str_in(fmt.as_str(), alloc)),
             None => Value::Null,
         },
     );
     let _ = root_map.insert(
-        AString::from_str_in("active_segments", alloc),
+        String::from_str_in("active_segments", alloc),
         Value::Int(Int::from_u64(tree.active_segments)),
     );
     let _ = root_map.insert(
-        AString::from_str_in("retired_segments", alloc),
+        String::from_str_in("retired_segments", alloc),
         Value::Int(Int::from_u64(tree.retired_segments)),
     );
     let _ = root_map.insert(
-        AString::from_str_in("by", alloc),
-        Value::Text(AString::from_str_in(opts.by.as_str(), alloc)),
+        String::from_str_in("by", alloc),
+        Value::Text(String::from_str_in(opts.by.as_str(), alloc)),
     );
     let _ = root_map.insert(
-        AString::from_str_in("depth", alloc),
+        String::from_str_in("depth", alloc),
         Value::Int(Int::from_u64(opts.depth as u64)),
     );
     let _ = root_map.insert(
-        AString::from_str_in("rows", alloc),
+        String::from_str_in("rows", alloc),
         rows_to_data_value(rows.as_slice(), alloc),
     );
     bstd::json::to_string_in(&Value::Map(root_map), bstd::json::WriteOptions::COMPACT, alloc)
@@ -1260,7 +1260,7 @@ fn decode_head_slots(bytes: &[u8]) -> Option<[Option<HeadSlot>; 2]> {
 
 struct ActiveManifest<'a> {
     active_log: u64,
-    active_segments: AVec<'a, u64>,
+    active_segments: Vec<u64, Alloc<'a>>,
 }
 
 impl ActiveManifest<'_> {
@@ -1321,7 +1321,7 @@ fn decode_manifest_slot<'a>(
     }
     let log_path = entries.path(log_idx).ok()?;
 
-    let mut raw = AVec::with_capacity_in(slot.len, alloc);
+    let mut raw = Vec::with_capacity_in(slot.len, alloc);
     let mut chunk = Bytes::new_in(cx.frame(), "store usage manifest");
     let mut offset = 0usize;
     while offset < slot.len {
@@ -1341,7 +1341,7 @@ fn decode_manifest_slot<'a>(
         return None;
     }
 
-    let decoded_buf: AVec<'a, u8>;
+    let decoded_buf: Vec<u8, Alloc<'a>>;
     let body: &[u8] = match raw.get(..4) {
         Some(b"BLPM") => raw.as_slice(),
         Some(b"BLPC") => {
@@ -1354,7 +1354,7 @@ fn decode_manifest_slot<'a>(
             {
                 return None;
             }
-            let mut out = AVec::new_in(alloc);
+            let mut out = Vec::new_in(alloc);
             out.resize(total_len, 0u8);
             out[..MANIFEST_PREFIX].copy_from_slice(&raw[..MANIFEST_PREFIX]);
             blaze_cas::rans::decode(&raw[MANIFEST_COMPRESSED_HEADER..], &mut out[MANIFEST_PREFIX..]).ok()?;
@@ -1377,7 +1377,7 @@ fn decode_manifest_slot<'a>(
         return None;
     }
 
-    let mut active_segments = AVec::with_capacity_in(seg_count, alloc);
+    let mut active_segments = Vec::with_capacity_in(seg_count, alloc);
     for i in 0..seg_count {
         let row_at = MANIFEST_HEADER + i * SEGMENT_ROW;
         let seg_id = read_u64_le(body, row_at)?;
@@ -1396,7 +1396,7 @@ struct StoreScan<'a> {
     retired_segments: u64,
     other_form_bytes: u64,
     buckets: [BucketStats; RecordBucket::COUNT],
-    other_forms: AVec<'a, (AString<'a>, u64, u64)>,
+    other_forms: Vec<(String<Alloc<'a>>, u64, u64), Alloc<'a>>,
 }
 
 /// Read-only inspection of `$BLAZE_HOME/store`:
@@ -1419,7 +1419,7 @@ fn scan_store_dir<'a>(
         retired_segments: 0,
         other_form_bytes: 0,
         buckets: [BucketStats::default(); RecordBucket::COUNT],
-        other_forms: AVec::new_in(alloc),
+        other_forms: Vec::new_in(alloc),
     };
 
     let this_place = PlaceName::THIS.as_str();
@@ -1453,7 +1453,7 @@ fn scan_store_dir<'a>(
                         // Superseded / other-version store folder (e.g. `f6s3` beside `f7s4`).
                         scan.reclaimable_bytes = scan.reclaimable_bytes.saturating_add(dir_bytes);
                         scan.other_form_bytes = scan.other_form_bytes.saturating_add(dir_bytes);
-                        scan.other_forms.push((AString::from_str_in(name, alloc), dir_bytes, dir_files));
+                        scan.other_forms.push((String::from_str_in(name, alloc), dir_bytes, dir_files));
                     } else {
                         scan.buckets[RecordBucket::Other as usize].bytes =
                             scan.buckets[RecordBucket::Other as usize].bytes.saturating_add(dir_bytes);
@@ -1469,7 +1469,7 @@ fn scan_store_dir<'a>(
     if legacy_bytes > 0 {
         scan.reclaimable_bytes = scan.reclaimable_bytes.saturating_add(legacy_bytes);
         scan.other_form_bytes = scan.other_form_bytes.saturating_add(legacy_bytes);
-        scan.other_forms.push((AString::from_str_in("legacy-v4", alloc), legacy_bytes, legacy_files));
+        scan.other_forms.push((String::from_str_in("legacy-v4", alloc), legacy_bytes, legacy_files));
     }
 
     Some(scan)
@@ -1610,7 +1610,7 @@ fn inspect_segment_index(
     };
 
     let mut payload_total = 0u64;
-    let mut drive_entries: AVec<'_, (u64, u32)> = AVec::new_in(alloc);
+    let mut drive_entries: Vec<(u64, u32), Alloc<'_>> = Vec::new_in(alloc);
 
     // Stream compact 48-byte index entries in 64 KiB chunks (aligned to ENTRY = 48 bytes).
     const CHUNK_ENTRIES: usize = 1024;
@@ -1806,7 +1806,7 @@ fn build_dir_tree<'a>(
         }
         *visited += 1;
         let child_name = entries.name(i);
-        let mut child_rel = AString::with_capacity_in(rel_path.len() + 1 + child_name.len(), alloc);
+        let mut child_rel = String::with_capacity_in(rel_path.len() + 1 + child_name.len(), alloc);
         child_rel.push_str(rel_path);
         child_rel.push('/');
         child_rel.push_str(child_name);
@@ -1885,7 +1885,7 @@ pub(crate) fn scan_blaze_home<'a>(
         tree.retired_segments = s.retired_segments;
         tree.other_form_bytes = s.other_form_bytes;
         if s.active_segments > 0 || s.retired_segments > 0 {
-            tree.active_store_format = Some(AString::from_str_in(PlaceName::THIS.as_str(), alloc));
+            tree.active_store_format = Some(String::from_str_in(PlaceName::THIS.as_str(), alloc));
         }
     }
 
@@ -1985,7 +1985,7 @@ pub(crate) fn scan_blaze_home<'a>(
                                 alloc,
                             );
                             if is_crate_shelf {
-                                child.kind_label = AString::from_str_in("crate-shelf", alloc);
+                                child.kind_label = String::from_str_in("crate-shelf", alloc);
                             }
                             tree.root.push_child(child);
                         }
@@ -2032,7 +2032,7 @@ pub(crate) fn scan_blaze_home<'a>(
                                 && let Some(ref s) = store_scan
                             {
                                 child.node_kind = NodeKind::Store;
-                                child.kind_label = AString::from_str_in("store", alloc);
+                                child.kind_label = String::from_str_in("store", alloc);
                                 child.reclaimable_bytes = s.reclaimable_bytes;
                                 child.records = s.total_records.max(child.records);
                             }
@@ -2044,14 +2044,14 @@ pub(crate) fn scan_blaze_home<'a>(
             }
         }
         StoreUsageBy::Kind => {
-            let mut kind_nodes: AVec<'a, UsageNode<'a>> = AVec::with_capacity_in(RecordBucket::COUNT, alloc);
+            let mut kind_nodes: Vec<UsageNode<'a>, Alloc<'a>> = Vec::with_capacity_in(RecordBucket::COUNT, alloc);
             for bucket in RecordBucket::ALL {
                 let label = bucket.label();
                 let mut n = UsageNode::new(label, label, label, NodeKind::RecordKind, 0, 0, 0, alloc);
                 if let Some(ref s) = store_scan {
                     let st = s.buckets[bucket as usize];
                     if st.bytes > 0 || st.records > 0 {
-                        let mut p = AString::from_str_in("store/", alloc);
+                        let mut p = String::from_str_in("store/", alloc);
                         p.push_str(label);
                         n.push_child(UsageNode::new(
                             "store",
@@ -2093,7 +2093,7 @@ pub(crate) fn scan_blaze_home<'a>(
                     ));
                 }
                 for (fname, fbytes, ffiles) in s.other_forms.iter() {
-                    let mut p = AString::from_str_in("store/", alloc);
+                    let mut p = String::from_str_in("store/", alloc);
                     p.push_str(fname.as_str());
                     reclaim_node.push_child(UsageNode::new(
                         fname.as_str(),
@@ -2180,7 +2180,7 @@ fn build_store_semantic_node<'a>(scan: &StoreScan<'a>, alloc: Alloc<'a>) -> Usag
             continue;
         }
         let label = bucket.label();
-        let mut rel = AString::with_capacity_in(STORE_ROOT.len() + 1 + label.len(), alloc);
+        let mut rel = String::with_capacity_in(STORE_ROOT.len() + 1 + label.len(), alloc);
         rel.push_str(STORE_ROOT);
         rel.push('/');
         rel.push_str(label);
@@ -2221,7 +2221,7 @@ fn build_store_semantic_node<'a>(scan: &StoreScan<'a>, alloc: Alloc<'a>) -> Usag
             ));
         }
         for (fname, fbytes, ffiles) in scan.other_forms.iter() {
-            let mut rel = AString::from_str_in("store/reclaimable/", alloc);
+            let mut rel = String::from_str_in("store/reclaimable/", alloc);
             rel.push_str(fname.as_str());
             reclaim.push_child(UsageNode::new(
                 fname.as_str(),
@@ -2251,13 +2251,13 @@ fn open_home_ro<'a>(
     fs: &Fs,
     env: Option<&Env>,
     alloc: Alloc<'a>,
-) -> Result<(Option<Dir<ReadOnly>>, AString<'a>), CliError> {
+) -> Result<(Option<Dir<ReadOnly>>, String<Alloc<'a>>), CliError> {
     let Some(home) = HomeRoot::from_env(env)? else {
         return Err(CliError::Store(crate::store::StoreFailure::NoHome));
     };
     let label = match home {
-        HomeRoot::UserHome(_) => AString::from_str_in("~/.blaze", alloc),
-        HomeRoot::BlazeHome(raw) => AString::from_str_in(raw.trim_end_matches(['/', '\\']), alloc),
+        HomeRoot::UserHome(_) => String::from_str_in("~/.blaze", alloc),
+        HomeRoot::BlazeHome(raw) => String::from_str_in(raw.trim_end_matches(['/', '\\']), alloc),
     };
     let opened = home
         .split_for_fs()
@@ -2340,7 +2340,7 @@ pub(crate) fn run(
     heap: &Heap,
 ) -> Result<Status, CliError> {
     let alloc = heap.alloc();
-    let mut argv = AVec::with_capacity_in(args.len().saturating_sub(1), alloc);
+    let mut argv = Vec::with_capacity_in(args.len().saturating_sub(1), alloc);
     argv.extend(args.each().skip(1));
     let ParseOutcome::Matched(parsed) =
         parse_in(&BLAZE_APP, &argv, alloc).map_err(crate::parse_error_to_cli)?
@@ -2508,7 +2508,7 @@ mod tests {
 
         UsageTree {
             root,
-            active_store_format: Some(AString::from_str_in(PlaceName::THIS.as_str(), alloc)),
+            active_store_format: Some(String::from_str_in(PlaceName::THIS.as_str(), alloc)),
             active_segments: 4,
             retired_segments: 1,
             other_form_bytes: 0,
@@ -2529,16 +2529,16 @@ mod tests {
         let text = rendered.as_str();
 
         assert!(!text.contains('\x1b'), "plain caps must emit zero ANSI escapes:\n{text}");
-        let lines: AVec<'_, &str> = {
-            let mut v = AVec::new_in(alloc);
+        let lines: Vec<&str, Alloc<'_>> = {
+            let mut v = Vec::new_in(alloc);
             for l in text.lines() {
                 v.push(l);
             }
             v
         };
         // Last tree line (before optional reclaimable footer) must be root `~/.blaze` at 100%.
-        let tree_lines: AVec<'_, &str> = {
-            let mut v = AVec::new_in(alloc);
+        let tree_lines: Vec<&str, Alloc<'_>> = {
+            let mut v = Vec::new_in(alloc);
             for &l in lines.iter() {
                 if l.contains('│') {
                     v.push(l);
