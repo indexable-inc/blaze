@@ -132,6 +132,8 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::impure_combinator_capture",
             "blaze::manual_option_result_combinator",
             "blaze::prefer_expect_over_allow",
+            "blaze::wildcard_in_ir_match",
+            "blaze::swallowed_error_cause",
         ],
     ),
     (

@@ -57,7 +57,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::DiscardedError,
     name: "discarded-error",
     lint: "discarded_error",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &KINDS,
 };
@@ -179,7 +179,7 @@ fn callee(v: &View<'_, '_>, close: usize) -> Option<&'static str> {
 }
 
 /// Whether the call ending at `close` is one whose `Err` is no error.
-fn not_an_error(v: &View<'_, '_>, close: usize) -> bool {
+pub(super) fn not_an_error(v: &View<'_, '_>, close: usize) -> bool {
     v.punct(close, b')') && callee(v, close).is_some_and(|name| NOT_ERRORS.contains(&name))
 }
 
@@ -280,7 +280,7 @@ fn closure_wildcard(v: &View<'_, '_>, i: usize, sink: &mut Sink<'_, '_>) {
 }
 
 /// The scrutinee of the `match` whose arms the token at `at` is among names a non-error call.
-fn in_match_of_not_an_error(v: &View<'_, '_>, at: usize) -> bool {
+pub(super) fn in_match_of_not_an_error(v: &View<'_, '_>, at: usize) -> bool {
     // The `{` of the arms: the nearest unclosed one before `at`.
     let mut depth = 0usize;
     let mut j = at;
@@ -297,8 +297,15 @@ fn in_match_of_not_an_error(v: &View<'_, '_>, at: usize) -> bool {
         }
     };
     let from = open.saturating_sub(MOST_SCRUTINEE);
-    let Some(word) = (from..open).rev().find(|k| v.is_ident(*k, "match")) else { return false };
-    names_not_an_error(v, word + 1, open)
+    let Some(word) = (from..open).rev().find(|&k| v.is_ident(k, "match")) else { return false };
+    let mut scrutinee = word + 1;
+    let mut last = open - 1;
+    // A group enclosing the complete scrutinee is transparent to the exemption.
+    while scrutinee < last && v.punct(scrutinee, b'(') && v.opening(last) == Some(scrutinee) {
+        scrutinee += 1;
+        last -= 1;
+    }
+    not_an_error(v, last)
 }
 
 /// A pattern `Err(_)`, `Err(..)` or `Err(_name)`: followed by `=>`, `|`, `if` (a guard) or the
@@ -472,6 +479,7 @@ mod tests {
             "fn f() { match r { Ok(v) => v, Err(_) => return Err(E::Gone) } }",
             // `in_match_of_not_an_error`.
             "fn f() { match v.binary_search(&k) { Ok(i) => i, Err(_) => 0 } }",
+            "fn f() { match (v.binary_search(&k)) { Ok(i) => i, Err(_) => 0 } }",
             // A named error is read.
             "fn f() { match r { Ok(v) => v, Err(e) => return Err(e) } }",
             // An expression, not a pattern.

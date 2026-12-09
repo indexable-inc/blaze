@@ -31,7 +31,7 @@ use crate::guarded::{Guarded, guard};
 use crate::intrinsics::target::{self, Target};
 use crate::intrinsics::{self, Arg, Call, GenericArg, IntrinsicCx, IntrinsicError, Out, VaListKind, Which};
 use crate::layout::{DynChain, Fields, LayoutCx, LayoutId, Layouts, TagEncoding, Tail, Variants};
-use crate::{Abi, Adts, BuildError, Built, Instance, List, PanicConst, Subst};
+use crate::{Abi, Adts, BuildError, Built, Instance, List, PanicConst, Subst, UsingCapQuery};
 
 mod const_data;
 
@@ -134,9 +134,8 @@ pub struct PreparedAirStageB<'a> {
     drops: DropAnalysis<Alloc<'a>>,
     tables: Guarded<'a, ColdFactTables>,
     location_layouts: Layouts<Alloc<'a>>,
-    tracks_caller: bool,
+    entry_caps: UsingCapQuery,
     entry_attrs: FnAttrs,
-    witness_params: u32,
     opts: StageBOpts,
     plan: AirDirectPlan<'a>,
 }
@@ -165,9 +164,9 @@ impl PreparedAirStageB<'_> {
             tables: &self.tables.0,
             drops: &self.drops,
             location_layouts: &self.location_layouts,
-            tracks_caller: self.tracks_caller,
+            entry_caps: self.entry_caps,
             entry_attrs: self.entry_attrs,
-            witness_params: self.witness_params,
+            witness_params: self.air.0.using_caps.witness_count(),
             missing_fact: false,
         };
         let out =
@@ -218,11 +217,10 @@ pub fn prepare_air_stage_b_cold<'a>(
     };
     tables.0.assertion_targets.as_mut_slice().sort_unstable_by_key(|row| row.0);
     tables.0.locations.as_mut_slice().sort_unstable_by_key(|row| row.statement);
-    let tracks_caller = cx.entry_tracks_caller();
     let entry_attrs = cx.entry_attrs();
-    let LowerCx { refs, vtables, drops, layouts: location_layouts, witness_params, .. } = cx;
+    let LowerCx { refs, vtables, drops, layouts: location_layouts, entry_caps, .. } = cx;
     Ok(ColdAirStageB::Direct(PreparedAirStageB {
-        air, refs, vtables, drops, tables, location_layouts, tracks_caller, entry_attrs, witness_params, opts, plan,
+        air, refs, vtables, drops, tables, location_layouts, entry_caps, entry_attrs, opts, plan,
     }))
 }
 
@@ -336,7 +334,7 @@ struct ColdFactTables {
     box_pointer_offsets: CapVec<Option<u64>>,
     dynamic_receivers: CapVec<Option<CachedDynamicReceiver>>,
     dyn_tails: CapVec<(AirTy, DynChain)>,
-    call_passes: CapVec<[Option<CallPass>; 3]>,
+    call_passes: CapVec<[Option<CallPass>; CALL_PASS_COLUMNS]>,
     entry_abi: Option<CallAbi>,
     callee_abis: CapVec<Option<CallAbi>>,
     fields: CapVec<FieldLayout>,
@@ -367,7 +365,7 @@ impl ColdFactTables {
             box_pointer_offsets: CapVec::from_elem(None, types),
             dynamic_receivers: CapVec::from_elem(None, types),
             dyn_tails: CapVec::new(),
-            call_passes: CapVec::from_elem([None; 3], types),
+            call_passes: CapVec::from_elem([None; CALL_PASS_COLUMNS], types),
             entry_abi: None,
             callee_abis: CapVec::from_elem(None, callees),
             fields: CapVec::new(),
@@ -791,42 +789,13 @@ impl StageBLowerCx for PlanningCx<'_, '_, '_, '_, '_> {
         }
         self.tables.box_drop_calls(ty).ok_or(StageBError::MissingDropTarget { ty })
     }
-
-    fn inline_asm<A: Allocator + Clone, S: Sink<A>>(
-        &mut self,
-        builder: &mut blaze_lir::Builder<A, S>,
-        asm: StageBAsm<'_>,
-    ) -> Result<blaze_lir::Value, StageBError> {
-        self.live.inline_asm(builder, asm)
-    }
-
-    fn asm_vector_type(&mut self, ty: AirTy) -> Result<Ty, StageBError> {
-        self.live.asm_vector_type(ty)
-    }
-
-    fn intrinsic<A: Allocator + Clone, S: Sink<A>>(
-        &mut self,
-        builder: &mut blaze_lir::Builder<A, S>,
-        request: StageBIntrinsic<'_>,
-    ) -> Result<IntrinsicResult, StageBError> {
-        self.live.intrinsic(builder, request)
-    }
-
-    fn va_start<A: Allocator + Clone, S: Sink<A>>(
-        &mut self,
-        builder: &mut blaze_lir::Builder<A, S>,
-        ty: AirTy,
-        dest: Option<blaze_lir::Value>,
-    ) -> Result<Option<blaze_lir::Value>, StageBError> {
-        self.live.va_start(builder, ty, dest)
-    }
 }
 
 struct FrozenCx<'a, 'f> {
     tables: &'a ColdFactTables,
     drops: &'a DropAnalysis<Alloc<'f>>,
     location_layouts: &'a Layouts<Alloc<'f>>,
-    tracks_caller: bool,
+    entry_caps: UsingCapQuery,
     entry_attrs: FnAttrs,
     witness_params: u32,
     missing_fact: bool,
@@ -838,7 +807,7 @@ impl StageBLowerCx for FrozenCx<'_, '_> {
     }
 
     fn entry_tracks_caller(&self) -> bool {
-        self.tracks_caller
+        self.entry_caps.tracks_caller()
     }
 
     fn entry_witnesses(&self) -> u32 {
@@ -972,7 +941,7 @@ struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
     entry: Option<Instance>,
     owner: ItemKey,
     args: &'g [PTy],
-    tracked_entry: Option<bool>,
+    entry_caps: UsingCapQuery,
     witness_params: u32,
     ground_types: &'b [PTy],
     air_refs: &'b [ItemKey],
@@ -1006,9 +975,17 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
     ) -> Result<Self, BuildError> {
         let body = air.body.verify().map_err(BuildError::AirBody)?;
         let scratch = subst.scratch;
-        let tracked_entry = match air.entry {
-            Some(entry) => adts.track_caller(entry, subst.ground)?,
-            None => Some(false),
+        let entry_caps = match air.entry {
+            Some(entry) if !air.using_caps.tracks_caller() => {
+                match adts.using_caps(entry, subst.ground)? {
+                    UsingCapQuery::Known(caps) if caps.tracks_caller() => {
+                        UsingCapQuery::Known(air.using_caps.with_caller_location()?)
+                    }
+                    UsingCapQuery::Known(_) => UsingCapQuery::Known(air.using_caps),
+                    UsingCapQuery::Unknown => UsingCapQuery::Unknown,
+                }
+            }
+            _ => UsingCapQuery::Known(air.using_caps),
         };
         let mut layout_cx = LayoutCx { ground: subst.ground, facts: adts.facts(), scratch };
         let mut layouts = Layouts::new_in(alloc);
@@ -1018,8 +995,8 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             entry: air.entry,
             owner: air.owner,
             args: subst.args,
-            tracked_entry,
-            witness_params: air.witness_params,
+            entry_caps,
+            witness_params: air.using_caps.witness_count(),
             ground_types: &air.ground_types,
             air_refs: &air.refs,
             callees: &air.callees,
@@ -1059,7 +1036,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         &mut self, statement: u32,
     ) -> Result<(LayoutId, crate::CallerSite<'g>), StageBError> {
         let result = (|| {
-            if self.tracked_entry.is_none() {
+            if self.entry_caps == UsingCapQuery::Unknown {
                 return Err(BuildError::TrackCaller {
                     expr: None,
                     item: self.owner,
@@ -1273,7 +1250,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         };
         let shape = self.vtable_shape(principal)?;
         if let Some((slot, by_value)) = shape.slot_info(instance.item) {
-            if self.adts.track_caller(instance, self.layout_cx.ground)? == Some(true) {
+            if self.adts.using_caps(instance, self.layout_cx.ground)?.tracks_caller() {
                 return Err(BuildError::TrackCaller {
                     expr: None,
                     item: instance.item,
@@ -1511,7 +1488,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         // The synthesized drop glue calls any tracked destructor with its own
         // definition site. Its own entry signature is always untracked.
         let tracks_caller = name != "drop_in_place"
-            && self.adts.track_caller(instance, self.layout_cx.ground)? == Some(true);
+            && self.adts.using_caps(instance, self.layout_cx.ground)?.tracks_caller();
         Ok(DropTarget { reference: self.reference(instance), conv: Conv::C, tracks_caller })
     }
 }
@@ -1740,14 +1717,12 @@ fn operand_ty(body: AirBodyView<'_>, operand: Operand) -> AirTy {
     }
 }
 
+const CALL_PASS_COLUMNS: usize = 1 + Conv::ALL.len();
+
 fn call_pass_column(abi: CallAbi) -> usize {
-    if !abi.c_abi {
-        0
-    } else if matches!(abi.conv, Conv::C | Conv::Aapcs) {
-        1
-    } else {
-        2
-    }
+    // Rust pass classification only reads the layout. C classification also
+    // reads the convention, including the distinction between C and AAPCS.
+    if abi.c_abi { 1 + abi.conv as usize } else { 0 }
 }
 
 fn caller_location_error(statement: u32) -> StageBError {
@@ -1820,11 +1795,14 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     }
 
     fn entry_attrs(&self) -> FnAttrs {
-        self.entry.map_or(FnAttrs::default(), |entry| self.adts.fn_attrs(entry.item))
+        self.entry.map_or(FnAttrs::default(), |entry| {
+            let item = if entry.item == crate::MONO_OUTLINE_ITEM { self.owner } else { entry.item };
+            self.adts.fn_attrs(item)
+        })
     }
 
     fn entry_tracks_caller(&self) -> bool {
-        self.tracked_entry == Some(true)
+        self.entry_caps.tracks_caller()
     }
 
     fn entry_witnesses(&self) -> u32 {
@@ -1833,13 +1811,11 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
 
     fn call_tracks_caller(&mut self, callee: CalleeId) -> Result<bool, StageBError> {
         let Some(instance) = self.callees[callee.index()] else { return Ok(false); };
-        if instance.item == crate::MONO_OUTLINE_ITEM
-            || self.adts.lang_fn("drop_in_place") == Some(instance.item)
-        {
+        if self.adts.lang_fn("drop_in_place") == Some(instance.item) {
             return Ok(false);
         }
-        self.adts.track_caller(instance, self.layout_cx.ground)
-            .map(|tracked| tracked == Some(true))
+        self.adts.using_caps(instance, self.layout_cx.ground)
+            .map(UsingCapQuery::tracks_caller)
             .map_err(|error| {
                 self.failure = Some(error);
                 StageBError::Witness { callee }
@@ -2565,7 +2541,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     if abi.c_abi || abi.variadic.is_some() {
                         return Err(BuildError::UnsupportedSig { what: "a non-Rust DropWith implementation" });
                     }
-                    let tracks_caller = self.adts.track_caller(instance, self.layout_cx.ground)? == Some(true);
+                    let tracks_caller = self.adts.using_caps(instance, self.layout_cx.ground)?.tracks_caller();
                     Ok(DropTarget { reference: self.reference(instance), conv: abi.conv, tracks_caller })
                 });
             return target.map_err(|error| {
@@ -2595,7 +2571,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                 })?;
                 let instance = Instance { item, args };
                 let tracks_caller =
-                    self.adts.track_caller(instance, self.layout_cx.ground)? == Some(true);
+                    self.adts.using_caps(instance, self.layout_cx.ground)?.tracks_caller();
                 let target = DropTarget {
                     reference: self.reference(instance), conv: Conv::C, tracks_caller,
                 };

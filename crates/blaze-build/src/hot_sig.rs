@@ -209,6 +209,12 @@ pub struct FnAbiFlags {
 }
 
 impl FnAbiFlags {
+    /// Project the caller-location capability into the existing typed ABI hash flags.
+    pub fn with_using_caps(mut self, caps: crate::UsingCapList) -> Self {
+        self.track_caller = caps.tracks_caller();
+        self
+    }
+
     #[inline]
     const fn to_bits(self) -> u8 {
         (self.is_unsafe as u8)

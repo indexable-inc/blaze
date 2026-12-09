@@ -534,6 +534,12 @@ pub enum Rule {
     /// first-party code (deny-by-default): `blaze::prefer_expect_over_allow`,
     /// rules/prefer_expect_over_allow.rs.
     PreferExpectOverAllow = 98,
+    /// Wildcard arms in IR matches: `blaze::wildcard_in_ir_match`,
+    /// rules/wildcard_in_ir_match.rs.
+    WildcardInIrMatch = 99,
+    /// Error conversions that discard the cause: `blaze::swallowed_error_cause`,
+    /// rules/swallowed_error_cause.rs.
+    SwallowedErrorCause = 100,
 }
 
 impl Rule {
@@ -1109,6 +1115,8 @@ pub enum Template {
     ImpureCombinatorCapture = 1096,
     ManualOptionResultCombinator = 1097,
     PreferExpectOverAllow = 1098,
+    WildcardInIrMatch = 1099,
+    SwallowedErrorCause = 1100,
 }
 
 impl Template {
@@ -1986,7 +1994,7 @@ impl Step {
         Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 36] = [
+    pub const EDITION: [Rule; 38] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -2023,6 +2031,8 @@ impl Step {
         Rule::ManualCapThreading,
         Rule::NonLinearTransfer,
         Rule::PreferExpectOverAllow,
+        Rule::WildcardInIrMatch,
+        Rule::SwallowedErrorCause,
     ];
 
     /// The step as configuration writes it (`rust`, `suggest`, `edition`, `strict`).
@@ -2074,7 +2084,9 @@ impl Step {
                 .with(Rule::TempVecBetweenLoops)
                 .with(Rule::ImpureCombinatorCapture)
                 .with(Rule::ManualOptionResultCombinator)
-                .with(Rule::PreferExpectOverAllow),
+                .with(Rule::PreferExpectOverAllow)
+                .with(Rule::WildcardInIrMatch)
+                .with(Rule::SwallowedErrorCause),
         }
     }
 
@@ -2106,6 +2118,8 @@ impl Step {
             .with(Rule::ManualCapThreading, Level::Error)
             .with(Rule::NonLinearTransfer, Level::Error)
             .with(Rule::PreferExpectOverAllow, Level::Error)
+            .with(Rule::WildcardInIrMatch, Level::Error)
+            .with(Rule::SwallowedErrorCause, Level::Error)
     }
 }
 

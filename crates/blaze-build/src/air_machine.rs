@@ -184,7 +184,9 @@ fn prepare<A: Allocator + Copy>(
     };
     let body = LinearGuard::dismiss(body).finish();
     Ok((
-        LoweredAir { body, owner, entry: None, witness_params: 0, ground_types, refs, callees },
+        LoweredAir {
+            body, owner, entry: None, using_caps: crate::UsingCapList::EMPTY, ground_types, refs, callees,
+        },
         AirCoroutine { ty: pointer, plan },
     ))
 }
@@ -244,9 +246,10 @@ pub(crate) fn add_witness_params<A: Allocator + Copy>(
 ) -> Result<LoweredAir<A>, BuildError> {
     let erased = Erased::new(backing);
     let arena = erased.handle();
-    let LoweredAir { body, owner, entry, mut ground_types, refs, mut callees, .. } = air;
+    let LoweredAir { body, owner, entry, using_caps, mut ground_types, refs, mut callees } = air;
     let mut body =
         LinearGuard::new(body.into_builder(), |body: AirBodyBuilder| body.drop_with(arena));
+    let using_caps = using_caps.with_witnesses(bounds.len())?;
     if body.statements.iter().any(|statement| {
         matches!(
             statement.kind,
@@ -314,7 +317,7 @@ pub(crate) fn add_witness_params<A: Allocator + Copy>(
             }
             if !matches!(*callee, Callee::Method { .. })
                 || adts.abi(instance.item) != Some(Abi::Rust)
-                || adts.track_caller(instance, subst.ground)? == Some(true)
+                || adts.using_caps(instance, subst.ground)?.tracks_caller()
             {
                 return Err(BuildError::UnsupportedSig {
                     what: "a polymorphic AIR call outside the witness method ABI",
@@ -326,7 +329,7 @@ pub(crate) fn add_witness_params<A: Allocator + Copy>(
         }
         let body = LinearGuard::dismiss(body).finish();
         Ok(LoweredAir {
-            body, owner, entry, witness_params: bounds.len() as u32, ground_types, refs, callees,
+            body, owner, entry, using_caps, ground_types, refs, callees,
         })
     }
 }

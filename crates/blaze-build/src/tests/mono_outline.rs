@@ -42,6 +42,78 @@ const WRAP_A_DROP: ItemKey = ItemKey(720);
 const WRAP_B_DROP: ItemKey = ItemKey(721);
 const WRAP_C_DROP: ItemKey = ItemKey(722);
 
+#[test]
+fn tracked_generic_outline_forwards_the_inherited_location() {
+    use blaze_lir::{Block, Op, Ty};
+
+    fn assert_forwarded(built: &Built<Global>, callee: ItemKey) {
+        let view = built.func.view();
+        let location = view.params(Block(0)).last().expect("entry caller location");
+        assert_eq!(view.tys[location], Ty::PTR.0);
+        assert!(view.datas.is_empty(), "the entry forwards its location without making one");
+        let args = (0..view.len()).find_map(|inst| {
+            let op = view.op(inst);
+            if !matches!(op, Op::Call | Op::Invoke | Op::TailCall) {
+                return None;
+            }
+            let mut operands = view.operands(inst);
+            let reference = view.reference(operands.reference());
+            if built.refs.get(reference.place as usize)?.item != callee {
+                return None;
+            }
+            let sig = view.sig(operands.sig());
+            assert_eq!(sig.params.len(), 2);
+            assert_eq!(sig.params[1].ty, Ty::PTR.0);
+            if op == Op::Invoke {
+                operands.block();
+                operands.block();
+            }
+            Some(operands.values().0)
+        }).expect("direct call to the expected callee");
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[1], location as u32);
+    }
+
+    let heap = blaze_own::testing::heap().alloc();
+    let mut w = TestWorld::new();
+    w.generic_func(PROCESS_FN.0, "tracked_len", 1, &[I32], I32);
+    w.func(EXTRACT_FN.0, "tracked_leaf", &[I32], I32);
+    with alloc = heap {
+        w.tracked.0.push(PROCESS_FN);
+        w.tracked.0.push(EXTRACT_FN);
+    }
+
+    let mut b = BodyBuf::new();
+    let base = b.bind("base");
+    with alloc = heap { b.params.0.push(base); }
+    let mut tail = b.local(base);
+    for step in 1..=8 {
+        let step = b.int(step, None);
+        tail = b.bin(BinOp::Add, tail, step);
+    }
+    let tail = b.call("tracked_leaf", &[tail]);
+    let root = b.block(&[], Some(tail));
+    let view = b.view(PROCESS_FN, root);
+    let checked = check_body(&w, &b, PROCESS_FN, root);
+    let sig = w.sig(PROCESS_FN).unwrap();
+    let mut ground = PortableTys::new_in(heap);
+    let ty = ground.intern(I32).unwrap();
+    let thunk = build_instance(&w, &b, PROCESS_FN, root, &[ty], &mut ground).unwrap();
+    let instance = *thunk.refs.iter().find(|r| r.item == crate::MONO_OUTLINE_ITEM)
+        .expect("tracked generic fn must call a shared outline");
+    let target = crate::mono_outline_of(instance, ground.view()).unwrap();
+    assert_eq!(target.caps, crate::UsingCapList::CALLER_LOCATION);
+    let adts = TestAdts { world: &w, body: &b };
+    assert_eq!(crate::Adts::using_caps(&adts, instance, &mut ground).unwrap(),
+        crate::UsingCapQuery::Known(crate::UsingCapList::CALLER_LOCATION));
+    assert_forwarded(&thunk, crate::MONO_OUTLINE_ITEM);
+
+    let mut subst = Subst { args: &[], ground: &mut ground, scratch: heap };
+    let helper = crate::build_mono_outline(&view, &checked, &sig, target, &mut subst, &adts, Global)
+        .expect("the decoded outline builds with a caller-location entry");
+    assert_forwarded(&helper, EXTRACT_FN);
+}
+
 #[cfg(target_arch = "aarch64")]
 extern "C" fn host_extract_tag(ptr: *const i32) -> i32 {
     // SAFETY: test-only host fn reading the `i32` field at offset 0 of `WrapA`/`WrapB`/`WrapC`.
@@ -238,7 +310,7 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
         &b.view(PROCESS_FN, proc_root),
         &checked,
         &proc_sig,
-        target.region_index,
+        target,
         &mut empty_subst,
         &TestAdts { world: &w, body: &b },
         Global,
@@ -422,7 +494,7 @@ fn cold_concrete_panic_suffix_outlines_1x_across_three_types() {
         &b.view(COLD_CHECK_FN, root),
         &checked,
         &sig,
-        target.region_index,
+        target,
         &mut empty_subst,
         &TestAdts { world: &w, body: &b },
         Global,

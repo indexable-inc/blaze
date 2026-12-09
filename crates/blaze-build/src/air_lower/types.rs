@@ -244,7 +244,46 @@ using alloc: Alloc<'a> {
                     tys.0.push_const(ty, old.const_bits(bits).ok_or(malformed("AIR const bits"))?);
                     continue;
                 }
-                ty => ty,
+                ty @ (PortableTy::Unit
+                | PortableTy::Bool
+                | PortableTy::Char
+                | PortableTy::Never
+                | PortableTy::I8
+                | PortableTy::I16
+                | PortableTy::I32
+                | PortableTy::I64
+                | PortableTy::I128
+                | PortableTy::Isize
+                | PortableTy::U8
+                | PortableTy::U16
+                | PortableTy::U32
+                | PortableTy::U64
+                | PortableTy::U128
+                | PortableTy::Usize
+                | PortableTy::F16
+                | PortableTy::F32
+                | PortableTy::F64
+                | PortableTy::F128
+                | PortableTy::Str
+                | PortableTy::SharedRef(_)
+                | PortableTy::MutRef(_)
+                | PortableTy::RawConst(_)
+                | PortableTy::RawMut(_)
+                | PortableTy::OutRef(_)
+                | PortableTy::Slice(_)
+                | PortableTy::Array(..)
+                | PortableTy::ArrayGeneric(..)
+                | PortableTy::Tuple(_)
+                | PortableTy::FnPtr { .. }
+                | PortableTy::Future { .. }
+                | PortableTy::DynTrait(_)
+                | PortableTy::Param(_)
+                | PortableTy::ConstParam(_)
+                | PortableTy::Record { .. }
+                | PortableTy::Union(_)
+                | PortableTy::Pattern { .. }
+                | PortableTy::Capability(_)
+                | PortableTy::Secret(_)) => ty,
             };
             tys.0.push(ty);
         }
@@ -256,7 +295,7 @@ using alloc: Alloc<'a> {
                 Callee::FnItem { item: id, args } => Callee::FnItem { item: item(id), args },
                 Callee::Method { item: id, args } => Callee::Method { item: item(id), args },
                 Callee::Intrinsic { item: id, args } => Callee::Intrinsic { item: item(id), args },
-                row => row,
+                row @ (Callee::Value(_) | Callee::WitnessMethod { .. }) => row,
             };
         }
         for constant in self.air.0.consts.iter_mut() {
@@ -264,7 +303,12 @@ using alloc: Alloc<'a> {
                 ConstKind::Item { item: id, args } => ConstKind::Item { item: item(id), args },
                 ConstKind::FnItem { item: id, args } => ConstKind::FnItem { item: item(id), args },
                 ConstKind::StaticAddr(id) => ConstKind::StaticAddr(item(id)),
-                kind => kind,
+                kind @ (ConstKind::Scalar { .. }
+                | ConstKind::Bytes(_)
+                | ConstKind::Promoted(_)
+                | ConstKind::Anon(_)
+                | ConstKind::Param(_)
+                | ConstKind::CStr(_)) => kind,
             };
         }
         for reference in self.air.0.lir.refs.iter_mut() {

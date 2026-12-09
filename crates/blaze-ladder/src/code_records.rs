@@ -52,13 +52,17 @@ use std::boxed::Box;
 use blaze_air::sink_bridge::{SinkBridgeError, select_stage_b_cold_direct_isel};
 use blaze_build::PreparedAirStageB;
 use blaze_build::tls;
-use blaze_code::record::{Space, Symbol, Target, TrapRow, TrapSource};
-use blaze_emit::opt::direct_isel::{DirectFastIselSink, DirectIselError, DirectIselOpts, cold_direct_op};
-use blaze_emit::{AddressWord, CallMode, EmitError, EmitProfile, Isa, Named, Names, Os, Outside, RecordEmitError, emit_opt_record_measured, no_address_word};
+use blaze_code::record::{Space, Symbol, Target, TrapSource};
+use blaze_emit::opt::direct_isel::{
+    DirectFastIselSink, DirectIselError, DirectIselOpts, cold_direct_op, direct_call_admission,
+    direct_entry_admission, direct_op_admission, direct_slot_admitted,
+};
+use blaze_emit::{AddressWord, CallMode, EmitError, EmitProfile, Isa, Named, Names, Os, Outside, RecordEmitError, no_address_word};
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ids::{ContentId, Hasher};
-use blaze_lir::func::{Conv, SigId, SigRec};
-use blaze_lir::{Block, Op, Ty, Verified};
+use blaze_lir::func::SigId;
+use blaze_lir::op::{Field, Layout, Word, walk};
+use blaze_lir::{Block, Op, Ty, Value, Verified};
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{AVec, Alloc, Vec};
 pub use blaze_tier::TierName;
@@ -622,8 +626,17 @@ impl Declares for EntryDeclares<'_, '_> {
                     !d.name.is_empty() && fn_symbol_of_name(d.name) == t.symbol
                 }) {
                     Some(Declare { kind: DeclaredKind::Instance, item: d.tabled.0, name: d.name })
+                } else if self
+                    .names
+                    .funcs
+                    .iter()
+                    .any(|c| matches!(*c, Callee::Symbol(s) if s == t.symbol))
+                {
+                    // Explicit synthetic/entry-local callee present in `InstanceNames::funcs`
+                    // without a separate `Declared` row (never fabricated on a real miss).
+                    Some(Declare { kind: DeclaredKind::Instance, item: 0, name: b"synthetic:fn" })
                 } else {
-                    Some(Declare { kind: DeclaredKind::Instance, item: 0, name: b"fn" })
+                    None
                 }
             }
             Space::Static => {
@@ -639,7 +652,11 @@ impl Declares for EntryDeclares<'_, '_> {
                     Some(Declare { kind: DeclaredKind::Static, item: item.0, name: &[] })
                 }
             }
-            Space::Vtable => Some(Declare { kind: DeclaredKind::Vtable, item: 0, name: b"vt" }),
+            Space::Vtable => self
+                .names
+                .vtables
+                .contains(&t.symbol)
+                .then_some(Declare { kind: DeclaredKind::Vtable, item: 0, name: b"synthetic:vt" }),
             Space::Tls => {
                 let item = self
                     .names
@@ -655,10 +672,18 @@ impl Declares for EntryDeclares<'_, '_> {
 }
 
 #[test]
-fn entry_declarations_require_known_static_and_tls_symbols() {
+fn entry_declarations_require_known_targets() {
     let static_item = ItemKey(1);
     let tls_item = ItemKey(2);
-    let names = InstanceNames { funcs: &[], statics: &[static_item], c_statics: &[], vtables: &[], tls: &[tls_item] };
+    let synth_fn = fn_symbol_of_name(b"local_synth");
+    let synth_vt = Symbol([0x5a; 32]);
+    let names = InstanceNames {
+        funcs: &[Callee::Symbol(synth_fn)],
+        statics: &[static_item],
+        c_statics: &[],
+        vtables: &[synth_vt],
+        tls: &[tls_item],
+    };
     let declares = EntryDeclares {
         declared: &[],
         names: &names,
@@ -669,14 +694,31 @@ fn entry_declarations_require_known_static_and_tls_symbols() {
         (Space::Static, static_symbol(static_item), DeclaredKind::Static, static_item.0),
         (Space::Tls, tls_symbol(tls_item), DeclaredKind::ThreadLocal, tls_item.0),
         (Space::Static, tls_desc_symbol(), DeclaredKind::TlsDescriptor, 0),
+        (Space::Func, synth_fn, DeclaredKind::Instance, 0),
+        (Space::Vtable, synth_vt, DeclaredKind::Vtable, 0),
     ] {
         let declaration = declares.declared(Target { space, symbol }).unwrap();
         assert_eq!(declaration.kind, kind);
         assert_eq!(declaration.item, item);
     }
+    assert_eq!(
+        declares.declared(Target { space: Space::Func, symbol: synth_fn }).unwrap().name,
+        b"synthetic:fn"
+    );
+    assert_eq!(
+        declares.declared(Target { space: Space::Vtable, symbol: synth_vt }).unwrap().name,
+        b"synthetic:vt"
+    );
     let unknown = ItemKey(3);
+    let unknown_fn = fn_symbol_of_name(b"missing_fn");
+    let unknown_vt = Symbol([0xa5; 32]);
     let alloc = blaze_own::testing::heap().alloc();
-    for (space, symbol) in [(Space::Static, static_symbol(unknown)), (Space::Tls, tls_symbol(unknown))] {
+    for (space, symbol) in [
+        (Space::Static, static_symbol(unknown)),
+        (Space::Tls, tls_symbol(unknown)),
+        (Space::Func, unknown_fn),
+        (Space::Vtable, unknown_vt),
+    ] {
         let target = Target { space, symbol };
         assert!(declares.declared(target).is_none());
         let mut record = blaze_tier::record::Emitted::new_in(alloc);
@@ -753,42 +795,6 @@ pub(crate) fn tier_err_to_code_record(err: TierError) -> CodeRecordError {
     }
 }
 
-fn machine_of_isa(isa: Isa) -> Machine {
-    let features = match isa.arch {
-        Arch::Arm64 => (if isa.lse { Machine::LSE } else { 0 })
-            | (if isa.os == Os::MacOs { Machine::DOTPROD | Machine::CRC32 | Machine::SHA2 } else { 0 }),
-        Arch::X86_64 => Machine::X64_LEVEL,
-        _ => 0,
-    };
-    let os = match isa.os {
-        Os::MacOs => blaze_tier::Os::MacOs,
-        Os::Linux => blaze_tier::Os::Linux,
-    };
-    Machine { arch: isa.arch, os, features }
-}
-
-#[inline]
-fn has_back_edge_target(view: blaze_lir::View<'_>, inst: usize, op: Op, cur_blk: u32) -> bool {
-    if !matches!(op, Op::Jump | Op::Br | Op::Switch) {
-        return false;
-    }
-    let blaze_lir::op::Layout::Extra(fields) = op.info().layout else {
-        return false;
-    };
-    let start = usize::try_from(view.data[inst]).unwrap_or(view.extra.len());
-    let words = view.extra.get(start..).unwrap_or(&[]);
-    let mut back = false;
-    let _ = blaze_lir::op::walk(words, fields, Ty(view.tys[inst]), view.tys, &mut |word| {
-        if let blaze_lir::op::Word::Block(target) = word
-            && target <= cur_blk
-        {
-            back = true;
-        }
-        Ok::<(), core::convert::Infallible>(())
-    });
-    back
-}
-
 fn is_safe_for_cold_preserve_all_direct(view: blaze_lir::View<'_>) -> bool {
     if (view.head.attrs & blaze_lir::func::FnAttrs::NAKED) != 0
         || (0..view.len()).any(|inst| matches!(view.op(inst), Op::TailCall | Op::TailCallIndirect))
@@ -799,28 +805,6 @@ fn is_safe_for_cold_preserve_all_direct(view: blaze_lir::View<'_>) -> bool {
         return true;
     }
     !(0..view.len()).any(|inst| matches!(view.op(inst), Op::Call | Op::CallIndirect))
-}
-
-fn apply_trap_sources_direct<'a>(emitted: &mut blaze_tier::Emitted<'a>, traps: &[TrapSource], alloc: Alloc<'a>) {
-    if emitted.traps.is_empty() {
-        return;
-    }
-    let old = core::mem::replace(&mut emitted.traps, Vec::new_in(alloc));
-    for row in old.iter() {
-        if let Some((0, ordinal)) = row.site {
-            if let Some(source) = traps.iter().find(|s| s.ordinal == ordinal) {
-                emitted.traps.push(TrapRow {
-                    at: row.at,
-                    kind: source.kind,
-                    site: source.site,
-                    held: row.held,
-                    subject: source.subject,
-                });
-            }
-        } else {
-            emitted.traps.push(*row);
-        }
-    }
 }
 
 fn collect_direct_call_clobbers<'a>(
@@ -903,15 +887,13 @@ pub(crate) fn try_emit_direct_fast_isel_a64<'a>(
     opts.internal_fast = internal_fast;
 
     let view = func.view();
+    let tables = view.tables();
     if view.blocks() == 0
         || view.head.ptr_bits != 64
-        || (view.head.attrs & blaze_lir::func::FnAttrs::NAKED) != 0
+        || direct_entry_admission(view.head.attrs, tables.sig(SigId(view.head.sig))).is_err()
+        || view.slots.iter().any(|&slot| !direct_slot_admitted(slot))
         || crate::run::make_one::func_needs_soft_float(&view)
     {
-        return Ok(None);
-    }
-    let fn_sig = view.sig(SigId(view.head.sig));
-    if fn_sig.conv != Conv::C as u8 || (fn_sig.bits & SigRec::VARIADIC) != 0 {
         return Ok(None);
     }
 
@@ -929,20 +911,31 @@ pub(crate) fn try_emit_direct_fast_isel_a64<'a>(
             if !cold_direct_op(op) {
                 return Ok(None);
             }
-            if op == Op::Select && view.ty(view.operands(inst).value()) != Ty::I1 {
-                return Ok(None);
-            }
-            if matches!(op, Op::Call | Op::CallIndirect) {
-                let mut operands = view.operands(inst);
-                operands.word(); // Direct or indirect callee.
-                if view.sig(operands.sig()).bits & SigRec::VARIADIC != 0 {
-                    return Ok(None);
+            let ty = view.ty(Value(inst as u32));
+            let data = view.data[inst];
+            let extra = match op.info().layout {
+                Layout::Data(Field::Value) if data as usize >= inst => return Ok(None),
+                Layout::Extra(fields) => {
+                    let words = &view.extra[data as usize..];
+                    let visited = walk(words, fields, ty, view.tys, &mut |word| {
+                        match word {
+                            Word::Value(v) if v as usize >= inst => return Err(()),
+                            Word::Block(target) => backward_edge |= target <= block.0,
+                            Word::Of(Field::Sig, sig) => {
+                                let tail = matches!(op, Op::TailCall | Op::TailCallIndirect);
+                                direct_call_admission(tables.sig(SigId(sig)), tail, &tables, Some(machine.os))
+                                    .map_err(|_| ())?;
+                            }
+                            Word::Value(_) | Word::Of(..) => {}
+                        }
+                        Ok(())
+                    });
+                    let Ok(used) = visited else { return Ok(None) };
+                    &words[..used]
                 }
-            }
-            backward_edge |= has_back_edge_target(view, inst, op, block.0);
-            let mut forward = false;
-            view.each_value(inst, |v| forward |= v as usize >= inst);
-            if forward {
+                Layout::None | Layout::Data(_) => &[],
+            };
+            if direct_op_admission(op, ty, data, extra, |v| view.ty(v), true).is_err() {
                 return Ok(None);
             }
         }
@@ -960,7 +953,7 @@ fn finish_direct_record<'a>(
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<(blaze_tier::Emitted<'a>, u32, CallClobbers), CodeRecordError> {
-    apply_trap_sources_direct(&mut out.emitted, traps, alloc);
+    blaze_emit::apply_trap_sources(&mut out.emitted, traps, alloc);
     let insts = u32::try_from(out.emitted.code.len())
         .map_err(|_| CodeRecordError::Emit(RecordEmitError::Emit(EmitError::TooLarge { what: "code" })))?;
     Ok((out.emitted, insts, out.clobbers))
@@ -1012,7 +1005,9 @@ pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
     isa: Isa,
     alloc: Alloc<'a>,
 ) -> Result<(AVec<'a, u8>, DirectIselAttempt), CodeRecordError> {
-    let machine = machine_of_isa(isa);
+    // The entry key records the target ISA and LSE setting. Use the same baseline
+    // on every host that can build this entry.
+    let machine = target_machine(isa, false);
     let (mut record, insts, called, attempt) = match body {
         CodeBody::PreparedAir(air) => {
             let opts = DirectIselOpts::new(machine, CallMode::GotSlot);
@@ -1030,9 +1025,12 @@ pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
             if let Some((record, insts, _)) = selected {
                 (record, insts, blaze_emit::Called::NONE, DirectIselAttempt::Hit)
             } else {
-                let (record, insts, called) = emit_opt_record_measured(func, names, routines.places(), isa, traps, alloc)
-                    .map_err(|why| routines.refusal(why))?;
-                (record, insts, called, DirectIselAttempt::Unsupported)
+                let made = blaze_emit::opt::emit_opt_record_routed(
+                    func, names, routines.places(), blaze_emit::OptRecordAbiOpts::for_machine_fast(machine),
+                    traps, alloc,
+                )
+                .map_err(|why| routines.refusal(why))?;
+                (made.record, made.insts, made.called, DirectIselAttempt::Unsupported)
             }
         }
     };
@@ -1098,19 +1096,26 @@ pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
     Ok((out, attempt))
 }
 
-/// Target [`blaze_tier::Machine`] for `blaze export` on `isa`: starts from `isa`'s baseline
-/// features (`LSE`, plus `DOTPROD | CRC32` on `Os::MacOs`), and on macOS arm64 probes `sysctlbyname`
-/// (via safe `blaze_sys::macos::sysctl_u32`) for `FEAT_SME`, `FEAT_SME2`, `FEAT_CSSC`, and
-/// `FEAT_SHA3` so exported binaries use the host CPU's full native ISA.
-pub fn export_machine(isa: Isa) -> blaze_tier::Machine {
-    use blaze_tier::{Arch, Machine, Os as TierOs};
+/// Target [`Machine`] for export, including the host's optional macOS ARM64 features.
+pub fn export_machine(isa: Isa) -> Machine {
+    target_machine(isa, true)
+}
+
+fn target_machine(isa: Isa, probe_host_extensions: bool) -> Machine {
     let os = match isa.os {
-        Os::MacOs => TierOs::MacOs,
-        Os::Linux => TierOs::Linux,
+        Os::MacOs => blaze_tier::Os::MacOs,
+        Os::Linux => blaze_tier::Os::Linux,
     };
-    let mut features = (if isa.lse { Machine::LSE } else { 0 })
-        | (if isa.os == Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 });
-    if isa.os == Os::MacOs && isa.arch == Arch::Arm64 {
+    let mut features = match isa.arch {
+        Arch::Arm64 => if isa.lse { Machine::LSE } else { 0 },
+        Arch::X86_64 => Machine::X64_LEVEL,
+        _ => 0,
+    };
+    let macos_arm64 = isa.os == Os::MacOs && isa.arch == Arch::Arm64;
+    if macos_arm64 {
+        features |= Machine::DOTPROD | Machine::CRC32 | Machine::SHA2;
+    }
+    if macos_arm64 && probe_host_extensions {
         let (sme, sme2, cssc, sha3) = blaze_sys::host::macos_arm64_optional_features();
         if sme {
             features |= Machine::SME;
@@ -1125,10 +1130,7 @@ pub fn export_machine(isa: Isa) -> blaze_tier::Machine {
             features |= Machine::SHA3;
         }
     }
-    match isa.arch {
-        Arch::X86_64 => Machine { arch: Arch::X86_64, os, features: Machine::X64_LEVEL },
-        _ => Machine { arch: Arch::Arm64, os, features },
-    }
+    Machine { arch: isa.arch, os, features }
 }
 
 /// Emits a sealed canonical `CodeRecord` for `func` targeting explicit host `machine` features

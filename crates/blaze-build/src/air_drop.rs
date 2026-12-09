@@ -1,4 +1,4 @@
-//! Project typed AIR into the move analysis used to elaborate drops.
+//! Project typed AIR into move analysis for drops and linear consumption.
 
 use core::alloc::Allocator;
 
@@ -6,7 +6,7 @@ use blaze_air::lower_stage_b::{
     DropField, DropFlags, DropPlan, DropState, DropStep, StageBError, VariantDrop,
 };
 use blaze_air::tys::{
-    AirBodyView, AirTy, Block, BorrowKind, Callee, CalleeId, LocalKind, Operand, PlaceId,
+    AirBodyView, AirTy, Block, BorrowKind, Callee, CalleeId, Local, LocalKind, Operand, PlaceId,
     PortableTy, Proj, Range, StmtKind, SuspendKind, Unwind, Value, VerifiedAirBody,
 };
 use blaze_flow::flow::{
@@ -22,12 +22,34 @@ use blaze_typeck::{AdtKind, PNode, PTy};
 use crate::layout::{LayoutCx, Layouts};
 use crate::{Adts, BuildError};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ObligationKind {
+    DropGlue,
+    DropWithAlloc,
+    LinearConsume,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LinearObligation {
+    pub(crate) statement: u32,
+    pub(crate) place: PlaceId,
+    pub(crate) kind: ObligationKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LinearViolation {
+    pub(crate) statement: u32,
+    pub(crate) place: PlaceId,
+    pub(crate) definitely_unconsumed: bool,
+}
+
 #[derive(Clone, Copy)]
 enum State {
     Init,
     Uninit,
     Maybe,
     Partial(Range),
+    LinearViolation(usize),
     Unsupported(&'static str),
 }
 
@@ -47,7 +69,9 @@ struct Variant {
 }
 
 pub(crate) struct DropAnalysis<A: Allocator> {
-    states: Vec<(u32, State), A>,
+    states: Vec<State, A>,
+    obligations: Vec<LinearObligation, A>,
+    linear_violations: Vec<LinearViolation, A>,
     steps: Vec<DropStep, A>,
     variants: Vec<VariantDrop, A>,
     flags: Vec<PlaceId, A>,
@@ -56,23 +80,52 @@ pub(crate) struct DropAnalysis<A: Allocator> {
 
 impl<A: Allocator> DropAnalysis<A> {
     pub(crate) fn state(&self, statement: u32) -> Result<DropState<'_>, StageBError> {
-        let index = self
-            .states
-            .binary_search_by_key(&statement, |&(index, _)| index)
-            .map_err(|_| StageBError::MissingDropState { statement })?;
-        match self.states[index].1 {
+        let index = self.obligation_index(statement)
+            .ok_or(StageBError::MissingDropState { statement })?;
+        match self.states[index] {
             State::Init => Ok(DropState::Init),
             State::Uninit => Ok(DropState::Uninit),
             State::Maybe => Ok(DropState::Maybe),
             State::Partial(root) => Ok(DropState::Partial(DropPlan {
                 root, steps: &self.steps, variants: &self.variants,
             })),
+            State::LinearViolation(row) => {
+                let violation = self.linear_violations[row];
+                debug_assert_eq!(violation.place, self.obligations[index].place);
+                let operation = if violation.definitely_unconsumed {
+                    "unconsumed #[blaze::linear] value"
+                } else {
+                    "conditionally or partially unconsumed #[blaze::linear] value"
+                };
+                Err(StageBError::Unsupported { statement: violation.statement, operation })
+            }
             State::Unsupported(operation) => Err(StageBError::Unsupported { statement, operation }),
         }
     }
 
     pub(crate) fn flags(&self) -> DropFlags<'_> {
         DropFlags { places: &self.flags, affected: &self.affected }
+    }
+
+    pub(crate) fn obligations(&self) -> &[LinearObligation] {
+        &self.obligations
+    }
+
+    #[cfg(test)]
+    fn linear_violations(&self) -> &[LinearViolation] {
+        &self.linear_violations
+    }
+
+    #[cfg(test)]
+    fn obligation_kind(&self, statement: u32) -> Option<ObligationKind> {
+        self.obligation_index(statement)
+            .map(|index| self.obligations[index].kind)
+    }
+
+    fn obligation_index(&self, statement: u32) -> Option<usize> {
+        self.obligations()
+            .binary_search_by_key(&statement, |row| row.statement)
+            .ok()
     }
 }
 
@@ -84,9 +137,23 @@ pub(crate) fn analyze<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<DropAnalysis<A>, BuildError> {
+    analyze_with_linear(body, ground_types, layouts, layout_cx, adts, &[], alloc)
+}
+
+pub(crate) fn analyze_with_linear<A: Allocator + Copy>(
+    body: VerifiedAirBody<'_>,
+    ground_types: &[PTy],
+    layouts: &mut Layouts<A>,
+    layout_cx: &mut LayoutCx<'_, '_>,
+    adts: &dyn Adts,
+    linear_locals: &[Local],
+    alloc: A,
+) -> Result<DropAnalysis<A>, BuildError> {
     let view = body.view();
     let mut analysis = DropAnalysis {
         states: Vec::new_in(alloc),
+        obligations: Vec::new_in(alloc),
+        linear_violations: Vec::new_in(alloc),
         steps: Vec::new_in(alloc),
         variants: Vec::new_in(alloc),
         flags: Vec::new_in(alloc),
@@ -100,7 +167,8 @@ pub(crate) fn analyze<A: Allocator + Copy>(
         return Ok(analysis);
     }
     let projection = Projection::new(view, alloc)?;
-    let Projection { builder, places, drops, uncertain, changed, .. } = projection.run()?;
+    let Projection { builder, places, mut obligations, uncertain, changed, .. } =
+        projection.run(linear_locals)?;
     let error = |what| BuildError::AirDrop { statement: 0, what };
     let flow = builder.finish().map_err(|_| error("invalid control flow for move analysis"))?;
     let inits = moves::inits(&flow, Plant::None, alloc)
@@ -166,7 +234,14 @@ pub(crate) fn analyze<A: Allocator + Copy>(
     }
     let mut flagged = Vec::new_in(alloc);
     flagged.resize(flow.places.len(), None);
-    for row in drops {
+    obligations.sort_unstable_by_key(|row| row.statement);
+    for row in obligations {
+        let obligation = LinearObligation {
+            statement: row.statement,
+            place: row.place,
+            kind: row.kind,
+        };
+        analysis.obligations.push(obligation);
         let block = flow.stmt_block[row.flow.index()];
         let place = view.places[row.place.index()];
         let step_start = analysis.steps.len();
@@ -190,7 +265,7 @@ pub(crate) fn analyze<A: Allocator + Copy>(
                 #[cfg(test)]
                 planted: adts.planted(),
             };
-            drop.plan(row.place, row.contextual, &mut analysis, alloc)
+            drop.plan_obligation(obligation.statement, obligation.place, obligation.kind, &mut analysis, alloc)
         };
         match state {
             State::Maybe => flagged[places[row.place.index()].index()] = Some(row.place),
@@ -208,9 +283,8 @@ pub(crate) fn analyze<A: Allocator + Copy>(
             }
             _ => {}
         }
-        analysis.states.push((row.statement, state));
+        analysis.states.push(state);
     }
-    analysis.states.sort_unstable_by_key(|&(statement, _)| statement);
     if flagged.iter().any(Option::is_some) {
         let mut ranges = Vec::new_in(alloc);
         ranges.resize(flow.places.len(), Range::EMPTY);
@@ -301,32 +375,49 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
         moves::drop_kind(self.flow, self.inits, self.stmt, path)
     }
 
-    fn plan(
+    fn plan_obligation(
         &self,
+        statement: u32,
         place: PlaceId,
-        contextual: bool,
+        kind: ObligationKind,
         analysis: &mut DropAnalysis<A>,
         alloc: A,
     ) -> State {
-        let kind = self.kind(place);
+        let drop_kind = self.kind(place);
+        let fully_consumed = || {
+            !self.inits.drop_may_run(self.flow, self.stmt, self.places[place.index()])
+        };
         match kind {
-            DropKind::Static => return State::Init,
-            DropKind::Nothing => {
-                if !self.inits.drop_may_run(self.flow, self.stmt, self.places[place.index()]) {
-                    return State::Uninit;
+            ObligationKind::DropGlue | ObligationKind::DropWithAlloc => {
+                match drop_kind {
+                    DropKind::Static => return State::Init,
+                    DropKind::Nothing if fully_consumed() => return State::Uninit,
+                    DropKind::Flag if self.whole_drop(place) => return State::Maybe,
+                    DropKind::Nothing | DropKind::Flag | DropKind::Open => {}
+                }
+                if kind == ObligationKind::DropWithAlloc {
+                    return State::Unsupported("partial contextual drop");
                 }
             }
-            DropKind::Flag if self.whole_drop(place) => return State::Maybe,
-            DropKind::Flag => {}
-            DropKind::Open => {}
-        }
-        if contextual {
-            return State::Unsupported("partial contextual drop");
+            ObligationKind::LinearConsume => {
+                let definitely_unconsumed = match drop_kind {
+                    DropKind::Nothing if fully_consumed() => return State::Uninit,
+                    DropKind::Static => true,
+                    DropKind::Flag | DropKind::Open | DropKind::Nothing => false,
+                };
+                let row = analysis.linear_violations.len();
+                analysis.linear_violations.push(LinearViolation {
+                    statement,
+                    place,
+                    definitely_unconsumed,
+                });
+                return State::LinearViolation(row);
+            }
         }
         let start = analysis.steps.len();
         let variant_start = analysis.variants.len();
         let mut steps = Vec::new_in(alloc);
-        match self.collect_open(place, kind, &mut steps, analysis, alloc)
+        match self.collect_open(place, drop_kind, &mut steps, analysis, alloc)
             .and_then(|()| Self::save_steps(analysis, &steps))
         {
             Ok(range) if range.start == range.end => State::Uninit,
@@ -548,11 +639,11 @@ fn array_index(array: Option<PortableTy>, offset: u32, from_end: bool) -> Option
     Some(FlowProj::ConstantIndex { offset, min_length, from_end: false })
 }
 
-struct DropRow {
+struct ObligationRow {
     statement: u32,
     flow: FlowStmt,
     place: PlaceId,
-    contextual: bool,
+    kind: ObligationKind,
 }
 
 struct Projection<'a, A: Allocator + Copy> {
@@ -562,7 +653,7 @@ struct Projection<'a, A: Allocator + Copy> {
     uncertain: Vec<Option<&'static str>, A>,
     ambiguous: Vec<bool, A>,
     changed: Vec<bool, A>,
-    drops: Vec<DropRow, A>,
+    obligations: Vec<ObligationRow, A>,
     scratch: FlowPlace,
     operands: Vec<FlowOperand, A>,
     targets: Vec<FlowBlock, A>,
@@ -655,7 +746,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
             uncertain,
             ambiguous,
             changed,
-            drops: Vec::new_in(alloc),
+            obligations: Vec::new_in(alloc),
             scratch,
             operands: Vec::new_in(alloc),
             targets: Vec::new_in(alloc),
@@ -776,19 +867,25 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
         self.finish_edge(next, unwind, span);
     }
 
-    fn run(mut self) -> Result<Self, BuildError> {
+    fn run(mut self, linear_locals: &[Local]) -> Result<Self, BuildError> {
         for (block, row) in self.view.blocks.iter().enumerate() {
             self.builder.start(FlowBlock(block as u32));
             for statement in row.stmts.range() {
                 let row = self.view.statements[statement];
                 let span = FlowSpan { lo: row.span.lo, hi: row.span.hi };
-                self.emit(statement as u32, row.kind, span)?;
+                self.emit(statement as u32, row.kind, span, linear_locals)?;
             }
         }
         Ok(self)
     }
 
-    fn emit(&mut self, statement: u32, kind: StmtKind, span: FlowSpan) -> Result<(), BuildError> {
+    fn emit(
+        &mut self,
+        statement: u32,
+        kind: StmtKind,
+        span: FlowSpan,
+        linear_locals: &[Local],
+    ) -> Result<(), BuildError> {
         self.operands.clear();
         match kind {
             StmtKind::Assign { dest, value: Value::Use(operand) } => {
@@ -839,12 +936,14 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
             | StmtKind::DropWith { place, next, unwind, .. } => {
                 let drop = self.write(place);
                 let flow = self.builder.stmt(FlowStmtKind::Drop(drop), span);
-                self.drops.push(DropRow {
-                    statement,
-                    flow,
-                    place,
-                    contextual: matches!(kind, StmtKind::DropWith { .. }),
-                });
+                let kind = if matches!(kind, StmtKind::DropWith { .. }) {
+                    ObligationKind::DropWithAlloc
+                } else if linear_locals.contains(&self.view.places[place.index()].local) {
+                    ObligationKind::LinearConsume
+                } else {
+                    ObligationKind::DropGlue
+                };
+                self.obligations.push(ObligationRow { statement, flow, place, kind });
                 self.finish_edge(Some(next), unwind, span);
             }
             StmtKind::StorageLive(local) => {
@@ -967,5 +1066,213 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
             StmtKind::FakeRead(_) | StmtKind::TwoPhaseActivate(_) | StmtKind::Nop => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::alloc::Global;
+
+    use blaze_air::tys::{
+        AirBodyBuilder, BlockDecl, BlockKind, LocalDecl, Place, PortableTys, Span, Statement,
+        SwitchCase,
+    };
+    use blaze_own::{Alloc, DropWith, LinearGuard};
+    use blaze_typeck::{Adt, IntTy, ItemKey, PortableTys as GroundTys};
+
+    use super::*;
+    use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
+    use crate::{OverflowChecks, UbChecks};
+
+    // The primitive AIR fixture has no ADT layout queries.
+    struct TestAdts;
+
+    impl Adts for TestAdts {
+        fn adt(&self, _: ItemKey) -> Option<Adt<'_>> {
+            None
+        }
+
+        fn facts(&self) -> &dyn LayoutFacts {
+            self
+        }
+
+        fn overflow_checks(&self) -> OverflowChecks {
+            OverflowChecks::Off
+        }
+
+        fn ub_checks(&self) -> UbChecks {
+            UbChecks::Off
+        }
+    }
+
+    impl LayoutFacts for TestAdts {
+        fn adt(&self, _: ItemKey) -> Option<Adt<'_>> {
+            None
+        }
+
+        fn repr(&self, item: ItemKey) -> Result<ReprAttrs, Missing> {
+            Err(Missing { item })
+        }
+
+        fn discriminant(&self, item: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
+            Err(Missing { item })
+        }
+
+        fn valid_range(&self, item: ItemKey) -> Result<ValidRange, Missing> {
+            Err(Missing { item })
+        }
+    }
+
+    fn add_local(body: &mut AirBodyBuilder, ty: AirTy, kind: LocalKind) -> PlaceId
+    using alloc: Alloc<'_> {
+        let local = Local(body.locals.len() as u32);
+        body.locals.push(LocalDecl {
+            ty, kind, mutable: true, drop_context: None, region_alloc: false,
+        });
+        let place = PlaceId(body.places.len() as u32);
+        body.places.push(Place { local, parent: None, projection: None, ty });
+        place
+    }
+
+    fn add_block(body: &mut AirBodyBuilder, statements: &[StmtKind]) -> u32
+    using alloc: Alloc<'_> {
+        let start = body.statements.len() as u32;
+        for &kind in statements {
+            body.statements.push(Statement { kind, span: Span::default() });
+        }
+        body.blocks.push(BlockDecl {
+            stmts: Range { start, end: body.statements.len() as u32 },
+            kind: BlockKind::Normal,
+        });
+        start
+    }
+
+    fn check_obligations(
+        move_on_branch: [bool; 2],
+        drop_state: DropState<'static>,
+        violation: Option<(bool, &'static str)>,
+    ) {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut types = PortableTys::new();
+            let int = types.push(PortableTy::I32);
+            let mut body = AirBodyBuilder::new(types);
+            let ret = add_local(&mut body, int, LocalKind::Return);
+            let glue = add_local(&mut body, int, LocalKind::Param(0));
+            let contextual = add_local(&mut body, int, LocalKind::Param(1));
+            let linear = add_local(&mut body, int, LocalKind::Param(2));
+            let selector = add_local(&mut body, int, LocalKind::Param(3));
+            let ctx = Local(body.locals.len() as u32);
+            add_local(&mut body, int, LocalKind::Param(4));
+            let sink = add_local(&mut body, int, LocalKind::Temp(0));
+            let linear_local = body.places[linear.index()].local;
+
+            body.cases.push(SwitchCase { value: 0, target: Block(1) });
+            let entry = add_block(&mut body, &[StmtKind::SwitchInt {
+                on: Operand::Copy(selector),
+                cases: Range { start: 0, end: 1 },
+                otherwise: Block(2),
+            }]);
+            for moved in move_on_branch {
+                let join = StmtKind::Goto(Block(3));
+                if moved {
+                    add_block(&mut body, &[
+                        StmtKind::MovePlace { dest: sink, place: glue },
+                        StmtKind::MovePlace { dest: sink, place: contextual },
+                        StmtKind::MovePlace { dest: sink, place: linear },
+                        join,
+                    ]);
+                } else {
+                    add_block(&mut body, &[join]);
+                }
+            }
+            let glue_stmt = add_block(&mut body, &[StmtKind::DropPlace {
+                place: glue, next: Block(4), unwind: Unwind::Continue,
+            }]);
+            let contextual_stmt = add_block(&mut body, &[StmtKind::DropWith {
+                place: contextual, ctx, is_bump_alloc: false, needs_drop: true,
+                next: Block(5), unwind: Unwind::Continue,
+            }]);
+            let linear_stmt = add_block(&mut body, &[StmtKind::DropPlace {
+                place: linear, next: Block(6), unwind: Unwind::Continue,
+            }]);
+            add_block(&mut body, &[
+                StmtKind::LoadPlace { dest: ret, place: selector },
+                StmtKind::Return,
+            ]);
+
+            let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
+            let body = body.verify().unwrap();
+            let adts = TestAdts;
+            let mut ground = GroundTys::new_in(alloc);
+            let int = ground.intern(PNode::Int(IntTy::I32)).unwrap();
+            let mut layout_cx = LayoutCx { ground: &mut ground, facts: &adts, scratch: alloc };
+            let analysis = analyze_with_linear(
+                body, &[int], &mut Layouts::new_in(Global), &mut layout_cx, &adts,
+                &[linear_local], Global,
+            ).unwrap();
+
+            let obligations = [
+                LinearObligation { statement: glue_stmt, place: glue, kind: ObligationKind::DropGlue },
+                LinearObligation {
+                    statement: contextual_stmt, place: contextual, kind: ObligationKind::DropWithAlloc,
+                },
+                LinearObligation {
+                    statement: linear_stmt, place: linear, kind: ObligationKind::LinearConsume,
+                },
+            ];
+            assert_eq!(analysis.obligations(), &obligations);
+            for row in obligations {
+                assert_eq!(analysis.obligation_kind(row.statement), Some(row.kind));
+            }
+            assert_eq!(analysis.obligation_kind(entry), None);
+            assert_eq!(analysis.state(glue_stmt).unwrap(), drop_state);
+            assert_eq!(analysis.state(contextual_stmt).unwrap(), drop_state);
+            if drop_state == DropState::Maybe {
+                let flags = analysis.flags();
+                assert_eq!(flags.places, &[glue, contextual]);
+                assert_eq!(flags.affected[glue.index()].range(), 0..1);
+                assert_eq!(flags.affected[contextual.index()].range(), 1..2);
+                assert!(flags.affected[linear.index()].is_empty());
+            } else {
+                assert!(analysis.flags().places.is_empty());
+            }
+            if let Some((definitely_unconsumed, expected)) = violation {
+                assert_eq!(analysis.linear_violations(), &[LinearViolation {
+                    statement: linear_stmt, place: linear, definitely_unconsumed,
+                }]);
+                match analysis.state(linear_stmt).unwrap_err() {
+                    StageBError::Unsupported { statement, operation } => {
+                        assert_eq!(statement, linear_stmt);
+                        assert_eq!(operation, expected);
+                    }
+                    error => panic!("unexpected linear obligation error: {error:?}"),
+                }
+            } else {
+                assert!(analysis.linear_violations().is_empty());
+                assert_eq!(analysis.state(linear_stmt).unwrap(), DropState::Uninit);
+            }
+        }
+    }
+
+    #[test]
+    fn initialized_obligations() {
+        check_obligations(
+            [false, false], DropState::Init, Some((true, "unconsumed #[blaze::linear] value")),
+        );
+    }
+
+    #[test]
+    fn consumed_obligations() {
+        check_obligations([true, true], DropState::Uninit, None);
+    }
+
+    #[test]
+    fn conditional_obligations() {
+        check_obligations(
+            [true, false],
+            DropState::Maybe,
+            Some((false, "conditionally or partially unconsumed #[blaze::linear] value")),
+        );
     }
 }

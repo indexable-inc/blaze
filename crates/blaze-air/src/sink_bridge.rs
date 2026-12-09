@@ -5,12 +5,13 @@ use core::alloc::Allocator;
 
 pub use blaze_emit::opt::direct_isel::{DirectIselOpts, DirectIselOut};
 use blaze_emit::opt::direct_isel::{
-    DirectFastIselSink, DirectIselError, DirectIselStats, cold_direct_op,
+    DirectFastIselSink, DirectIselError, DirectIselStats, direct_call_admission,
+    direct_entry_admission, direct_op_admission, direct_slot_admitted, direct_type_admitted,
 };
 use blaze_emit::opt::misel::{MIseOpts, MIseStats, emit_mfunc_ssa_a64};
 use blaze_ids::Hasher;
 use blaze_lir::builder::{FuncSink, LirSink, Sink};
-use blaze_lir::func::{Conv, FnAttrs, LirTables, LirTablesView, NONE, SigRec, SlotId, SlotRec};
+use blaze_lir::func::{Conv, LirTables, LirTablesView, NONE, SigId, SlotId, SlotRec};
 use blaze_lir::op::{Field, Layout};
 use blaze_lir::simplify::{AegraphOpts, AegraphStats, SimplifyError, aegraph_optimize};
 use blaze_lir::{
@@ -554,7 +555,8 @@ impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
         self.current = block;
     }
 
-    fn push_slot(&mut self, _: SlotRec) -> SlotId {
+    fn push_slot(&mut self, rec: SlotRec) -> SlotId {
+        self.eligible &= direct_slot_admitted(rec);
         let slot = SlotId(self.slots);
         self.slots += 1;
         slot
@@ -562,6 +564,7 @@ impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
 
     fn push_op(&mut self, _: Value, _: Op, _: Flags, ty: Ty, _: u32, _: &[u32], _: u32, _: u32) {
         self.tys.push(ty.0);
+        self.eligible = false;
     }
 
     fn push_op_with_tables(
@@ -574,17 +577,11 @@ impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
         if !self.eligible {
             return;
         }
-        self.eligible = cold_direct_op(op) && !soft_float(ty.0)
-            && (op != Op::Select || extra.first().is_some_and(|&v| self.value_ty(Value(v)) == Ty::I1));
-        self.eligible &= match op {
-            Op::Load => direct_integer(ty) || matches!(ty, Ty::F32 | Ty::F64 | Ty::I128)
-                || (ty.form() == blaze_lir::ty::Form::Vector && ty.bits(64) == 128),
-            Op::Sext => direct_integer(self.value_ty(Value(data)))
-                && (direct_integer(ty) || ty == Ty::I128),
-            // The prepared direct path does not carry a TLS symbol directory.
-            Op::TlsAddr => false,
-            _ => true,
-        };
+        // The prepared direct path does not carry a TLS symbol directory.
+        self.eligible = direct_op_admission(op, ty, data, extra, |v| self.value_ty(v), false).is_ok();
+        if !self.eligible {
+            return;
+        }
         match op.info().layout {
             Layout::Data(Field::Value) => self.eligible &= data < val.0,
             Layout::Extra(fields) => {
@@ -592,17 +589,18 @@ impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
                 let walked = walk(extra, fields, ty, &self.tys, &mut |word| {
                     match word {
                         Word::Value(v) => supported &= v < val.0,
-                        Word::Of(Field::Sig, sig) if matches!(op, Op::Call | Op::CallIndirect) => {
-                            supported &= tables.sigs.get(sig as usize)
-                                .is_some_and(|sig| sig.bits & SigRec::VARIADIC == 0);
+                        Word::Of(Field::Sig, sig) => {
+                            let tail = matches!(op, Op::TailCall | Op::TailCallIndirect);
+                            supported &= tables.sigs.get(sig as usize).is_some()
+                                && direct_call_admission(tables.sig(SigId(sig)), tail, tables, None).is_ok();
                         }
-                        _ => {}
+                        Word::Block(_) | Word::Of(..) => {}
                     }
                     Ok::<(), core::convert::Infallible>(())
                 });
                 self.eligible &= supported && walked.is_ok_and(|words| words == extra.len());
             }
-            _ => {}
+            Layout::None | Layout::Data(_) => {}
         }
         self.edges.extend(fixups.iter().map(|&i| (self.current, Block(extra[i as usize]))));
     }
@@ -616,13 +614,12 @@ impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
     }
 
     fn finish(self, tables: LirTables<Alloc<'a>>, places: &[u32]) -> Result<Self::Out, BuildError> {
+        let view = tables.view();
         if !self.eligible || self.kinds.is_empty() || places.contains(&NONE)
-            || tables.head.attrs & FnAttrs::NAKED != 0
-            || tables.sigs.get(tables.head.sig as usize).is_none_or(|sig| {
-                sig.conv != Conv::C as u8 || sig.bits & SigRec::VARIADIC != 0
-            })
-            || tables.compound_tys.iter().copied().any(soft_float)
-            || tables.sig_params.iter().any(|param| soft_float(param.ty))
+            || view.sigs.get(view.head.sig as usize).is_none()
+            || direct_entry_admission(view.head.attrs, view.sig(SigId(view.head.sig))).is_err()
+            || view.compound_tys.iter().any(|&ty| !direct_type_admitted(Ty(ty)))
+            || view.sig_params.iter().any(|param| !direct_type_admitted(Ty(param.ty)))
             || has_cycle(places, &self.edges, self.alloc)
         {
             return Ok(None);
@@ -643,15 +640,6 @@ impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
             insts: self.value_count(),
         }))
     }
-}
-
-fn direct_integer(ty: Ty) -> bool {
-    matches!(ty, Ty::I1 | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::PTR)
-}
-
-fn soft_float(ty: u16) -> bool {
-    use blaze_lir::ty::Scalar;
-    matches!(Ty(ty).elem(), Scalar::F16 | Scalar::F128)
 }
 
 fn has_cycle(places: &[u32], edges: &[(Block, Block)], alloc: Alloc<'_>) -> bool {

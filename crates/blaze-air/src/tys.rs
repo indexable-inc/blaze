@@ -1357,7 +1357,12 @@ impl Columns<'_> {
         };
         for (index, entry) in self.refs.iter().enumerate() {
             if !name(Range { start: entry.name_start, end: entry.name_end })
-                || entry.kind > ref_kind::COROUTINE_OWNER || entry.flags & !ref_flags::ALL != 0
+                || !matches!(entry.kind, ref_kind::FN | ref_kind::METHOD | ref_kind::INTRINSIC
+                    | ref_kind::STATIC | ref_kind::CONST | ref_kind::ADT | ref_kind::TRAIT
+                    | ref_kind::OPAQUE | ref_kind::FOREIGN | ref_kind::CLOSURE_OWNER
+                    | ref_kind::COROUTINE_OWNER)
+                || entry.flags & !ref_flags::ALL != 0
+                || entry.flags & ref_flags::IS_THREAD_LOCAL != 0 && entry.kind != ref_kind::STATIC
                 || index > 0 && self.refs[index - 1].fingerprint().0 >= entry.fingerprint().0
             {
                 return Err(bad_row(BodyColumn::Refs, index));
@@ -1451,7 +1456,8 @@ impl Columns<'_> {
                 ConstKind::Item { item: id, args } | ConstKind::FnItem { item: id, args } => {
                     item(id) && args.fits(self.tys.lists.len())
                 }
-                ConstKind::StaticAddr(id) => item(id),
+                ConstKind::StaticAddr(id) => self.refs.get(id.index())
+                    .is_some_and(|entry| entry.kind == ref_kind::STATIC),
                 _ => true,
             }
         })?;
@@ -1544,7 +1550,10 @@ impl Columns<'_> {
             Value::Repeat { operand, count } => self.operand(operand) && count.index() < self.consts.len(),
             Value::SizeOf(id) | Value::AlignOf(id) => ty(id),
             Value::ThreadLocalAddr(id) => self.consts.get(id.index()).is_some_and(|constant| {
-                matches!(constant.kind, ConstKind::StaticAddr(_))
+                let ConstKind::StaticAddr(item) = constant.kind else { return false };
+                self.refs.get(item.index()).is_some_and(|entry| {
+                    entry.kind == ref_kind::STATIC && entry.flags & ref_flags::IS_THREAD_LOCAL != 0
+                })
             }),
             Value::OffsetOf { ty: id, fields } => ty(id) && fields.fits(self.data.len()),
             Value::FormatArgs { args, .. } => args.fits(self.operands.len()),
@@ -1958,6 +1967,48 @@ fn concrete_types<'a>(
 mod tests {
     use super::*;
     use blaze_own::{Heap, LinearGuard};
+
+    #[test]
+    fn check_rejects_invalid_reference_kinds_and_tls_addresses() {
+        let alloc = Heap::process().alloc();
+        with alloc = alloc {
+            for (kind, flags, tls, expected) in [
+                (ref_kind::STATIC, ref_flags::IS_THREAD_LOCAL, true, Ok(())),
+                (ref_kind::STATIC, 0, false, Ok(())),
+                (u16::MAX, 0, false, Err(bad_row(BodyColumn::Refs, 0))),
+                (ref_kind::FN, ref_flags::IS_THREAD_LOCAL, true, Err(bad_row(BodyColumn::Refs, 0))),
+                (ref_kind::FN, 0, false, Err(bad_row(BodyColumn::Constants, 0))),
+                (ref_kind::STATIC, 0, true, Err(bad_row(BodyColumn::Statements, 0))),
+            ] {
+                let mut types = PortableTys::new();
+                let unit = types.push(PortableTy::Unit);
+                let ptr = types.push(PortableTy::RawConst(unit));
+                let mut builder = AirBodyBuilder::new(types);
+                builder.refs.push(RefEntry::new(
+                    blaze_ids::Fingerprint(0), Range { start: 0, end: 0 }, 0, kind, flags,
+                ));
+                builder.locals.push(LocalDecl {
+                    ty: ptr, kind: LocalKind::Return, mutable: false, drop_context: None,
+                    region_alloc: false,
+                });
+                builder.places.push(Place { local: Local(0), parent: None, projection: None, ty: ptr });
+                builder.consts.push(ConstDecl { ty: ptr, kind: ConstKind::StaticAddr(ItemId(0)) });
+                let value = if tls {
+                    Value::ThreadLocalAddr(ConstId(0))
+                } else {
+                    Value::Use(Operand::Const(ConstId(0)))
+                };
+                let span = Span { lo: 0, hi: 0 };
+                builder.statements.push(Statement {
+                    kind: StmtKind::Assign { dest: PlaceId(0), value }, span,
+                });
+                builder.statements.push(Statement { kind: StmtKind::Return, span });
+                builder.blocks.push(BlockDecl { stmts: Range { start: 0, end: 2 }, kind: BlockKind::Normal });
+                let mut body = LinearGuard::new(builder.finish(), |body: AirBody| body.drop_with(alloc));
+                assert_eq!(body.check(), expected);
+            }
+        }
+    }
 
     #[test]
     fn portable_type_words_preserve_wide_lengths_and_reject_unused_bits() {

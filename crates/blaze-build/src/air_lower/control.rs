@@ -966,8 +966,9 @@ using alloc: Alloc<'a> {
     }
 
     fn pat_def(&self, pat: PatId) -> Option<Def> {
-        let row = self.checked.pat_defs.column::<0>().iter().position(|&p| p == pat)?;
-        Some(self.checked.pat_defs.column::<1>()[row])
+        let rows = self.checked.pat_defs.column::<0>();
+        let row = rows.partition_point(|&p| p < pat);
+        (rows.get(row) == Some(&pat)).then(|| self.checked.pat_defs.column::<1>()[row])
     }
 
     fn ctor(&self, pat: PatId) -> Option<(blaze_typeck::ItemKey, u32)> {
@@ -993,6 +994,9 @@ using alloc: Alloc<'a> {
             Pat::Bind { sub: Some(sub), .. } => self.test_pattern(sub, source, fail, expr, choice)?,
             Pat::Lit(lit @ (Lit::Str | Lit::ByteStr(_))) => {
                 self.test_bytes(pat, source, lit, fail, expr)?;
+            }
+            Pat::Lit(Lit::CStr) | Pat::NegLit(Lit::CStr) => {
+                return Err(BuildError::UnsupportedPat { pat, what: "a C string literal pattern" });
             }
             Pat::Lit(lit) | Pat::NegLit(lit) => {
                 let rhs = self.pattern_lit(pat, source, lit)?;

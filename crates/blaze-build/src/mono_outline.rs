@@ -13,12 +13,12 @@ use core::alloc::Allocator;
 
 use blaze_own::Vec;
 use blaze_typeck::{
-    AdjustKind, BodyView, Checked, Def, Expr, ExprId, FnPtrHeader, FnSig, ItemKey, List, Mutbl,
+    AdjustKind, BodyView, Checked, Def, Expr, ExprId, FnPtrHeader, FnSig, ItemKey, List,
     PNode, PTy, PTys, Pat, PatId, PortableTys, StableHasher, Stmt, StructBase,
 };
 
 use crate::instance::{each_child, type_id_hash};
-use crate::{Adts, BuildError, Built, Subst, copy_written};
+use crate::{Adts, BuildError, Built, MonoOutlineTarget, Subst, UsingCap, UsingCapList, copy_written};
 
 /// Outlining policy for checked source. Reflection exclusions use stable item keys because
 /// no AIR item table exists yet.
@@ -32,7 +32,6 @@ pub struct OutlineOpts<'a> {
     pub max_live_ins: u32,
     pub is_rust_abi: bool,
     pub has_inline_for: bool,
-    pub is_track_caller: bool,
     pub reflection_items: &'a [ItemKey],
 }
 
@@ -48,7 +47,6 @@ impl OutlineOpts<'static> {
             max_live_ins: defaults.max_live_ins,
             is_rust_abi: defaults.is_rust_abi,
             has_inline_for: defaults.has_inline_for,
-            is_track_caller: defaults.is_track_caller,
             reflection_items: &[],
         }
     }
@@ -99,51 +97,6 @@ fn is_concrete<A: Allocator + Copy>(tys: PTys<'_>, ty: PTy, owner: ItemKey, allo
         }
         if each_child(tys, node, &mut pending).is_err() {
             return false;
-        }
-    }
-    true
-}
-
-/// Proves Copy from a concrete type's shape alone.
-fn is_trivially_copy<A: Allocator + Copy>(tys: PTys<'_>, ty: PTy, alloc: A) -> bool {
-    let mut pending = Vec::new_in(alloc);
-    let mut visited = Vec::new_in(alloc);
-    visited.resize(tys.len(), false);
-    pending.push(ty);
-    let mut count = 0;
-    while let Some(ty) = pending.pop() {
-        let Some(seen) = visited.get_mut(ty.0 as usize) else {
-            return false;
-        };
-        if *seen {
-            continue;
-        }
-        *seen = true;
-        count += 1;
-        if count > MAX_TYPE_NODES {
-            return false;
-        }
-        match tys.node(ty) {
-            Ok(
-                PNode::Bool
-                | PNode::Char
-                | PNode::Int(_)
-                | PNode::Uint(_)
-                | PNode::Float(_)
-                | PNode::Never
-                | PNode::Ref(Mutbl::Not, _)
-                | PNode::Ptr(..)
-                | PNode::FnDef(..)
-                | PNode::FnPtr(..),
-            ) => {}
-            Ok(PNode::Tuple(fields)) => {
-                let Ok(fields) = tys.list(fields) else {
-                    return false;
-                };
-                pending.extend_from_slice(fields);
-            }
-            Ok(PNode::Array(base, _) | PNode::Pat(base, _)) => pending.push(base),
-            _ => return false,
         }
     }
     true
@@ -231,7 +184,7 @@ pub(crate) fn build_region<A: Allocator + Copy>(
     body: &BodyView<'_>,
     checked: &Checked<'_>,
     sig: &FnSig<'_>,
-    region_index: u32,
+    target: MonoOutlineTarget,
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
     alloc: A,
@@ -239,6 +192,12 @@ pub(crate) fn build_region<A: Allocator + Copy>(
     let malformed = |what| BuildError::Malformed { what };
     if !subst.args.is_empty() {
         return Err(malformed("an outlined helper with generic arguments"));
+    }
+    if target.owner != body.owner
+        || !matches!(target.caps, UsingCapList::EMPTY | UsingCapList::CALLER_LOCATION)
+        || (sig.tracks_caller() && !target.caps.tracks_caller())
+    {
+        return Err(malformed("an outlined helper with a mismatched owner or capability ABI"));
     }
     let generic_count = sig
         .parent_count
@@ -248,8 +207,11 @@ pub(crate) fn build_region<A: Allocator + Copy>(
         plan_mono_outlines(body, checked, sig, &OutlineOpts::for_generic(generic_count), alloc);
     let region = plan
         .regions
-        .get(region_index as usize)
+        .get(target.region_index as usize)
         .ok_or_else(|| malformed("a monomorphic outlined region index past the plan"))?;
+    if region.key != target.region_key {
+        return Err(malformed("a monomorphic outlined region with a mismatched key"));
+    }
     let mut params = Vec::with_capacity_in(region.live_ins.len(), alloc);
     let mut inputs = Vec::with_capacity_in(region.live_ins.len(), alloc);
     let checked_types = checked.types.view();
@@ -321,7 +283,11 @@ pub(crate) fn build_region<A: Allocator + Copy>(
         ensures_ret: None,
         ..*body
     };
-    crate::build(&outline, checked, &outline_sig, subst, adts, alloc)
+    let entry = crate::mono_outline_instance(target, subst.ground)?;
+    let mut air = crate::lower_checked_to_air(&outline, checked, &outline_sig, subst, adts, alloc)?;
+    air.entry = Some(entry);
+    air.using_caps = target.caps;
+    crate::build_lowered_air(air, subst, adts, alloc)
 }
 
 /// Whether moving source into a helper can preserve the owner's contracts and region drops.
@@ -338,7 +304,8 @@ pub(crate) fn outline_available(
         && body.region_stmts.is_empty()
         && body.with_stmts.is_empty()
         && checked.local_region_owners.is_empty()
-        && sig.using_params.is_empty()
+        && (sig.using_params.is_empty()
+            || matches!(sig.using_params, [param] if param.cap() == UsingCap::CallerLocation))
 }
 
 /// Analyzes `(body, checked, sig)` and plans maximal monomorphic regions to
@@ -353,7 +320,6 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
     if opts.generic_param_count == 0
         || !opts.is_rust_abi
         || opts.has_inline_for
-        || opts.is_track_caller
         || body.coroutine.is_some()
         || !body.super_lets.is_empty()
         || body.exprs.is_empty()
@@ -387,7 +353,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
             && is_concrete(tys, lty, owner, alloc)
         {
             pat_simple_bind[i] = 1;
-            if is_trivially_copy(tys, lty, alloc) {
+            if crate::air_lower::place::is_copy_pty(tys, lty, None, alloc).unwrap_or(false) {
                 pat_copy[i] = 1;
             }
         }
@@ -524,7 +490,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
             }
 
             // Try `split`, advancing forward if live-in or drop-order rules reject an earlier split.
-            while split <= stmt_ids.len() {
+            for split in split..=stmt_ids.len() {
                 // Must have at least one statement or a non-empty tail, and enough concrete work.
                 let mut suffix_exprs = tail.map_or(0, |t| expr_size[t.ix()]);
                 for &sid in &stmt_ids[split..] {
@@ -601,8 +567,6 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
                     });
                     break;
                 }
-
-                split += 1;
             }
         }
     }

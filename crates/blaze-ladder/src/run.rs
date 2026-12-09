@@ -3283,7 +3283,7 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
             blaze_build::build_ctor_fn(function.key, variant, &program.sig(i), &mut subst, world, g)
         } else if let (Some(view), Some(done)) = (view.as_ref(), done) {
             if let Some(target) = dispatch.mono_outline {
-                blaze_build::build_mono_outline(view, done, &program.sig(i), target.region_index, &mut subst, world, g)
+                blaze_build::build_mono_outline(view, done, &program.sig(i), target, &mut subst, world, g)
             } else if let Some(target) = dispatch.witness_body {
                 blaze_build::build_witness_body(view, done, &program.sig(i), target.bounds(), &mut subst, world, g)
             } else if let Some((ordinal, which)) = dispatch.closure {

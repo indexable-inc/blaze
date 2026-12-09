@@ -534,7 +534,8 @@ pub fn test_report_shim_key_args(ground: &mut PortableTys<'_>) -> Result<List, B
 
 /// Synthetic item key naming a monomorphic region outlined from a generic function body
 /// (Phase 1A MIR/body monomorphic region outlining):
-/// `Instance { item: MONO_OUTLINE_ITEM, args: [FnDef(owner, []), ConstValue(usize, region_index), ConstValue(u128, region_key)] }`.
+/// The ground arguments carry the owner, region ordinal, region key and capability ABI
+/// (see [`mono_outline_instance`]).
 ///
 /// Carries ZERO generic substitutions (`owner`'s args are `List::EMPTY`), so every
 /// monomorphization `(owner, [T1])`, `(owner, [T2])`, `(owner, [T3])` calls the EXACT SAME single
@@ -551,19 +552,30 @@ pub struct MonoOutlineTarget {
     /// Deterministic, content-addressed, item-relative synthetic key of the region (zero host
     /// paths, zero generic substs).
     pub region_key: ItemKey,
+    /// Ground capability ABI, shared by the call and the helper entry.
+    pub caps: crate::UsingCapList,
 }
 
 /// Constructs the shared monomorphic [`Instance`] for outlined region `target`:
-/// `Instance { item: MONO_OUTLINE_ITEM, args: [FnDef(owner, []), ConstValue(usize, region_index), ConstValue(u128, region_key)] }`.
+/// `[FnDef(owner, []), ConstValue(usize, region_index), ConstValue(u128, region_key), ConstValue(u32, caps)]`.
 pub fn mono_outline_instance(target: MonoOutlineTarget, ground: &mut PortableTys<'_>) -> Result<Instance, BuildError> {
+    let args = mono_outline_args(target.owner, target, ground)?;
+    Ok(Instance { item: MONO_OUTLINE_ITEM, args })
+}
+
+fn mono_outline_args(owner: ItemKey, target: MonoOutlineTarget, ground: &mut PortableTys<'_>) -> Result<List, BuildError> {
     let full = |_| BuildError::Malformed { what: "the ground table is full" };
-    let owner_fn = ground.intern(PNode::FnDef(target.owner, List::EMPTY)).map_err(full)?;
+    let bits = target.caps.encode_bits().ok_or(BuildError::Malformed {
+        what: "a custom capability in a ground outline ABI",
+    })?;
+    let owner_fn = ground.intern(PNode::FnDef(owner, List::EMPTY)).map_err(full)?;
     let usize_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::Usize)).map_err(full)?;
     let u128_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::U128)).map_err(full)?;
     let idx_val = ground.intern(PNode::ConstValue { ty: usize_ty, bits: u128::from(target.region_index) }).map_err(full)?;
     let key_val = ground.intern(PNode::ConstValue { ty: u128_ty, bits: target.region_key.0 }).map_err(full)?;
-    let args = ground.intern_list(&[owner_fn, idx_val, key_val]).map_err(full)?;
-    Ok(Instance { item: MONO_OUTLINE_ITEM, args })
+    let u32_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::U32)).map_err(full)?;
+    let caps_val = ground.intern(PNode::ConstValue { ty: u32_ty, bits: u128::from(bits) }).map_err(full)?;
+    ground.intern_list(&[owner_fn, idx_val, key_val, caps_val]).map_err(full)
 }
 
 /// If `instance` is a [`MONO_OUTLINE_ITEM`] instance, returns its decoded [`MonoOutlineTarget`].
@@ -571,29 +583,31 @@ pub fn mono_outline_of(instance: Instance, ground: PTys<'_>) -> Option<MonoOutli
     if instance.item != MONO_OUTLINE_ITEM {
         return None;
     }
-    let &[owner_ty, idx_ty, key_ty] = ground.list(instance.args).ok()? else { return None };
+    let &[owner_ty, idx_ty, key_ty, caps_ty] = ground.list(instance.args).ok()? else { return None };
     let PNode::FnDef(owner, owner_args) = ground.node(owner_ty).ok()? else { return None };
     if owner_args.len != 0 {
         return None;
     }
-    let PNode::ConstValue { bits: idx_bits, .. } = ground.node(idx_ty).ok()? else { return None };
-    let PNode::ConstValue { bits: key_bits, .. } = ground.node(key_ty).ok()? else { return None };
+    let PNode::ConstValue { ty: idx_ty, bits: idx_bits } = ground.node(idx_ty).ok()? else { return None };
+    let PNode::ConstValue { ty: key_ty, bits: key_bits } = ground.node(key_ty).ok()? else { return None };
+    let PNode::ConstValue { ty, bits } = ground.node(caps_ty).ok()? else { return None };
+    if ground.node(idx_ty).ok()? != PNode::Uint(blaze_typeck::UintTy::Usize)
+        || ground.node(key_ty).ok()? != PNode::Uint(blaze_typeck::UintTy::U128)
+        || ground.node(ty).ok()? != PNode::Uint(blaze_typeck::UintTy::U32)
+    {
+        return None;
+    }
+    let caps = crate::UsingCapList::from_bits(u32::try_from(bits).ok()?)?;
     let region_index = u32::try_from(idx_bits).ok()?;
-    Some(MonoOutlineTarget { owner, region_index, region_key: ItemKey(key_bits) })
+    Some(MonoOutlineTarget { owner, region_index, region_key: ItemKey(key_bits), caps })
 }
 
 /// The list a [`MONO_OUTLINE_ITEM`] target is keyed by over `target.owner`'s code identity:
-/// `[FnDef(MONO_OUTLINE_ITEM, []), ConstValue(usize, region_index), ConstValue(u128, region_key)]`.
+/// Uses the synthetic marker in place of the owner and includes its ground capability ABI.
 /// Contains ZERO generic substs and covers both `owner`'s code identity and the region's content
 /// hash (Rule 21, Rule 25).
 pub fn mono_outline_key_args(target: MonoOutlineTarget, ground: &mut PortableTys<'_>) -> Result<List, BuildError> {
-    let full = |_| BuildError::Malformed { what: "the ground table is full" };
-    let marker = ground.intern(PNode::FnDef(MONO_OUTLINE_ITEM, List::EMPTY)).map_err(full)?;
-    let usize_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::Usize)).map_err(full)?;
-    let u128_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::U128)).map_err(full)?;
-    let idx_val = ground.intern(PNode::ConstValue { ty: usize_ty, bits: u128::from(target.region_index) }).map_err(full)?;
-    let key_val = ground.intern(PNode::ConstValue { ty: u128_ty, bits: target.region_key.0 }).map_err(full)?;
-    ground.intern_list(&[marker, idx_val, key_val]).map_err(full)
+    mono_outline_args(MONO_OUTLINE_ITEM, target, ground)
 }
 
 /// Synthetic item key naming the 1× compiled witness-parameterized generic body

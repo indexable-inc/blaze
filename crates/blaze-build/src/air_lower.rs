@@ -20,6 +20,7 @@ mod closure;
 mod control;
 mod expr;
 mod outline;
+pub(crate) mod place;
 mod types;
 
 pub use crate::air_stage_b::build_air_stage_b;
@@ -29,10 +30,10 @@ pub struct LoweredAir<A: Allocator> {
     pub body: AirBody,
     /// Source owner for item-relative positions, including bodies with synthetic ABIs.
     pub owner: ItemKey,
-    /// The source function's instance when AIR retains its written entry ABI.
+    /// The callable instance, when its entry ABI is described by an instance.
     pub entry: Option<Instance>,
-    /// Hidden witness pointers at the tail of the AIR entry parameters.
-    pub witness_params: u32,
+    /// Hidden capability operands appended to the ordinary AIR entry parameters.
+    pub using_caps: crate::UsingCapList,
     /// One ground type in `Subst::ground` per portable AIR type.
     pub ground_types: Vec<PTy, A>,
     /// One identity per AIR reference directory row.
@@ -68,9 +69,10 @@ pub fn lower_checked_to_air<A: Allocator + Copy>(
     }
     let generics = sig.parent_count.checked_add(sig.own_count).ok_or(malformed("generic count"))?;
     let variadic = adts.c_variadic(body.owner);
+    let input_count = sig.call_inputs().count();
     if subst.args.len() != generics as usize
-        || sig.inputs.len() + usize::from(variadic.is_some()) != body.params.len()
-        || variadic.is_some_and(|fixed| fixed as usize != sig.inputs.len())
+        || input_count + usize::from(variadic.is_some()) != body.params.len()
+        || variadic.is_some_and(|fixed| fixed as usize != input_count)
     {
         return Err(malformed("checked AIR function parameter count"));
     }
@@ -250,6 +252,7 @@ struct Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
     defers: Vec<ExprId, A>,
     in_defer: bool,
     targets: Vec<Target, A>,
+    using_caps: crate::UsingCapList,
     outline_plan: crate::MonoOutlinePlan<A>,
     resume: Option<Block>,
     ret: Option<PlaceId>,
@@ -299,6 +302,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             defers: Vec::new_in(backing),
             in_defer: false,
             targets: Vec::new_in(backing),
+            using_caps: crate::UsingCapList::EMPTY,
             outline_plan: crate::MonoOutlinePlan::empty_in(backing),
             resume: None,
             ret: None,
@@ -310,6 +314,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
 
     fn function(&mut self, sig: &FnSig<'_>) -> Result<(), BuildError> using alloc: Alloc<'a>
     {
+        self.using_caps = crate::UsingCapList::from_sig(sig);
         let entry = self.block(BlockKind::Normal)?;
         self.begin(entry)?;
         let output = self.sig_type(sig, sig.output)?;
@@ -325,7 +330,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         let mut parameters = Vec::with_capacity_in(self.body.params.len(), self.backing);
         let mut tuple = None;
         let mut param = 0;
-        for (i, &ty) in sig.inputs.iter().enumerate() {
+        for (i, ty) in sig.call_inputs().enumerate() {
             let ty = self.sig_type(sig, ty)?;
             if spread == Some(i) {
                 let PNode::Tuple(fields) = self.node(ty)? else {
@@ -352,7 +357,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                 param += 1;
             }
         }
-        if let Some(&pat) = self.body.params.get(sig.inputs.len()) {
+        if let Some(&pat) = self.body.params.get(parameters.len()) {
             let ty = *self.checked.pat_ty.get(pat.ix()).ok_or(malformed("a variadic parameter type"))?;
             let ty = self.check_type(ty)?;
             parameters.push(Some(self.local(ty, LocalKind::Param(param), true)?));
@@ -439,7 +444,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             body,
             owner: self.body.owner,
             entry,
-            witness_params: 0,
+            using_caps: self.using_caps,
             ground_types: self.ground_types,
             refs: self.refs,
             callees: self.callees,
@@ -466,7 +471,26 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             | StmtKind::InlineAsm { next, unwind, .. } => {
                 next == Some(target) || unwinds_to_target(unwind)
             }
-            _ => false,
+            StmtKind::Nop
+            | StmtKind::Assign { .. }
+            | StmtKind::BorrowPlace { .. }
+            | StmtKind::TwoPhaseActivate(_)
+            | StmtKind::LoadPlace { .. }
+            | StmtKind::StorePlace { .. }
+            | StmtKind::MovePlace { .. }
+            | StmtKind::StorageLive(_)
+            | StmtKind::StorageDead(_)
+            | StmtKind::MakeClosure { .. }
+            | StmtKind::Return
+            | StmtKind::Resume
+            | StmtKind::Unreachable
+            | StmtKind::Assume(_)
+            | StmtKind::SetDiscriminant { .. }
+            | StmtKind::Cancelled
+            | StmtKind::Terminate
+            | StmtKind::FakeRead(_)
+            | StmtKind::Deinit(_)
+            | StmtKind::TailCall { .. } => false,
         }
     }
 
@@ -633,13 +657,11 @@ using alloc: Alloc<'a> {
     fn place_needs_drop(&mut self, place: PlaceId) -> Result<bool, BuildError> {
         let air_ty = self.air.0.places[place.index()].ty;
         if self.adts.symbolic_air() {
-            Ok(match self.node(air_ty)? {
-                PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
-                | PNode::Never | PNode::Ref(..) | PNode::Ptr(..) | PNode::FnPtr(..)
-                | PNode::FnDef(..) => false,
-                PNode::Tuple(fields) => fields.len != 0,
-                _ => true,
-            })
+            place::symbolic_needs_drop(
+                self.subst.ground.view(),
+                self.ground_types[air_ty.index()],
+                self.backing,
+            )
         } else {
             let ty = self.ground_types[air_ty.index()];
             crate::drop_facts::needs_drop(

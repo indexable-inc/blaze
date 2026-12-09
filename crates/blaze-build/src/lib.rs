@@ -40,6 +40,7 @@ pub mod start;
 pub mod synthetic_item;
 pub mod tls;
 pub mod type_name;
+mod using_cap;
 pub mod vtable;
 
 #[cfg(test)]
@@ -61,6 +62,7 @@ pub use air_stage_b::{
     AirCoroutine, AirStageB, ColdAirStageB, PreparedAirStageB, build_air_stage_b,
     prepare_air_stage_b_cold,
 };
+pub use using_cap::{UsingCap, UsingCapList, UsingCapQuery};
 pub use coroutine::{
     CoroutineFacts, CoroutineOf, DO_STATUS_ASK, DO_STATUS_DONE, DoMachineError, StateShape,
     coroutine_facts, coroutine_of, coroutines_in, has_do_exprs, identity as coroutine_identity,
@@ -520,6 +522,25 @@ pub trait Adts {
     ) -> Result<Option<bool>, BuildError> {
         let _ = (instance, ground);
         Ok(None)
+    }
+
+    /// The capability ABI of a ground call target.
+    fn using_caps(
+        &self,
+        instance: Instance,
+        ground: &mut PortableTys<'_>,
+    ) -> Result<UsingCapQuery, BuildError> {
+        if let Some(target) = crate::mono_outline_of(instance, ground.view()) {
+            return Ok(UsingCapQuery::Known(target.caps));
+        }
+        if instance.item == MONO_OUTLINE_ITEM {
+            return Err(BuildError::Malformed { what: "an invalid monomorphic outline instance" });
+        }
+        Ok(match self.track_caller(instance, ground)? {
+            Some(true) => UsingCapQuery::Known(UsingCapList::CALLER_LOCATION),
+            Some(false) => UsingCapQuery::Known(UsingCapList::EMPTY),
+            None => UsingCapQuery::Unknown,
+        })
     }
 
     /// Where expression `expr` of the body of `owner` is, in the form a code record may hold
@@ -1732,7 +1753,7 @@ pub fn build_witness_trampoline<A: Allocator + Copy>(
     shims::build_witness_trampoline(owner, sig, witness_target, tables, subst, adts, alloc)
 }
 
-/// Builds standalone monomorphic helper `region_index` outlined from generic `body`
+/// Builds the standalone monomorphic helper named by `target` from generic `body`
 /// (named by [`MONO_OUTLINE_ITEM`]).
 ///
 /// Built with **zero generic arguments** (`subst.args` must be empty): every monomorphization of
@@ -1741,7 +1762,7 @@ pub fn build_mono_outline<A: Allocator + Copy>(
     body: &BodyView<'_>,
     checked: &Checked<'_>,
     sig: &FnSig<'_>,
-    region_index: u32,
+    target: MonoOutlineTarget,
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
     alloc: A,
@@ -1756,7 +1777,7 @@ pub fn build_mono_outline<A: Allocator + Copy>(
             what: "a monomorphic outlined helper built with non-empty generic arguments",
         });
     }
-    mono_outline::build_region(body, checked, sig, region_index, subst, adts, alloc)
+    mono_outline::build_region(body, checked, sig, target, subst, adts, alloc)
 }
 
 /// Builds the instance of trait method `which` at the `ordinal`-th closure written in `body`

@@ -101,7 +101,7 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
     }
 
     pub(super) fn reify_target(&mut self, instance: Instance) -> Result<Instance, BuildError> {
-        if self.adts.track_caller(instance, self.layout_cx.ground)? == Some(true) {
+        if self.adts.using_caps(instance, self.layout_cx.ground)?.tracks_caller() {
             crate::reify_shim_instance(instance, self.layout_cx.ground)
         } else {
             Ok(instance)

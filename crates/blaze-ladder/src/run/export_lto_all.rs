@@ -29,8 +29,8 @@ use blaze_air::opt::{
 use blaze_code::datum::{DatumView, OWN_DATUM};
 use blaze_code::record::{Space, Symbol, Target as CodeTarget};
 use blaze_emit::{
-    AbiFnInput, CallConvKind, CallMode, EmitError, EmitProfile, InternalFastRole, Named, Names,
-    OptRecordAbiOpts, Optimizer, Outside, RecordEmitError, RoutinePlaces, ScratchOrder,
+    AbiFnInput, CallConvKind, CallMode, EmitProfile, InternalFastRole, Named, Names,
+    OptRecordAbiOpts, Optimizer, Outside, RoutinePlaces, ScratchOrder,
     ZeroAbiOpts, can_use_internal_fast_a64, plan_module_abi,
 };
 use blaze_hash::cap::{Map as CapMap, Set as CapSet};
@@ -406,6 +406,7 @@ struct ExportLtoDeclares<'m, 'd> {
     decl_map: &'m CapMap<Symbol, (ItemKey, &'d [u8])>,
     static_by_sym: &'m CapMap<Symbol, ItemKey>,
     tls_by_sym: &'m CapMap<Symbol, ItemKey>,
+    names: &'m InstanceNames<'m>,
     tls_getter: Symbol,
     tls_desc: Symbol,
 }
@@ -420,22 +421,25 @@ impl TierDeclares for ExportLtoDeclares<'_, '_> {
                     && !name.is_empty()
                 {
                     Some(TierDeclare { kind: TierDeclaredKind::Instance, item: item.0, name })
-                } else {
+                } else if self.names.funcs.iter().any(|c| matches!(*c, Callee::Symbol(s) if s == t.symbol)) {
                     Some(TierDeclare { kind: TierDeclaredKind::Instance, item: 0, name: b"fn" })
+                } else {
+                    None
                 }
             }
             Space::Static => {
                 if t.symbol == self.tls_desc {
                     Some(TierDeclare { kind: TierDeclaredKind::TlsDescriptor, item: 0, name: &[] })
                 } else {
-                    let item = self.static_by_sym.get(&t.symbol).map_or(0, |k| k.0);
-                    Some(TierDeclare { kind: TierDeclaredKind::Static, item, name: &[] })
+                    let item = self.static_by_sym.get(&t.symbol)?;
+                    Some(TierDeclare { kind: TierDeclaredKind::Static, item: item.0, name: &[] })
                 }
             }
-            Space::Vtable => Some(TierDeclare { kind: TierDeclaredKind::Vtable, item: 0, name: b"vt" }),
+            Space::Vtable => self.names.vtables.contains(&t.symbol)
+                .then_some(TierDeclare { kind: TierDeclaredKind::Vtable, item: 0, name: b"vt" }),
             Space::Tls => {
-                let item = self.tls_by_sym.get(&t.symbol).map_or(0, |k| k.0);
-                Some(TierDeclare { kind: TierDeclaredKind::ThreadLocal, item, name: &[] })
+                let item = self.tls_by_sym.get(&t.symbol)?;
+                Some(TierDeclare { kind: TierDeclaredKind::ThreadLocal, item: item.0, name: &[] })
             }
             Space::Outside | Space::WeakOutside => None,
         }
@@ -4646,29 +4650,30 @@ fn emit_surviving_deferred_par<R: LtoRunner>(
                         && let Some(&Callee::Symbol(rsym)) = funcs_ref.get(p)
                         && emitted.targets.iter().any(|t| t.space == Space::Func && t.symbol == rsym)
                     {
-                        x64_called.push(routines.declared(r).map_err(|error| {
+                        let declared = routines.declared(r).map_err(|error| {
                             ParLtoErr::Record { symbol: inp.symbol.0, error }
-                        })?);
+                        })?;
+                        with alloc = fn_alloc {
+                            decl_map.0.entry(rsym).or_insert((declared.tabled, declared.name));
+                        }
+                        x64_called.push(declared);
                     }
                 }
                 let declares = ExportLtoDeclares {
                     decl_map: &decl_map.0,
                     static_by_sym: &static_by_sym.0,
                     tls_by_sym: &tls_by_sym.0,
+                    names: &names,
                     tls_getter,
                     tls_desc,
                 };
-                declare_bzcode10(&mut emitted, &declares).map_err(|_| ParLtoErr::Record {
+                declare_bzcode10(&mut emitted, &declares).map_err(|error| ParLtoErr::Record {
                     symbol: inp.symbol.0,
-                    error: CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
-                        why: "x86-64 bzcode10 record failed declare",
-                    })),
+                    error: CodeRecordError::Seal(error),
                 })?;
-                let sealed = seal_x86_64(emitted).map_err(|_| ParLtoErr::Record {
+                let sealed = seal_x86_64(emitted).map_err(|error| ParLtoErr::Record {
                     symbol: inp.symbol.0,
-                    error: CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
-                        why: "x86-64 bzcode10 record failed seal",
-                    })),
+                    error: CodeRecordError::Seal(error),
                 })?;
                 let mut encoded: AVec<'_, u8> = Vec::new_in(fn_alloc);
                 encode_bzcode10(&sealed, &mut encoded);
@@ -5645,29 +5650,30 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                             .iter()
                             .any(|t| t.space == Space::Func && t.symbol == rsym)
                     {
-                        x64_called.push(routines.declared(r).map_err(|error| {
+                        let declared = routines.declared(r).map_err(|error| {
                             ParLtoErr::Record { symbol: orig.symbol.0, error }
-                        })?);
+                        })?;
+                        with alloc = fn_alloc {
+                            decl_map.0.entry(rsym).or_insert((declared.tabled, declared.name));
+                        }
+                        x64_called.push(declared);
                     }
                 }
                 let declares = ExportLtoDeclares {
                     decl_map: &decl_map.0,
                     static_by_sym: &static_by_sym.0,
                     tls_by_sym: &tls_by_sym.0,
+                    names: &names,
                     tls_getter,
                     tls_desc,
                 };
-                declare_bzcode10(&mut emitted, &declares).map_err(|_| ParLtoErr::Record {
+                declare_bzcode10(&mut emitted, &declares).map_err(|error| ParLtoErr::Record {
                     symbol: orig.symbol.0,
-                    error: CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
-                        why: "x86-64 bzcode10 record failed declare",
-                    })),
+                    error: CodeRecordError::Seal(error),
                 })?;
-                let sealed = seal_x86_64(emitted).map_err(|_| ParLtoErr::Record {
+                let sealed = seal_x86_64(emitted).map_err(|error| ParLtoErr::Record {
                     symbol: orig.symbol.0,
-                    error: CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
-                        why: "x86-64 bzcode10 record failed seal",
-                    })),
+                    error: CodeRecordError::Seal(error),
                 })?;
                 let mut encoded: AVec<'_, u8> = Vec::new_in(fn_alloc);
                 encode_bzcode10(&sealed, &mut encoded);
