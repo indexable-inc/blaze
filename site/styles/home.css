@@ -507,8 +507,8 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 /* On the title screen the chips' words are set as words (the pixel face at its own size, in their own case). */
 .hero .hud-chip { font-size: 11px; letter-spacing: 0.02em; text-transform: none; }
 
-/* The poster fills the opening; the video fades in (`data-video`), then on capable desktops the live WebGPU canvas
-   cross-fades over it (`data-live`) and hides the video underneath. */
+/* The crisp still fills the opening on first paint; on capable desktops the live WebGPU canvas cross-fades straight
+   over it (`data-live`), while phones and non-WebGPU browsers lazily fade in the looping fallback video (`data-video`). */
 .print {
   position: absolute;
   inset: 0;
@@ -530,10 +530,10 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 }
 .print-video { opacity: 0; transition: opacity 0.25s ease; }
 .print[data-video] .print-video { opacity: 1; }
-.print-live { opacity: 0; transition: opacity 0.5s ease; }
+.print-live { opacity: 0; transition: opacity 0.3s ease; }
 .print[data-live] .print-live { opacity: 1; }
-.print[data-live] .print-video { opacity: 0; visibility: hidden; transition: opacity 0.5s ease, visibility 0s 0.5s; }
-.print[data-live] .print-still { visibility: hidden; transition: visibility 0s 0.5s; }
+.print[data-live] .print-video { opacity: 0; visibility: hidden; transition: opacity 0.3s ease, visibility 0s 0.3s; }
+.print[data-live] .print-still { visibility: hidden; transition: visibility 0s 0.3s; }
 /* No scrim over the scene. This span is only the picture's foot running into the night on a phone (see there). */
 .print-shade { display: none; }
 /* The scene's foot breaks into the page in a dither. */

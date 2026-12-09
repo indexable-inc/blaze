@@ -3,7 +3,8 @@
  * about an overgrown world of old machines. English only: a title screen in the scene, a scoreboard, a manual, an
  * ending in the scene's night. Below the opening the page has two themes, chosen by the reader's system with CSS alone.
  *
- * `/` opens on "First fire", a responsive WebP poster followed by a muted looping video. The scene fills the
+ * `/` opens on "First fire", a crisp pixel-art still that upgrades seamlessly to the live WebGPU scene on capable
+ * desktops (zero video download), or falls back to a muted looping video on phones and browsers without WebGPU. The scene fills the
  * game's title screen with no scrim, strip or panel: the logo top left (the pixel flame and
  * "blaze") with who is behind it, the links as chips top right, and down the right side the title card (the headline
  * in the title face, a pixel face set on the scene's own pixel grid with a ring and a hard drop; the sentence in the
@@ -583,11 +584,11 @@ function renderBar(href: (p: string) => string, ycSvg: string, here: 'home' | 'c
   </header>`;
 }
 
-/** Preload the poster selected by the opening picture’s media query. */
+/** Preload the still selected by the opening picture’s media query. */
 function stillFirst(opening: (p: string) => string): string {
 	const phone = '(max-width: 700px)';
 	return `<link rel="preload" href="${esc(opening('/brand/first-fire-phone-poster.webp'))}" as="image" type="image/webp" media="${phone}" fetchpriority="high" />
-<link rel="preload" href="${esc(opening('/brand/first-fire-poster.webp'))}" as="image" type="image/webp" media="not all and ${phone}" fetchpriority="high" />`;
+<link rel="preload" href="${esc(opening('/brand/first-fire.webp'))}" as="image" type="image/webp" media="not all and ${phone}" fetchpriority="high" />`;
 }
 
 /** What both pages' heads share after their titles: the faces to fetch early (the pixel face sets the logo; `title` adds the home title's face) and the sheet. */
@@ -856,13 +857,13 @@ ${renderDefs()}
     <figure class="print" data-hero="${esc(opening('/js/hero.js'))}" data-hero-sound="${esc(opening('/js/hero-sound.js'))}" data-igniter="${esc(href('/sound/igniter.wav'))}" data-thorn="${esc(href('/sound/thorn.wav'))}" data-squirrel="${esc(href('/sound/squirrel.wav'))}" data-hero-state="${esc(opening('/brand/first-fire.sim'))}">
       <picture class="print-still">
         <source media="(max-width: 700px)" srcset="${esc(opening('/brand/first-fire-phone-poster.webp'))}" width="400" height="500" />
-        <img src="${esc(opening('/brand/first-fire-poster.webp'))}" width="1200" height="674" fetchpriority="high" alt="An isometric pixel-art scene: in an overgrown clearing a small robot types at an old terminal wired to a huge sleeping furnace-engine covered in vines. A little fox with a flame on its tail sits beside it." />
+        <img src="${esc(opening('/brand/first-fire.webp'))}" width="1200" height="675" fetchpriority="high" alt="An isometric pixel-art scene: in an overgrown clearing a small robot types at an old terminal wired to a huge sleeping furnace-engine covered in vines. A little fox with a flame on its tail sits beside it." />
       </picture>
-      <video class="print-video" autoplay loop muted playsinline preload="auto" poster="${esc(opening('/brand/first-fire-poster.webp'))}" width="1200" height="674" aria-hidden="true">
-        <source media="(max-width: 700px)" src="${esc(opening('/brand/first-fire-phone-hero.webm'))}" type="video/webm" />
-        <source media="(max-width: 700px)" src="${esc(opening('/brand/first-fire-phone-hero.mp4'))}" type="video/mp4" />
-        <source src="${esc(opening('/brand/first-fire-hero.webm'))}" type="video/webm" />
-        <source src="${esc(opening('/brand/first-fire-hero.mp4'))}" type="video/mp4" />
+      <video class="print-video" loop muted playsinline preload="none" width="1200" height="674" aria-hidden="true">
+        <source media="(max-width: 700px)" data-src="${esc(opening('/brand/first-fire-phone-hero.webm'))}" type="video/webm" />
+        <source media="(max-width: 700px)" data-src="${esc(opening('/brand/first-fire-phone-hero.mp4'))}" type="video/mp4" />
+        <source data-src="${esc(opening('/brand/first-fire-hero.webm'))}" type="video/webm" />
+        <source data-src="${esc(opening('/brand/first-fire-hero.mp4'))}" type="video/mp4" />
       </video>
       <canvas class="print-live" aria-hidden="true"></canvas>
       <span class="print-shade" aria-hidden="true"></span>
