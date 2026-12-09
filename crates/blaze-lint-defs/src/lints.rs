@@ -712,4 +712,6 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::duplicate_container", Allow, "detects legacy duplicate container types and transitional `Cap*` aliases (`AVec`, `BVec`, `AString`, `FrameVec`, `UnmanagedVec`, `CapVec`, ...) superseded by the single canonical `using alloc: Alloc<'_>` containers (`Vec`, `String`, `Soa`, `Map`, `Set`, `Box`, `Buckets`, `Lists`, `BitCol`, `SmallTagCol`, `FlatMap`, `FlatSet`)")
         .externally_loaded(),
+    l("blaze::chained_str_match", Warn, "detects `if`/`else if`/`else if` chains (>= 3 branches) testing the same target string with `.ends_with(...)`, `.starts_with(...)`, `.contains(...)`, or `== \"...\"`, where Blaze's compile-time DFA `match target { re\"...\" => ..., _ => ... }` belongs")
+        .externally_loaded(),
 ];

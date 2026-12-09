@@ -387,7 +387,7 @@ pub mod quic;
 /// RFC 7578 `multipart/form-data` parsing and formatting.
 pub mod query;
 /// Linear-time Thompson NFA / PikeVM regular expression engine with bounded step budgets.
-pub mod regex;
+pub use blaze_regex as regex;
 /// Sans-IO explicit-clock rate limiters (`Gcra`, `TokenBucket`), `CircuitBreaker`, and jittered `Backoff`.
 pub mod rate;
 /// Making requests: `Http`, one type over a `Net`, the host or a handler. Behind `requests`.

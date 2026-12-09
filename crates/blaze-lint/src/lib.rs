@@ -550,6 +550,9 @@ pub enum Rule {
     BlazeEditionAsCast = 106,
     /// Legacy duplicate containers and transitional aliases: `blaze::duplicate_container`.
     DuplicateContainer = 107,
+    /// Chained `if`/`else if` string tests replaceable by `match s { re"..." => ... }`:
+    /// `blaze::chained_str_match`, rules/chained_str_match.rs.
+    ChainedStrMatch = 108,
 }
 
 impl Rule {
@@ -1147,6 +1150,7 @@ pub enum Template {
     BlazeEditionManualFuture = 1105,
     BlazeEditionAsCast = 1106,
     DuplicateContainer = 1107,
+    ChainedStrMatch = 1108,
 }
 
 impl Template {
@@ -2144,7 +2148,8 @@ impl Step {
                 .with(Rule::PreferExpectOverAllow)
                 .with(Rule::WildcardInIrMatch)
                 .with(Rule::SwallowedErrorCause)
-                .with(Rule::BlazeEditionAsCast),
+                .with(Rule::BlazeEditionAsCast)
+                .with(Rule::ChainedStrMatch),
         }
     }
 

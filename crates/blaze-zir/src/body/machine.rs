@@ -3213,6 +3213,17 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     None => Pat::Missing,
                 }
             }
+            REGEX_PAT => {
+                let tok = self.first(f, V::Tok(REGEX_STRING));
+                self.done(f);
+                match tok.and_then(|t| parse_regex_lit_range(self.text(), t.range)) {
+                    Some((inner, hashes)) => {
+                        let pattern = self.name(inner);
+                        Pat::Regex { pattern, hashes }
+                    }
+                    None => Pat::Missing,
+                }
+            }
             PATH_PAT => {
                 let p = self.first(f, V::Path);
                 let name = self.kid(f, 0, |v| matches!(v, V::NameRef(_)));
@@ -4648,4 +4659,36 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             _ => self.done(f),
         }
     }
+}
+
+/// Extracts the inner raw regex pattern byte range and `#` delimiter count from a `REGEX_STRING`
+/// token (`re"..."` or `re#"..."#`).
+fn parse_regex_lit_range(text: &str, tok_range: Range) -> Option<(Range, u8)> {
+    let raw = tok_range.of(text).as_bytes();
+    if !raw.starts_with(b"re") {
+        return None;
+    }
+    let mut i = 2usize;
+    while raw.get(i) == Some(&b'#') {
+        i = i.saturating_add(1);
+    }
+    let hashes = u8::try_from(i.saturating_sub(2)).ok()?;
+    if raw.get(i) != Some(&b'"') {
+        return None;
+    }
+    let open_end = i.saturating_add(1);
+    let close_len = 1usize.saturating_add(usize::from(hashes));
+    if raw.len() < open_end.saturating_add(close_len) {
+        return None;
+    }
+    let close_start = raw.len().saturating_sub(close_len);
+    if raw.get(close_start) != Some(&b'"') {
+        return None;
+    }
+    if !raw.get(close_start.saturating_add(1)..)?.iter().all(|&b| b == b'#') {
+        return None;
+    }
+    let start = tok_range.start.checked_add(u32::try_from(open_end).ok()?)?;
+    let end = tok_range.start.checked_add(u32::try_from(close_start).ok()?)?;
+    Some((Range::new(start, end), hashes))
 }

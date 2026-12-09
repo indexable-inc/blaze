@@ -251,3 +251,58 @@ fn open_row_record_types_and_lacks_predicates_parse_cleanly() {
         &[StepExpect::Enter(SyntaxKind::BLOCK_EXPR), StepExpect::Enter(SyntaxKind::STMT_LIST)],
     );
 }
+
+#[test]
+fn regex_pattern_literals_parse_in_blaze_edition_and_leave_plain_rust_untouched() {
+    let extensions = BlazeEdition::Blaze2026_11.default_extensions();
+    let src = r##"fn content_type(name: &str) -> &str {
+        match name {
+            re".*\.tar\.gz" => "application/gzip",
+            re"/v(?<ver>[0-9]+)" => "api",
+            re#".*\.bzsb01"# => "application/x-blaze-bundle",
+            _ => "application/octet-stream",
+        }
+    }"##;
+
+    check_parse(src, extensions, &[
+        StepExpect::Enter(SyntaxKind::REGEX_PAT),
+        StepExpect::Token(SyntaxKind::REGEX_STRING, r#"re".*\.tar\.gz""#),
+    ]);
+    check_parse(src, extensions, &[
+        StepExpect::Enter(SyntaxKind::REGEX_PAT),
+        StepExpect::Token(SyntaxKind::REGEX_STRING, r#"re"/v(?<ver>[0-9]+)""#),
+    ]);
+    check_parse(src, extensions, &[
+        StepExpect::Enter(SyntaxKind::REGEX_PAT),
+        StepExpect::Token(SyntaxKind::REGEX_STRING, r##"re#".*\.bzsb01"#"##),
+    ]);
+
+    // Plain Rust 2024 (`Extensions::NONE`) must reject `re"..."` patterns.
+    {
+        let lexed = LexedStr::new(Edition::Edition2024, src);
+        let input = lexed.to_input(Edition::Edition2024);
+        let tokens = Tokens::from(&input).with_extensions(Extensions::NONE);
+        let output = TopEntryPoint::SourceFile.parse(tokens);
+        let mut saw_error = false;
+        lexed.intersperse_trivia(&output, &mut |step| {
+            if let StrStep::Error { .. } = step {
+                saw_error = true;
+            }
+        });
+        assert!(saw_error, "plain Rust 2024 must reject `re\"...\"` pattern literals");
+    }
+
+    // Plain Rust 2024 raw strings `r"..."` and `re` identifiers stay 100% untouched.
+    let plain = r#"fn f(s: &str) -> usize {
+        let re = r".*\.tar\.gz";
+        match s {
+            r".*\.tar\.gz" => re.len(),
+            re => re.len(),
+        }
+    }"#;
+    check_parse(plain, Extensions::NONE, &[
+        StepExpect::Enter(SyntaxKind::LITERAL_PAT),
+        StepExpect::Enter(SyntaxKind::LITERAL),
+        StepExpect::Token(SyntaxKind::STRING, r#"r".*\.tar\.gz""#),
+    ]);
+}

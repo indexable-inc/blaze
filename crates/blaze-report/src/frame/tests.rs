@@ -1135,3 +1135,77 @@ fn fix_boxes_are_deduplicated_by_rule_within_each_frame_group() {
     assert_eq!(shown.matches("ticket.finish();").count(), 2, "{shown}");
     assert_eq!(shown.matches("stream_fusion").count(), 1, "{shown}");
 }
+
+#[test]
+fn chained_str_match_renders_fix_box_and_keeps_machine_views_pure() {
+    use super::plain::{Plain, agent, json};
+    use super::render;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let src = b"fn content_type(name: &str) -> &str { if name.ends_with(\".tar.gz\") { \"gz\" } else if name.ends_with(\".gz\") { \"gz\" } else if name.ends_with(\".bzsb01\") { \"b\" } else { \"bin\" } }\n";
+    let sources = [Source { shown: "src/lib.rs", absolute: "/ws/src/lib.rs", text: src, first_line: 0 }];
+    let msg = "chained string `if`/`else if` (>= 3 branches) on the same target: replace with `match <target> { re\"...\" => ..., _ => ... }`";
+    let finding = Finding {
+        severity: Severity::Warning,
+        rule: "chained-str-match",
+        message: msg,
+        file: 0,
+        item: Some(0),
+        primary: Mark { start: 38, end: 40, label: "" },
+        secondary: &[],
+        fix: &[],
+    };
+    let input = Input {
+        findings: core::slice::from_ref(&finding),
+        sources: &sources,
+        link: LINK_FILE,
+        fixes: Fixes::Command,
+        ids: &["c57rm"],
+    };
+
+    // Rich TTY: rounded emerald FixBox with `match name { re"..." => ..., _ => ... }` and zero raw backticks.
+    let mut rich = AString::new_in(alloc);
+    render(&mut rich, &input, Caps { width: 110, ..Caps::RICH }, alloc).expect("rich");
+    let r = strip(rich.as_str());
+    assert!(r.contains("╭─ fix ─"), "\n{r}");
+    assert!(r.contains("match name {"), "\n{r}");
+    assert!(r.contains("re\".*\\.tar\\.gz\" => ...,"), "\n{r}");
+    assert!(r.contains("#[expect(blaze::chained_str_match, reason = \"...\")]"), "\n{r}");
+    let fix_part = r.split("╭─ fix").nth(1).expect("fix box slice");
+    assert!(!fix_part.contains('`'), "colored FixBox must not emit raw backticks:\n{fix_part}");
+
+    // ASCII fallback renders `+- fix -`.
+    let mut ascii = AString::new_in(alloc);
+    render(&mut ascii, &input, Caps { width: 110, unicode: false, ..Caps::FRAMES }, alloc)
+        .expect("ascii");
+    assert!(ascii.as_str().contains("+- fix -"), "\n{}", ascii.as_str());
+
+    // Form::Lines stays plain and escape-free while including the fix guidance.
+    let mut lines = AString::new_in(alloc);
+    render(&mut lines, &input, Caps::LINES, alloc).expect("lines");
+    let l = lines.as_str();
+    assert!(!l.contains('\x1b') && !l.contains('╭') && !l.contains('│'), "\n{l}");
+    assert!(l.contains("warning[chained-str-match]"), "\n{l}");
+    assert!(l.contains("match name {"), "\n{l}");
+
+    // Agent & JSON views stay 100% pure machine output.
+    let plain = Plain {
+        id: "c57rm",
+        severity: Severity::Warning,
+        code: "chained-str-match",
+        path: "src/lib.rs",
+        text: Some(src.as_slice()),
+        start: 38,
+        end: 40,
+        message: msg,
+        fix: None,
+    };
+    let mut agent_out = AString::new_in(alloc);
+    agent(&mut agent_out, &plain).expect("agent");
+    let mut json_out = AString::new_in(alloc);
+    json(&mut json_out, &plain).expect("json");
+    for s in [agent_out.as_str(), json_out.as_str()] {
+        assert!(!s.contains('\x1b') && !s.contains('╭') && !s.contains('│'), "machine view not pure:\n{s}");
+        assert!(s.contains("chained-str-match"), "\n{s}");
+    }
+}

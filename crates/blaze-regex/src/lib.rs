@@ -1,4 +1,4 @@
-//! Pure `#![no_std]` linear-time Thompson NFA / PikeVM regular expression engine.
+//! Pure `#![no_std]` linear-time Thompson NFA / PikeVM regular expression engine and AST.
 //!
 //! Guaranteed `O(n * m)` worst-case matching time (where `n` is the input length and `m` is the
 //! compiled NFA state count) — never catastrophic backtracking — with explicit compile-time
@@ -6,22 +6,38 @@
 //!
 //! # Supported syntax
 //!
-//! - Literals, `.` (any char except `\n`, or any char under `(?s)`), and escapes (`\d`, `\D`,
-//!   `\w`, `\W`, `\s`, `\S`, `\n`, `\r`, `\t`, `\f`, `\v`, `\0`, `\\`, `\xHH`, `\x{H...}`, and
-//!   escaped ASCII punctuation).
+//! - Literals, `.` (any char except `\n`, or any char under `(?s)` / [`ParseOptions::DOT_ALL`]),
+//!   and escapes (`\d`, `\D`, `\w`, `\W`, `\s`, `\S`, `\n`, `\r`, `\t`, `\f`, `\v`, `\0`, `\\`,
+//!   `\xHH`, `\x{H...}`, and escaped ASCII punctuation).
 //! - Zero-width anchors: `^`, `$`, `\A`, `\z`, `\b`, `\B` (`^` and `$` become line-aware under
 //!   `(?m)`).
 //! - Character classes `[a-z0-9_]`, negated classes `[^...]`, ranges, and shorthands inside
 //!   classes.
-//! - Alternation `a|b`, capturing groups `(...)`, non-capturing groups `(?:...)`, and inline
-//!   flags `(?i)`, `(?s)`, `(?m)`, negated forms `(?-i)`, and scoped flag groups `(?i:...)`.
+//! - Alternation `a|b`, capturing groups `(...)`, named capturing groups `(?<name>...)` /
+//!   `(?P<name>...)`, non-capturing groups `(?:...)`, and inline flags `(?i)`, `(?s)`, `(?m)`,
+//!   negated forms `(?-i)`, and scoped flag groups `(?i:...)`.
 //! - Greedy and lazy quantifiers (`*`, `+`, `?`, `*?`, `+?`, `??`) and bounded counted
 //!   repetitions (`{m}`, `{m,}`, `{m,n}`, and lazy `{m,n}?`).
+//! - Strictly rejects non-regular constructs (backreferences `\1`..`\9` and lookaround `(?=...)`,
+//!   `(?!...)`, `(?<=...)`, `(?<!...)`) with dedicated typed errors.
 //!
 //! # Construction & execution
 //!
 //! Both the parser and the Thompson NFA compiler / PikeVM epsilon-closure are 100% iterative
 //! (zero recursion), zero-`unsafe`, and panic-free.
+
+#![no_std]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
+#![deny(blaze::implicit_allocator)]
+#![deny(blaze::process_static)]
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+extern crate std;
 
 use core::alloc::Allocator;
 use core::fmt;
@@ -29,11 +45,12 @@ use core::fmt;
 use blaze_own::{AllocFailure, String, Vec};
 
 mod nfa;
-mod parse;
+pub mod parse;
 #[cfg(test)]
 mod tests;
 
 use nfa::{Nfa, PikeVmScratch};
+pub use parse::{NamedCapture, ParseOptions};
 
 /// Explicit compile-time and default execution limits for [`Regex`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -89,6 +106,14 @@ pub enum RegexErrorKind {
     InvalidClassRange { start: char, end: char },
     /// Unrecognized, truncated, or invalid escape sequence.
     InvalidEscape,
+    /// Non-regular backreference (`\1`..`\9`), rejected by linear-time / DFA regular engines.
+    BackreferenceNotRegular,
+    /// Non-regular lookahead or lookbehind (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`).
+    LookaroundNotRegular,
+    /// Empty, malformed, or unterminated named capture group (`(?<name>...)`).
+    InvalidCaptureName,
+    /// Duplicate named capture group name within the same pattern.
+    DuplicateCaptureName,
     /// Quantifier had nothing repeatable before it or malformed `{m,n}` syntax.
     InvalidQuantifier,
     /// Unrecognized or malformed inline flag group `(?...)`.
@@ -141,6 +166,34 @@ impl fmt::Display for RegexError {
             }
             RegexErrorKind::InvalidEscape => {
                 write!(f, "bstd::regex: byte {}: invalid escape sequence", self.offset)
+            }
+            RegexErrorKind::BackreferenceNotRegular => {
+                write!(
+                    f,
+                    "bstd::regex: byte {}: backreferences (`\\1`..`\\9`) are non-regular and not supported",
+                    self.offset
+                )
+            }
+            RegexErrorKind::LookaroundNotRegular => {
+                write!(
+                    f,
+                    "bstd::regex: byte {}: lookaround assertions (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`) are non-regular and not supported",
+                    self.offset
+                )
+            }
+            RegexErrorKind::InvalidCaptureName => {
+                write!(
+                    f,
+                    "bstd::regex: byte {}: invalid or unterminated capture group name in `(?<name>...)`",
+                    self.offset
+                )
+            }
+            RegexErrorKind::DuplicateCaptureName => {
+                write!(
+                    f,
+                    "bstd::regex: byte {}: duplicate capture group name",
+                    self.offset
+                )
             }
             RegexErrorKind::InvalidQuantifier => {
                 write!(f, "bstd::regex: byte {}: invalid quantifier", self.offset)
@@ -261,6 +314,8 @@ pub(crate) enum RegexPlant {
 #[derive(Debug)]
 pub struct Regex<A: Allocator> {
     nfa: Nfa<A>,
+    named_captures: Vec<NamedCapture, A>,
+    capture_names: String<A>,
 }
 
 impl<A: Allocator> Regex<A> {
@@ -269,7 +324,21 @@ impl<A: Allocator> Regex<A> {
     where
         A: Copy,
     {
-        Self::compile_planted(pattern, limits, alloc, RegexPlant::None)
+        Self::compile_with_options(pattern, limits, ParseOptions::DEFAULT, alloc)
+    }
+
+    /// Compile `pattern` with explicit [`ParseOptions`] (e.g. [`ParseOptions::DOT_ALL`] for
+    /// full-string pattern matching).
+    pub fn compile_with_options(
+        pattern: &str,
+        limits: RegexLimits,
+        options: ParseOptions,
+        alloc: A,
+    ) -> Result<Self, RegexError>
+    where
+        A: Copy,
+    {
+        Self::compile_planted_with_options(pattern, limits, options, alloc, RegexPlant::None)
     }
 
     pub(crate) fn compile_planted(
@@ -281,9 +350,24 @@ impl<A: Allocator> Regex<A> {
     where
         A: Copy,
     {
-        let ast = parse::parse_pattern(pattern, limits, alloc, plant)?;
+        Self::compile_planted_with_options(pattern, limits, ParseOptions::DEFAULT, alloc, plant)
+    }
+
+    fn compile_planted_with_options(
+        pattern: &str,
+        limits: RegexLimits,
+        options: ParseOptions,
+        alloc: A,
+        plant: RegexPlant,
+    ) -> Result<Self, RegexError>
+    where
+        A: Copy,
+    {
+        let mut ast = parse::parse_pattern_internal(pattern, limits, options, alloc, plant)?;
+        let named_captures = core::mem::replace(&mut ast.named_captures, Vec::new_in(alloc));
+        let capture_names = core::mem::replace(&mut ast.capture_names, String::new_in(alloc));
         let nfa = nfa::compile_ast(ast, limits, alloc, plant)?;
-        Ok(Self { nfa })
+        Ok(Self { nfa, named_captures, capture_names })
     }
 
     /// Number of states in the compiled NFA.
@@ -298,6 +382,31 @@ impl<A: Allocator> Regex<A> {
         self.nfa.num_groups()
     }
 
+    /// Return all named capture descriptors `(group_index, name)` in declaration order.
+    #[inline]
+    pub fn named_captures(&self) -> &[NamedCapture] {
+        self.named_captures.as_slice()
+    }
+
+    /// Borrow the name string of a [`NamedCapture`] descriptor belonging to `self`.
+    #[inline]
+    pub fn capture_name(&self, cap: NamedCapture) -> &str {
+        let start = usize::try_from(cap.name_start).unwrap_or(0);
+        let len = usize::try_from(cap.name_len).unwrap_or(0);
+        let end = start.saturating_add(len);
+        self.capture_names.as_str().get(start..end).unwrap_or("")
+    }
+
+    /// Look up the 1-based capturing group index for `name`, if declared via `(?<name>...)`.
+    pub fn capture_index(&self, name: &str) -> Option<usize> {
+        for &cap in self.named_captures.as_slice() {
+            if self.capture_name(cap) == name {
+                return usize::try_from(cap.group).ok();
+            }
+        }
+        None
+    }
+
     /// Return `true` if `self` matches anywhere in `text` within `max_steps` PikeVM steps.
     pub fn is_match<S: Allocator + Copy>(
         &self,
@@ -308,6 +417,19 @@ impl<A: Allocator> Regex<A> {
         let mut vm = PikeVmScratch::new(self.nfa.state_count(), 0, scratch)?;
         let mut remaining = max_steps;
         let matched = self.nfa.search_from(text, 0, &mut vm, &mut remaining, max_steps)?;
+        Ok(matched)
+    }
+
+    /// Return `true` if `self` matches the entire string `text` (`0..text.len()`).
+    pub fn is_full_match<S: Allocator + Copy>(
+        &self,
+        text: &str,
+        max_steps: usize,
+        scratch: S,
+    ) -> Result<bool, RegexError> {
+        let mut vm = PikeVmScratch::new(self.nfa.state_count(), 0, scratch)?;
+        let mut remaining = max_steps;
+        let matched = self.nfa.match_full(text, &mut vm, &mut remaining, max_steps)?;
         Ok(matched)
     }
 
@@ -375,9 +497,26 @@ impl<A: Allocator> Regex<A> {
         Ok(Some(Captures { groups }))
     }
 
+    /// Match the entire string `text` (`0..text.len()`) and return all capturing group spans.
+    pub fn captures_full<S: Allocator + Copy>(
+        &self,
+        text: &str,
+        max_steps: usize,
+        alloc: S,
+    ) -> Result<Option<Captures<S>>, RegexError> {
+        let slots = self.nfa.num_slots();
+        let mut vm = PikeVmScratch::new(self.nfa.state_count(), slots, alloc)?;
+        let mut remaining = max_steps;
+        if !self.nfa.match_full(text, &mut vm, &mut remaining, max_steps)? {
+            return Ok(None);
+        }
+        let groups = vm.extract_groups(self.nfa.num_groups(), alloc)?;
+        Ok(Some(Captures { groups }))
+    }
+
     /// Replace every non-overlapping match in `text` with `replacement`.
     ///
-    /// Supports capture-group expansion in `replacement`: `$0`, `$1`, `${1}`, and `$$` (literal
+    /// Supports capture-group expansion in `replacement`: `$0`, `$N`, `${N}`, and `$$` (literal
     /// `$`). An unescaped `$` not followed by digits, `{digits}`, or `$` is emitted literally.
     pub fn replace_all<S: Allocator + Copy>(
         &self,

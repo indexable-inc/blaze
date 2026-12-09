@@ -1945,6 +1945,13 @@ pub enum Pat {
         name: NameIdx,
         kind: InferredVariantPat,
     },
+    /// A raw-by-default regular expression pattern (`re"..."` / `re#"..."#`, Blaze edition):
+    /// `pattern` indexes the unquoted pattern bytes in the body's name table
+    /// (`ZirBodyView::name_text(pattern)`), and `hashes` records the `#` delimiter count.
+    Regex {
+        pattern: NameIdx,
+        hashes: u8,
+    },
 }
 
 /// The payload shape of a [`Pat::InferredVariant`].
@@ -2030,6 +2037,9 @@ impl Pat {
                     Node { a: name.0, b: fields.start, c: fields.len, ..n(17).with(if rest { 3 } else { 2 }) }
                 }
             },
+            P::Regex { pattern, hashes } => {
+                Node { a: pattern.0, ..n(18).with(u16::from(hashes)) }
+            }
         }
     }
 
@@ -2073,6 +2083,10 @@ impl Pat {
                     _ => return Err(err),
                 };
                 P::InferredVariant { name: NameIdx(n.a), kind }
+            }
+            18 => {
+                let hashes = u8::try_from(n.flags).map_err(|_| err)?;
+                P::Regex { pattern: NameIdx(n.a), hashes }
             }
             _ => return Err(err),
         })

@@ -1034,6 +1034,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-regex"
+version = "0.0.0"
+dependencies = [
+ "blaze-hex",
+ "blaze-own",
+]
+
+[[package]]
 name = "blaze-report"
 version = "0.0.0"
 dependencies = [
@@ -1316,6 +1324,7 @@ dependencies = [
  "blaze-pqc",
  "blaze-radix",
  "blaze-reclaim",
+ "blaze-regex",
  "blaze-report",
  "blaze-rng",
  "blaze-roots",

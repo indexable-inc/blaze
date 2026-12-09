@@ -196,6 +196,17 @@ impl<'t, S: Sink> Parser<'t, S> {
         !self.inp.extensions_at(self.pos).is_none()
     }
 
+    /// Whether the current token is a raw-by-default regex literal (`re"..."` / `re#"..."#`).
+    pub(crate) fn at_regex_string(&self) -> bool {
+        self.inp.contextual_kind(self.pos) == SyntaxKind::REGEX_STRING
+    }
+
+    /// Whether `re"..."` / `re#"..."#` regex pattern literals are enabled at the current token
+    /// (Blaze editions / extension-enabled files; never enabled on plain Rust `2015`..`2024`).
+    pub(crate) fn regex_pat_gate(&self) -> bool {
+        !self.inp.extensions_at(self.pos).is_none()
+    }
+
     /// Whether the parser is currently inside a `comptime for` block of an `impl`.
     pub(crate) fn in_comptime_for(&self) -> bool {
         self.comptime_for_depth > 0

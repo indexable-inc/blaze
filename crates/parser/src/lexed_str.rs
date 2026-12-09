@@ -191,12 +191,22 @@ impl<'a> LexedStr<'a> {
             return None;
         }
 
+        let mut conv = Converter::new(edition, text);
+        if conv.try_lex_regex_string() {
+            return match conv.res.tokens.len() {
+                1 if conv.offset == text.len() => Some((
+                    conv.res.raw_kind(0),
+                    conv.res.error.pop().map(|it| it.msg.into_owned()),
+                )),
+                _ => None,
+            };
+        }
+
         let token = rustc_lexer::tokenize(text, rustc_lexer::FrontmatterAllowed::No).next()?;
         if token.len as usize != text.len() {
             return None;
         }
 
-        let mut conv = Converter::new(edition, text);
         conv.extend_token(&token.kind, text);
         match conv.res.tokens.len() {
             // An edition's split (`c"x"`, `'r#a` before 2021, `#"x"` before 2024) leaves text.
@@ -405,12 +415,68 @@ impl<'a> Converter<'a> {
                     continue;
                 }
             }
+            if self.try_lex_regex_string() {
+                continue;
+            }
             let rest = &text[self.offset..];
             let token = rustc_lexer::tokenize(rest, rustc_lexer::FrontmatterAllowed::No)
                 .next()
                 .expect("a token where text is left");
             self.extend_token(&token.kind, &rest[..token.len as usize]);
         }
+    }
+
+    /// Lexes a raw-by-default regex pattern literal (`re"..."` or `re#"..."#`) at `self.offset`
+    /// under Edition 2024+ (where `re"` is otherwise a reserved RFC 3101 prefix error).
+    ///
+    /// Plain `r"..."` raw strings, `re` identifiers, and editions before 2024 are untouched.
+    fn try_lex_regex_string(&mut self) -> bool {
+        if !self.edition.at_least_2024() {
+            return false;
+        }
+        let bytes = self.res.text.as_bytes();
+        let start = self.offset;
+        if bytes.get(start..start + 2) != Some(b"re") {
+            return false;
+        }
+        let mut p = start + 2;
+        while bytes.get(p) == Some(&b'#') {
+            p += 1;
+        }
+        if bytes.get(p) != Some(&b'"') {
+            return false;
+        }
+        let n_hashes = p - (start + 2);
+        let mut scan = p + 1;
+        while scan < bytes.len() {
+            if bytes[scan] == b'"' {
+                let close_end = scan + 1 + n_hashes;
+                if close_end <= bytes.len()
+                    && bytes[scan + 1..close_end].iter().all(|&b| b == b'#')
+                {
+                    let len = close_end - start;
+                    if n_hashes > 255 {
+                        self.error("Invalid raw string literal");
+                    } else if self.bare_cr(len) {
+                        self.error(err_to_msg(
+                            &EscapeError::BareCarriageReturnInRawString,
+                            Mode::RawStr,
+                        ));
+                    }
+                    self.push(REGEX_STRING, len);
+                    return true;
+                }
+            }
+            scan += 1;
+        }
+        let len = bytes.len() - start;
+        if n_hashes > 255 {
+            self.error("Invalid raw string literal");
+        } else {
+            self.error("Missing trailing `\"` symbol to terminate the regex string literal");
+        }
+        self.push(REGEX_STRING, len);
+        true
     }
 
     fn finalize_with_eof(mut self) -> LexedStr<'a> {

@@ -28,7 +28,7 @@
 use blaze_own::{Alloc, cap::Vec};
 
 use crate::engine::{Cand, K, Plan, Tok};
-use crate::sequences::{SAW_DIGEST, SAW_DURATION, SAW_QUERY, W_ENUM, W_FN, W_MATCH, W_STRUCT};
+use crate::sequences::{SAW_DIGEST, SAW_DURATION, SAW_QUERY, W_ENUM, W_FN, W_IF, W_MATCH, W_STRUCT};
 use crate::{Arg, Rule, RuleSet, Scope, Span, Template, TestBits};
 
 pub(crate) mod alloc_in_loop;
@@ -43,6 +43,7 @@ mod blaze_edition_proc_macro;
 pub(crate) mod duplicate_container;
 pub(crate) mod branch_divergent_inner_loop;
 pub(crate) mod capability_shadowed;
+pub(crate) mod chained_str_match;
 pub(crate) mod clone_in_loop;
 pub(crate) mod collect_then_iter;
 pub(crate) mod compile_in_loop;
@@ -140,6 +141,7 @@ pub(crate) const MODULES: &[&Module] = &[
     &blaze_edition_manual_future::RULE,
     &blaze_edition_as_cast::RULE,
     &duplicate_container::RULE,
+    &chained_str_match::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
@@ -584,6 +586,7 @@ const STREAM_TEMPLATES: [Template; 22] = [
     Template::ManualOptionResultCombinator,
     Template::PreferExpectOverAllow,
     Template::DuplicateContainer,
+    Template::ChainedStrMatch,
 ];
 
 const STREAM_MASK: u128 = {
@@ -706,6 +709,9 @@ impl<'u> Stream<'u> {
         }
         if matches!(tok.k, K::Ident | K::Raw) && rules.runs(Rule::DuplicateContainer) {
             duplicate_container::check_at(view, &mut self.findings.sink(Template::DuplicateContainer, alloc), i);
+        }
+        if tok.k == K::Ident && word == W_IF && rules.runs(Rule::ChainedStrMatch) {
+            chained_str_match::check_at(view, &mut self.findings.sink(Template::ChainedStrMatch, alloc), i);
         }
         if tok.k == K::Ident {
             if rules.runs(Rule::ManualWireCodec) && view.colons(i + 1) {

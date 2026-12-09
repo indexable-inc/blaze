@@ -330,6 +330,7 @@ fn atom_pat<S: Sink>(p: &mut Parser<'_, S>, recovery_set: TokenSet) -> Option<Co
         // test type_path_in_pattern
         // fn main() { let <_>::Foo = (); }
         _ if paths::is_path_start(p) => path_or_macro_pat(p),
+        STRING if p.at_regex_string() => regex_pat(p),
         _ if is_literal_pat_start(p) => literal_pat(p),
 
         T![_] => wildcard_pat(p),
@@ -380,6 +381,17 @@ fn literal_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     p.eat(T![-]);
     expressions::literal(p);
     m.complete(p, LITERAL_PAT)
+}
+
+/// Blaze 2040 raw-by-default regex pattern (`re"..."` / `re#"..."#`), gated on Blaze editions.
+fn regex_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
+    assert!(p.at_regex_string());
+    let m = p.start();
+    if !p.regex_pat_gate() {
+        p.error("regex pattern literals (`re\"...\"`) require a Blaze edition");
+    }
+    p.bump_remap(REGEX_STRING);
+    m.complete(p, REGEX_PAT)
 }
 
 // test path_part

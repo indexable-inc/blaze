@@ -403,6 +403,10 @@ pub enum SyntaxKind {
     MACHINE_DEF,
     MACHINE_STATE,
     MACHINE_TRANSITION,
+    // Blaze 2040 raw-by-default regex pattern literals (`re"..."` / `re#"..."#`), after the
+    // others so every earlier kind keeps its discriminant.
+    REGEX_STRING,
+    REGEX_PAT,
     #[doc(hidden)]
     __LAST,
 }
@@ -538,6 +542,8 @@ impl SyntaxKind {
             | MACHINE_DEF
             | MACHINE_STATE
             | MACHINE_TRANSITION
+            | REGEX_STRING
+            | REGEX_PAT
             | OR_PAT
             | PARAM
             | PARAM_LIST

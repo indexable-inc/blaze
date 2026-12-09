@@ -67,6 +67,7 @@ blaze-text.workspace = true
 blaze-phf.workspace = true
 blaze-radix.workspace = true
 blaze-reclaim.workspace = true
+blaze-regex.workspace = true
 blaze-report.workspace = true
 blaze-sha256.workspace = true
 # `ws::accept_key` and `otp`'s HMAC-SHA-1: SHA-1's one home.

@@ -1,0 +1,25 @@
+[package]
+name = "blaze-regex"
+description = "Pure no_std linear-time Thompson NFA / PikeVM regular expression engine and flat arena AST with named captures and explicit budgets; zero unsafe, zero third-party deps"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-hex.workspace = true
+blaze-own.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+blaze-sim.workspace = true
+
+[lints]
+workspace = true

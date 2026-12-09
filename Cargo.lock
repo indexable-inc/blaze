@@ -1520,6 +1520,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-regex"
+version = "0.0.0"
+dependencies = [
+ "blaze-hex",
+ "blaze-own",
+ "blaze-sim",
+]
+
+[[package]]
 name = "blaze-remote"
 version = "0.0.0"
 dependencies = [
@@ -1830,6 +1839,7 @@ dependencies = [
  "blaze-pqc",
  "blaze-radix",
  "blaze-reclaim",
+ "blaze-regex",
  "blaze-report",
  "blaze-rng",
  "blaze-roots",
@@ -2011,6 +2021,7 @@ dependencies = [
  "blaze-machine",
  "blaze-own",
  "blaze-phf",
+ "blaze-regex",
  "blaze-sim",
  "blaze-solve",
  "blaze-surface",
