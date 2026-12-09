@@ -48,6 +48,7 @@ pub(super) enum DeltaSkipNote {
     InputsChanged,
     FunctionSetChanged,
     TooManyChanged { changed: usize, total: usize },
+    RequestedFullLink,
     Refused(DeltaRefusal),
 }
 
@@ -68,6 +69,9 @@ impl fmt::Display for DeltaSkipNote {
             DeltaSkipNote::FunctionSetChanged => f.write_str("reached function set changed"),
             DeltaSkipNote::TooManyChanged { changed, total } => {
                 write!(f, "{changed}/{total} functions changed (exceeds delta threshold)")
+            }
+            DeltaSkipNote::RequestedFullLink => {
+                f.write_str("full link requested (`emit: standalone { link: full }`)")
             }
             DeltaSkipNote::Refused(refusal) => write!(f, "{refusal}"),
         }
@@ -369,6 +373,7 @@ pub(super) fn link_export_program(
     program_in: &RecordsProgramIn<'_>,
     export_workers: usize,
     link_began: bstd::clock::Instant,
+    link_mode: blaze_api::LinkMode,
     phases: &Phases,
     watch: &(dyn blaze_screen::Watch + Sync),
     frame: &Frame,
@@ -394,9 +399,15 @@ pub(super) fn link_export_program(
         Some(OutputLock::acquire(slot_path.0.as_str(), heap.shared()).map_err(|err| err.into_cli_error(heap))?)
     };
     let delta_runner = CliExportRunner { progress: None, ..export_runner };
-    let (exported, link_times, delta_report, next_slot_table_bytes) = match try_incremental_patch_link(
-        cx, fs, platform, output_path, slot_path.0.as_str(), program_in, frame, heap, &delta_runner,
-    )? {
+    let attempt = match link_mode {
+        blaze_api::LinkMode::Full => {
+            IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::RequestedFullLink }
+        }
+        blaze_api::LinkMode::Incremental => try_incremental_patch_link(
+            cx, fs, platform, output_path, slot_path.0.as_str(), program_in, frame, heap, &delta_runner,
+        )?,
+    };
+    let (exported, link_times, delta_report, next_slot_table_bytes) = match attempt {
         IncrementalPatchAttempt::Patched {
             exported, encoded_slots, link_times, patched_fns, total_fns, touched_pages, relocated_fns,
         } => (

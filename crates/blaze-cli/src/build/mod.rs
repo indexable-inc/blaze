@@ -231,17 +231,26 @@ pub(crate) fn command(
     }
     if !flags.quiet {
         crate::print_blaze_version(cx, out)?;
-        if flags.aot_experimental {
+        if flags.emit.is_none() && (flags.aot_experimental || flags.compile_all || flags.bundle) {
+            let preferred = if flags.aot_experimental {
+                "--emit=standalone"
+            } else if flags.compile_all {
+                "--emit=precompiled"
+            } else {
+                "--emit=bundle"
+            };
             err.line(
                 cx,
-                "note: `--aot-experimental` compiles an experimental standalone binary ahead-of-time; use `--jit` (primary slot-based JIT + persisted PGO) for normal builds and iteration",
+                format_args!(
+                    "note: prefer `blaze build {preferred}` (or `blaze eval 'crates...build(.{{ emit: ... }})'` for multi-crate pipelines)"
+                ),
             )?;
-            if flags.release {
-                err.line(
-                    cx,
-                    "warning: `--release` is redundant with `--aot-experimental` (`--aot-experimental` already emits PGO/opt-optimized standalone binaries)",
-                )?;
-            }
+        }
+        if flags.aot_experimental && flags.release && flags.emit.is_none() {
+            err.line(
+                cx,
+                "warning: `--release` is redundant with `--aot-experimental` (use `--emit=standalone --release` or `emit: Standalone { link: Full }`)",
+            )?;
         }
     }
     let select = run_package::Select { test_packages: packages.as_slice(), ..flags.select };
@@ -1211,6 +1220,13 @@ fn export_program<'f>(
 
     let assemble_ns = phases.since(assemble_began);
     phases.mark_cx(cx, "export_assemble", frame);
+    let link_mode = flags.link_mode.unwrap_or_else(|| {
+        blaze_api::LinkMode::default_for_profile(if flags.release {
+            blaze_api::Profile::Release
+        } else {
+            blaze_api::Profile::Dev
+        })
+    });
     let linked = link_export_program(
         cx,
         fs,
@@ -1221,6 +1237,7 @@ fn export_program<'f>(
         &program_in,
         export_workers,
         link_began,
+        link_mode,
         phases,
         watch,
         frame,

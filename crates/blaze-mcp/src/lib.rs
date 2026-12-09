@@ -721,7 +721,7 @@ fn build_blaze_eval_tool<A: Allocator + Clone>(alloc: A) -> Value<A> {
     insert_str(
         &mut code_prop,
         "description",
-        "Rust/bstd snippet or REPL meta-command to evaluate in the persistent JIT session.",
+        "Typed relational pipeline over workspace `crates` (e.g. `crates.rdeps(\"blaze-air\").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release }).test(.{ filter: \"dst\" })`, `fixpoint`, `reachable_from`, `sccs`, `.inspect()`), Rust/bstd snippet, or REPL meta-command.",
         &alloc,
     );
 
@@ -761,7 +761,7 @@ fn build_blaze_eval_tool<A: Allocator + Clone>(alloc: A) -> Value<A> {
     insert_str(
         &mut tool,
         "description",
-        "Evaluate Rust/bstd code in a persistent JIT-compiled blaze REPL session with live in-memory variables across turns and typed blaze-api access.",
+        "Primary typed Blaze workflow interface: evaluate relational pipelines over workspace `crates` (`rdeps`/`deps`/`changed`/`fixpoint`/`reachable_from`/`sccs`/`inspect`) with single-batch `BuildSpec` actions (`jit|precompiled|bundle|standalone`) and persistent JIT Rust/bstd variables, returning compact `blaze-tab` output for relational tables and typed values/diagnostics for Rust expressions.",
         &alloc,
     );
     tool.insert(String::from_str_in("inputSchema", alloc), Value::Map(schema));
@@ -795,7 +795,7 @@ fn build_blaze_rpc_tool<A: Allocator + Clone>(alloc: A) -> Value<A> {
     insert_str(
         &mut tool,
         "description",
-        "Execute a canonical typed blaze-api Request (check, build, run, test, why) and return a structured blaze-api Response.",
+        "Execute a single canonical typed blaze-api Request (check, build, run, test, why) and return a structured blaze-api Response. Prefer `blaze_eval` for multi-step relational pipelines and persistent sessions.",
         &alloc,
     );
     tool.insert(String::from_str_in("inputSchema", alloc), Value::Map(schema));

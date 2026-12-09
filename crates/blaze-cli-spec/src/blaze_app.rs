@@ -94,6 +94,34 @@ const TARGET_TRIPLE_VALUES: &[PossibleValue<'static>] = &[
     PossibleValue { name: "native", help: "Host target triple alias", hidden: true },
 ];
 
+const EMIT_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue { name: "jit", help: "Lazy JIT CodeRecords in store + persisted PGO (default)", .. },
+    PossibleValue { name: "precompiled", help: "Eager parallel CodeRecords in store, zero AOT linking", .. },
+    PossibleValue { name: "bundle", help: "Self-contained portable CodeRecord bundle + PGO hot tier", .. },
+    PossibleValue {
+        name: "standalone",
+        help: "Standalone native Mach-O/ELF executable (full link on --release, incremental on dev)",
+        ..
+    },
+    PossibleValue {
+        name: "standalone:full",
+        help: "Standalone native executable with forced full link",
+        hidden: true,
+        ..
+    },
+    PossibleValue {
+        name: "standalone:incremental",
+        help: "Standalone native executable with incremental delta patch link",
+        hidden: true,
+        ..
+    },
+];
+
+const REPL_EDITION_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue { name: "blaze-2026.11", help: "Blaze 2026.11 edition (implicit bstd prelude)", .. },
+    PossibleValue { name: "2024", help: "Standard Rust 2024 edition", .. },
+];
+
 const TARGET_TRIPLES: OptSpec<'static> = OptSpec {
     long: "target",
     value_name: "TRIPLE",
@@ -334,6 +362,13 @@ const BUILD_FLAGS: &[FlagSpec<'static>] = &[
 
 const BUILD_OPTS: &[OptSpec<'static>] = &[
     OptSpec {
+        long: "emit",
+        value_name: "MODE",
+        help: "Canonical build output mode (`jit`, `precompiled`, `bundle`, `standalone`); prefer `blaze repl` / `blaze eval` for multi-crate pipelines",
+        possible_values: EMIT_VALUES,
+        ..
+    },
+    OptSpec {
         long: "manifest-path",
         value_name: "PATH",
         help: "Path to Cargo.toml relative to repository root (keeps `..` path deps inside anchor)",
@@ -462,11 +497,16 @@ const BUILD_OPTS: &[OptSpec<'static>] = &[
 
 const BUILD_CMD: CommandSpec<'static> = CommandSpec {
     name: "build",
-    about: "Build an executable (default/`--jit`: slot-based JIT + persisted PGO; `--aot-experimental`: experimental standalone AOT export)",
-    usage_args: "[dir] [options]",
+    about: "Build an executable (`--emit=jit|precompiled|bundle|standalone` or strict BuildSpec JSON `{...}`; use `blaze repl` / `blaze eval` for multi-crate pipelines)",
+    usage_args: "[dir|'{...}'] [--emit=<jit|precompiled|bundle|standalone>] [options]",
     flags: BUILD_FLAGS,
     opts: BUILD_OPTS,
     positionals: TARGET_DIR_POSITIONAL,
+    examples: &[
+        "blaze build --emit=precompiled -p app",
+        "blaze build '{\"packages\":[\"app\"],\"emit\":\"precompiled\",\"profile\":\"release\"}'",
+        "blaze eval 'crates.rdeps(\"blaze-air\").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release })'",
+    ],
     accepts_passthrough: false,
     ..
 };
@@ -1463,6 +1503,89 @@ const MAN_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
+const REPL_FLAGS: &[FlagSpec<'static>] = &[
+    FlagSpec { long: "json", help: "Emit structured JSON EvalResponse instead of compact blaze-tab", .. },
+    FlagSpec { long: "reset", help: "Clear bound variables and persistent items in the target session", .. },
+    FlagSpec { long: "close", help: "Shut down the warm background worker for `--session <name>`", .. },
+    FlagSpec { long: "sessions", help: "List active and file-backed REPL sessions for this workspace", .. },
+];
+
+const REPL_OPTS: &[OptSpec<'static>] = &[
+    OptSpec {
+        long: "eval",
+        short: Some('e'),
+        value_name: "EXPR",
+        help: "Evaluate a typed relational pipeline or Rust/bstd expression non-interactively and exit",
+        ..
+    },
+    OptSpec {
+        long: "session",
+        short: Some('s'),
+        value_name: "NAME",
+        help: "Named file-backed persistent session (`~/.blaze/repl/<ws>-<name>.blzrepl`, optional 0600 socket accelerator; or set `BLAZE_SESSION`)",
+        ..
+    },
+    OptSpec {
+        long: "edition",
+        value_name: "EDITION",
+        help: "REPL edition (`blaze-2026.11` or `2024`)",
+        possible_values: REPL_EDITION_VALUES,
+        ..
+    },
+    OptSpec {
+        long: "serve-session",
+        value_name: "NAME",
+        help: "Internal: run the idle-expiring private 0600 Unix socket accelerator for session NAME",
+        hidden: true,
+        ..
+    },
+    OptSpec {
+        long: "workspace",
+        value_name: "DIR",
+        help: "Workspace root directory for `--serve-session`",
+        hidden: true,
+        value_hint: ValueHint::DirPath,
+        ..
+    },
+];
+
+const REPL_CMD: CommandSpec<'static> = CommandSpec {
+    name: "repl",
+    about: "Primary typed Blaze interface: relational crate pipelines (`crates`, `fixpoint`, `sccs`, `BuildSpec`) + persistent JIT Rust REPL (compact `blaze-tab` off-TTY)",
+    usage_args: "[-e <expr>] [--session <name>] [--reset|--close|--sessions] [--json] [--edition <edition>]",
+    flags: REPL_FLAGS,
+    opts: REPL_OPTS,
+    examples: &[
+        "blaze repl",
+        "blaze repl -e 'crates.rdeps(\"blaze-air\").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release }).test(.{ filter: \"dst\" })'",
+        "blaze repl -e 'fixpoint(crates.package(\"blaze-air\"), |s| s.direct_rdeps().where(|c| !c.is_proc_macro)).inspect()'",
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
+const EVAL_POSITIONALS: &[PositionalSpec<'static>] = &[PositionalSpec {
+    name: "EXPR",
+    help: "Typed relational pipeline or Rust/bstd expression to evaluate (reads stdin if omitted)",
+    ..
+}];
+
+const EVAL_CMD: CommandSpec<'static> = CommandSpec {
+    name: "eval",
+    about: "Primary stateful one-shot REPL evaluator (`--session <name>` / `BLAZE_SESSION` backed by `.blzrepl` + warm 0600 socket; outputs compact `blaze-tab`)",
+    usage_args: "[--session <name>] [--reset|--close|--sessions] [--json] [--edition <edition>] [expr]",
+    flags: REPL_FLAGS,
+    opts: REPL_OPTS,
+    positionals: EVAL_POSITIONALS,
+    examples: &[
+        "blaze eval --session dev 'let core = crates.rdeps(\"blaze-air\").where(|c| !c.is_proc_macro)'",
+        "blaze eval --session dev 'core.build(.{ emit: Precompiled, profile: Release }).test(.{ filter: \"dst\" })'",
+        "blaze eval --sessions",
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
 const RPC_POSITIONALS: &[PositionalSpec<'static>] = &[PositionalSpec {
     name: "REQUEST_JSON",
     help: "Canonical `blaze_api::Request` JSON object (reads from stdin when omitted)",
@@ -2076,6 +2199,8 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
     SubcommandSpec { name: "build", about: BUILD_CMD.about, spec: &BUILD_CMD, .. },
     SubcommandSpec { name: "run", about: RUN_CMD.about, spec: &RUN_CMD, .. },
     SubcommandSpec { name: "test", about: TEST_CMD.about, spec: &TEST_CMD, .. },
+    SubcommandSpec { name: "repl", about: REPL_CMD.about, spec: &REPL_CMD, .. },
+    SubcommandSpec { name: "eval", about: EVAL_CMD.about, spec: &EVAL_CMD, .. },
     SubcommandSpec { name: "ci", about: CI_CMD.about, spec: &CI_CMD, .. },
     SubcommandSpec { name: "inspect", about: INSPECT_CMD.about, spec: &INSPECT_CMD, .. },
     SubcommandSpec { name: "prove", about: PROVE_CMD.about, spec: &PROVE_CMD, .. },
@@ -2149,9 +2274,10 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
 
 const EXAMPLES: &[&str] = &[
     "blaze check",
-    "blaze build --jit -p app -o ./app",
-    "blaze run github:BurntSushi/ripgrep -- --version",
-    "blaze run -- --arg",
+    "blaze build --emit=precompiled -p app -o ./app",
+    "blaze build '{\"packages\":[\"app\"],\"emit\":\"precompiled\",\"profile\":\"release\"}'",
+    "blaze eval 'crates.rdeps(\"blaze-air\").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release })'",
+    "blaze repl",
     "blaze test",
 ];
 
@@ -3244,5 +3370,49 @@ mod tests {
         assert_eq!(os_rb.positional(0), Some("rollback"));
         assert_eq!(os_rb.positional(1), Some("3"));
         assert_eq!(os_rb.opt("platform"), Some("darwin"));
+    }
+
+    #[test]
+    fn repl_eval_and_build_emit_shorthand_parse_cleanly() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        for mode in ["jit", "precompiled", "bundle", "standalone", "standalone:full", "standalone:incremental"] {
+            let Ok(ParseOutcome::Matched(bld)) =
+                parse_in(&BLAZE_APP, &["build", "--emit", mode, "-p", "blaze-api"], alloc)
+            else {
+                panic!("expected Matched for `blaze build --emit {mode}`");
+            };
+            assert_eq!(bld.opt("emit"), Some(mode));
+        }
+        assert!(parse_in(&BLAZE_APP, &["build", "--emit=lazy"], alloc).is_err());
+
+        let Ok(ParseOutcome::Matched(repl)) = parse_in(
+            &BLAZE_APP,
+            &["repl", "-e", "crates.inspect()", "--session", "dev", "--json"],
+            alloc,
+        ) else {
+            panic!("expected Matched for `blaze repl -e ... --session dev --json`");
+        };
+        assert_eq!(repl.opt("eval"), Some("crates.inspect()"));
+        assert_eq!(repl.opt("session"), Some("dev"));
+        assert!(repl.flag("json"));
+
+        let Ok(ParseOutcome::Matched(ev)) = parse_in(
+            &BLAZE_APP,
+            &["eval", "--session", "ci", "crates.rdeps(\"blaze-air\").build(.{ emit: Precompiled })"],
+            alloc,
+        ) else {
+            panic!("expected Matched for `blaze eval --session ci ...`");
+        };
+        assert_eq!(ev.opt("session"), Some("ci"));
+        assert_eq!(
+            ev.positional(0),
+            Some("crates.rdeps(\"blaze-air\").build(.{ emit: Precompiled })")
+        );
+
+        let Ok(ParseOutcome::Matched(sess)) = parse_in(&BLAZE_APP, &["eval", "--sessions"], alloc) else {
+            panic!("expected Matched for `blaze eval --sessions`");
+        };
+        assert!(sess.flag("sessions"));
     }
 }

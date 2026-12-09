@@ -32,10 +32,12 @@ curl -fsSL https://ix.dev/blaze | sh
 ```
 
 ```sh
-blaze check   # typecheck & lint only edited items
-blaze test    # rerun only tests affected by your edit
-blaze run     # execute immediately with lazy JIT + PGO
-blaze build   # build cached native code (--release to optimize)
+blaze check                                # typecheck & lint only edited items
+blaze test                                 # rerun only tests affected by your edit
+blaze run                                  # execute immediately with lazy JIT + PGO
+blaze build --emit=precompiled             # jit | precompiled | bundle | standalone
+blaze repl                                 # interactive typed relational & JIT Rust REPL
+blaze eval --session dev 'crates.rdeps("blaze-air").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release }).test(.{ filter: "dst" })'
 ```
 
 <details>

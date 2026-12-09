@@ -54,6 +54,7 @@ mod macro_files;
 mod macros;
 mod multi_target;
 mod mcp_command;
+mod repl_command;
 mod probe_checker;
 mod proc_callers;
 mod proc_env;
@@ -683,6 +684,10 @@ pub(crate) struct Flags<'a> {
     pub(crate) compile_all: bool,
     /// `--bundle`: build a self-contained JIT executable.
     pub(crate) bundle: bool,
+    /// `--emit=jit|precompiled|bundle|standalone`: canonical build output mode ADT.
+    pub(crate) emit: Option<blaze_api::EmitMode>,
+    /// Link mode for `EmitMode::Standalone` (`Full` default on `--release`, `Incremental` on dev).
+    pub(crate) link_mode: Option<blaze_api::LinkMode>,
     /// `--allow-unsafe`: allow `unsafe` code in capability-checked builds/runs/tests/checks.
     pub(crate) allow_unsafe: bool,
     /// `--from-source` / `--require-attested`: prebuilt policy for remote `blaze run` (`prebuilt_run.rs`).
@@ -772,6 +777,8 @@ impl<'a> Flags<'a> {
             opt_all: false,
             compile_all: false,
             bundle: false,
+            emit: None,
+            link_mode: None,
             allow_unsafe: false,
             prebuilt_policy: blaze_fetch::attested::PrebuiltPolicy::PreferPrebuilt,
             pgo_profile: None,
@@ -899,20 +906,25 @@ impl<'a> Flags<'a> {
             out.push_str(" --remote-cache");
             push_shell_arg(&mut out, url);
         }
-        if self.jit {
-            out.push_str(" --jit");
-        }
-        if self.aot_experimental {
-            out.push_str(" --aot-experimental");
+        if let Some(emit) = self.emit {
+            out.push_str(" --emit=");
+            out.push_str(emit.cli_str());
+        } else {
+            if self.jit {
+                out.push_str(" --jit");
+            }
+            if self.aot_experimental {
+                out.push_str(" --aot-experimental");
+            }
+            if self.compile_all {
+                out.push_str(" --compile-all");
+            }
+            if self.bundle {
+                out.push_str(" --bundle");
+            }
         }
         if self.opt_all {
             out.push_str(" --opt-all");
-        }
-        if self.compile_all {
-            out.push_str(" --compile-all");
-        }
-        if self.bundle {
-            out.push_str(" --bundle");
         }
         if self.live {
             out.push_str(" --live");
@@ -1174,6 +1186,34 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     }
     if parsed.flag("bundle") {
         flags.bundle = true;
+    }
+    if let Some(emit_raw) = parsed.opt("emit") {
+        let profile = if flags.release { blaze_api::Profile::Release } else { blaze_api::Profile::Dev };
+        let emit_mode = blaze_api::EmitMode::parse_cli_shorthand(emit_raw, profile)
+            .map_err(CliError::Usage)?;
+        if flags.jit || flags.compile_all || flags.bundle || flags.aot_experimental {
+            return Err(CliError::Usage(
+                "pass either `--emit=<mode>` or legacy `--jit`/`--compile-all`/`--bundle`/`--aot-experimental`, not both",
+            ));
+        }
+        flags.emit = Some(emit_mode);
+        match emit_mode {
+            blaze_api::EmitMode::Jit => {
+                flags.jit = true;
+            }
+            blaze_api::EmitMode::Precompiled => {
+                flags.jit = true;
+                flags.compile_all = true;
+            }
+            blaze_api::EmitMode::Bundle => {
+                flags.jit = true;
+                flags.bundle = true;
+            }
+            blaze_api::EmitMode::Standalone { link } => {
+                flags.aot_experimental = true;
+                flags.link_mode = Some(link);
+            }
+        }
     }
     if parsed.flag("allow-unsafe") {
         flags.allow_unsafe = true;
@@ -1689,8 +1729,21 @@ fn command(
         return print_help(cx, Some(spec.name), out);
     }
     env_cmd::maybe_warn_outdated_blaze(cx, args, fs, env, &clock, err);
+    // Thin CLI wrapper for strict JSON specs: `blaze build '{...}'`, `blaze test '{...}'`,
+    // `blaze run '{...}'`, `blaze check '{...}'` decode strictly via `blaze-api` (refusing
+    // unknown fields with a crisp `FixBox` hint) and lower into the exact same command core.
+    let expanded_json_args = if matches!(spec.name, "check" | "build" | "run" | "test") {
+        match expand_json_spec_args(cx, spec.name, args, err, heap)? {
+            JsonSpecExpansion::Passthrough => None,
+            JsonSpecExpansion::Expanded(synth) => Some(synth),
+            JsonSpecExpansion::ReportedError => return Ok(Status::FAILED),
+        }
+    } else {
+        None
+    };
+    let effective_args = expanded_json_args.as_ref().unwrap_or(args);
     let manifest_path = if matches!(spec.name, "check" | "build" | "run" | "test" | "why") {
-        let path = extract_manifest_path(args)?;
+        let path = extract_manifest_path(effective_args)?;
         if let Some(raw) = path {
             let _ = units::manifest_start_dir(raw, cx.frame())?;
         }
@@ -1700,16 +1753,16 @@ fn command(
     };
     let _manifest_guard = units::ActiveManifestGuard::enter(manifest_path, heap.shared());
     let selected_packages = if matches!(spec.name, "check" | "build" | "run" | "test") {
-        extract_packages(args, cx.frame())
+        extract_packages(effective_args, cx.frame())
     } else {
         Vec::new_in(cx.frame())
     };
     let _packages_guard = units::ActivePackagesGuard::enter(selected_packages.as_slice(), heap.shared());
-    let _live_slot = live_slot::LiveSlotGuard::from_command_args(cx, fs, env, spec.name, args);
+    let _live_slot = live_slot::LiveSlotGuard::from_command_args(cx, fs, env, spec.name, effective_args);
     match spec.name {
         // `check` IS the execution engine (check_command.rs over engine_check.rs): one checker
         // (rule 30). `engine-check` is its alias in `BLAZE_APP`.
-        "check" => check_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
+        "check" => check_command::run(cx, effective_args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "ci" => ci_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "inspect" => inspect_command::run(cx, args, fs, out, err, heap),
         "prove" => prove_command::run(cx, args, fs, out, err, heap),
@@ -1720,12 +1773,14 @@ fn command(
         "engine-keys" => engine_dry::run(cx, args, fs, env, host, rng, out, err, phases, heap, engine_dry::Mode::Keys),
         // `run` and `test` start from the engine's answer (engine_start.rs, D147): the engine's
         // check, then the program or the tests over what it stored.
-        "run" => own_process::with_fleet_origin(cx, args, fs, env, net, heap, || {
-            engine_start::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Run)
+        "run" => own_process::with_fleet_origin(cx, effective_args, fs, env, net, heap, || {
+            engine_start::command(cx, effective_args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Run)
         }),
-        "test" => engine_start::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Test),
+        "test" => engine_start::command(cx, effective_args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Test),
         // The commands are `check`, `build`, `run` and `test` (1:1 with Cargo).
-        "build" => build::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
+        "build" => build::command(cx, effective_args, fs, env, net, host, &clock, rng, out, err, phases, heap),
+        // Primary typed relational & stateful REPL interface (`blaze repl` and `blaze eval`).
+        "repl" | "eval" => repl_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "explain" => explain(cx, args.get(2), out),
         // The checkout's state, and with `--store` the home's store, removed (clean.rs).
         "clean" => clean::run(cx, fs, env, args, host, rng, out, heap),
@@ -1766,6 +1821,135 @@ fn command(
             suggestion: bstd::cli::suggest_subcommand(&blaze_cli_spec::blaze_app::BLAZE_APP, sub),
         })),
     }
+}
+
+enum JsonSpecExpansion {
+    Passthrough,
+    Expanded(Args),
+    ReportedError,
+}
+
+/// Thin CLI adapter for strict inline JSON specs (`blaze build '{...}'`, `blaze test '{...}'`,
+/// `blaze run '{...}'`, `blaze check '{...}'`).
+///
+/// If the first non-flag positional argument starts with `{`, decodes strictly via `blaze-api`
+/// (refusing unknown keys and illegal enum combos with a crisp `FixBox` hint) and converts into
+/// canonical internal argv over the exact same command core.
+fn expand_json_spec_args(
+    cx: &Cx,
+    sub: &str,
+    args: &Args,
+    err: &Out,
+    heap: &'static blaze_own::Heap,
+) -> Result<JsonSpecExpansion, CliError> {
+    let Some(first_arg) = args.get(2) else {
+        return Ok(JsonSpecExpansion::Passthrough);
+    };
+    let trimmed = first_arg.trim_start();
+    if !trimmed.starts_with('{') {
+        return Ok(JsonSpecExpansion::Passthrough);
+    }
+    if args.len() > 3 {
+        emit_json_spec_fix_box(
+            cx,
+            err,
+            sub,
+            "inline JSON spec cannot be mixed with extra CLI flags; put all options inside the JSON object",
+            heap,
+        )?;
+        return Ok(JsonSpecExpansion::ReportedError);
+    }
+    let alloc = heap.alloc();
+    let argv_owned = match sub {
+        "build" => match blaze_api::decode_build_spec_json(trimmed, alloc) {
+            Ok(spec) => spec.to_cli_argv_in(alloc),
+            Err(e) => {
+                let msg = bstd::mem::format_in!(cx.frame(), "{e}");
+                emit_json_spec_fix_box(cx, err, sub, msg.as_str(), heap)?;
+                return Ok(JsonSpecExpansion::ReportedError);
+            }
+        },
+        "test" => match blaze_api::decode_test_spec_json(trimmed, alloc) {
+            Ok(spec) => spec.to_cli_argv_in(alloc),
+            Err(e) => {
+                let msg = bstd::mem::format_in!(cx.frame(), "{e}");
+                emit_json_spec_fix_box(cx, err, sub, msg.as_str(), heap)?;
+                return Ok(JsonSpecExpansion::ReportedError);
+            }
+        },
+        "run" => match blaze_api::decode_run_spec_json(trimmed, alloc) {
+            Ok(spec) => spec.to_cli_argv_in(alloc),
+            Err(e) => {
+                let msg = bstd::mem::format_in!(cx.frame(), "{e}");
+                emit_json_spec_fix_box(cx, err, sub, msg.as_str(), heap)?;
+                return Ok(JsonSpecExpansion::ReportedError);
+            }
+        },
+        "check" => match blaze_api::decode_check_spec_json(trimmed, alloc) {
+            Ok(spec) => spec.to_cli_argv_in(alloc),
+            Err(e) => {
+                let msg = bstd::mem::format_in!(cx.frame(), "{e}");
+                emit_json_spec_fix_box(cx, err, sub, msg.as_str(), heap)?;
+                return Ok(JsonSpecExpansion::ReportedError);
+            }
+        },
+        _ => return Ok(JsonSpecExpansion::Passthrough),
+    };
+    let mut slices: Vec<&str, &Frame> = Vec::with_capacity_in(argv_owned.len(), cx.frame());
+    for word in argv_owned.iter() {
+        slices.push(word.as_str());
+    }
+    let arg_list = bstd::args::ArgList::from_slices_in(slices.as_slice(), heap.shared());
+    Ok(JsonSpecExpansion::Expanded(Args::from_list(arg_list)))
+}
+
+fn emit_json_spec_fix_box(
+    cx: &Cx,
+    err: &Out,
+    sub: &str,
+    detail: &str,
+    heap: &'static blaze_own::Heap,
+) -> Result<(), CliError> {
+    use blaze_report::frame::{Caps, FixBox, FixOption, fix_box};
+
+    let example_json = match sub {
+        "build" => {
+            r#"blaze build '{"packages":["blaze-api"],"emit":"precompiled","profile":"release"}'"#
+        }
+        "test" => r#"blaze test '{"packages":["blaze-api"],"filter":"dst"}'"#,
+        "run" => r#"blaze run '{"packages":["demo"],"bin":"app","args":["--help"]}'"#,
+        _ => r#"blaze check '{"packages":["blaze-api"]}'"#,
+    };
+    let example_repl = match sub {
+        "build" => {
+            r#"blaze eval 'crates.rdeps("blaze-air").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release })'"#
+        }
+        "test" => r#"blaze eval 'crates.named("blaze-*").test(.{ filter: "dst" })'"#,
+        _ => r#"blaze eval 'crates.named("blaze-*").check()'"#,
+    };
+
+    err.line(cx, format_args!("error: invalid `{sub}` JSON spec: {detail}"))?;
+    let mut rendered = blaze_own::AString::new_in(heap.alloc());
+    let caps = if err.is_terminal() { Caps::RICH } else { Caps::LINES };
+    let options = [
+        FixOption {
+            label: "Pass a valid strict JSON spec (emit: jit | precompiled | bundle | standalone)",
+            file_hint: "",
+            command: example_json,
+            code_lines: &[],
+        },
+        FixOption {
+            label: "Or use Blaze's primary typed relational REPL (`blaze eval` / `blaze repl`)",
+            file_hint: "",
+            command: example_repl,
+            code_lines: &[],
+        },
+    ];
+    fix_box(&mut rendered, &FixBox { title: "fix", options: &options }, caps);
+    if !rendered.is_empty() {
+        err.write_all(cx, rendered.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// Extracts `--manifest-path <PATH>` or `--manifest-path=<PATH>` from `args` before any `--`
@@ -1925,6 +2109,19 @@ fn rpc_plan<'r, 'a>(req: &'r blaze_api::ARequest<'a>, alloc: blaze_own::Alloc<'a
                     argv.push("-p");
                     argv.push(pkg.as_str());
                 }
+                Target::Packages(pkgs) => {
+                    if pkgs.is_empty() {
+                        return Err(RpcPlanError {
+                            code: "invalid_target",
+                            path: Some("target.names"),
+                            message: "target kind `packages` requires at least one package name; use `workspace` for all packages",
+                        });
+                    }
+                    for pkg in pkgs.iter() {
+                        argv.push("-p");
+                        argv.push(pkg.as_str());
+                    }
+                }
                 Target::Bin { .. } => {
                     return Err(RpcPlanError {
                         code: "invalid_target",
@@ -1963,6 +2160,19 @@ fn rpc_plan<'r, 'a>(req: &'r blaze_api::ARequest<'a>, alloc: blaze_own::Alloc<'a
                 Target::Package(pkg) => {
                     argv.push("-p");
                     argv.push(pkg.as_str());
+                }
+                Target::Packages(pkgs) => {
+                    if pkgs.is_empty() {
+                        return Err(RpcPlanError {
+                            code: "invalid_target",
+                            path: Some("target.names"),
+                            message: "target kind `packages` requires at least one package name; use `workspace` for all packages",
+                        });
+                    }
+                    for pkg in pkgs.iter() {
+                        argv.push("-p");
+                        argv.push(pkg.as_str());
+                    }
                 }
                 Target::Bin { package, name } => {
                     if let Some(pkg) = package {
@@ -2019,6 +2229,19 @@ fn rpc_plan<'r, 'a>(req: &'r blaze_api::ARequest<'a>, alloc: blaze_own::Alloc<'a
                     argv.push("-p");
                     argv.push(pkg.as_str());
                 }
+                Target::Packages(pkgs) => {
+                    if pkgs.is_empty() {
+                        return Err(RpcPlanError {
+                            code: "invalid_target",
+                            path: Some("target.names"),
+                            message: "target kind `packages` requires at least one package name; use `workspace` for all packages",
+                        });
+                    }
+                    for pkg in pkgs.iter() {
+                        argv.push("-p");
+                        argv.push(pkg.as_str());
+                    }
+                }
                 Target::Bin { package, name } => {
                     if let Some(pkg) = package {
                         argv.push("-p");
@@ -2059,6 +2282,19 @@ fn rpc_plan<'r, 'a>(req: &'r blaze_api::ARequest<'a>, alloc: blaze_own::Alloc<'a
                 Target::Package(pkg) => {
                     argv.push("-p");
                     argv.push(pkg.as_str());
+                }
+                Target::Packages(pkgs) => {
+                    if pkgs.is_empty() {
+                        return Err(RpcPlanError {
+                            code: "invalid_target",
+                            path: Some("target.names"),
+                            message: "target kind `packages` requires at least one package name; use `workspace` for all packages",
+                        });
+                    }
+                    for pkg in pkgs.iter() {
+                        argv.push("-p");
+                        argv.push(pkg.as_str());
+                    }
                 }
                 Target::Bin { package, name } => {
                     if let Some(pkg) = package {
@@ -4151,5 +4387,92 @@ mod tests {
         } else {
             assert_eq!(resolved, Some(""));
         }
+    }
+
+    #[test]
+    fn cli_emit_shorthand_and_inline_json_build_spec_with_fix_box() {
+        let heap = blaze_own::testing::heap();
+        let make_args = |argv: &[&str]| -> Args {
+            let mut world = SimWorld::new(1, Limits::USUAL);
+            world.args = argv.iter().map(|&s| s.into()).collect();
+            Io::simulated(world).need_args().expect("args")
+        };
+
+        // 1. `--emit=jit|precompiled|bundle|standalone` maps 1-to-1 into Flags without flag soup.
+        let pre_args = make_args(&["blaze", "build", "--emit=precompiled", "-p", "blaze-api"]);
+        let pre = flags(&pre_args).expect("--emit=precompiled");
+        assert_eq!(pre.emit, Some(blaze_api::EmitMode::Precompiled));
+        assert!(pre.jit && pre.compile_all && !pre.aot_experimental && !pre.bundle);
+        let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("frame");
+        let pre_rerun = pre.rerun_command_in(&frame);
+        assert!(pre_rerun.contains("--emit=precompiled"), "{pre_rerun}");
+        assert!(!pre_rerun.contains("--compile-all"), "{pre_rerun}");
+
+        let bdl_args = make_args(&["blaze", "build", "--emit=bundle", "-p", "blaze-cli"]);
+        let bdl = flags(&bdl_args).expect("--emit=bundle");
+        assert_eq!(bdl.emit, Some(blaze_api::EmitMode::Bundle));
+        assert!(bdl.jit && bdl.bundle && !bdl.aot_experimental);
+
+        let sa_dev_args = make_args(&["blaze", "build", "--emit=standalone"]);
+        let sa_dev = flags(&sa_dev_args).expect("--emit=standalone dev");
+        assert_eq!(
+            sa_dev.emit,
+            Some(blaze_api::EmitMode::Standalone { link: blaze_api::LinkMode::Incremental })
+        );
+        assert!(sa_dev.aot_experimental);
+        assert_eq!(sa_dev.link_mode, Some(blaze_api::LinkMode::Incremental));
+
+        let sa_rel_args = make_args(&["blaze", "build", "--emit=standalone", "--release"]);
+        let sa_rel = flags(&sa_rel_args).expect("--emit=standalone --release");
+        assert_eq!(
+            sa_rel.emit,
+            Some(blaze_api::EmitMode::Standalone { link: blaze_api::LinkMode::Full })
+        );
+        assert_eq!(sa_rel.link_mode, Some(blaze_api::LinkMode::Full));
+
+        // Mixing `--emit=...` with legacy `--aot-experimental` / `--compile-all` is refused!
+        let mix1 = make_args(&["blaze", "build", "--emit=jit", "--aot-experimental"]);
+        assert!(flags(&mix1).is_err());
+        let mix2 = make_args(&["blaze", "build", "--emit=standalone", "--compile-all"]);
+        assert!(flags(&mix2).is_err());
+
+        // 2. Positional `{...}` strict JSON spec expansion + FixBox rejection on unknown keys.
+        let world = SimWorld::new(1, Limits::USUAL);
+        let io = Io::simulated(world);
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let err_out = io.need_err().expect("err");
+
+        let valid_args = make_args(&[
+            "blaze",
+            "build",
+            r#"{"packages":["blaze-api","blaze-repl"],"emit":"precompiled","profile":"release"}"#,
+        ]);
+        match expand_json_spec_args(&cx, "build", &valid_args, &err_out, heap).expect("expand valid") {
+            JsonSpecExpansion::Expanded(synth) => {
+                let parsed = flags(&synth).expect("expanded BuildSpec args must parse cleanly");
+                assert_eq!(parsed.emit, Some(blaze_api::EmitMode::Precompiled));
+                assert!(parsed.release);
+                assert_eq!(parsed.packages, vec!["blaze-api", "blaze-repl"]);
+            }
+            _ => panic!("expected Expanded for valid BuildSpec JSON"),
+        }
+
+        let bad_args = make_args(&["blaze", "build", r#"{"emit":"lazy","bogus":1}"#]);
+        let outcome = expand_json_spec_args(&cx, "build", &bad_args, &err_out, heap).expect("bad json");
+        assert!(matches!(outcome, JsonSpecExpansion::ReportedError));
+        let rendered_err = io.script(|host| host.err.clone());
+        assert!(rendered_err.contains("invalid `build` JSON spec"), "{rendered_err}");
+        assert!(rendered_err.contains("blaze eval"), "{rendered_err}");
+
+        // 3. `Target::Packages` in `rpc_plan` dispatches ONE batched invocation with multiple `-p`.
+        let alloc = heap.alloc();
+        let multi = blaze_api::decode_request_json(
+            r#"{"cmd":"check","target":{"kind":"packages","names":["blaze-api","blaze-repl"]}}"#,
+            alloc,
+        )
+        .expect("decode multi-package check");
+        let plan = rpc_plan(&multi, alloc).expect("plan multi-package check");
+        assert!(plan.argv.as_slice().windows(2).any(|w| w == ["-p", "blaze-api"]));
+        assert!(plan.argv.as_slice().windows(2).any(|w| w == ["-p", "blaze-repl"]));
     }
 }
