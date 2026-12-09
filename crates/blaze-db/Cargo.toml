@@ -1,0 +1,27 @@
+[package]
+name = "blaze-db"
+description = "Pure-Blaze embedded SQL database engine directly over raw 4 KiB BlockDriver pages: CoW dual-superblock pager, 4 KiB BLAKE3-verified B+Tree, persistent catalog, cost-aware planner, and typed SQL executor over blaze-sql::Checked; #![no_std], #![blaze::sans_io], #![forbid(unsafe_code)], zero libsqlite3-sys"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition = "blaze-2026.11"
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-int.workspace = true
+blaze-own.workspace = true
+blaze-sql.workspace = true
+blaze-std.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+blaze-sim.workspace = true
+
+[lints]
+workspace = true

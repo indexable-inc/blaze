@@ -387,6 +387,7 @@ blaze-cond = { path = "crates/blaze-cond" }
 blaze-consteval = { path = "crates/blaze-consteval" }
 blaze-core = { path = "crates/blaze-core" }
 blaze-data = { path = "crates/blaze-data" }
+blaze-db = { path = "crates/blaze-db" }
 blaze-deflate = { path = "crates/blaze-deflate" }
 blaze-drive = { path = "crates/blaze-drive" }
 blaze-ecs = { path = "crates/blaze-ecs" }
@@ -476,6 +477,7 @@ blaze-solve = { path = "crates/blaze-solve" }
 blaze-sort = { path = "crates/blaze-sort" }
 blaze-spawn = { path = "crates/blaze-spawn" }
 blaze-spin = { path = "crates/blaze-spin" }
+blaze-sql = { path = "crates/blaze-sql" }
 blaze-state = { path = "crates/blaze-state" }
 blaze-std = { path = "crates/blaze-std" }
 blaze-surface = { path = "crates/blaze-surface" }
