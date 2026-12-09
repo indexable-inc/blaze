@@ -22,6 +22,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod air_tv;
 pub mod backend_and_runtime_proofs;
 pub mod bv_lrat;
 pub mod check;
@@ -42,6 +43,7 @@ pub mod opt_gate;
 pub mod pcc;
 pub mod questions;
 mod report;
+pub mod type_borrow_cert;
 
 #[cfg(test)]
 mod emit_tests;

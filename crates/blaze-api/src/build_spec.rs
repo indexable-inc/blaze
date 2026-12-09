@@ -616,18 +616,57 @@ impl<A: Allocator> fmt::Debug for TestSpec<A> {
     }
 }
 
+/// `#[cfg]` evaluation matrix mode for [`CheckSpec`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CfgMatrixMode {
+    /// Default: check only the active target/feature configuration (zero extra overhead).
+    #[default]
+    Default,
+    /// Check all `#[cfg(...)]` configurations (`--all-cfgs`).
+    AllCfgs,
+}
+
+impl CfgMatrixMode {
+    /// Canonical lowercase wire spelling (`"default"` or `"all_cfgs"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AllCfgs => "all_cfgs",
+        }
+    }
+
+    /// Strict parser accepting only `"default"` or `"all_cfgs"`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "default" => Some(Self::Default),
+            "all_cfgs" => Some(Self::AllCfgs),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for CfgMatrixMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Canonical typed check specification shared by `blaze repl`, `blaze eval`, and `blaze check '{...}'`.
 pub struct CheckSpec<A: Allocator> {
     pub packages: Vec<String<A>, A>,
     pub targets: Vec<String<A>, A>,
     pub verify: Option<bool>,
+    /// Opt-in certifying compilation (`--certify`; default `false`, 0 ms overhead when off).
+    pub certify: bool,
+    /// `#[cfg]` check matrix mode (`Default` vs `AllCfgs` / `--all-cfgs`).
+    pub matrix: CfgMatrixMode,
     pub allow_unsafe: bool,
     pub workers: Option<u32>,
     pub debug: DebugOpts,
 }
 
 impl<A: Allocator> CheckSpec<A> {
-    /// Default workspace check specification.
+    /// Default workspace check specification (`certify: false`, `matrix: CfgMatrixMode::Default`).
     pub fn default_in(alloc: A) -> Self
     where
         A: Clone,
@@ -636,6 +675,8 @@ impl<A: Allocator> CheckSpec<A> {
             packages: Vec::new_in(alloc.clone()),
             targets: Vec::new_in(alloc),
             verify: None,
+            certify: false,
+            matrix: CfgMatrixMode::Default,
             allow_unsafe: false,
             workers: None,
             debug: DebugOpts::NONE,
@@ -648,6 +689,8 @@ impl<A: Allocator> CheckSpec<A> {
             packages: clone_str_vec(&self.packages, alloc.clone()),
             targets: clone_str_vec(&self.targets, alloc),
             verify: self.verify,
+            certify: self.certify,
+            matrix: self.matrix,
             allow_unsafe: self.allow_unsafe,
             workers: self.workers,
             debug: self.debug,
@@ -672,6 +715,12 @@ impl<A: Allocator> CheckSpec<A> {
             Some(false) => push_s(&mut argv, "--no-verify", &alloc),
             None => {}
         }
+        if self.certify {
+            push_s(&mut argv, "--certify", &alloc);
+        }
+        if self.matrix == CfgMatrixMode::AllCfgs {
+            push_s(&mut argv, "--all-cfgs", &alloc);
+        }
         if self.allow_unsafe {
             push_s(&mut argv, "--allow-unsafe", &alloc);
         }
@@ -692,6 +741,8 @@ impl<A: Allocator + Clone> Clone for CheckSpec<A> {
             packages: self.packages.clone(),
             targets: self.targets.clone(),
             verify: self.verify,
+            certify: self.certify,
+            matrix: self.matrix,
             allow_unsafe: self.allow_unsafe,
             workers: self.workers,
             debug: self.debug,
@@ -704,6 +755,8 @@ impl<A: Allocator, B: Allocator> PartialEq<CheckSpec<B>> for CheckSpec<A> {
         str_vec_eq(&self.packages, &other.packages)
             && str_vec_eq(&self.targets, &other.targets)
             && self.verify == other.verify
+            && self.certify == other.certify
+            && self.matrix == other.matrix
             && self.allow_unsafe == other.allow_unsafe
             && self.workers == other.workers
             && self.debug == other.debug
@@ -718,6 +771,8 @@ impl<A: Allocator> fmt::Debug for CheckSpec<A> {
             .field("packages", &self.packages)
             .field("targets", &self.targets)
             .field("verify", &self.verify)
+            .field("certify", &self.certify)
+            .field("matrix", &self.matrix)
             .field("allow_unsafe", &self.allow_unsafe)
             .field("workers", &self.workers)
             .field("debug", &self.debug)
@@ -1088,6 +1143,22 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for TestSpec<A> {
     }
 }
 
+impl<A: Allocator + Clone> FromValue<A> for CfgMatrixMode {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        match c.one_of(&["default", "all_cfgs"])? {
+            0 => Ok(Self::Default),
+            1 => Ok(Self::AllCfgs),
+            _ => unreachable!("`one_of` returns an index into the 2-element slice"),
+        }
+    }
+}
+
+impl<B: Allocator + Clone> ToValue<B> for CfgMatrixMode {
+    fn to_value(&self, alloc: B) -> Value<B> {
+        self.as_str().to_value(alloc)
+    }
+}
+
 impl<A: Allocator + Clone> FromValue<A> for CheckSpec<A> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
         c.fields(|f| {
@@ -1095,10 +1166,24 @@ impl<A: Allocator + Clone> FromValue<A> for CheckSpec<A> {
             let packages = take_vec_or_empty::<String<A>, A>(f, "packages", alloc.clone())?;
             let targets = take_vec_or_empty::<String<A>, A>(f, "targets", alloc)?;
             let verify = f.take_opt("verify")?;
+            let certify = take_bool_or_false(f, "certify")?;
+            let matrix = match f.cursor_opt("matrix")? {
+                Some(mc) => mc.get::<CfgMatrixMode>()?,
+                None => CfgMatrixMode::Default,
+            };
             let allow_unsafe = take_bool_or_false(f, "allow_unsafe")?;
             let workers = take_workers_opt(f)?;
             let debug = take_debug_or_none(f)?;
-            Ok(CheckSpec { packages, targets, verify, allow_unsafe, workers, debug })
+            Ok(CheckSpec {
+                packages,
+                targets,
+                verify,
+                certify,
+                matrix,
+                allow_unsafe,
+                workers,
+                debug,
+            })
         })
     }
 }
@@ -1112,6 +1197,12 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for CheckSpec<A> {
         }
         if let Some(verify) = &self.verify {
             put(&mut map, "verify", verify, &alloc);
+        }
+        if self.certify {
+            put(&mut map, "certify", &self.certify, &alloc);
+        }
+        if self.matrix != CfgMatrixMode::Default {
+            put(&mut map, "matrix", &self.matrix, &alloc);
         }
         if self.allow_unsafe {
             put(&mut map, "allow_unsafe", &self.allow_unsafe, &alloc);
@@ -1281,6 +1372,26 @@ pub fn encode_check_spec_json<A: Allocator, B: Allocator + Clone>(
     match to_string_of_in(spec, JsonWriteOptions::COMPACT, alloc) {
         Ok(text) => text,
         Err(_) => unreachable!("CheckSpec contains no Value::Bytes or non-finite floats"),
+    }
+}
+
+/// Strictly decode a [`CheckSpec`] from compact `blaze-tab`.
+pub fn decode_check_spec_tab<'a>(
+    tab: &str,
+    alloc: Alloc<'a>,
+) -> Result<CheckSpec<Alloc<'a>>, ApiTabDecodeError<Alloc<'a>>> {
+    read_typed::<CheckSpec<Alloc<'a>>>(tab.as_bytes(), TabLimits::SHIPPED, alloc)
+        .map_err(Into::into)
+}
+
+/// Encode `spec` as compact LLM-first `blaze-tab`.
+pub fn encode_check_spec_tab<'a, A: Allocator>(
+    spec: &CheckSpec<A>,
+    alloc: Alloc<'a>,
+) -> AString<'a> {
+    match write_typed(spec, alloc) {
+        Ok(text) => text,
+        Err(_) => unreachable!("CheckSpec nesting depth is statically bounded"),
     }
 }
 

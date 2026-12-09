@@ -7,15 +7,16 @@ use blaze_data::{Kind, Shape};
 use blaze_own::{Alloc, String, Vec, format_in};
 
 use crate::{
-    ApiDecodeError, BuildSpec, CheckSpec, CommandStats, CompileMode, DEFAULT_WHY_LIMIT, DebugOpts,
-    Diagnostic, DiagnosticSeverity, EmitMode, LinkMode, LtoMode, Profile, Request, Response,
-    ResponseError, RunSpec, SafetyPolicy, Target, TestSpec, WhyQuery, decode_build_spec_json,
-    decode_build_spec_tab, decode_check_spec_json, decode_compile_mode_json,
-    decode_emit_mode_json, decode_request_json, decode_request_tab, decode_response_json,
-    decode_run_spec_json, decode_test_spec_json, decode_test_spec_tab, encode_build_spec_json,
-    encode_build_spec_tab, encode_check_spec_json, encode_compile_mode_json, encode_emit_mode_json,
-    encode_request_json, encode_request_tab, encode_response_json, encode_response_tab,
-    encode_run_spec_json, encode_test_spec_json, encode_test_spec_tab,
+    ApiDecodeError, BuildSpec, CfgMatrixMode, CheckSpec, CommandStats, CompileMode,
+    DEFAULT_WHY_LIMIT, DebugOpts, Diagnostic, DiagnosticSeverity, EmitMode, LinkMode, LtoMode,
+    Profile, Request, Response, ResponseError, RunSpec, SafetyPolicy, Target, TestSpec, WhyQuery,
+    decode_build_spec_json, decode_build_spec_tab, decode_check_spec_json, decode_check_spec_tab,
+    decode_compile_mode_json, decode_emit_mode_json, decode_request_json, decode_request_tab,
+    decode_response_json, decode_run_spec_json, decode_test_spec_json, decode_test_spec_tab,
+    encode_build_spec_json, encode_build_spec_tab, encode_check_spec_json, encode_check_spec_tab,
+    encode_compile_mode_json, encode_emit_mode_json, encode_request_json, encode_request_tab,
+    encode_response_json, encode_response_tab, encode_run_spec_json, encode_test_spec_json,
+    encode_test_spec_tab,
 };
 
 fn heap() -> Alloc<'static> {
@@ -725,4 +726,51 @@ fn test_check_and_run_specs_round_trip_and_validate() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn check_spec_certify_and_cfg_matrix_defaults_codecs_and_argv() {
+    let a = heap();
+
+    // Default CheckSpec has certify == false and matrix == CfgMatrixMode::Default (0 ms overhead).
+    let def = CheckSpec::default_in(a);
+    assert!(!def.certify);
+    assert_eq!(def.matrix, CfgMatrixMode::Default);
+    let def_argv = def.to_cli_argv_in(a);
+    assert!(!def_argv.iter().any(|s| s.as_str() == "--certify"));
+    assert!(!def_argv.iter().any(|s| s.as_str() == "--all-cfgs"));
+
+    // Empty JSON decodes to the same zero-overhead defaults.
+    let from_empty = decode_check_spec_json("{}", a).expect("empty check spec");
+    assert!(!from_empty.certify);
+    assert_eq!(from_empty.matrix, CfgMatrixMode::Default);
+    assert_eq!(from_empty, def);
+
+    // Explicit opt-in: certify + all_cfgs round-trips via strict JSON & TAB and emits CLI flags.
+    let opt_in = decode_check_spec_json(
+        r#"{"packages":["blaze-cert"],"certify":true,"matrix":"all_cfgs"}"#,
+        a,
+    )
+    .expect("opt-in check spec");
+    assert!(opt_in.certify);
+    assert_eq!(opt_in.matrix, CfgMatrixMode::AllCfgs);
+
+    let json = encode_check_spec_json(&opt_in, a);
+    assert!(json.as_str().contains(r#""certify":true"#));
+    assert!(json.as_str().contains(r#""matrix":"all_cfgs""#));
+    assert_eq!(decode_check_spec_json(json.as_str(), a).expect("rt json"), opt_in);
+
+    let tab = encode_check_spec_tab(&opt_in, a);
+    assert_eq!(decode_check_spec_tab(tab.as_str(), a).expect("rt tab"), opt_in);
+
+    let argv = opt_in.to_cli_argv_in(a);
+    assert!(argv.iter().any(|s| s.as_str() == "--certify"));
+    assert!(argv.iter().any(|s| s.as_str() == "--all-cfgs"));
+
+    // Invalid matrix variant is strictly refused.
+    assert!(decode_check_spec_json(r#"{"matrix":"everything"}"#, a).is_err());
+    // Unknown field on CheckSpec is strictly refused.
+    let err = decode_check_spec_json(r#"{"certify":true,"unknown_flag":1}"#, a)
+        .expect_err("unknown field must be refused");
+    assert_eq!(err.shape(), Some(Shape::UnknownFields { count: 1 }));
 }
