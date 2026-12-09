@@ -11,7 +11,6 @@
 //! - Input frames are strictly bounded to [`blaze_mcp::MAX_MESSAGE_BYTES`] (4 MiB, Rule 18).
 
 use blaze_api::{DiagnosticSeverity, Response};
-use blaze_code_db::{LtHash, RustFile};
 use blaze_data::ToValue;
 use blaze_drive::Command;
 use blaze_mcp::{
@@ -26,7 +25,7 @@ use blaze_repl::{
     EvalDiagnostic, EvalResponse, EvictReason, MetaCommand, RenderOpts, ReplEdition, ReplSession,
     Snippet, VarAccess, render_session_main_rs, split_repl_output, split_snippet_units,
 };
-use blaze_surface::Edition;
+use blaze_zir::Edition;
 use bstd::args::Args;
 use bstd::clock::{Clock, Instant};
 use bstd::entry::Status;
@@ -41,7 +40,9 @@ use bstd::Cx;
 use std::sync::Arc;
 
 use crate::phases::Phases;
-use crate::source_tree::{ActiveSourceTreeGuard, SourceTree};
+use crate::source_tree::{ActiveSourceTreeGuard, RustFile, SourceTree};
+#[cfg(test)]
+use crate::source_tree::LtHash;
 use crate::{CapturePair, CliError, engine_start, rpc_execute_request};
 
 const TURN_MARKER: &str = "__BLAZE_REPL_TURN_START_7F3A9C__";
@@ -122,9 +123,13 @@ struct ReplDriver<'id, 'a> {
     session_rel: crate::guarded::Guarded<'a, blaze_own::cap::String>,
     dir_initialized: bool,
     source_tree: Arc<SourceTree>,
+    #[cfg(test)]
     last_lthash: LtHash,
+    #[cfg(test)]
     last_delta_files: usize,
+    #[cfg(test)]
     last_delta_items: usize,
+    #[cfg(test)]
     overlay_delta_hits: u64,
 }
 
@@ -137,9 +142,13 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             session_rel,
             dir_initialized: false,
             source_tree: Arc::new(SourceTree::new_virtual(heap)),
+            #[cfg(test)]
             last_lthash: LtHash::zero(),
+            #[cfg(test)]
             last_delta_files: 0,
+            #[cfg(test)]
             last_delta_items: 0,
+            #[cfg(test)]
             overlay_delta_hits: 0,
         }
     }
@@ -168,12 +177,16 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
     }
 
     fn drain_overlay(&mut self) {
-        let mut items = 0;
-        let files = self.source_tree.drain_deltas(|delta| items += delta.items.len());
-        self.last_lthash = self.source_tree.workspace_lthash();
-        self.last_delta_files += files;
-        self.last_delta_items += items;
-        self.overlay_delta_hits = self.source_tree.overlay_stats().overlay_delta_hits;
+        #[cfg(test)]
+        {
+            let mut items = 0;
+            self.last_delta_files = self.source_tree.drain_deltas(|delta| items += delta.items.len());
+            self.last_delta_items = items;
+            self.last_lthash = self.source_tree.workspace_lthash();
+            self.overlay_delta_hits = self.source_tree.overlay_stats().overlay_delta_hits;
+        }
+        #[cfg(not(test))]
+        self.source_tree.drain_deltas(|_| {});
     }
 
     fn ensure_workspace(
@@ -236,8 +249,6 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         alloc: &BrandedAlloc<'id, Alloc<'a>>,
         run: impl FnOnce(&str, &mut Phases, &Out, &Out) -> Result<Status, CliError>,
     ) -> EvalResponse<'id> {
-        self.last_delta_files = 0;
-        self.last_delta_items = 0;
         let response = self.eval_turn(cx, code, reset, edition, fs, phases, heap, alloc, run);
         self.drain_overlay();
         response
@@ -741,7 +752,7 @@ fn write_file<'a>(
     // Both REPL editions parse with Rust 2024 syntax. The manifest selects the Blaze prelude.
     let rust = rel.ends_with(".rs").then_some(RustFile {
         crate_name: "blaze_repl_session",
-        edition: Edition::E2024,
+        edition: Edition::CURRENT,
     });
     source_tree.apply_edit(rel, content.as_bytes(), rust, None).map_err(|e| {
         let msg = bstd::mem::format_in!(cx.frame(), "failed indexing `{rel}`: {e}");
@@ -1113,7 +1124,7 @@ mod tests {
                             let path = entries.path(idx)?;
                             bytes.clear();
                             dir.read_all(cx, &path, &mut bytes)?;
-                            hash.add_contribution(&blaze_code_db::file_contribution(
+                            hash.add(&crate::source_tree::file_contribution(
                                 path.as_str(), bytes.as_slice(), path.as_str().ends_with(".rs"),
                             ));
                         }
@@ -1168,10 +1179,10 @@ mod tests {
                     &cx, code, false, None, &fs, &mut phases, heap, &alloc,
                     |_, _, _, _| {
                         ran = true;
-                        let local = SourceTree::open_local(&cx, &session_dir, None, cx.frame(), heap);
+                        let local = SourceTree::open_local(&session_dir, heap);
                         let _local_guard = ActiveSourceTreeGuard::enter(Some(Arc::new(local)));
                         let source = crate::source_tree::active_source_tree().expect("bound REPL tree");
-                        assert!(source.can_serve_authoritatively());
+                        assert!(!source.has_disk_backing());
                         // The simulated root lacks these generated paths. The engine's source
                         // reader must resolve them through the binding.
                         let mut bytes = bstd::mem::Bytes::new_in(cx.frame(), "live REPL definitions");

@@ -1330,43 +1330,44 @@ const STORE_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
-const QUERY_FLAGS: &[FlagSpec<'static>] = &[
-    FlagSpec { long: "json", help: "Emit deterministic JSON output", .. },
-    FlagSpec { long: "names", help: "Emit one matched package or symbol name per line", .. },
-];
+const QUERY_FLAGS: &[FlagSpec<'static>] =
+    &[FlagSpec { long: "json", help: "Emit the Code DB JSON response (default)", .. }];
 
 const QUERY_OPTS: &[OptSpec<'static>] = &[
-    OptSpec { long: "limit", value_name: "N", help: "Maximum results to emit", .. },
-    OptSpec {
-        long: "package",
-        short: Some('p'),
-        value_name: "NAME",
-        multiple: true,
-        completers: WORKSPACE_PACKAGE_COMPLETERS,
-        help: "Restrict query to matching workspace package(s)",
+    OptSpec { long: "limit", value_name: "N", help: "Maximum results to request", .. },
+    OptSpec { long: "item-kind", value_name: "KIND", help: "Filter signature listings or search by Rust item kind", .. },
+];
+
+const QUERY_POSITIONALS: &[PositionalSpec<'static>] = &[
+    PositionalSpec {
+        name: "VERB_OR_CALL",
+        help: "sigs, fields, item, callers, search, context, entropy, or drift. Also accepts verb(target).",
+        ..
+    },
+    PositionalSpec {
+        name: "TARGET",
+        help: "Symbol, search pattern, context prompt, or scope. Optional for sigs, entropy, and drift.",
         ..
     },
 ];
 
-const QUERY_POSITIONALS: &[PositionalSpec<'static>] = &[PositionalSpec {
-    name: "EXPR",
-    required: true,
-    help: "Composable query (`sigs(T)`, `fields(T)`, `item(P)`, `callers(F)`, `pkg(G)`, `deps(..)`, `rdeps(..)`, `tests(nondet)`)",
-    ..
-}];
-
 const QUERY_CMD: CommandSpec<'static> = CommandSpec {
     name: "query",
-    about: "LLM-first composable workspace query (sigs, fields, items, callers, deps, tests)",
-    usage_args: "<expr> [--json | --names] [--limit <N>] [-p <pkg>]",
+    about: "Query your organization's ix Code DB after opting in with blaze login",
+    usage_args: "<verb [target] | verb(target)> [--json] [--limit <N>] [--item-kind <KIND>]",
     flags: QUERY_FLAGS,
     opts: QUERY_OPTS,
     positionals: QUERY_POSITIONALS,
     examples: &[
-        "blaze query 'sigs(Dir) & pkg(blaze-std)'",
-        "blaze query 'fields(Machine)' --json",
-        "blaze query 'deps(blaze-cli)' --names",
-        "blaze query 'tests(nondet) & pkg(blaze-cli)'",
+        "blaze query 'sigs(Dir)'",
+        "blaze query sigs --item-kind struct --limit 10",
+        "blaze query 'fields(Machine)'",
+        "blaze query 'item(main.rs::needle)'",
+        "blaze query callers foo",
+        "blaze query search RedactedToken",
+        "blaze query context 'auth flow' --limit 10",
+        "blaze query entropy",
+        "blaze query 'drift(main)'",
     ],
     accepts_passthrough: false,
     ..
@@ -2138,7 +2139,7 @@ const ROOT_OPTS: &[OptSpec<'static>] = &[
 
 const LOGIN_CMD: CommandSpec<'static> = CommandSpec {
     name: "login",
-    about: "Enable Org Code DB sync with a saved bearer token",
+    about: "Save credentials for your organization's ix Code DB",
     usage_args: "--org <ORG> [--url <URL>] [--token <TOKEN>]",
     opts: &[
         OptSpec { long: "url", value_name: "URL", help: "Code DB URL (or BLAZE_CODE_DB_URL)", .. },

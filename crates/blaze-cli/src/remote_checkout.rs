@@ -251,7 +251,7 @@ pub(crate) fn prepare_inner<'f>(
     let mut last_url = guard(CapString::new(), alloc);
     let mut printed_resolution = false;
     let mut resolved = None;
-    let mut codedb_source_tree: Option<std::sync::Arc<crate::source_tree::SourceTree>> = None;
+    let mut pack_source_tree: Option<std::sync::Arc<crate::source_tree::SourceTree>> = None;
 
     for _ in 0..RESOLVE_STEPS_MOST {
         let next_event = match effect {
@@ -294,25 +294,19 @@ pub(crate) fn prepare_inner<'f>(
                         })?;
                     printed_resolution = true;
                 }
-                // 1. Fast path: already stored in `blaze-code-db` (`refs/commits/<sha>`) — zero
-                //    network I/O and zero unpacked working-tree files on disk!
-                if let Some(tree) = crate::source_tree::SourceTree::try_open_cached_remote_pack(home, sha, heap) {
-                    codedb_source_tree = Some(std::sync::Arc::new(tree));
-                    RemoteEvent::CasResult { hit: true }
-                } else if has_complete_checkout(cx, &checkouts_dir, sha_hex, alloc)? {
+                if has_complete_checkout(cx, &checkouts_dir, sha_hex, alloc)? {
                     RemoteEvent::CasResult { hit: true }
                 } else {
-                    // 2. Cache miss: stream shallow Git Protocol v2 PACK v2 directly via `bgit`
-                    //    into `blaze-code-db`'s `BaseTree` (zero unpacked working-tree files!).
-                    let tree = fetch_github_pack_v2_into_codedb(
+                    // Cache miss: stream shallow Git Protocol v2 PACK v2 directly into an
+                    // in-memory `SourceTree` (zero unpacked working-tree files on disk!).
+                    let tree = fetch_github_pack_v2_into_source_tree(
                         &mut http,
                         spec.owner,
                         spec.repo,
                         sha,
-                        home,
                         heap,
                     )?;
-                    codedb_source_tree = Some(std::sync::Arc::new(tree));
+                    pack_source_tree = Some(std::sync::Arc::new(tree));
                     RemoteEvent::CasResult { hit: true }
                 }
             }
@@ -341,7 +335,7 @@ pub(crate) fn prepare_inner<'f>(
     let sha_hex = core::str::from_utf8(&hex_bytes).unwrap_or("");
     let checkout_rel = checkout_rel_dir(sha_hex, alloc);
 
-    if codedb_source_tree.is_some() {
+    if pack_source_tree.is_some() {
         // Ensure ONLY the empty anchor directory `<home>/.blaze/remote-checkouts/<sha>` exists
         // for `.blaze/` pointer/profile metadata — ZERO unpacked working-tree source files!
         ensure_checkouts_root(cx, &checkouts_dir, alloc)?;
@@ -375,20 +369,19 @@ pub(crate) fn prepare_inner<'f>(
     }
 
     let mut located = open_located(cx, fs, home, checkout_rel.0.as_str(), alloc, frame)?;
-    located.source_tree = codedb_source_tree;
+    located.source_tree = pack_source_tree;
     Ok(located)
 }
 
 /// Fetches a shallow Git Protocol v2 PACK v2 stream for `commit_oid` from
 /// `https://github.com/<owner>/<repo>.git/git-upload-pack` using [`blaze_git::wire::WireClient`]
-/// and streams it directly into [`blaze_code_db`] via [`crate::source_tree::SourceTree`] with
+/// and decodes it into an in-memory [`crate::source_tree::SourceTree`] with
 /// **zero unpacked working-tree files on disk**.
-fn fetch_github_pack_v2_into_codedb(
+fn fetch_github_pack_v2_into_source_tree(
     http: &mut HttpClient<'_>,
     owner: &str,
     repo: &str,
     commit_oid: blaze_git::Oid,
-    home: &str,
     heap: &'static blaze_own::Heap,
 ) -> Result<crate::source_tree::SourceTree, RemoteCheckoutError> {
     let alloc = heap.alloc();
@@ -432,10 +425,8 @@ fn fetch_github_pack_v2_into_codedb(
         })?;
 
     crate::source_tree::SourceTree::open_or_import_remote_pack(
-        Some(home),
         commit_oid,
         pack_bytes.as_slice(),
-        repo,
         heap,
     )
     .map_err(|why| RemoteCheckoutError::Unpack {

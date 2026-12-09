@@ -40,5 +40,4 @@ text size and ranges	crates/blaze-text-size	blaze_text_size::TextRange
 toml	crates/blaze-toml	blaze_toml::Document
 unicode tables	crates/blaze-unicode	blaze_unicode
 url	crates/blaze-url	blaze_url::Url
-workspace query (sigs, fields, callers, deps, tests)	crates/blaze-ws-query	blaze_ws_query
 zstd	crates/blaze-zstd	blaze_zstd

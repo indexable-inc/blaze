@@ -1,16 +1,16 @@
 ---
 status: plan
-summary: "Blaze's 2-Flat-SoA-IR Architecture (untyped per-file flat SoA ZIR + unified two-stage typed SSA flat SoA SIL/AIR) plus an in-RAM DBSP/differential overlay over blaze-code-db and LtHash for < 1 ms live edits, a 3-phase strangler/whole-port execution plan with net-negative LOC deletion targets, and a differential blaze-sim DST oracle + bottom-up real-crate graduation ladder."
+summary: "Blaze's 2-Flat-SoA-IR Architecture (untyped per-file flat SoA ZIR + unified two-stage typed SSA flat SoA SIL/AIR) plus an in-memory source overlay using LtHash for < 1 ms live edits, a 3-phase strangler/whole-port execution plan with net-negative LOC deletion targets, and a differential blaze-sim DST oracle + bottom-up real-crate graduation ladder."
 date: 2026-12-07
 phase: partial
-built: [crates/blaze-zir, crates/blaze-air, crates/blaze-code-db/src/diff_overlay.rs]
+built: [crates/blaze-zir, crates/blaze-air, crates/blaze-cli/src/source_tree.rs]
 ---
 # Two Flat-SoA IRs and an In-RAM Differential Overlay
 
 ## Today
 
 - `crates/blaze-zir` and `crates/blaze-air` have initial implementations that the `blaze-two-ir` binary exercises. Integration into the main compiler pipeline remains planned.
-- Built: `crates/blaze-code-db/src/diff_overlay.rs` implements the differential overlay. Integration with the daemon, IDE, and REPL remains planned.
+- Built: `crates/blaze-cli/src/source_tree.rs` tracks local file and item deltas in memory. Integration with the IDE and REPL remains planned.
 
 ## Thesis
 
@@ -20,7 +20,7 @@ This spec defines Blaze's end-state compiler core: **exactly two immutable, zero
 
 1. **IR 1 — `ZIR` (`crates/blaze-zir`):** Untyped, per-file, flat SoA representation lowered directly from `crates/parser` tokens, with a cold item-relative span side-table, opaque macro-call nodes, and identical-format macro-expansion side-slabs. Zero dependency on types, name resolution, `cfg`, or other crates.
 2. **IR 2 — `SIL/AIR` (`crates/blaze-air` unified with `crates/blaze-lir`):** Unified typed SSA flat SoA buffer with **single-buffer, two-stage in-place lowering** — Stage A high-level ownership/place/region ops checked in-place by borrowck, moveck, drop elaboration, and O(1) typed lints, then lowered in-place to Stage B raw SSA ops consumed directly by `aegraph` (hot path) and TPDE `DirectFastIselSink` (cold path, `lir_op_allocs == 0`) — paired with check-once polymorphism, Swift-style witness tables, and PGO-guided hot specialization.
-3. **In-RAM Differential Overlay (`crates/blaze-code-db/src/diff_overlay.rs`):** Thin DBSP Z-set overlay over persistent `crates/blaze-code-db` (`CodeDb`/`CodeDbTx`) and `crates/blaze-cas` (`LtHash`, `HomogeneousRibbon`, `PtrHash`, plain segments) delivering `< 1 ms` live daemon/IDE/REPL edit latency while preserving 100% stateless CAS durability and cold-restart determinism ([bottom.md](bottom.md)).
+3. **In-memory source overlay:** The CLI tracks file contributions and item deltas using LtHash for live edits. Semantic Code DB queries use the private ix service through `blaze login` and `blaze query`.
 
 ---
 
@@ -57,7 +57,7 @@ Four root duplications dominate compile latency and codebase complexity:
 1. **4x front-end syntax transforms:** Every source file is tokenized (`parser`), optionally tree-built (`syntax`), outlined (`blaze-file-items` / `blaze-surface`), lowered to untyped nodes (`blaze-lower`), and re-indexed into `TypeckBody` (`BodyView`) before type checking starts.
 2. **Sparse `Checked` side-tables force double lowering:** `blaze_typeck::Checked<'a>` (`bzchkd13`) stores 20+ parallel side-tables (`expr_ty`, `pat_ty`, `adjusts`, `callees`, `expr_defs`, `captures`, `capture_places`, `closures`, `call_using_args`, `local_region_owners`, `findings`) keyed by `ExprId`/`PatId`. Both `blaze-flow-lower` and `blaze-body-lower` must independently re-walk the body AST, re-apply adjustments, re-desugar pattern matches, and re-construct drop scopes.
 3. **3x overlapping CFG/place/statement IRs:** `blaze-flow::Flow<A>`, `blaze-body::Body` (`BZIR01`), and `blaze-lir::Func` each define separate local tables, basic block ranges, operand pools, and span columns. `blaze-ladder`'s kept-body path literally builds `blaze_body::Body`, projects it *back* into `Flow<A>` via `blaze-body-flow`, elaborates drops into a second `Body` copy via `blaze-body-drops`, verifies again, and finally lowers to `blaze_lir::Func` via `blaze-body-build`.
-4. **Disk-oriented commits on interactive keystrokes:** `crates/blaze-code-db` (`CodeDb` / `CodeDbTx`, `BZDB01` superblock + ring WAL + append slab) and `crates/blaze-cas` guarantee crash-safe cold restarts, but interactive daemon/IDE/REPL sessions lack an in-RAM differential layer for sub-millisecond single-item propagation.
+4. **Interactive latency:** Rebuilding module tables on each keystroke adds unnecessary work. Track source edits in memory and propagate changes to affected compiler facts.
 
 ---
 
@@ -106,7 +106,7 @@ ZirView<'a> (magic = b"BZZIR01\0", 8-byte aligned sections)
 
 **Cache & Invalidation Properties:**
 - **10 bytes/instruction hot footprint** (`1 B tag + 1 B flags + 8 B data`): ~6 instructions per 64-byte cache line. Cold spans (`inst_span_delta`, `item_file_starts`, `line_starts`) sit in separate trailing pages and never enter L1 during hashing, name resolution, or type checking.
-- **Span-free structural hashing by construction:** `item_sig_hash` and `item_body_hash` hash normalized `(tags, flags, data, extra, strings)` slices with local binding indices instead of byte offsets. Reformatting, editing comments, or reordering items in a file changes `item_file_starts` / `line_starts` only and leaves every `item_sig_hash` and `item_body_hash` **byte-identical** ([token-keys.md](token-keys.md), `crates/blaze-code-db` `SemanticItemId`).
+- **Span-free structural hashing by construction:** `item_sig_hash` and `item_body_hash` hash normalized `(tags, flags, data, extra, strings)` slices with local binding indices instead of byte offsets. Reformatting, editing comments, or reordering items in a file changes `item_file_starts` / `line_starts` only and leaves every `item_sig_hash` and `item_body_hash` **byte-identical** ([token-keys.md](token-keys.md)).
 - **Lazy body lowering for large files:** Outlining a 30k-line file populates the per-item directory and signature ranges while leaving untouched body ranges as `raw_tokens` slices lowered to `ZirInst` on first demand (or re-lowering only the edited item range on incremental edits).
 
 ### 2.3 Opaque Macro-Call Nodes and Identical-Format Expansion Side-Slabs
@@ -203,25 +203,11 @@ Two zero-copy backend paths consume Stage B directly:
 
 ---
 
-## 4. In-RAM Differential Overlay over `blaze-code-db` + `LtHash` (`crates/blaze-code-db/src/diff_overlay.rs`)
+## 4. In-memory source overlay and planned propagation
 
-### 4.1 Design Goal: `< 1 ms` Live Edits Without Weakening Stateless CAS
+The local source tree overlays changed files on a checkout or an in-memory Git pack. It uses LtHash to fingerprint the effective tree and parses edited Rust files to report top-level item deltas. The overlay performs no indexing writes. Compiler outputs continue to use content-addressed records.
 
-Persistent `crates/blaze-code-db` (`CodeDb` / `CodeDbTx` over `BZDB01` alternating superblock, ring WAL, and append-only slab in `crates/blaze-code-db/src/store.rs`) and `crates/blaze-cas` (plain content-addressed segments, `HomogeneousRibbon` filter, `PtrHash`, `LtHash`) are designed for crash-safe, stateless cold restarts (Rule 51). For interactive daemon, IDE/LSP, and `blaze repl` loops, mutating disk on every keystroke or rebuilding module tables from scratch adds unnecessary milliseconds.
-
-`DiffOverlay<'a>` is a **thin, strictly ephemeral, in-RAM DBSP / differential Z-set overlay** stacked over an immutable `VerifiedSnapshot` and `blaze-cas` plain store:
-
-```text
-Live Daemon / IDE / REPL Query
-   │
-   ▼
-DiffOverlay<'a>  (in-RAM Z-set deltas + LtHash fingerprints; 0 disk writes)
-   │  miss -> fall through read-only
-   ▼
-VerifiedSnapshot (crates/blaze-code-db) + Plain CAS Segments (crates/blaze-cas)
-```
-
-### 4.2 Z-Set Delta State and Exact Reverse-Read Propagation
+### 4.1 Planned Z-Set Delta State and Exact Reverse-Read Propagation
 
 - **Signed Z-set deltas (`Δ`):** Every editable layer holds only changed entries with integer multiplicity (`+1` inserted, `-1` retracted):
   - `delta_zir: Map<FileId, ZirOverlayEntry>` — newly lowered `ZirFile` for edited buffers plus the item-level diff `ΔItems: Vec<(ItemKey, HashDelta)>`.
@@ -230,16 +216,15 @@ VerifiedSnapshot (crates/blaze-code-db) + Plain CAS Segments (crates/blaze-cas)
   - `delta_air: Map<ItemKey, AirOverlayEntry>` — re-checked Stage-A `AirFunc`, `CheckSummary`, and item-relative findings.
   - `reverse_reads: ReverseReadIndex` — built **strictly from each cached record's exact sealed `Reads` list** (never a hand-maintained speculative dependency graph). When a fact `q` changes, `reverse_reads` yields the exact set of items whose sealed read list contains `q`.
 
-### 4.3 O(1) Homomorphic State Fingerprinting & Early Cutoff with `LtHash`
+### 4.2 O(1) Homomorphic State Fingerprinting & Early Cutoff with `LtHash`
 
 `crates/blaze-cas/src/lthash.rs` already ships pure `#![no_std]` `#![blaze::sans_io]` `LtHash([u16; 1024])` (2,048 bytes of 1,024 independent wrapping `u16` lanes expanded via BLAKE3 XOF, supporting `add`, `remove`, `combine`, `subtract`, and `checksum`).
 
 1. **O(1) incremental aggregate digests:** Each module export class, impl bucket, crate declaration set, and active workspace view maintains a running `LtHash`. Editing `k` items updates the affected aggregate digest in **O(k)** (`h.remove(&old_digest); h.add(&new_digest)` — ~150 ns/item via NEON/AVX-512 lane arithmetic).
 2. **Instant early cutoff:** If an edit leaves `item_sig_hash` unchanged (body-only edit), the module's export `LtHash` and impl-bucket `LtHash` deltas are **zero** (`Δ = 0`). Scope propagation, impl-bucket updates, and all caller checks terminate immediately — only the edited body's Stage-A `AirFunc` re-runs.
-3. **Algebraic equivalence with stateless CAS:** Because `LtHash` forms a commutative abelian group (`(Z / 2^16 Z)^1024`), applying any sequence of live overlay deltas in RAM yields the **byte-identical `LtHash::checksum()`** as committing the resulting files to `CodeDb` and rebuilding cold from scratch.
-4. **Zero-weakening durability:** On explicit save/commit/build, `CodeDbTx` flushes only dirty `BZZIR01` / `BZAIR01` / `bzcode10` records to `blaze-cas`, commits one `AlternatingSuperblock` flip, and clears `DiffOverlay` (`Δ = ∅`). If the daemon crashes or restarts at any point, zero corrupted state exists on disk; the next invocation resumes cleanly from the last committed `VerifiedSnapshot` and CAS segments.
+3. **Rebuild equivalence:** Applying the file contributions incrementally yields the same checksum as recomputing the effective tree from scratch.
 
-### 4.4 Single-Body Live Edit Latency Budget (`< 1 ms` P99, Apple M-Series)
+### 4.3 Single-Body Live Edit Latency Budget (`< 1 ms` P99, Apple M-Series)
 
 | Step | Work | Target Budget |
 |---|---|---:|
@@ -278,11 +263,11 @@ Each phase follows Rule 24 (**whole-ports**: once parity reaches 100%, delete th
 
 ### Phase 3 — Collapse `syntax` / `blaze-file-items` / `blaze-lower` / `blaze-surface` / `front2` into `ZIR` + Wire In-RAM Overlay
 
-- **Scope:** Implement `crates/blaze-zir` (`BZZIR01`) lowering directly from `crates/parser` events, and route `crates/blaze-expand` directly into identical-format `ZirSlab`s. Port `crates/blaze-scope` (R1–R11 module cells), `crates/blaze-typeck`, and `crates/blaze-lint` (`SEQ_DFA` + structural rules) onto `ZirView<'a>`. Enable `crates/blaze-code-db/src/diff_overlay.rs` (`DiffOverlay` + `LtHash` early cutoff) for daemon, IDE, and `blaze repl`.
+- **Scope:** Implement `crates/blaze-zir` (`BZZIR01`) lowering directly from `crates/parser` events, and route `crates/blaze-expand` directly into identical-format `ZirSlab`s. Port `crates/blaze-scope` (R1–R11 module cells), `crates/blaze-typeck`, and `crates/blaze-lint` (`SEQ_DFA` + structural rules) onto `ZirView<'a>`. Use the source overlay and LtHash early cutoff for daemon, IDE, and `blaze repl`.
 - **Invariant checks:**
   - Byte-identical `ZirFile` across 1-thread vs N-thread execution; zero `item_sig_hash`/`item_body_hash` churn across formatting, comment, or item-reordering edits.
   - 100% pass rate on all R1–R11 randomized completion-order name-resolution DSTs.
-  - `DiffOverlay` `LtHash::checksum()` matches cold `CodeDb` rebuild checksum across `crates/blaze-sim` edit/crash/fault DSTs with typed `plants!` negative controls.
+  - The source overlay checksum matches a cold source-tree rebuild across `crates/blaze-sim` edit/crash/fault DSTs with typed `plants!` negative controls.
   - Measured `< 1 ms` P99 single-body edit latency in daemon/REPL span profiles.
 - **Deletion targets:** Delete `crates/blaze-file-items` (-11.5k LOC), `crates/blaze-lower` (-21.2k LOC), `crates/blaze-surface` file/item wrappers (~-9k LOC), `crates/syntax` compiler-path tree/glue (~-25k LOC), and `crates/blaze-ladder/src/front2` orchestration glue (~-110k to -140k LOC).
 - **Phase 3 net LOC delta:** **`~-150k to -185k LOC`**.
@@ -309,7 +294,7 @@ Built on `crates/blaze-sim` (`Tape`, `Config::cases`, `shrink`, `differ`, `SimLi
 - **Live Oracle Assertion:** Every generated program compiles and runs through **both** the new 2-IR pipeline and the current pipeline as a live reference oracle, asserting:
   1. **Identical accept / reject verdict** (and matching diagnostic class: syntax, name, type, move, borrow, lint).
   2. **Identical runtime outputs** (return value, exit code, drop-order trace, trap/panic class, and emitted output bytes via `bzcode10` execution).
-  3. **Overlay & durability equivalence:** Random sequences of live edits, rollbacks, and injected `StorageFaultSwarm` crashes assert `DiffOverlay` + `LtHash` produces byte-identical results and checksums to a cold stateless rebuild from `CodeDb`/`blaze-cas`, backed by planted-bug controls that prove the oracle catches stale reads, dropped invalidations, and torn commits.
+  3. **Overlay & durability equivalence:** Random sequences of live edits, rollbacks, and injected `StorageFaultSwarm` crashes assert the source overlay and LtHash match a cold rebuild from source files and compiler records, backed by planted-bug controls that prove the oracle catches stale reads, dropped invalidations, and torn commits.
 - **Automatic shrinking:** Any divergence shrinks deterministically via `blaze-sim::shrink` to a minimal `BLAZE_SIM_TAPE` regression test before work proceeds.
 
 ### 6.2 Bottom-Up Real-Crate Graduation Ladder

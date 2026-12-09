@@ -451,7 +451,6 @@ dependencies = [
  "blaze-cert",
  "blaze-cli-spec",
  "blaze-code",
- "blaze-code-db",
  "blaze-codemod",
  "blaze-comptime",
  "blaze-comptime-sys",
@@ -510,7 +509,6 @@ dependencies = [
  "blaze-typeck",
  "blaze-unit-graph",
  "blaze-world",
- "blaze-ws-query",
  "blaze-zir",
  "edition",
  "parser",
@@ -532,25 +530,6 @@ dependencies = [
  "blaze-ids",
  "blaze-leb128",
  "blaze-own",
-]
-
-[[package]]
-name = "blaze-code-db"
-version = "0.0.0"
-dependencies = [
- "blaze-blake3",
- "blaze-codemod",
- "blaze-git",
- "blaze-git-fetch",
- "blaze-id",
- "blaze-item-merkle",
- "blaze-lex",
- "blaze-own",
- "blaze-sim",
- "blaze-std",
- "blaze-surface",
- "blaze-world",
- "blaze-zir",
 ]
 
 [[package]]
@@ -1495,28 +1474,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-project"
-version = "0.0.0"
-dependencies = [
- "blaze-code-db",
- "blaze-id",
- "blaze-own",
-]
-
-[[package]]
-name = "blaze-project-ruby"
-version = "0.0.0"
-dependencies = [
- "blaze-code-db",
- "blaze-git",
- "blaze-id",
- "blaze-item-merkle",
- "blaze-own",
- "blaze-project",
- "blaze-std",
-]
-
-[[package]]
 name = "blaze-query"
 version = "0.0.0"
 
@@ -2033,7 +1990,6 @@ name = "blaze-typeck"
 version = "0.0.0"
 dependencies = [
  "blaze-air",
- "blaze-code-db",
  "blaze-expand",
  "blaze-formal",
  "blaze-format-core",
@@ -2128,15 +2084,6 @@ dependencies = [
  "blaze-world",
  "blaze-zir",
  "edition",
-]
-
-[[package]]
-name = "blaze-ws-query"
-version = "0.0.0"
-dependencies = [
- "blaze-code-db",
- "blaze-lex",
- "blaze-own",
 ]
 
 [[package]]

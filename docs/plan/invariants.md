@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-303 invariants, 51 refinements, 13 reference models.
-By level: 241 tested, 96 simulated, 1 model-checked, 16 proved.
+301 invariants, 51 refinements, 13 reference models.
+By level: 239 tested, 96 simulated, 1 model-checked, 16 proved.
 
 ## Invariants
 
@@ -106,13 +106,6 @@ By level: 241 tested, 96 simulated, 1 model-checked, 16 proved.
   Controls: `results_left_in_claimer_order`.
 - **`the_rows_looked_at_cover_every_change_and_no_more_when_nothing_moved`** *simulated* (`crates/blaze-cli/src/tests/journal_sweep_tests.rs`): the journal sweep inspects every row affected by a change, folder event, lost subtree, or untrusted journal continuation, and inspects no checkout row when nothing moved.
   Controls: `a_lost_subtree_ignored`, `a_folder_name_not_reaching_beneath_it`, `a_reset_or_a_future_id_trusted`.
-
-### blaze-code-db
-
-- **`dst_256_seeds_semantic_id_alpha_rename_and_relocation_invariance`** *tested* (`crates/blaze-code-db/src/semantic_nbe_tests.rs`): for every randomly generated typed AST, alpha-renaming bound variables/params/ type-params, permuting commutative operands/effect-rows/refinements, and relocating across files/modules/spans preserves `SemanticItemId` bit-for-bit, while changing the effect row changes `SemanticItemId`.
-  Controls: `semantic_planted_bugs`.
-- **`dst_256_seeds_nbe_normalization_preserves_eval_semantics`** *tested* (`crates/blaze-code-db/src/semantic_nbe_tests.rs`): for every randomly generated closed typed NbE term `e` (ground int, open lambda, or type-level `[u32; e]`), NbE normalization preserves evaluation semantics (`eval(e) == eval(nbe_normalize(e))`) and is strictly idempotent (`nbe(nbe(e)) == nbe(e)` and `semantic_id(nbe(e)) == semantic_id(nbe(nbe(e)))`).
-  Controls: `semantic_planted_bugs`.
 
 ### blaze-columns
 

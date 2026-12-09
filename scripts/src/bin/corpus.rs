@@ -2106,14 +2106,10 @@ fn is_fuel_exhaustion(lower: &str) -> bool {
     lower.contains("fuel exhausted")
 }
 
-/// Non-fatal advisory warnings emitted by Blaze (such as code-db merkle indexing warnings) that
-/// must never mask a crate's actual compile/refusal error.
+/// Warnings that must never mask a compile or refusal error.
 fn is_non_fatal_warning_line(line: &str) -> bool {
     let t = line.trim();
-    t.starts_with("blaze: could not index disk read")
-        || t.contains("blaze-code-db merkle error:")
-        || t.starts_with("warning:")
-        || t.starts_with("warning[")
+    t.starts_with("warning:") || t.starts_with("warning[")
 }
 
 /// High-signal Blaze compiler diagnostic lines that do not start with `error[`/`error:`.
@@ -7103,44 +7099,6 @@ fn bare_unit_test() {}
         let abs_err = copy_tree_safe_symlinks(&abs_src, &tmp.path().join("abs-dst"))
             .expect_err("absolute symlink must be refused");
         assert!(abs_err.contains("absolute symlink"), "unexpected err: {abs_err}");
-    }
-
-    #[test]
-    fn extract_first_error_ignores_merkle_index_warnings_and_prefers_real_errors() {
-        let merkle_warn = "blaze: could not index disk read src/lib.rs: blaze-code-db merkle error: duplicate ItemKey 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef in module tree";
-
-        // 1. Real `error[E...]` wins over leading merkle warning.
-        let with_e_code = format!(
-            "blaze 0.2-dev (src-abc, nightly)\n{merkle_warn}\nerror[E0433]: failed to resolve: use of undeclared crate `mio`\n"
-        );
-        let first1 = extract_first_error(&with_e_code);
-        assert!(first1.starts_with("error[E0433]:"), "got: {first1}");
-        assert!(!first1.contains("merkle error"), "got: {first1}");
-
-        // 2. `note: ... refused` wins over leading merkle warning and generic summary.
-        let with_refused = format!(
-            "{merkle_warn}\nnote: `src/lib.rs`: body `foo`: refused: unsupported inline asm\nerror: check failed\n"
-        );
-        let first2 = extract_first_error(&with_refused);
-        assert!(first2.contains("refused: unsupported inline asm"), "got: {first2}");
-        let sig2 = normalize_signature(Status::CompileErr, 1, &first2, 60);
-        assert_eq!(sig2, "refused: unsupported inline asm");
-
-        // 3. `Head could not be frozen` wins over merkle warning.
-        let with_head = format!(
-            "{merkle_warn}\nHead could not be frozen for crate `serde_derive`\n"
-        );
-        let first3 = extract_first_error(&with_head);
-        assert!(first3.contains("Head could not be frozen"), "got: {first3}");
-        assert!(!first3.contains("merkle error"), "got: {first3}");
-
-        // 4. `MacroModule` failure wins over merkle warning.
-        let with_macro = format!(
-            "{merkle_warn}\nMacroModule expansion refused for `syn::derive`\n"
-        );
-        let first4 = extract_first_error(&with_macro);
-        assert!(first4.contains("MacroModule"), "got: {first4}");
-        assert!(!first4.contains("merkle error"), "got: {first4}");
     }
 
     #[test]

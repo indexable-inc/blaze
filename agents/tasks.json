@@ -94,7 +94,6 @@
         "merge-train-batch-15b"
       ],
       "touches": [
-        "crates/blaze-code-db/",
         "crates/blaze-formal/",
         "crates/blaze-ladder/src/front2/",
         "crates/blaze-machine/",

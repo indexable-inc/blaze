@@ -188,8 +188,8 @@ impl WorkspaceSourceLoader {
     }
 
     /// Batch-reads UTF-8 files listed in `rel_paths` in exact input order, skipping absent,
-    /// oversized (> `max_file_bytes`), or non-UTF-8 files (matching `query_command` &
-    /// `pkg_selector` scan semantics) while stopping once `total_bytes >= max_total_bytes`.
+    /// oversized (> `max_file_bytes`), or non-UTF-8 files while stopping once
+    /// `total_bytes >= max_total_bytes`.
     pub(crate) fn read_batch_utf8_lenient<W: bstd::error::Why>(
         &mut self,
         cx: &Cx,

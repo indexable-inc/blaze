@@ -8,12 +8,13 @@
 
 use std::format;
 
-use blaze_code_db::{LtHash, file_contribution};
 use blaze_core::{FileName, sim::Journal};
 use blaze_sim::{Broke, Config, Tape, check, control};
 use bstd::fs::{Content, Durable, Stamp};
 use bstd::host::BuildId;
 use bstd::io::{Io, Limits, SimWorld};
+
+use crate::source_tree::file_contribution;
 
 use super::*;
 
@@ -149,14 +150,14 @@ fn held_journal_edits_drain_only_the_changed_files_and_items() {
                     continue;
                 }
                 let bytes = if i == 0 { first } else { BASE };
-                cold.add_contribution(&file_contribution(name, bytes, true));
+                cold.add(&file_contribution(name, bytes, true));
             }
             if added {
-                cold.add_contribution(&file_contribution("added.rs", CHANGED, true));
+                cold.add(&file_contribution("added.rs", CHANGED, true));
             }
-            cold.add_contribution(&file_contribution("nested/unchanged.rs", BASE, true));
+            cold.add(&file_contribution("nested/unchanged.rs", BASE, true));
             let asset = if deleted { CHANGED_ASSET } else { ASSET };
-            cold.add_contribution(&file_contribution("settings.txt", asset, false));
+            cold.add(&file_contribution("settings.txt", asset, false));
             assert_eq!(driver.last_lthash.to_bytes(), cold.to_bytes());
         };
         check_hash(&driver, BASE, false, false);
