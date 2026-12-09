@@ -967,6 +967,9 @@ pub(crate) fn is_deferred_linux_sysroot_error(
             .contains("Linux host sysroot was not resolved for this command")
 }
 
+/// Typed failure from lazily opening the wave-scoped Linux host native runner (Rule 19).
+struct DepLinuxNativeRunError(blaze_own::String<SharedAlloc<'static>>);
+
 #[expect(clippy::too_many_arguments, reason = "explicit capability arguments for wave-scoped Linux native runner setup")]
 fn open_dep_linux_native_run(
     store: &Path,
@@ -976,8 +979,8 @@ fn open_dep_linux_native_run(
     host_env: NativeHostEnv<'_>,
     heap: &'static blaze_own::Heap,
     shared: SharedAlloc<'static>,
-) -> Result<OwnArc<DepLinuxNativeRun, SharedAlloc<'static>>, blaze_own::String<SharedAlloc<'static>>> {
-    let err_str = |s: &str| blaze_own::String::from_str_in(s, shared);
+) -> Result<OwnArc<DepLinuxNativeRun, SharedAlloc<'static>>, DepLinuxNativeRunError> {
+    let err_str = |s: &str| DepLinuxNativeRunError(blaze_own::String::from_str_in(s, shared));
     let Some(workers) = core::num::NonZeroU32::new(workers) else {
         return Err(err_str(
             "the command's worker count is 0: the native runner's jobserver needs at least one",
@@ -1162,7 +1165,7 @@ pub(crate) struct NativeWaveCache {
     /// Lazily initialized wave-scoped Linux host native runner used ONLY when a cold proc-macro
     /// dependency build script runs on Linux and the command deferred `env.linux_sysroot` (Rule 51).
     linux_native_run: bstd::sync::Once<
-        Result<OwnArc<DepLinuxNativeRun, SharedAlloc<'static>>, blaze_own::String<SharedAlloc<'static>>>,
+        Result<OwnArc<DepLinuxNativeRun, SharedAlloc<'static>>, DepLinuxNativeRunError>,
     >,
 }
 
@@ -1259,7 +1262,7 @@ impl NativeWaveCache {
             })?;
         match slot {
             Ok(run) => Ok(OwnArc::clone(run)),
-            Err(msg) => Err(SelfCompileError::HostToolUnavailable(msg.as_str().into())),
+            Err(err) => Err(SelfCompileError::HostToolUnavailable(err.0.as_str().into())),
         }
     }
 
@@ -3608,7 +3611,7 @@ fn run_dep_build_script(
                             heap,
                             heap.shared(),
                         )
-                        .map_err(|msg| SelfCompileError::HostToolUnavailable(msg.as_str().into()))?;
+                        .map_err(|err| SelfCompileError::HostToolUnavailable(err.0.as_str().into()))?;
                         (None, Some(lr))
                     }
                 },
@@ -8626,7 +8629,7 @@ mod tests {
         };
         let io = bstd::test::native(tmp).expect("native io");
         let cx = io.cx(bstd::test::BUDGET, 4 << 20).expect("native cx");
-        let root_dir = io.fs().root();
+        let root_dir = io.fs().expect("fs").root();
         let ensure_dir = |rel: &str| {
             let mut prefix = blaze_own::String::new_in(heap.alloc());
             for seg in rel.split('/') {
