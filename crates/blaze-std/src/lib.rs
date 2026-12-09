@@ -298,6 +298,7 @@ pub mod io;
 pub mod iter;
 /// RFC 7519 JWT and RFC 7515 JWS (`HS256` & `EdDSA`) signing and verification with explicit clock.
 pub mod jwt;
+pub mod keyof;
 /// The keychain: `Keys`, by named key, and the `Secret` a fetch gives.
 pub mod keys;
 /// A key-value store beneath a directory: `Kv`, by typed `Key`.

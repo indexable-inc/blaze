@@ -60,13 +60,17 @@ pub use impl_for::{
 };
 pub use plant::HostPlant;
 pub use types::{
-    ComptimeType, ComptimeTypeArena, FieldDesc, FieldVis, IdentError, MAX_CYCLE_DEPTH,
-    MAX_CYCLE_VISITS, MAX_GENERIC_ARGS, MAX_SYNTHESIZED_FIELDS, PrimType,
-    SYNTHESIZED_STRUCT_DOMAIN, SourceStructEntry, StructDesc, StructRepr, SynthesizedField,
-    SynthesizedStructEntry, SynthesizedStructKey, TYPE_KEY_DOMAIN, TextSpan, TypeExprKind, TypeKey,
-    TypeSynthesisError, diff_fn_key, is_rust_keyword, partial_fn_key, soa_columns_fn_key,
-    strip_raw_ident, synthesize_diff, synthesize_mapped_fields, synthesize_partial,
-    synthesize_soa_columns, validate_ident,
+    ComptimeType, ComptimeTypeArena, DocumentedFieldDesc, EnumDesc, EnumRepr, EnumVariantDesc,
+    FieldDesc, FieldVis, IdentError, KeyOfFieldMeta, MAX_CYCLE_DEPTH, MAX_CYCLE_VISITS,
+    MAX_GENERIC_ARGS, MAX_SYNTHESIZED_FIELDS, MAX_SYNTHESIZED_VARIANTS, PrimType,
+    SYNTHESIZED_ENUM_DOMAIN, SYNTHESIZED_STRUCT_DOMAIN, SourceStructEntry, StructDesc, StructRepr,
+    SynthesizedEnumEntry, SynthesizedEnumKey, SynthesizedEnumVariant, SynthesizedField,
+    SynthesizedStructEntry, SynthesizedStructKey, TYPE_KEY_DOMAIN, TextSpan, Type, TypeExprKind,
+    TypeKey, TypeSynthesisError, diff_fn_key, is_rust_keyword, key_of_fn_key, omit_fn_key,
+    partial_fn_key, pick_fn_key, required_fn_key, soa_columns_fn_key, strip_raw_ident,
+    synthesize_diff, synthesize_key_of, synthesize_mapped_fields, synthesize_omit,
+    synthesize_partial, synthesize_pick, synthesize_required, synthesize_soa_columns,
+    validate_ident,
 };
 pub use wire::{WireError, WireLimits};
 
