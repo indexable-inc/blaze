@@ -948,7 +948,6 @@ where
 }
 
 /// Planted-bug variant of [`falsify_pattern_domain_laws`] (`LawPlant::SkipExhaustiveWitnessCheck`).
-#[allow(clippy::too_many_arguments)]
 pub fn falsify_pattern_domain_laws_planted<P, M, S, W>(
     pats: &[P],
     universe: &P,

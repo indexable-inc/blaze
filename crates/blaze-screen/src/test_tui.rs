@@ -1475,7 +1475,6 @@ fn render_header_progress(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments, reason = "pure layout split-pane renderer")]
 fn render_wide_body(
     row_idx: &mut usize,
     total_rows: usize,
@@ -1551,7 +1550,6 @@ fn render_wide_body(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments, reason = "pure layout stacked renderer")]
 fn render_medium_body(
     row_idx: &mut usize,
     total_rows: usize,
@@ -1776,7 +1774,6 @@ fn render_suite_row(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments, reason = "pure slot renderer")]
 fn render_executing_slot(
     row: &mut RowWriter<'_>,
     item_row: usize,

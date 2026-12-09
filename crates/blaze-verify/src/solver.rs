@@ -390,7 +390,6 @@ pub fn prove_pred_with_stats_planted<'id>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn solve_query_planted<'id>(
     ir: &VerifyIr<'id>,
     original_pred: PredId,
