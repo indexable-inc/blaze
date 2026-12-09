@@ -497,3 +497,10 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 - **Kind**: `tooling` + `language`
 - **Friction / Bug**: (1) No release has shipped `x86_64-unknown-linux-gnu` since 0.20261122.0, so an x86-64 host cannot install a blaze that reads the current tree (the 0.20261122.0 one refuses today's workspace manifests), and the tree no longer builds with rustc (`using alloc` in blaze-own), so an x86-64 machine has no way in but a cross-built seed. (2) A cold `blaze check --target x86_64-unknown-linux-gnu` of the emitter crates needs >40 min on 4 cores and a cold AOT `blaze-cli` for x86-64 compiles ~676k functions (~4.3 h at ~49/s on 3 code workers); the remote cache answers none of x86-64's body records. (3) C-variadic definitions (`open`, `execl*`, `fcntl` in blaze-launch-rt and blaze-comptime-sys) were not lowered for the SysV64 `va_list`, so no blaze-launcher could be built for x86-64 Linux at all (fixed on the fork's x86-64/support: `VaListKind::SysV64`, `blaze.va_start_sysv64`).
 - **Request**: A release gate that refuses to publish when any target in `RELEASE_TARGETS` is missing, an x86-64 seed path in `release.yaml` that does not depend on the arm64 pre-fanout check, and x86-64 body records in the remote cache.
+
+### 2026-12-09 — export LTO stops at the first refused function; target-blind NEON idioms
+
+- **Area**: `crates/blaze-ladder/src/run/export_lto_all.rs`, `crates/blaze-emit/src/opt/mod.rs` (`SimdIdiomOpts`)
+- **Kind**: `tooling`
+- **Friction / Bug**: The x86-64 `blaze-cli` cross-build ran ~4.5 h (walk + all-crate LTO) and then failed on one function (`blaze_columns::enc::bits::unpack`: `enable_tbl` lowered its scalar `swizzle_dyn` loop to `blaze.neon.tbl16` on every arch, which x86-64 emits only with AVX2). Export LTO reports only the first refusal, so each further refusal costs another full cold cross-build.
+- **Request**: Export LTO collects every function the tier refuses and reports them all (or a cheap `blaze check --target`-time pass that runs each tier's precheck over every reachable body); midend idiom passes take their gates from the target's emitter instead of defaulting on.
