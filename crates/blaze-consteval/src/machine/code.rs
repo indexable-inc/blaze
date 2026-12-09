@@ -3352,6 +3352,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         self.to_list(cc, fail, j);
                     }
                 }
+                Pat::Regex { .. } => return Err(unsupported("a regex pattern (`re\"...\"`) in a constant")),
                 Pat::TupleStruct { elems, rest, .. } => {
                     let Some(Def::Ctor { variant, .. }) = self.pat_def_c(cc, p) else { return Err(malformed("a tuple-struct pattern with no constructor")) };
                     self.if_variant(cc, code, pl, t, variant, fail)?;

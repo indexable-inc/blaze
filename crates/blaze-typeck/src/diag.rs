@@ -319,6 +319,9 @@ pub enum DiagCode {
     /// bitfield in a bit-packed struct (`#[repr(packed)]` / `#[repr(wire)]` with arbitrary
     /// bit-width integer fields).
     UnalignedBitfieldRef,
+    /// Invalid or non-regular `re"..."` regex pattern (syntax error, backreference, lookaround,
+    /// unsupported anchor, or DFA state budget exceeded; `rules/match_exhaust.rs`).
+    InvalidRegexPattern,
 }
 
 impl DiagCode {
@@ -442,6 +445,7 @@ impl DiagCode {
             DiagCode::InferredVariantNotEnum => "E0308",
             DiagCode::InferredVariantUnknown => "E0599",
             DiagCode::UnalignedBitfieldRef => "E0793",
+            DiagCode::InvalidRegexPattern => "E0000",
         }
     }
 }

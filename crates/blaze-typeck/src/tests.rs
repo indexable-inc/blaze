@@ -2054,3 +2054,134 @@ fn bitfield_value_access_allowed_and_unaligned_ref_refused() {
         checked_bad.diags
     );
 }
+
+/// End-to-end `Pat::Regex` wiring through `rules/pat.rs` + `rules/match_exhaust.rs` ->
+/// `crate::regex_dfa::check_regex_match`: shadowed arm witness, missing witness, exhaustive
+/// regex cover without `_`, non-regular regex refusal, and non-string scrutinee mismatch.
+#[test]
+fn regex_match_exhaustiveness_shadowing_and_witnesses() {
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+
+    let mut fx = Fx::new();
+    let t_str = fx.ty(PNode::Str);
+    let t_ref_str = fx.ty(PNode::Ref(Mutbl::Not, t_str));
+    let t_i32 = fx.ty(PNode::Int(IntTy::I32));
+    let t_u32 = fx.ty(PNode::Uint(UintTy::U32));
+    let fn_str = fx.func("route", 0, &[t_ref_str], t_i32, Default::default());
+    let fn_u32 = fx.func("bad_scrutinee", 0, &[t_u32], t_i32, Default::default());
+    fx.finish();
+
+    let run = |owner: ItemKey,
+               asm_text: &str,
+               pats: &[Pat],
+               pat_ranges: &[Range],
+               exprs: &[Expr],
+               expr_ranges: &[Range],
+               arms: &[Arm],
+               root: ExprId| {
+        let mut bv = empty_body(owner, PTys::EMPTY, root);
+        let params = [PatId(0)];
+        bv.params = &params;
+        bv.pats = pats;
+        bv.pat_ranges = pat_ranges;
+        bv.exprs = exprs;
+        bv.expr_ranges = expr_ranges;
+        bv.arms = arms;
+        bv.asm_text = asm_text;
+        let mut ctx = crate::InferCtx::new_in(alloc);
+        match crate::check(&bv, &fx, &mut ctx, &crate::Needs::new_in(alloc), alloc).expect("check") {
+            crate::Outcome::Done(c) => c,
+            crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
+        }
+    };
+
+    let p_s = Pat::Bind {
+        ann: BindAnn { mutable: false, by_ref: None },
+        name: Name::of("s"),
+        sub: None,
+        ty: None,
+    };
+    let e_s = Expr::Local(PatId(0));
+    let e_1 = Expr::Lit(Lit::Int(Some(IntSuffix::Int(IntTy::I32))));
+    let e_2 = Expr::Lit(Lit::Int(Some(IntSuffix::Int(IntTy::I32))));
+    let e_3 = Expr::Lit(Lit::Int(Some(IntSuffix::Int(IntTy::I32))));
+
+    // 1. Shadowed arm: `re".*\.gz"` shadows `re".*\.tar\.gz"` with exact witness `".tar.gz"`.
+    let text1 = r".*\.gz.*\.tar\.gz";
+    let pats1 = [
+        p_s,
+        Pat::Regex { first: 0, len: 6 },
+        Pat::Regex { first: 6, len: 11 },
+        Pat::Wild,
+    ];
+    let pat_r1 = [
+        Range { start: 0, end: 1 },
+        Range { start: 2, end: 10 },
+        Range { start: 11, end: 24 },
+        Range { start: 25, end: 26 },
+    ];
+    let exprs1 = [e_s, e_1, e_2, e_3, Expr::Match { scrutinee: ExprId(0), arms: List { start: 0, len: 3 } }];
+    let expr_r1 = [
+        Range { start: 30, end: 31 },
+        Range { start: 32, end: 33 },
+        Range { start: 34, end: 35 },
+        Range { start: 36, end: 37 },
+        Range { start: 38, end: 60 },
+    ];
+    let arms1 = [
+        Arm { pat: PatId(1), guard: None, body: ExprId(1) },
+        Arm { pat: PatId(2), guard: None, body: ExprId(2) },
+        Arm { pat: PatId(3), guard: None, body: ExprId(3) },
+    ];
+    let c1 = run(fn_str, text1, &pats1, &pat_r1, &exprs1, &expr_r1, &arms1, ExprId(4));
+    assert_eq!(c1.diags.len(), 1, "expected 1 shadowed-arm diag, got {:?}", c1.diags);
+    assert_eq!(c1.diags[0].code, DiagCode::RedundantPattern);
+    assert_eq!(c1.diags[0].at, Range { start: 11, end: 24 });
+    assert_eq!(c1.diags[0].name, Some(Name::of(".tar.gz")));
+
+    // 2. Non-exhaustive: `re"[a-z]+"` + `re"[0-9]+"` misses `""` (empty string).
+    let text2 = "[a-z]+[0-9]+";
+    let pats2 = [p_s, Pat::Regex { first: 0, len: 6 }, Pat::Regex { first: 6, len: 6 }];
+    let pat_r2 = [Range { start: 0, end: 1 }, Range { start: 2, end: 10 }, Range { start: 11, end: 19 }];
+    let exprs2 = [e_s, e_1, e_2, Expr::Match { scrutinee: ExprId(0), arms: List { start: 0, len: 2 } }];
+    let expr_r2 = [
+        Range { start: 20, end: 21 },
+        Range { start: 22, end: 23 },
+        Range { start: 24, end: 25 },
+        Range { start: 26, end: 50 },
+    ];
+    let arms2 = [
+        Arm { pat: PatId(1), guard: None, body: ExprId(1) },
+        Arm { pat: PatId(2), guard: None, body: ExprId(2) },
+    ];
+    let c2 = run(fn_str, text2, &pats2, &pat_r2, &exprs2, &expr_r2, &arms2, ExprId(3));
+    assert_eq!(c2.diags.len(), 1, "expected 1 missing-witness diag, got {:?}", c2.diags);
+    assert_eq!(c2.diags[0].code, DiagCode::NonExhaustiveMatch);
+    assert_eq!(c2.diags[0].at, Range { start: 26, end: 50 });
+    assert_eq!(c2.diags[0].name, Some(Name::of("")));
+
+    // 3. Exhaustive without `_`: `re""` | `re".+"` covers all of Σ* cleanly with 0 diagnostics.
+    let text3 = ".+";
+    let pats3 = [p_s, Pat::Regex { first: 0, len: 0 }, Pat::Regex { first: 0, len: 2 }];
+    let c3 = run(fn_str, text3, &pats3, &pat_r2, &exprs2, &expr_r2, &arms2, ExprId(3));
+    assert!(c3.diags.is_empty(), "exhaustive regex cover without `_` should pass: {:?}", c3.diags);
+
+    // 4. Non-regular backreference `re"([a-z]+)-\1"` rejected cleanly with InvalidRegexPattern.
+    let text4 = r"([a-z]+)-\1";
+    let pats4 = [p_s, Pat::Regex { first: 0, len: 11 }, Pat::Wild];
+    let c4 = run(fn_str, text4, &pats4, &pat_r2, &exprs2, &expr_r2, &arms2, ExprId(3));
+    assert_eq!(c4.diags.len(), 1, "expected 1 invalid-regex diag, got {:?}", c4.diags);
+    assert_eq!(c4.diags[0].code, DiagCode::InvalidRegexPattern);
+    assert_eq!(c4.diags[0].at, Range { start: 2, end: 10 });
+
+    // 5. Non-string scrutinee (`u32`) rejected with E0308 Mismatch.
+    let text5 = "[0-9]+";
+    let pats5 = [p_s, Pat::Regex { first: 0, len: 6 }, Pat::Wild];
+    let c5 = run(fn_u32, text5, &pats5, &pat_r2, &exprs2, &expr_r2, &arms2, ExprId(3));
+    assert!(
+        c5.diags.iter().any(|d| d.code == DiagCode::Mismatch),
+        "expected Mismatch on u32 scrutinee with Pat::Regex, got {:?}",
+        c5.diags
+    );
+}

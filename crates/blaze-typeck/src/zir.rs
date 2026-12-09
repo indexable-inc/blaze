@@ -1935,7 +1935,11 @@ impl Conv<'_, '_, '_, '_, '_> {
                 }
                 tc::Pat::Struct { path, fields: List { start, len: fields.len }, rest }
             }
-            Pat::Regex { .. } => return self.refuse("a regex pattern", r),
+            Pat::Regex { pattern, .. } => {
+                let raw = self.v.name_text(pattern)?;
+                let (first, len) = self.asm_text_push(raw);
+                tc::Pat::Regex { first, len }
+            }
         })
     }
 
@@ -2791,6 +2795,7 @@ fn wire_inline_fors<'a>(out: &mut TypeckBody<'a>, alloc: Alloc<'a>) {
                     | tc::Pat::Wild
                     | tc::Pat::Lit(_)
                     | tc::Pat::NegLit(_)
+                    | tc::Pat::Regex { .. }
                     | tc::Pat::Path(_) => {}
                     tc::Pat::Bind { sub, .. } => {
                         if let Some(s) = sub {

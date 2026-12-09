@@ -1,14 +1,18 @@
 use core::alloc::Allocator;
 
 use blaze_air::tys::{
-    AggregateKind, AirTy, AssertKind, BinOp, BlockKind, BorrowKind, Callee, CalleeId, CastKind,
-    ConstKind, Operand, PlaceId, Proj, Range, Span, StmtKind, SuspendKind, UnOp, Unwind, Value,
-    ref_kind,
+    AggregateKind, AirTy, AssertKind, BinOp, Block, BlockKind, BorrowKind, Callee, CalleeId,
+    CastKind, ConstKind, Operand, PlaceId, Proj, Range, Span, StmtKind, SuspendKind, SwitchCase,
+    UnOp, Unwind, Value, ref_kind,
 };
 use blaze_own::{Alloc, Vec};
+use blaze_typeck::regex_dfa::{
+    CompiledMultiDfa, CompleteDfa, MintermTable, NO_ARM, RegexArm, RegexDfaLimits,
+    ReverseSuffixTrie, check_regex_match,
+};
 use blaze_typeck::{
     AdjustKind, AdtKind, BinOp as RustBin, CaptureKind, CtorKind, Def, Expr, ExprId, ItemKey, List,
-    Lit, Mutbl, PNode, PTy, StructBase, UnOp as RustUn, UsingPassMode,
+    Lit, Mutbl, PNode, PTy, Pat, PatId, StructBase, UintTy, UnOp as RustUn, UsingPassMode,
 };
 
 use super::place::{PlaceKind, is_copy_pty};
@@ -1554,7 +1558,12 @@ using alloc: Alloc<'a> {
             Expr::Paren(inner) => self.lower_into(inner, dest),
             Expr::Block { stmts, tail, .. } => self.lower_block(expr, stmts, tail, dest),
             Expr::If { cond, then, else_ } => self.lower_if(expr, cond, then, else_, dest),
-            Expr::Match { scrutinee, arms } => self.lower_match(expr, scrutinee, arms, dest),
+            Expr::Match { scrutinee, arms } => {
+                if self.try_lower_regex_match(expr, scrutinee, arms, dest)? {
+                    return Ok(());
+                }
+                self.lower_match(expr, scrutinee, arms, dest)
+            }
             Expr::Loop { body } => self.lower_loop(expr, body, dest),
             Expr::Break { value, target } => self.lower_break(expr, value, target),
             Expr::Continue { target } => self.lower_continue(expr, target),
@@ -2400,5 +2409,753 @@ using alloc: Alloc<'a> {
             }
         };
         Ok(kind)
+    }
+
+    // =========================================================================
+    // Single-Pass Regex Match Lowering (`CompleteDfa` + `ReverseSuffixTrie`)
+    // =========================================================================
+
+    /// Pure type-only check (emits zero AIR) verifying `scrutinee` peels through `<= 256`
+    /// references to `PNode::Str`, preventing double evaluation of `scrutinee` on fast-path bailout.
+    fn scrutinee_peels_to_str(&mut self, scrutinee: ExprId) -> Result<bool, BuildError>
+    using alloc: Alloc<'a> {
+        let mut ty = self.adjusted_type(scrutinee)?;
+        for _ in 0..256 {
+            if matches!(self.node(ty)?, PNode::Str) {
+                return Ok(true);
+            }
+            let Some(inner) = self.pattern_pointee(ty)? else {
+                return Ok(false);
+            };
+            ty = self.air_type(inner)?;
+        }
+        Ok(false)
+    }
+
+    fn regex_str_place(&mut self, mut source: PlaceId) -> Result<Option<PlaceId>, BuildError>
+    using alloc: Alloc<'a> {
+        for _ in 0..256 {
+            let ty = self.air.0.places[source.index()].ty;
+            if matches!(self.node(ty)?, PNode::Str) {
+                return Ok(Some(source));
+            }
+            let Some(inner) = self.pattern_pointee(ty)? else {
+                return Ok(None);
+            };
+            let inner = self.air_type(inner)?;
+            source = self.project(source, Proj::Deref, inner)?;
+        }
+        Ok(None)
+    }
+
+    /// Lowers a single `Pat::Regex` arm inside a general match / `if let` via the compiled
+    /// single-arm [`CompiledMultiDfa`] / [`ReverseSuffixTrie`], branching to `fail` on mismatch.
+    pub(super) fn test_regex_pat(
+        &mut self,
+        pat: PatId,
+        first: u32,
+        len: u32,
+        source: PlaceId,
+        fail: Block,
+        expr: ExprId,
+    ) -> Result<(), BuildError> using alloc: Alloc<'a> {
+        let Some(str_place) = self.regex_str_place(source)? else {
+            return Err(BuildError::UnsupportedPat {
+                pat,
+                what: "a regex pattern with an incompatible non-`str` scrutinee",
+            });
+        };
+        let pattern = self
+            .body
+            .regex_text_at(first, len)
+            .map_err(|_| malformed("a regex pattern text"))?;
+        let arms = [RegexArm { pattern }];
+        let report = check_regex_match(&arms, true, RegexDfaLimits::SHIPPED, self.backing)
+            .map_err(|_| BuildError::UnsupportedPat {
+                pat,
+                what: "a regex pattern that failed compile-time DFA compilation",
+            })?;
+        if report.arm_captures.as_slice().iter().any(|ac| !ac.bindings.is_empty()) {
+            return Err(BuildError::UnsupportedPat {
+                pat,
+                what: "named regex captures (`(?<name>...)`) are not yet lowered in AIR",
+            });
+        }
+        let matched = self.block(BlockKind::Normal)?;
+        let span = self.pat_span(pat);
+        self.emit_compiled_regex_dispatch(&report.compiled, str_place, &[matched], fail, expr, span)?;
+        self.begin(matched)
+    }
+
+    /// Attempts to lower an entire `Expr::Match` on `&str`/`str` whose arms are unguarded
+    /// `Pat::Regex` patterns (plus an optional trailing wildcard/binding arm) into a single-pass
+    /// combined DFA or `ReverseSuffixTrie` dispatch plan. Returns `Ok(false)` to fall through to
+    /// [`Self::lower_match`] for mixed/guarded/non-regex matches.
+    fn try_lower_regex_match(
+        &mut self,
+        expr: ExprId,
+        scrutinee: ExprId,
+        arms_list: List,
+        dest: PlaceId,
+    ) -> Result<bool, BuildError> using alloc: Alloc<'a> {
+        let start = arms_list.start as usize;
+        let arms = self
+            .body
+            .arms
+            .get(start..start + arms_list.len as usize)
+            .ok_or(malformed("AIR match arms"))?;
+        if arms.is_empty() || !self.scrutinee_peels_to_str(scrutinee)? {
+            return Ok(false);
+        }
+
+        // Collect all regex arms in source order and verify eligibility before emitting any AIR.
+        let mut regex_arms: Vec<RegexArm<'_>, A> = Vec::new_in(self.backing);
+        let mut regex_arm_owner: Vec<usize, A> = Vec::new_in(self.backing);
+        let mut arm_has_bindings: Vec<bool, A> = Vec::with_capacity_in(arms.len(), self.backing);
+        let mut wildcard_arm: Option<usize> = None;
+        let mut work: Vec<PatId, A> = Vec::new_in(self.backing);
+
+        for (arm_idx, arm) in arms.iter().enumerate() {
+            if wildcard_arm.is_some() {
+                arm_has_bindings.push(false);
+                continue;
+            }
+            if arm.guard.is_some() {
+                return Ok(false);
+            }
+            let has_binds = !self.pattern_bindings(arm.pat, None)?.is_empty();
+            arm_has_bindings.push(has_binds);
+            work.clear();
+            work.push(arm.pat);
+            let mut arm_has_regex = false;
+            let mut arm_is_wild = false;
+            let mut arm_has_or = false;
+            let limit = self.body.pats.len().saturating_add(1);
+            let mut steps = 0usize;
+            while let Some(pid) = work.pop() {
+                steps += 1;
+                if steps > limit {
+                    return Ok(false);
+                }
+                match self.pat(pid)? {
+                    Pat::Regex { first, len } => {
+                        let pattern = self
+                            .body
+                            .regex_text_at(first, len)
+                            .map_err(|_| malformed("a regex pattern text"))?;
+                        regex_arms.push(RegexArm { pattern });
+                        regex_arm_owner.push(arm_idx);
+                        arm_has_regex = true;
+                    }
+                    Pat::Wild | Pat::Bind { sub: None, ty: None, .. } => {
+                        arm_is_wild = true;
+                    }
+                    Pat::Bind { sub: Some(inner), ty: None, .. } | Pat::Ref { inner, .. } => {
+                        work.push(inner);
+                    }
+                    Pat::Or { alts } => {
+                        arm_has_or = true;
+                        let slice = self
+                            .body
+                            .pat_lists
+                            .get(alts.range())
+                            .ok_or(malformed("an AIR or-pattern list"))?;
+                        for &alt in slice.iter().rev() {
+                            work.push(alt);
+                        }
+                    }
+                    _ => return Ok(false),
+                }
+            }
+            // Or-patterns with bindings need per-alternative binding aliasing handled by `lower_match`.
+            if arm_has_or && has_binds {
+                return Ok(false);
+            }
+            if arm_is_wild {
+                if arm_has_regex {
+                    return Ok(false);
+                }
+                wildcard_arm = Some(arm_idx);
+            } else if !arm_has_regex {
+                return Ok(false);
+            }
+        }
+
+        if regex_arms.is_empty() {
+            return Ok(false);
+        }
+
+        let report = match check_regex_match(
+            regex_arms.as_slice(),
+            wildcard_arm.is_some(),
+            RegexDfaLimits::SHIPPED,
+            self.backing,
+        ) {
+            Ok(report) => report,
+            Err(_) => return Ok(false),
+        };
+        if report.arm_captures.as_slice().iter().any(|ac| !ac.bindings.is_empty()) {
+            return Ok(false);
+        }
+
+        // All eligibility checks passed before emitting ANY AIR — now lower the scrutinee once.
+        let span = self.span(expr);
+        let outer = self.live.len();
+        let outer_defers = self.defers.len();
+        let scrutinee_place = self.place_base(scrutinee)?;
+        let Some(str_place) = self.regex_str_place(scrutinee_place)? else {
+            return Err(malformed("a regex match scrutinee whose type peeled to `str` failed deref"));
+        };
+
+        let join = self.block(BlockKind::Normal)?;
+        let mut arm_entry_blocks: Vec<Option<Block>, A> = Vec::with_capacity_in(arms.len(), self.backing);
+        for _ in 0..arms.len() {
+            arm_entry_blocks.push(None);
+        }
+        let mut regex_targets: Vec<Block, A> = Vec::with_capacity_in(regex_arms.len(), self.backing);
+        for &owner_idx in regex_arm_owner.as_slice() {
+            let blk = match arm_entry_blocks[owner_idx] {
+                Some(b) => b,
+                None => {
+                    let b = self.block(BlockKind::Normal)?;
+                    arm_entry_blocks[owner_idx] = Some(b);
+                    b
+                }
+            };
+            regex_targets.push(blk);
+        }
+        let fallback_block = if let Some(w_idx) = wildcard_arm {
+            let b = self.block(BlockKind::Normal)?;
+            arm_entry_blocks[w_idx] = Some(b);
+            b
+        } else {
+            self.block(BlockKind::Normal)?
+        };
+
+        self.emit_compiled_regex_dispatch(
+            &report.compiled,
+            str_place,
+            regex_targets.as_slice(),
+            fallback_block,
+            expr,
+            span,
+        )?;
+
+        for (arm_idx, arm) in arms.iter().enumerate() {
+            let Some(entry) = arm_entry_blocks[arm_idx] else {
+                continue;
+            };
+            self.begin(entry)?;
+            let mark = self.live.len();
+            let defers = self.defers.len();
+            if arm_has_bindings[arm_idx] {
+                self.bind_pattern(arm.pat, scrutinee_place)?;
+            }
+            self.lower_into(arm.body, dest)?;
+            if self.current.is_some() {
+                self.exit_scope(mark, defers, span)?;
+                self.emit(StmtKind::Goto(join), span)?;
+            }
+            self.live.truncate(mark);
+            self.defers.truncate(defers);
+        }
+
+        if wildcard_arm.is_none() {
+            self.begin(fallback_block)?;
+            self.emit(StmtKind::Unreachable, span)?;
+        }
+
+        if self.has_jump(join) {
+            self.begin(join)?;
+            self.exit_scope(outer, outer_defers, span)?;
+        }
+        self.live.truncate(outer);
+        self.defers.truncate(outer_defers);
+        Ok(true)
+    }
+
+    fn emit_compiled_regex_dispatch<B: Allocator>(
+        &mut self,
+        compiled: &CompiledMultiDfa<B>,
+        str_place: PlaceId,
+        arm_blocks: &[Block],
+        fallback: Block,
+        expr: ExprId,
+        span: Span,
+    ) -> Result<(), BuildError> using alloc: Alloc<'a> {
+        if let Some(trie) = compiled.suffix_fast_path() {
+            self.emit_reverse_suffix_trie(trie, str_place, arm_blocks, fallback, expr, span)
+        } else {
+            self.emit_complete_dfa(
+                compiled.dfa(),
+                compiled.minterms(),
+                str_place,
+                arm_blocks,
+                fallback,
+                expr,
+                span,
+            )
+        }
+    }
+
+    /// Emits a zero-loop, `O(max_suffix_len)` backwards byte-switch tree for pure
+    /// `re".*<literal>"` dispatch tables ([`ReverseSuffixTrie`]).
+    fn emit_reverse_suffix_trie<B: Allocator>(
+        &mut self,
+        trie: &ReverseSuffixTrie<B>,
+        str_place: PlaceId,
+        arm_blocks: &[Block],
+        fallback: Block,
+        expr: ExprId,
+        span: Span,
+    ) -> Result<(), BuildError> using alloc: Alloc<'a> {
+        let n_nodes = trie.node_count();
+        if n_nodes == 0 {
+            return self.emit(StmtKind::Goto(fallback), span);
+        }
+        let len = self.pattern_len(str_place, expr, span)?;
+        let usize_ty = self.operand_type(len);
+        let byte_ty = self.new_type(PNode::Uint(UintTy::U8))?;
+        let idx_local = self.local(usize_ty, NonParamLocalKind::Temp(expr.0), true)?;
+
+        let mut node_blocks: Vec<Block, A> = Vec::with_capacity_in(n_nodes, self.backing);
+        node_blocks.push(Block(0)); // root emits in current block
+        for _ in 1..n_nodes {
+            node_blocks.push(self.block(BlockKind::Normal)?);
+        }
+
+        let target_for = |best: u16| -> Block {
+            if best == NO_ARM {
+                fallback
+            } else {
+                arm_blocks.get(usize::from(best)).copied().unwrap_or(fallback)
+            }
+        };
+
+        let mut work: Vec<(usize, usize, u16), A> = Vec::new_in(self.backing);
+        work.push((0usize, 0usize, trie.node_best_arm(0)));
+
+        while let Some((node_idx, depth, best_so_far)) = work.pop() {
+            if node_idx > 0 {
+                self.begin(node_blocks[node_idx])?;
+            }
+            let default_target = target_for(best_so_far);
+            let edges = trie.node_edges(node_idx);
+            if edges.is_empty() {
+                self.emit(StmtKind::Goto(default_target), span)?;
+                continue;
+            }
+
+            let d_const = self.constant(usize_ty, ConstKind::Scalar { bits: depth as u128 })?;
+            let has_more = self.test_value(expr, BinOp::Gt, len, d_const)?;
+            self.test_switch(has_more, 0, default_target, span)?;
+
+            let offset = self.constant(usize_ty, ConstKind::Scalar { bits: (depth + 1) as u128 })?;
+            self.assign(idx_local, Value::Binary { op: BinOp::Sub, lhs: len, rhs: offset }, span)?;
+            let proj = Proj::Index(self.air.0.places[idx_local.index()].local);
+            let elem = self.project(str_place, proj, byte_ty)?;
+
+            let start = ix(self.air.0.cases.len())?;
+            for &edge in edges {
+                let next_idx = edge.next as usize;
+                let Some(&target) = node_blocks.get(next_idx) else { continue };
+                self.air.0.cases.push(SwitchCase { value: u128::from(edge.byte), target });
+                let child_best = best_so_far.min(trie.node_best_arm(next_idx));
+                work.push((next_idx, depth + 1, child_best));
+            }
+            let cases = Range { start, end: ix(self.air.0.cases.len())? };
+            self.emit(
+                StmtKind::SwitchInt { on: Operand::Copy(elem), cases, otherwise: default_target },
+                span,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Emits a single-pass UTF-8 state-machine loop for a complete minimal DFA ([`CompleteDfa`])
+    /// with O(states + classes) blocks and immediate early-exit on dead absorbing sink states.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_complete_dfa<B: Allocator>(
+        &mut self,
+        dfa: &CompleteDfa<B>,
+        minterms: &MintermTable<B>,
+        str_place: PlaceId,
+        arm_blocks: &[Block],
+        fallback: Block,
+        expr: ExprId,
+        span: Span,
+    ) -> Result<(), BuildError> using alloc: Alloc<'a> {
+        let num_states = dfa.state_count();
+        let num_classes = dfa.class_count();
+        if num_states == 0 || num_classes == 0 || dfa.is_dead_sink(dfa.start_state() as usize) {
+            return self.emit(StmtKind::Goto(fallback), span);
+        }
+
+        let len = self.pattern_len(str_place, expr, span)?;
+        let usize_ty = self.operand_type(len);
+        let byte_ty = self.new_type(PNode::Uint(UintTy::U8))?;
+        let u32_ty = self.new_type(PNode::Uint(UintTy::U32))?;
+
+        let idx = self.local(usize_ty, NonParamLocalKind::Temp(expr.0), true)?;
+        let state = self.local(u32_ty, NonParamLocalKind::Temp(expr.0), true)?;
+        let cls = self.local(u32_ty, NonParamLocalKind::Temp(expr.0), true)?;
+
+        let zero_usize = self.constant(usize_ty, ConstKind::Scalar { bits: 0 })?;
+        let one_usize = self.constant(usize_ty, ConstKind::Scalar { bits: 1 })?;
+        let start_state = self.constant(u32_ty, ConstKind::Scalar { bits: u128::from(dfa.start_state()) })?;
+        self.assign(idx, Value::Use(zero_usize), span)?;
+        self.assign(state, Value::Use(start_state), span)?;
+
+        let loop_head = self.block(BlockKind::Normal)?;
+        let non_ascii_block = self.block(BlockKind::Normal)?;
+        let transition_block = self.block(BlockKind::Normal)?;
+        let accept_dispatch = self.block(BlockKind::Normal)?;
+
+        self.emit(StmtKind::Goto(loop_head), span)?;
+
+        // 1. Loop head: check `idx < len`, load `b0 = str[idx]`, split ASCII vs non-ASCII.
+        self.begin(loop_head)?;
+        let more = self.test_value(expr, BinOp::Lt, Operand::Copy(idx), len)?;
+        self.test_switch(more, 0, accept_dispatch, span)?;
+
+        let b0_proj = Proj::Index(self.air.0.places[idx.index()].local);
+        let b0_place = self.project(str_place, b0_proj, byte_ty)?;
+        let b0_local = self.local(byte_ty, NonParamLocalKind::Temp(expr.0), false)?;
+        self.assign(b0_local, Value::Use(Operand::Copy(b0_place)), span)?;
+
+        let c_128 = self.constant(byte_ty, ConstKind::Scalar { bits: 128 })?;
+        let is_ascii = self.test_value(expr, BinOp::Lt, Operand::Copy(b0_local), c_128)?;
+        self.test_switch(is_ascii, 0, non_ascii_block, span)?;
+
+        // 2. ASCII fast path: `idx += 1`, classify `b0` in 1 `SwitchInt`.
+        self.assign(
+            idx,
+            Value::Binary { op: BinOp::Add, lhs: Operand::Copy(idx), rhs: one_usize },
+            span,
+        )?;
+        let ascii_table = minterms.ascii_classes();
+        let mut class_freq: Vec<u32, A> = Vec::with_capacity_in(num_classes, self.backing);
+        for _ in 0..num_classes {
+            class_freq.push(0);
+        }
+        for &c in ascii_table {
+            if let Some(slot) = class_freq.get_mut(usize::from(c)) {
+                *slot += 1;
+            }
+        }
+        let default_ascii_cls = class_freq
+            .iter()
+            .enumerate()
+            .max_by_key(|&(_, count)| *count)
+            .map_or(0usize, |(c, _)| c);
+
+        let mut set_cls_blocks: Vec<Option<Block>, A> = Vec::with_capacity_in(num_classes, self.backing);
+        for _ in 0..num_classes {
+            set_cls_blocks.push(None);
+        }
+        let default_cls_blk = self.block(BlockKind::Normal)?;
+        set_cls_blocks[default_ascii_cls] = Some(default_cls_blk);
+
+        let ascii_cases_start = ix(self.air.0.cases.len())?;
+        for (byte_val, &c) in ascii_table.iter().enumerate() {
+            let c_idx = usize::from(c);
+            if c_idx == default_ascii_cls {
+                continue;
+            }
+            let blk = match set_cls_blocks[c_idx] {
+                Some(b) => b,
+                None => {
+                    let b = self.block(BlockKind::Normal)?;
+                    set_cls_blocks[c_idx] = Some(b);
+                    b
+                }
+            };
+            self.air.0.cases.push(SwitchCase { value: byte_val as u128, target: blk });
+        }
+        let ascii_cases = Range { start: ascii_cases_start, end: ix(self.air.0.cases.len())? };
+        self.emit(
+            StmtKind::SwitchInt {
+                on: Operand::Copy(b0_local),
+                cases: ascii_cases,
+                otherwise: default_cls_blk,
+            },
+            span,
+        )?;
+
+        for (c_idx, blk) in set_cls_blocks.iter().enumerate() {
+            let Some(b) = *blk else { continue };
+            self.begin(b)?;
+            let c_const = self.constant(u32_ty, ConstKind::Scalar { bits: c_idx as u128 })?;
+            self.assign(cls, Value::Use(c_const), span)?;
+            self.emit(StmtKind::Goto(transition_block), span)?;
+        }
+
+        // 3. Non-ASCII UTF-8 path (`b0 >= 0x80`).
+        self.begin(non_ascii_block)?;
+        let c_e0 = self.constant(byte_ty, ConstKind::Scalar { bits: 0xE0 })?;
+        let c_f0 = self.constant(byte_ty, ConstKind::Scalar { bits: 0xF0 })?;
+        let two_usize = self.constant(usize_ty, ConstKind::Scalar { bits: 2 })?;
+        let three_usize = self.constant(usize_ty, ConstKind::Scalar { bits: 3 })?;
+        let four_usize = self.constant(usize_ty, ConstKind::Scalar { bits: 4 })?;
+
+        if let Some(uniform_cls) = minterms.non_ascii_uniform_class() {
+            let b3_or_4 = self.block(BlockKind::Normal)?;
+            let b4 = self.block(BlockKind::Normal)?;
+            let step_done = self.block(BlockKind::Normal)?;
+
+            let is_2 = self.test_value(expr, BinOp::Lt, Operand::Copy(b0_local), c_e0)?;
+            self.test_switch(is_2, 0, b3_or_4, span)?;
+            self.assign(
+                idx,
+                Value::Binary { op: BinOp::Add, lhs: Operand::Copy(idx), rhs: two_usize },
+                span,
+            )?;
+            self.emit(StmtKind::Goto(step_done), span)?;
+
+            self.begin(b3_or_4)?;
+            let is_3 = self.test_value(expr, BinOp::Lt, Operand::Copy(b0_local), c_f0)?;
+            self.test_switch(is_3, 0, b4, span)?;
+            self.assign(
+                idx,
+                Value::Binary { op: BinOp::Add, lhs: Operand::Copy(idx), rhs: three_usize },
+                span,
+            )?;
+            self.emit(StmtKind::Goto(step_done), span)?;
+
+            self.begin(b4)?;
+            self.assign(
+                idx,
+                Value::Binary { op: BinOp::Add, lhs: Operand::Copy(idx), rhs: four_usize },
+                span,
+            )?;
+            self.emit(StmtKind::Goto(step_done), span)?;
+
+            self.begin(step_done)?;
+            let c_const = self.constant(u32_ty, ConstKind::Scalar { bits: u128::from(uniform_cls) })?;
+            self.assign(cls, Value::Use(c_const), span)?;
+            self.emit(StmtKind::Goto(transition_block), span)?;
+        } else {
+            // General Unicode non-ASCII scalar decoding -> dense scalar -> minterm range scan.
+            let cp = self.local(u32_ty, NonParamLocalKind::Temp(expr.0), true)?;
+            let tmp_idx = self.local(usize_ty, NonParamLocalKind::Temp(expr.0), true)?;
+            let b0_u32 = self.local(u32_ty, NonParamLocalKind::Temp(expr.0), false)?;
+            self.assign(
+                b0_u32,
+                Value::Cast { kind: CastKind::IntToInt, operand: Operand::Copy(b0_local), ty: u32_ty },
+                span,
+            )?;
+            let c_1f = self.constant(u32_ty, ConstKind::Scalar { bits: 0x1F })?;
+            let c_0f = self.constant(u32_ty, ConstKind::Scalar { bits: 0x0F })?;
+            let c_07 = self.constant(u32_ty, ConstKind::Scalar { bits: 0x07 })?;
+            let c_3f = self.constant(u32_ty, ConstKind::Scalar { bits: 0x3F })?;
+            let c_6 = self.constant(u32_ty, ConstKind::Scalar { bits: 6 })?;
+            let c_12 = self.constant(u32_ty, ConstKind::Scalar { bits: 12 })?;
+            let c_18 = self.constant(u32_ty, ConstKind::Scalar { bits: 18 })?;
+
+            let b3_or_4 = self.block(BlockKind::Normal)?;
+            let b4 = self.block(BlockKind::Normal)?;
+            let classify_cp = self.block(BlockKind::Normal)?;
+
+            // 2-byte UTF-8: ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+            let is_2 = self.test_value(expr, BinOp::Lt, Operand::Copy(b0_local), c_e0)?;
+            self.test_switch(is_2, 0, b3_or_4, span)?;
+            let m0 = self.local(u32_ty, NonParamLocalKind::Temp(expr.0), false)?;
+            self.assign(m0, Value::Binary { op: BinOp::BitAnd, lhs: Operand::Copy(b0_u32), rhs: c_1f }, span)?;
+            let s0 = self.local(u32_ty, NonParamLocalKind::Temp(expr.0), false)?;
+            self.assign(s0, Value::Binary { op: BinOp::Shl, lhs: Operand::Copy(m0), rhs: c_6 }, span)?;
+            let c1 = self.load_utf8_cont(str_place, idx, tmp_idx, one_usize, byte_ty, u32_ty, c_3f, expr, span)?;
+            self.assign(cp, Value::Binary { op: BinOp::BitOr, lhs: Operand::Copy(s0), rhs: Operand::Copy(c1) }, span)?;
+            self.assign(idx, Value::Binary { op: BinOp::Add, lhs: Operand::Copy(idx), rhs: two_usize }, span)?;
+            self.emit(StmtKind::Goto(classify_cp), span)?;
+
+            // 3-byte UTF-8: ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+            self.begin(b3_or_4)?;
+            let is_3 = self.test_value(expr, BinOp::Lt, Operand::Copy(b0_local), c_f0)?;
+            self.test_switch(is_3, 0, b4, span)?;
+            let m0 = self.local(u32_ty, NonParamLocalKind::Temp(expr.0), false)?;
+            self.assign(m0, Value::Binary { op: BinOp::BitAnd, lhs: Operand::Copy(b0_u32), rhs: c_0f }, span)?;
+            let s0 = self.local(u32_ty, NonParamLocalKind::Temp(expr.0), false)?;
+            self.assign(s0, Value::Binary { op: BinOp::Shl, lhs: Operand::Copy(m0), rhs: c_12 }, span)?;
+            let c1 = self.load_utf8_cont(str_place, idx, tmp_idx, one_usize, byte_ty, u32_ty, c_3f, expr, span)?;
+            let s1 = self.local(u32_ty, NonParamLocalKind::Temp(expr.0), false)?;
+            self.assign(s1, Value::Binary { op: BinOp::Shl, lhs: Operand::Copy(c1), rhs: c_6 }, span)?;
+            let p01 = self.local(u32_ty, NonParamLocalKind::Temp(expr.0), false)?;
+            self.assign(p01, Value::Binary { op: BinOp::BitOr, lhs: Operand::Copy(s0), rhs: Operand::Copy(s1) }, span)?;
+            let c2 = self.load_utf8_cont(str_place, idx, tmp_idx, two_usize, byte_ty, u32_ty, c_3f, expr, span)?;
+            self.assign(cp, Value::Binary { op: BinOp::BitOr, lhs: Operand::Copy(p01), rhs: Operand::Copy(c2) }, span)?;
+            self.assign(idx, Value::Binary { op: BinOp::Add, lhs: Operand::Copy(idx), rhs: three_usize }, span)?;
+            self.emit(StmtKind::Goto(classify_cp), span)?;
+
+            // 4-byte UTF-8: ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+            self.begin(b4)?;
+            let m0 = self.local(u32_ty, NonParamLocalKind::Temp(expr.0), false)?;
+            self.assign(m0, Value::Binary { op: BinOp::BitAnd, lhs: Operand::Copy(b0_u32), rhs: c_07 }, span)?;
+            let s0 = self.local(u32_ty, NonParamLocalKind::Temp(expr.0), false)?;
+            self.assign(s0, Value::Binary { op: BinOp::Shl, lhs: Operand::Copy(m0), rhs: c_18 }, span)?;
+            let c1 = self.load_utf8_cont(str_place, idx, tmp_idx, one_usize, byte_ty, u32_ty, c_3f, expr, span)?;
+            let s1 = self.local(u32_ty, NonParamLocalKind::Temp(expr.0), false)?;
+            self.assign(s1, Value::Binary { op: BinOp::Shl, lhs: Operand::Copy(c1), rhs: c_12 }, span)?;
+            let p01 = self.local(u32_ty, NonParamLocalKind::Temp(expr.0), false)?;
+            self.assign(p01, Value::Binary { op: BinOp::BitOr, lhs: Operand::Copy(s0), rhs: Operand::Copy(s1) }, span)?;
+            let c2 = self.load_utf8_cont(str_place, idx, tmp_idx, two_usize, byte_ty, u32_ty, c_3f, expr, span)?;
+            let s2 = self.local(u32_ty, NonParamLocalKind::Temp(expr.0), false)?;
+            self.assign(s2, Value::Binary { op: BinOp::Shl, lhs: Operand::Copy(c2), rhs: c_6 }, span)?;
+            let p012 = self.local(u32_ty, NonParamLocalKind::Temp(expr.0), false)?;
+            self.assign(p012, Value::Binary { op: BinOp::BitOr, lhs: Operand::Copy(p01), rhs: Operand::Copy(s2) }, span)?;
+            let c3 = self.load_utf8_cont(str_place, idx, tmp_idx, three_usize, byte_ty, u32_ty, c_3f, expr, span)?;
+            self.assign(cp, Value::Binary { op: BinOp::BitOr, lhs: Operand::Copy(p012), rhs: Operand::Copy(c3) }, span)?;
+            self.assign(idx, Value::Binary { op: BinOp::Add, lhs: Operand::Copy(idx), rhs: four_usize }, span)?;
+            self.emit(StmtKind::Goto(classify_cp), span)?;
+
+            // Convert `cp` to dense scalar space (`>= 0xE000` subtracts `0x800`), then match minterm.
+            self.begin(classify_cp)?;
+            let c_surr = self.constant(u32_ty, ConstKind::Scalar { bits: 0xD800 })?;
+            let c_surr_len = self.constant(u32_ty, ConstKind::Scalar { bits: 0x800 })?;
+            let after_adj = self.block(BlockKind::Normal)?;
+            let above_surr = self.test_value(expr, BinOp::Ge, Operand::Copy(cp), c_surr)?;
+            self.test_switch(above_surr, 0, after_adj, span)?;
+            self.assign(cp, Value::Binary { op: BinOp::Sub, lhs: Operand::Copy(cp), rhs: c_surr_len }, span)?;
+            self.emit(StmtKind::Goto(after_adj), span)?;
+            self.begin(after_adj)?;
+
+            let mut last_non_ascii_cls = 0usize;
+            for c_idx in 0..num_classes {
+                let Some((lo, hi)) = minterms.dense_range(c_idx) else { continue };
+                if hi < 128 {
+                    continue;
+                }
+                last_non_ascii_cls = c_idx;
+                let next_check = self.block(BlockKind::Normal)?;
+                let c_lo = self.constant(u32_ty, ConstKind::Scalar { bits: u128::from(lo) })?;
+                let c_hi = self.constant(u32_ty, ConstKind::Scalar { bits: u128::from(hi) })?;
+                let ge_lo = self.test_value(expr, BinOp::Ge, Operand::Copy(cp), c_lo)?;
+                self.test_switch(ge_lo, 0, next_check, span)?;
+                let le_hi = self.test_value(expr, BinOp::Le, Operand::Copy(cp), c_hi)?;
+                self.test_switch(le_hi, 0, next_check, span)?;
+                let c_const = self.constant(u32_ty, ConstKind::Scalar { bits: c_idx as u128 })?;
+                self.assign(cls, Value::Use(c_const), span)?;
+                self.emit(StmtKind::Goto(transition_block), span)?;
+                self.begin(next_check)?;
+            }
+            let c_const = self.constant(u32_ty, ConstKind::Scalar { bits: last_non_ascii_cls as u128 })?;
+            self.assign(cls, Value::Use(c_const), span)?;
+            self.emit(StmtKind::Goto(transition_block), span)?;
+        }
+
+        // 4. Shared `set_state` landing pads (dead sink states short-circuit directly to `fallback`).
+        let mut set_state_blocks: Vec<Block, A> = Vec::with_capacity_in(num_states, self.backing);
+        let mut state_dispatch_blocks: Vec<Block, A> = Vec::with_capacity_in(num_states, self.backing);
+        for s in 0..num_states {
+            if dfa.is_dead_sink(s) {
+                set_state_blocks.push(fallback);
+                state_dispatch_blocks.push(fallback);
+            } else {
+                set_state_blocks.push(self.block(BlockKind::Normal)?);
+                state_dispatch_blocks.push(self.block(BlockKind::Normal)?);
+            }
+        }
+        for s in 0..num_states {
+            if dfa.is_dead_sink(s) {
+                continue;
+            }
+            self.begin(set_state_blocks[s])?;
+            let s_const = self.constant(u32_ty, ConstKind::Scalar { bits: s as u128 })?;
+            self.assign(state, Value::Use(s_const), span)?;
+            self.emit(StmtKind::Goto(loop_head), span)?;
+        }
+
+        // 5. Transition dispatch on `(state, cls)`.
+        self.begin(transition_block)?;
+        let st_cases_start = ix(self.air.0.cases.len())?;
+        for s in 0..num_states {
+            let target = if dfa.is_dead_sink(s) { fallback } else { state_dispatch_blocks[s] };
+            self.air.0.cases.push(SwitchCase { value: s as u128, target });
+        }
+        let st_cases = Range { start: st_cases_start, end: ix(self.air.0.cases.len())? };
+        self.emit(
+            StmtKind::SwitchInt { on: Operand::Copy(state), cases: st_cases, otherwise: fallback },
+            span,
+        )?;
+
+        for s in 0..num_states {
+            if dfa.is_dead_sink(s) {
+                continue;
+            }
+            self.begin(state_dispatch_blocks[s])?;
+            let default_next = dfa.transition(s, 0).map_or(fallback, |t| {
+                set_state_blocks.get(t as usize).copied().unwrap_or(fallback)
+            });
+            let c_start = ix(self.air.0.cases.len())?;
+            for c in 1..num_classes {
+                let next_blk = dfa.transition(s, c).map_or(fallback, |t| {
+                    set_state_blocks.get(t as usize).copied().unwrap_or(fallback)
+                });
+                if next_blk != default_next {
+                    self.air.0.cases.push(SwitchCase { value: c as u128, target: next_blk });
+                }
+            }
+            let c_cases = Range { start: c_start, end: ix(self.air.0.cases.len())? };
+            self.emit(
+                StmtKind::SwitchInt {
+                    on: Operand::Copy(cls),
+                    cases: c_cases,
+                    otherwise: default_next,
+                },
+                span,
+            )?;
+        }
+
+        // 6. End-of-input accepting state dispatch -> winning arm block or `fallback`.
+        self.begin(accept_dispatch)?;
+        let acc_start = ix(self.air.0.cases.len())?;
+        for s in 0..num_states {
+            let arm = dfa.accept_arm(s);
+            if arm != NO_ARM
+                && let Some(&target) = arm_blocks.get(usize::from(arm))
+            {
+                self.air.0.cases.push(SwitchCase { value: s as u128, target });
+            }
+        }
+        let acc_cases = Range { start: acc_start, end: ix(self.air.0.cases.len())? };
+        self.emit(
+            StmtKind::SwitchInt { on: Operand::Copy(state), cases: acc_cases, otherwise: fallback },
+            span,
+        )
+    }
+
+    /// Loads one UTF-8 continuation byte at `str_place[idx + off]` masked to its 6 payload bits.
+    #[allow(clippy::too_many_arguments)]
+    fn load_utf8_cont(
+        &mut self,
+        str_place: PlaceId,
+        idx: PlaceId,
+        tmp_idx: PlaceId,
+        off: Operand,
+        byte_ty: AirTy,
+        u32_ty: AirTy,
+        mask_3f: Operand,
+        expr: ExprId,
+        span: Span,
+    ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
+        self.assign(
+            tmp_idx,
+            Value::Binary { op: BinOp::Add, lhs: Operand::Copy(idx), rhs: off },
+            span,
+        )?;
+        let proj = Proj::Index(self.air.0.places[tmp_idx.index()].local);
+        let byte_p = self.project(str_place, proj, byte_ty)?;
+        let wide = self.local(u32_ty, NonParamLocalKind::Temp(expr.0), false)?;
+        self.assign(
+            wide,
+            Value::Cast { kind: CastKind::IntToInt, operand: Operand::Copy(byte_p), ty: u32_ty },
+            span,
+        )?;
+        let masked = self.local(u32_ty, NonParamLocalKind::Temp(expr.0), false)?;
+        self.assign(
+            masked,
+            Value::Binary { op: BinOp::BitAnd, lhs: Operand::Copy(wide), rhs: mask_3f },
+            span,
+        )?;
+        Ok(masked)
     }
 }

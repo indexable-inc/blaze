@@ -3929,6 +3929,11 @@ pub struct RootInput<'r, 't, 'a> {
     pub macro_use: &'r [MacroUseImport<'t, 'a>],
     /// Every `#[macro_export]` `macro_rules!` of the crate's text, in module order.
     pub macro_exports: &'r [(&'t str, ItemKey, MacroShapes)],
+    /// Whether the crate's edition enables arbitrary-width integer builtins by default
+    /// (`true` on Blaze editions, `false` on Rust `2015`–`2024`).
+    pub default_arbitrary_ints: bool,
+    /// Language features enabled automatically by the crate's edition (`&[]` on Rust editions).
+    pub default_features: &'static [&'static str],
 }
 
 /// What the crate root could not make.
@@ -4023,13 +4028,18 @@ pub fn crate_root<'t, 'a>(
         edition: input.edition,
         no_std: attrs.no_std,
         no_core: attrs.no_core,
-        arbitrary_ints: attrs.arbitrary_ints,
+        arbitrary_ints: attrs.arbitrary_ints || input.default_arbitrary_ints,
         recursion_limit: attrs.recursion_limit.and_then(Result::ok).unwrap_or(u32::from(crate::RECURSION_LIMIT)),
         prelude,
     };
     let mut cr = CrateRootBuilder::new_in(head, alloc);
-    // The root's language features (the record sorts them).
+    // The root's language features plus any edition defaults (deduplicated; the record sorts them).
     cr.features.extend_from_slice(&attrs.features);
+    for &feat in input.default_features {
+        if !cr.features.iter().any(|&existing| existing == feat) {
+            cr.features.push(feat);
+        }
+    }
     // The extern prelude: the root's non-macro `extern crate` items shadow the graph's
     // `--extern` prelude of the same name (Reference `names.preludes.extern`), and earlier root
     // declarations win over later ones (including the injected `std`/`core` item appended last

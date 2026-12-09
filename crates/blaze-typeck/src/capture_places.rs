@@ -1438,8 +1438,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         cp.pat_stack.push((c, sub, mode));
                     }
                 }
-                // A literal or a range is compared with the place: a read.
-                Pat::Lit(_) | Pat::NegLit(_) | Pat::Range { .. } => self.borrow(cp, place, PlaceMode::ImmBorrow),
+                // A literal, range, or regex is compared with the place: a read.
+                Pat::Lit(_) | Pat::NegLit(_) | Pat::Range { .. } | Pat::Regex { .. } => self.borrow(cp, place, PlaceMode::ImmBorrow),
                 Pat::Path(_) => match cp.pat_def(p) {
                     Some(Def::Const(_)) => self.borrow(cp, place, PlaceMode::ImmBorrow),
                     Some(_) => {

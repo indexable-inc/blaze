@@ -1142,7 +1142,7 @@ fn pat_tree_concrete<A: Allocator + Copy>(
         }
         match body.pats[ix] {
             Pat::Missing => return false,
-            Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) => {}
+            Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Regex { .. } => {}
             Pat::Bind { sub, .. } => {
                 if let Some(s) = sub {
                     stack.push(s);
@@ -1268,7 +1268,7 @@ fn mark_pat_declared<A: Allocator + Copy>(
                     stack.push(h);
                 }
             }
-            Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) => {}
+            Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Regex { .. } => {}
         }
     }
 }

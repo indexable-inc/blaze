@@ -1087,7 +1087,7 @@ fn mark_pat_tree(body: &BodyView<'_>, root_pat: PatId, marked: &mut [bool]) usin
                     stack.push(p);
                 }
             }
-            Pat::Missing | Pat::Wild | Pat::Bind { sub: None, .. } | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) => {}
+            Pat::Missing | Pat::Wild | Pat::Bind { sub: None, .. } | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Regex { .. } => {}
         }
     }
 }

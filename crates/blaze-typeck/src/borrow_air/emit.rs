@@ -511,6 +511,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
             | Pat::NegLit(_)
             | Pat::Path(_)
             | Pat::Range { .. }
+            | Pat::Regex { .. }
             | Pat::Missing
             | Pat::Wild => {
                 if let Some(place) = source {

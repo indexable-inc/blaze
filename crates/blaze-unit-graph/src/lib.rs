@@ -122,6 +122,7 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
+pub mod cfg_matrix;
 mod extra;
 pub mod implicit;
 pub mod input;
@@ -140,6 +141,10 @@ use edition::PackageEdition;
 
 /// A package's `CARGO_PKG_*` metadata and `-Z bindeps` artifact specs: their home is blaze-manifest's layout.
 pub use blaze_manifest::layout::{ArtifactKind, ArtifactSpec, DepKind, PackageMeta, PackageMetaVars};
+pub use cfg_matrix::{
+    CfgAtomSpec, CfgConstraints, CfgImplication, CfgMatrixError, CfgMatrixPlan, CfgSlice,
+    OwnedCfgAtom, UnreachableCfg, plan_cfg_matrix,
+};
 pub use extra::{Extra, ExtraUnit};
 pub use implicit::{Implicit, Prelude, StdIs, Sysroot, ToolchainUnit, implicit};
 pub use input::{Ask, Bin, CfgAtom, Dep, DepSource, FeatureDef, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, NoResolver, OutsidePatch, Package, Platform, Resolver, TargetDesc};
