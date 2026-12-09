@@ -114,7 +114,7 @@ fn type_or_union<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
         return;
     }
     let m = p.start();
-    p.with_unions(false, |p| type_with_bounds_cond(p, allow_bounds));
+    union_member(p, allow_bounds);
     if at_union_bar(p) {
         union_members(p, allow_bounds);
         m.complete(p, UNION_TYPE);
@@ -123,12 +123,45 @@ fn type_or_union<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
     m.abandon(p);
 }
 
-/// The `| B | C` of an error union, each member a type that is no union itself.
+/// Whether the parser is at a literal singleton type (`"GET"`, `200`, `-1`, `true`, `false`)
+/// inside a Blaze union type (`#![blaze::error_unions]`).
+fn at_literal_union_member<S: Sink>(p: &Parser<'_, S>) -> bool {
+    if !p.union_bar_gate() {
+        return false;
+    }
+    match p.current() {
+        STRING if !p.at_regex_string() => true,
+        INT_NUMBER | T![true] | T![false] => true,
+        T![-] => p.nth(1) == INT_NUMBER,
+        _ => false,
+    }
+}
+
+/// Parses one union member: a literal singleton (`"GET"`, `200`, `-1`, `true`, `false`) under
+/// `#![blaze::error_unions]`, or an ordinary non-union type.
+fn union_member<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
+    if at_literal_union_member(p) {
+        if p.at(T![-]) {
+            let lm = p.start();
+            p.bump(T![-]);
+            expressions::literal(p);
+            lm.complete(p, PREFIX_EXPR);
+        } else {
+            expressions::literal(p);
+        }
+        return;
+    }
+    p.with_unions(false, |p| type_with_bounds_cond(p, allow_bounds));
+}
+
+/// The `| B | C` of a union (`io::Error | ParseIntError`, `"GET" | "POST"`, `200 | 404`),
+/// each member a non-union type or literal singleton.
 fn union_members<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
     // blaze, under `#![blaze::error_unions]`: `type E = io::Error | ParseIntError;`
+    // or literal singleton union: `type Method = "GET" | "POST" | "DELETE";`
     while at_union_bar(p) {
         p.bump(T![|]);
-        p.with_unions(false, |p| type_with_bounds_cond(p, allow_bounds));
+        union_member(p, allow_bounds);
     }
 }
 
@@ -143,7 +176,7 @@ pub(super) fn union_after<S: Sink>(p: &mut Parser<'_, S>, first: CompletedMarker
         let m = first.precede(p);
         while at_union_bar(p) {
             p.bump(T![|]);
-            p.with_unions(false, |p| type_with_bounds_cond(p, true));
+            union_member(p, true);
         }
         return m.complete(p, UNION_TYPE);
     }

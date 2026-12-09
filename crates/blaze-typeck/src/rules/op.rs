@@ -255,7 +255,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     pub(crate) fn expr_binary(&mut self, f: Frame, e: ExprId, op: BinOp, lhs: ExprId, rhs: ExprId) -> Result<Flow, Stop> {
         if category(op) == Category::Shortcircuit {
-            return self.expr_lazy(f, lhs, rhs);
+            return self.expr_lazy(f, op, lhs, rhs);
         }
         self.binop(f, e, op, lhs, rhs, false)
     }
@@ -263,26 +263,30 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn expr_assign_op(&mut self, f: Frame, e: ExprId, op: BinOp, lhs: ExprId, rhs: ExprId) -> Result<Flow, Stop> {
         if f.state == 0 {
             self.check_place_code(lhs, DiagCode::InvalidCompoundLhs)?;
+            self.smartcast_on_assign(lhs)?;
         }
         self.binop(f, e, op, lhs, rhs, true)
     }
 
     /// `&&` and `||`: the right side may not run, so its divergence is dropped.
-    fn expr_lazy(&mut self, mut f: Frame, lhs: ExprId, rhs: ExprId) -> Result<Flow, Stop> {
+    fn expr_lazy(&mut self, mut f: Frame, op: BinOp, lhs: ExprId, rhs: ExprId) -> Result<Flow, Stop> {
         let b = self.common.bool_;
         match f.state {
             0 => {
+                self.smartcast_begin_cond();
                 self.resume(f, 1)?;
                 self.push_coercible(lhs, b)?;
                 Ok(Flow::Wait)
             }
             1 => {
                 f.b = u32::from(self.diverges);
+                self.smartcast_enter_shortcircuit_rhs(op, lhs)?;
                 self.resume(f, 2)?;
                 self.push_coercible(rhs, b)?;
                 Ok(Flow::Wait)
             }
             _ => {
+                self.smartcast_exit_shortcircuit_rhs();
                 self.diverges = f.b != 0;
                 Ok(Flow::Done(b))
             }
@@ -585,6 +589,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// `&` (`raw` false: a reference) and `&raw` (`raw` true: a raw pointer).
     fn expr_borrow(&mut self, f: Frame, e: ExprId, mutbl: Mutbl, operand: ExprId, raw: bool) -> Result<Flow, Stop> {
         if f.state == 0 {
+            self.smartcast_on_borrow(mutbl, operand)?;
             let hint = match f.expect.to_option() {
                 Some(t) => match self.view(t) {
                     TyView::Ref(_, inner) | TyView::Ptr(_, inner) => {
@@ -701,6 +706,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn expr_out_ref(&mut self, f: Frame, _e: ExprId, operand: ExprId) -> Result<Flow, Stop> {
         if f.state == 0 {
             self.check_place(operand)?;
+            self.smartcast_on_borrow(Mutbl::Mut, operand)?;
             let hint = match f.expect.to_option() {
                 Some(t) => match self.view(t) {
                     TyView::OutRef(inner) => {
@@ -749,6 +755,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         match f.state {
             0 => {
                 self.check_place(lhs)?;
+                self.smartcast_on_assign(lhs)?;
                 self.resume(f, 1)?;
                 self.push_expr(lhs, Expectation::None, Then::Nothing)?;
                 Ok(Flow::Wait)

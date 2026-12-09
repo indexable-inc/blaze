@@ -597,6 +597,8 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub soa_if_scopes: Vec<crate::rules::soa_bounds::ScopeMark, Alloc<'a>>,
     /// Stack of `SoaLenEnv` scope marks pushed for `for i in col.indices()` loops (`expr_loop`).
     pub soa_loop_scopes: Vec<crate::rules::soa_bounds::ScopeMark, Alloc<'a>>,
+    /// Borrowck-safe flow-sensitive smartcast narrowing environment (`rules/smartcast.rs`).
+    pub smartcast_env: crate::rules::smartcast::NarrowEnv<'a>,
     pub frames: Vec<Frame, Alloc<'a>>,
     pub max_frames: usize,
     /// Foreign records whose output, witness, or signature is being instantiated.
@@ -864,6 +866,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             soa_block_borrow_marks: Vec::new_in(alloc),
             soa_if_scopes: Vec::new_in(alloc),
             soa_loop_scopes: Vec::new_in(alloc),
+            smartcast_env: crate::rules::smartcast::NarrowEnv::new_in(alloc),
             frames: Vec::new_in(alloc),
             lowering_records: Vec::new_in(alloc),
             max_frames: 4 * body.nodes() + 64,

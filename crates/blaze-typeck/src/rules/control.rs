@@ -450,6 +450,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn expr_if(&mut self, mut f: Frame, e: ExprId, cond: ExprId, then: ExprId, else_: Option<ExprId>) -> Result<Flow, Stop> {
         match f.state {
             0 => {
+                self.smartcast_begin_cond();
                 self.resume(f, 1)?;
                 self.push_has_type(cond, self.common.bool_)?;
                 Ok(Flow::Wait)
@@ -464,6 +465,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let soa_scope = self.soa_len_env.push_scope();
                 self.soa_if_scopes.push(soa_scope);
                 self.narrow_if_cond_for_soa(cond)?;
+                self.smartcast_enter_if_then(cond)?;
                 f.expect = self.adjust_for_branches(f.expect);
                 self.resume(f, 2)?;
                 self.push_expr(then, f.expect, Then::Nothing)?;
@@ -474,18 +476,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     self.soa_len_env.pop_scope(soa_scope);
                 }
                 let then_ty = self.ret;
-                f.b |= u32::from(self.diverges) << 1;
+                let then_div = self.diverges;
+                f.b |= u32::from(then_div) << 1;
                 self.diverges = false;
                 let target = self.coercion_target(f.expect)?;
                 f.a = self.new_coerce_many(target)?;
                 self.coerce_many_push(f.a, Source::Expr(then), then_ty)?;
                 match else_ {
                     Some(els) => {
+                        self.smartcast_switch_to_else(then_div);
                         self.resume(f, 3)?;
                         self.push_expr(els, f.expect, Then::CoerceMany(f.a))?;
                         Ok(Flow::Wait)
                     }
                     None => {
+                        self.smartcast_finish_if_no_else(then_div);
                         if self.in_device_body {
                             self.uniformity.leave_scope();
                         }
@@ -500,6 +505,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     self.uniformity.leave_scope();
                 }
                 let else_div = self.diverges;
+                self.smartcast_finish_if_with_else(else_div);
                 self.diverges = (f.b & 1 != 0) || ((f.b & 2 != 0) && else_div);
                 Ok(Flow::Done(self.coerce_many_complete(f.a)?))
             }
@@ -776,6 +782,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.uniformity.enter_loop();
             }
             self.enter_for_indices_loop(e)?;
+            self.smartcast_enter_loop();
             self.resume(f, 1)?;
             self.push_has_type(body, self.common.unit)?;
             return Ok(Flow::Wait);
@@ -785,7 +792,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.uniformity.leave_scope();
         }
         let ctx = self.breaks.pop();
-        self.diverges = !ctx.is_some_and(|c| c.may_break);
+        let may_break = ctx.is_some_and(|c| c.may_break);
+        self.smartcast_exit_loop(may_break);
+        self.diverges = !may_break;
         Ok(Flow::Done(self.coerce_many_complete(f.a)?))
     }
 

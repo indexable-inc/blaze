@@ -75,6 +75,7 @@ pub(crate) mod reify;
 pub(crate) mod row_poly;
 pub(crate) mod rpitit_use;
 pub(crate) mod self_path;
+pub mod smartcast;
 pub mod soa_bounds;
 pub(crate) mod tail_call;
 pub(crate) mod target_feature;
