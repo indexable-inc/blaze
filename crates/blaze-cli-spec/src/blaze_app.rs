@@ -66,7 +66,15 @@ const SHELL_VALUES: &[PossibleValue<'static>] = &[
 ];
 
 const STORE_ACTION_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue { name: "usage", help: "Visualize Blaze home and store disk usage (default)", .. },
     PossibleValue { name: "publish", help: "Publish signed toolchain records to a folder origin", .. },
+];
+
+const STORE_BY_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue { name: "hybrid", help: "Top-level $BLAZE_HOME buckets + store/ by record kind (default)", .. },
+    PossibleValue { name: "kind", help: "Aggregate store records and home buckets by semantic kind", .. },
+    PossibleValue { name: "path", help: "Filesystem directory hierarchy under $BLAZE_HOME", .. },
+    PossibleValue { name: "crate", help: "Group store, source, and PGO usage by crate or shelf bucket", .. },
 ];
 
 const TOP_FORMAT_VALUES: &[PossibleValue<'static>] = &[
@@ -1466,24 +1474,51 @@ const WARM_TOOLCHAIN_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
-const STORE_OPTS: &[OptSpec<'static>] = &[OptSpec {
-    long: "signer",
-    value_name: "KEY_FILE",
-    help: "File holding the signer's Ed25519 seed (64 hex digits)",
-    value_hint: ValueHint::FilePath,
-    ..
-}];
+const STORE_FLAGS: &[FlagSpec<'static>] = &[
+    FlagSpec { long: "json", help: "Emit deterministic JSON storage usage report", .. },
+    FlagSpec { long: "tab", help: "Emit compact blaze-tab rows (non-TTY default)", .. },
+];
+
+const STORE_OPTS: &[OptSpec<'static>] = &[
+    OptSpec {
+        short: Some('d'),
+        long: "depth",
+        value_name: "N",
+        help: "Maximum tree depth to expand (default: 2)",
+        ..
+    },
+    OptSpec {
+        long: "top",
+        value_name: "N",
+        help: "Maximum visible rows before folding small entries into (other) (default: 24)",
+        ..
+    },
+    OptSpec {
+        long: "by",
+        value_name: "MODE",
+        help: "Grouping mode: hybrid (default), kind, path, crate",
+        possible_values: STORE_BY_VALUES,
+        ..
+    },
+    OptSpec {
+        long: "signer",
+        value_name: "KEY_FILE",
+        help: "File holding the signer's Ed25519 seed (64 hex digits, for `blaze store publish`)",
+        value_hint: ValueHint::FilePath,
+        ..
+    },
+];
 
 const STORE_POSITIONALS: &[PositionalSpec<'static>] = &[
     PositionalSpec {
         name: "ACTION",
-        help: "Store operation",
+        help: "Store operation (`usage` default, or `publish`)",
         possible_values: STORE_ACTION_VALUES,
         ..
     },
     PositionalSpec {
         name: "FOLDER",
-        help: "Destination folder origin",
+        help: "Destination folder origin (for `publish`)",
         value_hint: ValueHint::DirPath,
         ..
     },
@@ -1491,10 +1526,17 @@ const STORE_POSITIONALS: &[PositionalSpec<'static>] = &[
 
 const STORE_CMD: CommandSpec<'static> = CommandSpec {
     name: "store",
-    about: "Publish signed toolchain records to a folder origin",
-    usage_args: "publish <folder> --signer <key file>",
+    about: "Visualize Blaze home/store disk usage or publish signed toolchain records",
+    usage_args: "[-d <N>] [--top <N>] [--by hybrid|kind|path|crate] [--json] | publish <folder> --signer <key file>",
+    flags: STORE_FLAGS,
     opts: STORE_OPTS,
     positionals: STORE_POSITIONALS,
+    examples: &[
+        "blaze store",
+        "blaze store -d 2 --by kind",
+        "blaze store --by path --top 20",
+        "blaze store --json",
+    ],
     accepts_passthrough: false,
     ..
 };
@@ -3698,5 +3740,37 @@ mod tests {
             panic!("expected Matched for `blaze eval --sessions`");
         };
         assert!(sess.flag("sessions"));
+    }
+
+    #[test]
+    fn store_usage_and_publish_flags_parse_cleanly() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let Ok(ParseOutcome::Matched(def)) = parse_in(&BLAZE_APP, &["store"], alloc) else {
+            panic!("expected Matched for `blaze store`");
+        };
+        assert_eq!(def.opt("depth"), None);
+        assert!(!def.flag("json"));
+
+        let Ok(ParseOutcome::Matched(usage)) = parse_in(
+            &BLAZE_APP,
+            &["store", "-d", "3", "--by", "kind", "--top", "16", "--json"],
+            alloc,
+        ) else {
+            panic!("expected Matched for `blaze store -d 3 --by kind --top 16 --json`");
+        };
+        assert_eq!(usage.opt("depth"), Some("3"));
+        assert_eq!(usage.opt("by"), Some("kind"));
+        assert_eq!(usage.opt("top"), Some("16"));
+        assert!(usage.flag("json"));
+
+        let Ok(ParseOutcome::Matched(pub_cmd)) =
+            parse_in(&BLAZE_APP, &["store", "publish", "/tmp/origin", "--signer", "key.hex"], alloc)
+        else {
+            panic!("expected Matched for `blaze store publish`");
+        };
+        assert_eq!(pub_cmd.positional(0), Some("publish"));
+        assert_eq!(pub_cmd.positional(1), Some("/tmp/origin"));
+        assert_eq!(pub_cmd.opt("signer"), Some("key.hex"));
     }
 }

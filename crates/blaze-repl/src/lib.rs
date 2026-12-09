@@ -50,9 +50,9 @@ mod tests;
 pub use pipeline::{
     ActionExecution, CapturedBinding, CompiledClosureRef, PersistedClosure, PipelineBinding,
     PipelineEnv, PipelineError, PipelineHost, PipelineOutcome, PipelineValue, RecordField,
-    RestoredSession, SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SnapshotSaveStats,
-    decode_session_snapshot_json, encode_session_snapshot_json, eval_pipeline, is_pipeline_snippet,
-    render_pipeline_value,
+    RestoredSession, SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SnapshotSaveStats, StoreUsageBy,
+    StoreUsageQuery, decode_session_snapshot_json, encode_session_snapshot_json, eval_pipeline,
+    is_pipeline_snippet, render_pipeline_value,
 };
 pub use pipeline_data::{
     CellValue, CrateRecord, CrateSet, MAX_CATALOG_CRATES, MAX_FIXPOINT_ITERS, OutputFormat,
