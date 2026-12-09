@@ -183,6 +183,9 @@ pub mod automation;
 pub mod blobs;
 /// Block devices (D182): `Block` over a `Device` (a file, the simulated device, a raw device).
 pub mod block;
+/// Pure `#![no_std]` `#![blaze::sans_io]` Copy-on-Write 4 KiB block filesystem (`BlockFs<D>`)
+/// over any [`storage::BlockDriver`], implementing [`vfs::FileSystem`] and [`vfs::ReadOnlyFileSystem`].
+pub mod block_fs;
 /// Safe single-threaded linear startup capability (`Boot`), `POSIX_SPAWN_SETSID` daemonization
 /// planner (`DaemonOpts`, `DaemonPlan`, `DaemonSpawnAction`), and deterministic `BootMachine`.
 pub mod boot;
@@ -465,6 +468,9 @@ pub mod user;
 /// RFC 9562 UUIDs (v4 random, v7 Unix-millisecond time-ordered, deterministic v8 via BLAKE3)
 /// with zero ambient RNG or clock access.
 pub mod uuid;
+/// Composable `#![no_std]` VFS capability layer (`FileSystem`, `ReadOnlyFileSystem`, `VfsPath`,
+/// `OsFs`, `ReadOnlyFs`, `SubtreeFs`, `OverlayFs`, `MemFs`).
+pub mod vfs;
 /// Typed filesystem watch request facade (`WatchDirReq`, `NextChangeReq`, `UnwatchReq`, `WatchHandle`).
 pub mod watch;
 /// The program's windows: `Window`, a surface's size and its events.
