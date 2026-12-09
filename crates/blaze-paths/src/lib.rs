@@ -257,7 +257,9 @@ pub mod home {
         pub const BINS_PREVIOUS: &str = "previous";
         pub const BUILD_SCRIPT: &str = "build-script";
         pub const BUILD_SCRIPT_MODULES: &str = "modules";
+        pub const BUNDLE_NATIVE: &str = "bundle-native";
         pub const C_CACHE: &str = "c-cache";
+        pub const CACHE: &str = "cache";
         pub const COMPLETIONS: &str = "completions";
         pub const ENV_SECRET: &str = "env-secret";
         pub const AUTH_JSON: &str = "auth.json";
@@ -307,6 +309,8 @@ pub mod home {
         pub const RUN_RECORDS: &ConstPath = &RUN.join(names::RUN_RECORDS);
         pub const SLOTS: &ConstPath = &ROOT.join(names::SLOTS);
         pub const INFLIGHT: &ConstPath = &ROOT.join(names::INFLIGHT);
+        pub const CACHE: &ConstPath = &ROOT.join(names::CACHE);
+        pub const CACHE_BUNDLE_NATIVE: &ConstPath = &CACHE.join(names::BUNDLE_NATIVE);
         pub const C_CACHE: &ConstPath = &ROOT.join(names::C_CACHE);
         pub const COMPLETIONS: &ConstPath = &ROOT.join(names::COMPLETIONS);
         pub const ENV_SECRET: &ConstPath = &ROOT.join(names::ENV_SECRET);
@@ -338,6 +342,8 @@ pub mod home {
     pub const RUN_RECORDS: &str = paths::RUN_RECORDS.as_str();
     pub const SLOTS: &str = paths::SLOTS.as_str();
     pub const INFLIGHT: &str = paths::INFLIGHT.as_str();
+    pub const CACHE: &str = paths::CACHE.as_str();
+    pub const CACHE_BUNDLE_NATIVE: &str = paths::CACHE_BUNDLE_NATIVE.as_str();
     pub const C_CACHE: &str = paths::C_CACHE.as_str();
     pub const COMPLETIONS: &str = paths::COMPLETIONS.as_str();
     pub const ENV_SECRET: &str = paths::ENV_SECRET.as_str();
@@ -440,6 +446,7 @@ mod tests {
         assert_eq!(home::paths::BINS_CURRENT.parent().expect("parent").as_str(), ".blaze/bins");
         assert_eq!(ROOT_PATH.parent(), None);
         assert_eq!(home::BUILD_SCRIPT_MODULES, ".blaze/build-script/modules");
+        assert_eq!(home::CACHE_BUNDLE_NATIVE, ".blaze/cache/bundle-native");
     }
 
     #[test]

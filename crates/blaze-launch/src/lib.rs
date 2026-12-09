@@ -61,6 +61,7 @@
 extern crate alloc;
 
 pub mod area;
+pub mod bundle_archive;
 pub mod frame;
 pub mod grants;
 pub mod image;

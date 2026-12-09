@@ -348,20 +348,34 @@ pub trait RecordFiles {
     fn folder(&self) -> &[u8];
 }
 
-/// The driver's [`Natives`]: `dlopen` of the store's file, `dlsym` on its handle.
+/// Maximum auxiliary embedded dynamic libraries held beside the primary `BNL2` image.
+pub const MAX_AUX_HANDLES: usize = blaze_launch::bundle_archive::MOST_EMBEDDED_NATIVES;
+
+/// The driver's [`Natives`]: `dlopen` of the store's file (or extracted bundle native library),
+/// `dlsym` on its handle (then any auxiliary bundle dynamic library handles in declared order).
 /// It owns a copy of the folder's path (no borrow), so run mode's memory can keep it for the
 /// process's life.
 pub struct DlNatives {
     folder: [u8; PATH_MOST],
     folder_len: usize,
-    /// The open image, once [`Natives::open`] succeeded. Never closed: the program's code runs
-    /// from it until the process ends.
+    /// The open primary `BNL2` image, once [`Natives::open`] succeeded. Never closed: the
+    /// program's code runs from it until the process ends.
     handle: *mut c_void,
+    /// Auxiliary embedded dynamic library handles opened in declared bundle order (never closed).
+    extra_handles: [*mut c_void; MAX_AUX_HANDLES],
+    extra_len: usize,
+    /// On Linux, retain sealed memfd descriptors for the process's life so `/proc/self/fd/<N>`
+    /// pathnames are never reused across multiple `dlopen` calls (preventing glibc handle aliasing).
+    #[cfg(target_os = "linux")]
+    memfds: [Option<blaze_sys::posix::io::OwnedFd>; MAX_AUX_HANDLES + 1],
+    #[cfg(target_os = "linux")]
+    memfd_len: usize,
     /// Load base address (`dli_fbase`) of the opened native image, matching its `__dso_handle`
     /// (`Synthetic::DsoHandle`, ELF/Mach-O header at offset 0).
     base: Option<u64>,
-    /// Set by [`DlNatives::open_record`] when the initial thread pre-opened the image so
-    /// `DT_NEEDED` constructors ran on the initial thread before `main`.
+    /// Set by [`DlNatives::open_record`] / [`DlNatives::open_path`] / [`DlNatives::open_memfd`]
+    /// when the initial thread pre-opened the image so `DT_NEEDED` constructors ran on the initial
+    /// thread before `main`.
     opened: Option<(RecordId, u64)>,
     said: [u8; SAID_MOST],
     said_len: usize,
@@ -381,7 +395,40 @@ impl DlNatives {
         }
         let mut copy = [0u8; PATH_MOST];
         copy[..folder.len()].copy_from_slice(folder);
-        Ok(DlNatives { folder: copy, folder_len: folder.len(), handle: core::ptr::null_mut(), base: None, opened: None, said: [0; SAID_MOST], said_len: 0 })
+        Ok(DlNatives {
+            folder: copy,
+            folder_len: folder.len(),
+            handle: core::ptr::null_mut(),
+            extra_handles: [core::ptr::null_mut(); MAX_AUX_HANDLES],
+            extra_len: 0,
+            #[cfg(target_os = "linux")]
+            memfds: [const { None }; MAX_AUX_HANDLES + 1],
+            #[cfg(target_os = "linux")]
+            memfd_len: 0,
+            base: None,
+            opened: None,
+            said: [0; SAID_MOST],
+            said_len: 0,
+        })
+    }
+
+    /// Empty native library table for a standalone bundle before opening its embedded libraries.
+    pub fn empty_for_bundle() -> DlNatives {
+        DlNatives {
+            folder: [0; PATH_MOST],
+            folder_len: 0,
+            handle: core::ptr::null_mut(),
+            extra_handles: [core::ptr::null_mut(); MAX_AUX_HANDLES],
+            extra_len: 0,
+            #[cfg(target_os = "linux")]
+            memfds: [const { None }; MAX_AUX_HANDLES + 1],
+            #[cfg(target_os = "linux")]
+            memfd_len: 0,
+            base: None,
+            opened: None,
+            said: [0; SAID_MOST],
+            said_len: 0,
+        }
     }
 
     /// The load base address (`dli_fbase`) of the opened native library, once loaded; `None`
@@ -405,6 +452,80 @@ impl DlNatives {
         }
     }
 
+    /// Opens a primary `BNL2` native library from an explicit verified path (no NUL inside `path`)
+    /// on the calling thread, recording `(record, base)` so a subsequent [`Natives::open`] reuses
+    /// the handle without a duplicate `dlopen`.
+    pub fn open_path(&mut self, path: &[u8], record: RecordId) -> Result<u64, RunModeError> {
+        let mut cpath = [0u8; PATH_MOST];
+        if path.is_empty() || path.len() >= PATH_MOST || path.contains(&0) {
+            return Err(RunModeError::Native(NativeError::Path { record, len: path.len() + 1 }));
+        }
+        cpath[..path.len()].copy_from_slice(path);
+        match self.open_primary_cstr(&cpath, record) {
+            Ok(base) => {
+                self.opened = Some((record, base));
+                Ok(base)
+            }
+            Err(NativeError::Open { record }) => Err(RunModeError::Native(open_refused(record, self.said()))),
+            Err(why) => Err(RunModeError::Native(why)),
+        }
+    }
+
+    /// Opens an auxiliary embedded dynamic library (`.dylib` / `.so`, no `BNL2` descriptor) from
+    /// an explicit verified path and appends its handle in exact declared lookup order.
+    pub fn open_auxiliary_path(&mut self, path: &[u8], record: RecordId) -> Result<(), RunModeError> {
+        if self.extra_len >= MAX_AUX_HANDLES {
+            return Err(RunModeError::Native(NativeError::Refused {
+                record,
+                said: Said::new("too many auxiliary embedded native libraries"),
+            }));
+        }
+        let mut cpath = [0u8; PATH_MOST];
+        if path.is_empty() || path.len() >= PATH_MOST || path.contains(&0) {
+            return Err(RunModeError::Native(NativeError::Path { record, len: path.len() + 1 }));
+        }
+        cpath[..path.len()].copy_from_slice(path);
+        match self.dlopen_cstr(&cpath, record) {
+            Ok(handle) => {
+                self.extra_handles[self.extra_len] = handle;
+                self.extra_len += 1;
+                Ok(())
+            }
+            Err(NativeError::Open { record }) => Err(RunModeError::Native(open_refused(record, self.said()))),
+            Err(why) => Err(RunModeError::Native(why)),
+        }
+    }
+
+    /// Opens a primary `BNL2` native library from a sealed Linux executable memfd via
+    /// `/proc/self/fd/<fd>` without touching the filesystem. Retains `fd` for the lifetime of
+    /// `self` so the fd number is never reused by subsequent `dlopen` calls.
+    #[cfg(target_os = "linux")]
+    pub fn open_memfd(&mut self, fd: blaze_sys::posix::io::OwnedFd, record: RecordId) -> Result<u64, RunModeError> {
+        let mut proc_path = [0u8; 48];
+        let len = format_proc_fd_path(fd.fd().raw(), &mut proc_path);
+        let base = self.open_path(&proc_path[..len], record)?;
+        if self.memfd_len < self.memfds.len() {
+            self.memfds[self.memfd_len] = Some(fd);
+            self.memfd_len += 1;
+        }
+        Ok(base)
+    }
+
+    /// Opens an auxiliary embedded dynamic library from a sealed Linux executable memfd via
+    /// `/proc/self/fd/<fd>` without touching the filesystem. Retains `fd` for the lifetime of
+    /// `self` so the fd number is never reused by subsequent `dlopen` calls.
+    #[cfg(target_os = "linux")]
+    pub fn open_auxiliary_memfd(&mut self, fd: blaze_sys::posix::io::OwnedFd, record: RecordId) -> Result<(), RunModeError> {
+        let mut proc_path = [0u8; 48];
+        let len = format_proc_fd_path(fd.fd().raw(), &mut proc_path);
+        self.open_auxiliary_path(&proc_path[..len], record)?;
+        if self.memfd_len < self.memfds.len() {
+            self.memfds[self.memfd_len] = Some(fd);
+            self.memfd_len += 1;
+        }
+        Ok(())
+    }
+
     /// The `dlerror` text of the last failed `dlopen`, for the driver's message.
     pub fn said(&self) -> &str {
         core::str::from_utf8(&self.said[..self.said_len]).unwrap_or("(dlerror's text is not UTF-8)")
@@ -424,28 +545,12 @@ impl DlNatives {
         self.said[..n].copy_from_slice(&bytes[..n]);
         self.said_len = n;
     }
-}
 
-impl Natives for DlNatives {
-    fn open(&mut self, record: RecordId) -> Result<u64, NativeError> {
-        if let Some((preopened, base)) = self.opened.take() {
-            if preopened == record {
-                return Ok(base);
-            }
-            return Err(NativeError::Twice { record });
-        }
-        if !self.handle.is_null() {
-            return Err(NativeError::Twice { record });
-        }
-        let mut path = [0u8; PATH_MOST];
-        if record_path(&self.folder[..self.folder_len], record, &mut path).is_err() {
-            // `new` checked the length; kept named all the same.
-            return Err(NativeError::Path { record, len: self.folder_len + 66 });
-        }
-        // `path` is NUL-terminated (record_path). Assumptions this load rests on:
-        // (1) the file is a record, written once and never rewritten in place (the store's
-        //     rule 51): dyld maps its pages and checks their code-signing hashes as they fault
-        //     in, so a file changed under the mapping would kill the process;
+    fn dlopen_cstr(&mut self, cpath: &[u8; PATH_MOST], record: RecordId) -> Result<*mut c_void, NativeError> {
+        // `cpath` is NUL-terminated. Assumptions this load rests on:
+        // (1) the file is immutable once published (written via temp + exclusive rename, or a
+        //     sealed memfd on Linux): dyld/ld.so maps its pages and checks code-signing hashes as
+        //     they fault in, so a file changed under the mapping would kill the process;
         // (2) it is ad hoc signed (W4, `sign::sign`) and the launcher runs without the
         //     hardened runtime's library validation (run_mode's "ad hoc signed runs"), so dyld
         //     accepts a library signed by no team;
@@ -459,12 +564,20 @@ impl Natives for DlNatives {
         let flags = (RtldFlags::NOW | RtldFlags::LOCAL).bits();
         #[cfg(target_os = "linux")]
         let flags = dyld::RTLD_NOW | dyld::RTLD_LOCAL;
-        // SAFETY: the path names the NUL-terminated library record described above.
-        let handle = unsafe { dyld::dlopen(path.as_ptr().cast(), flags) };
+        // SAFETY: `cpath` is NUL-terminated and names the verified library file described above.
+        let handle = unsafe { dyld::dlopen(cpath.as_ptr().cast(), flags) };
         if handle.is_null() {
             self.keep_dlerror();
             return Err(NativeError::Open { record });
         }
+        Ok(handle)
+    }
+
+    fn open_primary_cstr(&mut self, cpath: &[u8; PATH_MOST], record: RecordId) -> Result<u64, NativeError> {
+        if !self.handle.is_null() {
+            return Err(NativeError::Twice { record });
+        }
+        let handle = self.dlopen_cstr(cpath, record)?;
         self.handle = handle;
         // The base: the descriptor's image-relative addresses are from the image's first byte,
         // where its Mach-O header (or ELF header) is. `dladdr` of the descriptor names that
@@ -492,6 +605,49 @@ impl Natives for DlNatives {
         let base = info.dli_fbase as u64;
         self.base = Some(base);
         Ok(base)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn format_proc_fd_path(fd: core::ffi::c_int, out: &mut [u8; 48]) -> usize {
+    const PREFIX: &[u8] = b"/proc/self/fd/";
+    out[..PREFIX.len()].copy_from_slice(PREFIX);
+    let mut digits = [0u8; 16];
+    let mut n = u64::try_from(fd).unwrap_or(0);
+    let mut d = 0usize;
+    if n == 0 {
+        digits[0] = b'0';
+        d = 1;
+    } else {
+        while n > 0 {
+            digits[d] = b'0' + (n % 10) as u8;
+            n /= 10;
+            d += 1;
+        }
+    }
+    for i in 0..d {
+        out[PREFIX.len() + i] = digits[d - 1 - i];
+    }
+    PREFIX.len() + d
+}
+
+impl Natives for DlNatives {
+    fn open(&mut self, record: RecordId) -> Result<u64, NativeError> {
+        if let Some((preopened, base)) = self.opened.take() {
+            if preopened == record {
+                return Ok(base);
+            }
+            return Err(NativeError::Twice { record });
+        }
+        if !self.handle.is_null() {
+            return Err(NativeError::Twice { record });
+        }
+        let mut path = [0u8; PATH_MOST];
+        if record_path(&self.folder[..self.folder_len], record, &mut path).is_err() {
+            // `new` checked the length; kept named all the same.
+            return Err(NativeError::Path { record, len: self.folder_len + 66 });
+        }
+        self.open_primary_cstr(&path, record)
     }
 
     fn descriptor(&mut self, record: RecordId) -> Result<Descriptor, NativeError> {
@@ -525,18 +681,31 @@ impl Natives for DlNatives {
     }
 
     fn lookup(&mut self, name: &str) -> Option<u64> {
-        if self.handle.is_null() || name.len() >= NAME_MOST || name.as_bytes().contains(&0) {
+        if (self.handle.is_null() && self.extra_len == 0) || name.len() >= NAME_MOST || name.as_bytes().contains(&0) {
             // `bind` refused a long or NUL-holding name first, and binds only once loaded.
             return None;
         }
         let mut cname = [0u8; NAME_MOST];
         cname[..name.len()].copy_from_slice(name.as_bytes());
-        // SAFETY: a lookup on the live handle by a NUL-terminated name: the image, then the
-        // libraries it loaded, in load order (dlsym(3) with a handle). On Linux, `blaze-native`
-        // links DSO-bound `libc_nonshared.a` stubs (`pthread_atfork`, `atexit`, `at_quick_exit`,
-        // `__stack_chk_fail_local`) directly into the guest image with its own `__dso_handle`.
-        let address = unsafe { dyld::dlsym(self.handle, cname.as_ptr().cast()) };
-        dlsym_addr(address)
+        if !self.handle.is_null() {
+            // SAFETY: a lookup on the live handle by a NUL-terminated name: the image, then the
+            // libraries it loaded, in load order (dlsym(3) with a handle). On Linux, `blaze-native`
+            // links DSO-bound `libc_nonshared.a` stubs (`pthread_atfork`, `atexit`, `at_quick_exit`,
+            // `__stack_chk_fail_local`) directly into the guest image with its own `__dso_handle`.
+            let address = unsafe { dyld::dlsym(self.handle, cname.as_ptr().cast()) };
+            if let Some(found) = dlsym_addr(address) {
+                return Some(found);
+            }
+        }
+        for &aux in &self.extra_handles[..self.extra_len] {
+            // SAFETY: each auxiliary handle came from a live `dlopen` call in declared bundle
+            // order and is never closed for the process's life; `cname` is NUL-terminated.
+            let address = unsafe { dyld::dlsym(aux, cname.as_ptr().cast()) };
+            if let Some(found) = dlsym_addr(address) {
+                return Some(found);
+            }
+        }
+        None
     }
 }
 

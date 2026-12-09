@@ -163,7 +163,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
     found: &run_names::Found<'m>,
     owner: run_names::Owner,
     list: &blaze_world::crate_list::CrateList<'static>,
-    native_export_items: &[blaze_id::ItemKey],
+    native_send: Option<crate::engine_native::NativeSend<'_>>,
     ids: crate::run_ids::ReadableRunIds<'i>,
     facts: &mut crate::work::Facts<'f, crate::sweep::FromMeta>,
     read: &mut EngineRecords<'m>,
@@ -208,6 +208,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
         .map_err(|why| CliError::RunNames(why.into()))?;
 
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Roots));
+    let native_export_items: &[blaze_id::ItemKey] = native_send.map_or(&[], |s| s.items);
     let roots = run_roots(
         names.records,
         names.lang_crates,
@@ -379,7 +380,19 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
 
     end_procs(cx, &maker_procs, standing.err, "build")?;
     if let Some(image) = image {
-        super::bundle::boot_image(&walk_state, &roots, &builder, names, frame, heap, image)?;
+        super::bundle::boot_image(
+            cx,
+            &standing.native,
+            standing.target,
+            native_send,
+            &walk_state,
+            &roots,
+            &builder,
+            names,
+            frame,
+            heap,
+            image,
+        )?;
     }
     if let Some(top_stats) = walk_state.top_stats
         && !top_stats.is_empty()
@@ -952,9 +965,6 @@ pub(super) fn build_jit_program<'f>(
             (run_crates_and_native(), None)
         };
         let (owner, mut found, native, build_shape) = early_res?;
-        if bundle && native.send.is_some() {
-            return Err(CliError::Usage("--bundle cannot embed a project-built native library"));
-        }
         phases.mark_cx(cx, "build_jit_crates", frame);
 
         let run_shape = blaze_ids::ContentId::of(crate::engine_start::RUN_SHAPE, picked.root.as_bytes());
@@ -1134,7 +1144,7 @@ pub(super) fn build_jit_program<'f>(
                 &found,
                 owner,
                 list,
-                native_export_items,
+                native.send,
                 ids,
                 &mut facts,
                 &mut read,
