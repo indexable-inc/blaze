@@ -1668,7 +1668,10 @@ fn named_in_bounds((v, scope, alloc): (&ZirBodyView<'_>, &Scope, Mem), bounds: l
                 lf::TypeRef::Pat { base, .. } | lf::TypeRef::Refined { base, .. } => todo.push(Work::Ty(base, in_fn)),
                 lf::TypeRef::Record(fields) => {
                     for &n in read(v.rows(fields), "a record's fields")? {
-                        todo.push(Work::Ty(read(lf::Field::decode(n), "a record's field")?.ty, in_fn));
+                        let f = read(lf::Field::decode(n), "a record's field")?;
+                        if !f.omitted {
+                            todo.push(Work::Ty(f.ty, in_fn));
+                        }
                     }
                 }
                 lf::TypeRef::Tuple(l) | lf::TypeRef::Union(l) => {

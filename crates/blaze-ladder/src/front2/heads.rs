@@ -8245,6 +8245,17 @@ impl<'n> Store<'n> {
             let mut spread_ok = true;
             for &row in rows {
                 let f = lf::Field::decode(row)?;
+                if f.omitted {
+                    if let Some(nm) = f.name {
+                        let raw = v.name_text(nm)?;
+                        let text = raw.strip_prefix("r#").unwrap_or(raw);
+                        let name = Name::of(text);
+                        if let Some(pos) = merged.0.iter().position(|(_, existing, _)| *existing == name) {
+                            let _ = merged.0.remove_shift(pos);
+                        }
+                    }
+                    continue;
+                }
                 match f.name {
                     Some(nm) => {
                         let text = v.name_text(nm)?;

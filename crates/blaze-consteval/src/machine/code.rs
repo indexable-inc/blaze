@@ -2032,6 +2032,11 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => (fields, base),
                     _ => return Err(malformed("a struct task")),
                 };
+                if blaze_typeck::zir::multi_spread_bases(body, e, base).is_some() {
+                    return Err(Stop::Refused(Refusal::Unsupported {
+                        what: "multi-spread record literals in const evaluation",
+                    }));
+                }
                 let t = self.ety_c(cc, e)?;
                 let base_r = match base {
                     blaze_typeck::StructBase::Expr(_) => Some(self.pop_r(cc)?),
@@ -2625,6 +2630,11 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 cc.tasks.push(C::Eval(elem, Mode::Value));
             }
             Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
+                if blaze_typeck::zir::multi_spread_bases(body, e, base).is_some() {
+                    return Err(Stop::Refused(Refusal::Unsupported {
+                        what: "multi-spread record literals in const evaluation",
+                    }));
+                }
                 cc.tasks.push(C::Struct(e));
                 if let Some(b) = base.expr() {
                     cc.tasks.push(C::Eval(b, Mode::Place));
