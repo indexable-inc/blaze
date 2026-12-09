@@ -10,11 +10,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+use blaze_paths::checkout;
 use blaze_script::json::{self, Put as _, Value};
 
 use super::{
+    causal::{
+        AbCausalReport, AbPairSample, IntermediateMetrics, KpiMetric, KpiSample, PairOrder,
+        analyze_interleaved_ab, bocpd_detect, interleaved_schedule,
+    },
+    decision::{HistoryStore, ProbeSource, ProbeSpec},
     lang::{Engine, PlanNotice, SwarmPlan, ValidationError, parse_and_validate},
     sched::{Directive, Event, NodeStatus, SwarmEngine},
+    store::{
+        RunStore, append_history_forbid, append_history_record, default_repo_kpis_path,
+        default_repo_machines_path, default_repo_priors_path, load_history, load_kpis,
+        load_machines, update_fleet_lease,
+    },
 };
 
 pub(super) const TICK: Duration = Duration::from_millis(250);
@@ -35,12 +46,62 @@ struct LiveSession {
     directories: BTreeMap<String, PathBuf>,
     subscribers: Vec<mpsc::SyncSender<String>>,
     logs: VecDeque<Value>,
+    run_store: Option<RunStore>,
+    history_base_dir: Option<PathBuf>,
+    ui_url: Option<String>,
+    kpis: Vec<KpiSample>,
+    latest_ab: Option<AbCausalReport>,
+    demo_probe_counters: BTreeMap<String, f64>,
 }
 
 impl RuntimeHandle {
     pub(super) fn new(source: &str, plan: SwarmPlan, demo: bool, running: bool) -> Self {
+        let priors_path = default_repo_priors_path();
+        let kpis_path = default_repo_kpis_path();
+        let history = load_history(Path::new("/nonexistent"), priors_path.exists().then_some(priors_path.as_path()));
+        let kpis = load_kpis(Path::new("/nonexistent"), kpis_path.exists().then_some(kpis_path.as_path()));
+        Self::build(source, plan, demo, running, history, None, None, kpis)
+    }
+
+    pub(super) fn new_persistent(
+        source: &str,
+        plan: SwarmPlan,
+        demo: bool,
+        running: bool,
+        history: HistoryStore,
+        run_store: RunStore,
+        history_base_dir: PathBuf,
+        kpis: Vec<KpiSample>,
+    ) -> Self {
+        Self::build(
+            source,
+            plan,
+            demo,
+            running,
+            history,
+            Some(run_store),
+            Some(history_base_dir),
+            kpis,
+        )
+    }
+
+    fn build(
+        source: &str,
+        plan: SwarmPlan,
+        demo: bool,
+        running: bool,
+        history: HistoryStore,
+        run_store: Option<RunStore>,
+        history_base_dir: Option<PathBuf>,
+        kpis: Vec<KpiSample>,
+    ) -> Self {
+        let latest_ab = demo.then(demo_ab_report);
+        let machines_path = default_repo_machines_path();
+        let machines = load_machines(machines_path.exists().then_some(machines_path.as_path()));
+        let mut engine = SwarmEngine::with_history(plan, history);
+        engine.set_machines(machines);
         let mut session = LiveSession {
-            engine: SwarmEngine::new(plan),
+            engine,
             source: source.to_owned(),
             demo,
             running: false,
@@ -51,11 +112,24 @@ impl RuntimeHandle {
             directories: BTreeMap::new(),
             subscribers: Vec::new(),
             logs: VecDeque::new(),
+            run_store,
+            history_base_dir,
+            ui_url: None,
+            kpis,
+            latest_ab,
+            demo_probe_counters: BTreeMap::new(),
         };
         if running {
             session.start();
         }
+        session.persist_state();
         Self(Arc::new(Mutex::new(session)))
+    }
+
+    pub(super) fn set_ui_url(&self, url: String) {
+        let mut session = self.lock();
+        session.ui_url = Some(url);
+        session.persist_state();
     }
 
     fn lock(&self) -> MutexGuard<'_, LiveSession> {
@@ -225,12 +299,19 @@ impl LiveSession {
         self.children.clear();
         self.directories.clear();
         self.logs.clear();
-        self.engine = SwarmEngine::new(plan);
+        self.demo_probe_counters.clear();
+        let history = self.engine.history.clone();
+        let machines = self.engine.machines.clone();
+        self.engine = SwarmEngine::with_history(plan, history);
+        self.engine.set_machines(machines);
         self.source = source;
         self.demo = demo;
         self.running = false;
         self.now_ms = 0;
         self.generation += 1;
+        if demo && self.latest_ab.is_none() {
+            self.latest_ab = Some(demo_ab_report());
+        }
     }
 
     fn update_clock(&mut self, advance_demo: bool) {
@@ -251,13 +332,48 @@ impl LiveSession {
         if let Some(fields) = state.as_map_mut() {
             drop(fields.put("demo", Value::Bool(self.demo)));
             drop(fields.put("source", json::text(&self.source)));
-            drop(fields.put("running", Value::Bool(self.running && !self.engine.is_finished())));
+            drop(fields.put("active", Value::Bool(self.running && !self.engine.is_finished())));
             drop(fields.put("logs", json::list(self.logs.iter().cloned())));
+            if let Some(store) = &self.run_store {
+                drop(fields.put("run_id", json::text(store.run_id())));
+            }
+            if let Some(url) = &self.ui_url {
+                drop(fields.put("ui_url", json::text(url)));
+            }
+            let worker_pids: Vec<u64> = self
+                .children
+                .values()
+                .filter_map(|w| w.process.as_ref().map(|p| u64::from(p.0.id())))
+                .collect();
+            drop(fields.put("worker_pids", json::of(&worker_pids)));
+            let series: Vec<(String, f64)> = self
+                .kpis
+                .iter()
+                .map(|s| (s.revision_id.clone(), s.warm_ms))
+                .collect();
+            let bocpd = bocpd_detect(&series, KpiMetric::WarmMs);
+            drop(fields.put("kpis", json::list(self.kpis.iter().map(KpiSample::snapshot))));
+            drop(fields.put("bocpd", bocpd.snapshot()));
+            drop(fields.put(
+                "latest_ab",
+                self.latest_ab.as_ref().map_or(Value::Null, AbCausalReport::snapshot),
+            ));
         }
         state
     }
 
+    fn persist_state(&self) {
+        if let Some(store) = &self.run_store {
+            drop(store.write_state(&self.snapshot()));
+            if let Some(dir) = &self.history_base_dir {
+                let cores = if self.engine.is_finished() { 0 } else { self.engine.cpu_used() };
+                drop(update_fleet_lease(dir, store.run_id(), "local-mac", cores));
+            }
+        }
+    }
+
     fn publish(&mut self) {
+        self.persist_state();
         if self.subscribers.is_empty() {
             return;
         }
@@ -281,75 +397,169 @@ impl LiveSession {
     fn dispatch(&mut self, event: Event) {
         let mut pending = VecDeque::from([event]);
         while let Some(event) = pending.pop_front() {
+            if !self.demo
+                && let Some(dir) = &self.history_base_dir
+            {
+                match &event {
+                    Event::HumanForbid { key, mode, reason } => {
+                        drop(append_history_forbid(dir, key, mode, reason));
+                    }
+                    Event::FactPosted { kind, args, summary, .. } if kind == "forbid" => {
+                        if let Some(key) = args.first() {
+                            let mode = args.get(1).map_or("*", String::as_str);
+                            drop(append_history_forbid(dir, key, mode, summary));
+                        }
+                    }
+                    Event::Start
+                    | Event::Tick
+                    | Event::NodeProgress { .. }
+                    | Event::ProbeReading { .. }
+                    | Event::NodeDoneCheck { .. }
+                    | Event::NodeExited { .. }
+                    | Event::FactPosted { .. }
+                    | Event::HumanSteer { .. }
+                    | Event::HumanEscalate { .. }
+                    | Event::HumanPivot { .. }
+                    | Event::HumanKill { .. } => {}
+                }
+            }
             for directive in self.engine.step(self.now_ms, event) {
-                if let Err((node_id, failure)) = self.apply(directive) {
-                    self.log(self.now_ms, "error", &format!("{node_id}: {failure}"));
-                    pending.push_back(Event::NodeExited {
-                        node_id,
-                        exit_code: 1,
-                        summary: failure.to_string(),
-                    });
+                match self.apply(directive) {
+                    Ok(Some(followup)) => pending.push_back(followup),
+                    Ok(None) => {}
+                    Err((node_id, failure)) => {
+                        self.log(self.now_ms, "error", &format!("{node_id}: {failure}"));
+                        pending.push_back(Event::NodeExited {
+                            node_id,
+                            exit_code: 1,
+                            summary: failure.to_string(),
+                        });
+                    }
                 }
             }
         }
     }
 
-    fn apply(&mut self, directive: Directive) -> Result<(), (String, io::Error)> {
-        if let Directive::LogEvent { ts_ms, level, message } = directive {
-            self.log(ts_ms, level, &message);
-            return Ok(());
-        }
-        if self.demo {
-            if let Directive::SampleProfile { node_id } = directive {
-                self.log(self.now_ms, "info", &format!("{node_id}: demo profile sampled"));
-            }
-            return Ok(());
-        }
+    fn apply(&mut self, directive: Directive) -> Result<Option<Event>, (String, io::Error)> {
         match directive {
-            Directive::LaunchNode { node_id, engine, model, payload, worktree, leases: _ } => {
-                self.launch(&node_id, engine, &model, payload, worktree.as_deref())
-                    .map_err(|error| (node_id, error))
+            Directive::LogEvent { ts_ms, level, message } => {
+                self.log(ts_ms, level, &message);
+                Ok(None)
             }
-            Directive::CancelNode { node_id, reason } => {
-                drop(self.children.remove(&node_id));
-                self.log(self.now_ms, "info", &format!("{node_id}: {reason}"));
-                Ok(())
-            }
-            Directive::SteerNode { node_id, message } => {
-                if let Err(error) = self.steer(&node_id, &message) {
-                    self.log(self.now_ms, "error", &format!("{node_id}: write inbox: {error}"));
+            Directive::RecordRunEvent(event) => {
+                if let Some(store) = &mut self.run_store {
+                    drop(store.append_event(event));
                 }
-                Ok(())
+                Ok(None)
             }
-            Directive::EscalateNode { node_id, new_model } => {
-                if let Some(worker) = self.children.remove(&node_id) {
-                    let result = worker.escalate(&new_model);
-                    match result {
-                        Ok(worker) => { self.children.insert(node_id, worker); }
-                        Err(error) => return Err((node_id, error)),
-                    }
+            Directive::RecordHistory(record) => {
+                if !self.demo
+                    && let Some(dir) = &self.history_base_dir
+                {
+                    drop(append_history_record(dir, &record));
                 }
-                Ok(())
+                Ok(None)
+            }
+            Directive::RunProbe { node_id, probe } => {
+                let metric = self.read_probe(&node_id, &probe);
+                Ok(Some(Event::ProbeReading { node_id, metric }))
             }
             Directive::SampleProfile { node_id } => {
-                let path = self.directory(&node_id).join(".blaze/profile.txt");
+                if self.demo {
+                    self.log(self.now_ms, "info", &format!("{node_id}: demo profile sampled"));
+                    return Ok(None);
+                }
+                let path = self.directory(&node_id).join(checkout::PROFILE);
                 match profile_sample(&path) {
                     Ok(sample) => {
                         self.log(self.now_ms, "info", &format!("{node_id}: {sample}"));
                     }
                     Err(error) => {
-                        self.log(self.now_ms, "warn", &format!("{node_id}: {}: {error}", path.display()));
+                        self.log(
+                            self.now_ms,
+                            "warn",
+                            &format!("{node_id}: {}: {error}", path.display()),
+                        );
                     }
                 }
-                Ok(())
+                Ok(None)
+            }
+            Directive::LaunchNode { node_id, engine, model, payload, worktree, leases: _ } => {
+                if self.demo {
+                    return Ok(None);
+                }
+                self.launch(&node_id, engine, &model, payload, worktree.as_deref())
+                    .map_err(|error| (node_id, error))?;
+                Ok(None)
+            }
+            Directive::CancelNode { node_id, reason } => {
+                if self.demo {
+                    return Ok(None);
+                }
+                drop(self.children.remove(&node_id));
+                self.log(self.now_ms, "info", &format!("{node_id}: {reason}"));
+                Ok(None)
+            }
+            Directive::SteerNode { node_id, message } => {
+                if self.demo {
+                    return Ok(None);
+                }
+                if let Err(error) = self.steer(&node_id, &message) {
+                    self.log(self.now_ms, "error", &format!("{node_id}: write inbox: {error}"));
+                }
+                Ok(None)
+            }
+            Directive::EscalateNode { node_id, new_model } => {
+                if self.demo {
+                    return Ok(None);
+                }
+                if let Some(worker) = self.children.remove(&node_id) {
+                    match worker.escalate(&new_model) {
+                        Ok(worker) => {
+                            self.children.insert(node_id, worker);
+                        }
+                        Err(error) => return Err((node_id, error)),
+                    }
+                }
+                Ok(None)
             }
             Directive::CheckDoneWhen { node_id, predicate } => {
+                if self.demo {
+                    return Ok(None);
+                }
                 if let Some(worker) = self.children.get_mut(&node_id) {
                     worker.request_check(&predicate).map_err(|error| (node_id, error))?;
                 }
-                Ok(())
+                Ok(None)
             }
-            Directive::LogEvent { .. } => Ok(()),
+        }
+    }
+
+    fn read_probe(&mut self, node_id: &str, probe: &ProbeSpec) -> f64 {
+        if self.demo {
+            let entry = self.demo_probe_counters.entry(node_id.to_owned()).or_insert(0.0);
+            *entry += 5.0;
+            return *entry;
+        }
+        let dir = self.directory(node_id).to_path_buf();
+        match &probe.source {
+            ProbeSource::StdoutDelta => {
+                self.children.get(node_id).map_or(0.0, |worker| worker.stdout_lines as f64)
+            }
+            ProbeSource::BlazeStart => file_progress_metric(&dir.join(checkout::START)),
+            ProbeSource::BlazeProfile => file_progress_metric(&dir.join(checkout::PROFILE)),
+            ProbeSource::File(rel) => file_progress_metric(&dir.join(rel)),
+            ProbeSource::Cmd(cmd) => {
+                match blaze_script::run_within(&["sh", "-c", cmd], &dir, Duration::from_secs(5)) {
+                    Ok(Some(ran)) if ran.status == 0 => {
+                        let text = ran.out();
+                        text.split_whitespace()
+                            .find_map(|tok| tok.parse::<f64>().ok().filter(|v| v.is_finite()))
+                            .unwrap_or(ran.stdout.len() as f64)
+                    }
+                    _ => 0.0,
+                }
+            }
         }
     }
 
@@ -397,6 +607,7 @@ impl LiveSession {
         for (id, worker) in &mut self.children {
             let vars = self.engine.nodes.get(id);
             for output_line in worker.lines.try_iter().take(64) {
+                worker.stdout_lines = worker.stdout_lines.saturating_add(1);
                 events.push(Event::NodeProgress {
                     node_id: id.clone(),
                     progress_pct: vars.map_or(0, |node| node.progress_pct),
@@ -540,6 +751,7 @@ struct Worker {
     directory: PathBuf,
     node_id: String,
     done_when: bool,
+    stdout_lines: u64,
     lines: mpsc::Receiver<String>,
 }
 
@@ -567,6 +779,7 @@ impl Worker {
             directory,
             node_id,
             done_when,
+            stdout_lines: 0,
             lines,
         })
     }
@@ -657,6 +870,171 @@ fn engine_command(engine: Engine, model: &str, payload: &str) -> Command {
             command
         }
     }
+}
+
+fn file_progress_metric(path: &Path) -> f64 {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let lines = bytes.iter().filter(|&&b| b == b'\n').count();
+            (bytes.len() + lines * 16) as f64
+        }
+        Err(_) => 0.0,
+    }
+}
+
+fn demo_ab_report() -> AbCausalReport {
+    let pairs = [
+        (PairOrder::AB, 142.0, 118.0, 18.0, 12.0, 1420.0, 1680.0),
+        (PairOrder::BA, 140.0, 117.0, 18.0, 12.0, 1420.0, 1680.0),
+        (PairOrder::AB, 145.0, 120.0, 19.0, 12.0, 1420.0, 1680.0),
+        (PairOrder::BA, 141.0, 116.0, 18.0, 12.0, 1420.0, 1680.0),
+        (PairOrder::AB, 143.0, 119.0, 18.0, 12.0, 1420.0, 1680.0),
+        (PairOrder::BA, 139.0, 115.0, 17.0, 12.0, 1420.0, 1680.0),
+    ];
+    let samples: Vec<AbPairSample> = pairs
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (order, a, b, fa, fb, ia, ib))| AbPairSample {
+            pair_index: idx,
+            order,
+            a_wall_ms: a,
+            b_wall_ms: b,
+            a_metrics: IntermediateMetrics { fsyncs: fa, inlines: ia, parallelism: 5.4, rss_mb: 112.0 },
+            b_metrics: IntermediateMetrics { fsyncs: fb, inlines: ib, parallelism: 6.1, rss_mb: 109.0 },
+        })
+        .collect();
+    analyze_interleaved_ab("v6-baseline", "v7-2ir", &samples)
+}
+
+/// Runs randomized interleaved A/B pairs (`A, B, B, A, ...`) with bounded per-trial timeout.
+pub(super) fn run_interleaved_ab(
+    rev_a: &str,
+    rev_b: &str,
+    pairs: usize,
+    cmd_a: &str,
+    cmd_b: &str,
+    seed: u64,
+) -> Result<AbCausalReport, String> {
+    if pairs == 0 {
+        return Err(String::from("--pairs must be at least 1"));
+    }
+    let schedule = interleaved_schedule(pairs, seed);
+    let mut samples = Vec::with_capacity(pairs);
+    for (idx, order) in schedule.into_iter().enumerate() {
+        let (a_wall_ms, a_metrics, b_wall_ms, b_metrics) = match order {
+            PairOrder::AB => {
+                let (aw, am) = run_ab_trial(rev_a, "A", cmd_a)?;
+                let (bw, bm) = run_ab_trial(rev_b, "B", cmd_b)?;
+                (aw, am, bw, bm)
+            }
+            PairOrder::BA => {
+                let (bw, bm) = run_ab_trial(rev_b, "B", cmd_b)?;
+                let (aw, am) = run_ab_trial(rev_a, "A", cmd_a)?;
+                (aw, am, bw, bm)
+            }
+        };
+        samples.push(AbPairSample {
+            pair_index: idx,
+            order,
+            a_wall_ms,
+            b_wall_ms,
+            a_metrics,
+            b_metrics,
+        });
+    }
+    Ok(analyze_interleaved_ab(rev_a, rev_b, &samples))
+}
+
+const AB_TRIAL_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn run_ab_trial(rev: &str, arm: &str, cmd: &str) -> Result<(f64, IntermediateMetrics), String> {
+    let start = Instant::now();
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", cmd])
+        .env("ORC_REV", rev)
+        .env("ORC_ARM", arm)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut process =
+        Process::spawn(&mut command).map_err(|err| format!("ab trial {arm} ({rev}): {err}"))?;
+    let stdout_pipe = process.0.stdout.take();
+    let stderr_pipe = process.0.stderr.take();
+    let drain = |pipe: Option<std::process::ChildStdout>| {
+        thread::spawn(move || -> io::Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                p.read_to_end(&mut buf)?;
+            }
+            Ok(buf)
+        })
+    };
+    let drain_err = |pipe: Option<std::process::ChildStderr>| {
+        thread::spawn(move || -> io::Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                p.read_to_end(&mut buf)?;
+            }
+            Ok(buf)
+        })
+    };
+    let out_handle = drain(stdout_pipe);
+    let err_handle = drain_err(stderr_pipe);
+    let deadline = start + AB_TRIAL_TIMEOUT;
+    let status = loop {
+        match process.0.try_wait().map_err(|err| format!("wait ab trial {arm} ({rev}): {err}"))? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                drop(process);
+                return Err(format!(
+                    "ab trial {arm} ({rev}) timed out after {}s",
+                    AB_TRIAL_TIMEOUT.as_secs()
+                ));
+            }
+            None => thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let stdout = out_handle
+        .join()
+        .map_err(|_| format!("ab trial {arm} ({rev}): stdout reader panicked"))?
+        .map_err(|err| format!("ab trial {arm} ({rev}): read stdout: {err}"))?;
+    let stderr = err_handle
+        .join()
+        .map_err(|_| format!("ab trial {arm} ({rev}): stderr reader panicked"))?
+        .map_err(|err| format!("ab trial {arm} ({rev}): read stderr: {err}"))?;
+    if !status.success() {
+        return Err(format!(
+            "ab trial {arm} ({rev}) exited {status}: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        ));
+    }
+    let metrics = parse_intermediate_metrics(&String::from_utf8_lossy(&stdout));
+    Ok((wall_ms, metrics))
+}
+
+fn parse_intermediate_metrics(stdout: &str) -> IntermediateMetrics {
+    let mut metrics = IntermediateMetrics::default();
+    for line in stdout.lines() {
+        let Some(rest) = line.trim().strip_prefix("ORC_KPI:") else {
+            continue;
+        };
+        for pair in rest.split_whitespace() {
+            if let Some((k, v)) = pair.split_once('=')
+                && let Ok(num) = v.parse::<f64>()
+                && num.is_finite()
+            {
+                match k {
+                    "fsyncs" => metrics.fsyncs = num,
+                    "inlines" => metrics.inlines = num,
+                    "parallelism" => metrics.parallelism = num,
+                    "rss_mb" => metrics.rss_mb = num,
+                    _ => {}
+                }
+            }
+        }
+    }
+    metrics
 }
 
 fn read_output(pipe: impl Read + Send + 'static, sender: mpsc::SyncSender<String>) {

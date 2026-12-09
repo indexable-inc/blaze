@@ -8,6 +8,12 @@ use std::{
 
 use blaze_script::json;
 
+use super::decision::{
+    DEFAULT_BELLMAN_GAMMA, DEFAULT_SPRT_ALPHA, DEFAULT_SPRT_BETA, FixOptionKind, FixOptionSpec,
+    FixSpec, ParallelEvSpec, PriorSpec, ProbeSource, ProbeSpec, Provenance, SiblingProvenance,
+    StopAction, StopRuleSpec,
+};
+
 #[derive(Clone, Debug)]
 pub(super) struct SwarmPlan {
     pub(super) name: String,
@@ -16,7 +22,9 @@ pub(super) struct SwarmPlan {
     pub(super) nodes: Vec<NodeSpec>,
     pub(super) races: Vec<Race>,
     pub(super) rules: Vec<FactRule>,
+    pub(super) fixes: Vec<FixSpec>,
     pub(super) notices: Vec<PlanNotice>,
+    pub(super) topo_order: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -34,6 +42,10 @@ pub(super) struct NodeSpec {
     pub(super) cmd: Option<String>,
     pub(super) done_when: Option<String>,
     pub(super) checkpoints: Vec<Checkpoint>,
+    pub(super) prior: Option<PriorSpec>,
+    pub(super) probe: Option<ProbeSpec>,
+    pub(super) stop_when: Option<StopRuleSpec>,
+    pub(super) parallel_when: Option<ParallelEvSpec>,
     pub(super) auto_worktree: bool,
     line: usize,
 }
@@ -41,6 +53,18 @@ pub(super) struct NodeSpec {
 impl NodeSpec {
     pub(super) fn write_patterns(&self) -> impl Iterator<Item = &str> {
         self.lease.iter().chain(&self.writes).map(String::as_str)
+    }
+
+    pub(super) fn prior_spec(&self) -> &PriorSpec {
+        self.prior.as_ref().expect("validated plan requires prior on every node")
+    }
+
+    pub(super) fn probe_spec(&self) -> &ProbeSpec {
+        self.probe.as_ref().expect("validated plan requires probe on every node")
+    }
+
+    pub(super) fn stop_rule(&self) -> &StopRuleSpec {
+        self.stop_when.as_ref().expect("validated plan requires stop_when on every node")
     }
 }
 
@@ -223,6 +247,12 @@ pub(super) enum FactAction {
 pub(super) enum ErrorKind {
     Syntax,
     MissingTimeLadder,
+    MissingPrior,
+    MissingProbe,
+    MissingStopRule,
+    BareMagicNumber,
+    InvalidDecisionSpec,
+    InvalidFixSpec,
     DuplicateNodeId,
     UnknownNodeRef,
     DependencyCycle,
@@ -398,7 +428,9 @@ fn header(input: &str) -> Result<SwarmPlan, String> {
         nodes: Vec::new(),
         races: Vec::new(),
         rules: Vec::new(),
+        fixes: Vec::new(),
         notices: Vec::new(),
+        topo_order: Vec::new(),
     })
 }
 
@@ -452,6 +484,10 @@ fn node(input: &str, agent: bool, line: usize) -> Result<NodeSpec, String> {
         cmd: None,
         done_when: None,
         checkpoints: Vec::new(),
+        prior: None,
+        probe: None,
+        stop_when: None,
+        parallel_when: None,
         auto_worktree: false,
         line,
     };
@@ -579,31 +615,479 @@ fn checkpoint(input: &str, line: usize) -> Result<Checkpoint, String> {
     Ok(Checkpoint { at_ms: duration(at)?, condition, action: node_action(action.trim())?, line })
 }
 
-fn node_body(spec: &mut NodeSpec, input: &str, line: usize) -> Result<(), String> {
+fn split_kv(input: &str) -> Result<(&str, &str), String> {
+    let mut depth = 0_usize;
+    for (position, character) in unquoted_chars(input) {
+        match character {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| String::from("unmatched closing parenthesis"))?;
+            }
+            '=' | ':' if depth == 0 => {
+                return Ok((input[..position].trim(), input[position + 1..].trim()));
+            }
+            _ => {}
+        }
+    }
+    Err(format!("expected key = value or key: value, got {input:?}"))
+}
+
+fn split_top_level(input: &str, sep: char) -> Result<Vec<&str>, String> {
+    let mut depth = 0_usize;
+    let mut start = 0;
+    let mut parts = Vec::new();
+    for (position, character) in unquoted_chars(input) {
+        match character {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| String::from("unmatched closing parenthesis"))?;
+            }
+            c if c == sep && depth == 0 => {
+                parts.push(input[start..position].trim());
+                start = position + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(String::from("unclosed parenthesis"));
+    }
+    parts.push(input[start..].trim());
+    Ok(parts)
+}
+
+fn parse_from_history(input: &str, field: &str) -> Result<String, (ErrorKind, String)> {
+    let (name, args) = call(input).map_err(|msg| (ErrorKind::Syntax, msg))?;
+    if name != "from_history" {
+        return Err((ErrorKind::Syntax, format!("{field}: expected from_history(\"key\")")));
+    }
+    let key = quoted(args).map_err(|msg| (ErrorKind::Syntax, format!("{field}: {msg}")))?;
+    if key.trim().is_empty() {
+        return Err((
+            ErrorKind::InvalidDecisionSpec,
+            format!("{field}: from_history key must not be empty"),
+        ));
+    }
+    Ok(key)
+}
+
+fn parse_provenance<T>(
+    input: &str,
+    field: &str,
+    parse_val: impl Fn(&str) -> Result<T, String>,
+) -> Result<Provenance<T>, (ErrorKind, String)> {
+    let trimmed = input.trim();
+    if trimmed.starts_with("from_history")
+        && trimmed["from_history".len()..].trim_start().starts_with('(')
+    {
+        return Ok(Provenance::FromHistory { key: parse_from_history(trimmed, field)? });
+    }
+    if trimmed.starts_with("guess") && trimmed["guess".len()..].trim_start().starts_with('(') {
+        let (_, args) = call(trimmed).map_err(|msg| (ErrorKind::Syntax, msg))?;
+        let parts = split_list(args).map_err(|msg| (ErrorKind::Syntax, msg))?;
+        if parts.len() != 2 {
+            return Err((
+                ErrorKind::BareMagicNumber,
+                format!(
+                    "{field}: guess(...) requires (<value>, because: \"<non-empty reason>\")"
+                ),
+            ));
+        }
+        let value =
+            parse_val(parts[0]).map_err(|msg| (ErrorKind::InvalidDecisionSpec, format!("{field}: {msg}")))?;
+        let (k, v) = split_kv(parts[1]).map_err(|_| {
+            (
+                ErrorKind::BareMagicNumber,
+                format!("{field}: guess(...) second argument must be because: \"<reason>\""),
+            )
+        })?;
+        if k != "because" {
+            return Err((
+                ErrorKind::BareMagicNumber,
+                format!("{field}: guess(...) requires because: \"<reason>\", got {k:?}"),
+            ));
+        }
+        let because = quoted(v).map_err(|msg| (ErrorKind::BareMagicNumber, format!("{field}: {msg}")))?;
+        if because.trim().is_empty() {
+            return Err((
+                ErrorKind::BareMagicNumber,
+                format!("{field}: guess(...) because: rationale must not be empty"),
+            ));
+        }
+        return Ok(Provenance::Guess { value, because });
+    }
+    Err((
+        ErrorKind::BareMagicNumber,
+        format!(
+            "bare magic number {trimmed:?} for {field} is forbidden; use from_history(\"job_key\") or guess({trimmed}, because: \"...\")"
+        ),
+    ))
+}
+
+fn parse_prob_value(raw: &str) -> Result<f64, String> {
+    let val = raw
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("expected probability in (0, 1), got {raw:?}"))?;
+    if !val.is_finite() || val <= 0.0 || val >= 1.0 {
+        return Err(format!("probability must be strictly between 0 and 1, got {raw:?}"));
+    }
+    Ok(val)
+}
+
+fn parse_sigma_value(raw: &str) -> Result<f64, String> {
+    let val = raw
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("expected positive sigma float, got {raw:?}"))?;
+    if !val.is_finite() || val <= 0.0 || val > 5.0 {
+        return Err(format!("sigma must be finite and in (0, 5], got {raw:?}"));
+    }
+    Ok(val)
+}
+
+fn parse_prior(input: &str) -> Result<PriorSpec, (ErrorKind, String)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err((ErrorKind::InvalidDecisionSpec, String::from("prior cannot be empty")));
+    }
+    if trimmed.starts_with("from_history")
+        && trimmed["from_history".len()..].trim_start().starts_with('(')
+        && split_list(trimmed).is_ok_and(|items| items.len() == 1)
+    {
+        let key = parse_from_history(trimmed, "prior")?;
+        return Ok(PriorSpec {
+            expected: Provenance::FromHistory { key: key.clone() },
+            sigma: Some(Provenance::FromHistory { key: key.clone() }),
+            p_hang: Provenance::FromHistory { key },
+        });
+    }
+    let items = split_list(trimmed).map_err(|msg| (ErrorKind::Syntax, msg))?;
+    let mut expected = None;
+    let mut sigma = None;
+    let mut p_hang = None;
+    let mut seen = BTreeSet::new();
+    for item in items {
+        let (key, val) = split_kv(item).map_err(|msg| (ErrorKind::Syntax, msg))?;
+        if !seen.insert(key) {
+            return Err((ErrorKind::Syntax, format!("duplicate prior field {key:?}")));
+        }
+        match key {
+            "expected" => expected = Some(parse_provenance(val, "prior.expected", duration)?),
+            "sigma" => sigma = Some(parse_provenance(val, "prior.sigma", parse_sigma_value)?),
+            "p_hang" => p_hang = Some(parse_provenance(val, "prior.p_hang", parse_prob_value)?),
+            _ => return Err((ErrorKind::Syntax, format!("unknown prior field {key:?}"))),
+        }
+    }
+    let expected = expected.ok_or_else(|| {
+        (ErrorKind::InvalidDecisionSpec, String::from("prior requires expected = ..."))
+    })?;
+    let p_hang = p_hang.ok_or_else(|| {
+        (ErrorKind::InvalidDecisionSpec, String::from("prior requires p_hang = ..."))
+    })?;
+    Ok(PriorSpec { expected, sigma, p_hang })
+}
+
+fn parse_probe(rest: &str) -> Result<ProbeSpec, (ErrorKind, String)> {
+    let (dur_str, body) = rest
+        .split_once(':')
+        .ok_or_else(|| (ErrorKind::Syntax, String::from("probe every <dur>: <fields>")))?;
+    let every_ms = duration(dur_str.trim()).map_err(|msg| (ErrorKind::Syntax, msg))?;
+    let items = split_list(body.trim()).map_err(|msg| (ErrorKind::Syntax, msg))?;
+    let mut source = None;
+    let mut stall_after = None;
+    let mut alpha = DEFAULT_SPRT_ALPHA;
+    let mut beta = DEFAULT_SPRT_BETA;
+    let mut seen = BTreeSet::new();
+    for item in items {
+        let (key, val) = split_kv(item).map_err(|msg| (ErrorKind::Syntax, msg))?;
+        if !seen.insert(key) {
+            return Err((ErrorKind::Syntax, format!("duplicate probe field {key:?}")));
+        }
+        match key {
+            "source" => {
+                if source.is_some() {
+                    return Err((
+                        ErrorKind::InvalidDecisionSpec,
+                        String::from("probe cannot set both source and cmd"),
+                    ));
+                }
+                source = Some(match val {
+                    "stdout_delta" => ProbeSource::StdoutDelta,
+                    "blaze_start" => ProbeSource::BlazeStart,
+                    "blaze_profile" => ProbeSource::BlazeProfile,
+                    _ => ProbeSource::File(
+                        glob(val).map_err(|msg| (ErrorKind::InvalidDecisionSpec, msg))?,
+                    ),
+                });
+            }
+            "cmd" | "progress_cmd" => {
+                if source.is_some() {
+                    return Err((
+                        ErrorKind::InvalidDecisionSpec,
+                        String::from("probe cannot set both source and cmd"),
+                    ));
+                }
+                let cmd = quoted(val).map_err(|msg| (ErrorKind::Syntax, msg))?;
+                if cmd.trim().is_empty() {
+                    return Err((
+                        ErrorKind::InvalidDecisionSpec,
+                        String::from("probe cmd cannot be empty"),
+                    ));
+                }
+                source = Some(ProbeSource::Cmd(cmd));
+            }
+            "stall_after" => {
+                let count = val
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| {
+                        (
+                            ErrorKind::InvalidDecisionSpec,
+                            format!("probe stall_after must be a positive integer, got {val:?}"),
+                        )
+                    })?;
+                stall_after = Some(count);
+            }
+            "alpha" => {
+                let a = parse_prob_value(val)
+                    .ok()
+                    .filter(|&a| a < 0.5)
+                    .ok_or_else(|| {
+                        (
+                            ErrorKind::InvalidDecisionSpec,
+                            format!("probe alpha must be in (0, 0.5), got {val:?}"),
+                        )
+                    })?;
+                alpha = a;
+            }
+            "beta" => {
+                let b = parse_prob_value(val)
+                    .ok()
+                    .filter(|&b| b < 0.5)
+                    .ok_or_else(|| {
+                        (
+                            ErrorKind::InvalidDecisionSpec,
+                            format!("probe beta must be in (0, 0.5), got {val:?}"),
+                        )
+                    })?;
+                beta = b;
+            }
+            _ => return Err((ErrorKind::Syntax, format!("unknown probe field {key:?}"))),
+        }
+    }
+    let source = source.ok_or_else(|| {
+        (ErrorKind::InvalidDecisionSpec, String::from("probe requires source = ... or cmd = ..."))
+    })?;
+    let stall_after = stall_after.ok_or_else(|| {
+        (ErrorKind::InvalidDecisionSpec, String::from("probe requires stall_after = <N>"))
+    })?;
+    Ok(ProbeSpec { every_ms, source, stall_after, alpha, beta })
+}
+
+fn parse_stop_when(input: &str) -> Result<StopRuleSpec, (ErrorKind, String)> {
+    let arrow = unquoted_chars(input)
+        .find(|&(index, character)| character == '=' && input[index..].starts_with("=>"))
+        .map(|(index, _)| index);
+    let (expr, action) = if let Some(index) = arrow {
+        let act = match input[index + 2..].trim() {
+            "abort_and_probe" => StopAction::AbortAndProbe,
+            "abort" => StopAction::Abort,
+            "escalate" => StopAction::Escalate,
+            "sample_profile" => StopAction::SampleProfile,
+            other => {
+                return Err((ErrorKind::Syntax, format!("unknown stop_when action {other:?}")));
+            }
+        };
+        (input[..index].trim(), act)
+    } else {
+        (input.trim(), StopAction::AbortAndProbe)
+    };
+    if expr.is_empty() {
+        return Err((
+            ErrorKind::InvalidDecisionSpec,
+            String::from("stop_when requires at least one stopping predicate"),
+        ));
+    }
+    let clauses = split_top_level(expr, '|').map_err(|msg| (ErrorKind::Syntax, msg))?;
+    let mut p_hang_threshold = None;
+    let mut alt_cost = None;
+    let mut sprt_stall = false;
+    for clause in clauses {
+        if clause.is_empty() {
+            return Err((ErrorKind::Syntax, String::from("empty stop_when clause")));
+        }
+        if clause == "sprt_stall" {
+            sprt_stall = true;
+        } else if let Some(rhs) = clause.strip_prefix("p_hang_post") {
+            let rhs = rhs.trim_start().strip_prefix(">=").ok_or_else(|| {
+                (ErrorKind::Syntax, format!("expected p_hang_post >= <prob>, got {clause:?}"))
+            })?;
+            let threshold =
+                parse_prob_value(rhs).map_err(|msg| (ErrorKind::InvalidDecisionSpec, msg))?;
+            if p_hang_threshold.replace(threshold).is_some() {
+                return Err((ErrorKind::Syntax, String::from("duplicate p_hang_post predicate")));
+            }
+        } else if let Some(rhs) = clause.strip_prefix("e_rem") {
+            let rhs = rhs.trim_start().strip_prefix('>').ok_or_else(|| {
+                (
+                    ErrorKind::Syntax,
+                    format!("expected e_rem > alt_cost(...) or e_rem > guess(...), got {clause:?}"),
+                )
+            })?;
+            let rhs = rhs.trim();
+            let inner = if rhs.starts_with("alt_cost")
+                && rhs["alt_cost".len()..].trim_start().starts_with('(')
+            {
+                let (_, inner) = call(rhs).map_err(|msg| (ErrorKind::Syntax, msg))?;
+                inner.trim()
+            } else {
+                rhs
+            };
+            let prov = parse_provenance(inner, "stop_when.alt_cost", duration)?;
+            if alt_cost.replace(prov).is_some() {
+                return Err((ErrorKind::Syntax, String::from("duplicate e_rem predicate")));
+            }
+        } else {
+            return Err((
+                ErrorKind::Syntax,
+                format!(
+                    "unknown stop_when predicate {clause:?}; expected p_hang_post >= <prob>, e_rem > <prov_dur>, or sprt_stall"
+                ),
+            ));
+        }
+    }
+    Ok(StopRuleSpec { p_hang_threshold, alt_cost, sprt_stall, action })
+}
+
+fn parse_parallel_when(input: &str) -> Result<ParallelEvSpec, (ErrorKind, String)> {
+    let items = split_list(input.trim()).map_err(|msg| (ErrorKind::Syntax, msg))?;
+    let mut p_catch = None;
+    let mut t_saved = None;
+    let mut c_contention = None;
+    let mut cores = None;
+    let mut seen = BTreeSet::new();
+    for item in items {
+        let (key, val) = split_kv(item).map_err(|msg| (ErrorKind::Syntax, msg))?;
+        if !seen.insert(key) {
+            return Err((ErrorKind::Syntax, format!("duplicate parallel_when field {key:?}")));
+        }
+        match key {
+            "p_catch" => {
+                p_catch = Some(parse_provenance(val, "parallel_when.p_catch", parse_prob_value)?);
+            }
+            "t_saved" => {
+                t_saved = Some(parse_provenance(val, "parallel_when.t_saved", duration)?);
+            }
+            "c_contention" => {
+                c_contention = Some(parse_provenance(val, "parallel_when.c_contention", duration)?);
+            }
+            "cores" => {
+                let count = val
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| {
+                        (
+                            ErrorKind::InvalidDecisionSpec,
+                            format!("parallel_when cores must be a positive integer, got {val:?}"),
+                        )
+                    })?;
+                cores = Some(count);
+            }
+            _ => return Err((ErrorKind::Syntax, format!("unknown parallel_when field {key:?}"))),
+        }
+    }
+    let p_catch = p_catch.ok_or_else(|| {
+        (ErrorKind::InvalidDecisionSpec, String::from("parallel_when requires p_catch = ..."))
+    })?;
+    let t_saved = t_saved.ok_or_else(|| {
+        (ErrorKind::InvalidDecisionSpec, String::from("parallel_when requires t_saved = ..."))
+    })?;
+    let c_contention = c_contention.ok_or_else(|| {
+        (ErrorKind::InvalidDecisionSpec, String::from("parallel_when requires c_contention = ..."))
+    })?;
+    let cores = cores.ok_or_else(|| {
+        (ErrorKind::InvalidDecisionSpec, String::from("parallel_when requires cores = <N>"))
+    })?;
+    Ok(ParallelEvSpec { p_catch, t_saved, c_contention, cores })
+}
+
+fn node_body(spec: &mut NodeSpec, input: &str, line: usize) -> Result<(), (ErrorKind, String)> {
     if let Some(rest) = input.strip_prefix("at ") {
-        spec.checkpoints.push(checkpoint(rest, line)?);
+        spec.checkpoints
+            .push(checkpoint(rest, line).map_err(|msg| (ErrorKind::Syntax, msg))?);
         return Ok(());
     }
-    let (field, input) = input
+    if let Some(rest) = input.strip_prefix("probe every ") {
+        if spec.probe.is_some() {
+            return Err((ErrorKind::Syntax, String::from("duplicate field \"probe every\"")));
+        }
+        spec.probe = Some(parse_probe(rest)?);
+        return Ok(());
+    }
+    let (field, value) = input
         .split_once(':')
         .map(|(key, value)| (key.trim(), value.trim()))
-        .ok_or_else(|| format!("expected a node body field or checkpoint, got {input:?}"))?;
+        .ok_or_else(|| {
+            (
+                ErrorKind::Syntax,
+                format!("expected a node body field or checkpoint, got {input:?}"),
+            )
+        })?;
+    match field {
+        "prior" => {
+            if spec.prior.is_some() {
+                return Err((ErrorKind::Syntax, String::from("duplicate field \"prior\"")));
+            }
+            spec.prior = Some(parse_prior(value)?);
+            return Ok(());
+        }
+        "stop_when" => {
+            if spec.stop_when.is_some() {
+                return Err((ErrorKind::Syntax, String::from("duplicate field \"stop_when\"")));
+            }
+            spec.stop_when = Some(parse_stop_when(value)?);
+            return Ok(());
+        }
+        "parallel_when" => {
+            if spec.parallel_when.is_some() {
+                return Err((ErrorKind::Syntax, String::from("duplicate field \"parallel_when\"")));
+            }
+            spec.parallel_when = Some(parse_parallel_when(value)?);
+            return Ok(());
+        }
+        "expected" | "sigma" | "p_hang" => {
+            return Err((
+                ErrorKind::BareMagicNumber,
+                format!(
+                    "{field}: {value} must be declared inside prior: with from_history(\"key\") or guess(..., because: \"...\")"
+                ),
+            ));
+        }
+        _ => {}
+    }
     let slot = match field {
         "prompt" => &mut spec.prompt,
         "cmd" => &mut spec.cmd,
         "done when" => &mut spec.done_when,
-        _ => return Err(format!("unknown node body field {field:?}")),
+        _ => return Err((ErrorKind::Syntax, format!("unknown node body field {field:?}"))),
     };
     if slot.is_some() {
-        return Err(format!("duplicate field {field:?}"));
+        return Err((ErrorKind::Syntax, format!("duplicate field {field:?}")));
     }
-    if input.is_empty() {
-        return Err(format!("expected a value for {field:?}"));
+    if value.is_empty() {
+        return Err((ErrorKind::Syntax, format!("expected a value for {field:?}")));
     }
-    *slot = Some(if field == "done when" && !input.starts_with('"') {
-        String::from(input)
+    *slot = Some(if field == "done when" && !value.starts_with('"') {
+        String::from(value)
     } else {
-        quoted(input)?
+        quoted(value).map_err(|msg| (ErrorKind::Syntax, msg))?
     });
     Ok(())
 }
@@ -670,6 +1154,385 @@ fn fact_rule(input: &str, line: usize) -> Result<FactRule, String> {
     Ok(FactRule { kind: String::from(identifier(kind)?), args, action, line })
 }
 
+struct RawFix {
+    name: String,
+    line: usize,
+    symptom: Option<String>,
+    five_whys: Option<Vec<String>>,
+    sibling_sites: Option<SiblingProvenance>,
+    t_recur: Option<Provenance<u64>>,
+    gamma: f64,
+    options: Vec<FixOptionSpec>,
+}
+
+impl RawFix {
+    fn new(name: String, line: usize) -> Self {
+        Self {
+            name,
+            line,
+            symptom: None,
+            five_whys: None,
+            sibling_sites: None,
+            t_recur: None,
+            gamma: DEFAULT_BELLMAN_GAMMA,
+            options: Vec::new(),
+        }
+    }
+
+    fn finalize(self) -> Result<FixSpec, Vec<ValidationError>> {
+        let mut errs = Vec::new();
+        let symptom = match self.symptom {
+            Some(s) if !s.trim().is_empty() => s,
+            _ => {
+                errs.push(error(
+                    ErrorKind::InvalidFixSpec,
+                    self.line,
+                    format!("fix {:?} requires a non-empty symptom:", self.name),
+                ));
+                String::new()
+            }
+        };
+        let five_whys = match self.five_whys {
+            Some(list) if !list.is_empty() => list,
+            _ => {
+                errs.push(error(
+                    ErrorKind::InvalidFixSpec,
+                    self.line,
+                    format!("fix {:?} requires a non-empty five_whys: [\"...\"] chain", self.name),
+                ));
+                Vec::new()
+            }
+        };
+        let sibling_sites = match self.sibling_sites {
+            Some(s) => s,
+            None => {
+                errs.push(error(
+                    ErrorKind::BareMagicNumber,
+                    self.line,
+                    format!(
+                        "fix {:?} requires sibling_sites: measured(N, from: \"...\")",
+                        self.name
+                    ),
+                ));
+                SiblingProvenance { count: 0, from: String::new() }
+            }
+        };
+        let t_recur = match self.t_recur {
+            Some(t) => t,
+            None => {
+                errs.push(error(
+                    ErrorKind::InvalidFixSpec,
+                    self.line,
+                    format!(
+                        "fix {:?} requires t_recur: from_history(\"...\") or guess(..., because: \"...\")",
+                        self.name
+                    ),
+                ));
+                Provenance::FromHistory { key: String::new() }
+            }
+        };
+        if self.options.is_empty() {
+            errs.push(error(
+                ErrorKind::InvalidFixSpec,
+                self.line,
+                format!("fix {:?} requires at least one candidate option", self.name),
+            ));
+        }
+        if errs.is_empty() {
+            Ok(FixSpec {
+                name: self.name,
+                symptom,
+                five_whys,
+                sibling_sites,
+                t_recur,
+                gamma: self.gamma,
+                options: self.options,
+            })
+        } else {
+            Err(errs)
+        }
+    }
+}
+
+fn split_list_brackets(input: &str) -> Result<Vec<&str>, String> {
+    if input.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut paren = 0_usize;
+    let mut bracket = 0_usize;
+    let mut start = 0;
+    let mut values = Vec::new();
+    for (position, character) in unquoted_chars(input) {
+        match character {
+            '(' => paren += 1,
+            ')' => {
+                paren = paren
+                    .checked_sub(1)
+                    .ok_or_else(|| String::from("unmatched closing parenthesis"))?;
+            }
+            '[' => bracket += 1,
+            ']' => {
+                bracket = bracket
+                    .checked_sub(1)
+                    .ok_or_else(|| String::from("unmatched closing bracket"))?;
+            }
+            ',' if paren == 0 && bracket == 0 => {
+                let item = input[start..position].trim();
+                if !item.is_empty() {
+                    values.push(item);
+                }
+                start = position + 1;
+            }
+            _ => {}
+        }
+    }
+    if paren != 0 || bracket != 0 {
+        return Err(String::from("unclosed parenthesis or bracket"));
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        values.push(tail);
+    }
+    Ok(values)
+}
+
+fn parse_measured_siblings(input: &str) -> Result<SiblingProvenance, (ErrorKind, String)> {
+    let trimmed = input.trim();
+    if trimmed.starts_with("measured")
+        && trimmed["measured".len()..].trim_start().starts_with('(')
+    {
+        let (_, args) = call(trimmed).map_err(|msg| (ErrorKind::Syntax, msg))?;
+        let parts = split_list(args).map_err(|msg| (ErrorKind::Syntax, msg))?;
+        if parts.len() != 2 {
+            return Err((
+                ErrorKind::BareMagicNumber,
+                String::from("sibling_sites: measured(N, from: \"<non-empty source>\") required"),
+            ));
+        }
+        let count = parts[0].trim().parse::<usize>().map_err(|_| {
+            (
+                ErrorKind::InvalidFixSpec,
+                format!("sibling_sites count must be a non-negative integer, got {:?}", parts[0]),
+            )
+        })?;
+        let (k, v) = split_kv(parts[1]).map_err(|_| {
+            (
+                ErrorKind::BareMagicNumber,
+                String::from("sibling_sites: measured second argument must be from: \"<source>\""),
+            )
+        })?;
+        if k != "from" {
+            return Err((
+                ErrorKind::BareMagicNumber,
+                format!("sibling_sites: measured requires from: \"<source>\", got {k:?}"),
+            ));
+        }
+        let from = quoted(v).map_err(|msg| (ErrorKind::BareMagicNumber, msg))?;
+        if from.trim().is_empty() {
+            return Err((
+                ErrorKind::BareMagicNumber,
+                String::from("sibling_sites: measured from: provenance must not be empty"),
+            ));
+        }
+        return Ok(SiblingProvenance { count, from });
+    }
+    Err((
+        ErrorKind::BareMagicNumber,
+        format!(
+            "bare sibling_sites {trimmed:?} is forbidden; use measured(N, from: \"blaze query ...\")"
+        ),
+    ))
+}
+
+fn parse_fix_option_fields(
+    name: String,
+    fields: &[&str],
+) -> Result<FixOptionSpec, (ErrorKind, String)> {
+    let mut kind = None;
+    let mut t_now = None;
+    let mut eliminates_class = None;
+    let mut remaining_siblings_override = None;
+    let mut seen = BTreeSet::new();
+    for &field in fields {
+        let (k, v) = split_kv(field).map_err(|msg| (ErrorKind::Syntax, msg))?;
+        if !seen.insert(k) {
+            return Err((ErrorKind::Syntax, format!("duplicate option field {k:?}")));
+        }
+        match k {
+            "kind" => {
+                kind = Some(
+                    FixOptionKind::parse(v).map_err(|msg| (ErrorKind::InvalidFixSpec, msg))?,
+                );
+            }
+            "t_now" => {
+                t_now = Some(parse_provenance(v, "fix.option.t_now", duration)?);
+            }
+            "eliminates_class" => {
+                let flag = v.trim().parse::<bool>().map_err(|_| {
+                    (
+                        ErrorKind::InvalidFixSpec,
+                        format!("eliminates_class expects true or false, got {v:?}"),
+                    )
+                })?;
+                eliminates_class = Some(flag);
+            }
+            "remaining_siblings" => {
+                let rem = v.trim().parse::<usize>().map_err(|_| {
+                    (
+                        ErrorKind::InvalidFixSpec,
+                        format!("remaining_siblings expects a non-negative integer, got {v:?}"),
+                    )
+                })?;
+                remaining_siblings_override = Some(rem);
+            }
+            _ => return Err((ErrorKind::Syntax, format!("unknown fix option field {k:?}"))),
+        }
+    }
+    let kind = kind.ok_or_else(|| {
+        (ErrorKind::InvalidFixSpec, format!("fix option {name:?} requires kind: ..."))
+    })?;
+    let t_now = t_now.ok_or_else(|| {
+        (ErrorKind::InvalidFixSpec, format!("fix option {name:?} requires t_now: ..."))
+    })?;
+    let eliminates_class = eliminates_class.ok_or_else(|| {
+        (
+            ErrorKind::InvalidFixSpec,
+            format!("fix option {name:?} requires eliminates_class: true|false"),
+        )
+    })?;
+    Ok(FixOptionSpec { name, kind, t_now, eliminates_class, remaining_siblings_override })
+}
+
+fn parse_fix_option_call(item: &str) -> Result<FixOptionSpec, (ErrorKind, String)> {
+    let (fn_name, body) = call(item.trim()).map_err(|msg| (ErrorKind::Syntax, msg))?;
+    if fn_name != "option" {
+        return Err((ErrorKind::Syntax, format!("expected option(...), got {item:?}")));
+    }
+    let parts = split_list(body).map_err(|msg| (ErrorKind::Syntax, msg))?;
+    let Some((first, rest)) = parts.split_first() else {
+        return Err((ErrorKind::InvalidFixSpec, String::from("option(...) cannot be empty")));
+    };
+    let name = if first.starts_with('"') {
+        quoted(first).map_err(|msg| (ErrorKind::Syntax, msg))?
+    } else {
+        String::from(identifier(first).map_err(|msg| (ErrorKind::Syntax, msg))?)
+    };
+    parse_fix_option_fields(name, rest)
+}
+
+fn fix_body(fix: &mut RawFix, input: &str) -> Result<(), (ErrorKind, String)> {
+    let stmt = input.trim().trim_end_matches(',');
+    if stmt.is_empty() {
+        return Ok(());
+    }
+    if let Some(rest) = stmt.strip_prefix("option ") {
+        let (name_raw, bracket_part) = rest.split_once('[').ok_or_else(|| {
+            (ErrorKind::Syntax, String::from("expected option <name> [fields]"))
+        })?;
+        let inner = bracket_part.trim_end().strip_suffix(']').ok_or_else(|| {
+            (ErrorKind::Syntax, String::from("expected closing ] in option"))
+        })?;
+        let name = String::from(identifier(name_raw.trim()).map_err(|m| (ErrorKind::Syntax, m))?);
+        let fields = split_list(inner).map_err(|msg| (ErrorKind::Syntax, msg))?;
+        fix.options.push(parse_fix_option_fields(name, &fields)?);
+        return Ok(());
+    }
+    let (key, val) = split_kv(stmt).map_err(|msg| (ErrorKind::Syntax, msg))?;
+    match key {
+        "symptom" => {
+            let text = quoted(val).map_err(|msg| (ErrorKind::Syntax, msg))?;
+            if text.trim().is_empty() {
+                return Err((ErrorKind::InvalidFixSpec, String::from("symptom cannot be empty")));
+            }
+            fix.symptom = Some(text);
+        }
+        "five_whys" => {
+            let inner = val
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .ok_or_else(|| {
+                    (ErrorKind::Syntax, String::from("five_whys expects [\"why1\", \"why2\"]"))
+                })?;
+            let items = split_list_brackets(inner).map_err(|msg| (ErrorKind::Syntax, msg))?;
+            let mut whys = Vec::with_capacity(items.len());
+            for item in items {
+                let text = quoted(item).map_err(|msg| (ErrorKind::Syntax, msg))?;
+                if text.trim().is_empty() {
+                    return Err((
+                        ErrorKind::InvalidFixSpec,
+                        String::from("five_whys entries must not be empty"),
+                    ));
+                }
+                whys.push(text);
+            }
+            if whys.is_empty() {
+                return Err((
+                    ErrorKind::InvalidFixSpec,
+                    String::from("five_whys must contain at least one root-cause step"),
+                ));
+            }
+            fix.five_whys = Some(whys);
+        }
+        "sibling_sites" => {
+            fix.sibling_sites = Some(parse_measured_siblings(val)?);
+        }
+        "t_recur" => {
+            fix.t_recur = Some(parse_provenance(val, "fix.t_recur", duration)?);
+        }
+        "gamma" => {
+            let g = val.trim().parse::<f64>().map_err(|_| {
+                (ErrorKind::InvalidFixSpec, format!("gamma must be a float in [0, 1], got {val:?}"))
+            })?;
+            if !g.is_finite() || !(0.0..=1.0).contains(&g) {
+                return Err((
+                    ErrorKind::InvalidFixSpec,
+                    format!("gamma must be in [0, 1], got {val:?}"),
+                ));
+            }
+            fix.gamma = g;
+        }
+        "options" => {
+            let inner = val
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .ok_or_else(|| {
+                    (ErrorKind::Syntax, String::from("options expects [option(...), ...]"))
+                })?;
+            let items = split_list_brackets(inner).map_err(|msg| (ErrorKind::Syntax, msg))?;
+            for item in items {
+                fix.options.push(parse_fix_option_call(item)?);
+            }
+        }
+        _ => return Err((ErrorKind::Syntax, format!("unknown fix field {key:?}"))),
+    }
+    Ok(())
+}
+
+fn parse_fix_header(rest: &str, line: usize) -> Result<(RawFix, Option<String>, bool), String> {
+    let trimmed = rest.trim();
+    if let Some((name_part, after_brace)) = trimmed.split_once('{') {
+        let name = if name_part.trim().starts_with('"') {
+            quoted(name_part.trim())?
+        } else {
+            String::from(identifier(name_part.trim())?)
+        };
+        if let Some(inline) = after_brace.trim_end().strip_suffix('}') {
+            return Ok((RawFix::new(name, line), Some(inline.to_owned()), false));
+        }
+        return Ok((RawFix::new(name, line), Some(after_brace.to_owned()), true));
+    }
+    let name_part = trimmed
+        .strip_suffix(':')
+        .ok_or_else(|| String::from("fix declaration expects fix \"<name>\": or fix \"<name>\" { ... }"))?
+        .trim();
+    let name = if name_part.starts_with('"') {
+        quoted(name_part)?
+    } else {
+        String::from(identifier(name_part)?)
+    };
+    Ok((RawFix::new(name, line), None, false))
+}
+
 fn error(kind: ErrorKind, line: usize, message: impl Into<String>) -> ValidationError {
     ValidationError { kind, line, message: message.into() }
 }
@@ -683,9 +1546,49 @@ pub(super) fn parse_and_validate(src: &str) -> Result<SwarmPlan, Vec<ValidationE
         header(first.trim()).map_err(|message| vec![error(ErrorKind::Syntax, line, message)])?;
     let mut errors = Vec::new();
     let mut active_node = None::<usize>;
+    let mut active_fix = None::<RawFix>;
+    let mut brace_fix_buf: Option<(RawFix, String)> = None;
     let mut declaration_indent = None;
+
+    let finalize_fix = |raw: RawFix, plan: &mut SwarmPlan, errors: &mut Vec<ValidationError>| {
+        match raw.finalize() {
+            Ok(spec) => plan.fixes.push(spec),
+            Err(mut errs) => errors.append(&mut errs),
+        }
+    };
+
     for (line, raw) in lines {
         let statement = raw.trim();
+        if let Some((mut raw_fix, mut buf)) = brace_fix_buf.take() {
+            if let Some(before) = statement.strip_suffix('}') {
+                if !before.trim().is_empty() {
+                    if !buf.is_empty() {
+                        buf.push(',');
+                    }
+                    buf.push_str(before.trim());
+                }
+                match split_list_brackets(&buf) {
+                    Ok(items) => {
+                        for item in items {
+                            if let Err((kind, msg)) = fix_body(&mut raw_fix, item) {
+                                errors.push(error(kind, line, msg));
+                            }
+                        }
+                    }
+                    Err(msg) => errors.push(error(ErrorKind::Syntax, line, msg)),
+                }
+                finalize_fix(raw_fix, &mut plan, &mut errors);
+            } else {
+                if !statement.is_empty() {
+                    if !buf.is_empty() && !buf.trim_end().ends_with(',') && !buf.trim_end().ends_with('[') {
+                        buf.push(',');
+                    }
+                    buf.push_str(statement);
+                }
+                brace_fix_buf = Some((raw_fix, buf));
+            }
+            continue;
+        }
         if statement.is_empty() {
             continue;
         }
@@ -693,8 +1596,12 @@ pub(super) fn parse_and_validate(src: &str) -> Result<SwarmPlan, Vec<ValidationE
         let base_indent = *declaration_indent.get_or_insert(indent);
         if indent > base_indent {
             if let Some(index) = active_node {
-                if let Err(message) = node_body(&mut plan.nodes[index], statement, line) {
-                    errors.push(error(ErrorKind::Syntax, line, message));
+                if let Err((kind, message)) = node_body(&mut plan.nodes[index], statement, line) {
+                    errors.push(error(kind, line, message));
+                }
+            } else if let Some(raw_fix) = active_fix.as_mut() {
+                if let Err((kind, message)) = fix_body(raw_fix, statement) {
+                    errors.push(error(kind, line, message));
                 }
             } else {
                 errors.push(error(ErrorKind::Syntax, line, "indented statement outside a node"));
@@ -702,6 +1609,9 @@ pub(super) fn parse_and_validate(src: &str) -> Result<SwarmPlan, Vec<ValidationE
             continue;
         }
         active_node = None;
+        if let Some(raw_fix) = active_fix.take() {
+            finalize_fix(raw_fix, &mut plan, &mut errors);
+        }
         if indent < base_indent {
             errors.push(error(ErrorKind::Syntax, line, "inconsistent declaration indentation"));
             continue;
@@ -716,6 +1626,26 @@ pub(super) fn parse_and_validate(src: &str) -> Result<SwarmPlan, Vec<ValidationE
                 active_node = Some(plan.nodes.len());
                 plan.nodes.push(spec);
             })
+        } else if let Some(rest) = statement.strip_prefix("fix ") {
+            parse_fix_header(rest, line).map(|(mut raw_fix, inline, open_brace)| {
+                if open_brace {
+                    brace_fix_buf = Some((raw_fix, inline.unwrap_or_default()));
+                } else if let Some(inline_body) = inline {
+                    match split_list_brackets(&inline_body) {
+                        Ok(items) => {
+                            for item in items {
+                                if let Err((kind, msg)) = fix_body(&mut raw_fix, item) {
+                                    errors.push(error(kind, line, msg));
+                                }
+                            }
+                        }
+                        Err(msg) => errors.push(error(ErrorKind::Syntax, line, msg)),
+                    }
+                    finalize_fix(raw_fix, &mut plan, &mut errors);
+                } else {
+                    active_fix = Some(raw_fix);
+                }
+            })
         } else if let Some(rest) = statement
             .strip_prefix("race")
             .filter(|rest| rest.starts_with('(') || rest.starts_with(char::is_whitespace))
@@ -729,6 +1659,12 @@ pub(super) fn parse_and_validate(src: &str) -> Result<SwarmPlan, Vec<ValidationE
         if let Err(message) = result {
             errors.push(error(ErrorKind::Syntax, line, message));
         }
+    }
+    if let Some(raw_fix) = active_fix.take() {
+        finalize_fix(raw_fix, &mut plan, &mut errors);
+    }
+    if let Some((raw_fix, _)) = brace_fix_buf.take() {
+        errors.push(error(ErrorKind::Syntax, raw_fix.line, "unclosed fix { ... } block"));
     }
     validate(&mut plan, &mut errors);
     if errors.is_empty() { Ok(plan) } else { Err(errors) }
@@ -745,6 +1681,45 @@ fn validate(plan: &mut SwarmPlan, errors: &mut Vec<ValidationError>) {
                 ErrorKind::MissingTimeLadder,
                 node.line,
                 format!("{} requires at least one at checkpoint", node.id),
+            ));
+        }
+        if node.prior.is_none() {
+            errors.push(error(
+                ErrorKind::MissingPrior,
+                node.line,
+                format!(
+                    "{} requires a prior: declaration (expected + p_hang with from_history or guess(..., because: ...))",
+                    node.id
+                ),
+            ));
+        }
+        if node.probe.is_none() {
+            errors.push(error(
+                ErrorKind::MissingProbe,
+                node.line,
+                format!(
+                    "{} requires a probe every <dur>: declaration (source/cmd + stall_after)",
+                    node.id
+                ),
+            ));
+        }
+        if node.stop_when.is_none() {
+            errors.push(error(
+                ErrorKind::MissingStopRule,
+                node.line,
+                format!("{} requires a stop_when: optimal-stopping rule", node.id),
+            ));
+        }
+        if let Some(ev) = &node.parallel_when
+            && ev.cores > plan.budget_cpu
+        {
+            errors.push(error(
+                ErrorKind::InvalidDecisionSpec,
+                node.line,
+                format!(
+                    "{} parallel_when cores={} exceeds swarm budget cpu={}",
+                    node.id, ev.cores, plan.budget_cpu
+                ),
             ));
         }
         if ids.insert(node.id.as_str(), index).is_some() {
@@ -821,6 +1796,7 @@ fn validate(plan: &mut SwarmPlan, errors: &mut Vec<ValidationError>) {
     };
     if errors.is_empty() {
         annotate_overlaps(plan, &order);
+        plan.topo_order = order;
     }
 }
 
