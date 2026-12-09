@@ -682,6 +682,7 @@ dependencies = [
 name = "blaze-ecs"
 version = "0.0.0"
 dependencies = [
+ "blaze-comptime",
  "blaze-data",
  "blaze-hex",
  "blaze-int",

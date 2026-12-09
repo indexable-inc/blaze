@@ -14,6 +14,8 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
+# Compile-time structural type construction (`ComptimeTypeArena`, `Type::struct_from`) for the Flecs query DSL.
+blaze-comptime.workspace = true
 # Format-neutral values for live component reflection and Explorer JSON/TAB snapshots.
 blaze-data.workspace = true
 # Explicit integer conversions (zero `as` casts).
