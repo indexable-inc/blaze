@@ -326,11 +326,11 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   gap: 16px;
   font-size: var(--fs-small);
 }
-.bar-left { display: flex; align-items: flex-end; gap: 26px; min-width: 0; }
-/* The lockup (crates/blaze-brand: the flame and "blaze", `56x16` cells, one pixel a cell): whole multiples only. */
+.bar-left { display: flex; align-items: center; gap: 26px; min-width: 0; }
+/* The lockup (site/scripts/brand.ts: the flame and "blaze", `56x16` cells, one pixel a cell): whole multiples only. */
 .logo {
   display: inline-flex;
-  align-items: flex-end;
+  align-items: center;
   min-height: 44px;
   color: var(--ink);
 }
@@ -380,12 +380,11 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .chip-ext { margin-top: -2px; }
 .page-doc .bar {
   --bar-h: 82px;
-  align-items: flex-end;
   box-sizing: border-box;
-  padding-bottom: 10px;
+  padding-bottom: 3px;
   background: repeating-linear-gradient(90deg, var(--shade) 0 6px, transparent 6px 12px) left bottom / 100% 3px no-repeat;
 }
-.page-doc .bar-links { margin-right: var(--px); margin-bottom: 2px; }
+.page-doc .bar-links { margin-right: var(--px); }
 
 /* ---------- The opening: the game's title screen ----------
    The scene edge to edge and the words in it, with no scrim: top left the logo, top right the chips; upper right the
@@ -478,9 +477,8 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .hero .bar {
   position: relative;
   z-index: 3;
-  align-items: flex-end;
   box-sizing: border-box;
-  padding: 4px var(--gutter) 0;
+  padding: 0 var(--gutter);
   pointer-events: none;
 }
 .hero .bar a, .hero .bar button { pointer-events: auto; }
@@ -490,17 +488,13 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   width: 168px;
   height: 48px;
 }
-/* Who is behind it, and the chips: dark glass plates, aligned to the vertical midpoint of the "blaze" letters. */
+/* Who is behind it, and the chips: dark glass plates, vertically centred with the lockup. */
 .hero .bar-by {
   height: 38px;
-  margin-bottom: 9px;
   box-sizing: border-box;
   padding: 0 14px 0 13px;
   gap: 16px;
   font-size: 13px;
-}
-.hero .bar-links {
-  margin-bottom: 9px;
 }
 .hero .bar-by, .hero .hud-chip {
   background: rgba(18, 23, 19, 0.88);
@@ -1780,14 +1774,13 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   .hud-chip { height: 44px; }
   .page-doc .bar-by { display: none; }
   .hero { display: block; min-height: 0; --bar-h: 76px; }
-  .hero .bar { padding: 4px var(--gutter) 3px; pointer-events: auto; }
+  .hero .bar { padding: 4px var(--gutter) 4px; pointer-events: auto; }
   .hero .logo-mark img {
     width: 112px;
     height: 32px;
   }
-  .hero .bar-links { margin-bottom: 0; }
   /* Who is behind it moves onto the scene's top left. */
-  .hero .bar-by { position: absolute; z-index: 3; top: calc(100% + 12px); left: 12px; height: 44px; margin-bottom: 0; gap: 12px; padding: 0 12px 0 11px; }
+  .hero .bar-by { position: absolute; z-index: 3; top: calc(100% + 12px); left: 12px; height: 44px; gap: 12px; padding: 0 12px 0 11px; }
   .print { position: relative; inset: auto; aspect-ratio: 16 / 10; }
   /* The picture's foot runs into the night the words stand on. */
   .print-shade { display: block; position: absolute; inset: auto 0 0; z-index: 1; height: 72px; pointer-events: none; background: linear-gradient(0deg, var(--night) 0, rgba(18, 23, 19, 0) 100%); }
