@@ -1218,7 +1218,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         for (ix, expr) in self.body.exprs.iter().enumerate() {
             let pe = ExprId(to_u32(ix));
             match *expr {
-                Expr::Struct { fields, .. } => {
+                Expr::Struct { fields, .. } | Expr::Record { fields, .. } => {
                     let Some(fs) = self.body.field_inits.get(fields.range()) else { continue };
                     let Some(f) = fs.iter().find(|f| reaches(f.expr)) else { continue };
                     let (adt, variant) = match self.expr_def(pe) {
@@ -1431,7 +1431,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         stop = true;
                         break;
                     }
-                    Expr::Struct { fields, .. } => {
+                    Expr::Struct { fields, .. } | Expr::Record { fields, .. } => {
                         let Some(fs) = self.body.field_inits.get(fields.range()) else { continue };
                         let Some(f) = fs.iter().find(|f| f.expr == walk_cur) else { continue };
                         if let Some((adt, variant)) = match self.expr_def(pe) {
@@ -3045,7 +3045,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     }
                     cur = base;
                 }
-                Expr::Struct { fields, .. } => {
+                Expr::Struct { fields, .. } | Expr::Record { fields, .. } => {
                     let Some(&DynPathStep::AdtArg(param_p)) = path.first() else { return Ok(None) };
                     let Some((adt, variant)) = (match self.expr_def(cur) {
                         Some(Def::Ctor { adt, variant, .. }) => Some((adt, variant)),

@@ -132,6 +132,7 @@ pub use rules::suggest;
 pub use error::{CheckError, Limit, Malformed, ParamSite, Recorded, RegionColumnWhy, Stop, UndecidedLeaf};
 pub use filed::Filed;
 pub use hash::{ContentHash, StableHasher};
+pub use edition::BlazeEdition;
 pub use ids::{
     Abi, Edition, ExprId, FloatTy, FnPtrHeader, IntTy, ItemKey, LangItem, List, Mutbl, Name, PatId, PathIdx, Range,
     RecordSchema, Safety, ScopeId, StmtId, UintTy,

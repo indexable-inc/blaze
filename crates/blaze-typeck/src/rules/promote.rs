@@ -417,9 +417,61 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 }
                 Expr::OffsetOf { .. } => {}
-                Expr::Record { fields, base: crate::body::StructBase::None } => {
-                    for f in self.body.field_init_list(fields)? {
-                        work.push(f.expr);
+                Expr::Record { fields, base: crate::body::StructBase::None }
+                | Expr::Struct { fields, base: crate::body::StructBase::None, .. } => {
+                    let Some(&ty) = self.expr_ty.get(x.ix()) else {
+                        return Ok(false);
+                    };
+                    let t = self.ty.resolve(ty)?;
+                    let inits = self.body.field_init_list(fields)?;
+                    if let TyView::Record(_, field_tys) = self.view(t) {
+                        if inits.len() < self.ty.list_len(field_tys) as usize && !self.freeze_without_drop(t, ctx)? {
+                            return Ok(false);
+                        }
+                        for f in inits {
+                            work.push(f.expr);
+                        }
+                    } else {
+                        let Some(freeze_tr) = freeze else {
+                            return Ok(false);
+                        };
+                        let TyView::Adt(k, _) = self.view(t) else {
+                            return Ok(false);
+                        };
+                        let Some(adt) = self.reads.adt(k)? else {
+                            return Ok(false);
+                        };
+                        match adt.kind {
+                            AdtKind::Union => {
+                                if !self.freeze_without_drop(t, ctx)? {
+                                    return Ok(false);
+                                }
+                            }
+                            AdtKind::Struct | AdtKind::Enum => {
+                                if self.adt_has_explicit_drop(drop_trait, manually_drop, k, ctx)?
+                                    || self.adt_has_negative_freeze(freeze_tr, k, ctx)?
+                                {
+                                    return Ok(false);
+                                }
+                                let variant = if adt.kind == AdtKind::Struct {
+                                    0u32
+                                } else {
+                                    match ctx.def_of(x) {
+                                        Some(Def::Ctor { adt: ak, variant, .. }) if ak == k => variant,
+                                        _ => return Ok(false),
+                                    }
+                                };
+                                let Some(v) = adt.variants.get(variant as usize) else {
+                                    return Ok(false);
+                                };
+                                if inits.len() < v.fields.len as usize && !self.freeze_without_drop(t, ctx)? {
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                        for f in inits {
+                            work.push(f.expr);
+                        }
                     }
                 }
                 Expr::Tuple { elems } | Expr::Array { elems } => work.extend_from_slice(self.body.expr_list(elems)?),
@@ -429,53 +481,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // `&|x| ...` (including unsizing to `&'static dyn Fn(...)`) promotes to `'static`.
                     if ctx.has_capture(x) {
                         return Ok(false);
-                    }
-                }
-                Expr::Struct { fields, base: crate::body::StructBase::None, .. } => {
-                    let Some(freeze_tr) = freeze else {
-                        return Ok(false);
-                    };
-                    let Some(&ty) = self.expr_ty.get(x.ix()) else {
-                        return Ok(false);
-                    };
-                    let t = self.ty.resolve(ty)?;
-                    let TyView::Adt(k, _) = self.view(t) else {
-                        return Ok(false);
-                    };
-                    let Some(adt) = self.reads.adt(k)? else {
-                        return Ok(false);
-                    };
-                    let inits = self.body.field_init_list(fields)?;
-                    match adt.kind {
-                        AdtKind::Union => {
-                            if !self.freeze_without_drop(t, ctx)? {
-                                return Ok(false);
-                            }
-                        }
-                        AdtKind::Struct | AdtKind::Enum => {
-                            if self.adt_has_explicit_drop(drop_trait, manually_drop, k, ctx)?
-                                || self.adt_has_negative_freeze(freeze_tr, k, ctx)?
-                            {
-                                return Ok(false);
-                            }
-                            let variant = if adt.kind == AdtKind::Struct {
-                                0u32
-                            } else {
-                                match ctx.def_of(x) {
-                                    Some(Def::Ctor { adt: ak, variant, .. }) if ak == k => variant,
-                                    _ => return Ok(false),
-                                }
-                            };
-                            let Some(v) = adt.variants.get(variant as usize) else {
-                                return Ok(false);
-                            };
-                            if inits.len() < v.fields.len as usize && !self.freeze_without_drop(t, ctx)? {
-                                return Ok(false);
-                            }
-                        }
-                    }
-                    for f in inits {
-                        work.push(f.expr);
                     }
                 }
                 Expr::Call { callee, args } => {

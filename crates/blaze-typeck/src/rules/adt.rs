@@ -513,7 +513,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// `check_expr_struct`. `f.t` is the struct's type, `f.l` its arguments, `f.c` the variant,
     /// `f.a` the next field, `f.b` 1 once the path failed.
     pub(crate) fn expr_struct(&mut self, mut f: Frame, e: ExprId, path: PathIdx, fields: List, base: crate::body::StructBase) -> Result<Flow, Stop> {
-        use crate::body::StructBase;
         let inits = self.body.field_init_list(fields)?;
         if f.state == 0 {
             f.a = 0;
@@ -537,11 +536,40 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             f.state = 1;
         }
-        if f.state == 1 {
+        self.finish_nominal_struct(f, e, inits, base, 1, 2, self.body.blaze_edition.is_some())
+    }
+
+    /// Whether ADT `k` is a braced nominal struct (eligible for `.{ ... }` inferred struct
+    /// literals).
+    fn is_braced_struct(&mut self, k: ItemKey) -> Result<bool, Stop> {
+        Ok(self.reads.adt(k)?.is_some_and(|adt| {
+            adt.kind == AdtKind::Struct
+                && adt.variants.first().is_some_and(|v| v.ctor == crate::world::CtorKind::Braces)
+        }))
+    }
+
+    /// Shared states for checking field initializers, base expression (`..base`), and
+    /// omitted/defaulted fields of a nominal struct or enum-variant expression (used by both
+    /// `expr_struct` and inferred `.{ ... }` in `expr_record`).
+    ///
+    /// Expects `f.t` = ADT type, `f.l` = type args, `f.c` = variant, `f.a` = next field index,
+    /// `f.b` = 1 if path/target failed else 0.
+    fn finish_nominal_struct(
+        &mut self,
+        mut f: Frame,
+        e: ExprId,
+        inits: &[crate::body::FieldInit],
+        base: crate::body::StructBase,
+        fields_state: u8,
+        fru_state: u8,
+        auto_fill_defaults: bool,
+    ) -> Result<Flow, Stop> {
+        use crate::body::StructBase;
+        if f.state == fields_state {
             if let Some(init) = inits.get(f.a as usize).copied() {
                 f.a += 1;
                 let to = if f.b == 1 { None } else { self.struct_field_ty(f.t, f.c, f.l, init.name, crate::ty::Cause::Expr(init.expr))? };
-                self.resume(f, 1)?;
+                self.resume(f, fields_state)?;
                 match to {
                     Some(t) => self.push_coercible(init.expr, t)?,
                     None => {
@@ -555,30 +583,63 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             match base {
                 StructBase::Expr(b) => {
-                    self.resume(f, 2)?;
+                    self.resume(f, fru_state)?;
                     self.push_has_type(b, f.t)?;
                     return Ok(Flow::Wait);
+                }
+                StructBase::None if f.b == 0 && auto_fill_defaults => {
+                    self.record_default_fields(e, f.t, f.c, f.l, inits)?;
                 }
                 StructBase::None if f.b == 0 => self.check_missing_fields(e, f.t, f.c, inits)?,
                 StructBase::Defaults if f.b == 0 => self.record_default_fields(e, f.t, f.c, f.l, inits)?,
                 StructBase::None | StructBase::Defaults => {}
             }
         }
-        if f.state == 2 && f.b == 0 {
+        if f.state == fru_state && f.b == 0 {
             self.record_fru_fields(e, f.t, f.l, inits)?;
         }
         Ok(Flow::Done(f.t))
     }
 
-    /// Structural record literal `{ b: 1u8, a: 2i32 }` and record update `{ a: 9, ..base }`.
+    /// Checks written fields of an inferred `.{ field: val, ..base }` expression whose `base`
+    /// expression was already checked and resolved to a braced nominal struct, then records
+    /// `fru_fields`.
+    fn finish_nominal_struct_after_base(
+        &mut self,
+        mut f: Frame,
+        e: ExprId,
+        inits: &[crate::body::FieldInit],
+    ) -> Result<Flow, Stop> {
+        if let Some(init) = inits.get(f.a as usize).copied() {
+            f.a += 1;
+            let to = self.struct_field_ty(f.t, 0, f.l, init.name, crate::ty::Cause::Expr(init.expr))?;
+            self.resume(f, 7)?;
+            match to {
+                Some(t) => self.push_coercible(init.expr, t)?,
+                None => {
+                    self.diag(DiagCode::NoSuchFieldInit, At::Expr(init.expr), About::found_named(f.t, init.name));
+                    self.push_expr(init.expr, Expectation::None, Then::Nothing)?;
+                }
+            }
+            return Ok(Flow::Wait);
+        }
+        self.record_fru_fields(e, f.t, f.l, inits)?;
+        Ok(Flow::Done(f.t))
+    }
+
+    /// Structural record literal `{ b: 1u8, a: 2i32 }`, record update `{ a: 9, ..base }`, and
+    /// inferred nominal struct literal `.{ host: "ix.dev" }` against an expected braced struct.
     /// States:
-    /// - 0: dispatch `StructBase::Expr` (push base -> state 1) vs `StructBase::None`/`Defaults`
-    ///   (expected record -> state 3, inferred anonymous record -> state 4; `Defaults` with no
-    ///   expected record -> a finding at the literal, then state 3 with `f.b == 1`).
-    /// - 1: base finished; resolve base record type, fall through to state 2.
+    /// - 0: dispatch expected nominal braced struct (-> states 5/6), `StructBase::Expr` (push
+    ///   base -> state 1), or `StructBase::None`/`Defaults` (expected record -> state 3,
+    ///   inferred anonymous record -> state 4; `Defaults` with no expected record -> a finding
+    ///   at the literal, then state 3 with `f.b == 1`).
+    /// - 1: base finished; resolve base record (state 2) or nominal braced struct (state 7).
     /// - 2: check written fields against base record type, then record `fru_fields` and finish.
-    /// - 3: check written fields against expected record type, check missing fields, finish.
+    /// - 3: check written fields against expected record type, fill defaults / missing fields.
     /// - 4: check written fields with no expectation, assemble canonical `TyView::Record`.
+    /// - 5/6: nominal braced struct from expected type (written fields -> defaults or FRU base).
+    /// - 7: nominal braced struct update from inferred base expression.
     pub(crate) fn expr_record(
         &mut self,
         mut f: Frame,
@@ -588,17 +649,37 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     ) -> Result<Flow, Stop> {
         use crate::body::StructBase;
         let inits = self.body.field_init_list(fields)?;
+        if f.state == 5 || f.state == 6 {
+            return self.finish_nominal_struct(f, e, inits, base, 5, 6, true);
+        }
+        if f.state == 7 {
+            return self.finish_nominal_struct_after_base(f, e, inits);
+        }
         if f.state == 0 {
-            let exp_rec = match f.expect.only_has_type() {
-                Some(t) => {
-                    let r = self.try_structurally_resolve(t)?;
-                    match self.view(r) {
-                        TyView::Record(_, l) => Some((r, l)),
-                        _ => None,
+            let mut exp_rec = None;
+            let mut exp_nominal = None;
+            if let Some(t) = f.expect.only_has_type() {
+                let r = self.try_structurally_resolve(t)?;
+                match self.view(r) {
+                    TyView::Record(_, l) => exp_rec = Some((r, l)),
+                    TyView::Adt(k, args) => {
+                        if self.is_braced_struct(k)? {
+                            exp_nominal = Some((k, r, args));
+                        }
                     }
+                    _ => {}
                 }
-                None => None,
-            };
+            }
+            if let Some((k, adt_ty, args)) = exp_nominal {
+                self.defs.push((At::Expr(e), Def::Adt(k)));
+                f.t = adt_ty;
+                f.l = args;
+                f.c = 0;
+                f.b = 0;
+                f.a = 0;
+                f.state = 5;
+                return self.finish_nominal_struct(f, e, inits, base, 5, 6, true);
+            }
             match base {
                 StructBase::Expr(base_expr) => {
                     // For open-record row extensions (`{ hp: 100, ..e }`), `base_expr` is narrower
@@ -690,6 +771,26 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     f.t = base_ty;
                     f.l = field_tys;
                     f.b = 0;
+                }
+                TyView::Adt(k, args) => {
+                    if self.is_braced_struct(k)? {
+                        if let Some(hint) = f.expect.only_has_type() {
+                            self.commit_if(|m| -> Result<Option<()>, Stop> {
+                                Ok(if m.unify(base_ty, hint)? { Some(()) } else { None })
+                            })?;
+                        }
+                        self.defs.push((At::Expr(e), Def::Adt(k)));
+                        f.t = base_ty;
+                        f.l = args;
+                        f.c = 0;
+                        f.b = 0;
+                        f.a = 0;
+                        f.state = 7;
+                        return self.finish_nominal_struct_after_base(f, e, inits);
+                    }
+                    self.diag(DiagCode::Mismatch, At::Expr(base_expr), About::found(base_ty));
+                    f.t = self.common.err;
+                    f.b = 1;
                 }
                 TyView::Error => {
                     f.t = self.common.err;
@@ -952,11 +1053,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let TyView::Adt(k, _) = self.view(adt_ty) else { return Ok(()) };
         let Some(adt) = self.reads.adt(k)? else { return Ok(()) };
         let Some(v) = adt.variants.get(variant as usize) else { return Ok(()) };
-        let defaults = self.reads.field_defaults(k)?;
         let range = v.fields.range();
         let first = range.start;
         let declared = adt.fields.get(range).unwrap_or(&[]);
         let init_set = FieldNameSet::new(inits, self.alloc);
+        // Fast path: when every declared field is explicitly written (or `adt` is a union,
+        // which cannot have field defaults), skip querying `field_defaults` so read lists stay
+        // tight and call sites overriding all fields are not invalidated by default edits.
+        if adt.kind == AdtKind::Union || declared.iter().all(|d| init_set.contains(d.name)) {
+            return Ok(());
+        }
+        let defaults = self.reads.field_defaults(k)?;
         for (i, d) in declared.iter().enumerate() {
             if init_set.contains(d.name) {
                 continue;
@@ -967,7 +1074,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     self.fru_fields.push((e, i as u32, t));
                     self.default_fields.push((e, i as u32, key));
                 }
-                None if adt.kind == AdtKind::Union => {}
                 None => self.diag(DiagCode::MissingFields, At::Expr(e), About::found_named(adt_ty, d.name)),
             }
         }
@@ -1135,5 +1241,117 @@ mod tests {
         assert_eq!(c_missing.diags.len(), 1);
         assert_eq!(c_missing.diags[0].code, DiagCode::MissingFields);
         assert_eq!(c_missing.diags[0].name, Some(Name::of("f137")));
+    }
+
+    #[test]
+    fn inline_struct_field_defaults_autofill_nominal_and_inferred_record_literals() {
+        let mut fx = Fx::new();
+        let str_ty = fx.ty(PNode::Str);
+        let ref_str = fx.ty(PNode::Ref(crate::ids::Mutbl::Not, str_ty));
+        let u16_ = fx.ty(PNode::Uint(UintTy::U16));
+        let bool_ = fx.ty(PNode::Bool);
+        let unit = fx.unit();
+
+        let opts = fx.strukt("ConnectOpts", 0, &[("host", ref_str), ("port", u16_), ("tls", bool_)]);
+        let opts_ty = fx.adt(opts, &[]);
+        let port_default = fx.konst("ConnectOpts::port::default", u16_);
+        let tls_default = fx.konst("ConnectOpts::tls::default", bool_);
+        fx.set_field_defaults(opts, &[None, Some(port_default), Some(tls_default)]);
+
+        let _connect = fx.func("connect", 0, &[opts_ty], u16_, Vec::new());
+        let caller = fx.func("caller", 0, &[], unit, Vec::new());
+        let bad_default = fx.konst("BadOpts::port::default", u16_);
+        fx.finish();
+
+        // 1. Blaze 2026.11: `connect(.{ host: "ix.dev" })`, `ConnectOpts { host: "ix.dev" }`,
+        //    `ConnectOpts { host: "ix.dev", port: 8443 }`, and explicit `..` forms all check clean
+        //    with exact `default_fields` rows.
+        let mut b = Bb::new();
+        b.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+        let host1 = b.str_();
+        let inferred_lit = b.record_lit(&[("host", host1)], true);
+        let connect_callee1 = b.path(&["connect"]);
+        let call_inferred = b.call(connect_callee1, &[inferred_lit]);
+        let s1 = b.semi(call_inferred);
+
+        let host2 = b.str_();
+        let nominal_lit = b.struct_lit(&["ConnectOpts"], &[("host", host2)], None);
+        let s2 = b.semi(nominal_lit);
+
+        let host3 = b.str_();
+        let port3 = b.int(Some(IntSuffix::Uint(UintTy::U16)));
+        let override_lit = b.struct_lit(&["ConnectOpts"], &[("host", host3), ("port", port3)], None);
+        let s3 = b.semi(override_lit);
+
+        let host4 = b.str_();
+        let explicit_dots = b.struct_lit_defaults(&["ConnectOpts"], &[("host", host4)]);
+        let s4 = b.semi(explicit_dots);
+
+        let host5 = b.str_();
+        let inferred_dots = b.record_lit_defaults(&[("host", host5)]);
+        let connect_callee2 = b.path(&["connect"]);
+        let call_inferred_dots = b.call(connect_callee2, &[inferred_dots]);
+        let s5 = b.semi(call_inferred_dots);
+
+        let root = b.block(&[s1, s2, s3, s4, s5], None);
+        let checked = run_check(&fx, &b, caller, root);
+        assert!(checked.diags.is_empty(), "expected clean check, got {:?}", checked.diags);
+        assert_eq!(checked.default_fields_of(inferred_lit), (&[1u32, 2][..], &[port_default, tls_default][..]));
+        assert_eq!(checked.default_fields_of(nominal_lit), (&[1u32, 2][..], &[port_default, tls_default][..]));
+        assert_eq!(checked.default_fields_of(override_lit), (&[2u32][..], &[tls_default][..]));
+        assert_eq!(checked.default_fields_of(explicit_dots), (&[1u32, 2][..], &[port_default, tls_default][..]));
+        assert_eq!(checked.default_fields_of(inferred_dots), (&[1u32, 2][..], &[port_default, tls_default][..]));
+        let inferred_def = checked
+            .expr_defs
+            .column::<0>()
+            .binary_search(&inferred_lit)
+            .ok()
+            .map(|i| checked.expr_defs.column::<1>()[i]);
+        assert_eq!(inferred_def, Some(crate::world::Def::Adt(opts)));
+        assert_eq!(checked.types.view().node(checked.expr_ty[inferred_lit.ix()]), Ok(PNode::Adt(opts, crate::ids::List::EMPTY)));
+
+        // 2. Omitting required `host` (no default) fails cleanly with `MissingFields` naming `host`
+        //    for both `ConnectOpts { port: 8443 }` and `connect(.{ port: 8443 })`.
+        let mut b_missing = Bb::new();
+        b_missing.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+        let p_nom = b_missing.int(Some(IntSuffix::Uint(UintTy::U16)));
+        let missing_nom = b_missing.struct_lit(&["ConnectOpts"], &[("port", p_nom)], None);
+        let sm1 = b_missing.semi(missing_nom);
+        let p_rec = b_missing.int(Some(IntSuffix::Uint(UintTy::U16)));
+        let missing_rec = b_missing.record_lit(&[("port", p_rec)], true);
+        let connect_callee = b_missing.path(&["connect"]);
+        let call_missing = b_missing.call(connect_callee, &[missing_rec]);
+        let sm2 = b_missing.semi(call_missing);
+        let root_missing = b_missing.block(&[sm1, sm2], None);
+        let checked_missing = run_check(&fx, &b_missing, caller, root_missing);
+        assert_eq!(checked_missing.diags.len(), 2, "expected 2 MissingFields diags, got {:?}", checked_missing.diags);
+        assert_eq!(checked_missing.diags[0].code, DiagCode::MissingFields);
+        assert_eq!(checked_missing.diags[0].name, Some(Name::of("host")));
+        assert_eq!(checked_missing.diags[1].code, DiagCode::MissingFields);
+        assert_eq!(checked_missing.diags[1].name, Some(Name::of("host")));
+
+        // 3. Wrong default value type (`port: u16 = "bad"`): checking the default constant's body
+        //    against `u16` fails cleanly with `DiagCode::Mismatch`.
+        let mut b_bad = Bb::new();
+        b_bad.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+        let bad_val = b_bad.str_();
+        let checked_bad = run_check(&fx, &b_bad, bad_default, bad_val);
+        assert!(
+            checked_bad.diags.iter().any(|d| d.code == DiagCode::Mismatch),
+            "wrong default value type must report Mismatch, got {:?}",
+            checked_bad.diags,
+        );
+
+        // 4. Plain Rust 2024 (`blaze_edition: None`): `ConnectOpts { host: "ix.dev" }` without `..`
+        //    still emits `MissingFields` (plain Rust 2024 behavior untouched).
+        let mut b_rust = Bb::new();
+        b_rust.body_edition(crate::ids::Edition::E2024);
+        let host_rust = b_rust.str_();
+        let rust_lit = b_rust.struct_lit(&["ConnectOpts"], &[("host", host_rust)], None);
+        let sr = b_rust.semi(rust_lit);
+        let root_rust = b_rust.block(&[sr], None);
+        let checked_rust = run_check(&fx, &b_rust, caller, root_rust);
+        assert_eq!(checked_rust.diags.len(), 1, "plain Rust 2024 must still require `..` or all fields: {:?}", checked_rust.diags);
+        assert_eq!(checked_rust.diags[0].code, DiagCode::MissingFields);
     }
 }

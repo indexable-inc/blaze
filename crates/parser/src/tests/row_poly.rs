@@ -306,3 +306,63 @@ fn regex_pattern_literals_parse_in_blaze_edition_and_leave_plain_rust_untouched(
         StepExpect::Token(SyntaxKind::STRING, r#"r".*\.tar\.gz""#),
     ]);
 }
+
+#[test]
+fn inline_struct_field_defaults_and_inferred_record_literal_parse_cleanly() {
+    let extensions = BlazeEdition::Blaze2026_11.default_extensions();
+    let src = r#"
+struct ConnectOpts<'a> {
+    host: &'a str,
+    port: u16 = 443,
+    tls: bool = true,
+}
+
+fn demo() {
+    connect(.{ host: "ix.dev" });
+    connect(ConnectOpts { host: "ix.dev", port: 8443 });
+}
+"#;
+
+    check_parse(src, extensions, &[
+        StepExpect::Enter(SyntaxKind::CONST_ARG),
+        StepExpect::Enter(SyntaxKind::LITERAL),
+        StepExpect::Token(SyntaxKind::INT_NUMBER, "443"),
+    ]);
+    check_parse(src, extensions, &[
+        StepExpect::Enter(SyntaxKind::CONST_ARG),
+        StepExpect::Enter(SyntaxKind::LITERAL),
+        StepExpect::Token(SyntaxKind::TRUE_KW, "true"),
+    ]);
+    check_parse(src, extensions, &[
+        StepExpect::Enter(SyntaxKind::RECORD_EXPR),
+        StepExpect::Token(SyntaxKind::DOT, "."),
+        StepExpect::Enter(SyntaxKind::RECORD_EXPR_FIELD_LIST),
+        StepExpect::Token(SyntaxKind::L_CURLY, "{"),
+    ]);
+
+    // Plain Rust 2024 (`Extensions::NONE`) must reject `.{ host: "ix.dev" }` while keeping
+    // standard Rust struct literals completely untouched.
+    {
+        let lexed = LexedStr::new(Edition::Edition2024, r#"fn demo() { connect(.{ host: "ix.dev" }); }"#);
+        let input = lexed.to_input(Edition::Edition2024);
+        let tokens = Tokens::from(&input).with_extensions(Extensions::NONE);
+        let output = TopEntryPoint::SourceFile.parse(tokens);
+        let mut saw_error = false;
+        lexed.intersperse_trivia(&output, &mut |step| {
+            if let StrStep::Error { .. } = step {
+                saw_error = true;
+            }
+        });
+        assert!(saw_error, "plain Rust 2024 must reject `.{{ host: \"ix.dev\" }}`");
+    }
+
+    check_parse(
+        r#"struct Plain<'a> { host: &'a str, port: u16 } fn f() -> Plain<'static> { Plain { host: "ix.dev", port: 443 } }"#,
+        Extensions::NONE,
+        &[
+            StepExpect::Enter(SyntaxKind::RECORD_EXPR_FIELD),
+            StepExpect::Enter(SyntaxKind::NAME_REF),
+            StepExpect::Token(SyntaxKind::IDENT, "port"),
+        ],
+    );
+}

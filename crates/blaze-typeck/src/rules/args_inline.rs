@@ -237,7 +237,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // Each ADT's mark, asked once.
         let mut marks: Vec<(ItemKey, bool), Alloc<'a>> = Vec::new_in(alloc);
         for (i, &x) in body.exprs.iter().enumerate() {
-            if !matches!(x, Expr::Struct { .. }) || is_arg.get(i).copied().unwrap_or(false) {
+            if !matches!(x, Expr::Struct { .. } | Expr::Record { .. }) || is_arg.get(i).copied().unwrap_or(false) {
                 continue;
             }
             let e = ExprId(i as u32);

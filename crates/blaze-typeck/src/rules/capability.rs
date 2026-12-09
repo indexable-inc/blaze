@@ -946,7 +946,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let alloc = self.alloc;
         let mut checked: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
         for (i, &x) in self.body.exprs.iter().enumerate() {
-            if !matches!(x, Expr::Struct { .. }) {
+            if !matches!(x, Expr::Struct { .. } | Expr::Record { .. }) {
                 continue;
             }
             let e = ExprId(i as u32);
