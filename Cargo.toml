@@ -72,6 +72,10 @@ version = "0.20261105.4"
 # A build may not change Cargo.lock or blaze.lock, here as under CI: `blaze lock` changes them,
 # saying what moved (docs/plan/design/lock-policy.md).
 lock = "required"
+# Opt-in workspace warnings-as-errors: Blaze keeps warnings as warnings by default for external
+# users; Blaze's own workspace opts in so `blaze::external_crate_dep` warnings on
+# `edition = "blaze-2026.11"` members escalate to errors.
+warnings-as-errors = true
 # Every internal workspace member's shipped code must name no Rust `std` (blaze-cli units.rs
 # `std_look`): a member on `edition = "blaze-2026.11"` (its `std` is bstd), a pure proc macro, or
 # a LIBRARY on a Rust edition (no `[[bin]]`/`src/main.rs`, below bstd or not) whose root says

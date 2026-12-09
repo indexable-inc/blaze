@@ -1004,3 +1004,57 @@ opt-level = 3
         Err(ProfileError::EmptyPackageSpec { .. })
     ));
 }
+
+#[test]
+fn external_normal_dependency_classification_covers_sources_and_kinds() {
+    let root = "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/vendored\"]\n\n[workspace.dependencies]\nserde = \"1\"\n";
+    let app = "[package]\nname = \"app\"\nedition = \"blaze-2026.11\"\n\n[dependencies]\nsibling = { path = \"../sibling\" }\nserde.workspace = true\ntokio = \"1\"\nmy_git = { git = \"https://example.com/my_git.git\" }\nvendored = { path = \"../vendored\" }\n\n[target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n\n[dev-dependencies]\nrand = \"0.8\"\n";
+    let sibling = "[package]\nname = \"sibling\"\nedition = \"blaze-2026.11\"\n";
+    let vendored = "[package]\nname = \"vendored\"\nedition = \"2024\"\n";
+    let tree = Tree {
+        files: &[
+            ("Cargo.toml", root),
+            ("crates/app/Cargo.toml", app),
+            ("crates/app/src/lib.rs", ""),
+            ("crates/sibling/Cargo.toml", sibling),
+            ("crates/sibling/src/lib.rs", ""),
+            ("crates/vendored/Cargo.toml", vendored),
+            ("crates/vendored/src/lib.rs", ""),
+        ],
+    };
+    let (units, _) = tree.read("").expect("layout succeeds");
+    let app_member = units.members.iter().find(|m| m.name.as_str() == "app").expect("app member");
+    let external_normal: std::vec::Vec<&str> = app_member
+        .dependencies
+        .iter()
+        .filter(|dep| dep.is_external_normal())
+        .map(|dep| dep.package.as_str())
+        .collect();
+    assert_eq!(external_normal, ["serde", "tokio", "my_git", "vendored", "libc"]);
+
+    let sibling_dep = app_member.dependencies.iter().find(|dep| dep.name.as_str() == "sibling").expect("sibling");
+    assert!(!sibling_dep.source.is_external());
+    assert!(!sibling_dep.is_external_normal());
+
+    let dev_dep = app_member.dependencies.iter().find(|dep| dep.name.as_str() == "rand").expect("rand");
+    assert!(dev_dep.source.is_external());
+    assert!(!dev_dep.is_external_normal());
+}
+
+#[test]
+fn warnings_as_errors_from_table_parses_bool_or_reports_span() {
+    let parse = |manifest: &str| {
+        blaze_toml::Document::with_parsed(manifest, blaze_toml::Limits::CARGO, blaze_own::testing::heap().alloc(), |doc| {
+            let blaze = doc.root().get("workspace").and_then(|it| it.get("metadata")).and_then(|it| it.get("blaze")).expect("blaze table");
+            super::warnings_as_errors_from_table(&blaze)
+        })
+        .expect("valid TOML")
+    };
+    assert_eq!(parse("[workspace.metadata.blaze]\nlock = \"required\"\n"), Ok(false));
+    assert_eq!(parse("[workspace.metadata.blaze]\nwarnings-as-errors = false\n"), Ok(false));
+    assert_eq!(parse("[workspace.metadata.blaze]\nwarnings-as-errors = true\n"), Ok(true));
+
+    let bad = "[workspace.metadata.blaze]\nwarnings-as-errors = \"yes\"\n";
+    let err = parse(bad).expect_err("string is not a bool");
+    assert_eq!(&bad[err.start..err.end], "\"yes\"");
+}
