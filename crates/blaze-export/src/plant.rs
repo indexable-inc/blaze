@@ -4,9 +4,9 @@
 
 /// A bug a control plants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code, reason = "`Clean` is set only by the tests' `with`"))]
 pub enum Plant {
     /// Nothing planted.
+    #[cfg(test)]
     Clean,
     /// The Mach-O writer computes the code signature's page hashes before it writes the last
     /// chained-fixup slot.
@@ -15,6 +15,10 @@ pub enum Plant {
     WrongElfMachine,
     /// The x86-64 ELF writer emits AArch64 dynamic relocation codes in `.rela.dyn`.
     WrongElfRelocArch,
+    /// Reloc-normalized ICF skips checking relocation target equivalence, folding functions that call/reference different targets.
+    MergeNonIdenticalIcf,
+    /// The writer adds eight to the first Mach-O rebase target or ELF relative relocation addend.
+    CorruptRelocAddend,
 }
 
 #[cfg(test)]

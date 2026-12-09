@@ -475,6 +475,30 @@ fn nanos(d: core::time::Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
+pub(crate) struct SwarmStats;
+
+impl fmt::Display for SwarmStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let flight = crate::single_flight::snapshot_telemetry();
+        let cc = crate::native_cc_cache::snapshot_telemetry();
+        for (name, count) in [
+            ("single_flight_waited", flight.single_flight_waited),
+            ("single_flight_saved_compiles", flight.single_flight_saved_compiles),
+            ("git_replay_hits", crate::git_replay::replay_hits()),
+            ("git_replay_misses", crate::git_replay::replay_misses()),
+            ("git_replay_bypasses", crate::git_replay::replay_bypasses()),
+            ("native_cc_cache_hits", cc.hits),
+            ("native_cc_cache_misses", cc.misses),
+            ("native_cc_cache_bypasses", cc.bypasses),
+        ] {
+            if count != 0 {
+                write!(f, " {name}={count}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl fmt::Display for Phases {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(stats) = crate::multi_target::active_stats().or(self.multi_target) {
@@ -487,7 +511,12 @@ impl fmt::Display for Phases {
         for (name, ns) in &self.rows[..self.len] {
             write!(f, " · {name} {ns}")?;
         }
-        writeln!(f, " · in main {} (ns; the profile's own write and exit are after this line)", self.in_main())?;
+        writeln!(
+            f,
+            " · in main {} (ns; the profile's own write and exit are after this line){}",
+            self.in_main(),
+            SwarmStats
+        )?;
         // Where the time before `main` went, as the process's own counters say (all threads,
         // from its start): CPU against the wall above is work; the rest a wait or a page-in.
         let used = self.before_main_used;

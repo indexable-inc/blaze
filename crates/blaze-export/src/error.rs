@@ -16,6 +16,8 @@ use crate::native_merge::MergeError;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExportError {
+    /// The source line table could not describe the placed code.
+    DebugLine(crate::dwarf::DwarfError),
     /// A site of a placed function could not be completed (its instruction is not the one its
     /// site says, or its target is past the instruction's reach): blaze-code's own error.
     Patch(ImageError),
@@ -250,6 +252,7 @@ const HOLE: &str = "rule: export never leaves a hole (run.md, \"Export\")";
 impl fmt::Display for ExportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            Self::DebugLine(error) => write!(f, "export: invalid DWARF line information: {error}"),
             ExportError::Patch(error) => write!(f, "export: {error}"),
             ExportError::TwoRecords { symbol } => write!(f, "export: function {symbol} is given twice"),
             ExportError::TwoData { target } => write!(f, "export: {:?} {} is given twice", target.space, target.symbol),

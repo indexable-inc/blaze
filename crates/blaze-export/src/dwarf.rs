@@ -1,0 +1,848 @@
+//! DWARF 4 line tables for linked, little-endian executables.
+
+use blaze_code::record::Symbol;
+use blaze_leb128::{read_i64, read_u64, write_i64_in, write_u64_in, LebError};
+use blaze_own::{AVec, Alloc, Bump, Vec};
+use core::fmt;
+
+use crate::{input::Platform, layout::Placed};
+
+const LINE_BASE: i64 = -5;
+const LINE_RANGE: u8 = 14;
+const OPCODE_BASE: u8 = 13;
+const STANDARD_LENGTHS: [u8; 12] = [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DebugLineRow {
+    /// Function-relative offset in `DebugFunctionLines`, virtual address in `DebugLineSequence`.
+    pub address_offset: u64,
+    /// One-based index into the file table.
+    pub file_idx: u32,
+    pub line: u32,
+    pub column: u32,
+    pub is_stmt: bool,
+    pub prologue_end: bool,
+    pub epilogue_begin: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DebugLineFile<'r> {
+    pub name: &'r str,
+    /// One-based index into the directory table, or zero for the compilation directory.
+    pub dir_index: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DebugFunctionLines<'r> {
+    pub symbol: Symbol,
+    pub rows: &'r [DebugLineRow],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DebugLineInfo<'r> {
+    pub directories: &'r [&'r str],
+    pub files: &'r [DebugLineFile<'r>],
+    pub functions: &'r [DebugFunctionLines<'r>],
+}
+
+/// One linked address range. Addresses in its rows are already absolute.
+#[derive(Clone, Copy, Debug)]
+pub struct DebugLineSequence<'r> {
+    pub start: u64,
+    pub end: u64,
+    pub rows: &'r [DebugLineRow],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DebugLineProgram<'r> {
+    pub directories: &'r [&'r str],
+    pub files: &'r [DebugLineFile<'r>],
+    pub sequences: &'r [DebugLineSequence<'r>],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DwarfError {
+    Invalid(&'static str),
+    MissingFunction(Symbol),
+    DuplicateFunction(Symbol),
+    Leb(LebError),
+}
+
+impl fmt::Display for DwarfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(why) => f.write_str(why),
+            Self::MissingFunction(symbol) => write!(f, "debug lines name an unplaced function {symbol:?}"),
+            Self::DuplicateFunction(symbol) => write!(f, "duplicate debug lines for function {symbol:?}"),
+            Self::Leb(e) => fmt::Display::fmt(e, f),
+        }
+    }
+}
+
+impl core::error::Error for DwarfError {}
+
+impl From<LebError> for DwarfError {
+    fn from(error: LebError) -> Self {
+        Self::Leb(error)
+    }
+}
+
+fn name(out: &mut AVec<'_, u8>, text: &str) -> Result<(), DwarfError> {
+    if text.is_empty() || text.as_bytes().contains(&0) {
+        return Err(DwarfError::Invalid("invalid DWARF path component"));
+    }
+    out.extend_from_slice(text.as_bytes());
+    out.push(0);
+    Ok(())
+}
+
+struct Encoder {
+    min_inst_len: u8,
+    file_count: usize,
+}
+
+impl Encoder {
+    fn new<'a>(
+        directories: &[&str],
+        files: &[DebugLineFile<'_>],
+        min_inst_len: u8,
+        alloc: Alloc<'a>,
+    ) -> Result<(Self, AVec<'a, u8>), DwarfError> {
+        if min_inst_len == 0 {
+            return Err(DwarfError::Invalid("zero DWARF minimum instruction length"));
+        }
+        let mut bytes = Vec::new_in(alloc);
+        bytes.extend_from_slice(&[0, 0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&[min_inst_len, 1, 1, LINE_BASE as u8, LINE_RANGE, OPCODE_BASE]);
+        bytes.extend_from_slice(&STANDARD_LENGTHS);
+        for dir in directories {
+            name(&mut bytes, dir)?;
+        }
+        bytes.push(0);
+        for file in files {
+            if file.dir_index as usize > directories.len() {
+                return Err(DwarfError::Invalid("DWARF directory index out of bounds"));
+            }
+            name(&mut bytes, file.name)?;
+            write_u64_in(&mut bytes, u64::from(file.dir_index));
+            bytes.extend_from_slice(&[0, 0]); // Modification time and file size.
+        }
+        bytes.push(0);
+        let header_len = u32::try_from(bytes.len() - 10)
+            .map_err(|_| DwarfError::Invalid("DWARF header too large"))?;
+        bytes[6..10].copy_from_slice(&header_len.to_le_bytes());
+        Ok((Self { min_inst_len, file_count: files.len() }, bytes))
+    }
+
+    fn sequence(
+        &self,
+        out: &mut AVec<'_, u8>,
+        start: u64,
+        end: u64,
+        row_base: u64,
+        rows: &[DebugLineRow],
+        order: &mut AVec<'_, usize>,
+    ) -> Result<(), DwarfError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        order.clear();
+        let sorted = rows.windows(2).all(|pair| pair[0].address_offset <= pair[1].address_offset);
+        if !sorted {
+            order.extend(0..rows.len());
+            // Preserve input order for rows at the same address.
+            order.sort_unstable_by_key(|&i| (rows[i].address_offset, i));
+        }
+        out.extend_from_slice(&[0, 9, 2]);
+        out.extend_from_slice(&start.to_le_bytes());
+        let mut previous = DebugLineRow {
+            address_offset: start,
+            file_idx: 1,
+            line: 1,
+            column: 0,
+            is_stmt: true,
+            prologue_end: false,
+            epilogue_begin: false,
+        };
+        for mut row in (0..rows.len()).map(|i| rows[if sorted { i } else { order[i] }]) {
+            row.address_offset = row_base.checked_add(row.address_offset)
+                .ok_or(DwarfError::Invalid("DWARF row address overflow"))?;
+            if row.address_offset < start || row.address_offset >= end {
+                return Err(DwarfError::Invalid("DWARF row outside its function"));
+            }
+            if row.file_idx == 0 || row.file_idx as usize > self.file_count {
+                return Err(DwarfError::Invalid("DWARF file index out of bounds"));
+            }
+            self.row(out, previous, row);
+            previous = row;
+        }
+        self.advance_pc(out, end - previous.address_offset);
+        out.extend_from_slice(&[0, 1, 1]);
+        Ok(())
+    }
+
+    fn row(&self, out: &mut AVec<'_, u8>, previous: DebugLineRow, row: DebugLineRow) {
+        if row.file_idx != previous.file_idx {
+            out.push(4);
+            write_u64_in(out, u64::from(row.file_idx));
+        }
+        if row.column != previous.column {
+            out.push(5);
+            write_u64_in(out, u64::from(row.column));
+        }
+        if row.is_stmt != previous.is_stmt {
+            out.push(6);
+        }
+        if row.prologue_end {
+            out.push(10);
+        }
+        if row.epilogue_begin {
+            out.push(11);
+        }
+        let pc_delta = row.address_offset - previous.address_offset;
+        let line_delta = i64::from(row.line) - i64::from(previous.line);
+        let min_inst_len = u64::from(self.min_inst_len);
+        let line_range = u64::from(LINE_RANGE);
+        if (LINE_BASE..LINE_BASE + i64::from(LINE_RANGE)).contains(&line_delta)
+            && pc_delta.is_multiple_of(min_inst_len)
+        {
+            let opcode = u64::from(OPCODE_BASE) + (line_delta - LINE_BASE) as u64;
+            let operations = pc_delta / min_inst_len;
+            if operations <= (u64::from(u8::MAX) - opcode) / line_range {
+                out.push((opcode + operations * line_range) as u8);
+                return;
+            }
+        }
+        if line_delta != 0 {
+            out.push(3);
+            write_i64_in(out, line_delta);
+        }
+        self.advance_pc(out, pc_delta);
+        out.push(1);
+    }
+
+    fn advance_pc(&self, out: &mut AVec<'_, u8>, delta: u64) {
+        let min_inst_len = u64::from(self.min_inst_len);
+        let operations = delta / min_inst_len;
+        let remainder = delta % min_inst_len;
+        let const_operations = u64::from((u8::MAX - OPCODE_BASE) / LINE_RANGE);
+        if operations == const_operations {
+            out.push(8);
+        } else if operations != 0 {
+            out.push(2);
+            write_u64_in(out, operations);
+        }
+        if remainder != 0 {
+            // DW_LNS_fixed_advance_pc measures bytes even on fixed-width targets.
+            out.push(9);
+            out.extend_from_slice(&(remainder as u16).to_le_bytes());
+        }
+    }
+}
+
+fn finish_line_unit<'a>(mut bytes: AVec<'a, u8>) -> Result<AVec<'a, u8>, DwarfError> {
+    // 0xfffffff0 through 0xffffffff are reserved DWARF initial lengths.
+    let unit_len = bytes.len() - 4;
+    if unit_len >= 0xffff_fff0 {
+        return Err(DwarfError::Invalid("DWARF line unit too large"));
+    }
+    bytes[..4].copy_from_slice(&(unit_len as u32).to_le_bytes());
+    Ok(bytes)
+}
+
+pub fn encode_debug_line<'a>(
+    program: &DebugLineProgram<'_>,
+    min_inst_len: u8,
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, u8>, DwarfError> {
+    if program.sequences.iter().all(|sequence| sequence.rows.is_empty()) {
+        return Ok(Vec::new_in(alloc));
+    }
+    let (encoder, mut bytes) = Encoder::new(program.directories, program.files, min_inst_len, alloc)?;
+    let mut order = Vec::new_in(alloc);
+    for sequence in program.sequences {
+        encoder.sequence(&mut bytes, sequence.start, sequence.end, 0, sequence.rows, &mut order)?;
+    }
+    finish_line_unit(bytes)
+}
+
+/// Resolve functions after final placement. Folded functions share bytes, so their address uses
+/// the canonical function's lines if present, or the lowest-symbol alias with lines otherwise.
+pub fn encode_debug_line_for_layout<'a>(
+    info: &DebugLineInfo<'_>,
+    placed: &[Placed],
+    platform: Platform,
+    image_base: u64,
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, u8>, DwarfError> {
+    if info.functions.iter().all(|function| function.rows.is_empty()) {
+        return Ok(Vec::new_in(alloc));
+    }
+    let mut by_symbol = Vec::new_in(alloc);
+    by_symbol.extend_from_slice(placed);
+    by_symbol.sort_unstable_by_key(|item| item.symbol);
+    let mut resolved = Vec::new_in(alloc);
+    for function in info.functions.iter().filter(|function| !function.rows.is_empty()) {
+        let i = by_symbol.binary_search_by_key(&function.symbol, |item| item.symbol)
+            .map_err(|_| DwarfError::MissingFunction(function.symbol))?;
+        resolved.push((by_symbol[i], function.rows));
+    }
+    resolved.sort_unstable_by_key(|(item, _)| (item.at, item.folded, item.symbol));
+    for pair in resolved.windows(2) {
+        if pair[0].0.symbol == pair[1].0.symbol {
+            return Err(DwarfError::DuplicateFunction(pair[0].0.symbol));
+        }
+    }
+    let min_inst_len = if platform.is_x86_64() { 1 } else { 4 };
+    let (encoder, mut bytes) = Encoder::new(info.directories, info.files, min_inst_len, alloc)?;
+    let mut order = Vec::new_in(alloc);
+    let mut previous = None;
+    for &(item, rows) in &*resolved {
+        if previous == Some(item.at) {
+            continue;
+        }
+        previous = Some(item.at);
+        let start = image_base.checked_add(item.at).ok_or(DwarfError::Invalid("DWARF function address overflow"))?;
+        let end = start.checked_add(item.len).ok_or(DwarfError::Invalid("DWARF function end overflow"))?;
+        encoder.sequence(&mut bytes, start, end, start, rows, &mut order)?;
+    }
+    finish_line_unit(bytes)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedLine<'r> {
+    /// Address at which this line becomes active.
+    pub address: u64,
+    /// None denotes a file relative to the compilation directory.
+    pub directory: Option<&'r str>,
+    pub file: &'r str,
+    pub line: u32,
+    pub column: u32,
+    pub is_stmt: bool,
+    pub basic_block: bool,
+    pub prologue_end: bool,
+    pub epilogue_begin: bool,
+    pub isa: u64,
+    pub discriminator: u64,
+}
+
+#[derive(Clone, Copy)]
+struct LineRange<'r> {
+    line: ResolvedLine<'r>,
+    end: u64,
+    max_end: u64,
+}
+
+pub struct DecodedLineTable<'r, 'a> {
+    ranges: &'a [LineRange<'r>],
+}
+
+impl<'r> DecodedLineTable<'r, '_> {
+    /// Find the line covering this address. An end-sequence address is exclusive.
+    pub fn lookup_address(&self, addr: u64) -> Option<ResolvedLine<'r>> {
+        let limit = self.ranges.partition_point(|range| range.line.address <= addr);
+        self.ranges[..limit].iter().rev()
+            .take_while(|range| addr < range.max_end)
+            .find(|range| addr < range.end)
+            .map(|range| range.line)
+    }
+}
+
+struct Reader<'r> {
+    bytes: &'r [u8],
+    at: usize,
+}
+
+impl<'r> Reader<'r> {
+    fn new(bytes: &'r [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+
+    fn empty(&self) -> bool {
+        self.at == self.bytes.len()
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'r [u8], DwarfError> {
+        let end = self.at.checked_add(len).ok_or(DwarfError::Invalid("DWARF length overflow"))?;
+        let bytes = self.bytes.get(self.at..end).ok_or(DwarfError::Invalid("truncated DWARF line table"))?;
+        self.at = end;
+        Ok(bytes)
+    }
+
+    fn fixed<const N: usize>(&mut self) -> Result<[u8; N], DwarfError> {
+        self.take(N)?.try_into().map_err(|_| DwarfError::Invalid("truncated DWARF operand"))
+    }
+
+    fn byte(&mut self) -> Result<u8, DwarfError> {
+        self.fixed::<1>().map(|[byte]| byte)
+    }
+
+    fn uleb(&mut self) -> Result<u64, DwarfError> {
+        Ok(read_u64(self.bytes, &mut self.at)?)
+    }
+
+    fn sleb(&mut self) -> Result<i64, DwarfError> {
+        Ok(read_i64(self.bytes, &mut self.at)?)
+    }
+
+    fn string(&mut self) -> Result<&'r str, DwarfError> {
+        let len = self.bytes[self.at..].iter().position(|&b| b == 0)
+            .ok_or(DwarfError::Invalid("unterminated DWARF path component"))?;
+        let bytes = self.take(len + 1)?;
+        core::str::from_utf8(&bytes[..len]).map_err(|_| DwarfError::Invalid("DWARF path is not UTF-8"))
+    }
+
+    fn file(&mut self, name: &'r str, directory_count: usize) -> Result<DebugLineFile<'r>, DwarfError> {
+        let dir_index = u32::try_from(self.uleb()?)
+            .map_err(|_| DwarfError::Invalid("DWARF directory index overflow"))?;
+        if dir_index as usize > directory_count {
+            return Err(DwarfError::Invalid("DWARF directory index out of bounds"));
+        }
+        self.uleb()?; // Modification time.
+        self.uleb()?; // File size.
+        Ok(DebugLineFile { name, dir_index })
+    }
+}
+
+struct LineHeader<'r> {
+    min_inst_len: u64,
+    max_ops: u64,
+    default_is_stmt: bool,
+    line_base: i64,
+    line_range: u8,
+    opcode_base: u8,
+    standard_lengths: &'r [u8],
+}
+
+impl<'r> LineHeader<'r> {
+    fn read(reader: &mut Reader<'r>) -> Result<Self, DwarfError> {
+        let [min_inst_len, max_ops, default_is_stmt, line_base, line_range, opcode_base] = reader.fixed()?;
+        if min_inst_len == 0 || max_ops == 0 || line_range == 0 || opcode_base == 0 || default_is_stmt > 1 {
+            return Err(DwarfError::Invalid("invalid DWARF line header"));
+        }
+        Ok(Self {
+            min_inst_len: u64::from(min_inst_len),
+            max_ops: u64::from(max_ops),
+            default_is_stmt: default_is_stmt == 1,
+            line_base: i64::from(line_base as i8),
+            line_range,
+            opcode_base,
+            standard_lengths: reader.take(usize::from(opcode_base - 1))?,
+        })
+    }
+}
+
+struct State {
+    address: u64,
+    op_index: u64,
+    file: u64,
+    line: i64,
+    column: u64,
+    is_stmt: bool,
+    basic_block: bool,
+    prologue_end: bool,
+    epilogue_begin: bool,
+    isa: u64,
+    discriminator: u64,
+}
+
+impl State {
+    fn new(is_stmt: bool) -> Self {
+        Self {
+            address: 0, op_index: 0, file: 1, line: 1, column: 0, is_stmt, basic_block: false,
+            prologue_end: false, epilogue_begin: false, isa: 0, discriminator: 0,
+        }
+    }
+
+    fn advance_bytes(&mut self, bytes: u64) -> Result<(), DwarfError> {
+        self.address = self.address.checked_add(bytes).ok_or(DwarfError::Invalid("DWARF address overflow"))?;
+        Ok(())
+    }
+
+    fn advance_ops(&mut self, ops: u64, header: &LineHeader<'_>) -> Result<(), DwarfError> {
+        let partial = ops % header.max_ops + self.op_index;
+        let instructions = ops / header.max_ops + partial / header.max_ops;
+        self.op_index = partial % header.max_ops;
+        let bytes = instructions.checked_mul(header.min_inst_len)
+            .ok_or(DwarfError::Invalid("DWARF address overflow"))?;
+        self.advance_bytes(bytes)
+    }
+
+    fn advance_line(&mut self, delta: i64) -> Result<(), DwarfError> {
+        self.line = self.line.checked_add(delta).ok_or(DwarfError::Invalid("DWARF line overflow"))?;
+        Ok(())
+    }
+
+    fn emit<'r>(
+        &mut self,
+        directories: &[&'r str],
+        files: &[DebugLineFile<'r>],
+    ) -> Result<ResolvedLine<'r>, DwarfError> {
+        let file = self.file.checked_sub(1).and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| files.get(index))
+            .ok_or(DwarfError::Invalid("DWARF file index out of bounds"))?;
+        let dir = file.dir_index.checked_sub(1).map(|index| directories[index as usize]);
+        let row = ResolvedLine {
+            address: self.address,
+            directory: dir,
+            file: file.name,
+            line: u32::try_from(self.line).map_err(|_| DwarfError::Invalid("DWARF line out of bounds"))?,
+            column: u32::try_from(self.column).map_err(|_| DwarfError::Invalid("DWARF column out of bounds"))?,
+            is_stmt: self.is_stmt,
+            basic_block: self.basic_block,
+            prologue_end: self.prologue_end,
+            epilogue_begin: self.epilogue_begin,
+            isa: self.isa,
+            discriminator: self.discriminator,
+        };
+        self.basic_block = false;
+        self.prologue_end = false;
+        self.epilogue_begin = false;
+        self.discriminator = 0;
+        Ok(row)
+    }
+}
+
+fn close_row<'r>(
+    ranges: &mut Vec<LineRange<'r>, Bump<'_>>,
+    previous: Option<ResolvedLine<'r>>,
+    end: u64,
+) -> Result<(), DwarfError> {
+    if let Some(line) = previous {
+        if end < line.address {
+            return Err(DwarfError::Invalid("DWARF line sequence goes backwards"));
+        }
+        if line.address < end {
+            ranges.push(LineRange { line, end, max_end: end });
+        }
+    }
+    Ok(())
+}
+
+fn decode_unit<'r, 'a>(
+    bytes: &'r [u8],
+    dwarf64: bool,
+    ranges: &mut Vec<LineRange<'r>, Bump<'a>>,
+    alloc: Alloc<'a>,
+) -> Result<(), DwarfError> {
+    let mut unit = Reader::new(bytes);
+    if u16::from_le_bytes(unit.fixed()?) != 4 {
+        return Err(DwarfError::Invalid("expected DWARF version 4 line table"));
+    }
+    let header_len = if dwarf64 {
+        u64::from_le_bytes(unit.fixed()?)
+    } else {
+        u64::from(u32::from_le_bytes(unit.fixed()?))
+    };
+    let header_len = usize::try_from(header_len).map_err(|_| DwarfError::Invalid("DWARF header too large"))?;
+    let mut prologue = Reader::new(unit.take(header_len)?);
+    let header = LineHeader::read(&mut prologue)?;
+    let mut directories = Vec::new_in(alloc);
+    loop {
+        let name = prologue.string()?;
+        if name.is_empty() {
+            break;
+        }
+        directories.push(name);
+    }
+    let mut files = Vec::new_in(alloc);
+    loop {
+        let name = prologue.string()?;
+        if name.is_empty() {
+            break;
+        }
+        files.push(prologue.file(name, directories.len())?);
+    }
+    if !prologue.empty() {
+        return Err(DwarfError::Invalid("extra bytes in DWARF line header"));
+    }
+    let mut state = State::new(header.default_is_stmt);
+    let mut previous = None;
+    let mut in_sequence = false;
+    while !unit.empty() {
+        let opcode = unit.byte()?;
+        in_sequence = true;
+        let emit = match opcode {
+            0 => {
+                let len = usize::try_from(unit.uleb()?)
+                    .map_err(|_| DwarfError::Invalid("DWARF extended opcode too long"))?;
+                let mut operand = Reader::new(unit.take(len)?);
+                match operand.byte()? {
+                    1 => {
+                        close_row(ranges, previous.take(), state.address)?;
+                        state = State::new(header.default_is_stmt);
+                        in_sequence = false;
+                    }
+                    2 => {
+                        state.address = match len {
+                            5 => u64::from(u32::from_le_bytes(operand.fixed()?)),
+                            9 => u64::from_le_bytes(operand.fixed()?),
+                            _ => return Err(DwarfError::Invalid("invalid DWARF set_address size")),
+                        };
+                        state.op_index = 0;
+                    }
+                    3 => {
+                        let name = operand.string()?;
+                        if name.is_empty() {
+                            return Err(DwarfError::Invalid("empty DWARF define_file name"));
+                        }
+                        files.push(operand.file(name, directories.len())?);
+                    }
+                    4 => state.discriminator = operand.uleb()?,
+                    _ => {
+                        // Unknown extended opcodes have a length and can be skipped.
+                        continue;
+                    }
+                }
+                if !operand.empty() {
+                    return Err(DwarfError::Invalid("extra bytes in DWARF extended opcode"));
+                }
+                false
+            }
+            special if special >= header.opcode_base => {
+                let adjusted = special - header.opcode_base;
+                state.advance_ops(u64::from(adjusted / header.line_range), &header)?;
+                state.advance_line(header.line_base + i64::from(adjusted % header.line_range))?;
+                true
+            }
+            1 => true,
+            standard => {
+                match standard {
+                    2 => state.advance_ops(unit.uleb()?, &header)?,
+                    3 => state.advance_line(unit.sleb()?)?,
+                    4 => state.file = unit.uleb()?,
+                    5 => state.column = unit.uleb()?,
+                    6 => state.is_stmt = !state.is_stmt,
+                    7 => state.basic_block = true,
+                    8 => state.advance_ops(u64::from((u8::MAX - header.opcode_base) / header.line_range), &header)?,
+                    9 => {
+                        state.advance_bytes(u64::from(u16::from_le_bytes(unit.fixed()?)))?;
+                        state.op_index = 0;
+                    }
+                    10 => state.prologue_end = true,
+                    11 => state.epilogue_begin = true,
+                    12 => state.isa = unit.uleb()?,
+                    _ => {
+                        for _ in 0..header.standard_lengths[usize::from(standard - 1)] {
+                            blaze_leb128::skip(unit.bytes, &mut unit.at)?;
+                        }
+                    }
+                }
+                false
+            }
+        };
+        if emit {
+            let row = state.emit(&directories, &files)?;
+            close_row(ranges, previous.replace(row), row.address)?;
+        }
+    }
+    if in_sequence {
+        return Err(DwarfError::Invalid("DWARF line sequence missing end_sequence"));
+    }
+    Ok(())
+}
+
+/// Decode DWARF 4 line units and build an address index in the arena. Path strings borrow the section.
+pub fn decode_debug_line<'r: 'a, 'a>(
+    bytes: &'r [u8],
+    bump: Bump<'a>,
+) -> Result<DecodedLineTable<'r, 'a>, DwarfError> {
+    let mut section = Reader::new(bytes);
+    let mut ranges = Vec::new_in(bump);
+    while !section.empty() {
+        let initial = u32::from_le_bytes(section.fixed()?);
+        let dwarf64 = initial == u32::MAX;
+        let unit_len = match initial {
+            u32::MAX => u64::from_le_bytes(section.fixed()?),
+            0xffff_fff0..=0xffff_fffe => return Err(DwarfError::Invalid("reserved DWARF initial length")),
+            _ => u64::from(initial),
+        };
+        let unit_len = usize::try_from(unit_len).map_err(|_| DwarfError::Invalid("DWARF line unit too large"))?;
+        decode_unit(section.take(unit_len)?, dwarf64, &mut ranges, bump.alloc())?;
+    }
+    ranges.sort_unstable_by_key(|range| (range.line.address, range.end));
+    let mut max_end = 0;
+    for range in &mut *ranges {
+        max_end = max_end.max(range.end);
+        range.max_end = max_end;
+    }
+    Ok(DecodedLineTable { ranges: ranges.into_bump_slice() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_mem::{Frame, Tag};
+
+    const START: u64 = 0xf000_0000_0000_0000;
+    const DIRS: [&str; 1] = ["src"];
+    const FILES: [DebugLineFile<'static>; 2] = [
+        DebugLineFile { name: "main.rs", dir_index: 1 },
+        DebugLineFile { name: "other.rs", dir_index: 0 },
+    ];
+
+    const fn row(address_offset: u64, line: u32) -> DebugLineRow {
+        DebugLineRow {
+            address_offset, file_idx: 1, line, column: 0, is_stmt: true,
+            prologue_end: false, epilogue_begin: false,
+        }
+    }
+
+    #[test]
+    fn line_program_round_trips_both_instruction_sizes() {
+        let frame = Frame::new(Tag::Other).unwrap();
+        let bump = frame.arena().bump();
+        let alloc = bump.alloc();
+        for min_inst_len in [1, 4] {
+            let step = u64::from(min_inst_len);
+            let large = START + 9000 * step;
+            let first_end = large + 2 * step + 1;
+            let second_start = first_end + 32;
+            let rows = [
+                DebugLineRow {
+                    file_idx: 2, column: 42, is_stmt: false, epilogue_begin: true,
+                    ..row(large, 1700)
+                },
+                DebugLineRow { prologue_end: true, ..row(START, 5) },
+                row(START + step, 3),
+                DebugLineRow { file_idx: 2, column: 1, is_stmt: false, ..row(large + step, 3) },
+            ];
+            let second_rows = [row(second_start, 1)];
+            let sequences = [
+                DebugLineSequence { start: START, end: first_end, rows: &rows },
+                DebugLineSequence { start: first_end, end: second_start, rows: &[] },
+                DebugLineSequence { start: second_start, end: second_start + 4, rows: &second_rows },
+            ];
+            let program = DebugLineProgram { directories: &DIRS, files: &FILES, sequences: &sequences };
+            let bytes = encode_debug_line(&program, min_inst_len, alloc).unwrap();
+            assert_eq!(bytes[10], min_inst_len);
+            let start_of_code = 10 + crate::bytes::get32(&bytes, 6) as usize;
+            // `set_address`, then `prologue_end` and two known special opcodes.
+            assert_eq!(&bytes[start_of_code..start_of_code + 3], &[0, 9, 2]);
+            assert_eq!(&bytes[start_of_code + 11..start_of_code + 14], &[10, 22, 30]);
+            let table = decode_debug_line(&bytes, bump).unwrap();
+            let first = table.lookup_address(START).unwrap();
+            assert_eq!((first.directory, first.file, first.line, first.column), (Some("src"), "main.rs", 5, 0));
+            assert!(first.is_stmt && first.prologue_end);
+            let second = table.lookup_address(large - 1).unwrap();
+            assert_eq!((second.address, second.line), (START + step, 3));
+            assert!(!second.prologue_end);
+            let third = table.lookup_address(large).unwrap();
+            assert_eq!((third.directory, third.file, third.line, third.column), (None, "other.rs", 1700, 42));
+            assert!(!third.is_stmt && third.epilogue_begin);
+            let last = table.lookup_address(first_end - 1).unwrap();
+            assert_eq!((last.address, last.file, last.line, last.column), (large + step, "other.rs", 3, 1));
+            assert!(!last.is_stmt && !last.epilogue_begin);
+            assert!(table.lookup_address(START - 1).is_none());
+            assert!(table.lookup_address(first_end).is_none());
+            assert!(table.lookup_address(second_start - 1).is_none());
+            let next = table.lookup_address(second_start).unwrap();
+            assert_eq!((next.directory, next.file, next.line, next.column), (Some("src"), "main.rs", 1, 0));
+            assert!(next.is_stmt);
+            assert!(table.lookup_address(second_start + 4).is_none());
+        }
+    }
+
+    #[test]
+    fn the_oracle_catches_corrupted_line_delta() {
+        let frame = Frame::new(Tag::Other).unwrap();
+        let bump = frame.arena().bump();
+        let alloc = bump.alloc();
+        let rows = [row(START, 17)];
+        let sequences = [DebugLineSequence { start: START, end: START + 4, rows: &rows }];
+        let program = DebugLineProgram { directories: &DIRS, files: &FILES, sequences: &sequences };
+        let mut bytes = encode_debug_line(&program, 4, alloc).unwrap();
+        let delta_opcode = 10 + crate::bytes::get32(&bytes, 6) as usize + 11;
+        assert_eq!(&bytes[delta_opcode..delta_opcode + 2], &[3, 16]);
+        assert_eq!(decode_debug_line(&bytes, bump).unwrap().lookup_address(START).unwrap().line, 17);
+        bytes[delta_opcode + 1] = 15;
+        assert_eq!(decode_debug_line(&bytes, bump).unwrap().lookup_address(START).unwrap().line, 16);
+        assert_eq!(&bytes[bytes.len() - 3..], &[0, 1, 1]);
+        bytes.truncate(bytes.len() - 3);
+        let unit_len = (bytes.len() - 4) as u32;
+        bytes[..4].copy_from_slice(&unit_len.to_le_bytes());
+        assert!(matches!(
+            decode_debug_line(&bytes, bump),
+            Err(DwarfError::Invalid("DWARF line sequence missing end_sequence"))
+        ));
+    }
+
+    #[test]
+    fn decoder_handles_extended_and_operation_index_state() {
+        let frame = Frame::new(Tag::Other).unwrap();
+        let bump = frame.arena().bump();
+        let (_, mut bytes) = Encoder::new(&DIRS, &FILES[..1], 4, bump.alloc()).unwrap();
+        bytes[11] = 2; // Two operations per instruction.
+        bytes.extend_from_slice(&[0, 9, 2]);
+        bytes.extend_from_slice(&START.to_le_bytes());
+        bytes.extend_from_slice(&[
+            0, 10, 3, b'd', b'y', b'n', b'.', b'c', 0, 1, 0, 0, // define_file
+            4, 2,    // set_file(dynamic)
+            12, 3,   // set_isa(3)
+            0, 2, 4, 7, // set_discriminator(7)
+            7,       // set_basic_block
+            2, 1,    // advance one operation, still at START
+            1,       // copy
+            2, 1,    // next operation advances one instruction
+            19,      // special opcode: no address change, line delta +1
+            8,       // const_add_pc: 17 operations, 8 instructions
+            0, 1, 1, // end_sequence
+        ]);
+        let bytes = finish_line_unit(bytes).unwrap();
+        let table = decode_debug_line(&bytes, bump).unwrap();
+        let first = table.lookup_address(START + 3).unwrap();
+        assert_eq!((first.address, first.directory, first.file, first.line), (START, Some("src"), "dyn.c", 1));
+        assert_eq!((first.basic_block, first.isa, first.discriminator), (true, 3, 7));
+        let next = table.lookup_address(START + 4).unwrap();
+        assert_eq!((next.address, next.line, next.basic_block, next.isa, next.discriminator), (START + 4, 2, false, 3, 0));
+        assert!(table.lookup_address(START + 36).is_none());
+    }
+
+    #[test]
+    fn empty_debug_info_has_no_section_payload() {
+        let frame = Frame::new(Tag::Other).unwrap();
+        let bump = frame.arena().bump();
+        let program = DebugLineProgram { directories: &[], files: &[], sequences: &[] };
+        assert!(encode_debug_line(&program, 4, bump.alloc()).unwrap().is_empty());
+        assert!(decode_debug_line(&[], bump).unwrap().lookup_address(0).is_none());
+    }
+
+    #[test]
+    fn address_advance_can_span_the_full_operation_range() {
+        let frame = Frame::new(Tag::Other).unwrap();
+        let bump = frame.arena().bump();
+        let rows = [row(0, 1), row(1 << 63, 2)];
+        let sequences = [DebugLineSequence { start: 0, end: u64::MAX, rows: &rows }];
+        let program = DebugLineProgram { directories: &DIRS, files: &FILES, sequences: &sequences };
+        let bytes = encode_debug_line(&program, 1, bump.alloc()).unwrap();
+        let table = decode_debug_line(&bytes, bump).unwrap();
+        assert_eq!(table.lookup_address((1 << 63) - 1).unwrap().line, 1);
+        assert_eq!(table.lookup_address(u64::MAX - 1).unwrap().line, 2);
+        assert!(table.lookup_address(u64::MAX).is_none());
+    }
+
+    #[test]
+    fn folded_functions_use_the_canonical_lines_for_shared_addresses() {
+        let frame = Frame::new(Tag::Other).unwrap();
+        let bump = frame.arena().bump();
+        let canonical = Symbol([2; 32]);
+        let alias = Symbol([1; 32]);
+        let placed = [
+            Placed { symbol: alias, at: 32, len: 8, tier: None, folded: true },
+            Placed { symbol: canonical, at: 32, len: 8, tier: None, folded: false },
+        ];
+        let functions = [
+            DebugFunctionLines { symbol: alias, rows: &[row(0, 100)] },
+            DebugFunctionLines { symbol: canonical, rows: &[row(0, 200)] },
+        ];
+        let info = DebugLineInfo { directories: &DIRS, files: &FILES, functions: &functions };
+        let bytes = encode_debug_line_for_layout(&info, &placed, Platform::MacosArm64, START, bump.alloc()).unwrap();
+        let table = decode_debug_line(&bytes, bump).unwrap();
+        assert_eq!(table.lookup_address(START + 32).unwrap().line, 200);
+        assert!(table.lookup_address(START + 40).is_none());
+    }
+}
+
+#[cfg(test)]
+#[path = "dwarf_export_tests.rs"]
+mod export_tests;

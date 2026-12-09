@@ -42,6 +42,7 @@ mod fetch;
 mod fix;
 mod front_load;
 mod gc;
+mod git_replay;
 mod grant_spec;
 mod guarded;
 mod home;
@@ -65,6 +66,7 @@ mod proc_runner;
 mod names;
 mod native_image;
 mod native_runner_c;
+mod native_cc_cache;
 mod native_sysroot;
 mod script_modules;
 mod scripts;
@@ -87,6 +89,7 @@ mod pkg_picker;
 mod pkg_selector;
 mod query_command;
 mod codemod_command;
+mod single_flight;
 // Remote GitHub repository checkout cache (`github:owner/repo[@rev]`, `https://github.com/...`).
 mod remote_checkout;
 // `--grant <parameter>=<scope>` as bstd's host's `(kind, name)` (run.md; D104 lane's finding).
@@ -156,6 +159,8 @@ mod work;
 mod check_command;
 mod ci_command;
 mod inspect_command;
+mod doctor_command;
+mod size_command;
 mod prove_command;
 mod engine_answer;
 mod engine_answer_rows;
@@ -275,6 +280,7 @@ pub(crate) fn user_home<'e>(env: Option<&'e bstd::env::Env>) -> Result<Option<&'
 #[derive(Debug)]
 pub enum CliError {
     Usage(&'static str),
+    CpuSlots(blaze_core::cpu_slots::SlotBackendError),
     /// Dynamic usage refusal from `bstd::cli::parse_in` (unknown flag/command,
     /// invalid value, missing value, or disallowed passthrough), kept inline without heap allocation.
     UsageText(blaze_own::fixed::FixedString<160>),
@@ -528,6 +534,7 @@ impl fmt::Display for CliError {
             CliError::Deploy(error) => write!(f, "{error}"),
             CliError::Env(error) => write!(f, "{error}"),
             CliError::SelfShelf(error) => write!(f, "{error}"),
+            CliError::CpuSlots(error) => write!(f, "could not reserve CPU slots: {error}"),
             CliError::Interrupted(by) => write!(f, "interrupted by {}", by.name()),
             CliError::Signals(error) => write!(f, "command signal handler: {error}"),
         }
@@ -623,9 +630,10 @@ pub(crate) struct Flags<'a> {
     pub(crate) raw_grants: std::vec::Vec<&'a str>,
     /// The words after `--`: the program's own arguments.
     program: std::vec::Vec<&'a str>,
-    /// `--workers N`: at most N of a batch's tasks at once (default: one per core). For
-    /// measuring how the work scales; it never changes a record.
+    /// `--workers N`: at most N of a batch's tasks at once, within the power and CPU slot budget.
+    /// It never changes a record.
     workers: Option<core::num::NonZeroU32>,
+    pub(crate) power: blaze_core::cores::PowerMode,
     /// `--status-every <seconds>`: `engine-check` writes one line of where it stands to stderr
     /// each interval (engine_status.rs `line`).
     status_every: Option<core::num::NonZeroU32>,
@@ -749,6 +757,7 @@ impl<'a> Flags<'a> {
             raw_grants: std::vec::Vec::new(),
             program: std::vec::Vec::new(),
             workers: None,
+            power: blaze_core::cores::PowerMode::Auto,
             status_every: None,
             subcommand: "check",
             packages: std::vec::Vec::new(),
@@ -1029,7 +1038,11 @@ fn parse_flags<'a>(args: &'a Args, package: impl FnMut(&'a str)) -> Result<Flags
     parse_flags_in(args, &frame, package)
 }
 
-pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: impl FnMut(&'a str)) -> Result<Flags<'a>, CliError> {
+pub(crate) fn parse_flags_in<'a>(
+    args: &'a Args,
+    frame: &Frame,
+    mut package: impl FnMut(&'a str),
+) -> Result<Flags<'a>, CliError> {
     if args.len() <= 1 {
         return Ok(Flags::empty());
     }
@@ -1047,6 +1060,9 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     };
     let mut flags = Flags::empty();
     flags.subcommand = parsed.active_command().name;
+    if matches!(parsed.opt("stack-protector"), Some("strong" | "all")) {
+        return Err(CliError::Usage("--stack-protector=strong and --stack-protector=all require code-generation support that this command does not yet have"));
+    }
     let positionals = parsed.pre_passthrough_positionals();
     if positionals.len() > 1 {
         return Err(CliError::Usage("one checkout directory at most"));
@@ -1230,6 +1246,9 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     if let Some(word) = parsed.opt("block-scopes") {
         flags.block_scopes = blaze_scope::surface::BlockScopes::parse(word).ok_or_else(|| CliError::Usage("--block-scopes is bodies or modules"))?;
     }
+    if let Some(word) = parsed.opt("power") {
+        flags.power = parse_power(word)?;
+    }
     if let Some(word) = parsed.opt("workers") {
         let n = word.parse::<core::num::NonZeroU32>().map_err(|_| CliError::Usage("--workers takes a count of at least 1"))?;
         flags.workers = Some(n);
@@ -1253,6 +1272,64 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
         flags.names_oracle = engine_names::NamesOracle::Blocks;
     }
     Ok(flags)
+}
+
+pub(crate) fn parse_power(word: &str) -> Result<blaze_core::cores::PowerMode, CliError> {
+    blaze_core::cores::PowerMode::parse(word)
+        .ok_or(CliError::Usage("--power takes auto, eco, or max"))
+}
+
+pub(crate) struct SwarmWorkerLease {
+    pub(crate) workers: core::num::NonZeroU32,
+    _slots: Option<blaze_core::cpu_slots::MachineCpuSlots>,
+}
+
+pub(crate) fn acquire_swarm_workers(
+    cx: &Cx,
+    fs: &bstd::fs::Fs,
+    flags: &Flags<'_>,
+    host: &bstd::host::Host,
+    env: Option<&bstd::env::Env>,
+    home: Option<crate::store::HomeRoot<'_>>,
+) -> Result<SwarmWorkerLease, CliError> {
+    use blaze_core::cores;
+    use core::num::NonZeroU32;
+
+    if cx.is_simulated() {
+        let total = u32::try_from(host.cores().get()).unwrap_or(u32::MAX);
+        let workers = flags.workers.unwrap_or(NonZeroU32::new(total).unwrap_or(NonZeroU32::MIN));
+        return Ok(SwarmWorkerLease { workers, _slots: None });
+    }
+
+    let is_ci = env_var(env, "CI")?.is_some_and(|v| !v.is_empty());
+    let has_display = cfg!(target_os = "linux")
+        && (env_var(env, "DISPLAY")?.is_some_and(|v| !v.is_empty())
+            || env_var(env, "WAYLAND_DISPLAY")?.is_some_and(|v| !v.is_empty()));
+    let setting = cores::parse(env_var(env, cores::VAR)?.map(std::ffi::OsStr::new))
+        .map_err(|_| CliError::Usage("BLAZE_CORES takes all or a positive integer"))?;
+    let host_env = cores::detect_host_environment(host.cores(), is_ci, has_display);
+    let plan = blaze_core::cores::Cores::resolve_power(flags.power, host_env, setting);
+    let _ = blaze_core::cores::apply_power_plan(&plan);
+    let budget = NonZeroU32::new(u32::try_from(plan.budget.get()).unwrap_or(u32::MAX))
+        .unwrap_or(NonZeroU32::MIN);
+    let requested = flags.workers.unwrap_or(budget).min(budget);
+    if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
+        return Ok(SwarmWorkerLease { workers: requested, _slots: None });
+    }
+    let Some(home) = home else { return Err(CliError::Store(crate::store::StoreFailure::NoHome)) };
+    // Use the store's private directory opening before creating any lock files within it.
+    let _private_home = crate::store::Home::of(cx, fs, Some(home))?;
+    let path = home.format_subpath("", cx.frame());
+    let slots = blaze_core::cpu_slots::MachineCpuSlots::acquire_up_to(
+        std::path::Path::new(path.as_str()),
+        blaze_core::cpu_slots::SlotLimits {
+            max_slots: u32::try_from(host_env.total_cores.get()).unwrap_or(u32::MAX),
+            max_poll_rounds: 100,
+        },
+        requested,
+    )
+    .map_err(CliError::CpuSlots)?;
+    Ok(SwarmWorkerLease { workers: slots.count(), _slots: Some(slots) })
 }
 
 pub(crate) fn choice(word: &str) -> Result<Choice, CliError> {
@@ -1712,6 +1789,8 @@ fn command(
         "check" => check_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "ci" => ci_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "inspect" => inspect_command::run(cx, args, fs, out, err, heap),
+        "size" => size_command::run(cx, args, fs, env, out, heap),
+        "doctor" => doctor_command::run(cx, args, fs, env, &clock, out),
         "prove" => prove_command::run(cx, args, fs, out, err, heap),
         "why" => engine_check::why(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         // Hidden: the edit path's forward wake over the stored answer, dry (D187; engine_dry.rs).
@@ -2216,6 +2295,7 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::Store(_)
         | CliError::BuildId(_)
         | CliError::Pool(_)
+        | CliError::CpuSlots(_)
         | CliError::ProcAnswers(_)
         | CliError::Clean(_)
         | CliError::Gc(_)

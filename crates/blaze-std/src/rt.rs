@@ -2411,7 +2411,7 @@ impl LockBackend<blaze_sys::posix::io::OwnedFd> for RealRetireBackend {
     }
 
     fn unlock_and_close(&self, fd: blaze_sys::posix::io::OwnedFd) -> Result<(), LockFault> {
-        let res = blaze_sys::posix::io::flock(fd.fd(), blaze_sys::posix::io::FlockOp::Unlock)
+        let res = blaze_sys::posix::io::flock(fd.fd(), blaze_sys::posix::io::LockOp::UNLOCK)
             .map_err(|e| lock_err_errno(LockStep::Unlock, e));
         drop(fd);
         res
@@ -2802,10 +2802,11 @@ fn open_and_try_lock_beneath(
     };
     let cur = owned_dir.as_ref().map_or(root_fd, |d| d.fd());
     let fd = open_leaf_beneath_no_symlink(cur, leaf_name)?;
-    match blaze_sys::posix::io::flock(fd.fd(), blaze_sys::posix::io::FlockOp::ExclusiveNonBlock) {
+    use blaze_sys::posix::io::{LockOp, flock};
+    match flock(fd.fd(), LockOp::EXCLUSIVE | LockOp::NONBLOCK) {
         Ok(()) => {
             if let Err(err) = root_dir.verify_unchanged_against(opened) {
-                let _ = blaze_sys::posix::io::flock(fd.fd(), blaze_sys::posix::io::FlockOp::Unlock);
+                let _ = flock(fd.fd(), LockOp::UNLOCK);
                 drop(fd);
                 return Err(err);
             }
@@ -2838,7 +2839,7 @@ impl LockBackend<blaze_sys::posix::io::OwnedFd> for RealOpBackend {
     }
 
     fn unlock_and_close(&self, fd: blaze_sys::posix::io::OwnedFd) -> Result<(), LockFault> {
-        let res = blaze_sys::posix::io::flock(fd.fd(), blaze_sys::posix::io::FlockOp::Unlock)
+        let res = blaze_sys::posix::io::flock(fd.fd(), blaze_sys::posix::io::LockOp::UNLOCK)
             .map_err(|e| lock_err_errno(LockStep::Unlock, e));
         drop(fd);
         res
