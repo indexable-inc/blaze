@@ -794,7 +794,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
             match self.body.pat(p)? {
-                Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) => {}
+                Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Regex { .. } => {}
                 Pat::Bind { ann, sub, .. } => {
                     // Shadowing / re-binding clears any prior edges on this `PatId`.
                     state.retain(|edge| edge.holder != p);

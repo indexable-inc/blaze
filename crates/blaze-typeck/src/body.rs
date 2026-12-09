@@ -213,6 +213,8 @@ pub enum Pat {
     Slice { elems: List, rest: Option<u32> },
     /// `lo..=hi`, `lo..hi`, `lo..`, `..=hi`: each end a `Lit`, `NegLit` or `Path` pattern.
     Range { lo: Option<PatId>, hi: Option<PatId>, inclusive: bool },
+    /// `re"..."` / `re#"..."#`: raw regex pattern bytes stored at `asm_text[first..first + len]`.
+    Regex { first: u32, len: u32 },
 }
 
 /// A statement.
@@ -548,6 +550,11 @@ impl<'b> BodyView<'b> {
             start: first,
             len,
         }))
+    }
+
+    /// The `len` bytes of a `Pat::Regex` pattern at `first` in the body's text buffer.
+    pub fn regex_text_at(&self, first: u32, len: u32) -> Result<&'b str, CheckError> {
+        self.asm_text_at(first, len)
     }
 
     pub(crate) fn pat_list(&self, l: List) -> Result<&'b [PatId], CheckError> {

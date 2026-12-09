@@ -6656,7 +6656,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 | Pat::NegLit(_)
                 | Pat::Path(_)
                 | Pat::Or { .. }
-                | Pat::Range { .. } => {}
+                | Pat::Range { .. }
+                | Pat::Regex { .. } => {}
             }
         }
         Ok(false)
@@ -8032,7 +8033,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         pats.push(f.pat);
                     }
                 }
-                Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => {}
+                Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } | Pat::Regex { .. } => {}
             }
         }
         Ok(used_locals.iter().all(|p| bound_pats.scan_for(p).is_some()))
@@ -12313,7 +12314,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             match pat {
                 Pat::Missing => return self.refuse_pat(Form::Missing, p),
-                Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => {}
+                Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } | Pat::Regex { .. } => {}
                 Pat::Bind { ann, sub, .. } => {
                     let lt = match self.ck.local_ty.get(p.ix()) {
                         Some(&t) => TyD::of(t),
@@ -12802,7 +12803,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     }
                 }
                 // Never cross `Pat::Ref` (which explicitly peels/resets default binding mode).
-                Pat::Ref { .. } | Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => {}
+                Pat::Ref { .. } | Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } | Pat::Regex { .. } => {}
             }
         }
         Ok(false)

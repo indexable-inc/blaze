@@ -111,6 +111,7 @@ pub const fn pat_form(p: &Pat) -> &'static str {
         Pat::Or { .. } => "an or-pattern",
         Pat::Slice { .. } => "a slice pattern",
         Pat::Range { .. } => "a range pattern",
+        Pat::Regex { .. } => "a regex pattern",
     }
 }
 
@@ -517,6 +518,7 @@ impl Sketch<'_, '_, '_, '_> {
                                 let _ = stack.push(SketchTask::Pat(lo, d));
                             }
                         }
+                        Pat::Regex { .. } => self.out.write_str("re\"..\"")?,
                     }
                 }
             }

@@ -296,7 +296,8 @@ using alloc: Alloc<'a> {
             | Pat::Lit(_)
             | Pat::NegLit(_)
             | Pat::Path(_)
-            | Pat::Range { .. } => Ok(false),
+            | Pat::Range { .. }
+            | Pat::Regex { .. } => Ok(false),
         }
     }
 
@@ -526,7 +527,7 @@ using alloc: Alloc<'a> {
         Ok(())
     }
 
-    fn has_jump(&self, block: Block) -> bool {
+    pub(super) fn has_jump(&self, block: Block) -> bool {
         self.statements.iter().any(|row| matches!(row.row.kind, StmtKind::Goto(b) if b == block))
     }
 
@@ -722,7 +723,7 @@ using alloc: Alloc<'a> {
         Ok(false)
     }
 
-    fn pattern_bindings(
+    pub(super) fn pattern_bindings(
         &self, root: PatId, choice: Option<&[Choice]>,
     ) -> Result<Vec<(Name, PatId), A>, BuildError> {
         let mut bindings = Vec::new_in(self.backing);
@@ -832,7 +833,7 @@ using alloc: Alloc<'a> {
             }
             // An or-pattern passes the original place to each alternative. Each alternative
             // decides how much to peel, and an explicit reference consumes one layer itself.
-            Pat::Or { .. } | Pat::Ref { .. } => false,
+            Pat::Or { .. } | Pat::Ref { .. } | Pat::Regex { .. } => false,
             _ => false,
         };
         if !peel {
@@ -852,7 +853,7 @@ using alloc: Alloc<'a> {
         }
     }
 
-    fn pattern_pointee(&self, ty: AirTy) -> Result<Option<blaze_typeck::PTy>, BuildError> {
+    pub(super) fn pattern_pointee(&self, ty: AirTy) -> Result<Option<blaze_typeck::PTy>, BuildError> {
         let types = self.subst.ground.view();
         let mut ty = self.ground_types[ty.index()];
         loop {
@@ -892,7 +893,7 @@ using alloc: Alloc<'a> {
         let source = self.pattern_base(pat, source)?;
         let span = self.pat_span(pat);
         match self.pat(pat)? {
-            Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => Ok(()),
+            Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } | Pat::Regex { .. } => Ok(()),
             Pat::Bind { ann, sub, .. } => {
                 let binding_ty = self.binding_type(pat)?;
                 let ty = binding_ty.air_ty();
@@ -1035,6 +1036,9 @@ using alloc: Alloc<'a> {
             Pat::Bind { sub: Some(sub), .. } => self.test_pattern(sub, source, fail, expr, choice)?,
             Pat::Lit(lit @ (Lit::Str | Lit::ByteStr(_))) => {
                 self.test_bytes(pat, source, lit, fail, expr)?;
+            }
+            Pat::Regex { first, len } => {
+                self.test_regex_pat(pat, first, len, source, fail, expr)?;
             }
             Pat::Lit(Lit::CStr) | Pat::NegLit(Lit::CStr) => {
                 return Err(BuildError::UnsupportedPat { pat, what: "a C string literal pattern" });
@@ -1264,7 +1268,7 @@ using alloc: Alloc<'a> {
         Ok(())
     }
 
-    fn pattern_len(&mut self, place: PlaceId, expr: ExprId, span: Span) -> Result<Operand, BuildError>
+    pub(super) fn pattern_len(&mut self, place: PlaceId, expr: ExprId, span: Span) -> Result<Operand, BuildError>
 using alloc: Alloc<'a> {
         let ty = self.new_type(PNode::Uint(UintTy::Usize))?;
         let len = self.local(ty, NonParamLocalKind::Temp(expr.0), false)?;

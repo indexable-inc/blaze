@@ -92,7 +92,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             | Pat::Slice { .. }
             | Pat::Range { .. } => true,
             Pat::Lit(l) | Pat::NegLit(l) => !matches!(l, Lit::Str | Lit::ByteStr(_) | Lit::CStr),
-            Pat::Missing | Pat::Wild | Pat::Bind { .. } | Pat::Ref { .. } | Pat::Or { .. } => false,
+            Pat::Missing | Pat::Wild | Pat::Bind { .. } | Pat::Ref { .. } | Pat::Or { .. } | Pat::Regex { .. } => false,
         };
         if peel {
             // Bounded by the recursion limit, as rustc's autoderef of patterns is.
@@ -528,6 +528,62 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 Ok(expected)
             }
+            Pat::Regex { first, len } => {
+                // `re"..."` matches `&str` (including nested refs `&mut str`/`&&str`) or bare `str`.
+                let mut cur = self.try_structurally_resolve(expected)?;
+                let mut is_str = false;
+                for _ in 0..crate::machine::RECURSION_LIMIT {
+                    match self.view(cur) {
+                        TyView::Str => {
+                            is_str = true;
+                            break;
+                        }
+                        TyView::Ref(_, inner) => {
+                            cur = self.try_structurally_resolve(inner)?;
+                        }
+                        _ => break,
+                    }
+                }
+                if !is_str {
+                    let ref_str = self.mk(TyView::Ref(Mutbl::Not, self.common.str_))?;
+                    self.demand_eq(at, expected, ref_str)?;
+                }
+                // Validate every `re"..."` pattern at its own pattern site (covers guarded arms,
+                // arms after `_`, `if let`, `let ... else`, and nested patterns).
+                let pattern = self.body.regex_text_at(first, len)?;
+                if let Err(err) = crate::regex_dfa::check_regex_match(
+                    &[crate::regex_dfa::RegexArm { pattern }],
+                    true,
+                    crate::regex_dfa::RegexDfaLimits::SHIPPED,
+                    self.alloc,
+                ) {
+                    let says = match err.kind {
+                        crate::regex_dfa::RegexDfaErrorKind::Parse { .. } => {
+                            "invalid or non-regular `re\"...\"` pattern (backreferences and lookaround are not regular)"
+                        }
+                        crate::regex_dfa::RegexDfaErrorKind::UnsupportedAnchor { .. } => {
+                            "unsupported anchor in full-string `re\"...\"` pattern"
+                        }
+                        crate::regex_dfa::RegexDfaErrorKind::NfaStateBudgetExceeded { .. } => {
+                            "`re\"...\"` pattern exceeded compile-time NFA state budget"
+                        }
+                        crate::regex_dfa::RegexDfaErrorKind::DfaStateBudgetExceeded { .. } => {
+                            "`re\"...\"` pattern exceeded compile-time DFA state budget"
+                        }
+                        crate::regex_dfa::RegexDfaErrorKind::TooManyMinterms { .. } => {
+                            "`re\"...\"` pattern exceeded compile-time character class budget"
+                        }
+                        crate::regex_dfa::RegexDfaErrorKind::TooManyArms { .. } => {
+                            "`re\"...\"` match exceeded maximum arm count"
+                        }
+                        crate::regex_dfa::RegexDfaErrorKind::Alloc(_) => {
+                            "`re\"...\"` compile-time DFA analysis ran out of memory"
+                        }
+                    };
+                    self.diag(DiagCode::InvalidRegexPattern, at, About::Rule { rule: "pat.regex", says });
+                }
+                Ok(expected)
+            }
         }
     }
 
@@ -630,7 +686,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         work.push(fp.pat);
                     }
                 }
-                Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => {}
+                Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } | Pat::Regex { .. } => {}
             }
         }
         Ok(())

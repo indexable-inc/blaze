@@ -463,7 +463,7 @@ fn add_bindings<'a>(
                 }
                 // Every alternative binds the same names: the first says them.
                 Pat::Or { alts } => stack.extend(f.body.pat_list(alts)?.first()),
-                Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => {}
+                Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } | Pat::Regex { .. } => {}
             }
         }
     }

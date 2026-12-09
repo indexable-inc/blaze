@@ -145,3 +145,75 @@ fn a_macro_written_root_extern_crate_is_in_the_records_extern_prelude() {
     let b = path(&read, root, Namespace::Types, written, g);
     assert!(a.is_ok() && a == b, "`::here::Tr`: fresh {a:?}, record {b:?}");
 }
+
+/// `edition = "blaze-2026.11"` enables `arbitrary_ints` (`u3`, `i24`, `bf16`) and all Blaze 2040
+/// language features automatically on the crate root with zero `#![feature(...)]` or
+/// `#![blaze::...]` boilerplate, while plain Rust 2024 crates remain 100% untouched.
+#[test]
+fn blaze_2026_11_enables_all_features_and_arbitrary_ints_by_default_while_rust_2024_stays_untouched() {
+    const RUST_2024: Implicit = Implicit {
+        std: StdIs::Rust,
+        prelude: Prelude::Rust(edition::Edition::Edition2024),
+        proc_macro: false,
+        entry: false,
+    };
+    let bump = super::SyncFrame::leaked();
+    let g = bump.alloc();
+    let inputs = [
+        input("core", "/core/lib.rs", RUST),
+        input("bstd", "/bstd/lib.rs", RUST),
+        CrateInput {
+            edition: blaze_surface::Edition::E2024,
+            ..input("hello_blaze", "/hello_blaze/main.rs", BLAZE)
+        },
+        CrateInput {
+            edition: blaze_surface::Edition::E2024,
+            ..input("hello_rust2024", "/hello_rust2024/main.rs", RUST_2024)
+        },
+    ];
+    const RUST_HELLO: &str = "#![no_std]\nfn main() {}\n";
+    static TEXTS_4: Texts = Texts(&[
+        &[("/core/lib.rs", CORE)],
+        &[("/bstd/lib.rs", BSTD)],
+        &[("/hello_blaze/main.rs", HELLO)],
+        &[("/hello_rust2024/main.rs", RUST_HELLO)],
+    ]);
+    let sys = Sysroot { core: Some(CrateId(0)), bstd: Some(CrateId(1)), ..Sysroot::default() };
+    let (solved, _) = resolve_by_records(&inputs, sys, &TEXTS_4, &Serial, &Ready::serial(WAIT), bump)
+        .unwrap_or_else(|e| panic!("solve: {e:?}"));
+    let all: Vec<&'static CrateNames<'static>> = solved.iter().map(|s| s.names).collect();
+    let fresh = Names::of_crates(&inputs, sys, &all, g).unwrap_or_else(|e| panic!("names: {e:?}"));
+
+    // Blaze 2026.11 crate (index 2): arbitrary_ints and all default lang features enabled with 0 boilerplate.
+    let blaze_root_cr = &all[2].crate_root;
+    assert!(blaze_root_cr.head.arbitrary_ints, "blaze-2026.11 must enable arbitrary_ints by default");
+    for &feat in edition::BlazeEdition::DEFAULT_LANG_FEATURES {
+        assert!(
+            blaze_root_cr.features.iter().any(|&f| f == feat),
+            "blaze-2026.11 crate root must include default feature `{feat}`"
+        );
+    }
+    let blaze_root = fresh.root(2);
+    for builtin in ["u3", "i24", "bf16"] {
+        let segs = [builtin];
+        let written = Written { kind: PathKind::Plain, segments: &segs[..] };
+        assert!(
+            path(&fresh, blaze_root, Namespace::Types, written, g).is_ok(),
+            "blaze-2026.11 must resolve `{builtin}` without `#![blaze::arbitrary_ints]`"
+        );
+    }
+
+    // Plain Rust 2024 crate (index 3): completely untouched!
+    let rust_root_cr = &all[3].crate_root;
+    assert!(!rust_root_cr.head.arbitrary_ints, "Rust 2024 must NOT enable arbitrary_ints by default");
+    assert!(rust_root_cr.features.is_empty(), "Rust 2024 must NOT inject Blaze default features");
+    let rust_root = fresh.root(3);
+    for builtin in ["u3", "i24", "bf16"] {
+        let segs = [builtin];
+        let written = Written { kind: PathKind::Plain, segments: &segs[..] };
+        assert!(
+            path(&fresh, rust_root, Namespace::Types, written, g).is_err(),
+            "Rust 2024 must NOT resolve `{builtin}` without `#![blaze::arbitrary_ints]`"
+        );
+    }
+}

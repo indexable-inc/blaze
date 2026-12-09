@@ -218,6 +218,23 @@ impl BlazeEdition {
         }
     }
 
+    /// Every Blaze 2040 language feature enabled automatically by default on Blaze editions
+    /// (`edition = "blaze-2026.11"` and `edition = "blaze-2027"`) with zero `#![feature(...)]`
+    /// boilerplate. Sorted alphabetically for binary search and canonical crate-root storage.
+    pub const DEFAULT_LANG_FEATURES: &'static [&'static str] = &[
+        "arbitrary_ints",
+        "blaze_comptime",
+        "comptime_types",
+        "default_field_values",
+        "enum_literals",
+        "error_unions",
+        "lawful_traits",
+        "pattern_types",
+        "records",
+        "regex_match",
+        "view_types",
+    ];
+
     /// Whether functions in this edition have closed (declared) effects by default.
     pub const fn closed_effects_by_default(self) -> bool {
         match self {
@@ -227,12 +244,27 @@ impl BlazeEdition {
     }
 
     /// The blaze syntax extensions enabled by default for crates on this edition.
+    /// Every Blaze edition enables all finished 2040 syntax extensions automatically with zero
+    /// `#![blaze::...]` boilerplate; plain Rust editions (`2015`–`2024`) remain `Extensions::NONE`.
     pub const fn default_extensions(self) -> Extensions {
         match self {
-            BlazeEdition::Blaze2026_11 => {
-                Extensions::RECORDS.with(Extensions::ENUM_LITERALS).with(Extensions::ERROR_UNIONS)
-            }
-            BlazeEdition::Blaze2027 => Extensions::BLAZE_2027,
+            BlazeEdition::Blaze2026_11 | BlazeEdition::Blaze2027 => Extensions::ALL_BLAZE,
+        }
+    }
+
+    /// Whether arbitrary-width integer and small-float builtin types (`u1`..`u127`, `i1`..`i127`,
+    /// `bf16`, `f8e4m3`, `f8e5m2`) are enabled by default without `#![blaze::arbitrary_ints]`.
+    pub const fn default_arbitrary_ints(self) -> bool {
+        match self {
+            BlazeEdition::Blaze2026_11 | BlazeEdition::Blaze2027 => true,
+        }
+    }
+
+    /// Language features enabled automatically by default on this Blaze edition (zero
+    /// `#![feature(...)]` boilerplate).
+    pub const fn default_lang_features(self) -> &'static [&'static str] {
+        match self {
+            BlazeEdition::Blaze2026_11 | BlazeEdition::Blaze2027 => Self::DEFAULT_LANG_FEATURES,
         }
     }
 
@@ -306,6 +338,33 @@ impl PackageEdition {
         self.blaze.is_some()
     }
 
+    /// The syntax extensions enabled by default for this package's edition (`Extensions::ALL_BLAZE`
+    /// on any Blaze edition, `Extensions::NONE` on Rust `2015`–`2024`).
+    pub const fn default_extensions(self) -> Extensions {
+        match self.blaze {
+            Some(blaze) => blaze.default_extensions(),
+            None => Extensions::NONE,
+        }
+    }
+
+    /// Whether arbitrary-width integer builtins (`u1`..`u127`, `i1`..`i127`) are enabled by
+    /// default for this package's edition (`true` on Blaze editions, `false` on Rust `2015`–`2024`).
+    pub const fn default_arbitrary_ints(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.default_arbitrary_ints(),
+            None => false,
+        }
+    }
+
+    /// Language features enabled automatically by default for this package's edition (`&[]` on
+    /// Rust `2015`–`2024`).
+    pub const fn default_lang_features(self) -> &'static [&'static str] {
+        match self.blaze {
+            Some(blaze) => blaze.default_lang_features(),
+            None => &[],
+        }
+    }
+
     /// The edition a manifest's `edition = "..."` names: a Rust edition's year, or a blaze
     /// edition's spelling ([`BlazeEdition::manifest`], `blaze-2026.11`), whose syntax is its
     /// [`BlazeEdition::rust`].
@@ -376,8 +435,9 @@ impl Extensions {
     /// `#![blaze::enum_literals]`: inferred enum variant literals and patterns (`.Variant`,
     /// `.Variant(args...)`, `.Variant { fields... }`), enabled by default on `blaze-2026.11`.
     pub const ENUM_LITERALS: Extensions = Extensions { bits: 1 << 6 };
-    /// Every syntax extension enabled by default under [`BlazeEdition::Blaze2027`].
-    pub const BLAZE_2027: Extensions = Extensions {
+    /// Every finished Blaze 2040 syntax extension enabled by default under all Blaze editions
+    /// (`blaze-2026.11` and `blaze-2027`).
+    pub const ALL_BLAZE: Extensions = Extensions {
         bits: Self::UNIQ.bits
             | Self::ERROR_UNIONS.bits
             | Self::RECORDS.bits
@@ -386,6 +446,8 @@ impl Extensions {
             | Self::SCHEDULE.bits
             | Self::ENUM_LITERALS.bits,
     };
+    /// Every syntax extension enabled by default under [`BlazeEdition::Blaze2027`].
+    pub const BLAZE_2027: Extensions = Self::ALL_BLAZE;
     /// Every extension, in bit order: what a test walks to cover each set.
     pub const ALL: [Extensions; 7] = [
         Extensions::UNIQ,
@@ -510,31 +572,65 @@ mod blaze_edition_tests {
         assert_eq!(BlazeEdition::Blaze2027.rust(), Edition::Edition2024);
     }
 
-    /// `Blaze2027` enables closed effects by default and turns on all 7 syntax extensions;
-    /// `Blaze2026_11` keeps open effects and enables records, inferred enum literals, and
-    /// structural error unions (`A | B`) by default.
+    /// Both `Blaze2026_11` and `Blaze2027` enable all 7 syntax extensions, arbitrary-width
+    /// integer builtins, and all Blaze 2040 language features by default with zero boilerplate,
+    /// while `Blaze2026_11` keeps open effects and `Blaze2027` defaults to closed effects.
+    /// Standard Rust editions (`2015`–`2024`) stay 100% untouched.
     #[test]
     fn blaze_2027_closed_effects_and_default_extensions() {
         assert!(!BlazeEdition::Blaze2026_11.closed_effects_by_default());
         assert!(BlazeEdition::Blaze2027.closed_effects_by_default());
 
-        assert_eq!(
-            BlazeEdition::Blaze2026_11.default_extensions(),
-            Extensions::RECORDS.with(Extensions::ENUM_LITERALS).with(Extensions::ERROR_UNIONS)
-        );
-        assert!(BlazeEdition::Blaze2026_11.default_extensions().error_unions());
-        assert_eq!(BlazeEdition::Blaze2027.default_extensions(), Extensions::BLAZE_2027);
-
         let all = Extensions::ALL.into_iter().fold(Extensions::NONE, Extensions::with);
+        assert_eq!(Extensions::ALL_BLAZE, all);
         assert_eq!(Extensions::BLAZE_2027, all);
-        assert!(Extensions::BLAZE_2027.uniq());
-        assert!(Extensions::BLAZE_2027.error_unions());
-        assert!(Extensions::BLAZE_2027.records());
-        assert!(Extensions::BLAZE_2027.compute());
-        assert!(Extensions::BLAZE_2027.numeric());
-        assert!(Extensions::BLAZE_2027.schedule());
-        assert!(Extensions::BLAZE_2027.enum_literals());
-        assert!(!Extensions::BLAZE_2027.is_none());
+
+        for ed in BlazeEdition::ALL {
+            let pkg = PackageEdition::of_manifest(ed.manifest()).expect("blaze edition");
+            assert!(pkg.is_blaze());
+            assert_eq!(ed.default_extensions(), Extensions::ALL_BLAZE);
+            assert_eq!(pkg.default_extensions(), Extensions::ALL_BLAZE);
+            assert!(ed.default_arbitrary_ints());
+            assert!(pkg.default_arbitrary_ints());
+            let feats = pkg.default_lang_features();
+            assert!(feats.windows(2).all(|w| w[0] < w[1]), "DEFAULT_LANG_FEATURES must be sorted and unique");
+            for required in [
+                "arbitrary_ints",
+                "blaze_comptime",
+                "comptime_types",
+                "default_field_values",
+                "enum_literals",
+                "error_unions",
+                "lawful_traits",
+                "pattern_types",
+                "records",
+                "regex_match",
+                "view_types",
+            ] {
+                assert!(
+                    feats.binary_search(&required).is_ok(),
+                    "missing default Blaze feature `{required}` on {ed}"
+                );
+            }
+        }
+
+        // Plain Rust editions (`2015`–`2024`) stay 100% untouched.
+        for rust in ["2015", "2018", "2021", "2024"] {
+            let pkg = PackageEdition::of_manifest(rust).expect("rust edition");
+            assert!(!pkg.is_blaze(), "Rust {rust} must not be a Blaze edition");
+            assert_eq!(pkg.default_extensions(), Extensions::NONE, "Rust {rust} extensions");
+            assert!(!pkg.default_arbitrary_ints(), "Rust {rust} arbitrary_ints");
+            assert!(pkg.default_lang_features().is_empty(), "Rust {rust} lang features");
+        }
+
+        assert!(Extensions::ALL_BLAZE.uniq());
+        assert!(Extensions::ALL_BLAZE.error_unions());
+        assert!(Extensions::ALL_BLAZE.records());
+        assert!(Extensions::ALL_BLAZE.compute());
+        assert!(Extensions::ALL_BLAZE.numeric());
+        assert!(Extensions::ALL_BLAZE.schedule());
+        assert!(Extensions::ALL_BLAZE.enum_literals());
+        assert!(!Extensions::ALL_BLAZE.is_none());
     }
 
     /// All 7 extension bits round-trip through `bits()`/`from_bits()`, unknown upper bits are

@@ -292,6 +292,36 @@ impl<A: Allocator> MintermTable<A> {
         self.ranges.get(class).map_or('?', |r| r.rep)
     }
 
+    /// Direct ASCII byte (`0..128`) -> minterm class lookup table for AIR lowering.
+    #[inline]
+    pub fn ascii_classes(&self) -> &[u16; 128] {
+        &self.ascii_class
+    }
+
+    /// Dense Unicode scalar range `(lo, hi)` (inclusive) for minterm `class`.
+    #[inline]
+    pub fn dense_range(&self, class: usize) -> Option<(u32, u32)> {
+        self.ranges.get(class).map(|r| (r.lo, r.hi))
+    }
+
+    /// If every non-ASCII Unicode scalar (`>= 0x80`) maps to one single minterm class, returns
+    /// `Some(class)`; otherwise `None`.
+    pub fn non_ascii_uniform_class(&self) -> Option<u16> {
+        let mut found: Option<u16> = None;
+        for (cls_idx, r) in self.ranges.as_slice().iter().enumerate() {
+            if r.hi < 128 {
+                continue;
+            }
+            let cls = u16::try_from(cls_idx).ok()?;
+            match found {
+                None => found = Some(cls),
+                Some(prev) if prev == cls => {}
+                Some(_) => return None,
+            }
+        }
+        found
+    }
+
     fn build(
         asts: &[Ast<A>],
         limits: RegexDfaLimits,
@@ -1040,6 +1070,38 @@ impl<A: Allocator> CompleteDfa<A> {
         self.num_classes
     }
 
+    /// Start state index of this DFA.
+    #[inline]
+    pub fn start_state(&self) -> u32 {
+        self.start
+    }
+
+    /// Next DFA state from `(state, class)`.
+    #[inline]
+    pub fn transition(&self, state: usize, class: usize) -> Option<u32> {
+        if state >= self.num_states || class >= self.num_classes {
+            return None;
+        }
+        let idx = state.checked_mul(self.num_classes)?.checked_add(class)?;
+        self.transitions.get(idx).copied()
+    }
+
+    /// Winning arm index at `state`, or [`NO_ARM`] if non-accepting.
+    #[inline]
+    pub fn accept_arm(&self, state: usize) -> u16 {
+        self.accept.get(state).copied().unwrap_or(NO_ARM)
+    }
+
+    /// Returns `true` iff `state` is a non-accepting absorbing sink (every class transitions to
+    /// `state` itself), allowing generated matchers to fail immediately upon entering it.
+    pub fn is_dead_sink(&self, state: usize) -> bool {
+        if self.accept_arm(state) != NO_ARM {
+            return false;
+        }
+        let Ok(st_u32) = u32::try_from(state) else { return false };
+        (0..self.num_classes).all(|cls| self.transition(state, cls) == Some(st_u32))
+    }
+
     /// Execute the DFA in a single linear pass over `input`, returning the winning arm index or
     /// `None` if rejected.
     pub fn match_arm(&self, input: &str, minterms: &MintermTable<A>) -> Option<usize> {
@@ -1727,10 +1789,11 @@ struct TrieNode {
     edges_len: u16,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct TrieEdge {
-    byte: u8,
-    next: u32,
+/// One sorted byte edge in a [`ReverseSuffixTrie`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TrieEdge {
+    pub byte: u8,
+    pub next: u32,
 }
 
 /// Compact reverse-byte trie for pure suffix regex sets (`re".*<literal>"`).
@@ -1772,6 +1835,21 @@ impl<A: Allocator> ReverseSuffixTrie<A> {
     #[inline]
     pub fn node_count(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// Winning arm index accepting at `node`, or [`NO_ARM`].
+    #[inline]
+    pub fn node_best_arm(&self, node: usize) -> u16 {
+        self.nodes.get(node).map_or(NO_ARM, |n| n.best_arm)
+    }
+
+    /// Sorted outgoing backwards-byte edges from `node`.
+    #[inline]
+    pub fn node_edges(&self, node: usize) -> &[TrieEdge] {
+        let Some(n) = self.nodes.get(node) else { return &[] };
+        let start = n.edges_start as usize;
+        let end = start.saturating_add(usize::from(n.edges_len));
+        self.edges.as_slice().get(start..end).unwrap_or(&[])
     }
 }
 

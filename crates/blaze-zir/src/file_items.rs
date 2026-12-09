@@ -754,13 +754,13 @@ mod extensions_tests {
         );
         assert_eq!(
             detect_blaze_extensions("#![blaze::edition = \"2026.11\"]\nfn f() {}\n"),
-            Extensions::RECORDS.with(Extensions::ENUM_LITERALS)
+            Extensions::ALL_BLAZE
         );
         assert_eq!(
             detect_blaze_extensions(
                 "#![blaze::edition = \"2026.11\"]\n#![blaze::compute]\nfn f() {}\n"
             ),
-            Extensions::RECORDS.with(Extensions::ENUM_LITERALS).with(Extensions::COMPUTE),
+            Extensions::ALL_BLAZE,
         );
         assert_eq!(
             detect_blaze_extensions("#![blaze::enum_literals]\nfn f() {}\n"),

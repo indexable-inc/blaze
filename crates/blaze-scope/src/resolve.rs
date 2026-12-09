@@ -3001,7 +3001,7 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
     let root_attrs = RootAttrs {
         no_std: attrs.no_std,
         no_core: attrs.no_core,
-        arbitrary_ints: attrs.arbitrary_ints,
+        arbitrary_ints: attrs.arbitrary_ints || input.implicit.std.default_arbitrary_ints(),
         recursion_limit,
     };
     let macro_exports = core::mem::replace(&mut low.macro_exports, AVec::new_in(alloc));
@@ -3030,7 +3030,7 @@ fn root_record_of<'a>(
     let root_attrs = RootAttrs {
         no_std: attrs.no_std,
         no_core: attrs.no_core,
-        arbitrary_ints: attrs.arbitrary_ints,
+        arbitrary_ints: attrs.arbitrary_ints || input.implicit.std.default_arbitrary_ints(),
         recursion_limit,
     };
     let plan = root_plan(graph, id, root_attrs, built, notes, bump)?;
@@ -3061,6 +3061,8 @@ fn root_record_of<'a>(
         extern_crates: &low.decls[0].extern_crates,
         macro_use: &low.macro_use,
         macro_exports,
+        default_arbitrary_ints: input.implicit.std.default_arbitrary_ints(),
+        default_features: input.implicit.std.default_lang_features(),
     };
     let mut root_notes = AVec::new_in(alloc);
     let cr = crate_root(&root_input, &plan, &mut root_notes, alloc);
@@ -3238,7 +3240,7 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
             RootAttrs {
                 no_std: record.no_std,
                 no_core: record.no_core,
-                arbitrary_ints: record.arbitrary_ints,
+                arbitrary_ints: record.arbitrary_ints || input.implicit.std.default_arbitrary_ints(),
                 recursion_limit: record.recursion_limit,
             },
             stored,
@@ -3248,7 +3250,7 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
             let root_attrs = RootAttrs {
                 no_std: attrs.no_std,
                 no_core: attrs.no_core,
-                arbitrary_ints: attrs.arbitrary_ints,
+                arbitrary_ints: attrs.arbitrary_ints || input.implicit.std.default_arbitrary_ints(),
                 recursion_limit,
             };
             (root_attrs, root_record_of(graph, input, id, root_file, &attrs, &tree, &mut low, &exports, built, notes, bump)?)

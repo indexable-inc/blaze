@@ -73,7 +73,7 @@ fn cook(text: &str, out: &mut blaze_own::AString<'_>) -> Option<()> {
 
 impl Conv<'_, '_, '_, '_, '_> {
     /// `text` appended to the body's `asm_text`: its range there.
-    fn asm_text_push(&mut self, text: &str) -> (u32, u32) {
+    pub(super) fn asm_text_push(&mut self, text: &str) -> (u32, u32) {
         let first = len(self.out.asm_text.len());
         self.out.asm_text.push_str(text);
         (first, len(self.out.asm_text.len()) - first)

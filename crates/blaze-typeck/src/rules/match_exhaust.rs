@@ -12,12 +12,13 @@
 
 use blaze_own::{Alloc, Vec};
 
-use crate::body::{Expr, Lit, Pat};
+use crate::body::{Arm, Expr, Lit, Pat};
 use crate::columns::UnionPat;
 use crate::diag::{About, At, DiagCode};
 use crate::error::Stop;
-use crate::ids::{ExprId, IntTy, ItemKey, PatId, UintTy};
+use crate::ids::{ExprId, IntTy, ItemKey, Name, PatId, UintTy};
 use crate::machine::{Lower, Machine};
+use crate::regex_dfa::{RegexArm, RegexDfaErrorKind, RegexDfaLimits, check_regex_match};
 use crate::ty::{Cause, Ty, TyList, TyView, TypeCtx};
 use crate::world::{AdtKind, Def, World};
 
@@ -94,9 +95,172 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             }
 
+            // String matches containing `re"..."` (`Pat::Regex`) delegate to the exact
+            // Boolean-algebra DFA engine (`crate::regex_dfa::check_regex_match`) for shadowed-arm
+            // detection and exact exhaustiveness + shortest missing witness generation.
+            if matches!(self.view(peeled), TyView::Str) && self.arms_contain_regex(arms)? {
+                self.check_regex_match_exhaustiveness(match_expr, scr_ty, arms)?;
+                continue;
+            }
+
             let mut steps = 0usize;
             if let Some(uncovered) = self.matrix_has_uncovered(&rows, &[scr_ty], 0, &mut steps)? {
                 self.diag(DiagCode::NonExhaustiveMatch, At::Expr(match_expr), About::expected(uncovered));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` iff any arm pattern in `arms` contains a `Pat::Regex` leaf.
+    fn arms_contain_regex(&self, arms: &[Arm]) -> Result<bool, Stop> {
+        let limit = self.body.pats.len().saturating_add(1);
+        let mut stack: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
+        for arm in arms {
+            stack.clear();
+            stack.push(arm.pat);
+            let mut steps = 0usize;
+            while let Some(pid) = stack.pop() {
+                steps += 1;
+                if steps > limit {
+                    break;
+                }
+                match self.body.pat(pid)? {
+                    Pat::Regex { .. } => return Ok(true),
+                    Pat::Bind { sub: Some(s), .. } | Pat::Ref { inner: s, .. } => stack.push(s),
+                    Pat::Or { alts } => stack.extend_from_slice(self.body.pat_list(alts)?),
+                    _ => {}
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Delegates string `match` arms containing `Pat::Regex` to [`check_regex_match`], emitting
+    /// exact shadowed-arm (`DiagCode::RedundantPattern` with shortest witness), missing-witness
+    /// (`DiagCode::NonExhaustiveMatch` with shortest counterexample), and invalid-regex
+    /// (`DiagCode::InvalidRegexPattern`) diagnostics.
+    fn check_regex_match_exhaustiveness(
+        &mut self,
+        match_expr: ExprId,
+        scr_ty: Ty,
+        arms: &[Arm],
+    ) -> Result<(), Stop> {
+        let limit = self.body.pats.len().saturating_add(1);
+        let mut regex_arms: Vec<RegexArm<'_>, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut regex_pats: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut has_wildcard = false;
+        let mut work: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
+
+        for arm in arms {
+            if has_wildcard {
+                self.diag(DiagCode::RedundantPattern, At::Pat(arm.pat), About::found(scr_ty));
+                continue;
+            }
+            if arm.guard.is_some() {
+                continue;
+            }
+            work.clear();
+            work.push(arm.pat);
+            let mut steps = 0usize;
+            while let Some(pid) = work.pop() {
+                steps += 1;
+                if steps > limit {
+                    break;
+                }
+                match self.body.pat(pid)? {
+                    Pat::Wild => has_wildcard = true,
+                    Pat::Bind { sub: None, ty: None, .. } => has_wildcard = true,
+                    Pat::Bind { sub: Some(inner), ty: None, .. } | Pat::Ref { inner, .. } => {
+                        work.push(inner);
+                    }
+                    Pat::Or { alts } => {
+                        let list = self.body.pat_list(alts)?;
+                        for &alt in list.iter().rev() {
+                            work.push(alt);
+                        }
+                    }
+                    Pat::Regex { first, len } => {
+                        let pattern = self.body.regex_text_at(first, len)?;
+                        regex_arms.push(RegexArm { pattern });
+                        regex_pats.push(pid);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if regex_arms.is_empty() {
+            if !has_wildcard {
+                self.diag(DiagCode::NonExhaustiveMatch, At::Expr(match_expr), About::expected(scr_ty));
+            }
+            return Ok(());
+        }
+
+        match check_regex_match(
+            regex_arms.as_slice(),
+            has_wildcard,
+            RegexDfaLimits::SHIPPED,
+            self.alloc,
+        ) {
+            Ok(report) => {
+                for dead in report.dead_arms.as_slice() {
+                    if let Some(&pat_id) = regex_pats.get(dead.arm_index) {
+                        let about = match &dead.witness {
+                            Some(w) => About::found_named(scr_ty, Name::of(w.as_str())),
+                            None => About::found(scr_ty),
+                        };
+                        self.diag(DiagCode::RedundantPattern, At::Pat(pat_id), about);
+                    }
+                }
+                if !report.exhaustive {
+                    let about = match &report.missing_witness {
+                        Some(w) => About::expected_named(scr_ty, Name::of(w.as_str())),
+                        None => About::expected(scr_ty),
+                    };
+                    self.diag(DiagCode::NonExhaustiveMatch, At::Expr(match_expr), about);
+                }
+            }
+            Err(err) => {
+                let arm_at = |arm_idx: Option<usize>| -> At {
+                    arm_idx
+                        .and_then(|i| regex_pats.get(i).copied())
+                        .map_or(At::Expr(match_expr), At::Pat)
+                };
+                let (at, says) = match err.kind {
+                    RegexDfaErrorKind::Parse { arm, .. } => (
+                        arm_at(Some(arm)),
+                        "invalid or non-regular `re\"...\"` pattern (backreferences and lookaround are not regular)",
+                    ),
+                    RegexDfaErrorKind::UnsupportedAnchor { arm, .. } => (
+                        arm_at(Some(arm)),
+                        "unsupported anchor in full-string `re\"...\"` pattern",
+                    ),
+                    RegexDfaErrorKind::NfaStateBudgetExceeded { arm, .. } => (
+                        arm_at(arm),
+                        "`re\"...\"` pattern exceeded compile-time NFA state budget",
+                    ),
+                    RegexDfaErrorKind::DfaStateBudgetExceeded { arm, .. } => (
+                        arm_at(arm),
+                        "`re\"...\"` match exceeded compile-time DFA state budget",
+                    ),
+                    RegexDfaErrorKind::TooManyMinterms { .. } => (
+                        At::Expr(match_expr),
+                        "`re\"...\"` match exceeded compile-time character class budget",
+                    ),
+                    RegexDfaErrorKind::TooManyArms { .. } => (
+                        At::Expr(match_expr),
+                        "`re\"...\"` match exceeded maximum arm count",
+                    ),
+                    RegexDfaErrorKind::Alloc(_) => (
+                        At::Expr(match_expr),
+                        "`re\"...\"` compile-time DFA analysis ran out of memory",
+                    ),
+                };
+                self.diag(
+                    DiagCode::InvalidRegexPattern,
+                    at,
+                    About::Rule { rule: "pat.regex", says },
+                );
             }
         }
         Ok(())
@@ -679,8 +843,73 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 TyView::Uint(uty) => {
                     self.push_open_domain_col0(&norm, matches!(uty, UintTy::U8), rest_tys, depth, witness, &mut work)?;
                 }
-                TyView::Char | TyView::Float(_) | TyView::Str => {
+                TyView::Char | TyView::Float(_) => {
                     self.push_open_domain_col0(&norm, false, rest_tys, depth, witness, &mut work)?;
+                }
+                TyView::Str => {
+                    // Nested regex patterns (e.g. `(re".*",)` or `Some(re"" | re".+")`): if this
+                    // is the final column and the column-0 regex union proves Σ* coverage, the
+                    // sub-matrix is exhaustively covered; otherwise specialize on wildcards plus
+                    // any individually universal regex rows (e.g. `(re".*", true)` + `(re".*", false)`).
+                    let mut col0_regex: Vec<RegexArm<'_>, Alloc<'a>> = Vec::new_in(self.alloc);
+                    let mut has_wild = false;
+                    for r in &norm {
+                        match r.first().copied() {
+                            Some(Cell::Wild) => has_wild = true,
+                            Some(Cell::Pat(p)) => {
+                                if let Pat::Regex { first, len } = self.body.pat(p)? {
+                                    let pattern = self.body.regex_text_at(first, len)?;
+                                    col0_regex.push(RegexArm { pattern });
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    if !col0_regex.is_empty() && rest_tys.is_empty() {
+                        if let Ok(rep) = check_regex_match(
+                            col0_regex.as_slice(),
+                            has_wild,
+                            RegexDfaLimits::SHIPPED,
+                            self.alloc,
+                        ) && rep.exhaustive
+                        {
+                            continue;
+                        }
+                    }
+                    if !col0_regex.is_empty() && !rest_tys.is_empty() {
+                        let mut sub: Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>> = Vec::new_in(self.alloc);
+                        for r in &norm {
+                            let is_universal = match r.first().copied() {
+                                Some(Cell::Wild) => true,
+                                Some(Cell::Pat(p)) => match self.body.pat(p)? {
+                                    Pat::Regex { first, len } => {
+                                        let pattern = self.body.regex_text_at(first, len)?;
+                                        check_regex_match(
+                                            &[RegexArm { pattern }],
+                                            false,
+                                            RegexDfaLimits::SHIPPED,
+                                            self.alloc,
+                                        )
+                                        .is_ok_and(|rep| rep.exhaustive)
+                                    }
+                                    _ => false,
+                                },
+                                None => false,
+                            };
+                            if is_universal {
+                                let mut nr: Vec<Cell, Alloc<'a>> =
+                                    Vec::with_capacity_in(rest_tys.len(), self.alloc);
+                                nr.extend_from_slice(r.get(1..).unwrap_or(&[]));
+                                sub.push(nr);
+                            }
+                        }
+                        let mut next_tys: Vec<Ty, Alloc<'a>> =
+                            Vec::with_capacity_in(rest_tys.len(), self.alloc);
+                        next_tys.extend_from_slice(rest_tys);
+                        work.push((sub, next_tys, depth + 1, witness));
+                    } else {
+                        self.push_open_domain_col0(&norm, false, rest_tys, depth, witness, &mut work)?;
+                    }
                 }
                 TyView::Slice(elem_ty) => {
                     const MAX_SLICE_LEN_CHECK: usize = 16;

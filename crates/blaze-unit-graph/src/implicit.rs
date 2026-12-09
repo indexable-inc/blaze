@@ -64,6 +64,23 @@ impl StdIs {
             None => Extensions::NONE,
         }
     }
+
+    /// Whether arbitrary-width integer builtins (`u1`..`u127`, `i1`..`i127`, `bf16`, `f8e4m3`,
+    /// `f8e5m2`) are enabled by default without `#![blaze::arbitrary_ints]`.
+    pub const fn default_arbitrary_ints(self) -> bool {
+        match self.blaze_edition() {
+            Some(edition) => edition.default_arbitrary_ints(),
+            None => false,
+        }
+    }
+
+    /// Language features enabled automatically by default for this unit (`&[]` on Rust editions).
+    pub const fn default_lang_features(self) -> &'static [&'static str] {
+        match self.blaze_edition() {
+            Some(edition) => edition.default_lang_features(),
+            None => &[],
+        }
+    }
 }
 
 /// The prelude a unit's modules have in scope: a module of its `std`'s `prelude`.
@@ -174,10 +191,9 @@ mod tests {
             let it = implicit(blaze, &kind);
             assert_eq!(it.std, StdIs::Bstd(BlazeEdition::Blaze2026_11));
             assert_eq!(it.std.blaze_edition(), Some(BlazeEdition::Blaze2026_11));
-            assert_eq!(
-                it.std.default_extensions(),
-                Extensions::RECORDS.with(Extensions::ENUM_LITERALS).with(Extensions::ERROR_UNIONS)
-            );
+            assert_eq!(it.std.default_extensions(), Extensions::ALL_BLAZE);
+            assert!(it.std.default_arbitrary_ints());
+            assert_eq!(it.std.default_lang_features(), BlazeEdition::DEFAULT_LANG_FEATURES);
             assert_eq!(it.prelude.module(), "blaze_2026_11");
             assert_eq!(externs("blaze-2026.11", &kind), [("core", 0), ("std", 4)]);
             // No name reaches Rust's std (unit 2).
@@ -216,6 +232,8 @@ mod tests {
             assert_eq!(it.prelude, Prelude::Rust(Edition::Edition2024));
             assert_eq!(it.std.blaze_edition(), None);
             assert_eq!(it.std.default_extensions(), Extensions::NONE);
+            assert!(!it.std.default_arbitrary_ints());
+            assert!(it.std.default_lang_features().is_empty());
         }
     }
 
@@ -227,6 +245,8 @@ mod tests {
             let it = implicit(edition, &UnitKind::Lib);
             assert_eq!(it.std.blaze_edition(), None);
             assert_eq!(it.std.default_extensions(), Extensions::NONE);
+            assert!(!it.std.default_arbitrary_ints());
+            assert!(it.std.default_lang_features().is_empty());
             assert_eq!(it.prelude.module(), module);
             assert_eq!(it.extern_crate("proc_macro", &SYSROOT), Some(SYSROOT.proc_macro));
         }

@@ -1609,7 +1609,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 | Pat::Lit(_)
                 | Pat::NegLit(_)
                 | Pat::Path(_)
-                | Pat::Range { .. } => {}
+                | Pat::Range { .. }
+                | Pat::Regex { .. } => {}
             }
         }
         Ok(())
