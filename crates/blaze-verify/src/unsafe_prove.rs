@@ -23,8 +23,9 @@ use crate::ir::{
 };
 use crate::proof_db::{
     BodyDigest, CertDigest, ItemId, KernelReject, ObligationDigest, ObligationKind, ProofCert,
-    ProofKernel, ProofKey, ProofObligation, ProofWitness, RefinementWitnessData, SpecDigest,
-    TaggedHasher, UnsafeDischargeWitnessData, rule_bits,
+    ProofDb, ProofDbError, ProofKernel, ProofKey, ProofObligation, ProofWitness,
+    RefinementWitnessData, SpecDigest, TaggedHasher, UnsafeDischargeWitnessData, rule_bits,
+    witness_tags,
 };
 use crate::solver::{
     UnknownReason, Verdict, VerifiedProof, prove_pred, verify_contract,
@@ -264,6 +265,7 @@ pub enum UnsafeProveError {
     InvalidDomainRange { min: i128, max: i128 },
     IrError(VerifyError),
     KernelRejected(KernelReject),
+    ProofDbError(ProofDbError),
 }
 
 /// Outcome of [`UnsafeObligation::prove_and_discharge`], storing zero allocators.
@@ -523,5 +525,221 @@ fn domain_point_count(min: i128, max: i128) -> u64 {
     match u64::try_from(points) {
         Ok(v) => v,
         Err(_) => u64::MAX,
+    }
+}
+
+// ============================================================================
+// Safe-Entry `ValidEntryArgs` Synthesis & Modular `ProofDb` Discharge
+// ============================================================================
+
+/// Soundness classification of a function parameter for automatic `ValidEntryArgs` safe-entry
+/// precondition synthesis.
+///
+/// Safe Rust references, slices, `NonNull<T>`, `&UnsafeCell<T>`, and ZSTs carry compiler-
+/// guaranteed validity invariants at function entry. Raw pointers (`*const T` / `*mut T`) carry
+/// **zero** synthetic entry validity invariants and must be proved from `requires(...)`,
+/// control-flow guards, or `#[blaze::proof(...)]`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EntryParamKind {
+    /// `&T`: non-null, aligned, live, valid bit pattern (shared; no exclusive-mut guarantee).
+    SharedRef { align: u32, is_zst: bool },
+    /// `&mut T`: non-null, aligned, live, valid bit pattern, AND no mutable alias.
+    MutRef { align: u32, is_zst: bool },
+    /// `&[T]`: non-null, aligned, live, valid bit pattern, and non-negative slice length.
+    SharedSlice { elem_align: u32 },
+    /// `&mut [T]`: non-null, aligned, live, valid bit pattern, non-negative length, AND no mutable alias.
+    MutSlice { elem_align: u32 },
+    /// `core::ptr::NonNull<T>`: strictly non-null ONLY (not automatically live/aligned/in-bounds).
+    NonNullPtr { align: u32 },
+    /// `&UnsafeCell<T>`: non-null, aligned, live (interior mutability — NOT automatically no_mut_alias).
+    UnsafeCellRef { align: u32 },
+    /// `*const T` / `*mut T`: zero synthetic entry validity invariants.
+    RawPtr { is_mut: bool },
+    /// Zero-sized type (`()`): trivially non-null, aligned, live, and valid bit pattern.
+    Zst,
+    /// Ordinary scalar / value parameter (bounds come from its `IntSort`).
+    Scalar,
+}
+
+/// Symbolic witness variables in a [`VerifyIr`] representing one parameter's pointer/slice
+/// validity properties (`1` = holds, `0` = unknown/false) for `ValidEntryArgs` synthesis.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct EntryParamFacts {
+    pub kind: EntryParamKind,
+    pub non_null: Option<VarId>,
+    pub aligned: Option<VarId>,
+    pub live: Option<VarId>,
+    pub valid_bits: Option<VarId>,
+    pub no_mut_alias: Option<VarId>,
+    pub slice_len: Option<VarId>,
+}
+
+fn conjoin_var_eq_one<'id>(
+    ir: &mut VerifyIr<'id>,
+    acc: PredId,
+    var: Option<VarId>,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<PredId, VerifyError> {
+    let Some(v) = var else { return Ok(acc) };
+    let lhs = ir.var(v, alloc)?;
+    let one = ir.const_int(1, alloc)?;
+    let eq = ir.eq(lhs, one, alloc)?;
+    ir.and(acc, eq, alloc)
+}
+
+fn conjoin_var_nonneg<'id>(
+    ir: &mut VerifyIr<'id>,
+    acc: PredId,
+    var: Option<VarId>,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<PredId, VerifyError> {
+    let Some(v) = var else { return Ok(acc) };
+    let zero = ir.const_int(0, alloc)?;
+    let rhs = ir.var(v, alloc)?;
+    let le = ir.le(zero, rhs, alloc)?;
+    ir.and(acc, le, alloc)
+}
+
+/// Synthesizes automatic `ValidEntryArgs` entry assumptions in `ir` for every safe parameter in
+/// `params`, strictly respecting Rust's type-level soundness guarantees:
+/// - `&T`: `non_null == 1 ∧ aligned == 1 ∧ live == 1 ∧ valid_bits == 1`
+/// - `&mut T`: `&T` invariants ∧ `no_mut_alias == 1`
+/// - `&[T]`: `&T` invariants ∧ `0 <= slice_len`
+/// - `&mut [T]`: `&[T]` invariants ∧ `no_mut_alias == 1`
+/// - `NonNull<T>`: `non_null == 1` ONLY
+/// - `&UnsafeCell<T>`: `non_null == 1 ∧ aligned == 1 ∧ live == 1` (never `no_mut_alias`)
+/// - `Zst`: `non_null == 1 ∧ aligned == 1 ∧ live == 1 ∧ valid_bits == 1`
+/// - `RawPtr` / `Scalar`: adds zero synthetic assumptions.
+pub fn synthesize_valid_entry_assumptions<'id>(
+    ir: &mut VerifyIr<'id>,
+    params: &[EntryParamFacts],
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<PredId, VerifyError> {
+    let mut acc = ir.pred_true(alloc)?;
+    for p in params {
+        match p.kind {
+            EntryParamKind::SharedRef { .. } | EntryParamKind::Zst => {
+                acc = conjoin_var_eq_one(ir, acc, p.non_null, alloc)?;
+                acc = conjoin_var_eq_one(ir, acc, p.aligned, alloc)?;
+                acc = conjoin_var_eq_one(ir, acc, p.live, alloc)?;
+                acc = conjoin_var_eq_one(ir, acc, p.valid_bits, alloc)?;
+            }
+            EntryParamKind::MutRef { .. } => {
+                acc = conjoin_var_eq_one(ir, acc, p.non_null, alloc)?;
+                acc = conjoin_var_eq_one(ir, acc, p.aligned, alloc)?;
+                acc = conjoin_var_eq_one(ir, acc, p.live, alloc)?;
+                acc = conjoin_var_eq_one(ir, acc, p.valid_bits, alloc)?;
+                acc = conjoin_var_eq_one(ir, acc, p.no_mut_alias, alloc)?;
+            }
+            EntryParamKind::SharedSlice { .. } => {
+                acc = conjoin_var_eq_one(ir, acc, p.non_null, alloc)?;
+                acc = conjoin_var_eq_one(ir, acc, p.aligned, alloc)?;
+                acc = conjoin_var_eq_one(ir, acc, p.live, alloc)?;
+                acc = conjoin_var_eq_one(ir, acc, p.valid_bits, alloc)?;
+                acc = conjoin_var_nonneg(ir, acc, p.slice_len, alloc)?;
+            }
+            EntryParamKind::MutSlice { .. } => {
+                acc = conjoin_var_eq_one(ir, acc, p.non_null, alloc)?;
+                acc = conjoin_var_eq_one(ir, acc, p.aligned, alloc)?;
+                acc = conjoin_var_eq_one(ir, acc, p.live, alloc)?;
+                acc = conjoin_var_eq_one(ir, acc, p.valid_bits, alloc)?;
+                acc = conjoin_var_eq_one(ir, acc, p.no_mut_alias, alloc)?;
+                acc = conjoin_var_nonneg(ir, acc, p.slice_len, alloc)?;
+            }
+            EntryParamKind::NonNullPtr { .. } => {
+                acc = conjoin_var_eq_one(ir, acc, p.non_null, alloc)?;
+            }
+            EntryParamKind::UnsafeCellRef { .. } => {
+                acc = conjoin_var_eq_one(ir, acc, p.non_null, alloc)?;
+                acc = conjoin_var_eq_one(ir, acc, p.aligned, alloc)?;
+                acc = conjoin_var_eq_one(ir, acc, p.live, alloc)?;
+            }
+            EntryParamKind::RawPtr { .. } | EntryParamKind::Scalar => {}
+        }
+    }
+    Ok(acc)
+}
+
+/// Outcome of discharging an [`UnsafeObligation`] through a modular [`ProofDb`] cache.
+pub enum UnsafeCachedDischarge<'id> {
+    /// Reused a previously sealed [`ProofCert`] from [`ProofDb`] (callee bodies excluded from key).
+    CacheHit { cert: ProofCert },
+    /// Freshly proved by `blaze-verify`, sealed by [`ProofKernel::check_witness`], and cached.
+    ProvedAndCached { cert: ProofCert, backing_proof: VerifiedProof },
+    /// Refuted with a concrete counterexample model.
+    Counterexample { model: Model<'id>, steps_used: u32 },
+    /// Solver could not soundly decide the obligation (Rule 3: never silently accepted).
+    Unknown { reason: UnknownReason, steps_used: u32 },
+}
+
+impl<'id> UnsafeCachedDischarge<'id> {
+    #[inline]
+    pub fn cert(&self) -> Option<ProofCert> {
+        match self {
+            UnsafeCachedDischarge::CacheHit { cert }
+            | UnsafeCachedDischarge::ProvedAndCached { cert, .. } => Some(*cert),
+            UnsafeCachedDischarge::Counterexample { .. }
+            | UnsafeCachedDischarge::Unknown { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub fn is_cache_hit(&self) -> bool {
+        matches!(self, UnsafeCachedDischarge::CacheHit { .. })
+    }
+
+    #[inline]
+    pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
+        match self {
+            UnsafeCachedDischarge::CacheHit { .. }
+            | UnsafeCachedDischarge::ProvedAndCached { .. }
+            | UnsafeCachedDischarge::Unknown { .. } => {}
+            UnsafeCachedDischarge::Counterexample { model, .. } => model.free(alloc),
+        }
+    }
+}
+
+impl<'id> DropWith<&BrandedAlloc<'id, Alloc<'_>>> for UnsafeCachedDischarge<'id> {
+    #[inline]
+    fn drop_with(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
+        self.free(alloc);
+    }
+}
+
+/// Discharges `ob` using the modular content-addressed [`ProofDb`] keyed by `proof_key`
+/// (`(item_body_digest, inline_spec_digest, ordered_callee_spec_digests)` — strictly excluding
+/// callee bodies, Rule 21).
+///
+/// On cache hit with matching witness tag and required rule mask, marks `ob.status` as
+/// [`UnsafeProofStatus::Proved`] immediately without re-running the solver. On cache miss,
+/// invokes [`UnsafeObligation::prove_and_discharge`] and inserts the sealed [`ProofCert`] into
+/// `db`.
+pub fn prove_or_reuse_unsafe_obligation<'id>(
+    ob: &mut UnsafeObligation,
+    ir: &VerifyIr<'id>,
+    proof_key: ProofKey,
+    db: &mut ProofDb<'id>,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<UnsafeCachedDischarge<'id>, UnsafeProveError> {
+    let required_mask = ob.kind.required_rule_mask();
+    if let Some(cert) = db.get(proof_key)
+        && cert.witness_kind_tag() == witness_tags::UNSAFE_DISCHARGE
+        && (cert.checked_rules_mask() & required_mask) == required_mask
+    {
+        ob.status = UnsafeProofStatus::Proved { cert_digest: cert.cert_digest() };
+        return Ok(UnsafeCachedDischarge::CacheHit { cert });
+    }
+
+    match ob.prove_and_discharge(ir, proof_key, alloc)? {
+        UnsafeDischargeOutcome::Discharged { cert, backing_proof } => {
+            let _ = db.insert(cert, alloc).map_err(UnsafeProveError::ProofDbError)?;
+            Ok(UnsafeCachedDischarge::ProvedAndCached { cert, backing_proof })
+        }
+        UnsafeDischargeOutcome::Counterexample { model, steps_used } => {
+            Ok(UnsafeCachedDischarge::Counterexample { model, steps_used })
+        }
+        UnsafeDischargeOutcome::Unknown { reason, steps_used } => {
+            Ok(UnsafeCachedDischarge::Unknown { reason, steps_used })
+        }
     }
 }

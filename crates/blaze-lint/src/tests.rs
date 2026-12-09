@@ -3510,13 +3510,14 @@ fn unproven_unsafe_warns_even_with_safety_comment() {
         [("unproven-unsafe", "unsafe")]
     );
 
-    // Does NOT fire on `unsafe extern`, `#[unsafe(no_mangle)]`, `unsafe fn` signatures, or `unsafe impl`.
+    // Does NOT fire on `unsafe trait`, `unsafe extern { ... }`, `#[unsafe(no_mangle)]`,
+    // `unsafe fn(...)` function pointer types, string literals, or `#[test]` items.
     none(rule, &[
-        "unsafe fn f() {}",
-        "unsafe impl Send for S {}",
         "unsafe trait T {}",
         "unsafe extern \"C\" { fn c_call(); }",
         "#[unsafe(no_mangle)]\npub extern \"C\" fn exported() {}",
+        "type Callback = unsafe fn(u32) -> u32;",
+        "fn take(cb: unsafe extern \"C\" fn(i32)) { let _ = cb; }",
         "fn f() { let s = \"unsafe { g() }\"; }",
         "#[test]\nfn t() { unsafe { g() } }",
     ]);
@@ -3603,6 +3604,59 @@ fn local_blaze_trust_boundary_silences_unproven_unsafe() {
         found(&only, "fn f() {\n    #[blaze::trust(unsafe, reason = \"raw syscall\")]\n    unsafe { g() }\n    unsafe { h() }\n}", FILE),
         [("unproven-unsafe", "unsafe")]
     );
+}
+
+#[test]
+fn unproven_unsafe_covers_unsafe_fn_and_unsafe_impl() {
+    let rule = Rule::UnprovenUnsafe;
+    let only = RuleSet::only(&[rule]);
+
+    // Bare `unsafe fn`, `unsafe extern "C" fn`, and `unsafe impl` all warn by default.
+    for bad in [
+        "unsafe fn read_raw(p: *const u8) -> u8 { *p }",
+        // Parameter literally named `is` must NOT be misread as an `is` pattern-type refinement.
+        "unsafe fn read_raw_is(is: *const u8) -> u8 { *is }",
+        "pub unsafe extern \"C\" fn ffi_entry(x: u32) -> u32 { x }",
+        // `ensures` alone is not a caller-facing safety precondition for `unsafe fn`.
+        "unsafe fn f(x: u32) -> (r: u32) ensures(r >= x) { x }",
+        // `#[blaze::proof(..)]` alone is not a caller-facing `requires(..)` on `unsafe fn`.
+        "#[blaze::proof(true)]\nunsafe fn vacuous(x: u32) -> u32 { x }",
+        "unsafe impl Send for MyBox {}",
+        "unsafe impl<T: Send> Sync for MyBox<T> {}",
+    ] {
+        assert_eq!(
+            found(&only, bad, FILE),
+            [("unproven-unsafe", "unsafe")],
+            "expected unproven-unsafe on:\n{bad}",
+        );
+    }
+
+    // Discharged `unsafe fn` (`requires`, inline param refinement, `where` refinement, or `#[blaze::trust]`)
+    // and discharged `unsafe impl` (`#[blaze::proof]` or `#[blaze::trust]`) stay silent.
+    none(rule, &[
+        "unsafe fn read_at(len: usize, idx: usize) requires(len > 0 && idx < len) {}",
+        "unsafe fn read_at(len: usize, idx: usize) requires len > 0 && idx < len { unsafe { g() } }",
+        "unsafe fn read_refined(idx: usize where idx < 16) -> usize { idx }",
+        "unsafe fn read_pat(idx: u32 is 1..) -> u32 { idx }",
+        "#[blaze::trust(unsafe, reason = \"kernel ABI\")]\nunsafe fn raw_syscall() { unsafe { g() } }",
+        "#[blaze::proof(unique_ownership)]\nunsafe impl Send for MyBox {}",
+        "#[blaze::proof(unique_ownership)]\nunsafe impl<A, B> Send for Pair<A, B> where A: Send, B: Send {}",
+        "#[blaze::trust(unsafe, reason = \"immutable hardware handle\")]\nunsafe impl Sync for MyBox {}",
+    ]);
+
+    // Crisp actionable messages for `unsafe fn` and `unsafe impl`.
+    let alloc = blaze_own::testing::heap().alloc();
+    for (src, expected_sub) in [
+        ("unsafe fn f() {}", "`unsafe fn` has no machine-checked safety contract"),
+        ("unsafe impl Send for S {}", "`unsafe impl` has no machine-checked proof obligation"),
+    ] {
+        let mut out = Findings::new_in(alloc);
+        let _ = lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).expect("lint");
+        assert_eq!(out.list.len(), 1, "expected 1 finding for {src}");
+        let mut msg = FixedString::<2048>::new();
+        show_message(&only, src, &out, &out.list[0], &mut msg);
+        assert!(msg.as_str().contains(expected_sub), "unexpected message: {}", msg.as_str());
+    }
 }
 
 #[test]

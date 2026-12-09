@@ -511,6 +511,7 @@ dependencies = [
  "blaze-toolchain",
  "blaze-typeck",
  "blaze-unit-graph",
+ "blaze-verify",
  "blaze-world",
  "blaze-zir",
  "edition",

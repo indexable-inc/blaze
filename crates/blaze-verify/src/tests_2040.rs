@@ -1161,3 +1161,107 @@ fn codedb_enforces_explicit_capacity_bounds() {
         );
     });
 }
+
+#[test]
+fn valid_entry_args_discharges_safe_refs_and_refuses_raw_ptr_and_unsafe_cell_alias() {
+    use crate::unsafe_prove::{
+        EntryParamFacts, EntryParamKind, UnsafeCachedDischarge, prove_or_reuse_unsafe_obligation,
+        synthesize_valid_entry_assumptions,
+    };
+
+    run_leak_checked(|alloc| {
+        let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), move |v: VerifyIr<'_>| {
+            v.free(alloc);
+        });
+        let mut db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), move |d: ProofDb<'_>| {
+            d.free(alloc);
+        });
+
+        let bool_sort = IntSort::Range { min: 0, max: 1 };
+        let ref_nn = ir.add_var("r_non_null", bool_sort, alloc).ok().unwrap();
+        let ref_al = ir.add_var("r_aligned", bool_sort, alloc).ok().unwrap();
+        let ref_lv = ir.add_var("r_live", bool_sort, alloc).ok().unwrap();
+        let ref_vb = ir.add_var("r_valid_bits", bool_sort, alloc).ok().unwrap();
+
+        let raw_nn = ir.add_var("p_non_null", bool_sort, alloc).ok().unwrap();
+        let cell_nn = ir.add_var("c_non_null", bool_sort, alloc).ok().unwrap();
+        let cell_nma = ir.add_var("c_no_mut_alias", bool_sort, alloc).ok().unwrap();
+
+        let params = [
+            EntryParamFacts {
+                kind: EntryParamKind::SharedRef { align: 4, is_zst: false },
+                non_null: Some(ref_nn),
+                aligned: Some(ref_al),
+                live: Some(ref_lv),
+                valid_bits: Some(ref_vb),
+                no_mut_alias: None,
+                slice_len: None,
+            },
+            EntryParamFacts {
+                kind: EntryParamKind::RawPtr { is_mut: false },
+                non_null: Some(raw_nn),
+                aligned: None,
+                live: None,
+                valid_bits: None,
+                no_mut_alias: None,
+                slice_len: None,
+            },
+            EntryParamFacts {
+                kind: EntryParamKind::UnsafeCellRef { align: 4 },
+                non_null: Some(cell_nn),
+                aligned: None,
+                live: None,
+                valid_bits: None,
+                no_mut_alias: Some(cell_nma),
+                slice_len: None,
+            },
+        ];
+
+        let entry = synthesize_valid_entry_assumptions(&mut ir, &params, alloc).ok().unwrap();
+        let one = ir.const_int(1, alloc).ok().unwrap();
+
+        // 1. Safe `&T` non-null discharges AND caches in `ProofDb`.
+        let ref_nn_e = ir.var(ref_nn, alloc).ok().unwrap();
+        let ref_goal = ir.eq(ref_nn_e, one, alloc).ok().unwrap();
+        let ref_imp = ir.implies(entry, ref_goal, alloc).ok().unwrap();
+        let key = ProofKey::derive(
+            BodyDigest::from_bytes(b"safe_ref_read"),
+            SpecDigest::from_bytes(b"fn(&u32)->u32"),
+            &[SpecDigest::from_bytes(b"ptr::read")],
+        );
+        let mut ob_safe = UnsafeObligation::new(ItemId(1), 12, UnsafeObligationKind::PtrNonNull, ref_imp);
+        let first = prove_or_reuse_unsafe_obligation(&mut ob_safe, &ir, key, &mut db, alloc).ok().unwrap();
+        assert!(matches!(first, UnsafeCachedDischarge::ProvedAndCached { .. }));
+        first.free(alloc);
+        assert!(ob_safe.status.is_proved());
+
+        // Second discharge with identical modular ProofKey hits ProofDb cache!
+        let mut ob_safe_2 = UnsafeObligation::new(ItemId(1), 12, UnsafeObligationKind::PtrNonNull, ref_imp);
+        let second = prove_or_reuse_unsafe_obligation(&mut ob_safe_2, &ir, key, &mut db, alloc).ok().unwrap();
+        assert!(second.is_cache_hit());
+        second.free(alloc);
+        assert!(ob_safe_2.status.is_proved());
+
+        // 2. Raw `*const T` has ZERO synthetic validity -> counterexample!
+        let raw_nn_e = ir.var(raw_nn, alloc).ok().unwrap();
+        let raw_goal = ir.eq(raw_nn_e, one, alloc).ok().unwrap();
+        let raw_imp = ir.implies(entry, raw_goal, alloc).ok().unwrap();
+        let raw_key = ProofKey::derive(BodyDigest::from_bytes(b"raw_deref"), SpecDigest::from_bytes(b"fn(*const u32)"), &[]);
+        let mut ob_raw = UnsafeObligation::new(ItemId(2), 4, UnsafeObligationKind::PtrNonNull, raw_imp);
+        let raw_out = prove_or_reuse_unsafe_obligation(&mut ob_raw, &ir, raw_key, &mut db, alloc).ok().unwrap();
+        assert!(matches!(raw_out, UnsafeCachedDischarge::Counterexample { .. }));
+        raw_out.free(alloc);
+        assert!(ob_raw.status.is_unproven());
+
+        // 3. `&UnsafeCell<T>` is non-null, but does NOT imply `no_mut_alias == 1`!
+        let cell_nma_e = ir.var(cell_nma, alloc).ok().unwrap();
+        let cell_goal = ir.eq(cell_nma_e, one, alloc).ok().unwrap();
+        let cell_imp = ir.implies(entry, cell_goal, alloc).ok().unwrap();
+        let cell_key = ProofKey::derive(BodyDigest::from_bytes(b"cell_mut"), SpecDigest::from_bytes(b"fn(&UnsafeCell<u32>)"), &[]);
+        let mut ob_cell = UnsafeObligation::new(ItemId(3), 8, UnsafeObligationKind::NoMutableAlias, cell_imp);
+        let cell_out = prove_or_reuse_unsafe_obligation(&mut ob_cell, &ir, cell_key, &mut db, alloc).ok().unwrap();
+        assert!(matches!(cell_out, UnsafeCachedDischarge::Counterexample { .. }));
+        cell_out.free(alloc);
+        assert!(ob_cell.status.is_unproven());
+    });
+}

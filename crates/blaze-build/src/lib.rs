@@ -56,7 +56,10 @@ use blaze_typeck::{
     PatId, PortableTys,
 };
 
-pub use air_lower::{CalleeTarget, LoweredAir, lower_checked_to_air, lower_closure_to_air};
+pub use air_lower::{
+    CalleeTarget, ContractAssumeMode, LoweredAir, lower_checked_to_air,
+    lower_checked_to_air_with_contracts, lower_closure_to_air,
+};
 pub use air_machine::build_do_machine_body;
 pub use air_stage_b::{
     AirCoroutine, AirStageB, ColdAirStageB, PreparedAirStageB, build_air_stage_b,

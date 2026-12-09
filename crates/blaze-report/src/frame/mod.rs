@@ -891,12 +891,32 @@ pub const fn lint_fix_box(rule: &str) -> Option<FixBox<'static>> {
             code_lines: &["#[expect(blaze::chained_str_match, reason = \"...\")]"],
         },
     ];
+    const UNPROVEN_UNSAFE_OPTIONS: [FixOption<'static>; 2] = [
+        FixOption {
+            label: "Attach a machine-checked proof or `requires(...)` safety contract (verified by `blaze prove`)",
+            file_hint: "",
+            command: "blaze prove",
+            code_lines: &[
+                "#[blaze::proof(idx < slice.len())] // on `unsafe { ... }` or `unsafe impl`",
+                "unsafe fn read_at(slice: &[u8], idx: usize) requires(idx < slice.len())",
+            ],
+        },
+        FixOption {
+            label: "Mark an irreducible FFI/hardware trust boundary explicitly for `blaze prove --tcb-audit`",
+            file_hint: "",
+            command: "blaze prove --tcb-audit",
+            code_lines: &[
+                "#[blaze::trust(unsafe, reason = \"describe the irreducible hardware/FFI invariant\")]",
+            ],
+        },
+    ];
     match rule.as_bytes() {
         b"shared-lock" => Some(FixBox { title: "fix", options: &SHARED_LOCK_OPTIONS }),
         b"prefer-expect-over-allow" => Some(FixBox { title: "fix", options: &PREFER_EXPECT_OPTIONS }),
         b"collect-then-iter" => Some(FixBox { title: "fix", options: &COLLECT_THEN_ITER_OPTIONS }),
         b"alloc-in-loop" => Some(FixBox { title: "fix", options: &ALLOC_IN_LOOP_OPTIONS }),
         b"chained-str-match" => Some(FixBox { title: "fix", options: &CHAINED_STR_MATCH_OPTIONS }),
+        b"unproven-unsafe" => Some(FixBox { title: "fix", options: &UNPROVEN_UNSAFE_OPTIONS }),
         _ => edition_fix_box(rule),
     }
 }
