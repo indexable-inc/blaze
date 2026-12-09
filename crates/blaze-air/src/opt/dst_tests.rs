@@ -1,20 +1,15 @@
 //! Deterministic Simulation Tests (DST) and planted-bug controls for the Stage B CPU
 //! optimization pipeline (`rust_mem_opt`, `egraph_bce`, `cpu_autovec`, `pgo_inline_outline`).
-//!
-//! Includes a zero-`std`, zero-`unsafe` Stage B fixture reference evaluator supporting scalar
-//! integer/float ops, 128-bit `NEON` and 256-bit `AVX2` vectors, vector loads/stores,
-//! reductions, exact trap codes, bulk memory, relocated data, and direct calls.
 #![blaze::sans_io]
 
 use core::fmt;
 
 use blaze_lir::builder::{Builder, MemAttrs, Param, Variadic};
 use blaze_lir::eval::{Outcome as LirOutcome, Val as LirVal, run_in as lir_run_in};
-use blaze_lir::func::{BlockKind, Conv, DataId, RefId, RefKind};
+use blaze_lir::func::{BlockKind, Conv, RefId, RefKind};
 use blaze_lir::{Block, Flags, Func, IntCond, Op, Ty, Value, View};
-use blaze_own::cap::Vec;
 use blaze_own::testing::heap;
-use blaze_own::{Alloc, DropWith};
+use blaze_own::Alloc;
 use blaze_sim::{Broken, Config, Planted, Tape};
 
 use super::cpu_autovec::{
@@ -26,1042 +21,13 @@ use super::egraph_bce::{
     optimize_egraph_and_bce_with_policy,
 };
 use super::pgo_inline_outline::{
-    BlockWeight, BranchWeight, CallSiteWeight, CalleeInfo, CalleeProvider, NoCallees,
+    BlockWeight, BranchWeight, CallSiteWeight, CalleeInfo, NoCallees,
     PgoInlineOutlineConfig, PgoProfileView, SliceCalleeProvider,
 };
 use super::{
-    OptLevel, RustMemOptConfig, StageBOptConfig, const_float_of, const_int_of, drop_outlined_helpers,
-    eval_fcmp_f64, eval_icmp, guard_vec,
-    optimize_stage_b_pipeline, sign_extend, width_mask,
+    OptLevel, RustMemOptConfig, StageBOptConfig, drop_outlined_helpers, optimize_stage_b_pipeline,
 };
-
-// ---------------------------------------------------------------------------
-// Stage B Reference Evaluator (Scalar + NEON 128-bit + AVX2 256-bit)
-// ---------------------------------------------------------------------------
-
-const MAX_EVAL_STEPS: u64 = 250_000;
-const MAX_CALL_DEPTH: u32 = 16;
-const BUF_STRIDE_ADDR: u64 = 0x0001_0000;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SimVal {
-    Scalar(u128),
-    Ptr { buf: u32, offset: i64 },
-    Vec { bytes: [u8; 32], ty: Ty },
-    Uninit,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-enum EvalOutcome {
-    Returned([u128; 2], usize),
-    ReturnedVals([SimVal; 2], usize),
-    Trapped(u32),
-    Unreachable,
-    OutOfBounds,
-    OutOfFuel,
-    EvalFailed(&'static str),
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct EvalReport {
-    outcome: EvalOutcome,
-    vec_ops_executed: u64,
-}
-
-struct MemBuffer {
-    bytes: Vec<u8>,
-    alive: bool,
-    is_stack_slot: bool,
-    read_only: bool,
-}
-
-#[derive(Clone, Copy)]
-struct PtrReloc {
-    buf: u32,
-    offset: usize,
-    len: usize,
-    value: SimVal,
-}
-
-struct EvalMem<'a> {
-    alloc: Alloc<'a>,
-    bufs: Vec<MemBuffer>,
-    data_ptr_relocs: Vec<PtrReloc>,
-}
-
-impl<'a> EvalMem<'a> {
-    fn new(alloc: Alloc<'a>) -> Self {
-        with alloc = alloc {
-            Self { alloc, bufs: Vec::new(), data_ptr_relocs: Vec::new() }
-        }
-    }
-
-    fn alloc_buf(&mut self, len: usize) -> u32 {
-        self.alloc_filled(len, 0)
-    }
-
-    fn alloc_filled(&mut self, len: usize, byte: u8) -> u32 {
-        let id = self.bufs.len() as u32;
-        let alloc = self.alloc;
-        with alloc = alloc {
-            self.bufs.push(MemBuffer {
-                bytes: Vec::from_elem(byte, len),
-                alive: true,
-                is_stack_slot: false,
-                read_only: false,
-            });
-        }
-        id
-    }
-
-    fn alloc_i32_slice(&mut self, elems: &[i32]) -> u32 {
-        let id = self.alloc_buf(elems.len() * 4);
-        let dst = &mut self.bufs[id as usize].bytes;
-        for (i, &v) in elems.iter().enumerate() {
-            let b = v.to_le_bytes();
-            dst[i * 4..i * 4 + 4].copy_from_slice(&b);
-        }
-        id
-    }
-
-    fn alloc_i64_slice(&mut self, elems: &[i64]) -> u32 {
-        let id = self.alloc_buf(elems.len() * 8);
-        let dst = &mut self.bufs[id as usize].bytes;
-        for (i, &v) in elems.iter().enumerate() {
-            let b = v.to_le_bytes();
-            dst[i * 8..i * 8 + 8].copy_from_slice(&b);
-        }
-        id
-    }
-
-    fn alloc_f32_slice(&mut self, elems: &[f32]) -> u32 {
-        let id = self.alloc_buf(elems.len() * 4);
-        let dst = &mut self.bufs[id as usize].bytes;
-        for (i, &v) in elems.iter().enumerate() {
-            let b = v.to_bits().to_le_bytes();
-            dst[i * 4..i * 4 + 4].copy_from_slice(&b);
-        }
-        id
-    }
-
-    fn access_range(
-        &self,
-        buf: u32,
-        offset: i64,
-        len: usize,
-        write: bool,
-    ) -> Result<core::ops::Range<usize>, EvalOutcome> {
-        let b = self.bufs.get(buf as usize).ok_or(EvalOutcome::OutOfBounds)?;
-        if !b.alive {
-            return Err(EvalOutcome::EvalFailed("use of dead buffer"));
-        }
-        if write && b.read_only {
-            return Err(EvalOutcome::EvalFailed("write to read-only buffer"));
-        }
-        let start = usize::try_from(offset).map_err(|_| EvalOutcome::OutOfBounds)?;
-        let end = start.checked_add(len).ok_or(EvalOutcome::OutOfBounds)?;
-        if end > b.bytes.len() {
-            return Err(EvalOutcome::OutOfBounds);
-        }
-        Ok(start..end)
-    }
-
-    fn checked_read(&self, buf: u32, offset: i64, len: usize) -> Result<&[u8], EvalOutcome> {
-        let range = self.access_range(buf, offset, len, false)?;
-        Ok(&self.bufs[buf as usize].bytes.as_slice()[range])
-    }
-
-    fn forget_relocs(&mut self, buf: u32, range: core::ops::Range<usize>) {
-        if range.is_empty() {
-            return;
-        }
-        let mut i = 0;
-        while i < self.data_ptr_relocs.len() {
-            let r = self.data_ptr_relocs[i];
-            if r.buf == buf && r.offset < range.end && range.start < r.offset + r.len {
-                self.data_ptr_relocs.remove_swap(i);
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    fn write_bytes(&mut self, buf: u32, offset: i64, data: &[u8]) -> Result<(), EvalOutcome> {
-        let range = self.access_range(buf, offset, data.len(), true)?;
-        self.forget_relocs(buf, range.clone());
-        self.bufs[buf as usize].bytes.as_mut_slice()[range].copy_from_slice(data);
-        Ok(())
-    }
-
-    fn record_ptr(&mut self, buf: u32, offset: usize, len: usize, value: SimVal) {
-        let alloc = self.alloc;
-        with alloc = alloc {
-            self.data_ptr_relocs.push(PtrReloc { buf, offset, len, value });
-        }
-    }
-
-    fn set_slot_liveness(&mut self, id: u32, alive: bool) {
-        let b = &mut self.bufs[id as usize];
-        b.alive = alive;
-        b.bytes.as_mut_slice().fill(if alive { 0xCC } else { 0xDD });
-        let len = b.bytes.len();
-        self.forget_relocs(id, 0..len);
-    }
-
-    fn materialize_data(
-        &mut self,
-        view: View<'_>,
-        reference: RefId,
-        data_bufs: &mut [Option<u32>],
-    ) -> Result<u32, EvalOutcome> {
-        let reference = view.reference(reference);
-        if reference.kind != RefKind::Data as u32 {
-            return Err(EvalOutcome::EvalFailed("unsupported data relocation target"));
-        }
-        let data = DataId(reference.place);
-        if let Some(buf) = data_bufs[data.index()] {
-            return Ok(buf);
-        }
-        let bytes = view.data_bytes_of(data);
-        let buf = self.alloc_buf(bytes.len());
-        data_bufs[data.index()] = Some(buf);
-        self.write_bytes(buf, 0, bytes)?;
-        let ptr_len = view.head.ptr_bits as usize / 8;
-        for reloc in view.data_relocs_of(data) {
-            let target = self.materialize_data(view, RefId(reloc.target), data_bufs)?;
-            let address = Self::ptr_addr(target, reloc.addend).to_le_bytes();
-            self.write_bytes(buf, i64::from(reloc.offset), &address[..ptr_len])?;
-            self.record_ptr(
-                buf,
-                reloc.offset as usize,
-                ptr_len,
-                SimVal::Ptr { buf: target, offset: reloc.addend },
-            );
-        }
-        self.bufs[buf as usize].read_only = true;
-        Ok(buf)
-    }
-
-    fn eval_bulk(
-        &mut self,
-        op: Op,
-        dst: SimVal,
-        src: SimVal,
-        len: usize,
-    ) -> Result<SimVal, EvalOutcome> {
-        if op == Op::Memcmp && len == 0 {
-            return Ok(SimVal::Scalar(0));
-        }
-        let SimVal::Ptr { buf: dst_buf, offset: dst_off } = dst else {
-            return Err(EvalOutcome::EvalFailed("bulk memory operation with non-ptr"));
-        };
-        if op == Op::Memset {
-            let SimVal::Scalar(byte) = src else {
-                return Err(EvalOutcome::EvalFailed("memset with non-scalar byte"));
-            };
-            let range = self.access_range(dst_buf, dst_off, len, true)?;
-            self.forget_relocs(dst_buf, range.clone());
-            self.bufs[dst_buf as usize].bytes.as_mut_slice()[range].fill(byte as u8);
-            return Ok(SimVal::Uninit);
-        }
-        let SimVal::Ptr { buf: src_buf, offset: src_off } = src else {
-            return Err(EvalOutcome::EvalFailed("bulk memory operation with non-ptr source"));
-        };
-        let source = self.checked_read(src_buf, src_off, len)?;
-        if op == Op::Memcmp {
-            let lhs = self.checked_read(dst_buf, dst_off, len)?;
-            let diff = lhs
-                .iter()
-                .zip(source)
-                .find_map(|(&a, &b)| (a != b).then_some(i32::from(a) - i32::from(b)))
-                .unwrap_or(0);
-            return Ok(SimVal::Scalar(diff as u32 as u128));
-        }
-
-        let dest = self.access_range(dst_buf, dst_off, len, true)?;
-        let alloc = self.alloc;
-        let bytes = guard_vec(with alloc = alloc { Vec::from_slice(source) }, alloc);
-        let mut relocs = guard_vec(with alloc = alloc { Vec::new() }, alloc);
-        let start = src_off as usize;
-        for &r in self.data_ptr_relocs.as_slice() {
-            if r.buf == src_buf && r.offset >= start && r.offset + r.len <= start + len {
-                with alloc = alloc {
-                    relocs.push(r);
-                }
-            }
-        }
-        self.write_bytes(dst_buf, dst_off, bytes.as_slice())?;
-        for r in relocs.as_slice() {
-            self.record_ptr(dst_buf, dest.start + (r.offset - start), r.len, r.value);
-        }
-        Ok(SimVal::Uninit)
-    }
-
-    fn eval_allocator(&mut self, name: &str, args: &[SimVal]) -> Result<SimVal, EvalOutcome> {
-        match (name, args) {
-            ("__rust_alloc" | "__rust_alloc_zeroed", [SimVal::Scalar(size), SimVal::Scalar(_)]) => {
-                let size = usize::try_from(*size).map_err(|_| EvalOutcome::OutOfBounds)?;
-                let byte = if name == "__rust_alloc" { 0xAA } else { 0 };
-                Ok(SimVal::Ptr { buf: self.alloc_filled(size, byte), offset: 0 })
-            }
-            (
-                "__rust_dealloc",
-                [SimVal::Ptr { buf, offset: 0 }, SimVal::Scalar(_), SimVal::Scalar(_)],
-            ) => {
-                let b = self.bufs.get_mut(*buf as usize).ok_or(EvalOutcome::OutOfBounds)?;
-                if b.is_stack_slot || b.read_only {
-                    return Err(EvalOutcome::EvalFailed("dealloc of non-heap buffer"));
-                }
-                if !b.alive {
-                    return Err(EvalOutcome::EvalFailed("double free"));
-                }
-                b.alive = false;
-                Ok(SimVal::Uninit)
-            }
-            _ => Err(EvalOutcome::EvalFailed("invalid allocator call")),
-        }
-    }
-
-    fn ptr_addr(buf: u32, offset: i64) -> u64 {
-        let base = u64::from(buf + 1).wrapping_mul(BUF_STRIDE_ADDR);
-        base.wrapping_add(offset as u64)
-    }
-
-    fn free(mut self) {
-        let alloc = self.alloc;
-        while let Some(buf) = self.bufs.pop() {
-            buf.bytes.drop_with(alloc);
-        }
-        self.bufs.drop_with(alloc);
-        self.data_ptr_relocs.drop_with(alloc);
-    }
-}
-
-fn eval_int_bin(op: Op, a: u128, b: u128, width: u32) -> Result<u128, u32> {
-    let m = width_mask(width);
-    let ua = a & m;
-    let ub = b & m;
-    let sa = sign_extend(ua, width);
-    let sb = sign_extend(ub, width);
-    let res = match op {
-        Op::Add => ua.wrapping_add(ub),
-        Op::Sub => ua.wrapping_sub(ub),
-        Op::Mul => ua.wrapping_mul(ub),
-        Op::Udiv => {
-            if ub == 0 {
-                return Err(0);
-            }
-            ua / ub
-        }
-        Op::Urem => {
-            if ub == 0 {
-                return Err(0);
-            }
-            ua % ub
-        }
-        Op::Sdiv => {
-            let min_s = if width >= 128 { i128::MIN } else { -(1i128 << (width - 1)) };
-            if sb == 0 || (sa == min_s && sb == -1) {
-                return Err(0);
-            }
-            (sa / sb) as u128
-        }
-        Op::Srem => {
-            let min_s = if width >= 128 { i128::MIN } else { -(1i128 << (width - 1)) };
-            if sb == 0 || (sa == min_s && sb == -1) {
-                return Err(0);
-            }
-            (sa % sb) as u128
-        }
-        Op::And => ua & ub,
-        Op::Or => ua | ub,
-        Op::Xor => ua ^ ub,
-        Op::Shl => ua.wrapping_shl((ub as u32) & (width - 1)),
-        Op::Lshr => ua.wrapping_shr((ub as u32) & (width - 1)),
-        Op::Ashr => (sa.wrapping_shr((ub as u32) & (width - 1))) as u128,
-        Op::Umin => ua.min(ub),
-        Op::Umax => ua.max(ub),
-        Op::Smin => sa.min(sb) as u128,
-        Op::Smax => sa.max(sb) as u128,
-        _ => return Err(u32::MAX),
-    };
-    Ok(res & m)
-}
-
-fn eval_float_bin(op: Op, ty: Ty, a_bits: u128, b_bits: u128) -> Result<u128, &'static str> {
-    if ty == Ty::F32 {
-        let a = f32::from_bits(a_bits as u32);
-        let b = f32::from_bits(b_bits as u32);
-        let r = match op {
-            Op::Fadd => a + b,
-            Op::Fsub => a - b,
-            Op::Fmul => a * b,
-            Op::Fdiv => a / b,
-            Op::FminNum => a.min(b),
-            Op::FmaxNum => a.max(b),
-            _ => return Err("unsupported f32 binary op"),
-        };
-        Ok(u128::from(r.to_bits()))
-    } else if ty == Ty::F64 {
-        let a = f64::from_bits(a_bits as u64);
-        let b = f64::from_bits(b_bits as u64);
-        let r = match op {
-            Op::Fadd => a + b,
-            Op::Fsub => a - b,
-            Op::Fmul => a * b,
-            Op::Fdiv => a / b,
-            Op::FminNum => a.min(b),
-            Op::FmaxNum => a.max(b),
-            _ => return Err("unsupported f64 binary op"),
-        };
-        Ok(u128::from(r.to_bits()))
-    } else {
-        Err("unsupported float type")
-    }
-}
-
-fn read_lane(bytes: &[u8; 32], lane: usize, lane_bytes: usize) -> u128 {
-    let start = lane * lane_bytes;
-    let mut acc = 0u128;
-    for i in (0..lane_bytes).rev() {
-        acc = (acc << 8) | u128::from(bytes[start + i]);
-    }
-    acc
-}
-
-fn write_lane(bytes: &mut [u8; 32], lane: usize, lane_bytes: usize, val: u128) {
-    let start = lane * lane_bytes;
-    for i in 0..lane_bytes {
-        bytes[start + i] = ((val >> (i * 8)) & 0xff) as u8;
-    }
-}
-
-fn eval_stage_b<C: CalleeProvider>(
-    view: View<'_>,
-    args: &[SimVal],
-    mem: &mut EvalMem<'_>,
-    callees: &C,
-    depth: u32,
-    alloc: Alloc<'_>,
-) -> EvalReport {
-    if depth > MAX_CALL_DEPTH {
-        return EvalReport { outcome: EvalOutcome::OutOfFuel, vec_ops_executed: 0 };
-    }
-    let mut slot_bufs = guard_vec(
-        with alloc = alloc { Vec::with_capacity(view.slots.len()) },
-        alloc,
-    );
-    for slot in view.slots {
-        let id = mem.alloc_filled(slot.size as usize, 0xCC);
-        mem.bufs[id as usize].is_stack_slot = true;
-        with alloc = alloc {
-            slot_bufs.push(id);
-        }
-    }
-    // Slots without an explicit SlotLive are live for the entire frame.
-    for inst in 0..view.len() {
-        if view.op(inst) == Op::SlotLive {
-            let slot = view.operands(inst).slot();
-            mem.set_slot_liveness(slot_bufs[slot.index()], false);
-        }
-    }
-    let report = eval_stage_b_frame(view, args, mem, callees, depth, alloc, slot_bufs.as_slice());
-    for &buf in slot_bufs.as_slice() {
-        mem.set_slot_liveness(buf, false);
-    }
-    report
-}
-
-fn eval_stage_b_frame<C: CalleeProvider>(
-    view: View<'_>,
-    args: &[SimVal],
-    mem: &mut EvalMem<'_>,
-    callees: &C,
-    depth: u32,
-    alloc: Alloc<'_>,
-    slot_bufs: &[u32],
-) -> EvalReport {
-    let fail = |why: &'static str, vops: u64| EvalReport {
-        outcome: EvalOutcome::EvalFailed(why),
-        vec_ops_executed: vops,
-    };
-    let mut vals = guard_vec(
-        with alloc = alloc { Vec::from_elem(SimVal::Uninit, view.len()) },
-        alloc,
-    );
-    let mut data_bufs = guard_vec(
-        with alloc = alloc { Vec::from_elem(None, view.datas.len()) },
-        alloc,
-    );
-
-    let entry_params = view.params(Block(0));
-    if args.len() != entry_params.len() {
-        return fail("argument count mismatch", 0);
-    }
-    for (k, p) in entry_params.enumerate() {
-        vals[p] = args[k];
-    }
-
-    let mut cur_block = 0u32;
-    let mut fuel = MAX_EVAL_STEPS;
-    let mut vec_ops_executed = 0u64;
-    let mut edge_scratch = guard_vec(with alloc = alloc { Vec::new() }, alloc);
-
-    loop {
-        let range = view.block(Block(cur_block));
-        let p_end = view.params(Block(cur_block)).end;
-        let mut transferred = false;
-        for inst in p_end..range.end {
-            if fuel == 0 {
-                return EvalReport { outcome: EvalOutcome::OutOfFuel, vec_ops_executed };
-            }
-            fuel -= 1;
-
-            let op = view.op(inst);
-            let ty = view.ty(Value(inst as u32));
-            let mut o = view.operands(inst);
-
-            match op {
-                Op::Iconst | Op::IconstWide => {
-                    if let Some((c, _)) = const_int_of(view, inst) {
-                        vals[inst] = SimVal::Scalar(c);
-                    }
-                }
-                Op::Fconst | Op::FconstWide => {
-                    if let Some((bits, _)) = const_float_of(view, inst) {
-                        vals[inst] = SimVal::Scalar(bits);
-                    }
-                }
-                Op::Uninit => vals[inst] = SimVal::Uninit,
-                Op::SlotAddr => {
-                    let s = o.slot();
-                    vals[inst] = SimVal::Ptr { buf: slot_bufs[s.index()], offset: 0 };
-                }
-                Op::DataAddr => {
-                    match mem.materialize_data(view, o.reference(), data_bufs.as_mut_slice()) {
-                        Ok(buf) => vals[inst] = SimVal::Ptr { buf, offset: 0 },
-                        Err(outcome) => return EvalReport { outcome, vec_ops_executed },
-                    }
-                }
-                Op::Assume => {
-                    let SimVal::Scalar(cond) = vals[o.value().index()] else {
-                        return fail("assume of non-scalar", vec_ops_executed);
-                    };
-                    if cond == 0 {
-                        return fail("violated assume", vec_ops_executed);
-                    }
-                }
-                Op::SlotLive | Op::SlotDead => {
-                    mem.set_slot_liveness(slot_bufs[o.slot().index()], op == Op::SlotLive);
-                }
-                Op::PtrAdd => {
-                    let p = vals[o.value().index()];
-                    let off_v = o.value();
-                    let off_w = view.ty(off_v).bits(view.head.ptr_bits);
-                    let SimVal::Ptr { buf, offset } = p else {
-                        return fail("ptr_add non-ptr", vec_ops_executed);
-                    };
-                    let SimVal::Scalar(raw_off) = vals[off_v.index()] else {
-                        return fail("ptr_add non-scalar offset", vec_ops_executed);
-                    };
-                    let delta = sign_extend(raw_off, off_w) as i64;
-                    vals[inst] = SimVal::Ptr { buf, offset: offset.wrapping_add(delta) };
-                }
-                Op::PtrAddr => {
-                    let SimVal::Ptr { buf, offset } = vals[o.value().index()] else {
-                        return fail("ptr_addr non-ptr", vec_ops_executed);
-                    };
-                    vals[inst] = SimVal::Scalar(u128::from(EvalMem::ptr_addr(buf, offset)));
-                }
-                Op::Load => {
-                    let p = vals[o.value().index()];
-                    let imm_off = i64::from(o.offset());
-                    let SimVal::Ptr { buf, offset } = p else {
-                        return fail("load non-ptr", vec_ops_executed);
-                    };
-                    let total_off = offset.wrapping_add(imm_off);
-                    let bits = ty.bits(view.head.ptr_bits);
-                    if ty.is_vector() && bits > 256 {
-                        return fail("vector load wider than 256 bits", vec_ops_executed);
-                    }
-                    let byte_len = bits.div_ceil(8) as usize;
-                    let slice = match mem.checked_read(buf, total_off, byte_len) {
-                        Ok(slice) => slice,
-                        Err(outcome) => return EvalReport { outcome, vec_ops_executed },
-                    };
-                    if ty == Ty::PTR {
-                        if let Some(reloc) = mem.data_ptr_relocs.as_slice().iter().find(|r| {
-                            r.buf == buf && r.offset == total_off as usize && r.len == byte_len
-                        }) {
-                            vals[inst] = reloc.value;
-                            continue;
-                        }
-                    }
-                    if ty.is_vector() {
-                        let mut bytes = [0u8; 32];
-                        bytes[..byte_len].copy_from_slice(slice);
-                        vals[inst] = SimVal::Vec { bytes, ty };
-                        vec_ops_executed += 1;
-                    } else {
-                        let mut acc = 0u128;
-                        for &b in slice.iter().rev() {
-                            acc = (acc << 8) | u128::from(b);
-                        }
-                        vals[inst] = SimVal::Scalar(acc & width_mask(bits));
-                    }
-                }
-                Op::Store => {
-                    let stored_v = o.value();
-                    let p = vals[o.value().index()];
-                    let imm_off = i64::from(o.offset());
-                    let SimVal::Ptr { buf, offset } = p else {
-                        return fail("store non-ptr", vec_ops_executed);
-                    };
-                    let total_off = offset.wrapping_add(imm_off);
-                    let sty = view.ty(stored_v);
-                    let bits = sty.bits(view.head.ptr_bits);
-                    if sty.is_vector() && bits > 256 {
-                        return fail("vector store wider than 256 bits", vec_ops_executed);
-                    }
-                    let byte_len = bits.div_ceil(8) as usize;
-                    let mut tmp = [0u8; 32];
-                    let stored = vals[stored_v.index()];
-                    match stored {
-                        SimVal::Scalar(val_bits) => {
-                            let masked = val_bits & width_mask(bits);
-                            for i in 0..byte_len {
-                                tmp[i] = ((masked >> (i * 8)) & 0xff) as u8;
-                            }
-                        }
-                        SimVal::Vec { bytes, .. } => {
-                            tmp[..byte_len].copy_from_slice(&bytes[..byte_len]);
-                            vec_ops_executed += 1;
-                        }
-                        SimVal::Ptr { buf, offset } => {
-                            let address = EvalMem::ptr_addr(buf, offset).to_le_bytes();
-                            tmp[..byte_len].copy_from_slice(&address[..byte_len]);
-                        }
-                        SimVal::Uninit => return fail("store uninit", vec_ops_executed),
-                    }
-                    if let Err(outcome) = mem.write_bytes(buf, total_off, &tmp[..byte_len]) {
-                        return EvalReport { outcome, vec_ops_executed };
-                    }
-                    if matches!(stored, SimVal::Ptr { .. }) {
-                        mem.record_ptr(buf, total_off as usize, byte_len, stored);
-                    }
-                }
-                Op::Memcpy | Op::Memset | Op::Memcmp => {
-                    let dst = vals[o.value().index()];
-                    let src = vals[o.value().index()];
-                    let SimVal::Scalar(len) = vals[o.value().index()] else {
-                        return fail("bulk memory operation with non-scalar length", vec_ops_executed);
-                    };
-                    let Ok(len) = usize::try_from(len) else {
-                        return EvalReport { outcome: EvalOutcome::OutOfBounds, vec_ops_executed };
-                    };
-                    match mem.eval_bulk(op, dst, src, len) {
-                        Ok(value) => vals[inst] = value,
-                        Err(outcome) => return EvalReport { outcome, vec_ops_executed },
-                    }
-                }
-                Op::Add
-                | Op::Sub
-                | Op::Mul
-                | Op::Udiv
-                | Op::Sdiv
-                | Op::Urem
-                | Op::Srem
-                | Op::And
-                | Op::Or
-                | Op::Xor
-                | Op::Shl
-                | Op::Lshr
-                | Op::Ashr
-                | Op::Umin
-                | Op::Umax
-                | Op::Smin
-                | Op::Smax => {
-                    let va = vals[o.value().index()];
-                    let vb = vals[o.value().index()];
-                    if ty.is_vector() {
-                        if ty.bits(view.head.ptr_bits) > 256 {
-                            return fail("vector op wider than 256 bits", vec_ops_executed);
-                        }
-                        let (SimVal::Vec { bytes: ba, .. }, SimVal::Vec { bytes: bb, .. }) =
-                            (va, vb)
-                        else {
-                            return fail("vector binop non-vector operand", vec_ops_executed);
-                        };
-                        let lanes = ty.lanes() as usize;
-                        let lw = ty.elem().bits(view.head.ptr_bits);
-                        if lw < 8 || lw % 8 != 0 {
-                            return fail("sub-byte vector lane", vec_ops_executed);
-                        }
-                        let lb = (lw / 8) as usize;
-                        let mut out = [0u8; 32];
-                        for l in 0..lanes {
-                            let la = read_lane(&ba, l, lb);
-                            let lb_v = read_lane(&bb, l, lb);
-                            let Ok(r) = eval_int_bin(op, la, lb_v, lw) else {
-                                return EvalReport {
-                                    outcome: EvalOutcome::Trapped(0),
-                                    vec_ops_executed,
-                                };
-                            };
-                            write_lane(&mut out, l, lb, r);
-                        }
-                        vals[inst] = SimVal::Vec { bytes: out, ty };
-                        vec_ops_executed += 1;
-                    } else {
-                        let (SimVal::Scalar(a), SimVal::Scalar(b)) = (va, vb) else {
-                            return fail("scalar binop non-scalar", vec_ops_executed);
-                        };
-                        let w = ty.bits(view.head.ptr_bits);
-                        match eval_int_bin(op, a, b, w) {
-                            Ok(r) => vals[inst] = SimVal::Scalar(r),
-                            Err(code) => {
-                                return EvalReport {
-                                    outcome: EvalOutcome::Trapped(code),
-                                    vec_ops_executed,
-                                };
-                            }
-                        }
-                    }
-                }
-                Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::FminNum | Op::FmaxNum => {
-                    let va = vals[o.value().index()];
-                    let vb = vals[o.value().index()];
-                    if ty.is_vector() {
-                        if ty.bits(view.head.ptr_bits) > 256 {
-                            return fail("vector float op wider than 256 bits", vec_ops_executed);
-                        }
-                        let (SimVal::Vec { bytes: ba, .. }, SimVal::Vec { bytes: bb, .. }) =
-                            (va, vb)
-                        else {
-                            return fail("vector float binop non-vector", vec_ops_executed);
-                        };
-                        let lanes = ty.lanes() as usize;
-                        let lane_ty = ty.lane();
-                        let lb = (lane_ty.bits(view.head.ptr_bits) / 8) as usize;
-                        let mut out = [0u8; 32];
-                        for l in 0..lanes {
-                            let la = read_lane(&ba, l, lb);
-                            let lb_v = read_lane(&bb, l, lb);
-                            let Ok(r) = eval_float_bin(op, lane_ty, la, lb_v) else {
-                                return fail("unsupported vector float op", vec_ops_executed);
-                            };
-                            write_lane(&mut out, l, lb, r);
-                        }
-                        vals[inst] = SimVal::Vec { bytes: out, ty };
-                        vec_ops_executed += 1;
-                    } else {
-                        let (SimVal::Scalar(a), SimVal::Scalar(b)) = (va, vb) else {
-                            return fail("scalar float binop non-scalar", vec_ops_executed);
-                        };
-                        let Ok(r) = eval_float_bin(op, ty, a, b) else {
-                            return fail("unsupported scalar float op", vec_ops_executed);
-                        };
-                        vals[inst] = SimVal::Scalar(r);
-                    }
-                }
-                Op::Neg => {
-                    let SimVal::Scalar(a) = vals[o.value().index()] else {
-                        return fail("neg non-scalar", vec_ops_executed);
-                    };
-                    let w = ty.bits(view.head.ptr_bits);
-                    vals[inst] = SimVal::Scalar(a.wrapping_neg() & width_mask(w));
-                }
-                Op::Not => {
-                    let SimVal::Scalar(a) = vals[o.value().index()] else {
-                        return fail("not non-scalar", vec_ops_executed);
-                    };
-                    let w = ty.bits(view.head.ptr_bits);
-                    vals[inst] = SimVal::Scalar((!a) & width_mask(w));
-                }
-                Op::Zext | Op::Trunc => {
-                    let SimVal::Scalar(a) = vals[o.value().index()] else {
-                        return fail("zext/trunc non-scalar", vec_ops_executed);
-                    };
-                    let w = ty.bits(view.head.ptr_bits);
-                    vals[inst] = SimVal::Scalar(a & width_mask(w));
-                }
-                Op::Sext => {
-                    let sv = o.value();
-                    let SimVal::Scalar(a) = vals[sv.index()] else {
-                        return fail("sext non-scalar", vec_ops_executed);
-                    };
-                    let from_w = view.ty(sv).bits(view.head.ptr_bits);
-                    let to_w = ty.bits(view.head.ptr_bits);
-                    vals[inst] =
-                        SimVal::Scalar((sign_extend(a, from_w) as u128) & width_mask(to_w));
-                }
-                Op::Icmp => {
-                    let cond = o.int_cond();
-                    let av = o.value();
-                    let bv = o.value();
-                    let a_ty = view.ty(av);
-                    let w = a_ty.bits(view.head.ptr_bits);
-                    let (SimVal::Scalar(a), SimVal::Scalar(b)) =
-                        (vals[av.index()], vals[bv.index()])
-                    else {
-                        return fail("icmp non-scalar", vec_ops_executed);
-                    };
-                    vals[inst] = SimVal::Scalar(u128::from(eval_icmp(cond, a, b, w)));
-                }
-                Op::Fcmp => {
-                    let cond = o.float_cond();
-                    let av = o.value();
-                    let bv = o.value();
-                    let a_ty = view.ty(av);
-                    let (SimVal::Scalar(a), SimVal::Scalar(b)) =
-                        (vals[av.index()], vals[bv.index()])
-                    else {
-                        return fail("fcmp non-scalar", vec_ops_executed);
-                    };
-                    let (fa, fb) = if a_ty == Ty::F32 {
-                        (f64::from(f32::from_bits(a as u32)), f64::from(f32::from_bits(b as u32)))
-                    } else {
-                        (f64::from_bits(a as u64), f64::from_bits(b as u64))
-                    };
-                    vals[inst] = SimVal::Scalar(u128::from(eval_fcmp_f64(cond, fa, fb)));
-                }
-                Op::Select => {
-                    let SimVal::Scalar(c) = vals[o.value().index()] else {
-                        return fail("select non-scalar cond", vec_ops_executed);
-                    };
-                    let a = vals[o.value().index()];
-                    let b = vals[o.value().index()];
-                    vals[inst] = if c != 0 { a } else { b };
-                }
-                Op::Splat => {
-                    let SimVal::Scalar(x) = vals[o.value().index()] else {
-                        return fail("splat non-scalar", vec_ops_executed);
-                    };
-                    if ty.bits(view.head.ptr_bits) > 256 {
-                        return fail("splat wider than 256 bits", vec_ops_executed);
-                    }
-                    let lanes = ty.lanes() as usize;
-                    let lb = (ty.elem().bits(view.head.ptr_bits) / 8) as usize;
-                    let mut out = [0u8; 32];
-                    for l in 0..lanes {
-                        write_lane(&mut out, l, lb, x);
-                    }
-                    vals[inst] = SimVal::Vec { bytes: out, ty };
-                    vec_ops_executed += 1;
-                }
-                Op::Insert => {
-                    let vv = vals[o.value().index()];
-                    let SimVal::Scalar(x) = vals[o.value().index()] else {
-                        return fail("insert non-scalar", vec_ops_executed);
-                    };
-                    let lane = o.imm() as usize;
-                    let lb = (ty.elem().bits(view.head.ptr_bits) / 8) as usize;
-                    let mut out = match vv {
-                        SimVal::Vec { bytes, .. } => bytes,
-                        SimVal::Uninit => [0u8; 32],
-                        _ => return fail("insert non-vector", vec_ops_executed),
-                    };
-                    write_lane(&mut out, lane, lb, x);
-                    vals[inst] = SimVal::Vec { bytes: out, ty };
-                    vec_ops_executed += 1;
-                }
-                Op::Extract => {
-                    let SimVal::Vec { bytes, ty: vty } = vals[o.value().index()] else {
-                        return fail("extract non-vector", vec_ops_executed);
-                    };
-                    let lane = o.imm() as usize;
-                    let lb = (vty.elem().bits(view.head.ptr_bits) / 8) as usize;
-                    vals[inst] = SimVal::Scalar(read_lane(&bytes, lane, lb));
-                    vec_ops_executed += 1;
-                }
-                Op::ReduceAdd
-                | Op::ReduceMul
-                | Op::ReduceAnd
-                | Op::ReduceOr
-                | Op::ReduceXor
-                | Op::ReduceUmin
-                | Op::ReduceUmax
-                | Op::ReduceSmin
-                | Op::ReduceSmax => {
-                    let SimVal::Vec { bytes, ty: vty } = vals[o.value().index()] else {
-                        return fail("reduce non-vector", vec_ops_executed);
-                    };
-                    let lanes = vty.lanes() as usize;
-                    let lw = vty.elem().bits(view.head.ptr_bits);
-                    let lb = (lw / 8) as usize;
-                    let bin_op = match op {
-                        Op::ReduceAdd => Op::Add,
-                        Op::ReduceMul => Op::Mul,
-                        Op::ReduceAnd => Op::And,
-                        Op::ReduceOr => Op::Or,
-                        Op::ReduceXor => Op::Xor,
-                        Op::ReduceUmin => Op::Umin,
-                        Op::ReduceUmax => Op::Umax,
-                        Op::ReduceSmin => Op::Smin,
-                        _ => Op::Smax,
-                    };
-                    let mut acc = read_lane(&bytes, 0, lb);
-                    for l in 1..lanes {
-                        let Ok(next) = eval_int_bin(bin_op, acc, read_lane(&bytes, l, lb), lw)
-                        else {
-                            return EvalReport { outcome: EvalOutcome::Trapped(0), vec_ops_executed };
-                        };
-                        acc = next;
-                    }
-                    vals[inst] = SimVal::Scalar(acc);
-                    vec_ops_executed += 1;
-                }
-                Op::ReduceFadd | Op::ReduceFmul => {
-                    let SimVal::Scalar(start) = vals[o.value().index()] else {
-                        return fail("reduce_f non-scalar start", vec_ops_executed);
-                    };
-                    let SimVal::Vec { bytes, ty: vty } = vals[o.value().index()] else {
-                        return fail("reduce_f non-vector", vec_ops_executed);
-                    };
-                    let lanes = vty.lanes() as usize;
-                    let lane_ty = vty.lane();
-                    let lb = (lane_ty.bits(view.head.ptr_bits) / 8) as usize;
-                    let fop = if op == Op::ReduceFadd { Op::Fadd } else { Op::Fmul };
-                    let mut acc = start;
-                    for l in 0..lanes {
-                        let Ok(next) = eval_float_bin(fop, lane_ty, acc, read_lane(&bytes, l, lb))
-                        else {
-                            return fail("unsupported float reduction", vec_ops_executed);
-                        };
-                        acc = next;
-                    }
-                    vals[inst] = SimVal::Scalar(acc);
-                    vec_ops_executed += 1;
-                }
-                Op::Call | Op::TailCall => {
-                    let ref_id = o.reference();
-                    let _sig = o.sig();
-                    let cargs = o.values();
-                    let Some(info) = callees.lookup_callee(ref_id) else {
-                        return fail("missing callee in directory", vec_ops_executed);
-                    };
-                    let mut arg_vals = guard_vec(
-                        with alloc = alloc { Vec::with_capacity(cargs.len()) },
-                        alloc,
-                    );
-                    for a in cargs.iter() {
-                        with alloc = alloc {
-                            arg_vals.push(vals[a.index()]);
-                        }
-                    }
-                    if op == Op::Call
-                        && matches!(info.name, "__rust_alloc" | "__rust_alloc_zeroed" | "__rust_dealloc")
-                    {
-                        match mem.eval_allocator(info.name, arg_vals.as_slice()) {
-                            Ok(value) => vals[inst] = value,
-                            Err(outcome) => return EvalReport { outcome, vec_ops_executed },
-                        }
-                        continue;
-                    }
-                    if op == Op::TailCall {
-                        for &buf in slot_bufs {
-                            mem.set_slot_liveness(buf, false);
-                        }
-                    }
-                    // Execute the callee directly so even panic callees report their real trap code.
-                    let sub =
-                        eval_stage_b(info.view, arg_vals.as_slice(), mem, callees, depth + 1, alloc);
-                    vec_ops_executed += sub.vec_ops_executed;
-                    if op == Op::TailCall {
-                        return EvalReport { outcome: sub.outcome, vec_ops_executed };
-                    }
-                    match sub.outcome {
-                        EvalOutcome::Returned(rv, count) => {
-                            if count >= 1 {
-                                vals[inst] = SimVal::Scalar(rv[0]);
-                            }
-                        }
-                        EvalOutcome::ReturnedVals(rv, count) => {
-                            if count >= 1 {
-                                vals[inst] = rv[0];
-                            }
-                        }
-                        other => return EvalReport { outcome: other, vec_ops_executed },
-                    }
-                }
-                Op::Jump | Op::Br | Op::Switch => {
-                    let chosen = match op {
-                        Op::Br => {
-                            let SimVal::Scalar(c) = vals[o.value().index()] else {
-                                return fail("br non-scalar cond", vec_ops_executed);
-                            };
-                            let then = o.target();
-                            let otherwise = o.target();
-                            if c != 0 { then } else { otherwise }
-                        }
-                        Op::Switch => {
-                            let key = o.value();
-                            let SimVal::Scalar(value) = vals[key.index()] else {
-                                return fail("switch non-scalar key", vec_ops_executed);
-                            };
-                            let default = o.target();
-                            o.cases(key).find(|(words, _)| {
-                                words.iter().rev().fold(0u128, |acc, &word| {
-                                    (acc << 32) | u128::from(word)
-                                }) == value
-                            }).map_or(default, |(_, target)| target)
-                        }
-                        _ => o.target(),
-                    };
-                    let dst_params = view.params(chosen.block);
-                    edge_scratch.clear();
-                    for a in chosen.args.iter() {
-                        with alloc = alloc {
-                            edge_scratch.push(vals[a.index()]);
-                        }
-                    }
-                    for (k, p) in dst_params.enumerate() {
-                        vals[p] = edge_scratch[k];
-                    }
-                    cur_block = chosen.block.0;
-                    transferred = true;
-                    break;
-                }
-                Op::Return => {
-                    let rvals = o.values();
-                    if rvals.len() > 2 {
-                        return fail("return arity > 2", vec_ops_executed);
-                    }
-                    let mut scalars = [0u128; 2];
-                    let mut values = [SimVal::Uninit; 2];
-                    let mut has_ptr = false;
-                    for (k, v) in rvals.iter().enumerate() {
-                        values[k] = vals[v.index()];
-                        match values[k] {
-                            SimVal::Scalar(bits) => scalars[k] = bits,
-                            SimVal::Ptr { .. } => has_ptr = true,
-                            _ => return fail("return of uninit or vector", vec_ops_executed),
-                        }
-                    }
-                    return EvalReport {
-                        outcome: if has_ptr {
-                            EvalOutcome::ReturnedVals(values, rvals.len())
-                        } else {
-                            EvalOutcome::Returned(scalars, rvals.len())
-                        },
-                        vec_ops_executed,
-                    };
-                }
-                Op::Trap => {
-                    let code = o.imm();
-                    return EvalReport { outcome: EvalOutcome::Trapped(code), vec_ops_executed };
-                }
-                Op::Unreachable => {
-                    return EvalReport { outcome: EvalOutcome::Unreachable, vec_ops_executed };
-                }
-                _ => return fail("unsupported op in fixture evaluator", vec_ops_executed),
-            }
-        }
-        if !transferred {
-            return fail("block ended without terminator", vec_ops_executed);
-        }
-    }
-}
+use crate::interp::{AllocId, EvalMem, EvalOutcome, SimVal, UbKind, eval_stage_b};
 
 /// Returns `true` if `view` contains any `Op::Trap` with immediate `code`.
 fn has_trap_code(view: View<'_>, code: u32) -> bool {
@@ -1565,14 +531,13 @@ fn stage_b_opt_pipeline_equivalence_dst() {
             }));
         };
 
-        let mut mem_a = EvalMem::new(alloc);
-        let mut mem_b = EvalMem::new(alloc);
+        let mut mem_a = EvalMem::new();
+        let mut mem_b = EvalMem::new();
         let res_before = eval_stage_b(
             alg.view(),
             &[SimVal::Scalar(x as u64 as u128)],
             &mut mem_a,
             &NoCallees,
-            0,
             alloc,
         );
         let res_after = eval_stage_b(
@@ -1580,11 +545,11 @@ fn stage_b_opt_pipeline_equivalence_dst() {
             &[SimVal::Scalar(x as u64 as u128)],
             &mut mem_b,
             &NoCallees,
-            0,
             alloc,
         );
-        mem_a.free();
-        mem_b.free();
+        mem_a.free(alloc);
+        mem_b.free(alloc);
+        assert!(!matches!(res_before.outcome, EvalOutcome::EvalFailed(_)), "{:?}", res_before.outcome);
 
         if res_before.outcome != res_after.outcome
             || res_after.outcome != EvalOutcome::Returned([lir_expected, 0], 1)
@@ -1616,30 +581,29 @@ fn stage_b_opt_pipeline_equivalence_dst() {
             }));
         }
 
-        let mut ma = EvalMem::new(alloc);
-        let mut mb = EvalMem::new(alloc);
-        let ba = ma.alloc_i64_slice(&bce_elems[..bce_len]);
-        let bb = mb.alloc_i64_slice(&bce_elems[..bce_len]);
+        let mut ma = EvalMem::new();
+        let mut mb = EvalMem::new();
+        let ba = ma.alloc_i64_slice(&bce_elems[..bce_len], alloc);
+        let bb = mb.alloc_i64_slice(&bce_elems[..bce_len], alloc);
         let rb = eval_stage_b(
             bce_fn.view(),
-            &[SimVal::Ptr { buf: ba, offset: 0 }, SimVal::Scalar(bce_len as u128)],
+            &[SimVal::Ptr { alloc: ba, offset: 0 }, SimVal::Scalar(bce_len as u128)],
             &mut ma,
             &NoCallees,
-            0,
             alloc,
         );
         let ra = eval_stage_b(
             opt_bce.func.view(),
-            &[SimVal::Ptr { buf: bb, offset: 0 }, SimVal::Scalar(bce_len as u128)],
+            &[SimVal::Ptr { alloc: bb, offset: 0 }, SimVal::Scalar(bce_len as u128)],
             &mut mb,
             &NoCallees,
-            0,
             alloc,
         );
-        let bce_mem_eq = ma.bufs[ba as usize].bytes.as_slice()
-            == mb.bufs[bb as usize].bytes.as_slice();
-        ma.free();
-        mb.free();
+        let bce_mem_eq = ma.bytes(AllocId(ba))
+            == mb.bytes(AllocId(bb));
+        ma.free(alloc);
+        mb.free(alloc);
+        assert!(!matches!(rb.outcome, EvalOutcome::EvalFailed(_)), "{:?}", rb.outcome);
         if rb.outcome != ra.outcome
             || ra.outcome != EvalOutcome::Returned([expected_sum as u64 as u128, 0], 1)
             || !bce_mem_eq
@@ -1669,28 +633,27 @@ fn stage_b_opt_pipeline_equivalence_dst() {
                 why: "known-bits masked bounds Trap(7) was not eliminated",
             }));
         }
-        let mut ma = EvalMem::new(alloc);
-        let mut mb = EvalMem::new(alloc);
-        let ba = ma.alloc_i64_slice(&mask_arr[..mask_len]);
-        let bb = mb.alloc_i64_slice(&mask_arr[..mask_len]);
+        let mut ma = EvalMem::new();
+        let mut mb = EvalMem::new();
+        let ba = ma.alloc_i64_slice(&mask_arr[..mask_len], alloc);
+        let bb = mb.alloc_i64_slice(&mask_arr[..mask_len], alloc);
         let rb = eval_stage_b(
             kb_fn.view(),
-            &[SimVal::Ptr { buf: ba, offset: 0 }, SimVal::Scalar(x as u64 as u128)],
+            &[SimVal::Ptr { alloc: ba, offset: 0 }, SimVal::Scalar(x as u64 as u128)],
             &mut ma,
             &NoCallees,
-            0,
             alloc,
         );
         let ra = eval_stage_b(
             opt_kb.func.view(),
-            &[SimVal::Ptr { buf: bb, offset: 0 }, SimVal::Scalar(x as u64 as u128)],
+            &[SimVal::Ptr { alloc: bb, offset: 0 }, SimVal::Scalar(x as u64 as u128)],
             &mut mb,
             &NoCallees,
-            0,
             alloc,
         );
-        ma.free();
-        mb.free();
+        ma.free(alloc);
+        mb.free(alloc);
+        assert!(!matches!(rb.outcome, EvalOutcome::EvalFailed(_)), "{:?}", rb.outcome);
         if rb.outcome != ra.outcome {
             return Err(Broken::Oracle(OptMismatch::ValueOrMem {
                 kernel: "known_bits_masked_bce",
@@ -1717,8 +680,8 @@ fn stage_b_opt_pipeline_equivalence_dst() {
         drop_outlined_helpers(opt_vec.outlined_helpers, alloc);
         total_loops_vec += u64::from(opt_vec.stats.autovec_loops_vectorized);
 
-        let mut ma = EvalMem::new(alloc);
-        let mut mb = EvalMem::new(alloc);
+        let mut ma = EvalMem::new();
+        let mut mb = EvalMem::new();
         let (da, da_off, aa, ba_id, db, db_off, ab, bb_id) = if is_float {
             let mut fa = [0.0f32; 19];
             let mut fb = [0.0f32; 19];
@@ -1726,15 +689,15 @@ fn stage_b_opt_pipeline_equivalence_dst() {
                 fa[i] = tape.int_in(-100i32..=100, "fa") as f32 * 0.25;
                 fb[i] = tape.int_in(-100i32..=100, "fb") as f32 * 0.25;
             }
-            let aa = ma.alloc_f32_slice(&fa[..=vec_len]);
-            let ba = ma.alloc_f32_slice(&fb[..vec_len]);
-            let ab = mb.alloc_f32_slice(&fa[..=vec_len]);
-            let bb = mb.alloc_f32_slice(&fb[..vec_len]);
+            let aa = ma.alloc_f32_slice(&fa[..=vec_len], alloc);
+            let ba = ma.alloc_f32_slice(&fb[..vec_len], alloc);
+            let ab = mb.alloc_f32_slice(&fa[..=vec_len], alloc);
+            let bb = mb.alloc_f32_slice(&fb[..vec_len], alloc);
             if partial_overlap {
                 (aa, 4i64, aa, ba, ab, 4i64, ab, bb)
             } else {
-                let da = ma.alloc_buf((vec_len + 1) * 4);
-                let db = mb.alloc_buf((vec_len + 1) * 4);
+                let da = ma.alloc_buf((vec_len + 1) * 4, alloc);
+                let db = mb.alloc_buf((vec_len + 1) * 4, alloc);
                 (da, 0i64, aa, ba, db, 0i64, ab, bb)
             }
         } else {
@@ -1744,15 +707,15 @@ fn stage_b_opt_pipeline_equivalence_dst() {
                 ia[i] = tape.int_in(-5_000i32..=5_000, "ia");
                 ib[i] = tape.int_in(-5_000i32..=5_000, "ib");
             }
-            let aa = ma.alloc_i32_slice(&ia[..=vec_len]);
-            let ba = ma.alloc_i32_slice(&ib[..vec_len]);
-            let ab = mb.alloc_i32_slice(&ia[..=vec_len]);
-            let bb = mb.alloc_i32_slice(&ib[..vec_len]);
+            let aa = ma.alloc_i32_slice(&ia[..=vec_len], alloc);
+            let ba = ma.alloc_i32_slice(&ib[..vec_len], alloc);
+            let ab = mb.alloc_i32_slice(&ia[..=vec_len], alloc);
+            let bb = mb.alloc_i32_slice(&ib[..vec_len], alloc);
             if partial_overlap {
                 (aa, 4i64, aa, ba, ab, 4i64, ab, bb)
             } else {
-                let da = ma.alloc_buf((vec_len + 1) * 4);
-                let db = mb.alloc_buf((vec_len + 1) * 4);
+                let da = ma.alloc_buf((vec_len + 1) * 4, alloc);
+                let db = mb.alloc_buf((vec_len + 1) * 4, alloc);
                 (da, 0i64, aa, ba, db, 0i64, ab, bb)
             }
         };
@@ -1760,36 +723,35 @@ fn stage_b_opt_pipeline_equivalence_dst() {
         let rb = eval_stage_b(
             vec_fn.view(),
             &[
-                SimVal::Ptr { buf: da, offset: da_off },
-                SimVal::Ptr { buf: aa, offset: 0 },
-                SimVal::Ptr { buf: ba_id, offset: 0 },
+                SimVal::Ptr { alloc: da, offset: da_off },
+                SimVal::Ptr { alloc: aa, offset: 0 },
+                SimVal::Ptr { alloc: ba_id, offset: 0 },
                 SimVal::Scalar(vec_len as u128),
             ],
             &mut ma,
             &NoCallees,
-            0,
             alloc,
         );
         let ra = eval_stage_b(
             opt_vec.func.view(),
             &[
-                SimVal::Ptr { buf: db, offset: db_off },
-                SimVal::Ptr { buf: ab, offset: 0 },
-                SimVal::Ptr { buf: bb_id, offset: 0 },
+                SimVal::Ptr { alloc: db, offset: db_off },
+                SimVal::Ptr { alloc: ab, offset: 0 },
+                SimVal::Ptr { alloc: bb_id, offset: 0 },
                 SimVal::Scalar(vec_len as u128),
             ],
             &mut mb,
             &NoCallees,
-            0,
             alloc,
         );
         total_vec_ops_elem += ra.vec_ops_executed;
-        let mem_eq = ma.bufs[da as usize].bytes.as_slice() == mb.bufs[db as usize].bytes.as_slice()
-            && ma.bufs[aa as usize].bytes.as_slice() == mb.bufs[ab as usize].bytes.as_slice()
-            && ma.bufs[ba_id as usize].bytes.as_slice()
-                == mb.bufs[bb_id as usize].bytes.as_slice();
-        ma.free();
-        mb.free();
+        let mem_eq = ma.bytes(AllocId(da)) == mb.bytes(AllocId(db))
+            && ma.bytes(AllocId(aa)) == mb.bytes(AllocId(ab))
+            && ma.bytes(AllocId(ba_id))
+                == mb.bytes(AllocId(bb_id));
+        ma.free(alloc);
+        mb.free(alloc);
+        assert!(!matches!(rb.outcome, EvalOutcome::EvalFailed(_)), "{:?}", rb.outcome);
         let vf = simd_width.lanes_for(elem_ty.elem()).unwrap_or(4) as usize;
         if partial_overlap && vec_len >= vf && ra.vec_ops_executed != 0 {
             return Err(Broken::Oracle(OptMismatch::StructuralInvariant {
@@ -1831,39 +793,38 @@ fn stage_b_opt_pipeline_equivalence_dst() {
         drop_outlined_helpers(opt_red.outlined_helpers, alloc);
         total_loops_vec += u64::from(opt_red.stats.autovec_loops_vectorized);
 
-        let mut ma = EvalMem::new(alloc);
-        let mut mb = EvalMem::new(alloc);
-        let sa = ma.alloc_i32_slice(&rdata[..red_len]);
-        let sb = mb.alloc_i32_slice(&rdata[..red_len]);
+        let mut ma = EvalMem::new();
+        let mut mb = EvalMem::new();
+        let sa = ma.alloc_i32_slice(&rdata[..red_len], alloc);
+        let sb = mb.alloc_i32_slice(&rdata[..red_len], alloc);
         let rb = eval_stage_b(
             red_fn.view(),
             &[
-                SimVal::Ptr { buf: sa, offset: 0 },
+                SimVal::Ptr { alloc: sa, offset: 0 },
                 SimVal::Scalar(red_len as u128),
                 SimVal::Scalar(init_acc),
             ],
             &mut ma,
             &NoCallees,
-            0,
             alloc,
         );
         let ra = eval_stage_b(
             opt_red.func.view(),
             &[
-                SimVal::Ptr { buf: sb, offset: 0 },
+                SimVal::Ptr { alloc: sb, offset: 0 },
                 SimVal::Scalar(red_len as u128),
                 SimVal::Scalar(init_acc),
             ],
             &mut mb,
             &NoCallees,
-            0,
             alloc,
         );
         total_vec_ops_red += ra.vec_ops_executed;
-        let red_mem_eq = ma.bufs[sa as usize].bytes.as_slice()
-            == mb.bufs[sb as usize].bytes.as_slice();
-        ma.free();
-        mb.free();
+        let red_mem_eq = ma.bytes(AllocId(sa))
+            == mb.bytes(AllocId(sb));
+        ma.free(alloc);
+        mb.free(alloc);
+        assert!(!matches!(rb.outcome, EvalOutcome::EvalFailed(_)), "{:?}", rb.outcome);
         if rb.outcome != ra.outcome || !red_mem_eq {
             return Err(Broken::Oracle(OptMismatch::ValueOrMem {
                 kernel: "autovec_reduction",
@@ -1892,45 +853,44 @@ fn stage_b_opt_pipeline_equivalence_dst() {
             }));
         }
 
-        let mut ma = EvalMem::new(alloc);
-        let mut mb = EvalMem::new(alloc);
-        let da = ma.alloc_buf(slp_lanes * 4);
-        let aa = ma.alloc_i32_slice(&slp_a[..slp_lanes]);
-        let ba = ma.alloc_i32_slice(&slp_b[..slp_lanes]);
-        let db = mb.alloc_buf(slp_lanes * 4);
-        let ab = mb.alloc_i32_slice(&slp_a[..slp_lanes]);
-        let bb = mb.alloc_i32_slice(&slp_b[..slp_lanes]);
+        let mut ma = EvalMem::new();
+        let mut mb = EvalMem::new();
+        let da = ma.alloc_buf(slp_lanes * 4, alloc);
+        let aa = ma.alloc_i32_slice(&slp_a[..slp_lanes], alloc);
+        let ba = ma.alloc_i32_slice(&slp_b[..slp_lanes], alloc);
+        let db = mb.alloc_buf(slp_lanes * 4, alloc);
+        let ab = mb.alloc_i32_slice(&slp_a[..slp_lanes], alloc);
+        let bb = mb.alloc_i32_slice(&slp_b[..slp_lanes], alloc);
         let rb = eval_stage_b(
             slp_fn.view(),
             &[
-                SimVal::Ptr { buf: da, offset: 0 },
-                SimVal::Ptr { buf: aa, offset: 0 },
-                SimVal::Ptr { buf: ba, offset: 0 },
+                SimVal::Ptr { alloc: da, offset: 0 },
+                SimVal::Ptr { alloc: aa, offset: 0 },
+                SimVal::Ptr { alloc: ba, offset: 0 },
             ],
             &mut ma,
             &NoCallees,
-            0,
             alloc,
         );
         let ra = eval_stage_b(
             opt_slp.func.view(),
             &[
-                SimVal::Ptr { buf: db, offset: 0 },
-                SimVal::Ptr { buf: ab, offset: 0 },
-                SimVal::Ptr { buf: bb, offset: 0 },
+                SimVal::Ptr { alloc: db, offset: 0 },
+                SimVal::Ptr { alloc: ab, offset: 0 },
+                SimVal::Ptr { alloc: bb, offset: 0 },
             ],
             &mut mb,
             &NoCallees,
-            0,
             alloc,
         );
         total_vec_ops_slp += ra.vec_ops_executed;
-        let slp_mem_eq = ma.bufs[da as usize].bytes.as_slice()
-            == mb.bufs[db as usize].bytes.as_slice()
-            && ma.bufs[aa as usize].bytes.as_slice() == mb.bufs[ab as usize].bytes.as_slice()
-            && ma.bufs[ba as usize].bytes.as_slice() == mb.bufs[bb as usize].bytes.as_slice();
-        ma.free();
-        mb.free();
+        let slp_mem_eq = ma.bytes(AllocId(da))
+            == mb.bytes(AllocId(db))
+            && ma.bytes(AllocId(aa)) == mb.bytes(AllocId(ab))
+            && ma.bytes(AllocId(ba)) == mb.bytes(AllocId(bb));
+        ma.free(alloc);
+        mb.free(alloc);
+        assert!(!matches!(rb.outcome, EvalOutcome::EvalFailed(_)), "{:?}", rb.outcome);
         if rb.outcome != ra.outcome || !slp_mem_eq {
             return Err(Broken::Oracle(OptMismatch::ValueOrMem {
                 kernel: "slp_pack",
@@ -2045,14 +1005,13 @@ fn stage_b_opt_pipeline_equivalence_dst() {
         } else {
             tape.int_in(0i64..=8, "pgo_n")
         };
-        let mut ma = EvalMem::new(alloc);
-        let mut mb = EvalMem::new(alloc);
+        let mut ma = EvalMem::new();
+        let mut mb = EvalMem::new();
         let rb = eval_stage_b(
             caller.view(),
             &[SimVal::Scalar(pgo_x as u64 as u128), SimVal::Scalar(pgo_n as u64 as u128)],
             &mut ma,
             &provider,
-            0,
             alloc,
         );
         let ra = eval_stage_b(
@@ -2060,11 +1019,11 @@ fn stage_b_opt_pipeline_equivalence_dst() {
             &[SimVal::Scalar(pgo_x as u64 as u128), SimVal::Scalar(pgo_n as u64 as u128)],
             &mut mb,
             &provider,
-            0,
             alloc,
         );
-        ma.free();
-        mb.free();
+        ma.free(alloc);
+        mb.free(alloc);
+        assert!(!matches!(rb.outcome, EvalOutcome::EvalFailed(_)), "{:?}", rb.outcome);
         if rb.outcome != ra.outcome {
             return Err(Broken::Oracle(OptMismatch::ValueOrMem {
                 kernel: "pgo_inline_outline",
@@ -2158,28 +1117,27 @@ fn the_oracle_catches_unsound_bce() {
             .expect("sound BCE")
         };
 
-        let mut ma = EvalMem::new(alloc);
-        let mut mb = EvalMem::new(alloc);
-        let ba = ma.alloc_i64_slice(&elems[..len]);
-        let bb = mb.alloc_i64_slice(&elems[..len]);
+        let mut ma = EvalMem::new();
+        let mut mb = EvalMem::new();
+        let ba = ma.alloc_i64_slice(&elems[..len], alloc);
+        let bb = mb.alloc_i64_slice(&elems[..len], alloc);
         let before = eval_stage_b(
             oob_loop.view(),
-            &[SimVal::Ptr { buf: ba, offset: 0 }, SimVal::Scalar(len as u128)],
+            &[SimVal::Ptr { alloc: ba, offset: 0 }, SimVal::Scalar(len as u128)],
             &mut ma,
             &NoCallees,
-            0,
             alloc,
         );
         let after = eval_stage_b(
             optimized.func.view(),
-            &[SimVal::Ptr { buf: bb, offset: 0 }, SimVal::Scalar(len as u128)],
+            &[SimVal::Ptr { alloc: bb, offset: 0 }, SimVal::Scalar(len as u128)],
             &mut mb,
             &NoCallees,
-            0,
             alloc,
         );
-        ma.free();
-        mb.free();
+        ma.free(alloc);
+        mb.free(alloc);
+        assert!(!matches!(before.outcome, EvalOutcome::EvalFailed(_)), "{:?}", before.outcome);
 
         if before.outcome != EvalOutcome::Trapped(1) {
             return Err(Broken::Oracle(PlantDivergence::UnexpectedControlState(
@@ -2270,31 +1228,30 @@ fn the_oracle_catches_raw_dependence_autovec() {
             )));
         }
 
-        let mut ma = EvalMem::new(alloc);
-        let mut mb = EvalMem::new(alloc);
-        let ba = ma.alloc_i32_slice(&init[..len]);
-        let bb = mb.alloc_i32_slice(&init[..len]);
+        let mut ma = EvalMem::new();
+        let mut mb = EvalMem::new();
+        let ba = ma.alloc_i32_slice(&init[..len], alloc);
+        let bb = mb.alloc_i32_slice(&init[..len], alloc);
         let before = eval_stage_b(
             raw_loop.view(),
-            &[SimVal::Ptr { buf: ba, offset: 0 }, SimVal::Scalar(len as u128)],
+            &[SimVal::Ptr { alloc: ba, offset: 0 }, SimVal::Scalar(len as u128)],
             &mut ma,
             &NoCallees,
-            0,
             alloc,
         );
         let after = eval_stage_b(
             optimized.func.view(),
-            &[SimVal::Ptr { buf: bb, offset: 0 }, SimVal::Scalar(len as u128)],
+            &[SimVal::Ptr { alloc: bb, offset: 0 }, SimVal::Scalar(len as u128)],
             &mut mb,
             &NoCallees,
-            0,
             alloc,
         );
         let expected_last = seed0.wrapping_add((len as i32) - 1) as u32 as u128;
-        let mem_eq = ma.bufs[ba as usize].bytes.as_slice()
-            == mb.bufs[bb as usize].bytes.as_slice();
-        ma.free();
-        mb.free();
+        let mem_eq = ma.bytes(AllocId(ba))
+            == mb.bytes(AllocId(bb));
+        ma.free(alloc);
+        mb.free(alloc);
+        assert!(!matches!(before.outcome, EvalOutcome::EvalFailed(_)), "{:?}", before.outcome);
 
         if before.outcome != EvalOutcome::Returned([expected_last, 0], 1) {
             return Err(Broken::Oracle(PlantDivergence::UnexpectedControlState(
@@ -2489,26 +1446,27 @@ fn colored_branch_facts_diamond_and_leak_control() {
             .expect("sound colored egraph")
         };
 
-        let mut ma = EvalMem::new(alloc);
-        let mut mb = EvalMem::new(alloc);
-        let ba = ma.alloc_i64_slice(&elems[..len]);
-        let bb = mb.alloc_i64_slice(&elems[..len]);
+        let mut ma = EvalMem::new();
+        let mut mb = EvalMem::new();
+        let ba = ma.alloc_i64_slice(&elems[..len], alloc);
+        let bb = mb.alloc_i64_slice(&elems[..len], alloc);
         let args_a = [
-            SimVal::Ptr { buf: ba, offset: 0 },
+            SimVal::Ptr { alloc: ba, offset: 0 },
             SimVal::Scalar(idx as u128),
             SimVal::Scalar(len as u128),
             SimVal::Scalar(tag as u64 as u128),
         ];
         let args_b = [
-            SimVal::Ptr { buf: bb, offset: 0 },
+            SimVal::Ptr { alloc: bb, offset: 0 },
             SimVal::Scalar(idx as u128),
             SimVal::Scalar(len as u128),
             SimVal::Scalar(tag as u64 as u128),
         ];
-        let before = eval_stage_b(kernel.view(), &args_a, &mut ma, &NoCallees, 0, alloc);
-        let after = eval_stage_b(optimized.func.view(), &args_b, &mut mb, &NoCallees, 0, alloc);
-        ma.free();
-        mb.free();
+        let before = eval_stage_b(kernel.view(), &args_a, &mut ma, &NoCallees, alloc);
+        let after = eval_stage_b(optimized.func.view(), &args_b, &mut mb, &NoCallees, alloc);
+        ma.free(alloc);
+        mb.free(alloc);
+        assert!(!matches!(before.outcome, EvalOutcome::EvalFailed(_)), "{:?}", before.outcome);
 
         let expected_before = if idx >= len {
             EvalOutcome::Trapped(if tag == 1 { 1 } else { 3 })
@@ -2794,19 +1752,19 @@ fn dst_rust_mem_heap2stack_and_heapfwd_equivalence() {
                 }));
             }
             let run = |view| {
-                let mut mem = EvalMem::new(alloc);
+                let mut mem = EvalMem::new();
                 let result = if forwards {
-                    let src = mem.alloc_i64_slice(&[i64::from_le_bytes(src)]);
-                    let other = mem.alloc_i64_slice(&[i64::from_le_bytes(other)]);
+                    let src = mem.alloc_i64_slice(&[i64::from_le_bytes(src)], alloc);
+                    let other = mem.alloc_i64_slice(&[i64::from_le_bytes(other)], alloc);
                     eval_stage_b(view, &[
-                        SimVal::Ptr { buf: src, offset: 0 },
-                        SimVal::Ptr { buf: other, offset: 0 },
+                        SimVal::Ptr { alloc: src, offset: 0 },
+                        SimVal::Ptr { alloc: other, offset: 0 },
                         SimVal::Scalar(len as u128),
-                    ], &mut mem, &cfg.callees, 0, alloc)
+                    ], &mut mem, &cfg.callees, alloc)
                 } else {
-                    eval_stage_b(view, &[SimVal::Scalar(value)], &mut mem, &cfg.callees, 0, alloc)
+                    eval_stage_b(view, &[SimVal::Scalar(value)], &mut mem, &cfg.callees, alloc)
                 };
-                mem.free();
+                mem.free(alloc);
                 result.outcome
             };
             let before = run(func.view());
@@ -2873,7 +1831,7 @@ fn the_oracle_catches_escape_unsafe_heap2stack() {
 
     blaze_sim::controls(Config::cases(64), |tape: &Tape, plant: EscapeControlPlant| {
         let value = tape.int_in(i64::MIN..=i64::MAX, "escaping word") as u64 as u128;
-        let config = super::RustMemOptConfig::default();
+        let config = RustMemOptConfig::default();
         let optimized = if plant.has(EscapeControlPlant::PromoteEscape) {
             optimize_rust_mem_with_policy::<EscapeUnsafeHeap2Stack, _>(escaping.view(), &allocators, config, alloc)
         } else {
@@ -2888,9 +1846,9 @@ fn the_oracle_catches_escape_unsafe_heap2stack() {
                 (escape_ref, CalleeInfo { name: "escape_fixture", is_cold: false, is_panic: false, view }),
             ];
             let provider = SliceCalleeProvider { entries: &entries };
-            let mut mem = EvalMem::new(alloc);
-            let result = eval_stage_b(caller.view(), &[SimVal::Scalar(value)], &mut mem, &provider, 0, alloc);
-            mem.free();
+            let mut mem = EvalMem::new();
+            let result = eval_stage_b(caller.view(), &[SimVal::Scalar(value)], &mut mem, &provider, alloc);
+            mem.free(alloc);
             result.outcome
         };
         let before = run(escaping.view());
@@ -2900,7 +1858,7 @@ fn the_oracle_catches_escape_unsafe_heap2stack() {
                 return Ok(());
             }
             if optimized.stats.heap2stack_eliminated > 0
-                && after == EvalOutcome::EvalFailed("use of dead buffer")
+                && after == EvalOutcome::UndefinedBehavior(UbKind::DanglingPointer)
             {
                 return Err(Broken::Oracle(EscapeControlFailure::UseAfterReturn));
             }
@@ -3047,16 +2005,16 @@ fn dst_fastpath_split_and_sese_cold_outline_equivalence() {
                 for (rare_flag, input) in [hot, cold].into_iter().enumerate() {
                     let args = [SimVal::Scalar(u128::from(input)), SimVal::Scalar(rare_flag as u128)];
                     let args = &args[..if fastpath { 1 } else { 2 }];
-                    let mut before_mem = EvalMem::new(alloc);
-                    let mut after_mem = EvalMem::new(alloc);
+                    let mut before_mem = EvalMem::new();
+                    let mut after_mem = EvalMem::new();
                     let before = eval_stage_b(
-                        before.view(), args, &mut before_mem, &cfg.callees, 0, alloc,
+                        before.view(), args, &mut before_mem, &cfg.callees, alloc,
                     ).outcome;
                     let after = eval_stage_b(
-                        view, args, &mut after_mem, &after_provider, 0, alloc,
+                        view, args, &mut after_mem, &after_provider, alloc,
                     ).outcome;
-                    before_mem.free();
-                    after_mem.free();
+                    before_mem.free(alloc);
+                    after_mem.free(alloc);
                     if !matches!(before, EvalOutcome::Returned(_, 1)) || before != after {
                         return Err(Broken::Oracle(OptMismatch::ValueOrMem {
                             kernel, before, after, mem_differs: false,
@@ -3234,11 +2192,11 @@ fn check_idiom_scalar(
     after: View<'_>,
     args: &[SimVal],
     expected: u128,
-    mem: &mut EvalMem<'_>,
+    mem: &mut EvalMem,
     alloc: Alloc<'_>,
 ) -> Result<(), Broken<OptMismatch>> {
-    let before = eval_stage_b(before, args, mem, &NoCallees, 0, alloc).outcome;
-    let after = eval_stage_b(after, args, mem, &NoCallees, 0, alloc).outcome;
+    let before = eval_stage_b(before, args, mem, &NoCallees, alloc).outcome;
+    let after = eval_stage_b(after, args, mem, &NoCallees, alloc).outcome;
     if before != EvalOutcome::Returned([expected, 0], 1) || before != after {
         return Err(Broken::Oracle(OptMismatch::ValueOrMem {
             kernel,
@@ -3250,8 +2208,8 @@ fn check_idiom_scalar(
     Ok(())
 }
 
-fn dst_returned_string<'m>(outcome: &EvalOutcome, mem: &'m EvalMem<'_>) -> Option<&'m [u8]> {
-    let EvalOutcome::ReturnedVals([SimVal::Ptr { buf, offset }, SimVal::Scalar(len)], 2) =
+fn dst_returned_string<'m>(outcome: &EvalOutcome, mem: &'m EvalMem) -> Option<&'m [u8]> {
+    let EvalOutcome::ReturnedValues([SimVal::Ptr { alloc: buf, offset }, SimVal::Scalar(len)], 2) =
         *outcome
     else {
         return None;
@@ -3304,9 +2262,9 @@ fn dst_tagphi_bump_slicecmp_switch_lut_equivalence() {
                 }));
             }
 
-            let mut mem = EvalMem::new(alloc);
+            let mut mem = EvalMem::new();
             let result = (|| {
-                let scalar = |args: &[SimVal], expected, mem: &mut EvalMem<'_>| {
+                let scalar = |args: &[SimVal], expected, mem: &mut EvalMem| {
                     check_idiom_scalar(
                         kernel, baseline.view(), optimized.view(), args, expected, mem, alloc,
                     )
@@ -3317,13 +2275,13 @@ fn dst_tagphi_bump_slicecmp_switch_lut_equivalence() {
                         scalar(&[SimVal::Scalar(u128::from(input))], 47, &mut mem)?;
                     }
                     "bump" => {
-                        let buf = mem.alloc_i64_slice(&words);
+                        let buf = mem.alloc_i64_slice(&words, alloc);
                         let expected = words[..n].iter().sum::<i64>() as u64 as u128;
                         check_idiom_scalar(
                             kernel,
                             baseline.view(),
                             optimized.view(),
-                            &[SimVal::Ptr { buf, offset: 0 }, SimVal::Scalar(n as u128)],
+                            &[SimVal::Ptr { alloc: buf, offset: 0 }, SimVal::Scalar(n as u128)],
                             expected,
                             &mut mem,
                             alloc,
@@ -3331,8 +2289,8 @@ fn dst_tagphi_bump_slicecmp_switch_lut_equivalence() {
                     }
                     "slicecmp" => {
                         scalar(&[SimVal::Scalar(0); 3], 0, &mut mem)?;
-                        let a = mem.alloc_buf(lhs.len());
-                        let b = mem.alloc_buf(lhs.len());
+                        let a = mem.alloc_buf(lhs.len(), alloc);
+                        let b = mem.alloc_buf(lhs.len(), alloc);
                         mem.write_bytes(a, 0, &lhs).expect("initialize left slice");
                         for (len, diff, expected) in [
                             (1, Some((0, 1i16)), u32::MAX),
@@ -3347,8 +2305,8 @@ fn dst_tagphi_bump_slicecmp_switch_lut_equivalence() {
                             mem.write_bytes(b, 0, &rhs).expect("initialize right slice");
                             scalar(
                                 &[
-                                    SimVal::Ptr { buf: a, offset: 0 },
-                                    SimVal::Ptr { buf: b, offset: 0 },
+                                    SimVal::Ptr { alloc: a, offset: 0 },
+                                    SimVal::Ptr { alloc: b, offset: 0 },
                                     SimVal::Scalar(len as u128),
                                 ],
                                 u128::from(expected),
@@ -3369,10 +2327,10 @@ fn dst_tagphi_bump_slicecmp_switch_lut_equivalence() {
                         for key in (0..=4).chain(core::iter::once(u32::MAX as usize)) {
                             let args = [SimVal::Scalar(key as u128)];
                             let before =
-                                eval_stage_b(baseline.view(), &args, &mut mem, &NoCallees, 0, alloc)
+                                eval_stage_b(baseline.view(), &args, &mut mem, &NoCallees, alloc)
                                     .outcome;
                             let after =
-                                eval_stage_b(optimized.view(), &args, &mut mem, &NoCallees, 0, alloc)
+                                eval_stage_b(optimized.view(), &args, &mut mem, &NoCallees, alloc)
                                     .outcome;
                             let expected = Some(DST_SWITCH_STRINGS[key.min(4)]);
                             if dst_returned_string(&before, &mem) != expected
@@ -3390,7 +2348,7 @@ fn dst_tagphi_bump_slicecmp_switch_lut_equivalence() {
                 }
                 Ok(())
             })();
-            mem.free();
+            mem.free(alloc);
             result?;
         }
         Ok(())
@@ -3442,9 +2400,9 @@ fn build_stackcolor_fixture(slots: usize, overlap: bool, alloc: Alloc<'_>) -> Fu
 
 fn eval_stackcolor_fixture(view: View<'_>, lhs: i64, rhs: i64, alloc: Alloc<'_>) -> EvalOutcome {
     let args = [SimVal::Scalar(lhs as u64 as u128), SimVal::Scalar(rhs as u64 as u128)];
-    let mut mem = EvalMem::new(alloc);
-    let result = eval_stage_b(view, &args, &mut mem, &NoCallees, 0, alloc);
-    mem.free();
+    let mut mem = EvalMem::new();
+    let result = eval_stage_b(view, &args, &mut mem, &NoCallees, alloc);
+    mem.free(alloc);
     result.outcome
 }
 
@@ -3486,7 +2444,7 @@ fn dst_exact_chordal_stackcolor_equivalence() {
 #[test]
 fn stackcolor_preserves_implicit_slot_after_explicit_slot_dies() {
     use blaze_lir::func::SlotKind;
-    use super::rust_mem_opt::{RustMemOptConfig, optimize_rust_mem};
+    use super::rust_mem_opt::optimize_rust_mem;
 
     let alloc = heap().alloc();
     let mut b = Builder::new_in(64, alloc);
@@ -3537,7 +2495,7 @@ blaze_sim::plants! {
 #[test]
 fn the_oracle_catches_overlap_stack_color_slots() {
     use super::rust_mem_opt::{
-        NoRustMemPlant, OverlapStackColorSlots, RustMemOptConfig, optimize_rust_mem_with_policy,
+        NoRustMemPlant, OverlapStackColorSlots, optimize_rust_mem_with_policy,
     };
 
     let alloc = heap().alloc();
@@ -3632,20 +2590,19 @@ fn treewidth_dp_shared_dag_beats_greedy_and_preserves_semantics() {
         let k = tape.int_in(-1_000i64..=1_000, "k");
 
         // 1. Shift-add + cascaded multiplier shared DAG equivalence + observable store/load order.
-        let mut ma = EvalMem::new(alloc);
-        let mut mb = EvalMem::new(alloc);
-        let oa = ma.alloc_i64_slice(&[0]);
-        let ob = mb.alloc_i64_slice(&[0]);
+        let mut ma = EvalMem::new();
+        let mut mb = EvalMem::new();
+        let oa = ma.alloc_i64_slice(&[0], alloc);
+        let ob = mb.alloc_i64_slice(&[0], alloc);
         let before = eval_stage_b(
             shift_dag.view(),
             &[
                 SimVal::Scalar(x as u64 as u128),
                 SimVal::Scalar(y as u64 as u128),
-                SimVal::Ptr { buf: oa, offset: 0 },
+                SimVal::Ptr { alloc: oa, offset: 0 },
             ],
             &mut ma,
             &NoCallees,
-            0,
             alloc,
         );
         let after = eval_stage_b(
@@ -3653,16 +2610,16 @@ fn treewidth_dp_shared_dag_beats_greedy_and_preserves_semantics() {
             &[
                 SimVal::Scalar(x as u64 as u128),
                 SimVal::Scalar(y as u64 as u128),
-                SimVal::Ptr { buf: ob, offset: 0 },
+                SimVal::Ptr { alloc: ob, offset: 0 },
             ],
             &mut mb,
             &NoCallees,
-            0,
             alloc,
         );
-        let mem_eq = ma.bufs[oa as usize].bytes.as_slice() == mb.bufs[ob as usize].bytes.as_slice();
-        ma.free();
-        mb.free();
+        let mem_eq = ma.bytes(AllocId(oa)) == mb.bytes(AllocId(ob));
+        ma.free(alloc);
+        mb.free(alloc);
+        assert!(!matches!(before.outcome, EvalOutcome::EvalFailed(_)), "{:?}", before.outcome);
         if !matches!(before.outcome, EvalOutcome::Returned(_, 1))
             || before.outcome != after.outcome
             || !mem_eq
@@ -3676,21 +2633,20 @@ fn treewidth_dp_shared_dag_beats_greedy_and_preserves_semantics() {
         }
 
         // 2. Distributivity reverse-sharing DAG equivalence + observable store/load order.
-        let mut ma2 = EvalMem::new(alloc);
-        let mut mb2 = EvalMem::new(alloc);
-        let oa2 = ma2.alloc_i64_slice(&[0]);
-        let ob2 = mb2.alloc_i64_slice(&[0]);
+        let mut ma2 = EvalMem::new();
+        let mut mb2 = EvalMem::new();
+        let oa2 = ma2.alloc_i64_slice(&[0], alloc);
+        let ob2 = mb2.alloc_i64_slice(&[0], alloc);
         let before2 = eval_stage_b(
             dist_dag.view(),
             &[
                 SimVal::Scalar(a as u64 as u128),
                 SimVal::Scalar(b_val as u64 as u128),
                 SimVal::Scalar(k as u64 as u128),
-                SimVal::Ptr { buf: oa2, offset: 0 },
+                SimVal::Ptr { alloc: oa2, offset: 0 },
             ],
             &mut ma2,
             &NoCallees,
-            0,
             alloc,
         );
         let after2 = eval_stage_b(
@@ -3699,17 +2655,17 @@ fn treewidth_dp_shared_dag_beats_greedy_and_preserves_semantics() {
                 SimVal::Scalar(a as u64 as u128),
                 SimVal::Scalar(b_val as u64 as u128),
                 SimVal::Scalar(k as u64 as u128),
-                SimVal::Ptr { buf: ob2, offset: 0 },
+                SimVal::Ptr { alloc: ob2, offset: 0 },
             ],
             &mut mb2,
             &NoCallees,
-            0,
             alloc,
         );
         let mem_eq2 =
-            ma2.bufs[oa2 as usize].bytes.as_slice() == mb2.bufs[ob2 as usize].bytes.as_slice();
-        ma2.free();
-        mb2.free();
+            ma2.bytes(AllocId(oa2)) == mb2.bytes(AllocId(ob2));
+        ma2.free(alloc);
+        mb2.free(alloc);
+        assert!(!matches!(before2.outcome, EvalOutcome::EvalFailed(_)), "{:?}", before2.outcome);
         if !matches!(before2.outcome, EvalOutcome::Returned(_, 1))
             || before2.outcome != after2.outcome
             || !mem_eq2

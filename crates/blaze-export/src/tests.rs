@@ -258,7 +258,7 @@ fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)]) -> AVec<'
 }
 
 /// `main`: calls `second`, then `exit` with what it returned. `second`: returns 42.
-fn tiny() -> (AVec<'static, u8>, AVec<'static, u8>) {
+pub(super) fn tiny() -> (AVec<'static, u8>, AVec<'static, u8>) {
     let main = rec(
         &[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, ADRP_X16, LDR_X16, BLR_X16, LDP, RET],
         &[(8, func("second"))],
@@ -268,18 +268,18 @@ fn tiny() -> (AVec<'static, u8>, AVec<'static, u8>) {
     (main, second)
 }
 
-fn program<'r>(functions: &'r [RecordFunction<'r>], data: &'r [Data<'r>], profile: Option<Profile<'r>>) -> RecordsProgramIn<'r> {
+pub(super) fn program<'r>(functions: &'r [RecordFunction<'r>], data: &'r [Data<'r>], profile: Option<Profile<'r>>) -> RecordsProgramIn<'r> {
     RecordsProgramIn { name: "tiny", functions, data, entry: Entry::CMain { main: sym("main") }, panic: Panic::Unwind, personality: None, tls: None, profile, natives: None, exports: &[], inits: &[], bootstrap_init: None, symbol_names: &[], producer: None }
 }
 
-fn functions<'r>(main: &'r [u8], second: &'r [u8]) -> [RecordFunction<'r>; 2] {
+pub(super) fn functions<'r>(main: &'r [u8], second: &'r [u8]) -> [RecordFunction<'r>; 2] {
     [
         RecordFunction { symbol: sym("main"), record: read_v2(main), tier: Tier::Fast },
         RecordFunction { symbol: sym("second"), record: read_v2(second), tier: Tier::Fast },
     ]
 }
 
-fn exported(program: &RecordsProgramIn<'_>, platform: Platform) -> AVec<'static, u8> {
+pub(super) fn exported(program: &RecordsProgramIn<'_>, platform: Platform) -> AVec<'static, u8> {
     let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
     export_records(program, platform, &mut out, blaze_own::testing::heap().alloc()).unwrap();
     out

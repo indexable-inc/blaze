@@ -896,6 +896,15 @@ fn optimize_stage_b<'a>(
     arch: Arch,
     alloc: Alloc<'a>,
 ) -> Result<(crate::opt::StageBOptOutput<'a>, AegraphStats), SinkBridgeError> {
+    optimize_stage_b_with_toggles(air, arch, crate::opt::StageBPassToggles::default(), alloc)
+}
+
+pub fn optimize_stage_b_with_toggles<'a>(
+    air: &impl AirLirStream,
+    arch: Arch,
+    toggles: crate::opt::StageBPassToggles,
+    alloc: Alloc<'a>,
+) -> Result<(crate::opt::StageBOptOutput<'a>, AegraphStats), SinkBridgeError> {
     let materialized;
     let view = if let Some(verified) = air.verified_lir() {
         verified.view()
@@ -905,7 +914,8 @@ fn optimize_stage_b<'a>(
     };
     let optimized = aegraph_optimize(view, AegraphOpts::new(true), alloc)
         .map_err(SinkBridgeError::Simplify)?;
-    let stage_b = crate::opt::optimize_stage_b_default(optimized.func.view(), arch, alloc)
+    let config = crate::opt::StageBOptConfig::for_arch(arch, crate::opt::OptLevel::O3);
+    let stage_b = crate::opt::optimize_stage_b_pipeline_with_toggles(optimized.func.view(), &config, toggles, alloc)
         .map_err(SinkBridgeError::StageBOpt)?;
     Ok((stage_b, optimized.stats))
 }
