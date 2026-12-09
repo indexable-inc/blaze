@@ -28,6 +28,7 @@
 
 pub mod codedb;
 pub mod ir;
+pub mod laws;
 pub mod plant;
 pub mod proof_db;
 pub mod smtlib2;
@@ -49,6 +50,13 @@ pub use ir::{
     CmpOp, Expr, ExprId, FnContract, FuncArity, FuncSymId, FuncSymInfo, IntSort, Model,
     ModelBinding, ModelKey, Pred, PredId, StepBudget, Stmt, StmtId, VarId, VarInfo, VcId,
     VerifyError, VerifyIr, VerifyLimits,
+};
+pub use laws::{
+    AlgebraicLawForm, LawCheckResult, LawFuel, LawKind, LawObligation, LawPlant, LawProofHint,
+    LeanTheorem, LeanTheoremError, NeedsProofReason, TraitLaw, Witness, WitnessReason,
+    check_law_obligation, emit_lean_law_obligation, falsify_hash_eq_laws,
+    falsify_hash_eq_laws_planted, falsify_ord_laws, falsify_ord_laws_planted,
+    falsify_pattern_domain_laws, falsify_pattern_domain_laws_planted,
 };
 pub use plant::VerifyPlant;
 pub use proof_db::{

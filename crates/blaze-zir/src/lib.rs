@@ -21,6 +21,7 @@ pub use body::{ZirBody, ZirBodyView};
 pub mod body_paths;
 mod bp_tree;
 pub mod comptime;
+pub mod laws;
 mod expand;
 pub mod file_items;
 pub mod fingerprint;
@@ -45,6 +46,9 @@ pub use comptime::{
     extract_comptime_for_blocks, extract_comptime_for_template_items, extract_comptime_type_alias,
     extract_explicit_impl_items, extract_impl_receiver_name, struct_repr_to_zir_metadata,
     synthesize_struct_slab, synthesized_item_detail_text,
+};
+pub use laws::{
+    ZirImplProof, ZirProofKind, ZirTraitLaw, extract_impl_proofs, extract_trait_laws,
 };
 pub use expand::{ExpansionInput, RenderedItems};
 pub use file_items::{

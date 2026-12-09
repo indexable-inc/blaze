@@ -95,6 +95,7 @@ pub use rules::contracts;
 pub use rules::drop_with;
 pub use rules::pure_inline;
 pub use rules::machine_check;
+pub use rules::pattern_domain;
 pub use rules::verified_by;
 pub use rules::async_fn::{EXTERNAL_WITNESS_GAP, INTERIOR_GAP};
 pub use rules::args_inline::{ArgsMisuse, PodAttrKind, TypedFinding};

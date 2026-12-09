@@ -64,6 +64,7 @@ pub(crate) mod op;
 pub(crate) mod opaque_def;
 pub mod out_init;
 pub(crate) mod pat;
+pub mod pattern_domain;
 pub mod pod_check;
 pub(crate) mod promote;
 pub mod pure_inline;
