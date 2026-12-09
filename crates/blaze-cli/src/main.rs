@@ -72,6 +72,7 @@ mod sdk;
 mod shell_assets;
 mod not_checked;
 mod par_split;
+mod patch_command;
 mod peer;
 mod pgo_guard;
 mod pgo_sketch;
@@ -677,8 +678,18 @@ pub(crate) struct Flags<'a> {
     pub(crate) jit: bool,
     /// `--aot-experimental`: opt-in experimental standalone AOT native executable export (`blaze build`).
     pub(crate) aot_experimental: bool,
+    /// `--incremental-link`: enable padded-slot + GOT incremental AOT linking even with `--release`.
+    pub(crate) incremental_link: bool,
     /// `--opt-all`: optimize all functions with the optimizing backend in `blaze build --aot-experimental` (default optimizes hot/PGO paths only).
     pub(crate) opt_all: bool,
+    /// `--slots <path>`: explicit baseline `.blaze-slots` sidecar for `blaze patch`.
+    pub(crate) patch_slots: Option<&'a str>,
+    /// `--overlay-out <path>`: explicit output `.bzov` overlay path for `blaze patch`.
+    pub(crate) patch_overlay_out: Option<&'a str>,
+    /// `--emit-only`: write the `BZOV01` overlay without launching `<target-bin>` (`blaze patch`).
+    pub(crate) patch_emit_only: bool,
+    /// `--no-activate-got`: do not activate GOT stubs in `<target-bin>` (`blaze patch`).
+    pub(crate) patch_no_activate_got: bool,
     /// `--compile-all`: eagerly compile all reachable functions to CodeRecords in parallel (JIT, no AOT linking).
     pub(crate) compile_all: bool,
     /// `--bundle`: build a self-contained JIT executable.
@@ -769,7 +780,12 @@ impl<'a> Flags<'a> {
             release: false,
             jit: false,
             aot_experimental: false,
+            incremental_link: false,
             opt_all: false,
+            patch_slots: None,
+            patch_overlay_out: None,
+            patch_emit_only: false,
+            patch_no_activate_got: false,
             compile_all: false,
             bundle: false,
             allow_unsafe: false,
@@ -1166,8 +1182,19 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     if parsed.flag("aot-experimental") {
         flags.aot_experimental = true;
     }
+    if parsed.flag("incremental-link") {
+        flags.incremental_link = true;
+    }
     if parsed.flag("opt-all") {
         flags.opt_all = true;
+    }
+    flags.patch_slots = parsed.opt("slots");
+    flags.patch_overlay_out = parsed.opt("overlay-out");
+    if parsed.flag("emit-only") {
+        flags.patch_emit_only = true;
+    }
+    if parsed.flag("no-activate-got") {
+        flags.patch_no_activate_got = true;
     }
     if parsed.flag("compile-all") {
         flags.compile_all = true;
@@ -1360,6 +1387,14 @@ fn set_versioned_process_name() {
 
 fn main() -> bstd::entry::Exit {
     blaze_proc_macro::host::maybe_run_worker_and_exit();
+    #[cfg(unix)]
+    if let Err(err) = blaze_launch_rt::overlay::maybe_apply_env_overlay() {
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("error: BLAZE_OVERLAY startup patch refused: {err}\n"),
+        );
+        return bstd::entry::Exit(bstd::entry::Status(1));
+    }
     set_versioned_process_name();
     #[cfg(windows)]
     {
@@ -1689,7 +1724,7 @@ fn command(
         return print_help(cx, Some(spec.name), out);
     }
     env_cmd::maybe_warn_outdated_blaze(cx, args, fs, env, &clock, err);
-    let manifest_path = if matches!(spec.name, "check" | "build" | "run" | "test" | "why") {
+    let manifest_path = if matches!(spec.name, "check" | "build" | "run" | "test" | "why" | "patch") {
         let path = extract_manifest_path(args)?;
         if let Some(raw) = path {
             let _ = units::manifest_start_dir(raw, cx.frame())?;
@@ -1699,7 +1734,7 @@ fn command(
         None
     };
     let _manifest_guard = units::ActiveManifestGuard::enter(manifest_path, heap.shared());
-    let selected_packages = if matches!(spec.name, "check" | "build" | "run" | "test") {
+    let selected_packages = if matches!(spec.name, "check" | "build" | "run" | "test" | "patch") {
         extract_packages(args, cx.frame())
     } else {
         Vec::new_in(cx.frame())
@@ -1726,6 +1761,7 @@ fn command(
         "test" => engine_start::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Test),
         // The commands are `check`, `build`, `run` and `test` (1:1 with Cargo).
         "build" => build::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
+        "patch" => patch_command::command(cx, args, fs, env, net, host, rng, out, err, phases, heap),
         "explain" => explain(cx, args.get(2), out),
         // The checkout's state, and with `--store` the home's store, removed (clean.rs).
         "clean" => clean::run(cx, fs, env, args, host, rng, out, heap),

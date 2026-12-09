@@ -51,6 +51,9 @@ blaze-comptime-sys = { workspace = true, features = ["child"] }
 blaze-paths.workspace = true
 # OS memory/process/thread/signal primitives (macOS, Linux, Windows).
 blaze-sys.workspace = true
+# Startup `BZOV01` GOT-overlay decoding, strict `abi_hash` verification, and relocation planning.
+# blaze-export does not depend on this crate: no cycle.
+blaze-export.workspace = true
 
 [dev-dependencies]
 blaze-own = { workspace = true, features = ["std", "testing"] }
@@ -60,9 +63,6 @@ blaze-mem.workspace = true
 blaze-sim.workspace = true
 # stub_wait_tests.rs: the stub path's allocation count (`#[global_allocator]` of the test binary).
 blaze-alloc-count.workspace = true
-# tests/native_load.rs: a tiny native library record written without a compiler (W4's writer),
-# loaded by the real `dlopen` path. blaze-export does not depend on this crate: no cycle.
-blaze-export.workspace = true
 
 # sample/ring_wait.rs: the ring under the interleaving checker (`--cfg blaze_check`).
 [target.'cfg(blaze_check)'.dependencies]

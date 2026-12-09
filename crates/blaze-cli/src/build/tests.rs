@@ -85,6 +85,29 @@ fn select_build_mode_defaults_to_jit_accepts_aot_experimental_and_refuses_confli
 }
 
 #[test]
+fn select_incremental_layout_keeps_release_compact_and_enables_padded_for_dev_or_opt_in() {
+    assert_eq!(
+        link::select_incremental_layout(false, false),
+        blaze_export::IncrementalLayoutConfig::PADDED,
+        "non-release local AOT dev builds must enable padded-slot incremental linking by default"
+    );
+    assert_eq!(
+        link::select_incremental_layout(true, false),
+        blaze_export::IncrementalLayoutConfig::COMPACT,
+        "shipped --release builds must use compact 0.0% overhead layout by default"
+    );
+    assert_eq!(
+        link::select_incremental_layout(true, true),
+        blaze_export::IncrementalLayoutConfig::PADDED,
+        "--release --incremental-link must opt into padded-slot incremental linking"
+    );
+    assert_eq!(
+        link::select_incremental_layout(false, true),
+        blaze_export::IncrementalLayoutConfig::PADDED,
+    );
+}
+
+#[test]
 fn parse_build_target_and_shape_separate_all_five_targets() {
     for target in TargetTriple::ALL {
         let parsed = TargetTriple::resolve(Some(target.as_str())).expect("parse target");
@@ -3431,7 +3454,8 @@ fn aot_link_publishes_cold_images_and_patches_warm_function_slots() {
                     producer: None,
                 };
                 let linked = link_export_program(
-                    cx, &fs, workers, &clock, platform, output, &program, 4,
+                    cx, &fs, workers, &clock, platform, output, &program,
+                    blaze_export::IncrementalLayoutConfig::PADDED, 4,
                     phases.now(), &phases, &blaze_screen::Unwatched, &frame, heap,
                 ).expect("link and publish AOT executable");
                 assert_eq!(linked.link_times.aot_full_relink_count, (step == 0) as u64);

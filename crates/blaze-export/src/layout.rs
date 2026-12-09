@@ -544,6 +544,30 @@ fn find_veneer(veneers: &[PlacedVeneer], pc: u64, target_addr: u64) -> Option<u6
     best.map(|(_, at)| at)
 }
 
+/// Finds a synthesized veneer in `veneers` (sorted ascending by `(target_addr, at)`) targeting
+/// `target_addr` within x86-64 `Pc32` (`±2 GiB`) reach of `pc`, choosing the nearest reachable one.
+#[inline]
+fn find_veneer_x64(veneers: &[PlacedVeneer], pc: u64, addend: i64, target_addr: u64) -> Option<u64> {
+    if veneers.is_empty() {
+        return None;
+    }
+    let start = veneers.partition_point(|v| v.target_addr < target_addr);
+    let mut best: Option<(u64, u64)> = None;
+    for v in veneers.get(start..)? {
+        if v.target_addr != target_addr {
+            break;
+        }
+        let delta = i128::from(v.at) + i128::from(addend) - i128::from(pc);
+        if i32::try_from(delta).is_ok() {
+            let dist = v.at.abs_diff(pc);
+            if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+                best = Some((dist, v.at));
+            }
+        }
+    }
+    best.map(|(_, at)| at)
+}
+
 /// Counts how many members in `members` share an identical [`StencilDigest`] with an earlier
 /// member (`members.len() - unique_stencils`), recognizing identical-stencil generic
 /// monomorphizations whose `.text` differs only in external symbol bindings.
@@ -3778,10 +3802,17 @@ pub(crate) fn emit_function(
                             Some(at) => at,
                             None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
                         };
-                        x64_disp32(pc, stub, reloc.addend, symbol)?
+                        match x64_disp32(pc, stub, reloc.addend, symbol) {
+                            Ok(disp) => disp,
+                            Err(err) => match find_veneer_x64(sites.veneers, pc, reloc.addend, stub) {
+                                Some(veneer_at) => x64_disp32(pc, veneer_at, reloc.addend, symbol)?,
+                                None => return Err(err),
+                            },
+                        }
                     }
                     _ => {
-                        if x64_is_pc32_branch(code, reloc.at)
+                        let is_branch = x64_is_pc32_branch(code, reloc.at);
+                        if is_branch
                             && (reloc.target == OWN_RELRO
                                 || named(&r, reloc.target)
                                     .is_some_and(|t| matches!(t.space, Space::Static | Space::Vtable | Space::Tls)))
@@ -3789,7 +3820,17 @@ pub(crate) fn emit_function(
                             return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
                         }
                         let to = address(reloc)?;
-                        x64_disp32(pc, to, 0, symbol)?
+                        match x64_disp32(pc, to, 0, symbol) {
+                            Ok(disp) => disp,
+                            Err(err) if is_branch => {
+                                let target_entry = to.wrapping_add_signed(reloc.addend.wrapping_neg());
+                                match find_veneer_x64(sites.veneers, pc, reloc.addend, target_entry) {
+                                    Some(veneer_at) => x64_disp32(pc, veneer_at, reloc.addend, symbol)?,
+                                    None => return Err(err),
+                                }
+                            }
+                            Err(err) => return Err(err),
+                        }
                     }
                 };
                 write32(slice, x, disp);
@@ -4901,22 +4942,60 @@ const DELTA_NON_TEXT_DOMAIN: &str = "blaze-export delta non-text 1";
 const DELTA_CODE_DOMAIN: &str = "blaze-export delta fn code 1";
 const DELTA_RAW_RECORD_DOMAIN: &str = "blaze-export delta raw record 1";
 const DELTA_UNWIND_DOMAIN: &str = "blaze-export delta fn unwind 1";
+const DELTA_ABI_DOMAIN: &str = "blaze-export fn abi hash 1";
 const SLOT_TABLE_CHECKSUM_DOMAIN: &str = "blaze-export slot table blzslt01";
 
 /// Canonical magic header for serialized [`SlotTable`] binaries (`BLZSLT01`).
 pub const SLOT_TABLE_MAGIC: &[u8; 8] = b"BLZSLT01";
-const SLOT_TABLE_VERSION: u32 = 3;
+const SLOT_TABLE_VERSION: u32 = 4;
 const SLOT_TABLE_FLAG_HAS_META: u32 = 1;
 const SLOT_TABLE_FLAG_INCREMENTAL_PADDED: u32 = 2;
 const SLOT_TABLE_HEADER_LEN: usize = 364;
 const SLOT_TABLE_CHECKSUM_LEN: usize = 32;
-const SLOT_ENTRY_WIRE_LEN: usize = 130;
+const SLOT_ENTRY_WIRE_LEN: usize = 162;
 const SLOT_META_WIRE_LEN: usize = 106;
 const GOT_SLOT_WIRE_LEN: usize = 33;
 const DATA_HOME_WIRE_LEN: usize = 41;
 const TLS_SYM_WIRE_LEN: usize = 32;
 const FREE_HOLE_WIRE_LEN: usize = 16;
 const STUB_HOME_WIRE_LEN: usize = 40;
+
+/// Computes a deterministic 32-byte ABI signature digest for one function record.
+///
+/// Covers the canonical monomorphized `symbol`, ISA (`x86_64` vs `aarch64`), code alignment,
+/// unwind ABI contract, relro alignment/presence, and any optional caller-supplied signature
+/// bytes (such as typed parameter/return ABI layout hashes from the frontend).
+pub fn compute_record_abi_hash(
+    symbol: Symbol,
+    record: RecordView<'_>,
+    extra_sig: Option<&[u8]>,
+) -> [u8; 32] {
+    let mut h = Hasher::new(DELTA_ABI_DOMAIN);
+    h.update(&symbol.0);
+    h.update(&[
+        u8::from(record.is_x86_64()),
+        record.code_align(),
+        record.relro_align(),
+        u8::from(!record.relro().is_empty()),
+        u8::from(record.unwind_frame().is_some()),
+    ]);
+    h.update(&record.frame().to_le_bytes());
+    if let Some(frame) = record.unwind_frame() {
+        h.update(&[frame.x_pairs, frame.d_pairs]);
+    }
+    if let Some(sig) = extra_sig {
+        h.update(&usize_to_u64(sig.len()).to_le_bytes());
+        h.update(sig);
+    }
+    h.finish().0
+}
+
+fn default_symbol_abi_hash(symbol: Symbol, is_x86_64: bool) -> [u8; 32] {
+    let mut h = Hasher::new(DELTA_ABI_DOMAIN);
+    h.update(&symbol.0);
+    h.update(&[u8::from(is_x86_64), 0, 0, 0, 0]);
+    h.finish().0
+}
 
 /// Why encoding or decoding a canonical `BLZSLT01` [`SlotTable`] failed (Rule 3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -5053,6 +5132,9 @@ pub struct SlotEntry {
     pub shared_slot: bool,
     /// Deterministic BLAKE3 digest of the relocated machine code in `[at .. at + code_len)`.
     pub code_digest: [u8; 32],
+    /// Deterministic 32-byte ABI signature digest verified before in-place patching or startup
+    /// `BZOV01` GOT-overlay swapping.
+    pub abi_hash: [u8; 32],
 }
 
 /// One GOT import cell in a baseline Mach-O image (sorted ascending by `symbol`; import `k` sits
@@ -5620,6 +5702,7 @@ impl<'a> SlotTable<'a> {
                     folded: p.folded,
                     shared_slot: count > 1,
                     code_digest: hash_fn_code(code_slice),
+                    abi_hash: default_symbol_abi_hash(p.symbol, laid.page == crate::elf::PAGE_X86_64),
                 });
             }
         }
@@ -5734,6 +5817,7 @@ impl<'a> SlotTable<'a> {
                 folded: p.folded,
                 shared_slot: count > 1,
                 code_digest,
+                abi_hash: compute_record_abi_hash(p.symbol, member.record, None),
             };
             let record_digest = ctx
                 .raw_record_digests
@@ -5918,6 +6002,7 @@ impl<'a> SlotTable<'a> {
             out.push(entry_flags);
             out.push(0);
             out.extend_from_slice(&entry.code_digest);
+            out.extend_from_slice(&entry.abi_hash);
         }
 
         if has_meta {
@@ -6167,6 +6252,7 @@ impl<'a> SlotTable<'a> {
                 });
             }
             let code_digest = r.bytes32()?;
+            let abi_hash = r.bytes32()?;
             with alloc = alloc {
                 rows.0.slots.push(SlotEntry {
                     symbol,
@@ -6181,6 +6267,7 @@ impl<'a> SlotTable<'a> {
                     folded: (entry_flags & 0b01) != 0,
                     shared_slot: (entry_flags & 0b10) != 0,
                     code_digest,
+                    abi_hash,
                 });
             }
         }
@@ -6383,6 +6470,52 @@ impl<'a> SlotTable<'a> {
     /// All placed slots, sorted ascending by [`Symbol`].
     pub fn slots(&self) -> &[SlotEntry] {
         self.rows.0.slots.as_slice()
+    }
+
+    /// Stamps an explicit caller-computed `abi_hash` onto one slot entry.
+    pub fn set_slot_abi_hash(&mut self, symbol: Symbol, abi_hash: [u8; 32]) -> bool {
+        let Some(idx) = self.slot_index(symbol) else {
+            return false;
+        };
+        if let Some(slot) = self.rows.0.slots.get_mut(idx) {
+            slot.abi_hash = abi_hash;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Stamps explicit caller-computed `abi_hash` digests onto matching slot entries.
+    pub fn set_abi_hashes(&mut self, abi_hashes: &[(Symbol, [u8; 32])]) {
+        for &(symbol, abi_hash) in abi_hashes {
+            let _ = self.set_slot_abi_hash(symbol, abi_hash);
+        }
+    }
+
+    /// Image offset of the local function GOT table, or `0` in compact (non-incremental) builds.
+    pub fn fn_got_at(&self) -> u64 {
+        self.incremental.fn_got_at
+    }
+
+    /// Unslid virtual base address of the executable image (`0x1_0000_0000` on Mach-O ARM64,
+    /// `0` on Linux ELF PIE).
+    pub fn image_base_vaddr(&self) -> u64 {
+        match self.incremental.platform {
+            Platform::MacosArm64 => crate::macho::BASE,
+            Platform::LinuxArm64 | Platform::LinuxX86_64 => 0,
+        }
+    }
+
+    /// Image-relative GOT virtual offset of `entry` (equal to `entry.got_at` in both Mach-O and ELF).
+    pub fn got_vm_offset(&self, entry: &SlotEntry) -> u64 {
+        entry.got_at
+    }
+
+    /// Resolves an image-relative offset (such as `entry.got_at` or `entry.at`) into a runtime
+    /// virtual address given the OS ASLR slide (`_dyld_get_image_vmaddr_slide(0)` on macOS,
+    /// `dlpi_addr` from `dl_iterate_phdr` on Linux).
+    pub fn runtime_vaddr(&self, image_offset: u64, slide: u64) -> u64 {
+        self.image_base_vaddr().wrapping_add(slide).wrapping_add(image_offset)
     }
 
     pub fn platform(&self) -> Platform {

@@ -40,6 +40,7 @@ pub mod macho;
 pub mod native_dylib;
 pub mod native_so;
 pub mod native_merge;
+pub mod overlay;
 pub mod par;
 mod patch;
 pub mod pe;
@@ -69,14 +70,23 @@ pub use export::{
 pub use layout::{
     DeltaPlan, FileStamp, FreeHole, GotSlot, IncrementalLayoutConfig, IncrementalPatchResult,
     PatchBatch, PatchCommitState, PatchOutcome, PatchSkipReason, PatchSpan, PatchedSlot, PlacedSection,
-    SLOT_TABLE_MAGIC, SlotEntry, SlotMeta, SlotTable, SlotTableCodecError, apply_patch_batch_to_slice, parse_link_section,
+    SLOT_TABLE_MAGIC, SlotEntry, SlotMeta, SlotTable, SlotTableCodecError, apply_patch_batch_to_slice,
+    compute_record_abi_hash, parse_link_section,
+};
+pub use overlay::{
+    GotSwap, OVERLAY_MAGIC, OVERLAY_VERSION, OverlayApplyError, OverlayCodecError, OverlayEntryIn,
+    OverlayEntryRef, OverlayManifest, OverlayPlan, OverlaySlabMeasure, encode_overlay,
+    executable_matches_slots_identity, measure_overlay_slab, plan_overlay_application,
 };
 pub use par::{
     BulkIoBackend, BulkSliceWriter, ExportLinkTimes, ExportRunner, ImageSink, MemSliceSink,
     MemSliceWriter, SequentialExportRunner, SliceOutOfBounds, SliceOutputSink, VecImageSink,
     flush_patch_batch_to_writer,
 };
-pub use patch::plan_records_par_incremental_patch;
+pub use patch::{
+    PatchEdit, plan_records_par_activate_got_stubs, plan_records_par_incremental_patch,
+    plan_records_par_incremental_patch_checked,
+};
 pub use input::{
     CExport, DEFAULT_PRODUCER, Data, DataPlace, DataWord, ElfLinkMode, Entry, InitStatic, Panic,
     Platform, Profile, RecordFunction, RecordsProgramIn, SectionStatic, Tier, TlsRuntime,
