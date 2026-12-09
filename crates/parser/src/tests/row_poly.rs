@@ -103,6 +103,123 @@ fn comptime_functions_parse_typed_string_parameters() {
 }
 
 #[test]
+fn inferred_enum_literals_and_patterns_are_enabled_by_blaze_2026_11() {
+    let extensions = BlazeEdition::Blaze2026_11.default_extensions();
+    assert!(extensions.enum_literals());
+
+    // Unit variant `.Precompiled` -> PATH_EXPR { DOT, NAME_REF("Precompiled") }
+    check_parse("fn f() { let _ = .Precompiled; }", extensions, &[
+        StepExpect::Enter(SyntaxKind::PATH_EXPR),
+        StepExpect::Token(SyntaxKind::DOT, "."),
+        StepExpect::Enter(SyntaxKind::NAME_REF),
+        StepExpect::Token(SyntaxKind::IDENT, "Precompiled"),
+    ]);
+
+    // Tuple variant `.Some(1)` and nested `.Standalone(.{ link: .Full })`
+    check_parse("fn f() { let _ = .Some(1); }", extensions, &[
+        StepExpect::Enter(SyntaxKind::CALL_EXPR),
+        StepExpect::Enter(SyntaxKind::PATH_EXPR),
+        StepExpect::Token(SyntaxKind::DOT, "."),
+        StepExpect::Enter(SyntaxKind::NAME_REF),
+        StepExpect::Token(SyntaxKind::IDENT, "Some"),
+    ]);
+    check_parse("fn f() { let _ = .Standalone(.{ link: .Full }); }", extensions, &[
+        StepExpect::Enter(SyntaxKind::RECORD_EXPR),
+        StepExpect::Token(SyntaxKind::DOT, "."),
+        StepExpect::Enter(SyntaxKind::RECORD_EXPR_FIELD_LIST),
+    ]);
+
+    // Struct variant `.Standalone { link: .Incremental }`
+    check_parse("fn f() { let _ = .Standalone { link: .Incremental }; }", extensions, &[
+        StepExpect::Enter(SyntaxKind::RECORD_EXPR),
+        StepExpect::Token(SyntaxKind::DOT, "."),
+        StepExpect::Enter(SyntaxKind::NAME_REF),
+        StepExpect::Token(SyntaxKind::IDENT, "Standalone"),
+        StepExpect::Enter(SyntaxKind::RECORD_EXPR_FIELD_LIST),
+    ]);
+
+    // Record literal containing inferred enum variants
+    check_parse("fn f() { let _ = .{ emit: .Precompiled, profile: .Release }; }", extensions, &[
+        StepExpect::Enter(SyntaxKind::RECORD_EXPR),
+        StepExpect::Token(SyntaxKind::DOT, "."),
+        StepExpect::Enter(SyntaxKind::RECORD_EXPR_FIELD_LIST),
+    ]);
+
+    // Patterns in `match`: unit, tuple, and struct variants
+    check_parse(
+        "fn f(m: Mode) -> u32 { match m { .Jit => 1, .Some(x) => x, .Standalone { link } => link } }",
+        extensions,
+        &[
+            StepExpect::Enter(SyntaxKind::PATH_PAT),
+            StepExpect::Token(SyntaxKind::DOT, "."),
+            StepExpect::Enter(SyntaxKind::NAME_REF),
+            StepExpect::Token(SyntaxKind::IDENT, "Jit"),
+        ],
+    );
+    check_parse(
+        "fn f(m: Mode) -> u32 { match m { .Some(x) => x, .Standalone { link } => link } }",
+        extensions,
+        &[
+            StepExpect::Enter(SyntaxKind::TUPLE_STRUCT_PAT),
+            StepExpect::Token(SyntaxKind::DOT, "."),
+            StepExpect::Enter(SyntaxKind::NAME_REF),
+            StepExpect::Token(SyntaxKind::IDENT, "Some"),
+        ],
+    );
+    check_parse(
+        "fn f(m: Mode) -> u32 { match m { .Standalone { link } => link } }",
+        extensions,
+        &[
+            StepExpect::Enter(SyntaxKind::RECORD_PAT),
+            StepExpect::Token(SyntaxKind::DOT, "."),
+            StepExpect::Enter(SyntaxKind::NAME_REF),
+            StepExpect::Token(SyntaxKind::IDENT, "Standalone"),
+        ],
+    );
+
+    // Control-flow disambiguation: `if mode == .Jit { 1 } else { 2 }` must not treat `{ 1 }` as
+    // a struct variant field list, and ranges / field access / dot-brace records remain intact.
+    for clean in [
+        "fn f(mode: Mode) -> u32 { if mode == .Jit { 1 } else { 2 } }",
+        "fn f(xs: &[u8]) { let _ = (1..10, ..10, ..=10, &xs[..]); }",
+        "fn f(foo: Foo) { let _ = (foo.bar, foo.0, .{ a: 1 }); }",
+        "fn f() { let _ = .. .method(); }",
+    ] {
+        let lexed = LexedStr::new(Edition::CURRENT, clean);
+        let input = lexed.to_input(Edition::CURRENT);
+        let tokens = Tokens::from(&input).with_extensions(extensions);
+        let output = TopEntryPoint::SourceFile.parse(tokens);
+        lexed.intersperse_trivia(&output, &mut |step| {
+            if let StrStep::Error { msg, .. } = step {
+                panic!("{clean}: unexpected parse error: {msg}");
+            }
+        });
+    }
+
+    // Standard Rust 2015-2024 (Extensions::NONE) must reject leading-dot variant syntax.
+    for rejected in [
+        "fn f() { let _ = .Precompiled; }",
+        "fn f() { let _ = .Some(1); }",
+        "fn f() { let _ = .Standalone { link: 1 }; }",
+        "fn f(m: Mode) { match m { .Jit => {} } }",
+    ] {
+        for edition in Edition::iter() {
+            let lexed = LexedStr::new(edition, rejected);
+            let input = lexed.to_input(edition);
+            let tokens = Tokens::from(&input).with_extensions(Extensions::NONE);
+            let output = TopEntryPoint::SourceFile.parse(tokens);
+            let mut error = false;
+            lexed.intersperse_trivia(&output, &mut |step| {
+                if let StrStep::Error { .. } = step {
+                    error = true;
+                }
+            });
+            assert!(error, "{edition:?} must reject inferred enum syntax: {rejected}");
+        }
+    }
+}
+
+#[test]
 fn open_row_record_types_and_lacks_predicates_parse_cleanly() {
     for text in [
         "fn move_sys<R>(e: &mut { pos: Pos, vel: Vel, ..R }) {}",

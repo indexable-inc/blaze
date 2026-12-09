@@ -708,4 +708,6 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::blaze_edition_manual_future", Allow, "forbids manual future and pinning machinery in Blaze editions")
         .externally_loaded(),
+    l("blaze::blaze_edition_as_cast", Allow, "forbids silent numeric and raw-pointer `as` casts in Blaze editions")
+        .externally_loaded(),
 ];

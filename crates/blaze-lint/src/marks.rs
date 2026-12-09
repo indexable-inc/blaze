@@ -336,6 +336,16 @@ impl RootMarks {
             let rule = Rule::ALL[at];
             if rule.is_blaze_edition_gate() {
                 levels[at] = if self.blaze_edition { Level::Error } else { Level::Off };
+            } else if rule == Rule::BlazeEditionAsCast {
+                if !self.blaze_edition {
+                    levels[at] = Level::Off;
+                } else {
+                    levels[at] = match self.levels.of(rule) {
+                        Some(LevelSet::Allow) => Level::Off,
+                        Some(LevelSet::Warn) => Level::Advice,
+                        Some(LevelSet::Deny | LevelSet::Forbid) | None => Level::Error,
+                    };
+                }
             } else {
                 match self.levels.of(rule) {
                     Some(LevelSet::Deny | LevelSet::Forbid) => levels[at] = Level::Error,

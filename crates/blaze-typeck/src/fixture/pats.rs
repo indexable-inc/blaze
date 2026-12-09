@@ -38,6 +38,7 @@ impl Bb {
             segments: List { start, len: segments.len() as u32 },
             lang: None,
             anchor: None,
+            inferred_enum: false,
         });
         self.push_pat(Pat::Path(PathIdx(path)))
     }
@@ -68,9 +69,42 @@ impl Bb {
             self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
         }
         let path = PathIdx(self.paths.len() as u32);
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None, inferred_enum: false });
         let elems = self.pat_list(elems);
         self.push_pat(Pat::TupleStruct { path, elems, rest: None })
+    }
+
+    /// Leading-dot inferred enum unit variant pattern `.Variant`.
+    pub fn inferred_variant_pat(&mut self, variant: &str) -> PatId {
+        let start = self.segments.len() as u32;
+        self.segments.push(Segment { name: Name::of(variant), generic_args: List::EMPTY, has_args: false });
+        let path = PathIdx(self.paths.len() as u32);
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None, inferred_enum: true });
+        self.push_pat(Pat::Path(path))
+    }
+
+    /// Leading-dot inferred enum tuple variant pattern `.Variant(elems..)`.
+    pub fn inferred_variant_tuple_pat(&mut self, variant: &str, elems: &[PatId]) -> PatId {
+        let start = self.segments.len() as u32;
+        self.segments.push(Segment { name: Name::of(variant), generic_args: List::EMPTY, has_args: false });
+        let path = PathIdx(self.paths.len() as u32);
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None, inferred_enum: true });
+        let elems = self.pat_list(elems);
+        self.push_pat(Pat::TupleStruct { path, elems, rest: None })
+    }
+
+    /// Leading-dot inferred enum struct variant pattern `.Variant { fields.., .. }`.
+    pub fn inferred_variant_struct_pat(&mut self, variant: &str, fields: &[(&str, PatId)], rest: bool) -> PatId {
+        let start = self.segments.len() as u32;
+        self.segments.push(Segment { name: Name::of(variant), generic_args: List::EMPTY, has_args: false });
+        let path = PathIdx(self.paths.len() as u32);
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None, inferred_enum: true });
+        let fstart = self.field_pats.len() as u32;
+        for &(name, pat) in fields {
+            self.field_pats.push(crate::body::FieldPat { name: Name::of(name), pat });
+        }
+        let flist = List { start: fstart, len: fields.len() as u32 };
+        self.push_pat(Pat::Struct { path, fields: flist, rest })
     }
 
     /// A `mut name` binding.

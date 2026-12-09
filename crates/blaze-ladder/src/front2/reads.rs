@@ -358,7 +358,7 @@ pub fn fact_of(q: Question, module: tc::ItemKey, paths: &[BodyPath], segments: &
             // (blaze-typeck replay.rs `ask`): the fact is those names in that scope, so two
             // places of the body that write one path are one fact.
             let written = paths.get(path.ix()).copied().ok_or(ReadsError::UnnamedPath(q))?;
-            if written.scope != scope || written.lang.is_some() {
+            if written.scope != scope || written.lang.is_some() || written.inferred_enum {
                 return Err(ReadsError::UnnamedPath(q));
             }
             let (start, len) = (written.segments.start as usize, written.segments.len as usize);
@@ -502,7 +502,7 @@ mod tests {
     const G: ItemKey = ItemKey(200);
 
     fn path(scope: u32, start: u32, len: u32) -> BodyPath {
-        BodyPath { scope: ScopeId(scope), segments: List { start, len }, lang: None, anchor: None }
+        BodyPath { scope: ScopeId(scope), segments: List { start, len }, lang: None, anchor: None, inferred_enum: false }
     }
 
     fn segment(text: &str) -> Segment {

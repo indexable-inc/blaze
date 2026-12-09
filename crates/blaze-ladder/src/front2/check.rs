@@ -1955,6 +1955,34 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
         None if d.code == tc::DiagCode::BlazeEditionForget => {
             "Blaze editions require explicit consumption instead of `mem::forget`".into()
         }
+        None if d.code == tc::DiagCode::InferredVariantNeedsType => match spell_name(d.name) {
+            Some(v) => concat(&[
+                "cannot infer enum type for `.",
+                v,
+                "`; add a type annotation or write `EnumName::",
+                v,
+                "`",
+            ]),
+            None => "cannot infer enum type for inferred variant literal; add a type annotation or write `EnumName::Variant`".into(),
+        },
+        None if d.code == tc::DiagCode::InferredVariantNotEnum => match (spell_name(d.name), ty(d.found)) {
+            (Some(v), Some(t)) => concat(&[
+                "cannot resolve inferred variant `.",
+                v,
+                "`: expected `",
+                t.as_str(),
+                "`, which is not an enum",
+            ]),
+            (Some(v), None) => concat(&["cannot resolve inferred variant `.", v, "`: expected type is not an enum"]),
+            (None, Some(t)) => concat(&["cannot resolve inferred variant: expected `", t.as_str(), "`, which is not an enum"]),
+            (None, None) => "cannot resolve inferred variant: expected type is not an enum".into(),
+        },
+        None if d.code == tc::DiagCode::InferredVariantUnknown => match (spell_name(d.name), ty(d.found)) {
+            (Some(v), Some(t)) => concat(&["no variant named `", v, "` on enum `", t.as_str(), "`"]),
+            (Some(v), None) => concat(&["no variant named `", v, "` on expected enum"]),
+            (None, Some(t)) => concat(&["unknown variant on enum `", t.as_str(), "`"]),
+            (None, None) => "unknown variant on expected enum".into(),
+        },
         None if d.code == tc::DiagCode::VerifiedByViolation => match spell_name(d.name) {
             Some(v) => concat(&[
                 "`#[blaze::verified_by]` proof struct may only be constructed inside `",

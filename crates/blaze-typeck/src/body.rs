@@ -284,7 +284,9 @@ pub struct Segment {
 
 /// A path written in the body: its block scope and its segments (in `BodyView::segments`), or
 /// the lang item a desugaring names (`lang`, with no segments: rustc's `QPath::LangItem`),
-/// resolved by `World::lang_path` instead of by name.
+/// resolved by `World::lang_path` instead of by name. When `inferred_enum` is true, `segments`
+/// holds the single variant name of a Blaze inferred enum literal/pattern (`.Variant`), resolved
+/// bidirectionally from the expected enum type rather than lexical scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BodyPath {
     pub scope: ScopeId,
@@ -292,6 +294,8 @@ pub struct BodyPath {
     pub lang: Option<LangItem>,
     /// A qualified path's anchor (`<T as Tr>::x`, `<T>::x`): `segments` then follow it.
     pub anchor: Option<Anchor>,
+    /// Leading-dot inferred enum variant (`.Variant`, `.Variant(..)`, `.Variant { .. }`).
+    pub inferred_enum: bool,
 }
 
 /// The `<T as Tr>` or `<T>` that starts a qualified path (the Reference, "Qualified paths").

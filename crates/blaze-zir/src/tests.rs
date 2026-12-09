@@ -68,6 +68,86 @@ fn blaze_edition_records_lower_from_deferred_bodies() {
 }
 
 #[test]
+fn blaze_edition_inferred_enum_variants_lower_to_zir() {
+    use body::{Expr, ExprId, FieldInit, FieldPat, InferredVariantPat, Pat, PatId, StructBase};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let extensions = parser::BlazeEdition::Blaze2026_11.default_extensions();
+    let file = with alloc = alloc {
+        lower_file(
+            br#"fn variants(mode: Mode) -> u32 {
+                let _ = .Precompiled;
+                let _ = .Some(42);
+                let _ = .Standalone { link: .Incremental };
+                match mode {
+                    .Jit => 1,
+                    .Some(x) => x,
+                    .Standalone { link } => link,
+                }
+            }"#,
+            Edition::Edition2024,
+            extensions,
+        )
+    }
+    .expect("inferred variants outline");
+    let lowered = file
+        .lower_item_body(0, &mut TestCfg, &mut body::NoModule, alloc)
+        .expect("inferred variants lower");
+    let view = lowered.view();
+    assert!(view.diags.is_empty(), "{:?}", view.diags);
+
+    let mut expr_variants = (0..view.exprs.len()).filter_map(|i| {
+        match view.expr(ExprId(i as u32)).expect("expr row") {
+            Expr::InferredVariant { name, fields, base } => {
+                Some((view.name_text(name).unwrap(), fields, base))
+            }
+            _ => None,
+        }
+    });
+    // .Precompiled (unit)
+    let (n0, f0, b0) = expr_variants.next().expect("unit variant");
+    assert_eq!((n0, f0, b0), ("Precompiled", None, StructBase::None));
+    // .Some (tuple callee of Call)
+    let (n1, f1, b1) = expr_variants.next().expect("tuple variant callee");
+    assert_eq!((n1, f1, b1), ("Some", None, StructBase::None));
+    // .Incremental (nested inside .Standalone { link: .Incremental })
+    let (n2, f2, b2) = expr_variants.next().expect("nested field variant");
+    assert_eq!((n2, f2, b2), ("Incremental", None, StructBase::None));
+    // .Standalone { link: .Incremental }
+    let (n3, f3, b3) = expr_variants.next().expect("struct variant");
+    assert_eq!(n3, "Standalone");
+    assert_eq!(b3, StructBase::None);
+    let flist = f3.expect("struct variant fields");
+    assert_eq!(flist.len, 1);
+    let fi = FieldInit::decode(view.rows(flist).unwrap()[0]).unwrap();
+    assert_eq!(view.name_text(fi.name).unwrap(), "link");
+    assert!(expr_variants.next().is_none());
+
+    let mut pat_variants = (0..view.pats.len()).filter_map(|i| {
+        match view.pat(PatId(i as u32)).expect("pat row") {
+            Pat::InferredVariant { name, kind } => Some((view.name_text(name).unwrap(), kind)),
+            _ => None,
+        }
+    });
+    assert_eq!(pat_variants.next(), Some(("Jit", InferredVariantPat::Unit)));
+    match pat_variants.next() {
+        Some(("Some", InferredVariantPat::Tuple { elems, rest: None })) => assert_eq!(elems.len, 1),
+        other => panic!("expected tuple variant pat, got {other:?}"),
+    }
+    match pat_variants.next() {
+        Some(("Standalone", InferredVariantPat::Struct { fields, rest: false })) => {
+            assert_eq!(fields.len, 1);
+            let fp = FieldPat::decode(view.rows(fields).unwrap()[0]).unwrap();
+            assert_eq!(view.name_text(fp.name).unwrap(), "link");
+        }
+        other => panic!("expected struct variant pat, got {other:?}"),
+    }
+    assert!(pat_variants.next().is_none());
+    drop(lowered);
+    file.drop_with(alloc);
+}
+
+#[test]
 fn typed_comptime_string_signatures_and_bodies_lower() {
     use body::{Param, TypeId, TypeRef, head, machine::sig};
 

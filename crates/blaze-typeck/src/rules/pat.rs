@@ -72,7 +72,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // peel. jsonwebtoken's `match s.as_str() { ENC_A128GCM => .. }` with `const
         // ENC_A128GCM: &str` (census: `found &str, expected str`).
         let path_ty = match pat {
-            Pat::Path(path) => Some(self.value_path(At::Pat(p), Cause::Pat(p), path)?),
+            Pat::Path(path) if !self.body.path(path)?.inferred_enum => {
+                Some(self.value_path(At::Pat(p), Cause::Pat(p), path)?)
+            }
             _ => None,
         };
         let peel = match pat {
@@ -287,8 +289,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.demand_eq(at, expected, lt)?;
                 Ok(expected)
             }
-            Pat::Path(_) => {
-                let Some(t) = path_ty else { return Err(crate::error::CheckError::Malformed(crate::error::Malformed::Pat(p)).into()) };
+            Pat::Path(path) => {
+                let t = if self.body.path(path)?.inferred_enum {
+                    self.inferred_variant_value(at, path, crate::machine::Expectation::HasType(expected))?
+                } else {
+                    let Some(t) = path_ty else {
+                        return Err(crate::error::CheckError::Malformed(crate::error::Malformed::Pat(p)).into());
+                    };
+                    t
+                };
                 if !self.is_err(t) {
                     self.demand_eq(at, expected, t)?;
                 }
@@ -296,7 +305,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             Pat::TupleStruct { path, elems, rest } => {
                 let pats = self.body.pat_list(elems)?;
-                let t = self.value_path(at, Cause::Pat(p), path)?;
+                let t = if self.body.path(path)?.inferred_enum {
+                    self.inferred_variant_value(at, path, crate::machine::Expectation::HasType(expected))?
+                } else {
+                    self.value_path(at, Cause::Pat(p), path)?
+                };
                 let sig = match self.view(t) {
                     TyView::FnDef(k, args) => self.fn_def_sig(k, args, Cause::Pat(p))?,
                     _ => None,
@@ -327,7 +340,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             Pat::Struct { path, fields, rest } => {
                 let fps = self.body.field_pat_list(fields)?;
-                let Some((adt_key, variant, args)) = self.struct_path(at, path)? else {
+                let Some((adt_key, variant, args)) =
+                    self.struct_path(at, path, crate::machine::Expectation::HasType(expected))?
+                else {
                     for fp in fps.iter().rev() {
                         self.push_pat(fp.pat, self.common.err, mode)?;
                     }

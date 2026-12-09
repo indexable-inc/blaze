@@ -1007,6 +1007,10 @@ fn edition_gate_remedies_render_in_every_view() {
         ("blaze-edition-deref-impl", &[".as_slice()", ".as_str()", "wrapper.inner"]),
         ("blaze-edition-manual-future", &["machine Transfer", "request.do"]),
         (
+            "blaze-edition-as-cast",
+            &["u64::from(x)", "u32::try_from(x)?", "x.truncate()", "f.to_bits()", "raw.cast::<u8>()"],
+        ),
+        (
             "blaze-edition-build-script",
             &[
                 "comptime fn byte_masks()",

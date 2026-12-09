@@ -34,6 +34,7 @@ use crate::{Arg, Rule, RuleSet, Scope, Span, Template, TestBits};
 pub(crate) mod alloc_in_loop;
 pub(crate) mod aos_hot_traversal;
 pub(crate) mod assert_instead_of_refinement;
+mod blaze_edition_as_cast;
 mod blaze_edition_deref_impl;
 mod blaze_edition_forget;
 mod blaze_edition_macro_rules;
@@ -136,6 +137,7 @@ pub(crate) const MODULES: &[&Module] = &[
     &blaze_edition_macro_rules::RULE,
     &blaze_edition_deref_impl::RULE,
     &blaze_edition_manual_future::RULE,
+    &blaze_edition_as_cast::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
@@ -456,7 +458,7 @@ impl Sink<'_, '_> {
 
 /// Charge each enabled module rule once per unit, independently of token events.
 pub(crate) fn record_cost(rules: &RuleSet, scope: Scope, cost: &mut crate::Cost) {
-    let flags = if scope.blaze_edition { u128::MAX } else { !RuleSet::BLAZE_EDITION_MASK };
+    let flags = if scope.blaze_edition { u128::MAX } else { !RuleSet::BLAZE_EDITION_ONLY_MASK };
     let mut enabled = rules.enabled_bits() & MODULE_RULES_MASK & flags;
     while enabled != 0 {
         let bit = enabled.trailing_zeros() as usize;
@@ -508,6 +510,10 @@ pub(crate) fn edition_token(
         Some("Pin" | "fn") if rules.runs(Rule::BlazeEditionManualFuture) => {
             sink.template = Template::BlazeEditionManualFuture;
             blaze_edition_manual_future::check_at(view, &mut sink, i);
+        }
+        Some("as") if tok.k == K::Ident && rules.runs(Rule::BlazeEditionAsCast) => {
+            sink.template = Template::BlazeEditionAsCast;
+            blaze_edition_as_cast::check_at(view, &mut sink, i, in_use);
         }
         _ => {}
     }

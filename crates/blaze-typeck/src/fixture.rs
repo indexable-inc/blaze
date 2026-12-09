@@ -1663,7 +1663,7 @@ impl Bb {
         let start = self.segments.len() as u32;
         self.segments.push(Segment { name: Name::of(name), generic_args, has_args: true });
         let at = self.paths.len() as u32;
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None, inferred_enum: false });
         self.e(Expr::Path(PathIdx(at)))
     }
 
@@ -1674,7 +1674,7 @@ impl Bb {
             self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
         }
         let at = self.paths.len() as u32;
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None, inferred_enum: false });
         self.e(Expr::Path(PathIdx(at)))
     }
 
@@ -1686,7 +1686,7 @@ impl Bb {
         }
         let at = self.paths.len() as u32;
         let anchor = Some(crate::body::Anchor { ty, trait_: None, ty_range: Range::default() });
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor, inferred_enum: false });
         self.e(Expr::Path(PathIdx(at)))
     }
 
@@ -1715,7 +1715,7 @@ impl Bb {
         }
         let path = self.paths.len() as u32;
         let anchor = Some(crate::body::Anchor { ty, trait_: None, ty_range: Range::default() });
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor, inferred_enum: false });
         let at = self.pats.len() as u32;
         self.pats.push(Pat::Path(PathIdx(path)));
         self.pat_ranges.push(Range { start: 1000 + at, end: 1001 + at });
@@ -1727,22 +1727,49 @@ impl Bb {
         let tstart = self.segments.len() as u32;
         self.segments.push(Segment { name: Name::of(tr), generic_args: List::EMPTY, has_args: false });
         let tpath = self.paths.len() as u32;
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start: tstart, len: 1 }, lang: None, anchor: None });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start: tstart, len: 1 }, lang: None, anchor: None, inferred_enum: false });
         let start = self.segments.len() as u32;
         for s in segments {
             self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
         }
         let at = self.paths.len() as u32;
         let anchor = Some(crate::body::Anchor { ty, trait_: Some(PathIdx(tpath)), ty_range: Range::default() });
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor, inferred_enum: false });
         self.e(Expr::Path(PathIdx(at)))
     }
 
     /// A desugaring's path to the lang item `l` (no segments).
     fn lang_path_idx(&mut self, l: LangItem) -> PathIdx {
         let at = self.paths.len() as u32;
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List::EMPTY, lang: Some(l), anchor: None });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List::EMPTY, lang: Some(l), anchor: None, inferred_enum: false });
         PathIdx(at)
+    }
+
+    /// A leading-dot inferred enum variant expression `.Variant` (unit or tuple callee).
+    pub fn inferred_variant(&mut self, variant: &str) -> ExprId {
+        let start = self.segments.len() as u32;
+        self.segments.push(Segment { name: Name::of(variant), generic_args: List::EMPTY, has_args: false });
+        let at = self.paths.len() as u32;
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None, inferred_enum: true });
+        self.e(Expr::Path(PathIdx(at)))
+    }
+
+    /// A leading-dot inferred enum struct variant expression `.Variant { fields.. }`.
+    pub fn inferred_variant_struct(&mut self, variant: &str, fields: &[(&str, ExprId)], base: Option<ExprId>) -> ExprId {
+        let start = self.segments.len() as u32;
+        self.segments.push(Segment { name: Name::of(variant), generic_args: List::EMPTY, has_args: false });
+        let path = PathIdx(self.paths.len() as u32);
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None, inferred_enum: true });
+        let fstart = self.field_inits.len() as u32;
+        for &(name, expr) in fields {
+            self.field_inits.push(crate::body::FieldInit { name: Name::of(name), expr });
+        }
+        let flist = List { start: fstart, len: fields.len() as u32 };
+        let base = match base {
+            Some(e) => crate::body::StructBase::Expr(e),
+            None => crate::body::StructBase::None,
+        };
+        self.e(Expr::Struct { path, fields: flist, base })
     }
 
     /// A value path to the lang item `l`, as a desugaring writes it.
@@ -1871,7 +1898,7 @@ impl Bb {
             self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
         }
         let path = PathIdx(self.paths.len() as u32);
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None, inferred_enum: false });
         let fstart = self.field_inits.len() as u32;
         for &(name, expr) in fields {
             self.field_inits.push(crate::body::FieldInit { name: Name::of(name), expr });
@@ -1890,7 +1917,7 @@ impl Bb {
             self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
         }
         let path = PathIdx(self.paths.len() as u32);
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None, inferred_enum: false });
         let fstart = self.field_pats.len() as u32;
         for &(name, pat) in fields {
             self.field_pats.push(crate::body::FieldPat { name: Name::of(name), pat });

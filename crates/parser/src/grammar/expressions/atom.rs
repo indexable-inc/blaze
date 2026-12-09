@@ -191,6 +191,12 @@ pub(super) fn atom_expr<S: Sink>(
             record_expr_field_list(p);
             m.complete(p, RECORD_EXPR)
         }
+        // An inferred enum variant literal (`edition = "blaze-2026.11"` / `#![blaze::enum_literals]`):
+        // `.Variant`, `.Variant(args...)`, `.Variant { fields... }`.
+        // Leading `.` followed by an identifier only occurs at the start of an atom; postfix
+        // field access (`expr.foo`), tuple indexing (`expr.0`), range operators (`..`, `..=`), and
+        // dot-brace records (`.{ .. }`) never reach this arm.
+        T![.] if la == IDENT && p.enum_literals_gate() => inferred_variant_expr(p, r),
         // blaze, under `#![blaze::records]`: `fn f() { open(p, { create: true, .. }); }`
         //
         // A record value: a struct literal's field list with no path before it.
@@ -223,6 +229,21 @@ pub(super) fn atom_expr<S: Sink>(
     let blocklike =
         if BlockLike::is_blocklike(done.kind()) { BlockLike::Block } else { BlockLike::NotBlock };
     Some((done, blocklike))
+}
+
+/// Parses `.Variant` (unit variant or tuple-variant callee for postfix `(...)`) or
+/// `.Variant { fields... }` (struct variant when structs are permitted).
+fn inferred_variant_expr<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> CompletedMarker {
+    assert!(p.at(T![.]) && p.nth(1) == IDENT);
+    let m = p.start();
+    p.bump(T![.]);
+    name_ref(p);
+    if !r.forbid_structs && p.at(T!['{']) {
+        record_expr_field_list(p);
+        m.complete(p, RECORD_EXPR)
+    } else {
+        m.complete(p, PATH_EXPR)
+    }
 }
 
 // test tuple_expr
