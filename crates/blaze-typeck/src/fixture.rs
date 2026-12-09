@@ -167,6 +167,8 @@ pub struct Fx {
     crate_features: blaze_own::Vec<Name, Alloc<'static>>,
     /// Whether this fixture crate enables `#![feature(staged_api)]`.
     staged_api: bool,
+    /// Per-ADT field default constant keys (`World::field_defaults`).
+    field_defaults: HashMap<ItemKey, Vec<Option<ItemKey>>>,
 }
 
 /// The shape an impl's self type is bucketed by; `None` for a blanket impl.
@@ -253,6 +255,7 @@ impl Fx {
             allow_const_fn_unstable: blaze_own::Vec::new_in(alloc),
             crate_features: blaze_own::Vec::new_in(alloc),
             staged_api: false,
+            field_defaults: HashMap::new(),
         }
     }
 
@@ -297,6 +300,11 @@ impl Fx {
 
     fn legacy_of(&self, f: ItemKey) -> &[u32] {
         self.legacy.iter().find(|(k, _)| *k == f).map_or(&[] as &[u32], |(_, at)| at.as_slice())
+    }
+
+    /// Declares default constant keys for ADT `adt`'s fields (`World::field_defaults`).
+    pub fn set_field_defaults(&mut self, adt: ItemKey, defaults: &[Option<ItemKey>]) {
+        self.field_defaults.insert(adt, defaults.to_vec());
     }
 
     /// Declares partial-borrow parameter views on `f` (`&self.{a, mut b}`, `&T.{...}`).
@@ -1265,6 +1273,13 @@ impl World for Fx {
         }))
     }
 
+    fn field_defaults(&self, _: Seal, adt: ItemKey) -> Fetch<&[Option<ItemKey>]> {
+        if self.withheld.contains(&crate::world::Question::FieldDefaults(adt)) {
+            return Err(Missing);
+        }
+        Ok(self.field_defaults.get(&adt).map_or(&[] as &[Option<ItemKey>], |v| v.as_slice()))
+    }
+
     fn impls_of(&self, _: Seal, trait_: ItemKey, shape: Shape) -> Fetch<&[ItemKey]> {
         if let Some(v) = self.buckets.get(&(trait_, shape)) {
             return Ok(v);
@@ -1471,6 +1486,8 @@ pub struct Bb {
     unsafe_blocks: Vec<ExprId>,
     /// The body's edition (`BodyView::edition`), 2021 unless [`Bb::body_edition`] says.
     edition: Edition,
+    /// The package Blaze edition (`BodyView::blaze_edition`), `None` unless [`Bb::blaze_edition`] says.
+    blaze_edition: Option<edition::BlazeEdition>,
     /// The expressions [`Bb::expr_edition`] marks as written in another edition, ascending,
     /// and the runs `BodyView::expr_editions` made of them against `edition`.
     expr_marks: Vec<(ExprId, Edition)>,
@@ -1519,6 +1536,7 @@ impl Bb {
             call_arg_ints: Vec::new(),
             unsafe_blocks: Vec::new(),
             edition: Edition::E2021,
+            blaze_edition: None,
             expr_marks: Vec::new(),
             expr_editions: Vec::new(),
             pat_marks: Vec::new(),
@@ -1584,6 +1602,37 @@ impl Bb {
             Ok(i) => self.for_indices_loops[i] = entry,
             Err(i) => self.for_indices_loops.insert(i, entry),
         }
+    }
+
+    /// Sets the body's Blaze edition (`BodyView::blaze_edition`).
+    pub fn blaze_edition(&mut self, ed: Option<edition::BlazeEdition>) {
+        self.blaze_edition = ed;
+    }
+
+    /// An anonymous record / inferred struct literal with explicit `..` defaults (`{ a: x, .. }`).
+    pub fn record_lit_defaults(&mut self, fields: &[(&str, ExprId)]) -> ExprId {
+        let fstart = self.field_inits.len() as u32;
+        for &(name, expr) in fields {
+            self.field_inits.push(crate::body::FieldInit { name: Name::of(name), expr });
+        }
+        let flist = List { start: fstart, len: fields.len() as u32 };
+        self.e(Expr::Record { fields: flist, base: crate::body::StructBase::Defaults })
+    }
+
+    /// A nominal struct literal with explicit `..` defaults (`S { a: x, .. }`).
+    pub fn struct_lit_defaults(&mut self, segments: &[&str], fields: &[(&str, ExprId)]) -> ExprId {
+        let start = self.segments.len() as u32;
+        for s in segments {
+            self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
+        }
+        let path = PathIdx(self.paths.len() as u32);
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None, inferred_enum: false });
+        let fstart = self.field_inits.len() as u32;
+        for &(name, expr) in fields {
+            self.field_inits.push(crate::body::FieldInit { name: Name::of(name), expr });
+        }
+        let flist = List { start: fstart, len: fields.len() as u32 };
+        self.e(Expr::Struct { path, fields: flist, base: crate::body::StructBase::Defaults })
     }
 
     /// The body as written in edition `ed`; the marked expressions and patterns keep theirs.
@@ -2042,7 +2091,7 @@ impl Bb {
         BodyView {
             owner,
             edition: self.edition,
-            blaze_edition: None,
+            blaze_edition: self.blaze_edition,
             params: &self.params,
             root,
             exprs: &self.exprs,

@@ -1419,7 +1419,7 @@ using alloc: Alloc<'a> {
             if indices.is_empty() {
                 self.place_base(base)?;
             }
-        } else if base == StructBase::Defaults {
+        } else {
             let (indices, items) = self.checked.default_fields_of(expr);
             for (&index, &item) in indices.iter().zip(items) {
                 let field_ty = self.field_type(ty, variant, index)?;

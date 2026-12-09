@@ -6430,13 +6430,18 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 // A base-less `S { a: 1, .. }` (RFC 3681): each unwritten field is its default,
                 // a constant (`Checked::default_fields`): a value of no place, no borrow and no
                 // move; its operand is a constant of the field's type (`fru_fields` row).
+                let default_count = match base {
+                    blaze_typeck::StructBase::Expr(_) => 0,
+                    blaze_typeck::StructBase::Defaults | blaze_typeck::StructBase::None => {
+                        self.ck.default_fields_of(e).0.len() as u32
+                    }
+                };
                 let n = match base {
                     blaze_typeck::StructBase::Expr(_) => fs.len() as u32 + self.ck.fru_fields_of(e).0.len() as u32,
-                    blaze_typeck::StructBase::Defaults => fs.len() as u32 + self.ck.default_fields_of(e).0.len() as u32,
-                    blaze_typeck::StructBase::None => fs.len() as u32,
+                    blaze_typeck::StructBase::Defaults | blaze_typeck::StructBase::None => fs.len() as u32 + default_count,
                 };
                 self.tasks.push(Task::AggDone(e, n));
-                if base == blaze_typeck::StructBase::Defaults {
+                if default_count > 0 {
                     self.tasks.push(Task::FieldDefaults(e));
                 }
                 if let Some(b) = base.expr() {
@@ -8708,8 +8713,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 let ck = self.ck;
                 match base {
                     blaze_typeck::StructBase::Expr(_) => out.extend_from_slice(ck.fru_fields_of(e).0),
-                    blaze_typeck::StructBase::Defaults => out.extend_from_slice(ck.default_fields_of(e).0),
-                    blaze_typeck::StructBase::None => {}
+                    blaze_typeck::StructBase::Defaults | blaze_typeck::StructBase::None => {
+                        out.extend_from_slice(ck.default_fields_of(e).0);
+                    }
                 }
                 (adt, variant)
             }

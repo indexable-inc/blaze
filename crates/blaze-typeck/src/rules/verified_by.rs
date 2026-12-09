@@ -222,7 +222,7 @@ pub fn check_verified_by_constructions<'a>(
         };
         let site = ExprId(id_u32);
         let constructed: Option<(ItemKey, ConstructionKind)> = match expr {
-            Expr::Struct { .. } => match expr_def_of(checked, site) {
+            Expr::Struct { .. } | Expr::Record { .. } => match expr_def_of(checked, site) {
                 Some(Def::Adt(adt) | Def::Ctor { adt, .. }) => {
                     Some((adt, ConstructionKind::StructLiteral))
                 }

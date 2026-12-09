@@ -92,6 +92,32 @@ pub extern \"C\" fn main() -> i32 {
     assert_eq!(got, Ok(86));
 }
 
+/// Inline struct field defaults sugar (no `..`) on both nominal `ConnectOpts { host: "ix.dev" }`
+/// and inferred `.{ host: "ix.dev" }` literals, plus overriding `port: 8443` while keeping `tls = true`.
+#[test]
+fn inline_defaults_without_dots_and_inferred_record_run() {
+    let got = run_head(HEAD, "
+pub struct ConnectOpts {
+    pub host: &'static str,
+    pub port: u16 = 443,
+    pub tls: bool = true,
+}
+
+fn connect(o: ConnectOpts) -> u32 {
+    len(o.host) + o.port as u32 + o.tls as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let a = connect(ConnectOpts { host: \"ix.dev\" });
+    let b = connect(.{ host: \"ix.dev\" });
+    let c = connect(ConnectOpts { host: \"ix.dev\", port: 8443 });
+    if a == 450 && b == 450 && c == 8450 { 42 } else { 1 }
+}
+");
+    assert_eq!(got, Ok(42));
+}
+
 /// A base-less literal inside a constant: evaluated by consteval, read by path.
 /// Prints `DEFAULTS IN A CONST: status 81`.
 #[test]

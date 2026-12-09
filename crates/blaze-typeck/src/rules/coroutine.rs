@@ -455,7 +455,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                         &[]
                     }
-                    Expr::Struct { fields, .. } => {
+                    Expr::Struct { fields, .. } | Expr::Record { fields, .. } => {
                         for field in self.body.field_init_list(fields)? {
                             self.mark_whole_capture(capture, rows, field.expr, None, whole)?;
                         }

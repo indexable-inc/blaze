@@ -61,6 +61,8 @@ struct BodyBuf {
     unsafe_blocks: crate::guarded::Guarded<'static, blaze_own::cap::Vec<ExprId>>,
     /// The body's Rust edition (`BodyView::edition`, default 2024).
     edition: Edition,
+    /// The body's Blaze edition (`BodyView::blaze_edition`, default `None`).
+    blaze_edition: Option<blaze_typeck::BlazeEdition>,
 }
 
 impl BodyBuf {
@@ -92,6 +94,7 @@ impl BodyBuf {
             call_arg_ints: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             unsafe_blocks: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             edition: Edition::E2024,
+            blaze_edition: None,
         }
     }
 
@@ -238,7 +241,7 @@ impl BodyBuf {
         BodyView {
             owner,
             edition: self.edition,
-            blaze_edition: None,
+            blaze_edition: self.blaze_edition,
             params: &self.params.0,
             root,
             exprs: &self.exprs.0,
@@ -398,6 +401,8 @@ struct TestWorld {
     def_site: Option<crate::CallerSite<'static>>,
     /// The fns declared `#[unsafe(naked)]` (`Adts::fn_attrs`; tests/asm.rs).
     naked: crate::guarded::Guarded<'static, blaze_own::cap::Vec<ItemKey>>,
+    /// Per-ADT field default constant keys (`World::field_defaults`).
+    field_defaults: Vec<(ItemKey, Vec<Option<ItemKey>, Global>), Global>,
 }
 
 /// Where the call in the tracked-caller test is written (tests/track_caller.rs).
@@ -462,6 +467,7 @@ impl TestWorld {
             fn_trait_method: None,
             def_site: None,
             naked: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            field_defaults: Vec::new_in(Global),
         }
     }
 
@@ -667,6 +673,14 @@ impl World for TestWorld {
 
     fn adt(&self, _: Seal, item: ItemKey) -> Fetch<Option<Adt<'_>>> {
         Ok(self.adt_of(item))
+    }
+
+    fn field_defaults(&self, _: Seal, adt: ItemKey) -> Fetch<&[Option<ItemKey>]> {
+        Ok(self
+            .field_defaults
+            .iter()
+            .find(|(k, _)| *k == adt)
+            .map_or(&[] as &[Option<ItemKey>], |(_, v)| v.as_slice()))
     }
 
     fn impls_of(&self, _: Seal, trait_: ItemKey, shape: Shape) -> Fetch<&[ItemKey]> {
@@ -3094,6 +3108,88 @@ fn consts_are_built_from_their_records() {
     let root = b.e(Expr::Path(ok));
     let refused = build(&w, &b, root).err().unwrap_or_default();
     assert!(refused.contains("const item 0x1e"), "{refused}");
+}
+
+#[test]
+fn inline_struct_field_defaults_and_inferred_record_lower_exact_values() {
+    let mut w = TestWorld::new();
+    let u16_ = PNode::Uint(UintTy::U16);
+    let opts_key = ItemKey(70);
+    let port_default = ItemKey(71);
+    let tls_default = ItemKey(72);
+
+    w.func(1, "main", &[], U32);
+    w.strukt(opts_key.0, "ConnectOpts", &[("host", U32), ("port", u16_), ("tls", PNode::Bool)]);
+    w.func(port_default.0, "ConnectOpts::port::default", &[], u16_);
+    w.func(tls_default.0, "ConnectOpts::tls::default", &[], PNode::Bool);
+    w.consts.push((port_default, Some(record(&443u16.to_le_bytes(), 1))));
+    w.consts.push((tls_default, Some(record(&[1u8], 0))));
+    let mut defaults = Vec::new_in(Global);
+    defaults.extend_from_slice(&[None, Some(port_default), Some(tls_default)]);
+    w.field_defaults.push((opts_key, defaults));
+
+    // Helper: `let o: ConnectOpts = <lit>; o.host + o.port as u32 + o.tls as u32`
+    let build_and_eval = |make_lit: &dyn Fn(&mut BodyBuf) -> ExprId| -> u128 {
+        let mut b = BodyBuf::new();
+        b.blaze_edition = Some(blaze_typeck::BlazeEdition::Blaze2026_11);
+        let opts_ty = b.types.intern(PNode::Adt(opts_key, List::EMPTY)).expect("intern ConnectOpts");
+        let o = b.bind("o");
+        let lit = make_lit(&mut b);
+        let let_o = Stmt::Let { pat: o, ty: Some(opts_ty), init: Some(lit), else_: None };
+
+        let o_host = b.local(o);
+        let host = b.field(o_host, "host");
+        let o_port = b.local(o);
+        let port = b.field(o_port, "port");
+        let u32_ty = b.types.intern(U32).expect("intern u32");
+        let port_u32 = b.e(Expr::Cast { operand: port, ty: u32_ty });
+        let o_tls = b.local(o);
+        let tls = b.field(o_tls, "tls");
+        let tls_u32 = b.e(Expr::Cast { operand: tls, ty: u32_ty });
+
+        let sum1 = b.bin(BinOp::Add, host, port_u32);
+        let sum2 = b.bin(BinOp::Add, sum1, tls_u32);
+        let root = b.block(&[let_o], Some(sum2));
+        let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
+        one(&built, &[])
+    };
+
+    // 1. `ConnectOpts { host: 10 }` (no `..`) -> `10 + 443 + 1 = 454`
+    let res_nominal = build_and_eval(&|b| {
+        let path = b.path("ConnectOpts");
+        let host = b.int(10, Some(IntSuffix::Uint(UintTy::U32)));
+        let start = b.field_inits.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.field_inits.0.push(FieldInit { name: Name::of("host"), expr: host });
+        }
+        b.e(Expr::Struct { path, fields: List { start, len: 1 }, base: blaze_typeck::StructBase::None })
+    });
+    assert_eq!(res_nominal, 454);
+
+    // 2. `.{ host: 20 }` against expected `ConnectOpts` -> `20 + 443 + 1 = 464`
+    let res_inferred = build_and_eval(&|b| {
+        let host = b.int(20, Some(IntSuffix::Uint(UintTy::U32)));
+        let start = b.field_inits.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.field_inits.0.push(FieldInit { name: Name::of("host"), expr: host });
+        }
+        b.e(Expr::Record { fields: List { start, len: 1 }, base: blaze_typeck::StructBase::None })
+    });
+    assert_eq!(res_inferred, 464);
+
+    // 3. `ConnectOpts { host: 30, port: 8443 }` (override `port`, auto-fill `tls = true`) -> `30 + 8443 + 1 = 8474`
+    let res_override = build_and_eval(&|b| {
+        let path = b.path("ConnectOpts");
+        let host = b.int(30, Some(IntSuffix::Uint(UintTy::U32)));
+        let port = b.int(8443, Some(IntSuffix::Uint(UintTy::U16)));
+        let start = b.field_inits.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.field_inits.0.push(FieldInit { name: Name::of("host"), expr: host });
+            b.field_inits.0.push(FieldInit { name: Name::of("port"), expr: port });
+        }
+        b.e(Expr::Struct { path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None })
+    });
+    assert_eq!(res_override, 8474);
 }
 
 /// lib.rs, "Fn pointers": `#[repr(C)] struct Answer { code: u32, value: u64 }` (16 bytes) and
