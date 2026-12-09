@@ -616,6 +616,71 @@ fn row_facts_v7(b: &[u8], dicts: PageDicts<'_>, tasks: Option<&TaskTable<'_>>) -
     }
 }
 
+/// O(log D) binary search for `wanted` in a `BEP8` row's `Cell`-sorted `defines` bytes.
+fn search_defines_v7(defines: &[u8], dicts: PageDicts<'_>, global_delta: bool, wanted: Cell) -> Option<ContentId> {
+    if global_delta {
+        let count = defines.len() / DEFINE_V8_COMPACT;
+        let (found, _) = crate::search(count, |at| {
+            let off = at.saturating_mul(DEFINE_V8_COMPACT);
+            cell(defines.get(off..).unwrap_or(&[])).cmp(&wanted)
+        });
+        return found.map(|at| {
+            let off = at.saturating_mul(DEFINE_V8_COMPACT).saturating_add(CELL);
+            dicts.id(word(defines.get(off..).unwrap_or(&[])))
+        });
+    }
+    let count = defines.len() / DEFINE_V7;
+    let (found, _) = crate::search(count, |at| {
+        let off = at.saturating_mul(DEFINE_V7);
+        let b = defines.get(off..).unwrap_or(&[]);
+        dicts.cell(word(b)).cmp(&wanted)
+    });
+    found.map(|at| {
+        let off = at.saturating_mul(DEFINE_V7).saturating_add(IDX);
+        dicts.id(word(defines.get(off..).unwrap_or(&[])))
+    })
+}
+
+/// Searches a compact generation-checked row's `reads` bytes for `wanted`, returning
+/// `(read_position, comparisons)`.
+fn search_reads_gen_v7(
+    reads: &[u8],
+    reads_count: usize,
+    dicts: PageDicts<'_>,
+    global_delta: bool,
+    wanted: &CellId,
+    tasks: Option<&TaskTable<'_>>,
+) -> (Option<usize>, u32) {
+    if global_delta {
+        let Some(target) = tasks.and_then(|t| t.cell_no_of(wanted)).map(|cno| cno.0) else {
+            return (None, 0);
+        };
+        let mut slice = reads;
+        let mut prev = 0u32;
+        let mut compared = 0u32;
+        for i in 0..reads_count {
+            let Some(d) = bep7::decode_varint(&mut slice) else {
+                return (None, compared);
+            };
+            let cur = if i == 0 { d } else { prev.wrapping_add(1).wrapping_add(d) };
+            compared = compared.saturating_add(1);
+            if cur >= target {
+                return ((cur == target).then_some(i), compared);
+            }
+            prev = cur;
+        }
+        return (None, compared);
+    }
+    let Some(target) = dicts.find_cell_id(wanted) else {
+        return (None, 0);
+    };
+    let count = reads.len() / READ_V7_GEN;
+    crate::search(count, |at| {
+        let off = at.saturating_mul(READ_V7_GEN);
+        word(reads.get(off..).unwrap_or(&[])).cmp(&target)
+    })
+}
+
 impl<'b> StoredRow<'b> {
     /// Flat `BEH1` header-shard row reader (`headers.rs`).
     pub(super) fn from_checked(b: &'b [u8]) -> Self {
@@ -737,27 +802,7 @@ impl<'b> StoredRow<'b> {
     /// O(log D) binary search for `wanted` in this row's `Cell`-sorted `defines` table.
     pub fn define_of(&self, wanted: Cell) -> Option<ContentId> {
         if let Some(dicts) = self.dicts {
-            if self.global_delta {
-                let count = self.defines.len() / DEFINE_V8_COMPACT;
-                let (found, _) = crate::search(count, |at| {
-                    let off = at.saturating_mul(DEFINE_V8_COMPACT);
-                    cell(self.defines.get(off..).unwrap_or(&[])).cmp(&wanted)
-                });
-                return found.map(|at| {
-                    let off = at.saturating_mul(DEFINE_V8_COMPACT).saturating_add(CELL);
-                    dicts.id(word(self.defines.get(off..).unwrap_or(&[])))
-                });
-            }
-            let count = self.defines.len() / DEFINE_V7;
-            let (found, _) = crate::search(count, |at| {
-                let off = at.saturating_mul(DEFINE_V7);
-                let b = self.defines.get(off..).unwrap_or(&[]);
-                dicts.cell(word(b)).cmp(&wanted)
-            });
-            found.map(|at| {
-                let off = at.saturating_mul(DEFINE_V7).saturating_add(IDX);
-                dicts.id(word(self.defines.get(off..).unwrap_or(&[])))
-            })
+            search_defines_v7(self.defines, dicts, self.global_delta, wanted)
         } else {
             let count = self.defines.len() / DEFINE;
             let (found, _) = crate::search(count, |at| {
@@ -823,37 +868,10 @@ impl<'b> StoredRow<'b> {
     /// Searches a compact generation-checked row's canonically sorted reads for `wanted`.
     /// Returns `(read_position, comparisons)`.
     pub fn read_of_gen(&self, wanted: &CellId, tasks: &TaskTable<'_>) -> (Option<usize>, u32) {
-        if self.global_delta {
-            let Some(target) = tasks.cell_no_of(wanted).map(|cno| cno.0) else {
-                return (None, 0);
-            };
-            let mut slice = self.reads;
-            let mut prev = 0u32;
-            let mut compared = 0u32;
-            for i in 0..self.reads_count {
-                let Some(d) = bep7::decode_varint(&mut slice) else {
-                    return (None, compared);
-                };
-                let cur = if i == 0 { d } else { prev.wrapping_add(1).wrapping_add(d) };
-                compared = compared.saturating_add(1);
-                if cur >= target {
-                    return ((cur == target).then_some(i), compared);
-                }
-                prev = cur;
-            }
-            return (None, compared);
-        }
         let Some(dicts) = self.dicts else {
             return (None, 0);
         };
-        let Some(target) = dicts.find_cell_id(wanted) else {
-            return (None, 0);
-        };
-        let count = self.reads.len() / READ_V7_GEN;
-        crate::search(count, |at| {
-            let off = at.saturating_mul(READ_V7_GEN);
-            word(self.reads.get(off..).unwrap_or(&[])).cmp(&target)
-        })
+        search_reads_gen_v7(self.reads, self.reads_count, dicts, self.global_delta, wanted, Some(tasks))
     }
 
     fn position(&self, at: usize) -> usize {
@@ -1350,6 +1368,13 @@ impl<'b> VerifiedPage<'b> {
     #[inline]
     pub fn is_global_delta(&self) -> bool {
         (self.page_flags & PAGE_FLAG_GLOBAL_CELLS_DELTA) != 0
+    }
+
+    /// Whether this page stores generation-checked reads (`PAGE_FLAG_GEN_READS` or
+    /// `PAGE_FLAG_GLOBAL_CELLS_DELTA`, matching [`StoredRow::from_checked_v7`]).
+    #[inline]
+    pub fn is_gen_reads(&self) -> bool {
+        (self.page_flags & (PAGE_FLAG_GEN_READS | PAGE_FLAG_GLOBAL_CELLS_DELTA)) != 0
     }
 
     /// Number of entries in this page's per-page `names_dict` (`0` for compact pages).
@@ -2011,6 +2036,66 @@ impl<'b> VerifiedPage<'b> {
             .map(|b| StoredRow::from_checked_v7(b, self.dicts, self.page_flags, t))
     }
 
+    /// O(log R) existence check for `wanted`'s row without decoding `row_facts_v7` or `TaskTable::name_of`.
+    #[inline]
+    pub fn has_row_with_tasks(&self, wanted: Name, tasks: Option<&TaskTable<'_>>) -> bool {
+        let t = if self.is_compact() { tasks } else { None };
+        self.find_name_with_tasks(ROWS, wanted, t).is_some()
+    }
+
+    /// Looks up a single defined cell digest on `wanted`'s row without decoding `row_facts_v7`.
+    pub fn row_define_of_with_tasks(
+        &self,
+        wanted: Name,
+        target_cell: Cell,
+        tasks: Option<&TaskTable<'_>>,
+    ) -> Option<ContentId> {
+        let t = if self.is_compact() { tasks } else { None };
+        let b = self.find_name_with_tasks(ROWS, wanted, t)?;
+        let global_delta = self.is_global_delta();
+        let definitions = usize::try_from(word(b.get(ROW_FIXED_V7 - 8..).unwrap_or(&[]))).unwrap_or(0);
+        let tail = b.get(ROW_FIXED_V7..).unwrap_or(&[]);
+        let stride = if global_delta { DEFINE_V8_COMPACT } else { DEFINE_V7 };
+        let def_end = definitions.saturating_mul(stride).min(tail.len());
+        let defines = tail.get(..def_end).unwrap_or(&[]);
+        search_defines_v7(defines, self.dicts, global_delta, target_cell)
+    }
+
+    /// Searches a generation-checked row's `reads` for `target` and returns its `serial`, match
+    /// position, and comparisons without decoding `row_facts_v7`. Returns `None` if `wanted` has
+    /// no row on this page or if this page does not use `PAGE_FLAG_GEN_READS`.
+    pub fn row_read_of_gen_with_tasks(
+        &self,
+        wanted: Name,
+        target: &CellId,
+        tasks: Option<&TaskTable<'_>>,
+    ) -> Option<(Gen, Option<usize>, u32)> {
+        if !self.is_gen_reads() {
+            return None;
+        }
+        let t = if self.is_compact() { tasks } else { None };
+        let b = self.find_name_with_tasks(ROWS, wanted, t)?;
+        let row_serial = serial(b.get(23..).unwrap_or(&[]));
+        let global_delta = self.is_global_delta();
+        let definitions = usize::try_from(word(b.get(ROW_FIXED_V7 - 8..).unwrap_or(&[]))).unwrap_or(0);
+        let observations = usize::try_from(word(b.get(ROW_FIXED_V7 - 4..).unwrap_or(&[]))).unwrap_or(0);
+        let tail = b.get(ROW_FIXED_V7..).unwrap_or(&[]);
+        let reads = if global_delta {
+            let def_end = definitions.saturating_mul(DEFINE_V8_COMPACT).min(tail.len());
+            let after_defs = tail.get(def_end..).unwrap_or(&[]);
+            let reads_byte_len = bep7::sat_usize(word(after_defs));
+            let after_len = after_defs.get(4..).unwrap_or(&[]);
+            after_len.get(..reads_byte_len.min(after_len.len())).unwrap_or(&[])
+        } else {
+            let def_end = definitions.saturating_mul(DEFINE_V7).min(tail.len());
+            let after_defs = tail.get(def_end..).unwrap_or(&[]);
+            let read_end = observations.saturating_mul(READ_V7_GEN).min(after_defs.len());
+            after_defs.get(..read_end).unwrap_or(&[])
+        };
+        let (pos, compared) = search_reads_gen_v7(reads, observations, self.dicts, global_delta, target, tasks);
+        Some((row_serial, pos, compared))
+    }
+
     pub fn cell(&self, wanted: &CellId) -> Option<(ContentId, Gen)> {
         let b = self.find_cell(CELLS, wanted)?;
         if (self.page_flags & PAGE_FLAG_CELL_PREFIX16) != 0 {
@@ -2181,6 +2266,42 @@ impl<'b> VerifiedPage<'b> {
         let at = ids.binary_search(target_id)?;
         let bloom = blooms.get(at)?;
         (bloom != ModBloom::ALL).then_some(bloom)
+    }
+
+    /// Single-pass traversal of every non-`ALL` `(reader_name, ModBloom)` stored on this `READERS`
+    /// page for `wanted` (`O(readers)` instead of `O(readers^2)` per-reader varint rescans, and
+    /// `O(1)` when no Bloom column is present).
+    pub fn for_each_reader_bloom_with_tasks(
+        &self,
+        wanted: &CellId,
+        tasks: Option<&TaskTable<'_>>,
+        mut visit: impl FnMut(Name, ModBloom),
+    ) {
+        let Some(entry) = self.find_cell_with_tasks(READERS, wanted, tasks) else {
+            return;
+        };
+        let (ids, blooms_opt) = Self::split_readers_entry(entry, self.is_global_delta());
+        let Some(blooms) = blooms_opt else {
+            return;
+        };
+        if self.is_compact() {
+            let Some(t) = tasks else {
+                return;
+            };
+            for (raw_id, bloom) in ids.iter().zip(blooms.iter()) {
+                if bloom != ModBloom::ALL
+                    && let Some(name) = t.name_of(TaskId(raw_id))
+                {
+                    visit(name, bloom);
+                }
+            }
+        } else {
+            for (raw_id, bloom) in ids.iter().zip(blooms.iter()) {
+                if bloom != ModBloom::ALL {
+                    visit(self.dicts.name(raw_id), bloom);
+                }
+            }
+        }
     }
 
     /// Zero-alloc Bloom-filtered forward wake directly over this `BEP8` `READERS` page's SoA
