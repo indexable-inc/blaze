@@ -1148,12 +1148,10 @@ fn binding(
         && let Some(parent_own_slots) = parent.slots.get(..parent.own)
     {
         let lo = out.len();
-        let want_own = match usize::try_from(owner_own) {
-            Ok(n) => Some(n),
-            Err(_) => None,
-        };
+        let want_own = usize::try_from(owner_own)
+            .map_err(|_| RegionsRefusal::Region(RegionError::LifetimePast { index: owner_own, count: owner_own }))?;
         if !supers.resolve(parent.trait_, owner, parent_own_slots, &mut out)
-            || want_own != Some(out.len().saturating_sub(lo))
+            || out.len().saturating_sub(lo) != want_own
         {
             out.truncate(lo);
         }
@@ -1180,8 +1178,9 @@ fn binding(
             for (idx, &a) in oargs_list.iter().enumerate() {
                 if idx == 0 && parent_args.first() == Some(&a) {
                     let n = slot_count(view, a, cx.facts, cx.alloc)?;
-                    if let Ok(n_usize) = usize::try_from(n)
-                        && let Some(end) = parent.own.checked_add(n_usize)
+                    let n_usize = usize::try_from(n)
+                        .map_err(|_| RegionsRefusal::Region(RegionError::LifetimePast { index: n, count: n }))?;
+                    if let Some(end) = parent.own.checked_add(n_usize)
                         && let Some(self_slots) = parent.slots.get(parent.own..end)
                     {
                         out.extend_from_slice(self_slots);

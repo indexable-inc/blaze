@@ -655,9 +655,10 @@ mod tracked_key_tests {
         // (c) Regression for indexable-inc/blaze#3379: cold-store concurrency-gate or singleflight
         // timeouts are transient scheduling/load failures (not properties of crate inputs) and MUST
         // return `Did::Hole` so they are never persisted as cached refusal records.
-        let timed_out_err = SelfCompileError::TimedOut(
-            "timed out after 1800s waiting for native compile concurrency gate".to_owned(),
-        );
+        let timed_out_err = SelfCompileError::TimedOut(blaze_own::String::from_str_in(
+            "timed out after 1800s waiting for native compile concurrency gate",
+            blaze_own::testing::heap().shared(),
+        ));
         assert!(timed_out_err.is_hole());
         assert!(timed_out_err.is_timed_out());
         let did_timeout = super::classify_self_compile_error(

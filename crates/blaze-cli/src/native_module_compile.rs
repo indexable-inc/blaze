@@ -431,7 +431,7 @@ impl blaze_core::wait::Clock for ModuleWaitClock<'_> {
 /// Preserves the [`SelfCompileError`] failure class across [`ModuleSingleflight`] followers so a
 /// leader's transient timeout, store error, or missing host tool is NEVER downgraded to a cached
 /// deterministic [`SelfCompileError::Failed`] refusal (Issue #3379, Rule 21).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SingleflightErrKind {
     StoreError,
     HostToolUnavailable,
@@ -449,13 +449,14 @@ impl SingleflightErrKind {
         }
     }
 
-    fn rebuild(self, msg: &str) -> SelfCompileError {
-        let owned = std::string::String::from(msg);
+    fn rebuild(self, msg: &str, shared: SharedAlloc<'static>) -> SelfCompileError {
         match self {
-            Self::StoreError => SelfCompileError::StoreError(owned),
-            Self::HostToolUnavailable => SelfCompileError::HostToolUnavailable(owned),
-            Self::TimedOut => SelfCompileError::TimedOut(owned),
-            Self::Failed => SelfCompileError::Failed(owned),
+            Self::StoreError => SelfCompileError::StoreError(msg.into()),
+            Self::HostToolUnavailable => SelfCompileError::HostToolUnavailable(msg.into()),
+            Self::TimedOut => {
+                SelfCompileError::TimedOut(blaze_own::String::from_str_in(msg, shared))
+            }
+            Self::Failed => SelfCompileError::Failed(msg.into()),
         }
     }
 }
@@ -529,7 +530,7 @@ impl InFlightModule {
                         return Ok(std::string::String::from(digest.as_str()));
                     }
                     InFlightModuleState::Done(Err((kind, msg))) => {
-                        return Err(kind.rebuild(msg.as_str()));
+                        return Err(kind.rebuild(msg.as_str(), shared));
                     }
                     InFlightModuleState::Running { waiters } => {
                         if !registered {
@@ -546,15 +547,18 @@ impl InFlightModule {
             ) {
                 Ok(blaze_core::wait::Waited::Ready(())) => continue,
                 Ok(blaze_core::wait::Waited::Deadline) => {
-                    return Err(SelfCompileError::TimedOut(std::format!(
-                        "timed out after {}s waiting for duplicate native module compile",
-                        MODULE_SINGLEFLIGHT_WAIT.as_secs()
-                    )));
+                    return Err(SelfCompileError::TimedOut(blaze_text::text_in(shared, |out| {
+                        use blaze_text::Writes as _;
+                        out.str("timed out after ")
+                            .int(MODULE_SINGLEFLIGHT_WAIT.as_secs())
+                            .str("s waiting for duplicate native module compile")
+                    })));
                 }
                 Err(error) => {
-                    return Err(SelfCompileError::TimedOut(std::format!(
-                        "native module singleflight park failed: {error}"
-                    )));
+                    return Err(SelfCompileError::TimedOut(blaze_text::text_in(shared, |out| {
+                        use blaze_text::{PutDisplay as _, Writes as _};
+                        out.str("native module singleflight park failed: ").put_display(&error)
+                    })));
                 }
             }
         }
@@ -838,15 +842,18 @@ impl CompileGate {
             match p.park("native compile: wait compile gate", Some(deadline), &wait_clock) {
                 Ok(blaze_core::wait::Waited::Ready(())) => continue,
                 Ok(blaze_core::wait::Waited::Deadline) => {
-                    return Err(SelfCompileError::TimedOut(std::format!(
-                        "timed out after {}s waiting for native compile concurrency gate",
-                        COMPILE_GATE_WAIT.as_secs()
-                    )));
+                    return Err(SelfCompileError::TimedOut(blaze_text::text_in(shared, |out| {
+                        use blaze_text::Writes as _;
+                        out.str("timed out after ")
+                            .int(COMPILE_GATE_WAIT.as_secs())
+                            .str("s waiting for native compile concurrency gate")
+                    })));
                 }
                 Err(error) => {
-                    return Err(SelfCompileError::TimedOut(std::format!(
-                        "native compile gate park failed: {error}"
-                    )));
+                    return Err(SelfCompileError::TimedOut(blaze_text::text_in(shared, |out| {
+                        use blaze_text::{PutDisplay as _, Writes as _};
+                        out.str("native compile gate park failed: ").put_display(&error)
+                    })));
                 }
             }
         }
@@ -926,11 +933,11 @@ impl DepLinuxNativeRun {
             alloc,
         )
         .map_err(|err| {
-            let mut msg = blaze_own::String::new_in(alloc);
-            _ = write!(
-                msg,
-                "Linux host sysroot changed during native module self-compilation: {err}"
-            );
+            let msg = blaze_text::text_in(alloc, |out| {
+                use blaze_text::{PutDisplay as _, Writes as _};
+                out.str("Linux host sysroot changed during native module self-compilation: ")
+                    .put_display(&err)
+            });
             SelfCompileError::HostToolUnavailable(msg.as_str().into())
         })
     }
@@ -938,26 +945,7 @@ impl DepLinuxNativeRun {
 
 impl Drop for DepLinuxNativeRun {
     fn drop(&mut self) {
-        if let Err(error) = self.jobs.end() {
-            _ = std::io::Write::write_fmt(
-                &mut std::io::stderr(),
-                format_args!("blaze: {error}\n"),
-            );
-        }
-    }
-}
-
-enum DepNativeRun {
-    Shared(Arc<crate::scripts::SharedNativeRun>),
-    WaveLinux(Arc<DepLinuxNativeRun>),
-}
-
-impl DepNativeRun {
-    fn setting(&self) -> blaze_proc_macro::native_unit::NativeSetting<'_> {
-        match self {
-            DepNativeRun::Shared(run) => run.setting(),
-            DepNativeRun::WaveLinux(run) => run.setting(),
-        }
+        crate::scripts::end_jobs(&self.jobs);
     }
 }
 
@@ -988,7 +976,7 @@ fn open_dep_linux_native_run(
     host_env: NativeHostEnv<'_>,
     heap: &'static blaze_own::Heap,
     shared: SharedAlloc<'static>,
-) -> Result<Arc<DepLinuxNativeRun>, blaze_own::String<SharedAlloc<'static>>> {
+) -> Result<OwnArc<DepLinuxNativeRun, SharedAlloc<'static>>, blaze_own::String<SharedAlloc<'static>>> {
     let err_str = |s: &str| blaze_own::String::from_str_in(s, shared);
     let Some(workers) = core::num::NonZeroU32::new(workers) else {
         return Err(err_str(
@@ -1111,34 +1099,37 @@ fn open_dep_linux_native_run(
         raw_rpaths.push(blaze_own::String::from_str_in(rpath, shared));
     }
 
-    Ok(Arc::new(DepLinuxNativeRun {
-        shelf,
-        sdk,
-        sdk_extra,
-        sdk_lib,
-        sdk_gcc_lib,
-        sdk_dynamic_linker,
-        sdk_rpaths_nul,
-        sdk_extra_reads_nul,
-        sdk_version,
-        sysroot,
-        work,
-        shim,
-        deadline,
-        jobs: run.jobs,
-        fs_root: run.fs_root,
-        raw_sysroot_dir: blaze_own::String::from_str_in(resolved.sysroot.dir, shared),
-        raw_lib_dir: resolved
-            .sysroot
-            .lib_dir
-            .map(|v| blaze_own::String::from_str_in(v, shared)),
-        raw_dynamic_linker: resolved
-            .sysroot
-            .dynamic_linker
-            .map(|v| blaze_own::String::from_str_in(v, shared)),
-        raw_rpaths,
-        sysroot_id: resolved.id,
-    }))
+    Ok(OwnArc::new_in(
+        DepLinuxNativeRun {
+            shelf,
+            sdk,
+            sdk_extra,
+            sdk_lib,
+            sdk_gcc_lib,
+            sdk_dynamic_linker,
+            sdk_rpaths_nul,
+            sdk_extra_reads_nul,
+            sdk_version,
+            sysroot,
+            work,
+            shim,
+            deadline,
+            jobs: run.jobs,
+            fs_root: run.fs_root,
+            raw_sysroot_dir: blaze_own::String::from_str_in(resolved.sysroot.dir, shared),
+            raw_lib_dir: resolved
+                .sysroot
+                .lib_dir
+                .map(|v| blaze_own::String::from_str_in(v, shared)),
+            raw_dynamic_linker: resolved
+                .sysroot
+                .dynamic_linker
+                .map(|v| blaze_own::String::from_str_in(v, shared)),
+            raw_rpaths,
+            sysroot_id: resolved.id,
+        },
+        shared,
+    ))
 }
 
 /// Active-wave shared front-end handle held via `Weak` ONLY while at least one
@@ -1170,8 +1161,9 @@ pub(crate) struct NativeWaveCache {
     script_runtime: BlazeLock<Option<(PathBuf, Arc<ScriptRuntime>)>>,
     /// Lazily initialized wave-scoped Linux host native runner used ONLY when a cold proc-macro
     /// dependency build script runs on Linux and the command deferred `env.linux_sysroot` (Rule 51).
-    linux_native_run:
-        bstd::sync::Once<Result<Arc<DepLinuxNativeRun>, blaze_own::String<SharedAlloc<'static>>>>,
+    linux_native_run: bstd::sync::Once<
+        Result<OwnArc<DepLinuxNativeRun, SharedAlloc<'static>>, blaze_own::String<SharedAlloc<'static>>>,
+    >,
 }
 
 const _: fn() = || {
@@ -1249,7 +1241,7 @@ impl NativeWaveCache {
         fs_root: bstd::fs::Dir<bstd::fs::ReadWrite>,
         host_env: NativeHostEnv<'_>,
         heap: &'static blaze_own::Heap,
-    ) -> Result<Arc<DepLinuxNativeRun>, SelfCompileError> {
+    ) -> Result<OwnArc<DepLinuxNativeRun, SharedAlloc<'static>>, SelfCompileError> {
         let shared = heap.shared();
         let slot = self
             .linux_native_run
@@ -1263,13 +1255,11 @@ impl NativeWaveCache {
                     use blaze_text::{PutDisplay as _, Writes as _};
                     out.str("waiting for wave Linux native runner setup: ").put_display(&error)
                 });
-                SelfCompileError::TimedOut(std::string::String::from(msg.as_str()))
+                SelfCompileError::TimedOut(msg)
             })?;
         match slot {
-            Ok(run) => Ok(Arc::clone(run)),
-            Err(msg) => Err(SelfCompileError::HostToolUnavailable(std::string::String::from(
-                msg.as_str(),
-            ))),
+            Ok(run) => Ok(OwnArc::clone(run)),
+            Err(msg) => Err(SelfCompileError::HostToolUnavailable(msg.as_str().into())),
         }
     }
 
@@ -2616,7 +2606,7 @@ pub(crate) enum SelfCompileError {
     /// Transient timeout or cancellation waiting on a concurrency gate, singleflight leader, or
     /// worker deadline: a property of machine load/scheduling rather than crate inputs, so callers
     /// return `Did::Hole` and NEVER persist it as a cached refusal record (Issue #3379, Rule 21).
-    TimedOut(std::string::String),
+    TimedOut(blaze_own::String<SharedAlloc<'static>>),
     /// Any compilation, resolution, linking, validation, or publication failure.
     Failed(std::string::String),
 }
@@ -2656,9 +2646,9 @@ impl core::fmt::Display for SelfCompileError {
                     )
                 }
             }
+            SelfCompileError::TimedOut(msg) => f.write_str(msg.as_str()),
             SelfCompileError::StoreError(msg)
             | SelfCompileError::HostToolUnavailable(msg)
-            | SelfCompileError::TimedOut(msg)
             | SelfCompileError::Failed(msg) => f.write_str(msg),
         }
     }
@@ -3569,7 +3559,7 @@ fn run_dep_build_script(
     } else {
         deps_digest
     };
-    let (c_probes, rustc_probes, spawn_setting, native_run) = match dep_probes.shared {
+    let (c_probes, rustc_probes, spawn_setting, shared_native_run, wave_linux_native_run) = match dep_probes.shared {
         Some(shared) => {
             let cp = shared.c_probes(cx).map_err(|e| {
                 SelfCompileError::HostToolUnavailable(
@@ -3593,8 +3583,8 @@ fn run_dep_build_script(
                 )
             })?;
             let workers = cx.workers().max(1);
-            let nr = match shared.native_run(cx, workers) {
-                Ok(nr) => DepNativeRun::Shared(nr),
+            let (shared_nr, wave_nr) = match shared.native_run(cx, workers) {
+                Ok(nr) => (Some(nr), None),
                 Err(e) if is_deferred_linux_sysroot_error(host, &e) => match dep_probes.wave {
                     Some(wave) => {
                         let lr = wave.linux_native_run(
@@ -3606,7 +3596,7 @@ fn run_dep_build_script(
                             dep_probes.host_env,
                             heap,
                         )?;
-                        DepNativeRun::WaveLinux(lr)
+                        (None, Some(lr))
                     }
                     None => {
                         let lr = open_dep_linux_native_run(
@@ -3618,12 +3608,8 @@ fn run_dep_build_script(
                             heap,
                             heap.shared(),
                         )
-                        .map_err(|msg| {
-                            SelfCompileError::HostToolUnavailable(std::string::String::from(
-                                msg.as_str(),
-                            ))
-                        })?;
-                        DepNativeRun::WaveLinux(lr)
+                        .map_err(|msg| SelfCompileError::HostToolUnavailable(msg.as_str().into()))?;
+                        (None, Some(lr))
                     }
                 },
                 Err(e) => {
@@ -3634,9 +3620,9 @@ fn run_dep_build_script(
                     ));
                 }
             };
-            (cp, rp, dep_script_spawn_setting(Some(sp)), Some(nr))
+            (cp, rp, dep_script_spawn_setting(Some(sp)), shared_nr, wave_nr)
         }
-        None => (None, None, SpawnSetting::off(), None),
+        None => (None, None, SpawnSetting::off(), None, None),
     };
     let producer_id = crate::producers::proc_macro_compiler_id(
         producers.get::<blaze_ids::producer::Scripts>(),
@@ -3650,7 +3636,10 @@ fn run_dep_build_script(
         c_probes: c_probes.map(|cp| cp.with_cx(cx)),
         c_mode: CMode::Deferred,
         mode: Mode::Check,
-        native: native_run.as_ref().map(DepNativeRun::setting),
+        native: shared_native_run
+            .as_deref()
+            .map(crate::scripts::SharedNativeRun::setting)
+            .or_else(|| wave_linux_native_run.as_deref().map(DepLinuxNativeRun::setting)),
         spawn_setting: Arc::new(spawn_setting),
         files_digest: files_digest.as_deref(),
         deps_digest: deps_digest.as_deref(),
@@ -3702,7 +3691,7 @@ fn run_dep_build_script(
     if let (Some(shared), Some(expected)) = (dep_probes.shared, dep_probes.expected_probes) {
         revalidate_dep_probes(cx, shared, expected, unit.name.as_str(), heap.alloc())?;
     }
-    if let Some(DepNativeRun::WaveLinux(ref lr)) = native_run {
+    if let Some(ref lr) = wave_linux_native_run {
         lr.verify_unchanged(host, heap.alloc())?;
     }
     let mut encoded: AVec<'_, u8> = OwnVec::new_in(alloc);
@@ -3886,7 +3875,7 @@ fn compile_unit_to_native(
     )
     .map_err(|msg| {
         if msg.contains("timed out") {
-            SelfCompileError::TimedOut(msg)
+            SelfCompileError::TimedOut(blaze_own::String::from_str_in(msg.as_str(), heap.shared()))
         } else {
             SelfCompileError::Failed(msg)
         }
@@ -6127,9 +6116,12 @@ fn assemble_native_rows<'r, 'a, P: NativePosSource>(
                     shared,
                 ) {
                     if wcx.check().is_err() {
-                        return Ok(Err(SelfCompileError::TimedOut(std::string::String::from(
-                            "native assemble worker cancelled or timed out",
-                        ))));
+                        return Ok(Err(SelfCompileError::TimedOut(
+                            blaze_own::String::from_str_in(
+                                "native assemble worker cancelled or timed out",
+                                shared,
+                            ),
+                        )));
                     }
                 }
                 Ok(Ok(local))
@@ -8611,13 +8603,12 @@ mod tests {
     /// (`NativeWaveCache::linux_native_run`) when FHS `/usr/include/features.h` is present:
     /// - Missing `exe_dir` refuses cleanly with `HostToolUnavailable` (Rule 75: no ambient fallback).
     /// - Valid store clang shelf + `blaze-fact-shim` resolves `DepLinuxNativeRun` once per wave,
-    ///   coalesces repeated callers onto the identical `Arc`, and passes live revalidation.
+    ///   coalesces repeated callers onto the identical `OwnArc`, and passes live revalidation.
     #[test]
     fn wave_linux_native_run_opens_and_coalesces_once_when_fhs_sysroot_present() {
-        use super::{NativeHostEnv, NativeWaveCache, SelfCompileError};
-        use std::sync::Arc;
+        use super::{NativeHostEnv, NativeWaveCache, OwnArc, Path, SelfCompileError};
 
-        if !std::path::Path::new("/usr/include/features.h").is_file() {
+        if !Path::new("/usr/include/features.h").is_file() {
             return;
         }
         let host = crate::graph::TRIPLE;
@@ -8627,41 +8618,69 @@ mod tests {
             return;
         }
         let heap = blaze_own::testing::heap();
-        let pid = std::process::id();
-        let tmp = std::env::temp_dir().join(std::format!("blaze-wave-linux-run-{pid}"));
-        _ = std::fs::remove_dir_all(&tmp);
+        let base = blaze_core::temp::TempDir::for_test("blaze-wave-linux-run-");
+        let tmp = base.path();
         let tmp_str = tmp.to_str().expect("utf8 tmp");
         let Ok(paths) = blaze_proc_macro::clang_shelf::resolve_shelf_paths(tmp_str, host) else {
             return;
         };
+        let io = bstd::test::native(tmp).expect("native io");
+        let cx = io.cx(bstd::test::BUDGET, 4 << 20).expect("native cx");
+        let root_dir = io.fs().root();
+        let ensure_dir = |rel: &str| {
+            let mut prefix = blaze_own::String::new_in(heap.alloc());
+            for seg in rel.split('/') {
+                if seg.is_empty() {
+                    continue;
+                }
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(seg);
+                let p = bstd::path::Path::new(prefix.as_str()).expect("valid relative dir path");
+                match root_dir.make_dir(&cx, &p, bstd::fs::Durable::No) {
+                    Ok(_) => {}
+                    Err(err) if err.kind == bstd::fs::FsKind::Exists => {}
+                    Err(err) => panic!("create dir `{}`: {err}", prefix.as_str()),
+                }
+            }
+        };
+        let write_stub = |rel: &str| {
+            if let Some((parent, _)) = rel.rsplit_once('/') {
+                ensure_dir(parent);
+            }
+            let p = bstd::path::Path::new(rel).expect("valid relative file path");
+            root_dir
+                .publish_unsynced(
+                    &cx,
+                    &p,
+                    bstd::fs::Content::bytes(b"#!/bin/sh\n"),
+                    bstd::fs::Unsynced::No,
+                )
+                .expect("write stub file");
+        };
+
         let store = tmp.join("store");
-        let shelf_dir = store.join("toolchain/clang").join(paths.digest.as_str());
+        let shelf_prefix = blaze_text::text_in(heap.alloc(), |out| {
+            use blaze_text::Writes as _;
+            out.str("store/toolchain/clang/").str(paths.digest.as_str())
+        });
         for member in blaze_build_script::toolchain::shelf_members_for(
             blaze_build_script::toolchain::Sysroot::LinuxHost,
         ) {
-            let path = shelf_dir.join(member);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).expect("create shelf parent");
-            }
-            std::fs::write(&path, b"#!/bin/sh\n").expect("write stub shelf member");
+            let rel = blaze_text::text_in(heap.alloc(), |out| {
+                use blaze_text::Writes as _;
+                out.str(shelf_prefix.as_str()).str("/").str(member)
+            });
+            write_stub(rel.as_str());
         }
         let bin_dir = tmp.join("bin");
-        std::fs::create_dir_all(&bin_dir).expect("create bin dir");
-        let shim_file = bin_dir.join(blaze_build_script::fact_shim::SHIM_NAME);
-        std::fs::write(&shim_file, b"#!/bin/sh\n").expect("write stub fact shim");
+        let shim_rel = blaze_text::text_in(heap.alloc(), |out| {
+            use blaze_text::Writes as _;
+            out.str("bin/").str(blaze_build_script::fact_shim::SHIM_NAME)
+        });
+        write_stub(shim_rel.as_str());
 
-        let io = bstd::io::Io::native(bstd::io::NativeWorld {
-            root: &tmp,
-            threads: 1,
-            env: bstd::env::Vars::given(std::vec::Vec::new()),
-            args: bstd::args::ArgList::given(std::vec::Vec::new()),
-            host_name: Arc::from(""),
-            seed: Some(19),
-            above: 0,
-            limits: bstd::io::Limits::USUAL,
-        })
-        .expect("native io");
-        let cx = io.cx(bstd::test::BUDGET, 4 << 20).expect("native cx");
         let fs_root =
             blaze_proc_macro::record::open_fs_root_from_io(&cx, &io, tmp_str).expect("fs root");
 
@@ -8699,7 +8718,7 @@ mod tests {
             .linux_native_run(&cx, &store, host, 2, fs_root, env, heap)
             .expect("second wave linux_native_run coalesces");
         assert!(
-            Arc::ptr_eq(&run1, &run2),
+            OwnArc::ptr_eq(&run1, &run2),
             "NativeWaveCache::linux_native_run must coalesce concurrent/repeat callers onto one instance"
         );
         bstd::test::assert_eq!(
@@ -8714,6 +8733,5 @@ mod tests {
         drop(run1);
         drop(wave);
         drop(wave_no_exe);
-        _ = std::fs::remove_dir_all(&tmp);
     }
 }
