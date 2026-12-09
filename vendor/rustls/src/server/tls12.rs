@@ -5,7 +5,6 @@ use alloc::vec::Vec;
 
 pub(super) use client_hello::CompleteClientHelloHandling;
 use pki_types::UnixTime;
-use subtle::ConstantTimeEq;
 
 use super::common::ActiveCertifiedKey;
 use super::hs::{self, ServerContext};
@@ -868,7 +867,7 @@ impl State<ServerConnectionData> for ExpectFinished {
         let expect_verify_data = self.secrets.client_verify_data(&vh);
 
         let _fin_verified =
-            match ConstantTimeEq::ct_eq(&expect_verify_data[..], finished.bytes()).into() {
+            match crate::ct::ct_eq(&expect_verify_data[..], finished.bytes()) {
                 true => verify::FinishedMessageVerified::assertion(),
                 false => {
                     return Err(cx

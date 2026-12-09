@@ -4,7 +4,6 @@ use alloc::vec::Vec;
 use core::iter;
 
 use pki_types::{DnsName, EchConfigListBytes, ServerName};
-use subtle::ConstantTimeEq;
 
 use crate::CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV;
 use crate::client::tls13;
@@ -491,7 +490,7 @@ impl EchState {
         // server random. This match signals that the server accepted the ECH offer.
         // Indexing safety: Random is [0; 32] by construction.
 
-        match ConstantTimeEq::ct_eq(derived.as_ref(), server_hello.random.0[24..].as_ref()).into() {
+        match crate::ct::ct_eq(derived.as_ref(), server_hello.random.0[24..].as_ref()) {
             true => {
                 trace!("ECH accepted by server");
                 Ok(Some(EchAccepted {
@@ -560,7 +559,7 @@ impl EchState {
             confirmation_transcript.current_hash(),
         );
 
-        let accepted = match ConstantTimeEq::ct_eq(derived.as_ref(), ech_conf.bytes()).into() {
+        let accepted = match crate::ct::ct_eq(derived.as_ref(), ech_conf.bytes()) {
             true => {
                 trace!("ECH accepted by server in hello retry request");
                 true

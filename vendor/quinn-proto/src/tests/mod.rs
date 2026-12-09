@@ -6,17 +6,9 @@ use std::{
 };
 
 use assert_matches::assert_matches;
-#[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
-use aws_lc_rs::hmac;
 use bytes::{Bytes, BytesMut};
 use hex_literal::hex;
-use rand::Rng;
-#[cfg(feature = "ring")]
-use ring::hmac;
-#[cfg(all(feature = "rustls-aws-lc-rs", not(feature = "rustls-ring")))]
-use rustls::crypto::aws_lc_rs::default_provider;
-#[cfg(feature = "rustls-ring")]
-use rustls::crypto::ring::default_provider;
+use rustls::crypto::blaze_pqc::default_provider;
 use rustls::{
     AlertDescription, RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
@@ -246,10 +238,9 @@ fn draft_version_compat() {
 #[test]
 fn server_stateless_reset() {
     let mut key_material = vec![0; 64];
-    let mut rng = rand::rng();
-    rng.fill_bytes(&mut key_material);
-    let reset_key = hmac::Key::new(hmac::HMAC_SHA256, &key_material);
-    rng.fill_bytes(&mut key_material);
+    crate::rng::fill_os_random(&mut key_material);
+    let reset_key = crate::crypto::blaze_pqc::HmacSha256::new(&key_material);
+    crate::rng::fill_os_random(&mut key_material);
 
     let mut endpoint_config = EndpointConfig::new(Arc::new(reset_key));
     endpoint_config.cid_generator(move || Box::new(HashedConnectionIdGenerator::from_key(0)));
@@ -274,10 +265,9 @@ fn server_stateless_reset() {
 #[test]
 fn client_stateless_reset() {
     let mut key_material = vec![0; 64];
-    let mut rng = rand::rng();
-    rng.fill_bytes(&mut key_material);
-    let reset_key = hmac::Key::new(hmac::HMAC_SHA256, &key_material);
-    rng.fill_bytes(&mut key_material);
+    crate::rng::fill_os_random(&mut key_material);
+    let reset_key = crate::crypto::blaze_pqc::HmacSha256::new(&key_material);
+    crate::rng::fill_os_random(&mut key_material);
 
     let mut endpoint_config = EndpointConfig::new(Arc::new(reset_key));
     endpoint_config.cid_generator(move || Box::new(HashedConnectionIdGenerator::from_key(0)));

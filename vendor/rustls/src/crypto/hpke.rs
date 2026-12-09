@@ -2,9 +2,8 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt::Debug;
 
-use zeroize::Zeroize;
-
 use crate::Error;
+use crate::ct::Zeroize;
 use crate::msgs::enums::HpkeKem;
 use crate::msgs::handshake::HpkeSymmetricCipherSuite;
 

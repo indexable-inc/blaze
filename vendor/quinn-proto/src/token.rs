@@ -5,7 +5,8 @@ use std::{
 };
 
 use bytes::{Buf, BufMut, Bytes};
-use rand::{Rng, RngExt};
+
+use crate::rng::Rng;
 
 use crate::{
     Duration, RESET_TOKEN_SIZE, ServerConfig, SystemTime, UNIX_EPOCH,
@@ -207,7 +208,7 @@ impl Token {
     /// Construct with newly sampled randomness
     pub(crate) fn new(payload: TokenPayload, rng: &mut impl Rng) -> Self {
         Self {
-            nonce: rng.random(),
+            nonce: rng.next_u128(),
             payload,
         }
     }
@@ -407,20 +408,18 @@ impl fmt::Display for ResetToken {
     }
 }
 
-#[cfg(all(test, any(feature = "aws-lc-rs", feature = "ring")))]
+#[cfg(all(test, feature = "blaze-pqc"))]
 mod test {
     use super::*;
-    #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
-    use aws_lc_rs::hkdf;
-    #[cfg(feature = "ring")]
-    use ring::hkdf;
+    use crate::crypto::blaze_pqc::HkdfSha256Prk;
+    use crate::rng::{LocalRng, fill_os_random};
 
     fn token_round_trip(payload: TokenPayload) -> TokenPayload {
-        let rng = &mut rand::rng();
-        let token = Token::new(payload, rng);
+        let mut rng = LocalRng::from_os();
+        let token = Token::new(payload, &mut rng);
         let mut master_key = [0; 64];
         rng.fill_bytes(&mut master_key);
-        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(&master_key);
+        let prk = HkdfSha256Prk::extract(&master_key);
         let encoded = token.encode(&prk);
         let decoded = Token::decode(&prk, &encoded).expect("token didn't decrypt / decode");
         assert_eq!(token.nonce, decoded.nonce);
@@ -484,17 +483,15 @@ mod test {
 
     #[test]
     fn invalid_token_returns_err() {
-        let rng = &mut rand::rng();
-
         let mut master_key = [0; 64];
-        rng.fill_bytes(&mut master_key);
+        fill_os_random(&mut master_key);
 
-        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(&master_key);
+        let prk = HkdfSha256Prk::extract(&master_key);
 
         let mut invalid_token = Vec::new();
 
         let mut random_data = [0; 32];
-        rand::rng().fill_bytes(&mut random_data);
+        fill_os_random(&mut random_data);
         invalid_token.put_slice(&random_data);
 
         // Assert: garbage sealed data returns err

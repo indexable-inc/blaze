@@ -5,7 +5,6 @@ use alloc::vec::Vec;
 
 use pki_types::ServerName;
 pub(super) use server_hello::CompleteServerHelloHandling;
-use subtle::ConstantTimeEq;
 
 use super::client_conn::ClientConnectionData;
 use super::hs::ClientContext;
@@ -1265,7 +1264,7 @@ impl State<ClientConnectionData> for ExpectFinished {
         // Constant-time verification of this is relatively unimportant: they only
         // get one chance.  But it can't hurt.
         let _fin_verified =
-            match ConstantTimeEq::ct_eq(&expect_verify_data[..], finished.bytes()).into() {
+            match crate::ct::ct_eq(&expect_verify_data[..], finished.bytes()) {
                 true => verify::FinishedMessageVerified::assertion(),
                 false => {
                     return Err(cx

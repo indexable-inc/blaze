@@ -2,9 +2,9 @@ use alloc::vec::Vec;
 use core::{cmp, fmt};
 
 use pki_types::{DnsName, UnixTime};
-use zeroize::Zeroizing;
 
 use crate::client::ResolvesClientCert;
+use crate::ct::Zeroizing;
 use crate::enums::{CipherSuite, ProtocolVersion};
 use crate::error::InvalidMessage;
 use crate::msgs::base::{MaybeEmpty, PayloadU8, PayloadU16};
