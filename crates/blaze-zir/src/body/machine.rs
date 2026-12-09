@@ -2392,13 +2392,14 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let vis = self.vis_of(f);
                 let name = self.first(f, V::Name).map(|v| NameIdx(v.id));
                 let ty = self.first(f, V::Type);
+                let omitted = f.kind == RECORD_FIELD && self.has_tok(f, MINUS) && ty.is_none();
                 // The default is the node after `=`, skipped; a doc comment is skipped too and is
                 // no anonymous constant.
                 let default = self.kid(f, 0, |v| matches!(v, V::Skipped(k) if k != DOC_COMMENT));
                 self.done(f);
                 let ty = ty.map_or_else(|| self.put_type(TypeRef::Error, r), |v| TypeId(v.id));
                 let default = default.map(|d| self.put_const(d.range));
-                let field = Field { name, vis, ty, attrs, default };
+                let field = Field { name, vis, ty, attrs, default, omitted };
                 self.push_node(V::Row(ROW_FIELD), field.encode(), r);
             }
             VARIANT_LIST => {
@@ -2824,21 +2825,19 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let name = self.kid(f, 0, |v| matches!(v, V::NameRef(_)));
                 let fields = self.first(f, V::List(L::Inits));
                 self.done(f);
+                let decode_base = |l: Val| match l.node.b {
+                    1 => StructBase::Expr(ExprId(l.node.c)),
+                    2 => StructBase::Defaults,
+                    3 => StructBase::Spreads(List { start: l.node.c, len: l.node.d }),
+                    _ => StructBase::None,
+                };
                 match (path, name, fields) {
                     (Some(p), _, Some(l)) => {
-                        let base = match l.node.b {
-                            1 => StructBase::Expr(ExprId(l.node.c)),
-                            2 => StructBase::Defaults,
-                            _ => StructBase::None,
-                        };
+                        let base = decode_base(l);
                         Expr::Struct { path: PathIdx(p.id), fields: List { start: l.id, len: l.node.a }, base }
                     }
                     (None, Some(n), Some(l)) => {
-                        let base = match l.node.b {
-                            1 => StructBase::Expr(ExprId(l.node.c)),
-                            2 => StructBase::Defaults,
-                            _ => StructBase::None,
-                        };
+                        let base = decode_base(l);
                         Expr::InferredVariant {
                             name: NameIdx(n.id),
                             fields: Some(List { start: l.id, len: l.node.a }),
@@ -2846,11 +2845,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                         }
                     }
                     (None, None, Some(l)) => {
-                        let base = match l.node.b {
-                            1 => StructBase::Expr(ExprId(l.node.c)),
-                            2 => StructBase::Defaults,
-                            _ => StructBase::None,
-                        };
+                        let base = decode_base(l);
                         Expr::Record { fields: List { start: l.id, len: l.node.a }, base }
                     }
                     _ => Expr::Missing,
@@ -2858,17 +2853,60 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             RECORD_EXPR_FIELD_LIST => {
                 let l = self.put_rows(f, ROW_FIELD_INIT);
-                let dots = self.vals.0[f.base as usize..].iter().position(|v| v.v == V::Tok(DOT2));
-                let base = dots.and_then(|at| {
-                    self.vals.0[f.base as usize + at..].iter().find(|v| v.v == V::Expr).copied()
-                });
+                let mut had_bare_dots = false;
+                let base_start = idx(self.out.buffers.0.ids.len());
+                let vals_len = self.vals.0.len();
+                let mut i = usize::try_from(f.base).unwrap_or(vals_len);
+                let mut first_spread: Option<u32> = None;
+                let mut spread_count: u32 = 0;
+                while i < vals_len {
+                    if self.vals.0[i].v == V::Tok(DOT2) {
+                        let mut found = None;
+                        let mut j = i + 1;
+                        while j < vals_len {
+                            match self.vals.0[j].v {
+                                V::Expr => {
+                                    found = Some(self.vals.0[j].id);
+                                    i = j;
+                                    break;
+                                }
+                                V::Tok(COMMA | R_CURLY | DOT2) | V::Row(ROW_FIELD_INIT) => break,
+                                _ => j += 1,
+                            }
+                        }
+                        match found {
+                            Some(id) => {
+                                if spread_count == 0 {
+                                    first_spread = Some(id);
+                                } else {
+                                    if spread_count == 1
+                                        && let Some(first_id) = first_spread
+                                    {
+                                        with alloc = self.alloc { self.out.buffers.0.ids.push(first_id) };
+                                    }
+                                    with alloc = self.alloc { self.out.buffers.0.ids.push(id) };
+                                }
+                                spread_count += 1;
+                            }
+                            None => had_bare_dots = true,
+                        }
+                    }
+                    i += 1;
+                }
                 self.done(f);
+                if had_bare_dots && spread_count > 0 {
+                    self.diag(DiagKind::Syntax, r);
+                }
                 let mut node = Node::of(0);
                 node.a = l.len;
-                (node.b, node.c) = match (dots, base) {
-                    (Some(_), Some(b)) => (1, b.id),
-                    (Some(_), None) => (2, NONE),
-                    _ => (0, NONE),
+                (node.b, node.c, node.d) = if spread_count >= 2 {
+                    (3, base_start, spread_count)
+                } else if let Some(first_id) = first_spread {
+                    (1, first_id, 0)
+                } else if had_bare_dots {
+                    (2, NONE, 0)
+                } else {
+                    (0, NONE, 0)
                 };
                 with alloc = self.scratch { self.vals.0.push(Val { v: V::List(L::Inits), id: l.start, node, range: r }) };
                 return;

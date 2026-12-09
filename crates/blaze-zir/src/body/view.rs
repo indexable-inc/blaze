@@ -670,6 +670,22 @@ impl<'b> ZirBodyView<'b> {
         self.text_at(self.name_range(n)?)
     }
 
+    /// Looks up the written UTF-8 text (stripping any `r#` prefix) for a hashed [`Name`] if a
+    /// non-empty spelling appears in this view's `names` column.
+    pub fn name_text_of(&self, name: Name) -> Result<Option<&'b str>, TextAt> {
+        for (i, &h) in self.names.iter().enumerate() {
+            if h == name.0 {
+                let Ok(idx) = u32::try_from(i) else { return Ok(None) };
+                let text = self.name_text(NameIdx(idx))?;
+                let stripped = text.strip_prefix("r#").unwrap_or(text);
+                if !stripped.is_empty() && Name::of(stripped) == name {
+                    return Ok(Some(stripped));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub fn attr(&self, n: Node) -> Result<Attr, BadRow> {
         Attr::decode(n, self.lens)
     }

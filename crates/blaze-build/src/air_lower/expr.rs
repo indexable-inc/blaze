@@ -1413,7 +1413,82 @@ using alloc: Alloc<'a> {
             let place = self.materialize(operand, field.expr)?;
             ordered[index] = Some(self.consume(place)?);
         }
-        if let StructBase::Expr(base) = base {
+        if let Some(spreads) = blaze_typeck::zir::multi_spread_bases(self.body, expr, base) {
+            // Multi-spread structural record literal (`.{ ..a, ..b, c: 3 }`):
+            // 1. Resolve each spread's substituted record type and canonical field names.
+            // 2. For every target field not already filled by `fields`, the rightmost spread
+            //    carrying that field name wins.
+            // 3. Evaluate each spread base expression ONCE in left-to-right source order so side
+            //    effects and drops happen exactly once, projecting only its winning fields into
+            //    `ordered[target_idx]` and materializing before any later spread can alias.
+            let mut spread_air_tys = Vec::with_capacity_in(spreads.len(), self.backing);
+            let mut winners: Vec<Option<(usize, u32)>, A> =
+                Vec::with_capacity_in(names.len(), self.backing);
+            winners.resize(names.len(), None);
+            for (spread_idx, &spread_expr) in spreads.iter().enumerate() {
+                let spread_air_ty = self.adjusted_type(spread_expr)?;
+                let PNode::Record(spread_schema, _) = self.node(spread_air_ty)? else {
+                    return Err(malformed("a record spread base of non-record type"));
+                };
+                let spread_names = self
+                    .subst
+                    .ground
+                    .view()
+                    .record_names(spread_schema)
+                    .ok_or(malformed("record spread field names"))?;
+                for (target_idx, &target_name) in names.iter().enumerate() {
+                    if ordered[target_idx].is_some() {
+                        continue;
+                    }
+                    if let Some(src_pos) = spread_names.iter().position(|&nm| nm == target_name) {
+                        winners[target_idx] = Some((spread_idx, ix(src_pos)?));
+                    }
+                }
+                spread_air_tys.push(spread_air_ty);
+            }
+            for (spread_idx, (&spread_expr, &spread_air_ty)) in
+                spreads.iter().zip(spread_air_tys.iter()).enumerate()
+            {
+                let mut source: Option<PlaceId> = None;
+                let has_later_spread = spread_idx + 1 < spreads.len();
+                let mut took_any = false;
+                for (target_idx, slot) in winners.iter().enumerate() {
+                    let Some((win_spread, src_field_idx)) = *slot else {
+                        continue;
+                    };
+                    if win_spread != spread_idx {
+                        continue;
+                    }
+                    took_any = true;
+                    let place = if let Some(place) =
+                        self.captured_field(spread_expr, 0, src_field_idx)?
+                    {
+                        place
+                    } else {
+                        let src = match source {
+                            Some(src) => src,
+                            None => {
+                                let src = self.place_base(spread_expr)?;
+                                source = Some(src);
+                                src
+                            }
+                        };
+                        let field_ty = self.field_type(spread_air_ty, 0, src_field_idx)?;
+                        self.project(src, Proj::Field(src_field_idx), field_ty)?
+                    };
+                    let op = self.consume(place)?;
+                    ordered[target_idx] = Some(if has_later_spread {
+                        let mat = self.materialize(op, spread_expr)?;
+                        self.consume(mat)?
+                    } else {
+                        op
+                    });
+                }
+                if !took_any {
+                    self.place_base(spread_expr)?;
+                }
+            }
+        } else if let StructBase::Expr(base) = base {
             let mut source = None;
             let (indices, tys) = self.checked.fru_fields_of(expr);
             for (&index, &ty) in indices.iter().zip(tys) {
@@ -3175,5 +3250,204 @@ using alloc: Alloc<'a> {
             span,
         )?;
         Ok(masked)
+    }
+}
+
+#[cfg(test)]
+mod record_multi_spread_tests {
+    use super::*;
+    use blaze_own::{DropWith, LinearGuard};
+    use blaze_typeck::fixture::{Bb, Fx};
+    use blaze_typeck::{InferCtx, IntSuffix, IntTy, Needs, Outcome, PortableTys};
+    use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
+    use crate::{Adt, Adts, OverflowChecks, Subst, UbChecks};
+
+    struct RecordFacts<'a> {
+        world: &'a Fx,
+    }
+
+    impl LayoutFacts for RecordFacts<'_> {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+            self.world.adt_of(key)
+        }
+
+        fn repr(&self, _: ItemKey) -> Result<ReprAttrs, Missing> {
+            Ok(ReprAttrs::RUST)
+        }
+
+        fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
+            Ok(None)
+        }
+
+        fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> {
+            Ok(ValidRange::default())
+        }
+    }
+
+    impl Adts for RecordFacts<'_> {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+            self.world.adt_of(key)
+        }
+
+        fn overflow_checks(&self) -> OverflowChecks {
+            OverflowChecks::Off
+        }
+
+        fn ub_checks(&self) -> UbChecks {
+            UbChecks::Off
+        }
+
+        fn drop_impl(
+            &self,
+            _: PTy,
+            _: &mut PortableTys<'_>,
+        ) -> Result<Option<ItemKey>, BuildError> {
+            Ok(None)
+        }
+
+        fn facts(&self) -> &dyn LayoutFacts {
+            self
+        }
+
+        fn int_lit(&self, _: ItemKey, _: ExprId) -> Option<u128> {
+            Some(3)
+        }
+    }
+
+    #[test]
+    fn multi_spread_lowers_to_verified_air_evaluating_each_base_once_left_to_right() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut world = Fx::new();
+        let i32_t = world.ty(PNode::Int(IntTy::I32));
+        let u8_t = world.u8();
+        let u16_t = world.ty(PNode::Uint(UintTy::U16));
+        let bool_t = world.ty(PNode::Bool);
+
+        let a_ty = world.record(&[("x", i32_t), ("y", u8_t)]);
+        let b_ty = world.record(&[("y", bool_t), ("z", u16_t)]);
+        let merged_ty = world.record(&[("c", i32_t), ("x", i32_t), ("y", bool_t), ("z", u16_t)]);
+
+        let mk_a = world.func("mk_a", 0, &[], a_ty, Default::default());
+        let mk_b = world.func("mk_b", 0, &[], b_ty, Default::default());
+        let owner = world.func("merge_calls", 0, &[], merged_ty, Default::default());
+        // Case 2: `..mk_a(), ..mk_full()` where `mk_full` overrides ALL fields of `mk_a`.
+        let full_ty = world.record(&[("x", i32_t), ("y", bool_t)]);
+        let mk_full = world.func("mk_full", 0, &[], full_ty, Default::default());
+        let owner_overridden = world.func("merge_overridden", 0, &[], full_ty, Default::default());
+        world.finish();
+
+        // Case 1: `.{ ..mk_a(), ..mk_b(), c: 3 }`
+        {
+            let mut b = Bb::new();
+            let p_a = b.path(&["mk_a"]);
+            let call_a = b.call(p_a, &[]);
+            let p_b = b.path(&["mk_b"]);
+            let call_b = b.call(p_b, &[]);
+            let spreads_tuple = b.tuple(&[call_a, call_b]);
+            let c_val = b.int(Some(IntSuffix::Int(IntTy::I32)));
+            let rec = b.record_lit(&[("c", c_val)], false);
+            let root = b.block(&[], Some(rec));
+
+            let mut view = b.view(owner, root);
+            let mut exprs = view.exprs.to_vec();
+            let Expr::Record { fields, .. } = exprs[rec.ix()] else {
+                panic!("expected Expr::Record");
+            };
+            exprs[rec.ix()] = Expr::Record { fields, base: StructBase::Expr(spreads_tuple) };
+            view.exprs = &exprs;
+            let schemas = [(rec, blaze_typeck::zir::MULTI_SPREAD_RECORD_SCHEMA)];
+            view.record_expr_schemas = &schemas;
+
+            let mut infer = InferCtx::new_in(alloc);
+            let Outcome::Done(checked) =
+                blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc).unwrap()
+            else {
+                panic!("check needs facts");
+            };
+            assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+
+            let facts = RecordFacts { world: &world };
+            let sig = world.sig_of(owner).unwrap();
+            let mut ground = PortableTys::new_in(alloc);
+            let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+            let air = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &facts, alloc).unwrap();
+            let air = LinearGuard::new(air, |air| air.drop_with(alloc));
+            let verified = air.body.verify().unwrap().view();
+
+            let mut call_order = Vec::new_in(alloc);
+            for stmt in verified.statements {
+                if let StmtKind::CallPoly { callee, .. } = stmt.kind
+                    && let Callee::FnItem { item, .. } = verified.callees[callee.index()]
+                {
+                    call_order.push(air.refs[item.index()]);
+                }
+            }
+            assert_eq!(
+                call_order.as_slice(),
+                &[mk_a, mk_b],
+                "each spread base must be evaluated exactly once in left-to-right order"
+            );
+            let has_4_field_agg = verified.statements.iter().any(|stmt| {
+                matches!(
+                    stmt.kind,
+                    StmtKind::Assign { value: Value::Aggregate { kind: AggregateKind::Tuple, operands, .. }, .. }
+                        if operands.len() == 4
+                )
+            });
+            assert!(has_4_field_agg, "merged record literal must emit a 4-field Tuple aggregate");
+        }
+
+        // Case 2: `.{ ..mk_a(), ..mk_full() }` where 0 fields win from `mk_a()` — `mk_a()` must
+        // STILL be evaluated exactly once before `mk_full()`.
+        {
+            let mut b = Bb::new();
+            let p_a = b.path(&["mk_a"]);
+            let call_a = b.call(p_a, &[]);
+            let p_full = b.path(&["mk_full"]);
+            let call_full = b.call(p_full, &[]);
+            let spreads_tuple = b.tuple(&[call_a, call_full]);
+            let rec = b.record_lit(&[], false);
+            let root = b.block(&[], Some(rec));
+
+            let mut view = b.view(owner_overridden, root);
+            let mut exprs = view.exprs.to_vec();
+            let Expr::Record { fields, .. } = exprs[rec.ix()] else {
+                panic!("expected Expr::Record");
+            };
+            exprs[rec.ix()] = Expr::Record { fields, base: StructBase::Expr(spreads_tuple) };
+            view.exprs = &exprs;
+            let schemas = [(rec, blaze_typeck::zir::MULTI_SPREAD_RECORD_SCHEMA)];
+            view.record_expr_schemas = &schemas;
+
+            let mut infer = InferCtx::new_in(alloc);
+            let Outcome::Done(checked) =
+                blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc).unwrap()
+            else {
+                panic!("check needs facts");
+            };
+            assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+
+            let facts = RecordFacts { world: &world };
+            let sig = world.sig_of(owner_overridden).unwrap();
+            let mut ground = PortableTys::new_in(alloc);
+            let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+            let air = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &facts, alloc).unwrap();
+            let air = LinearGuard::new(air, |air| air.drop_with(alloc));
+            let verified = air.body.verify().unwrap().view();
+
+            let mut call_order = Vec::new_in(alloc);
+            for stmt in verified.statements {
+                if let StmtKind::CallPoly { callee, .. } = stmt.kind
+                    && let Callee::FnItem { item, .. } = verified.callees[callee.index()]
+                {
+                    call_order.push(air.refs[item.index()]);
+                }
+            }
+            assert_eq!(
+                call_order.as_slice(),
+                &[mk_a, mk_full],
+                "even when all fields of an earlier spread are overridden, it must evaluate once before later spreads"
+            );
+        }
     }
 }

@@ -879,3 +879,110 @@ fn core_corpus_records_and_digests() {
 fn lir_corpus_records_and_digests() {
     corpus_records_and_digests("blaze-lir", 1);
 }
+
+#[test]
+fn record_type_omission_and_multi_spread_lower_to_zir() {
+    use body::{Expr, ExprId, Field, FieldInit, StructBase, TypeId, TypeRef, head};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let extensions = parser::BlazeEdition::Blaze2026_11.default_extensions();
+    let file = with alloc = alloc {
+        lower_file(
+            br#"type Composed = { ..A, ..B, -b, -c, d: i32 };
+                fn merge(a: A, b: B) {
+                    .{ ..a, ..b };
+                    .{ ..a, ..b, c: 3 };
+                    .{ c: 3, ..a, ..b };
+                    .{ a: 1, ..a };
+                }"#,
+            Edition::Edition2024,
+            extensions,
+        )
+    }
+    .expect("record ops outline");
+
+    // 1. Type-level record omission `{ ..A, ..B, -b, -c, d: i32 }`.
+    let sig = file
+        .lower_item_signature(0, &mut TestCfg, alloc)
+        .expect("record omission signature");
+    let sig_view = sig.view();
+    assert!(sig_view.diags.is_empty(), "{:?}", sig_view.diags);
+    let root_ty = TypeId(sig_view.head_opt(head::TY).expect("type alias target"));
+    let TypeRef::Record(fields) = sig_view.ty(root_ty).expect("record type") else {
+        panic!("expected TypeRef::Record");
+    };
+    let rows = sig_view.rows(fields).expect("field rows");
+    assert_eq!(rows.len(), 5);
+    let decoded: std::vec::Vec<_> = rows
+        .iter()
+        .map(|&row| {
+            let f = Field::decode(row).expect("field");
+            let nm = f.name.map(|n| sig_view.name_text(n).expect("name text"));
+            (nm, f.omitted)
+        })
+        .collect();
+    assert_eq!(
+        decoded,
+        [
+            (None, false),
+            (None, false),
+            (Some("b"), true),
+            (Some("c"), true),
+            (Some("d"), false),
+        ]
+    );
+    assert_eq!(sig_view.name_text_of(body::Name::of("d")).expect("lookup"), Some("d"));
+    drop(sig);
+
+    // 2. Value-level multi-spread `.{ ..a, ..b }`, `.{ ..a, ..b, c: 3 }`, `.{ c: 3, ..a, ..b }`
+    //    alongside zero-bloat single-base `.{ a: 1, ..a }`.
+    let body = file
+        .lower_item_body(1, &mut TestCfg, &mut body::NoModule, alloc)
+        .expect("multi-spread body");
+    let view = body.view();
+    assert!(view.diags.is_empty(), "{:?}", view.diags);
+    let mut records = (0..view.exprs.len()).filter_map(|i| {
+        let id = u32::try_from(i).ok()?;
+        if let Expr::Record { fields, base } = view.expr(ExprId(id)).expect("expr") {
+            Some((fields, base))
+        } else {
+            None
+        }
+    });
+
+    for (expected_fields, expected_spreads) in [
+        (&[][..], &["a", "b"][..]),
+        (&["c"][..], &["a", "b"][..]),
+        (&["c"][..], &["a", "b"][..]),
+        (&["a"][..], &["a"][..]),
+    ] {
+        let (fields, base) = records.next().expect("record expr");
+        let got_fields: std::vec::Vec<_> = view
+            .rows(fields)
+            .expect("field inits")
+            .iter()
+            .map(|&r| {
+                let fi = FieldInit::decode(r).expect("field init");
+                view.name_text(fi.name).expect("field name")
+            })
+            .collect();
+        assert_eq!(got_fields, expected_fields);
+        match (expected_spreads.len(), base) {
+            (1, StructBase::Expr(id)) => {
+                assert_eq!(view.text_at(view.expr_range(id).unwrap()).unwrap(), expected_spreads[0]);
+            }
+            (n, StructBase::Spreads(list)) if n >= 2 => {
+                let ids = view.ids(list).expect("spread ids");
+                let got_spreads: std::vec::Vec<_> = ids
+                    .iter()
+                    .map(|&id| view.text_at(view.expr_range(ExprId(id)).unwrap()).unwrap())
+                    .collect();
+                assert_eq!(got_spreads, expected_spreads);
+            }
+            other => panic!("unexpected multi-spread base: {other:?}"),
+        }
+    }
+    assert!(records.next().is_none());
+    drop(body);
+    file.drop_with(alloc);
+}
