@@ -168,6 +168,7 @@ extern crate alloc;
 
 pub mod actors;
 pub mod alloc_stacks;
+pub mod archive;
 pub mod args;
 /// Zero-alloc ANSI escape sequence parsing, stripping, terminal display width, and styling.
 pub mod ansi;
@@ -246,6 +247,7 @@ pub mod dns;
 /// Strict, bounded, sans-IO `.env` file parser, variable interpolator, and formatter.
 pub mod dotenv;
 pub mod entry;
+pub mod enum_int;
 pub mod env;
 /// What may be done with an error: propagate it, match it, `absent_if` its named variants, or
 /// `ignored(err, why)`, the one counted sink (errors-must-be-handled.md).
@@ -345,6 +347,7 @@ pub use blaze_own::pod;
               impls of the `unsafe` property traits, and `Shares`' one pointer, each with its SAFETY"
 )]
 pub mod own;
+pub mod ownership;
 pub mod path;
 // `main`'s parameters as grants, and the run spec that grants them (run.md).
 pub mod grant;

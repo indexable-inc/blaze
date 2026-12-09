@@ -16,9 +16,10 @@ use core::fmt;
 use blaze_comptime::{
     AssocItemTemplate, ComptimeType, ComptimeTypeArena, EnumRepr, ExpandedAssocList, ImplForError,
     StructRepr, SynthesizedEnumKey, SynthesizedStructKey, TextSpan, TypeKey, TypeSynthesisError,
-    expand_impl_for_into, recompute_expansion_digest, synthesize_diff, synthesize_key_of,
-    synthesize_mapped_fields, synthesize_omit, synthesize_partial, synthesize_pick,
-    synthesize_required, synthesize_soa_columns,
+    expand_impl_for_into, recompute_expansion_digest, synthesize_archived, synthesize_borrowed,
+    synthesize_borrowed_except, synthesize_diff, synthesize_key_of, synthesize_mapped_fields,
+    synthesize_omit, synthesize_partial, synthesize_pick, synthesize_required,
+    synthesize_soa_columns,
 };
 use blaze_own::cap::{Box as CapBox, Vec as CapVec};
 use blaze_own::{Alloc, DropWith, LinearGuard, TextHead};
@@ -53,6 +54,9 @@ pub enum ComptimeStructTransform {
     Diff,
     /// Built-in `SoaColumns(T)` / `SoaColumns<T>`: wraps every field of `T` in `Vec<F>`.
     SoaColumns,
+    /// Built-in `Archived(T)` / `Archived<T>`: rewrites fields to zero-copy wire types (`RelStr`,
+    /// `RelSlice`, `RelPtr`, `Le*`) and pins `#[repr(wire)]`.
+    Archived,
     /// User-defined `comptime fn` applying generic wrapper `Wrap<f.ty>` with explicit [`StructRepr`].
     WrapGeneric {
         fn_key: TypeKey,
@@ -324,6 +328,7 @@ impl ComptimeTypeResolver {
         resolver.register_fn("Required", ComptimeStructTransform::Required)?;
         resolver.register_fn("Diff", ComptimeStructTransform::Diff)?;
         resolver.register_fn("SoaColumns", ComptimeStructTransform::SoaColumns)?;
+        resolver.register_fn("Archived", ComptimeStructTransform::Archived)?;
         Ok(LinearGuard::dismiss(resolver))
     }
 
@@ -500,6 +505,7 @@ impl ComptimeTypeResolver {
             ComptimeStructTransform::SoaColumns => {
                 synthesize_soa_columns(&mut self.arena, target_ty)?
             }
+            ComptimeStructTransform::Archived => synthesize_archived(&mut self.arena, target_ty)?,
             ComptimeStructTransform::WrapGeneric { fn_key, repr, ctor_key, ctor_name } => {
                 synthesize_mapped_fields(&mut self.arena, fn_key, target_ty, repr, |a, fty, al| {
                     with alloc = al { a.generic_app(ctor_key, ctor_name.kept(), &[fty]) }
@@ -560,6 +566,63 @@ impl ComptimeTypeResolver {
         extensions: Extensions,
     ) -> Result<ResolvedComptimeStruct, ComptimeTypeError> using alloc: Alloc<'_> {
         self.eval_struct_call(alias_name, "Required", target_name, edition, extensions)
+    }
+
+    /// Evaluates `Borrowed<'a, target_name>` and registers the synthesized struct into a [`ZirSlab`].
+    pub fn eval_borrowed(
+        &mut self,
+        alias_name: &str,
+        lifetime: &str,
+        target_name: &str,
+        edition: SyntaxEdition,
+        extensions: Extensions,
+    ) -> Result<ResolvedComptimeStruct, ComptimeTypeError> using alloc: Alloc<'_> {
+        if !comptime_types_enabled(extensions) {
+            return Err(ComptimeTypeError::RequiresBlazeEdition);
+        }
+        let target_ty = self.lookup_target_ty(target_name).ok_or_else(|| {
+            ComptimeTypeError::TargetNotReflectable { target_name: TextHead::of(target_name) }
+        })?;
+        let hits_before = self.arena.cache_hits();
+        let synth_ty = synthesize_borrowed(&mut self.arena, target_ty, lifetime)?;
+        let cache_hit = self.arena.cache_hits() > hits_before;
+        self.finish_resolved_struct(alias_name, synth_ty, cache_hit, edition, extensions)
+    }
+
+    /// Evaluates `BorrowedExcept<'a, target_name, owned_keys>` and registers the synthesized
+    /// struct into a [`ZirSlab`].
+    pub fn eval_borrowed_except(
+        &mut self,
+        alias_name: &str,
+        lifetime: &str,
+        target_name: &str,
+        owned_keys: &[&str],
+        edition: SyntaxEdition,
+        extensions: Extensions,
+    ) -> Result<ResolvedComptimeStruct, ComptimeTypeError> using alloc: Alloc<'_> {
+        if !comptime_types_enabled(extensions) {
+            return Err(ComptimeTypeError::RequiresBlazeEdition);
+        }
+        let target_ty = self.lookup_target_ty(target_name).ok_or_else(|| {
+            ComptimeTypeError::TargetNotReflectable { target_name: TextHead::of(target_name) }
+        })?;
+        let hits_before = self.arena.cache_hits();
+        let synth_ty =
+            synthesize_borrowed_except(&mut self.arena, target_ty, lifetime, owned_keys)?;
+        let cache_hit = self.arena.cache_hits() > hits_before;
+        self.finish_resolved_struct(alias_name, synth_ty, cache_hit, edition, extensions)
+    }
+
+    /// Evaluates `Archived<target_name>` and registers the synthesized `#[repr(wire)]` struct into
+    /// a [`ZirSlab`].
+    pub fn eval_archived(
+        &mut self,
+        alias_name: &str,
+        target_name: &str,
+        edition: SyntaxEdition,
+        extensions: Extensions,
+    ) -> Result<ResolvedComptimeStruct, ComptimeTypeError> using alloc: Alloc<'_> {
+        self.eval_struct_call(alias_name, "Archived", target_name, edition, extensions)
     }
 
     /// Evaluates `KeyOf<target_name>` into a compact 1-byte `#[repr(u8)]` synthesized enum
@@ -703,8 +766,8 @@ impl ComptimeTypeResolver {
         );
         split_top_level_commas(inner, &mut args)?;
 
-        match short {
-            "KeyOf" => {
+        match parse_builtin_head(short) {
+            Some(BuiltinHead::KeyOf) => {
                 if args.len() != 1 {
                     return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
                 }
@@ -715,7 +778,7 @@ impl ComptimeTypeResolver {
                 }
                 Ok(ResolvedComptimeType::KeyOfEnum(resolved))
             }
-            "FieldType" => {
+            Some(BuiltinHead::FieldType) => {
                 if args.len() != 2 {
                     return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
                 }
@@ -729,7 +792,80 @@ impl ComptimeTypeResolver {
                 }
                 Ok(ResolvedComptimeType::FieldType(resolved))
             }
-            "Pick" | "Omit" => {
+            Some(BuiltinHead::Borrowed) => {
+                let (lifetime, target_expr) = match args.as_slice() {
+                    [target] => ("'_", *target),
+                    [lt, target] => (*lt, *target),
+                    _ => {
+                        return Err(ComptimeTypeError::InvalidTypeExpr {
+                            expr: TextHead::of(trimmed),
+                        });
+                    }
+                };
+                let target_ty = self.eval_nested_ty(target_expr, 1)?;
+                let hits_before = self.arena.cache_hits();
+                let synth_ty = synthesize_borrowed(&mut self.arena, target_ty, lifetime)?;
+                let cache_hit = self.arena.cache_hits() > hits_before;
+                let resolved = self.finish_resolved_struct(
+                    alias_name,
+                    synth_ty,
+                    cache_hit,
+                    edition,
+                    extensions,
+                )?;
+                let boxed = CapBox::try_new(resolved).map_err(|r| {
+                    r.value.drop_with(alloc);
+                    ComptimeTypeError::AllocFailed
+                })?;
+                Ok(ResolvedComptimeType::Struct(boxed))
+            }
+            Some(BuiltinHead::BorrowedExcept) => {
+                let slice = args.as_slice();
+                let (lifetime, target_expr, key_args) =
+                    if slice.first().is_some_and(|a| a.trim().starts_with('\'')) {
+                        if slice.len() < 3 {
+                            return Err(ComptimeTypeError::InvalidTypeExpr {
+                                expr: TextHead::of(trimmed),
+                            });
+                        }
+                        (slice[0], slice[1], &slice[2..])
+                    } else {
+                        if slice.len() < 2 {
+                            return Err(ComptimeTypeError::InvalidTypeExpr {
+                                expr: TextHead::of(trimmed),
+                            });
+                        }
+                        ("'_", slice[0], &slice[1..])
+                    };
+                let target_ty = self.eval_nested_ty(target_expr, 1)?;
+                let mut keys = LinearGuard::new(
+                    CapVec::<&str>::new(),
+                    move |v: CapVec<&str>| with alloc = alloc { v.free() },
+                );
+                parse_key_args(key_args, trimmed, &mut keys)?;
+                let hits_before = self.arena.cache_hits();
+                let synth_ty = synthesize_borrowed_except(
+                    &mut self.arena,
+                    target_ty,
+                    lifetime,
+                    keys.as_slice(),
+                )?;
+                let cache_hit = self.arena.cache_hits() > hits_before;
+                let resolved = self.finish_resolved_struct(
+                    alias_name,
+                    synth_ty,
+                    cache_hit,
+                    edition,
+                    extensions,
+                )?;
+                let boxed = CapBox::try_new(resolved).map_err(|r| {
+                    r.value.drop_with(alloc);
+                    ComptimeTypeError::AllocFailed
+                })?;
+                Ok(ResolvedComptimeType::Struct(boxed))
+            }
+            Some(BuiltinHead::Pick | BuiltinHead::Omit) => {
+                let is_pick = matches!(parse_builtin_head(short), Some(BuiltinHead::Pick));
                 if args.len() < 2 {
                     return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
                 }
@@ -740,7 +876,7 @@ impl ComptimeTypeResolver {
                 );
                 parse_key_args(&args.as_slice()[1..], trimmed, &mut keys)?;
                 let hits_before = self.arena.cache_hits();
-                let synth_ty = if short == "Pick" {
+                let synth_ty = if is_pick {
                     synthesize_pick(&mut self.arena, target_ty, keys.as_slice())?
                 } else {
                     synthesize_omit(&mut self.arena, target_ty, keys.as_slice())?
@@ -754,7 +890,7 @@ impl ComptimeTypeResolver {
                 })?;
                 Ok(ResolvedComptimeType::Struct(boxed))
             }
-            _ => {
+            None => {
                 let transform = self.lookup_registered_fn(norm_head).ok_or_else(|| {
                     ComptimeTypeError::UnknownComptimeFn { name: TextHead::of(norm_head) }
                 })?;
@@ -815,8 +951,8 @@ impl ComptimeTypeResolver {
                 move |v: CapVec<&str>| with alloc = alloc { v.free() },
             );
             split_top_level_commas(inner, &mut args)?;
-            return match short {
-                "KeyOf" => {
+            return match parse_builtin_head(short) {
+                Some(BuiltinHead::KeyOf) => {
                     if args.len() != 1 {
                         return Err(ComptimeTypeError::InvalidTypeExpr {
                             expr: TextHead::of(trimmed),
@@ -825,7 +961,7 @@ impl ComptimeTypeResolver {
                     let target_ty = self.eval_nested_ty(args.as_slice()[0], depth + 1)?;
                     Ok(synthesize_key_of(&mut self.arena, target_ty)?)
                 }
-                "FieldType" => {
+                Some(BuiltinHead::FieldType) => {
                     if args.len() != 2 {
                         return Err(ComptimeTypeError::InvalidTypeExpr {
                             expr: TextHead::of(trimmed),
@@ -837,7 +973,51 @@ impl ComptimeTypeResolver {
                     })?;
                     Ok(self.arena.field_type(target_ty, key_name)?)
                 }
-                "Pick" | "Omit" => {
+                Some(BuiltinHead::Borrowed) => {
+                    let (lifetime, target_expr) = match args.as_slice() {
+                        [target] => ("'_", *target),
+                        [lt, target] => (*lt, *target),
+                        _ => {
+                            return Err(ComptimeTypeError::InvalidTypeExpr {
+                                expr: TextHead::of(trimmed),
+                            });
+                        }
+                    };
+                    let target_ty = self.eval_nested_ty(target_expr, depth + 1)?;
+                    Ok(synthesize_borrowed(&mut self.arena, target_ty, lifetime)?)
+                }
+                Some(BuiltinHead::BorrowedExcept) => {
+                    let slice = args.as_slice();
+                    let (lifetime, target_expr, key_args) =
+                        if slice.first().is_some_and(|a| a.trim().starts_with('\'')) {
+                            if slice.len() < 3 {
+                                return Err(ComptimeTypeError::InvalidTypeExpr {
+                                    expr: TextHead::of(trimmed),
+                                });
+                            }
+                            (slice[0], slice[1], &slice[2..])
+                        } else {
+                            if slice.len() < 2 {
+                                return Err(ComptimeTypeError::InvalidTypeExpr {
+                                    expr: TextHead::of(trimmed),
+                                });
+                            }
+                            ("'_", slice[0], &slice[1..])
+                        };
+                    let target_ty = self.eval_nested_ty(target_expr, depth + 1)?;
+                    let mut keys = LinearGuard::new(
+                        CapVec::<&str>::new(),
+                        move |v: CapVec<&str>| with alloc = alloc { v.free() },
+                    );
+                    parse_key_args(key_args, trimmed, &mut keys)?;
+                    Ok(synthesize_borrowed_except(
+                        &mut self.arena,
+                        target_ty,
+                        lifetime,
+                        keys.as_slice(),
+                    )?)
+                }
+                Some(BuiltinHead::Pick) => {
                     if args.len() < 2 {
                         return Err(ComptimeTypeError::InvalidTypeExpr {
                             expr: TextHead::of(trimmed),
@@ -849,13 +1029,23 @@ impl ComptimeTypeResolver {
                         move |v: CapVec<&str>| with alloc = alloc { v.free() },
                     );
                     parse_key_args(&args.as_slice()[1..], trimmed, &mut keys)?;
-                    if short == "Pick" {
-                        Ok(synthesize_pick(&mut self.arena, target_ty, keys.as_slice())?)
-                    } else {
-                        Ok(synthesize_omit(&mut self.arena, target_ty, keys.as_slice())?)
-                    }
+                    Ok(synthesize_pick(&mut self.arena, target_ty, keys.as_slice())?)
                 }
-                _ => {
+                Some(BuiltinHead::Omit) => {
+                    if args.len() < 2 {
+                        return Err(ComptimeTypeError::InvalidTypeExpr {
+                            expr: TextHead::of(trimmed),
+                        });
+                    }
+                    let target_ty = self.eval_nested_ty(args.as_slice()[0], depth + 1)?;
+                    let mut keys = LinearGuard::new(
+                        CapVec::<&str>::new(),
+                        move |v: CapVec<&str>| with alloc = alloc { v.free() },
+                    );
+                    parse_key_args(&args.as_slice()[1..], trimmed, &mut keys)?;
+                    Ok(synthesize_omit(&mut self.arena, target_ty, keys.as_slice())?)
+                }
+                None => {
                     let transform = self.lookup_registered_fn(norm_head).ok_or_else(|| {
                         ComptimeTypeError::UnknownComptimeFn { name: TextHead::of(norm_head) }
                     })?;
@@ -899,8 +1089,7 @@ impl ComptimeTypeResolver {
         normalize_path_head(head, &mut compact_head)?;
         let norm_head = core::str::from_utf8(compact_head.as_slice()).unwrap_or(head);
         let short = canonical_builtin_head(norm_head);
-        Ok(matches!(short, "KeyOf" | "FieldType" | "Pick" | "Omit")
-            || self.lookup_registered_fn(norm_head).is_some())
+        Ok(parse_builtin_head(short).is_some() || self.lookup_registered_fn(norm_head).is_some())
     }
 
     /// Resolves any type-position comptime type alias directly from a lowered [`ZirView`],
@@ -937,7 +1126,7 @@ impl ComptimeTypeResolver {
         }
         if let Some(call) = extract_comptime_type_alias(view, alias_item) {
             let short = canonical_builtin_head(call.fn_name);
-            let is_simple_single_arg = !matches!(short, "Pick" | "Omit" | "KeyOf" | "FieldType")
+            let is_simple_single_arg = parse_builtin_head(short).is_none()
                 && !call.arg_text.contains(',')
                 && !call.arg_text.contains('<')
                 && !call.arg_text.contains('(')
@@ -1215,16 +1404,46 @@ fn is_valid_type_app_head(head: &str) -> bool {
     saw_segment
 }
 
-/// Strips canonical built-in module prefixes (`blaze::comptime::` or `bstd::reflect::`).
+/// Strips canonical built-in module prefixes (`blaze::comptime::`, `bstd::reflect::`,
+/// `bstd::archive::`, or `bstd::ownership::`).
 #[inline]
 fn strip_builtin_prefix(fn_name: &str) -> Option<&str> {
     fn_name
         .strip_prefix("blaze::comptime::")
         .or_else(|| fn_name.strip_prefix("bstd::reflect::"))
+        .or_else(|| fn_name.strip_prefix("bstd::archive::"))
+        .or_else(|| fn_name.strip_prefix("bstd::ownership::"))
+}
+
+/// Special-form built-in comptime type constructors whose arity or argument grammar differs
+/// from single-type `ComptimeStructTransform` calls.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BuiltinHead {
+    KeyOf,
+    FieldType,
+    Borrowed,
+    BorrowedExcept,
+    Pick,
+    Omit,
+}
+
+/// Parses a canonical short built-in head name into [`BuiltinHead`].
+#[inline]
+fn parse_builtin_head(short: &str) -> Option<BuiltinHead> {
+    match short {
+        "KeyOf" => Some(BuiltinHead::KeyOf),
+        "FieldType" => Some(BuiltinHead::FieldType),
+        "Borrowed" => Some(BuiltinHead::Borrowed),
+        "BorrowedExcept" => Some(BuiltinHead::BorrowedExcept),
+        "Pick" => Some(BuiltinHead::Pick),
+        "Omit" => Some(BuiltinHead::Omit),
+        _ => None,
+    }
 }
 
 /// Returns the short built-in name if `fn_name` is bare or prefixed with `blaze::comptime::` /
-/// `bstd::reflect::` (never stripping unrelated module paths like `bogus::Partial`).
+/// `bstd::reflect::` / `bstd::archive::` / `bstd::ownership::` (never stripping unrelated module
+/// paths like `bogus::Partial`).
 #[inline]
 fn canonical_builtin_head(fn_name: &str) -> &str {
     strip_builtin_prefix(fn_name).unwrap_or(fn_name)
@@ -2087,6 +2306,194 @@ mod tests {
             user_id.drop_with(alloc);
             user_patch.drop_with(alloc);
             public_user.drop_with(alloc);
+            resolver.drop_with(alloc);
+            file.drop_with(alloc);
+        }
+    }
+
+    #[test]
+    fn type_position_borrowed_borrowed_except_and_archived_end_to_end() {
+        let alloc = test_alloc();
+        let ext = BlazeEdition::Blaze2026_11.default_extensions();
+        let src = br#"
+            type BorrowedPacket<'a> = Borrowed<'a, Packet>;
+            type HybridPacket<'a> = BorrowedExcept<'a, Packet, "host">;
+            type WirePacket = Archived<Packet>;
+        "#;
+
+        with alloc = alloc {
+            let file = lower_file(src, Edition::Edition2024, ext).expect("lower Blaze file");
+            let view = file.view();
+
+            let mut resolver = ComptimeTypeResolver::with_builtins().unwrap();
+            let str_owned = resolver.arena.string().unwrap();
+            let u16_ty = resolver.arena.prim(PrimType::U16).unwrap();
+            let u32_ty = resolver.arena.prim(PrimType::U32).unwrap();
+            let u64_ty = resolver.arena.prim(PrimType::U64).unwrap();
+            let vec_u32 = resolver.arena.vec_of(u32_ty).unwrap();
+            let box_u64 = resolver.arena.box_of(u64_ty).unwrap();
+
+            resolver
+                .arena
+                .register_source_struct(
+                    "Packet",
+                    TypeKey::of_named("net::Packet"),
+                    StructRepr::Rust,
+                    &[
+                        FieldDesc::pub_field("host", str_owned),
+                        FieldDesc::pub_field("path", str_owned),
+                        FieldDesc::pub_field("ids", vec_u32),
+                        FieldDesc::pub_field("payload", box_u64),
+                        FieldDesc::pub_field("port", u16_ty),
+                    ],
+                )
+                .unwrap();
+
+            let prim_str = resolver.arena.prim(PrimType::Str).unwrap();
+            let ref_str = resolver.arena.ref_of(false, prim_str).unwrap();
+            let slice_u32 = resolver.arena.slice_of(u32_ty).unwrap();
+            let ref_slice_u32 = resolver.arena.ref_of(false, slice_u32).unwrap();
+            let ref_u64 = resolver.arena.ref_of(false, u64_ty).unwrap();
+
+            // 1. `type BorrowedPacket<'a> = Borrowed<'a, Packet>;`
+            let borrowed = resolver
+                .resolve_type_alias(view, ItemIdx(0))
+                .expect("resolve BorrowedPacket");
+            assert_eq!(borrowed.field_count, 5);
+            assert_eq!(borrowed.slab.file.item_name_text(0), "BorrowedPacket");
+            let b_entry = *resolver.arena.get_synthesized(borrowed.struct_key).unwrap();
+            let b_fields = resolver.arena.synthesized_fields(&b_entry);
+            assert_eq!(b_fields[0].ty, ref_str);
+            assert_eq!(b_fields[1].ty, ref_str);
+            assert_eq!(b_fields[2].ty, ref_slice_u32);
+            assert_eq!(b_fields[3].ty, ref_u64);
+            assert_eq!(b_fields[4].ty, u16_ty);
+
+            // 2. `type HybridPacket<'a> = BorrowedExcept<'a, Packet, "host">;`
+            let hybrid = resolver
+                .resolve_type_alias(view, ItemIdx(1))
+                .expect("resolve HybridPacket");
+            assert_eq!(hybrid.field_count, 5);
+            let h_entry = *resolver.arena.get_synthesized(hybrid.struct_key).unwrap();
+            let h_fields = resolver.arena.synthesized_fields(&h_entry);
+            assert_eq!(h_fields[0].ty, str_owned);
+            assert_eq!(h_fields[1].ty, ref_str);
+            assert_eq!(h_fields[2].ty, ref_slice_u32);
+            assert_eq!(h_fields[3].ty, ref_u64);
+            assert_eq!(h_fields[4].ty, u16_ty);
+
+            // Bracketed key-list form produces the exact same cached struct key.
+            let hybrid_bracket = resolver
+                .eval_type_expr(
+                    "HybridPacketBracket",
+                    "BorrowedExcept<'a, Packet, [\"host\"]>",
+                    Edition::Edition2024,
+                    ext,
+                )
+                .expect("bracketed BorrowedExcept");
+            assert!(matches!(
+                &hybrid_bracket,
+                ResolvedComptimeType::Struct(s)
+                    if s.field_count == 5 && s.cache_hit && s.struct_key == hybrid.struct_key
+            ));
+
+            // 3. `type WirePacket = Archived<Packet>;`
+            let archived = resolver
+                .resolve_type_alias(view, ItemIdx(2))
+                .expect("resolve WirePacket");
+            assert_eq!(archived.field_count, 5);
+            let a_entry = *resolver.arena.get_synthesized(archived.struct_key).unwrap();
+            assert_eq!(a_entry.repr, StructRepr::Wire);
+            let rel_str = resolver
+                .arena
+                .named(TypeKey::of_named("bstd::archive::RelStr"), "RelStr")
+                .unwrap();
+            let le_u16 = resolver
+                .arena
+                .named(TypeKey::of_named("bstd::archive::LeU16"), "LeU16")
+                .unwrap();
+            let le_u32 = resolver
+                .arena
+                .named(TypeKey::of_named("bstd::archive::LeU32"), "LeU32")
+                .unwrap();
+            let le_u64 = resolver
+                .arena
+                .named(TypeKey::of_named("bstd::archive::LeU64"), "LeU64")
+                .unwrap();
+            let rel_slice_u32 = resolver
+                .arena
+                .generic_app(TypeKey::of_named("bstd::archive::RelSlice"), "RelSlice", &[le_u32])
+                .unwrap();
+            let rel_ptr_u64 = resolver
+                .arena
+                .generic_app(TypeKey::of_named("bstd::archive::RelPtr"), "RelPtr", &[le_u64])
+                .unwrap();
+            let a_fields = resolver.arena.synthesized_fields(&a_entry);
+            assert_eq!(a_fields[0].ty, rel_str);
+            assert_eq!(a_fields[1].ty, rel_str);
+            assert_eq!(a_fields[2].ty, rel_slice_u32);
+            assert_eq!(a_fields[3].ty, rel_ptr_u64);
+            assert_eq!(a_fields[4].ty, le_u16);
+
+            // 4. Chained indexed access on Borrowed / BorrowedExcept / Archived.
+            let archived_port = resolver
+                .eval_type_expr(
+                    "ArchivedPort",
+                    "Archived<Packet>[\"port\"]",
+                    Edition::Edition2024,
+                    ext,
+                )
+                .expect("Archived<Packet>[\"port\"]");
+            assert!(matches!(
+                archived_port,
+                ResolvedComptimeType::FieldType(f) if f.ty == le_u16
+            ));
+
+            // 5. Unknown key in BorrowedExcept refused cleanly with typo suggestion.
+            let bad_key = resolver
+                .eval_type_expr(
+                    "BadHybrid",
+                    "BorrowedExcept<'a, Packet, [\"hots\"]>",
+                    Edition::Edition2024,
+                    ext,
+                )
+                .unwrap_err();
+            assert!(matches!(
+                bad_key,
+                ComptimeTypeError::Synthesis(TypeSynthesisError::UnknownFieldKey {
+                    suggestion: Some(hint),
+                    ..
+                }) if hint.kept() == "host"
+            ));
+
+            // 6. Malformed lifetime refused cleanly.
+            let bad_lt = resolver
+                .eval_type_expr(
+                    "BadLifetime",
+                    "Borrowed<not_a_lifetime, Packet>",
+                    Edition::Edition2024,
+                    ext,
+                )
+                .unwrap_err();
+            assert!(matches!(
+                bad_lt,
+                ComptimeTypeError::Synthesis(TypeSynthesisError::InvalidLifetime { .. })
+            ));
+
+            // 7. Plain Rust (`Extensions::NONE`) strictly rejected.
+            let plain_err = resolver.eval_type_expr(
+                "PlainArchived",
+                "Archived<Packet>",
+                Edition::Edition2024,
+                Extensions::NONE,
+            );
+            assert!(matches!(plain_err, Err(ComptimeTypeError::RequiresBlazeEdition)));
+
+            archived_port.drop_with(alloc);
+            hybrid_bracket.drop_with(alloc);
+            archived.drop_with(alloc);
+            hybrid.drop_with(alloc);
+            borrowed.drop_with(alloc);
             resolver.drop_with(alloc);
             file.drop_with(alloc);
         }
