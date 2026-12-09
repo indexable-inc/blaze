@@ -20,6 +20,10 @@ path = "src/bin/blaze_scripts.rs"
 name = "corpus"
 path = "src/bin/corpus.rs"
 
+[[bin]]
+name = "superopt"
+path = "src/bin/superopt.rs"
+
 [dependencies]
 blaze-blake3.workspace = true
 blaze-cli-spec.workspace = true

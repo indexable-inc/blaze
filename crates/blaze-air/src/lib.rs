@@ -21,6 +21,7 @@ pub mod native;
 pub mod opt;
 pub mod polyhedral;
 pub mod progen;
+pub mod rule_data;
 mod record;
 mod sink;
 pub mod sink_bridge;
