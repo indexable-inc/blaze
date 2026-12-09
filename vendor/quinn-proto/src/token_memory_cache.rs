@@ -152,10 +152,9 @@ mod tests {
     use std::collections::VecDeque;
 
     use super::*;
-    use rand::prelude::*;
-    use rand_pcg::Pcg32;
+    use crate::rng::{Pcg32, Rng};
 
-    fn new_rng() -> impl Rng {
+    fn new_rng() -> Pcg32 {
         Pcg32::new(0xdeadbeefdeadbeef, 0xdeadbeefdeadbeef)
     }
 
@@ -169,8 +168,8 @@ mod tests {
             let cache_2 = TokenMemoryCache::new(20, 2);
 
             for i in 0..200 {
-                let server_name = rng.random::<u32>() % 10;
-                if rng.random_bool(0.666) {
+                let server_name = rng.next_u32() % 10;
+                if rng.gen_bool(0.666) {
                     // store
                     let token = Bytes::from(vec![i]);
                     println!("STORE {server_name} {token:?}");

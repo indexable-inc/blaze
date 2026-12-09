@@ -329,7 +329,8 @@
 //! [x25519mlkem768-manual]: manual::_05_defaults#about-the-post-quantum-secure-key-exchange-x25519mlkem768
 
 // Require docs for public APIs, deny unsafe code, etc.
-#![forbid(unsafe_code, unused_must_use)]
+#![deny(unsafe_code)]
+#![forbid(unused_must_use)]
 #![cfg_attr(not(any(read_buf, bench, coverage_nightly)), forbid(unstable_features))]
 #![warn(
     clippy::alloc_instead_of_core,
@@ -434,6 +435,7 @@ pub mod compress;
 mod conn;
 /// Crypto provider interface.
 pub mod crypto;
+mod ct;
 mod error;
 mod hash_hs;
 #[cfg(any(feature = "std", feature = "hashbrown"))]

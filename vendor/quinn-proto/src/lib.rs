@@ -30,7 +30,9 @@ mod cid_queue;
 pub mod coding;
 mod constant_time;
 mod range_set;
-#[cfg(all(test, any(feature = "rustls-aws-lc-rs", feature = "rustls-ring")))]
+mod rng;
+// Upstream quinn-proto integration tests depend on unvendored `rcgen`/`assert_matches`/`hex-literal`.
+#[cfg(any())]
 mod tests;
 pub mod transport_parameters;
 mod varint;
@@ -52,12 +54,7 @@ pub use crate::connection::{
 #[cfg(feature = "qlog")]
 pub use connection::qlog::QlogStream;
 
-#[cfg(any(
-    feature = "rustls",
-    feature = "rustls-blaze-pqc",
-    feature = "rustls-aws-lc-rs",
-    feature = "rustls-ring"
-))]
+#[cfg(any(feature = "rustls", feature = "rustls-blaze-pqc"))]
 pub use rustls;
 
 mod config;

@@ -13,7 +13,8 @@ use std::{
 };
 
 use bytes::{Buf, BufMut};
-use rand::{Rng, RngExt, seq::SliceRandom as _};
+
+use crate::rng::Rng;
 
 use crate::{
     LOC_CID_COUNT, MAX_CID_SIZE, MAX_STREAM_COUNT, RESET_TOKEN_SIZE, ResetToken, Side,
@@ -177,7 +178,7 @@ impl TransportParameters {
             grease_transport_parameter: Some(ReservedTransportParameter::random(rng)),
             write_order: Some({
                 let mut order = std::array::from_fn(|i| i as u8);
-                order.shuffle(rng);
+                rng.shuffle(&mut order);
                 order
             }),
             ..Self::default()
@@ -574,7 +575,7 @@ impl ReservedTransportParameter {
     fn random(rng: &mut impl Rng) -> Self {
         let id = Self::generate_reserved_id(rng);
 
-        let payload_len = rng.random_range(0..Self::MAX_PAYLOAD_LEN);
+        let payload_len = rng.gen_range_usize(0..Self::MAX_PAYLOAD_LEN);
 
         let payload = {
             let mut slice = [0u8; Self::MAX_PAYLOAD_LEN];
@@ -601,7 +602,7 @@ impl ReservedTransportParameter {
     /// See: <https://www.rfc-editor.org/rfc/rfc9000.html#section-18.1> and <https://www.rfc-editor.org/rfc/rfc9000.html#section-22.3>
     fn generate_reserved_id(rng: &mut impl Rng) -> VarInt {
         let id = {
-            let rand = rng.random_range(0u64..(1 << 62) - 27);
+            let rand = rng.gen_range_u64(0u64..(1 << 62) - 27);
             let n = rand / 31;
             31 * n + 27
         };
@@ -735,10 +736,6 @@ fn decode_cid(len: usize, value: &mut Option<ConnectionId>, r: &mut impl Buf) ->
 
 #[cfg(test)]
 mod test {
-    use std::convert::Infallible;
-
-    use rand::TryRng;
-
     use super::*;
 
     #[test]
@@ -802,22 +799,20 @@ mod test {
 
     struct StepRng(u64);
 
-    impl TryRng for StepRng {
-        type Error = Infallible;
-
+    impl Rng for StepRng {
         #[inline]
-        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-            Ok(self.next_u64() as u32)
+        fn next_u32(&mut self) -> u32 {
+            self.next_u64() as u32
         }
 
         #[inline]
-        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        fn next_u64(&mut self) -> u64 {
             let res = self.0;
             self.0 = self.0.wrapping_add(1);
-            Ok(res)
+            res
         }
 
-        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        fn fill_bytes(&mut self, dst: &mut [u8]) {
             let mut left = dst;
             while left.len() >= 8 {
                 let (l, r) = left.split_at_mut(8);
@@ -826,17 +821,17 @@ mod test {
             }
             let n = left.len();
             if n > 0 {
-                left.copy_from_slice(&self.next_u32().to_le_bytes()[..n]);
+                let tail = self.next_u64().to_le_bytes();
+                left.copy_from_slice(&tail[..n]);
             }
-
-            Ok(())
         }
     }
 
     #[test]
     fn reserved_transport_parameter_ignored_when_read() {
         let mut buf = Vec::new();
-        let reserved_parameter = ReservedTransportParameter::random(&mut rand::rng());
+        let reserved_parameter =
+            ReservedTransportParameter::random(&mut crate::rng::LocalRng::from_os());
         assert!(reserved_parameter.payload_len < ReservedTransportParameter::MAX_PAYLOAD_LEN);
         assert!(reserved_parameter.id.0 % 31 == 27);
 

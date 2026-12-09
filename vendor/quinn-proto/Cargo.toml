@@ -32,24 +32,13 @@ repository = "https://github.com/quinn-rs/quinn"
 
 [package.metadata.docs.rs]
 features = [
-    "rustls-aws-lc-rs",
-    "rustls-ring",
-    "platform-verifier",
+    "rustls-blaze-pqc",
     "log",
     "rustls-log",
 ]
 
 [features]
 __rustls-post-quantum-test = []
-aws-lc-rs = [
-    "dep:aws-lc-rs",
-    "aws-lc-rs?/aws-lc-sys",
-    "aws-lc-rs?/prebuilt-nasm",
-]
-aws-lc-rs-fips = [
-    "aws-lc-rs",
-    "aws-lc-rs?/fips",
-]
 bloom = ["dep:fastbloom"]
 blaze-pqc = ["dep:blaze-pqc"]
 default = [
@@ -60,28 +49,13 @@ default = [
 log = []
 platform-verifier = ["dep:rustls-platform-verifier"]
 qlog = ["dep:qlog"]
-ring = ["dep:ring"]
-rustls = ["rustls-ring"]
-rustls-aws-lc-rs = [
-    "dep:rustls",
-    "rustls?/aws-lc-rs",
-    "aws-lc-rs",
-]
-rustls-aws-lc-rs-fips = [
-    "rustls-aws-lc-rs",
-    "aws-lc-rs-fips",
-]
+rustls = ["rustls-blaze-pqc"]
 rustls-blaze-pqc = [
     "dep:rustls",
     "rustls?/blaze-pqc",
     "blaze-pqc",
 ]
 rustls-log = ["rustls?/logging"]
-rustls-ring = [
-    "dep:rustls",
-    "rustls?/ring",
-    "ring",
-]
 
 [lib]
 name = "quinn_proto"
@@ -92,14 +66,12 @@ version = "1.0.1"
 features = ["derive"]
 optional = true
 
-[dependencies.aws-lc-rs]
-version = "1.9"
-optional = true
-default-features = false
-
 [dependencies.blaze-pqc]
 path = "../../crates/blaze-pqc"
 optional = true
+
+[dependencies.blaze-sys]
+path = "../../crates/blaze-sys"
 
 [dependencies.bytes]
 version = "1"
@@ -114,16 +86,6 @@ version = "0.1.2"
 
 [dependencies.qlog]
 version = "0.15.2"
-optional = true
-
-[dependencies.rand]
-version = "0.10.1"
-
-[dependencies.rand_pcg]
-version = "0.10"
-
-[dependencies.ring]
-version = "0.17"
 optional = true
 
 [dependencies.rustc-hash]

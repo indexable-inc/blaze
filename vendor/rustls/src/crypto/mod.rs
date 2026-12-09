@@ -3,7 +3,8 @@ use alloc::vec::Vec;
 use core::fmt::Debug;
 
 use pki_types::PrivateKeyDer;
-use zeroize::Zeroize;
+
+use crate::ct::Zeroize;
 
 #[cfg(all(doc, feature = "tls12"))]
 use crate::Tls12CipherSuite;
@@ -20,14 +21,6 @@ use crate::{
     crypto, server, sign,
 };
 use crate::{Error, NamedGroup, ProtocolVersion, SupportedProtocolVersion, suites};
-
-/// *ring* based CryptoProvider.
-#[cfg(feature = "ring")]
-pub mod ring;
-
-/// aws-lc-rs-based CryptoProvider.
-#[cfg(feature = "aws_lc_rs")]
-pub mod aws_lc_rs;
 
 /// blaze: pure-Rust post-quantum, hybrid, and classical CryptoProvider built on `blaze-pqc`.
 #[cfg(all(feature = "blaze-pqc", feature = "tls12"))]
@@ -268,21 +261,12 @@ See the documentation of the CryptoProvider type for more information.
     /// with [`CryptoProvider::install_default`].
     fn from_crate_features() -> Option<Self> {
         #[cfg(all(
-            feature = "ring",
-            not(feature = "aws_lc_rs"),
+            feature = "blaze-pqc",
+            feature = "tls12",
             not(feature = "custom-provider")
         ))]
         {
-            return Some(ring::default_provider());
-        }
-
-        #[cfg(all(
-            feature = "aws_lc_rs",
-            not(feature = "ring"),
-            not(feature = "custom-provider")
-        ))]
-        {
-            return Some(aws_lc_rs::default_provider());
+            return Some(blaze_pqc::default_provider());
         }
 
         #[allow(unreachable_code)]
@@ -661,53 +645,15 @@ impl From<Vec<u8>> for SharedSecret {
     }
 }
 
-/// This function returns a [`CryptoProvider`] that uses
-/// FIPS140-3-approved cryptography.
-///
-/// Using this function expresses in your code that you require
-/// FIPS-approved cryptography, and will not compile if you make
-/// a mistake with cargo features.
-///
-/// See our [FIPS documentation](crate::manual::_06_fips) for
-/// more detail.
-///
-/// Install this as the process-default provider, like:
-///
-/// ```rust
-/// # #[cfg(feature = "fips")] {
-/// rustls::crypto::default_fips_provider().install_default()
-///     .expect("default provider already set elsewhere");
-/// # }
-/// ```
-///
-/// You can also use this explicitly, like:
-///
-/// ```rust
-/// # #[cfg(feature = "fips")] {
-/// # let root_store = rustls::RootCertStore::empty();
-/// let config = rustls::ClientConfig::builder_with_provider(
-///         rustls::crypto::default_fips_provider().into()
-///     )
-///     .with_safe_default_protocol_versions()
-///     .unwrap()
-///     .with_root_certificates(root_store)
-///     .with_no_client_auth();
-/// # }
-/// ```
-#[cfg(all(feature = "aws_lc_rs", any(feature = "fips", rustls_docsrs)))]
-#[cfg_attr(rustls_docsrs, doc(cfg(feature = "fips")))]
-pub fn default_fips_provider() -> CryptoProvider {
-    aws_lc_rs::default_provider()
-}
-
 mod static_default {
     #[cfg(not(feature = "std"))]
     use alloc::boxed::Box;
+    #[cfg(not(feature = "std"))]
+    use core::ptr;
+    #[cfg(not(feature = "std"))]
+    use core::sync::atomic::{AtomicPtr, Ordering};
     #[cfg(feature = "std")]
     use std::sync::OnceLock;
-
-    #[cfg(not(feature = "std"))]
-    use once_cell::race::OnceBox;
 
     use super::CryptoProvider;
     use crate::sync::Arc;
@@ -720,22 +666,52 @@ mod static_default {
     }
 
     #[cfg(not(feature = "std"))]
+    #[allow(unsafe_code)]
     pub(crate) fn install_default(
         default_provider: CryptoProvider,
     ) -> Result<(), Arc<CryptoProvider>> {
-        PROCESS_DEFAULT_PROVIDER
-            .set(Box::new(Arc::new(default_provider)))
-            .map_err(|e| *e)
+        let boxed = Box::new(Arc::new(default_provider));
+        let ptr = Box::into_raw(boxed);
+        match PROCESS_DEFAULT_PROVIDER.compare_exchange(
+            ptr::null_mut(),
+            ptr,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(()),
+            Err(_) => {
+                // SAFETY: `ptr` was just created by `Box::into_raw` above and was not
+                // published because the `compare_exchange` failed, so we retain sole ownership.
+                let rejected = unsafe { Box::from_raw(ptr) };
+                Err(*rejected)
+            }
+        }
     }
 
+    #[cfg(feature = "std")]
     pub(crate) fn get_default() -> Option<&'static Arc<CryptoProvider>> {
         PROCESS_DEFAULT_PROVIDER.get()
+    }
+
+    #[cfg(not(feature = "std"))]
+    #[allow(unsafe_code)]
+    pub(crate) fn get_default() -> Option<&'static Arc<CryptoProvider>> {
+        let ptr = PROCESS_DEFAULT_PROVIDER.load(Ordering::Acquire);
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: Non-null values stored in `PROCESS_DEFAULT_PROVIDER` come solely from
+            // `Box::into_raw` in `install_default` with `AcqRel`, are never mutated or freed,
+            // and remain valid for `'static`.
+            Some(unsafe { &*ptr })
+        }
     }
 
     #[cfg(feature = "std")]
     static PROCESS_DEFAULT_PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     #[cfg(not(feature = "std"))]
-    static PROCESS_DEFAULT_PROVIDER: OnceBox<Arc<CryptoProvider>> = OnceBox::new();
+    static PROCESS_DEFAULT_PROVIDER: AtomicPtr<Arc<CryptoProvider>> =
+        AtomicPtr::new(ptr::null_mut());
 }
 
 #[cfg(test)]
