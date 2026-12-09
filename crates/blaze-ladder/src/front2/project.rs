@@ -2141,20 +2141,20 @@ impl<'n, S: NamesSource<'n>> blaze_build::layout::LayoutFacts for EffectLowerFac
         name: blaze_typeck::Name,
         args: &[PTy],
         ground: &mut blaze_typeck::PortableTys<'_>,
-    ) -> Result<PTy, blaze_build::BuildError> {
-        use blaze_build::BuildError;
+    ) -> Result<blaze_build::NormStep, blaze_build::BuildError> {
+        use blaze_build::{BuildError, NormStep};
         let world = super::check::world_at(self.records, self.scope);
         let alloc = ground.alloc();
         if let Some(norm) = blaze_typeck::normalize_projection(&world, trait_, name, args, ground, alloc)
             .map_err(BuildError::Select)?
         {
-            return Ok(norm);
+            return Ok(NormStep::Reduced(norm));
         }
         // Effect AIR describes a polymorphic body; ungrounded projections stay symbolic
-        // `PNode::Alias`, mirroring `opaque_hidden` keeping `PNode::Opaque`.
+        // `PNode::Alias` (`NormStep::Irreducible` halts `normalize_ground` in 1 step).
         let full = |_| BuildError::Malformed { what: "the effect AIR projection type table is full" };
         let args = ground.intern_list(args).map_err(full)?;
-        ground.intern(PNode::Alias { trait_, name, args }).map_err(full)
+        ground.intern(PNode::Alias { trait_, name, args }).map(NormStep::Irreducible).map_err(full)
     }
 
     fn closure(&self, owner: Ck, ordinal: u32) -> Option<blaze_build::layout::ClosureFacts<'_>> {
@@ -2197,13 +2197,12 @@ impl<'n, S: NamesSource<'n>> blaze_build::Adts for EffectLowerFacts<'_, '_, 'n, 
         })
     }
 
-    fn c_variadic(&self, item: Ck) -> Option<u32> {
-        let head = self.records.store.fns.get(&item)?;
-        head.c_variadic.then_some(head.inputs.len() as u32)
-    }
-
-    fn legacy_const_generics(&self, item: Ck) -> &[u32] {
-        self.records.store.fns.get(&item).map_or(&[], |head| &head.legacy_const_generics)
+    fn fn_sig_meta(&self, item: Ck) -> blaze_build::FnSigMeta<'_> {
+        self.records
+            .store
+            .fns
+            .get(&item)
+            .map_or(blaze_build::FnSigMeta::default(), |head| head.sig_meta())
     }
 
     fn intrinsic(&self, item: Ck) -> Option<blaze_build::Intrinsic> {
@@ -2403,16 +2402,7 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
         })?;
         let scope = body.scope(&spell);
         let head = r.store.fns.get(&body.owner).ok_or(BuildError::MissingRecord { item: body.owner })?;
-        let sig = blaze_typeck::FnSig {
-            parent_count: head.parent, own_count: head.own, declared_count: head.declared,
-            self_param: head.self_param, header: head.header, c_variadic: head.c_variadic,
-            legacy_const_generics: &head.legacy_const_generics, param_views: &head.param_views,
-            inputs: &head.inputs, output: r.store.fn_output(body.owner).unwrap_or(head.output),
-            types: r.store.tys.view(), using_params: &head.using_params,
-            explicit_empty_using: head.explicit_empty_using,
-            return_region: head.return_regions.first().copied(),
-            return_regions: &head.return_regions, param_regions: &head.param_regions,
-        };
+        let sig = head.fn_sig(r.store.fn_output(body.owner).unwrap_or(head.output), r.store.tys.view());
         let body_tys = body.tys.view(&r.store.tys).map_err(EffectLowerError::TypeTable)?;
         let view = body.typeck.view(body_tys);
         let mut ground = blaze_typeck::PortableTys::new_in(output);

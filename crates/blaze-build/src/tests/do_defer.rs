@@ -398,10 +398,11 @@ impl LayoutFacts for DoAdts<'_> {
         Ok(ValidRange::default())
     }
 
-    fn normalize(&self, trait_: ItemKey, name: Name, _: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
+    fn normalize(&self, trait_: ItemKey, name: Name, _: &[PTy], ground: &mut PortableTys<'_>) -> Result<crate::NormStep, BuildError> {
         if trait_ == self.w.request_tr && name == Name::of("Answer") {
             return ground
                 .intern(PNode::Uint(UintTy::U64))
+                .map(crate::NormStep::Reduced)
                 .map_err(|_| BuildError::Malformed { what: "the ground table is full" });
         }
         Err(BuildError::Projection { trait_, name })

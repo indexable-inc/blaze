@@ -545,9 +545,9 @@ pub extern "C" fn main() -> i32 {
             name: Name,
             args: &[PTy],
             ground: &mut PortableTys<'_>,
-        ) -> Result<PTy, BuildError> {
+        ) -> Result<blaze_build::NormStep, BuildError> {
             match self.0.normalize(trait_, name, args, ground) {
-                Ok(Some(t)) => Ok(t),
+                Ok(Some(t)) => Ok(blaze_build::NormStep::Reduced(t)),
                 Ok(None) => Err(BuildError::Projection { trait_, name }),
                 Err(e) => Err(BuildError::Select(e)),
             }
@@ -585,6 +585,13 @@ pub extern "C" fn main() -> i32 {
 
         fn abi(&self, item: ItemKey) -> Option<Abi> {
             self.0.fn_abi(item)
+        }
+
+        fn fn_sig_meta(&self, item: ItemKey) -> blaze_build::FnSigMeta<'_> {
+            blaze_build::FnSigMeta {
+                c_variadic: self.0.c_variadic(item),
+                legacy_const_generics: self.0.legacy_const_generics(item),
+            }
         }
     }
 

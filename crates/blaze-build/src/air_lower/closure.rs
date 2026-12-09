@@ -1,11 +1,11 @@
 use core::alloc::Allocator;
 
-use blaze_air::tys::{AirTy, BlockKind, CalleeId, LocalKind, Operand, PlaceId, Proj};
+use blaze_air::tys::{AirTy, BlockKind, CalleeId, Operand, PlaceId, Proj};
 use blaze_own::{Alloc, Vec};
 use blaze_typeck::env_fields::{Cover, Step, cover, use_path};
 use blaze_typeck::{CaptureKind, Expr, ExprId, Mutbl, PNode};
 
-use super::{Lower, ix, malformed};
+use super::{AbiParamTy, Lower, NonParamLocalKind, ix, malformed};
 use crate::{BuildError, FnTrait, instance::closure_method_instance};
 
 #[derive(Clone, Copy)]
@@ -27,7 +27,7 @@ using alloc: Alloc<'a> {
         let entry = self.block(BlockKind::Normal)?;
         self.begin(entry)?;
         let output = self.adjusted_type(body)?;
-        let ret = self.local(output, LocalKind::Return, true)?;
+        let ret = self.local(output, NonParamLocalKind::Return, true)?;
         self.ret = Some(ret);
 
         let closure = self.check_type(self.raw_ty(expr)?)?;
@@ -53,7 +53,7 @@ using alloc: Alloc<'a> {
             FnTrait::FnMut => self.new_type(PNode::Ref(Mutbl::Mut, closure_pty))?,
             FnTrait::FnOnce => closure,
         };
-        let receiver = self.local(receiver, LocalKind::Param(0), false)?;
+        let receiver = self.declare_param(AbiParamTy::from_synthetic(receiver), 0, false)?;
         let pats = self
             .body
             .pat_lists
@@ -84,8 +84,8 @@ using alloc: Alloc<'a> {
             param_tys.extend_from_slice(&list[..pats.len()]);
         }
         for (i, &ty) in param_tys.iter().enumerate() {
-            let ty = self.air_type(ty)?;
-            self.local(ty, LocalKind::Param(ix(i + 1)?), false)?;
+            let param_ty = self.ground_param_type(ty)?;
+            self.declare_param(param_ty, ix(i + 1)?, false)?;
         }
         if which == FnTrait::FnOnce {
             self.schedule(receiver, false, self.span(expr))?;

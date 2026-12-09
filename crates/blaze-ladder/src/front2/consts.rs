@@ -770,8 +770,10 @@ impl<'n, S: NamesSource<'n>> LayoutFacts for ConstsWorld<'_, '_, 'n, S> {
     /// `UnsafeCell<<usize as AtomicPrimitive>::Storage>`) normalizes exactly as the run path's
     /// layout does (program.rs `FrontEnd::normalize`). What it could not answer is kept in
     /// `project` for [`Consts::value`].
-    fn normalize(&self, trait_: ItemKey, name: tc::Name, args: &[tc::PTy], ground: &mut PortableTys<'_>) -> Result<tc::PTy, blaze_build::BuildError> {
-        self.project.normalize(self.names, self.keys, self.index, self.store, trait_, name, args, ground)
+    fn normalize(&self, trait_: ItemKey, name: tc::Name, args: &[tc::PTy], ground: &mut PortableTys<'_>) -> Result<blaze_build::NormStep, blaze_build::BuildError> {
+        self.project
+            .normalize(self.names, self.keys, self.index, self.store, trait_, name, args, ground)
+            .map(blaze_build::NormStep::Reduced)
     }
 
     /// From the check record of the body that holds the closure, whatever kind of body it is

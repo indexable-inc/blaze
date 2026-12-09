@@ -81,7 +81,22 @@ pub use mono_outline::{
     LiveIn, MonoOutlinePlan, MonoOutlineStats, MonoRegion, MonoRegionKind, OutlineOpts,
     plan_mono_outlines,
 };
+pub use normalize::NormStep;
 pub use panic_const::PanicConst;
+
+/// Canonical function-signature lowering metadata for an item.
+///
+/// Bundling signature flags into one struct (rather than independent defaulted methods on [`Adts`])
+/// ensures every front-end / lowering projection propagates every signature flag exhaustively —
+/// adding a new field fails to compile at every producer or destructuring site that omits it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FnSigMeta<'a> {
+    /// For a C-variadic foreign fn (`fn printf(format: *const c_char, ...)`), its declared fixed
+    /// parameter count; `None` when not variadic.
+    pub c_variadic: Option<u32>,
+    /// `#[rustc_legacy_const_generics(i, ..)]` argument positions; empty otherwise.
+    pub legacy_const_generics: &'a [u32],
+}
 
 /// The instance being built: its generic arguments, types of `ground`, the program's one table
 /// of ground types. Every type the build lays out is first carried into `ground` with each
@@ -320,25 +335,33 @@ pub trait Adts {
         None
     }
 
+    /// Canonical function-signature lowering metadata (`c_variadic`, `legacy_const_generics`, ...).
+    ///
+    /// Worlds project all signature flags through this single struct (e.g. `FnHead::sig_meta`) so
+    /// adding a future signature flag fails to compile at every producer that omits it.
+    fn fn_sig_meta(&self, item: ItemKey) -> FnSigMeta<'_> {
+        let _ = item;
+        FnSigMeta::default()
+    }
+
     /// For a C-variadic foreign fn `item` (`fn printf(format: *const c_char, ...)`), its
     /// declared parameter count: a call's arguments past it are the `...` ones
-    /// (walk/c_variadic.rs). `None`: not variadic. The checker refuses more arguments than
-    /// declared to any other fn (E0061), so a world that does not know `...` (the default)
-    /// never sees such a call checked.
+    /// (walk/c_variadic.rs). `None`: not variadic. Delegates to [`Self::fn_sig_meta`] by default;
+    /// only granular read-log wrappers override this directly.
     fn c_variadic(&self, item: ItemKey) -> Option<u32> {
-        let _ = item;
-        None
+        let FnSigMeta { c_variadic, legacy_const_generics: _ } = self.fn_sig_meta(item);
+        c_variadic
     }
 
     /// For fn item `item` with `#[rustc_legacy_const_generics(i, ..)]` (stdarch's
     /// `vget_lane_u64(v, 0)`), the positions of a call's arguments that are its own const
     /// generic arguments: the checker made them the callee's generic arguments (blaze-typeck
     /// rules/legacy_const.rs), so the call passes only the arguments at the other positions.
-    /// Empty for any other fn; a world that does not know the attribute (the default) never
-    /// sees such a call checked, as the checker refuses its count (E0061).
+    /// Delegates to [`Self::fn_sig_meta`] by default; only granular read-log wrappers override
+    /// this directly.
     fn legacy_const_generics(&self, item: ItemKey) -> &[u32] {
-        let _ = item;
-        &[]
+        let FnSigMeta { c_variadic: _, legacy_const_generics } = self.fn_sig_meta(item);
+        legacy_const_generics
     }
 
     /// The text of string literal `expr` of the body of `owner` (its escapes processed).

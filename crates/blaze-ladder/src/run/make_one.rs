@@ -849,7 +849,7 @@ struct CachedAdtParamUse {
 /// Memoization cache for pure ground-type front-end queries over `Work::ground`.
 pub(super) struct QueryCache {
     alloc: Alloc<'static>,
-    normalize: Covariant<'static, CapMap<(ItemKey, blaze_typeck::Name, SmallArgs), PTy>>,
+    normalize: Covariant<'static, CapMap<(ItemKey, blaze_typeck::Name, SmallArgs), blaze_build::NormStep>>,
     opaque_hidden: Covariant<'static, CapMap<(ItemKey, SmallArgs), PTy>>,
     drop_impl: Covariant<'static, CapMap<ItemKey, Option<ItemKey>>>,
     resolve: Covariant<'static, CapMap<(ItemKey, List), (ItemKey, List)>>,
@@ -2809,7 +2809,7 @@ impl<P: FrontEnd> blaze_build::layout::LayoutFacts for CachedFront<'_, P> {
         self.front.valid_range(key)
     }
 
-    fn normalize(&self, trait_: ItemKey, name: blaze_typeck::Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
+    fn normalize(&self, trait_: ItemKey, name: blaze_typeck::Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<blaze_build::NormStep, BuildError> {
         let alloc = self.cache.borrow().alloc;
         let key = (trait_, name, SmallArgs::of(args, alloc));
         if let Some(&hit) = self.cache.borrow().normalize.get().0.get(&key) {
@@ -2949,6 +2949,7 @@ impl<P: FrontEnd> blaze_build::Adts for CachedFront<'_, P> {
     fn caller_site_at(&self, owner: ItemKey, offset: u32) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> { self.front.caller_site_at(owner, offset) }
     fn def_site(&self, item: ItemKey) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> { self.front.def_site(item) }
     fn expr_site(&self, owner: ItemKey, expr: blaze_typeck::ExprId) -> Option<u32> { self.front.expr_site(owner, expr) }
+    fn fn_sig_meta(&self, item: ItemKey) -> blaze_build::FnSigMeta<'_> { self.front.fn_sig_meta(item) }
     fn c_variadic(&self, item: ItemKey) -> Option<u32> { self.front.c_variadic(item) }
     fn legacy_const_generics(&self, item: ItemKey) -> &[u32] { self.front.legacy_const_generics(item) }
     fn static_item(&self, item: ItemKey) -> Option<StaticItem> { self.front.static_item(item) }

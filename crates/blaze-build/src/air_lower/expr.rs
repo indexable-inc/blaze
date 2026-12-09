@@ -2,8 +2,8 @@ use core::alloc::Allocator;
 
 use blaze_air::tys::{
     AggregateKind, AirTy, AssertKind, BinOp, BlockKind, BorrowKind, Callee, CalleeId, CastKind,
-    ConstKind, LocalKind, Operand, PlaceId, Proj, Range, Span, StmtKind, SuspendKind, UnOp, Unwind,
-    Value, ref_kind,
+    ConstKind, Operand, PlaceId, Proj, Range, Span, StmtKind, SuspendKind, UnOp, Unwind, Value,
+    ref_kind,
 };
 use blaze_own::{Alloc, Vec};
 use blaze_typeck::{
@@ -25,7 +25,7 @@ enum PlaceKind {
     Deref { operand: ExprId },
 }
 
-use super::{Lower, ix, malformed};
+use super::{Lower, NonParamLocalKind, ix, malformed};
 use crate::{BecomeRefusal, BuildError, Instance, Intrinsic, WitnessBuiltin, ground, intrinsics::Which};
 
 #[path = "fmt.rs"]
@@ -232,7 +232,7 @@ using alloc: Alloc<'a> {
                 }
                 AdjustKind::NeverToAny => {
                     // The raw operand has already ended the reachable path.
-                    Operand::Move(self.local(target, LocalKind::Temp(expr.0), true)?)
+                    Operand::Move(self.local(target, NonParamLocalKind::Temp(expr.0), true)?)
                 }
                 AdjustKind::Deref { overloaded: Some(mutbl) } => {
                     let old = self.to_place(current, expr)?;
@@ -294,7 +294,7 @@ using alloc: Alloc<'a> {
             self.lower_never(expr)?;
             let dead = self.block(BlockKind::Normal)?;
             self.begin(dead)?;
-            return Ok(Operand::Move(self.local(ty, LocalKind::Temp(expr.0), true)?));
+            return Ok(Operand::Move(self.local(ty, NonParamLocalKind::Temp(expr.0), true)?));
         }
         if self.classify_place_expr(expr)?.is_some() {
             let place = self.place(expr)?;
@@ -340,7 +340,7 @@ using alloc: Alloc<'a> {
             self.place(expr)?;
         } else {
             let ty = self.new_type(PNode::Never)?;
-            let dest = self.local(ty, LocalKind::Temp(expr.0), true)?;
+            let dest = self.local(ty, NonParamLocalKind::Temp(expr.0), true)?;
             self.unadjusted(expr, dest)?;
         }
         if self.current.is_some() {

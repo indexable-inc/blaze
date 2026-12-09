@@ -1293,9 +1293,13 @@ mod digest_tests {
         fn valid_range(&self, _: ItemKey) -> Result<crate::layout::ValidRange, crate::layout::Missing> {
             Ok(crate::layout::ValidRange { start: None, end: None })
         }
-        fn normalize(&self, trait_: ItemKey, name: blaze_typeck::Name, args: &[PTy], _ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
+        fn normalize(&self, trait_: ItemKey, name: blaze_typeck::Name, args: &[PTy], _ground: &mut PortableTys<'_>) -> Result<crate::NormStep, BuildError> {
             if trait_ == self.trait_ && name == self.assoc {
-                return args.first().copied().ok_or(BuildError::Malformed { what: "missing Self arg" });
+                return args
+                    .first()
+                    .copied()
+                    .map(crate::NormStep::Reduced)
+                    .ok_or(BuildError::Malformed { what: "missing Self arg" });
             }
             Err(BuildError::Projection { trait_, name })
         }
