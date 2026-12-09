@@ -36,7 +36,7 @@
 use blaze_own::Vec;
 use core::alloc::Allocator;
 
-use crate::bits::{self, BlockBits};
+use crate::bits::{self, BitWorklist, BlockBits};
 use crate::flow::{Block, Bound, Flow, Local, Operand, Place, Stmt, StmtKind, Value};
 use crate::moves::{Inits, for_each_operand, inits};
 use crate::record::Plant;
@@ -311,7 +311,47 @@ fn borrow_step<A: Allocator>(flow: &Flow<A>, s: Stmt, row: &mut [u64]) {
     }
 }
 
+/// Iterative DFS postorder over `0..blocks` (starting from `Block(0)` then any remaining
+/// blocks), returning `(postorder, post_rank)` in `O(B + E)`.
+fn cfg_postorder<A: Allocator + Copy>(flow: &Flow<A>, alloc: A) -> (Vec<u32, A>, Vec<u32, A>) {
+    let nb = flow.blocks.len();
+    let mut postorder = Vec::with_capacity_in(nb, alloc);
+    let mut post_rank = Vec::with_capacity_in(nb, alloc);
+    post_rank.resize(nb, 0u32);
+    let mut visited = Vec::with_capacity_in(nb, alloc);
+    visited.resize(nb, 0u8);
+    let mut dfs: Vec<(u32, u32), A> = Vec::with_capacity_in(nb, alloc);
+    for root in 0..nb {
+        if visited[root] != 0 {
+            continue;
+        }
+        visited[root] = 1;
+        dfs.push((root as u32, 0));
+        while let Some((node, next)) = dfs.last_mut() {
+            let b = Block(*node);
+            if let Some(t) = flow.nth_block_succ(b, *next) {
+                *next += 1;
+                let ti = t.index();
+                if visited[ti] == 0 {
+                    visited[ti] = 1;
+                    dfs.push((t.0, 0));
+                }
+            } else {
+                visited[b.index()] = 2;
+                postorder.push(*node);
+                dfs.pop();
+            }
+        }
+    }
+    for (r, &b) in postorder.iter().enumerate() {
+        post_rank[b as usize] = r as u32;
+    }
+    (postorder, post_rank)
+}
+
 /// A forward union problem at block grain: row `b` is the state on entry to block `b`.
+/// Precomputes per-block 64-bit word `(gen, keep)` bitsets once in `O(stmts)` and solves via an
+/// RPO `BitWorklist` using 64-local word-parallel `union_and_from` (`out = (in & keep) | gen`).
 fn forward<A: Allocator + Copy>(
     flow: &Flow<A>,
     entry: &[u64],
@@ -321,39 +361,79 @@ fn forward<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<BlockBits<A>, Bound> {
     let blocks = flow.blocks.len();
-    let mut rows = BlockBits::new_in(flow, usize::try_from(flow.locals).unwrap_or(usize::MAX), alloc);
+    let cols = usize::try_from(flow.locals).unwrap_or(usize::MAX);
+    let mut rows = BlockBits::new_in(flow, cols, alloc);
     if blocks == 0 {
         return Ok(rows);
     }
     rows.write_row_from(Block(0), entry);
-    let mut cur = zeroed(rows.words(), alloc);
-    let mut passes = 0u64;
-    loop {
-        passes += 1;
-        if passes > limit {
-            return Err(Bound::Passes { what, limit });
+    let words = rows.words();
+    if words == 0 {
+        return Ok(rows);
+    }
+    let last_mask = if cols % 64 == 0 { u64::MAX } else { (1u64 << (cols % 64)) - 1 };
+    let mut block_out = BlockBits::new_in(flow, cols, alloc);
+    let mut block_keep = BlockBits::new_ones_in(flow, cols, alloc);
+    let mut gen_row = zeroed(words, alloc);
+    let mut keep = zeroed(words, alloc);
+
+    for b in 0..blocks {
+        let blk = Block(b as u32);
+        let range = flow.blocks[b];
+        if range.end <= range.start {
+            continue;
         }
-        let mut changed = false;
-        for b in 0..blocks {
-            let blk = Block(b as u32);
-            let range = flow.blocks[b];
-            // `FlowBuilder::finish` refuses a block without its terminator: every block has a row.
-            if range.end <= range.start {
-                continue;
-            }
-            rows.copy_row_into(blk, &mut cur);
-            for s in range.start..range.end {
-                step(flow, Stmt(s), &mut cur);
-            }
-            flow.for_each_succ(Stmt(range.end - 1), |t| {
-                let to = flow.stmt_block[t.index()];
-                changed |= rows.union_row_from(to, &cur);
-            });
+        gen_row.fill(0);
+        keep.fill(u64::MAX);
+        if let Some(last) = keep.last_mut() {
+            *last = last_mask;
         }
-        if !changed {
-            return Ok(rows);
+        for s in range.start..range.end {
+            let stmt = Stmt(s);
+            step(flow, stmt, &mut gen_row);
+            step(flow, stmt, &mut keep);
+        }
+        block_out.write_row_from(blk, &gen_row);
+        block_keep.write_row_from(blk, &keep);
+    }
+    if flow.blocks[0].end > flow.blocks[0].start {
+        block_out.union_and_from(Block(0), &rows, Block(0), &block_keep, Block(0));
+    }
+
+    let (postorder, post_rank) = cfg_postorder(flow, alloc);
+    let mut worklist = BitWorklist::new_in(blocks, alloc);
+    for b in 0..blocks {
+        if flow.blocks[b].end > flow.blocks[b].start && block_out.row_is_nonempty(Block(b as u32)) {
+            let rpo_rank = (blocks - 1) - (post_rank[b] as usize);
+            worklist.push(rpo_rank);
         }
     }
+
+    let pop_limit = limit.saturating_mul(blocks as u64).saturating_add(blocks as u64 + 1);
+    let mut pops = 0u64;
+    while let Some(rpo_rank) = worklist.pop_min() {
+        pops += 1;
+        if pops > pop_limit {
+            return Err(Bound::Passes { what, limit });
+        }
+        let b = postorder[(blocks - 1) - rpo_rank] as usize;
+        let blk = Block(b as u32);
+        let range = flow.blocks[b];
+        if range.end <= range.start {
+            continue;
+        }
+        flow.for_each_succ(Stmt(range.end - 1), |t| {
+            let to = flow.stmt_block[t.index()];
+            if rows.union_from_other(to, &block_out, blk)
+                && flow.blocks[to.index()].end > flow.blocks[to.index()].start
+                && block_out.union_and_from(to, &rows, to, &block_keep, to)
+            {
+                let to_rpo = (blocks - 1) - (post_rank[to.index()] as usize);
+                worklist.push(to_rpo);
+            }
+        });
+    }
+    Ok(rows)
 }
 
 /// Live by use, backward through statement `s`: `row` is live after `s` on entry, before on exit.
@@ -410,7 +490,9 @@ fn live_step<A: Allocator>(flow: &Flow<A>, init: &Inits<A>, s: Stmt, row: &mut [
     }
 }
 
-/// Live by use on entry to each block, backward, passes in reverse block order.
+/// Live by use on entry to each block, backward. Precomputes per-block 64-bit word `(gen, keep)`
+/// bitsets once in `O(stmts)` and solves via a postorder `BitWorklist` using 64-local word-parallel
+/// `union_and_from` (`in = (out & keep) | gen`).
 fn live_by_use<A: Allocator + Copy>(
     flow: &Flow<A>,
     init: &Inits<A>,
@@ -418,34 +500,109 @@ fn live_by_use<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<BlockBits<A>, Bound> {
     let blocks = flow.blocks.len();
-    let mut rows = BlockBits::new_in(flow, usize::try_from(flow.locals).unwrap_or(usize::MAX), alloc);
-    let mut cur = zeroed(rows.words(), alloc);
-    let mut passes = 0u64;
-    loop {
-        passes += 1;
-        if passes > limit {
-            return Err(Bound::Passes { what: "live-by-use passes", limit });
+    let cols = usize::try_from(flow.locals).unwrap_or(usize::MAX);
+    let mut rows = BlockBits::new_in(flow, cols, alloc);
+    if blocks == 0 {
+        return Ok(rows);
+    }
+    let words = rows.words();
+    if words == 0 {
+        return Ok(rows);
+    }
+    let last_mask = if cols % 64 == 0 { u64::MAX } else { (1u64 << (cols % 64)) - 1 };
+    let mut block_live_out = BlockBits::new_in(flow, cols, alloc);
+    let mut block_keep = BlockBits::new_ones_in(flow, cols, alloc);
+    let mut gen_row = zeroed(words, alloc);
+    let mut keep = zeroed(words, alloc);
+
+    // Build reverse CFG CSR once in `O(B + E)` so backward worklist propagation never scans all blocks.
+    let mut pred_off = Vec::with_capacity_in(blocks + 1, alloc);
+    pred_off.resize(blocks + 1, 0u32);
+    for b in 0..blocks {
+        let range = flow.blocks[b];
+        if range.end <= range.start {
+            continue;
         }
-        let mut changed = false;
-        for b in (0..blocks).rev() {
-            let blk = Block(b as u32);
-            let range = flow.blocks[b];
-            // `FlowBuilder::finish` refuses a block without its terminator: every block has a row.
-            if range.end <= range.start {
-                continue;
-            }
-            cur.fill(0);
-            flow.for_each_succ(Stmt(range.end - 1), |t| {
-                let from = flow.stmt_block[t.index()];
-                rows.or_row_into(from, &mut cur);
-            });
-            for s in (range.start..range.end).rev() {
-                live_step(flow, init, Stmt(s), &mut cur);
-            }
-            changed |= rows.union_row_from(blk, &cur);
+        flow.for_each_succ(Stmt(range.end - 1), |t| {
+            pred_off[flow.stmt_block[t.index()].index()] += 1;
+        });
+    }
+    let mut total_preds = 0u32;
+    for c in pred_off[..blocks].iter_mut() {
+        total_preds += *c;
+        *c = total_preds;
+    }
+    pred_off[blocks] = total_preds;
+    let mut pred_entries = Vec::with_capacity_in(total_preds as usize, alloc);
+    pred_entries.resize(total_preds as usize, 0u32);
+    for b in 0..blocks {
+        let range = flow.blocks[b];
+        if range.end <= range.start {
+            continue;
         }
-        if !changed {
-            return Ok(rows);
+        flow.for_each_succ(Stmt(range.end - 1), |t| {
+            let ti = flow.stmt_block[t.index()].index();
+            pred_off[ti] -= 1;
+            pred_entries[pred_off[ti] as usize] = b as u32;
+        });
+    }
+
+    for b in 0..blocks {
+        let blk = Block(b as u32);
+        let range = flow.blocks[b];
+        if range.end <= range.start {
+            continue;
+        }
+        gen_row.fill(0);
+        keep.fill(u64::MAX);
+        if let Some(last) = keep.last_mut() {
+            *last = last_mask;
+        }
+        for s in (range.start..range.end).rev() {
+            let stmt = Stmt(s);
+            live_step(flow, init, stmt, &mut gen_row);
+            live_step(flow, init, stmt, &mut keep);
+        }
+        rows.write_row_from(blk, &gen_row);
+        block_keep.write_row_from(blk, &keep);
+    }
+
+    let (postorder, post_rank) = cfg_postorder(flow, alloc);
+    let mut worklist = BitWorklist::new_in(blocks, alloc);
+    for b in 0..blocks {
+        let blk = Block(b as u32);
+        if !rows.row_is_nonempty(blk) {
+            continue;
+        }
+        let p_lo = pred_off[b] as usize;
+        let p_hi = pred_off[b + 1] as usize;
+        for &pred in &pred_entries[p_lo..p_hi] {
+            let pb = Block(pred);
+            if block_live_out.union_from_other(pb, &rows, blk) {
+                worklist.push(post_rank[pb.index()] as usize);
+            }
         }
     }
+
+    let pop_limit = limit.saturating_mul(blocks as u64).saturating_add(blocks as u64 + 1);
+    let mut pops = 0u64;
+    while let Some(rank) = worklist.pop_min() {
+        pops += 1;
+        if pops > pop_limit {
+            return Err(Bound::Passes { what: "live-by-use passes", limit });
+        }
+        let b = postorder[rank] as usize;
+        let blk = Block(b as u32);
+        if rows.union_and_from(blk, &block_live_out, blk, &block_keep, blk) {
+            let p_lo = pred_off[b] as usize;
+            let p_hi = pred_off[b + 1] as usize;
+            for &pred in &pred_entries[p_lo..p_hi] {
+                let pb = Block(pred);
+                if block_live_out.union_from_other(pb, &rows, blk) {
+                    worklist.push(post_rank[pb.index()] as usize);
+                }
+            }
+        }
+    }
+    Ok(rows)
 }

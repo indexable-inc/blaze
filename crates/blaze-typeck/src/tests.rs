@@ -2185,3 +2185,133 @@ fn regex_match_exhaustiveness_shadowing_and_witnesses() {
         c5.diags
     );
 }
+
+/// Rule 23 causal test: large synthetic body (1,024 sequential `let` bindings of literals +
+/// 16 closures) verifies `ExprBuckets` Enum-SoA batch partitioning, `lit_columns()` batch
+/// export, `O(log C)` `closure_ordinal`, `PatEpochSet` O(1) clears, and intrusive per-root
+/// capture buckets produce exact clean output.
+#[test]
+fn large_body_expr_buckets_and_linear_closure_analysis() {
+    use crate::expr_buckets::{ExprArchetype, ExprBuckets};
+    use crate::fixture::Fx;
+    use crate::ids::Mutbl;
+    use crate::portable::PNode;
+
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+
+    let mut fx = Fx::new();
+    let t_unit = fx.ty(PNode::Tuple(List::EMPTY));
+    let owner = fx.func("big_integration_test", 0, &[], t_unit, Default::default());
+    fx.finish();
+
+    const N_LETS: usize = 1024;
+    const N_CLOSURES: usize = 16;
+
+    let mut pats = std::vec::Vec::with_capacity(N_LETS + N_CLOSURES);
+    let mut pat_ranges = std::vec::Vec::with_capacity(N_LETS + N_CLOSURES);
+    let mut exprs = std::vec::Vec::with_capacity(N_LETS + N_CLOSURES * 2 + 2);
+    let mut expr_ranges = std::vec::Vec::with_capacity(N_LETS + N_CLOSURES * 2 + 2);
+    let mut stmts = std::vec::Vec::with_capacity(N_LETS + N_CLOSURES);
+    let mut stmt_list = std::vec::Vec::with_capacity(N_LETS + N_CLOSURES);
+
+    let mk_bind = |name: &'static str| Pat::Bind {
+        ann: BindAnn { mutable: false, by_ref: None },
+        name: Name::of(name),
+        sub: None,
+        ty: None,
+    };
+
+    for i in 0..N_LETS {
+        let lit = match i % 3 {
+            0 => Lit::Str,
+            1 => Lit::Bool(true),
+            _ => Lit::Char,
+        };
+        let e_id = ExprId(exprs.len() as u32);
+        exprs.push(Expr::Lit(lit));
+        expr_ranges.push(Range { start: (i * 2) as u32, end: (i * 2 + 1) as u32 });
+
+        let p_id = PatId(pats.len() as u32);
+        pats.push(mk_bind("x"));
+        pat_ranges.push(Range { start: (i * 2) as u32, end: (i * 2 + 1) as u32 });
+
+        let s_id = StmtId(stmts.len() as u32);
+        stmts.push(Stmt::Let { pat: p_id, ty: None, init: Some(e_id), else_: None });
+        stmt_list.push(s_id);
+    }
+
+    let mut closure_ids = std::vec::Vec::with_capacity(N_CLOSURES);
+    for c in 0..N_CLOSURES {
+        let cap_pat = PatId((c * 17 % N_LETS) as u32);
+        let body_e = ExprId(exprs.len() as u32);
+        exprs.push(Expr::Local(cap_pat));
+        expr_ranges.push(Range { start: 10_000 + c as u32, end: 10_001 + c as u32 });
+
+        let cl_e = ExprId(exprs.len() as u32);
+        exprs.push(Expr::Closure {
+            params: List::EMPTY,
+            param_tys: List::EMPTY,
+            ret: None,
+            body: body_e,
+            is_async: false,
+            is_move: false,
+        });
+        expr_ranges.push(Range { start: 20_000 + c as u32, end: 20_005 + c as u32 });
+        closure_ids.push(cl_e);
+
+        let p_id = PatId(pats.len() as u32);
+        pats.push(mk_bind("f"));
+        pat_ranges.push(Range { start: 20_000 + c as u32, end: 20_001 + c as u32 });
+
+        let s_id = StmtId(stmts.len() as u32);
+        stmts.push(Stmt::Let { pat: p_id, ty: None, init: Some(cl_e), else_: None });
+        stmt_list.push(s_id);
+    }
+
+    let root = ExprId(exprs.len() as u32);
+    exprs.push(Expr::Block {
+        stmts: List { start: 0, len: stmt_list.len() as u32 },
+        tail: None,
+        scope: ScopeId(0),
+    });
+    expr_ranges.push(Range { start: 0, end: 30_000 });
+
+    let mut bv = empty_body(owner, PTys::EMPTY, root);
+    bv.pats = &pats;
+    bv.pat_ranges = &pat_ranges;
+    bv.exprs = &exprs;
+    bv.expr_ranges = &expr_ranges;
+    bv.stmts = &stmts;
+    bv.stmt_lists = &stmt_list;
+
+    // 1. Verify `ExprBuckets` Enum-SoA batch partitioning directly.
+    let buckets = ExprBuckets::build(&bv, alloc);
+    assert!(!buckets.has(ExprArchetype::Do), "O(1) empty archetype check for Do");
+    assert!(!buckets.has(ExprArchetype::Index), "O(1) empty archetype check for Index");
+    assert_eq!(buckets.of(ExprArchetype::Closure).len(), N_CLOSURES);
+    let (lit_ids, lit_payloads) = buckets.lit_columns();
+    assert_eq!(lit_ids.len(), N_LETS);
+    assert_eq!(lit_payloads.len(), N_LETS);
+    for (ord, &ce) in closure_ids.iter().enumerate() {
+        assert_eq!(buckets.closure_ordinal(ce), ord as u32);
+    }
+
+    // 2. End-to-end `blaze_typeck::check` completes cleanly with exact types and closure ordinals.
+    let mut ctx = crate::InferCtx::new_in(alloc);
+    let checked = match crate::check(&bv, &fx, &mut ctx, &crate::Needs::new_in(alloc), alloc).expect("check") {
+        crate::Outcome::Done(c) => c,
+        crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
+    };
+    assert!(checked.diags.is_empty(), "expected 0 diags, got {:?}", checked.diags);
+    assert_eq!(checked.closures.len(), N_CLOSURES);
+    let view = checked.types.view();
+    for i in 0..N_LETS {
+        let pty = checked.expr_ty[i];
+        match i % 3 {
+            0 => assert!(matches!(view.node(pty), Ok(PNode::Ref(Mutbl::Not, inner)) if matches!(view.node(inner), Ok(PNode::Str)))),
+            1 => assert!(matches!(view.node(pty), Ok(PNode::Bool))),
+            _ => assert!(matches!(view.node(pty), Ok(PNode::Char))),
+        }
+    }
+}

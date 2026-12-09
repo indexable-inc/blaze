@@ -939,6 +939,20 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
     if locals > 0 {
         local_obs_block[0] = OBS_MULTI;
     }
+    // Any local that carries an origin AND has a reachable `Drop` is queried across every block
+    // by `loans::init_tracked_block`: keep it out of Class-1 (`SLOT_SINGLE_BASE`) so
+    // `block_entry_state` answers in O(1) via `BlockBits` instead of triggering O(B + E)
+    // `single_block_entry_state` DFS traversals per `(block, place)` pair (`O(B^2 * |dl|)`).
+    let mut has_origin_words: Vec<u64, A> = Vec::new_in(alloc);
+    if !flow.local_origins.is_empty() && locals > 0 {
+        has_origin_words.resize(locals.div_ceil(64), 0u64);
+        for &(l, _) in &flow.local_origins {
+            let li = l.index();
+            if li < locals {
+                bits::put(&mut has_origin_words, li, true);
+            }
+        }
+    }
     let mut mod_state = Vec::with_capacity_in(m, alloc);
     mod_state.resize(m, MOD_NONE);
     let mut last_eff = Vec::with_capacity_in(m, alloc);
@@ -949,7 +963,16 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
         let blk = Block(b_u32);
         let range = flow.blocks[blk.index()];
         for s in range.start..range.end {
-            for_each_observed_local(flow, Stmt(s), |l| {
+            let stmt = Stmt(s);
+            if !has_origin_words.is_empty()
+                && let StmtKind::Drop(p) = flow.stmt(stmt).kind
+            {
+                let li = flow.place(p).local.index();
+                if li < locals && bits::test(&has_origin_words, li) {
+                    local_obs_block[li] = OBS_MULTI;
+                }
+            }
+            for_each_observed_local(flow, stmt, |l| {
                 let li = l.index();
                 if let Some(obs) = local_obs_block.get_mut(li) {
                     if *obs == OBS_NONE {

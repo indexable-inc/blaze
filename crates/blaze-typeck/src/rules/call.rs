@@ -112,7 +112,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let ty = self.ty.shallow_resolve(ty);
             match self.view(ty) {
                 TyView::Closure(ce, _) => {
-                    if let Some(k) = self.closures.iter().find(|c| c.expr == ce).and_then(|c| c.expected_kind) {
+                    if let Some(k) = self.closure_expected_kind_of(ce) {
                         min_kind = Some(match min_kind {
                             Some(prev) => prev.max(k),
                             None => k,
@@ -165,7 +165,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             };
             let output = self.project(owner, args, Name::of(method.result), Cause::Expr(e))?;
             if let Some(m) = self.reads.assoc_item(tr, Name::of(method.method))? {
-                self.callees.push((e, m.item, args));
+                self.record_callee(e, m.item, args);
             }
             if let Some(mutbl) = method.borrow {
                 let borrowed = self.mk(TyView::Ref(mutbl, t))?;
@@ -229,7 +229,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let sig = match self.view(step.ty) {
                         TyView::FnDef(k, fargs) => match self.fn_def_sig(k, fargs, Cause::Expr(e))? {
                             Some((inputs, output)) => {
-                                self.callees.push((e, k, fargs));
+                                self.record_callee(e, k, fargs);
                                 self.check_convergent_callee(e, k)?;
                                 // Strip trailing `using` capability parameters from explicit call
                                 // inputs; they are resolved lexically in `check_using_and_regions`.

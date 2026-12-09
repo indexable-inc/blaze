@@ -718,7 +718,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.adjust.push((receiver, AdjustKind::Unsize, adjusted));
             }
         }
-        self.callees.push((e, pick.cand.item, args));
+        self.record_callee(e, pick.cand.item, args);
         self.check_convergent_callee(e, pick.cand.item)?;
         #[cfg(test)]
         let drop_clauses = self.plant == crate::machine::Plant::MethodClausesDropped;

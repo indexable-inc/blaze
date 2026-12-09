@@ -1132,7 +1132,10 @@ struct Pass<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> {
     /// a field with no row of its own. A shared borrow lives to its last use, and nothing
     /// writes or moves `q` while it lives, so a pattern proved through the reference at a
     /// switch is proved of `q` there ([`Pass::narrow`]).
-    refs: Vec<(u32, Option<u32>, Place), A>,
+    /// `direct_ref[place.index()]` = direct referent of `place` (`O(1)` lookup, replacing linear scan over `refs`).
+    direct_ref: Vec<Option<Place>, A>,
+    /// Sorted `(tuple_place, field_index, target)` for tuple fields without their own place row (`O(log F)` lookup).
+    field_refs: Vec<(u32, u32, Place), A>,
     /// Per row: behind a reference, every `Deref` on its path is through a `&mut` (`DerefBox`
     /// is owned), so while the owner's flow still uses its root local no other path to it is
     /// usable (the borrow check), and only code given a way to that local can write it
@@ -1195,7 +1198,12 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             calls: Vec::new_in(alloc),
             generic_sinks: Vec::new_in(alloc),
             lends: Vec::new_in(alloc),
-            refs: Vec::new_in(alloc),
+            direct_ref: {
+                let mut v = Vec::with_capacity_in(m, alloc);
+                v.resize(m, None);
+                v
+            },
+            field_refs: Vec::new_in(alloc),
             unique: Vec::new_in(alloc),
             exact: Vec::new_in(alloc),
             touched: Vec::new_in(alloc),
@@ -1346,6 +1354,8 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 }
             }
         }
+        p.calls.sort_by_key(|&(lo, hi, _)| (lo, hi));
+        p.generic_sinks.sort_by_key(|&(lo, hi, _)| (lo, hi));
         p.find_refs();
         p.find_reach();
         // Each `bool` switch on a variant test's result (`x.is_none()`, `!x.is_some()`: the
@@ -1356,7 +1366,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             let s = Stmt(i as u32);
             let Some((call, arg)) = p.tested(s, on) else { continue };
             let span = flow.stmt(call).span;
-            let Some(&(_, _, Callee::Discriminates { on_true, on_false })) = p.calls.iter().find(|&&(lo, hi, _)| lo == span.lo && hi == span.hi) else { continue };
+            let Some(Callee::Discriminates { on_true, on_false }) = p.callee_at(span.lo, span.hi) else { continue };
             let Some(q) = p.referent(arg) else { continue };
             // Nothing between the test and the switch writes the receiver's local.
             let ql = flow.places[q.index()].local;
@@ -1398,11 +1408,18 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                         let Some(up) = flow.places[target.index()].parent else { break };
                         target = up;
                     }
-                    self.refs.push((dest.index() as u32, None, target));
+                    if let Some(slot) = self.direct_ref.get_mut(dest.index())
+                        && slot.is_none()
+                    {
+                        *slot = Some(target);
+                    }
                 }
                 Value::Use(Operand::Copy(src) | Operand::Move(src)) => {
-                    if let Some(q) = self.referent(src) {
-                        self.refs.push((dest.index() as u32, None, q));
+                    if let Some(q) = self.referent(src)
+                        && let Some(slot) = self.direct_ref.get_mut(dest.index())
+                        && slot.is_none()
+                    {
+                        *slot = Some(q);
                     }
                 }
                 // A tuple built in place (`(&due, self.exited)`): its field `j` is operand `j`.
@@ -1417,14 +1434,21 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                         // The field's row when the flow names one; else the field of the tuple
                         // (a pattern tests it with no row: `(None, false)`).
                         match self.child(dest, Proj::Field(j as u32)) {
-                            Some(c) => self.refs.push((c.index() as u32, None, q)),
-                            None => self.refs.push((dest.index() as u32, Some(j as u32), q)),
+                            Some(c) => {
+                                if let Some(slot) = self.direct_ref.get_mut(c.index())
+                                    && slot.is_none()
+                                {
+                                    *slot = Some(q);
+                                }
+                            }
+                            None => self.field_refs.push((dest.index() as u32, j as u32, q)),
                         }
                     }
                 }
                 _ => {}
             }
         }
+        self.field_refs.sort_by_key(|&(x, f, _)| (x, f));
     }
 
     /// [`Pass::touched`]. Over the whole flow (in no order, so sound for any path): local `a`
@@ -1538,14 +1562,26 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         }
     }
 
-    /// The place reference row `r` refers to ([`Pass::refs`]).
+    /// The place reference row `r` refers to (`O(1)`).
     fn referent(&self, r: Place) -> Option<Place> {
-        self.refs.iter().find(|&&(x, f, _)| x as usize == r.index() && f.is_none()).map(|&(_, _, q)| q)
+        self.direct_ref.get(r.index()).copied().flatten()
     }
 
-    /// The place field `j` of tuple row `r`, a reference with no row of its own, refers to.
+    /// The place field `j` of tuple row `r`, a reference with no row of its own, refers to (`O(log F)`).
     fn field_referent(&self, r: Place, j: u32) -> Option<Place> {
-        self.refs.iter().find(|&&(x, f, _)| x as usize == r.index() && f == Some(j)).map(|&(_, _, q)| q)
+        let key = (r.index() as u32, j);
+        let pos = self.field_refs.partition_point(|&(x, f, _)| (x, f) < key);
+        self.field_refs.get(pos).filter(|&&(x, f, _)| (x, f) == key).map(|&(_, _, q)| q)
+    }
+
+    fn callee_at(&self, lo: u32, hi: u32) -> Option<Callee> {
+        let pos = self.calls.partition_point(|&(l, h, _)| (l, h) < (lo, hi));
+        self.calls.get(pos).filter(|&&(l, h, _)| l == lo && h == hi).map(|&(_, _, c)| c)
+    }
+
+    fn generic_sink_at(&self, lo: u32, hi: u32) -> Option<u8> {
+        let pos = self.generic_sinks.partition_point(|&(l, h, _)| (l, h) < (lo, hi));
+        self.generic_sinks.get(pos).filter(|&&(l, h, _)| l == lo && h == hi).map(|&(_, _, b)| b)
     }
 
     /// The call whose `bool` result switch `s` switches on, in the same block with nothing
@@ -2385,8 +2421,8 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 }
             }
             StmtKind::Call { args, dest } => {
-                let kind = self.calls.iter().find(|&&(lo, hi, _)| lo == row.span.lo && hi == row.span.hi).map(|&(_, _, c)| c);
-                let sink_bits = self.generic_sinks.iter().find(|&&(lo, hi, _)| lo == row.span.lo && hi == row.span.hi).map(|&(_, _, b)| b);
+                let kind = self.callee_at(row.span.lo, row.span.hi);
+                let sink_bits = self.generic_sink_at(row.span.lo, row.span.hi);
                 if let Some(bits) = sink_bits
                     && let Some(out) = out.as_deref_mut()
                 {
@@ -2996,9 +3032,10 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         }
         self.reopen_all(&mut entry[start.index() * width..(start.index() + 1) * width]);
         reached[start.index()] = true;
-        let mut dirty: Vec<bool, A> = Vec::new_in(self.alloc);
-        dirty.resize(nb, false);
-        dirty[start.index()] = true;
+        let dirty_wlen = nb.div_ceil(64);
+        let mut dirty_words: Vec<u64, A> = Vec::with_capacity_in(dirty_wlen, self.alloc);
+        dirty_words.resize(dirty_wlen, 0u64);
+        dirty_words[start.index() / 64] |= 1u64 << (start.index() % 64);
         let mut cur: Vec<u8, A> = Vec::new_in(self.alloc);
         cur.resize(width, 0);
         let mut cur_origins: Vec<Option<blaze_air::borrow::Span>, A> = Vec::new_in(self.alloc);
@@ -3010,8 +3047,22 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         // Each row's bits only grow: four row bits, one open bit, and one rest-origin slot.
         let limit = (nb as u64).saturating_mul(m as u64).saturating_mul(6).saturating_add(nb as u64 + 1);
         let mut pops = 0u64;
-        while let Some(b) = dirty.iter().position(|&d| d) {
-            dirty[b] = false;
+        // Word-parallel 64-block bitset pop preserving exact lowest-block-index order.
+        let mut min_dirty_word = start.index() / 64;
+        while let Some(b) = {
+            let mut found = None;
+            for wi in min_dirty_word..dirty_words.len() {
+                let w = dirty_words[wi];
+                if w != 0 {
+                    let tz = usize::try_from(w.trailing_zeros()).unwrap_or(0);
+                    dirty_words[wi] = w & (w - 1);
+                    min_dirty_word = wi;
+                    found = Some(wi * 64 + tz);
+                    break;
+                }
+            }
+            found
+        } {
             pops += 1;
             if pops > limit {
                 return Err(NotChecked::Bound { what: "the linearity check's dataflow passes", limit });
@@ -3048,7 +3099,11 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                     }
                 }
                 if changed {
-                    dirty[ti] = true;
+                    let tw = ti / 64;
+                    dirty_words[tw] |= 1u64 << (ti % 64);
+                    if tw < min_dirty_word {
+                        min_dirty_word = tw;
+                    }
                 }
             }
         }
