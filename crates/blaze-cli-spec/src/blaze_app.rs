@@ -1667,44 +1667,60 @@ const STORE_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
-const QUERY_FLAGS: &[FlagSpec<'static>] =
-    &[FlagSpec { long: "json", help: "Emit the Code DB JSON response (default)", .. }];
+const QUERY_FLAGS: &[FlagSpec<'static>] = &[FlagSpec {
+    long: "json",
+    help: "Emit structured JSON instead of compact blaze-tab",
+    ..
+}];
 
 const QUERY_OPTS: &[OptSpec<'static>] = &[
-    OptSpec { long: "limit", value_name: "N", help: "Maximum results to request", .. },
-    OptSpec { long: "item-kind", value_name: "KIND", help: "Filter signature listings or search by Rust item kind", .. },
+    OptSpec {
+        long: "file",
+        short: Some('f'),
+        value_name: "PATH",
+        value_hint: ValueHint::FilePath,
+        help: "Read a Blaze REPL query script from a file (or - for stdin)",
+        ..
+    },
+    OptSpec {
+        long: "fuel",
+        value_name: "N",
+        help: "Deterministic execution fuel budget (1..=100000; default 25000)",
+        ..
+    },
+    OptSpec {
+        long: "branch",
+        value_name: "NAME",
+        help: "Default branch name to evaluate against",
+        ..
+    },
+    OptSpec {
+        long: "snap-id",
+        value_name: "HEX",
+        help: "Default 64-char hex BLAKE3 snapshot digest to evaluate against",
+        ..
+    },
 ];
 
-const QUERY_POSITIONALS: &[PositionalSpec<'static>] = &[
-    PositionalSpec {
-        name: "VERB_OR_CALL",
-        help: "sigs, fields, item, callers, search, context, entropy, or drift. Also accepts verb(target).",
-        ..
-    },
-    PositionalSpec {
-        name: "TARGET",
-        help: "Symbol, search pattern, context prompt, or scope. Optional for sigs, entropy, and drift.",
-        ..
-    },
-];
+const QUERY_POSITIONALS: &[PositionalSpec<'static>] = &[PositionalSpec {
+    name: "EXPR",
+    help: "Blaze REPL expression to evaluate on ix Code DB (reads stdin when omitted and --file is not set)",
+    ..
+}];
 
 const QUERY_CMD: CommandSpec<'static> = CommandSpec {
     name: "query",
-    about: "Query your organization's ix Code DB after opting in with blaze login",
-    usage_args: "<verb [target] | verb(target)> [--json] [--limit <N>] [--item-kind <KIND>]",
+    about: "Evaluate a Blaze REPL query on your organization's ix Code DB via /exec after opting in with blaze login",
+    usage_args: "[<expr>] [--file <PATH>] [--json] [--fuel <N>] [--branch <NAME>] [--snap-id <HEX>]",
     flags: QUERY_FLAGS,
     opts: QUERY_OPTS,
     positionals: QUERY_POSITIONALS,
     examples: &[
-        "blaze query 'sigs(Dir)'",
-        "blaze query sigs --item-kind struct --limit 10",
-        "blaze query 'fields(Machine)'",
-        "blaze query 'item(main.rs::needle)'",
-        "blaze query callers foo",
-        "blaze query search RedactedToken",
-        "blaze query context 'auth flow' --limit 10",
-        "blaze query entropy",
-        "blaze query 'drift(main)'",
+        "blaze query 'failed_txs.where(|t| t.fail_kind == \"BorrowError\").take(10)'",
+        "blaze query 'callers(\"calc_fee\").project(\"canonical_path\", \"kind\")'",
+        "blaze query 'sigs().where(|s| s.kind == \"struct\").take(10)' --json",
+        "blaze query --file queries/drift.blz --branch main --fuel 50000",
+        "echo 'entropy()' | blaze query",
     ],
     accepts_passthrough: false,
     ..
