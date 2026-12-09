@@ -124,28 +124,32 @@ Merged into rule 43, `dst-not-review` (`testing` skill).
 
 ## sharpen-your-tools (rule 88)
 
-**`Any% No-Reset RSG` & Expected-Wall-Time Discipline (compiler dev, CI/releases, debugging, and
-agent orchestration):** (1) **Expected-time gate, fast-loop-first & `E[bugs_left] >= 2` Inner-Oracle
-Pre-Flight (`E[T] = T / P(pass)`):** Before launching ANY `> 2 min` command (full build,
-`--aot-experimental`, CI, release, long benchmark), compute expected wall time `E[T] = T / P(pass)`
-— never launch a long command with low or zero `P(pass)` when a cheaper falsifier or fix raises
-`P(pass)` first. **Memoize `forbid(binary, mode)` traps (`P = 0`):** once a `(binary, mode)`
-combination is known broken/dead, record it immediately so no lane re-burns minutes on a `P = 0`
-run. **Fix the broken fast inner loop instead of routing around it:** when a ~2m fast inner loop
+**Expected-Time Minimization (`argmin E[T_done]`) across compiler dev, CI/releases, debugging, and
+agent orchestration:** Minimize expected wall-clock time to verified completion `E[T_done]`. (1)
+**Outer-loop gate, `forbid(bin, mode)` (`P = 0`), `at <t>` checkpoints & fast-loop-first:** Before
+launching ANY `> 2 min` command (full build, `--aot-experimental`, CI, release, long benchmark),
+compute `E[T] = T / P(pass)` — never launch a long command with low or zero `P(pass)` when a cheaper
+falsifier or fix lowers `E[T_done]`. **Memoize `forbid(bin, mode)` traps (`P = 0`):** once a `(bin,
+mode)` combination is known broken/dead, record it immediately so no lane burns minutes on `E[T] =
+∞`. **Fix the broken fast inner loop instead of routing around it:** when a ~2m fast inner loop
 (lazy-JIT build, targeted unit/DST test) breaks, fix that fast inner loop directly rather than
 routing around it with a 10× slower outer loop (`--aot-experimental`, full workspace rebuild, or
 remote CI). **Attach explicit `at <t>` soft-budget checkpoints:** every `> 2 min` run declares
 concrete `at <t>` checkpoints (e.g. `at 30s`, `at 2m`) to verify live spans/progress or kill and
-pivot early instead of blindly waiting out the hard timeout. **After any bug in a `> 5m` outer loop,
-assume `E[bugs_left] >= 2` + `< 30s` inner-oracle pre-flight:** NEVER assume "that was the last bug"
-— do 5-Whys to find the failure class, and build/run the cheapest `< 30s` in-process inner oracle
-(e.g. `blaze test -p blaze-ladder --test canary_ladder` or a targeted unit/DST repro) covering the
-remaining surface BEFORE re-entering the slow loop. (2) **Zero idle waiting, zero-queue disjoint
-dispatch & Conflict-Witness (`Max`, never `Sum`):** while any unavoidable slow loop runs, dispatch
-zero-CPU coding workers on disjoint files/temp worktrees in that same turn (`agents-are-a-cost`),
-audit seams (`every-command-has-a-timeout`), or pre-stage the next wave in parallel — never idle
-behind a phase barrier (`pipeline-dont-barrier`) and never defer work for vague conflict risk
-without a named `(active_worker, file_path)` collision or unbuilt runtime dependency. (3) **No-reset
+pivot early instead of blindly waiting out the hard timeout. (2) **Geometric Bug Posterior
+(`E[bugs_left] >= 2`) & `< 30s` In-Process Inner Falsifier:** After fixing any bug in a `> 5m` outer
+loop (cost `T_out`), assume posterior `E[bugs_left] >= 2` (never `0` / "last bug"). With `K =
+E[bugs_left] >= 2`, re-entering the slow outer loop directly costs `(K + 1) * T_out`, whereas
+running/expanding a `< 30s` in-process inner falsifier (`t_in`, setup `T_oracle`, e.g. `blaze test
+-p blaze-ladder --test canary_ladder` or a targeted unit/DST repro) costs `T_oracle + K*t_in + T_out
+<< (K+1)*T_out`. Always run 5-Whys to find the failure class and run/expand the `< 30s` in-process
+inner falsifier covering the remaining surface BEFORE re-entering the slow outer loop. (3)
+**Parallel / Capped-Core Side-Check Rule (No Binary "0 CPU" Taboo):** Run any capped-core falsifier
+or disjoint task `a` (isolated temp worktree, seam audit, or next-wave staging) in parallel with a
+slow build whenever `E[T_done | a] < E[T_done | wait]` (i.e. `p * T_saved > (1 - p) *
+C_contention`); NEVER skip on a binary "0 CPU" taboo or vague conflict risk — skip/defer ONLY if you
+witness either a concrete `(worker, file)` / data dependency OR `E[T_done | a] >= E[T_done | wait]`
+(`agents-are-a-cost`, `every-command-has-a-timeout`, `pipeline-dont-barrier`). (4) **No-reset
 recovery:** recover from failures in place — fix the failing seam, drop only the failing branch from
 a batch, or repair the broken local binary via local recovery (`blaze-builds-blaze`) — rather than
 throwing away valid work, wiping warm caches/worktrees, or waiting hours on slow remote CI.
