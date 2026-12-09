@@ -227,7 +227,10 @@ using alloc: Alloc<'a> {
                     };
                     self.consume(place)?
                 }
-                AdjustKind::RecordProject | AdjustKind::UnionWiden => {
+                AdjustKind::UnionWiden => {
+                    self.lower_union_widen(expr, current, target, span)?
+                }
+                AdjustKind::RecordProject => {
                     return Err(self.unsupported(expr, "a structural widening adjustment"));
                 }
             };
@@ -244,6 +247,122 @@ using alloc: Alloc<'a> {
     ) -> Result<Operand, BuildError> using alloc: Alloc<'a> {
         let dest = self.temp(ty, expr)?;
         self.assign(dest, Value::Cast { kind, operand, ty }, self.span(expr))?;
+        self.consume(dest)
+    }
+
+    /// Lower `AdjustKind::UnionWiden` (`SrcUnion` -> `DstUnion`) by remapping each source union
+    /// discriminant to its canonical target union discriminant and copying the active variant's
+    /// payload into the target tagged-union slot.
+    fn lower_union_widen(
+        &mut self,
+        expr: ExprId,
+        current: Operand,
+        target: AirTy,
+        span: Span,
+    ) -> Result<Operand, BuildError> using alloc: Alloc<'a> {
+        let src_ty = self.operand_type(current);
+        if src_ty == target {
+            return Ok(current);
+        }
+        let PNode::Union(src_list) = self.node(src_ty)? else {
+            return Err(malformed("a union widening whose source type is not a structural union"));
+        };
+        let PNode::Union(dst_list) = self.node(target)? else {
+            return Err(malformed("a union widening whose target type is not a structural union"));
+        };
+        let mut src_members = Vec::new_in(self.backing);
+        src_members.extend_from_slice(
+            self.subst
+                .ground
+                .view()
+                .list(src_list)
+                .map_err(|_| malformed("a source union member list past the ground table"))?,
+        );
+        let mut dst_members = Vec::new_in(self.backing);
+        dst_members.extend_from_slice(
+            self.subst
+                .ground
+                .view()
+                .list(dst_list)
+                .map_err(|_| malformed("a target union member list past the ground table"))?,
+        );
+        let mut remap = Vec::with_capacity_in(src_members.len(), self.backing);
+        let mut identity = src_members.len() == dst_members.len();
+        for (src_idx, &member) in src_members.iter().enumerate() {
+            let Some(dst_idx) = dst_members.iter().position(|&dm| dm == member) else {
+                return Err(malformed(
+                    "a union widening whose source member is absent from the target union",
+                ));
+            };
+            let src_idx = ix(src_idx)?;
+            let dst_idx = ix(dst_idx)?;
+            identity &= src_idx == dst_idx;
+            remap.push((src_idx, dst_idx, member));
+        }
+        if remap.is_empty() {
+            self.emit(StmtKind::Unreachable, span)?;
+            return Ok(Operand::Move(self.local(target, NonParamLocalKind::Temp(expr.0), true)?));
+        }
+        if identity {
+            return Ok(current);
+        }
+        let src_place = self.to_place(current, expr)?;
+        let dest = self.temp(target, expr)?;
+        if let &[(src_idx, dst_idx, member_pty)] = remap.as_slice() {
+            let member_ty = self.air_type(member_pty)?;
+            if matches!(self.node(member_ty)?, PNode::Never) {
+                self.emit(StmtKind::Unreachable, span)?;
+                return Ok(Operand::Move(dest));
+            }
+            let down = self.project(src_place, Proj::Downcast(src_idx), src_ty)?;
+            let field = self.project(down, Proj::Field(0), member_ty)?;
+            let payload = self.consume(field)?;
+            let operands = self.ops(&[payload])?;
+            self.assign(
+                dest,
+                Value::Aggregate { kind: AggregateKind::Adt(dst_idx), ty: target, operands },
+                span,
+            )?;
+            return self.consume(dest);
+        }
+        let tag_ty = self.new_type(PNode::Uint(blaze_typeck::UintTy::Usize))?;
+        let tag = self.temp(tag_ty, expr)?;
+        self.assign(tag, Value::Discriminant(src_place), span)?;
+        let done = self.block(BlockKind::Normal)?;
+        let otherwise = self.block(BlockKind::Normal)?;
+        let mut arms = Vec::with_capacity_in(remap.len(), self.backing);
+        let case_start = ix(self.air.0.cases.len())?;
+        for &(src_idx, dst_idx, member_pty) in &remap {
+            let block = self.block(BlockKind::Normal)?;
+            self.air.0.cases.push(blaze_air::tys::SwitchCase {
+                value: u128::from(src_idx),
+                target: block,
+            });
+            arms.push((block, src_idx, dst_idx, member_pty));
+        }
+        let cases = Range { start: case_start, end: ix(self.air.0.cases.len())? };
+        self.emit(StmtKind::SwitchInt { on: Operand::Copy(tag), cases, otherwise }, span)?;
+        for (block, src_idx, dst_idx, member_pty) in arms {
+            self.begin(block)?;
+            let member_ty = self.air_type(member_pty)?;
+            if matches!(self.node(member_ty)?, PNode::Never) {
+                self.emit(StmtKind::Unreachable, span)?;
+                continue;
+            }
+            let down = self.project(src_place, Proj::Downcast(src_idx), src_ty)?;
+            let field = self.project(down, Proj::Field(0), member_ty)?;
+            let payload = self.consume(field)?;
+            let operands = self.ops(&[payload])?;
+            self.assign(
+                dest,
+                Value::Aggregate { kind: AggregateKind::Adt(dst_idx), ty: target, operands },
+                span,
+            )?;
+            self.emit(StmtKind::Goto(done), span)?;
+        }
+        self.begin(otherwise)?;
+        self.emit(StmtKind::Unreachable, span)?;
+        self.begin(done)?;
         self.consume(dest)
     }
 
@@ -646,7 +765,7 @@ using alloc: Alloc<'a> {
             let item = self.item(key, ref_kind::FN)?;
             Callee::FnItem { item, args: air_args }
         };
-        self.callee(row, Some(Instance { item: key, args }))
+        self.callee(row, super::CalleeTarget::Direct(Instance { item: key, args }))
     }
 
     pub(super) fn emit_call(
@@ -782,7 +901,7 @@ using alloc: Alloc<'a> {
                     callee.ok_or(malformed("an indirect call without a callee expression"))?;
                 let value = self.operand(expr)?;
                 let value = self.freeze(value, expr)?;
-                self.callee(Callee::Value(value), None)?
+                self.callee(Callee::Value(value), super::CalleeTarget::Indirect)?
             }
         };
         let spread_tuple = !overloaded && match self.air.0.callees[callee.index()] {
@@ -1349,6 +1468,21 @@ using alloc: Alloc<'a> {
                     .ok_or(malformed("a tuple's field index"))?;
                 self.air_type(ty)
             }
+            PNode::Union(members) => {
+                if field != 0 {
+                    return Err(malformed("a union variant field index past 0"));
+                }
+                let ty = self
+                    .subst
+                    .ground
+                    .view()
+                    .list(members)
+                    .map_err(|_| malformed("a union's member types"))?
+                    .get(variant as usize)
+                    .copied()
+                    .ok_or(malformed("a union's variant index"))?;
+                self.air_type(ty)
+            }
             PNode::Adt(item, args) => {
                 let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
                 let fields = adt
@@ -1386,10 +1520,16 @@ using alloc: Alloc<'a> {
     ) -> Result<PlaceId, BuildError>
 using alloc: Alloc<'a> {
         let ty = self.air.0.places[base.index()].ty;
-        if let PNode::Adt(item, _) = self.node(ty)?
-            && self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?.kind == AdtKind::Enum
-        {
-            return self.project(base, Proj::Downcast(variant), ty);
+        match self.node(ty)? {
+            PNode::Adt(item, _)
+                if self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?.kind == AdtKind::Enum =>
+            {
+                return self.project(base, Proj::Downcast(variant), ty);
+            }
+            PNode::Union(_) => {
+                return self.project(base, Proj::Downcast(variant), ty);
+            }
+            _ => {}
         }
         Ok(base)
     }

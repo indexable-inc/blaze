@@ -215,7 +215,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         let (kind, place) = if let PNode::FnDef(item, args) = self.node(ty)? {
             let id = self.item(item, ref_kind::FN)?;
             let row = Callee::FnItem { item: id, args: self.type_list(args, 0)? };
-            (RefKind::Func, self.callee(row, Some(Instance { item, args }))?.0)
+            (RefKind::Func, self.callee(row, super::CalleeTarget::Direct(Instance { item, args }))?.0)
         } else if let Some(Def::Static(key, _)) = self.expr_def(expr) {
             let static_ = self.adts.static_item(key).ok_or(BuildError::NoStatic { expr, item: key })?;
             if static_.thread_local {

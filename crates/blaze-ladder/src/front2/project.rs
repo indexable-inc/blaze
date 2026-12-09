@@ -2451,9 +2451,9 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
         let verified = air.body.verify().map_err(BuildError::AirBody)?;
         let view = verified.view();
         let mut calls = AVec::new_in(output);
-        for (&callee, instance) in view.callees.iter().zip(&air.callees) {
-            match (callee, instance) {
-                (Callee::FnItem { args, .. } | Callee::Method { args, .. } | Callee::Intrinsic { args, .. }, Some(instance)) => {
+        for (&callee, target) in view.callees.iter().zip(&air.callees) {
+            match (callee, target) {
+                (Callee::FnItem { args, .. } | Callee::Method { args, .. } | Callee::Intrinsic { args, .. }, blaze_build::CalleeTarget::Direct(instance)) => {
                     calls.push((args, instance.args));
                 }
                 _ => {}

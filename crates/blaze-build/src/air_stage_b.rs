@@ -26,7 +26,7 @@ use blaze_own::{Alloc, DropWith};
 use blaze_typeck::{AdtKind, ItemKey, LangItem, PNode, PTy};
 
 use crate::air_drop::{self, DropAnalysis};
-use crate::air_lower::LoweredAir;
+use crate::air_lower::{CalleeTarget, LoweredAir};
 use crate::guarded::{Guarded, guard};
 use crate::intrinsics::target::{self, Target};
 use crate::intrinsics::{self, Arg, Call, GenericArg, IntrinsicCx, IntrinsicError, Out, VaListKind, Which};
@@ -971,7 +971,7 @@ struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
     witness_params: u32,
     ground_types: &'b [PTy],
     air_refs: &'b [ItemKey],
-    callees: &'b [Option<Instance>],
+    callees: &'b [CalleeTarget],
     layout_cx: LayoutCx<'g, 't>,
     layouts: Layouts<A>,
     drops: DropAnalysis<A>,
@@ -1832,12 +1832,13 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     }
 
     fn callee_abi(&mut self, callee: CalleeId, conv: Conv) -> Result<CallAbi, StageBError> {
-        let answer = match self.callees.get(callee.index()).copied().flatten() {
-            Some(instance) => self.item_abi(instance.item),
-            None => match self.body.view().callees[callee.index()] {
+        let answer = match self.callees.get(callee.index()).copied() {
+            Some(CalleeTarget::Direct(instance)) => self.item_abi(instance.item),
+            Some(CalleeTarget::Indirect) => match self.body.view().callees[callee.index()] {
                 Callee::Value(value) => self.pointer_abi(value),
                 _ => Ok(CallAbi::rust(conv)),
             },
+            Some(CalleeTarget::WitnessSlot { .. }) | None => Ok(CallAbi::rust(conv)),
         };
         answer.map_err(|why| {
             self.failure = Some(why);
@@ -1903,7 +1904,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     }
 
     fn call_tracks_caller(&mut self, callee: CalleeId) -> Result<bool, StageBError> {
-        let Some(instance) = self.callees[callee.index()] else { return Ok(false); };
+        let CalleeTarget::Direct(instance) = self.callees[callee.index()] else { return Ok(false); };
         if self.adts.lang_fn("drop_in_place") == Some(instance.item) {
             return Ok(false);
         }
@@ -2109,8 +2110,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             let place = reference.place as usize;
             operand.aux = match RefKind::from_word(reference.kind) {
                 Some(RefKind::Func) => {
-                    let instance = self.callees.get(place).copied().flatten()
-                        .ok_or_else(|| unsupported("inline assembly function symbol"))?;
+                    let Some(CalleeTarget::Direct(instance)) = self.callees.get(place).copied() else {
+                        return Err(unsupported("inline assembly function symbol"));
+                    };
                     builder.reference(RefKind::Func, self.reference(instance)).0
                 }
                 Some(RefKind::Static) => {
@@ -2510,6 +2512,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                         let field_start = match enum_decl {
                             Some(adt) => adt.variants.get(index as usize)
                                 .ok_or(StageBError::Layout { ty })?.fields.start as usize,
+                            None if matches!(portable, PortableTy::Union(_)) => index as usize,
                             None => 0,
                         };
                         self.field_rows(id, field_start, len as usize, ty)?;
@@ -2545,37 +2548,36 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     }
 
     fn witness_for(&mut self, callee: CalleeId, _: &PortableTys) -> WitnessPlan {
-        if let Some(instance) = self.callees.get(callee.index()).copied().flatten() {
-            match self.dynamic_method(instance) {
-                Ok(Some(plan)) => return plan,
-                Ok(None) => {}
-                Err(error) => {
-                    self.failure = Some(error);
-                    return WitnessPlan::Unavailable;
-                }
-            }
-            WitnessPlan::Monomorphic {
-                reference: self.reference(instance),
-                pass_witnesses: false,
-                conv: Conv::C,
-            }
-        } else {
-            match self.body.view().callees[callee.index()] {
-                Callee::Value(_) => WitnessPlan::Indirect { conv: Conv::C },
-                Callee::WitnessMethod { method, .. } => {
-                    match crate::vtable::PolyWitness::method_offset(method) {
-                        Ok(offset) => WitnessPlan::ErasedMethod {
-                            method_offset: offset as u32,
-                            conv: Conv::C,
-                        },
-                        Err(error) => {
-                            self.failure = Some(error);
-                            WitnessPlan::Unavailable
-                        }
+        match self.callees.get(callee.index()).copied() {
+            Some(CalleeTarget::Direct(instance)) => {
+                match self.dynamic_method(instance) {
+                    Ok(Some(plan)) => return plan,
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.failure = Some(error);
+                        return WitnessPlan::Unavailable;
                     }
                 }
-                _ => WitnessPlan::Unavailable,
+                WitnessPlan::Monomorphic {
+                    reference: self.reference(instance),
+                    pass_witnesses: false,
+                    conv: Conv::C,
+                }
             }
+            Some(CalleeTarget::Indirect) => WitnessPlan::Indirect { conv: Conv::C },
+            Some(CalleeTarget::WitnessSlot { slot, .. }) => {
+                match crate::vtable::PolyWitness::method_offset(slot) {
+                    Ok(offset) => WitnessPlan::ErasedMethod {
+                        method_offset: offset as u32,
+                        conv: Conv::C,
+                    },
+                    Err(error) => {
+                        self.failure = Some(error);
+                        WitnessPlan::Unavailable
+                    }
+                }
+            }
+            None => WitnessPlan::Unavailable,
         }
     }
 

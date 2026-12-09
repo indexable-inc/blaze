@@ -25,6 +25,21 @@ mod types;
 
 pub use crate::air_stage_b::build_air_stage_b;
 
+/// How a lowered AIR callee row resolves at Stage B.
+///
+/// Separates statically grounded Rust callees (`Direct`), runtime function pointers (`Indirect`),
+/// and synthetic erased trait-method witness slots (`WitnessSlot`) at the type level so a witness
+/// slot can never enter trait/instance resolution or ABI queries meant for normal Rust receivers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalleeTarget {
+    /// A statically grounded Rust function, method, or intrinsic instance.
+    Direct(Instance),
+    /// An indirect call through a runtime function pointer (`Callee::Value`).
+    Indirect,
+    /// An erased trait-method slot dispatched through a synthetic witness parameter (`Callee::WitnessMethod`).
+    WitnessSlot { table: u32, slot: u32 },
+}
+
 /// AIR with the world-specific type and item identities the native builder uses.
 pub struct LoweredAir<A: Allocator> {
     pub body: AirBody,
@@ -38,8 +53,8 @@ pub struct LoweredAir<A: Allocator> {
     pub ground_types: Vec<PTy, A>,
     /// One identity per AIR reference directory row.
     pub refs: Vec<ItemKey, A>,
-    /// One grounded instance per statically resolved AIR callee.
-    pub callees: Vec<Option<Instance>, A>,
+    /// One resolved target per AIR callee row (`Direct`, `Indirect`, or erased `WitnessSlot`).
+    pub callees: Vec<CalleeTarget, A>,
 }
 
 impl<A: Allocator> DropWith<Alloc<'_>> for LoweredAir<A> {
@@ -369,7 +384,7 @@ struct Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
     ground_types: Vec<PTy, A>,
     air_types: crate::instance::PtyMap<AirTy, A>,
     refs: Vec<ItemKey, A>,
-    callees: Vec<Option<Instance>, A>,
+    callees: Vec<CalleeTarget, A>,
     bindings: Vec<Option<PlaceId>, A>,
     capture_fields: Vec<blaze_typeck::EnvField, A>,
     captures: Vec<closure::CapturePlace, A>,
@@ -765,6 +780,7 @@ using alloc: Alloc<'a> {
             };
             let count = match self.node(base_ty)? {
                 PNode::Tuple(fields) | PNode::Record(_, fields) => fields.len,
+                PNode::Union(_) if variant.is_some() => 1,
                 PNode::Adt(item, _) => {
                     let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
                     match (adt.kind, variant) {
@@ -942,11 +958,11 @@ using alloc: Alloc<'a> {
         Ok(Range { start, end: ix(self.air.0.operands.len())? })
     }
 
-    fn callee(&mut self, row: Callee, instance: Option<Instance>) -> Result<CalleeId, BuildError>
+    fn callee(&mut self, row: Callee, target: CalleeTarget) -> Result<CalleeId, BuildError>
 using alloc: Alloc<'a> {
         let id = CalleeId(ix(self.air.0.callees.len())?);
         self.air.0.callees.push(row);
-        self.callees.push(instance);
+        self.callees.push(target);
         Ok(id)
     }
 

@@ -19,7 +19,7 @@ use blaze_flow::record::Plant;
 use blaze_own::Vec;
 use blaze_typeck::{AdtKind, PNode, PTy};
 
-use crate::layout::{LayoutCx, Layouts};
+use crate::layout::{LayoutCx, Layouts, Variants};
 use crate::{Adts, BuildError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,12 +197,34 @@ pub(crate) fn analyze_with_linear<A: Allocator + Copy>(
     shapes.resize(view.tys.len(), None);
     let mut variants = Vec::new_in(alloc);
     for (row, path) in view.places.iter().zip(&places) {
-        let Some(PortableTy::Adt { .. }) = view.tys.get(row.ty) else {
-            continue;
-        };
         let shape = &mut shapes[row.ty.index()];
         if !split[path.index()] || shape.is_some() {
             continue;
+        }
+        match view.tys.get(row.ty) {
+            Some(PortableTy::Union(members)) => {
+                let ty = *ground_types.get(row.ty.index()).ok_or_else(|| error("a union without a ground type"))?;
+                let id = layouts.of(ty, layout_cx).map_err(crate::shims::layout_error)?;
+                let start = variants.len();
+                for index in 0..members.len() {
+                    let inhabited = match layouts.get(id).variants {
+                        Variants::Multiple { .. } => layouts.variant(id, index)
+                            .is_some_and(|variant| !layouts.get(variant).uninhabited),
+                        Variants::Single { index: present } => index == present && !layouts.get(id).uninhabited,
+                    };
+                    let discriminant = if inhabited {
+                        layouts.discriminant(id, index)
+                            .ok_or_else(|| error("a union variant without a discriminant"))? as u128
+                    } else {
+                        u128::from(index)
+                    };
+                    variants.push(Variant { discriminant, fields: 1, inhabited });
+                }
+                *shape = Some(Shape::Enum(table_range(start, variants.len()).map_err(error)?));
+                continue;
+            }
+            Some(PortableTy::Adt { .. }) => {}
+            _ => continue,
         }
         let ty = *ground_types.get(row.ty.index()).ok_or_else(|| error("an ADT without a ground type"))?;
         let Ok(PNode::Adt(item, _)) = layout_cx.ground.view().node(ty) else {

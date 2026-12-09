@@ -229,7 +229,9 @@ impl BlazeEdition {
     /// The blaze syntax extensions enabled by default for crates on this edition.
     pub const fn default_extensions(self) -> Extensions {
         match self {
-            BlazeEdition::Blaze2026_11 => Extensions::RECORDS.with(Extensions::ENUM_LITERALS),
+            BlazeEdition::Blaze2026_11 => {
+                Extensions::RECORDS.with(Extensions::ENUM_LITERALS).with(Extensions::ERROR_UNIONS)
+            }
             BlazeEdition::Blaze2027 => Extensions::BLAZE_2027,
         }
     }
@@ -509,7 +511,8 @@ mod blaze_edition_tests {
     }
 
     /// `Blaze2027` enables closed effects by default and turns on all 7 syntax extensions;
-    /// `Blaze2026_11` keeps open effects and enables records and inferred enum literals by default.
+    /// `Blaze2026_11` keeps open effects and enables records, inferred enum literals, and
+    /// structural error unions (`A | B`) by default.
     #[test]
     fn blaze_2027_closed_effects_and_default_extensions() {
         assert!(!BlazeEdition::Blaze2026_11.closed_effects_by_default());
@@ -517,8 +520,9 @@ mod blaze_edition_tests {
 
         assert_eq!(
             BlazeEdition::Blaze2026_11.default_extensions(),
-            Extensions::RECORDS.with(Extensions::ENUM_LITERALS)
+            Extensions::RECORDS.with(Extensions::ENUM_LITERALS).with(Extensions::ERROR_UNIONS)
         );
+        assert!(BlazeEdition::Blaze2026_11.default_extensions().error_unions());
         assert_eq!(BlazeEdition::Blaze2027.default_extensions(), Extensions::BLAZE_2027);
 
         let all = Extensions::ALL.into_iter().fold(Extensions::NONE, Extensions::with);

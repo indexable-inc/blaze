@@ -543,13 +543,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             1 => {
                 f.t = self.ret;
                 if arm_list.is_empty() {
-                    if self.push_match_narrow(f.t)?
-                        && let Some(narrow) = self.match_narrow.pop()
-                        && let Some(&rem_v) = narrow.remaining.first()
-                    {
-                        let uncovered = self.ty.list_get(narrow.orig_members, rem_v);
-                        self.diag(DiagCode::NonExhaustiveMatch, At::Expr(e), About::expected(uncovered));
-                    }
                     return Ok(Flow::Done(self.common.never));
                 }
                 f.c = u32::from(self.diverges) | 2;
@@ -572,7 +565,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let unguarded = prev_arm.guard.is_none();
                     let pat = self.body.pat(prev_arm.pat)?;
                     match pat {
-                        Pat::Wild | Pat::Bind { ty: None, .. } => {
+                        Pat::Wild | Pat::Bind { sub: None, ty: None, .. } => {
                             if unguarded && let Some(narrow) = self.match_narrow.last_mut() {
                                 narrow.remaining.clear();
                             }
@@ -585,10 +578,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 blaze_own::Vec::with_capacity_in(alt_pats.len(), self.alloc);
                             for &ap in alt_pats {
                                 let alt_kind = self.body.pat(ap)?;
-                                if matches!(alt_kind, Pat::Wild | Pat::Bind { ty: None, .. }) {
+                                if matches!(alt_kind, Pat::Wild | Pat::Bind { sub: None, ty: None, .. }) {
                                     has_catchall = true;
                                     all_typed = false;
-                                } else {
+                                } else if matches!(alt_kind, Pat::Bind { sub: None, ty: Some(_), .. }) {
                                     let m = self
                                         .union_pats
                                         .iter()
@@ -599,15 +592,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                         Some(UnionPat::Variant(v)) => matched_vs.push(v),
                                         _ => all_typed = false,
                                     }
+                                } else {
+                                    all_typed = false;
                                 }
                             }
-                            if all_typed {
+                            if !matched_vs.is_empty() {
                                 let mut redundant_ty: Option<Ty> = None;
                                 if let Some(narrow) = self.match_narrow.last_mut() {
                                     let orig_members = narrow.orig_members;
                                     for &v in matched_vs.iter() {
                                         let present = narrow.remaining.iter().any(|&idx| idx == v);
-                                        if !present && redundant_ty.is_none() {
+                                        if all_typed && !present && redundant_ty.is_none() {
                                             redundant_ty = Some(self.ty.list_get(orig_members, v));
                                         }
                                         if unguarded {
@@ -618,11 +613,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 if let Some(ty) = redundant_ty {
                                     self.diag(DiagCode::RedundantPattern, At::Pat(prev_arm.pat), About::found(ty));
                                 }
-                            } else if has_catchall && unguarded && let Some(narrow) = self.match_narrow.last_mut() {
+                            }
+                            if has_catchall && unguarded && let Some(narrow) = self.match_narrow.last_mut() {
                                 narrow.remaining.clear();
                             }
                         }
-                        Pat::Bind { ty: Some(_), .. } => {
+                        Pat::Bind { sub: None, ty: Some(_), .. } => {
                             let matched = self
                                 .union_pats
                                 .iter()
@@ -740,12 +736,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(Flow::Wait);
         }
         if f.c & 4 != 0 {
-            if let Some(narrow) = self.match_narrow.pop()
-                && let Some(&rem_v) = narrow.remaining.first()
-            {
-                let uncovered = self.ty.list_get(narrow.orig_members, rem_v);
-                self.diag(DiagCode::NonExhaustiveMatch, At::Expr(e), About::expected(uncovered));
-            }
+            self.match_narrow.pop();
             f.c &= !4;
         }
         f.expect = self.adjust_for_branches(f.expect);
