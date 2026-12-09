@@ -1131,7 +1131,19 @@ using alloc: Alloc<'a> {
         fields: List,
         base: StructBase,
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
-        let ty = self.air.0.places[dest.index()].ty;
+        let dest_ty = self.air.0.places[dest.index()].ty;
+        let ty = match self.node(dest_ty)? {
+            PNode::Adt(..) | PNode::Record(..) => dest_ty,
+            _ => {
+                let checked_ty = self
+                    .checked
+                    .expr_ty
+                    .get(expr.ix())
+                    .copied()
+                    .ok_or(malformed("a struct expression's checked type"))?;
+                self.check_type(checked_ty)?
+            }
+        };
         let fields = self
             .body
             .field_inits
@@ -1178,8 +1190,14 @@ using alloc: Alloc<'a> {
             let index = names.iter().position(|&name| name == field.name)
                 .ok_or(malformed("a union initializer's selected field"))?;
             let index = ix(index)?;
-            let ty = self.field_type(ty, variant, index)?;
-            let target = self.project(dest, Proj::Field(index), ty)?;
+            let field_ty = self.field_type(ty, variant, index)?;
+            if dest_ty != ty {
+                let tmp = self.temp(ty, expr)?;
+                let target = self.project(tmp, Proj::Field(index), field_ty)?;
+                self.lower_into(field.expr, target)?;
+                return self.assign(dest, Value::Use(Operand::Move(tmp)), self.span(expr));
+            }
+            let target = self.project(dest, Proj::Field(index), field_ty)?;
             return self.lower_into(field.expr, target);
         }
         let mut ordered = Vec::new_in(self.backing);

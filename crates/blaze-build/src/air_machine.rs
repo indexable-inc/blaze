@@ -456,7 +456,7 @@ mod tests {
         erased: PTy,
         alloc: Alloc<'_>,
     ) -> LoweredAir<Alloc<'_>> {
-        let mut body = AirBodyBuilder::new_in(alloc);
+        let mut body = AirBodyBuilder::new(blaze_air::tys::PortableTys::new());
         with alloc = alloc {
             let unit_ty = body.tys.push(PortableTy::Unit);
             let recv_ty = body.tys.push(PortableTy::Unit);
@@ -523,12 +523,21 @@ mod tests {
             .expect("witness method lowering must not invoke trait solver on erased receiver");
         assert_eq!(lowered.witness_params, 1);
         assert!(lowered.callees[0].is_none());
-        assert!(matches!(lowered.body.view().callees[0], Callee::WitnessMethod { method: 0, .. }));
+        {
+            let verified = lowered.body.verify().expect("valid AIR body");
+            assert!(matches!(verified.view().callees[0], Callee::WitnessMethod { method: 0, .. }));
+        }
+        lowered.drop_with(alloc);
 
         let tracked_adts = WitnessOnlyAdts { item_tracked: Some(true), ..adts };
         let air2 = witness_air(method_key, call_args, unit, erased, alloc);
-        let err = add_witness_params(air2, &bounds, &mut subst, &tracked_adts, alloc)
-            .expect_err("track_caller trait method must be rejected from witness ABI");
-        assert!(matches!(err, BuildError::UnsupportedSig { .. }), "got {err:?}");
+        match add_witness_params(air2, &bounds, &mut subst, &tracked_adts, alloc) {
+            Err(BuildError::UnsupportedSig { .. }) => {}
+            Err(other) => panic!("expected UnsupportedSig, got {other:?}"),
+            Ok(unexpected) => {
+                unexpected.drop_with(alloc);
+                panic!("track_caller trait method must be rejected from witness ABI");
+            }
+        }
     }
 }

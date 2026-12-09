@@ -204,6 +204,7 @@ struct Live {
     drop: DropAction,
     storage: bool,
     cleanup: Option<Block>,
+    super_block: Option<ExprId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -702,7 +703,7 @@ using alloc: Alloc<'a> {
         if storage {
             self.emit(StmtKind::StorageLive(local), span)?;
         }
-        self.live.push(Live { place, drop, storage, cleanup: None });
+        self.live.push(Live { place, drop, storage, cleanup: None, super_block: None });
         Ok(())
     }
 
