@@ -1,11 +1,12 @@
 use std::{
     fs,
     io::{self, BufRead as _, BufReader, Read as _, Write as _},
-    net::{SocketAddr, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    thread,
     time::Duration,
 };
 
@@ -18,7 +19,7 @@ use blaze_script::{
 };
 
 use super::{
-    EXAMPLE, EXAMPLE_FILE,
+    EXAMPLE, EXAMPLE_FILE, OpenOptions,
     causal::{
         AbPairSample, CausalVerdict, IntermediateMetrics, KpiConfounders, KpiMetric, KpiSample,
         PairOrder, analyze_interleaved_ab, bocpd_detect, stratify_and_compare,
@@ -31,14 +32,19 @@ use super::{
     },
     exec::RuntimeHandle,
     lang::{self, ErrorKind, PlanNotice, Resource, SwarmPlan},
+    open_command, parse_open_options,
     sched::{CheckpointStatus, Directive, Event, NodeStatus, Plant, SwarmEngine},
     store::{
         DEFAULT_KPIS_REL, DEFAULT_MACHINES_REL, DEFAULT_PRIORS_REL, RunEvent, RunStore,
-        append_history_record, append_kpi_sample, export_baselines_tab, format_updates_tab,
-        load_history, load_kpis, load_machines, parse_priors_tab, read_fleet_leases, read_updates,
-        update_fleet_lease,
+        append_history_record, append_kpi_sample, export_baselines_tab, format_open_json,
+        format_open_tab, format_updates_tab, list_runs, load_history, load_kpis, load_machines,
+        parse_priors_tab, read_fleet_leases, read_updates, update_fleet_lease,
     },
-    ui,
+    ui::{
+        self, DEFAULT_PORT, DashboardProbe, HostOs, browser_open_command, dashboard_html,
+        dashboard_url, probe_dashboard,
+    },
+    verify_dashboard_html,
 };
 
 const MINUTE: u64 = 60_000;
@@ -1389,4 +1395,178 @@ fn http_control_plane_serves_and_streams_live_mutations() {
     if let Err(failure) = result {
         std::panic::resume_unwind(failure);
     }
+}
+
+#[test]
+fn open_cli_options_and_url_resolution() {
+    let empty: Vec<String> = Vec::new();
+    let defaults = parse_open_options(&empty).expect("default open options");
+    assert_eq!(
+        defaults,
+        OpenOptions {
+            file: None,
+            port: DEFAULT_PORT,
+            no_browser: false,
+            demo: false,
+            foreground: false,
+            as_json: false,
+        }
+    );
+    assert_eq!(dashboard_url(defaults.port), format!("http://127.0.0.1:{DEFAULT_PORT}/"));
+
+    let args: Vec<String> = ["--port", "4173", "--no-browser", "--demo", "--json", "custom.orc"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let parsed = parse_open_options(&args).expect("parse full open flags");
+    assert_eq!(parsed.port, 4173);
+    assert!(parsed.no_browser);
+    assert!(parsed.demo);
+    assert!(parsed.as_json);
+    assert_eq!(parsed.file, Some("custom.orc"));
+    assert_eq!(dashboard_url(parsed.port), "http://127.0.0.1:4173/");
+
+    let bad_port: Vec<String> = ["--port", "not-a-number"].into_iter().map(String::from).collect();
+    assert!(parse_open_options(&bad_port).is_err());
+
+    let bad_flag: Vec<String> = ["--unknown"].into_iter().map(String::from).collect();
+    assert!(parse_open_options(&bad_flag).is_err());
+
+    let tab = format_open_tab("reused", "http://127.0.0.1:4173/", 4173, Some(42), "skipped");
+    assert_eq!(
+        tab,
+        "{status: reused url: \"http://127.0.0.1:4173/\" port: 4173 pid: 42 browser: skipped}"
+    );
+    let json_val = format_open_json("started", "http://127.0.0.1:4173/", 4173, None, "opened");
+    assert_eq!(json_val.get("status").and_then(Value::as_str), Some("started"));
+    assert_eq!(json_val.get("url").and_then(Value::as_str), Some("http://127.0.0.1:4173/"));
+    assert_eq!(json_val.get("port").and_then(Value::as_u64), Some(4173));
+    assert_eq!(json_val.get("pid"), Some(&Value::Null));
+    assert_eq!(json_val.get("browser").and_then(Value::as_str), Some("opened"));
+}
+
+#[test]
+fn browser_open_command_selects_per_os_without_spawning() {
+    let url = dashboard_url(4173);
+    let mac = browser_open_command(HostOs::MacOs, &url);
+    assert_eq!(mac.program, "open");
+    assert_eq!(mac.args, vec![url.clone()]);
+
+    let linux = browser_open_command(HostOs::Linux, &url);
+    assert_eq!(linux.program, "xdg-open");
+    assert_eq!(linux.args, vec![url.clone()]);
+
+    let win = browser_open_command(HostOs::Windows, &url);
+    assert_eq!(win.program, "cmd");
+    assert_eq!(win.args, vec!["/c", "start", "", url.as_str()]);
+}
+
+#[test]
+fn dashboard_html_renders_all_sections_without_external_cdns() {
+    verify_dashboard_html(dashboard_html()).expect("clean zero-CDN dashboard HTML");
+    assert!(verify_dashboard_html("<script src=\"https://cdn.example.com/a.js\"></script>").is_err());
+}
+
+#[test]
+fn open_no_browser_reuses_live_dashboard_and_detects_foreign_port() {
+    let handle = RuntimeHandle::new(EXAMPLE, plan(EXAMPLE), false, false);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (address, server) =
+        ui::serve(handle, 0, Arc::clone(&shutdown)).expect("bind ephemeral dashboard");
+    let port = address.port();
+
+    let probe = probe_dashboard(port);
+    assert_eq!(
+        probe,
+        DashboardProbe::OrcRunning {
+            url: dashboard_url(port),
+            port,
+            pid: Some(std::process::id()),
+        }
+    );
+
+    let reused = open_command(&OpenOptions {
+        file: None,
+        port,
+        no_browser: true,
+        demo: false,
+        foreground: false,
+        as_json: false,
+    })
+    .expect("open --no-browser reuses running dashboard");
+    assert!(reused);
+
+    let state = json_response(&response(address, "GET", "/api/state", ""));
+    assert!(state.get("kpis").and_then(Value::as_list).is_some_and(|k| !k.is_empty()));
+    assert!(state.get("bocpd").is_some());
+    assert!(state.get("calibration").is_some());
+    assert!(state.get("board").and_then(|b| b.get("forbids")).is_some());
+    assert!(state.get("recent_runs").and_then(Value::as_list).is_some());
+    assert!(state.get("machines").and_then(Value::as_list).is_some_and(|m| !m.is_empty()));
+    assert!(state.get("amdahl_scaling").and_then(Value::as_list).is_some_and(|a| !a.is_empty()));
+    assert!(state.get("speedup_alerts").and_then(Value::as_list).is_some_and(|a| !a.is_empty()));
+
+    shutdown.store(true, Ordering::Release);
+    server.join().expect("join dashboard thread");
+
+    // Foreign HTTP listener on loopback must be rejected instead of misidentified as `.orc`.
+    let foreign = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind foreign listener");
+    let foreign_port = foreign.local_addr().expect("foreign addr").port();
+    let foreign_thread = thread::spawn(move || {
+        if let Ok((mut sock, _)) = foreign.accept() {
+            let mut buf = [0_u8; 512];
+            drop(sock.read(&mut buf));
+            drop(sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"));
+        }
+    });
+    let foreign_probe = probe_dashboard(foreign_port);
+    drop(foreign_thread.join());
+    assert!(matches!(foreign_probe, DashboardProbe::OccupiedByOther(_)), "{foreign_probe:?}");
+}
+
+#[test]
+fn list_runs_reads_persisted_run_summaries_newest_first() {
+    let dir = TempDir::new("orc-list-runs").expect("temp dir");
+    let store_a = RunStore::create(dir.path().to_path_buf(), "run_done").expect("store_a");
+    store_a
+        .write_state(&json::object([
+            ("name", json::text("plan_done")),
+            ("active", Value::Bool(false)),
+            ("finished", Value::Bool(true)),
+            ("running", json::of(&0_u64)),
+            ("elapsed_ms", json::of(&12_000_u64)),
+            ("nodes", json::list([json::object([("id", json::text("n1"))])])),
+        ]))
+        .expect("write done state");
+
+    let store_b = RunStore::create(dir.path().to_path_buf(), "run_active").expect("store_b");
+    store_b.write_pid(std::process::id()).expect("write current pid");
+    store_b
+        .write_state(&json::object([
+            ("name", json::text("plan_live")),
+            ("active", Value::Bool(true)),
+            ("finished", Value::Bool(false)),
+            ("running", json::of(&1_u64)),
+            ("elapsed_ms", json::of(&5_000_u64)),
+            ("ui_url", json::text("http://127.0.0.1:8787/")),
+            (
+                "nodes",
+                json::list([
+                    json::object([("id", json::text("n1"))]),
+                    json::object([("id", json::text("n2"))]),
+                ]),
+            ),
+        ]))
+        .expect("write active state");
+
+    let runs = list_runs(dir.path());
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].run_id, "run_active");
+    assert!(runs[0].active);
+    assert!(runs[0].alive);
+    assert_eq!(runs[0].total_nodes, 2);
+    assert_eq!(runs[0].ui_url.as_deref(), Some("http://127.0.0.1:8787/"));
+    assert_eq!(runs[1].run_id, "run_done");
+    assert!(!runs[1].active);
+    assert!(runs[1].finished);
 }

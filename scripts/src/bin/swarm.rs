@@ -49,11 +49,16 @@ use self::{
     exec::{RuntimeHandle, TICK, run_interleaved_ab, validation_report},
     lang::parse_and_validate,
     store::{
-        RunStore, abort_run, append_kpi_sample, default_repo_kpis_path, default_repo_priors_path,
-        export_baselines_tab, format_ab_tab, format_calibration_json, format_calibration_tab,
-        format_handle_tab, format_kpi_report_tab, format_status_tab, format_updates_json,
-        format_updates_tab, generate_run_id, load_history, load_kpis, now_epoch_s, orc_dir,
-        pid_alive, read_pid, read_state, read_updates, validate_safe_id,
+        RunStore, abort_run, append_kpi_sample, dashboard_ready_path, default_repo_kpis_path,
+        default_repo_priors_path, export_baselines_tab, format_ab_tab, format_calibration_json,
+        format_calibration_tab, format_handle_tab, format_kpi_report_tab, format_open_json,
+        format_open_tab, format_status_tab, format_updates_json, format_updates_tab,
+        generate_run_id, load_history, load_kpis, now_epoch_s, orc_dir, pid_alive, read_pid,
+        read_state, read_updates, validate_safe_id, write_dashboard_pid, write_ready_file,
+    },
+    ui::{
+        DEFAULT_PORT, DashboardProbe, HostOs, browser_open_command, dashboard_html, dashboard_url,
+        open_in_browser, probe_dashboard,
     },
 };
 
@@ -62,6 +67,7 @@ const EXAMPLE: &str = include_str!("../../../examples/ship_2ir.orc");
 const HELP: &str = r#"Usage: blaze run -q -p scripts --bin swarm -- <command>
 
   validate <file.orc>
+  open [--port <port>] [--no-browser] [--demo] [--fg] [--json] [file.orc]
   run <file.orc> [--port <port>] [--no-ui]
   start <file.orc> [--bg] [--demo] [--port <port>] [--no-ui]
   updates <run_id> [--sub <subscriber_id>] [--since <cursor>] [--json]
@@ -102,6 +108,16 @@ struct RunOptions<'a> {
     bg: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OpenOptions<'a> {
+    file: Option<&'a str>,
+    port: u16,
+    no_browser: bool,
+    demo: bool,
+    foreground: bool,
+    as_json: bool,
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
     match entry(&args) {
@@ -126,6 +142,8 @@ fn entry(args: &[String]) -> Result<bool, String> {
         }
         ("validate", [file]) => validate(file),
         ("selftest", []) => selftest(),
+        ("open", _) => open_command(&parse_open_options(rest)?),
+        ("__dashboard", _) => dashboard_command(rest),
         ("run" | "ui" | "--demo", _) => run(&options(command, rest)?),
         ("start", _) => start_command(&options(command, rest)?),
         ("__daemon", _) => daemon_command(rest),
@@ -177,7 +195,7 @@ fn options<'a>(command: &str, rest: &'a [String]) -> Result<RunOptions<'a>, Stri
     if no_ui && port.is_some() {
         return Err("--port requires the control plane".to_owned());
     }
-    let default_port = if command == "start" { 0 } else { 8787 };
+    let default_port = if command == "start" { 0 } else { DEFAULT_PORT };
     Ok(RunOptions {
         file,
         demo,
@@ -185,6 +203,325 @@ fn options<'a>(command: &str, rest: &'a [String]) -> Result<RunOptions<'a>, Stri
         start: matches!(command, "run" | "start") || demo,
         bg,
     })
+}
+
+fn parse_open_options(rest: &[String]) -> Result<OpenOptions<'_>, String> {
+    let mut file = None;
+    let mut port = None;
+    let mut no_browser = false;
+    let mut demo = false;
+    let mut foreground = false;
+    let mut as_json = false;
+    let mut args = rest.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--port" if port.is_none() => {
+                let raw = args.next().ok_or_else(|| "--port requires a number".to_owned())?;
+                port = Some(raw.parse().map_err(|_| format!("invalid port {raw}"))?);
+            }
+            "--no-browser" if !no_browser => no_browser = true,
+            "--demo" if !demo => demo = true,
+            "--fg" if !foreground => foreground = true,
+            "--json" if !as_json => as_json = true,
+            path if !path.starts_with('-') && file.is_none() => file = Some(path),
+            other => return Err(format!("unexpected open argument {other}")),
+        }
+    }
+    Ok(OpenOptions {
+        file,
+        port: port.unwrap_or(DEFAULT_PORT),
+        no_browser,
+        demo,
+        foreground,
+        as_json,
+    })
+}
+
+fn active_checkout_root() -> PathBuf {
+    env::current_dir()
+        .ok()
+        .and_then(|dir| blaze_script::repo_root_from(&dir))
+        .unwrap_or_else(blaze_script::repo_root)
+}
+
+/// Builds a `Command` that re-invokes `swarm` cleanly both when running as a standalone
+/// binary and when hosted inside `blaze-launcher` (`blaze run -q -p scripts --bin swarm`).
+fn spawn_self_command(args: &[String]) -> Result<Command, String> {
+    let exe = env::current_exe().map_err(|err| format!("current_exe: {err}"))?;
+    let is_launcher = exe
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "blaze-launcher" || name == "blaze-launcher.exe");
+    if is_launcher {
+        let blaze_bin = ["blaze", "blaze-stage0"]
+            .into_iter()
+            .map(|candidate| exe.with_file_name(candidate))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| PathBuf::from("blaze"));
+        let mut cmd = Command::new(blaze_bin);
+        cmd.current_dir(active_checkout_root())
+            .args(["run", "-q", "-p", "scripts", "--bin", "swarm", "--"])
+            .args(args);
+        Ok(cmd)
+    } else {
+        let mut cmd = Command::new(exe);
+        cmd.args(args);
+        Ok(cmd)
+    }
+}
+
+fn resolve_file_arg(file: &str) -> String {
+    let path = PathBuf::from(file);
+    fs::canonicalize(&path)
+        .unwrap_or_else(|_| {
+            if path.is_absolute() {
+                path
+            } else {
+                env::current_dir().map_or(path.clone(), |cwd| cwd.join(&path))
+            }
+        })
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Implements `swarm open [--port <port>] [--no-browser] [--demo] [--fg] [--json] [file.orc]`.
+fn open_command(options: &OpenOptions<'_>) -> Result<bool, String> {
+    let emit = |status: &str, url: &str, port: u16, pid: Option<u32>, browser: &str| {
+        if options.as_json {
+            output(&json::to_string_pretty(&format_open_json(status, url, port, pid, browser)))
+        } else {
+            output(&format_open_tab(status, url, port, pid, browser))
+        }
+    };
+
+    if options.port != 0 {
+        match probe_dashboard(options.port) {
+            DashboardProbe::OrcRunning { url, port, pid } => {
+                let browser = if options.no_browser {
+                    "skipped"
+                } else {
+                    open_in_browser(&url)?;
+                    "opened"
+                };
+                emit("reused", &url, port, pid, browser)?;
+                return Ok(true);
+            }
+            DashboardProbe::OccupiedByOther(detail) => {
+                return Err(format!(
+                    "{detail}; choose another port with `open --port <port>` (or `--port 0`)"
+                ));
+            }
+            DashboardProbe::NotListening => {}
+        }
+    }
+
+    let source = read_plan(options.file)?;
+    let result = parse_and_validate(&source);
+    let plan = match result {
+        Ok(plan) => plan,
+        Err(_) => {
+            output(&json::to_string_pretty(&validation_report(&result)))?;
+            return Ok(false);
+        }
+    };
+
+    let base_dir = orc_dir()?;
+    if options.foreground {
+        let handle = RuntimeHandle::new_dashboard(&source, plan, options.demo, base_dir.clone());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (bound, server) = ui::serve(handle.clone(), options.port, Arc::clone(&shutdown))
+            .map_err(|error| format!("start control plane: {error}"))?;
+        let bound_port = bound.port();
+        let url = dashboard_url(bound_port);
+        let pid = std::process::id();
+        handle.set_ui_url(url.clone());
+        drop(write_dashboard_pid(&base_dir, bound_port, pid));
+        if options.demo {
+            handle.start();
+        }
+        let browser = if options.no_browser {
+            "skipped"
+        } else {
+            open_in_browser(&url)?;
+            "opened"
+        };
+        let written = emit("started", &url, bound_port, Some(pid), browser);
+        if written.is_ok() {
+            while !server.is_finished() {
+                thread::sleep(TICK);
+                handle.tick();
+            }
+        }
+        shutdown.store(true, Ordering::Release);
+        server.join().map_err(|_| "control plane thread panicked".to_owned())?;
+        written?;
+        return Ok(true);
+    }
+
+    let ready_path = dashboard_ready_path(&base_dir);
+    let mut child_args = vec![
+        String::from("__dashboard"),
+        String::from("--port"),
+        options.port.to_string(),
+        String::from("--ready-file"),
+        ready_path.to_string_lossy().into_owned(),
+    ];
+    if options.demo {
+        child_args.push(String::from("--demo"));
+    }
+    if let Some(file) = options.file {
+        child_args.push(String::from("--file"));
+        child_args.push(resolve_file_arg(file));
+    }
+
+    let mut cmd = spawn_self_command(&child_args)?;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut child = cmd.spawn().map_err(|err| format!("spawn dashboard server: {err}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut ready_payload = None;
+    while Instant::now() < deadline {
+        if let Ok(text) = fs::read_to_string(&ready_path)
+            && let Ok(parsed) = json::parse(&text)
+        {
+            ready_payload = Some(parsed);
+            break;
+        }
+        if let Ok(Some(exit)) = child.try_wait() {
+            if let Ok(text) = fs::read_to_string(&ready_path)
+                && let Ok(parsed) = json::parse(&text)
+            {
+                ready_payload = Some(parsed);
+                break;
+            }
+            drop(fs::remove_file(&ready_path));
+            return Err(format!("dashboard server exited early ({exit}) before listening"));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    drop(fs::remove_file(&ready_path));
+
+    let payload = ready_payload.ok_or_else(|| {
+        format!("timed out waiting for dashboard server on port {}", options.port)
+    })?;
+    if let Some(err) = payload.get("error").and_then(Value::as_str) {
+        return Err(format!("start dashboard server: {err}"));
+    }
+    let bound_port = payload
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .unwrap_or(options.port);
+    let url = payload
+        .get("url")
+        .and_then(Value::as_str)
+        .map_or_else(|| dashboard_url(bound_port), ToOwned::to_owned);
+    let pid = payload
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|p| u32::try_from(p).ok())
+        .or_else(|| Some(child.id()));
+
+    let browser = if options.no_browser {
+        "skipped"
+    } else {
+        open_in_browser(&url)?;
+        "opened"
+    };
+    emit("started", &url, bound_port, pid, browser)?;
+    Ok(true)
+}
+
+fn dashboard_command(rest: &[String]) -> Result<bool, String> {
+    let mut file = None;
+    let mut demo = false;
+    let mut port = DEFAULT_PORT;
+    let mut ready_file = None::<PathBuf>;
+    let mut args = rest.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--file" => {
+                file = Some(args.next().ok_or_else(|| "--file requires a path".to_owned())?);
+            }
+            "--demo" => demo = true,
+            "--port" => {
+                let raw = args.next().ok_or_else(|| "--port requires a port".to_owned())?;
+                port = raw.parse().map_err(|_| format!("invalid port {raw}"))?;
+            }
+            "--ready-file" => {
+                let raw = args.next().ok_or_else(|| "--ready-file requires a path".to_owned())?;
+                ready_file = Some(PathBuf::from(raw));
+            }
+            other => return Err(format!("unexpected __dashboard argument {other}")),
+        }
+    }
+
+    let report_err = |msg: &str| {
+        if let Some(path) = &ready_file {
+            drop(write_ready_file(path, &json::object([("error", json::text(msg))])));
+        }
+    };
+
+    let source = match read_plan(file) {
+        Ok(source) => source,
+        Err(err) => {
+            report_err(&err);
+            return Err(err);
+        }
+    };
+    let plan = match parse_and_validate(&source) {
+        Ok(plan) => plan,
+        Err(errs) => {
+            let msg = errs.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
+            report_err(&msg);
+            return Err(msg);
+        }
+    };
+    let base_dir = match orc_dir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            report_err(&err);
+            return Err(err);
+        }
+    };
+
+    let handle = RuntimeHandle::new_dashboard(&source, plan, demo, base_dir.clone());
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (bound, server) = match ui::serve(handle.clone(), port, Arc::clone(&shutdown)) {
+        Ok(served) => served,
+        Err(err) => {
+            let msg = format!("bind 127.0.0.1:{port}: {err}");
+            report_err(&msg);
+            return Err(msg);
+        }
+    };
+    let bound_port = bound.port();
+    let url = dashboard_url(bound_port);
+    let pid = std::process::id();
+    handle.set_ui_url(url.clone());
+    drop(write_dashboard_pid(&base_dir, bound_port, pid));
+    if demo {
+        handle.start();
+    }
+    if let Some(path) = &ready_file {
+        let ready = json::object([
+            ("url", json::text(&url)),
+            ("port", json::of(&bound_port)),
+            ("pid", json::of(&pid)),
+        ]);
+        drop(write_ready_file(path, &ready));
+    }
+
+    while !server.is_finished() {
+        thread::sleep(TICK);
+        handle.tick();
+    }
+    shutdown.store(true, Ordering::Release);
+    server.join().map_err(|_| "control plane thread panicked".to_owned())?;
+    Ok(true)
 }
 
 fn read_plan(file: Option<&str>) -> Result<String, String> {
@@ -219,8 +556,13 @@ fn run(options: &RunOptions<'_>) -> Result<bool, String> {
         }
     };
 
-    let handle =
-        RuntimeHandle::new(&source, plan, options.demo, options.start && options.port.is_none());
+    let handle = if !options.start
+        && let Ok(base_dir) = orc_dir()
+    {
+        RuntimeHandle::new_dashboard(&source, plan, options.demo, base_dir)
+    } else {
+        RuntimeHandle::new(&source, plan, options.demo, options.start && options.port.is_none())
+    };
     run_handle(handle, options.port, options.start, false)
 }
 
@@ -238,23 +580,24 @@ fn start_command(options: &RunOptions<'_>) -> Result<bool, String> {
     let base_dir = orc_dir()?;
     let run_id = generate_run_id(&plan.name);
     if options.bg {
-        let exe = env::current_exe().map_err(|err| format!("current_exe: {err}"))?;
-        let mut cmd = Command::new(exe);
-        cmd.arg("__daemon").arg(&run_id);
+        let mut child_args = vec![String::from("__daemon"), run_id.clone()];
         if let Some(file) = options.file {
-            cmd.arg("--file").arg(file);
+            child_args.push(String::from("--file"));
+            child_args.push(resolve_file_arg(file));
         }
         if options.demo {
-            cmd.arg("--demo");
+            child_args.push(String::from("--demo"));
         }
         match options.port {
             Some(port) => {
-                cmd.arg("--port").arg(port.to_string());
+                child_args.push(String::from("--port"));
+                child_args.push(port.to_string());
             }
             None => {
-                cmd.arg("--no-ui");
+                child_args.push(String::from("--no-ui"));
             }
         }
+        let mut cmd = spawn_self_command(&child_args)?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -262,7 +605,7 @@ fn start_command(options: &RunOptions<'_>) -> Result<bool, String> {
         let child = cmd.spawn().map_err(|err| format!("spawn background daemon: {err}"))?;
         let pid = child.id();
 
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut ui_url = None;
         while Instant::now() < deadline {
             if let Ok(Some(state)) = read_state(&base_dir, &run_id) {
@@ -765,6 +1108,111 @@ fn headless_succeeded(state: &Value) -> bool {
     })
 }
 
+fn verify_dashboard_html(html: &str) -> Result<(), String> {
+    for required in [
+        "<!doctype html>",
+        "Swarm Control Plane",
+        "id=\"kpi-chart\"",
+        "id=\"kpi-table\"",
+        "id=\"calibration-badge\"",
+        "id=\"cal-cards\"",
+        "id=\"bocpd-list\"",
+        "id=\"forbids\"",
+        "id=\"recent-runs\"",
+        "id=\"fleet-table\"",
+        "id=\"amdahl-table\"",
+        "id=\"speedup-alerts\"",
+        "EventSource(\"/events\")",
+    ] {
+        if !html.contains(required) {
+            return Err(format!("dashboard HTML missing required section {required:?}"));
+        }
+    }
+    let lower = html.to_ascii_lowercase();
+    for forbidden in ["<script src=", "<link rel=\"stylesheet\"", "https://", "cdn.", "@import"] {
+        if lower.contains(forbidden) {
+            return Err(format!("dashboard HTML contains forbidden external reference {forbidden:?}"));
+        }
+    }
+    let without_svg_ns = lower.replace("http://www.w3.org/2000/svg", "");
+    if without_svg_ns.contains("http://") {
+        return Err(String::from("dashboard HTML contains unexpected http:// external reference"));
+    }
+    Ok(())
+}
+
+fn selftest_open_dashboard(plan: lang::SwarmPlan) -> Result<(), String> {
+    let default_opts = parse_open_options(&[])?;
+    if default_opts.port != DEFAULT_PORT || default_opts.no_browser || default_opts.demo {
+        return Err(String::from("selftest: unexpected default open options"));
+    }
+    let headless_args =
+        vec![String::from("--port"), String::from("4173"), String::from("--no-browser")];
+    let headless_opts = parse_open_options(&headless_args)?;
+    if headless_opts.port != 4173 || !headless_opts.no_browser {
+        return Err(String::from("selftest: failed to parse `open --port 4173 --no-browser`"));
+    }
+    if dashboard_url(headless_opts.port) != "http://127.0.0.1:4173/" {
+        return Err(String::from("selftest: unexpected dashboard_url resolution"));
+    }
+
+    let url = dashboard_url(DEFAULT_PORT);
+    let mac = browser_open_command(HostOs::MacOs, &url);
+    let linux = browser_open_command(HostOs::Linux, &url);
+    let win = browser_open_command(HostOs::Windows, &url);
+    if mac.program != "open" || mac.args != [url.as_str()] {
+        return Err(format!("selftest: unexpected macOS browser command: {mac:?}"));
+    }
+    if linux.program != "xdg-open" || linux.args != [url.as_str()] {
+        return Err(format!("selftest: unexpected Linux browser command: {linux:?}"));
+    }
+    if win.program != "cmd" || win.args != ["/c", "start", "", url.as_str()] {
+        return Err(format!("selftest: unexpected Windows browser command: {win:?}"));
+    }
+
+    verify_dashboard_html(dashboard_html())?;
+
+    let handle = RuntimeHandle::new(EXAMPLE, plan, false, false);
+    let state = handle.state();
+    for key in [
+        "kpis",
+        "bocpd",
+        "calibration",
+        "board",
+        "recent_runs",
+        "machines",
+        "amdahl_scaling",
+        "speedup_alerts",
+        "server_pid",
+    ] {
+        if state.get(key).is_none() {
+            return Err(format!("selftest: dashboard state missing key {key:?}"));
+        }
+    }
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (bound, server) = ui::serve(handle, 0, Arc::clone(&shutdown))
+        .map_err(|err| format!("selftest: bind ephemeral dashboard: {err}"))?;
+    let bound_port = bound.port();
+    let probe = probe_dashboard(bound_port);
+    shutdown.store(true, Ordering::Release);
+    server.join().map_err(|_| String::from("selftest: dashboard server thread panicked"))?;
+
+    let expected_url = dashboard_url(bound_port);
+    match probe {
+        DashboardProbe::OrcRunning { url: probed_url, port, pid }
+            if probed_url == expected_url && port == bound_port && pid == Some(std::process::id()) =>
+        {
+            let formatted = format_open_tab("reused", &probed_url, port, pid, "skipped");
+            if !formatted.contains(&expected_url) || !formatted.contains("browser: skipped") {
+                return Err(format!("selftest: malformed open status line: {formatted}"));
+            }
+            Ok(())
+        }
+        other => Err(format!("selftest: expected OrcRunning on {bound_port}, got {other:?}")),
+    }
+}
+
 fn selftest() -> Result<bool, String> {
     let result = parse_and_validate(EXAMPLE);
     let plan = match result {
@@ -774,6 +1222,7 @@ fn selftest() -> Result<bool, String> {
             return Ok(false);
         }
     };
+    selftest_open_dashboard(plan.clone())?;
     let handle = RuntimeHandle::new(EXAMPLE, plan, true, true);
     for _ in 0..96 {
         handle.tick();
