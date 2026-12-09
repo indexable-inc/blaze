@@ -33,7 +33,9 @@ mod equal;
 mod grant;
 mod guest;
 mod host;
+pub mod impl_for;
 mod plant;
+pub mod types;
 pub mod wire;
 
 #[cfg(test)]
@@ -50,7 +52,22 @@ pub use host::{
     Crash, Done, Effect, Ended, Event, EventKind, Fact, FactKind, Facts, Finding, Findings, Found, Grant, Host, HostError, HostOpts,
     HostState, Nanos, OutFile,
 };
+pub use impl_for::{
+    AssocItemKind, AssocItemTemplate, ExistingAssocItem, ExpandedAssocItem, ExpandedAssocList,
+    FieldInterpProp, IMPL_FOR_EXPANSION_DOMAIN, IdentSegment, ImplForError, MAX_EXPANDED_ITEMS,
+    MAX_TEMPLATE_SEGMENTS, expand_impl_for, expand_impl_for_into, interpolate_and_validate_ident,
+    parse_ident_template, recompute_expansion_digest,
+};
 pub use plant::HostPlant;
+pub use types::{
+    ComptimeType, ComptimeTypeArena, FieldDesc, FieldVis, IdentError, MAX_CYCLE_DEPTH,
+    MAX_CYCLE_VISITS, MAX_GENERIC_ARGS, MAX_SYNTHESIZED_FIELDS, PrimType,
+    SYNTHESIZED_STRUCT_DOMAIN, SourceStructEntry, StructDesc, StructRepr, SynthesizedField,
+    SynthesizedStructEntry, SynthesizedStructKey, TYPE_KEY_DOMAIN, TextSpan, TypeExprKind, TypeKey,
+    TypeSynthesisError, diff_fn_key, is_rust_keyword, partial_fn_key, soa_columns_fn_key,
+    strip_raw_ident, synthesize_diff, synthesize_mapped_fields, synthesize_partial,
+    synthesize_soa_columns, validate_ident,
+};
 pub use wire::{WireError, WireLimits};
 
 /// The protocol's version: the guest's `Hello` names it, and the host refuses another. Every

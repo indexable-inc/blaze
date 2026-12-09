@@ -31,6 +31,7 @@ extern crate std;
 
 /// The integer and float rules for constant evaluation on bits.
 pub mod arith;
+pub mod comptime_types;
 mod drop_ask;
 mod error;
 pub mod layout;
@@ -52,6 +53,10 @@ use blaze_typeck::{
     AdjustKind, BodyView, Checked, Def, ExprId, Fetch, ItemKey, List, PTy, PTys, PatId, PortableTys, Range, UnionPat,
 };
 
+pub use comptime_types::{
+    COMPTIME_TYPE_RECORD_DOMAIN, ComptimeTypeEvaluator, ConstTypeEvalResult,
+    comptime_type_record_key,
+};
 pub use error::{At, ConstError, Op, PanicPart, Refusal};
 pub use layout::{IntRepr, Layout, LayoutCx, LayoutFacts, Layouts, Missing, ReprAttrs, TagWrite, ValidRange};
 pub use lit::LitError;

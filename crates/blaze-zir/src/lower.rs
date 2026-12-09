@@ -491,8 +491,9 @@ fn finish_node(file: &mut ZirFile, spans: &mut [ItemSpan], frame: &Frame,
     }
     if frame.kind == K::NAME && frame.item != NONE && parents.last().is_some_and(|p| p.own_item) && at > frame.token {
         let ptr = file.item_name[frame.item as usize] as usize;
-        let r = file.token_ranges[frame.token as usize];
-        file.extra[ptr] = r.start; file.extra[ptr + 1] = r.len();
+        let start = file.token_ranges[frame.token as usize].start;
+        let end = file.token_ranges[(at - 1) as usize].end;
+        file.extra[ptr] = start; file.extra[ptr + 1] = end - start;
     }
 }
 

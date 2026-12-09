@@ -22,6 +22,8 @@ blaze-cbor.workspace = true
 blaze-blake3.workspace = true
 # Roots, mounts, RelPath and the read list with its one check.
 blaze-roots.workspace = true
+# UAX #31 XID_Start / XID_Continue identifier validation (Rule 30: zero duplicate tables).
+blaze-unicode.workspace = true
 
 [dev-dependencies]
 # The simulation: a drawn model guest, the oracle, planted-bug controls.

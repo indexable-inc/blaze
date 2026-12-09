@@ -1389,7 +1389,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             return true;
         }
         if matches!(p.kind, STMT_LIST | MACRO_STMTS) && is_item(kind)
-            || p.kind == ASSOC_ITEM_LIST && (is_item(kind) || kind == MACRO_CALL)
+            || p.kind == ASSOC_ITEM_LIST && (is_item(kind) || kind == MACRO_CALL || kind == FOR_EXPR)
         {
             return true;
         }
