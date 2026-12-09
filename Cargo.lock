@@ -565,6 +565,7 @@ dependencies = [
  "blaze-own",
  "blaze-roots",
  "blaze-sim",
+ "blaze-unicode",
 ]
 
 [[package]]
@@ -604,6 +605,7 @@ name = "blaze-consteval"
 version = "0.0.0"
 dependencies = [
  "blaze-build",
+ "blaze-comptime",
  "blaze-consteval",
  "blaze-expand",
  "blaze-hash",
@@ -1551,6 +1553,7 @@ dependencies = [
  "blaze-hex",
  "blaze-json",
  "blaze-own",
+ "blaze-tab",
 ]
 
 [[package]]
@@ -1795,6 +1798,7 @@ dependencies = [
  "blaze-cbor",
  "blaze-check",
  "blaze-columns",
+ "blaze-comptime",
  "blaze-core",
  "blaze-data",
  "blaze-deflate",
@@ -1996,6 +2000,7 @@ name = "blaze-typeck"
 version = "0.0.0"
 dependencies = [
  "blaze-air",
+ "blaze-comptime",
  "blaze-expand",
  "blaze-formal",
  "blaze-format-core",
@@ -2097,6 +2102,7 @@ name = "blaze-zir"
 version = "0.0.0"
 dependencies = [
  "blaze-blake3",
+ "blaze-comptime",
  "blaze-expand",
  "blaze-format",
  "blaze-hash",
