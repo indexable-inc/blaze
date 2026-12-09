@@ -18,18 +18,22 @@ use super::{
         AbCausalReport, AbPairSample, IntermediateMetrics, KpiMetric, KpiSample, PairOrder,
         analyze_interleaved_ab, bocpd_detect, interleaved_schedule,
     },
-    decision::{HistoryStore, ProbeSource, ProbeSpec},
+    decision::{
+        DEFAULT_AMDAHL_P_PAR, HistoryStore, ProbeSource, ProbeSpec, amdahl_time_s,
+        detect_speedup_opportunity, finite_or,
+    },
     lang::{Engine, PlanNotice, SwarmPlan, ValidationError, parse_and_validate},
     sched::{Directive, Event, NodeStatus, SwarmEngine},
     store::{
-        RunStore, append_history_forbid, append_history_record, default_repo_kpis_path,
-        default_repo_machines_path, default_repo_priors_path, load_history, load_kpis,
-        load_machines, update_fleet_lease,
+        FleetLease, RunStore, RunSummary, append_history_forbid, append_history_record,
+        default_repo_kpis_path, default_repo_machines_path, default_repo_priors_path, list_runs,
+        load_history, load_kpis, load_machines, read_fleet_leases, update_fleet_lease,
     },
 };
 
 pub(super) const TICK: Duration = Duration::from_millis(250);
 const DEMO_STEP_MS: u64 = 15_000;
+const EXTERNAL_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub(super) struct RuntimeHandle(Arc<Mutex<LiveSession>>);
@@ -40,6 +44,7 @@ struct LiveSession {
     demo: bool,
     running: bool,
     clock: Instant,
+    last_refresh: Instant,
     now_ms: u64,
     generation: u64,
     children: BTreeMap<String, Worker>,
@@ -61,6 +66,19 @@ impl RuntimeHandle {
         let history = load_history(Path::new("/nonexistent"), priors_path.exists().then_some(priors_path.as_path()));
         let kpis = load_kpis(Path::new("/nonexistent"), kpis_path.exists().then_some(kpis_path.as_path()));
         Self::build(source, plan, demo, running, history, None, None, kpis)
+    }
+
+    pub(super) fn new_dashboard(
+        source: &str,
+        plan: SwarmPlan,
+        demo: bool,
+        base_dir: PathBuf,
+    ) -> Self {
+        let priors_path = default_repo_priors_path();
+        let kpis_path = default_repo_kpis_path();
+        let history = load_history(&base_dir, priors_path.exists().then_some(priors_path.as_path()));
+        let kpis = load_kpis(&base_dir, kpis_path.exists().then_some(kpis_path.as_path()));
+        Self::build(source, plan, demo, demo, history, None, Some(base_dir), kpis)
     }
 
     pub(super) fn new_persistent(
@@ -106,6 +124,7 @@ impl RuntimeHandle {
             demo,
             running: false,
             clock: Instant::now(),
+            last_refresh: Instant::now(),
             now_ms: 0,
             generation: 0,
             children: BTreeMap::new(),
@@ -137,7 +156,9 @@ impl RuntimeHandle {
     }
 
     pub(super) fn state(&self) -> Value {
-        self.lock().snapshot()
+        let mut session = self.lock();
+        session.refresh_external_state_if_stale();
+        session.snapshot()
     }
 
     pub(super) fn start(&self) {
@@ -150,6 +171,7 @@ impl RuntimeHandle {
 
     pub(super) fn subscribe(&self) -> mpsc::Receiver<String> {
         let mut session = self.lock();
+        session.refresh_external_state_if_stale();
         let (sender, receiver) = mpsc::sync_channel(2);
         if sender.try_send(json::to_string(&session.snapshot())).is_ok() {
             session.subscribers.push(sender);
@@ -159,6 +181,7 @@ impl RuntimeHandle {
 
     pub(super) fn tick(&self) -> bool {
         let mut session = self.lock();
+        session.refresh_external_state_if_stale();
         if session.running && !session.engine.is_finished() {
             let before = session.now_ms;
             session.update_clock(true);
@@ -327,12 +350,42 @@ impl LiveSession {
         }
     }
 
+    fn refresh_external_state_if_stale(&mut self) {
+        let Some(base_dir) = self.history_base_dir.clone() else {
+            return;
+        };
+        if self.last_refresh.elapsed() < EXTERNAL_REFRESH_INTERVAL {
+            return;
+        }
+        self.last_refresh = Instant::now();
+        let priors_path = default_repo_priors_path();
+        let kpis_path = default_repo_kpis_path();
+        let machines_path = default_repo_machines_path();
+        let history = load_history(&base_dir, priors_path.exists().then_some(priors_path.as_path()));
+        for (tool, mode, reason) in history.forbidden_arms() {
+            let exists = self
+                .engine
+                .board
+                .forbids
+                .iter()
+                .any(|rule| rule.key == tool && rule.mode == mode);
+            if !exists {
+                self.engine.board.add_forbid(self.now_ms, "history_bandit", &tool, &mode, &reason);
+            }
+        }
+        self.engine.history = history;
+        self.kpis = load_kpis(&base_dir, kpis_path.exists().then_some(kpis_path.as_path()));
+        let machines = load_machines(machines_path.exists().then_some(machines_path.as_path()));
+        self.engine.set_machines(machines);
+    }
+
     fn snapshot(&self) -> Value {
         let mut state = self.engine.snapshot();
         if let Some(fields) = state.as_map_mut() {
             drop(fields.put("demo", Value::Bool(self.demo)));
             drop(fields.put("source", json::text(&self.source)));
             drop(fields.put("active", Value::Bool(self.running && !self.engine.is_finished())));
+            drop(fields.put("server_pid", json::of(&std::process::id())));
             drop(fields.put("logs", json::list(self.logs.iter().cloned())));
             if let Some(store) = &self.run_store {
                 drop(fields.put("run_id", json::text(store.run_id())));
@@ -357,6 +410,86 @@ impl LiveSession {
             drop(fields.put(
                 "latest_ab",
                 self.latest_ab.as_ref().map_or(Value::Null, AbCausalReport::snapshot),
+            ));
+
+            let baselines = self.engine.history.calibrated_baselines();
+            let priors_json = baselines.iter().map(|b| {
+                json::object([
+                    ("job_key", json::text(&b.job_key)),
+                    ("expected_s", json::of(&finite_or(b.expected_s, 0.0))),
+                    ("sigma", json::of(&finite_or(b.sigma, 0.3))),
+                    ("p_hang", json::of(&finite_or(b.p_hang, 0.05))),
+                    ("p_par", json::of(&finite_or(b.p_par, DEFAULT_AMDAHL_P_PAR))),
+                    ("samples", json::of(&b.samples)),
+                    ("pass_rate", json::of(&finite_or(b.pass_rate, 0.5))),
+                    ("note", json::text(&b.note)),
+                ])
+            });
+            drop(fields.put("priors", json::list(priors_json)));
+
+            let recent_runs: Vec<RunSummary> =
+                self.history_base_dir.as_deref().map_or_else(Vec::new, list_runs);
+            let fleet_leases: Vec<FleetLease> =
+                self.history_base_dir.as_deref().map_or_else(Vec::new, read_fleet_leases);
+            drop(fields.put("recent_runs", json::list(recent_runs.iter().map(RunSummary::snapshot))));
+            drop(fields.put("fleet_leases", json::list(fleet_leases.iter().map(FleetLease::snapshot))));
+
+            let primary = self.engine.machines.first();
+            let local_machine = primary.map_or("local-mac", |m| m.machine_id.as_str());
+            let local_cores = primary.map_or(16, |m| m.cores.max(1));
+            let local_speed = primary.map_or(1.0, |m| m.speed_factor.max(0.1));
+            let mut combined_alerts = self.engine.speedup_alerts.clone();
+            let mut amdahl_rows = Vec::with_capacity(baselines.len());
+            for prior in &baselines {
+                let t_2c_s = amdahl_time_s(prior.expected_s, prior.p_par, 2);
+                let t_local_s =
+                    amdahl_time_s(prior.expected_s, prior.p_par, local_cores) / local_speed;
+                let mut best_machine = local_machine;
+                let mut best_cores = local_cores;
+                let mut t_best_s = t_local_s;
+                for m in &self.engine.machines {
+                    let t_m = amdahl_time_s(prior.expected_s, prior.p_par, m.cores.max(1))
+                        / m.speed_factor.max(0.1);
+                    if t_m < t_best_s {
+                        t_best_s = t_m;
+                        best_machine = m.machine_id.as_str();
+                        best_cores = m.cores;
+                    }
+                }
+                let speedup_ratio = if t_best_s > 1e-6 { t_2c_s / t_best_s } else { 1.0 };
+                let opp = detect_speedup_opportunity(
+                    &prior.job_key,
+                    prior.expected_s,
+                    prior.p_par,
+                    2,
+                    &self.engine.machines,
+                );
+                let recommendation = opp.as_ref().map(|o| o.recommendation.clone());
+                if let Some(opp) = opp
+                    && !combined_alerts.iter().any(|existing| existing.job == opp.job)
+                {
+                    combined_alerts.push(opp);
+                }
+                amdahl_rows.push(json::object([
+                    ("job_key", json::text(&prior.job_key)),
+                    ("p_par", json::of(&finite_or(prior.p_par, DEFAULT_AMDAHL_P_PAR))),
+                    ("expected_s", json::of(&finite_or(prior.expected_s, 0.0))),
+                    ("t_2c_s", json::of(&finite_or(t_2c_s, 0.0))),
+                    ("t_local_s", json::of(&finite_or(t_local_s, 0.0))),
+                    ("local_machine", json::text(local_machine)),
+                    ("local_cores", json::of(&local_cores)),
+                    ("t_best_s", json::of(&finite_or(t_best_s, 0.0))),
+                    ("best_machine", json::text(best_machine)),
+                    ("best_cores", json::of(&best_cores)),
+                    ("speedup_ratio", json::of(&finite_or(speedup_ratio, 1.0))),
+                    ("alert", Value::Bool(speedup_ratio > 1.5)),
+                    ("recommendation", json::of(&recommendation)),
+                ]));
+            }
+            drop(fields.put("amdahl_scaling", json::list(amdahl_rows)));
+            drop(fields.put(
+                "speedup_alerts",
+                json::list(combined_alerts.iter().map(|a| a.snapshot())),
             ));
         }
         state
