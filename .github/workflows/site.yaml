@@ -16,6 +16,9 @@ on:
       - "site/install.ps1"
       - "docs/demo*"
       - "docs/paper/blaze.pdf"
+      # The mark's files outside site/ (written by site/scripts/brand.ts, held by `bun run brand:check`).
+      - "docs/brand/**"
+      - "crates/blaze-ecs/src/ui/logo.svg"
       - ".github/workflows/site.yaml"
   pull_request:
     paths:
@@ -28,6 +31,9 @@ on:
       - "site/install.ps1"
       - "docs/demo*"
       - "docs/paper/blaze.pdf"
+      # The mark's files outside site/ (written by site/scripts/brand.ts, held by `bun run brand:check`).
+      - "docs/brand/**"
+      - "crates/blaze-ecs/src/ui/logo.svg"
       - ".github/workflows/site.yaml"
   workflow_dispatch:
 
@@ -106,6 +112,8 @@ jobs:
         with:
           node-version: 24
       - run: bun install --frozen-lockfile
+      # Every logo, icon and README header is what scripts/brand.ts draws (a hand edit or a stale grid fails here).
+      - run: bun run brand:check
       - run: bun run build
       - run: bun run check
       # Without the token there is nothing to deploy with: the build above is still checked, and

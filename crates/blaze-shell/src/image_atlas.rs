@@ -1273,7 +1273,7 @@ impl ImageAtlas {
             return Some(AtlasEntry { slot, anim: None });
         }
 
-        // Multi-frame WebP/GIF animation (`header-dark.webp`, animated GIFs).
+        // Multi-frame WebP/GIF animation (animated WebPs, `docs/brand/readme-dark.gif`).
         let capped = count.min(600);
         let mut frame_ends_ms = Vec::with_capacity(capped);
         let mut total_ms = 0u64;
@@ -1365,9 +1365,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_animated_webp_and_avif_and_svg_chart() {
+    fn decodes_animated_gif_and_avif_and_svg_chart() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let fire = root.join("docs/brand/fire/header-dark.webp");
+        let fire = root.join("docs/brand/readme-dark.gif");
         let life = root.join("docs/demo.avif");
         let chart = root.join("docs/benchmarks/charts/trend-macos-arm64-live-dark.svg");
 
@@ -1376,8 +1376,8 @@ mod tests {
             let q = ImageQuad {
                 x: 0.0,
                 y: 0.0,
-                w: 344.0,
-                h: 184.0,
+                w: 148.0,
+                h: 192.0,
                 path: fire.to_string_lossy().into_owned(),
                 alpha: 1.0,
                 circle: false,
@@ -1385,7 +1385,7 @@ mod tests {
             };
             let (insts, anim) = atlas.rasterize_quads(core::slice::from_ref(&q), 0, 1000.0);
             assert_eq!(insts.len(), 1);
-            assert!(anim, "header-dark.webp must be recognized as animated");
+            assert!(anim, "readme-dark.gif must be recognized as animated");
             atlas.pending.clear();
             let (_, _) = atlas.rasterize_quads(core::slice::from_ref(&q), 400, 1000.0);
             assert!(!atlas.pending.is_empty(), "advancing timestamp must upload next animation frame");

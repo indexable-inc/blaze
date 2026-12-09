@@ -17,7 +17,7 @@
  * Machines: the things that are objects of the world look the same in both themes: the scene's HUD, the scoreboard,
  *   the ending and the footer. They carry `.machine`, which sets the light tokens again on itself, and they use the
  *   screen's own colours (--crt, --crt-ink, --crt-dim, --crt-fire) and the night's (--night, --hud-ink).
- * Type: Inter at weight 800, tight, for the page's headlines and titles; Departure Mono (--pixel) for the logo,
+ * Type: Inter at weight 800, tight, for the page's headlines and titles; Departure Mono (--pixel) for
  *   numbers and HUD labels only, set at whole multiples of its 11 px grid (11, 22, 33, 44, 66, 88, 110) so its pixels
  *   stay square; Inter for running text; Berkeley Mono for code. Over the scene (the opening and the ending) the
  *   words are in Jersey, a pixel face set on the scene's own pixel grid: see "The opening".
@@ -208,9 +208,11 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 
 /* A pixel drawing (gen/home.ts `px`): crisp rects, sized in whole multiples of its grid. */
 .px { display: inline-block; flex: none; shape-rendering: crispEdges; }
+.pf-k { fill: #1d1a16; }
 .pf-a { fill: var(--fire); }
 .pf-b { fill: var(--ember); }
 .pf-c { fill: var(--flame); }
+.pf-w { fill: #fff6d8; }
 .pm { fill: currentColor; }
 .ps-a { fill: var(--moss); }
 .ps-b { fill: var(--moss-pale); }
@@ -325,22 +327,24 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   font-size: var(--fs-small);
 }
 .bar-left { display: flex; align-items: center; gap: 26px; min-width: 0; }
-/* The logo: the flame and the name in the pixel face. On the page it is ink; over the scene (.hero, below) it is
-   larger, pale and outlined in the night's dark, like a game's title. */
+/* The lockup (site/scripts/brand.ts: the flame and "blaze", `56x16` cells, one pixel a cell): whole multiples only. */
 .logo {
   display: inline-flex;
-  align-items: flex-end;
-  gap: 11px;
+  align-items: center;
   min-height: 44px;
   color: var(--ink);
 }
-.logo-flame {
-  margin-bottom: 3px;
+.logo-mark,
+.logo-mark img {
+  display: block;
 }
-.logo-word {
-  padding-bottom: 0;
-  font: 400 33px/1 var(--pixel);
-  font-variant-ligatures: none;
+.logo-mark img {
+  width: 112px;
+  height: 32px;
+  image-rendering: pixelated;
+}
+.logo:hover .logo-mark {
+  filter: brightness(1.08);
 }
 .bar-by { display: flex; align-items: center; gap: 20px; color: var(--ink-soft); }
 .by-ix { display: inline-flex; align-items: center; gap: 2px; }
@@ -374,7 +378,12 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .hud-chip:active { translate: 0 var(--px); box-shadow: var(--box), var(--bevel); }
 .hud-chip.lnk-here { background: var(--chip); box-shadow: var(--box); color: var(--flame); }
 .chip-ext { margin-top: -2px; }
-.page-doc .bar { background: repeating-linear-gradient(90deg, var(--shade) 0 6px, transparent 6px 12px) left bottom / 100% 3px no-repeat; }
+.page-doc .bar {
+  --bar-h: 82px;
+  box-sizing: border-box;
+  padding-bottom: 3px;
+  background: repeating-linear-gradient(90deg, var(--shade) 0 6px, transparent 6px 12px) left bottom / 100% 3px no-repeat;
+}
 .page-doc .bar-links { margin-right: var(--px); }
 
 /* ---------- The opening: the game's title screen ----------
@@ -468,28 +477,18 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .hero .bar {
   position: relative;
   z-index: 3;
+  box-sizing: border-box;
   padding: 0 var(--gutter);
   pointer-events: none;
 }
 .hero .bar a, .hero .bar button { pointer-events: auto; }
 .hero a:focus-visible, .hero button:focus-visible { outline-color: var(--flame); }
-/* The title-screen logo: one font pixel is 4 px here, and so is the dark outline, which is twice as deep under the letters. */
-.hero .logo { gap: 14px; color: #fff6dc; }
-.hero .logo-flame {
-  width: 44px;
-  height: 56px;
-  margin-bottom: 4px;
-  filter: drop-shadow(4px 0 0 var(--night)) drop-shadow(-4px 0 0 var(--night)) drop-shadow(0 4px 0 var(--night)) drop-shadow(0 -4px 0 var(--night));
+/* The title-screen lockup (3 px a cell): its own ring of ink and hard drop, as the title has, read over any sky. */
+.hero .logo-mark img {
+  width: 168px;
+  height: 48px;
 }
-.hero .logo-word {
-  padding-bottom: 0;
-  font-size: 44px;
-  text-shadow:
-    4px 0 0 var(--night), -4px 0 0 var(--night), 0 -4px 0 var(--night), 4px -4px 0 var(--night), -4px -4px 0 var(--night),
-    0 4px 0 var(--night), 4px 4px 0 var(--night), -4px 4px 0 var(--night), 0 8px 0 var(--night), 4px 8px 0 var(--night), -4px 8px 0 var(--night);
-}
-.hero .logo:hover .logo-word { color: var(--flame); }
-/* Who is behind it, and the chips: dark glass plates, so they read in any weather the scene has (rain is white). */
+/* Who is behind it, and the chips: dark glass plates, vertically centred with the lockup. */
 .hero .bar-by {
   height: 38px;
   box-sizing: border-box;
@@ -508,7 +507,8 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 /* On the title screen the chips' words are set as words (the pixel face at its own size, in their own case). */
 .hero .hud-chip { font-size: 11px; letter-spacing: 0.02em; text-transform: none; }
 
-/* The poster fills the opening. The video fades in over it once a frame is available. */
+/* The poster fills the opening; the video fades in (`data-video`), then on capable desktops the live WebGPU canvas
+   cross-fades over it (`data-live`) and hides the video underneath. */
 .print {
   position: absolute;
   inset: 0;
@@ -516,17 +516,24 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   margin: 0;
   overflow: hidden;
 }
-.print-still, .print-still img, .print-live {
+.print-still, .print-still img, .print-video, .print-live {
   position: absolute;
   inset: 0;
   display: block;
   width: 100%;
   height: 100%;
 }
-.print-still img, .print-live { object-fit: cover; }
-.print-still img, .ending-still img, .print-live { image-rendering: pixelated; }
-.print-live { opacity: 0; transition: opacity 0.25s ease; }
+.print-still img, .print-video { object-fit: cover; }
+.print-still img, .ending-still img, .print-video, .print-live {
+  image-rendering: crisp-edges;
+  image-rendering: pixelated;
+}
+.print-video { opacity: 0; transition: opacity 0.25s ease; }
+.print[data-video] .print-video { opacity: 1; }
+.print-live { opacity: 0; transition: opacity 0.5s ease; }
 .print[data-live] .print-live { opacity: 1; }
+.print[data-live] .print-video { opacity: 0; visibility: hidden; transition: opacity 0.5s ease, visibility 0s 0.5s; }
+.print[data-live] .print-still { visibility: hidden; transition: visibility 0s 0.5s; }
 /* No scrim over the scene. This span is only the picture's foot running into the night on a phone (see there). */
 .print-shade { display: none; }
 /* The scene's foot breaks into the page in a dither. */
@@ -1575,7 +1582,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .sig-row { display: flex; align-items: center; gap: 20px; margin-bottom: 10px; }
 .sig-svg { width: 150px; max-width: 60%; color: var(--hud-ink); margin-left: -2px; }
 .sig-svg svg { width: 100%; height: auto; display: block; fill: currentColor; }
-.flame-l { width: 22px; height: 28px; }
+.flame-l { width: 32px; height: 32px; }
 .sign-line, .sign-contact { margin: 0; font-size: var(--fs-small); line-height: 1.6; color: var(--crt-dim); }
 .sign-contact { display: flex; gap: 0 24px; flex-wrap: wrap; }
 .sign-contact .lnk { display: inline-flex; align-items: center; min-height: 44px; color: var(--hud-ink); text-decoration: underline; text-decoration-color: var(--crt-fire); text-underline-offset: 4px; text-decoration-thickness: 2px; }
@@ -1679,9 +1686,8 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   box-sizing: border-box;
 }
 .dz-night { fill: var(--night); }
-.foot-logo { gap: 9px; margin-right: 12px; color: var(--hud-ink); }
-.foot-logo .logo-flame { margin-bottom: 2px; }
-.foot-logo .logo-word { padding-bottom: 0; font-size: 22px; text-shadow: none; }
+.foot-logo { margin-right: 12px; margin-top: -10px; color: var(--hud-ink); }
+.foot-logo .logo-mark img { width: 112px; height: 32px; }
 .footer-night .footer-links { margin-right: auto; }
 .footer-night .lnk { color: var(--hud-ink); }
 .footer-night .lnk:hover, .foot-logo:hover { color: var(--flame); }
@@ -1715,7 +1721,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   /* client/home.ts puts `live` on <html>, then `in` on each [data-reveal] as it comes into view. */
 }
 @media (prefers-reduced-motion: reduce) {
-  .print-live { display: none; }
+  .print-video, .print-live { display: none; }
   *, *::before, *::after { transition: none !important; }
   .fp-loading .fp-play { animation: none; }
   .ci:hover, .ci:active { translate: none; }
@@ -1742,7 +1748,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   .view-fig { grid-column: 6 / span 7; margin-left: 8px; }
   .view-fig > .art + .plate { margin: -36px 18px 0 15px; }
   .contents { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .hero, .ending { --col: 420px; --bar-h: 84px; }
+  .hero, .ending { --col: 420px; }
   .hero, .ending { --k: 2; }
   .hero { --veil: 0.68; }
   /* The install line a step smaller and its hint only the mark, to keep to the narrow column. */
@@ -1767,19 +1773,11 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   .bar { gap: 8px 12px; }
   .hud-chip { height: 44px; }
   .page-doc .bar-by { display: none; }
-  .hero { display: block; min-height: 0; --bar-h: 68px; }
-  .hero .bar { pointer-events: auto; }
-  .hero .logo { gap: 11px; }
-  .hero .logo-flame {
-    width: 33px;
-    height: 42px;
-    margin-bottom: 3px;
-    filter: drop-shadow(3px 0 0 var(--night)) drop-shadow(-3px 0 0 var(--night)) drop-shadow(0 3px 0 var(--night)) drop-shadow(0 -3px 0 var(--night));
-  }
-  .hero .logo-word {
-    padding-bottom: 0;
-    font-size: 33px;
-    text-shadow: none;
+  .hero { display: block; min-height: 0; --bar-h: 76px; }
+  .hero .bar { padding: 4px var(--gutter) 4px; pointer-events: auto; }
+  .hero .logo-mark img {
+    width: 112px;
+    height: 32px;
   }
   /* Who is behind it moves onto the scene's top left. */
   .hero .bar-by { position: absolute; z-index: 3; top: calc(100% + 12px); left: 12px; height: 44px; gap: 12px; padding: 0 12px 0 11px; }
@@ -1814,7 +1812,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 }
 @media (max-width: 700px) {
   .print, .ending-still, .ending-shade { aspect-ratio: 1 / 1.06; }
-  .print-still img, .print-live { object-position: 50% 72%; }
+  .print-still img, .print-video, .print-live { object-position: 50% 72%; }
   .ending-still img { object-position: 50% 60%; }
   .backed .lnk { gap: 7px; }
   /* The phone frame: its art pixel is one CSS pixel; the title's pixel is three of them, the text face Jersey 15. */
@@ -1883,19 +1881,19 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   .footer-night { padding: 16px 0 22px; }
 }
 @media (max-width: 580px) {
-  .hero { --bar-h: 116px; }
-  .bar { flex-wrap: wrap; row-gap: 8px; box-sizing: border-box; min-height: var(--bar-h); height: auto; padding-block: 8px 12px; }
-  .hero .bar { padding-block: 8px 12px; }
-  .bar-links { flex: 1 0 100%; flex-wrap: wrap; gap: 8px; }
+  .hero { --bar-h: 138px; }
+  .bar { flex-wrap: wrap; row-gap: 8px; box-sizing: border-box; min-height: var(--bar-h); height: auto; padding-block: 6px 12px; }
+  .hero .bar { padding-block: 6px 12px; }
+  .bar-links, .page-doc .bar-links { flex: 1 0 100%; flex-wrap: wrap; gap: 8px; margin-bottom: 0; }
 }
-/* On narrow phones, bring the chips closer and make the hero logo a step smaller. */
+/* On narrow phones, bring the chips closer and make the wordmark a step smaller (`2px/cell`). */
 @media (max-width: 440px) {
+  .hero { --bar-h: 116px; }
   .bar-links { gap: 6px; }
   .hud-chip { padding-inline: 10px; }
   .bar .chip-ext { display: none; }
-  .hero .logo { gap: 8px; }
-  .hero .logo-flame { width: 22px; height: 28px; margin-bottom: 2px; }
-  .hero .logo-word { padding-bottom: 0; font-size: 22px; }
+  .logo-mark img,
+  .hero .logo-mark img { width: 112px; height: 32px; }
 }
 @media (max-width: 400px) {
   .claim-x { font-size: 55px; }

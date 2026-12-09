@@ -2,7 +2,10 @@
 
 <p>
   <a href="https://ix.dev/blaze/">
-    <img alt="blaze — The Rust compiler built for AI agents" src="docs/assets/blaze-og.webp" width="100%">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/brand/readme-dark.gif">
+      <img alt="blaze" src="docs/brand/readme-light.gif" width="148" height="192">
+    </picture>
   </a>
 </p>
 
@@ -76,6 +79,21 @@ irm https://raw.githubusercontent.com/indexable-inc/blaze/main/site/install.ps1 
 | **Linux ARM64** | `aarch64-unknown-linux-gnu` | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/status-tier1-dark.svg"><img alt="Tier 1 · Supported" src="docs/assets/status-tier1-light.svg" height="22"></picture> |
 | **Linux x86-64** | `x86_64-unknown-linux-gnu` | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/status-supported-dark.svg"><img alt="Supported" src="docs/assets/status-supported-light.svg" height="22"></picture> |
 | **Windows x86-64** | `x86_64-pc-windows-msvc` | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/status-experimental-dark.svg"><img alt="Experimental" src="docs/assets/status-experimental-light.svg" height="22"></picture> |
+
+---
+
+## Related Projects
+
+Other LLVM-free Rust compiler projects take different architectural approaches.
+
+| | **Blaze** | [**Flint**](https://github.com/Ataraxy-Labs/flint) | [**Forge**](https://github.com/0xtlt/forge) |
+| :--- | :--- | :--- | :--- |
+| **Architecture** | Standalone compiler & build system (no `rustc`, `cargo`, or LLVM) | `rustc` codegen backend (`-Zcodegen-backend`) + Cargo `RUSTC_WRAPPER` | `rustc` codegen backend (`-Zcodegen-backend`) + Cargo `RUSTC_WRAPPER` |
+| **Frontend** | Clean-slate Rust frontend (parse, typeck, borrowck, lints) | `rustc` (pinned nightly) | `rustc` (stable & pinned nightly) |
+| **Codegen & Optimizer** | Custom LLVM-free LIR optimizer & native codegen (`aarch64`, `x86-64`) | Custom LLVM-free SSA IR, optimizer & LTO (`aarch64`, `x86-64`); per-crate LLVM fallback | Custom LLVM-free SSA IR, optimizer & LTO (`aarch64`, `x86-64`, `wasm32`); per-crate LLVM fallback |
+| **Execution & Linking** | Lazy JIT + PGO by default (no link step); optional AOT Mach-O / ELF / PE export | Mach-O / ELF `.o` objects linked via `rustc`'s linker | Mach-O / ELF / COFF / Wasm `.o` objects linked via `rustc`'s linker |
+| **Caching & Granularity** | Content-addressed **per-item** store shared across checkouts; reruns only affected checks & tests | Content-addressed **per-crate** store (APFS clones on macOS) + whole-build replay on clean git trees | Content-addressed **per-crate** store (CoW clones on APFS / reflink / ReFS) across checkouts |
+| **Targets & Scope** | macOS arm64, Linux arm64/x86-64, experimental Windows x64; optional `bstd` & Rust extensions | macOS & Linux (`aarch64`, `x86-64`, glibc & musl) | macOS, Linux (glibc & musl), Apple mobile, Android, `wasm32`, experimental Windows x64; built-in Cargo workflow tools |
 
 ---
 

@@ -85,7 +85,7 @@ use blaze_drive::cells::Cell;
 use blaze_drive::{Input, Key, Kind, Locate, Name};
 use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, Task, View};
 use blaze_ids::ContentId;
-use blaze_ladder::front2::buckets::{ImplShelf, ImplTables, TableSet, file_impl_rows_chunk, finish_impl_tables, impl_tables_name, impl_tables_out, impl_tables_task};
+use blaze_ladder::front2::buckets::{ImplShelf, ImplTables, ShelfError, TableSet, file_impl_rows_chunk, finish_impl_tables, impl_tables_name, impl_tables_out, impl_tables_task};
 use blaze_ladder::front2::by_origin;
 use blaze_ladder::front2::heads::Want;
 use blaze_ladder::front2::keys::{MemberKind, checker_of, member_key_of};
@@ -777,6 +777,14 @@ fn scope_cells<'p>(graph: Name, list: &blaze_world::crate_list::CrateList<'stati
     cells
 }
 
+fn shelf_error_reason(err: ShelfError) -> &'static str {
+    match err {
+        ShelfError::Twice(_) => "its tables were put on the request's shelf twice (front2 buckets/records.rs `ImplShelf::upsert_framed`)",
+        ShelfError::Malformed { .. } => "its framed impl tables were malformed (front2 buckets/records.rs `ImplShelf::upsert_framed`)",
+        ShelfError::Unaligned { .. } => "its framed impl tables were unaligned (front2 buckets/records.rs `ImplShelf::upsert_framed`)",
+    }
+}
+
 /// Prior-request inputs for an incremental O(delta) `ImplBucket` rebuild (`ImplTables::delta`).
 struct PrevImplDelta {
     krate: blaze_id::CrateItemKey,
@@ -1409,10 +1417,12 @@ impl HeadsStage {
                     continue;
                 }
             };
-            if !already_shelved && shelf.put_framed(job.krate, &one.payload).is_err() {
-                // The request's shelf, filled this request (its cap, its order): no cell, so owed.
-                refuse(task, "its tables could not be put on the request's shelf (front2 buckets/records.rs `ImplShelf::put_framed`)", &[], buffer);
-                continue;
+            if !already_shelved {
+                if let Err(err) = shelf.upsert_framed(job.krate, &one.payload) {
+                    // The request's shelf, filled this request: surface the exact ShelfError class.
+                    refuse(task, shelf_error_reason(err), &[], buffer);
+                    continue;
+                }
             }
             let mut defines: SVec<'a, (Cell, ContentId)> = SVec::with_capacity_in(one.defines.len() + 1, alloc);
             defines.push((WHOLE, one.out));
@@ -1554,7 +1564,7 @@ pub(crate) fn complete(cx: &Cx, store: &mut dyn crate::store::Store<'_>, names: 
             return Err(CliError::Text { what: "a standing `ImplBucket` row has no record key (pages.rs `records`; engine_heads.rs `complete`)" });
         };
         let read = work::payload(cx, store, &Input { name, at, out: row.out }, frame)?;
-        shelf.put_framed(key, read.payload()).map_err(|_| CliError::Text { what: "a standing crate's impl tables read back malformed from the store (engine_heads.rs `complete`)" })?;
+        shelf.put_framed(key, read.payload()).map_err(|err| CliError::Text { what: shelf_error_reason(err) })?;
         read_back += 1;
     }
     Ok(read_back)
@@ -5490,13 +5500,14 @@ impl HeadsStage {
             scope.join(cx).map_err(CliError::Pool)?;
             for ((_, job), result) in closed_jobs.iter().zip(closed_worked.iter_mut()) {
                 if let Ok(Ok(one)) = &result.made {
-                    if shelf.holds(job.krate) {
-                        result.shelved = true;
-                    } else if shelf.put_framed(job.krate, &one.payload).is_ok() {
-                        result.shelved = true;
-                    } else {
-                        result.made = Ok(Err("its tables could not be put on the request's shelf (front2 buckets/records.rs `ImplShelf::put_framed`)"));
-                        result.shelved = false;
+                    match shelf.upsert_framed(job.krate, &one.payload) {
+                        Ok(()) => {
+                            result.shelved = true;
+                        }
+                        Err(err) => {
+                            result.made = Ok(Err(shelf_error_reason(err)));
+                            result.shelved = false;
+                        }
                     }
                 }
             }

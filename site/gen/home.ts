@@ -39,6 +39,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { filmJson, type FilmScript } from './film';
+import brandJson from './brand.json';
 import githubJson from './github.json';
 import tweetsJson from './tweets.json';
 
@@ -75,32 +76,11 @@ function pixelPaths(rows: string[], inks: Record<string, string>): string {
 		.join('');
 }
 
-/** The blaze flame, 11 by 14: vermilion (a), ember (b) and a yellow heart (c). */
-const FLAME = [
-	'.....a.....',
-	'....aa.....',
-	'....aaa....',
-	'...aaaa..a.',
-	'..aaaaaa.a.',
-	'..aaaaaaaa.',
-	'.aaabbaaaa.',
-	'.aabbbbaaaa',
-	'aaabbbbbaaa',
-	'aabbbccbbaa',
-	'aabbccccbaa',
-	'.abbccccba.',
-	'..abbccba..',
-	'...aaaaa...',
-];
 /**
- * The flame as one standalone SVG with its colours in it, for a picture made outside the page (scripts/world-art.ts
- * draws the link preview with it).
+ * The blaze flame, 16 by 16 and ringed in ink: the mark's own favicon grid (crates/blaze-brand, written to
+ * gen/brand.json by `blaze run -q -p scripts --bin brand`). Ink (k), fire (r), ember (o), flame (y), heart (w).
  */
-export const flameSvg = () =>
-	`<svg viewBox="0 0 11 14" shape-rendering="crispEdges" xmlns="http://www.w3.org/2000/svg">${pixelPaths(FLAME, { a: 'a', b: 'b', c: 'c' })}</svg>`
-		.replace('class="a"', 'fill="#d6401c"')
-		.replace('class="b"', 'fill="#ee7a2b"')
-		.replace('class="c"', 'fill="#f6c55a"');
+const FLAME: string[] = brandJson.flame;
 /** A check, 7 by 6, and a cross, 5 by 5: the trade-off table's marks. */
 const CHECK = ['......a', '.....aa', 'a...aa.', 'aa.aa..', '.aaa...', '..a....'];
 const CROSS = ['a...a', '.a.a.', '..a..', '.a.a.', 'a...a'];
@@ -138,7 +118,7 @@ function renderDefs(): string {
 		ditherPattern('dither-moss', 'dz-moss') +
 		ditherPattern('dither-page', 'dz-page') +
 		ditherPattern('dither-night', 'dz-night') +
-		`<symbol id="px-flame" viewBox="0 0 11 14">${pixelPaths(FLAME, { a: 'pf-a', b: 'pf-b', c: 'pf-c' })}</symbol>` +
+		`<symbol id="px-flame" viewBox="0 0 16 16">${pixelPaths(FLAME, { k: 'pf-k', r: 'pf-a', o: 'pf-b', y: 'pf-c', w: 'pf-w' })}</symbol>` +
 		`<symbol id="px-ok" viewBox="0 0 7 6">${pixelPaths(CHECK, { a: 'pm' })}</symbol>` +
 		`<symbol id="px-no" viewBox="0 0 5 5">${pixelPaths(CROSS, { a: 'pm' })}</symbol>` +
 		`<symbol id="px-play" viewBox="0 0 5 9">${pixelPaths(PLAY, { a: 'pm' })}</symbol>` +
@@ -154,7 +134,7 @@ const px = (id: string, w: number, h: number, cls = '') =>
 	`<svg class="px${cls ? ` ${cls}` : ''}" width="${w}" height="${h}" aria-hidden="true" focusable="false"><use href="#${id}"/></svg>`;
 
 /** The flame at `k` CSS px per pixel. It flickers where motion is allowed (`.flame`). */
-const flame = (k: number, cls = '') => px('px-flame', 11 * k, 14 * k, `flame${cls ? ` ${cls}` : ''}`);
+const flame = (k: number, cls = '') => px('px-flame', 16 * k, 16 * k, `flame${cls ? ` ${cls}` : ''}`);
 
 /**
  * A dithered divider across its container: one colour fading out downwards in an ordered dither. `page` is the page's
@@ -556,6 +536,31 @@ function renderFilmPoster(repoRoot: string, film: FilmScript, href: (p: string) 
 	);
 }
 
+/**
+ * The lockup: the flame and "blaze" (crates/blaze-brand, `56x16` cells, one pixel a cell; CSS scales it by whole
+ * numbers with `image-rendering: pixelated`), the README header's mark at one cell size:
+ * - `dark`: dark-surface still (`/` hero and `/` footer).
+ * - `auto`: light/dark `<picture>` (`/charter`) choosing `prefers-color-scheme`.
+ */
+function renderWordmark(
+	href: (p: string) => string,
+	theme: 'dark' | 'auto',
+	opts: { alt: string; lazy?: boolean },
+): string {
+	const imgAttrs = `width="56" height="16" alt="${esc(opts.alt)}" decoding="async"${opts.lazy ? ' loading="lazy"' : ''}`;
+	const darkSrc = esc(href('/brand/lockup-dark.png'));
+	if (theme === 'dark') {
+		return `<span class="logo-mark"><img src="${darkSrc}" ${imgAttrs} /></span>`;
+	}
+	const lightSrc = esc(href('/brand/lockup-light.png'));
+	return (
+		`<picture class="logo-mark">` +
+		`<source media="(prefers-color-scheme: light)" srcset="${lightSrc}" />` +
+		`<img src="${darkSrc}" ${imgAttrs} />` +
+		`</picture>`
+	);
+}
+
 /** Both pages share the logo, credits and navigation chips. `here` marks the current page. */
 function renderBar(href: (p: string) => string, ycSvg: string, here: 'home' | 'charter'): string {
 	const charter =
@@ -564,7 +569,7 @@ function renderBar(href: (p: string) => string, ycSvg: string, here: 'home' | 'c
 			: `<a class="lnk hud-chip" href="${esc(href('/charter'))}">Charter</a>`;
 	return `<header class="bar">
     <div class="bar-left">
-      <a class="logo wordmark lnk" href="${esc(href('/'))}">${flame(3, 'logo-flame')}<span class="logo-word">blaze</span></a>
+      <a class="logo wordmark lnk" href="${esc(href('/'))}">${renderWordmark(href, here === 'charter' ? 'auto' : 'dark', { alt: 'blaze' })}</a>
       <span class="bar-by">
         <span class="by-ix"><span class="by-word" aria-hidden="true">by</span><a class="brand-ix lnk" href="https://ix.dev" aria-label="Indexable" title="Indexable">${IX_MARK_SVG}</a></span>
         <span class="backed"><a class="lnk" href="https://www.ycombinator.com" target="_blank" rel="noopener noreferrer"><span class="ico" aria-hidden="true">${ycSvg}</span>Backed by Y Combinator</a></span>
@@ -816,9 +821,9 @@ export function renderHomeHtml(repoRoot: string, base: string, origin: string, f
 <meta name="color-scheme" content="light dark" />
 <meta name="theme-color" content="#121713" />
 <title>${esc(pageTitle)}</title>
-<link rel="icon" href="${esc(href('/brand/favicon.ico'))}" sizes="32x32" />
-<link rel="icon" type="image/svg+xml" href="${esc(href('/brand/blaze-icon-dark.svg'))}" />
-<link rel="apple-touch-icon" href="${esc(href('/brand/blaze-icon-dark-180.png'))}" />
+<link rel="icon" href="${esc(href('/brand/favicon.ico'))}" sizes="16x16 32x32 48x48" />
+<link rel="icon" type="image/svg+xml" href="${esc(href('/brand/icon.svg'))}" />
+<link rel="apple-touch-icon" href="${esc(href('/brand/apple-touch-icon.png'))}" />
 <meta name="description" content="${esc(description)}" />
 <meta name="twitter:card" content="summary_large_image" />
 ${canonical}<meta property="og:type" content="video.other" />
@@ -848,17 +853,18 @@ ${renderDefs()}
 
   <section class="hero machine" id="top">
     ${renderBar(href, ycSvg, 'home')}
-    <figure class="print">
+    <figure class="print" data-hero="${esc(opening('/js/hero.js'))}" data-hero-sound="${esc(opening('/js/hero-sound.js'))}" data-igniter="${esc(href('/sound/igniter.wav'))}" data-thorn="${esc(href('/sound/thorn.wav'))}" data-squirrel="${esc(href('/sound/squirrel.wav'))}" data-hero-state="${esc(opening('/brand/first-fire.sim'))}">
       <picture class="print-still">
         <source media="(max-width: 700px)" srcset="${esc(opening('/brand/first-fire-phone-poster.webp'))}" width="400" height="500" />
         <img src="${esc(opening('/brand/first-fire-poster.webp'))}" width="1200" height="674" fetchpriority="high" alt="An isometric pixel-art scene: in an overgrown clearing a small robot types at an old terminal wired to a huge sleeping furnace-engine covered in vines. A little fox with a flame on its tail sits beside it." />
       </picture>
-      <video class="print-live" autoplay loop muted playsinline preload="auto" poster="${esc(opening('/brand/first-fire-poster.webp'))}" width="1200" height="674" aria-hidden="true">
+      <video class="print-video" autoplay loop muted playsinline preload="auto" poster="${esc(opening('/brand/first-fire-poster.webp'))}" width="1200" height="674" aria-hidden="true">
         <source media="(max-width: 700px)" src="${esc(opening('/brand/first-fire-phone-hero.webm'))}" type="video/webm" />
         <source media="(max-width: 700px)" src="${esc(opening('/brand/first-fire-phone-hero.mp4'))}" type="video/mp4" />
         <source src="${esc(opening('/brand/first-fire-hero.webm'))}" type="video/webm" />
         <source src="${esc(opening('/brand/first-fire-hero.mp4'))}" type="video/mp4" />
       </video>
+      <canvas class="print-live" aria-hidden="true"></canvas>
       <span class="print-shade" aria-hidden="true"></span>
     </figure>
     ${dither('dither-hero', 'page')}
@@ -966,7 +972,7 @@ ${renderDefs()}
 
   <footer class="footer footer-night machine">
     <div class="footer-in">
-      <a class="logo foot-logo lnk" href="#top" aria-label="blaze: back to the top">${flame(2, 'logo-flame')}<span class="logo-word" aria-hidden="true">blaze</span></a>
+      <a class="logo foot-logo lnk" href="#top" aria-label="blaze: back to the top">${renderWordmark(href, 'dark', { alt: '', lazy: true })}</a>
       <span class="footer-links">
         <a class="lnk" href="${esc(href('/paper.pdf'))}">Paper</a>
         <a class="lnk" href="${esc(href('/charter'))}">Charter</a>
@@ -1037,9 +1043,9 @@ export function renderCharterHtml(repoRoot: string, base: string, origin: string
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f0ebdd" />
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#121713" />
 <title>blaze Charter</title>
-<link rel="icon" href="${esc(href('/brand/favicon.ico'))}" sizes="32x32" />
-<link rel="icon" type="image/svg+xml" href="${esc(href('/brand/blaze-icon-dark.svg'))}" />
-<link rel="apple-touch-icon" href="${esc(href('/brand/blaze-icon-dark-180.png'))}" />
+<link rel="icon" href="${esc(href('/brand/favicon.ico'))}" sizes="16x16 32x32 48x48" />
+<link rel="icon" type="image/svg+xml" href="${esc(href('/brand/icon.svg'))}" />
+<link rel="apple-touch-icon" href="${esc(href('/brand/apple-touch-icon.png'))}" />
 <meta name="description" content="${esc(description)}" />
 ${canonical}<meta property="og:type" content="article" />
 <meta property="og:site_name" content="blaze" />

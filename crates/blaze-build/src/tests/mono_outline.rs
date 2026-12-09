@@ -298,6 +298,27 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
     assert_eq!(mono_refs_a, mono_refs_b, "WrapA and WrapB must share the EXACT same monomorphic helper");
     assert_eq!(mono_refs_b, mono_refs_c, "WrapB and WrapC must share the EXACT same monomorphic helper");
 
+    // Symbolic AIR lowering (effect checking with `PNode::Param(0)`) must NOT outline into
+    // `MONO_OUTLINE_ITEM`, so cold-branch effects stay inline and no synthetic key leaks into reads.
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut sym_ground = PortableTys::new_in(alloc);
+    let sym_p = sym_ground.intern(PNode::Param(0)).unwrap();
+    let mut sym_subst = crate::Subst { args: &[sym_p], ground: &mut sym_ground, scratch: alloc };
+    let sym_air = crate::lower_checked_to_air(
+        &b.view(PROCESS_FN, proc_root),
+        &checked,
+        &proc_sig,
+        &mut sym_subst,
+        &TestAdts { world: &w, body: &b },
+        alloc,
+    )
+    .expect("symbolic AIR lowering succeeds");
+    assert!(
+        !sym_air.refs.contains(&crate::MONO_OUTLINE_ITEM),
+        "symbolic AIR lowering must never emit synthetic MONO_OUTLINE_ITEM callees"
+    );
+    blaze_own::DropWith::drop_with(sym_air, alloc);
+
     let shared_inst = mono_refs_a[0];
     let target = crate::mono_outline_of(shared_inst, ground.view()).expect("valid mono_outline target");
     assert_eq!(target.owner, PROCESS_FN);

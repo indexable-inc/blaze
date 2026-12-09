@@ -1555,13 +1555,7 @@ impl ImplShelf {
         }
     }
 
-    /// Holds crate `krate`'s records from their `bzimpl3` payload (the store's record of its
-    /// Heads task), appended to the workspace's aligned slab.
-    pub fn put_framed(&mut self, krate: CrateItemKey, bytes: &[u8]) -> Result<(), ShelfError> {
-        let at = match self.tables.binary_search_by_key(&krate, |t| t.krate) {
-            Ok(_) => return Err(ShelfError::Twice(ShelvedTwice { krate })),
-            Err(at) => at,
-        };
+    fn append_framed(&mut self, krate: CrateItemKey, bytes: &[u8]) -> Result<Shelved, ShelfError> {
         let view = FramedView::open_header_unaligned(krate, bytes)?;
         view.check_full()?;
         // Full validation ended on a framed boundary, including the final padding.
@@ -1574,23 +1568,50 @@ impl ImplShelf {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.slab.as_mut_ptr().add(start).cast::<u8>(), bytes.len());
             self.slab.set_len(start + words);
         }
-        self.tables.insert(
-            at,
-            Shelved {
-                krate,
-                start,
-                len: bytes.len(),
-                dir_off: view.dir_off,
-                dir_len: view.dir_len,
-                no_impls_off: view.no_impls_off,
-                no_impls_len: view.no_impls_len,
-                bucket_count: view.bucket_count,
-                ids_off: view.ids_off,
-                offsets_off: view.offsets_off,
-                lens_off: view.lens_off,
-            },
-        );
+        Ok(Shelved {
+            krate,
+            start,
+            len: bytes.len(),
+            dir_off: view.dir_off,
+            dir_len: view.dir_len,
+            no_impls_off: view.no_impls_off,
+            no_impls_len: view.no_impls_len,
+            bucket_count: view.bucket_count,
+            ids_off: view.ids_off,
+            offsets_off: view.offsets_off,
+            lens_off: view.lens_off,
+        })
+    }
+
+    /// Holds crate `krate`'s records from their `bzimpl3` payload (the store's record of its
+    /// Heads task), appended to the workspace's aligned slab. Refuses a duplicate crate with
+    /// [`ShelfError::Twice`].
+    pub fn put_framed(&mut self, krate: CrateItemKey, bytes: &[u8]) -> Result<(), ShelfError> {
+        let at = match self.tables.binary_search_by_key(&krate, |t| t.krate) {
+            Ok(_) => return Err(ShelfError::Twice(ShelvedTwice { krate })),
+            Err(at) => at,
+        };
+        let entry = self.append_framed(krate, bytes)?;
+        self.tables.insert(at, entry);
         self.prefix = prefix_index(self.tables.len(), |i| self.tables.get(i).map_or(0, |t| t.krate.0.0[0]));
+        Ok(())
+    }
+
+    /// Holds or replaces crate `krate`'s `bzimpl3` payload on the shelf. Used by Heads wave
+    /// re-entry so a crate whose `ImplBucket` task runs again after a head moved publishes its
+    /// fresh tables in place instead of failing with [`ShelfError::Twice`] or retaining stale
+    /// wave-0 tables.
+    pub fn upsert_framed(&mut self, krate: CrateItemKey, bytes: &[u8]) -> Result<(), ShelfError> {
+        let entry = self.append_framed(krate, bytes)?;
+        match self.tables.binary_search_by_key(&krate, |t| t.krate) {
+            Ok(at) => {
+                self.tables[at] = entry;
+            }
+            Err(at) => {
+                self.tables.insert(at, entry);
+                self.prefix = prefix_index(self.tables.len(), |i| self.tables.get(i).map_or(0, |t| t.krate.0.0[0]));
+            }
+        }
         Ok(())
     }
 
@@ -3400,6 +3421,52 @@ mod read_id_tests {
 
         // Old `bzimpl2` magic must be refused cleanly.
         assert!(matches!(check_framed(krate, b"bzimpl2\0\0\0\0\0\0\0\0\0"), Err(ShelfError::Malformed { at: 0, .. })));
+    }
+
+    #[test]
+    fn upsert_framed_replaces_existing_crate_tables_on_reentry() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let krate = CrateItemKey(ContentId([0x42; 32]));
+        let item = |b: u8| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&krate.0.0[..8]);
+            bytes[16] = b;
+            LibKey(ContentId(bytes))
+        };
+        let shape = |id: u8| SelfShape::new(surface::Shape::Def(item(id))).expect("valid shape");
+        let row_v1 = [surface::ImplRow {
+            impl_: item(1),
+            trait_: None,
+            shape: shape(10),
+            flags: surface::ImplFlags::NONE,
+            header: ContentId([1; 32]),
+        }];
+        let row_v2 = [
+            row_v1[0],
+            surface::ImplRow {
+                impl_: item(2),
+                trait_: Some(item(20)),
+                shape: shape(11),
+                flags: surface::ImplFlags::NONE,
+                header: ContentId([2; 32]),
+            },
+        ];
+        let built_v1 = surface::build_impl_index(krate, &row_v1, alloc).expect("build v1");
+        let built_v2 = surface::build_impl_index(krate, &row_v2, alloc).expect("build v2");
+        let raw_v1 = framed(&built_v1, Global);
+        let raw_v2 = framed(&built_v2, Global);
+
+        let mut shelf = ImplShelf::new(ImplShelfOpts {});
+        shelf.upsert_framed(krate, &raw_v1).expect("wave 0 upsert");
+        assert!(matches!(shelf.put_framed(krate, &raw_v2), Err(ShelfError::Twice(_))), "strict put_framed still refuses duplicates");
+        shelf.upsert_framed(krate, &raw_v2).expect("wave 1 re-entry upsert must replace instead of failing Twice");
+        assert_eq!(shelf.len(), 1);
+        let set = TableSet::lent(&shelf, alloc);
+        assert_eq!(set.directory(krate).expect("dir"), &built_v2.directory[..]);
+        assert_eq!(set.no_impls_of(krate).expect("no_impls"), &built_v2.no_impls_of[..]);
+        for b in built_v2.buckets.iter() {
+            assert_eq!(set.bucket(krate, b.id).expect("bucket"), &b.bytes[..]);
+        }
     }
 
     #[test]

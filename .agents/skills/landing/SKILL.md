@@ -47,15 +47,27 @@ message subagents (`invoke_subagent` / `send_message`). Delegate ALL reading, re
 editing, building, checking, testing, and PR landing to subagents so the root coordinator's context
 stays tiny and it remains immediately responsive to incoming user requests at all times. Keep
 delegation purposeful (an agent costs its whole context, so write crisp interface-first briefs with
-owned paths, contracts, and checks, and never start an idle fleet just to summarise). **DAG Task
-Queue (`agents/tasks.json` + pure-Blaze `blaze run -q -p scripts --bin tasks` / live Git-attested
-task coordinator):** Record EVERY user request and multi-step work item in the acyclic task DAG
-(`deps` and `touches` path prefixes) via `blaze run -q -p scripts --bin tasks -- '{"command": "add",
-...}'` (or the live Git-attested task coordinator once deployed) and admin-merge queue updates
-immediately. Pop maximally parallel, mutually file-disjoint ready tasks (`{"command": "ready"}` /
-`{"command": "pop", ...}`, automatically respecting active `in_progress` file locks), stage each
-lane's clean commit (`{"command": "stage", ...}`) after fast crate-local unit tests with zero
-redundant cold full-workspace builds, and mark merged items complete (`{"command": "done", ...}`) to
+owned paths, contracts, and checks, and never start an idle fleet just to summarise). **Parallel /
+Capped-Core Side-Check & Conflict-Witness Rule (`argmin E[T_done]`, No Binary "0 CPU" Taboo or
+Phantom Deferral):** Optimize expected wall-clock time to verified completion `E[T_done]`. Never
+treat an active checkout or running build as a single serial lock, never skip a capped-core
+falsifier or disjoint task on a binary "0 CPU" taboo, and **never defer work until "after wave/PR N
+merges" for vague conflict risk**. Run any capped-core falsifier or disjoint task `a` in parallel
+with a slow build whenever `E[T_done | a] < E[T_done | wait]` (i.e. `p * T_saved > (1 - p) *
+C_contention`). You may skip or defer `a` ONLY if you witness either (1) a concrete `(worker, file)`
+collision or data/runtime dependency, OR (2) `E[T_done | a] >= E[T_done | wait]`. Otherwise branch
+an isolated temporary worktree (removed immediately on merge) and dispatch the worker in that **same
+turn** rather than queuing behind the active worker. There is no cap on lanes beyond disjoint files
+and `E[T_done | a] < E[T_done | wait]`; if you are about to say a ready piece is "queued", "next",
+or "when a lane frees up", start it immediately instead. **DAG Task Queue (`agents/tasks.json` +
+pure-Blaze `blaze run -q -p scripts --bin tasks` / live Git-attested task coordinator):** Record
+EVERY user request and multi-step work item in the acyclic task DAG (`deps` and `touches` path
+prefixes) via `blaze run -q -p scripts --bin tasks -- '{"command": "add", ...}'` (or the live
+Git-attested task coordinator once deployed) and admin-merge queue updates immediately. Pop
+maximally parallel, mutually file-disjoint ready tasks (`{"command": "ready"}` / `{"command": "pop",
+...}`, automatically respecting active `in_progress` file locks), stage each lane's clean commit
+(`{"command": "stage", ...}`) after fast crate-local unit tests with zero redundant cold
+full-workspace builds, and mark merged items complete (`{"command": "done", ...}`) to
 Kahn-forward-wake the next parallel wave. **No option-picking or deferred-execution stalls:** Never
 pause to present a menu of options, ask which fix to pursue, or serialize independent work whenever
 multiple actionable gaps surface across disjoint areas — across (1) user criticism or design-review
@@ -70,14 +82,15 @@ run one check, test, and exact-tree Rule-68 `blaze-smoke 2` pass for the ready b
 fails, drop only that branch, verify the remaining exact tree on the same train, and land the rest
 together in one batch PR. Refresh installed binaries, mark the merged tasks done, and clean up their
 branches and worktrees. Coupled coding lanes are write-only. **Pause-and-resume lane coordination
-(`HOLD` at zero CPU):** When a P0 blocker or local `blaze` binary upgrade needs 100% CPU or a clean
-store, message parallel lanes to `HOLD` at zero CPU. Keep their worktrees intact and wake them in
-small batches once unblocked. There is no cap on the number of lanes: what limits them is disjoint
-files. A lane that finds itself appending to a list every other lane appends to has found a
+(`HOLD` on contention or clean-store witness):** When a P0 blocker or local `blaze` binary upgrade
+requires a clean store or causes heavy competing builds to satisfy `E[T_done | a] >= E[T_done |
+wait]`, message those competing lanes to `HOLD` (never apply a blanket binary "0 CPU" taboo to
+capped-core falsifiers or disjoint edits that satisfy `E[T_done | a] < E[T_done | wait]` and do not
+touch the contended store). Keep held worktrees intact and wake them in small batches once
+unblocked. A lane that finds itself appending to a list every other lane appends to has found a
 duplicated fact: say so, and the list becomes one declaration. Do not give one lane a numbered list
 of pieces that do not depend on each other, and do not stage intermediate piecemeal waves when the
-full ideal end-state can be written in one parallel sweep. When you say a piece is "queued", "next"
-or "when a lane frees up", and nothing it needs is missing, start it instead.
+full ideal end-state can be written in one parallel sweep.
 
 See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run).
 
