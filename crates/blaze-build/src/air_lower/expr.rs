@@ -8,7 +8,7 @@ use blaze_air::tys::{
 use blaze_own::{Alloc, Vec};
 use blaze_typeck::{
     AdjustKind, AdtKind, BinOp as RustBin, CaptureKind, CtorKind, Def, Expr, ExprId, ItemKey, List,
-    Lit, Mutbl, PNode, PTy, PatId, StructBase, UnOp as RustUn, UsingPassMode,
+    Lit, Mutbl, PNode, PTy, StructBase, UnOp as RustUn, UsingPassMode,
 };
 
 use super::place::{PlaceKind, is_copy_pty};

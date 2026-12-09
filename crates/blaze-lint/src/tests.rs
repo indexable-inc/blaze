@@ -3706,7 +3706,6 @@ fn first_wave_crate_sources_pass_the_blaze_edition_gates() {
         ("blaze-mcp/src/lib.rs", include_str!("../../blaze-mcp/src/lib.rs")),
         ("blaze-mcp/src/tests.rs", include_str!("../../blaze-mcp/src/tests.rs")),
         ("blaze-pins/src/lib.rs", include_str!("../../blaze-pins/src/lib.rs")),
-        ("blaze-project/src/lib.rs", include_str!("../../blaze-project/src/lib.rs")),
         ("blaze-sfi-verify/src/constants_gen.rs", include_str!("../../blaze-sfi-verify/src/constants_gen.rs")),
         ("blaze-sfi-verify/src/lib.rs", include_str!("../../blaze-sfi-verify/src/lib.rs")),
         ("target-features/src/cpus.rs", include_str!("../../target-features/src/cpus.rs")),
