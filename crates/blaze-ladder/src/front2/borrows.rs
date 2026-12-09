@@ -1808,8 +1808,9 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
     gather_callees_and_seeds(r, ctx, &mut g, &mut work);
     gather_selected_impls_and_traits(r, ctx, &mut g, &mut work);
     gather_transitive_trait_heads(r, owner, &mut g, &mut work);
+    let mut owner_copy_adts = Covariant::new(Vec::<u128>::new(), alloc);
     if let Some(copy_tr) = langs.copy {
-        gather_alias_copy(r, ctx, copy_tr, &mut g);
+        gather_alias_copy(r, ctx, copy_tr, &mut g, &mut owner_copy_adts);
     }
     gather_rpitit_metadata(r, &mut g, &mut work);
     let adts = collect_body_adts(r, c, &g, &work);
@@ -1847,7 +1848,7 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
         }
     }
     gather_adt_rows(r, ctx, &adts, adt_facts.as_ref(), &mut g);
-    gather_inst_drop_and_copy(r, ctx, adt_facts.as_ref(), &mut g);
+    gather_inst_drop_and_copy(r, ctx, adt_facts.as_ref(), owner_copy_adts.as_slice(), &mut g);
     ensure_deref_selected_impls(r, &mut g, &mut work.selected);
     // From here the records are only read. Each head's regions (D148) are its head record's,
     // read in place through ONE reader (head_record.rs `RegionReader` over `Store::regions`):
@@ -2472,14 +2473,17 @@ fn gather_transitive_trait_heads<'n, 'a, S: NamesSource<'n>>(
         dedup_sorted_by_key(&mut g.assoc_items, |&(k, n, _)| (k, n));
 }
 
-// Check which `PNode::Alias` types in this body are bounded by `Copy` (either via their
-// associated type item's own trait bounds `type At<'a>: Copy` / supertrait of `Copy`, or
-// via the body owner's `where` clauses `M::At<'_>: Copy`).
+// Check which `PNode::Alias` / `PNode::Opaque` types in this body are bounded by `Copy` (either
+// via their item's own trait bounds or the body owner's `where` clauses), and record every ADT
+// key bounded by `Copy` (or a subtrait of `Copy`) in the owner's `where` clauses (e.g. `where
+// UInt<Ui, Bi>: Copy` in `typenum`) so `gather_inst_drop_and_copy` routes that ADT through
+// per-instantiation `eval_body_copy` instead of the generic `copy_args` fast path.
 fn gather_alias_copy<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     ctx: GatherCtx<'_, '_>,
     copy_tr: tc::ItemKey,
     g: &mut BorrowFacts<'a>,
+    owner_copy_adts: &mut Vec<u128>,
 ) using alloc: Alloc<'a> {
     let GatherCtx { owner, c, .. } = ctx;
         let mut visited = Covariant::new(Vec::<tc::ItemKey>::new(), alloc);
@@ -2632,6 +2636,26 @@ fn gather_alias_copy<'n, 'a, S: NamesSource<'n>>(
         }
         g.alias_copy.sort_unstable();
         dedup_sorted(&mut g.alias_copy);
+        let mut owner_adt_traits = Covariant::new(Vec::<(u128, tc::ItemKey)>::new(), alloc);
+        if let Some(op) = r.store.preds.get(&owner) {
+            let stys = r.store.tys.view();
+            for oc in op.clauses.iter() {
+                if let tc::PClause::Trait { trait_: sup, args } = *oc
+                    && let Ok(list) = stys.list(args)
+                    && let Some(&first) = list.first()
+                    && let Ok(tc::PNode::Adt(adt_k, _)) = stys.node(first)
+                {
+                    owner_adt_traits.push((adt_k.0, sup));
+                }
+            }
+        }
+        for &(adt_k, sup) in owner_adt_traits.iter() {
+            if reaches_copy(r, sup, &mut g.reads, &mut g.unread) {
+                owner_copy_adts.push(adt_k);
+            }
+        }
+        owner_copy_adts.sort_unstable();
+        dedup_sorted(owner_copy_adts);
 }
 
 // Gather RPITIT synthetic metadata (`rpitit_opaques`, overriding `impl_fns`, and `Twin`
@@ -3220,14 +3244,37 @@ fn record_adt_read_and_regions<'n, 'a, S: NamesSource<'n>>(
 
 // Evaluate instantiated structural drop glue (when `needs_drop && !drop_impl`) and
 // instantiated conditional `Copy` impls (when `copy && copy_args.is_none()`, e.g.
-// `impl<T: ?Sized, I: Invariants<Aliasing = Shared>> Copy for Ptr<'_, T, I>`).
+// `impl<T: ?Sized, I: Invariants<Aliasing = Shared>> Copy for Ptr<'_, T, I>`, or when the
+// owner's `where` clauses directly bound an ADT instantiation by `Copy`, e.g. `where
+// UInt<Ui, Bi>: Copy`).
 fn gather_inst_drop_and_copy<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     ctx: GatherCtx<'_, '_>,
     adt_facts: Option<&super::adt_facts::AdtFactsTable<'a>>,
+    owner_copy_adts: &[u128],
     g: &mut BorrowFacts<'a>,
 ) using alloc: Alloc<'a> {
     let GatherCtx { owner, c, langs, plant } = ctx;
+    if !owner_copy_adts.is_empty() && plant != FactsPlant::NoCopyArgs {
+        let mut kept = 0usize;
+        for i in 0..g.copy_args.len() {
+            let Some(&entry) = g.copy_args.as_slice().get(i) else { continue };
+            if owner_copy_adts.binary_search(&entry.0).is_err() {
+                if let Some(slot) = g.copy_args.as_mut_slice().get_mut(kept) {
+                    *slot = entry;
+                }
+                kept += 1;
+            }
+        }
+        g.copy_args.truncate(kept);
+        for &adt_k in owner_copy_adts {
+            if let Ok(at) = g.adts.binary_search_by_key(&adt_k, |&(ak, _)| ak)
+                && let Some((_, af)) = g.adts.as_mut_slice().get_mut(at)
+            {
+                af.copy = true;
+            }
+        }
+    }
         let body_tys = c.types.view();
         let mut eval: Option<fields::InstDropEval<'a, '_>> = None;
         for (idx, node) in body_tys.nodes().enumerate() {
@@ -8284,6 +8331,184 @@ fn main() {}
                 assert!(types.is_clean(), "{name} types: {types:?}");
                 assert!(bad.refused.is_none(), "{name} refused: {bad:?}");
                 assert!(!bad.findings.is_empty(), "{name} must report move error: {bad:?}");
+            }
+        });
+    }
+}
+
+/// Regression tests for Top-100 stragglers fixed in Wave 19C:
+/// 1. `miniz_oxide@0.9.1` (`src/deflate/core.rs:654`): `match *self { Variant(ref mut cb) if ... }`
+///    fake shallow guard borrow must not conflict with `ref mut` pattern borrows, while still
+///    rejecting guard writes to `*self` and real discriminant matches while mutably borrowed.
+/// 2. `typenum@1.20.1` (`src/uint.rs:1591`): `where UInt<Ui, Bi>: Copy` and supertrait bounds
+///    `where UInt<Ui, Bi>: Unsigned` (where `Unsigned: Copy`) must make `*i` copyable without
+///    unsoundly making unrelated `UInt<Un, Bn>` or `UInt<NonCopy, u8>` copyable.
+#[cfg(test)]
+mod top100_w19c_borrows_tests {
+    use super::opaque_output_free_regions_tests::with_single_file_world;
+    use crate::front2::project::BodyRef;
+
+    const SOURCE: &str = r#"
+pub struct CallbackBuf<'a> {
+    pub out_buf: &'a mut [u8],
+}
+
+pub enum CallbackOut<'a> {
+    None,
+    Buf(CallbackBuf<'a>),
+}
+
+// POSITIVE 1 (`miniz_oxide` exact shape): `ref mut cb` in match arm with guard reading `cb`.
+pub fn miniz_ref_mut_guard_ok<'a, 'b>(
+    out: &'b mut CallbackOut<'a>,
+    local_buf: &'b mut [u8],
+    ofs: usize,
+) -> &'b mut [u8] {
+    match *out {
+        CallbackOut::Buf(ref mut cb) if cb.out_buf.len() >= ofs + 16 => {
+            &mut cb.out_buf[ofs..ofs + 16]
+        }
+        _ => &mut local_buf[..16],
+    }
+}
+
+// POSITIVE 2: `ref mut` directly on the whole scrutinee with a guard.
+pub fn ref_mut_whole_guard_ok(x: &mut i32) -> i32 {
+    match *x {
+        ref mut y if *y > 0 => {
+            *y += 1;
+            *y
+        }
+        _ => 0,
+    }
+}
+
+// NEGATIVE 1: mutating `*out` inside a match guard MUST still be rejected by `&shallow (*out)`.
+pub fn guard_mutates_scrutinee_bad<'a>(out: &mut CallbackOut<'a>) {
+    match *out {
+        CallbackOut::Buf(_) if { *out = CallbackOut::None; true } => {}
+        _ => {}
+    }
+}
+
+// NEGATIVE 2: matching on `*out` (real discriminant `Switch`) while a variant payload is mutably
+// borrowed MUST still report E0503.
+pub fn switch_while_mut_borrowed_bad<'a>(out: &mut CallbackOut<'a>) {
+    let r = match *out {
+        CallbackOut::Buf(ref mut cb) => cb,
+        CallbackOut::None => return,
+    };
+    let _is_buf = match *out {
+        CallbackOut::Buf(_) => true,
+        CallbackOut::None => false,
+    };
+    let _ = r.out_buf.len();
+}
+
+pub struct UInt<U, B> {
+    pub msb: U,
+    pub lsb: B,
+}
+
+impl<U: Copy, B: Copy> Copy for UInt<U, B> {}
+impl<U: Clone, B: Clone> Clone for UInt<U, B> {
+    fn clone(&self) -> Self {
+        UInt { msb: self.msb.clone(), lsb: self.lsb.clone() }
+    }
+}
+
+pub trait Unsigned: Copy {}
+pub struct NonCopy(u8);
+pub fn take_val<T>(_: T) {}
+
+// POSITIVE 3 (`typenum` exact shape): `where UInt<Ui, Bi>: Copy` makes `*i` copyable.
+pub fn typenum_where_adt_copy_ok<Ui, Bi>(i: &UInt<Ui, Bi>)
+where
+    UInt<Ui, Bi>: Copy,
+{
+    take_val(*i);
+}
+
+// POSITIVE 4: supertrait of `Copy` (`where UInt<Ui, Bi>: Unsigned`) also makes `*i` copyable.
+pub fn typenum_where_adt_supertrait_copy_ok<Ui, Bi>(i: &UInt<Ui, Bi>)
+where
+    UInt<Ui, Bi>: Unsigned,
+{
+    take_val(*i);
+}
+
+// POSITIVE 5: concrete `Copy` instantiation in the same body as a `where` bound still copies.
+pub fn typenum_where_plus_concrete_ok<Ui, Bi>(i: &UInt<Ui, Bi>, c: &UInt<u8, u8>)
+where
+    UInt<Ui, Bi>: Copy,
+{
+    take_val(*i);
+    take_val(*c);
+}
+
+// NEGATIVE 3: unrelated generic `UInt<Un, Bn>` in the same function with `where UInt<Ui, Bi>: Copy`
+// MUST still fail with E0507!
+pub fn typenum_unrelated_generic_bad<Un, Bn, Ui, Bi>(u: &UInt<Un, Bn>, i: &UInt<Ui, Bi>)
+where
+    UInt<Ui, Bi>: Copy,
+{
+    take_val(*i);
+    take_val(*u);
+}
+
+// NEGATIVE 4: concrete non-`Copy` `UInt<NonCopy, u8>` in the same function with `where UInt<Ui, Bi>: Copy`
+// MUST still fail with E0507!
+pub fn typenum_concrete_non_copy_bad<Ui, Bi>(n: &UInt<NonCopy, u8>, i: &UInt<Ui, Bi>)
+where
+    UInt<Ui, Bi>: Copy,
+{
+    take_val(*i);
+    take_val(*n);
+}
+
+fn main() {}
+"#;
+
+    #[test]
+    fn miniz_oxide_guard_and_typenum_where_adt_copy() {
+        with_single_file_world("top100_w19c", "/top100_w19c/", "/top100_w19c/src/main.rs", SOURCE, |names, world, alloc| {
+            let bodies = world.bodies(alloc);
+            let free = |name: &str| {
+                bodies
+                    .iter()
+                    .find_map(|&(body, _)| {
+                        let BodyRef::Free(key) = body else { return None };
+                        (names.item_text(key).and_then(|item| item.name) == Some(name)).then_some(body)
+                    })
+                    .unwrap_or_else(|| panic!("missing fixture body {name}"))
+            };
+
+            for name in [
+                "miniz_ref_mut_guard_ok",
+                "ref_mut_whole_guard_ok",
+                "typenum_where_adt_copy_ok",
+                "typenum_where_adt_supertrait_copy_ok",
+                "typenum_where_plus_concrete_ok",
+            ] {
+                let (types, borrows) = world.check_borrows(free(name), alloc);
+                assert!(types.is_clean(), "{name} types: {types:?}");
+                assert!(borrows.is_clean(), "{name} borrows: {borrows:?}");
+            }
+
+            for (name, expect_code) in [
+                ("guard_mutates_scrutinee_bad", "E0506"),
+                ("switch_while_mut_borrowed_bad", "E0503"),
+                ("typenum_unrelated_generic_bad", "E0507"),
+                ("typenum_concrete_non_copy_bad", "E0507"),
+            ] {
+                let (types, bad) = world.check_borrows(free(name), alloc);
+                assert!(types.is_clean(), "{name} types: {types:?}");
+                assert!(bad.refused.is_none(), "{name} refused: {bad:?}");
+                assert!(
+                    bad.findings.iter().any(|f| f.code == expect_code),
+                    "{name} must report {expect_code}: {:?}",
+                    bad.findings
+                );
             }
         });
     }

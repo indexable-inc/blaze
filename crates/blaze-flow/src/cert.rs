@@ -820,12 +820,17 @@ pub fn verify_safety_witness<F: Allocator>(
                             point: su, local: flow.place(place).local.0,
                         });
                     }
-                    let (w_flag, deep) = match kind {
-                        BorrowKind::Shared | BorrowKind::TwoPhase => (false, true),
-                        BorrowKind::Mut | BorrowKind::Out => (true, true),
-                        BorrowKind::Shallow => (false, false),
-                    };
-                    check_live_loans(flow, witness, s, place, w_flag, deep, false, None, &mut loans_checked)?;
+                    match kind {
+                        BorrowKind::Shared | BorrowKind::TwoPhase => {
+                            check_live_loans(flow, witness, s, place, false, true, false, None, &mut loans_checked)?;
+                        }
+                        BorrowKind::Mut | BorrowKind::Out => {
+                            check_live_loans(flow, witness, s, place, true, true, false, None, &mut loans_checked)?;
+                        }
+                        // Fake shallow borrow performs no runtime read at issuance (only issues a
+                        // `Shallow` loan at Mid(s) that blocks subsequent writes across the guard).
+                        BorrowKind::Shallow => {}
+                    }
                 }
                 check_dest(flow, witness, s, uninit_row, ops_slice, dest, &mut loans_checked)?;
             }
