@@ -1386,6 +1386,9 @@ struct ProjectEffectProvider<'p, 'r, 'n, S: NamesSource<'n>> {
 
 impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, S> {
     fn is_allocator_fn(&self, key: blaze_typeck::ItemKey) -> Option<blaze_effects::EffectSet> {
+        if blaze_build::synthetic_item::is_synthetic_item_key(key) {
+            return None;
+        }
         if let Some(lib) = self.r.keys.library_in(self.r.names, key)
             && let Some(name) = self.r.names.name_of(lib)
         {
@@ -2483,6 +2486,9 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
 }
 
 fn ensure_effect_item<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, key: blaze_typeck::ItemKey) {
+    if blaze_build::synthetic_item::is_synthetic_item_key(key) {
+        return;
+    }
     if let Some(w) = super::heads::member_head_want(r.names, r.keys, key) {
         let _ = r.store.ensure(r.names, r.keys, w);
         return;
