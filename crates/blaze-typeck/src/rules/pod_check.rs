@@ -552,7 +552,12 @@ fn dispatch_pty<'a, 'w, W: World>(
             }
             PNode::Uint(u) => {
                 let (sz, al) = uint_size_align(u);
-                let map = match LayoutByteMap::all_bits_valid(sz, al, map_uint_ty(u), alloc) {
+                let map = if u.is_arbitrary() {
+                    LayoutByteMap::restricted_scalar(sz, al, true, map_uint_ty(u), alloc)
+                } else {
+                    LayoutByteMap::all_bits_valid(sz, al, map_uint_ty(u), alloc)
+                };
+                let map = match map {
                     Ok(m) => m,
                     Err(v) => return Ok(Err(PodCheckError::Pod(v))),
                 };
@@ -560,7 +565,12 @@ fn dispatch_pty<'a, 'w, W: World>(
             }
             PNode::Int(i) => {
                 let (sz, al) = int_size_align(i);
-                let map = match LayoutByteMap::all_bits_valid(sz, al, map_int_ty(i), alloc) {
+                let map = if i.is_arbitrary() {
+                    LayoutByteMap::restricted_scalar(sz, al, true, map_int_ty(i), alloc)
+                } else {
+                    LayoutByteMap::all_bits_valid(sz, al, map_int_ty(i), alloc)
+                };
+                let map = match map {
                     Ok(m) => m,
                     Err(v) => return Ok(Err(PodCheckError::Pod(v))),
                 };
@@ -1178,6 +1188,10 @@ const fn uint_size_align(u: UintTy) -> (u32, u32) {
         UintTy::U64 => (8, 8),
         UintTy::U128 => (16, 16),
         UintTy::Usize => (TARGET_PTR_SIZE, TARGET_PTR_SIZE),
+        UintTy::Bits(w) => {
+            let b = UintTy::Bits(w).storage_bytes(64) as u32;
+            (b, b)
+        }
     }
 }
 
@@ -1190,6 +1204,10 @@ const fn int_size_align(i: IntTy) -> (u32, u32) {
         IntTy::I64 => (8, 8),
         IntTy::I128 => (16, 16),
         IntTy::Isize => (TARGET_PTR_SIZE, TARGET_PTR_SIZE),
+        IntTy::Bits(w) => {
+            let b = IntTy::Bits(w).storage_bytes(64) as u32;
+            (b, b)
+        }
     }
 }
 
@@ -1212,6 +1230,13 @@ const fn map_uint_ty(u: UintTy) -> blaze_ty::Ty {
         UintTy::U32 => blaze_ty::UintTy::U32,
         UintTy::U64 => blaze_ty::UintTy::U64,
         UintTy::U128 => blaze_ty::UintTy::U128,
+        UintTy::Bits(w) => match UintTy::Bits(w).storage_bits(64) {
+            8 => blaze_ty::UintTy::U8,
+            16 => blaze_ty::UintTy::U16,
+            32 => blaze_ty::UintTy::U32,
+            64 => blaze_ty::UintTy::U64,
+            _ => blaze_ty::UintTy::U128,
+        },
     })
 }
 
@@ -1224,6 +1249,13 @@ const fn map_int_ty(i: IntTy) -> blaze_ty::Ty {
         IntTy::I32 => blaze_ty::IntTy::I32,
         IntTy::I64 => blaze_ty::IntTy::I64,
         IntTy::I128 => blaze_ty::IntTy::I128,
+        IntTy::Bits(w) => match IntTy::Bits(w).storage_bits(64) {
+            8 => blaze_ty::IntTy::I8,
+            16 => blaze_ty::IntTy::I16,
+            32 => blaze_ty::IntTy::I32,
+            64 => blaze_ty::IntTy::I64,
+            _ => blaze_ty::IntTy::I128,
+        },
     })
 }
 

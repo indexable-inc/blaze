@@ -163,6 +163,8 @@ pub enum PortableTy {
     U64,
     U128,
     Usize,
+    /// Arbitrary bit-width integer `u1`..`u127` / `i1`..`i127` (excluding standard widths `8, 16, 32, 64`).
+    BitInt { signed: bool, bits: u8 },
     F16,
     F32,
     F64,
@@ -238,6 +240,7 @@ pub mod ty_tag {
     pub const CAPABILITY: u8 = 36;
     pub const SECRET: u8 = 37;
     pub const ARRAY_GENERIC: u8 = 38;
+    pub const BIT_INT: u8 = 39;
 }
 
 blaze_format::record! {
@@ -283,6 +286,7 @@ pub fn encode_ty(ty: PortableTy) -> TyWords {
         U8 | U16 | U32 | U64 | U128 | Usize => {
             (UINT, [numeric_index(&UNSIGNED, ty), 0, 0, 0])
         }
+        BitInt { signed, bits } => (BIT_INT, [u32::from(signed), u32::from(bits), 0, 0]),
         F16 | F32 | F64 | F128 => (FLOAT, [numeric_index(&FLOATS, ty), 0, 0, 0]),
         SharedRef(t) => (REF, [0, t.0, 0, 0]),
         MutRef(t) => (REF, [1, t.0, 0, 0]),
@@ -341,6 +345,9 @@ fn decode_ty_form(words: TyWords) -> Option<PortableTy> {
         STR => Str,
         INT => *SIGNED.get(a as usize)?,
         UINT => *UNSIGNED.get(a as usize)?,
+        BIT_INT if a <= 1 && (1..=127).contains(&b) && !matches!(b, 8 | 16 | 32 | 64) => {
+            BitInt { signed: a == 1, bits: b as u8 }
+        }
         FLOAT => *FLOATS.get(a as usize)?,
         REF if a == 0 => SharedRef(AirTy(b)),
         REF if a == 1 => MutRef(AirTy(b)),
@@ -1329,6 +1336,7 @@ impl PortableTy {
             Unit | Bool | Char | Never | I8 | I16 | I32 | I64 | I128 | Isize | U8 | U16
             | U32 | U64 | U128 | Usize | F16 | F32 | F64 | F128 | Str | Param(_)
             | ConstParam(_) | Capability(_) => true,
+            BitInt { bits, .. } => (1..=127).contains(&bits) && !matches!(bits, 8 | 16 | 32 | 64),
         }
     }
 }

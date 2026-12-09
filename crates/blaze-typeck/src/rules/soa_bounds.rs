@@ -873,6 +873,13 @@ fn idx_int_from_uint(u: UintTy) -> IdxIntTy {
         UintTy::U32 => IdxIntTy::U32,
         UintTy::U64 => IdxIntTy::U64,
         UintTy::U128 => IdxIntTy::U128,
+        UintTy::Bits(w) => match UintTy::Bits(w).storage_bits(64) {
+            8 => IdxIntTy::U8,
+            16 => IdxIntTy::U16,
+            32 => IdxIntTy::U32,
+            64 => IdxIntTy::U64,
+            _ => IdxIntTy::U128,
+        },
     }
 }
 
@@ -884,6 +891,13 @@ fn idx_int_from_int(i: IntTy) -> IdxIntTy {
         IntTy::I32 => IdxIntTy::I32,
         IntTy::I64 => IdxIntTy::I64,
         IntTy::I128 => IdxIntTy::I128,
+        IntTy::Bits(w) => match IntTy::Bits(w).storage_bits(64) {
+            8 => IdxIntTy::I8,
+            16 => IdxIntTy::I16,
+            32 => IdxIntTy::I32,
+            64 => IdxIntTy::I64,
+            _ => IdxIntTy::I128,
+        },
     }
 }
 

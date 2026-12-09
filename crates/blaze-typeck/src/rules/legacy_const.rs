@@ -57,6 +57,7 @@ fn negated_bits(t: IntTy, value: u128) -> Option<u128> {
         IntTy::I32 => 32,
         IntTy::I64 => 64,
         IntTy::I128 => 128,
+        IntTy::Bits(w) => u32::from(w.get()),
         IntTy::Isize => return None,
     };
     let neg = value.wrapping_neg();

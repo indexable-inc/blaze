@@ -387,8 +387,10 @@ fn digest(domain: &str, v: &impl ContentHash) -> u64 {
 fn discr_code(d: blaze_solve::facts::Discr) -> u8 {
     match d {
         blaze_solve::facts::Discr::Unread => 0,
-        blaze_solve::facts::Discr::Int(i) => 1 + i as u8,
-        blaze_solve::facts::Discr::Uint(u) => 7 + u as u8,
+        blaze_solve::facts::Discr::Int(blaze_solve::term::IntTy::Bits(_))
+        | blaze_solve::facts::Discr::Uint(blaze_solve::term::UintTy::Bits(_)) => 0,
+        blaze_solve::facts::Discr::Int(i) => 1 + i.code() as u8,
+        blaze_solve::facts::Discr::Uint(u) => 7 + u.code() as u8,
     }
 }
 
@@ -401,6 +403,7 @@ fn int(i: IntTy) -> blaze_solve::term::IntTy {
         IntTy::I32 => S::I32,
         IntTy::I64 => S::I64,
         IntTy::I128 => S::I128,
+        IntTy::Bits(w) => S::Bits(w),
     }
 }
 
@@ -413,6 +416,7 @@ fn uint(u: UintTy) -> blaze_solve::term::UintTy {
         UintTy::U32 => S::U32,
         UintTy::U64 => S::U64,
         UintTy::U128 => S::U128,
+        UintTy::Bits(w) => S::Bits(w),
     }
 }
 
@@ -570,6 +574,7 @@ pub fn shape(s: SShape) -> Shape {
             SI::I32 => IntTy::I32,
             SI::I64 => IntTy::I64,
             SI::I128 => IntTy::I128,
+            SI::Bits(w) => IntTy::Bits(w),
         }),
         SShape::Uint(u) => Shape::Uint(match u {
             SU::Usize => UintTy::Usize,
@@ -578,6 +583,7 @@ pub fn shape(s: SShape) -> Shape {
             SU::U32 => UintTy::U32,
             SU::U64 => UintTy::U64,
             SU::U128 => UintTy::U128,
+            SU::Bits(w) => UintTy::Bits(w),
         }),
         SShape::Float(f) => Shape::Float(match f {
             SF::F16 => FloatTy::F16,
@@ -625,6 +631,7 @@ fn sshape(s: Shape) -> Option<SShape> {
             IntTy::I32 => SI::I32,
             IntTy::I64 => SI::I64,
             IntTy::I128 => SI::I128,
+            IntTy::Bits(w) => SI::Bits(w),
         }),
         Shape::Uint(u) => SShape::Uint(match u {
             UintTy::Usize => SU::Usize,
@@ -633,6 +640,7 @@ fn sshape(s: Shape) -> Option<SShape> {
             UintTy::U32 => SU::U32,
             UintTy::U64 => SU::U64,
             UintTy::U128 => SU::U128,
+            UintTy::Bits(w) => SU::Bits(w),
         }),
         Shape::Float(f) => SShape::Float(match f {
             FloatTy::F16 => SF::F16,

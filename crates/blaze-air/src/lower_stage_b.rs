@@ -20,11 +20,44 @@ use blaze_lir::{
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
+/// Exact bit placement of a field inside a bit-packed struct (`#[repr(packed)]` / `#[repr(wire)]`
+/// with arbitrary bit-width integer fields).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitFieldLayout {
+    /// Bit offset from the start of the enclosing struct (LSB-first).
+    pub bit_offset: u32,
+    /// Exact logical bit width (`1..=127`).
+    pub bit_width: u16,
+    /// Whether the field is two's-complement signed (`i<N>`).
+    pub signed: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FieldLayout {
     /// A sibling field can have a physical offset without a type in this body.
     pub ty: Option<AirTy>,
+    /// Byte offset of the field (for a bitfield, `u64::from(bit.bit_offset / 8)`).
     pub offset: u64,
+    /// Exact bit placement for bit-packed fields (`None` for ordinary byte-addressed fields).
+    pub bit: Option<BitFieldLayout>,
+}
+
+impl FieldLayout {
+    /// Ordinary byte-addressed field at byte `offset`.
+    #[inline]
+    pub const fn byte(ty: Option<AirTy>, offset: u64) -> Self {
+        Self { ty, offset, bit: None }
+    }
+
+    /// Bit-packed field at exact LSB-first `bit_offset` and `bit_width`.
+    #[inline]
+    pub const fn bitfield(ty: Option<AirTy>, bit_offset: u32, bit_width: u16, signed: bool) -> Self {
+        Self {
+            ty,
+            offset: (bit_offset / 8) as u64,
+            bit: Some(BitFieldLayout { bit_offset, bit_width, signed }),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -596,6 +629,8 @@ pub enum StageBError {
     MissingDropTarget { ty: AirTy },
     Layout { ty: AirTy },
     Place { place: PlaceId },
+    /// Attempted to form a direct byte-aligned reference/address to a bit-packed field.
+    UnalignedBitfieldRef { place: PlaceId },
     Unsupported { statement: u32, operation: &'static str },
     Witness { callee: CalleeId },
     Coroutine(coroutine::CoroutineError),
@@ -925,6 +960,24 @@ fn seal(func: &VerifiedFunc<impl Allocator>) -> Result<(), StageBError> {
         });
     }
     Ok(())
+}
+
+fn normalize_const_bits(bits: u128, storage_bits: u32, signed: bool, width: u8) -> u128 {
+    let w = u32::from(width);
+    if w == 0 || w >= storage_bits {
+        return bits;
+    }
+    if signed {
+        let shift = 128 - w;
+        let sext = (((bits << shift) as i128) >> shift) as u128;
+        if storage_bits >= 128 {
+            sext
+        } else {
+            sext & ((1u128 << storage_bits) - 1)
+        }
+    } else {
+        bits & ((1u128 << w) - 1)
+    }
 }
 
 struct Lower<'a, 'b, A: Allocator + Clone, C, S: Sink<A>> {
@@ -1419,11 +1472,192 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
     }
 
     fn reference_value(&mut self, place: PlaceId) -> Result<Ssa, StageBError> {
+        if self.bitfield_of(place)?.is_some() {
+            return Err(StageBError::UnalignedBitfieldRef { place });
+        }
         let PlaceAddress { data, metadata } = self.place_address(place)?;
         Ok(match metadata {
             Some(metadata) => self.wide_address([data, metadata]),
             None => data,
         })
+    }
+
+    /// If `id` ends in a bit-packed field projection, returns `(byte_addressed_parent, accumulated_bitfield, container_bytes)`.
+    fn bitfield_of(&mut self, id: PlaceId) -> Result<Option<(PlaceId, BitFieldLayout, u64)>, StageBError> {
+        let place = self.view.places[id.0 as usize];
+        let Some(parent) = place.parent else { return Ok(None) };
+        let Some(Proj::Field(index)) = place.projection else { return Ok(None) };
+        let parent_row = self.view.places[parent.0 as usize];
+        let (base_ty, variant) = match parent_row.projection {
+            Some(Proj::Downcast(variant)) => {
+                let base = parent_row.parent.ok_or(StageBError::Place { place: id })?;
+                (self.view.places[base.0 as usize].ty, Some(variant))
+            }
+            _ => (parent_row.ty, None),
+        };
+        let layout = self.cx.layout_of(base_ty, self.tys)?;
+        let fields = match (layout.enum_tag(), variant) {
+            (Some(_), Some(variant)) => layout.variant_fields(variant)
+                .ok_or(StageBError::Layout { ty: base_ty })?,
+            (Some(_), None) => return Err(StageBError::Place { place: id }),
+            (None, _) => layout.fields,
+        };
+        let field = fields.get(index as usize).filter(|field| field.ty == Some(place.ty))
+            .ok_or(StageBError::Place { place: id })?;
+        let Some(bf) = field.bit else { return Ok(None) };
+        let container_size = layout.size;
+        // Support nested bit-packed structs by accumulating outer bit offsets up to the byte container.
+        if let Some((outer_parent, outer_bf, outer_size)) = self.bitfield_of(parent)? {
+            let bit_offset = outer_bf.bit_offset.checked_add(bf.bit_offset)
+                .ok_or(StageBError::Place { place: id })?;
+            return Ok(Some((
+                outer_parent,
+                BitFieldLayout { bit_offset, bit_width: bf.bit_width, signed: bf.signed },
+                outer_size,
+            )));
+        }
+        Ok(Some((parent, bf, container_size)))
+    }
+
+    fn work_int_ty(&self, span_bits: u32) -> Result<Ty, StageBError> {
+        Ok(match span_bits {
+            1..=8 => Ty::I8,
+            9..=16 => Ty::I16,
+            17..=32 => Ty::I32,
+            33..=64 => Ty::I64,
+            65..=128 => Ty::I128,
+            _ => return Err(self.unsupported("bitfield spanning more than 128 bits")),
+        })
+    }
+
+    fn convert_int_width(&mut self, value: Ssa, to: Ty) -> Ssa {
+        let from = self.builder.ty(value);
+        if from == to {
+            return value;
+        }
+        let from_bits = if from == Ty::I1 { 1 } else { from.bits(self.opts.ptr_bits) };
+        let to_bits = if to == Ty::I1 { 1 } else { to.bits(self.opts.ptr_bits) };
+        if to_bits < from_bits {
+            self.builder.convert(Op::Trunc, Flags::NONE, to, value)
+        } else {
+            self.builder.convert(Op::Zext, Flags::NONE, to, value)
+        }
+    }
+
+    fn load_bit_window(
+        &mut self,
+        base_addr: Ssa,
+        container_size: u64,
+        first_byte: u64,
+        span_bytes: u64,
+        work_ty: Ty,
+    ) -> Ssa {
+        let work_bytes = u64::from(work_ty.bits(self.opts.ptr_bits) / 8);
+        if first_byte.saturating_add(work_bytes) <= container_size {
+            let addr = self.add_offset(base_addr, first_byte);
+            return self.load_mem(work_ty, addr, 0);
+        }
+        let mut acc = self.builder.iconst(work_ty, 0);
+        for k in 0..span_bytes {
+            let addr = self.add_offset(base_addr, first_byte + k);
+            let byte = self.load_mem(Ty::I8, addr, 0);
+            let widened = self.convert_int_width(byte, work_ty);
+            let shifted = if k == 0 {
+                widened
+            } else {
+                let shift = self.builder.iconst(work_ty, u128::from(k * 8));
+                self.builder.binary(Op::Shl, Flags::NONE, widened, shift)
+            };
+            acc = self.builder.binary(Op::Or, Flags::NONE, acc, shifted);
+        }
+        acc
+    }
+
+    fn store_bit_window(
+        &mut self,
+        base_addr: Ssa,
+        container_size: u64,
+        first_byte: u64,
+        span_bytes: u64,
+        work_ty: Ty,
+        value: Ssa,
+    ) {
+        let work_bytes = u64::from(work_ty.bits(self.opts.ptr_bits) / 8);
+        if first_byte.saturating_add(work_bytes) <= container_size {
+            let addr = self.add_offset(base_addr, first_byte);
+            self.store_mem(value, addr, 0);
+            return;
+        }
+        for k in 0..span_bytes {
+            let shifted = if k == 0 {
+                value
+            } else {
+                let shift = self.builder.iconst(work_ty, u128::from(k * 8));
+                self.builder.binary(Op::Lshr, Flags::NONE, value, shift)
+            };
+            let byte = self.convert_int_width(shifted, Ty::I8);
+            let addr = self.add_offset(base_addr, first_byte + k);
+            self.store_mem(byte, addr, 0);
+        }
+    }
+
+    fn read_bitfield(
+        &mut self,
+        base_addr: Ssa,
+        container_size: u64,
+        bf: BitFieldLayout,
+        dst_ty: Ty,
+    ) -> Result<Ssa, StageBError> {
+        let first_byte = u64::from(bf.bit_offset / 8);
+        let local_bit = bf.bit_offset % 8;
+        let span_bits = local_bit + u32::from(bf.bit_width);
+        let span_bytes = u64::from((span_bits + 7) / 8);
+        let work_ty = self.work_int_ty(span_bits)?;
+        let raw = self.load_bit_window(base_addr, container_size, first_byte, span_bytes, work_ty);
+        let shifted = if local_bit == 0 {
+            raw
+        } else {
+            let shift = self.builder.iconst(work_ty, u128::from(local_bit));
+            self.builder.binary(Op::Lshr, Flags::NONE, raw, shift)
+        };
+        if dst_ty == Ty::I1 {
+            return Ok(self.builder.convert(Op::Trunc, Flags::NONE, Ty::I1, shifted));
+        }
+        let narrowed = self.convert_int_width(shifted, dst_ty);
+        Ok(self.normalize_bit_int(narrowed, bf.signed, bf.bit_width as u8))
+    }
+
+    fn write_bitfield(
+        &mut self,
+        base_addr: Ssa,
+        container_size: u64,
+        bf: BitFieldLayout,
+        value: Ssa,
+    ) -> Result<(), StageBError> {
+        let first_byte = u64::from(bf.bit_offset / 8);
+        let local_bit = bf.bit_offset % 8;
+        let span_bits = local_bit + u32::from(bf.bit_width);
+        let span_bytes = u64::from((span_bits + 7) / 8);
+        let work_ty = self.work_int_ty(span_bits)?;
+        let work_bits = work_ty.bits(self.opts.ptr_bits);
+        let raw = self.load_bit_window(base_addr, container_size, first_byte, span_bytes, work_ty);
+        let field_mask = if bf.bit_width >= 128 { u128::MAX } else { (1u128 << bf.bit_width) - 1 };
+        let val_w = self.convert_int_width(value, work_ty);
+        let mask_c = self.builder.iconst(work_ty, field_mask);
+        let masked = self.builder.binary(Op::And, Flags::NONE, val_w, mask_c);
+        let positioned = if local_bit == 0 {
+            masked
+        } else {
+            let shift = self.builder.iconst(work_ty, u128::from(local_bit));
+            self.builder.binary(Op::Shl, Flags::NONE, masked, shift)
+        };
+        let work_mask = if work_bits >= 128 { u128::MAX } else { (1u128 << work_bits) - 1 };
+        let clear_bits = (!(field_mask << local_bit)) & work_mask;
+        let clear_c = self.builder.iconst(work_ty, clear_bits);
+        let cleared = self.builder.binary(Op::And, Flags::NONE, raw, clear_c);
+        let updated = self.builder.binary(Op::Or, Flags::NONE, cleared, positioned);
+        self.store_bit_window(base_addr, container_size, first_byte, span_bytes, work_ty, updated);
+        Ok(())
     }
 
     fn place_address(&mut self, id: PlaceId) -> Result<PlaceAddress, StageBError> {
@@ -1472,8 +1706,12 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                     (Some(_), None) => return Err(StageBError::Place { place: id }),
                     (None, _) => layout.fields,
                 };
-                let offset = fields.get(index as usize).filter(|field| field.ty == Some(place.ty))
-                    .ok_or(StageBError::Place { place: id })?.offset;
+                let field = fields.get(index as usize).filter(|field| field.ty == Some(place.ty))
+                    .ok_or(StageBError::Place { place: id })?;
+                if field.bit.is_some() {
+                    return Err(StageBError::UnalignedBitfieldRef { place: id });
+                }
+                let offset = field.offset;
                 let base = self.place_address(parent)?;
                 let metadata = match self.cx.storage_layout(place.ty, self.tys)?.kind {
                     LayoutKind::Unsized { .. } => Some(base.metadata.ok_or(StageBError::Place { place: id })?),
@@ -1571,6 +1809,15 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
     fn read(&mut self, place: PlaceId) -> Result<Ssa, StageBError> {
         let row = self.view.places[place.0 as usize];
         let layout = self.local_layout(row.ty)?;
+        if let Some((base_place, bf, container_size)) = self.bitfield_of(place)? {
+            let dst_ty = match layout.ty {
+                Some(Ty::NONE) => return Ok(ZST),
+                Some(ty) => ty,
+                None => return Err(StageBError::Place { place }),
+            };
+            let base_addr = self.address(base_place)?;
+            return self.read_bitfield(base_addr, container_size, bf, dst_ty);
+        }
         match layout.ty {
             Some(Ty::NONE) => Ok(ZST),
             Some(ty) => {
@@ -1593,6 +1840,10 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         }
         if value == ZST || layout.ty.is_some_and(|ty| self.builder.ty(value) != ty) {
             return Err(StageBError::Place { place });
+        }
+        if let Some((base_place, bf, container_size)) = self.bitfield_of(place)? {
+            let base_addr = self.address(base_place)?;
+            return self.write_bitfield(base_addr, container_size, bf, value);
         }
         let state = &mut self.locals[row.local.0 as usize];
         if row.parent.is_none() && state.slot.is_none() && layout.ty.is_some() {
@@ -1710,9 +1961,17 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
     fn constant(&mut self, ty: AirTy, bits: u128) -> Result<Ssa, StageBError> {
         match self.local_layout(ty)?.ty {
             Some(Ty::NONE) => Ok(ZST),
-            Some(ty) if ty.is_int() => Ok(self.builder.iconst(ty, bits)),
-            Some(ty) if ty.is_float() => Ok(self.builder.fconst(ty, bits)),
-            Some(ty) if ty.is_ptr() && bits == 0 => Ok(self.builder.null()),
+            Some(lir_ty) if lir_ty.is_int() => {
+                let bits = match self.bit_int_spec(ty) {
+                    Some((signed, width)) => {
+                        normalize_const_bits(bits, lir_ty.bits(self.opts.ptr_bits), signed, width)
+                    }
+                    None => bits,
+                };
+                Ok(self.builder.iconst(lir_ty, bits))
+            }
+            Some(lir_ty) if lir_ty.is_float() => Ok(self.builder.fconst(lir_ty, bits)),
+            Some(lir_ty) if lir_ty.is_ptr() && bits == 0 => Ok(self.builder.null()),
             _ => Err(StageBError::Layout { ty }),
         }
     }
@@ -1743,7 +2002,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
 
     fn write_machine_out(&mut self, value: Ssa, ty: AirTy) -> Result<(), StageBError> {
         let out = self.machine_pointer(2)?;
-        self.write_field(out, FieldLayout { ty: Some(ty), offset: 0 }, value)
+        self.write_field(out, FieldLayout::byte(Some(ty), 0), value)
     }
 
     fn unwind_block(&mut self, unwind: Unwind) -> Result<Option<Block>, StageBError> {
@@ -1761,6 +2020,34 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         }
     }
 
+    fn bit_int_spec(&self, mut ty: AirTy) -> Option<(bool, u8)> {
+        while let Some(PortableTy::Pattern { base, .. }) = self.tys.get(ty) {
+            ty = base;
+        }
+        match self.tys.get(ty) {
+            Some(PortableTy::BitInt { signed, bits }) => Some((signed, bits)),
+            _ => None,
+        }
+    }
+
+    fn normalize_bit_int(&mut self, value: Ssa, signed: bool, bits: u8) -> Ssa {
+        let ty = self.builder.ty(value);
+        let storage_bits = ty.bits(self.opts.ptr_bits);
+        let width = u32::from(bits);
+        if !ty.is_int() || width == 0 || width >= storage_bits {
+            return value;
+        }
+        if signed {
+            let shift = self.builder.iconst(ty, u128::from(storage_bits - width));
+            let hi = self.builder.binary(Op::Shl, Flags::NONE, value, shift);
+            self.builder.binary(Op::Ashr, Flags::NONE, hi, shift)
+        } else {
+            let mask = (1u128 << width) - 1;
+            let mask_val = self.builder.iconst(ty, mask);
+            self.builder.binary(Op::And, Flags::NONE, value, mask_val)
+        }
+    }
+
     fn signed(&self, mut ty: AirTy) -> bool {
         while let Some(PortableTy::Pattern { base, .. }) = self.tys.get(ty) {
             ty = base;
@@ -1768,6 +2055,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         matches!(self.tys.get(ty), Some(
             PortableTy::I8 | PortableTy::I16 | PortableTy::I32
             | PortableTy::I64 | PortableTy::I128 | PortableTy::Isize
+            | PortableTy::BitInt { signed: true, .. }
         ))
     }
 
@@ -1830,7 +2118,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         if let Some(cond) = cond {
             return Ok(self.builder.icmp(cond, lhs, rhs));
         }
-        let op = match op {
+        let lir_op = match op {
             BinOp::Add => Op::Add, BinOp::Sub => Op::Sub, BinOp::Mul => Op::Mul,
             BinOp::Div => if signed { Op::Sdiv } else { Op::Udiv },
             BinOp::Rem => if signed { Op::Srem } else { Op::Urem },
@@ -1839,13 +2127,20 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             BinOp::Shr => if signed { Op::Ashr } else { Op::Lshr },
             _ => return Err(self.unsupported("binary operation")),
         };
-        Ok(self.builder.binary(op, Flags::NONE, lhs, rhs))
+        let res = self.builder.binary(lir_op, Flags::NONE, lhs, rhs);
+        if let Some((bi_signed, bits)) = self.bit_int_spec(operand_ty)
+            && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl | BinOp::Div | BinOp::Rem)
+        {
+            return Ok(self.normalize_bit_int(res, bi_signed, bits));
+        }
+        Ok(res)
     }
 
     fn checked_binary(
         &mut self, dest: PlaceId, op: BinOp, lhs: Operand, rhs: Operand,
     ) -> Result<(), StageBError> {
-        let signed = self.signed(self.operand_ty(lhs));
+        let lhs_ty = self.operand_ty(lhs);
+        let signed = self.signed(lhs_ty);
         let op = match (op, signed) {
             (BinOp::Add, false) => Op::UaddOverflow,
             (BinOp::Add, true) => Op::SaddOverflow,
@@ -1866,8 +2161,14 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             return Err(StageBError::Layout { ty });
         };
         let pair = self.builder.overflow(op, lhs, rhs);
-        let value = self.builder.project(pair, 0);
-        let flag = self.builder.project(pair, 1);
+        let mut value = self.builder.project(pair, 0);
+        let mut flag = self.builder.project(pair, 1);
+        if let Some((bi_signed, bits)) = self.bit_int_spec(lhs_ty) {
+            let norm = self.normalize_bit_int(value, bi_signed, bits);
+            let narrowed_ovf = self.builder.icmp(IntCond::Ne, value, norm);
+            flag = self.builder.binary(Op::Or, Flags::NONE, flag, narrowed_ovf);
+            value = norm;
+        }
         let address = self.address(dest)?;
         self.write_field(address, result, value)?;
         self.write_field(address, overflow, flag)
@@ -2006,8 +2307,17 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             values.push(self.capture_value(operand)?);
         }
         let addr = self.address(dest)?;
+        if fields.iter().any(|f| f.bit.is_some()) {
+            let zero = self.builder.iconst(Ty::I8, 0);
+            let bytes = self.builder.iconst(self.builder.usize_ty(), u128::from(layout.size));
+            self.builder.bulk(Op::Memset, Flags::NONE, addr, zero, bytes, MemAttrs::default());
+        }
         for (&field, &value) in fields.iter().zip(values.iter()) {
-            self.write_field(addr, field, value)?;
+            if let Some(bf) = field.bit {
+                self.write_bitfield(addr, layout.size, bf, value)?;
+            } else {
+                self.write_field(addr, field, value)?;
+            }
         }
         if let Some(variant) = variant_index {
             self.set_tag(dest, variant)?;
@@ -2131,10 +2441,10 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
 
         // Snapshot an address-represented element once, before writing any overlapping destination.
         let value = self.capture_value(operand)?;
-        let field = FieldLayout { ty: Some(elem), offset: 0 };
+        let field = FieldLayout::byte(Some(elem), 0);
         if count <= 16 && elem_layout.ty.is_some() {
             for index in 0..count {
-                self.write_field(dest, FieldLayout { offset: index * elem_layout.size, ..field }, value)?;
+                self.write_field(dest, FieldLayout::byte(field.ty, index * elem_layout.size), value)?;
             }
             return Ok(());
         }
@@ -2194,17 +2504,25 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 value
             }
             Value::Unary { op, operand } => {
+                let operand_ty = self.operand_ty(operand);
                 let value = self.operand(operand)?;
                 if value == ZST {
                     return Err(self.unsupported("zero-sized unary operand"));
                 }
-                let op = match op {
+                let lir_op = match op {
                     UnOp::Not => Op::Not,
                     UnOp::Neg if self.builder.ty(value).is_float() => Op::Fneg,
                     UnOp::Neg => Op::Neg,
                     UnOp::PtrMetadata => unreachable!(),
                 };
-                self.builder.unary(op, Flags::NONE, value)
+                let res = self.builder.unary(lir_op, Flags::NONE, value);
+                if let Some((signed, bits)) = self.bit_int_spec(operand_ty)
+                    && (matches!(op, UnOp::Neg) || (matches!(op, UnOp::Not) && !signed))
+                {
+                    self.normalize_bit_int(res, signed, bits)
+                } else {
+                    res
+                }
             }
             Value::Cast { kind: CastKind::ReifyFnPointer | CastKind::ClosureFnPointer, operand, .. } => {
                 let ty = self.operand_ty(operand);
@@ -2243,11 +2561,26 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 }
                 let from = self.builder.ty(operand);
                 let to = self.local_layout(ty)?.ty.ok_or(StageBError::Layout { ty })?;
+                if kind == CastKind::IntToInt {
+                    let converted = if from == to {
+                        operand
+                    } else if from.bits(self.opts.ptr_bits) > to.bits(self.opts.ptr_bits) {
+                        self.builder.convert(Op::Trunc, Flags::NONE, to, operand)
+                    } else if self.signed(from_air) {
+                        self.builder.convert(Op::Sext, Flags::NONE, to, operand)
+                    } else {
+                        self.builder.convert(Op::Zext, Flags::NONE, to, operand)
+                    };
+                    let normalized = match self.bit_int_spec(ty) {
+                        Some((dst_signed, dst_bits)) => {
+                            self.normalize_bit_int(converted, dst_signed, dst_bits)
+                        }
+                        None => converted,
+                    };
+                    return self.write(dest, normalized);
+                }
                 let op = match kind {
-                    CastKind::IntToInt if from == to => return self.write(dest, operand),
-                    CastKind::IntToInt if from.bits(self.opts.ptr_bits) > to.bits(self.opts.ptr_bits) => Op::Trunc,
-                    CastKind::IntToInt if self.signed(from_air) => Op::Sext,
-                    CastKind::IntToInt => Op::Zext,
+                    CastKind::IntToInt => unreachable!(),
                     CastKind::IntToFloat if self.signed(from_air) => Op::SitoFp,
                     CastKind::IntToFloat => Op::UitoFp,
                     CastKind::FloatToInt if self.signed(ty) => Op::FptoSi,
@@ -3426,7 +3759,7 @@ mod tests {
             let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
             let checked = body.verify().unwrap();
             let mut facts = DropFacts {
-                fields: core::array::from_fn(|i| FieldLayout { ty: Some(field_tys[i]), offset: [0, 2, 4, 8][i] }),
+                fields: core::array::from_fn(|i| FieldLayout::byte(Some(field_tys[i]), [0, 2, 4, 8][i])),
                 live, live_len, drop_row, heap_row: drop_row + 2,
                 skip_context: plant.has(DropPlant::SkipContext),
                 elide_droppable: plant.has(DropPlant::ElideDroppable),
@@ -3767,7 +4100,7 @@ mod tests {
             end_block(&mut body, 0);
             let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
             let checked = body.verify().unwrap();
-            let field = [FieldLayout { ty: Some(byte), offset: 0 }];
+            let field = [FieldLayout::byte(Some(byte), 0)];
             let variants = [&[][..], &field[..], &[][..]];
             let discriminants = [3, 7, 9];
             let niche_disc = if plant.has(DispatchPlant::BadDiscriminant) { [4, 8, 10] } else { discriminants };
@@ -3979,7 +4312,7 @@ mod tests {
             end_block(&mut body, 2);
             let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
             let body = body.verify().unwrap();
-            let captures = [FieldLayout { ty: Some(int), offset: 8 }, FieldLayout { ty: Some(int), offset: 12 }];
+            let captures = [FieldLayout::byte(Some(int), 8), FieldLayout::byte(Some(int), 12)];
             let mut facts = DispatchFacts {
                 enum_: None, niche: false, captures: &captures, coroutine: None,
                 witness: WitnessPlan::Monomorphic { reference: 0, pass_witnesses: false, conv: Conv::C },
@@ -4053,6 +4386,327 @@ mod tests {
                 return Err(Broken::Oracle(DispatchOracle::Coroutine));
             }
             Ok(())
+        }
+    }
+
+    struct BitfieldFacts<'a> {
+        header_fields: &'a [FieldLayout],
+        pair_fields: &'a [FieldLayout],
+    }
+
+    impl StageBLowerCx for BitfieldFacts<'_> {
+        fn layout_of(&mut self, ty: AirTy, tys: &PortableTys) -> Result<TypeLayout<'_>, StageBError> {
+            let (size, align, kind, fields) = match tys.get(ty) {
+                Some(PortableTy::Unit) => (0, 1, LayoutKind::Scalar(Ty::NONE), &[][..]),
+                Some(PortableTy::Bool) => (1, 1, LayoutKind::Scalar(Ty::I1), &[][..]),
+                Some(PortableTy::U8 | PortableTy::I8) => (1, 1, LayoutKind::Scalar(Ty::I8), &[][..]),
+                Some(PortableTy::U16 | PortableTy::I16) => (2, 2, LayoutKind::Scalar(Ty::I16), &[][..]),
+                Some(PortableTy::U32 | PortableTy::I32) => (4, 4, LayoutKind::Scalar(Ty::I32), &[][..]),
+                Some(PortableTy::U64 | PortableTy::I64) => (8, 8, LayoutKind::Scalar(Ty::I64), &[][..]),
+                Some(PortableTy::BitInt { bits, .. }) => match bits {
+                    1..=8 => (1, 1, LayoutKind::Scalar(Ty::I8), &[][..]),
+                    9..=16 => (2, 2, LayoutKind::Scalar(Ty::I16), &[][..]),
+                    17..=32 => (4, 4, LayoutKind::Scalar(Ty::I32), &[][..]),
+                    33..=64 => (8, 8, LayoutKind::Scalar(Ty::I64), &[][..]),
+                    _ => (16, 16, LayoutKind::Scalar(Ty::I128), &[][..]),
+                },
+                Some(PortableTy::RawConst(_) | PortableTy::RawMut(_) | PortableTy::SharedRef(_) | PortableTy::MutRef(_)) => {
+                    (8, 8, LayoutKind::Scalar(Ty::PTR), &[][..])
+                }
+                Some(PortableTy::Adt { .. }) => (2, 1, LayoutKind::Aggregate, self.header_fields),
+                Some(PortableTy::Tuple(_)) => (2, 1, LayoutKind::Aggregate, self.pair_fields),
+                _ => return Err(StageBError::Layout { ty }),
+            };
+            Ok(TypeLayout { size, align, stride: size, kind, fields })
+        }
+
+        fn needs_drop(&mut self, _: AirTy, _: &PortableTys) -> NeedsDrop {
+            NeedsDrop::No
+        }
+
+        fn witness_for(&mut self, _: CalleeId, _: &PortableTys) -> WitnessPlan {
+            WitnessPlan::Unavailable
+        }
+
+        fn coroutine_layout(&mut self, _: AirTy, _: &PortableTys) -> Result<CoroutinePlan, StageBError> {
+            Err(StageBError::CoroutineLayout)
+        }
+    }
+
+    #[test]
+    fn bit_packed_header_roundtrip_via_interp() {
+        use crate::interp::{EvalMem, EvalOutcome, eval_stage_b};
+        use crate::opt::NoCallees;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut types = PortableTys::new();
+            let u4 = types.push(PortableTy::BitInt { signed: false, bits: 4 });
+            let u6 = types.push(PortableTy::BitInt { signed: false, bits: 6 });
+            let u2 = types.push(PortableTy::BitInt { signed: false, bits: 2 });
+            let u32_ty = types.push(PortableTy::U32);
+            let header_ty = types.push(PortableTy::Adt { item: ItemId(0), args: EMPTY });
+            let mut body = AirBodyBuilder::new(types);
+            body.refs.push(RefEntry {
+                key: [1, 0, 0, 0],
+                name_start: 0,
+                name_end: 0,
+                arity: 0,
+                kind: crate::tys::ref_kind::ADT,
+                flags: 0,
+            });
+
+            // fn test() -> u32:
+            //   let mut h = Header { version: 4u4, ihl: 5u4, dscp: 46u6, ecn: 1u2 };
+            //   h.ecn = 3u2;
+            //   ((h.version as u32) << 12) | ((h.ihl as u32) << 8) | ((h.dscp as u32) << 2) | (h.ecn as u32)
+            let ret = add_local(&mut body, u32_ty, LocalKind::Return);
+            let h = add_local(&mut body, header_ty, LocalKind::Var(0));
+            let v_u32 = add_local(&mut body, u32_ty, LocalKind::Temp(0));
+            let i_u32 = add_local(&mut body, u32_ty, LocalKind::Temp(1));
+            let d_u32 = add_local(&mut body, u32_ty, LocalKind::Temp(2));
+            let e_u32 = add_local(&mut body, u32_ty, LocalKind::Temp(3));
+            let acc1 = add_local(&mut body, u32_ty, LocalKind::Temp(4));
+            let acc2 = add_local(&mut body, u32_ty, LocalKind::Temp(5));
+            let acc3 = add_local(&mut body, u32_ty, LocalKind::Temp(6));
+
+            let p_version = PlaceId(body.places.len() as u32);
+            body.places.push(Place { local: Local(1), parent: Some(h), projection: Some(Proj::Field(0)), ty: u4 });
+            let p_ihl = PlaceId(body.places.len() as u32);
+            body.places.push(Place { local: Local(1), parent: Some(h), projection: Some(Proj::Field(1)), ty: u4 });
+            let p_dscp = PlaceId(body.places.len() as u32);
+            body.places.push(Place { local: Local(1), parent: Some(h), projection: Some(Proj::Field(2)), ty: u6 });
+            let p_ecn = PlaceId(body.places.len() as u32);
+            body.places.push(Place { local: Local(1), parent: Some(h), projection: Some(Proj::Field(3)), ty: u2 });
+
+            // Constants: 4u4, 5u4, 46u6, 1u2, 3u2, 12u32, 8u32, 2u32
+            body.consts.extend_from_slice(&[
+                ConstDecl { ty: u4, kind: ConstKind::Scalar { bits: 4 } },
+                ConstDecl { ty: u4, kind: ConstKind::Scalar { bits: 5 } },
+                ConstDecl { ty: u6, kind: ConstKind::Scalar { bits: 46 } },
+                ConstDecl { ty: u2, kind: ConstKind::Scalar { bits: 1 } },
+                ConstDecl { ty: u2, kind: ConstKind::Scalar { bits: 3 } },
+                ConstDecl { ty: u32_ty, kind: ConstKind::Scalar { bits: 12 } },
+                ConstDecl { ty: u32_ty, kind: ConstKind::Scalar { bits: 8 } },
+                ConstDecl { ty: u32_ty, kind: ConstKind::Scalar { bits: 2 } },
+            ]);
+            let agg_ops = Range { start: body.operands.len() as u32, end: body.operands.len() as u32 + 4 };
+            body.operands.extend_from_slice(&[
+                Operand::Const(ConstId(0)),
+                Operand::Const(ConstId(1)),
+                Operand::Const(ConstId(2)),
+                Operand::Const(ConstId(3)),
+            ]);
+            add_statement(&mut body, StmtKind::Assign {
+                dest: h,
+                value: Value::Aggregate { kind: AggregateKind::Adt(0), ty: header_ty, operands: agg_ops },
+            });
+            // Mutate h.ecn = 3u2 (must leave version=4, ihl=5, dscp=46 untouched!).
+            add_statement(&mut body, StmtKind::Assign {
+                dest: p_ecn,
+                value: Value::Use(Operand::Const(ConstId(4))),
+            });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: v_u32,
+                value: Value::Cast { kind: CastKind::IntToInt, operand: Operand::Copy(p_version), ty: u32_ty },
+            });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: i_u32,
+                value: Value::Cast { kind: CastKind::IntToInt, operand: Operand::Copy(p_ihl), ty: u32_ty },
+            });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: d_u32,
+                value: Value::Cast { kind: CastKind::IntToInt, operand: Operand::Copy(p_dscp), ty: u32_ty },
+            });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: e_u32,
+                value: Value::Cast { kind: CastKind::IntToInt, operand: Operand::Copy(p_ecn), ty: u32_ty },
+            });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: v_u32,
+                value: Value::Binary { op: BinOp::Shl, lhs: Operand::Copy(v_u32), rhs: Operand::Const(ConstId(5)) },
+            });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: i_u32,
+                value: Value::Binary { op: BinOp::Shl, lhs: Operand::Copy(i_u32), rhs: Operand::Const(ConstId(6)) },
+            });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: d_u32,
+                value: Value::Binary { op: BinOp::Shl, lhs: Operand::Copy(d_u32), rhs: Operand::Const(ConstId(7)) },
+            });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: acc1,
+                value: Value::Binary { op: BinOp::BitOr, lhs: Operand::Copy(v_u32), rhs: Operand::Copy(i_u32) },
+            });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: acc2,
+                value: Value::Binary { op: BinOp::BitOr, lhs: Operand::Copy(acc1), rhs: Operand::Copy(d_u32) },
+            });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: acc3,
+                value: Value::Binary { op: BinOp::BitOr, lhs: Operand::Copy(acc2), rhs: Operand::Copy(e_u32) },
+            });
+            add_statement(&mut body, StmtKind::Assign { dest: ret, value: Value::Use(Operand::Copy(acc3)) });
+            add_statement(&mut body, StmtKind::Return);
+            end_block(&mut body, 0);
+
+            let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
+            let checked = body.verify().unwrap();
+            let header_fields = [
+                FieldLayout::bitfield(Some(u4), 0, 4, false),
+                FieldLayout::bitfield(Some(u4), 4, 4, false),
+                FieldLayout::bitfield(Some(u6), 8, 6, false),
+                FieldLayout::bitfield(Some(u2), 14, 2, false),
+            ];
+            let mut facts = BitfieldFacts { header_fields: &header_fields, pair_fields: &[] };
+            let lowered = lower_stage_a_to_b(&checked, &mut facts, OPTS).unwrap();
+            let mut mem = LinearGuard::new(EvalMem::new(), |m| m.drop_with(alloc));
+            let report = eval_stage_b(lowered.view(), &[], &mut mem, &NoCallees, alloc);
+            let expected = (4u128 << 12) | (5u128 << 8) | (46u128 << 2) | 3u128;
+            assert!(
+                matches!(report.outcome, EvalOutcome::Returned([val, _], 1) if val == expected),
+                "unexpected Header round-trip outcome: {:?}",
+                report.outcome
+            );
+        }
+    }
+
+    #[test]
+    fn signed_i5_sign_extend_and_unsigned_u5_zero_extend_via_interp() {
+        use crate::interp::{EvalMem, EvalOutcome, SimVal, eval_stage_b};
+        use crate::opt::NoCallees;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            // Part A: fn widen_i5(x: u32) -> i32 { ((x as i5) + 1i5) as i32 }
+            // Tests narrowing to i5, signed i5 wrap (15 + 1 == -16), and exact sign-extension to i32.
+            let mut types = PortableTys::new();
+            let u32_ty = types.push(PortableTy::U32);
+            let i32_ty = types.push(PortableTy::I32);
+            let i5_ty = types.push(PortableTy::BitInt { signed: true, bits: 5 });
+            let mut body = AirBodyBuilder::new(types);
+            let ret = add_local(&mut body, i32_ty, LocalKind::Return);
+            let param = add_local(&mut body, u32_ty, LocalKind::Param(0));
+            let narrow = add_local(&mut body, i5_ty, LocalKind::Temp(0));
+            let sum = add_local(&mut body, i5_ty, LocalKind::Temp(1));
+            body.consts.push(ConstDecl { ty: i5_ty, kind: ConstKind::Scalar { bits: 1 } });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: narrow,
+                value: Value::Cast { kind: CastKind::IntToInt, operand: Operand::Copy(param), ty: i5_ty },
+            });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: sum,
+                value: Value::Binary { op: BinOp::Add, lhs: Operand::Copy(narrow), rhs: Operand::Const(ConstId(0)) },
+            });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: ret,
+                value: Value::Cast { kind: CastKind::IntToInt, operand: Operand::Copy(sum), ty: i32_ty },
+            });
+            add_statement(&mut body, StmtKind::Return);
+            end_block(&mut body, 0);
+
+            let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
+            let checked = body.verify().unwrap();
+            let mut facts = BitfieldFacts { header_fields: &[], pair_fields: &[] };
+            let lowered = lower_stage_a_to_b(&checked, &mut facts, OPTS).unwrap();
+            for (input, expected_i32) in [(0u32, 1i32), (14, 15), (15, -16), (16, -15), (31, 0)] {
+                let mut mem = LinearGuard::new(EvalMem::new(), |m| m.drop_with(alloc));
+                let report = eval_stage_b(lowered.view(), &[SimVal::Scalar(u128::from(input))], &mut mem, &NoCallees, alloc);
+                let expected_bits = u128::from(expected_i32 as u32);
+                assert!(
+                    matches!(report.outcome, EvalOutcome::Returned([val, _], 1) if (val & 0xFFFF_FFFF) == expected_bits),
+                    "i5 input={input}: expected {expected_i32} ({expected_bits:#x}), got {:?}",
+                    report.outcome
+                );
+            }
+
+            // Part B: fn widen_u5(x: u32) -> u32 { ((x as u5) + 1u5) as u32 }
+            // Tests unsigned u5 zero-extension and modulo-32 wrapping (31 + 1 == 0).
+            let mut types = PortableTys::new();
+            let u32_ty = types.push(PortableTy::U32);
+            let u5_ty = types.push(PortableTy::BitInt { signed: false, bits: 5 });
+            let mut body = AirBodyBuilder::new(types);
+            let ret = add_local(&mut body, u32_ty, LocalKind::Return);
+            let param = add_local(&mut body, u32_ty, LocalKind::Param(0));
+            let narrow = add_local(&mut body, u5_ty, LocalKind::Temp(0));
+            let sum = add_local(&mut body, u5_ty, LocalKind::Temp(1));
+            body.consts.push(ConstDecl { ty: u5_ty, kind: ConstKind::Scalar { bits: 1 } });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: narrow,
+                value: Value::Cast { kind: CastKind::IntToInt, operand: Operand::Copy(param), ty: u5_ty },
+            });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: sum,
+                value: Value::Binary { op: BinOp::Add, lhs: Operand::Copy(narrow), rhs: Operand::Const(ConstId(0)) },
+            });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: ret,
+                value: Value::Cast { kind: CastKind::IntToInt, operand: Operand::Copy(sum), ty: u32_ty },
+            });
+            add_statement(&mut body, StmtKind::Return);
+            end_block(&mut body, 0);
+
+            let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
+            let checked = body.verify().unwrap();
+            let lowered = lower_stage_a_to_b(&checked, &mut facts, OPTS).unwrap();
+            for (input, expected_u32) in [(0u32, 1u32), (30, 31), (31, 0), (0xFF, 0)] {
+                let mut mem = LinearGuard::new(EvalMem::new(), |m| m.drop_with(alloc));
+                let report = eval_stage_b(lowered.view(), &[SimVal::Scalar(u128::from(input))], &mut mem, &NoCallees, alloc);
+                assert!(
+                    matches!(report.outcome, EvalOutcome::Returned([val, _], 1) if val == u128::from(expected_u32)),
+                    "u5 input={input}: expected {expected_u32}, got {:?}",
+                    report.outcome
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unaligned_bitfield_ref_is_refused_in_stage_b() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut types = PortableTys::new();
+            let u4 = types.push(PortableTy::BitInt { signed: false, bits: 4 });
+            let u6 = types.push(PortableTy::BitInt { signed: false, bits: 6 });
+            let u2 = types.push(PortableTy::BitInt { signed: false, bits: 2 });
+            let ptr_u6 = types.push(PortableTy::RawConst(u6));
+            let header_ty = types.push(PortableTy::Adt { item: ItemId(0), args: EMPTY });
+            let mut body = AirBodyBuilder::new(types);
+            body.refs.push(RefEntry {
+                key: [2, 0, 0, 0],
+                name_start: 0,
+                name_end: 0,
+                arity: 0,
+                kind: crate::tys::ref_kind::ADT,
+                flags: 0,
+            });
+            let ret = add_local(&mut body, ptr_u6, LocalKind::Return);
+            let h = add_local(&mut body, header_ty, LocalKind::Var(0));
+            let p_dscp = PlaceId(body.places.len() as u32);
+            body.places.push(Place { local: Local(1), parent: Some(h), projection: Some(Proj::Field(2)), ty: u6 });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: ret,
+                value: Value::RawAddress { place: p_dscp, mutable: false },
+            });
+            add_statement(&mut body, StmtKind::Return);
+            end_block(&mut body, 0);
+
+            let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
+            let checked = body.verify().unwrap();
+            let header_fields = [
+                FieldLayout::bitfield(Some(u4), 0, 4, false),
+                FieldLayout::bitfield(Some(u4), 4, 4, false),
+                FieldLayout::bitfield(Some(u6), 8, 6, false),
+                FieldLayout::bitfield(Some(u2), 14, 2, false),
+            ];
+            let mut facts = BitfieldFacts { header_fields: &header_fields, pair_fields: &[] };
+            let err = lower_stage_a_to_b(&checked, &mut facts, OPTS)
+                .err()
+                .expect("taking &h.dscp must fail in Stage B lowering");
+            assert!(
+                matches!(err, StageBError::UnalignedBitfieldRef { place } if place == p_dscp),
+                "expected UnalignedBitfieldRef({p_dscp:?}), got {err:?}"
+            );
         }
     }
 }

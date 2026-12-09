@@ -92,8 +92,8 @@ fn head(k: TyKind, impl_side: bool) -> Option<u64> {
     let (tag, a, b): (u64, u64, u64) = match k {
         TyKind::Bool => (1, 0, 0),
         TyKind::Char => (2, 0, 0),
-        TyKind::Int(i) => (3, i as u64, 0),
-        TyKind::Uint(u) => (4, u as u64, 0),
+        TyKind::Int(i) => (3, u64::from(i.code()), 0),
+        TyKind::Uint(u) => (4, u64::from(u.code()), 0),
         TyKind::Float(f) => (5, f as u64, 0),
         TyKind::Str => (6, 0, 0),
         TyKind::Never => (7, 0, 0),

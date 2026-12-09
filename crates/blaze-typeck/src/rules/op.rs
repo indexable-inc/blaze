@@ -23,10 +23,11 @@ use blaze_own::Alloc;
 use crate::body::{BinOp, Expr, UnOp};
 use crate::diag::{About, At, Because, DiagCode};
 use crate::error::Stop;
-use crate::ids::{ExprId, LangItem, Mutbl, Name};
+use crate::ids::{ExprId, IntTy, LangItem, Mutbl, Name, UintTy};
 use crate::machine::{Expectation, Flow, Frame, Machine, Then};
+use crate::portable::PNode;
 use crate::ty::{Cause, Goal, Ty, TyView, TypeCtx, Var, VarKind};
-use crate::world::{Def, World};
+use crate::world::{AdtKind, Def, TypeAttrs, World};
 
 use super::builtin_ops::{self, Decision, Yields};
 
@@ -527,7 +528,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// `&` (`raw` false: a reference) and `&raw` (`raw` true: a raw pointer).
-    fn expr_borrow(&mut self, f: Frame, _e: ExprId, mutbl: Mutbl, operand: ExprId, raw: bool) -> Result<Flow, Stop> {
+    fn expr_borrow(&mut self, f: Frame, e: ExprId, mutbl: Mutbl, operand: ExprId, raw: bool) -> Result<Flow, Stop> {
         if f.state == 0 {
             let hint = match f.expect.to_option() {
                 Some(t) => match self.view(t) {
@@ -547,8 +548,89 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if self.is_err(inner) {
             return Ok(Flow::Done(inner));
         }
+        self.check_bitfield_borrow(e, operand)?;
         let made = if raw { TyView::Ptr(mutbl, inner) } else { TyView::Ref(mutbl, inner) };
         Ok(Flow::Done(self.mk(made)?))
+    }
+
+    /// Rejects forming a direct reference (`&h.f` / `&mut h.f`) or raw pointer to a bit-packed
+    /// field whose bit offset is not byte-aligned or whose bit width is narrower than its storage
+    /// integer (`DiagCode::UnalignedBitfieldRef`, E0793).
+    fn check_bitfield_borrow(&mut self, borrow_expr: ExprId, operand: ExprId) -> Result<(), Stop> {
+        let mut cur = operand;
+        while let Expr::Paren(inner) = self.body.expr(cur)? {
+            cur = inner;
+        }
+        let (base, field_name) = match self.body.expr(cur)? {
+            Expr::Field { base, name } => (base, name),
+            Expr::TupleField { base, index } => (base, Name::of_index(index)),
+            _ => return Ok(()),
+        };
+        let Some(&base_ty) = self.expr_ty.get(base.ix()) else {
+            return Ok(());
+        };
+        let mut owner = self.try_structurally_resolve(base_ty)?;
+        for _ in 0..8 {
+            match self.view(owner) {
+                TyView::Ref(_, inner) | TyView::Ptr(_, inner) | TyView::OutRef(inner) => {
+                    owner = self.try_structurally_resolve(inner)?;
+                }
+                _ => break,
+            }
+        }
+        let TyView::Adt(adt_key, _) = self.view(owner) else {
+            return Ok(());
+        };
+        let attrs = self.reads.attrs(adt_key)?;
+        if (attrs.0 & (TypeAttrs::PACKED | TypeAttrs::WIRE)) == 0 {
+            return Ok(());
+        }
+        let Some(adt) = self.reads.adt(adt_key)? else {
+            return Ok(());
+        };
+        if adt.kind != AdtKind::Struct {
+            return Ok(());
+        }
+        let Some(variant) = adt.variants.first() else {
+            return Ok(());
+        };
+        let fields = adt.fields.get(variant.fields.range()).unwrap_or(&[]);
+        let has_bit_int = fields.iter().any(|f| {
+            matches!(
+                adt.types.get(f.ty).copied(),
+                Some(PNode::Int(IntTy::Bits(_)) | PNode::Uint(UintTy::Bits(_)))
+            )
+        });
+        if !has_bit_int {
+            return Ok(());
+        }
+        let mut bit_cursor: u32 = 0;
+        for f in fields {
+            let (width, storage_bits): (u32, u32) = match adt.types.get(f.ty).copied() {
+                Some(PNode::Bool) => (1, 8),
+                Some(PNode::Int(i)) => (u32::from(i.bit_width(64)), u32::from(i.storage_bits(64))),
+                Some(PNode::Uint(u)) => (u32::from(u.bit_width(64)), u32::from(u.storage_bits(64))),
+                _ => {
+                    bit_cursor = (bit_cursor + 7) & !7;
+                    if f.name == field_name {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            };
+            if f.name == field_name {
+                if bit_cursor % 8 != 0 || width != storage_bits {
+                    self.diag(
+                        DiagCode::UnalignedBitfieldRef,
+                        At::Expr(borrow_expr),
+                        About::found_named(owner, field_name),
+                    );
+                }
+                return Ok(());
+            }
+            bit_cursor = bit_cursor.saturating_add(width);
+        }
+        Ok(())
     }
 
     /// `&raw const place` is `*const T` and `&raw mut place` is `*mut T` for a place of type

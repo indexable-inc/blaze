@@ -526,19 +526,19 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
     /// `usize`/`isize` are 64 bits on every tabled target).
     fn asm_scalar(&mut self, t: Ty) -> Result<Option<Scalar>, Stop> {
         Ok(Some(match self.view(t) {
-            TyView::Int(i) => match i {
-                IntTy::I8 => Scalar::I8,
-                IntTy::I16 => Scalar::I16,
-                IntTy::I32 => Scalar::I32,
-                IntTy::I64 | IntTy::Isize => Scalar::I64,
-                IntTy::I128 => Scalar::I128,
+            TyView::Int(i) => match i.storage_bits(64) {
+                8 => Scalar::I8,
+                16 => Scalar::I16,
+                32 => Scalar::I32,
+                64 => Scalar::I64,
+                _ => Scalar::I128,
             },
-            TyView::Uint(u) => match u {
-                UintTy::U8 => Scalar::I8,
-                UintTy::U16 => Scalar::I16,
-                UintTy::U32 => Scalar::I32,
-                UintTy::U64 | UintTy::Usize => Scalar::I64,
-                UintTy::U128 => Scalar::I128,
+            TyView::Uint(u) => match u.storage_bits(64) {
+                8 => Scalar::I8,
+                16 => Scalar::I16,
+                32 => Scalar::I32,
+                64 => Scalar::I64,
+                _ => Scalar::I128,
             },
             TyView::Float(f) => match f {
                 FloatTy::F16 => Scalar::F16,

@@ -1745,6 +1745,7 @@ fn const_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::PTys<'_>
                 tc::IntTy::I32 => 32,
                 tc::IntTy::I64 | tc::IntTy::Isize => 64,
                 tc::IntTy::I128 => 128,
+                tc::IntTy::Bits(b) => u32::from(b.get()),
             };
             let v = ((bits << (128 - width)) as i128) >> (128 - width);
             format!("{v}")

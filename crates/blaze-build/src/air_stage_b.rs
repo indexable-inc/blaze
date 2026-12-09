@@ -1503,7 +1503,14 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                 .layouts
                 .field_offset(id, index as u32)
                 .ok_or(StageBError::Layout { ty: owner })?;
-            self.fields.push(FieldLayout { ty: field, offset });
+            let bit = self.layouts.field_bit_layout(id, index as u32).map(|span| {
+                blaze_air::lower_stage_b::BitFieldLayout {
+                    bit_offset: span.bit_offset,
+                    bit_width: span.bit_width,
+                    signed: span.signed,
+                }
+            });
+            self.fields.push(FieldLayout { ty: field, offset, bit });
         }
         Ok(())
     }
@@ -2482,7 +2489,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                             let field = self.ground_types.iter().position(|&ty| ty == elem)
                                 .map(|field| AirTy(field as u32));
                             for index in 0..count {
-                                self.fields.push(FieldLayout { ty: field, offset: index * stride });
+                                self.fields.push(FieldLayout::byte(field, index * stride));
                             }
                         }
                     }

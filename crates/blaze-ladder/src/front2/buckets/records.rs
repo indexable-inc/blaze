@@ -728,8 +728,8 @@ fn self_shape(shape: Shape, lib: &dyn Fn(ItemKey) -> Option<LibKey>) -> Result<S
     let written = match shape {
         Shape::Bool => S::Bool,
         Shape::Char => S::Char,
-        Shape::Int(i) => S::Int(int_width(i)),
-        Shape::Uint(u) => S::Uint(uint_width(u)),
+        Shape::Int(i) => S::Int(int_width(i).ok_or(Unwritten::Shape)?),
+        Shape::Uint(u) => S::Uint(uint_width(u).ok_or(Unwritten::Shape)?),
         Shape::Float(x) => S::Float(float_width(x)),
         Shape::Str => S::Str,
         Shape::Never => S::Never,
@@ -748,26 +748,28 @@ fn self_shape(shape: Shape, lib: &dyn Fn(ItemKey) -> Option<LibKey>) -> Result<S
     SelfShape::new(written).map_err(Unwritten::Refused)
 }
 
-fn int_width(i: IntTy) -> IntWidth {
-    match i {
+fn int_width(i: IntTy) -> Option<IntWidth> {
+    Some(match i {
         IntTy::Isize => IntWidth::Isize,
         IntTy::I8 => IntWidth::I8,
         IntTy::I16 => IntWidth::I16,
         IntTy::I32 => IntWidth::I32,
         IntTy::I64 => IntWidth::I64,
         IntTy::I128 => IntWidth::I128,
-    }
+        IntTy::Bits(_) => return None,
+    })
 }
 
-fn uint_width(u: UintTy) -> UintWidth {
-    match u {
+fn uint_width(u: UintTy) -> Option<UintWidth> {
+    Some(match u {
         UintTy::Usize => UintWidth::Usize,
         UintTy::U8 => UintWidth::U8,
         UintTy::U16 => UintWidth::U16,
         UintTy::U32 => UintWidth::U32,
         UintTy::U64 => UintWidth::U64,
         UintTy::U128 => UintWidth::U128,
-    }
+        UintTy::Bits(_) => return None,
+    })
 }
 
 fn float_width(x: FloatTy) -> FloatWidth {

@@ -1330,6 +1330,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             // (`ReprAttrs::packed`), answered for the capture analysis (`TypeAttrs::PACKED`)
             // and exact POD layout checking (`with_repr_packed_log2`).
             let packed = if a.repr.packed.is_some() { TypeAttrs::PACKED } else { 0 };
+            let wire = if a.repr.wire_version.is_some() { TypeAttrs::WIRE } else { 0 };
             let auto_copy = if a.kind == tc::AdtKind::Struct && self.store.is_auto_copy_pub(self.names, self.keys, item) {
                 TypeAttrs::AUTO_COPY_PUB
             } else {
@@ -1337,8 +1338,8 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             };
             let attrs = match a.kind {
                 tc::AdtKind::Enum => TypeAttrs(base).with_discr(super::heads::discr_ty(a.repr)),
-                tc::AdtKind::Struct if a.repr.simd => TypeAttrs(TypeAttrs::SIMD | base | packed | auto_copy),
-                _ => TypeAttrs(base | packed | auto_copy),
+                tc::AdtKind::Struct if a.repr.simd => TypeAttrs(TypeAttrs::SIMD | base | packed | wire | auto_copy),
+                _ => TypeAttrs(base | packed | wire | auto_copy),
             };
             return Ok(attrs.with_repr_align_log2(a.repr.align).with_repr_packed_log2(a.repr.packed));
         }

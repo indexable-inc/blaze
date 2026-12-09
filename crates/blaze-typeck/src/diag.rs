@@ -301,6 +301,10 @@ pub enum DiagCode {
     VerifiedByViolation,
     /// The value path resolves to the standard library's `mem::forget` in a Blaze edition.
     BlazeEditionForget,
+    /// E0793: taking a direct reference (`&h.f` / `&mut h.f`) or raw pointer to a non-byte-aligned
+    /// bitfield in a bit-packed struct (`#[repr(packed)]` / `#[repr(wire)]` with arbitrary
+    /// bit-width integer fields).
+    UnalignedBitfieldRef,
 }
 
 impl DiagCode {
@@ -418,6 +422,7 @@ impl DiagCode {
             | DiagCode::ContractViolated
             | DiagCode::VerifiedByViolation => "E0000",
             DiagCode::BlazeEditionForget => "blaze-edition-forget",
+            DiagCode::UnalignedBitfieldRef => "E0793",
         }
     }
 }

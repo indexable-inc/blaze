@@ -681,11 +681,13 @@ fn extreme(op: BinOp, ty: TyView, rhs: Option<u128>) -> bool {
         TyView::Int(IntTy::I32) => i32::MAX as u128,
         TyView::Int(IntTy::I64) => i64::MAX as u128,
         TyView::Int(IntTy::I128) => i128::MAX as u128,
+        TyView::Int(IntTy::Bits(w)) => IntTy::Bits(w).max_value_u128(64),
         TyView::Uint(UintTy::U8) => u8::MAX as u128,
         TyView::Uint(UintTy::U16) => u16::MAX as u128,
         TyView::Uint(UintTy::U32) => u32::MAX as u128,
         TyView::Uint(UintTy::U64) => u64::MAX as u128,
         TyView::Uint(UintTy::U128) => u128::MAX,
+        TyView::Uint(UintTy::Bits(w)) => UintTy::Bits(w).max_value_u128(64),
         _ => return false,
     };
     rhs == max && matches!(op, BinOp::Gt | BinOp::Le)

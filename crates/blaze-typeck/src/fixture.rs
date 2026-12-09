@@ -2136,24 +2136,26 @@ pub fn show(fx: &Fx, t: PTys<'_>, p: PTy) -> String {
         PNode::Bool => return String::from("bool"),
         PNode::Char => return String::from("char"),
         PNode::Int(i) => {
-            return String::from(match i {
-                IntTy::Isize => "isize",
-                IntTy::I8 => "i8",
-                IntTy::I16 => "i16",
-                IntTy::I32 => "i32",
-                IntTy::I64 => "i64",
-                IntTy::I128 => "i128",
-            });
+            return match i {
+                IntTy::Isize => String::from("isize"),
+                IntTy::I8 => String::from("i8"),
+                IntTy::I16 => String::from("i16"),
+                IntTy::I32 => String::from("i32"),
+                IntTy::I64 => String::from("i64"),
+                IntTy::I128 => String::from("i128"),
+                IntTy::Bits(w) => format!("i{}", w.get()),
+            };
         }
         PNode::Uint(u) => {
-            return String::from(match u {
-                UintTy::Usize => "usize",
-                UintTy::U8 => "u8",
-                UintTy::U16 => "u16",
-                UintTy::U32 => "u32",
-                UintTy::U64 => "u64",
-                UintTy::U128 => "u128",
-            });
+            return match u {
+                UintTy::Usize => String::from("usize"),
+                UintTy::U8 => String::from("u8"),
+                UintTy::U16 => String::from("u16"),
+                UintTy::U32 => String::from("u32"),
+                UintTy::U64 => String::from("u64"),
+                UintTy::U128 => String::from("u128"),
+                UintTy::Bits(w) => format!("u{}", w.get()),
+            };
         }
         PNode::Float(f) => {
             return String::from(match f {
@@ -2219,22 +2221,28 @@ pub fn show(fx: &Fx, t: PTys<'_>, p: PTy) -> String {
             Task::Ty(cur) => match *t.get(cur).expect("a shown type in its table") {
                 PNode::Bool => out.push_str("bool"),
                 PNode::Char => out.push_str("char"),
-                PNode::Int(i) => out.push_str(match i {
-                    IntTy::Isize => "isize",
-                    IntTy::I8 => "i8",
-                    IntTy::I16 => "i16",
-                    IntTy::I32 => "i32",
-                    IntTy::I64 => "i64",
-                    IntTy::I128 => "i128",
-                }),
-                PNode::Uint(u) => out.push_str(match u {
-                    UintTy::Usize => "usize",
-                    UintTy::U8 => "u8",
-                    UintTy::U16 => "u16",
-                    UintTy::U32 => "u32",
-                    UintTy::U64 => "u64",
-                    UintTy::U128 => "u128",
-                }),
+                PNode::Int(i) => match i {
+                    IntTy::Isize => out.push_str("isize"),
+                    IntTy::I8 => out.push_str("i8"),
+                    IntTy::I16 => out.push_str("i16"),
+                    IntTy::I32 => out.push_str("i32"),
+                    IntTy::I64 => out.push_str("i64"),
+                    IntTy::I128 => out.push_str("i128"),
+                    IntTy::Bits(w) => {
+                        let _ = write!(out, "i{}", w.get());
+                    }
+                },
+                PNode::Uint(u) => match u {
+                    UintTy::Usize => out.push_str("usize"),
+                    UintTy::U8 => out.push_str("u8"),
+                    UintTy::U16 => out.push_str("u16"),
+                    UintTy::U32 => out.push_str("u32"),
+                    UintTy::U64 => out.push_str("u64"),
+                    UintTy::U128 => out.push_str("u128"),
+                    UintTy::Bits(w) => {
+                        let _ = write!(out, "u{}", w.get());
+                    }
+                },
                 PNode::Float(f) => out.push_str(match f {
                     FloatTy::F16 => "f16",
                     FloatTy::F32 => "f32",

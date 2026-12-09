@@ -139,8 +139,8 @@ pub(crate) fn word_node(words: &[u32]) -> Option<WordNode> {
     }
     let payload = words.get(1..1 + payload_len)?;
     let valid = match tag {
-        T_INT => INTS.get(payload[0] as usize).is_some(),
-        T_UINT => UINTS.get(payload[0] as usize).is_some(),
+        T_INT => IntTy::of_code(payload[0]).is_some(),
+        T_UINT => UintTy::of_code(payload[0]).is_some(),
         T_FLOAT => FLOATS.get(payload[0] as usize).is_some(),
         T_REF | T_PTR => payload[0] <= 1,
         T_FNPTR => u8::try_from(payload[0]).ok().and_then(FnPtrHeader::from_bits).is_some(),
@@ -216,8 +216,6 @@ fn word_var_kind(w: u32) -> VarKind {
     }
 }
 
-const INTS: [IntTy; 6] = [IntTy::I8, IntTy::I16, IntTy::I32, IntTy::I64, IntTy::I128, IntTy::Isize];
-const UINTS: [UintTy; 6] = [UintTy::U8, UintTy::U16, UintTy::U32, UintTy::U64, UintTy::U128, UintTy::Usize];
 const FLOATS: [FloatTy; 4] = [FloatTy::F16, FloatTy::F32, FloatTy::F64, FloatTy::F128];
 const ALIASES: [AliasKind; 5] = [AliasKind::Projection, AliasKind::Inherent, AliasKind::Opaque, AliasKind::Free, AliasKind::Const];
 
@@ -410,11 +408,11 @@ fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, k: TyKind) {
         TyKind::Char => out.push(header(T_CHAR, 0)),
         TyKind::Int(i) => {
             out.push(header(T_INT, 0));
-            out.push(i as u32);
+            out.push(i.code());
         }
         TyKind::Uint(u) => {
             out.push(header(T_UINT, 0));
-            out.push(u as u32);
+            out.push(u.code());
         }
         TyKind::Float(f) => {
             out.push(header(T_FLOAT, 0));
@@ -625,8 +623,8 @@ impl<'a> Decode<'a> {
             let k = match tag {
                 T_BOOL => TyKind::Bool,
                 T_CHAR => TyKind::Char,
-                T_INT => TyKind::Int(INTS[w[at + 1] as usize]),
-                T_UINT => TyKind::Uint(UINTS[w[at + 1] as usize]),
+                T_INT => TyKind::Int(IntTy::of_code(w[at + 1]).ok_or_else(|| bad(at))?),
+                T_UINT => TyKind::Uint(UintTy::of_code(w[at + 1]).ok_or_else(|| bad(at))?),
                 T_FLOAT => TyKind::Float(FLOATS[w[at + 1] as usize]),
                 T_STR => TyKind::Str,
                 T_NEVER => TyKind::Never,

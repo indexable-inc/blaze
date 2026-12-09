@@ -1580,3 +1580,67 @@ fn inferred_return_type_holes_and_result_error_union() {
         assert_eq!(tv3.list(u_l3).expect("union3").len(), 2);
     }
 }
+
+#[test]
+fn bitfield_value_access_allowed_and_unaligned_ref_refused() {
+    use crate::body::{Expr, IntSuffix};
+    use crate::diag::DiagCode;
+    use crate::fixture::{Bb, Fx};
+    use crate::ids::{Mutbl, Name, UintTy};
+    use crate::portable::PNode;
+    use crate::world::TypeAttrs;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let u4 = UintTy::bits(4).expect("u4");
+    let u6 = UintTy::bits(6).expect("u6");
+    let u2 = UintTy::bits(2).expect("u2");
+
+    let mut fx = Fx::new();
+    let t_u4 = fx.ty(PNode::Uint(u4));
+    let t_u6 = fx.ty(PNode::Uint(u6));
+    let t_u2 = fx.ty(PNode::Uint(u2));
+    let header = fx.strukt("Header", 0, &[("version", t_u4), ("ihl", t_u4), ("dscp", t_u6), ("ecn", t_u2)]);
+    fx.set_attrs(header, TypeAttrs(TypeAttrs::PACKED));
+    let t_header = fx.adt(header, &[]);
+    let t_ref_u6 = fx.ty(PNode::Ref(Mutbl::Not, t_u6));
+    let fn_ok = fx.func("read_write", 0, &[t_header], t_u4, Default::default());
+    let fn_bad = fx.func("borrow_dscp", 0, &[t_header], t_ref_u6, Default::default());
+    fx.finish();
+
+    // 1. Value write `h.ecn = 3u2;` and value read `h.version` must succeed cleanly.
+    let mut b_ok = Bb::new();
+    let p_h = b_ok.param("h");
+    let e_h1 = b_ok.local(p_h);
+    let e_ecn = b_ok.e(Expr::Field { base: e_h1, name: Name::of("ecn") });
+    let e_three = b_ok.int(Some(IntSuffix::Uint(u2)));
+    let e_assign = b_ok.e(Expr::Assign { lhs: e_ecn, rhs: e_three });
+    let s_assign = b_ok.semi(e_assign);
+    let e_h2 = b_ok.local(p_h);
+    let e_ver = b_ok.e(Expr::Field { base: e_h2, name: Name::of("version") });
+    let root_ok = b_ok.block(&[s_assign], Some(e_ver));
+    let view_ok = b_ok.view(fn_ok, root_ok);
+    let mut ctx_ok = crate::InferCtx::new_in(alloc);
+    let checked_ok = match crate::check(&view_ok, &fx, &mut ctx_ok, &crate::Needs::new_in(alloc), alloc).expect("check ok") {
+        crate::Outcome::Done(c) => c,
+        crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
+    };
+    assert!(checked_ok.diags.is_empty(), "value bitfield read/write should succeed: {:?}", checked_ok.diags);
+
+    // 2. Taking `&h.dscp` on a bit-packed field must be rejected with DiagCode::UnalignedBitfieldRef (E0793).
+    let mut b_bad = Bb::new();
+    let p_h2 = b_bad.param("h");
+    let e_h3 = b_bad.local(p_h2);
+    let e_dscp = b_bad.e(Expr::Field { base: e_h3, name: Name::of("dscp") });
+    let e_ref = b_bad.borrow(Mutbl::Not, e_dscp);
+    let view_bad = b_bad.view(fn_bad, e_ref);
+    let mut ctx_bad = crate::InferCtx::new_in(alloc);
+    let checked_bad = match crate::check(&view_bad, &fx, &mut ctx_bad, &crate::Needs::new_in(alloc), alloc).expect("check bad") {
+        crate::Outcome::Done(c) => c,
+        crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
+    };
+    assert!(
+        checked_bad.diags.iter().any(|d| d.code == DiagCode::UnalignedBitfieldRef),
+        "expected DiagCode::UnalignedBitfieldRef (E0793) for &h.dscp, got {:?}",
+        checked_bad.diags
+    );
+}

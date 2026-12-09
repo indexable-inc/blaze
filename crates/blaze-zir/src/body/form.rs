@@ -109,7 +109,8 @@ pub enum Mutbl {
     Mut,
 }
 
-/// Signed integer types.
+/// Signed integer types (`i8`..`i128`, `isize`, and arbitrary bit-widths `i1`..`i127`
+/// excluding the standard widths `8, 16, 32, 64`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IntTy {
     Isize,
@@ -118,9 +119,130 @@ pub enum IntTy {
     I32,
     I64,
     I128,
+    /// Arbitrary bit-width signed integer `i<N>` (`1..=127`, excluding `8, 16, 32, 64`).
+    Bits(core::num::NonZeroU8),
 }
 
-/// Unsigned integer types.
+impl IntTy {
+    /// Whether `bits` is a valid non-standard arbitrary integer width (`1..=127`, not `8|16|32|64`).
+    #[inline]
+    pub const fn is_arbitrary_width(bits: u8) -> bool {
+        bits >= 1 && bits <= 127 && !matches!(bits, 8 | 16 | 32 | 64)
+    }
+
+    /// Constructs an arbitrary-width signed integer `i<bits>`, or `None` for invalid/standard widths.
+    #[inline]
+    pub const fn bits(bits: u8) -> Option<Self> {
+        if Self::is_arbitrary_width(bits) {
+            match core::num::NonZeroU8::new(bits) {
+                Some(w) => Some(Self::Bits(w)),
+                None => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Constructs the canonical signed integer of exact width `bits` (`1..=128`).
+    #[inline]
+    pub const fn of_width(bits: u8) -> Option<Self> {
+        match bits {
+            8 => Some(Self::I8),
+            16 => Some(Self::I16),
+            32 => Some(Self::I32),
+            64 => Some(Self::I64),
+            128 => Some(Self::I128),
+            _ => Self::bits(bits),
+        }
+    }
+
+    /// Whether this is a non-standard arbitrary-width signed integer.
+    #[inline]
+    pub const fn is_arbitrary(self) -> bool {
+        matches!(self, Self::Bits(_))
+    }
+
+    /// Exact logical bit width (`ptr_bits` for `isize`).
+    #[inline]
+    pub const fn bit_width(self, ptr_bits: u8) -> u8 {
+        match self {
+            Self::Isize => ptr_bits,
+            Self::I8 => 8,
+            Self::I16 => 16,
+            Self::I32 => 32,
+            Self::I64 => 64,
+            Self::I128 => 128,
+            Self::Bits(w) => w.get(),
+        }
+    }
+
+    /// Smallest power-of-two machine container width in bits (`8, 16, 32, 64, 128`).
+    #[inline]
+    pub const fn storage_bits(self, ptr_bits: u8) -> u8 {
+        match self.bit_width(ptr_bits) {
+            1..=8 => 8,
+            9..=16 => 16,
+            17..=32 => 32,
+            33..=64 => 64,
+            _ => 128,
+        }
+    }
+
+    /// Standalone ABI storage size in bytes (`1, 2, 4, 8, 16`).
+    #[inline]
+    pub const fn storage_bytes(self, ptr_bits: u8) -> u8 {
+        self.storage_bits(ptr_bits) / 8
+    }
+
+    /// Canonical 1-byte code: `0..=5` for standard variants (`Isize..=I128`), `128 + bits` for `Bits`.
+    #[inline]
+    pub const fn code_u8(self) -> u8 {
+        match self {
+            Self::Isize => 0,
+            Self::I8 => 1,
+            Self::I16 => 2,
+            Self::I32 => 3,
+            Self::I64 => 4,
+            Self::I128 => 5,
+            Self::Bits(w) => 128 + w.get(),
+        }
+    }
+
+    /// Canonical `u32` code (matching [`Self::code_u8`]).
+    #[inline]
+    pub const fn code(self) -> u32 {
+        self.code_u8() as u32
+    }
+
+    /// Decodes a code produced by [`Self::code`] or [`Self::code_u8`].
+    #[inline]
+    pub const fn of_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Isize),
+            1 => Some(Self::I8),
+            2 => Some(Self::I16),
+            3 => Some(Self::I32),
+            4 => Some(Self::I64),
+            5 => Some(Self::I128),
+            129..=255 => Self::bits((code - 128) as u8),
+            _ => None,
+        }
+    }
+
+    /// Maximum representable signed value (`2^(bits - 1) - 1`) as `u128`.
+    #[inline]
+    pub const fn max_value_u128(self, ptr_bits: u8) -> u128 {
+        let w = self.bit_width(ptr_bits);
+        if w >= 128 {
+            i128::MAX as u128
+        } else {
+            (1u128 << (w - 1)) - 1
+        }
+    }
+}
+
+/// Unsigned integer types (`u8`..`u128`, `usize`, and arbitrary bit-widths `u1`..`u127`
+/// excluding the standard widths `8, 16, 32, 64`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum UintTy {
     Usize,
@@ -129,6 +251,126 @@ pub enum UintTy {
     U32,
     U64,
     U128,
+    /// Arbitrary bit-width unsigned integer `u<N>` (`1..=127`, excluding `8, 16, 32, 64`).
+    Bits(core::num::NonZeroU8),
+}
+
+impl UintTy {
+    /// Whether `bits` is a valid non-standard arbitrary integer width (`1..=127`, not `8|16|32|64`).
+    #[inline]
+    pub const fn is_arbitrary_width(bits: u8) -> bool {
+        IntTy::is_arbitrary_width(bits)
+    }
+
+    /// Constructs an arbitrary-width unsigned integer `u<bits>`, or `None` for invalid/standard widths.
+    #[inline]
+    pub const fn bits(bits: u8) -> Option<Self> {
+        if Self::is_arbitrary_width(bits) {
+            match core::num::NonZeroU8::new(bits) {
+                Some(w) => Some(Self::Bits(w)),
+                None => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Constructs the canonical unsigned integer of exact width `bits` (`1..=128`).
+    #[inline]
+    pub const fn of_width(bits: u8) -> Option<Self> {
+        match bits {
+            8 => Some(Self::U8),
+            16 => Some(Self::U16),
+            32 => Some(Self::U32),
+            64 => Some(Self::U64),
+            128 => Some(Self::U128),
+            _ => Self::bits(bits),
+        }
+    }
+
+    /// Whether this is a non-standard arbitrary-width unsigned integer.
+    #[inline]
+    pub const fn is_arbitrary(self) -> bool {
+        matches!(self, Self::Bits(_))
+    }
+
+    /// Exact logical bit width (`ptr_bits` for `usize`).
+    #[inline]
+    pub const fn bit_width(self, ptr_bits: u8) -> u8 {
+        match self {
+            Self::Usize => ptr_bits,
+            Self::U8 => 8,
+            Self::U16 => 16,
+            Self::U32 => 32,
+            Self::U64 => 64,
+            Self::U128 => 128,
+            Self::Bits(w) => w.get(),
+        }
+    }
+
+    /// Smallest power-of-two machine container width in bits (`8, 16, 32, 64, 128`).
+    #[inline]
+    pub const fn storage_bits(self, ptr_bits: u8) -> u8 {
+        match self.bit_width(ptr_bits) {
+            1..=8 => 8,
+            9..=16 => 16,
+            17..=32 => 32,
+            33..=64 => 64,
+            _ => 128,
+        }
+    }
+
+    /// Standalone ABI storage size in bytes (`1, 2, 4, 8, 16`).
+    #[inline]
+    pub const fn storage_bytes(self, ptr_bits: u8) -> u8 {
+        self.storage_bits(ptr_bits) / 8
+    }
+
+    /// Canonical 1-byte code: `0..=5` for standard variants (`Usize..=U128`), `128 + bits` for `Bits`.
+    #[inline]
+    pub const fn code_u8(self) -> u8 {
+        match self {
+            Self::Usize => 0,
+            Self::U8 => 1,
+            Self::U16 => 2,
+            Self::U32 => 3,
+            Self::U64 => 4,
+            Self::U128 => 5,
+            Self::Bits(w) => 128 + w.get(),
+        }
+    }
+
+    /// Canonical `u32` code (matching [`Self::code_u8`]).
+    #[inline]
+    pub const fn code(self) -> u32 {
+        self.code_u8() as u32
+    }
+
+    /// Decodes a code produced by [`Self::code`] or [`Self::code_u8`].
+    #[inline]
+    pub const fn of_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Usize),
+            1 => Some(Self::U8),
+            2 => Some(Self::U16),
+            3 => Some(Self::U32),
+            4 => Some(Self::U64),
+            5 => Some(Self::U128),
+            129..=255 => Self::bits((code - 128) as u8),
+            _ => None,
+        }
+    }
+
+    /// Maximum representable unsigned value (`2^bits - 1`) as `u128`.
+    #[inline]
+    pub const fn max_value_u128(self, ptr_bits: u8) -> u128 {
+        let w = self.bit_width(ptr_bits);
+        if w >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << w) - 1
+        }
+    }
 }
 
 /// Float types.
@@ -326,6 +568,8 @@ const FLOATS: [FloatTy; 4] = [FloatTy::F16, FloatTy::F32, FloatTy::F64, FloatTy:
 fn int_code(s: Option<IntSuffix>) -> u32 {
     match s {
         None => 0,
+        Some(IntSuffix::Int(IntTy::Bits(w))) => 128 + u32::from(w.get()),
+        Some(IntSuffix::Uint(UintTy::Bits(w))) => 256 + u32::from(w.get()),
         Some(IntSuffix::Int(t)) => 1 + INTS.iter().position(|x| *x == t).map_or(0, |i| i as u32),
         Some(IntSuffix::Uint(t)) => 7 + UINTS.iter().position(|x| *x == t).map_or(0, |i| i as u32),
     }
@@ -336,6 +580,8 @@ fn int_of(code: u32) -> Option<Option<IntSuffix>> {
         0 => Some(None),
         1..=6 => Some(Some(IntSuffix::Int(INTS[(code - 1) as usize]))),
         7..=12 => Some(Some(IntSuffix::Uint(UINTS[(code - 7) as usize]))),
+        129..=255 => IntTy::bits((code - 128) as u8).map(|t| Some(IntSuffix::Int(t))),
+        257..=383 => UintTy::bits((code - 256) as u8).map(|t| Some(IntSuffix::Uint(t))),
         _ => None,
     }
 }

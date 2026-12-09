@@ -103,14 +103,18 @@ pub(crate) fn s_int(i: IntTy) -> s::IntTy {
     }
 }
 
-pub(crate) fn b_int(i: s::IntTy) -> IntTy {
+pub(crate) fn mk_int(tys: &mut blaze_ty::Tys<'_>, i: s::IntTy) -> Ty {
     match i {
-        s::IntTy::Isize => IntTy::Isize,
-        s::IntTy::I8 => IntTy::I8,
-        s::IntTy::I16 => IntTy::I16,
-        s::IntTy::I32 => IntTy::I32,
-        s::IntTy::I64 => IntTy::I64,
-        s::IntTy::I128 => IntTy::I128,
+        s::IntTy::Isize => Ty::int(IntTy::Isize),
+        s::IntTy::I8 => Ty::int(IntTy::I8),
+        s::IntTy::I16 => Ty::int(IntTy::I16),
+        s::IntTy::I32 => Ty::int(IntTy::I32),
+        s::IntTy::I64 => Ty::int(IntTy::I64),
+        s::IntTy::I128 => Ty::int(IntTy::I128),
+        s::IntTy::Bits(w) => match blaze_ty::SubByteInt::signed(w.get()) {
+            Some(sb) => tys.sub_byte_int(sb),
+            None => Ty::ERROR,
+        },
     }
 }
 
@@ -125,14 +129,18 @@ pub(crate) fn s_uint(i: UintTy) -> s::UintTy {
     }
 }
 
-pub(crate) fn b_uint(i: s::UintTy) -> UintTy {
+pub(crate) fn mk_uint(tys: &mut blaze_ty::Tys<'_>, i: s::UintTy) -> Ty {
     match i {
-        s::UintTy::Usize => UintTy::Usize,
-        s::UintTy::U8 => UintTy::U8,
-        s::UintTy::U16 => UintTy::U16,
-        s::UintTy::U32 => UintTy::U32,
-        s::UintTy::U64 => UintTy::U64,
-        s::UintTy::U128 => UintTy::U128,
+        s::UintTy::Usize => Ty::uint(UintTy::Usize),
+        s::UintTy::U8 => Ty::uint(UintTy::U8),
+        s::UintTy::U16 => Ty::uint(UintTy::U16),
+        s::UintTy::U32 => Ty::uint(UintTy::U32),
+        s::UintTy::U64 => Ty::uint(UintTy::U64),
+        s::UintTy::U128 => Ty::uint(UintTy::U128),
+        s::UintTy::Bits(w) => match blaze_ty::SubByteInt::unsigned(w.get()) {
+            Some(sb) => tys.sub_byte_int(sb),
+            None => Ty::ERROR,
+        },
     }
 }
 
@@ -162,17 +170,24 @@ pub(crate) fn s_val_ty(t: TyKind) -> Option<s::ValTy> {
         TyKind::Char => Some(s::ValTy::Char),
         TyKind::Int(i) => Some(s::ValTy::Int(s_int(i))),
         TyKind::Uint(u) => Some(s::ValTy::Uint(s_uint(u))),
+        TyKind::SubByteInt(sb) => {
+            if sb.is_signed() {
+                s::IntTy::bits(sb.bit_width()).map(s::ValTy::Int)
+            } else {
+                s::UintTy::bits(sb.bit_width()).map(s::ValTy::Uint)
+            }
+        }
         _ => None,
     }
 }
 
 /// blaze-ty's type of a solver const value's type.
-pub(crate) fn b_val_ty(t: s::ValTy) -> Ty {
+pub(crate) fn b_val_ty(tys: &mut blaze_ty::Tys<'_>, t: s::ValTy) -> Ty {
     match t {
         s::ValTy::Bool => Ty::BOOL,
         s::ValTy::Char => Ty::CHAR,
-        s::ValTy::Int(i) => Ty::int(b_int(i)),
-        s::ValTy::Uint(u) => Ty::uint(b_uint(u)),
+        s::ValTy::Int(i) => mk_int(tys, i),
+        s::ValTy::Uint(u) => mk_uint(tys, u),
         // Interned with its definition by the one caller that sees one (`K::ConstValue`).
         s::ValTy::Enum(_) => Ty::ERROR,
     }
@@ -320,21 +335,15 @@ impl<'a> Terms<'a> {
             TyKind::Float(f) => K::Float(s_float(f)),
             TyKind::SubByteInt(sb) => {
                 if sb.is_signed() {
-                    K::Int(match sb.storage_bits() {
-                        8 => s::IntTy::I8,
-                        16 => s::IntTy::I16,
-                        32 => s::IntTy::I32,
-                        64 => s::IntTy::I64,
-                        _ => s::IntTy::I128,
-                    })
+                    match s::IntTy::bits(sb.bit_width()) {
+                        Some(i) => K::Int(i),
+                        None => K::Error,
+                    }
                 } else {
-                    K::Uint(match sb.storage_bits() {
-                        8 => s::UintTy::U8,
-                        16 => s::UintTy::U16,
-                        32 => s::UintTy::U32,
-                        64 => s::UintTy::U64,
-                        _ => s::UintTy::U128,
-                    })
+                    match s::UintTy::bits(sb.bit_width()) {
+                        Some(u) => K::Uint(u),
+                        None => K::Error,
+                    }
                 }
             }
             TyKind::SmallFloat(_) => K::Float(s::FloatTy::F16),
@@ -550,8 +559,8 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
         let n: Node = match k {
             K::Bool => Ty::BOOL.node(),
             K::Char => Ty::CHAR.node(),
-            K::Int(i) => Ty::int(b_int(i)).node(),
-            K::Uint(u) => Ty::uint(b_uint(u)).node(),
+            K::Int(i) => mk_int(&mut self.cx.tys, i).node(),
+            K::Uint(u) => mk_uint(&mut self.cx.tys, u).node(),
             K::Float(f) => Ty::float(b_float(f)).node(),
             K::Str => Ty::STR.node(),
             K::Never => Ty::NEVER.node(),
@@ -672,7 +681,10 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
                 let t = self.cx.tys.adt(adt, List::EMPTY);
                 self.cx.tys.const_value(t, v).node()
             }
-            K::ConstValue(t, v) => self.cx.tys.const_value(b_val_ty(t), v).node(),
+            K::ConstValue(t, v) => {
+                let vt = b_val_ty(&mut self.cx.tys, t);
+                self.cx.tys.const_value(vt, v).node()
+            }
             K::ConstParam(i) => self.cx.tys.const_param(i).node(),
             K::ExTrait(d, l) => {
                 let (d, l) = (self.bdef(d), self.blist(l)?);

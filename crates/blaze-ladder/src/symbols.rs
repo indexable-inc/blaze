@@ -484,8 +484,8 @@ fn head(node: PNode, out: &mut CapVec<u8>) -> Result<(), SymbolError> using allo
     match node {
         PNode::Bool => out.push(0),
         PNode::Char => out.push(1),
-        PNode::Int(i) => out.extend_from_slice(&[2, i as u8]),
-        PNode::Uint(u) => out.extend_from_slice(&[3, u as u8]),
+        PNode::Int(i) => out.extend_from_slice(&[2, i.code_u8()]),
+        PNode::Uint(u) => out.extend_from_slice(&[3, u.code_u8()]),
         PNode::Float(x) => out.extend_from_slice(&[4, x as u8]),
         PNode::Str => out.push(5),
         PNode::Never => out.push(6),

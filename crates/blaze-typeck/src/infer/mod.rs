@@ -1054,21 +1054,15 @@ impl<'x, 'a, 'f> Seen<'x, 'a, 'f> {
             TyKind::Float(f) => TyView::Float(typeck_float(f)),
             TyKind::SubByteInt(sb) => {
                 if sb.is_signed() {
-                    TyView::Int(match sb.storage_bits() {
-                        8 => crate::ids::IntTy::I8,
-                        16 => crate::ids::IntTy::I16,
-                        32 => crate::ids::IntTy::I32,
-                        64 => crate::ids::IntTy::I64,
-                        _ => crate::ids::IntTy::I128,
-                    })
+                    match crate::ids::IntTy::bits(sb.bit_width()) {
+                        Some(i) => TyView::Int(i),
+                        None => bad(U::NoView),
+                    }
                 } else {
-                    TyView::Uint(match sb.storage_bits() {
-                        8 => crate::ids::UintTy::U8,
-                        16 => crate::ids::UintTy::U16,
-                        32 => crate::ids::UintTy::U32,
-                        64 => crate::ids::UintTy::U64,
-                        _ => crate::ids::UintTy::U128,
-                    })
+                    match crate::ids::UintTy::bits(sb.bit_width()) {
+                        Some(u) => TyView::Uint(u),
+                        None => bad(U::NoView),
+                    }
                 }
             }
             TyKind::SmallFloat(_) => TyView::Float(crate::ids::FloatTy::F16),
@@ -1983,8 +1977,8 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
         let t = match v {
             TyView::Bool => B::BOOL,
             TyView::Char => B::CHAR,
-            TyView::Int(i) => B::int(terms::b_int(facts_int(i))),
-            TyView::Uint(u) => B::uint(terms::b_uint(facts_uint(u))),
+            TyView::Int(i) => terms::mk_int(&mut self.terms.cx.tys, facts_int(i)),
+            TyView::Uint(u) => terms::mk_uint(&mut self.terms.cx.tys, facts_uint(u)),
             TyView::Float(f) => B::float(terms::b_float(facts_float(f))),
             TyView::Str => B::STR,
             TyView::Never => B::NEVER,
@@ -2885,6 +2879,7 @@ fn facts_int(i: crate::ids::IntTy) -> blaze_solve::term::IntTy {
         T::I32 => S::I32,
         T::I64 => S::I64,
         T::I128 => S::I128,
+        T::Bits(w) => S::Bits(w),
     }
 }
 
@@ -2898,6 +2893,7 @@ fn facts_uint(u: crate::ids::UintTy) -> blaze_solve::term::UintTy {
         T::U32 => S::U32,
         T::U64 => S::U64,
         T::U128 => S::U128,
+        T::Bits(w) => S::Bits(w),
     }
 }
 
