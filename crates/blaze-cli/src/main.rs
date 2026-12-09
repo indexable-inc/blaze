@@ -1140,7 +1140,7 @@ pub(crate) fn parse_flags_in<'a>(
     if parsed.flag("no-verify") {
         flags.no_verify = true;
     }
-    if parsed.flag("no-reflect-patches") {
+    if parsed.flag("no-reflect-patches") || parsed.flag("no-patches") {
         flags.no_reflect_patches = true;
     }
     for spec in parsed.opt_all("grants", frame).map_err(|_| CliError::Text { what: "cannot allocate grants list" })? {
@@ -3755,7 +3755,11 @@ mod tests {
         use blaze_proc_macro::hook::ComptimePatch;
 
         for sub in ["check", "build", "run", "test"] {
-            for (extra, expected) in [(None, ComptimePatch::On), (Some("--no-reflect-patches"), ComptimePatch::Off)] {
+            for (extra, expected) in [
+                (None, ComptimePatch::On),
+                (Some("--no-reflect-patches"), ComptimePatch::Off),
+                (Some("--no-patches"), ComptimePatch::Off),
+            ] {
                 let mut world = SimWorld::new(1, Limits::USUAL);
                 world.args = ["blaze", sub].into_iter().chain(extra).map(Into::into).collect();
                 let args = Io::simulated(world).need_args().expect("args");
@@ -4195,6 +4199,7 @@ mod tests {
         assert_eq!(parse_rerun(&["blaze", "test"]), "test");
         assert_eq!(parse_rerun(&["blaze", "run", "--", "seize"]), "run -- seize");
         assert_eq!(parse_rerun(&["blaze", "check", "--no-reflect-patches"]), "check --no-reflect-patches");
+        assert_eq!(parse_rerun(&["blaze", "check", "--no-patches"]), "check --no-reflect-patches");
         assert_eq!(
             parse_rerun(&["blaze", "test", "-p", "grep", "-p", "ignore", "--", "my_test"]),
             "test -p grep -p ignore -- my_test"

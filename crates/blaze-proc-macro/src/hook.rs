@@ -594,10 +594,13 @@ impl<'r> ProcMacros<'r> {
 
     /// Registers synthetic exports after the caller has checked source coverage for this crate.
     pub fn add_elided_crate(&mut self, key: CrateItemKey, name: &str, version: &str) -> bool {
-        if self.comptime_patch != ComptimePatch::On {
+        if self.comptime_patch != ComptimePatch::On
+            || !crate::patches::supports_proc_macro_version(name, version)
+        {
             return false;
         }
-        let Some(exports) = crate::comptime_patch::patched_module_exports(name) else {
+        let label = format!("{name} {version}");
+        let Some(exports) = crate::comptime_patch::patched_module_exports(&label) else {
             return false;
         };
         let missing = ModuleError::Missing {

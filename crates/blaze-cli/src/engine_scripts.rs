@@ -23,6 +23,7 @@ use blaze_drive::{Input, Key, Kind, Locate, Name, TaskFailure, Why};
 use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, StoredPages as _, Task as EngineTask, Tools};
 use blaze_ids::ContentId;
 use blaze_own::{Arena, BTreeMap, FrameSoa, SharedAlloc, Vec};
+use blaze_proc_macro::patches::{build_scripts, is_registered_build_script};
 use blaze_text::PutDisplay as _;
 use blaze_unit_graph::UnitId;
 use blaze_world::Side;
@@ -52,6 +53,144 @@ struct RunPlan<'f> {
     native: bool,
     inputs: usize,
     readers: Vec<usize, &'f Frame>,
+}
+
+fn build_script_custom_rustflags(flags: blaze_manifest::rustflags::RustflagsEnv<'_>) -> bool {
+    flags.encoded.is_some() || flags.plain.is_some() || flags.build.is_some() || flags.target.is_some()
+}
+
+/// Mix at the command edge so ready preflight and full planning use identical keys.
+pub(crate) fn tools_with_script_patch_policy(
+    mut tools: blaze_engine::Tools,
+    reflect_patches: blaze_proc_macro::hook::ComptimePatch,
+    flags: blaze_manifest::rustflags::RustflagsEnv<'_>,
+) -> blaze_engine::Tools {
+    if reflect_patches == blaze_proc_macro::hook::ComptimePatch::On && build_script_custom_rustflags(flags) {
+        for kind in [Kind::Script, Kind::MacroModule] {
+            let slot = &mut tools.0[kind.index()];
+            let blaze_drive::Tool(producer) = *slot;
+            *slot = blaze_drive::Tool(ContentId::of("blaze-cli script patch rustflags override 1", &producer.0));
+        }
+    }
+    tools
+}
+
+fn script_patches_enabled(handles: &Handles<'_, '_>) -> bool {
+    handles.reflect_patches == blaze_proc_macro::hook::ComptimePatch::On
+        && handles.env.toolchain == blaze_toolchain::PINNED
+        && !build_script_custom_rustflags(handles.env.rustflags)
+}
+
+fn script_patch_target(env: &FetchEnv<'_>, side: Side) -> &'static str {
+    match side {
+        Side::Target => env.target.as_str(),
+        Side::Macro => crate::graph::TRIPLE,
+    }
+}
+
+fn patched_script_module(subject: ContentId) -> ContentId {
+    ContentId::of("blaze-cli build-script module patched 2", &subject.0)
+}
+
+struct PatchedScript<'a> {
+    unit: UnitId,
+    served: UnitId,
+    side_cfg: Option<blaze_own::AVec<'a, blaze_unit_graph::CfgAtom<'a>>>,
+    output: build_scripts::BuildScriptPatchOutput,
+}
+
+fn try_patched_build_script<'a>(
+    handles: &Handles<'_, '_>,
+    world: &crate::names::Names<'_>,
+    made: &crate::names::NamesWorld<'_>,
+    run: blaze_world::crate_list::RunRow<'_>,
+    alloc: blaze_own::Alloc<'a>,
+) -> Option<PatchedScript<'a>> {
+    if !script_patches_enabled(handles) {
+        return None;
+    }
+    let graph = made.graph();
+    let unit_id = UnitId(run.unit);
+    let unit = graph.units.get(unit_id.index())?;
+    let crate_name = unit.name.as_str();
+    let version = unit.version.as_str();
+    let package = handles.lock?.packages.get(unit.package.index())?;
+    let blaze_manifest::lock::Checksum::Sha256(checksum) = &package.checksum else { return None };
+    if unit.kind != blaze_unit_graph::UnitKind::BuildScript
+        || !package.source.is_crates_io()
+        || package.name.as_str() != crate_name
+        || !build_scripts::matches_audited_archive(crate_name, version, checksum.as_str())
+        || unit.root.as_str() != "build.rs"
+        || !unit.deps.is_empty()
+        || handles.members.is_some_and(|members| members.iter().any(|entry| entry.id == unit.package))
+        || unit.links.is_some()
+        || !blaze_proc_macro::script_unit::links_inputs(graph, unit_id).is_empty()
+        || made.world().corrections.iter().any(|row| row.package == crate_name && row.version == version)
+    {
+        return None;
+    }
+    // Standing-list worlds defer opening corrected sources, so the checked-in table also guards
+    // eligibility when the world's corrections column has yet to be populated.
+    if !made.has_open_packs()
+        && blaze_fetch::correct::Table::checked_in(alloc).find(crate_name, &package.version).is_some()
+    {
+        return None;
+    }
+    let served = blaze_proc_macro::script_unit::served(graph, unit_id)?;
+    let library = graph.units.get(served.index())?;
+    // Both units share the resolver's feature side. Refuse an inconsistent graph so the
+    // patch and the native script see the same features.
+    if library.features != unit.features {
+        return None;
+    }
+    let target = script_patch_target(handles.env, run.side);
+    let target_cfg = build_scripts::default_target_cfg(target)?;
+    let side_cfg = match run.side {
+        Side::Target => None,
+        Side::Macro => {
+            let script = Name::new(Kind::Script, ContentId(run.subject));
+            let reader = world.script_readers(script).next()?;
+            let krate = made.world().crates.get(reader)?;
+            if krate.side != run.side {
+                return None;
+            }
+            let cfg = krate.input.cfg;
+            if made.has_open_packs() {
+                Some(crate::scripts::side_atoms(cfg, alloc))
+            } else {
+                // The lightweight script world sorts and deduplicates the standing list's cfgs.
+                let mut cfg = Vec::from_slice_in(cfg, alloc);
+                cfg.sort_unstable();
+                cfg.dedup();
+                Some(crate::scripts::side_atoms(cfg.as_slice(), alloc))
+            }
+        }
+    };
+    let served_cfg = side_cfg.as_deref().unwrap_or(library.cfg.as_slice());
+    let differs = |name, expected| served_cfg.iter().any(|atom| {
+        atom.name.as_str() == name && atom.value.as_ref().map(|value| value.as_str()) != Some(expected)
+    });
+    // Config-file flags can affect how the build script is compiled or supply extra CARGO_CFG_*
+    // values through the served unit, even without rustflags environment variables.
+    let has_custom_env_override = target_cfg.into_iter().any(|(name, expected)| differs(name, expected))
+        || unit.cfg.iter().chain(served_cfg.iter()).any(|atom| {
+            let name = atom.name.as_str();
+            name == "procmacro2_semver_exempt" || name == "sanitize" || name.starts_with("libc_unstable_")
+                || (name == "feature" && !library.features.iter().any(|feature| Some(feature) == atom.value.as_ref()))
+        });
+    let mut features = Vec::with_capacity_in(library.features.len(), alloc);
+    features.extend(library.features.iter().map(|feature| feature.as_str()));
+    let (rustc_minor, is_nightly) = build_scripts::pinned_rustc_info()?;
+    let output = build_scripts::try_patch_build_script(&build_scripts::BuildScriptPatchInput {
+        crate_name,
+        version,
+        rustc_minor,
+        is_nightly,
+        target,
+        features: features.as_slice(),
+        has_custom_env_override,
+    })?;
+    Some(PatchedScript { unit: unit_id, served, side_cfg, output })
 }
 
 /// Only actual completions release edges. The same frontier computes the publication depths.
@@ -540,19 +679,25 @@ impl<'f> Completed<'f> {
         let name = drive.name;
         let did = match pooled.did {
             Err(why) => Did::Failed(TaskFailure { name, why }),
-            Ok(Ran::Made(record)) => record.into_held(frame).map_or_else(|_| work::held_refused(name), Did::Done),
-            Ok(Ran::Failed { what, words, hole }) => {
-                let failure = TaskFailure { name, why: Why::Refused { what, rule: crate::scripts::RULE } };
-                let said = core::str::from_utf8(&words).map_err(|_| CliError::Text { what: "a build script's failure words are not UTF-8" })?;
-                let words = work::held_str(said, frame);
-                if hole { Did::Hole(failure, words) } else { Did::FailedSaying(failure, words) }
-            }
+            Ok(ran) => script_answer(name, ran, frame)?,
         };
         let produced = matches!(did, Did::Done(_));
         let hole = matches!(did, Did::Hole(..));
         let mut answer = Self::answer(drive, did)?;
         answer.worker = Some(WorkerResult { checkout: pooled.checkout, unkept: pooled.unkept, produced, hole });
         Ok(answer)
+    }
+}
+
+fn script_answer(name: Name, ran: Ran, frame: &Frame) -> Result<Did<'_>, CliError> {
+    match ran {
+        Ran::Made(record) => Ok(record.into_held(frame).map_or_else(|_| work::held_refused(name), Did::Done)),
+        Ran::Failed { what, words, hole } => {
+            let failure = TaskFailure { name, why: Why::Refused { what, rule: crate::scripts::RULE } };
+            let said = core::str::from_utf8(&words).map_err(|_| CliError::Text { what: "a build script's failure words are not UTF-8" })?;
+            let words = work::held_str(said, frame);
+            Ok(if hole { Did::Hole(failure, words) } else { Did::FailedSaying(failure, words) })
+        }
     }
 }
 
@@ -1566,6 +1711,50 @@ impl<'f> ScriptsStage<'f> {
             }
             return Ok(Dispatch::Run(ScriptWork::Double(runner, name, self.reads_planned.then_some((self.plant, self.status_view)), given.into_bump_slice()), drive));
         }
+        if drive.inputs.iter().any(|input| {
+            input.name.kind == Kind::MacroModule && input.out == patched_script_module(input.name.subject)
+        }) {
+            let world = names.names.as_ref().ok_or(CliError::Text {
+                what: "the names world of a patched build script is missing",
+            })?;
+            let run = world.script_run(name.subject).ok_or(CliError::Text {
+                what: "the run row of a patched build script is missing",
+            })?;
+            let made = world.made_or_make(cx, handles.root, store, handles.env, crate::names::NeededBy::ScriptJob)?
+                .map_err(EngineCheckError::NamesWorld)?;
+            let erased = blaze_own::Erased::new(jobs);
+            let alloc = erased.handle();
+            let PatchedScript { unit, served, side_cfg, output: patched } = try_patched_build_script(handles, world, made, run, alloc)
+                .ok_or(CliError::Text { what: "a patched build-script module no longer admits its run" })?;
+            let library = &made.graph().units[served.index()];
+            let env = blaze_build_script::env::env(&blaze_build_script::env::Given {
+                package: blaze_build_script::env::PackageFacts {
+                    name: run.name, version: run.version, meta: None, links: None,
+                },
+                seen: blaze_expand::seen::SeenRoot::Package,
+                features: made.graph().units[unit.index()].features.as_slice(),
+                target_cfg: side_cfg.as_deref().unwrap_or(library.cfg.as_slice()),
+                target: script_patch_target(handles.env, run.side),
+                host: crate::graph::TRIPLE,
+                deps: &[],
+            }, alloc);
+            let out_dir = env.get("OUT_DIR").ok_or(CliError::Text {
+                what: "the environment of a patched build script is missing OUT_DIR",
+            })?;
+            let mut outputs = blaze_build_script::outputs::Outputs::new_in(out_dir, alloc);
+            let own = |text: &str| blaze_own::AString::from_str_in(text, alloc);
+            outputs.cfgs.extend(patched.cfgs.iter().map(|(key, value)| {
+                (own(key.as_str()), value.as_deref().map(own))
+            }));
+            outputs.check_cfgs.extend(patched.check_cfgs.iter().map(|cfg| own(cfg.as_str())));
+            for (file, contents) in &patched.files {
+                outputs.add_file(file, contents.as_bytes(), blaze_build_script::outputs::FileLimits::DEFAULT, alloc)
+                    .map_err(|_| CliError::Text { what: "a patched build script could not record a generated OUT_DIR file" })?;
+            }
+            let ran = crate::scripts::outputs_record(name, &[], crate::scripts::RanAs::Native, &outputs, run.name);
+            let did = script_answer(name, ran, frame)?;
+            return Ok(Dispatch::Answered(Completed::answer(drive, did)?));
+        }
         // The `Script` kind's tool keys the library-features records the shared setup reads
         // (scripts.rs `CommandFeatures`); the plan handed the tools with the unit graph.
         let tool = self.tools.ok_or(EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?.of(name);
@@ -2017,6 +2206,26 @@ impl<'f> ScriptsStage<'f> {
                 Err(why) => return Err(EngineCheckError::NamesWorld(why).into()),
             };
             let module = made.script_module(name.subject).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::WorldScriptModules, key: name })?;
+            if script_patches_enabled(handles) && is_registered_build_script(module.package) {
+                let erased = blaze_own::Erased::new(queue.jobs);
+                // Scoped commands share module records. Check the full list too, so another scope
+                // cannot read a synthetic module for a run that still needs a compiled script.
+                let mut runs = world.list().runs().filter(|run| {
+                    if run.name != module.package || run.version != module.version {
+                        return false;
+                    }
+                    let script = Name::new(Kind::Script, ContentId(run.subject));
+                    world.script_module_for_run(script).is_some_and(|row| row.subject == name.subject)
+                }).peekable();
+                if runs.peek().is_some() && runs.all(|run| {
+                    try_patched_build_script(handles, world, made, run, erased.handle()).is_some()
+                })
+                {
+                    let mut record = work::Made::new_in(name, frame);
+                    record.out = patched_script_module(name.subject);
+                    return Ok(Dispatch::Answered(Completed::answer(drive, Did::Done(record))?));
+                }
+            }
             let planned_entry = self
                 .planned_script_probes
                 .binary_search_by_key(&name.subject, |(s, _)| *s)

@@ -142,7 +142,7 @@ pub use crate::{
     },
     error::{ExpandError, LexError, RulesLimit, Stream, StreamError, Table, Unbuilt},
     failed::Failed,
-    extent::{Extent, ExtentError, ExtentWhy},
+    extent::{Extent, ExtentError, ExtentWhy, Words as SyntaxExtents},
     expand::{Prepared, expand, expand_prepared, prepare},
     expansion::{
         Diagnostic, Expanded, Expansion, Held, Hole, HoleOf, IncludeFailure, NestedCall, NestedKind,

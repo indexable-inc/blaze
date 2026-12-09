@@ -160,6 +160,7 @@ const DIR_POSITIONAL: &[PositionalSpec<'static>] = &[PositionalSpec {
 
 const CHECK_FLAGS: &[FlagSpec<'static>] = &[
     NO_REFLECT_PATCHES,
+    NO_PATCHES,
     FlagSpec {
         long: "verify",
         help: "Run in-process CIC formal verification on #[blaze::theorem] and requires/ensures contracts after check",
@@ -296,6 +297,7 @@ const CHECK_CMD: CommandSpec<'static> = CommandSpec {
 
 const BUILD_FLAGS: &[FlagSpec<'static>] = &[
     NO_REFLECT_PATCHES,
+    NO_PATCHES,
     FlagSpec {
         long: "bundle",
         help: "Embed all reachable JIT code in a self-contained executable",
@@ -507,6 +509,7 @@ const BUILD_CMD: CommandSpec<'static> = CommandSpec {
 
 const RUN_FLAGS: &[FlagSpec<'static>] = &[
     NO_REFLECT_PATCHES,
+    NO_PATCHES,
     FlagSpec {
         long: "quiet",
         short: Some('q'),
@@ -734,12 +737,19 @@ const RUN_CMD: CommandSpec<'static> = CommandSpec {
 
 const NO_REFLECT_PATCHES: FlagSpec<'static> = FlagSpec {
     long: "no-reflect-patches",
-    help: "Disable built-in #[blaze::reflect] comptime patches and compile real proc-macro crates",
+    help: "Disable built-in ecosystem patches for proc macros and build scripts",
+    ..
+};
+
+const NO_PATCHES: FlagSpec<'static> = FlagSpec {
+    long: "no-patches",
+    help: "Alias for --no-reflect-patches",
     ..
 };
 
 const TEST_FLAGS: &[FlagSpec<'static>] = &[
     NO_REFLECT_PATCHES,
+    NO_PATCHES,
     FlagSpec { long: "affected", help: "Run only tests transitively affected by changed items (default smart mode)", .. },
     FlagSpec { long: "all", help: "Force rerun of all selected tests regardless of affected cone or cached passes", .. },
     FlagSpec { long: "lib", help: "Test only this package's library unit tests", .. },

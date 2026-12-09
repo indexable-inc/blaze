@@ -279,7 +279,7 @@ impl Tree<'_> {
 }
 
 /// A stream's parser words: what every extent of it is read from, converted once.
-pub(crate) struct Words<'s, 'a> {
+pub struct Words<'s, 'a> {
     tokens: &'s [Token],
     words: ParserWords<'a>,
     /// Whether the stream holds an invisible group at all: else no range needs closing.
@@ -287,7 +287,8 @@ pub(crate) struct Words<'s, 'a> {
 }
 
 impl<'s, 'a> Words<'s, 'a> {
-    pub(crate) fn new(stream: &'s TokenStream<'_>, alloc: Alloc<'a>) -> Words<'s, 'a> {
+    /// Prepare a token stream for repeated syntax extent reads.
+    pub fn new(stream: &'s TokenStream<'_>, alloc: Alloc<'a>) -> Words<'s, 'a> {
         let tokens = stream.tokens();
         let invisible = tokens.iter().any(|t| t.kind == TokenKind::Open(Delim::Invisible));
         Words { tokens, words: parser_words(stream, alloc), invisible }
@@ -332,6 +333,14 @@ impl<'s, 'a> Words<'s, 'a> {
     /// invisible groups it opens closed.
     pub(crate) fn extent(&self, prefix: Prefix, from: usize, alloc: Alloc<'_>) -> Result<usize, ExtentError> {
         Ok(self.tree(prefix, from, alloc)?.end)
+    }
+
+    /// The token immediately after the Rust expression starting at `from`.
+    pub fn expression_end(&self, from: usize, alloc: Alloc<'_>) -> Result<usize, ExtentError> {
+        if from >= self.tokens.len() {
+            return Err(ExtentError { what: Extent::Expr, why: ExtentWhy::Refused, token: index(self.tokens.len()) });
+        }
+        self.extent(Prefix::Expr, from, alloc)
     }
 
     /// What follows an element that ends at `end`: the stream's end, the `,` of a list, or
