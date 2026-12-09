@@ -1494,6 +1494,112 @@ const WARM_TOOLCHAIN_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
+const SYSROOT_PACK_CMD: CommandSpec<'static> = CommandSpec {
+    name: "pack",
+    about: "Pack pinned std/bstd sysroot store records into a deterministic BZSB01 bundle",
+    usage_args: "--out <PATH> [--target <TRIPLE>] [--cfg <NAME>]",
+    opts: &[
+        OptSpec {
+            long: "out",
+            short: Some('o'),
+            value_name: "PATH",
+            help: "Destination `.bzsb01` bundle file path",
+            value_hint: ValueHint::FilePath,
+            ..
+        },
+        OptSpec {
+            long: "target",
+            value_name: "TRIPLE",
+            help: "Target triple recorded in bundle metadata (defaults to host)",
+            possible_values: TARGET_TRIPLE_VALUES,
+            ..
+        },
+        OptSpec {
+            long: "cfg",
+            value_name: "NAME",
+            default: Some("release"),
+            help: "Configuration label recorded in bundle metadata (default: release)",
+            ..
+        },
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
+const SYSROOT_FETCH_CMD: CommandSpec<'static> = CommandSpec {
+    name: "fetch",
+    about: "Stream, verify, and atomically install a BZSB01 sysroot bundle into ~/.blaze/store",
+    usage_args: "[--url <URL> | --file <PATH>] [--target <TRIPLE>] [--cfg <NAME>] [--digest <BLAKE3_HEX>] [--sha256 <SHA256_HEX>] [--quiet]",
+    flags: &[FlagSpec {
+        long: "quiet",
+        short: Some('q'),
+        help: "Suppress progress lines on stderr",
+        ..
+    }],
+    opts: &[
+        OptSpec {
+            long: "url",
+            value_name: "URL",
+            help: "HTTPS URL of a `.bzsb01` sysroot bundle (defaults to public R2 release URL)",
+            value_hint: ValueHint::Url,
+            ..
+        },
+        OptSpec {
+            long: "file",
+            value_name: "PATH",
+            help: "Local `.bzsb01` sysroot bundle file to stream-verify and install",
+            value_hint: ValueHint::FilePath,
+            ..
+        },
+        OptSpec {
+            long: "target",
+            value_name: "TRIPLE",
+            help: "Target triple to fetch and verify against bundle metadata (defaults to host)",
+            possible_values: TARGET_TRIPLE_VALUES,
+            ..
+        },
+        OptSpec {
+            long: "cfg",
+            value_name: "NAME",
+            default: Some("release"),
+            help: "Expected configuration label in bundle metadata (default: release)",
+            ..
+        },
+        OptSpec {
+            long: "digest",
+            value_name: "HEX",
+            help: "Expected 64-hex BZSB01 bundle BLAKE3 digest (verified before allocating)",
+            ..
+        },
+        OptSpec {
+            long: "sha256",
+            value_name: "HEX",
+            help: "Expected 64-hex SHA-256 digest of the `.bzsb01` wire stream (verified before committing)",
+            ..
+        },
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
+const SYSROOT_CMD: CommandSpec<'static> = CommandSpec {
+    name: "sysroot",
+    about: "Pack or stream-fetch pre-indexed BZSB01 std/bstd sysroot bundles",
+    usage_args: "<pack|fetch> [options]",
+    subcommands: &[
+        SubcommandSpec { name: "pack", about: SYSROOT_PACK_CMD.about, spec: &SYSROOT_PACK_CMD, .. },
+        SubcommandSpec { name: "fetch", about: SYSROOT_FETCH_CMD.about, spec: &SYSROOT_FETCH_CMD, .. },
+    ],
+    examples: &[
+        "blaze sysroot fetch",
+        "blaze sysroot fetch --url https://blaze-releases.ix.dev/sysroot/<pin>/sysroot-aarch64-apple-darwin.bzsb01",
+        "blaze sysroot fetch --file ./sysroot-aarch64-apple-darwin.bzsb01",
+        "blaze sysroot pack --out ./sysroot-aarch64-apple-darwin.bzsb01",
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
 const STORE_FLAGS: &[FlagSpec<'static>] = &[
     FlagSpec { long: "json", help: "Emit deterministic JSON storage usage report", .. },
     FlagSpec { long: "tab", help: "Emit compact blaze-tab rows (non-TTY default)", .. },
@@ -2500,6 +2606,7 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
         spec: &WARM_TOOLCHAIN_CMD,
         ..
     },
+    SubcommandSpec { name: "sysroot", about: SYSROOT_CMD.about, spec: &SYSROOT_CMD, .. },
     SubcommandSpec { name: "store", about: STORE_CMD.about, spec: &STORE_CMD, .. },
     SubcommandSpec { name: "completions", about: COMPLETIONS_CMD.about, spec: &COMPLETIONS_CMD, .. },
     SubcommandSpec { name: "man", about: MAN_CMD.about, spec: &MAN_CMD, .. },

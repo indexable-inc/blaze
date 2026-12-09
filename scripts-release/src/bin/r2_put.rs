@@ -33,18 +33,20 @@ struct Args {
     kind: String,
     dir: String,
     tag: String,
+    pin: String,
     run: bool,
     canary_only: bool,
 }
 
 impl Input for Args {
-    const FIELDS: &'static [&'static str] = &["kind", "dir", "tag", "run", "canary_only"];
+    const FIELDS: &'static [&'static str] = &["kind", "dir", "tag", "pin", "run", "canary_only"];
 
     fn parse(f: &Fields<'_>) -> Result<Self, InputError> {
         Ok(Self {
-            kind: f.one_of("kind", &["release", "native", "channels"], None)?,
+            kind: f.one_of("kind", &["release", "native", "channels", "sysroot"], None)?,
             dir: f.str("dir", None)?,
             tag: f.str("tag", Some(""))?,
+            pin: f.str("pin", Some(""))?,
             run: f.bool("run", Some(false))?,
             canary_only: f.bool("canary_only", Some(false))?,
         })
@@ -60,8 +62,10 @@ struct Put {
 }
 
 fn content_type(name: &str) -> &'static str {
-    if name.ends_with(".tar.gz") {
+    if name.ends_with(".gz") {
         "application/gzip"
+    } else if name.ends_with(".bzsb01") {
+        "application/octet-stream"
     } else if name.ends_with(".tar.xz") {
         "application/x-xz"
     } else {
@@ -98,6 +102,53 @@ fn lower_hex(text: &str, len: usize) -> bool {
     text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn valid_triple(triple: &str) -> bool {
+    let Some((arch, platform)) = triple.split_once('-') else {
+        return false;
+    };
+    let part_byte = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+    !arch.is_empty()
+        && arch.bytes().all(part_byte)
+        && !platform.is_empty()
+        && platform.bytes().all(|b| part_byte(b) || b == b'-')
+}
+
+/// Splits a versioned release asset filename into `(prefix, tag, triple)` when it matches one of
+/// Blaze's canonical release binary/sysroot asset forms.
+fn split_tagged_asset(name: &str) -> Option<(&'static str, &str, &str)> {
+    let without_sha = name.strip_suffix(".sha256");
+    let base = without_sha.unwrap_or(name);
+    let (prefix, rest) = if let Some(r) = base.strip_prefix("blaze-launcher-") {
+        ("blaze-launcher-", r)
+    } else if let Some(r) = base.strip_prefix("blaze-fact-shim-") {
+        ("blaze-fact-shim-", r)
+    } else if let Some(r) = base.strip_prefix("blaze-") {
+        ("blaze-", r)
+    } else if let Some(r) = base.strip_prefix("sysroot-") {
+        ("sysroot-", r)
+    } else {
+        return None;
+    };
+
+    let stem = if prefix == "sysroot-" {
+        rest.strip_suffix(".bzsb01")?
+    } else if let Some(s) = rest
+        .strip_suffix(".tar.gz")
+        .or_else(|| rest.strip_suffix(".tar.xz"))
+        .or_else(|| rest.strip_suffix(".gz"))
+    {
+        s
+    } else if without_sha.is_some() {
+        // Uncompressed binary `.sha256` sidecar (e.g. `blaze-v0.3-aarch64-apple-darwin.sha256`).
+        rest
+    } else {
+        return None;
+    };
+
+    let (asset_tag, triple) = stem.split_once('-')?;
+    (tag(asset_tag) && valid_triple(triple)).then_some((prefix, asset_tag, triple))
+}
+
 fn release_asset(name: &str) -> bool {
     if matches!(name, "SHA256SUMS" | "B3SUMS") {
         return true;
@@ -105,24 +156,7 @@ fn release_asset(name: &str) -> bool {
     if let Some(hex) = name.strip_prefix("library-").and_then(|s| s.strip_suffix(".tar.xz")) {
         return lower_hex(hex, 64);
     }
-    let archive = name.strip_suffix(".sha256").unwrap_or(name);
-    let Some(stem) = archive.strip_suffix(".tar.gz").or_else(|| archive.strip_suffix(".tar.xz"))
-    else {
-        return false;
-    };
-    let Some((asset_tag, triple)) = stem.strip_prefix("blaze-").and_then(|s| s.split_once('-'))
-    else {
-        return false;
-    };
-    let Some((arch, platform)) = triple.split_once('-') else {
-        return false;
-    };
-    let part_byte = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
-    tag(asset_tag)
-        && !arch.is_empty()
-        && arch.bytes().all(part_byte)
-        && !platform.is_empty()
-        && platform.bytes().all(|b| part_byte(b) || b == b'-')
+    split_tagged_asset(name).is_some()
 }
 
 fn native_asset(name: &str) -> bool {
@@ -155,6 +189,44 @@ fn files(root: &Path, recursive: bool) -> io::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+fn read_padded_64_str(field: &[u8]) -> Option<&str> {
+    if field.len() != 64 {
+        return None;
+    }
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    if field[end..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    std::str::from_utf8(&field[..end]).ok()
+}
+
+fn verify_bzsb01_header(path: &Path, expected_pin: &str, expected_target: &str) -> Result<(), String> {
+    let mut file = fs::File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
+    let mut hdr = [0u8; 256];
+    file.read_exact(&mut hdr)
+        .map_err(|e| format!("reading 256-byte BZSB01 header of {}: {e}", path.display()))?;
+    if &hdr[0..6] != b"BZSB01" {
+        return Err(format!("{}: expected BZSB01 magic", path.display()));
+    }
+    let tc = read_padded_64_str(&hdr[32..96])
+        .ok_or_else(|| format!("{}: malformed toolchain coordinate in BZSB01 header", path.display()))?;
+    let target = read_padded_64_str(&hdr[96..160])
+        .ok_or_else(|| format!("{}: malformed target coordinate in BZSB01 header", path.display()))?;
+    if tc != expected_pin {
+        return Err(format!(
+            "{}: BZSB01 header toolchain {tc} disagrees with requested pin {expected_pin}",
+            path.display()
+        ));
+    }
+    if target != expected_target {
+        return Err(format!(
+            "{}: BZSB01 header target {target} disagrees with filename triple {expected_target}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn planned(args: &Args) -> Result<Vec<Put>, String> {
     let root = Path::new(&args.dir);
     if !root.is_dir() {
@@ -178,10 +250,11 @@ fn planned(args: &Args) -> Result<Vec<Put>, String> {
                     return Err(format!("{} has no {sum} for {}", root.display(), args.tag));
                 }
             }
-            let version_prefix = format!("blaze-{}-", args.tag);
             for path in &assets {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
-                if name.starts_with("blaze-") && !name.starts_with(&version_prefix) {
+                if let Some((_, asset_tag, _)) = split_tagged_asset(&name)
+                    && asset_tag != args.tag
+                {
                     return Err(format!(
                         "{} contains {name}, which is not an asset of {}",
                         root.display(),
@@ -232,6 +305,59 @@ fn planned(args: &Args) -> Result<Vec<Put>, String> {
                 paths.push(path);
             }
             ("channels", FRESH, paths)
+        }
+        "sysroot" => {
+            if !lower_hex(&args.pin, 64) {
+                return Err(format!(
+                    "sysroot upload requires a 64-hex toolchain pin, got {:?}",
+                    args.pin
+                ));
+            }
+            if !tag(&args.tag) {
+                return Err(format!("sysroot upload requires tag vMAJOR.MINOR[.PATCH], got {:?}", args.tag));
+            }
+            let found = files(root, false).map_err(|e| format!("reading {}: {e}", root.display()))?;
+            let mut puts = Vec::new();
+            for path in found {
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.ends_with(".sha256") {
+                    continue;
+                }
+                let Some((prefix, asset_tag, triple)) = split_tagged_asset(name) else {
+                    continue;
+                };
+                if prefix != "sysroot-" || asset_tag != args.tag {
+                    continue;
+                }
+                verify_bzsb01_header(&path, &args.pin, triple)?;
+                let key = format!("sysroot/{}/sysroot-{triple}.bzsb01", args.pin);
+                let size = fs::metadata(&path)
+                    .map_err(|e| format!("reading metadata for {}: {e}", path.display()))?
+                    .len();
+                puts.push(Put {
+                    key,
+                    path,
+                    // Alias keyed by toolchain pin (not release tag) uses short CDN TTL so newer
+                    // releases on the same pin never collide under `immutable`.
+                    cache: FRESH,
+                    content_type: "application/octet-stream",
+                    size,
+                });
+            }
+            if puts.is_empty() {
+                return Err(format!(
+                    "{} has no sysroot-{}-<target>.bzsb01 bundles",
+                    root.display(),
+                    args.tag
+                ));
+            }
+            puts.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+            if let Some(pair) = puts.windows(2).find(|pair| pair[0].key == pair[1].key) {
+                return Err(format!("two files for one key: {}", pair[0].key));
+            }
+            return Ok(puts);
         }
         other => return Err(format!("unknown upload kind {other:?}")),
     };
@@ -563,6 +689,7 @@ fn selftest() -> Result<(), String> {
         kind: "release".to_owned(),
         dir: path.display().to_string(),
         tag: "v0.2".to_owned(),
+        pin: String::new(),
         run: false,
         canary_only: false,
     };
@@ -593,6 +720,15 @@ fn selftest() -> Result<(), String> {
     write(&library, b"")?;
     write("blaze-v0.2-x86_64-unknown-linux.tar.gz", payload)?;
     write("blaze-v0.2-x86_64-unknown-linux.tar.gz.sha256", b"")?;
+    write("blaze-v0.2-aarch64-apple-darwin.gz", payload)?;
+    write("blaze-v0.2-aarch64-apple-darwin.sha256", b"")?;
+    let mut fake_bzsb01 = [0u8; 256];
+    fake_bzsb01[0..6].copy_from_slice(b"BZSB01");
+    fake_bzsb01[6..8].copy_from_slice(&1u16.to_le_bytes());
+    fake_bzsb01[32..96].copy_from_slice(digest.as_bytes());
+    let triple_bytes = b"aarch64-apple-darwin";
+    fake_bzsb01[96..96 + triple_bytes.len()].copy_from_slice(triple_bytes);
+    write("sysroot-v0.2-aarch64-apple-darwin.bzsb01", &fake_bzsb01)?;
     write("unrelated.tar.gz", b"")?;
     let release = planned(&args)?;
     expect(
@@ -601,20 +737,48 @@ fn selftest() -> Result<(), String> {
             == [
                 "v0.2/B3SUMS",
                 "v0.2/SHA256SUMS",
+                "v0.2/blaze-v0.2-aarch64-apple-darwin.gz",
+                "v0.2/blaze-v0.2-aarch64-apple-darwin.sha256",
                 "v0.2/blaze-v0.2-x86_64-unknown-linux.tar.gz",
                 "v0.2/blaze-v0.2-x86_64-unknown-linux.tar.gz.sha256",
                 &format!("v0.2/{library}"),
+                "v0.2/sysroot-v0.2-aarch64-apple-darwin.bzsb01",
             ]
             && release.iter().all(|put| put.cache == IMMUTABLE)
             && release[2].content_type == "application/gzip"
             && release[3].content_type == "text/plain"
-            && release[4].content_type == "application/x-xz",
+            && release[4].content_type == "application/gzip"
+            && release[6].content_type == "application/x-xz"
+            && release[7].content_type == "application/octet-stream",
         "release keys, cache policy, and media types",
     );
     expect(
         SCRIPT,
         file_sha256_hex(&release[2].path).map_err(|e| e.to_string())? == payload_hash,
         "streaming file digest matches the AWS example payload",
+    );
+    // Verify `kind: "sysroot"` publishes immutable `sysroot/<pin>/sysroot-<target>.bzsb01`.
+    let sysroot_args = Args {
+        kind: "sysroot".to_owned(),
+        dir: path.display().to_string(),
+        tag: "v0.2".to_owned(),
+        pin: digest.clone(),
+        run: false,
+        canary_only: false,
+    };
+    let sysroot_puts = planned(&sysroot_args)?;
+    expect(
+        SCRIPT,
+        keys(&sysroot_puts) == [format!("sysroot/{digest}/sysroot-aarch64-apple-darwin.bzsb01")]
+            && sysroot_puts[0].cache == FRESH
+            && sysroot_puts[0].content_type == "application/octet-stream",
+        "pinned sysroot R2 object key, header verification, and cache policy",
+    );
+    let wrong_pin_args = Args { pin: "b".repeat(64), ..sysroot_args };
+    expect(
+        SCRIPT,
+        planned(&wrong_pin_args).is_err_and(|e| e.contains("disagrees with requested pin")),
+        "refuse uploading sysroot bundle whose BZSB01 header pin disagrees",
     );
     write("blaze-v1.0-aarch64-apple-darwin.tar.xz", b"")?;
     expect(

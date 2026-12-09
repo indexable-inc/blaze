@@ -132,6 +132,7 @@ mod source_tree;
 mod store;
 mod store_usage;
 mod sweep;
+mod sysroot_stream;
 // The sweep's change detection from the system's journal of changes (plan row S1).
 mod journal_sweep;
 // The journal's checkpoint: a certificate's places, so a no-op replays only what came since (D150).
@@ -232,7 +233,7 @@ pub(crate) const WINDOWS_EXPERIMENTAL_BANNER: &str =
 /// Machine-consumed and installer-hook commands (`__complete`, `rpc`, `mcp`, `toolchain`) stay clean.
 #[cfg_attr(all(not(windows), not(test)), expect(dead_code, reason = "called on Windows hosts and asserted in tests"))]
 pub(crate) fn show_windows_banner(subcommand: &str) -> bool {
-    !matches!(subcommand, "__complete" | "rpc" | "mcp" | "toolchain")
+    !matches!(subcommand, "__complete" | "rpc" | "mcp" | "toolchain" | "sysroot")
 }
 
 /// The variable `name` of the command's environment as read at its edge (rule 75): `None`
@@ -410,6 +411,8 @@ pub enum CliError {
     Env(blaze_own::Box<env_cmd::EnvCliError, blaze_own::Alloc<'static>>),
     /// `blaze self` failed (bin_shelf.rs). Boxed in the process heap (`CliError`'s size cap).
     SelfShelf(blaze_own::Box<bin_shelf::BinShelfError, blaze_own::Alloc<'static>>),
+    /// `blaze sysroot` failed (sysroot_stream.rs). Boxed in the process heap (`CliError`'s size cap).
+    Sysroot(blaze_own::Box<sysroot_stream::SysrootError, blaze_own::Alloc<'static>>),
     /// `run` or `test` could not start from the engine's answer (engine_start.rs).
     Start(engine_start::StartError),
     /// `blaze inspect` failed (inspect_command.rs). Boxed in the process heap (`CliError`'s size).
@@ -537,6 +540,7 @@ impl fmt::Display for CliError {
             CliError::Deploy(error) => write!(f, "{error}"),
             CliError::Env(error) => write!(f, "{error}"),
             CliError::SelfShelf(error) => write!(f, "{error}"),
+            CliError::Sysroot(error) => write!(f, "{error}"),
             CliError::CpuSlots(error) => write!(f, "could not reserve CPU slots: {error}"),
             CliError::Interrupted(by) => write!(f, "interrupted by {}", by.name()),
             CliError::Signals(error) => write!(f, "command signal handler: {error}"),
@@ -1856,7 +1860,7 @@ fn command(
     if show_windows_banner(spec.name) {
         let _ = err.line(cx, WINDOWS_EXPERIMENTAL_BANNER);
     }
-    if !matches!(spec.name, "warm-toolchain" | "__complete" | "self")
+    if !matches!(spec.name, "warm-toolchain" | "__complete" | "self" | "sysroot")
         && args.each().skip(2).take_while(|a| *a != "--").any(|a| matches!(a, "-h" | "--help"))
     {
         return print_help(cx, Some(spec.name), out);
@@ -1933,6 +1937,7 @@ fn command(
             Ok(Status::OK)
         }
         "warm-toolchain" => engine_check::warm_toolchain(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
+        "sysroot" => sysroot_stream::run(cx, args, fs, env, host, &clock, rng, out, err, heap),
         "store" => {
             if args.get(2) == Some("publish") {
                 store::publish_command::run(cx, args, fs, env, &clock, host, rng, out, err, heap)
