@@ -167,6 +167,7 @@
 extern crate alloc;
 
 pub mod actors;
+pub mod alloc_stacks;
 pub mod args;
 /// Zero-alloc ANSI escape sequence parsing, stripping, terminal display width, and styling.
 pub mod ansi;
