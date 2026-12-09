@@ -584,11 +584,11 @@ pub(crate) fn hash_node(n: &PNode, h: &mut StableHasher) {
         PNode::Char => h.tag(1),
         PNode::Int(i) => {
             h.tag(2);
-            h.tag(i as u8);
+            h.tag(i.code_u8());
         }
         PNode::Uint(u) => {
             h.tag(3);
-            h.tag(u as u8);
+            h.tag(u.code_u8());
         }
         PNode::Float(f) => {
             h.tag(4);
@@ -2324,49 +2324,19 @@ const fn join_u128_words(w: [u32; 4]) -> u128 {
 }
 
 const fn encode_int_ty(t: IntTy) -> u32 {
-    match t {
-        IntTy::Isize => 0,
-        IntTy::I8 => 1,
-        IntTy::I16 => 2,
-        IntTy::I32 => 3,
-        IntTy::I64 => 4,
-        IntTy::I128 => 5,
-    }
+    t.code()
 }
 
 const fn decode_int_ty(code: u32) -> Option<IntTy> {
-    match code {
-        0 => Some(IntTy::Isize),
-        1 => Some(IntTy::I8),
-        2 => Some(IntTy::I16),
-        3 => Some(IntTy::I32),
-        4 => Some(IntTy::I64),
-        5 => Some(IntTy::I128),
-        _ => None,
-    }
+    IntTy::of_code(code)
 }
 
 const fn encode_uint_ty(t: UintTy) -> u32 {
-    match t {
-        UintTy::Usize => 0,
-        UintTy::U8 => 1,
-        UintTy::U16 => 2,
-        UintTy::U32 => 3,
-        UintTy::U64 => 4,
-        UintTy::U128 => 5,
-    }
+    t.code()
 }
 
 const fn decode_uint_ty(code: u32) -> Option<UintTy> {
-    match code {
-        0 => Some(UintTy::Usize),
-        1 => Some(UintTy::U8),
-        2 => Some(UintTy::U16),
-        3 => Some(UintTy::U32),
-        4 => Some(UintTy::U64),
-        5 => Some(UintTy::U128),
-        _ => None,
-    }
+    UintTy::of_code(code)
 }
 
 const fn encode_float_ty(t: FloatTy) -> u32 {

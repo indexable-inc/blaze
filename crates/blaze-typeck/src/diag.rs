@@ -307,6 +307,10 @@ pub enum DiagCode {
     InferredVariantNotEnum,
     /// An inferred enum variant (`.Variant`) names a variant that does not exist on the expected enum.
     InferredVariantUnknown,
+    /// E0793: taking a direct reference (`&h.f` / `&mut h.f`) or raw pointer to a non-byte-aligned
+    /// bitfield in a bit-packed struct (`#[repr(packed)]` / `#[repr(wire)]` with arbitrary
+    /// bit-width integer fields).
+    UnalignedBitfieldRef,
 }
 
 impl DiagCode {
@@ -427,6 +431,7 @@ impl DiagCode {
             DiagCode::InferredVariantNeedsType => "E0282",
             DiagCode::InferredVariantNotEnum => "E0308",
             DiagCode::InferredVariantUnknown => "E0599",
+            DiagCode::UnalignedBitfieldRef => "E0793",
         }
     }
 }

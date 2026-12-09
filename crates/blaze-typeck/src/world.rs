@@ -818,6 +818,9 @@ impl TypeAttrs {
     /// `#[blaze::soa]` on a struct: compiler-planned single-slab Structure-of-Arrays backed by
     /// `blaze_ty::soa_ty::SoaLayoutPlan` and `rules/soa_bounds::SoaLenEnv`. Bit 55.
     pub const SOA: u64 = 1 << 55;
+    /// `#[repr(wire)]` on a struct: deterministic little-endian wire layout (bit-packed when
+    /// carrying arbitrary bit-width integer fields). Bit 56.
+    pub const WIRE: u64 = 1 << 56;
 
     /// Whether this item carries `#[repr(C)]`.
     pub const fn is_repr_c(self) -> bool {
@@ -1007,8 +1010,9 @@ impl TypeAttrs {
     pub const fn with_discr(self, d: DiscrRepr) -> Self {
         let code = match d {
             DiscrRepr::Unread => 0,
-            DiscrRepr::Int(i) => 1 + i as u64,
-            DiscrRepr::Uint(u) => 7 + u as u64,
+            DiscrRepr::Int(IntTy::Bits(_)) | DiscrRepr::Uint(UintTy::Bits(_)) => 0,
+            DiscrRepr::Int(i) => 1 + u64::from(i.code()),
+            DiscrRepr::Uint(u) => 7 + u64::from(u.code()),
         };
         TypeAttrs((self.0 & !Self::DISCR) | (code << 8))
     }
@@ -3161,11 +3165,11 @@ impl ContentHash for Def {
                     Prim::Str => h.tag(2),
                     Prim::Int(i) => {
                         h.tag(3);
-                        h.tag(i as u8);
+                        h.tag(i.code_u8());
                     }
                     Prim::Uint(u) => {
                         h.tag(4);
-                        h.tag(u as u8);
+                        h.tag(u.code_u8());
                     }
                     Prim::Float(f) => {
                         h.tag(5);

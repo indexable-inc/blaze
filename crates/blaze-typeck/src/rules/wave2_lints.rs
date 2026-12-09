@@ -873,6 +873,8 @@ fn scalar_bytes(ty: TyView) -> Option<u8> {
         TyView::Char | TyView::Int(IntTy::I32) | TyView::Uint(UintTy::U32) | TyView::Float(FloatTy::F32) => 4,
         TyView::Int(IntTy::I64) | TyView::Uint(UintTy::U64) | TyView::Float(FloatTy::F64) => 8,
         TyView::Int(IntTy::I128) | TyView::Uint(UintTy::U128) => 16,
+        TyView::Int(IntTy::Bits(w)) => IntTy::Bits(w).storage_bytes(64),
+        TyView::Uint(UintTy::Bits(w)) => UintTy::Bits(w).storage_bytes(64),
         _ => return None,
     })
 }

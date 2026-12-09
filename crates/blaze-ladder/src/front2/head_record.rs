@@ -2648,25 +2648,11 @@ impl Out<'_, '_, '_, '_> {
 }
 
 fn int_tag(i: IntTy) -> u8 {
-    match i {
-        IntTy::Isize => 0,
-        IntTy::I8 => 1,
-        IntTy::I16 => 2,
-        IntTy::I32 => 3,
-        IntTy::I64 => 4,
-        IntTy::I128 => 5,
-    }
+    i.code_u8()
 }
 
 fn uint_tag(u: UintTy) -> u8 {
-    match u {
-        UintTy::Usize => 0,
-        UintTy::U8 => 1,
-        UintTy::U16 => 2,
-        UintTy::U32 => 3,
-        UintTy::U64 => 4,
-        UintTy::U128 => 5,
-    }
+    u.code_u8()
 }
 
 fn float_tag(f: FloatTy) -> u8 {
@@ -4209,27 +4195,11 @@ impl<'r> In<'r, '_, '_, '_> {
 }
 
 fn int_of(b: u8) -> Result<IntTy, E> {
-    Ok(match b {
-        0 => IntTy::Isize,
-        1 => IntTy::I8,
-        2 => IntTy::I16,
-        3 => IntTy::I32,
-        4 => IntTy::I64,
-        5 => IntTy::I128,
-        byte => return Err(E::Byte { what: "an integer type", byte }),
-    })
+    IntTy::of_code(u32::from(b)).ok_or(E::Byte { what: "an integer type", byte: b })
 }
 
 fn uint_of(b: u8) -> Result<UintTy, E> {
-    Ok(match b {
-        0 => UintTy::Usize,
-        1 => UintTy::U8,
-        2 => UintTy::U16,
-        3 => UintTy::U32,
-        4 => UintTy::U64,
-        5 => UintTy::U128,
-        byte => return Err(E::Byte { what: "an unsigned integer type", byte }),
-    })
+    UintTy::of_code(u32::from(b)).ok_or(E::Byte { what: "an unsigned integer type", byte: b })
 }
 
 fn mutbl_of(b: u8) -> Result<tc::Mutbl, E> {
@@ -6094,12 +6064,14 @@ fn write_head_ty(node: PNode) -> [u8; HEAD_TY_BYTES] {
         PNode::Int(IntTy::I32) => T::I32,
         PNode::Int(IntTy::I64) => T::I64,
         PNode::Int(IntTy::I128) => T::I128,
+        PNode::Int(IntTy::Bits(w)) => T::BitInt { signed: true, bits: w.get() },
         PNode::Uint(UintTy::Usize) => T::Usize,
         PNode::Uint(UintTy::U8) => T::U8,
         PNode::Uint(UintTy::U16) => T::U16,
         PNode::Uint(UintTy::U32) => T::U32,
         PNode::Uint(UintTy::U64) => T::U64,
         PNode::Uint(UintTy::U128) => T::U128,
+        PNode::Uint(UintTy::Bits(w)) => T::BitInt { signed: false, bits: w.get() },
         PNode::Float(FloatTy::F16) => T::F16,
         PNode::Float(FloatTy::F32) => T::F32,
         PNode::Float(FloatTy::F64) => T::F64,
@@ -6187,6 +6159,8 @@ fn read_head_ty(row: &[u8; HEAD_TY_BYTES]) -> Option<PNode> {
             T::U32 => PNode::Uint(UintTy::U32),
             T::U64 => PNode::Uint(UintTy::U64),
             T::U128 => PNode::Uint(UintTy::U128),
+            T::BitInt { signed: true, bits } => PNode::Int(IntTy::bits(bits)?),
+            T::BitInt { signed: false, bits } => PNode::Uint(UintTy::bits(bits)?),
             T::F16 => PNode::Float(FloatTy::F16),
             T::F32 => PNode::Float(FloatTy::F32),
             T::F64 => PNode::Float(FloatTy::F64),

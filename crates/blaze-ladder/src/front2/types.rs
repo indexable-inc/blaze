@@ -2293,8 +2293,20 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 }
                 intern(tys, *n)
             }
-            // blaze-typeck's `IntTy` has the standard widths only.
-            Kind::WideInt { signed, bits } => Err(Why::NoCheckerType(format!("{}{bits}", if signed { "i" } else { "u" }).into_boxed_str(), r)),
+            Kind::WideInt { signed, bits } => {
+                if !kids.is_empty() {
+                    return Err(program(format!("`{shown}` takes no type arguments"), r));
+                }
+                let node = if signed {
+                    tc::IntTy::bits(bits).map(PNode::Int)
+                } else {
+                    tc::UintTy::bits(bits).map(PNode::Uint)
+                };
+                let Some(node) = node else {
+                    return Err(Why::NoCheckerType(format!("{}{bits}", if signed { "i" } else { "u" }).into_boxed_str(), r));
+                };
+                intern(tys, node)
+            }
             _ => Err(program(format!("`{shown}` is not a type"), r)),
         }
     }

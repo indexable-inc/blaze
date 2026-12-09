@@ -414,8 +414,8 @@ where
                     PNode::Never => out.push_str("!"),
                     PNode::Infer => out.push_str("_"),
                     PNode::Error => out.push_str("{error}"),
-                    PNode::Int(i) => out.push_str(int_ty_str(i)),
-                    PNode::Uint(u) => out.push_str(uint_ty_str(u)),
+                    PNode::Int(i) => write_int_ty(i, out),
+                    PNode::Uint(u) => write_uint_ty(u, out),
                     PNode::Float(f) => out.push_str(float_ty_str(f)),
                     PNode::Ref(mutbl, inner) => {
                         out.push_str(match mutbl {
@@ -663,25 +663,31 @@ fn push_joined(stack: &mut Vec<FmtOp>, items: &[PTy], sep: &'static str) using a
     }
 }
 
-const fn int_ty_str(i: IntTy) -> &'static str {
+fn write_int_ty<B: Allocator>(i: IntTy, out: &mut OwnString<B>) {
     match i {
-        IntTy::Isize => "isize",
-        IntTy::I8 => "i8",
-        IntTy::I16 => "i16",
-        IntTy::I32 => "i32",
-        IntTy::I64 => "i64",
-        IntTy::I128 => "i128",
+        IntTy::Isize => out.push_str("isize"),
+        IntTy::I8 => out.push_str("i8"),
+        IntTy::I16 => out.push_str("i16"),
+        IntTy::I32 => out.push_str("i32"),
+        IntTy::I64 => out.push_str("i64"),
+        IntTy::I128 => out.push_str("i128"),
+        IntTy::Bits(w) => {
+            let _ = write!(out, "i{}", w.get());
+        }
     }
 }
 
-const fn uint_ty_str(u: UintTy) -> &'static str {
+fn write_uint_ty<B: Allocator>(u: UintTy, out: &mut OwnString<B>) {
     match u {
-        UintTy::Usize => "usize",
-        UintTy::U8 => "u8",
-        UintTy::U16 => "u16",
-        UintTy::U32 => "u32",
-        UintTy::U64 => "u64",
-        UintTy::U128 => "u128",
+        UintTy::Usize => out.push_str("usize"),
+        UintTy::U8 => out.push_str("u8"),
+        UintTy::U16 => out.push_str("u16"),
+        UintTy::U32 => out.push_str("u32"),
+        UintTy::U64 => out.push_str("u64"),
+        UintTy::U128 => out.push_str("u128"),
+        UintTy::Bits(w) => {
+            let _ = write!(out, "u{}", w.get());
+        }
     }
 }
 
@@ -740,6 +746,10 @@ fn format_const_value<B: Allocator>(tys: PTys<'_>, ty: PTy, bits: u128, out: &mu
                     i128::from(i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
                 }
                 IntTy::I128 => i128::from_le_bytes(bits.to_le_bytes()),
+                IntTy::Bits(w) => {
+                    let shift = 128 - u32::from(w.get());
+                    ((bits << shift) as i128) >> shift
+                }
             };
             let _ = write!(out, "{signed}");
         }

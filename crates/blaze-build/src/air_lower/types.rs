@@ -39,6 +39,7 @@ using alloc: Alloc<'a> {
                 IntTy::I64 => PortableTy::I64,
                 IntTy::I128 => PortableTy::I128,
                 IntTy::Isize => PortableTy::Isize,
+                IntTy::Bits(w) => PortableTy::BitInt { signed: true, bits: w.get() },
             },
             PNode::Uint(ty) => match ty {
                 UintTy::U8 => PortableTy::U8,
@@ -47,6 +48,7 @@ using alloc: Alloc<'a> {
                 UintTy::U64 => PortableTy::U64,
                 UintTy::U128 => PortableTy::U128,
                 UintTy::Usize => PortableTy::Usize,
+                UintTy::Bits(w) => PortableTy::BitInt { signed: false, bits: w.get() },
             },
             PNode::Float(ty) => match ty {
                 FloatTy::F16 => PortableTy::F16,
@@ -260,6 +262,7 @@ using alloc: Alloc<'a> {
                 | PortableTy::U64
                 | PortableTy::U128
                 | PortableTy::Usize
+                | PortableTy::BitInt { .. }
                 | PortableTy::F16
                 | PortableTy::F32
                 | PortableTy::F64

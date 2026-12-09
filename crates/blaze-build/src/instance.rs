@@ -239,8 +239,8 @@ fn node_head(node: PNode) -> Result<(u8, u128, Option<u32>), BuildError> {
     let (tag, payload, ordinal): (u8, u128, Option<u32>) = match node {
         PNode::Bool => (0, 0, None),
         PNode::Char => (1, 0, None),
-        PNode::Int(i) => (2, i as u128, None),
-        PNode::Uint(u) => (3, u as u128, None),
+        PNode::Int(i) => (2, u128::from(i.code()), None),
+        PNode::Uint(u) => (3, u128::from(u.code()), None),
         PNode::Float(f) => (4, f as u128, None),
         PNode::Str => (5, 0, None),
         PNode::Never => (6, 0, None),

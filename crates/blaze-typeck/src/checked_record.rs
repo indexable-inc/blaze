@@ -425,46 +425,16 @@ fn mutbl_of(g: &Get<'_>, t: u8) -> Result<Mutbl, E> {
     }
 }
 fn int_tag(i: IntTy) -> u8 {
-    match i {
-        IntTy::Isize => 0,
-        IntTy::I8 => 1,
-        IntTy::I16 => 2,
-        IntTy::I32 => 3,
-        IntTy::I64 => 4,
-        IntTy::I128 => 5,
-    }
+    i.code_u8()
 }
 fn int_of(g: &Get<'_>, t: u8) -> Result<IntTy, E> {
-    Ok(match t {
-        0 => IntTy::Isize,
-        1 => IntTy::I8,
-        2 => IntTy::I16,
-        3 => IntTy::I32,
-        4 => IntTy::I64,
-        5 => IntTy::I128,
-        _ => return Err(g.bad(t)),
-    })
+    IntTy::of_code(u32::from(t)).ok_or_else(|| g.bad(t))
 }
 fn uint_tag(u: UintTy) -> u8 {
-    match u {
-        UintTy::Usize => 0,
-        UintTy::U8 => 1,
-        UintTy::U16 => 2,
-        UintTy::U32 => 3,
-        UintTy::U64 => 4,
-        UintTy::U128 => 5,
-    }
+    u.code_u8()
 }
 fn uint_of(g: &Get<'_>, t: u8) -> Result<UintTy, E> {
-    Ok(match t {
-        0 => UintTy::Usize,
-        1 => UintTy::U8,
-        2 => UintTy::U16,
-        3 => UintTy::U32,
-        4 => UintTy::U64,
-        5 => UintTy::U128,
-        _ => return Err(g.bad(t)),
-    })
+    UintTy::of_code(u32::from(t)).ok_or_else(|| g.bad(t))
 }
 fn float_tag(f: FloatTy) -> u8 {
     match f {

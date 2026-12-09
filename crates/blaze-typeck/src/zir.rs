@@ -855,6 +855,7 @@ fn const_literal(text: &str) -> Option<ConstLit> {
         Some(IntSuffix::Int(IntTy::I32) | IntSuffix::Uint(UintTy::U32)) => 32,
         Some(IntSuffix::Int(IntTy::I64) | IntSuffix::Uint(UintTy::U64)) => 64,
         Some(IntSuffix::Int(IntTy::I128) | IntSuffix::Uint(UintTy::U128)) => 128,
+        Some(IntSuffix::Int(IntTy::Bits(w))) | Some(IntSuffix::Uint(UintTy::Bits(w))) => u32::from(w.get()),
     };
     let signed = matches!(suffix, Some(IntSuffix::Int(_)));
     if negative && !signed && suffix.is_some() {
@@ -3050,6 +3051,7 @@ pub fn pattern_type(
         (Some(IntTy::I32), _) | (_, Some(UintTy::U32)) => 32,
         (Some(IntTy::I64), _) | (_, Some(UintTy::U64)) => 64,
         (Some(IntTy::I128), _) | (_, Some(UintTy::U128)) => 128,
+        (Some(IntTy::Bits(w)), _) | (_, Some(UintTy::Bits(w))) => u32::from(w.get()),
         _ => pointer_bits,
     };
     if text.in_const.is_some() {

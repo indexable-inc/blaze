@@ -1208,22 +1208,48 @@ fn format_pty_name<'n, 's, S: NamesSource<'n>>(
                 Some(PNode::Char) => out.push_str("char"),
                 Some(PNode::Str) => out.push_str("str"),
                 Some(PNode::Never) => out.push('!'),
-                Some(PNode::Int(i)) => out.push_str(match i {
-                    tc::IntTy::Isize => "isize",
-                    tc::IntTy::I8 => "i8",
-                    tc::IntTy::I16 => "i16",
-                    tc::IntTy::I32 => "i32",
-                    tc::IntTy::I64 => "i64",
-                    tc::IntTy::I128 => "i128",
-                }),
-                Some(PNode::Uint(u)) => out.push_str(match u {
-                    tc::UintTy::Usize => "usize",
-                    tc::UintTy::U8 => "u8",
-                    tc::UintTy::U16 => "u16",
-                    tc::UintTy::U32 => "u32",
-                    tc::UintTy::U64 => "u64",
-                    tc::UintTy::U128 => "u128",
-                }),
+                Some(PNode::Int(i)) => match i {
+                    tc::IntTy::Isize => out.push_str("isize"),
+                    tc::IntTy::I8 => out.push_str("i8"),
+                    tc::IntTy::I16 => out.push_str("i16"),
+                    tc::IntTy::I32 => out.push_str("i32"),
+                    tc::IntTy::I64 => out.push_str("i64"),
+                    tc::IntTy::I128 => out.push_str("i128"),
+                    tc::IntTy::Bits(w) => {
+                        let bits = w.get();
+                        let mut buf = [0u8; 4];
+                        buf[0] = b'i';
+                        let mut len = 1usize;
+                        if bits >= 100 { buf[len] = b'0' + (bits / 100); len += 1; }
+                        if bits >= 10 { buf[len] = b'0' + ((bits / 10) % 10); len += 1; }
+                        buf[len] = b'0' + (bits % 10);
+                        len += 1;
+                        if let Ok(s) = core::str::from_utf8(&buf[..len]) {
+                            out.push_str(s);
+                        }
+                    }
+                },
+                Some(PNode::Uint(u)) => match u {
+                    tc::UintTy::Usize => out.push_str("usize"),
+                    tc::UintTy::U8 => out.push_str("u8"),
+                    tc::UintTy::U16 => out.push_str("u16"),
+                    tc::UintTy::U32 => out.push_str("u32"),
+                    tc::UintTy::U64 => out.push_str("u64"),
+                    tc::UintTy::U128 => out.push_str("u128"),
+                    tc::UintTy::Bits(w) => {
+                        let bits = w.get();
+                        let mut buf = [0u8; 4];
+                        buf[0] = b'u';
+                        let mut len = 1usize;
+                        if bits >= 100 { buf[len] = b'0' + (bits / 100); len += 1; }
+                        if bits >= 10 { buf[len] = b'0' + ((bits / 10) % 10); len += 1; }
+                        buf[len] = b'0' + (bits % 10);
+                        len += 1;
+                        if let Ok(s) = core::str::from_utf8(&buf[..len]) {
+                            out.push_str(s);
+                        }
+                    }
+                },
                 Some(PNode::Float(f)) => out.push_str(match f {
                     tc::FloatTy::F16 => "f16",
                     tc::FloatTy::F32 => "f32",
@@ -1373,6 +1399,7 @@ fn pty_type_tag<'n, S: NamesSource<'n>>(
                     tc::IntTy::I32 => "i32",
                     tc::IntTy::I64 => "i64",
                     tc::IntTy::I128 => "i128",
+                    tc::IntTy::Bits(_) => "int_bits",
                 };
             }
             Some(PNode::Uint(u)) => {
@@ -1383,6 +1410,7 @@ fn pty_type_tag<'n, S: NamesSource<'n>>(
                     tc::UintTy::U32 => "u32",
                     tc::UintTy::U64 => "u64",
                     tc::UintTy::U128 => "u128",
+                    tc::UintTy::Bits(_) => "uint_bits",
                 };
             }
             Some(PNode::Float(f)) => {
@@ -1606,6 +1634,14 @@ fn pty_size_align<'n, S: NamesSource<'n>>(
                 | PNode::Uint(tc::UintTy::U128)
                 | PNode::Float(tc::FloatTy::F128),
             ) => resolved = Some((16, 16)),
+            Some(PNode::Int(tc::IntTy::Bits(w))) => {
+                let b = u64::from(tc::IntTy::Bits(*w).storage_bytes(64));
+                resolved = Some((b, b));
+            }
+            Some(PNode::Uint(tc::UintTy::Bits(w))) => {
+                let b = u64::from(tc::UintTy::Bits(*w).storage_bytes(64));
+                resolved = Some((b, b));
+            }
             Some(PNode::Never) => resolved = Some((0, 1)),
             Some(PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner)) => {
                 let wide = matches!(
@@ -1729,6 +1765,12 @@ fn pty_size_align<'n, S: NamesSource<'n>>(
                                 | tc::DiscrRepr::Uint(tc::UintTy::U64 | tc::UintTy::Usize) => 8u64,
                                 tc::DiscrRepr::Int(tc::IntTy::I128)
                                 | tc::DiscrRepr::Uint(tc::UintTy::U128) => 16u64,
+                                tc::DiscrRepr::Int(tc::IntTy::Bits(w)) => {
+                                    u64::from(tc::IntTy::Bits(w).storage_bytes(64))
+                                }
+                                tc::DiscrRepr::Uint(tc::UintTy::Bits(w)) => {
+                                    u64::from(tc::UintTy::Bits(w).storage_bytes(64))
+                                }
                                 tc::DiscrRepr::Unread => {
                                     if adt.variants.len() <= 1 {
                                         0
@@ -4354,26 +4396,10 @@ fn synth_spec_key(orig: ItemKey, args: &[PTy], tys: PTys<'_>, alloc: Alloc<'_>) 
                 PNode::Bool => { h.update(&[1]); }
                 PNode::Char => { h.update(&[2]); }
                 PNode::Int(i) => {
-                    let tag = match i {
-                        tc::IntTy::Isize => 0u8,
-                        tc::IntTy::I8 => 1,
-                        tc::IntTy::I16 => 2,
-                        tc::IntTy::I32 => 3,
-                        tc::IntTy::I64 => 4,
-                        tc::IntTy::I128 => 5,
-                    };
-                    h.update(&[3, tag]);
+                    h.update(&[3, i.code_u8()]);
                 }
                 PNode::Uint(u) => {
-                    let tag = match u {
-                        tc::UintTy::Usize => 0u8,
-                        tc::UintTy::U8 => 1,
-                        tc::UintTy::U16 => 2,
-                        tc::UintTy::U32 => 3,
-                        tc::UintTy::U64 => 4,
-                        tc::UintTy::U128 => 5,
-                    };
-                    h.update(&[4, tag]);
+                    h.update(&[4, u.code_u8()]);
                 }
                 PNode::Float(f) => {
                     let tag = match f {

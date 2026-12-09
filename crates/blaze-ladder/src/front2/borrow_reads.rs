@@ -522,25 +522,11 @@ fn hash_clause_ty(
             Ok(tc::PNode::Char) => h.tag(2),
             Ok(tc::PNode::Int(i)) => {
                 h.tag(3);
-                h.tag(match i {
-                    tc::IntTy::Isize => 0,
-                    tc::IntTy::I8 => 1,
-                    tc::IntTy::I16 => 2,
-                    tc::IntTy::I32 => 3,
-                    tc::IntTy::I64 => 4,
-                    tc::IntTy::I128 => 5,
-                });
+                h.tag(i.code_u8());
             }
             Ok(tc::PNode::Uint(u)) => {
                 h.tag(4);
-                h.tag(match u {
-                    tc::UintTy::Usize => 0,
-                    tc::UintTy::U8 => 1,
-                    tc::UintTy::U16 => 2,
-                    tc::UintTy::U32 => 3,
-                    tc::UintTy::U64 => 4,
-                    tc::UintTy::U128 => 5,
-                });
+                h.tag(u.code_u8());
             }
             Ok(tc::PNode::Float(f)) => {
                 h.tag(5);

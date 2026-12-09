@@ -35,8 +35,33 @@ fn int_suffix(s: &str) -> Option<IntSuffix> {
         "u64" => IntSuffix::Uint(UintTy::U64),
         "u128" => IntSuffix::Uint(UintTy::U128),
         "usize" => IntSuffix::Uint(UintTy::Usize),
-        _ => return None,
+        _ => return arbitrary_int_suffix(s),
     })
+}
+
+fn arbitrary_int_suffix(s: &str) -> Option<IntSuffix> {
+    let (&prefix, digits) = s.as_bytes().split_first()?;
+    let signed = match prefix {
+        b'i' => true,
+        b'u' => false,
+        _ => return None,
+    };
+    if digits.is_empty() || digits.len() > 3 || digits[0] == b'0' {
+        return None;
+    }
+    let mut bits: u16 = 0;
+    for &d in digits {
+        if !d.is_ascii_digit() {
+            return None;
+        }
+        bits = bits * 10 + u16::from(d - b'0');
+    }
+    let bits = u8::try_from(bits).ok()?;
+    if signed {
+        IntTy::bits(bits).map(IntSuffix::Int)
+    } else {
+        UintTy::bits(bits).map(IntSuffix::Uint)
+    }
 }
 
 fn float_ty(s: &str) -> Option<FloatTy> {
