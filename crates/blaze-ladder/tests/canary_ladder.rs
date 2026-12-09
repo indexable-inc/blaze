@@ -148,7 +148,7 @@ fn run_std(overflow: OverflowChecks, source: &'static str) -> StdOutcome {
                 let library = solve_std_library();
                 while let Ok(job) = rx.recv() {
                     let outcome = match &library {
-                        Ok(&lib) => run_over_std(lib, job.source, job.overflow),
+                        Ok(lib) => run_over_std(*lib, job.source, job.overflow),
                         Err(err) => StdOutcome::Err(err.clone()),
                     };
                     drop(job.reply.send(outcome));
