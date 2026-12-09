@@ -3456,7 +3456,7 @@ fn aot_link_publishes_cold_images_and_patches_warm_function_slots() {
                 let linked = link_export_program(
                     cx, &fs, workers, &clock, platform, output, &program,
                     blaze_export::IncrementalLayoutConfig::PADDED, 4,
-                    phases.now(), &phases, &blaze_screen::Unwatched, &frame, heap,
+                    phases.now(), blaze_api::LinkMode::Incremental, &phases, &blaze_screen::Unwatched, &frame, heap,
                 ).expect("link and publish AOT executable");
                 assert_eq!(linked.link_times.aot_full_relink_count, (step == 0) as u64);
                 if step == 0 {

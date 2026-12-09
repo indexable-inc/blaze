@@ -237,17 +237,36 @@ pub(crate) fn command(
     }
     if !flags.quiet {
         crate::print_blaze_version(cx, out)?;
-        if flags.aot_experimental {
+        if flags.emit.is_none() && (flags.aot_experimental || flags.compile_all || flags.bundle) {
+            let preferred = if flags.aot_experimental {
+                "--emit=standalone"
+            } else if flags.compile_all {
+                "--emit=precompiled"
+            } else {
+                "--emit=bundle"
+            };
             err.line(
                 cx,
-                "note: `--aot-experimental` compiles an experimental standalone binary ahead-of-time; use `--jit` (primary slot-based JIT + persisted PGO) for normal builds and iteration",
+                format_args!(
+                    "note: prefer `blaze build {preferred}` (or `blaze eval 'crates...build(.{{ emit: ... }})'` for multi-crate pipelines)"
+                ),
             )?;
-            if flags.release && !flags.incremental_link {
-                err.line(
-                    cx,
-                    "note: `--release` selects compact zero-overhead direct-call AOT layout (pass `--incremental-link` to retain padded-slot incremental patching)",
-                )?;
-            }
+        }
+        if flags.aot_experimental && flags.release && flags.emit.is_none() {
+            err.line(
+                cx,
+                "warning: `--release` is redundant with `--aot-experimental` (use `--emit=standalone --release` or `emit: Standalone { link: Full }`)",
+            )?;
+        }
+        if flags.aot_experimental
+            && flags.release
+            && !flags.incremental_link
+            && !matches!(flags.link_mode, Some(blaze_api::LinkMode::Incremental))
+        {
+            err.line(
+                cx,
+                "note: `--release` selects compact zero-overhead direct-call AOT layout (pass `--incremental-link` or `--emit=standalone:incremental` to retain padded-slot incremental patching)",
+            )?;
         }
     }
     let select = run_package::Select { test_packages: packages.as_slice(), ..flags.select };
@@ -392,11 +411,25 @@ fn build_target(
                     Ok(Status::OK)
                 }
                 BuildMode::StandaloneAot => {
-                    let incremental_layout = select_incremental_layout(flags.release, flags.incremental_link);
+                    let link_mode = if flags.incremental_link {
+                        blaze_api::LinkMode::Incremental
+                    } else {
+                        flags.link_mode.unwrap_or_else(|| {
+                            blaze_api::LinkMode::default_for_profile(if flags.release {
+                                blaze_api::Profile::Release
+                            } else {
+                                blaze_api::Profile::Dev
+                            })
+                        })
+                    };
+                    let incremental_layout = match link_mode {
+                        blaze_api::LinkMode::Incremental => select_incremental_layout(false, true),
+                        blaze_api::LinkMode::Full => select_incremental_layout(true, false),
+                    };
                     let replay = replay.map(|replay| replay.with_workers(standing.workers));
                     let Some(summary) = export_program(
                         cx, standing, &picked, fs, output_flag, target, flags.opt_all,
-                        incremental_layout, flags.pgo_profile, started_ns, phases, bg,
+                        incremental_layout, link_mode, flags.pgo_profile, started_ns, phases, bg,
                         replay.as_ref(),
                     )? else {
                         write_start_profile(cx, root, phases, frame)?;
@@ -698,6 +731,7 @@ fn export_program<'f>(
     target: TargetTriple,
     opt_all: bool,
     incremental_layout: blaze_export::IncrementalLayoutConfig,
+    link_mode: blaze_api::LinkMode,
     pgo_profile: Option<&str>,
     started_at: bstd::clock::Instant,
     phases: &mut Phases,
@@ -717,7 +751,7 @@ fn export_program<'f>(
         phases,
         watch,
         replay,
-        ExportOutputMode::Link { incremental_layout },
+        ExportOutputMode::Link { incremental_layout, link_mode },
     )? {
         ExportOutcome::Linked(summary) => Ok(Some(summary)),
         ExportOutcome::Replayed => Ok(None),
@@ -819,7 +853,7 @@ pub(crate) fn emit_overlay_for_workspace(
 }
 
 enum ExportOutputMode<'a> {
-    Link { incremental_layout: blaze_export::IncrementalLayoutConfig },
+    Link { incremental_layout: blaze_export::IncrementalLayoutConfig, link_mode: blaze_api::LinkMode },
     Overlay { target_bin: &'a str, slots_path: &'a str, overlay_out: &'a str, activate_got: bool },
 }
 
@@ -1060,7 +1094,7 @@ fn export_program_core<'f>(
     drop(prefetched_ext_pgo);
     let closed_crates_digest = crate::test_cache::closed_crates_digest_of_list(&builder, list, &ids, &standing.tools, heap.alloc());
     let pending_replay = if let Some(replay) = replay
-        && let ExportOutputMode::Link { incremental_layout } = output_mode
+        && let ExportOutputMode::Link { incremental_layout, .. } = output_mode
         && native_export.image.is_none()
         && native_export.exports.is_empty()
         && native_export.items.is_empty()
@@ -1419,8 +1453,8 @@ fn export_program_core<'f>(
 
     let assemble_ns = phases.since(assemble_began);
     phases.mark_cx(cx, "export_assemble", frame);
-    let incremental_layout = match output_mode {
-        ExportOutputMode::Link { incremental_layout } => incremental_layout,
+    let (incremental_layout, link_mode) = match output_mode {
+        ExportOutputMode::Link { incremental_layout, link_mode } => (incremental_layout, link_mode),
         ExportOutputMode::Overlay { target_bin, slots_path, overlay_out, activate_got } => {
             let emitted = emit_bzov01_overlay_for_program(
                 cx,
@@ -1467,6 +1501,7 @@ fn export_program_core<'f>(
         incremental_layout,
         export_workers,
         link_began,
+        link_mode,
         phases,
         watch,
         frame,

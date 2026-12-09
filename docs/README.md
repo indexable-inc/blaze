@@ -18,6 +18,7 @@ How blaze is now. Kept true: CI checks their links, paths and settings against t
 - [philosophy.md](philosophy.md): Blaze's 2040 philosophy: LLM-first strict explicit language and bstd, zero-LCD hardware-floor native primitives, self-hosted content-addressed formal verification, opt-in semantic queries via private ix Code DB, and universal sandboxed SFI/hypervisor execution and direct-style actors.
 - [release.md](release.md): Releases: what release.yaml builds and publishes, the R2 layout, the smoke corpus and installing a channel.
 - [remote-cache.md](remote-cache.md): The remote cache, an option that is off unless chosen: what crates/blaze-remote does today (the read path from a named origin, the published set and its publish, a bucket push and pull no command calls) and its settings.
+- [repl.md](repl.md): Blaze's primary typed REPL and stateful `blaze eval --session` interface: relational crate pipelines, Datalog-complete `fixpoint`/`reachable_from`/`sccs`, canonical `BuildSpec`/`EmitMode`, `.blzrepl` orthogonal persistence, and minimal CLI wrappers.
 - [terminal.md](terminal.md): What blaze shows while it works: the run line blaze-cli draws while `run` works (built), and the design of the region, the stable `blaze:` lines and the footer, whose core was deleted unused (not built).
 - [toolchain.md](toolchain.md): blaze's own pinned nightly: what it is, how it is fetched and checked, and how its pin moves.
 - [usage.md](usage.md): Getting started: using blaze on a project, in short.

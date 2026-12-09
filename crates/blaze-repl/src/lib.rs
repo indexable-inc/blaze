@@ -36,6 +36,10 @@ use blaze_json::{
 };
 use blaze_own::{BrandedAlloc, DropWith, String, UnmanagedString, UnmanagedVec, Vec};
 
+pub mod pipeline;
+pub mod pipeline_data;
+pub mod session_wire;
+
 mod session;
 mod state;
 mod syntax;
@@ -43,9 +47,27 @@ mod syntax;
 #[cfg(test)]
 mod tests;
 
+pub use pipeline::{
+    ActionExecution, CapturedBinding, CompiledClosureRef, PersistedClosure, PipelineBinding,
+    PipelineEnv, PipelineError, PipelineHost, PipelineOutcome, PipelineValue, RecordField,
+    RestoredSession, SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SnapshotSaveStats,
+    decode_session_snapshot_json, encode_session_snapshot_json, eval_pipeline, is_pipeline_snippet,
+    render_pipeline_value,
+};
+pub use pipeline_data::{
+    CellValue, CrateRecord, CrateSet, MAX_CATALOG_CRATES, MAX_FIXPOINT_ITERS, OutputFormat,
+    TableValue, WorkspaceCatalog, edges_table, fixpoint_crates, glob_match,
+    parse_cargo_toml_crate_record, parse_workspace_edition, reachable_from_edge, tarjan_sccs_table,
+};
 pub use session::{
     CellVarUse, CommitOutcome, ItemEntry, RenderOpts, RenderedCell, ReplSession, StagedBinding,
     StagedCell, compute_type_layout_hash, render_cell, render_session_main_rs, split_repl_output,
+};
+pub use session_wire::{
+    MAX_SESSION_FRAME_BYTES, MAX_SESSION_NAME_LEN, REPL_SESSION_FOLDER, SESSION_IDLE_TIMEOUT_SECS,
+    SessionReply, SessionRequest, WORKSPACE_HASH_HEX_LEN, decode_session_reply,
+    decode_session_request, encode_session_reply, encode_session_request, session_snapshot_rel,
+    session_socket_rel, validate_session_name, workspace_hash_hex,
 };
 pub use state::{
     DropFnAddr, EvictReason, EvictedSlot, ReplStateTable, SlotAddr, StateError, StateSlot,
@@ -351,7 +373,8 @@ pub fn decode_eval_response_json<'id, A: Allocator + Clone>(
     let raw_alloc = alloc.alloc().clone();
     let val = read_in(json.as_bytes(), JsonLimits::SHIPPED, raw_alloc.clone())?;
     let cursor = Cursor::root(&val, raw_alloc.clone());
-    let decoded = cursor.fields(|f| {
+    let mut built: Option<EvalResponse<'id>> = None;
+    let parsed = cursor.fields(|f| {
         let ok: bool = f.take("ok")?;
         let turn: u64 = f.take("turn")?;
         let value_opt: Option<String<A>> = f.take_opt("value")?;
@@ -368,7 +391,7 @@ pub fn decode_eval_response_json<'id, A: Allocator + Clone>(
             diagnostics.push(alloc, EvalDiagnostic::from_api(d, alloc));
         }
 
-        Ok::<EvalResponse<'id>, ShapeError<A>>(EvalResponse {
+        built = Some(EvalResponse {
             ok,
             turn,
             value: value_opt.map(|s| UnmanagedString::from_str_in(alloc, s.as_str())),
@@ -376,9 +399,18 @@ pub fn decode_eval_response_json<'id, A: Allocator + Clone>(
             stderr: UnmanagedString::from_str_in(alloc, stderr_s.as_str()),
             diagnostics,
             wall_ms,
-        })
-    })?;
-    Ok(decoded)
+        });
+        Ok::<(), ShapeError<A>>(())
+    });
+    match parsed {
+        Ok(()) => Ok(built.expect("fields callback populated EvalResponse")),
+        Err(err) => {
+            if let Some(resp) = built {
+                resp.free(alloc);
+            }
+            Err(FromJsonError::Shape(err))
+        }
+    }
 }
 
 /// Encode an [`EvalResponse`] as deterministic compact JSON (sorted keys) into `UnmanagedString`.

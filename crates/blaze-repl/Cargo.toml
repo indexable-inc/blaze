@@ -17,6 +17,7 @@ doctest = false
 blaze-own.workspace = true
 blaze-data.workspace = true
 blaze-json.workspace = true
+blaze-tab.workspace = true
 blaze-api.workspace = true
 blaze-blake3.workspace = true
 blaze-hex.workspace = true
