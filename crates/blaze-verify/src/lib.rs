@@ -72,8 +72,10 @@ pub use solver::{
     prove_pred_planted, verify_contract, verify_contract_planted,
 };
 pub use unsafe_prove::{
-    AxiomReasonDigest, RefinementCounterexample, RefinementOutcome, RefinementSpec,
-    UnsafeDischargeOutcome, UnsafeObligation, UnsafeObligationKind, UnsafeProofStatus,
-    UnsafeProveError, check_refinement, write_unproven_diagnostic,
+    AxiomReasonDigest, EntryParamFacts, EntryParamKind, RefinementCounterexample,
+    RefinementOutcome, RefinementSpec, UnsafeCachedDischarge, UnsafeDischargeOutcome,
+    UnsafeObligation, UnsafeObligationKind, UnsafeProofStatus, UnsafeProveError, check_refinement,
+    prove_or_reuse_unsafe_obligation, synthesize_valid_entry_assumptions,
+    write_unproven_diagnostic,
 };
 pub use vc::{VcKind, VcObligation, VcSet, generate_vcs, generate_vcs_planted};

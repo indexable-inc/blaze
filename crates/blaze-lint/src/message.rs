@@ -307,9 +307,17 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
         Template::ConstantTimeDiv => {
             out.str("`").str(range).str("` performs variable-latency division/remainder in a `constant_time` scope (KyberSlash timing hazard): replace with constant-time Barrett/Montgomery multiplication, or annotate public-only divisors with `#[expect(blaze::constant_time, reason = \"..\")]`");
         }
-        Template::UnprovenUnsafe => {
-            out.str("`unsafe` block has no machine-checked proof obligation: add `#[blaze::proof(<invariant>)]` (verified by `blaze prove`), a refinement contract, or `#[blaze::trust(unsafe, reason = \"..\")]` for an irreducible FFI/hardware boundary");
-        }
+        Template::UnprovenUnsafe => match args.first() {
+            Some(Arg::Int(1)) => {
+                out.str("`unsafe fn` has no machine-checked safety contract: add a `requires(<precondition>)` contract (verified at call sites by `blaze prove`) or `#[blaze::trust(unsafe, reason = \"..\")]` for an irreducible FFI/hardware boundary");
+            }
+            Some(Arg::Int(2)) => {
+                out.str("`unsafe impl` has no machine-checked proof obligation: add `#[blaze::proof(<invariant>)]` (verified by `blaze prove`) or `#[blaze::trust(unsafe, reason = \"..\")]` for an irreducible FFI/hardware boundary");
+            }
+            _ => {
+                out.str("`unsafe` block has no machine-checked proof obligation: add `#[blaze::proof(<invariant>)]` (verified by `blaze prove`), a refinement contract, or `#[blaze::trust(unsafe, reason = \"..\")]` for an irreducible FFI/hardware boundary");
+            }
+        },
         Template::VariantCount | Template::VariantCountMany => {
             let names = || {
                 args.iter().filter_map(|arg| match arg {

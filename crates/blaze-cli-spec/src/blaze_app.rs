@@ -1245,6 +1245,11 @@ const PROVE_FLAGS: &[FlagSpec<'static>] = &[
         ..
     },
     FlagSpec {
+        long: "tcb-audit",
+        help: "Emit a deterministic TCB audit table (blaze-tab/JSON) of every #[blaze::trust], unproven unsafe, extern FFI boundary, and proof coverage summary",
+        ..
+    },
+    FlagSpec {
         long: "no-round-trip",
         help: "Skip fresh-kernel .export re-verification (default: round-trip ON)",
         ..

@@ -73,6 +73,8 @@ blaze-tier.workspace = true
 blaze-lir.workspace = true
 # In-process Lean 4 CIC formal verification kernel, LCF solver, and world induction proofs (`blaze prove`, `blaze check --verify`).
 blaze-cert.workspace = true
+# Fast `#![no_std]` unbounded deductive verifier, `ValidEntryArgs` synthesis, `UnsafeObligation`, and modular `ProofDb` (`blaze prove`).
+blaze-verify.workspace = true
 # `blaze build --aot-experimental` (engine_export.rs): experimental standalone native AArch64 executable writer (Mach-O on macOS,
 # ELF PIE on Linux), pure `#![no_std]` with zero third-party deps.
 blaze-export.workspace = true
