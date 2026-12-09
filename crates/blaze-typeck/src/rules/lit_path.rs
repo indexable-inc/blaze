@@ -14,7 +14,7 @@ use blaze_own::{Alloc, Vec};
 use crate::body::{BodyPath, IntSuffix, Lit, Segment};
 use crate::diag::{About, At, DiagCode, PendingDiag};
 use crate::error::{CheckError, Malformed, Stop};
-use crate::ids::{ExprId, ItemKey, Mutbl, Name, PathIdx, ScopeId};
+use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, Name, PathIdx, ScopeId};
 use crate::machine::{Expectation, Flow, Frame, Lower, Machine, Then};
 use crate::portable::{PNode, PTy, PTys};
 use crate::ty::{Cause, Goal, Ty, TyList, TyView, TypeCtx, VarKind};
@@ -754,6 +754,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let name = last.map(|s| s.name);
         match def {
             Def::Fn(k) => {
+                // Check the resolved item before it can be reified to a function pointer.
+                if self.body.blaze_edition.is_some()
+                    && self.reads.lang_item(LangItem::MemForget)? == Some(k)
+                {
+                    self.diag(DiagCode::BlazeEditionForget, at, About::path(name));
+                }
                 let Some(sig) = self.reads.fn_sig(k)? else {
                     self.diag(DiagCode::UnresolvedPath, at, About::path(name));
                     return Ok(self.common.err);

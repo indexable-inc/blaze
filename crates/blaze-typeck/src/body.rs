@@ -310,6 +310,8 @@ pub struct BodyView<'b> {
     /// The item whose body this is.
     pub owner: ItemKey,
     pub edition: Edition,
+    /// The package edition, where it opts into Blaze's clean-core rules.
+    pub blaze_edition: Option<edition::BlazeEdition>,
     /// The fn's parameter patterns, in order (empty for a const or static).
     pub params: &'b [PatId],
     /// The body's expression.

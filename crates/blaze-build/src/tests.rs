@@ -238,6 +238,7 @@ impl BodyBuf {
         BodyView {
             owner,
             edition: self.edition,
+            blaze_edition: None,
             params: &self.params.0,
             root,
             exprs: &self.exprs.0,

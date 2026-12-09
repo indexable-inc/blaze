@@ -29,7 +29,7 @@
 use std::collections::HashMap;
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_ladder::front2::project::ProjectWorld;
+use blaze_ladder::front2::project::{BodyRef, BodyVerdict, ProjectWorld};
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records};
 use blaze_own::Alloc;
 use blaze_scope::graph::Sysroot;
@@ -122,7 +122,10 @@ impl Load<'static> for Kept {
 /// The records of the world crates `readers` (the owner first), as `blaze check`'s body job
 /// gives them (body_types.rs `checker`).
 fn records_of(readers: &[usize]) -> &'static Records<'static> {
-    let names = names();
+    records_from(names(), readers)
+}
+
+fn records_from(names: &Names<'static>, readers: &[usize]) -> &'static Records<'static> {
     let g = a();
     let mut kept = Kept { names: Vec::new(), items: Vec::new(), files: Vec::new() };
     let mut crate_names: Vec<&'static str> = Vec::new();
@@ -191,4 +194,57 @@ fn control_both_sides_in_one_table_clash() {
     // by name.
     let got = world_of(&[APP_AT, TARGET_CORE, MAC_AT, WASM_CORE], &[0, 1, 3]).err().expect("both cores in one table started");
     assert!(got.contains("the lang item `sized` is declared twice"), "{got}");
+}
+
+#[test]
+fn blaze_edition_refuses_aliased_mem_forget_over_solved_and_kept_names() {
+    const CALLER: &str = "#![no_core]\nuse core::mem::forget as sink;\npub fn discard() { sink(0_u8); }\n";
+    const FORGET_CORE: &str = "#![no_core]\n#![feature(lang_items)]\n#[lang = \"sized\"] pub trait Sized {}\npub mod mem { pub fn forget(_: u8) {} }\n";
+
+    struct Texts;
+
+    impl SourceTexts<'static> for Texts {
+        fn read(&self, krate: usize, path: &str) -> Option<&'static str> {
+            match (krate, path) {
+                (0, "/caller/lib.rs") => Some(CALLER),
+                (1, "/core/lib.rs") => Some(FORGET_CORE),
+                _ => None,
+            }
+        }
+    }
+
+    let assert_verdict = |label: &str, strict: bool, got: BodyVerdict<'_>| {
+        assert!(got.refused.is_none() && got.gaps.is_empty(), "{label}: {got:?}");
+        if strict {
+            let [diag] = got.diagnostics.as_slice() else { panic!("{label}: {got:?}") };
+            assert_eq!(diag.code, blaze_typeck::DiagCode::BlazeEditionForget.code(), "{label}");
+        } else {
+            assert!(got.is_clean(), "{label}: {got:?}");
+        }
+    };
+
+    for manifest_edition in ["2024", "blaze-2026.11"] {
+        let edition = edition::PackageEdition::of_manifest(manifest_edition).expect("valid manifest edition");
+        let mut caller = input("caller", "/caller/lib.rs", &[("core", 1)], false);
+        caller.edition = Edition::E2024;
+        caller.implicit = blaze_unit_graph::implicit(edition, &blaze_unit_graph::UnitKind::Lib);
+        let crates = [caller, input("core", "/core/lib.rs", &[], false)];
+        let names = resolve_crates(&crates, Sysroot::default(), &Texts, &Serial, blaze_own::testing::bump())
+            .expect("solve the caller and core");
+        let names: &'static Names<'static> = Box::leak(Box::new(names));
+        let caller = names.items(0).map(|(key, _, _)| key)
+            .find(|&key| names.name_of(key) == Some("discard")).expect("the caller's function");
+        let forget = names.items(1).map(|(key, _, _)| key)
+            .find(|&key| names.name_of(key) == Some("forget")).expect("core's function");
+        let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the checker's frame")));
+        let mut solved = ProjectWorld::new(names, frame, &[], a()).expect("solved world");
+        assert_eq!(blaze_ladder::front2::langs::find(&solved.front.index, solved.front.resolver, blaze_typeck::LangItem::MemForget), Ok(Some(forget)));
+        assert_verdict(manifest_edition, edition.is_blaze(), solved.check(BodyRef::Free(caller), a()));
+
+        let records = records_from(names, &[0, 1]);
+        let mut kept = ProjectWorld::from_records(records, frame, &[0, 1], a()).expect("record-backed world");
+        assert_eq!(blaze_ladder::front2::langs::find(&kept.front.index, kept.front.resolver, blaze_typeck::LangItem::MemForget), Ok(Some(forget)));
+        assert_verdict(manifest_edition, edition.is_blaze(), kept.check(BodyRef::Free(caller), a()));
+        assert!(records.errors().is_empty(), "{manifest_edition}: {:?}", records.errors());
+    }
 }

@@ -679,6 +679,7 @@ fn run_one_round<'r, 'n, S: NamesSource<'n>>(
     }
     .map_err(|error| CheckFail::Check { owner, error })?;
     let mut view: BodyView<'_> = body.typeck.view(tys);
+    view.blaze_edition = r.names.crate_of(scope.module).and_then(|krate| r.names.blaze_edition(krate));
     if let Some(p) = patched {
         view.type_lists = &p.type_lists;
     }
@@ -1950,6 +1951,9 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
         }
         None if d.code == tc::DiagCode::ContractViolated => {
             "refinement contract (`requires`/`ensures`) or wire-offset bound violated (Octagon DBM)".into()
+        }
+        None if d.code == tc::DiagCode::BlazeEditionForget => {
+            "Blaze editions require explicit consumption instead of `mem::forget`".into()
         }
         None if d.code == tc::DiagCode::VerifiedByViolation => match spell_name(d.name) {
             Some(v) => concat(&[

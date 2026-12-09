@@ -818,7 +818,7 @@ fn finding_about<'f>(cx: &Cx, l: &Listed<'f>, text: &[u8], file: Option<&str>, s
     // The file's own marks (its `#![deny(blaze::..)]`), as its units were linted with. A lint
     // finding's file is UTF-8 (engine_lints.rs refuses any other), so a text that is not has none.
     let marks = core::str::from_utf8(text).map_or(blaze_lint::RootMarks::NONE, |text| crate::lints::marks_of(text, text));
-    let lint = crate::lints::rule_of(l.rule).map(|_| crate::lints::level_in(shown.lints, marks, l.rule));
+    let lint = crate::lints::is_lint(l.rule).then(|| crate::lints::level_in(shown.lints, marks, l.rule));
     if lint == Some(blaze_lint::Level::Off) {
         return Ok(());
     }
@@ -1217,6 +1217,8 @@ mod tests {
             (Area::Cli, crate::units::TOOLCHAIN_NAMED),
             (Area::Cli, crate::units::TARGET_REFUSED),
             (Area::Cli, crate::units::STD_NOT_BSTD),
+            (Area::Cli, crate::units::BLAZE_EDITION_BUILD_SCRIPT),
+            (Area::Cli, crate::units::BLAZE_EDITION_PROC_MACRO),
             (Area::Cli, crate::graph::TARGET_SKIPPED),
             (Area::Cli, crate::graph::RUSTFLAGS_NOT_APPLIED),
             (Area::Cli, crate::unused_deps::UNUSED_DEPENDENCY),

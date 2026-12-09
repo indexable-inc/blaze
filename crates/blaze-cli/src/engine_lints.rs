@@ -117,11 +117,21 @@ pub(crate) fn rules_with_unsafe_policy(mut rules: RuleSet, policy: crate::names:
     rules
 }
 
-pub(crate) fn plan<'h>(outlined: &[Outlined<'_>], external: &[Name], rules: &RuleSet, alloc: SharedAlloc<'h>) -> SVec<'h, Planned> {
+const EDITION_RULES: RuleSet = RuleSet::only(&Rule::BLAZE_EDITION);
+
+fn rule_key(rules: Option<&RuleSet>) -> [u8; 32] {
+    rules.map_or_else(
+        || ContentId::of("blaze-cli mandatory edition lint rules", &EDITION_RULES.id()).0,
+        RuleSet::id,
+    )
+}
+
+pub(crate) fn plan<'h>(outlined: &[Outlined<'_>], external: &[Name], rules: Option<&RuleSet>, alloc: SharedAlloc<'h>) -> SVec<'h, Planned> {
     let mut planned = SVec::new_in(alloc);
-    let set = rules.id();
+    let set = rule_key(rules);
     for one in outlined.iter() {
-        if external.binary_search(&one.name).is_ok() {
+        let blaze_edition = work::FileEdition::from_byte(one.edition).is_some_and(|edition| edition.blaze.is_some());
+        if !blaze_edition && (rules.is_none() || external.binary_search(&one.name).is_ok()) {
             continue;
         }
         let Ok(record) = &one.made else { continue };
@@ -621,7 +631,7 @@ fn asked_and_total_count(job: &FileJob<'_>, under: &Under) -> (usize, usize) {
 /// record, command-scoped verified in-hand file bytes from outlining (eliminating redundant disk
 /// reads and BLAKE3 re-hashes), each task's result and refusal.
 pub(crate) struct LintsStage {
-    rules: RuleSet,
+    rules: Option<RuleSet>,
     /// The `Lint` kind's tool ([`Under::tool`]).
     tool: ContentId,
     /// Each entered task's last record, read back, keyed by task name ([`LintsStage::remember`]).
@@ -640,7 +650,7 @@ pub(crate) struct LintsStage {
 }
 
 impl LintsStage {
-    pub(crate) fn new(rules: RuleSet, tool: ContentId) -> LintsStage {
+    pub(crate) fn new(rules: Option<RuleSet>, tool: ContentId) -> LintsStage {
         let g = Global;
         LintsStage {
             rules,
@@ -735,7 +745,7 @@ impl LintsStage {
 
     /// What a job's record is made under.
     fn under(&self, job: &FileJob<'_>) -> Under {
-        Under { tool: self.tool, rules: self.rules.id(), edition: job.text.edition }
+        Under { tool: self.tool, rules: rule_key(self.rules.as_ref()), edition: job.text.edition }
     }
 
     /// Job `job` run here, on a worker using `frame` for scratch: its counts accumulated into the
@@ -743,7 +753,7 @@ impl LintsStage {
     /// [`LintsStage::counts`].
     fn run_job_in(&self, cx: &Cx, frame: &Frame, root: &Dir<ReadWrite>, job: &FileJob<'_>, counts: &mut LintCounts) -> Result<FileLinted, Why> {
         let under = self.under(job);
-        let made = work::unwinding(|| lint_file_in(cx, frame, root, job, &under, &self.rules, counts));
+        let made = work::unwinding(|| lint_file_in(cx, frame, root, job, &under, self.rules.as_ref(), counts));
         match made {
             Ok(made) => made,
             Err(work::Panicked) => Err(Why::Refused { what: "its file's lint job panicked; that file's lint task alone failed", rule: RULE }),
@@ -920,7 +930,7 @@ impl LintsStage {
     pub(crate) fn lines(&self, name: Name, outlined: &[Outlined<'_>], lines: &mut Lines<'_>, frame: &Frame) -> Result<(), EngineCheckError> {
         if let Some(one) = self.result(name) {
             let file = outlined.get(one.file).ok_or(EngineCheckError::Unplaced { body: name, what: "its file is none of the planner's outlines" })?;
-            let edition = blaze_surface::Edition::from_byte(file.edition).ok_or(EngineCheckError::Unplaced { body: name, what: "its file's edition byte is no edition" })?;
+            let edition = work::FileEdition::from_byte(file.edition).ok_or(EngineCheckError::Unplaced { body: name, what: "its file's edition byte is no edition" })?.syntax;
             let record = &one.record;
             let mut order: std::vec::Vec<usize, Global> = std::vec::Vec::new_in(Global);
             for &(chain, from, to) in one.placed.iter() {
@@ -1103,7 +1113,7 @@ impl LintsStage {
 /// `outline_one` when available (avoiding a second disk read and full-file BLAKE3 hash), else
 /// reads its text once and checks it against its outline id (a difference is [`Why::Changed`]),
 /// then runs [`lint_text_in`] over the planner's outline record.
-fn lint_file_in(cx: &Cx, frame: &Frame, root: &Dir<ReadWrite>, job: &FileJob<'_>, under: &Under, rules: &RuleSet, counts: &mut LintCounts) -> Result<FileLinted, Why> {
+fn lint_file_in(cx: &Cx, frame: &Frame, root: &Dir<ReadWrite>, job: &FileJob<'_>, under: &Under, rules: Option<&RuleSet>, counts: &mut LintCounts) -> Result<FileLinted, Why> {
     let refused = |what: &'static str| Why::Refused { what, rule: RULE };
     let path = core::str::from_utf8(job.text.path).map_err(|_| refused("its file's path is not UTF-8"))?;
     let mut units: blaze_own::Vec<UnitPart, &Frame> = blaze_own::Vec::new_in(frame);
@@ -1144,7 +1154,7 @@ pub(crate) fn lint_text(
     rules: &RuleSet,
     counts: &mut LintCounts,
 ) -> Result<FileLinted, Why> {
-    lint_text_in(cx, cx.frame(), text, path, items, name, units, prior, under, rules, counts)
+    lint_text_in(cx, cx.frame(), text, path, items, name, units, prior, under, Some(rules), counts)
 }
 
 #[expect(clippy::too_many_arguments, reason = "one file's facts, each named")]
@@ -1158,7 +1168,7 @@ fn lint_text_in(
     units: &[UnitPart],
     prior: Option<&Prior>,
     under: &Under,
-    rules: &RuleSet,
+    rules: Option<&RuleSet>,
     counts: &mut LintCounts,
 ) -> Result<FileLinted, Why> {
     let refused = |what: &'static str| Why::Refused { what, rule: RULE };
@@ -1213,7 +1223,13 @@ fn lint_text_in(
     let mut cost = (0u64, Cost::NONE);
     if !asked.is_empty() {
         let subject = crate::signature::file_subject(path);
-        let marks = crate::lints::marks_in(crate::lints::FileIn::CrateRoot, text);
+        let edition = work::FileEdition::from_byte(under.edition).ok_or_else(|| refused("its file's edition byte is no edition"))?;
+        let marks = if rules.is_some() {
+            crate::lints::marks_for_file(edition, text)
+        } else {
+            blaze_lint::RootMarks::NONE.with_blaze_edition(edition.blaze.is_some())
+        };
+        let rules = rules.unwrap_or(&EDITION_RULES);
         let mut did: blaze_own::AVec<'_, Result<crate::lints::SparseUnit<Global>, Why>> = blaze_own::AVec::with_capacity_in(asked.len(), alloc);
         crate::lints::lint_units_sparse::<crate::lints::Splitting, _>(cx, entries.as_slice(), &chain_of, text, path, subject, asked.as_slice(), rules, marks, alloc, Global, counts, &mut did)
             .map_err(|err| refused(err.as_str()))?;

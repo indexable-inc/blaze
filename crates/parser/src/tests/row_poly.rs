@@ -1,7 +1,7 @@
 //! Open row-polymorphic structural records (`{ pos: Pos, vel: Vel, ..R }`) and `Lacks`
 //! disjointness bounds (`where R: Lacks<"hp">`, `where R: Lacks<hp>`, `fn f<R: Lacks<"hp">>`).
 
-use crate::{Edition, Extensions, LexedStr, StrStep, SyntaxKind, Tokens, TopEntryPoint};
+use crate::{BlazeEdition, Edition, Extensions, LexedStr, StrStep, SyntaxKind, Tokens, TopEntryPoint};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StepExpect<'a> {
@@ -10,10 +10,14 @@ enum StepExpect<'a> {
 }
 
 fn check_records_parse(text: &str, expected_run: &[StepExpect<'_>]) {
+    check_parse(text, Extensions::RECORDS, expected_run);
+}
+
+fn check_parse(text: &str, extensions: Extensions, expected_run: &[StepExpect<'_>]) {
     let edition = Edition::CURRENT;
     let lexed = LexedStr::new(edition, text);
     let input = lexed.to_input(edition);
-    let tokens = Tokens::from(&input).with_extensions(Extensions::RECORDS);
+    let tokens = Tokens::from(&input).with_extensions(extensions);
     let output = TopEntryPoint::SourceFile.parse(tokens);
 
     let mut matched = 0usize;
@@ -45,6 +49,57 @@ fn check_records_parse(text: &str, expected_run: &[StepExpect<'_>]) {
         panic!("{text}: lex error {pos}: {msg}");
     }
     assert!(found, "{text}: expected syntax run was not produced");
+}
+
+#[test]
+fn explicit_record_literals_are_enabled_by_blaze_2026_11() {
+    let extensions = BlazeEdition::Blaze2026_11.default_extensions();
+    for text in [
+        r#"fn f() { .{ a: 1, b: "hi" } }"#,
+        "fn f() { .{ a, b } }",
+        "fn f() { .{ a: 1, ..base } }",
+        "fn f() { .{ .. } }",
+        "fn f() { .{} }",
+    ] {
+        check_parse(text, extensions, &[
+            StepExpect::Enter(SyntaxKind::RECORD_EXPR),
+            StepExpect::Token(SyntaxKind::DOT, "."),
+            StepExpect::Enter(SyntaxKind::RECORD_EXPR_FIELD_LIST),
+        ]);
+    }
+
+    check_parse("fn f() { { a: 1 } }", extensions, &[
+        StepExpect::Enter(SyntaxKind::RECORD_EXPR),
+        StepExpect::Enter(SyntaxKind::RECORD_EXPR_FIELD_LIST),
+    ]);
+
+    let text = "fn f() { .{ a: 1 } }";
+    for edition in Edition::iter() {
+        let lexed = LexedStr::new(edition, text);
+        let input = lexed.to_input(edition);
+        let tokens = Tokens::from(&input).with_extensions(Extensions::NONE);
+        let output = TopEntryPoint::SourceFile.parse(tokens);
+        let mut error = false;
+        lexed.intersperse_trivia(&output, &mut |step| match step {
+            StrStep::Enter { kind: SyntaxKind::RECORD_EXPR } => panic!("record parsed in {edition:?}"),
+            StrStep::Error { .. } => error = true,
+            _ => {}
+        });
+        assert!(error, "{edition:?} must reject the dot-brace opener");
+    }
+}
+
+#[test]
+fn comptime_functions_parse_typed_string_parameters() {
+    let extensions = BlazeEdition::Blaze2026_11.default_extensions();
+    check_parse("comptime fn route_id(s: &str) -> u32 { 1 }", extensions, &[
+        StepExpect::Enter(SyntaxKind::FN),
+        StepExpect::Token(SyntaxKind::COMPTIME_KW, "comptime"),
+    ]);
+    check_parse("comptime fn parse_tag(comptime tag: &str) -> usize { 0 }", extensions, &[
+        StepExpect::Enter(SyntaxKind::PARAM),
+        StepExpect::Token(SyntaxKind::COMPTIME_KW, "comptime"),
+    ]);
 }
 
 #[test]

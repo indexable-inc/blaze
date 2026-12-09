@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex};
 use blaze_ids::ContentId;
 use blaze_own::{Alloc, Heap};
 use blaze_scope::resolve::SharedOutline;
-use blaze_surface::Edition;
 use blaze_zir::file_items::Outline;
 use bstd::Cx;
 use bstd::clock::Clock;
@@ -145,7 +144,7 @@ impl Inputs {
         Ok(n)
     }
 
-    pub(crate) fn outline<'a>(&self, text: &str, edition: Edition, alloc: Alloc<'a>) -> Outline<'a> {
+    fn outline<'a>(&self, text: &str, edition: crate::work::FileEdition, alloc: Alloc<'a>) -> Outline<'a> {
         let key = (ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()), edition.byte());
         let slot = Arc::clone(
             self.outlines
@@ -157,7 +156,7 @@ impl Inputs {
         let mut slot = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let index = self.index.load(Ordering::Relaxed);
         let parsed = slot.get_or_insert_with(|| Parsed {
-            outline: SharedOutline::parse(text, edition, self.heap.shared()),
+            outline: SharedOutline::parse_with_extensions(text, edition.syntax, edition.extensions(text), self.heap.shared()),
             first_target: index,
             last_target: index,
         });
@@ -196,9 +195,9 @@ pub(crate) fn active_stats() -> Option<MultiTargetStats> {
     active().map(|inputs| inputs.stats())
 }
 
-pub(crate) fn outline<'a>(text: &str, edition: Edition, alloc: Alloc<'a>) -> Outline<'a> {
+pub(crate) fn outline<'a>(text: &str, edition: crate::work::FileEdition, alloc: Alloc<'a>) -> Outline<'a> {
     match active() {
         Some(inputs) => inputs.outline(text, edition, alloc),
-        None => blaze_zir::file_items::outline(text, edition, alloc),
+        None => blaze_zir::file_items::outline_with_extensions(text, edition.syntax, blaze_zir::Bodies::Skipped, edition.extensions(text), alloc),
     }
 }

@@ -600,12 +600,13 @@ impl Par for FilePar<'_> {
         krate: &'a str,
         files: &[(&'a str, &'a str)],
         edition: blaze_surface::Edition,
+        defaults: blaze_zir::Extensions,
         alloc: blaze_own::Alloc<'a>,
         out: &mut blaze_own::AVec<'a, blaze_zir::file_items::Outline<'a>>,
     ) -> Result<(), blaze_scope::resolve::NamesError<'a>> {
         let par_workers = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
         if files.len() < 2 || par_workers <= 1 {
-            return self.meter.outline_files(krate, files, edition, alloc, out);
+            return self.meter.outline_files(krate, files, edition, defaults, alloc, out);
         }
         let n = files.len();
         let heap = self.heap;
@@ -624,7 +625,7 @@ impl Par for FilePar<'_> {
                     let Some(&(_, text)) = files.get(idx) else {
                         break;
                     };
-                    let parsed = blaze_scope::resolve::SharedOutline::parse(text, edition, heap);
+                    let parsed = blaze_scope::resolve::SharedOutline::parse_with_defaults(text, edition, defaults, heap);
                     local.push((idx, parsed));
                 }
                 Ok::<_, core::convert::Infallible>(local)
@@ -639,7 +640,7 @@ impl Par for FilePar<'_> {
             let Some(&(_, text)) = files.get(idx) else {
                 break;
             };
-            let parsed = blaze_scope::resolve::SharedOutline::parse(text, edition, heap);
+            let parsed = blaze_scope::resolve::SharedOutline::parse_with_defaults(text, edition, defaults, heap);
             if let Some(slot) = slots.get_mut(idx) {
                 *slot = Some(parsed);
             }
@@ -670,7 +671,7 @@ impl Par for FilePar<'_> {
                 Some(file) => file,
                 None => {
                     let Some(&(_, text)) = files.get(idx) else { continue };
-                    blaze_scope::resolve::SharedOutline::parse(text, edition, heap)
+                    blaze_scope::resolve::SharedOutline::parse_with_defaults(text, edition, defaults, heap)
                 }
             };
             out.push(parsed.into_frame(alloc));

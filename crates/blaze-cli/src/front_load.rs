@@ -42,6 +42,7 @@ use crate::CliError;
 use crate::names::expansion_texts::ExpansionTexts;
 use crate::names::sections::{self, SectionsError};
 use crate::store::{Store, StoreSnapshot};
+use crate::work::FileEdition;
 
 /// Why front_load.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
@@ -304,7 +305,7 @@ pub(crate) fn lang_places_of<A: core::alloc::Allocator>(
 /// outliner domains, the pack-`FileItems` producer digest derived from the running
 /// binary's build ID and build configuration, the file edition, and the file text's
 /// `FILE_DOMAIN` digest (rules 21, 52 and 54).
-pub(crate) fn pack_file_items_key(edition: blaze_surface::Edition, text_digest: ContentId) -> Key {
+pub(crate) fn pack_file_items_key(edition: impl Into<FileEdition>, text_digest: ContentId) -> Key {
     pack_file_items_key_with_producer_and_version(
         edition,
         text_digest,
@@ -327,12 +328,12 @@ pub(crate) fn pack_file_items_key_with_producer(
 }
 
 pub(crate) fn pack_file_items_key_with_producer_and_version(
-    edition: blaze_surface::Edition,
+    edition: impl Into<FileEdition>,
     text_digest: ContentId,
     producer_digest: [u8; 32],
     items_record_version: u32,
 ) -> Key {
-    let source = blaze_drive::key::file_source(text_digest, edition.byte());
+    let source = blaze_drive::key::file_source(text_digest, edition.into().byte());
     let name = Name::new(blaze_drive::Kind::FileItems, text_digest);
     let base = blaze_drive::key::content_key(b"pack-file-items-v3");
     let reads = [
@@ -888,7 +889,7 @@ impl SharedPackOutlines {
         world_at: usize,
         file: u32,
         expected_surface: ContentId,
-        edition: blaze_surface::Edition,
+        edition: FileEdition,
         text: &'s str,
         known_digest: Option<ContentId>,
         verify_digest: bool,
@@ -916,7 +917,7 @@ impl SharedPackOutlines {
         bump: Bump<'s>,
         on_outline: &dyn Fn(),
     ) -> Option<Result<PackOutlineHit<'s>, ItemsRecordError>> {
-        self.get_or_outline_inner(snapshot, world_at, file, expected_surface, edition, text, known_digest, verify_digest, clock, cx, bump, Some(on_outline))
+        self.get_or_outline_inner(snapshot, world_at, file, expected_surface, edition.into(), text, known_digest, verify_digest, clock, cx, bump, Some(on_outline))
     }
 
     #[cfg(test)]
@@ -944,7 +945,7 @@ impl SharedPackOutlines {
         world_at: usize,
         file: u32,
         expected_surface: ContentId,
-        edition: blaze_surface::Edition,
+        edition: FileEdition,
         text: &'s str,
         known_digest: Option<ContentId>,
         verify_digest: bool,
@@ -1009,7 +1010,9 @@ impl SharedPackOutlines {
                 blaze_mem::frame::task(blaze_mem::Tag::Parse, |scratch| {
                     let erased = blaze_own::Erased::new(scratch);
                     let alloc = erased.handle();
-                    let outline = blaze_zir::file_items::outline(text, edition, alloc);
+                    let outline = blaze_zir::file_items::outline_with_extensions(
+                        text, edition.syntax, blaze_zir::Bodies::Skipped, edition.extensions(text), alloc,
+                    );
                     let encoded = outline
                         .to_file_items(text, digest, alloc)
                         .map_err(|why| ItemsRecordError::FileItemsBuild { file, why })?;
@@ -1222,12 +1225,12 @@ impl<'r> ScopeRecords<'r> {
         nfiles: usize,
         file: u32,
         expected_surface: ContentId,
-        edition: blaze_surface::Edition,
+        edition: impl Into<FileEdition>,
         text: &'s str,
         verify_digest: bool,
         bump: Bump<'s>,
     ) -> Option<Result<CurrentFile<'s>, ItemsRecordError>> {
-        self.cached_pack_file_items_cx(None, world_at, nfiles, file, expected_surface, edition, text, None, verify_digest, bump)
+        self.cached_pack_file_items_cx(None, world_at, nfiles, file, expected_surface, edition.into(), text, None, verify_digest, bump)
     }
 
     /// [`Self::cached_pack_file_items`] carrying the worker's [`Cx`] and an optional precomputed
@@ -1241,7 +1244,7 @@ impl<'r> ScopeRecords<'r> {
         nfiles: usize,
         file: u32,
         expected_surface: ContentId,
-        edition: blaze_surface::Edition,
+        edition: FileEdition,
         text: &'s str,
         known_digest: Option<ContentId>,
         verify_digest: bool,
@@ -1459,7 +1462,7 @@ pub(crate) trait OpenByNeed: Sync {
         _nfiles: usize,
         _file: u32,
         _expected_surface: ContentId,
-        _edition: blaze_surface::Edition,
+        _edition: FileEdition,
         _text: &'s str,
         _verify_digest: bool,
         _bump: Bump<'s>,
@@ -1478,7 +1481,7 @@ pub(crate) trait OpenByNeed: Sync {
         nfiles: usize,
         file: u32,
         expected_surface: ContentId,
-        edition: blaze_surface::Edition,
+        edition: FileEdition,
         text: &'s str,
         _known_digest: Option<ContentId>,
         verify_digest: bool,
@@ -1505,7 +1508,7 @@ impl OpenByNeed for ScopeRecords<'_> {
         nfiles: usize,
         file: u32,
         expected_surface: ContentId,
-        edition: blaze_surface::Edition,
+        edition: FileEdition,
         text: &'s str,
         verify_digest: bool,
         bump: Bump<'s>,
@@ -1520,7 +1523,7 @@ impl OpenByNeed for ScopeRecords<'_> {
         nfiles: usize,
         file: u32,
         expected_surface: ContentId,
-        edition: blaze_surface::Edition,
+        edition: FileEdition,
         text: &'s str,
         known_digest: Option<ContentId>,
         verify_digest: bool,
@@ -2069,7 +2072,8 @@ impl<'n> Load<'n> for StoreLoad<'n> {
         self.texts.read(krate, &at)
     }
 
-    fn file_items(&self, krate: usize, index: u32, path: PackagePath<'_>, surface: ContentId, edition: blaze_surface::Edition, bump: Bump<'n>) -> Result<Option<CurrentFile<'n>>, ItemsRecordError> {
+    fn file_items(&self, krate: usize, index: u32, path: PackagePath<'_>, surface: ContentId, syntax: blaze_surface::Edition, blaze: Option<edition::BlazeEdition>, bump: Bump<'n>) -> Result<Option<CurrentFile<'n>>, ItemsRecordError> {
+        let edition = FileEdition { syntax, blaze };
         let Some(package) = self.packages.get(krate) else { return Ok(None) };
         let Some(full) = path.in_package(package, self.alloc) else { return Ok(None) };
         let Some(text) = self.texts.read(krate, &full) else { return Ok(None) };
@@ -2103,7 +2107,7 @@ impl<'n> Load<'n> for StoreLoad<'n> {
             {
                 return Ok(Some(cached));
             }
-            let built = CurrentFile::from_text(index, text, edition, self.bump)?;
+            let built = CurrentFile::from_text_with_edition(index, text, syntax, blaze, self.bump)?;
             let mut cache = self.opened_file_items.borrow_mut();
             if cache.0.len() < MOST_OPENED_FILE_ITEMS {
                 with alloc = self.alloc {
@@ -2129,12 +2133,13 @@ impl<'n> Load<'n> for StoreLoad<'n> {
             }
         };
         let literal = locate(Name::file(real.as_bytes()));
-        let one = literal.filter(|o| o.edition == edition.byte())
-            .or_else(|| mod_slot().filter(|o| o.edition == edition.byte()))
+        let has_edition = |one: &&crate::engine_tasks::Outlined<'_>| one.edition == edition.byte();
+        let one = literal.filter(has_edition)
+            .or_else(|| mod_slot().filter(has_edition))
             .or(literal)
             .or_else(mod_slot)
             .ok_or(ItemsRecordError::FileItemsUnavailable { file: index, what: "the checkout path has no planned file outline", why: OpenRefusal::Found })?;
-        if one.edition != edition.byte() {
+        if !has_edition(&one) {
             return Err(ItemsRecordError::FileItemsUnavailable { file: index, what: "the planned outline has a different edition", why: OpenRefusal::Found });
         }
         let record = one.made.as_ref().map_err(|_| ItemsRecordError::FileItemsUnavailable { file: index, what: "the outline task failed", why: OpenRefusal::Found })?;
@@ -2554,6 +2559,14 @@ mod tests {
         );
         assert_eq!(current, explicit, "pack_file_items_key must bind items_record::VERSION");
         assert_ne!(current, bumped, "Rule 21: changing items_record::VERSION must change pack_file_items_key");
+
+        let strict = FileEdition::of_package(edition::PackageEdition::of_manifest("blaze-2026.11").unwrap());
+        let next = FileEdition::of_package(edition::PackageEdition::of_manifest("blaze-2027").unwrap());
+        let strict_key = pack_file_items_key(strict, digest);
+        let next_key = pack_file_items_key(next, digest);
+        assert_ne!(current, strict_key);
+        assert_ne!(current, next_key);
+        assert_ne!(strict_key, next_key);
     }
 
     #[test]

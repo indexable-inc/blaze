@@ -858,6 +858,51 @@ pub(crate) struct Job<'a> {
     pub(crate) lints: Option<blaze_lint::RuleSet>,
 }
 
+/// The edition carried by a file part. Rust edition bytes keep their existing encoding.
+#[derive(Clone, Copy)]
+pub(crate) struct FileEdition {
+    pub(crate) syntax: Edition,
+    pub(crate) blaze: Option<edition::BlazeEdition>,
+}
+
+impl From<Edition> for FileEdition {
+    fn from(syntax: Edition) -> Self {
+        Self { syntax, blaze: None }
+    }
+}
+
+impl FileEdition {
+    const BLAZE_2026_11: u8 = 0x10;
+    const BLAZE_2027: u8 = 0x11;
+
+    pub(crate) fn of_package(package: edition::PackageEdition) -> Self {
+        Self { syntax: crate::units::syntax_of(package.syntax), blaze: package.blaze }
+    }
+
+    pub(crate) fn from_byte(byte: u8) -> Option<Self> {
+        let blaze = match byte {
+            Self::BLAZE_2026_11 => edition::BlazeEdition::Blaze2026_11,
+            Self::BLAZE_2027 => edition::BlazeEdition::Blaze2027,
+            _ => return Edition::from_byte(byte).map(|syntax| Self { syntax, blaze: None }),
+        };
+        Some(Self { syntax: crate::units::syntax_of(blaze.rust()), blaze: Some(blaze) })
+    }
+
+    pub(crate) const fn byte(self) -> u8 {
+        match self.blaze {
+            Some(edition::BlazeEdition::Blaze2026_11) => Self::BLAZE_2026_11,
+            Some(edition::BlazeEdition::Blaze2027) => Self::BLAZE_2027,
+            None => self.syntax.byte(),
+        }
+    }
+
+    pub(crate) fn extensions(self, text: &str) -> blaze_zir::Extensions {
+        self.blaze.map_or(blaze_zir::Extensions::NONE, |edition| {
+            edition.default_extensions().with(blaze_zir::detect_blaze_extensions(text))
+        })
+    }
+}
+
 /// A file's outline as its `FileItems` record, worked in `scratch` and built in `into`: the
 /// record, or why the task fails (an input this build refuses).
 pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, job: &Job<'_>, scratch: &Frame, into: A) -> Result<Result<Record<A>, Why>, Unread> {
@@ -900,7 +945,7 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
                 Err(Unread::Text(what)) => return Ok(Ok(not_text(job.name, held, what))),
                 Err(other) => return Err(other),
             };
-            let edition = Edition::from_byte(job.edition).ok_or(Unread::Text("a part's edition byte is no edition"))?;
+            let edition = FileEdition::from_byte(job.edition).ok_or(Unread::Text("a part's edition byte is no edition"))?;
             // blaze-zir allocates through a one-word handle; the scratch carries no header
             // of its own, so it is erased into one here, on this stack, for this task. What the
             // record keeps is copied into `into` below.
@@ -1027,7 +1072,7 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
                     text,
                     path,
                     file.subject(),
-                    crate::lints::marks_in(crate::lints::FileIn::CrateRoot, text),
+                    crate::lints::marks_for_file(edition, text),
                     rules,
                     erased.handle(),
                     &mut parts,

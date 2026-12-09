@@ -1772,9 +1772,9 @@ mod tests {
         let items_rec = blaze_scope::items_record::ItemsRecord::open_with_files(
             aligned(&items_bytes, bump),
             alloc,
-            move |index, _, _, edition| {
+            move |index, _, _, edition, blaze| {
                 (index == 0)
-                    .then(|| blaze_scope::items_record::CurrentFile::from_text(index, src, edition, bump))
+                    .then(|| blaze_scope::items_record::CurrentFile::from_text_with_edition(index, src, edition, blaze, bump))
                     .transpose()
             },
         )

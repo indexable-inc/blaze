@@ -259,7 +259,18 @@ pub fn outline_auto_extensions<'a>(
     bodies: Bodies,
     alloc: Alloc<'a>,
 ) -> Outline<'a> {
-    outline_with_extensions(text, edition, bodies, detect_blaze_extensions(text), alloc)
+    outline_with_defaults(text, edition, bodies, Extensions::NONE, alloc)
+}
+
+/// Outlines a file with its unit's default extensions and the file's own attributes.
+pub fn outline_with_defaults<'a>(
+    text: &str,
+    edition: Edition,
+    bodies: Bodies,
+    defaults: Extensions,
+    alloc: Alloc<'a>,
+) -> Outline<'a> {
+    outline_with_extensions(text, edition, bodies, defaults.with(detect_blaze_extensions(text)), alloc)
 }
 
 /// [`outline_with`], its digests hashed by `C`: the seam [`SideBySide`] and its twin
@@ -743,13 +754,13 @@ mod extensions_tests {
         );
         assert_eq!(
             detect_blaze_extensions("#![blaze::edition = \"2026.11\"]\nfn f() {}\n"),
-            Extensions::NONE
+            Extensions::RECORDS
         );
         assert_eq!(
             detect_blaze_extensions(
                 "#![blaze::edition = \"2026.11\"]\n#![blaze::compute]\nfn f() {}\n"
             ),
-            Extensions::COMPUTE,
+            Extensions::RECORDS.with(Extensions::COMPUTE),
         );
         assert_eq!(
             detect_blaze_extensions("#![blaze::edition = \"unknown\"]\nfn f() {}\n"),

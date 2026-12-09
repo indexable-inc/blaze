@@ -619,6 +619,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         let view = blaze_typeck::BodyView {
             owner: item,
             edition: blaze_typeck::Edition::E2024,
+            blaze_edition: None,
             params: &[],
             root: blaze_typeck::ExprId(0),
             exprs: &[],

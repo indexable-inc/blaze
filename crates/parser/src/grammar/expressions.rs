@@ -517,6 +517,7 @@ fn lhs<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> Option<(CompletedMark
         _ => {
             // test full_range_expr
             // fn foo() { xs[..]; }
+            // A single dot followed by a brace reaches atom_expr as a record opener.
             for op in [T![..=], T![..]] {
                 if p.at(op) {
                     m = p.start();
@@ -870,6 +871,7 @@ fn path_expr<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> (CompletedMarke
 /// record literal replaces the unused `RangeFull`-in-a-block spelling under `#![blaze::records]`.
 /// Every other `{` stays the block it is today: `{ a }` (a one-field shorthand record is `{ a, }`
 /// or `{ a: a }`), `{}` (the unit block), `{ ..base }` (a `RangeTo` block), `{ a::b }` (a path).
+/// The explicit opener `.{` needs no lookahead into the fields to distinguish it from a block.
 /// A field whose value starts with `::` is written `{ a: (::b) }`, so that the rule reads kinds
 /// alone, never whether two colons touch. The bound is four tokens, the `{` included: what an
 /// incremental reparse checks is unchanged before it parses a block or a field list alone

@@ -4,7 +4,7 @@
 
 use blaze_id::ItemKey;
 use blaze_own::{AVec, Alloc, Arena};
-use blaze_zir::file_items::{Bodies, Outline, outline_auto_extensions};
+use blaze_zir::{Extensions, file_items::{Bodies, Outline, outline_with_defaults}};
 
 /// Runs `f` for each index below `n`, the results in index order: serially, or across threads.
 pub trait Par {
@@ -17,11 +17,12 @@ pub trait Par {
         _krate: &'a str,
         files: &[(&'a str, &'a str)],
         edition: blaze_surface::Edition,
+        defaults: Extensions,
         alloc: Alloc<'a>,
         out: &mut AVec<'a, Outline<'a>>,
     ) -> Result<(), crate::resolve::NamesError<'a>> {
         for &(_, text) in files {
-            out.push(outline_auto_extensions(text, edition, Bodies::Skipped, alloc));
+            out.push(outline_with_defaults(text, edition, Bodies::Skipped, defaults, alloc));
         }
         Ok(())
     }

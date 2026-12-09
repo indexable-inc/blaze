@@ -94,7 +94,12 @@ impl<'n> BodySource<'n> for &'n source::Records<'n> {
         let Some(edition) = self.edition_of(0) else { return false };
         // The outline today's item rows' `outline` indexes are in: the same function over the
         // file as it is now (each listed item proved at item grain) and edition.
-        let outline = blaze_zir::file_items::outline(text, edition, alloc);
+        let extensions = self.blaze_edition(0).map_or(blaze_zir::Extensions::NONE, |blaze| {
+            blaze.default_extensions().with(blaze_zir::detect_blaze_extensions(text))
+        });
+        let outline = blaze_zir::file_items::outline_with_extensions(
+            text, edition, blaze_zir::Bodies::Skipped, extensions, alloc,
+        );
         each(text, &outline);
         true
     }

@@ -50,9 +50,10 @@ use blaze_surface::{
 };
 use blaze_build_script::{cx::ScriptCx, outputs::OutputsRef};
 use blaze_unit_graph::Implicit;
-use blaze_zir::{RenderedItems, ZirSlab};
+use blaze_zir::{Extensions, RenderedItems, ZirSlab};
 use blaze_zir::file_items::{
-    Bodies, DelimToken, LitToken, Outline, TokenColumns, outline, outline_auto_extensions,
+    Bodies, DelimToken, LitToken, Outline, TokenColumns, outline, outline_with_defaults,
+    outline_with_extensions,
 };
 
 use crate::graph::{CrateGraph, CrateId, ExternGone, GraphCrate, GraphDep, GraphError, RootAttrs, Sysroot};
@@ -332,6 +333,14 @@ unsafe impl Send for SharedOutline<'_> {}
 impl<'a> SharedOutline<'a> {
     pub fn parse(text: &str, edition: Edition, heap: blaze_own::SharedAlloc<'a>) -> Self {
         Self(outline(text, edition, heap.local()))
+    }
+
+    pub fn parse_with_defaults(text: &str, edition: Edition, defaults: Extensions, heap: blaze_own::SharedAlloc<'a>) -> Self {
+        Self(outline_with_defaults(text, edition, Bodies::Skipped, defaults, heap.local()))
+    }
+
+    pub fn parse_with_extensions(text: &str, edition: Edition, extensions: Extensions, heap: blaze_own::SharedAlloc<'a>) -> Self {
+        Self(outline_with_extensions(text, edition, Bodies::Skipped, extensions, heap.local()))
     }
 
     pub fn into_frame<'b>(self, alloc: Alloc<'b>) -> Outline<'b> {
@@ -2927,7 +2936,8 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
     let unread = |error| NamesError::SourceUnread { krate: input.name, error };
     let root_text = sources.source(index, input.root).known().map_err(unread)?.ok_or(NamesError::RootNotRead { krate: input.name, path: input.root })?;
     let mut set = FileSet::new_in(alloc);
-    let root_outline = outline_auto_extensions(root_text, edition, Bodies::Skipped, alloc);
+    let defaults = input.implicit.std.default_extensions();
+    let root_outline = outline_with_defaults(root_text, edition, Bodies::Skipped, defaults, alloc);
     let root_file = set.add(file_of(input.root, root_text, root_outline, input.shown_from, bump));
     let cfg_version = file_enables_feature(cfg, &set.at(usize::try_from(root_file).unwrap_or(0)).outline, root_text, "cfg_version", alloc);
     let cfg_with_version = if cfg_version {
@@ -2964,7 +2974,7 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
             break;
         }
         let mut outlines = AVec::with_capacity_in(read.len(), alloc);
-        par.outline_files(input.name, read, edition, alloc, &mut outlines)?;
+        par.outline_files(input.name, read, edition, defaults, alloc, &mut outlines)?;
         if outlines.len() != read.len() {
             return Err(NamesError::OutlineCount { krate: input.name, files: read.len(), outlines: outlines.len() });
         }
@@ -3110,7 +3120,9 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
                 // A file gone: the file set moved under the record. One not read is no gone one.
                 let found = sources.source(index, m.file).known().map_err(|error| NamesError::SourceUnread { krate: input.name, error })?;
                 let Some(text) = found else { return Ok(None) };
-                set.add(file_of(m.file, text, outline(text, edition, alloc), input.shown_from, bump));
+                let defaults = input.implicit.std.default_extensions();
+                let outlined = outline_with_defaults(text, edition, Bodies::Skipped, defaults, alloc);
+                set.add(file_of(m.file, text, outlined, input.shown_from, bump));
             }
         }
     }

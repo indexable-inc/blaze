@@ -1996,6 +1996,7 @@ impl Bb {
         BodyView {
             owner,
             edition: self.edition,
+            blaze_edition: None,
             params: &self.params,
             root,
             exprs: &self.exprs,

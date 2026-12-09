@@ -71,6 +71,7 @@ impl BodyBuf {
         BodyView {
             owner,
             edition: self.edition,
+            blaze_edition: None,
             params: &self.params,
             root,
             exprs: &self.exprs,
@@ -888,6 +889,7 @@ fn empty_body<'b>(owner: ItemKey, types: PTys<'b>, root: ExprId) -> BodyView<'b>
     BodyView {
         owner,
         edition: Edition::E2024,
+        blaze_edition: None,
         params: &[],
         root,
         exprs: &[],

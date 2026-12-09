@@ -2756,8 +2756,9 @@ fn execute_member_job<'f, 'r, 'snap>(
                 let file_outline = usize::try_from(outline_at).ok().and_then(|idx| ctx.outlined.get(idx));
                 let read = match (records.file_now(0, file), NamesSource::edition_of(records, 0)) {
                     (Some(text), Some(edition)) => {
+                        let file_edition = work::FileEdition { syntax: edition, blaze: records.blaze_edition(0) };
                         let reused_view = file_outline
-                            .filter(|one| one.edition == edition.byte())
+                            .filter(|one| one.edition == file_edition.byte())
                             .and_then(|one| one.made.as_ref().ok())
                             .and_then(|record| {
                                 let payload = record.payload_bytes().ok()?;
@@ -4884,9 +4885,9 @@ fn file_labels<'f>(cx: &Cx, root: &Dir<ReadWrite>, outlined: &[crate::engine_tas
         crate::work::Unread::Text(_) | crate::work::Unread::Changed => LabelLost::NotText,
     })?;
     let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| LabelLost::NotText)?;
-    let edition = blaze_surface::Edition::from_byte(one.edition).ok_or(LabelLost::NoEdition { byte: one.edition })?;
+    let edition = work::FileEdition::from_byte(one.edition).ok_or(LabelLost::NoEdition { byte: one.edition })?;
     let erased = blaze_own::Erased::new(frame);
-    let outline = blaze_zir::file_items::outline(text, edition, erased.handle());
+    let outline = crate::multi_target::outline(text, edition, erased.handle());
     let mut found = Vec::new_in(frame);
     for item in outline.items().iter() {
         if work::checked_body(&outline, item).is_none() && !work::expansion_entry(&outline, item, text) {
@@ -5889,9 +5890,10 @@ impl DependencyFiles {
         text: &'n str,
         digest: Option<ContentId>,
         expected_surface: ContentId,
-        edition: blaze_surface::Edition,
+        edition: impl Into<work::FileEdition>,
         pin: DepFilePin,
     ) -> Result<Option<blaze_scope::items_record::CurrentFile<'n>>, blaze_scope::items_record::ItemsRecordError> {
+        let edition = edition.into();
         let ed = edition.byte();
         let hash = Self::slot_hash(world_at, index, ed);
         let check_surface = self.check_slot_surface();
@@ -5966,10 +5968,11 @@ impl DependencyFiles {
         text: &'n str,
         digest: Option<ContentId>,
         expected_surface: ContentId,
-        edition: blaze_surface::Edition,
+        edition: impl Into<work::FileEdition>,
         pin: DepFilePin,
         bump: blaze_own::Bump<'n>,
     ) -> Result<ColdDepOutline<'n>, blaze_scope::items_record::ItemsRecordError> {
+        let edition = edition.into();
         let ed = edition.byte();
         let hash = Self::slot_hash(world_at, index, ed);
         let digest = digest.unwrap_or_else(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
@@ -5978,7 +5981,9 @@ impl DependencyFiles {
         blaze_mem::frame::task(bstd::mem::Tag::Parse, |scratch| -> Result<ColdDepOutline<'n>, blaze_scope::items_record::ItemsRecordError> {
             let erased = blaze_own::Erased::new(scratch);
             let alloc = erased.handle();
-            let outline = blaze_zir::file_items::outline(text, edition, alloc);
+            let outline = blaze_zir::file_items::outline_with_extensions(
+                text, edition.syntax, blaze_zir::Bodies::Skipped, edition.extensions(text), alloc,
+            );
             let raw = outline.to_file_items(text, digest, alloc)
                 .map_err(|why| blaze_scope::items_record::ItemsRecordError::FileItemsBuild { file: index, why })?;
             let surface = outline.surface();
@@ -6055,7 +6060,7 @@ impl DependencyFiles {
         pin: DepFilePin,
         bump: blaze_own::Bump<'n>,
     ) -> Result<blaze_scope::items_record::CurrentFile<'n>, blaze_scope::items_record::ItemsRecordError> {
-        self.get_or_outline_with_cx(snapshot, world_at, index, text, digest, expected_surface, edition, pin, None, None, bump)
+        self.get_or_outline_with_cx(snapshot, world_at, index, text, digest, expected_surface, edition.into(), pin, None, None, bump)
     }
 
     #[expect(clippy::too_many_arguments, reason = "dependency file lookup: snapshot, identity, text, digest, expected surface, edition, pin, clock, cx, bump")]
@@ -6067,7 +6072,7 @@ impl DependencyFiles {
         text: &'n str,
         digest: Option<ContentId>,
         expected_surface: ContentId,
-        edition: blaze_surface::Edition,
+        edition: work::FileEdition,
         pin: DepFilePin,
         clock: Option<&Clock>,
         cx: Option<&Cx>,
@@ -6269,7 +6274,8 @@ impl<'n> blaze_ladder::front2::source::Load<'n> for BodiesLoad<'n> {
         index: u32,
         path: blaze_scope::package_path::PackagePath<'_>,
         surface: ContentId,
-        edition: blaze_surface::Edition,
+        syntax: blaze_surface::Edition,
+        blaze: Option<edition::BlazeEdition>,
         bump: blaze_own::Bump<'n>,
     ) -> Result<Option<blaze_scope::items_record::CurrentFile<'n>>, blaze_scope::items_record::ItemsRecordError> {
         let Some(package) = self.packages.get(krate) else { return Ok(None) };
@@ -6277,7 +6283,7 @@ impl<'n> blaze_ladder::front2::source::Load<'n> for BodiesLoad<'n> {
         if let Some(real) = full.strip_prefix("/0/")
             && (!self.has_unread_outlines || outline_exists(self.outlines, real, self.alloc))
         {
-            return self.inner.file_items(krate, index, path, surface, edition, bump);
+            return self.inner.file_items(krate, index, path, surface, syntax, blaze, bump);
         }
         let Some(text) = blaze_scope::resolve::SourceTexts::read(self.texts, krate, &full) else {
             return Ok(None);
@@ -6318,7 +6324,7 @@ impl<'n> blaze_ladder::front2::source::Load<'n> for BodiesLoad<'n> {
             crate::front_load::pack_entry_digest(self.texts, &full)
         };
         let Some(&world_at) = self.world_ats.get(krate) else {
-            return blaze_scope::items_record::CurrentFile::from_text(index, text, edition, bump).map(Some);
+            return blaze_scope::items_record::CurrentFile::from_text_with_edition(index, text, syntax, blaze, bump).map(Some);
         };
         let pin = if full.starts_with("/0/") {
             DepFilePin::LocalOnly
@@ -6335,7 +6341,7 @@ impl<'n> blaze_ladder::front2::source::Load<'n> for BodiesLoad<'n> {
                 text,
                 digest,
                 surface,
-                edition,
+                work::FileEdition { syntax, blaze },
                 pin,
                 Some(self.clock),
                 Some(self.texts.cx),
@@ -6823,7 +6829,7 @@ impl crate::front_load::OpenByNeed for LazyScopeRecords<'_> {
         nfiles: usize,
         file: u32,
         expected_surface: ContentId,
-        edition: blaze_surface::Edition,
+        edition: work::FileEdition,
         text: &'s str,
         verify_digest: bool,
         bump: blaze_own::Bump<'s>,
@@ -6838,7 +6844,7 @@ impl crate::front_load::OpenByNeed for LazyScopeRecords<'_> {
         nfiles: usize,
         file: u32,
         expected_surface: ContentId,
-        edition: blaze_surface::Edition,
+        edition: work::FileEdition,
         text: &'s str,
         known_digest: Option<ContentId>,
         verify_digest: bool,
@@ -8995,7 +9001,7 @@ impl<'f> BodiesStage<'f> {
         }
         if one.found.len != 0 {
             let file = outlined.get(one.file as usize).ok_or(EngineCheckError::Unplaced { body: name, what: "its file is none of the planner's outlines" })?;
-            let edition = blaze_surface::Edition::from_byte(file.edition).ok_or(EngineCheckError::Unplaced { body: name, what: "its file's edition byte is no edition" })?;
+            let edition = work::FileEdition::from_byte(file.edition).ok_or(EngineCheckError::Unplaced { body: name, what: "its file's edition byte is no edition" })?.syntax;
             let start = one.found.start as usize;
             let findings = self.findings.as_deref().and_then(|all| all.get(start..start + one.found.len as usize))
                 .ok_or(EngineCheckError::Unplaced { body: name, what: "its finding range is outside the Bodies stage's list" })?;
@@ -12828,6 +12834,9 @@ fn found_of<'s>(line: &Line<'_>, written: Option<Unplaced<'_>>, item: Option<(&s
         return syntax_found(line, written, item, scratch).map(Some);
     }
     let (rule, code) = match &line.what {
+        SaidWhat::Type { code } if *code == blaze_typeck::DiagCode::BlazeEditionForget.code() => {
+            (crate::lints::number_of(blaze_lint::Rule::BlazeEditionForget), None)
+        }
         SaidWhat::Type { code } => (crate::body_types::TYPES, Some(*code)),
         SaidWhat::Borrow { code } => (crate::body_types::BORROWS, Some(*code)),
         SaidWhat::Lint { lint } => match blaze_lint::Rule::from_name(lint) {
@@ -13548,7 +13557,7 @@ where
         let host_items = blaze_scope::items_record::ItemsRecord::from_verified_with_files(
             proof,
             alloc,
-            move |index, _, _, _| items.current_file(index).map(Some),
+            move |index, _, _, _, _| items.current_file(index).map(Some),
         );
         let expansions = self.fb.alloc_val(crate::front_load::OwnExpansionSlices(self.load));
         let host = self.fb.alloc_val(
@@ -14949,7 +14958,7 @@ mod worker_frame_caps_tests {
         let items_rec = blaze_scope::items_record::ItemsRecord::open_with_files(
             aligned(&items_bytes, bump),
             alloc,
-            move |index, _, _, _| {
+            move |index, _, _, _, _| {
                 let Some(&file) = usize::try_from(index).ok().and_then(|i| files_slice.get(i)) else {
                     return Ok(None);
                 };

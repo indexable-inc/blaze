@@ -133,11 +133,11 @@ impl LoadItems<'static> for Loaded {
         }
     }
 
-    fn file_items(&self, krate: usize, index: u32, path: PackagePath<'_>, _: blaze_id::ContentId, edition: blaze_surface::Edition, alloc: blaze_own::Bump<'static>) -> Result<Option<CurrentFile<'static>>, ItemsRecordError> {
+    fn file_items(&self, krate: usize, index: u32, path: PackagePath<'_>, _: blaze_id::ContentId, edition: blaze_surface::Edition, blaze: Option<edition::BlazeEdition>, alloc: blaze_own::Bump<'static>) -> Result<Option<CurrentFile<'static>>, ItemsRecordError> {
         let Some(file) = self.names.get(krate).and_then(|names| names.files.get(index as usize)) else { return Ok(None) };
         assert_eq!(file.package, path);
         if let Some((k, p, text)) = self.changed && k == krate && p == file.path {
-            return CurrentFile::from_text(index, text, edition, alloc).map(Some);
+            return CurrentFile::from_text_with_edition(index, text, edition, blaze, alloc).map(Some);
         }
         CurrentFile::from_outline(index, file.text, &file.outline, alloc).map(Some)
     }
@@ -449,9 +449,9 @@ fn a_body_only_edit_keeps_the_items_record_bytes() {
 
 /// Open a single-file fixture with the same indexed join used by a multi-file loader.
 pub(super) fn one_file<'a>(bytes: &'a [u8], text: &'a str, alloc: blaze_own::Bump<'a>) -> ItemsRecord<'a> {
-    ItemsRecord::open_with_files(bytes, alloc.alloc(), move |index, _, _, edition| {
+    ItemsRecord::open_with_files(bytes, alloc.alloc(), move |index, _, _, edition, blaze| {
         assert_eq!(index, 0);
-        CurrentFile::from_text(index, text, edition, alloc).map(Some)
+        CurrentFile::from_text_with_edition(index, text, edition, blaze, alloc).map(Some)
     }).expect("open the single-file fixture")
 }
 
@@ -772,7 +772,7 @@ write_body!();
     let names_bytes = encode_names(blaze_own::Arena::of(bump), c).expect("encode NamesRecord");
     let names_rec = NamesRecord::open(VerifiedNames::check(aligned(&names_bytes, bump)).expect("check NamesRecord"));
     let items_bytes = encode(c, alloc).expect("encode ItemsRecord");
-    let items_rec = ItemsRecord::open_with_files(aligned(&items_bytes, bump), alloc, move |index, _, _, _| {
+    let items_rec = ItemsRecord::open_with_files(aligned(&items_bytes, bump), alloc, move |index, _, _, _, _| {
         let Some(file) = c.files.get(index as usize) else { return Ok(None) };
         CurrentFile::from_outline(index, file.text, &file.outline, bump).map(Some)
     }).expect("open ItemsRecord");

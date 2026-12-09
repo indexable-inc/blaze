@@ -263,6 +263,13 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
         self.records.blaze_extensions(krate)
     }
 
+    fn blaze_edition(self, krate: usize) -> Option<edition::BlazeEdition> {
+        if let Some(prefix) = self.prefix(krate) {
+            self.cell(NameCell::Extensions { krate: prefix });
+        }
+        self.records.blaze_edition(krate)
+    }
+
     /// Each crate whose link facts (`proc_macro`, extern prelude, `Origin::ExternCrate` bindings)
     /// are inspected by the link closure gets one [`NameCell::Links`] read, instead of recording
     /// every crate's names and items sections whole.

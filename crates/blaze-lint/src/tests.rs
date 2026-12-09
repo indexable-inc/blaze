@@ -3564,3 +3564,157 @@ fn local_blaze_trust_boundary_silences_unproven_unsafe() {
         [("unproven-unsafe", "unsafe")]
     );
 }
+
+#[test]
+fn blaze_edition_gates_refuse_only_the_opted_in_source() {
+    let strict = RootMarks::read("#![blaze::edition = \"2026.11\"]")
+        .inherited()
+        .under(RootMarks::NONE);
+    assert!(strict.blaze_edition);
+    assert!(RootMarks::read("#![blaze::edition=\"2027\"]").blaze_edition);
+    assert!(!RootMarks::read("#![blaze::edition = \"2024\"]").blaze_edition);
+    assert!(!RootMarks::read("#![blaze::edition = \"2027\" + x]").blaze_edition);
+    assert_eq!(strict.key().0[crate::LintLevels::KEY_BYTES], 1 << 7);
+    assert_eq!(strict.scope(FILE).key().base_bits() ^ FILE.key().base_bits(), 1u128 << 83);
+
+    let cases: &[(Rule, &[&str])] = &[
+        (Rule::BlazeEditionForget, &[
+            "fn take(x: T) { core::mem::forget(x); }",
+            "fn take(x: T) { ::std::mem::forget(x); }",
+            "fn take(x: T) { mem::r#forget(x); }",
+            "use other::mem::forget as leak;",
+            "use core::{fmt, mem::{swap, {forget as leak}}};",
+        ]),
+        (Rule::BlazeEditionProcMacro, &[
+            "#[proc_macro] pub fn make() {}",
+            "#[proc_macro_derive(Derive)] pub fn make() {}",
+            "#[proc_macro_attribute] pub fn make() {}",
+            "#[cfg_attr(any(feature = \"native\", test), proc_macro)] pub fn make() {}",
+            "extern crate proc_macro as pm;",
+            "use proc_macro::{TokenStream, Span};",
+            "type Stream = ::proc_macro::TokenStream;",
+        ]),
+        (Rule::BlazeEditionMacroRules, &[
+            "macro_rules! repeat { () => {} }",
+            "#[cfg(test)] macro_rules! r#repeat { () => {} }",
+        ]),
+        (Rule::BlazeEditionDerefImpl, &[
+            "impl Deref for A {}",
+            "impl<T: A> ::core::ops::Deref for Wrapper<T> {}",
+            "impl std::ops::DerefMut for A {}",
+            "impl ops::DerefMut for A {}",
+            "#[expect(blaze::blaze_edition_deref_impl, reason = \"try suppressing the gate\")] impl Deref for A {}",
+        ]),
+        (Rule::BlazeEditionManualFuture, &[
+            "impl<T> core::future::Future for A<T> {}",
+            "impl IntoFuture for A {}",
+            "impl Unpin for A {}",
+            "impl !Unpin for A {}",
+            "fn pin(t: T) { Pin::new_unchecked(t); }",
+            "fn pin(t: T) { core::pin::Pin::<T>::new_unchecked(t); }",
+            "fn poll(self: core::pin::Pin<&mut Self>, cx: &mut Context<'_>) {}",
+        ]),
+    ];
+    let base = Step::Rust.rules();
+    let plain = RootMarks::NONE;
+    for (rule, sources) in cases {
+        let suppressed = fixture_text(format_args!(
+            "#![expect(blaze::{}, reason = \"hard gates refuse local suppression\")]",
+            rule.lint().unwrap()
+        ));
+        let marks = strict.inherited().under(RootMarks::read(suppressed.as_str()));
+        assert!(marks.rules(base).runs(*rule));
+        assert_eq!(marks.levels(Levels::ADVICE).of(*rule), Level::Error);
+        assert_eq!(plain.levels(Levels::ADVICE).of(*rule), Level::Off);
+        let asked = base.with(*rule);
+        assert!(!plain.rules(asked).runs(*rule));
+        for &source in *sources {
+            let findings = found(&marks.rules(base), source, marks.scope(FILE));
+            assert_eq!(findings.len(), 1, "{source}");
+            assert_eq!(findings[0].0, rule.name(), "{source}");
+            // Even explicitly asking the low-level pass for the rule cannot enable the gate in Rust.
+            assert!(found(&asked, source, FILE).is_empty(), "{source}");
+        }
+    }
+
+    for source in [
+        "impl<T: Future + Deref> Wrapper<T> {}",
+        "impl Other for Future {}",
+        "fn poll(self: &mut Self) {}",
+        "fn poll(pinned: Pin<&mut A>) {}",
+        "fn f(ptr: &u8) -> u8 { *ptr }",
+        "fn f() { let _ = crate::other::mem::forget; }",
+        "fn f() -> impl Copy + use<> { crate::other::mem::forget(0) }",
+        "use core::mem::{swap, other::{forget}};",
+        "fn f() { write!(out, \"macro_rules! nope and Pin::new_unchecked\"); }",
+        "#[cfg_attr(proc_macro, inspect)] fn f() {}",
+    ] {
+        assert!(found(&strict.rules(base), source, strict.scope(FILE)).is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn blaze_edition_scope_reaches_item_holes() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = Findings::new_in(alloc);
+    let text = "mod child { fn example() {} }";
+    let start = text.find("fn example").unwrap() as u32;
+    let holes = [Span::new(start, start + "fn example() {}".len() as u32)];
+    let scope = FILE.in_blaze_edition();
+    let unit = Unit { text, holes: &holes, scope };
+    let linted = lint(&Step::Rust.rules(), &unit, alloc, &mut out).expect("lint parent");
+    assert!(linted.children[0].blaze_edition);
+}
+
+#[test]
+fn first_wave_crate_sources_pass_the_blaze_edition_gates() {
+    let marks = RootMarks::NONE.with_blaze_edition(true);
+    let rules = marks.rules(Step::Rust.rules());
+    let scope = marks.scope(FILE);
+    for (path, source) in [
+        ("blaze-api/src/lib.rs", include_str!("../../blaze-api/src/lib.rs")),
+        ("blaze-api/src/tests.rs", include_str!("../../blaze-api/src/tests.rs")),
+        ("blaze-apple-sdk/src/lib.rs", include_str!("../../blaze-apple-sdk/src/lib.rs")),
+        ("blaze-apple-sdk/src/tests.rs", include_str!("../../blaze-apple-sdk/src/tests.rs")),
+        ("blaze-causal/src/graph.rs", include_str!("../../blaze-causal/src/graph.rs")),
+        ("blaze-causal/src/lib.rs", include_str!("../../blaze-causal/src/lib.rs")),
+        ("blaze-causal/src/model.rs", include_str!("../../blaze-causal/src/model.rs")),
+        ("blaze-causal/src/parquet.rs", include_str!("../../blaze-causal/src/parquet.rs")),
+        ("blaze-causal/src/tab.rs", include_str!("../../blaze-causal/src/tab.rs")),
+        ("blaze-causal/src/tests.rs", include_str!("../../blaze-causal/src/tests.rs")),
+        ("blaze-codemod/src/lib.rs", include_str!("../../blaze-codemod/src/lib.rs")),
+        ("blaze-compute-quic/src/lib.rs", include_str!("../../blaze-compute-quic/src/lib.rs")),
+        ("blaze-compute-quic/src/protocol.rs", include_str!("../../blaze-compute-quic/src/protocol.rs")),
+        ("blaze-compute-quic/src/scheduler.rs", include_str!("../../blaze-compute-quic/src/scheduler.rs")),
+        ("blaze-compute-quic/src/sim_tests.rs", include_str!("../../blaze-compute-quic/src/sim_tests.rs")),
+        ("blaze-compute-quic/src/unmanaged.rs", include_str!("../../blaze-compute-quic/src/unmanaged.rs")),
+        ("blaze-formal/src/cegar.rs", include_str!("../../blaze-formal/src/cegar.rs")),
+        ("blaze-formal/src/error.rs", include_str!("../../blaze-formal/src/error.rs")),
+        ("blaze-formal/src/lib.rs", include_str!("../../blaze-formal/src/lib.rs")),
+        ("blaze-formal/src/octagon.rs", include_str!("../../blaze-formal/src/octagon.rs")),
+        ("blaze-formal/src/plant.rs", include_str!("../../blaze-formal/src/plant.rs")),
+        ("blaze-formal/src/rely_guarantee.rs", include_str!("../../blaze-formal/src/rely_guarantee.rs")),
+        ("blaze-formal/src/sct.rs", include_str!("../../blaze-formal/src/sct.rs")),
+        ("blaze-formal/src/stutter.rs", include_str!("../../blaze-formal/src/stutter.rs")),
+        ("blaze-formal/src/tests.rs", include_str!("../../blaze-formal/src/tests.rs")),
+        ("blaze-formal/src/tv.rs", include_str!("../../blaze-formal/src/tv.rs")),
+        ("blaze-item-merkle/src/lib.rs", include_str!("../../blaze-item-merkle/src/lib.rs")),
+        ("blaze-item-merkle/src/node.rs", include_str!("../../blaze-item-merkle/src/node.rs")),
+        ("blaze-item-merkle/src/plant.rs", include_str!("../../blaze-item-merkle/src/plant.rs")),
+        ("blaze-item-merkle/src/sim_tests.rs", include_str!("../../blaze-item-merkle/src/sim_tests.rs")),
+        ("blaze-item-merkle/src/tree.rs", include_str!("../../blaze-item-merkle/src/tree.rs")),
+        ("blaze-mcp/src/lib.rs", include_str!("../../blaze-mcp/src/lib.rs")),
+        ("blaze-mcp/src/tests.rs", include_str!("../../blaze-mcp/src/tests.rs")),
+        ("blaze-pins/src/lib.rs", include_str!("../../blaze-pins/src/lib.rs")),
+        ("blaze-project/src/lib.rs", include_str!("../../blaze-project/src/lib.rs")),
+        ("blaze-sfi-verify/src/constants_gen.rs", include_str!("../../blaze-sfi-verify/src/constants_gen.rs")),
+        ("blaze-sfi-verify/src/lib.rs", include_str!("../../blaze-sfi-verify/src/lib.rs")),
+        ("target-features/src/cpus.rs", include_str!("../../target-features/src/cpus.rs")),
+        ("target-features/src/cpus/table.rs", include_str!("../../target-features/src/cpus/table.rs")),
+        ("target-features/src/lib.rs", include_str!("../../target-features/src/lib.rs")),
+        ("target-features/src/multiversion.rs", include_str!("../../target-features/src/multiversion.rs")),
+        ("target-features/src/tests.rs", include_str!("../../target-features/src/tests.rs")),
+    ] {
+        assert!(found(&rules, source, scope).is_empty(), "{path}");
+    }
+}

@@ -34,6 +34,8 @@ blaze-zir.workspace = true
 blaze-std.workspace = true
 # Single declarative battery replacement registry (`batteries::BATTERY_REPLACEMENTS`).
 blaze-lint-defs.workspace = true
+# Recognizes source opt-ins to the same editions as package manifests.
+edition.workspace = true
 
 [dev-dependencies]
 blaze-sim.workspace = true
