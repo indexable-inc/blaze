@@ -25,6 +25,7 @@ pub mod rule_data;
 mod record;
 mod sink;
 pub mod sink_bridge;
+pub mod transform;
 pub mod tys;
 mod verifier;
 
