@@ -633,9 +633,6 @@ pub mod map {
     /// The hashers, here too so that a map's whole explicit form is under one path.
     pub use blaze_hash::{BuildKeyHasher, FixedState, SipKey};
     pub use blaze_hashcons::{Consed as Content, ContentMap, Mismatch, content_of};
-    /// The arena's hash map: it holds no allocator, so each growing call takes the arena first
-    /// (`map.insert(&arena, k, v)`), and it never frees (the arena does, in bulk).
-    pub use blaze_hash::FrameMap;
     pub use blaze_hash::UnmanagedMap;
 }
 
@@ -660,29 +657,28 @@ pub mod set {
     pub use blaze_hash::{OrderSetOpts, Set, SetOpts, SharedSetOpts};
     /// The hashers, as in [`super::map`].
     pub use blaze_hash::{BuildKeyHasher, FixedState, SipKey};
-    /// The arena's hash set, as [`super::map::FrameMap`]: `set.insert(&arena, x)`.
-    pub use blaze_hash::FrameSet;
 }
 
-/// Capability-threaded (`using alloc: Alloc<'_>`) zero-stored-allocator canonical containers
-/// (`Vec`, `CompactVec`, `SmallVec`, `String`, `CompactString`, `SmallString`, `Box`, `Map`, `Set`),
+/// Capability-threaded (`using alloc: Alloc<'_>`) zero-stored-allocator canonical containers,
 /// `Provide` / `with_alloc`, and zero-alloc `ScratchBuf` / `SliceWriter`
 /// (`docs/plan/design/using-alloc-unification.md`, Option A Waves 1–2).
-#[cfg(not(blaze_stage0_rustc))]
 pub mod cap {
+    pub use crate::mem::{Arena, Frame, FrameArena, Heap};
     pub use blaze_hash::cap::{
-        Entry as MapEntry, Map, OccupiedEntry as OccupiedMapEntry, Set,
+        Entry as MapEntry, Map, OccupiedEntry as OccupiedMapEntry, OrderMap, OrderSet, Set,
         VacantEntry as VacantMapEntry,
     };
     pub use blaze_hash::{BuildKeyHasher, FixedState, SipKey};
     pub use blaze_own::cap::{
-        Box, CompactString, CompactVec, SmallString, SmallVec, String, StringIdx, Vec, VecIdx,
+        Appender, Arc, BTreeMap, BTreeSet, BitCol, Box, BucketWriter, Buckets, ByteCursor,
+        CompactString, CompactVec, FlatMap, FlatSet, Heap4, Lists, OpenRow, Packed, Rc, SharedSegs,
+        SmallString, SmallTagCol, SmallVec, Soa, String, StringIdx, ThinArc, ThinArcSlice, ThinStr,
+        Vec, VecDeque, VecIdx,
     };
     pub use blaze_own::{
-        Alloc, AllocFailure, Bump, BumpAlloc, DropWith, Erased, PatchSlot, Provide, ScratchBuf,
-        ScratchFull, SharedAlloc, SliceWriter, with_alloc,
+        Alloc, AllocFailure, BucketCounts, BucketsIter, Bump, BumpAlloc, DropWith, Erased, PatchSlot,
+        Provide, ScratchBuf, ScratchFull, SharedAlloc, SliceWriter, with_alloc,
     };
-    pub use crate::mem::{Arena, Frame, FrameArena, Heap};
 }
 
 /// The arena collections under one path: data that lives in an arena borrow and holds no

@@ -758,6 +758,27 @@ fn ir_and_error_cause_rules_are_registered_with_deny_defaults() {
 }
 
 #[test]
+fn duplicate_container_is_registered_and_opt_in() {
+    let rule = Rule::DuplicateContainer;
+    let template = Template::DuplicateContainer;
+    assert_eq!(rule.id(), 107);
+    assert_eq!(template as u16, 1107);
+    assert_eq!(template.rule(), rule);
+    assert_eq!(rule.name(), "duplicate-container");
+    assert_eq!(rule.lint(), Some("duplicate_container"));
+    assert_eq!(Rule::from_name("duplicate-container"), Some(rule));
+    assert_eq!(Rule::from_lint("duplicate_container"), Some(rule));
+
+    let marks = RootMarks::read("#![deny(blaze::duplicate_container)]\n");
+    for step in [Step::Rust, Step::Suggest, Step::Edition, Step::Strict] {
+        assert!(!step.rules().runs(rule));
+        assert!(step.rules().with(rule).runs(rule));
+        assert!(marks.rules(step.rules()).runs(rule));
+        assert_eq!(marks.levels(step.levels()).of(rule), Level::Error);
+    }
+}
+
+#[test]
 fn process_static() {
     let rule = Rule::ProcessStatic;
     let only = RuleSet::only(&[rule]);

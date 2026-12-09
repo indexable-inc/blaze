@@ -548,6 +548,8 @@ pub enum Rule {
     /// Silent numeric and raw-pointer `as` casts on Blaze editions: `blaze::blaze_edition_as_cast`,
     /// rules/blaze_edition_as_cast.rs.
     BlazeEditionAsCast = 106,
+    /// Legacy duplicate containers and transitional aliases: `blaze::duplicate_container`.
+    DuplicateContainer = 107,
 }
 
 impl Rule {
@@ -1144,6 +1146,7 @@ pub enum Template {
     BlazeEditionDerefImpl = 1104,
     BlazeEditionManualFuture = 1105,
     BlazeEditionAsCast = 1106,
+    DuplicateContainer = 1107,
 }
 
 impl Template {
