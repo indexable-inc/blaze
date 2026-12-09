@@ -232,13 +232,21 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
     let mut sym_ground = PortableTys::new_in(alloc);
     let sym_p = sym_ground.intern(PNode::Param(0)).unwrap();
     let mut sym_subst = crate::Subst { args: &[sym_p], ground: &mut sym_ground, scratch: alloc };
-    let sym_air = crate::lower_checked_to_air(&b.view(PROCESS_FN, proc_root), &checked, &proc_sig, &mut sym_subst, &w, alloc)
-        .expect("symbolic AIR lowering succeeds");
+    let sym_air = crate::lower_checked_to_air(
+        &b.view(PROCESS_FN, proc_root),
+        &checked,
+        &proc_sig,
+        &mut sym_subst,
+        &TestAdts { world: &w, body: &b },
+        alloc,
+    )
+    .expect("symbolic AIR lowering succeeds");
+    let sym_air = blaze_own::LinearGuard::new(sym_air, |air| blaze_own::DropWith::drop_with(air, alloc));
     assert!(
         !sym_air.refs.contains(&crate::MONO_OUTLINE_ITEM),
         "symbolic AIR lowering must never emit synthetic MONO_OUTLINE_ITEM callees"
     );
-    blaze_own::DropWith::drop_with(sym_air, alloc);
+    drop(sym_air);
 
     let shared_inst = mono_refs_a[0];
     let target = crate::mono_outline_of(shared_inst, ground.view()).expect("valid mono_outline target");

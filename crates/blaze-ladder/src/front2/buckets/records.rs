@@ -3458,25 +3458,22 @@ mod read_id_tests {
             bytes[16] = b;
             LibKey(ContentId(bytes))
         };
+        let shape = |id: u8| SelfShape::new(surface::Shape::Def(item(id))).expect("valid shape");
         let row_v1 = [surface::ImplRow {
             impl_: item(1),
-            header: ContentId([1; 32]),
-            kind: surface::ImplKind::Inherent,
             trait_: None,
-            self_shape: surface::SelfShape::Concrete(item(10)),
-            flags: 0,
-            unread_reason: 0,
+            shape: shape(10),
+            flags: surface::ImplFlags::NONE,
+            header: ContentId([1; 32]),
         }];
         let row_v2 = [
             row_v1[0],
             surface::ImplRow {
                 impl_: item(2),
-                header: ContentId([2; 32]),
-                kind: surface::ImplKind::Trait,
                 trait_: Some(item(20)),
-                self_shape: surface::SelfShape::Concrete(item(11)),
-                flags: 0,
-                unread_reason: 0,
+                shape: shape(11),
+                flags: surface::ImplFlags::NONE,
+                header: ContentId([2; 32]),
             },
         ];
         let built_v1 = surface::build_impl_index(krate, &row_v1, alloc).expect("build v1");
