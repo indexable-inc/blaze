@@ -63,9 +63,6 @@
 #![deny(blaze::std_use)]
 
 #[cfg(test)]
-extern crate std;
-
-#[cfg(test)]
 mod tests;
 
 use core::convert::Infallible;

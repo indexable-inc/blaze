@@ -12,11 +12,19 @@
 //! - a lang item is found across three crates, and two definitions are the typed error;
 //! - the graph's closure, `depends_on` and `dependents` equal a naive traversal.
 
+#![no_std]
 #![feature(allocator_api)]
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::fmt;
+extern crate alloc;
+
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+use core::fmt;
 
 use blaze_format::Aligned;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};

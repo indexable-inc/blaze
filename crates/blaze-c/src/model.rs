@@ -72,264 +72,571 @@ pub struct Origin {
     pub len: u32,
 }
 
-macro_rules! byte_enum {
-    ($(#[$m:meta])* pub enum $name:ident { $($(#[$vm:meta])* $v:ident = $n:literal,)* }) => {
-        $(#[$m])*
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-        pub enum $name { $($(#[$vm])* $v = $n,)* }
-        impl $name {
-            /// Every value, in byte order.
-            pub const ALL: &'static [$name] = &[$($name::$v,)*];
-            /// The value's byte, as the record holds it.
-            pub const fn byte(self) -> u8 { self as u8 }
-            /// The value of `byte`; `None` for a byte no value has.
-            pub const fn from_byte(byte: u8) -> Option<$name> {
-                match byte { $($n => Some($name::$v),)* _ => None }
-            }
+/// C's integer types (the character types among them), each with the target's size.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum IntKind {
+    Char = 0,
+    SChar = 1,
+    UChar = 2,
+    Short = 3,
+    UShort = 4,
+    Int = 5,
+    UInt = 6,
+    Long = 7,
+    ULong = 8,
+    LongLong = 9,
+    ULongLong = 10,
+    Int128 = 11,
+    UInt128 = 12,
+}
+
+impl IntKind {
+    /// Every value, in byte order.
+    pub const ALL: &'static [IntKind] = &[
+        IntKind::Char,
+        IntKind::SChar,
+        IntKind::UChar,
+        IntKind::Short,
+        IntKind::UShort,
+        IntKind::Int,
+        IntKind::UInt,
+        IntKind::Long,
+        IntKind::ULong,
+        IntKind::LongLong,
+        IntKind::ULongLong,
+        IntKind::Int128,
+        IntKind::UInt128,
+    ];
+    /// The value's byte, as the record holds it.
+    pub const fn byte(self) -> u8 {
+        self as u8
+    }
+    /// The value of `byte`; `None` for a byte no value has.
+    pub const fn from_byte(byte: u8) -> Option<IntKind> {
+        match byte {
+            0 => Some(IntKind::Char),
+            1 => Some(IntKind::SChar),
+            2 => Some(IntKind::UChar),
+            3 => Some(IntKind::Short),
+            4 => Some(IntKind::UShort),
+            5 => Some(IntKind::Int),
+            6 => Some(IntKind::UInt),
+            7 => Some(IntKind::Long),
+            8 => Some(IntKind::ULong),
+            9 => Some(IntKind::LongLong),
+            10 => Some(IntKind::ULongLong),
+            11 => Some(IntKind::Int128),
+            12 => Some(IntKind::UInt128),
+            _ => None,
         }
-    };
-}
-pub(crate) use byte_enum;
-
-byte_enum! {
-    /// C's integer types (the character types among them), each with the target's size.
-    pub enum IntKind {
-        Char = 0,
-        SChar = 1,
-        UChar = 2,
-        Short = 3,
-        UShort = 4,
-        Int = 5,
-        UInt = 6,
-        Long = 7,
-        ULong = 8,
-        LongLong = 9,
-        ULongLong = 10,
-        Int128 = 11,
-        UInt128 = 12,
     }
 }
 
-byte_enum! {
-    /// C's floating types.
-    pub enum FloatKind {
-        Float = 0,
-        Double = 1,
-        LongDouble = 2,
-        Float16 = 3,
-        Float128 = 4,
+/// C's floating types.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum FloatKind {
+    Float = 0,
+    Double = 1,
+    LongDouble = 2,
+    Float16 = 3,
+    Float128 = 4,
+}
+
+impl FloatKind {
+    /// Every value, in byte order.
+    pub const ALL: &'static [FloatKind] = &[
+        FloatKind::Float,
+        FloatKind::Double,
+        FloatKind::LongDouble,
+        FloatKind::Float16,
+        FloatKind::Float128,
+    ];
+    /// The value's byte, as the record holds it.
+    pub const fn byte(self) -> u8 {
+        self as u8
+    }
+    /// The value of `byte`; `None` for a byte no value has.
+    pub const fn from_byte(byte: u8) -> Option<FloatKind> {
+        match byte {
+            0 => Some(FloatKind::Float),
+            1 => Some(FloatKind::Double),
+            2 => Some(FloatKind::LongDouble),
+            3 => Some(FloatKind::Float16),
+            4 => Some(FloatKind::Float128),
+            _ => None,
+        }
     }
 }
 
-byte_enum! {
-    /// A function type's calling convention, as the front end resolved it for the target
-    /// (`__attribute__((ms_abi))` on x86-64 is [`Conv::Win64`]). One a Rust ABI string cannot
-    /// name (`regparm`, `preserve_most`) is an [`CType::Unexpressible`] type with
-    /// [`Unexpressed::CallingConvention`].
-    pub enum Conv {
-        C = 0,
-        Win64 = 1,
-        SysV64 = 2,
-        Stdcall = 3,
-        Fastcall = 4,
-        Thiscall = 5,
-        Vectorcall = 6,
-        Aapcs = 7,
+/// A function type's calling convention, as the front end resolved it for the target
+/// (`__attribute__((ms_abi))` on x86-64 is [`Conv::Win64`]). One a Rust ABI string cannot
+/// name (`regparm`, `preserve_most`) is an [`CType::Unexpressible`] type with
+/// [`Unexpressed::CallingConvention`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Conv {
+    C = 0,
+    Win64 = 1,
+    SysV64 = 2,
+    Stdcall = 3,
+    Fastcall = 4,
+    Thiscall = 5,
+    Vectorcall = 6,
+    Aapcs = 7,
+}
+
+impl Conv {
+    /// Every value, in byte order.
+    pub const ALL: &'static [Conv] = &[
+        Conv::C,
+        Conv::Win64,
+        Conv::SysV64,
+        Conv::Stdcall,
+        Conv::Fastcall,
+        Conv::Thiscall,
+        Conv::Vectorcall,
+        Conv::Aapcs,
+    ];
+    /// The value's byte, as the record holds it.
+    pub const fn byte(self) -> u8 {
+        self as u8
+    }
+    /// The value of `byte`; `None` for a byte no value has.
+    pub const fn from_byte(byte: u8) -> Option<Conv> {
+        match byte {
+            0 => Some(Conv::C),
+            1 => Some(Conv::Win64),
+            2 => Some(Conv::SysV64),
+            3 => Some(Conv::Stdcall),
+            4 => Some(Conv::Fastcall),
+            5 => Some(Conv::Thiscall),
+            6 => Some(Conv::Vectorcall),
+            7 => Some(Conv::Aapcs),
+            _ => None,
+        }
     }
 }
 
-byte_enum! {
-    /// A reference's value category (C++).
-    pub enum ValueCategory {
-        LValue = 0,
-        RValue = 1,
+/// A reference's value category (C++).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum ValueCategory {
+    LValue = 0,
+    RValue = 1,
+}
+
+impl ValueCategory {
+    /// Every value, in byte order.
+    pub const ALL: &'static [ValueCategory] = &[ValueCategory::LValue, ValueCategory::RValue];
+    /// The value's byte, as the record holds it.
+    pub const fn byte(self) -> u8 {
+        self as u8
+    }
+    /// The value of `byte`; `None` for a byte no value has.
+    pub const fn from_byte(byte: u8) -> Option<ValueCategory> {
+        match byte {
+            0 => Some(ValueCategory::LValue),
+            1 => Some(ValueCategory::RValue),
+            _ => None,
+        }
     }
 }
 
-byte_enum! {
-    pub enum RecordKind {
-        Struct = 0,
-        Union = 1,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum RecordKind {
+    Struct = 0,
+    Union = 1,
+}
+
+impl RecordKind {
+    /// Every value, in byte order.
+    pub const ALL: &'static [RecordKind] = &[RecordKind::Struct, RecordKind::Union];
+    /// The value's byte, as the record holds it.
+    pub const fn byte(self) -> u8 {
+        self as u8
+    }
+    /// The value of `byte`; `None` for a byte no value has.
+    pub const fn from_byte(byte: u8) -> Option<RecordKind> {
+        match byte {
+            0 => Some(RecordKind::Struct),
+            1 => Some(RecordKind::Union),
+            _ => None,
+        }
     }
 }
 
-byte_enum! {
-    /// What moving a value of a record type means (C++, D176). Every C type is
-    /// [`Relocation::TriviallyCopyable`].
-    pub enum Relocation {
-        TriviallyCopyable = 0,
-        TriviallyRelocatable = 1,
-        AddressOnly = 2,
+/// What moving a value of a record type means (C++, D176). Every C type is
+/// [`Relocation::TriviallyCopyable`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Relocation {
+    TriviallyCopyable = 0,
+    TriviallyRelocatable = 1,
+    AddressOnly = 2,
+}
+
+impl Relocation {
+    /// Every value, in byte order.
+    pub const ALL: &'static [Relocation] = &[
+        Relocation::TriviallyCopyable,
+        Relocation::TriviallyRelocatable,
+        Relocation::AddressOnly,
+    ];
+    /// The value's byte, as the record holds it.
+    pub const fn byte(self) -> u8 {
+        self as u8
+    }
+    /// The value of `byte`; `None` for a byte no value has.
+    pub const fn from_byte(byte: u8) -> Option<Relocation> {
+        match byte {
+            0 => Some(Relocation::TriviallyCopyable),
+            1 => Some(Relocation::TriviallyRelocatable),
+            2 => Some(Relocation::AddressOnly),
+            _ => None,
+        }
     }
 }
 
-byte_enum! {
-    /// What a function row is: a free function (every C function), or a C++ member.
-    pub enum MethodKind {
-        Free = 0,
-        Static = 1,
-        InstanceConst = 2,
-        InstanceMut = 3,
-        Constructor = 4,
-        Destructor = 5,
+/// What a function row is: a free function (every C function), or a C++ member.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum MethodKind {
+    Free = 0,
+    Static = 1,
+    InstanceConst = 2,
+    InstanceMut = 3,
+    Constructor = 4,
+    Destructor = 5,
+}
+
+impl MethodKind {
+    /// Every value, in byte order.
+    pub const ALL: &'static [MethodKind] = &[
+        MethodKind::Free,
+        MethodKind::Static,
+        MethodKind::InstanceConst,
+        MethodKind::InstanceMut,
+        MethodKind::Constructor,
+        MethodKind::Destructor,
+    ];
+    /// The value's byte, as the record holds it.
+    pub const fn byte(self) -> u8 {
+        self as u8
+    }
+    /// The value of `byte`; `None` for a byte no value has.
+    pub const fn from_byte(byte: u8) -> Option<MethodKind> {
+        match byte {
+            0 => Some(MethodKind::Free),
+            1 => Some(MethodKind::Static),
+            2 => Some(MethodKind::InstanceConst),
+            3 => Some(MethodKind::InstanceMut),
+            4 => Some(MethodKind::Constructor),
+            5 => Some(MethodKind::Destructor),
+            _ => None,
+        }
     }
 }
 
-byte_enum! {
-    /// What kind of declaration a row or a finding is about.
-    pub enum DeclKind {
-        Function = 0,
-        Variable = 1,
-        Typedef = 2,
-        Record = 3,
-        Enum = 4,
-        Constant = 5,
-        Macro = 6,
-        Field = 7,
-        Other = 8,
+/// What kind of declaration a row or a finding is about.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum DeclKind {
+    Function = 0,
+    Variable = 1,
+    Typedef = 2,
+    Record = 3,
+    Enum = 4,
+    Constant = 5,
+    Macro = 6,
+    Field = 7,
+    Other = 8,
+}
+
+impl DeclKind {
+    /// Every value, in byte order.
+    pub const ALL: &'static [DeclKind] = &[
+        DeclKind::Function,
+        DeclKind::Variable,
+        DeclKind::Typedef,
+        DeclKind::Record,
+        DeclKind::Enum,
+        DeclKind::Constant,
+        DeclKind::Macro,
+        DeclKind::Field,
+        DeclKind::Other,
+    ];
+    /// The value's byte, as the record holds it.
+    pub const fn byte(self) -> u8 {
+        self as u8
+    }
+    /// The value of `byte`; `None` for a byte no value has.
+    pub const fn from_byte(byte: u8) -> Option<DeclKind> {
+        match byte {
+            0 => Some(DeclKind::Function),
+            1 => Some(DeclKind::Variable),
+            2 => Some(DeclKind::Typedef),
+            3 => Some(DeclKind::Record),
+            4 => Some(DeclKind::Enum),
+            5 => Some(DeclKind::Constant),
+            6 => Some(DeclKind::Macro),
+            7 => Some(DeclKind::Field),
+            8 => Some(DeclKind::Other),
+            _ => None,
+        }
     }
 }
 
-byte_enum! {
-    /// Why a declaration, or a type inside one, is not expressed in Rust: each a finding at the
-    /// import (rule 81), never a silent skip (rule 3). Causes 0 to 15 and 37 to 39 are the front
-    /// end's (it saw a construct the model has no column for); 16 to 29 and 40 up are the
-    /// rendering's (the model holds it, Rust as rendered cannot); 30 to 36 are C++ parts the
-    /// model holds and the rendering does not render yet.
-    ///
-    /// A function-like macro is one of three causes, so the count of what was left out says what
-    /// the import must learn next (docs/plan/design/c.md, rung C4): [`Unexpressed::FunctionLikeMacro`]
-        /// could be a function, [`Unexpressed::MacroIsFragment`] and
-    /// [`Unexpressed::MacroPastesOrAssigns`] never can.
-    pub enum Unexpressed {
-        /// `#define PyArray_ISCONTIGUOUS(m) PyArray_CHKFLAGS((m), NPY_ARRAY_C_CONTIGUOUS)`: a
-        /// function-like macro whose expansion is a typed expression of its arguments. It has no
-        /// Rust declaration of its own; a `macro_fn` in the import asks for a function of it by
-        /// signature ([`crate::grammar::MacroFn`]).
-        FunctionLikeMacro = 0,
-        /// An object-like macro whose expansion is not a constant, nor a table slot or a
-        /// variable's address ([`MacroValue::Slot`], [`MacroValue::AddressOf`]): a type, a call,
-        /// an operator over a variable.
-        MacroNotConstant = 1,
-        /// A function the headers define with internal or inline linkage ([`Linkage::Internal`],
-        /// [`Linkage::Inline`]) that is not rendered: the import asked for no bodies
-        /// (`inline_bodies off;`), the headers read declare it and never define it, or it is
-        /// variadic (the thunk the import's unit writes for it cannot pass `...` on).
-        InlineFunction = 2,
-        /// A C++ construct in a C import (a class, a template, `extern "C++"`).
-        CppConstruct = 3,
-        /// `_Atomic T`.
-        Atomic = 4,
-        /// `_Complex T`.
-        Complex = 5,
-        /// A vector type (`__attribute__((vector_size))`, `ext_vector_type`).
-        Vector = 6,
-        /// `_BitInt(N)`.
-        BitInt = 7,
-        /// `_Thread_local` data.
-        ThreadLocal = 8,
-        /// A function with no prototype (`int f();` before C23).
-        Unprototyped = 9,
-        /// A calling convention or ABI attribute Rust has no ABI string for (`regparm`).
-        CallingConvention = 10,
-        /// A bitfield the model cannot hold (wider than its storage unit, of a non-integer type).
-        Bitfield = 11,
-        /// A wide or Unicode string macro (`L"..."`, `u8"..."` of another char type).
-        WideString = 12,
-        /// `__attribute__((cleanup))`, `overloadable` and other attributes that change what a
-        /// call means.
-        Attribute = 13,
-        /// A declaration the front end could not lower for another reason it names by its
-        /// diagnostic code (a [`crate::front::FrontFault::Diagnostic`]).
-        FrontEnd = 14,
-        /// A function-like or object-like macro whose expansion is not an expression: a
-        /// declaration (`#define PyObject_HEAD PyObject ob_base;`, cpython object.h:60), a
-        /// statement (`#define Py_RETURN_NONE return Py_None`, object.h:1118), an initializer
-        /// list (`PyObject_HEAD_INIT`, object.h:135) or an unbalanced block
-        /// (`Py_TRASHCAN_BEGIN`, cpython/object.h:489). No function or constant can hold it.
-        MacroIsFragment = 15,
-        /// `long double` of more than eight bytes, by value: Rust has no such type.
-        LongDouble = 16,
-        /// `_Float16` by value (Rust's `f16` is unstable).
-        Float16 = 17,
-        /// `_Float128` by value (Rust's `f128` is unstable).
-        Float128 = 18,
-        /// A variadic function of another convention than C's.
-        VariadicConvention = 19,
-        /// `vectorcall` (unstable in Rust).
-        UnstableConvention = 20,
-        /// A record whose layout the rendering cannot reproduce with `repr(C)`, `packed` and
-        /// `align` (packed and over-aligned at once, a field placed below its alignment): it is
-        /// rendered as sized bytes with no fields.
-        LayoutNotReproduced = 21,
-        /// Two declarations render to one Rust name in one namespace; the later in the kind order
-        /// (records, enums, typedefs, functions, variables, constants) is dropped.
-        NameClash = 22,
-        /// Uses, by value, a declaration that was itself dropped or rendered opaque.
-        DependsOnDropped = 23,
-        /// Passes by value a record whose rendering is not ABI-exact (padding the rendering
-        /// inserted, bytes in place of a field): the call would classify it differently.
-        ByValueNotExact = 24,
-        /// Uses by value a record or enum that was only declared.
-        IncompleteByValue = 25,
-        /// A string macro with an interior NUL: no `CStr` literal holds it.
-        StringWithNul = 26,
-        /// `returns_twice` (`setjmp`): Rust cannot call it soundly.
-        ReturnsTwice = 27,
-        /// A typedef of `void`, or another type that is not a value.
-        NotAValue = 28,
-        /// A bitfield whose bits span more than the sixteen bytes an accessor reads.
-        BitfieldWindow = 29,
-        /// A declaration in a C++ namespace (the rendering makes no nested modules yet).
-        CppNamespace = 30,
-        /// An overload set of more than one member.
-        CppOverloads = 31,
-        /// A method, constructor or destructor.
-        CppMethod = 32,
-        /// A record with base classes.
-        CppBases = 33,
-        /// A record that is not trivially copyable.
-        CppRelocation = 34,
-        /// A reference type.
-        CppReference = 35,
-        /// A function that may throw.
-        CppMayThrow = 36,
-        /// A function-like macro that pastes tokens (`Py##cls##ArrType_Type` in
-        /// `PyArray_IsScalar`, numpy ndarrayobject.h:40) or assigns to an argument (`(out)=..`
-        /// in `PyArray_HasArrayInterfaceType`, ndarrayobject.h:28): its arguments are not values,
-        /// so no function of them has its meaning.
-        MacroPastesOrAssigns = 37,
-        /// A name Rust cannot spell even as a raw identifier (`self`, `Self`, `super`, `crate`,
-        /// `_`).
-        ReservedName = 40,
-        /// Left out by the import's `allow` or `block` lists: a finding too, so a dropped
-        /// declaration is always visible.
-        NotSelected = 41,
-        /// A function type outside a pointer (a typedef of a function type): Rust has no such
-        /// type; uses through a pointer render as `Option<unsafe extern fn>`.
-        FunctionTypedef = 42,
-        /// A variable the headers define with internal linkage (`static void **PyArray_API =
-        /// NULL;`, numpy __multiarray_api.h:644) where the rendering has no unit of the import's
-        /// to hold it in (see [`crate::key::UnitKey`]).
-        HeaderVariable = 43,
+/// Why a declaration, or a type inside one, is not expressed in Rust: each a finding at the
+/// import (rule 81), never a silent skip (rule 3). Causes 0 to 15 and 37 to 39 are the front
+/// end's (it saw a construct the model has no column for); 16 to 29 and 40 up are the
+/// rendering's (the model holds it, Rust as rendered cannot); 30 to 36 are C++ parts the
+/// model holds and the rendering does not render yet.
+///
+/// A function-like macro is one of three causes, so the count of what was left out says what
+/// the import must learn next (docs/plan/design/c.md, rung C4): [`Unexpressed::FunctionLikeMacro`]
+/// could be a function, [`Unexpressed::MacroIsFragment`] and
+/// [`Unexpressed::MacroPastesOrAssigns`] never can.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Unexpressed {
+    /// `#define PyArray_ISCONTIGUOUS(m) PyArray_CHKFLAGS((m), NPY_ARRAY_C_CONTIGUOUS)`: a
+    /// function-like macro whose expansion is a typed expression of its arguments. It has no
+    /// Rust declaration of its own; a `macro_fn` in the import asks for a function of it by
+    /// signature ([`crate::grammar::MacroFn`]).
+    FunctionLikeMacro = 0,
+    /// An object-like macro whose expansion is not a constant, nor a table slot or a
+    /// variable's address ([`MacroValue::Slot`], [`MacroValue::AddressOf`]): a type, a call,
+    /// an operator over a variable.
+    MacroNotConstant = 1,
+    /// A function the headers define with internal or inline linkage ([`Linkage::Internal`],
+    /// [`Linkage::Inline`]) that is not rendered: the import asked for no bodies
+    /// (`inline_bodies off;`), the headers read declare it and never define it, or it is
+    /// variadic (the thunk the import's unit writes for it cannot pass `...` on).
+    InlineFunction = 2,
+    /// A C++ construct in a C import (a class, a template, `extern "C++"`).
+    CppConstruct = 3,
+    /// `_Atomic T`.
+    Atomic = 4,
+    /// `_Complex T`.
+    Complex = 5,
+    /// A vector type (`__attribute__((vector_size))`, `ext_vector_type`).
+    Vector = 6,
+    /// `_BitInt(N)`.
+    BitInt = 7,
+    /// `_Thread_local` data.
+    ThreadLocal = 8,
+    /// A function with no prototype (`int f();` before C23).
+    Unprototyped = 9,
+    /// A calling convention or ABI attribute Rust has no ABI string for (`regparm`).
+    CallingConvention = 10,
+    /// A bitfield the model cannot hold (wider than its storage unit, of a non-integer type).
+    Bitfield = 11,
+    /// A wide or Unicode string macro (`L"..."`, `u8"..."` of another char type).
+    WideString = 12,
+    /// `__attribute__((cleanup))`, `overloadable` and other attributes that change what a
+    /// call means.
+    Attribute = 13,
+    /// A declaration the front end could not lower for another reason it names by its
+    /// diagnostic code (a [`crate::front::FrontFault::Diagnostic`]).
+    FrontEnd = 14,
+    /// A function-like or object-like macro whose expansion is not an expression: a
+    /// declaration (`#define PyObject_HEAD PyObject ob_base;`, cpython object.h:60), a
+    /// statement (`#define Py_RETURN_NONE return Py_None`, object.h:1118), an initializer
+    /// list (`PyObject_HEAD_INIT`, object.h:135) or an unbalanced block
+    /// (`Py_TRASHCAN_BEGIN`, cpython/object.h:489). No function or constant can hold it.
+    MacroIsFragment = 15,
+    /// `long double` of more than eight bytes, by value: Rust has no such type.
+    LongDouble = 16,
+    /// `_Float16` by value (Rust's `f16` is unstable).
+    Float16 = 17,
+    /// `_Float128` by value (Rust's `f128` is unstable).
+    Float128 = 18,
+    /// A variadic function of another convention than C's.
+    VariadicConvention = 19,
+    /// `vectorcall` (unstable in Rust).
+    UnstableConvention = 20,
+    /// A record whose layout the rendering cannot reproduce with `repr(C)`, `packed` and
+    /// `align` (packed and over-aligned at once, a field placed below its alignment): it is
+    /// rendered as sized bytes with no fields.
+    LayoutNotReproduced = 21,
+    /// Two declarations render to one Rust name in one namespace; the later in the kind order
+    /// (records, enums, typedefs, functions, variables, constants) is dropped.
+    NameClash = 22,
+    /// Uses, by value, a declaration that was itself dropped or rendered opaque.
+    DependsOnDropped = 23,
+    /// Passes by value a record whose rendering is not ABI-exact (padding the rendering
+    /// inserted, bytes in place of a field): the call would classify it differently.
+    ByValueNotExact = 24,
+    /// Uses by value a record or enum that was only declared.
+    IncompleteByValue = 25,
+    /// A string macro with an interior NUL: no `CStr` literal holds it.
+    StringWithNul = 26,
+    /// `returns_twice` (`setjmp`): Rust cannot call it soundly.
+    ReturnsTwice = 27,
+    /// A typedef of `void`, or another type that is not a value.
+    NotAValue = 28,
+    /// A bitfield whose bits span more than the sixteen bytes an accessor reads.
+    BitfieldWindow = 29,
+    /// A declaration in a C++ namespace (the rendering makes no nested modules yet).
+    CppNamespace = 30,
+    /// An overload set of more than one member.
+    CppOverloads = 31,
+    /// A method, constructor or destructor.
+    CppMethod = 32,
+    /// A record with base classes.
+    CppBases = 33,
+    /// A record that is not trivially copyable.
+    CppRelocation = 34,
+    /// A reference type.
+    CppReference = 35,
+    /// A function that may throw.
+    CppMayThrow = 36,
+    /// A function-like macro that pastes tokens (`Py##cls##ArrType_Type` in
+    /// `PyArray_IsScalar`, numpy ndarrayobject.h:40) or assigns to an argument (`(out)=..`
+    /// in `PyArray_HasArrayInterfaceType`, ndarrayobject.h:28): its arguments are not values,
+    /// so no function of them has its meaning.
+    MacroPastesOrAssigns = 37,
+    /// A name Rust cannot spell even as a raw identifier (`self`, `Self`, `super`, `crate`,
+    /// `_`).
+    ReservedName = 40,
+    /// Left out by the import's `allow` or `block` lists: a finding too, so a dropped
+    /// declaration is always visible.
+    NotSelected = 41,
+    /// A function type outside a pointer (a typedef of a function type): Rust has no such
+    /// type; uses through a pointer render as `Option<unsafe extern fn>`.
+    FunctionTypedef = 42,
+    /// A variable the headers define with internal linkage (`static void **PyArray_API =
+    /// NULL;`, numpy __multiarray_api.h:644) where the rendering has no unit of the import's
+    /// to hold it in (see [`crate::key::UnitKey`]).
+    HeaderVariable = 43,
+}
+
+impl Unexpressed {
+    /// Every value, in byte order.
+    pub const ALL: &'static [Unexpressed] = &[
+        Unexpressed::FunctionLikeMacro,
+        Unexpressed::MacroNotConstant,
+        Unexpressed::InlineFunction,
+        Unexpressed::CppConstruct,
+        Unexpressed::Atomic,
+        Unexpressed::Complex,
+        Unexpressed::Vector,
+        Unexpressed::BitInt,
+        Unexpressed::ThreadLocal,
+        Unexpressed::Unprototyped,
+        Unexpressed::CallingConvention,
+        Unexpressed::Bitfield,
+        Unexpressed::WideString,
+        Unexpressed::Attribute,
+        Unexpressed::FrontEnd,
+        Unexpressed::MacroIsFragment,
+        Unexpressed::LongDouble,
+        Unexpressed::Float16,
+        Unexpressed::Float128,
+        Unexpressed::VariadicConvention,
+        Unexpressed::UnstableConvention,
+        Unexpressed::LayoutNotReproduced,
+        Unexpressed::NameClash,
+        Unexpressed::DependsOnDropped,
+        Unexpressed::ByValueNotExact,
+        Unexpressed::IncompleteByValue,
+        Unexpressed::StringWithNul,
+        Unexpressed::ReturnsTwice,
+        Unexpressed::NotAValue,
+        Unexpressed::BitfieldWindow,
+        Unexpressed::CppNamespace,
+        Unexpressed::CppOverloads,
+        Unexpressed::CppMethod,
+        Unexpressed::CppBases,
+        Unexpressed::CppRelocation,
+        Unexpressed::CppReference,
+        Unexpressed::CppMayThrow,
+        Unexpressed::MacroPastesOrAssigns,
+        Unexpressed::ReservedName,
+        Unexpressed::NotSelected,
+        Unexpressed::FunctionTypedef,
+        Unexpressed::HeaderVariable,
+    ];
+    /// The value's byte, as the record holds it.
+    pub const fn byte(self) -> u8 {
+        self as u8
+    }
+    /// The value of `byte`; `None` for a byte no value has.
+    pub const fn from_byte(byte: u8) -> Option<Unexpressed> {
+        match byte {
+            0 => Some(Unexpressed::FunctionLikeMacro),
+            1 => Some(Unexpressed::MacroNotConstant),
+            2 => Some(Unexpressed::InlineFunction),
+            3 => Some(Unexpressed::CppConstruct),
+            4 => Some(Unexpressed::Atomic),
+            5 => Some(Unexpressed::Complex),
+            6 => Some(Unexpressed::Vector),
+            7 => Some(Unexpressed::BitInt),
+            8 => Some(Unexpressed::ThreadLocal),
+            9 => Some(Unexpressed::Unprototyped),
+            10 => Some(Unexpressed::CallingConvention),
+            11 => Some(Unexpressed::Bitfield),
+            12 => Some(Unexpressed::WideString),
+            13 => Some(Unexpressed::Attribute),
+            14 => Some(Unexpressed::FrontEnd),
+            15 => Some(Unexpressed::MacroIsFragment),
+            16 => Some(Unexpressed::LongDouble),
+            17 => Some(Unexpressed::Float16),
+            18 => Some(Unexpressed::Float128),
+            19 => Some(Unexpressed::VariadicConvention),
+            20 => Some(Unexpressed::UnstableConvention),
+            21 => Some(Unexpressed::LayoutNotReproduced),
+            22 => Some(Unexpressed::NameClash),
+            23 => Some(Unexpressed::DependsOnDropped),
+            24 => Some(Unexpressed::ByValueNotExact),
+            25 => Some(Unexpressed::IncompleteByValue),
+            26 => Some(Unexpressed::StringWithNul),
+            27 => Some(Unexpressed::ReturnsTwice),
+            28 => Some(Unexpressed::NotAValue),
+            29 => Some(Unexpressed::BitfieldWindow),
+            30 => Some(Unexpressed::CppNamespace),
+            31 => Some(Unexpressed::CppOverloads),
+            32 => Some(Unexpressed::CppMethod),
+            33 => Some(Unexpressed::CppBases),
+            34 => Some(Unexpressed::CppRelocation),
+            35 => Some(Unexpressed::CppReference),
+            36 => Some(Unexpressed::CppMayThrow),
+            37 => Some(Unexpressed::MacroPastesOrAssigns),
+            40 => Some(Unexpressed::ReservedName),
+            41 => Some(Unexpressed::NotSelected),
+            42 => Some(Unexpressed::FunctionTypedef),
+            43 => Some(Unexpressed::HeaderVariable),
+            _ => None,
+        }
     }
 }
 
-byte_enum! {
-    /// A function's or variable's linkage, as C gives it.
-    ///
-    /// | linkage | C | where the code or data is |
-    /// |---|---|---|
-    /// | external | a plain or `extern` declaration; GNU `extern inline` (its body is for inlining only) | the library's symbol |
-    /// | internal | `static`, `static inline` (cpython object.h:316 `Py_REFCNT`; numpy ndarraytypes.h:1594 `PyArray_NDIM`) | each translation unit's own copy: the import's unit |
-    /// | inline | C99's `inline` without `extern` or `static`: an inline definition, whose external one the program need not have | the import's unit |
-    ///
-    /// A variable is external or internal (`static void **PyArray_API = NULL;`, numpy
-    /// __multiarray_api.h:644); `inline` is refused for one ([`ModelError::BadLinkage`]).
-    pub enum Linkage {
-        External = 0,
-        Internal = 1,
-        Inline = 2,
+/// A function's or variable's linkage, as C gives it.
+///
+/// | linkage | C | where the code or data is |
+/// |---|---|---|
+/// | external | a plain or `extern` declaration; GNU `extern inline` (its body is for inlining only) | the library's symbol |
+/// | internal | `static`, `static inline` (cpython object.h:316 `Py_REFCNT`; numpy ndarraytypes.h:1594 `PyArray_NDIM`) | each translation unit's own copy: the import's unit |
+/// | inline | C99's `inline` without `extern` or `static`: an inline definition, whose external one the program need not have | the import's unit |
+///
+/// A variable is external or internal (`static void **PyArray_API = NULL;`, numpy
+/// __multiarray_api.h:644); `inline` is refused for one ([`ModelError::BadLinkage`]).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Linkage {
+    External = 0,
+    Internal = 1,
+    Inline = 2,
+}
+
+impl Linkage {
+    /// Every value, in byte order.
+    pub const ALL: &'static [Linkage] = &[Linkage::External, Linkage::Internal, Linkage::Inline];
+    /// The value's byte, as the record holds it.
+    pub const fn byte(self) -> u8 {
+        self as u8
+    }
+    /// The value of `byte`; `None` for a byte no value has.
+    pub const fn from_byte(byte: u8) -> Option<Linkage> {
+        match byte {
+            0 => Some(Linkage::External),
+            1 => Some(Linkage::Internal),
+            2 => Some(Linkage::Inline),
+            _ => None,
+        }
     }
 }
 

@@ -95,23 +95,37 @@ pub use crate::carried::Carried;
 )]
 pub unsafe trait Portable {}
 
-macro_rules! portable {
-    ($($ty:ty),* $(,)?) => {
-        $(
-            // SAFETY: a value of this type is its bits, the same on every host and in every
-            // snapshot; it names nothing interned.
-            unsafe impl Portable for $ty {}
-        )*
-    };
-}
-
-portable! {
-    (), bool, char, u8, u16, u32, u64, u128, i8, i16, i32, i64, i128,
-    core::num::NonZeroU8, core::num::NonZeroU16, core::num::NonZeroU32, core::num::NonZeroU64,
-    core::num::NonZeroU128, core::num::NonZeroI8, core::num::NonZeroI16, core::num::NonZeroI32,
-    core::num::NonZeroI64, core::num::NonZeroI128,
-    str, ContentId, Fingerprint, ItemKey, CrateItemKey, NoItem,
-}
+// SAFETY: every type below is its plain bits, the same on every host and in every snapshot; none
+// names anything interned.
+unsafe impl Portable for () {}
+unsafe impl Portable for bool {}
+unsafe impl Portable for char {}
+unsafe impl Portable for u8 {}
+unsafe impl Portable for u16 {}
+unsafe impl Portable for u32 {}
+unsafe impl Portable for u64 {}
+unsafe impl Portable for u128 {}
+unsafe impl Portable for i8 {}
+unsafe impl Portable for i16 {}
+unsafe impl Portable for i32 {}
+unsafe impl Portable for i64 {}
+unsafe impl Portable for i128 {}
+unsafe impl Portable for core::num::NonZeroU8 {}
+unsafe impl Portable for core::num::NonZeroU16 {}
+unsafe impl Portable for core::num::NonZeroU32 {}
+unsafe impl Portable for core::num::NonZeroU64 {}
+unsafe impl Portable for core::num::NonZeroU128 {}
+unsafe impl Portable for core::num::NonZeroI8 {}
+unsafe impl Portable for core::num::NonZeroI16 {}
+unsafe impl Portable for core::num::NonZeroI32 {}
+unsafe impl Portable for core::num::NonZeroI64 {}
+unsafe impl Portable for core::num::NonZeroI128 {}
+unsafe impl Portable for str {}
+unsafe impl Portable for ContentId {}
+unsafe impl Portable for Fingerprint {}
+unsafe impl Portable for ItemKey {}
+unsafe impl Portable for CrateItemKey {}
+unsafe impl Portable for NoItem {}
 
 // SAFETY: every element is `Portable`.
 unsafe impl<T: Portable, const N: usize> Portable for [T; N] {}
@@ -122,24 +136,34 @@ unsafe impl<T: Portable + ?Sized> Portable for &T {}
 // SAFETY: nothing, or a `Portable` value.
 unsafe impl<T: Portable> Portable for Option<T> {}
 
-macro_rules! portable_tuples {
-    ($(($($name:ident),+)),* $(,)?) => {
-        $(
-            // SAFETY: every field is `Portable`.
-            unsafe impl<$($name: Portable),+> Portable for ($($name,)+) {}
-        )*
-    };
+// SAFETY: every tuple field is `Portable`.
+unsafe impl<A: Portable> Portable for (A,) {}
+unsafe impl<A: Portable, B: Portable> Portable for (A, B) {}
+unsafe impl<A: Portable, B: Portable, C: Portable> Portable for (A, B, C) {}
+unsafe impl<A: Portable, B: Portable, C: Portable, D: Portable> Portable for (A, B, C, D) {}
+unsafe impl<A: Portable, B: Portable, C: Portable, D: Portable, E: Portable> Portable
+    for (A, B, C, D, E)
+{
 }
-
-portable_tuples! {
-    (A),
-    (A, B),
-    (A, B, C),
-    (A, B, C, D),
-    (A, B, C, D, E),
-    (A, B, C, D, E, F),
-    (A, B, C, D, E, F, G),
-    (A, B, C, D, E, F, G, H),
+unsafe impl<A: Portable, B: Portable, C: Portable, D: Portable, E: Portable, F: Portable> Portable
+    for (A, B, C, D, E, F)
+{
+}
+unsafe impl<A: Portable, B: Portable, C: Portable, D: Portable, E: Portable, F: Portable, G: Portable>
+    Portable for (A, B, C, D, E, F, G)
+{
+}
+unsafe impl<
+    A: Portable,
+    B: Portable,
+    C: Portable,
+    D: Portable,
+    E: Portable,
+    F: Portable,
+    G: Portable,
+    H: Portable,
+> Portable for (A, B, C, D, E, F, G, H)
+{
 }
 
 /// Which item: the hash of what it is in (its module, impl, trait, enum or body), its kind,

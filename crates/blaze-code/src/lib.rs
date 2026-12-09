@@ -4,7 +4,7 @@
 //! The unified code record format (`bzcode10`: `Emitted`, `Sealed`, `RecordView`, `seal`,
 //! `encode`, `read`, `place`) lives in `blaze-tier::record`.
 
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]

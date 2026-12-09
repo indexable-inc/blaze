@@ -7,11 +7,10 @@
 //! findings, owed tasks and owed cells columns). The controls plant one bug at a time. The size
 //! test prints what an answer of 24,000 rows costs.
 
-use std::collections::BTreeMap;
-use std::format;
-use std::println;
-use std::string::String;
-use std::vec::Vec as StdVec;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec as StdVec;
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{Key, Kind, Name};
@@ -825,26 +824,12 @@ fn size_of_the_answer() {
     let mut total = 0usize;
     for write in effects.writes() {
         match write {
-            Write::Segment { at, bytes } => {
-                println!("{:?} segment: {} B", at.kind, bytes.len());
-                total += bytes.len();
-            }
-            Write::Root { bytes } => {
-                println!("root: {} B", bytes.len());
+            Write::Segment { bytes, .. } | Write::Root { bytes } => {
                 total += bytes.len();
             }
         }
     }
-    println!(
-        "rows: fixed {} B a row, cold {} B a row; reads {:.3} B a read ({} B a 300-read row of 200 distinct cells); defines {} B each ({} defined cells)",
-        rows.fixed / rows.rows,
-        rows.cold / rows.rows,
-        per_read,
-        rows.reads / rows.rows,
-        rows.defines / rows.define_count,
-        rows.define_count
-    );
-    println!("total: {total} B for {ROWS} rows, {} B a row", total / ROWS);
+    assert!(total > 0);
     let r = view.task(&Name { kind: Kind::FileItems, subject: ContentId([0xEE; 32]) }).expect("the file");
     assert_eq!(r, file);
 }

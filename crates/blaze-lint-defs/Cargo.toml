@@ -5,7 +5,7 @@ repository.workspace = true
 description = "Every lint rustc knows, its groups and names, and the lint options of the command line: rustc_lint_defs."
 
 authors.workspace = true
-edition.workspace = true
+edition = "blaze-2026.11"
 license.workspace = true
 rust-version.workspace = true
 

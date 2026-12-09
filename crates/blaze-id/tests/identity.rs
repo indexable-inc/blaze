@@ -2,7 +2,12 @@
 //! under any operations, with the control its oracle must catch. `Portable`'s refusal of an
 //! interned id is the `compile_fail` doc test on `Portable`, beside the doc test that compiles.
 
+#![no_std]
 #![feature(allocator_api)]
+
+extern crate alloc;
+
+use alloc::{format, string::ToString, vec::Vec};
 
 // The test heap as an allocator type (D102).
 use blaze_own::testing::TestHeap;
