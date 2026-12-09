@@ -140,7 +140,7 @@ using alloc: Alloc<'a> {
                 && self.checked.promoted.binary_search(&expr).is_ok()
         });
         let (current, adjusted) = if let Some((_, ty)) = promoted
-            && !matches!(self.expr(expr)?, Expr::Ref { .. })
+            && !matches!(self.expr(expr)?, Expr::Ref { .. } | Expr::Index { .. })
         {
             let ty = self.check_type(ty)?;
             (self.constant(ty, ConstKind::Promoted(expr.0))?, &adjusted[1..])
@@ -366,6 +366,25 @@ using alloc: Alloc<'a> {
                 };
                 let builtin = usize_index
                     && matches!(self.node(base_ty)?, PNode::Array(..) | PNode::Slice(_));
+                let base = if self.checked.promoted.binary_search(&expr).is_ok() {
+                    // This record contains the original base. The index is evaluated at runtime.
+                    let raw = self.check_type(self.raw_ty(base_expr)?)?;
+                    let pointee = self.ground_types[raw.index()];
+                    let reference = self.new_type(PNode::Ref(Mutbl::Not, pointee))?;
+                    let address = self.constant(reference, ConstKind::Promoted(expr.0))?;
+                    let address = self.to_place(address, base_expr)?;
+                    let base = self.project(address, Proj::Deref, raw)?;
+                    let adjusts = self.adjustments(base_expr);
+                    if adjusts.is_empty() {
+                        base
+                    } else {
+                        let operand = self.consume(base)?;
+                        let adjusted = self.apply_adjustments(base_expr, operand, &adjusts)?;
+                        self.to_place(adjusted, base_expr)?
+                    }
+                } else {
+                    self.place_base(base_expr)?
+                };
                 if !builtin {
                     let mutbl =
                         if self.checked.index_is_mut(expr) { Mutbl::Mut } else { Mutbl::Not };
@@ -373,10 +392,6 @@ using alloc: Alloc<'a> {
                         expr: Some(expr),
                         name: if mutbl == Mutbl::Mut { "index_mut" } else { "index" },
                     })?;
-                    if self.checked.promoted.binary_search(&expr).is_ok() {
-                        return Err(self.unsupported(expr, "promoted overloaded indexing in AIR"));
-                    }
-                    let base = self.place_base(base_expr)?;
                     let self_ty = self.ground_types[base_ty.index()];
                     let index_ty = self.ground_types[index_ty.index()];
                     let args = self
@@ -394,7 +409,6 @@ using alloc: Alloc<'a> {
                         Some(index),
                     );
                 }
-                let base = self.place_base(base)?;
                 let idx = self.operand(index)?;
                 let idx = self.to_place(idx, index)?;
                 let (idx_ty, base_ty) =
@@ -521,6 +535,20 @@ using alloc: Alloc<'a> {
             let operand = self.operand(expr)?;
             self.to_place(operand, expr)
         }
+    }
+
+    fn operator_reference(
+        &mut self,
+        expr: ExprId,
+        mutbl: Mutbl,
+        kind: BorrowKind,
+    ) -> Result<(Operand, u32), BuildError> using alloc: Alloc<'a> {
+        let place = self.place_base(expr)?;
+        let pointee = self.ground_types[self.air.0.places[place.index()].ty.index()];
+        let ty = self.new_type(PNode::Ref(mutbl, pointee))?;
+        let reference = self.temp(ty, expr)?;
+        let loan = self.borrow(reference, place, kind, self.span(expr))?;
+        Ok((Operand::Move(reference), loan))
     }
 
     fn literal(&mut self, expr: ExprId, lit: Lit) -> Result<Operand, BuildError>
@@ -1334,6 +1362,17 @@ using alloc: Alloc<'a> {
                 self.short_circuit(expr, lhs, rhs, dest)
             }
             Expr::Binary { op, lhs, rhs } => {
+                if matches!(
+                    op,
+                    RustBin::Eq | RustBin::Ne | RustBin::Lt | RustBin::Le | RustBin::Gt | RustBin::Ge
+                ) && let Some((item, args)) = self.callee_of(expr)
+                {
+                    let (lhs, _) = self.operator_reference(lhs, Mutbl::Not, BorrowKind::Shared)?;
+                    let (rhs, _) = self.operator_reference(rhs, Mutbl::Not, BorrowKind::Shared)?;
+                    let args = self.ground_args(args)?;
+                    let callee = self.direct_callee(item, args, true)?;
+                    return self.emit_call(callee, &[lhs, rhs], &[], Some(dest), expr);
+                }
                 let lhs = self.operand(lhs)?;
                 let lhs = self.freeze(lhs, expr)?;
                 let rhs = self.operand(rhs)?;
@@ -1354,8 +1393,16 @@ using alloc: Alloc<'a> {
                 self.unit(dest, span)
             }
             Expr::AssignOp { op, lhs, rhs } => {
-                if self.callee_of(expr).is_some() {
-                    return Err(self.unsupported(expr, "an overloaded compound assignment"));
+                if let Some((item, args)) = self.callee_of(expr) {
+                    // Reserve the receiver before the RHS, which can still read the receiver.
+                    let (lhs, loan) =
+                        self.operator_reference(lhs, Mutbl::Mut, BorrowKind::TwoPhase)?;
+                    let rhs = self.operand(rhs)?;
+                    let rhs = self.freeze(rhs, expr)?;
+                    let args = self.ground_args(args)?;
+                    let callee = self.direct_callee(item, args, true)?;
+                    self.emit(StmtKind::TwoPhaseActivate(loan), span)?;
+                    return self.emit_call(callee, &[lhs, rhs], &[], Some(dest), expr);
                 }
                 let rhs = self.operand(rhs)?;
                 let lhs = self.place(lhs)?;
@@ -1389,29 +1436,7 @@ using alloc: Alloc<'a> {
                 if self.operand_type(operand) == ty {
                     return self.assign(dest, Value::Use(operand), span);
                 }
-                let operand = self.scalar_base_operand(expr, operand)?;
-                let from = self.node(self.operand_type(operand))?;
-                let to = self.node(ty)?;
-                if let PNode::Adt(item, _) = from
-                    && matches!(to, PNode::Int(_) | PNode::Uint(_))
-                {
-                    let source = match operand {
-                        Operand::Copy(place) => place,
-                        Operand::Move(_) | Operand::Const(_) => {
-                            let temp = self.temp(self.operand_type(operand), expr)?;
-                            self.assign(temp, Value::Use(operand), span)?;
-                            temp
-                        }
-                    };
-                    let operand = self.enum_discriminant(expr, source, item)?;
-                    return self.assign(
-                        dest,
-                        Value::Cast { kind: CastKind::IntToInt, operand, ty },
-                        span,
-                    );
-                }
-                let kind = self.cast_kind(expr, from, to)?;
-                self.assign(dest, Value::Cast { kind, operand, ty }, span)
+                self.cast(expr, dest, operand, ty)
             }
             Expr::Tuple { elems } | Expr::Array { elems } => {
                 let kind = if matches!(self.expr(expr)?, Expr::Tuple { .. }) {
@@ -2042,6 +2067,53 @@ using alloc: Alloc<'a> {
         self.begin(join)
     }
 
+    fn cast(
+        &mut self,
+        expr: ExprId,
+        dest: PlaceId,
+        operand: Operand,
+        ty: AirTy,
+    ) -> Result<(), BuildError> using alloc: Alloc<'a> {
+        let span = self.span(expr);
+        let mut operand = self.scalar_base_operand(expr, operand)?;
+        let mut from = self.node(self.operand_type(operand))?;
+        let to = self.node(ty)?;
+        if let PNode::Adt(item, _) = from
+            && matches!(to, PNode::Int(_) | PNode::Uint(_))
+        {
+            let source = match operand {
+                Operand::Copy(place) => place,
+                Operand::Move(_) | Operand::Const(_) => {
+                    let temp = self.temp(self.operand_type(operand), expr)?;
+                    self.assign(temp, Value::Use(operand), span)?;
+                    temp
+                }
+            };
+            let operand = self.enum_discriminant(expr, source, item)?;
+            return self.assign(dest, Value::Cast { kind: CastKind::IntToInt, operand, ty }, span);
+        }
+        if matches!(from, PNode::FnDef(..)) && matches!(to, PNode::Int(_) | PNode::Uint(_)) {
+            // Reification produces a code address. A thin raw pointer carries it without
+            // needing the function signature for a call that will never occur here.
+            let unit = self.new_type(PNode::Tuple(List::EMPTY))?;
+            from = PNode::Ptr(Mutbl::Not, self.ground_types[unit.index()]);
+            let ptr = self.new_type(from)?;
+            operand = self.cast_value(expr, operand, ptr, CastKind::ReifyFnPointer)?;
+        }
+        let mut kind = self.cast_kind(expr, from, to)?;
+        let address = PNode::Uint(blaze_typeck::UintTy::Usize);
+        // Stage B's address conversions require pointer-width integers.
+        if kind == CastKind::ExposeAddr && to != address {
+            let address = self.new_type(address)?;
+            operand = self.cast_value(expr, operand, address, kind)?;
+            kind = CastKind::IntToInt;
+        } else if kind == CastKind::FromExposedAddr && from != address {
+            let address = self.new_type(address)?;
+            operand = self.cast_value(expr, operand, address, CastKind::IntToInt)?;
+        }
+        self.assign(dest, Value::Cast { kind, operand, ty }, span)
+    }
+
     fn cast_kind(&self, expr: ExprId, from: PNode, to: PNode) -> Result<CastKind, BuildError> {
         let float = |ty| matches!(ty, PNode::Float(_));
         let integer = |ty| {
@@ -2056,7 +2128,9 @@ using alloc: Alloc<'a> {
             _ if integer(from) && float(to) => CastKind::IntToFloat,
             _ if float(from) && integer(to) => CastKind::FloatToInt,
             _ if float(from) && float(to) => CastKind::FloatToFloat,
-            _ if matches!(from, PNode::FnDef(..)) && matches!(to, PNode::FnPtr(..)) => {
+            _ if matches!(from, PNode::FnDef(..))
+                && matches!(to, PNode::FnPtr(..) | PNode::Ptr(..)) =>
+            {
                 CastKind::ReifyFnPointer
             }
             _ if matches!(from, PNode::FnPtr(..)) && matches!(to, PNode::Ptr(..)) => {

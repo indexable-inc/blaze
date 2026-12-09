@@ -3,7 +3,7 @@
 use core::alloc::Allocator;
 
 use blaze_air::lower_stage_b::{
-    DropField, DropFlags, DropPlan, DropState, DropStep, StageBError, VariantDrop,
+    DropField, DropFlags, DropPlan, DropProjection, DropState, DropStep, StageBError, VariantDrop,
 };
 use blaze_air::tys::{
     AirBodyView, AirTy, Block, BorrowKind, Callee, CalleeId, LocalKind, Operand, PlaceId,
@@ -172,10 +172,13 @@ pub(crate) fn analyze<A: Allocator + Copy>(
         let step_start = analysis.steps.len();
         let state = if !inits.reached[block.index()] {
             State::Uninit
+        } else if indirect(view, row.place) {
+            // An overwrite drops the pointee independently of the pointer's move state.
+            State::Init
         } else if let Some(what) = uncertain[place.local.index()] {
             State::Unsupported(what)
-        } else if indirect(view, row.place) {
-            State::Unsupported("automatic drop through a non-owning place")
+        } else if indexed(view, row.place) {
+            State::Init
         } else {
             let drop = DropAt {
                 view,
@@ -258,9 +261,17 @@ fn children_of(
 }
 
 fn indirect(view: AirBodyView<'_>, mut place: PlaceId) -> bool {
+    has_projection(view, place, |proj| matches!(proj, Proj::Deref))
+}
+
+fn indexed(view: AirBodyView<'_>, place: PlaceId) -> bool {
+    has_projection(view, place, |proj| matches!(proj, Proj::Index(_)))
+}
+
+fn has_projection(view: AirBodyView<'_>, mut place: PlaceId, matches: impl Fn(Proj) -> bool) -> bool {
     loop {
         let row = view.places[place.index()];
-        if matches!(row.projection, Some(Proj::Deref)) {
+        if row.projection.is_some_and(&matches) {
             return true;
         }
         let Some(parent) = row.parent else {
@@ -413,24 +424,36 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
                 let variants = &self.variants[range.range()];
                 let mut arms = Vec::new_in(alloc);
                 let mut branch = Vec::new_in(alloc);
-                let mut fields = Vec::new_in(alloc);
                 for (index, variant) in variants.iter().enumerate() {
                     if !variant.inhabited || variant.fields == 0 {
                         continue;
                     }
-                    let downcast = children.iter().find_map(|&(_, child, _)| {
+                    let downcast = children.iter().find_map(|&(_, child, original)| {
                         (self.flow.place(child).proj == Some(FlowProj::Downcast(index as u32)))
-                            .then_some(child)
+                            .then_some((child, original))
                     });
-                    if let Some(downcast) = downcast {
-                        self.push_children(
-                            children_of(self.children, downcast),
+                    if let Some((downcast, original)) = downcast {
+                        let variant_kind = self.kind(original);
+                        if !self.split[downcast.index()] {
+                            match variant_kind {
+                                DropKind::Static => branch.push(DropStep::Field(DropField { place, flagged: false })),
+                                DropKind::Flag => branch.push(DropStep::Field(DropField { place: original, flagged: true })),
+                                DropKind::Nothing => {}
+                                DropKind::Open => {
+                                    return Err("an untouched enum variant with a partial payload");
+                                }
+                            }
+                        } else {
+                            self.collect_children(
+                            DropField { place: original, flagged: variant_kind == DropKind::Flag },
+                            Some(index as u32),
+                            variant_kind != DropKind::Nothing,
                             core::iter::repeat_n(None, variant.fields),
-                            &mut fields,
+                            &mut branch,
+                            analysis,
+                            alloc,
                             Self::field_index,
-                        )?;
-                        for child in fields.drain(..) {
-                            self.collect(child, &mut branch, analysis, alloc)?;
+                            )?;
                         }
                     } else {
                         // This variant had no projected moves. Its drop glue can
@@ -454,11 +477,7 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
             }
             Some(Shape::Destructor) => return Ok(()),
             _ => {
-                let mut fields = Vec::new_in(alloc);
-                self.push_fields(place, &mut fields)?;
-                for child in fields {
-                    self.collect(child, steps, analysis, alloc)?;
-                }
+                self.collect_fields(field, kind != DropKind::Nothing, steps, analysis, alloc)?;
             }
         }
         Ok(())
@@ -471,34 +490,35 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
         }
     }
 
-    fn push_fields(
+    fn collect_fields(
         &self,
-        place: PlaceId,
-        pending: &mut Vec<PlaceId, A>,
+        owner: DropField,
+        initialized: bool,
+        steps: &mut Vec<DropStep, A>,
+        analysis: &mut DropAnalysis<A>,
+        alloc: A,
     ) -> Result<(), &'static str> {
-        let ty = self.view.places[place.index()].ty;
-        let parent = self.places[place.index()];
-        let children = children_of(self.children, parent);
+        let ty = self.view.places[owner.place.index()].ty;
         let incomplete = "partial drop requires a complete field tree without a custom destructor";
         match self.view.tys.get(ty) {
             Some(PortableTy::Tuple(types) | PortableTy::Record { fields: types, .. }) => {
                 let Some(types) = self.view.tys.list(types) else {
                     return Err("partial drop tuple field types");
                 };
-                self.push_children(children, types.map(Some), pending, Self::field_index)
+                self.collect_children(owner, None, initialized, types.map(Some), steps, analysis, alloc, Self::field_index)
             }
             Some(PortableTy::Closure { .. }) => {
                 // Closures have a single field, their capture tuple.
-                self.push_children(children, core::iter::once(None), pending, Self::field_index)
+                self.collect_children(owner, None, initialized, core::iter::once(None), steps, analysis, alloc, Self::field_index)
             }
             Some(PortableTy::Adt { .. }) => {
                 let Some(Shape::Struct(count)) = self.shapes[ty.index()] else { return Err(incomplete) };
-                self.push_children(children, core::iter::repeat_n(None, count), pending, Self::field_index)
+                self.collect_children(owner, None, initialized, core::iter::repeat_n(None, count), steps, analysis, alloc, Self::field_index)
             }
             Some(PortableTy::Array(elem, count)) => {
                 let count = usize::try_from(count).map_err(|_| "partial array drop length")?;
                 let types = core::iter::repeat_n(Some(elem), count);
-                self.push_children(children, types, pending, |proj| match proj {
+                self.collect_children(owner, None, initialized, types, steps, analysis, alloc, |proj| match proj {
                     FlowProj::ConstantIndex { offset, from_end: false, .. } => Some(offset),
                     _ => None,
                 })
@@ -507,28 +527,37 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
         }
     }
 
-    fn push_children(
+    fn collect_children(
         &self,
-        children: &[(FlowPlace, FlowPlace, PlaceId)],
+        owner: DropField,
+        variant: Option<u32>,
+        initialized: bool,
         types: impl ExactSizeIterator<Item = Option<AirTy>>,
-        pending: &mut Vec<PlaceId, A>,
+        steps: &mut Vec<DropStep, A>,
+        analysis: &mut DropAnalysis<A>,
+        alloc: A,
         index: impl Fn(FlowProj) -> Option<u32>,
     ) -> Result<(), &'static str> {
-        if children.len() < types.len() {
-            return Err("partial drop has an unrepresented field");
-        }
-        let start = pending.len();
-        pending.resize(start + types.len(), PlaceId(u32::MAX));
+        let children = children_of(self.children, self.places[owner.place.index()]);
+        let mut fields = Vec::new_in(alloc);
+        fields.resize(types.len(), None);
         for &(_, child, original) in children {
             if let Some(field) = self.flow.place(child).proj.and_then(&index)
-                && let Some(slot) = pending[start..].get_mut(field as usize)
+                && let Some(slot) = fields.get_mut(field as usize)
             {
-                *slot = original;
+                *slot = Some(original);
             }
         }
-        for (field, ty) in pending[start..].iter().zip(types) {
-            if self.view.places.get(field.index()).is_none_or(|place| ty.is_some_and(|ty| place.ty != ty)) {
-                return Err("partial drop has an unrepresented field");
+        for (index, (field, ty)) in fields.into_iter().zip(types).enumerate() {
+            if let Some(place) = field {
+                if ty.is_some_and(|ty| self.view.places[place.index()].ty != ty) {
+                    return Err("partial drop field type differs from its parent layout");
+                }
+                self.collect(place, steps, analysis, alloc)?;
+            } else if initialized {
+                // A missing projection could only have been initialized or moved with its owner.
+                let field = u32::try_from(index).map_err(|_| "partial drop field index exceeds u32")?;
+                steps.push(DropStep::Untouched { owner, projection: DropProjection { variant, field } });
             }
         }
         Ok(())
@@ -667,13 +696,26 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
     }
 
     fn mark_uncertain(&mut self, place: PlaceId, what: &'static str) {
-        self.uncertain[self.view.places[place.index()].local.index()] = Some(what);
+        if !indirect(self.view, place) {
+            self.uncertain[self.view.places[place.index()].local.index()] = Some(what);
+        }
     }
 
     fn write(&mut self, place: PlaceId) -> FlowPlace {
+        // Pointee writes and dynamic-index replacements preserve the owner's move state.
+        if indirect(self.view, place) || indexed(self.view, place) {
+            return self.scratch;
+        }
+        self.invalidate(place, "drop after writing through an overlapping projection")
+    }
+
+    fn invalidate(&mut self, place: PlaceId, what: &'static str) -> FlowPlace {
+        if indirect(self.view, place) {
+            return self.scratch;
+        }
         self.changed[place.index()] = true;
         if self.ambiguous[place.index()] {
-            self.mark_uncertain(place, "drop after writing through an overlapping projection");
+            self.mark_uncertain(place, what);
         }
         self.place(place)
     }
@@ -681,15 +723,10 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
     fn operand(&mut self, operand: Operand) -> FlowOperand {
         match operand {
             Operand::Copy(place) => FlowOperand::Copy(self.place(place)),
+            // Reading a moved pointee leaves the pointer and its owner initialized.
+            Operand::Move(place) if indirect(self.view, place) => FlowOperand::Copy(self.place(place)),
             Operand::Move(place) => {
-                self.changed[place.index()] = true;
-                if self.ambiguous[place.index()] || indirect(self.view, place) {
-                    self.mark_uncertain(
-                        place,
-                        "drop after moving through an overlapping projection",
-                    );
-                }
-                FlowOperand::Move(self.place(place))
+                FlowOperand::Move(self.invalidate(place, "drop after moving through an overlapping projection"))
             }
             Operand::Const(_) => FlowOperand::Const,
         }
@@ -924,7 +961,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
                 );
             }
             StmtKind::Deinit(place) => {
-                let place = self.write(place);
+                let place = self.invalidate(place, "drop after deinitializing an overlapping projection");
                 self.builder.stmt(FlowStmtKind::Drop(place), span);
             }
             StmtKind::Assume(operand) => {

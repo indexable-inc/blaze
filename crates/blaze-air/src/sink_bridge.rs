@@ -9,9 +9,10 @@ use blaze_emit::opt::direct_isel::{
 };
 use blaze_emit::opt::misel::{MIseOpts, MIseStats, emit_mfunc_ssa_a64};
 use blaze_lir::builder::{FuncSink, LirSink, Sink};
-use blaze_lir::func::{Conv, FnAttrs, LirTables, LirTablesView, NONE, SigRec, SlotId, SlotRec};
+use blaze_lir::func::{Conv, FnAttrs, LirTables, LirTablesView, NONE, SigId, SigRec, SlotId, SlotRec};
 use blaze_lir::op::{Field, Layout};
 use blaze_lir::simplify::{AegraphOpts, AegraphStats, SimplifyError, aegraph_optimize};
+use blaze_lir::ty::Form;
 use blaze_lir::{
     Block, BlockKind, BuildError, Flags, Func, Op, Ty, Value, Verified, VerifyError, View,
     verify_in,
@@ -498,6 +499,20 @@ struct PlanSink<'a> {
     eligible: bool,
 }
 
+impl<'a> PlanSink<'a> {
+    fn new(alloc: Alloc<'a>) -> Self {
+        Self {
+            alloc,
+            tys: AVec::new_in(alloc),
+            kinds: AVec::new_in(alloc),
+            edges: AVec::new_in(alloc),
+            current: Block(NONE),
+            slots: 0,
+            eligible: true,
+        }
+    }
+}
+
 impl<'a> Sink<Alloc<'a>> for PlanSink<'a> {
     type State = Self;
 }
@@ -536,27 +551,67 @@ impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
         if !self.eligible {
             return;
         }
-        self.eligible = cold_direct_op(op) && !soft_float(ty.0)
-            && (op != Op::Select || extra.first().is_some_and(|&v| self.value_ty(Value(v)) == Ty::I1));
+        let tys = self.tys.as_slice();
+        let value_ty = |word: u32| tys.get(word as usize).copied().map_or(Ty::NONE, Ty);
+        let operand_ty = |index: usize| extra.get(index).map_or(Ty::NONE, |&word| value_ty(word));
+        let data_ty = value_ty(data);
+        let permits_vectors = match op {
+            Op::Load | Op::Store | Op::Bitcast | Op::Icmp | Op::Select
+            | Op::Param | Op::Freeze | Op::Uninit | Op::Jump | Op::Br | Op::Switch
+            | Op::Vconst | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Bitmask => true,
+            _ => direct_vector_alu(op, ty),
+        };
+        self.eligible = cold_direct_op(op) && !soft_float(ty.0) && (!ty.is_vector() || permits_vectors);
         self.eligible &= match op {
-            Op::Load => direct_integer(ty) || matches!(ty, Ty::F32 | Ty::F64 | Ty::I128)
-                || (ty.form() == blaze_lir::ty::Form::Vector && ty.bits(64) == 128),
-            Op::Sext => direct_integer(self.value_ty(Value(data)))
-                && (direct_integer(ty) || ty == Ty::I128),
+            // These are Data(Value) conversions. Load and Store use the selector's
+            // supported value types, which includes Q128 and excludes lane masks.
+            Op::Sext | Op::Zext => direct_integer(data_ty) && direct_wide_integer(ty),
+            Op::Trunc => direct_wide_integer(data_ty) && direct_integer(ty),
+            Op::Load => direct_mem_ty(ty),
+            Op::Store => direct_mem_ty(operand_ty(0)),
+            Op::Bitcast => (direct_q128(data_ty) && direct_q128(ty))
+                || (direct_scalar(data_ty) && direct_scalar(ty)),
+            Op::Icmp => direct_wide_integer(operand_ty(1))
+                || (direct_vector128(operand_ty(1)) && direct_mask(ty)),
+            Op::Select => operand_ty(0) == Ty::I1 && direct_mem_ty(ty),
+            Op::Param if ty.is_vector() => self.current != Block(0) && direct_vector_reg(ty),
+            Op::Freeze | Op::Uninit if ty.is_vector() => direct_vector_reg(ty),
+            Op::Vconst => direct_vector128(ty),
+            Op::Splat | Op::Insert => direct_splat(ty),
+            Op::Extract => direct_splat(operand_ty(0)),
+            Op::Bitmask => direct_mask(data_ty),
+            Op::Shuffle => direct_vector128(ty)
+                && operand_ty(0) == ty && operand_ty(1) == ty
+                && matches!(ty.lanes(), 1 | 2 | 4 | 8 | 16)
+                && extra.get(3..).is_some_and(|mask| {
+                    mask.len() == ty.lanes() as usize && mask.iter().all(|&lane| lane < 2 * ty.lanes())
+                }),
+            Op::Switch => direct_wide_integer(operand_ty(0)),
             // The prepared direct path does not carry a TLS symbol directory.
             Op::TlsAddr => false,
             _ => true,
         };
         match op.info().layout {
-            Layout::Data(Field::Value) => self.eligible &= data < val.0,
+            Layout::Data(Field::Value) => self.eligible &= data < val.0 && (!data_ty.is_vector() || permits_vectors),
             Layout::Extra(fields) => {
                 let mut supported = true;
-                let walked = walk(extra, fields, ty, &self.tys, &mut |word| {
+                let walked = walk(extra, fields, ty, tys, &mut |word| {
                     match word {
-                        Word::Value(v) => supported &= v < val.0,
-                        Word::Of(Field::Sig, sig) if matches!(op, Op::Call | Op::CallIndirect) => {
-                            supported &= tables.sigs.get(sig as usize)
-                                .is_some_and(|sig| sig.bits & SigRec::VARIADIC == 0);
+                        Word::Value(v) => {
+                            let operand = value_ty(v);
+                            supported &= v < val.0 && (!operand.is_vector()
+                                || (permits_vectors && direct_vector_reg(operand)));
+                        }
+                        Word::Of(Field::Sig, sig) if matches!(
+                            op, Op::Call | Op::CallIndirect | Op::TailCall | Op::TailCallIndirect
+                        ) => {
+                            supported &= tables.sigs.get(sig as usize).is_some_and(|row| {
+                                row.conv == Conv::C as u8 && row.bits & SigRec::VARIADIC == 0
+                            }) && {
+                                let sig = tables.sig(SigId(sig));
+                                sig.params.iter().chain(sig.rets).all(|p| direct_call_ty(Ty(p.ty)))
+                                    && (sig.rets.len() <= 1 || sig.rets.iter().all(|p| Ty(p.ty) != Ty::I128))
+                            };
                         }
                         _ => {}
                     }
@@ -584,7 +639,7 @@ impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
                 sig.conv != Conv::C as u8 || sig.bits & SigRec::VARIADIC != 0
             })
             || tables.compound_tys.iter().copied().any(soft_float)
-            || tables.sig_params.iter().any(|param| soft_float(param.ty))
+            || tables.sig_params.iter().any(|param| !direct_call_ty(Ty(param.ty)))
             || has_cycle(places, &self.edges, self.alloc)
         {
             return Ok(None);
@@ -609,6 +664,66 @@ impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
 
 fn direct_integer(ty: Ty) -> bool {
     matches!(ty, Ty::I1 | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::PTR)
+}
+
+fn direct_wide_integer(ty: Ty) -> bool {
+    direct_integer(ty) || ty == Ty::I128
+}
+
+fn direct_scalar(ty: Ty) -> bool {
+    direct_integer(ty) || matches!(ty, Ty::F32 | Ty::F64)
+}
+
+fn direct_call_ty(ty: Ty) -> bool {
+    direct_scalar(ty) || ty == Ty::I128
+}
+
+fn direct_vector128(ty: Ty) -> bool {
+    ty.form() == Form::Vector && ty.bits(64) == 128
+}
+
+fn direct_q128(ty: Ty) -> bool {
+    ty == Ty::I128 || direct_vector128(ty)
+}
+
+fn direct_mem_ty(ty: Ty) -> bool {
+    direct_scalar(ty) || direct_q128(ty)
+}
+
+fn direct_mask(ty: Ty) -> bool {
+    ty.form() == Form::Vector && ty.lane() == Ty::I1 && matches!(ty.lanes(), 2 | 4 | 8 | 16)
+}
+
+fn direct_vector_reg(ty: Ty) -> bool {
+    direct_vector128(ty) || direct_mask(ty)
+}
+
+fn direct_splat(ty: Ty) -> bool {
+    direct_vector128(ty)
+        && matches!(ty.lane(), Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::I128 | Ty::PTR | Ty::F32 | Ty::F64)
+}
+
+fn direct_vector_alu(op: Op, ty: Ty) -> bool {
+    if direct_mask(ty) {
+        return matches!(op, Op::And | Op::Or | Op::Xor | Op::Not);
+    }
+    if !direct_splat(ty) {
+        return false;
+    }
+    match ty.lane() {
+        Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::PTR => matches!(
+            op,
+            Op::Add | Op::Sub | Op::UaddSat | Op::UsubSat | Op::SaddSat | Op::SsubSat
+            | Op::Mul | Op::Smin | Op::Smax | Op::Umin | Op::Umax
+            | Op::And | Op::Or | Op::Xor | Op::Not | Op::Neg | Op::Shl | Op::Lshr | Op::Ashr
+        ),
+        Ty::F32 | Ty::F64 => matches!(
+            op,
+            Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Fneg | Op::Fabs | Op::Sqrt
+            | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
+        ),
+        _ => false,
+    }
 }
 
 fn soft_float(ty: u16) -> bool {
@@ -673,15 +788,7 @@ pub fn plan_stage_a_cold_direct_isel<'a>(
     if cx.entry_abi(opts.conv).map_err(SinkBridgeError::StageB)?.variadic.is_some() {
         return Ok(None);
     }
-    let sink = PlanSink {
-        alloc,
-        tys: AVec::new_in(alloc),
-        kinds: AVec::new_in(alloc),
-        edges: AVec::new_in(alloc),
-        current: Block(NONE),
-        slots: 0,
-        eligible: true,
-    };
+    let sink = PlanSink::new(alloc);
     let (plan, stats) = lower_stage_a_to_sink_in(body, cx, opts, sink, alloc)
         .map_err(SinkBridgeError::StageB)?;
     check_no_materialization(stats)?;
@@ -1098,6 +1205,58 @@ mod tests {
     }
 
     const LOWER: StageBOpts = StageBOpts { ptr_bits: 64, conv: Conv::C, coroutine_ty: None };
+
+    #[test]
+    fn cold_plan_rejects_unsupported_vector_memory_and_conversions() {
+        use blaze_lir::builder::MemAttrs;
+        use blaze_lir::ty::Scalar;
+
+        let alloc = heap().alloc();
+        let lanes = Ty::vector(Scalar::I16, 8).unwrap();
+        let narrow = Ty::vector(Scalar::I8, 8).unwrap();
+        let wide = Ty::vector(Scalar::I32, 8).unwrap();
+        for (op, ty, eligible) in [
+            (Op::Load, narrow, false),
+            (Op::Load, lanes, true),
+            (Op::Store, lanes, true),
+            (Op::Store, Ty::vector(Scalar::I1, 8).unwrap(), false),
+            (Op::Sext, wide, false),
+            (Op::Zext, wide, false),
+            (Op::Trunc, narrow, false),
+            (Op::Sext, Ty::I128, true),
+            (Op::Zext, Ty::I128, true),
+            (Op::Trunc, Ty::I1, true),
+        ] {
+            let mut builder = Builder::with_sink(64, alloc, PlanSink::new(alloc));
+            let signature = builder.sig(Conv::C, Variadic::No, &[], &[]);
+            builder.set_signature(signature);
+            let block = builder.create_block(BlockKind::Normal);
+            let slot = builder.slot(16, 4, SlotKind::Temp);
+            builder.begin(block);
+            let ptr = builder.slot_addr(slot);
+            let attrs = MemAttrs::default();
+            match op {
+                Op::Load => { builder.load(ty, Flags::NONE, ptr, 0, attrs); }
+                Op::Store => {
+                    let value = builder.vconst(lanes, &[0; 4]);
+                    let value = if ty == lanes { value } else {
+                        builder.icmp(blaze_lir::IntCond::Eq, value, value)
+                    };
+                    builder.store(Flags::NONE, value, ptr, 0, attrs);
+                }
+                _ => {
+                    let value = if ty.is_vector() {
+                        builder.vconst(lanes, &[0; 4])
+                    } else {
+                        builder.iconst(if op == Op::Trunc { Ty::I128 } else { Ty::I8 }, 1)
+                    };
+                    builder.convert(op, Flags::NONE, ty, value);
+                }
+            }
+            builder.ret(&[]);
+            assert_eq!(builder.finish_sink().unwrap().is_some(), eligible, "{op:?} {ty:?}");
+        }
+    }
 
     fn rich_fixture(alloc: Alloc<'_>) -> VerifiedStageB<Alloc<'_>> {
         let body = LinearGuard::new(rich_body(alloc), |body: AirBody| body.drop_with(alloc));

@@ -7,7 +7,8 @@
 use super::{Anchor, LibKey, NamesSource, PositionGap, PositionSource, Start, checker_of, position_at};
 use blaze_zir::nested::{NestedEnd, NestedKind};
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_mem::{Frame, Tag};
+use blaze_own::{AVec, Alloc, Erased};
 use blaze_surface::{Edition, ItemKind, Range};
 use blaze_typeck::ItemKey;
 
@@ -143,6 +144,7 @@ fn collect_all<'n>(
     edition: Edition,
     out: &mut blaze_hash::HashMap<ItemKey, Option<(LibKey, u32)>, Alloc<'n>>,
     alloc: Alloc<'_>,
+    outline_frame: &mut Frame,
 ) -> Result<(), PositionGap> {
     let mut bodies = AVec::new_in(alloc);
     bodies.push((top, 0u32, text));
@@ -163,9 +165,14 @@ fn collect_all<'n>(
             let start = usize::try_from(entry.range.start).map_err(|_| PositionGap::PastText)?;
             let end = usize::try_from(entry.range.end).map_err(|_| PositionGap::PastText)?;
             let part = body.get(start..end).ok_or(PositionGap::PastText)?;
-            let declaration = blaze_zir::file_items::outline_item(part, edition, alloc);
-            let item = declaration.items().first().ok_or(PositionGap::NoItem)?;
-            let name = item.name.map(|r| item.text(part, r)).unwrap_or("_");
+            let name = {
+                let erased = Erased::new(&*outline_frame);
+                let declaration = blaze_zir::file_items::outline_item(part, edition, erased.handle());
+                let item = declaration.items().first().ok_or(PositionGap::NoItem)?;
+                item.name.map(|r| item.text(part, r)).unwrap_or("_")
+            };
+            // The name borrows the source text, so no outline allocation survives the reset.
+            outline_frame.reset();
             let ordinal = ranks.entry((tag, name)).or_insert(0u32);
             let mut key = blaze_scope::task::key_of(krate, parent, tag, name, *ordinal);
             key.0.0[8] |= LibKey::INNER;
@@ -189,10 +196,17 @@ pub(super) fn in_source<'n, S: PositionSource<'n>>(
     let edition = names.edition_of(krate).ok_or(PositionGap::NoItem)?;
     let (top, old_start) = match names.cached_local_start(krate, wanted, |map_alloc| {
         let mut out = blaze_hash::HashMap::new_in(map_alloc);
+        let mut scan_frame = Frame::new(Tag::Parse).map_err(|_| PositionGap::NoItem)?;
+        let mut outline_frame = Frame::new(Tag::Parse).map_err(|_| PositionGap::NoItem)?;
         names.enclosing_keys(krate, |lib| {
             let anchor = Anchor::from_lib(names, lib).ok_or(PositionGap::NoItem)?;
             let text = anchor.text(names).ok_or(PositionGap::NoItem)?;
-            collect_all(key, lib, text, edition, &mut out, alloc)
+            {
+                let erased = Erased::new(&scan_frame);
+                collect_all(key, lib, text, edition, &mut out, erased.handle(), &mut outline_frame)?;
+            }
+            scan_frame.reset();
+            Ok(())
         })?;
         Ok(out)
     }) {
@@ -202,10 +216,16 @@ pub(super) fn in_source<'n, S: PositionSource<'n>>(
         }
         None => {
             let mut found = None;
+            let mut scan_frame = Frame::new(Tag::Parse).map_err(|_| PositionGap::NoItem)?;
             names.enclosing_keys(krate, |lib| {
                 let anchor = Anchor::from_lib(names, lib).ok_or(PositionGap::NoItem)?;
                 let text = anchor.text(names).ok_or(PositionGap::NoItem)?;
-                if let Some((_, start)) = find(key, lib, text, edition, Find::Key(wanted), alloc)? {
+                let hit = {
+                    let erased = Erased::new(&scan_frame);
+                    find(key, lib, text, edition, Find::Key(wanted), erased.handle())?
+                };
+                scan_frame.reset();
+                if let Some((_, start)) = hit {
                     if found.replace((anchor, start)).is_some() {
                         return Err(PositionGap::NoItem);
                     }

@@ -579,27 +579,35 @@ using alloc: Alloc<'a> {
         ty: AirTy,
     ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
         use blaze_air::tys::Proj;
-        // A projected product needs its siblings for partial-drop analysis.
+        // Partial drops need all fields of the product or selected enum variant.
         if matches!(projection, Proj::Field(_))
             && !self.air.0.places.iter().any(|place| {
                 place.parent == Some(base) && matches!(place.projection, Some(Proj::Field(_)))
             })
         {
-            let base_ty = self.air.0.places[base.index()].ty;
+            let base_row = self.air.0.places[base.index()];
+            let base_ty = base_row.ty;
+            let variant = match base_row.projection {
+                Some(Proj::Downcast(variant)) => Some(variant),
+                _ => None,
+            };
             let count = match self.node(base_ty)? {
                 PNode::Tuple(fields) | PNode::Record(_, fields) => fields.len,
                 PNode::Adt(item, _) => {
                     let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
-                    if adt.kind == blaze_typeck::AdtKind::Struct {
-                        adt.variants.first().ok_or(malformed("a struct without its variant"))?.fields.len
-                    } else {
-                        0
+                    match (adt.kind, variant) {
+                        (blaze_typeck::AdtKind::Struct, None)
+                        | (blaze_typeck::AdtKind::Enum, Some(_)) => adt.variants
+                            .get(variant.unwrap_or(0) as usize)
+                            .ok_or(malformed("an ADT variant index for sibling fields"))?
+                            .fields.len,
+                        _ => 0,
                     }
                 }
                 _ => 0,
             };
             for index in 0..count {
-                let field_ty = self.field_type(base_ty, 0, index)?;
+                let field_ty = self.field_type(base_ty, variant.unwrap_or(0), index)?;
                 self.intern_projection(base, Proj::Field(index), field_ty)?;
             }
         }

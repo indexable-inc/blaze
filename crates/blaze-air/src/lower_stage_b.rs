@@ -1120,7 +1120,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 let exception = self.builder.param(Ty::PTR);
                 let slot = self.exception.ok_or_else(|| self.unsupported("missing exception slot"))?;
                 let addr = self.builder.slot_addr(slot);
-                self.builder.store(Flags::NONE, exception, addr, 0, MemAttrs::default());
+                self.store_mem(exception, addr, 0);
                 self.builder.jump((block.body, &[]));
                 self.builder.begin(block.body);
             }
@@ -1234,17 +1234,37 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         self.builder.ptr_add(Flags::NONE, address, offset)
     }
 
+    // AIR booleans are i1 in SSA and occupy a whole byte in memory.
+    fn load_mem(&mut self, ty: Ty, address: Ssa, offset: i32) -> Ssa {
+        let memory_ty = if ty == Ty::I1 { Ty::I8 } else { ty };
+        let value = self.builder.load(memory_ty, Flags::NONE, address, offset, MemAttrs::default());
+        if ty == Ty::I1 {
+            self.builder.convert(Op::Trunc, Flags::NONE, Ty::I1, value)
+        } else {
+            value
+        }
+    }
+
+    fn store_mem(&mut self, value: Ssa, address: Ssa, offset: i32) {
+        let value = if self.builder.ty(value) == Ty::I1 {
+            self.builder.convert(Op::Zext, Flags::NONE, Ty::I8, value)
+        } else {
+            value
+        };
+        self.builder.store(Flags::NONE, value, address, offset, MemAttrs::default());
+    }
+
     fn read_wide(&mut self, address: Ssa, metadata: Ty) -> [Ssa; 2] {
-        let data = self.builder.load(Ty::PTR, Flags::NONE, address, 0, MemAttrs::default());
+        let data = self.load_mem(Ty::PTR, address, 0);
         let offset = (self.opts.ptr_bits / 8) as i32;
-        let meta = self.builder.load(metadata, Flags::NONE, address, offset, MemAttrs::default());
+        let meta = self.load_mem(metadata, address, offset);
         [data, meta]
     }
 
     fn write_wide(&mut self, address: Ssa, [data, metadata]: [Ssa; 2]) {
-        self.builder.store(Flags::NONE, data, address, 0, MemAttrs::default());
+        self.store_mem(data, address, 0);
         let offset = (self.opts.ptr_bits / 8) as i32;
-        self.builder.store(Flags::NONE, metadata, address, offset, MemAttrs::default());
+        self.store_mem(metadata, address, offset);
     }
 
     fn abi_resize(&mut self, value: Ssa, to: Ty, ext: Ext) -> Ssa {
@@ -1297,9 +1317,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             } else if let Some(bytes) = bytes {
                 let mut word = None;
                 for (start, chunk) in Self::word_chunks(bytes) {
-                    let part = self.builder.load(
-                        chunk, Flags::NONE, value, i32::from(offset + start), MemAttrs::default(),
-                    );
+                    let part = self.load_mem(chunk, value, i32::from(offset + start));
                     let part = self.abi_resize(part, Ty::I64, Ext::Zext);
                     word = Some(match word {
                         None => part,
@@ -1312,7 +1330,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 }
                 word.expect("an ABI word has at least one byte")
             } else {
-                self.builder.load(ty, Flags::NONE, value, i32::from(offset), MemAttrs::default())
+                self.load_mem(ty, value, i32::from(offset))
             }
         })
     }
@@ -1346,12 +1364,10 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                         self.builder.binary(Op::Lshr, Flags::NONE, value, bits)
                     };
                     let part = self.abi_resize(part, chunk, Ext::None);
-                    self.builder.store(
-                        Flags::NONE, part, address, i32::from(offset + start), MemAttrs::default(),
-                    );
+                    self.store_mem(part, address, i32::from(offset + start));
                 }
             } else {
-                self.builder.store(Flags::NONE, value, address, i32::from(offset), MemAttrs::default());
+                self.store_mem(value, address, i32::from(offset));
             }
         }
         Ok(())
@@ -1556,7 +1572,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 let [data, metadata] = self.read_wide(address, metadata);
                 PlaceAddress { data, metadata: Some(metadata) }
             }
-            None => PlaceAddress::thin(self.builder.load(Ty::PTR, Flags::NONE, address, 0, MemAttrs::default())),
+            None => PlaceAddress::thin(self.load_mem(Ty::PTR, address, 0)),
         }
     }
 
@@ -1571,7 +1587,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                     return state.value.ok_or(StageBError::Place { place });
                 }
                 let addr = self.address(place)?;
-                Ok(self.builder.load(ty, Flags::NONE, addr, 0, MemAttrs::default()))
+                Ok(self.load_mem(ty, addr, 0))
             }
             None => self.address(place),
         }
@@ -1593,7 +1609,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         }
         let addr = self.address(place)?;
         if layout.ty.is_some() {
-            self.builder.store(Flags::NONE, value, addr, 0, MemAttrs::default());
+            self.store_mem(value, addr, 0);
         } else {
             self.copy_aggregate(addr, value, layout.size);
         }
@@ -1662,7 +1678,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             }
             Some(ty_lir) => {
                 let address = self.cx.constant_address(&mut self.builder, id)?;
-                Ok(self.builder.load(ty_lir, Flags::NONE, address, 0, MemAttrs::default()))
+                Ok(self.load_mem(ty_lir, address, 0))
             }
             None => {
                 // An indirect by-value call may mutate or drop its argument in place.
@@ -1683,12 +1699,12 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
 
     fn store_drop_flag_value(&mut self, slot: SlotId, value: Ssa) {
         let addr = self.builder.slot_addr(slot);
-        self.builder.store(Flags::NONE, value, addr, 0, MemAttrs::default());
+        self.store_mem(value, addr, 0);
     }
 
     fn load_drop_flag(&mut self, slot: SlotId) -> Ssa {
         let addr = self.builder.slot_addr(slot);
-        self.builder.load(Ty::I8, Flags::NONE, addr, 0, MemAttrs::default())
+        self.load_mem(Ty::I8, addr, 0)
     }
 
     fn set_drop_flags(&mut self, place: PlaceId, initialized: bool) {
@@ -1849,7 +1865,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         let addr = self.add_offset(address, field.offset);
         match layout.ty {
             Some(ty) if value != ZST && self.builder.ty(value) == ty => {
-                self.builder.store(Flags::NONE, value, addr, 0, MemAttrs::default());
+                self.store_mem(value, addr, 0);
             }
             None if value != ZST && self.builder.ty(value).is_ptr() => {
                 let size = self.builder.iconst(self.builder.usize_ty(), u128::from(layout.size));
@@ -1892,7 +1908,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         let addr = self.address(place)?;
         let addr = self.add_offset(addr, offset);
         let value = self.tag_bits(ty, bits)?;
-        self.builder.store(Flags::NONE, value, addr, 0, MemAttrs::default());
+        self.store_mem(value, addr, 0);
         Ok(())
     }
 
@@ -1923,7 +1939,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         };
         let addr = self.address(place)?;
         let addr = self.add_offset(addr, offset);
-        let bits = self.builder.load(tag_ty, Flags::NONE, addr, 0, MemAttrs::default());
+        let bits = self.load_mem(tag_ty, addr, 0);
         if let Some((default, table)) = table {
             let mut value = self.tag_bits(result, default)?;
             for &(physical, logical) in table.iter() {
@@ -2026,7 +2042,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         } else if scalar == Some(Ty::PTR) {
             (source_ptr, None)
         } else {
-            let data = self.builder.load(Ty::PTR, Flags::NONE, source_ptr, 0, MemAttrs::default());
+            let data = self.load_mem(Ty::PTR, source_ptr, 0);
             (data, None)
         };
         let metadata = match metadata {
@@ -2038,7 +2054,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             UnsizeMetadata::Upcast(offset) => {
                 let table = old_metadata.ok_or_else(|| self.unsupported("missing source vtable for upcast"))?;
                 match offset {
-                    Some(offset) => self.builder.load(Ty::PTR, Flags::NONE, table, offset, MemAttrs::default()),
+                    Some(offset) => self.load_mem(Ty::PTR, table, offset),
                     None => table,
                 }
             }
@@ -2144,14 +2160,14 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 };
                 let pointer = self.operand(operand)?;
                 let offset = (self.opts.ptr_bits / 8) as i32;
-                let value = self.builder.load(metadata, Flags::NONE, pointer, offset, MemAttrs::default());
+                let value = self.load_mem(metadata, pointer, offset);
                 let layout = self.local_layout(ty)?;
                 if layout.ty.is_none() {
                     if layout.size != u64::from(self.opts.ptr_bits / 8) {
                         return Err(StageBError::Layout { ty });
                     }
                     let address = self.address(dest)?;
-                    self.builder.store(Flags::NONE, value, address, 0, MemAttrs::default());
+                    self.store_mem(value, address, 0);
                     return Ok(());
                 }
                 value
@@ -2194,7 +2210,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 let value = self.operand(operand)?;
                 match (source, target) {
                     (a, b) if a == b => value,
-                    (Some(_), None) => self.builder.load(Ty::PTR, Flags::NONE, value, 0, MemAttrs::default()),
+                    (Some(_), None) => self.load_mem(Ty::PTR, value, 0),
                     _ => return Err(self.unsupported("pointer cast changing metadata representation")),
                 }
             }
@@ -2280,7 +2296,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         let entry = self.builder.func_addr(reference);
         let addr = self.address(dest)?;
         let entry_addr = self.add_offset(addr, entry_offset);
-        self.builder.store(Flags::NONE, entry, entry_addr, 0, MemAttrs::default());
+        self.store_mem(entry, entry_addr, 0);
         for (&field, &value) in fields.iter().zip(values.iter()) {
             self.write_field(addr, field, value)?;
         }
@@ -2358,7 +2374,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                     }
                     IntrinsicResult::Value(IntrinsicValue::At(addr)) => {
                         let value = match layout.ty {
-                            Some(ty) => self.builder.load(ty, Flags::NONE, addr, 0, MemAttrs::default()),
+                            Some(ty) => self.load_mem(ty, addr, 0),
                             None => addr,
                         };
                         self.write(dest, value)?;
@@ -2372,14 +2388,14 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                         }
                         None => {
                             let addr = self.address(dest)?;
-                            self.builder.store(Flags::NONE, value, addr, 0, MemAttrs::default());
+                            self.store_mem(value, addr, 0);
                         }
                     },
                     IntrinsicResult::Pair(fields) => {
                         let addr = self.address(dest)?;
                         for (offset, value) in fields {
                             let at = self.add_offset(addr, offset);
-                            self.builder.store(Flags::NONE, value, at, 0, MemAttrs::default());
+                            self.store_mem(value, at, 0);
                         }
                     }
                     IntrinsicResult::Diverges => unreachable!(),
@@ -2421,14 +2437,11 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 .filter(|_| plan.wide_pointer_offset.saturating_add(u64::from(word) * 2) <= size)
                 .ok_or(StageBError::Layout { ty })?;
             let meta_offset = offset.checked_add(word as i32).ok_or(StageBError::Layout { ty })?;
-            let data = self.builder.load(Ty::PTR, Flags::NONE, value, offset, MemAttrs::default());
-            let table = self.builder.load(Ty::PTR, Flags::NONE, value, meta_offset, MemAttrs::default());
-            let argument = match plan.indirect {
+            let indirect = match plan.indirect {
                 Some(layout) => {
                     let slot = self.builder.slot(layout.size, layout.align, SlotKind::Temp);
                     let address = self.builder.slot_addr(slot);
                     let offset = i32::try_from(layout.pointer_offset).map_err(|_| StageBError::Layout { ty })?;
-                    self.builder.store(Flags::NONE, data, address, offset, MemAttrs::default());
                     for copy in plan.copies {
                         let source = self.builder.iconst(self.builder.usize_ty(), u128::from(copy.dest));
                         let source = self.builder.ptr_add(Flags::NONE, value, source);
@@ -2437,13 +2450,22 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                         let bytes = self.builder.iconst(self.builder.usize_ty(), u128::from(copy.size));
                         self.builder.bulk(Op::Memmove, Flags::NONE, dest, source, bytes, MemAttrs::default());
                     }
+                    Some((address, offset))
+                }
+                None => None,
+            };
+            let data = self.load_mem(Ty::PTR, value, offset);
+            let table = self.load_mem(Ty::PTR, value, meta_offset);
+            let argument = match indirect {
+                Some((address, offset)) => {
+                    self.store_mem(data, address, offset);
                     address
                 }
                 None => data,
             };
             [argument, table]
         };
-        let method = self.builder.load(Ty::PTR, Flags::NONE, table, method_offset, MemAttrs::default());
+        let method = self.load_mem(Ty::PTR, table, method_offset);
         Ok((method, argument))
     }
 
@@ -2472,7 +2494,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                     return Err(StageBError::Witness { callee });
                 }
                 let address = self.add_offset(table, u64::from(method_offset));
-                let method = self.builder.load(Ty::PTR, Flags::NONE, address, 0, MemAttrs::default());
+                let method = self.load_mem(Ty::PTR, address, 0);
                 self.stats.shared_witness_calls += 1;
                 (Target::Indirect(method), conv, true)
             }
@@ -2495,7 +2517,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                     return Err(StageBError::Witness { callee });
                 }
                 let address = self.add_offset(table, u64::from(method_offset));
-                let method = self.builder.load(Ty::PTR, Flags::NONE, address, 0, MemAttrs::default());
+                let method = self.load_mem(Ty::PTR, address, 0);
                 self.stats.shared_witness_calls += 1;
                 (Target::Indirect(method), conv, false)
             }
@@ -2799,7 +2821,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                     DropForward::Air(target) => {
                         let slot = self.exception.ok_or_else(|| self.unsupported("partial drop unwind storage"))?;
                         let addr = self.builder.slot_addr(slot);
-                        self.builder.store(Flags::NONE, raised, addr, 0, MemAttrs::default());
+                        self.store_mem(raised, addr, 0);
                         self.builder.jump((self.block(target)?.body, &[]));
                     }
                     DropForward::Resume => self.builder.resume(raised),
@@ -2813,7 +2835,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
     fn resume_exception(&mut self) -> Result<(), StageBError> {
         let slot = self.exception.ok_or_else(|| self.unsupported("resume without a landing"))?;
         let addr = self.builder.slot_addr(slot);
-        let exception = self.builder.load(Ty::PTR, Flags::NONE, addr, 0, MemAttrs::default());
+        let exception = self.load_mem(Ty::PTR, addr, 0);
         self.builder.resume(exception);
         Ok(())
     }
@@ -2913,7 +2935,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             let ty = self.asm_register_type(self.operand_ty(arg))?;
             let value = self.operand(arg)?;
             let value = if ty.is_vector() {
-                self.builder.load(ty, Flags::NONE, value, 0, MemAttrs::default())
+                self.load_mem(ty, value, 0)
             } else { value };
             inputs.push(value);
         }
@@ -2941,7 +2963,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                         else { self.builder.project(result, index as u32) };
                     if ty.is_vector() {
                         let address = self.address(dest)?;
-                        self.builder.store(Flags::NONE, value, address, 0, MemAttrs::default());
+                        self.store_mem(value, address, 0);
                     } else {
                         self.write(dest, value)?;
                     }
@@ -3101,7 +3123,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                         let ty = self.view.places[dest.0 as usize].ty;
                         let answer = match self.local_layout(ty)?.ty {
                             Some(Ty::NONE) => ZST,
-                            Some(ty) => self.builder.load(ty, Flags::NONE, address, 0, MemAttrs::default()),
+                            Some(ty) => self.load_mem(ty, address, 0),
                             None => address,
                         };
                         self.write(dest, answer)?;
@@ -3420,6 +3442,7 @@ mod tests {
                 return Ok(TypeLayout { size: 0, align: 1, stride: 1, kind: LayoutKind::Unsized { metadata: Ty::I64 }, fields: &[] });
             }
             let (size, align, kind, fields) = match tys.get(ty) {
+                Some(PortableTy::Bool) => (1, 1, LayoutKind::Scalar(Ty::I1), &[][..]),
                 Some(PortableTy::U8) => (1, 1, LayoutKind::Scalar(Ty::I8), &[][..]),
                 Some(PortableTy::I32) => (4, 4, LayoutKind::Scalar(Ty::I32), &[][..]),
                 Some(PortableTy::Usize) => (8, 8, LayoutKind::Scalar(Ty::I64), &[][..]),
@@ -3453,6 +3476,54 @@ mod tests {
 
     const EMPTY: Range = Range { start: 0, end: 0 };
     const OPTS: StageBOpts = StageBOpts { ptr_bits: 64, conv: Conv::C, coroutine_ty: None };
+
+    #[test]
+    fn address_taken_bool_uses_byte_memory_operations() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut types = PortableTys::new();
+            let boolean = types.push(PortableTy::Bool);
+            let raw = types.push(PortableTy::RawConst(boolean));
+            let mut body = AirBodyBuilder::new(types);
+            let result = add_local(&mut body, boolean, LocalKind::Return);
+            let parameter = add_local(&mut body, boolean, LocalKind::Param(0));
+            let address = add_local(&mut body, raw, LocalKind::Var(0));
+            add_statement(&mut body, StmtKind::Assign {
+                dest: address, value: Value::RawAddress { place: parameter, mutable: false },
+            });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: result, value: Value::Use(Operand::Copy(parameter)),
+            });
+            add_statement(&mut body, StmtKind::Return);
+            end_block(&mut body, 0);
+            let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
+            let mut facts = DispatchFacts {
+                enum_: None, niche: false, witness: WitnessPlan::Unavailable, captures: &[], coroutine: None,
+            };
+            let lowered = lower_stage_a_to_b(&body.verify().unwrap(), &mut facts, OPTS).unwrap();
+            let view = lowered.view();
+            let mut loaded = false;
+            let mut stored = false;
+            for inst in 0..view.ops.len() {
+                match view.op(inst) {
+                    Op::Load => {
+                        assert_eq!(view.ty(Ssa(inst as u32)), Ty::I8);
+                        loaded = true;
+                    }
+                    Op::Store => {
+                        assert_eq!(view.ty(view.operands(inst).value()), Ty::I8);
+                        stored = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(loaded && stored);
+            for bits in [0, 1] {
+                assert!(matches!(run_in(view, &[Val::Int(bits)], 256, alloc).unwrap(), Outcome::Returned(values)
+                    if values.as_slice() == [Val::Int(bits)]));
+            }
+        }
+    }
 
     #[test]
     fn reborrow_subslice_preserves_data_and_adjusted_length() {

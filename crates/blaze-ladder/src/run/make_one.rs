@@ -416,12 +416,18 @@ impl<'b, 'f> BuiltRef<'b, 'f> {
         }
     }
 
-    fn of_air(body: CodeBody<'b, 'f>, refs: &'b [Instance], statics: &'b [ItemKey], vtables: &'b [VtableRef]) -> Self {
+    fn of_air(
+        body: CodeBody<'b, 'f>,
+        refs: &'b [Instance],
+        statics: &'b [ItemKey],
+        thread_locals: &'b [ItemKey],
+        vtables: &'b [VtableRef],
+    ) -> Self {
         Self {
             body,
             refs,
             statics,
-            thread_locals: &[],
+            thread_locals,
             vtables,
             traps: &[],
             copy_insts: 0,
@@ -4264,9 +4270,11 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
     let from_coroutine = built_phase.from_coroutine;
     let built = match (&built_phase.own, from_coroutine) {
         (Some(OwnBuilt::PreparedAir(b)), _) => {
-            BuiltRef::of_air(CodeBody::PreparedAir(b), b.refs(), &[], b.vtables())
+            BuiltRef::of_air(CodeBody::PreparedAir(b), b.refs(), &[], &[], b.vtables())
         }
-        (Some(OwnBuilt::Air(b)), _) => BuiltRef::of_air(CodeBody::Lir(b.lir.verified()), &b.refs, &b.statics, &b.vtables),
+        (Some(OwnBuilt::Air(b)), _) => BuiltRef::of_air(
+            CodeBody::Lir(b.lir.verified()), &b.refs, &b.statics, b.statics.thread_locals(), &b.vtables,
+        ),
         (Some(OwnBuilt::Generated(b)), _) => BuiltRef::of(b),
         (None, Some((at, part))) => BuiltRef::of(work.stash[at].parts[part].as_ref().ok_or_else(twice)?),
         (None, None) => return Err(twice()),
@@ -6765,6 +6773,10 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
         let f = program.function(i);
         if f.body.is_none()
             || program.item_text(i).is_none()
+            // Trait method bodies may dispatch another trait method on `Self` (for example
+            // `ExactSizeIterator::len` calls `Iterator::size_hint(self)`).  A layout-erased
+            // instance would make that receiver non-ground and leave impl selection undecided.
+            || program.trait_of_method(tabled).is_some()
             || !matches!(f.kind, FnKind::Free | FnKind::Impl(_))
             || program.has_inline_for(i)
             || Some(tabled) == program.fn_lang(FnLang::DropInPlace)
@@ -7516,7 +7528,9 @@ fn canonicalize_callee<'f, P: FrontEnd>(
         return Ok(PolyCalleeStep::Use(callee));
     }
 
-    if !matches!(target_kind, FnKind::Free | FnKind::Impl(_)) {
+    // A trait default body can call another trait method on `Self`.  Keeping the
+    // declaration instance concrete is required for that nested impl selection.
+    if program.trait_of_method(callee.item).is_some() || !matches!(target_kind, FnKind::Free | FnKind::Impl(_)) {
         return Ok(PolyCalleeStep::Use(callee));
     }
 
