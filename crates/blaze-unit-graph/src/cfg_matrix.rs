@@ -392,6 +392,11 @@ impl core::error::Error for CfgMatrixError {}
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 struct Lit(u32);
 
+#[inline]
+fn idx(v: u32) -> usize {
+    usize::try_from(v).expect("u32 index fits in usize")
+}
+
 impl Lit {
     #[inline]
     const fn pos(var: u32) -> Self {
@@ -404,8 +409,8 @@ impl Lit {
     }
 
     #[inline]
-    const fn var(self) -> usize {
-        (self.0 >> 1) as usize
+    fn var(self) -> usize {
+        idx(self.0 >> 1)
     }
 
     #[inline]
@@ -615,8 +620,8 @@ using alloc: Alloc<'_>
                     return Err(CfgMatrixError::FuelExhausted);
                 }
                 *fuel -= 1;
-                let start = offs.as_slice()[ci] as usize;
-                let end = offs.as_slice()[ci + 1] as usize;
+                let start = idx(offs.as_slice()[ci]);
+                let end = idx(offs.as_slice()[ci + 1]);
                 let cl = &lits.as_slice()[start..end];
                 let mut satisfied = false;
                 let mut unassigned = 0usize;
@@ -678,8 +683,8 @@ using alloc: Alloc<'_>
                     return Err(CfgMatrixError::FuelExhausted);
                 }
                 *fuel -= 1;
-                let start = offs.as_slice()[confl_ci as usize] as usize;
-                let end = offs.as_slice()[confl_ci as usize + 1] as usize;
+                let start = idx(offs.as_slice()[idx(confl_ci)]);
+                let end = idx(offs.as_slice()[idx(confl_ci) + 1]);
                 for &q in &lits.as_slice()[start..end] {
                     if pivot == Some(q) {
                         continue;
@@ -733,7 +738,7 @@ using alloc: Alloc<'_>
             }
 
             // Backtrack trail to `bt_level`.
-            let bt_usize = bt_level as usize;
+            let bt_usize = idx(bt_level);
             let keep_len = trail_lim.as_slice()[bt_usize];
             while trail.len() > keep_len {
                 if let Some(lit) = trail.pop() {
@@ -859,7 +864,7 @@ using alloc: Alloc<'_>
                 stack.try_push(neg).map_err(|_| CfgMatrixError::AllocFailed)?;
             }
             Op::All(count) => {
-                let n = count as usize;
+                let n = usize::try_from(count).expect("operand count fits in usize");
                 let base = stack.len().saturating_sub(n);
                 operand_lits.clear();
                 let mut any_false = false;
@@ -893,7 +898,7 @@ using alloc: Alloc<'_>
                 stack.try_push(out).map_err(|_| CfgMatrixError::AllocFailed)?;
             }
             Op::Any(count) => {
-                let n = count as usize;
+                let n = usize::try_from(count).expect("operand count fits in usize");
                 let base = stack.len().saturating_sub(n);
                 operand_lits.clear();
                 let mut any_true = false;
@@ -999,7 +1004,7 @@ using alloc: Alloc<'_>
 
     // Couple `target_os = "..."` with `unix` / `windows` flags whenever present.
     for &ov in os_vars.as_slice() {
-        let Some(os_val) = universe[ov as usize].value else { continue };
+        let Some(os_val) = universe[idx(ov)].value else { continue };
         if is_unix_target_os(os_val) {
             if let Some(u) = unix_var {
                 cnf.add_clause(&[Lit::neg(ov), Lit::pos(u)])?;
@@ -1019,7 +1024,7 @@ using alloc: Alloc<'_>
 
     // Couple `target_family = "unix"` / `"windows"` with `unix` / `windows` flags.
     for &fv in family_vars.as_slice() {
-        let Some(fam) = universe[fv as usize].value else { continue };
+        let Some(fam) = universe[idx(fv)].value else { continue };
         if fam == "unix"
             && let Some(u) = unix_var
         {
@@ -1431,9 +1436,10 @@ using alloc: Alloc<'_>
     let raw_combos: u128 = if base_var_count >= 127 {
         u128::MAX
     } else {
-        1u128 << (base_var_count as u32)
+        1u128 << u32::try_from(base_var_count).unwrap_or(127)
     };
-    let pruned_count = u64::try_from(raw_combos.saturating_sub(slices.len() as u128)).unwrap_or(u64::MAX);
+    let slice_len_u128 = u128::try_from(slices.len()).unwrap_or(u128::MAX);
+    let pruned_count = u64::try_from(raw_combos.saturating_sub(slice_len_u128)).unwrap_or(u64::MAX);
 
     Ok(CfgMatrixPlan {
         slices: LinearGuard::dismiss(slices),
@@ -1518,7 +1524,8 @@ mod tests {
 
             // (b) Every reachable branch and every reachable atom polarity must be covered!
             for (bi, &expr) in branches.iter().enumerate() {
-                assert!(plan.covers_branch(bi as u32), "branch {bi} (`{expr}`) not covered");
+                let bi_u32 = u32::try_from(bi).expect("branch index fits in u32");
+                assert!(plan.covers_branch(bi_u32), "branch {bi} (`{expr}`) not covered");
                 assert!(
                     plan.slices.as_slice().iter().any(|s| s.satisfies(expr).unwrap()),
                     "no concrete slice satisfies `{expr}`"
