@@ -40,6 +40,58 @@ use crate::world::{PClause, World};
 /// A capture walk's usage: the expression's value is taken (moved, or copied when `Copy`).
 pub(super) const USE_MOVE: u8 = 2;
 
+/// Generation-stamped `PatId` set with `O(1)` clear across closures/owners (eliminating
+/// `O(C * P)` per-closure `Vec<bool>` resets in closure capture analysis and coroutine witnesses).
+pub(crate) struct PatEpochSet<'a> {
+    epochs: Vec<u32, Alloc<'a>>,
+    epoch: u32,
+}
+
+impl<'a> PatEpochSet<'a> {
+    pub(crate) fn new_in(len: usize, alloc: Alloc<'a>) -> Self {
+        let mut epochs = Vec::with_capacity_in(len, alloc);
+        epochs.resize(len, 0u32);
+        Self { epochs, epoch: 1 }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        if self.epoch == u32::MAX {
+            self.epochs.fill(0);
+            self.epoch = 1;
+        } else {
+            self.epoch += 1;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, p: PatId) {
+        if let Some(slot) = self.epochs.get_mut(p.ix()) {
+            *slot = self.epoch;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_checked(&mut self, p: PatId) -> bool {
+        if let Some(slot) = self.epochs.get_mut(p.ix()) {
+            *slot = self.epoch;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, p: PatId) -> bool {
+        self.epochs.get(p.ix()).is_some_and(|&g| g == self.epoch)
+    }
+
+    #[inline]
+    pub(crate) fn contains_or_oob(&self, p: PatId) -> bool {
+        self.epochs.get(p.ix()).map_or(true, |&g| g == self.epoch)
+    }
+}
+
 /// Rows already computed for an inner owner. Only a proven whole-place
 /// capture can establish a whole-place capture in its parent.
 struct InnerCaptures {
@@ -806,7 +858,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             f.b = u32::from(self.diverges);
             self.ret_sites.push(f.a);
             self.async_sites.push(false);
-            self.closures.push(PendingClosure { expr: e, sig_from, expected_kind });
+            self.record_closure(PendingClosure { expr: e, sig_from, expected_kind });
             f.l = match hinted_output {
                 Some(hint) => self.mk_list(&[hint])?,
                 None => self.common.empty,
@@ -908,7 +960,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         f.a = self.new_coerce_many(body_out)?;
         f.b = u32::from(self.diverges);
         self.ret_sites.push(f.a);
-        self.closures.push(PendingClosure { expr: e, sig_from, expected_kind });
+        self.record_closure(PendingClosure { expr: e, sig_from, expected_kind });
         self.resume(f, 1)?;
         self.push_expr(body, Expectation::HasType(body_out), Then::CoerceMany(f.a))?;
         for (i, &p) in pats.iter().enumerate().rev() {
@@ -956,7 +1008,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let order = self.capture_order()?;
         let mut places = Vec::new_in(self.alloc);
         let mut pats = Vec::new_in(self.alloc);
-        let mut bound: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(self.body.pats.len(), self.alloc);
+        let mut bound = PatEpochSet::new_in(self.body.pats.len(), self.alloc);
         let mut exprs: Vec<(ExprId, u8), Alloc<'a>> = Vec::new_in(self.alloc);
         let mut children: blaze_hash::HashMap<ExprId, InnerCaptures, Alloc<'a>> = blaze_hash::HashMap::new_in(self.alloc);
         let mut inherited = Vec::new_in(self.alloc);
@@ -970,7 +1022,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             };
             let capture = if self.captures_by_move(owner)? { Capture::Move } else { Capture::Ref };
             bound.clear();
-            bound.resize(self.body.pats.len(), false);
             if let Some(params) = params {
                 pats.clear();
                 pats.extend_from_slice(self.body.pat_list(params)?);
@@ -1006,7 +1057,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if let Some(child) = children.get(&e).filter(|child| child.whole) {
                     for i in child.rows.clone() {
                         let (_, p, child_mode) = self.captures[i];
-                        if bound[p.ix()] {
+                        if bound.contains(p) {
                             continue;
                         }
                         // Moving a Copy value into the child only reads it in
@@ -1033,7 +1084,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         let moves_into_child = params.is_none() && capture == Capture::Ref && self.captures_by_move(e)?;
                         for i in child.rows.clone() {
                             let (_, p, _) = self.captures[i];
-                            if !bound[p.ix()] {
+                            if !bound.contains(p) {
                                 unknown_child = true;
                                 // Keep the block's conservative move row when the
                                 // child may move a projection. It cannot certify
@@ -1096,7 +1147,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             children.insert(owner, InnerCaptures { rows: rows.clone(), whole });
             if params.is_some() {
                 self.ty.settle_closure(owner, kind, upvars)?;
-                self.closure_kinds.push((owner, kind, upvars));
+                self.record_closure_kind(owner, kind, upvars);
             }
             self.capture_uses.truncate(first_use);
             if let Some(fi) = self.futures.iter().position(|f| f.expr == owner) {
@@ -1166,13 +1217,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn walk_captures(
         &mut self,
         closure: ExprId,
-        bound: &mut Vec<bool, Alloc<'a>>,
+        bound: &mut PatEpochSet<'a>,
         exprs: &mut Vec<(ExprId, u8), Alloc<'a>>,
         pats: &mut Vec<PatId, Alloc<'a>>,
     ) -> Result<(), Stop> {
         let Expr::Closure { params, body, .. } = self.body.expr(closure)? else { return Ok(()) };
         bound.clear();
-        bound.resize(self.body.pats.len(), false);
         pats.clear();
         pats.extend_from_slice(self.body.pat_list(params)?);
         self.mark_bound(pats, bound)?;
@@ -1198,7 +1248,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         &mut self,
         closure: ExprId,
         call: ExprId,
-        bound: &[bool],
+        bound: &PatEpochSet<'a>,
     ) -> Result<(), Stop> {
         let n = self.call_using_args.len();
         if n == 0 {
@@ -1213,7 +1263,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if matches!(pass, UsingPassMode::CanonicalDefault { .. }) {
                 continue;
             }
-            if bound.get(binding.ix()).copied().unwrap_or(true) {
+            if bound.contains_or_oob(binding) {
                 continue;
             }
             let (usage, moved) = match pass {
@@ -1253,7 +1303,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// types": "Non capturing closures to `fn` pointers"): its body names no local of an
     /// enclosing body. The rows the walk finds are dropped: `analyze_closures` records them.
     pub(crate) fn captures_nothing(&mut self, closure: ExprId) -> Result<bool, Stop> {
-        let mut bound: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(self.body.pats.len(), self.alloc);
+        let mut bound = PatEpochSet::new_in(self.body.pats.len(), self.alloc);
         let mut exprs: Vec<(ExprId, u8), Alloc<'a>> = Vec::new_in(self.alloc);
         let mut pats: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
         let before = self.captures.len();
@@ -1305,13 +1355,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         usage: u8,
         exprs: &mut Vec<(ExprId, u8), Alloc<'a>>,
         pats: &mut Vec<PatId, Alloc<'a>>,
-        bound: &mut Vec<bool, Alloc<'a>>,
+        bound: &mut PatEpochSet<'a>,
     ) -> Result<(), Stop> {
         let bv = self.body;
         let el = |l: List| bv.expr_list(l);
         match self.body.expr(x)? {
             Expr::Local(p) => {
-                if !bound.get(p.ix()).copied().unwrap_or(true) {
+                if !bound.contains_or_oob(p) {
                     // The Reference, "Closure types", "Capture modes": a `move` closure captures
                     // every place by value; otherwise by the least mode its uses need, a value
                     // moved out (not `Copy`) by value.
@@ -1553,13 +1603,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Calls on a concrete closure use its inferred kind without an overloaded
     /// method row. For trait calls, the selected method supplied the adjustment.
     pub(crate) fn callee_capture_use(&mut self, call: ExprId, callee: ExprId) -> Option<u8> {
-        if self.callees.iter().any(|&(at, _, _)| at == call) {
+        if self.has_callee(call) {
             return Some(self.receiver_usage(callee));
         }
         let ty = self.ty.shallow_resolve(self.expr_ty[callee.ix()]);
         let kind = match self.view(ty) {
             TyView::FnPtr(..) => return Some(0),
-            TyView::Closure(e, _) => self.closure_kinds.iter().find(|row| row.0 == e)?.1,
+            TyView::Closure(e, _) => self.closure_kind_of(e)?,
             TyView::ClosureOf { kind, .. } => kind,
             _ => return None,
         };
@@ -1583,16 +1633,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// Marks every binding under the patterns in `stack` as bound (the stack is consumed).
-    pub(crate) fn mark_bound(&self, stack: &mut Vec<PatId, Alloc<'a>>, bound: &mut Vec<bool, Alloc<'a>>) -> Result<(), Stop> {
+    pub(crate) fn mark_bound(&self, stack: &mut Vec<PatId, Alloc<'a>>, bound: &mut PatEpochSet<'a>) -> Result<(), Stop> {
         let mut steps = 0usize;
         while let Some(p) = stack.pop() {
             steps += 1;
             if steps > self.body.pats.len() + 1 {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
-            if let Some(b) = bound.get_mut(p.ix()) {
-                *b = true;
-            }
+            bound.insert(p);
             match self.body.pat(p)? {
                 Pat::Bind { sub: Some(s), .. } | Pat::Ref { inner: s, .. } => stack.push(s),
                 Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Or { alts: elems } | Pat::Slice { elems, .. } => {

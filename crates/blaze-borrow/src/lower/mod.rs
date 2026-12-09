@@ -1369,6 +1369,10 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     copy_inline: [core::cell::Cell<(u32, u8)>; INLINE_MEMO],
     drop_inline: [core::cell::Cell<(u32, u8)>; INLINE_MEMO],
     npos_inline: [core::cell::Cell<(u32, u32)>; INLINE_MEMO],
+    /// Lazy single-pass `ExprId -> direct parent ExprId` table (`u32::MAX` = no parent),
+    /// built once on demand in `O(exprs)` so closure expectation & write-order walks take
+    /// `O(depth)` instead of `O(exprs * depth)`.
+    expr_parents: core::cell::OnceCell<Vec<u32, A>>,
     /// Per pattern: the flow local of a binding (`Dense` for top-level, `Sparse` for nested).
     pat_local: PatLocals<A>,
     local_ty: Vec<TyD, A>,
@@ -1568,6 +1572,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             copy_inline: core::array::from_fn(|_| core::cell::Cell::new((u32::MAX, 0u8))),
             drop_inline: core::array::from_fn(|_| core::cell::Cell::new((u32::MAX, 0u8))),
             npos_inline: core::array::from_fn(|_| core::cell::Cell::new((u32::MAX, u32::MAX))),
+            expr_parents: core::cell::OnceCell::new(),
             pat_local,
             local_ty: Vec::new_in(alloc),
             local_origs: Vec::new_in(alloc),

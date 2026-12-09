@@ -39,6 +39,7 @@ mod drop_impl;
 /// Dyn compatibility: the rule's one home (facts in, verdict out).
 pub mod dyn_compat;
 mod error;
+mod expr_buckets;
 mod filed;
 mod hash;
 mod ids;

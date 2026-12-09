@@ -1179,95 +1179,90 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         // arm"). std's `thread_local!` writes `LocalKey::new(const { if needs_drop::<T>() {
         // |init| .. } else { |init| .. } })` (library/std/src/sys/thread_local/native/mod.rs).
         // Past the walk's bound: not found, the stricter per-call reading `sig_slots` names.
-        let reaches = |from: ExprId| -> bool {
-            let mut stack: Vec<ExprId, A> = Vec::new_in(self.alloc);
-            stack.push(from);
-            let mut steps = 0u32;
-            while let Some(cur) = stack.pop() {
-                if cur == ce {
-                    return true;
-                }
-                steps += 1;
-                if steps > MOST_POSITIONS {
-                    return false;
-                }
-                match self.body.exprs.get(cur.ix()) {
-                    Some(&Expr::Paren(inner)) => stack.push(inner),
-                    Some(&(Expr::Block { tail: Some(t), .. } | Expr::ConstBlock { tail: Some(t), .. })) => stack.push(t),
-                    Some(&Expr::If { then, else_, .. }) => {
-                        stack.push(then);
-                        if let Some(x) = else_ {
-                            stack.push(x);
-                        }
-                    }
-                    Some(&Expr::Match { arms, .. }) => {
-                        if let Some(rows) = self.body.arms.get(arms.range()) {
-                            for arm in rows {
-                                stack.push(arm.body);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+        // Walk UP from `ce` in O(depth) via `direct_expr_parent` through coercion pass-throughs
+        // (`Paren`, `Block`/`ConstBlock` tail, `If` branch, `Match` arm body) instead of scanning
+        // every expression in the body (`O(exprs^2)` per closure).
+        let mut child = ce;
+        let mut site: Option<(ExprId, ExprId)> = None;
+        for _ in 0..MOST_POSITIONS {
+            let Some(pe) = self.direct_expr_parent(child) else { break };
+            let Some(expr) = self.body.exprs.get(pe.ix()) else { break };
+            let passthrough = match *expr {
+                Expr::Paren(inner)
+                | Expr::Block { tail: Some(inner), .. }
+                | Expr::ConstBlock { tail: Some(inner), .. } => inner == child,
+                Expr::If { then, else_, .. } => then == child || else_ == Some(child),
+                Expr::Match { arms, .. } => self
+                    .body
+                    .arms
+                    .get(arms.range())
+                    .is_some_and(|rows| rows.iter().any(|arm| arm.body == child)),
+                _ => false,
+            };
+            if passthrough {
+                child = pe;
+            } else {
+                site = Some((pe, child));
+                break;
             }
-            false
-        };
+        }
 
         let facts: &'b F = self.facts;
         let mut found: Option<(PTy, &'b [Region], u32)> = None;
-        for (ix, expr) in self.body.exprs.iter().enumerate() {
-            let pe = ExprId(to_u32(ix));
+        if let Some((pe, operand)) = site
+            && let Some(expr) = self.body.exprs.get(pe.ix())
+        {
             match *expr {
                 Expr::Struct { fields, .. } | Expr::Record { fields, .. } => {
-                    let Some(fs) = self.body.field_inits.get(fields.range()) else { continue };
-                    let Some(f) = fs.iter().find(|f| reaches(f.expr)) else { continue };
-                    let (adt, variant) = match self.expr_def(pe) {
-                        Some(Def::Ctor { adt, variant, .. }) => (adt, variant),
-                        Some(Def::Adt(adt)) if self.facts.adt(adt).is_some_and(|a| !a.is_enum) => (adt, 0),
-                        _ => continue,
-                    };
-                    let Some(fi) = self.facts.field(adt, variant, f.name) else { continue };
-                    if let Ok(col) = facts.regions().field(adt, variant, fi) {
+                    if let Some(fs) = self.body.field_inits.get(fields.range())
+                        && let Some(f) = fs.iter().find(|f| f.expr == operand)
+                        && let Some((adt, variant)) = match self.expr_def(pe) {
+                            Some(Def::Ctor { adt, variant, .. }) => Some((adt, variant)),
+                            Some(Def::Adt(adt)) if self.facts.adt(adt).is_some_and(|a| !a.is_enum) => Some((adt, 0)),
+                            _ => None,
+                        }
+                        && let Some(fi) = self.facts.field(adt, variant, f.name)
+                        && let Ok(col) = facts.regions().field(adt, variant, fi)
+                    {
                         found = Some((col.ty(), col.as_slice(), 0));
-                        break;
                     }
                 }
                 Expr::Call { callee, args } => {
-                    let Some(es) = self.body.expr_lists.get(args.range()) else { continue };
-                    let Some(arg_i) = es.iter().position(|&a| reaches(a)) else { continue };
-                    match self.expr_def(callee) {
-                        Some(Def::Ctor { adt, variant, .. }) => {
-                            if let Ok(col) = facts.regions().field(adt, variant, to_u32(arg_i)) {
-                                found = Some((col.ty(), col.as_slice(), 0));
-                                break;
+                    if let Some(es) = self.body.expr_lists.get(args.range())
+                        && let Some(arg_i) = es.iter().position(|&a| a == operand)
+                    {
+                        match self.expr_def(callee) {
+                            Some(Def::Ctor { adt, variant, .. }) => {
+                                if let Ok(col) = facts.regions().field(adt, variant, to_u32(arg_i)) {
+                                    found = Some((col.ty(), col.as_slice(), 0));
+                                }
                             }
-                        }
-                        Some(Def::Fn(item)) => {
-                            if let Ok(sig) = facts.sig(item)
-                                && let Some(in_slots) = sig.input(to_u32(arg_i))
-                                && let Ok(in_ty) = self.sig_declared(sig, to_u32(arg_i), e)
-                            {
-                                let binder = self.fn_sig_param_binder(sig, to_u32(arg_i), heads);
-                                found = Some((in_ty, in_slots, binder));
-                                break;
+                            Some(Def::Fn(item)) => {
+                                if let Ok(sig) = facts.sig(item)
+                                    && let Some(in_slots) = sig.input(to_u32(arg_i))
+                                    && let Ok(in_ty) = self.sig_declared(sig, to_u32(arg_i), e)
+                                {
+                                    let binder = self.fn_sig_param_binder(sig, to_u32(arg_i), heads);
+                                    found = Some((in_ty, in_slots, binder));
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
                 Expr::MethodCall { args, .. } => {
-                    let Some(es) = self.body.expr_lists.get(args.range()) else { continue };
-                    let Some(arg_i) = es.iter().position(|&a| reaches(a)) else { continue };
-                    let param_i = to_u32(arg_i + 1);
-                    if let Some(pos) = self.ck.callees.column::<0>().iter().position(|&x| x == pe)
-                        && let Some(&item) = self.ck.callees.column::<1>().get(pos)
-                        && let Ok(sig) = facts.sig(item)
-                        && let Some(in_slots) = sig.input(param_i)
-                        && let Ok(in_ty) = self.sig_declared(sig, param_i, e)
+                    if let Some(es) = self.body.expr_lists.get(args.range())
+                        && let Some(arg_i) = es.iter().position(|&a| a == operand)
                     {
-                        let binder = self.fn_sig_param_binder(sig, param_i, heads);
-                        found = Some((in_ty, in_slots, binder));
-                        break;
+                        let param_i = to_u32(arg_i + 1);
+                        if let Some((item, _)) = self.callee_of(pe)
+                            && let Ok(sig) = facts.sig(item)
+                            && let Some(in_slots) = sig.input(param_i)
+                            && let Ok(in_ty) = self.sig_declared(sig, param_i, e)
+                        {
+                            let binder = self.fn_sig_param_binder(sig, param_i, heads);
+                            found = Some((in_ty, in_slots, binder));
+                        }
                     }
                 }
                 _ => {}
@@ -1415,8 +1410,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             }
             let mut next_parent: Option<ExprId> = None;
             let mut stop = false;
-            for (ix, expr) in self.body.exprs.iter().enumerate() {
-                let pe = ExprId(to_u32(ix));
+            if let Some(pe) = self.direct_expr_parent(walk_cur)
+                && let Some(expr) = self.body.exprs.get(pe.ix())
+            {
+                'parent_step: {
                 match *expr {
                     Expr::Return { value: Some(inner) } if inner == walk_cur => {
                         if let Ok(own_sig) = facts.sig(self.body.owner)
@@ -1429,11 +1426,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                             }
                         }
                         stop = true;
-                        break;
+                        break 'parent_step;
                     }
                     Expr::Struct { fields, .. } | Expr::Record { fields, .. } => {
-                        let Some(fs) = self.body.field_inits.get(fields.range()) else { continue };
-                        let Some(f) = fs.iter().find(|f| f.expr == walk_cur) else { continue };
+                        let Some(fs) = self.body.field_inits.get(fields.range()) else { break 'parent_step };
+                        let Some(f) = fs.iter().find(|f| f.expr == walk_cur) else { break 'parent_step };
                         if let Some((adt, variant)) = match self.expr_def(pe) {
                             Some(Def::Ctor { adt, variant, .. }) => Some((adt, variant)),
                             Some(Def::Adt(adt)) if facts.adt(adt).is_some_and(|a| !a.is_enum) => Some((adt, 0)),
@@ -1453,11 +1450,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         } else {
                             stop = true;
                         }
-                        break;
+                        break 'parent_step;
                     }
                     Expr::Call { callee, args } => {
-                        let Some(es) = self.body.expr_lists.get(args.range()) else { continue };
-                        let Some(arg_i) = es.iter().position(|&a| a == walk_cur) else { continue };
+                        let Some(es) = self.body.expr_lists.get(args.range()) else { break 'parent_step };
+                        let Some(arg_i) = es.iter().position(|&a| a == walk_cur) else { break 'parent_step };
                         if let Some(Def::Ctor { adt, variant, .. }) = self.expr_def(callee) {
                             if let Ok(col) = facts.regions().field(adt, variant, to_u32(arg_i)) {
                                 if let Ok(Some(m)) = self.project_head_path(col.ty(), col.as_slice(), 0, &path, heads, want_dyn, e) {
@@ -1472,7 +1469,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                             } else {
                                 stop = true;
                             }
-                            break;
+                            break 'parent_step;
                         }
                         let callee_item = self.callee_of(pe).map(|(k, _)| k).or_else(|| match self.expr_def(callee) {
                             Some(Def::Fn(k)) => Some(k),
@@ -1487,7 +1484,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                             if let Ok(Some(m)) = self.project_head_path(in_ty, in_slots, base, &path, heads, want_dyn, e) {
                                 found = Some(m);
                                 stop = true;
-                                break;
+                                break 'parent_step;
                             }
                             if let Some((param_p, rem_start)) = self.match_head_path_to_param(in_ty, &path, heads, e) {
                                 // Only trace a sibling argument whose declared parameter type carries
@@ -1521,28 +1518,28 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                                 }
                                 if ambiguous {
                                     stop = true;
-                                    break;
+                                    break 'parent_step;
                                 }
                                 if let Some(m) = arg_match {
                                     found = Some(m);
                                     stop = true;
-                                    break;
+                                    break 'parent_step;
                                 }
                                 if let Ok(out_ty) = self.sig_declared(sig, sig.inputs(), e)
                                     && self.find_unique_param_path(out_ty, param_p, heads, &mut prefix, e)
                                 {
                                     Self::replace_path_prefix(&mut path, &prefix, rem_start);
                                     next_parent = Some(pe);
-                                    break;
+                                    break 'parent_step;
                                 }
                             }
                         }
                         stop = true;
-                        break;
+                        break 'parent_step;
                     }
                     Expr::MethodCall { receiver, args, .. } => {
-                        let Some(es) = self.body.expr_lists.get(args.range()) else { continue };
-                        let Some(arg_i) = es.iter().position(|&a| a == walk_cur) else { continue };
+                        let Some(es) = self.body.expr_lists.get(args.range()) else { break 'parent_step };
+                        let Some(arg_i) = es.iter().position(|&a| a == walk_cur) else { break 'parent_step };
                         let param_i = to_u32(arg_i + 1);
                         if let Some((item, _)) = self.callee_of(pe)
                             && let Ok(sig) = facts.sig(item)
@@ -1553,7 +1550,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                             if let Ok(Some(m)) = self.project_head_path(in_ty, in_slots, base, &path, heads, want_dyn, e) {
                                 found = Some(m);
                                 stop = true;
-                                break;
+                                break 'parent_step;
                             }
                             if let Some((param_p, rem_start)) = self.match_head_path_to_param(in_ty, &path, heads, e) {
                                 // Scan both the receiver (param 0) and every explicit sibling
@@ -1595,24 +1592,24 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                                 }
                                 if ambiguous {
                                     stop = true;
-                                    break;
+                                    break 'parent_step;
                                 }
                                 if let Some(m) = arg_match {
                                     found = Some(m);
                                     stop = true;
-                                    break;
+                                    break 'parent_step;
                                 }
                                 if let Ok(out_ty) = self.sig_declared(sig, sig.inputs(), e)
                                     && self.find_unique_param_path(out_ty, param_p, heads, &mut prefix, e)
                                 {
                                     Self::replace_path_prefix(&mut path, &prefix, rem_start);
                                     next_parent = Some(pe);
-                                    break;
+                                    break 'parent_step;
                                 }
                             }
                         }
                         stop = true;
-                        break;
+                        break 'parent_step;
                     }
                     Expr::Assign { lhs, rhs } if rhs == walk_cur => {
                         let mut lhs_path: Vec<DynPathStep, A> = Vec::new_in(self.alloc);
@@ -1621,7 +1618,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                             found = Some(m);
                         }
                         stop = true;
-                        break;
+                        break 'parent_step;
                     }
                     Expr::Tuple { elems } => {
                         if let Some(es) = self.body.expr_lists.get(elems.range())
@@ -1629,25 +1626,25 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         {
                             Self::prepend_path_step(&mut path, DynPathStep::TupleElem(to_u32(ti)));
                             next_parent = Some(pe);
-                            break;
+                            break 'parent_step;
                         }
                     }
                     Expr::Array { elems } => {
                         if self.body.expr_lists.get(elems.range()).is_some_and(|es| es.contains(&walk_cur)) {
                             Self::prepend_path_step(&mut path, DynPathStep::ArrayElem);
                             next_parent = Some(pe);
-                            break;
+                            break 'parent_step;
                         }
                     }
                     Expr::Repeat { elem, .. } if elem == walk_cur => {
                         Self::prepend_path_step(&mut path, DynPathStep::ArrayElem);
                         next_parent = Some(pe);
-                        break;
+                        break 'parent_step;
                     }
                     Expr::Ref { operand: inner, .. } if inner == walk_cur => {
                         Self::prepend_path_step(&mut path, DynPathStep::RefInner);
                         next_parent = Some(pe);
-                        break;
+                        break 'parent_step;
                     }
                     Expr::Paren(inner)
                     | Expr::Block { tail: Some(inner), .. }
@@ -1655,23 +1652,24 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         if inner == walk_cur =>
                     {
                         next_parent = Some(pe);
-                        break;
+                        break 'parent_step;
                     }
                     Expr::Break { value: Some(inner), target } if inner == walk_cur => {
                         next_parent = Some(target);
-                        break;
+                        break 'parent_step;
                     }
                     Expr::If { then, else_, .. } if then == walk_cur || else_ == Some(walk_cur) => {
                         next_parent = Some(pe);
-                        break;
+                        break 'parent_step;
                     }
                     Expr::Match { arms, .. } => {
                         if self.body.arms.get(arms.range()).is_some_and(|al| al.iter().any(|arm| arm.body == walk_cur)) {
                             next_parent = Some(pe);
-                            break;
+                            break 'parent_step;
                         }
                     }
                     _ => {}
+                }
                 }
             }
             if stop {
@@ -2655,75 +2653,156 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         }
     }
 
-    /// Finds the direct parent `ExprId` of `child` in `self.body.exprs`, if any.
-    fn direct_expr_parent(&self, child: ExprId) -> Option<ExprId> {
+    /// Builds the `ExprId -> direct parent ExprId` table once in `O(exprs)` (`u32::MAX` = none).
+    fn expr_parents_table(&self) -> &[u32] {
         use blaze_typeck::Stmt;
-        for (ix, ex) in self.body.exprs.iter().enumerate() {
-            let pe = ExprId(to_u32(ix));
-            let has = match *ex {
-                Expr::Paren(i)
-                | Expr::Field { base: i, .. }
-                | Expr::TupleField { base: i, .. }
-                | Expr::Unary { operand: i, .. }
-                | Expr::Cast { operand: i, .. }
-                | Expr::Ref { operand: i, .. }
-                | Expr::RawRef { operand: i, .. }
-                | Expr::Loop { body: i }
-                | Expr::Await(i)
-                | Expr::Do(i)
-                | Expr::Defer(i)
-                | Expr::Let { init: i, .. }
-                | Expr::Closure { body: i, .. }
-                | Expr::AsyncBlock { body: i, .. }
-                | Expr::Become { value: i } => i == child,
-                Expr::Return { value } | Expr::Break { value, .. } => value == Some(child),
-                Expr::Binary { lhs, rhs, .. }
-                | Expr::Assign { lhs, rhs }
-                | Expr::AssignOp { lhs, rhs, .. }
-                | Expr::Index { base: lhs, index: rhs } => lhs == child || rhs == child,
-                Expr::Repeat { elem, count, .. } => elem == child || count == Some(child),
-                Expr::Tuple { elems } | Expr::Array { elems } => {
-                    self.body.expr_lists.get(elems.range()).is_some_and(|es| es.contains(&child))
+        self.expr_parents.get_or_init(|| {
+            let n = self.body.exprs.len();
+            let mut parents = Vec::with_capacity_in(n, self.alloc);
+            parents.resize(n, u32::MAX);
+            let mut set = |child: ExprId, parent: u32| {
+                if let Some(slot) = parents.get_mut(child.ix())
+                    && *slot == u32::MAX
+                {
+                    *slot = parent;
                 }
-                Expr::Call { callee, args } => {
-                    callee == child || self.body.expr_lists.get(args.range()).is_some_and(|es| es.contains(&child))
-                }
-                Expr::MethodCall { receiver, args, .. } => {
-                    receiver == child || self.body.expr_lists.get(args.range()).is_some_and(|es| es.contains(&child))
-                }
-                Expr::FormatArgs { args, .. } => {
-                    self.body.expr_lists.get(args.range()).is_some_and(|es| es.contains(&child))
-                }
-                Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
-                    self.body.field_inits.get(fields.range()).is_some_and(|fs| fs.iter().any(|f| f.expr == child))
-                        || matches!(base, blaze_typeck::StructBase::Expr(b) if b == child)
-                }
-                Expr::If { cond, then, else_ } => cond == child || then == child || else_ == Some(child),
-                Expr::Match { scrutinee, arms } => {
-                    scrutinee == child
-                        || self.body.arms.get(arms.range()).is_some_and(|as_| {
-                            as_.iter().any(|arm| arm.guard == Some(child) || arm.body == child)
-                        })
-                }
-                Expr::Block { stmts, tail, .. } => {
-                    tail == Some(child)
-                        || self.body.stmt_lists.get(stmts.range()).is_some_and(|ss| {
-                            ss.iter().any(|&s| {
-                                self.body.stmts.get(s.ix()).is_some_and(|st| match *st {
-                                    Stmt::Let { init, else_, .. } => init == Some(child) || else_ == Some(child),
-                                    Stmt::Expr { expr, .. } => expr == child,
-                                    Stmt::Item => false,
-                                })
-                            })
-                        })
-                }
-                _ => false,
             };
-            if has {
-                return Some(pe);
+            for (ix, ex) in self.body.exprs.iter().enumerate() {
+                let pe = to_u32(ix);
+                match *ex {
+                    Expr::Paren(i)
+                    | Expr::Field { base: i, .. }
+                    | Expr::TupleField { base: i, .. }
+                    | Expr::Unary { operand: i, .. }
+                    | Expr::Cast { operand: i, .. }
+                    | Expr::Ref { operand: i, .. }
+                    | Expr::RawRef { operand: i, .. }
+                    | Expr::OutRef { operand: i }
+                    | Expr::Loop { body: i }
+                    | Expr::Await(i)
+                    | Expr::Do(i)
+                    | Expr::Defer(i)
+                    | Expr::Let { init: i, .. }
+                    | Expr::Closure { body: i, .. }
+                    | Expr::AsyncBlock { body: i, .. }
+                    | Expr::Become { value: i } => set(i, pe),
+                    Expr::Return { value } | Expr::Break { value, .. } => {
+                        if let Some(i) = value {
+                            set(i, pe);
+                        }
+                    }
+                    Expr::Binary { lhs, rhs, .. }
+                    | Expr::Assign { lhs, rhs }
+                    | Expr::AssignOp { lhs, rhs, .. }
+                    | Expr::Index { base: lhs, index: rhs } => {
+                        set(lhs, pe);
+                        set(rhs, pe);
+                    }
+                    Expr::Repeat { elem, count, .. } => {
+                        set(elem, pe);
+                        if let Some(c) = count {
+                            set(c, pe);
+                        }
+                    }
+                    Expr::Tuple { elems } | Expr::Array { elems } => {
+                        if let Some(es) = self.body.expr_lists.get(elems.range()) {
+                            for &c in es {
+                                set(c, pe);
+                            }
+                        }
+                    }
+                    Expr::Call { callee, args } => {
+                        set(callee, pe);
+                        if let Some(es) = self.body.expr_lists.get(args.range()) {
+                            for &c in es {
+                                set(c, pe);
+                            }
+                        }
+                    }
+                    Expr::MethodCall { receiver, args, .. } => {
+                        set(receiver, pe);
+                        if let Some(es) = self.body.expr_lists.get(args.range()) {
+                            for &c in es {
+                                set(c, pe);
+                            }
+                        }
+                    }
+                    Expr::FormatArgs { args, .. } => {
+                        if let Some(es) = self.body.expr_lists.get(args.range()) {
+                            for &c in es {
+                                set(c, pe);
+                            }
+                        }
+                    }
+                    Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
+                        if let Some(fs) = self.body.field_inits.get(fields.range()) {
+                            for f in fs {
+                                set(f.expr, pe);
+                            }
+                        }
+                        if let blaze_typeck::StructBase::Expr(b) = base {
+                            set(b, pe);
+                        }
+                    }
+                    Expr::If { cond, then, else_ } => {
+                        set(cond, pe);
+                        set(then, pe);
+                        if let Some(el) = else_ {
+                            set(el, pe);
+                        }
+                    }
+                    Expr::Match { scrutinee, arms } => {
+                        set(scrutinee, pe);
+                        if let Some(as_) = self.body.arms.get(arms.range()) {
+                            for arm in as_ {
+                                if let Some(g) = arm.guard {
+                                    set(g, pe);
+                                }
+                                set(arm.body, pe);
+                            }
+                        }
+                    }
+                    Expr::Block { stmts, tail, .. } | Expr::ConstBlock { stmts, tail, .. } => {
+                        if let Some(t) = tail {
+                            set(t, pe);
+                        }
+                        if let Some(ss) = self.body.stmt_lists.get(stmts.range()) {
+                            for &s in ss {
+                                if let Some(st) = self.body.stmts.get(s.ix()) {
+                                    match *st {
+                                        Stmt::Let { init, else_, .. } => {
+                                            if let Some(i) = init {
+                                                set(i, pe);
+                                            }
+                                            if let Some(el) = else_ {
+                                                set(el, pe);
+                                            }
+                                        }
+                                        Stmt::Expr { expr, .. } => set(expr, pe),
+                                        Stmt::Item => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Expr::Missing
+                    | Expr::Lit(_)
+                    | Expr::Local(_)
+                    | Expr::Path(_)
+                    | Expr::Continue { .. }
+                    | Expr::Underscore
+                    | Expr::OffsetOf { .. }
+                    | Expr::Asm { .. } => {}
+                }
             }
-        }
-        None
+            parents
+        })
+    }
+
+    /// Finds the direct parent `ExprId` of `child` in `self.body.exprs`, in `O(1)`.
+    fn direct_expr_parent(&self, child: ExprId) -> Option<ExprId> {
+        let p = self.expr_parents_table().get(child.ix()).copied().unwrap_or(u32::MAX);
+        (p != u32::MAX).then_some(ExprId(p))
     }
 
     /// Whether any assignment writing to `target` (direct or destructuring) can execute before

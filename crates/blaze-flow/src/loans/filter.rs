@@ -9,7 +9,7 @@ use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedSoa, Vec, with_brand};
 use core::alloc::Allocator;
 
 use super::solver::{Exhausted, Meter};
-use super::{Facts, conflicts, for_each_access};
+use super::{Facts, LocalLoanBitTable, conflicts, for_each_access};
 use crate::flow::{Flow, Loan, Origin, Point, Stmt};
 use crate::record::Plant;
 
@@ -261,38 +261,52 @@ pub(super) fn candidates<A: Allocator + Copy>(
         }
 
         if !long_loans.is_empty() {
-            let long_places = Rows::new(
-                flow.locals as usize,
-                long_loans.iter().copied(),
-                meter,
-                alloc,
-            )?;
+            meter.charge(flow.locals as usize)?;
+            meter.charge(long_loans.len().saturating_mul(2))?;
+            let mut loan_bits = LocalLoanBitTable::new_in(flow, &long_loans, increasing, alloc);
+            let mut issue_cursor = 0usize;
+            let mut newly_kept_slots: Vec<usize, A> = Vec::new_in(alloc);
 
             meter.charge(flow.stmts.len())?;
             for s in 0..flow.stmts.len() {
                 let su = s as u32;
+                loan_bits.advance_to(su, &mut issue_cursor);
                 let stmt = Stmt(su);
                 let pt = Point::start(stmt);
                 let mut visit = |access: super::Access| -> Result<(), Exhausted> {
-                    let same_local = long_places.row(flow.place(access.place).local.index());
-                    meter.charge(1 + same_local.len())?;
-                    for &loan in same_local {
+                    let local = flow.place(access.place).local.index();
+                    let wc = loan_bits.word_count(local);
+                    meter.charge(1 + wc)?;
+                    if wc == 0 {
+                        return Ok(());
+                    }
+                    newly_kept_slots.clear();
+                    let mut err: Result<(), Exhausted> = Ok(());
+                    loan_bits.for_each_candidate(local, access.write, |slot, loan| {
+                        if let Err(e) = meter.charge(1) {
+                            err = Err(e);
+                            return false;
+                        }
                         let row = flow.loan(loan);
-                        if loans[loan.index()]
-                            || (increasing && row.at >= stmt)
+                        if loans[loan.index()] {
+                            newly_kept_slots.push(slot);
+                            return true;
+                        }
+                        if (increasing && row.at >= stmt)
                             || !conflicts(flow, loan, access, facts.is_active(flow, stmt, loan))
                         {
-                            continue;
+                            return true;
                         }
                         let oi = row.origin.index();
                         if (origin_flags[oi] & ORIGIN_REACHES_PLACEHOLDER) != 0
                             || facts.is_live(flow, pt, row.origin)
                         {
                             loans[loan.index()] = true;
-                            continue;
+                            newly_kept_slots.push(slot);
+                            return true;
                         }
                         if outgoing.row(oi).is_empty() || dead_at[oi] == su {
-                            continue;
+                            return true;
                         }
                         epoch += 1;
                         visited_buf.clear();
@@ -303,7 +317,10 @@ pub(super) fn candidates<A: Allocator + Copy>(
                         let mut found_live = false;
                         while let Some(u) = dfs_stack.pop() {
                             let nexts = outgoing.row(u.index());
-                            meter.charge(1 + nexts.len())?;
+                            if let Err(e) = meter.charge(1 + nexts.len()) {
+                                err = Err(e);
+                                return false;
+                            }
                             for &v in nexts {
                                 let vi = v.index();
                                 if visit_epoch[vi] == epoch || dead_at[vi] == su {
@@ -323,13 +340,18 @@ pub(super) fn candidates<A: Allocator + Copy>(
                         }
                         if found_live {
                             loans[loan.index()] = true;
+                            newly_kept_slots.push(slot);
                         } else {
                             for &v in &visited_buf {
                                 dead_at[v.index()] = su;
                             }
                         }
+                        true
+                    });
+                    for &slot in &newly_kept_slots {
+                        loan_bits.clear_slot(local, slot);
                     }
-                    Ok(())
+                    err
                 };
                 let mut visited = Ok(());
                 for_each_access(flow, stmt, |access| {

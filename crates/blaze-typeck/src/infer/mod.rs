@@ -93,6 +93,9 @@ pub struct InferCtxIn<'a, 'f> {
     obs: Vec<Obligation, Alloc<'a>>,
     /// Writeback probes fulfill only the obligations they register.
     obs_floor: usize,
+    /// Lowest index in `state` that may still be `State::Pending` (rollback-safe watermark
+    /// so `pending_goals` / `pending_obligations` skip already-settled prefix obligations).
+    first_pending_ob: usize,
     preds: Vec<Pred, Alloc<'a>>,
     state: Vec<State, Alloc<'a>>,
     /// Stack-maintained index of 2-arg `Trait`/`Projection` obligations by trait, for `closure_hint`.
@@ -757,6 +760,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
             env: None,
             obs: Vec::new_in(alloc),
             obs_floor: 0,
+            first_pending_ob: 0,
             preds: Vec::new_in(alloc),
             state: Vec::new_in(alloc),
             obs_2arg_by_trait: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
@@ -1426,6 +1430,17 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         if self.state[i] != s {
             self.undo.push((i as u32, self.state[i]));
             self.state[i] = s;
+            if s == State::Pending {
+                if i < self.first_pending_ob {
+                    self.first_pending_ob = i;
+                }
+            } else if i == self.first_pending_ob {
+                while self.first_pending_ob < self.state.len()
+                    && self.state[self.first_pending_ob] != State::Pending
+                {
+                    self.first_pending_ob += 1;
+                }
+            }
         }
     }
 
@@ -2331,8 +2346,12 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
         let state_undone = self.undo.len() > s.undo;
         while self.undo.len() > s.undo {
             let Some((i, old)) = self.undo.pop() else { break };
-            if (i as usize) < self.state.len() {
-                self.state[i as usize] = old;
+            let idx = i as usize;
+            if idx < self.state.len() {
+                self.state[idx] = old;
+                if old == State::Pending && idx < self.first_pending_ob {
+                    self.first_pending_ob = idx;
+                }
             }
         }
         let obs_truncated = self.obs.len() > s.obs;
@@ -2358,6 +2377,9 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
         self.obs.truncate(s.obs);
         self.preds.truncate(s.obs);
         self.state.truncate(s.obs);
+        if self.first_pending_ob > self.state.len() {
+            self.first_pending_ob = self.state.len();
+        }
         self.errors.truncate(s.errors);
         self.error_at = s.error_at;
         self.env_clauses.truncate(s.env_clauses);
@@ -2453,7 +2475,7 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
     }
 
     fn pending_goals(&self, out: &mut blaze_own::Vec<Goal, blaze_own::Alloc<'_>>) {
-        for i in 0..self.obs.len() {
+        for i in self.first_pending_ob..self.obs.len() {
             if self.state[i] == State::Pending {
                 out.push(self.obs[i].goal);
             }
@@ -2461,7 +2483,8 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
     }
 
     fn pending_obligations(&self, out: &mut blaze_own::Vec<Obligation, blaze_own::Alloc<'_>>) {
-        for (ob, &st) in self.obs.iter().zip(self.state.iter()) {
+        let start = self.first_pending_ob.min(self.obs.len());
+        for (ob, &st) in self.obs[start..].iter().zip(self.state[start..].iter()) {
             if st == State::Pending {
                 out.push(*ob);
             }

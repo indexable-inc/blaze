@@ -208,7 +208,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         {
             let first_row = self.projected.len();
             let args = self.mk_list(&[lhs, rhs])?;
-            self.callees.push((e, m.item, args));
+            self.record_callee(e, m.item, args);
             if !assign && category(op) != Category::Comparison {
                 self.projected.push((e, tr, Some(Name::of("Output")), args));
             }
@@ -560,7 +560,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // The operator is the trait's method at `[operand]` (`binop`'s row).
                     let name = if op == UnOp::Not { "not" } else { "neg" };
                     if let Some(m) = self.reads.assoc_item(tr, Name::of(name))? {
-                        self.callees.push((e, m.item, args));
+                        self.record_callee(e, m.item, args);
                     }
                     return Ok(Flow::Done(out));
                 }
