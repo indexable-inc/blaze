@@ -95,6 +95,7 @@ pub use rules::comptime_types;
 pub use rules::contracts;
 pub use rules::drop_with;
 pub use rules::pure_inline;
+pub use rules::smartcast;
 pub use rules::machine_check;
 pub use rules::pattern_domain;
 pub use rules::verified_by;

@@ -290,6 +290,81 @@ impl UnionStageBLayout {
             fields: self.fields.as_slice(),
         }
     }
+
+    /// Computes the canonical Stage B flat-enum layout for a literal singleton union
+    /// (`"GET" | "POST"`, `200 | 404`) of `variant_count` zero-sized literal atoms:
+    /// - `0..=1` variants -> `size = 0, align = 1, tag_ty = None`
+    /// - `2..=256` variants -> exact 1-byte `u8` (`Ty::I8`) tag (`size = 1, align = 1`),
+    ///   leaving niche tags `N..=255` so `Option<"GET" | "POST">` stays 1 byte
+    /// - `257..=65536` variants -> exact 2-byte `u16` (`Ty::I16`) tag (`size = 2, align = 2`)
+    pub fn for_literal_union(ty: AirTy, variant_count: usize) -> Result<Self, StageBError> using alloc: Alloc<'_> {
+        if variant_count > 65_536 {
+            return Err(StageBError::Layout { ty });
+        }
+        let fields = LinearGuard::new(Vec::new(), |v: Vec<FieldLayout>| v.drop_with(alloc));
+        let mut variants = LinearGuard::new(Vec::with_capacity(variant_count), |v: Vec<core::ops::Range<usize>>| v.drop_with(alloc));
+        let mut tags = LinearGuard::new(Vec::with_capacity(variant_count), |v: Vec<u128>| v.drop_with(alloc));
+
+        if variant_count <= 1 {
+            return Ok(Self {
+                size: 0,
+                align: 1,
+                tag_ty: None,
+                payload_offset: 0,
+                fields: LinearGuard::dismiss(fields),
+                variants: LinearGuard::dismiss(variants),
+                tags: LinearGuard::dismiss(tags),
+            });
+        }
+
+        let (size, align, tag_ty) = if variant_count <= 256 {
+            (1u64, 1u64, Ty::I8)
+        } else {
+            (2u64, 2u64, Ty::I16)
+        };
+        for index in 0..variant_count {
+            variants.push(0..0);
+            let Ok(disc) = u128::try_from(index) else {
+                return Err(StageBError::Layout { ty });
+            };
+            tags.push(disc);
+        }
+        Ok(Self {
+            size,
+            align,
+            tag_ty: Some(tag_ty),
+            payload_offset: 0,
+            fields: LinearGuard::dismiss(fields),
+            variants: LinearGuard::dismiss(variants),
+            tags: LinearGuard::dismiss(tags),
+        })
+    }
+
+    /// Number of unused niche tag states (`N..=255` for `u8`, `N..=65535` for `u16`) available to
+    /// enclosing enums such as `Option<"GET" | "POST">`.
+    #[inline]
+    pub fn literal_union_niche_count(variant_count: usize) -> u32 {
+        if (2..256).contains(&variant_count) {
+            u32::try_from(256 - variant_count).unwrap_or(0)
+        } else if (257..65_536).contains(&variant_count) {
+            u32::try_from(65_536 - variant_count).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// Exact runtime size in bytes of `Option<LiteralUnion>` for `variant_count` canonical atoms
+    /// (`1` byte for `1..=255` variants via guaranteed niche `N..=255`).
+    #[inline]
+    pub const fn literal_union_option_size(variant_count: usize) -> Option<u64> {
+        match variant_count {
+            0 => Some(0),
+            1..=255 => Some(1),
+            256..=65_535 => Some(2),
+            65_536 => Some(4),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5099,6 +5174,37 @@ mod tests {
                 "expected tag=1, payload=0x5A (0x015A), got {:?}",
                 report.outcome
             );
+        }
+    }
+
+    #[test]
+    fn literal_union_stage_b_layout_is_one_byte_with_niche() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            // `"GET" | "POST" | "DELETE"` -> exact 1-byte `u8` tag + 253 niche states -> `Option` is 1 byte.
+            let methods = LinearGuard::new(
+                UnionStageBLayout::for_literal_union(AirTy(0), 3).unwrap(),
+                |l| l.drop_with(alloc),
+            );
+            assert_eq!(methods.size, 1);
+            assert_eq!(methods.align, 1);
+            assert_eq!(methods.tag_ty, Some(Ty::I8));
+            assert_eq!(methods.payload_offset, 0);
+            assert_eq!(UnionStageBLayout::literal_union_niche_count(3), 253);
+            assert_eq!(UnionStageBLayout::literal_union_option_size(3), Some(1));
+            assert_eq!(UnionStageBLayout::literal_union_option_size(255), Some(1));
+            assert_eq!(UnionStageBLayout::literal_union_option_size(256), Some(2));
+
+            // 257-variant literal union upgrades cleanly to 2-byte `u16` tag with `Option` still 2 bytes.
+            let wide = LinearGuard::new(
+                UnionStageBLayout::for_literal_union(AirTy(1), 257).unwrap(),
+                |l| l.drop_with(alloc),
+            );
+            assert_eq!(wide.size, 2);
+            assert_eq!(wide.align, 2);
+            assert_eq!(wide.tag_ty, Some(Ty::I16));
+            assert_eq!(UnionStageBLayout::literal_union_niche_count(257), 65_279);
+            assert_eq!(UnionStageBLayout::literal_union_option_size(257), Some(2));
         }
     }
 }
