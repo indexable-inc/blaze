@@ -329,6 +329,9 @@ pub struct SharedOutline<'a>(Outline<'a>);
 // SAFETY: the only constructor copies the parser's plain columns into a SharedAlloc.
 // No input text or parser scratch is borrowed, and no method exposes the erased allocator.
 unsafe impl Send for SharedOutline<'_> {}
+// SAFETY: `SharedOutline` is immutable after construction (all `Outline` fields are plain
+// value columns / `BpTree` bytes with zero interior mutability; `copy_into` only reads them).
+unsafe impl Sync for SharedOutline<'_> {}
 
 impl<'a> SharedOutline<'a> {
     pub fn parse(text: &str, edition: Edition, heap: blaze_own::SharedAlloc<'a>) -> Self {
@@ -2937,7 +2940,14 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
     let root_text = sources.source(index, input.root).known().map_err(unread)?.ok_or(NamesError::RootNotRead { krate: input.name, path: input.root })?;
     let mut set = FileSet::new_in(alloc);
     let defaults = input.implicit.std.default_extensions();
-    let root_outline = outline_with_defaults(root_text, edition, Bodies::Skipped, defaults, alloc);
+    let mut root_outlines = AVec::with_capacity_in(1, alloc);
+    par.outline_files(input.name, &[(input.root, root_text)], edition, defaults, alloc, &mut root_outlines)?;
+    if root_outlines.len() != 1 {
+        return Err(NamesError::OutlineCount { krate: input.name, files: 1, outlines: root_outlines.len() });
+    }
+    let root_outline = root_outlines
+        .pop()
+        .ok_or(NamesError::OutlineCount { krate: input.name, files: 1, outlines: 0 })?;
     let root_file = set.add(file_of(input.root, root_text, root_outline, input.shown_from, bump));
     let cfg_version = file_enables_feature(cfg, &set.at(usize::try_from(root_file).unwrap_or(0)).outline, root_text, "cfg_version", alloc);
     let cfg_with_version = if cfg_version {
@@ -3123,7 +3133,14 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
                 let found = sources.source(index, m.file).known().map_err(|error| NamesError::SourceUnread { krate: input.name, error })?;
                 let Some(text) = found else { return Ok(None) };
                 let defaults = input.implicit.std.default_extensions();
-                let outlined = outline_with_defaults(text, edition, Bodies::Skipped, defaults, alloc);
+                let mut file_outlines = AVec::with_capacity_in(1, alloc);
+                par.outline_files(input.name, &[(m.file, text)], edition, defaults, alloc, &mut file_outlines)?;
+                if file_outlines.len() != 1 {
+                    return Err(NamesError::OutlineCount { krate: input.name, files: 1, outlines: file_outlines.len() });
+                }
+                let outlined = file_outlines
+                    .pop()
+                    .ok_or(NamesError::OutlineCount { krate: input.name, files: 1, outlines: 0 })?;
                 set.add(file_of(m.file, text, outlined, input.shown_from, bump));
             }
         }

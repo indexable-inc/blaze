@@ -14,6 +14,9 @@
 use core::convert::Infallible;
 use std::sync::OnceLock;
 
+#[path = "engine_outlines.rs"]
+pub(crate) mod engine_outlines;
+
 use blaze_drive::cells::Cell;
 use blaze_drive::{Input, Key, Kind, Locate, Name, Part, TaskFailure, Why};
 use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, Task as EngineTask};
@@ -112,7 +115,9 @@ struct NamePlan {
     has_readers: bool,
     /// True if this crate is a proc-macro crate or transitively depends on one.
     uses_proc_macro: bool,
-    /// Bottom-up critical-path priority: `est_weight[u] + max_{v in dependents[u]} prio[v]`.
+    /// Bottom-up longest remaining dependency chain length (`1 + max_{v in dependents[u]} chain_height[v]`).
+    chain_height: u16,
+    /// Bottom-up Graham/Hu critical-path priority: `est_weight[u] + max_{v in dependents[u]} prio[v]`.
     prio: u32,
 }
 
@@ -160,6 +165,11 @@ impl NamesDag {
 
     pub(crate) fn prio(&self, at: usize) -> u32 {
         self.entries.get(at).map_or(0, |entry| entry.prio)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn chain_height(&self, at: usize) -> u16 {
+        self.entries.get(at).map_or(0, |entry| entry.chain_height)
     }
 
     pub(crate) fn uses_proc_macro(&self, at: usize) -> bool {
@@ -247,7 +257,7 @@ where
     let mut rem = in_deg;
     let mut topo = Vec::with_capacity_in(count, Global);
     let mut entries = Vec::from_elem_in(
-        NamePlan { depth: 0, has_readers: false, uses_proc_macro: false, prio: 0 },
+        NamePlan { depth: 0, has_readers: false, uses_proc_macro: false, chain_height: 1, prio: 0 },
         count,
         Global,
     );
@@ -292,7 +302,8 @@ where
         return Err(stuck);
     }
 
-    // Bottom-up critical-path priority: est_weight[u] + max_{v in dependents[u]} prio[v].
+    // Bottom-up Graham/Hu critical-path priority: est_weight[u] + max_{v in dependents[u]} prio[v],
+    // plus exact remaining chain height (`1 + max_{v in dependents[u]} chain_height[v]`).
     // Direct fanout boosts high-fanout hubs (core, alloc, std, syn, serde, tokio) over leaves.
     for &u_u32 in topo.iter().rev() {
         let Ok(u) = usize::try_from(u_u32) else { continue };
@@ -300,14 +311,17 @@ where
         let fanout = u32::try_from(rev_row.len()).unwrap_or(u32::MAX);
         let est_weight = 1u32.saturating_add(fanout);
         let mut max_child = 0u32;
+        let mut max_chain = 0u16;
         for &v_u32 in rev_row {
             if let Ok(v) = usize::try_from(v_u32)
                 && let Some(ev) = entries.get(v)
             {
                 max_child = max_child.max(ev.prio);
+                max_chain = max_chain.max(ev.chain_height);
             }
         }
         if let Some(eu) = entries.get_mut(u) {
+            eu.chain_height = 1u16.saturating_add(max_chain);
             eu.prio = est_weight.saturating_add(max_child);
         }
     }
@@ -362,6 +376,9 @@ pub(crate) struct NamesStage<'f> {
     pub(crate) results: Vec<Published<'f>, &'f Frame>,
     /// What the phases' frames held, for the profile's memory lines (engine_memory.rs).
     pub(crate) memory: crate::engine_memory::NamesMemory,
+    /// Wave-0 pre-pass and Kahn forward-wake parallelism stats (`names_parallel_preparse_ms`,
+    /// `names_max_in_flight`, `names_avg_parallelism`).
+    pub(crate) parallel_stats: engine_outlines::NamesParallelStats,
     /// `--names-oracle` ([`NamesOracle`]): each crate's comparison, sorted by crate name (rule
     /// 25: the lines listed are the same whichever order the crates finished in).
     oracle: Vec<OracleCrate, &'f Frame>,
@@ -605,7 +622,7 @@ impl<'f> NamesStage<'f> {
         let list = names.list();
         let mut crate_names = Vec::with_capacity_in(blaze_world::crate_list::CrateGraph::len(list), frame);
         crate_names.extend((0..blaze_world::crate_list::CrateGraph::len(list)).map(|r| blaze_drive::key::crate_scope_name(&list.key(r))));
-        NamesStage { names: Some(names), crate_names, plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(Global)), heads: Vec::new_in(Global), failed_out: work::failed_out(), made: Vec::new_in(frame), results: Vec::new_in(frame), memory: crate::engine_memory::NamesMemory::new(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(Global), reader_blooms: Vec::new_in(Global), semantic_deps_pending: Vec::new_in(Global), semantic_deps_keys: Vec::new_in(frame) }
+        NamesStage { names: Some(names), crate_names, plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(Global)), heads: Vec::new_in(Global), failed_out: work::failed_out(), made: Vec::new_in(frame), results: Vec::new_in(frame), memory: crate::engine_memory::NamesMemory::new(), parallel_stats: engine_outlines::NamesParallelStats::default(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(Global), reader_blooms: Vec::new_in(Global), semantic_deps_pending: Vec::new_in(Global), semantic_deps_keys: Vec::new_in(frame) }
     }
 
     pub(crate) fn release_construction(&mut self) {
@@ -696,6 +713,19 @@ impl<'f> NamesStage<'f> {
         self.oracle_missed.iter().map(move |name| {
             names.and_then(|names| names.crate_at(name.subject).map(|at| names.crate_label(at).0)).unwrap_or("?")
         })
+    }
+
+    /// Wave-0 outline pre-pass and Kahn forward-wake parallelism stats recorded for `Stage::Names`.
+    #[allow(dead_code, reason = "profile hook exposed for engine_check.rs beside oracle_profile")]
+    pub(crate) fn parallel_stats(&self) -> engine_outlines::NamesParallelStats {
+        self.parallel_stats
+    }
+
+    /// Formats the `names parallel:` profile line (`names_parallel_preparse_ms`,
+    /// `names_max_in_flight`, `names_avg_parallelism`).
+    #[allow(dead_code, reason = "profile hook exposed for engine_check.rs beside oracle_profile")]
+    pub(crate) fn parallel_profile(&self, text: &mut impl core::fmt::Write) {
+        self.parallel_stats.write_profile_line(text);
     }
 
     /// The profile's oracle lines: the totals, D116's counts, then one line a crate.
@@ -859,7 +889,28 @@ impl<'f> NamesStage<'f> {
         let board = handles.board;
         let workers = handles.workers;
         let kept = handles.env.heap.shared();
-        let shared_prepares = crate::names::SharedPrepares::new(kept).ok();
+        let preparsed = engine_outlines::PreparsedOutlines::new(kept);
+        let mut target_crates = Vec::with_capacity_in(tasks.len(), Global);
+        for task in tasks.iter() {
+            if let Some(at) = names.crate_at(task.planned.name.subject) {
+                target_crates.push(at);
+            }
+        }
+        let preparse_outcome = engine_outlines::preparse_world_outlines(
+            &cx,
+            crates,
+            &target_crates,
+            packs,
+            corrected,
+            root,
+            outlined,
+            workers,
+            clock,
+            &preparsed,
+            kept,
+        );
+        let lpt_heights = dag.map(|d| engine_outlines::reweight_critical_heights(d, &preparse_outcome.crate_source_bytes));
+        let shared_prepares = crate::names::SharedPrepares::with_outlines(kept, preparsed.share()).ok();
         let oracle = handles.oracle;
         let serve = handles.serve();
         let unsafe_policy = handles.unsafe_policy;
@@ -869,6 +920,27 @@ impl<'f> NamesStage<'f> {
         let mut stack = Vec::new_in(&own);
         let mut scratch = Vec::new_in(&own);
         let mut answered = Vec::with_capacity_in(tasks.len(), &own);
+        // Build a Kahn priority scheduler over this phase's tasks ordered by Graham/Hu
+        // Critical-Path + LPT source bytes (Rule 100: heaviest/deepest crates dispatch first).
+        // `run_phase` receives one already-unblocked wave whose upstream exports live in `self.made`
+        // (multi-wave forward-wake runs through `Pipeline` + `NamesQueue`); any unmet upstream dep
+        // fails loudly via `lookup` (Rule 3).
+        let mut kahn = engine_outlines::KahnScheduler::new(
+            tasks.len(),
+            |_| core::iter::empty::<usize>(),
+            |ti| {
+                let Some(at) = names.crate_at(tasks[ti].planned.name.subject) else {
+                    return 1;
+                };
+                lpt_heights
+                    .as_ref()
+                    .and_then(|h| h.get(at).copied())
+                    .filter(|&w| w > 0)
+                    .or_else(|| dag.map(|d| u64::from(d.prio(at))))
+                    .unwrap_or(1)
+            },
+        )
+        .map_err(|stuck| EngineCheckError::Cycle { krate: tasks[stuck].planned.name })?;
         {
             let slots = Vec::from_iter_in((0..crates.len()).map(|_| OnceLock::new()), wave);
             let inputs = WaveInputs { crates, all, names: &self.crate_names, made: &self.made, failed_out, slots: &slots };
@@ -881,14 +953,16 @@ impl<'f> NamesStage<'f> {
             scope.narrow_workers(handles.workers.max(core::num::NonZeroU32::new(2).expect("two workers")), Class::Foreground);
             let width = handles.workers.get().min(scope.workers()) as usize;
             let mut running = Vec::with_capacity_in(tasks.len(), &own);
-            // Store reads require the coordinator's exclusive handle. Queue each crate as soon
-            // as its last mapping is available, including while later crates are being read.
+            // Store reads require the coordinator's exclusive handle. Queue each crate in
+            // Graham/Hu Critical-Path + LPT priority order as soon as its last mapping is ready.
             let dispatch = (|| -> Result<(), CliError> {
-                for (i, task) in tasks.iter().enumerate() {
+                while let Some(i) = kahn.pop_ready() {
                     if board.stopping().is_some() { break; }
+                    let task = &tasks[i];
                     let name = task.planned.name;
                     self.admissions.admit(name)?;
                     let Some(at) = names.crate_at(name.subject) else {
+                        kahn.complete(i, 0, 0);
                         answered.push((i, Completion { done: crate::engine_tasks::failed(task, alloc), result: Err(refusal(name, "a `CrateScope` task of a crate the world does not hold")), scope_bytes: crate::names::metered::ScopeBytes::default() }));
                         continue;
                     };
@@ -965,6 +1039,7 @@ impl<'f> NamesStage<'f> {
                     let finished: &bstd::sync::Flag = own.alloc(bstd::sync::Flag::new());
                     let notice = crate::engine_scripts::Notice { finished, waiter: &waiter };
                     live.push(finished);
+                    self.parallel_stats.note_in_flight(u32::try_from(live.len()).unwrap_or(u32::MAX));
                     let job_prepares = shared_prepares.as_ref().map(crate::names::SharedPrepares::share);
                     let prev_scope_key = self
                         .made
@@ -1044,6 +1119,8 @@ impl<'f> NamesStage<'f> {
                 match handle.join(&cx) {
                     Ok((result, start, end, committed)) => {
                         times.interval(name, start, end);
+                        kahn.complete(i, start, end);
+                        self.parallel_stats.record_task(start, end);
                         #[cfg(test)]
                         if let (Some(clock), Some(tick)) = (crate::engine_scripts::runner_clock(), _end_tick) {
                             clock.names_finished(name, tick);
@@ -1091,6 +1168,9 @@ impl<'f> NamesStage<'f> {
             };
             first_stop5(joined, dispatch, waited, stopped_res, failed)?;
         }
+        let kahn_stats = kahn.stats(preparsed.stats());
+        self.parallel_stats.add_preparse(preparsed.stats());
+        self.parallel_stats.note_in_flight(kahn_stats.names_max_in_flight);
         order_completions(&mut answered);
         for (i, answer) in answered {
             let task = &tasks[i];
@@ -1886,8 +1966,8 @@ struct RunningName<'j, 'a> {
 
 struct WaitingName<'j, 'a> {
     task: EngineTask,
-    /// Bottom-up critical-path priority from [`NamesDag`]: higher dispatches first.
-    prio: u32,
+    /// Bottom-up Graham/Hu Critical-Path + LPT source-bytes priority: higher dispatches first.
+    prio: u64,
     scope: &'j bstd::task::Scope<'j>,
     job: Job<'j, 'j>,
     script: Option<(Input, bool)>,
@@ -1979,8 +2059,17 @@ pub(crate) struct NamesQueue<'j, 'a> {
     /// Exports digests already computed on the producing crate's worker (`finish`), indexed by
     /// crate index `at`, so downstream crates skip re-hashing `exports_digest`.
     early_digests: Vec<Option<(Key, ContentId)>, &'j Frame>,
-    /// Stage-scoped compiled declarative macro cache shared across all `Names` jobs in this run.
+    /// Stage-scoped compiled declarative macro cache + Wave-0 pre-parsed outline cache shared
+    /// across all `Names` jobs in this run.
     shared_prepares: Option<crate::names::SharedPrepares>,
+    /// Stage-scoped Wave-0 pre-parsed ZIR outline cache.
+    preparsed_outlines: Option<engine_outlines::PreparsedOutlines>,
+    /// Bottom-up Graham/Hu Critical-Path + LPT source-bytes heights computed after Wave-0.
+    lpt_critical_heights: Vec<u64, Global>,
+    /// Whether the Wave-0 speculative all-crate outline pre-pass has run for this queue.
+    preparse_done: bool,
+    /// High-water mark of concurrently running `Names` workers in this queue.
+    max_in_flight: u32,
     width: usize,
     order: BTreeMap<(bool, core::cmp::Reverse<u32>, u16, Name), EngineTask, &'j Frame>,
     waiting: Heap4<WaitingName<'j, 'a>, &'j Frame>,
@@ -1998,6 +2087,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
         Self { frame, bump, local, slots, columns: None, walk: ProducerWalk::new(frame), mapped: Vec::new_in(frame),
             uncommitted_snap: None, uncommitted_mapped: Vec::new_in(frame), early_digests: Vec::new_in(frame), shared_prepares: None,
+            preparsed_outlines: None, lpt_critical_heights: Vec::new_in(Global), preparse_done: false, max_in_flight: 0,
             width: 1, order: BTreeMap::new_in(frame), waiting: Heap4::new_in(frame), running: BTreeMap::new_in(frame), answered: BTreeMap::new_in(frame),
             scratch: BTreeMap::new_in(frame), ended: Vec::new_in(frame), edges: Vec::new_in(frame) }
     }
@@ -2060,6 +2150,10 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
             match self.running.entry(name) {
                 blaze_own::btree::Entry::Vacant(slot) => {
                     slot.insert(waiting.start(self.frame));
+                    let live = u32::try_from(self.running.len()).unwrap_or(u32::MAX);
+                    if live > self.max_in_flight {
+                        self.max_in_flight = live;
+                    }
                 }
                 blaze_own::btree::Entry::Occupied(_) => panic!("Names dispatch: `{name:?}` is already running; `Admissions::admit` admits a name once (engine_names.rs `dispatch`)"),
             }
@@ -2379,16 +2473,67 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         } else {
             None
         };
-        if self.shared_prepares.is_none() {
-            self.shared_prepares = crate::names::SharedPrepares::new(handles.env.heap.shared()).ok();
+        if !self.preparse_done {
+            self.preparse_done = true;
+            // Wave-0 speculative parallel outline pre-pass across all uncached crates at t = 0:
+            // on cold builds `stage.made` holds no `CrateScope` entries yet so ALL crates fan out
+            // across all cores immediately; on incremental 1-crate edits standing crates in
+            // `stage.made` are skipped so untouched packs stay closed (Rule 60 + Rule 100).
+            let mut target_crates = Vec::new_in(Global);
+            for c in 0..columns.crates.len() {
+                if world.refusal(c).is_some() {
+                    continue;
+                }
+                let uncached = c == at
+                    || stage
+                        .crate_names
+                        .get(c)
+                        .is_some_and(|n| stage.made.binary_search_by_key(n, |(m, _)| *m).is_err());
+                if uncached {
+                    target_crates.push(c);
+                }
+            }
+            let cache = engine_outlines::PreparsedOutlines::new(handles.env.heap.shared());
+            let outcome = engine_outlines::preparse_world_outlines(
+                cx,
+                columns.crates,
+                &target_crates,
+                columns.packs,
+                columns.corrected,
+                handles.root,
+                handles.outlined,
+                handles.workers,
+                &handles.env.clock,
+                &cache,
+                handles.env.heap.shared(),
+            );
+            if let Some(dag) = stage.dag() {
+                self.lpt_critical_heights = engine_outlines::reweight_critical_heights(dag, &outcome.crate_source_bytes);
+            }
+            stage.parallel_stats.apply_preparse(outcome.stats);
+            self.shared_prepares = crate::names::SharedPrepares::with_outlines(handles.env.heap.shared(), cache.share()).ok();
+            self.preparsed_outlines = Some(cache);
+        } else if self.shared_prepares.is_none() {
+            let cache = self
+                .preparsed_outlines
+                .as_ref()
+                .map(engine_outlines::PreparsedOutlines::share)
+                .unwrap_or_else(|| engine_outlines::PreparsedOutlines::new(handles.env.heap.shared()));
+            self.shared_prepares = crate::names::SharedPrepares::with_outlines(handles.env.heap.shared(), cache).ok();
         }
+        let dispatch_prio = self
+            .lpt_critical_heights
+            .get(at)
+            .copied()
+            .filter(|&h| h > 0)
+            .unwrap_or_else(|| u64::from(prio));
         let job = Job { at, crates: columns.crates, all, deps, uncommitted_snap, prev_scope_key, prev_snap, script: script_bytes, macro_module, home: handles.env.home, env, packs: columns.packs,
             corrected: columns.corrected, procs: gate.as_ref().ok().copied().flatten(), kept: handles.env.heap.shared(),
             shared_prepares: self.shared_prepares.as_ref().map(crate::names::SharedPrepares::share),
             workers, oracle: handles.oracle, clock: &handles.env.clock, board: handles.board, serve: handles.serve(),
             unsafe_policy: handles.unsafe_policy };
         self.order.insert((!feeds_names, core::cmp::Reverse(prio), task.planned.phase.wave, name), task);
-        self.waiting.push(WaitingName { task, prio, scope, job, script, blocked: gate.err(), root: handles.root, clock: &handles.env.clock,
+        self.waiting.push(WaitingName { task, prio: dispatch_prio, scope, job, script, blocked: gate.err(), root: handles.root, clock: &handles.env.clock,
             board: handles.board, outlined: handles.outlined, alloc, waiter, submitted: crate::engine_times::ns(handles.env.clock.now().since_start()) });
         Ok(())
     }
@@ -2405,6 +2550,11 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         times.depends(&self.edges);
         self.edges.clear();
         times.names_width(u32::try_from(self.width).unwrap_or(u32::MAX));
+        stage.parallel_stats.note_in_flight(self.max_in_flight);
+        stage.parallel_stats.record_task(timed.start, timed.end);
+        if let Some(cache) = self.preparsed_outlines.as_ref() {
+            stage.parallel_stats.apply_preparse(cache.stats());
+        }
         let answer = timed.answer?.into_completion(frame)?;
         if let Ok(finished) = &answer.result
             && let Some(at) = stage.names.as_ref().and_then(|names| names.crate_at(name.subject))
@@ -2459,6 +2609,9 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         self.mapped.clear();
         self.columns = None;
         self.shared_prepares = None;
+        self.preparsed_outlines = None;
+        self.lpt_critical_heights.clear();
+        self.preparse_done = false;
         match error {
             Some(err) => Err(err),
             None => Ok(()),
@@ -5165,5 +5318,309 @@ mod proc_macro_reads_tests {
             name_bloom_bits(Namespace::Values, "beta"),
             "ModExports mask must cover ONLY the added public value"
         );
+    }
+}
+
+#[cfg(test)]
+mod kahn_names_pipeline_tests {
+    use super::*;
+    use super::engine_outlines::{KahnScheduler, OutlineCacheKey, PreparseStats, PreparsedOutlines, reweight_critical_heights};
+
+    const MS: u64 = 1_000_000;
+
+    /// Rule 23 Wavefront-Elimination Causal Test:
+    /// Chain `A(10ms) -> B(10ms)` alongside sibling `C(100ms)` at level 0 with 2 workers.
+    /// Fixed topological wavefront takes `100 + 10 = 110ms` (`B` waits for `C`).
+    /// Kahn forward-wake decrements `remaining_deps[B]` to 0 the exact millisecond `A` completes
+    /// at `10ms`, starting `B` BEFORE `C` finishes (`B_start == 10ms < C_end == 100ms`) for total
+    /// makespan `100ms`.
+    #[test]
+    fn kahn_forward_wake_eliminates_fixed_wavefront_barrier_makespan() {
+        // Nodes: 0 = A (10ms), 1 = B (10ms, depends on A), 2 = C (100ms, independent root).
+        let edges: [&[usize]; 3] = [&[], &[0], &[]];
+        let durations: [u64; 3] = [10 * MS, 10 * MS, 100 * MS];
+        let mut sched = KahnScheduler::new(
+            3,
+            |u| edges[u].iter().copied(),
+            |u| durations[u] / MS,
+        )
+        .expect("acyclic graph");
+        assert_eq!(sched.remaining_deps(0), 0);
+        assert_eq!(sched.remaining_deps(1), 1);
+        assert_eq!(sched.remaining_deps(2), 0);
+        assert_eq!(sched.dependents_of(0), &[1]);
+
+        let workers = 2usize;
+        let mut running: std::vec::Vec<(usize, u64, u64)> = std::vec::Vec::new();
+        let mut starts = [u64::MAX; 3];
+        let mut ends = [0u64; 3];
+        let mut now = 0u64;
+
+        // Dispatch initial ready roots at t = 0.
+        while running.len() < workers {
+            let Some(u) = sched.pop_ready() else { break };
+            starts[u] = now;
+            running.push((u, now, now + durations[u]));
+        }
+        assert_eq!(running.len(), 2, "both roots A and C run immediately at t = 0");
+        assert_eq!(sched.max_in_flight(), 2);
+
+        while !running.is_empty() {
+            // Advance virtual clock to the earliest completing worker (zero wavefront wait).
+            let min_pos = running
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &(u, _, end))| (end, u))
+                .expect("non-empty running")
+                .0;
+            let (u, start, end) = running.swap_remove(min_pos);
+            now = end;
+            ends[u] = end;
+            let woken = sched.complete(u, start, end);
+            if u == 0 {
+                assert_eq!(woken, 1, "finishing A at 10ms must immediately wake dependent B");
+                assert_eq!(sched.remaining_deps(1), 0);
+            }
+            while running.len() < workers {
+                let Some(next) = sched.pop_ready() else { break };
+                starts[next] = now;
+                running.push((next, now, now + durations[next]));
+            }
+        }
+
+        assert!(sched.is_done());
+        assert_eq!(sched.completed(), 3);
+        let kahn_makespan = ends.into_iter().max().unwrap_or(0);
+        assert_eq!(starts[1], 10 * MS, "B must start at 10ms the instant A finishes");
+        assert!(starts[1] < ends[2], "B must start strictly BEFORE slow sibling C finishes (10ms < 100ms)");
+        assert_eq!(kahn_makespan, 100 * MS, "Kahn forward-wake makespan must be 100ms");
+
+        // Planted fixed-wavefront control (Rule 23): level 0 waits for max(A=10ms, C=100ms) = 100ms
+        // before starting level 1 (B=10ms), yielding 110ms > 100ms.
+        let wavefront_level0_end = durations[0].max(durations[2]);
+        let wavefront_makespan = wavefront_level0_end + durations[1];
+        assert_eq!(wavefront_makespan, 110 * MS);
+        assert!(kahn_makespan < wavefront_makespan, "Kahn forward-wake must beat fixed-wavefront barrier");
+
+        let stats = sched.stats(PreparseStats::default());
+        assert_eq!(stats.names_max_in_flight, 2);
+        assert!((stats.names_avg_parallelism - 1.20).abs() < 0.01, "avg parallelism = (10+10+100)/100 = 1.20x, got {}", stats.names_avg_parallelism);
+    }
+
+    /// Critical-Path Longest-Remaining-Chain + LPT source-bytes priority test:
+    /// 1. Given `core` (deep chain height 5) vs leaf `tiny` (height 1) both ready at t = 0,
+    ///    `core` ALWAYS pops first.
+    /// 2. Given equal-depth crates `heavy` (100 KiB) vs `light` (2 KiB) both ready at t = 0,
+    ///    `heavy` ALWAYS pops first (LPT).
+    #[test]
+    fn kahn_critical_path_pops_deep_chain_and_heavy_lpt_first() {
+        // 0: tiny (leaf, height 1)
+        // 1: core -> 2: alloc -> 3: std -> 4: syn -> 5: app (deep chain height 5)
+        // 6: light (leaf, 2 KiB)
+        // 7: heavy (leaf, 100 KiB)
+        let edges: [&[usize]; 8] = [
+            &[],
+            &[],
+            &[1],
+            &[2],
+            &[3],
+            &[4],
+            &[],
+            &[],
+        ];
+        let work_kib: [u64; 8] = [1, 10, 10, 10, 10, 10, 2, 100];
+        let mut sched = KahnScheduler::new(
+            edges.len(),
+            |u| edges[u].iter().copied(),
+            |u| work_kib[u],
+        )
+        .expect("acyclic");
+
+        // Verify Graham/Hu critical heights & chain heights.
+        let core_p = sched.priority_of(1).expect("core prio");
+        let tiny_p = sched.priority_of(0).expect("tiny prio");
+        assert_eq!(core_p.chain_height, 5);
+        assert_eq!(tiny_p.chain_height, 1);
+        assert_eq!(core_p.critical_height, 50);
+
+        // With equal-work roots (all work = 1), deep chain `core` (height 5) pops strictly before leaf `tiny` (height 1).
+        let mut unit_sched = KahnScheduler::new(edges.len(), |u| edges[u].iter().copied(), |_| 1).expect("acyclic");
+        assert_eq!(unit_sched.pop_ready(), Some(1), "deep chain root core (height 5) must pop FIRST over leaves");
+
+        // With LPT weights, `heavy` (100 KiB) > `core` (50 KiB chain) > `light` (2 KiB) > `tiny` (1 KiB).
+        assert_eq!(sched.pop_ready(), Some(7), "heaviest LPT critical_height pops first");
+        assert_eq!(sched.pop_ready(), Some(1), "deep chain core pops ahead of light/tiny leaves");
+        assert_eq!(sched.pop_ready(), Some(6), "light (2 KiB) pops ahead of tiny (1 KiB)");
+        assert_eq!(sched.pop_ready(), Some(0), "tiny (1 KiB) pops last");
+        assert_eq!(sched.pop_ready(), None);
+
+        // Verify `NamesDag` + `reweight_critical_heights` strictly ranks `core > alloc > std > syn > app`
+        // and ranks heavier LPT sibling above lighter sibling at the same depth.
+        let frame = Frame::with_reserve(1 << 20, Tag::Nameres).expect("dag frame");
+        let dag = build_names_dag(edges.len(), |_| true, |u| edges[u].iter().copied(), |_| false, &frame).expect("dag");
+        assert_eq!(dag.chain_height(1), 5);
+        assert_eq!(dag.chain_height(5), 1);
+        let bytes: [u64; 8] = [1024, 64 * 1024, 32 * 1024, 128 * 1024, 48 * 1024, 8 * 1024, 2 * 1024, 200 * 1024];
+        let heights = reweight_critical_heights(&dag, &bytes);
+        assert!(heights[1] > heights[2] && heights[2] > heights[3] && heights[3] > heights[4] && heights[4] > heights[5]);
+        assert!(heights[7] > heights[6], "200 KiB sibling must outrank 2 KiB sibling");
+    }
+
+    /// Deterministic Simulation Test (Rule 43): shuffled completion orders across 64 seeds and
+    /// worker widths 1..=8 over a 24-node diamond/multi-chain DAG. Verifies zero deadlocks,
+    /// zero missed wakes, exact-once execution, topological soundness, and cycle refusal.
+    #[test]
+    fn kahn_scheduler_shuffled_completions_zero_deadlock_zero_missed_wake_dst() {
+        // 24-node realistic diamond + multi-chain crate DAG (strictly acyclic: deps < u).
+        let n = 24usize;
+        let mut edges: std::vec::Vec<std::vec::Vec<usize>> = std::vec![std::vec::Vec::new(); n];
+        // Chain 0 -> 1 -> 2 -> 3 (core -> alloc -> std -> proc_macro)
+        edges[1].push(0);
+        edges[2].extend_from_slice(&[0, 1]);
+        edges[3].extend_from_slice(&[0, 2]);
+        // Layer of mid-tier crates depending on combinations of core/alloc/std and earlier crates
+        for u in 4..16 {
+            edges[u].push(0);
+            if u % 2 == 0 {
+                edges[u].push(2);
+            }
+            if u >= 6 {
+                edges[u].push(u - 3);
+            }
+            if u >= 9 {
+                edges[u].push(u - 5);
+            }
+        }
+        // Top-tier workspace crates converging from diamonds
+        for u in 16..n {
+            edges[u].extend_from_slice(&[0, 2, u - 4, u - 8, (u * 3) % 12]);
+        }
+
+        for seed in 0u64..64 {
+            let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1);
+            let mut next_u64 = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            let workers = usize::try_from((next_u64() % 8) + 1).unwrap_or(1);
+            let mut sched = KahnScheduler::new(
+                n,
+                |u| edges[u].iter().copied(),
+                |u| u64::try_from((u % 7) + 1).unwrap_or(1),
+            )
+            .expect("acyclic 24-node DAG");
+
+            let mut running: std::vec::Vec<(usize, u64)> = std::vec::Vec::new();
+            let mut exec_count = [0u32; 24];
+            let mut finish_step = [0u64; 24];
+            let mut start_step = [0u64; 24];
+            let mut step = 1u64;
+
+            loop {
+                while running.len() < workers {
+                    let Some(u) = sched.pop_ready() else { break };
+                    assert_eq!(exec_count[u], 0, "seed {seed}: node {u} dispatched twice");
+                    // Topological invariant: every dependency must already have completed.
+                    for &dep in &edges[u] {
+                        assert_eq!(exec_count[dep], 1, "seed {seed}: node {u} started before dep {dep} completed");
+                        assert!(finish_step[dep] <= step, "seed {seed}: dep {dep} finished after {u} started");
+                    }
+                    start_step[u] = step;
+                    running.push((u, step));
+                }
+                if running.is_empty() {
+                    break;
+                }
+                // Pick an arbitrary shuffled completion from the in-flight set.
+                let pick = usize::try_from(next_u64() % u64::try_from(running.len()).unwrap_or(1)).unwrap_or(0);
+                let (done_u, began) = running.swap_remove(pick);
+                step = step.saturating_add(1);
+                exec_count[done_u] = exec_count[done_u].saturating_add(1);
+                finish_step[done_u] = step;
+                let _ = sched.complete(done_u, began * MS, step * MS);
+            }
+
+            assert!(sched.is_done(), "seed {seed}: scheduler deadlocked ({}/{n} completed)", sched.completed());
+            assert_eq!(sched.in_flight(), 0);
+            assert_eq!(sched.ready_len(), 0);
+            for u in 0..n {
+                assert_eq!(exec_count[u], 1, "seed {seed}: node {u} must execute exactly once");
+                assert_eq!(sched.remaining_deps(u), 0, "seed {seed}: node {u} must have 0 remaining deps");
+                assert!(start_step[u] < finish_step[u]);
+            }
+        }
+
+        // Cycle refusal including 1-node self-loops (Rule 18).
+        let self_loop: [&[usize]; 1] = [&[0]];
+        assert!(matches!(KahnScheduler::new(1, |u| self_loop[u].iter().copied(), |_| 1), Err(0)));
+        let cyclic: [&[usize]; 3] = [&[2], &[0], &[1]];
+        assert!(KahnScheduler::new(3, |u| cyclic[u].iter().copied(), |_| 1).is_err());
+    }
+
+    /// Wave-0 `PreparsedOutlines` causal cache-hit test (Rule 21 + Rule 23):
+    /// verifies content-addressed hits > 0, zero cross-edition / cross-extension aliasing,
+    /// and profile metric formatting (`names_parallel_preparse_ms`, `names_max_in_flight`,
+    /// `names_avg_parallelism`).
+    #[test]
+    fn preparsed_outlines_cache_serves_warm_hits_and_keys_by_content_edition_extensions() {
+        let heap = blaze_own::testing::heap();
+        let frame = Frame::with_reserve(4 << 20, Tag::Nameres).expect("outline test frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+        let cache = PreparsedOutlines::new(heap.shared());
+
+        let src_a = "pub fn alpha(x: u32) -> u32 { x + 1 }\npub struct S;\n";
+        let src_b = "pub fn beta() {}\n";
+        let k_a_2021 = OutlineCacheKey::of(src_a, blaze_surface::Edition::E2021, blaze_zir::Extensions::NONE);
+        let k_a_2024 = OutlineCacheKey::of(src_a, blaze_surface::Edition::E2024, blaze_zir::Extensions::NONE);
+        let k_a_ext = OutlineCacheKey::of(src_a, blaze_surface::Edition::E2021, blaze_zir::Extensions::ALL_BLAZE);
+        let k_b_2021 = OutlineCacheKey::of(src_b, blaze_surface::Edition::E2021, blaze_zir::Extensions::NONE);
+        assert_ne!(k_a_2021, k_a_2024, "edition must be part of outline cache key");
+        assert_ne!(k_a_2021, k_a_ext, "extensions must be part of outline cache key");
+        assert_ne!(k_a_2021, k_b_2021, "source digest must be part of outline cache key");
+
+        // Pre-populate `src_a` under E2021/NONE.
+        let parsed = blaze_scope::resolve::SharedOutline::parse_with_defaults(
+            src_a,
+            blaze_surface::Edition::E2021,
+            blaze_zir::Extensions::NONE,
+            heap.shared(),
+        );
+        cache.insert_key(k_a_2021, parsed);
+
+        // Warm lookup hits with identical item count; mismatched edition misses cleanly.
+        let hit = cache
+            .get_into(src_a, blaze_surface::Edition::E2021, blaze_zir::Extensions::NONE, alloc)
+            .expect("preparsed outline must hit cache");
+        assert_eq!(hit.items().len(), 2, "alpha + S items preserved identically");
+        assert!(
+            cache.get_into(src_a, blaze_surface::Edition::E2024, blaze_zir::Extensions::NONE, alloc).is_none(),
+            "different edition must miss cache"
+        );
+        let stats = cache.stats();
+        assert_eq!(stats.hits, 1, "causal hit counter must increment");
+        assert_eq!(stats.misses, 1, "causal miss counter must increment");
+
+        let mut pstats = engine_outlines::NamesParallelStats::default();
+        pstats.apply_preparse(PreparseStats {
+            preparsed_files: 120,
+            preparsed_bytes: 512_000,
+            preparse_ns: 15 * MS,
+            hits: 118,
+            misses: 2,
+        });
+        pstats.note_in_flight(16);
+        // Verify start_ns == 0 is preserved even when a later task starts at > 0.
+        pstats.record_task(0, 100 * MS);
+        pstats.record_task(10 * MS, 20 * MS);
+        assert_eq!(pstats.min_start_ns, 0, "start_ns == 0 must not be overwritten by later tasks");
+        assert!((pstats.names_avg_parallelism - 1.10).abs() < 0.01, "expected (100+10)/100 = 1.10x, got {}", pstats.names_avg_parallelism);
+        let mut line = std::string::String::new();
+        pstats.write_profile_line(&mut line);
+        assert!(line.contains("names_parallel_preparse_ms=15"), "{line}");
+        assert!(line.contains("names_max_in_flight=16"), "{line}");
+        assert!(line.contains("names_avg_parallelism=1.10x"), "{line}");
     }
 }
