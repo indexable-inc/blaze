@@ -312,15 +312,24 @@ pub(crate) fn add_witness_params<A: Allocator + Copy>(
             if instance.args.len == 0 {
                 continue;
             }
-            if !matches!(*callee, Callee::Method { .. })
-                || adts.abi(instance.item) != Some(Abi::Rust)
-                || adts.track_caller(instance, subst.ground)? == Some(true)
+            if !matches!(*callee, Callee::Method { .. }) {
+                return Err(BuildError::UnsupportedSig {
+                    what: "a polymorphic AIR call outside the witness method ABI",
+                });
+            }
+            // Match the erased witness slot BEFORE checking ABI / `#[track_caller]` so a
+            // non-witness polymorphic call is rejected cleanly without ever touching the trait
+            // solver, and check `#[track_caller]` on the trait method declaration itself rather
+            // than `adts.track_caller(instance, ...)` (whose `Self` is a synthetic erased witness
+            // placeholder with no concrete Rust impl).
+            let (table, slot) = witness_slot(instance, bounds, subst, adts)?;
+            if adts.abi(instance.item) != Some(Abi::Rust)
+                || adts.item_track_caller(instance.item) == Some(true)
             {
                 return Err(BuildError::UnsupportedSig {
                     what: "a polymorphic AIR call outside the witness method ABI",
                 });
             }
-            let (table, slot) = witness_slot(instance, bounds, subst, adts)?;
             *callee = Callee::WitnessMethod { witness: Operand::Copy(roots[table]), method: slot };
             callees[index] = None;
         }
@@ -387,4 +396,139 @@ using alloc: Alloc<'_>
     let start = body.statements.len() as u32;
     body.statements.push(Statement { kind, span });
     body.blocks.push(BlockDecl { stmts: Range { start, end: start + 1 }, kind: BlockKind::Normal });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::LayoutFacts;
+    use crate::vtable::{MethodDispatch, ObjectMethod, ObjectTrait};
+    use crate::{Abi, OverflowChecks, Panic, UbChecks};
+    use blaze_air::tys::{Block, CalleeId, ItemId, LocalDecl, Unwind};
+    use blaze_ids::ContentId;
+    use blaze_typeck::{Adt, ItemKey, List, PNode, PTy, PTys, PortableTys, ResolveError};
+
+    struct WitnessOnlyAdts {
+        trait_key: ItemKey,
+        method_key: ItemKey,
+        methods: [ObjectMethod; 1],
+        item_tracked: Option<bool>,
+    }
+
+    impl LayoutFacts for WitnessOnlyAdts {
+        fn adt(&self, _: ItemKey) -> Option<Adt<'_>> { None }
+    }
+
+    impl Adts for WitnessOnlyAdts {
+        fn adt(&self, _: ItemKey) -> Option<Adt<'_>> { None }
+        fn facts(&self) -> &dyn LayoutFacts { self }
+        fn overflow_checks(&self) -> OverflowChecks { OverflowChecks::Off }
+        fn ub_checks(&self) -> UbChecks { UbChecks::Off }
+        fn panic(&self) -> Panic { Panic::Abort }
+        fn int_lit(&self, _: ItemKey, _: blaze_typeck::ExprId) -> Option<u128> { None }
+        fn drop_impl(&self, _: PTy, _: &mut PortableTys<'_>) -> Result<Option<ItemKey>, BuildError> { Ok(None) }
+        fn abi(&self, item: ItemKey) -> Option<Abi> {
+            (item == self.method_key).then_some(Abi::Rust)
+        }
+        fn object_trait(&self, trait_: ItemKey) -> Option<ObjectTrait<'_>> {
+            (trait_ == self.trait_key).then_some(ObjectTrait {
+                supers: &[],
+                tys: PTys::EMPTY,
+                methods: &self.methods,
+                shape: ContentId([0; 32]),
+            })
+        }
+        fn track_caller(&self, instance: Instance, _: &mut PortableTys<'_>) -> Result<Option<bool>, BuildError> {
+            Err(BuildError::Select(ResolveError::NoImpl {
+                trait_: self.trait_key,
+                item: instance.item,
+            }))
+        }
+        fn item_track_caller(&self, item: ItemKey) -> Option<bool> {
+            (item == self.method_key).then_some(self.item_tracked).flatten()
+        }
+    }
+
+    fn witness_air(
+        method_key: ItemKey,
+        instance_args: List,
+        unit: PTy,
+        erased: PTy,
+        alloc: Alloc<'_>,
+    ) -> LoweredAir<Alloc<'_>> {
+        let mut body = AirBodyBuilder::new_in(alloc);
+        with alloc = alloc {
+            let unit_ty = body.tys.push(PortableTy::Unit);
+            let recv_ty = body.tys.push(PortableTy::Unit);
+            body.locals.push(LocalDecl { ty: unit_ty, kind: LocalKind::Return, mutable: false, drop_context: None, region_alloc: false });
+            body.locals.push(LocalDecl { ty: recv_ty, kind: LocalKind::Param(0), mutable: false, drop_context: None, region_alloc: false });
+            let dst = push_place(&mut body, Place { local: Local(0), parent: None, projection: None, ty: unit_ty });
+            let callee_id = CalleeId(body.callees.len() as u32);
+            body.callees.push(Callee::Method { item: ItemId(0), args: Range { start: 0, end: 0 } });
+            append(
+                &mut body,
+                StmtKind::CallPoly {
+                    callee: callee_id,
+                    witness_args: Range { start: 0, end: 0 },
+                    using_args: Range { start: 0, end: 0 },
+                    args: Range { start: 0, end: 0 },
+                    dest: Some(dst),
+                    next: Some(Block(1)),
+                    unwind: Unwind::Continue,
+                },
+                Span::default(),
+            );
+            append(&mut body, StmtKind::Return, Span::default());
+        }
+        let mut ground_types = Vec::new_in(alloc);
+        ground_types.push(unit);
+        ground_types.push(erased);
+        let mut callees = Vec::new_in(alloc);
+        callees.push(Some(Instance { item: method_key, args: instance_args }));
+        LoweredAir {
+            body: body.finish(),
+            owner: ItemKey(99),
+            entry: None,
+            witness_params: 0,
+            ground_types,
+            refs: Vec::new_in(alloc),
+            callees,
+        }
+    }
+
+    #[test]
+    fn witness_params_use_item_track_caller_without_solving_erased_receiver() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let trait_key = ItemKey(101);
+        let method_key = ItemKey(102);
+        let mut ground = PortableTys::new_in(alloc);
+        let empty = ground.intern_list(&[]).expect("empty list");
+        let unit = ground.intern(PNode::Tuple(empty)).expect("unit");
+        let erased = ground.intern(PNode::Foreign(crate::synthetic_item::OPAQUE_THIN_FOREIGN_KEY)).expect("erased");
+        let arg_ty = ground.intern(PNode::Str).expect("arg");
+        let bound_args = ground.intern_list(&[arg_ty]).expect("bound args");
+        let call_args = ground.intern_list(&[erased, arg_ty]).expect("call args");
+        let bounds = [PolyWitnessBound { param_index: 0, principal: trait_key, args: bound_args }];
+        let adts = WitnessOnlyAdts {
+            trait_key,
+            method_key,
+            methods: [ObjectMethod { item: method_key, dispatch: MethodDispatch::Direct }],
+            item_tracked: Some(false),
+        };
+        let subst_args = [erased];
+        let mut subst = Subst { args: &subst_args, ground: &mut ground, scratch: alloc };
+        let air = witness_air(method_key, call_args, unit, erased, alloc);
+        let lowered = add_witness_params(air, &bounds, &mut subst, &adts, alloc)
+            .expect("witness method lowering must not invoke trait solver on erased receiver");
+        assert_eq!(lowered.witness_params, 1);
+        assert!(lowered.callees[0].is_none());
+        assert!(matches!(lowered.body.view().callees[0], Callee::WitnessMethod { method: 0, .. }));
+
+        let tracked_adts = WitnessOnlyAdts { item_tracked: Some(true), ..adts };
+        let air2 = witness_air(method_key, call_args, unit, erased, alloc);
+        let err = add_witness_params(air2, &bounds, &mut subst, &tracked_adts, alloc)
+            .expect_err("track_caller trait method must be rejected from witness ABI");
+        assert!(matches!(err, BuildError::UnsupportedSig { .. }), "got {err:?}");
+    }
 }

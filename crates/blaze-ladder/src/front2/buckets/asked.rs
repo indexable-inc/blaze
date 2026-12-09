@@ -201,6 +201,14 @@ fn heads_of<'n, S: NamesSource<'n>>(names: S, keys: &Keys, shape: Shape, alloc: 
                 let lib = keys.library_in(names, k).ok_or(ImplQuestionError::NoLibraryKey { of: "the nominal type an impl question is about", key: k })?;
                 out.push((Head::Named(lib), shape));
             }
+            Shape::Foreign(k) | Shape::Dynamic(Some(k)) => {
+                // Keep library-key validation in lockstep with `buckets/records.rs` (`admit_tables`):
+                // synthetic foreign keys (e.g. witness placeholders) have no library key and must
+                // fail with `NoLibraryKey` rather than silently producing an empty bucket answer.
+                // Real `extern type` and `dyn Trait` impls are filed under `Head::Any` (queried
+                // unconditionally by `admit_asked`).
+                let _ = keys.library_in(names, k).ok_or(ImplQuestionError::NoLibraryKey { of: "the nominal type an impl question is about", key: k })?;
+            }
             _ => {}
         }
     }

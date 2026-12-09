@@ -2944,6 +2944,31 @@ impl<P: FrontEnd> blaze_build::Adts for CachedFront<'_, P> {
         }
         Ok(Some(ans))
     }
+    fn item_track_caller(&self, item: ItemKey) -> Option<bool> {
+        if let Some(&hit) = self.cache.borrow().track_caller.get().0.get(&item) {
+            return Some(hit);
+        }
+        if let Some(shared) = self.front.0.shared_front()
+            && let Some(hit) = shared.get_track_caller(item)
+        {
+            let mut cache = self.cache.borrow_mut();
+            with alloc = cache.alloc {
+                cache.track_caller.insert(item, hit);
+            }
+            return Some(hit);
+        }
+        let ans = self.front.0.track_caller(item)?;
+        {
+            let mut cache = self.cache.borrow_mut();
+            with alloc = cache.alloc {
+                cache.track_caller.insert(item, ans);
+            }
+        }
+        if let Some(shared) = self.front.0.shared_front() {
+            let _ = shared.put_track_caller(item, ans);
+        }
+        Some(ans)
+    }
     fn location_adt(&self) -> Option<ItemKey> { self.front.location_adt() }
     fn caller_site(&self, owner: ItemKey, expr: blaze_typeck::ExprId) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> { self.front.caller_site(owner, expr) }
     fn caller_site_at(&self, owner: ItemKey, offset: u32) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> { self.front.caller_site_at(owner, offset) }

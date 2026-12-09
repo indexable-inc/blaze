@@ -1188,6 +1188,10 @@ impl<P: FrontEnd> Adts for FrontAdts<'_, P> {
         Ok(track_caller_item(self.0, self, self.1, instance, ground)?.answer(self.0))
     }
 
+    fn item_track_caller(&self, item: ItemKey) -> Option<bool> {
+        self.0.track_caller(item)
+    }
+
     /// The library's `#[lang = "panic_location"]` struct (core/src/panic/location.rs).
     fn location_adt(&self) -> Option<ItemKey> {
         self.0.lang_named("panic_location")
