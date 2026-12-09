@@ -10,8 +10,8 @@ use crate::{bytes, commands, macho, sign};
 
 pub const MAGIC: [u8; 8] = *b"BZBUNDL1";
 pub const TRAILER_LEN: usize = 32;
-/// Kept in launchers that know how to start an embedded boot image.
-pub const BUNDLE_LAUNCHER_MARKER: [u8; 32] = *b"BZBUNDL1-LAUNCHER-CAPABILITY-V02";
+/// Kept in launchers that know how to start an embedded `BZBA01` bundle archive.
+pub const BUNDLE_LAUNCHER_MARKER: [u8; 32] = *b"BZBUNDL1-LAUNCHER-CAPABILITY-V03";
 /// Assembly changes the marker's last byte before signing the executable.
 pub const BUNDLE_REQUIRED_BYTE: u8 = b'!';
 const SIGNATURE_ID: &str = "blaze-bundle";

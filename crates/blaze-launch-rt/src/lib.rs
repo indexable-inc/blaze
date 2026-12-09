@@ -62,6 +62,8 @@
 )]
 
 pub mod arch;
+#[cfg(unix)]
+pub mod bundle_native;
 pub mod code_unwind;
 #[cfg(unix)]
 pub mod control;

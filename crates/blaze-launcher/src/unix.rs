@@ -37,6 +37,7 @@ use blaze_launch_rt::{Config, Driver, Loaded};
 use blaze_sys::posix::io::{ClockId, clock_gettime, close_on_exec, nanosleep, set_close_on_exec, write};
 use blaze_sys::posix::signal::exit_now;
 use blaze_sys::{Errno, Fd, Timespec};
+use blaze_text::adapt::PutDisplay as _;
 use blaze_text::{Put, Show, Writes};
 
 /// The exit status of a launcher that could not start its program: as a shell's for a
@@ -1138,7 +1139,7 @@ impl Show for BundleReadError {
                 why.show(out);
             }
             Self::PayloadSize => {
-                out.str("bundle payload exceeds the boot image size limit");
+                out.str("bundle payload exceeds the bundle archive size limit");
             }
         }
     }
@@ -1195,7 +1196,7 @@ fn read_bundle<'a>(exe: &Path, alloc: blaze_own::Alloc<'a>) -> Result<Option<bla
     };
     let payload_len = usize::try_from(trailer.payload_len)
         .map_err(|_| BundleReadError::PayloadSize)?;
-    if payload_len > blaze_launch::MOST_BOOT_IMAGE_BYTES {
+    if payload_len > blaze_launch::bundle_archive::MOST_ARCHIVE_BYTES {
         return Err(BundleReadError::PayloadSize);
     }
     // Keep an owned snapshot so file writes and truncation cannot change the
@@ -1226,7 +1227,7 @@ fn start_bundle(
                 text.str(why);
             }
             error => {
-                text.debug(&error);
+                text.put_display(&error);
             }
         }
         match text.text() {

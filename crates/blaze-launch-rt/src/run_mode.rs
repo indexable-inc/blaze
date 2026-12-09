@@ -538,6 +538,10 @@ pub enum RunModeError {
     Unwound,
     /// The warm boot image (`BZBI01`, `BLAZE_LAUNCH_IMAGE`) could not be opened, mapped, or validated.
     BootImage { why: &'static str },
+    /// The self-contained bundle archive (`BZBA01`) failed structural decoding or integrity verification.
+    BundleArchive(blaze_launch::bundle_archive::BundleArchiveError),
+    /// An embedded native library inside a self-contained bundle could not be verified, materialized, or opened.
+    BundleNative(crate::bundle_native::BundleNativeError),
 }
 
 impl From<WireError> for RunModeError {
@@ -680,6 +684,12 @@ impl fmt::Display for RunModeError {
             }
             RunModeError::BootImage { why } => {
                 write!(f, "warm boot image (BLAZE_LAUNCH_IMAGE, BZBI01) failed: {why}")
+            }
+            RunModeError::BundleArchive(why) => {
+                write!(f, "bundle archive (BZBA01) failed: {why}")
+            }
+            RunModeError::BundleNative(why) => {
+                write!(f, "bundle native library failed: {why}")
             }
         }
     }
@@ -4104,9 +4114,11 @@ fn call_entry_with(thunk: u64, handed: Handed, argc: core::ffi::c_int, argv: *co
 /// nothing before tiers, piece 14), so a hang's report can say how many there were.
 static THREAD_EVENTS: AtomicU64 = AtomicU64::new(0);
 
-/// Reads the entry symbol and calling convention of a verified bundle payload.
+/// Reads the entry symbol and calling convention of a verified `BZBA01` bundle archive payload.
 pub fn bundle_start(bytes: &[u8]) -> Result<Start, RunModeError> {
-    let (flags, entry) = boot_image_rt::image_header(bytes)?;
+    let archive = blaze_launch::bundle_archive::BundleArchiveView::decode(bytes)
+        .map_err(RunModeError::BundleArchive)?;
+    let (flags, entry) = boot_image_rt::image_header(archive.boot_image())?;
     let form = match flags & (blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG | blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG) {
         0 => EntryForm::Unit,
         blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG => EntryForm::CMain,
@@ -4116,33 +4128,104 @@ pub fn bundle_start(bytes: &[u8]) -> Result<Start, RunModeError> {
     Ok(Start { entry, form })
 }
 
-/// Installs a complete BZBI01 image and runs its entry on the initial thread.
+/// Installs a complete `BZBA01` bundle archive (embedded native libraries + `BZBI01` boot image)
+/// and runs its entry on the initial thread.
 ///
-/// The caller checks the bundle digest before calling. The only outside symbols are
-/// those available in the process's loaded system libraries or owned by the launcher.
+/// The caller checks the outer `BZBUNDL1` digest before calling. Any embedded native libraries are
+/// verified by full 32-byte BLAKE3 digest, materialized into a user-private cache slot (or sealed
+/// Linux memfd), and opened before `BZBI01` rebasing so symbol resolution order matches `blaze run`.
 pub fn run_bundle(
     bytes: AVec<'_, u8>,
     start: Start,
     handed: Handed,
     queue: blaze_own::SharedAlloc<'static>,
 ) -> Result<core::convert::Infallible, RunModeError> {
-    let (argc, argv) = match (start.form, handed) {
-        (EntryForm::CMain, Handed::CMain) => process_args(),
-        (EntryForm::Unit, Handed::Unit) | (EntryForm::Hosted, Handed::Hosted(_)) => (0, core::ptr::null()),
+    let (entry_argc, entry_argv, init_argc, init_argv) = match (start.form, handed) {
+        (EntryForm::CMain, Handed::CMain) => {
+            let (argc, argv) = process_args();
+            (argc, argv, argc, argv)
+        }
+        (EntryForm::Unit, Handed::Unit) | (EntryForm::Hosted, Handed::Hosted(_)) => {
+            if cfg!(target_os = "linux") {
+                let (argc, argv) = process_args();
+                (0, core::ptr::null(), argc, argv)
+            } else {
+                (0, core::ptr::null(), 0, core::ptr::null())
+            }
+        }
         _ => return Err(RunModeError::BootImage { why: "BZBI01 entry calling convention disagrees with arguments" }),
     };
+    let archive = blaze_launch::bundle_archive::BundleArchiveView::decode(&bytes)
+        .map_err(RunModeError::BundleArchive)?;
     let unwind = personality::run_registry(queue)?;
     let alloc = queue.local();
     let mut memory = NativeMemory::new(LauncherOwn::for_bundle(Dlsym), alloc, queue, unwind)?;
     let mut mode = RunMode::new(alloc);
     let mut acts = Vec::new_in(alloc);
     let slot = mode.start(start.entry, &mut acts)?;
-    boot_image_rt::load_image_bytes(&bytes, start.entry, &mut mode, &mut memory, true)?;
+
+    let opened_natives = crate::bundle_native::load_bundle_natives(
+        &archive,
+        blaze_launch::bundle_archive::host_target_triple(),
+        crate::bundle_native::DigestCheck::Verify,
+    )?;
+    let primary_native = if let Some(opened) = opened_natives {
+        memory.natives = Some(opened.natives);
+        opened.primary_index.zip(opened.primary_record)
+    } else {
+        None
+    };
+
+    boot_image_rt::load_image_bytes(archive.boot_image(), start.entry, &mut mode, &mut memory, true)?;
+
+    let loaded_inits = if let Some((primary_idx, primary_record)) = primary_native {
+        let entry = archive
+            .native(primary_idx)
+            .ok_or(RunModeError::BootImage { why: "BZBA01 primary native entry out of range" })?;
+        let mut word_slots: AVec<'_, crate::native_lib::NativeWordSlot> =
+            Vec::with_capacity_in(entry.word_count(), alloc);
+        for wi in 0..entry.word_count() {
+            let sym = entry
+                .word(wi)
+                .ok_or(RunModeError::BootImage { why: "BZBA01 native word out of range" })?;
+            let &word_slot = mode
+                .slots
+                .declared
+                .get(&sym)
+                .ok_or(RunModeError::BootImage { why: "BZBA01 native word symbol missing from BZBI01" })?;
+            word_slots.push(crate::native_lib::NativeWordSlot { slot: word_slot, is_new: false });
+        }
+        let mut natives = memory
+            .natives
+            .take()
+            .ok_or(RunModeError::BootImage { why: "BZBA01 native library handle missing before word binding" })?;
+        let loaded = match crate::native_lib::NativeLoad::start(
+            primary_record,
+            word_slots.as_slice(),
+            &mut natives,
+            &mut memory,
+        ) {
+            Ok(loaded) => loaded,
+            Err(RunModeError::Native(NativeError::Open { record })) => {
+                return Err(RunModeError::Native(crate::native_lib::open_refused(record, natives.said())));
+            }
+            Err(why) => return Err(why),
+        };
+        memory.natives = Some(natives);
+        Some(loaded)
+    } else {
+        None
+    };
+
     drop(bytes);
     drop(mode);
     drop(acts);
 
-    match call_entry_with(memory.thunk(slot), handed, argc, argv) {
+    if let Some(loaded) = loaded_inits {
+        crate::native_lib::run_inits_with(loaded, init_argc, init_argv)?;
+    }
+
+    match call_entry_with(memory.thunk(slot), handed, entry_argc, entry_argv) {
         EntryExit::Returned(status) => exit_guest(status),
         EntryExit::Unwound => crate::observe::abort_process(),
     }

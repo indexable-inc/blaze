@@ -1184,6 +1184,7 @@ dependencies = [
 name = "blaze-launch"
 version = "0.0.0"
 dependencies = [
+ "blaze-blake3",
  "blaze-cbor",
  "blaze-hex",
  "blaze-leb128",

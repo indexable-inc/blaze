@@ -3,8 +3,10 @@
 use blaze_code::record::{Space, Symbol};
 use blaze_ladder::body_ids::RowKind;
 use blaze_ladder::code_records::{Builder, CodeKey, entry_of, statics};
+use blaze_ladder::native_links::Platform;
 use blaze_ladder::run::make_one::NamesRecords;
 use blaze_ladder::run::special::{EntryForm, Roots, Special, make_special};
+use blaze_launch::bundle_archive::{NativeArtifactInput, NativeArtifactKind};
 use blaze_own::{AVec, Heap, Vec};
 use blaze_text::Writes as _;
 use blaze_text::adapt::PutDisplay as _;
@@ -14,6 +16,8 @@ use bstd::mem::Frame;
 
 use crate::boot_image::{DatumInput, Geometry, GroupInput, ImageView, NONE_U32, build_image};
 use crate::code_store::HomeCodeStore;
+use crate::engine_native::{NativeAsk, NativeLoadMode, NativeSend};
+use crate::graph::TargetTriple;
 use crate::CliError;
 
 use super::error::{ExportCliError, box_err};
@@ -37,7 +41,21 @@ fn read_entry<'a>(
         .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, heap))
 }
 
+/// Deterministic, host-path-free embedded archive filename for a `BNL2` native library.
+fn native_archive_name<'f>(hex: &str, platform: Platform, frame: &'f Frame) -> blaze_own::String<&'f Frame> {
+    let ext = match platform {
+        Platform::MacosArm64 => ".dylib",
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => ".so",
+    };
+    blaze_text::text_in(frame, |out| out.str("lib").str(hex).str(ext))
+}
+
+#[expect(clippy::too_many_arguments, reason = "assembles closed BZBI01 boot image plus optional embedded BNL2 native library into BZBA01")]
 pub(super) fn boot_image<D: blaze_core::Driver>(
+    cx: &Cx,
+    native_ask: &NativeAsk<'_>,
+    target: TargetTriple,
+    native_send: Option<NativeSend<'_>>,
     state: &WalkState<'_, '_, '_, D>,
     roots: &Roots<'_>,
     builder: &Builder,
@@ -131,13 +149,118 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
     }
     let image_error = |why| box_err(ExportCliError::BundleImage(why), heap);
     let geometry = Geometry::for_host().map_err(image_error)?;
-    build_image(head, groups.as_slice(), geometry, false, alloc, out).map_err(image_error)?;
-    crate::boot_image::set_bundle_entry_form(out, roots.form);
-    let image = ImageView::read(out.as_slice()).map_err(image_error)?;
+    let mut boot_bytes = Vec::new_in(alloc);
+    build_image(head, groups.as_slice(), geometry, false, alloc, &mut boot_bytes).map_err(image_error)?;
+    crate::boot_image::set_bundle_entry_form(&mut boot_bytes, roots.form);
+    let image = ImageView::read(boot_bytes.as_slice()).map_err(image_error)?;
     for slot in (0..image.slot_count()).map(|i| image.slot(i)) {
         if slot.code_off == NONE_U32 {
             return Err(refused(blaze_text::show_with(|out| _ = out.str("unplaced BZBI01 slot ").hex_bytes(&slot.symbol)), frame, heap));
         }
+    }
+
+    if let Some(send) = native_send {
+        if !send.words.is_empty() {
+            let mut found = Vec::with_capacity_in(send.words.len(), alloc);
+            found.resize(send.words.len(), false);
+            for slot in (0..image.slot_count()).map(|i| image.slot(i)) {
+                for (wi, word) in send.words.iter().enumerate() {
+                    if slot.symbol == word.0 {
+                        found[wi] = true;
+                    }
+                }
+            }
+            for (wi, &present) in found.iter().enumerate() {
+                if !present {
+                    return Err(refused(
+                        blaze_text::show_with(|out| {
+                            _ = out
+                                .str("native library export word ")
+                                .hex_bytes(&send.words[wi].0)
+                                .str(" missing from BZBI01");
+                        }),
+                        frame,
+                        heap,
+                    ));
+                }
+            }
+        }
+        let platform = crate::native_image::platform_for(target).ok_or_else(|| {
+            refused(
+                blaze_text::show_with(|out| {
+                    _ = out.str("unsupported target for embedded native library: ").str(target.as_str());
+                }),
+                frame,
+                heap,
+            )
+        })?;
+        let home = native_ask.home.ok_or_else(|| {
+            refused(
+                blaze_text::show_with(|out| _ = out.str("HOME is unset; cannot read native library record")),
+                frame,
+                heap,
+            )
+        })?;
+        let records_rel = bstd::path::Path::new(crate::run_parent::RECORDS).map_err(|why| {
+            refused(blaze_text::show_with(|out| _ = out.str("records folder path: ").put_display(&why)), frame, heap)
+        })?;
+        let dir = native_ask.fs.home(cx, home, &records_rel).map_err(|why| {
+            refused(blaze_text::show_with(|out| _ = out.str("opening native records folder: ").put_display(&why)), frame, heap)
+        })?;
+        let file_rel = bstd::path::Path::new(send.hex).map_err(|why| {
+            refused(blaze_text::show_with(|out| _ = out.str("native record filename: ").put_display(&why)), frame, heap)
+        })?;
+        let mapped = dir.open_map_read(cx, &file_rel).map_err(|why| {
+            refused(
+                blaze_text::show_with(|out| _ = out.str("reading native library ").str(send.hex).str(": ").put_display(&why)),
+                frame,
+                heap,
+            )
+        })?;
+        let native_bytes = mapped.bytes();
+        let (descriptor, _) = blaze_native::descriptor::read(native_bytes, platform).map_err(|why| {
+            refused(
+                blaze_text::show_with(|out| _ = out.str("verifying embedded BNL2 descriptor: ").debug(&why)),
+                frame,
+                heap,
+            )
+        })?;
+        let expected_words = usize::try_from(descriptor.words).unwrap_or(usize::MAX);
+        if expected_words != send.words.len() {
+            return Err(refused(
+                blaze_text::show_with(|out| {
+                    _ = out
+                        .str("BNL2 descriptor word count (")
+                        .int(descriptor.words)
+                        .str(") disagrees with NativeSend words (")
+                        .int(send.words.len())
+                        .str(")");
+                }),
+                frame,
+                heap,
+            ));
+        }
+        let mut word_syms = Vec::with_capacity_in(send.words.len(), alloc);
+        for word in send.words {
+            word_syms.push(word.0);
+        }
+        let archive_name = native_archive_name(send.hex, platform, frame);
+        let entry = [NativeArtifactInput {
+            record_id: send.library.0,
+            kind: NativeArtifactKind::Bnl2Dylib,
+            eager: send.load_mode == NativeLoadMode::Eager,
+            name: archive_name.as_str(),
+            target: target.as_str(),
+            words: word_syms.as_slice(),
+            payload: native_bytes,
+        }];
+        blaze_launch::bundle_archive::encode(boot_bytes.as_slice(), &entry, out).map_err(|why| {
+            refused(blaze_text::show_with(|out| _ = out.str("encoding BZBA01 archive: ").put_display(&why)), frame, heap)
+        })?;
+    } else {
+        blaze_launch::bundle_archive::encode(boot_bytes.as_slice(), &[], out).map_err(|why| {
+            refused(blaze_text::show_with(|out| _ = out.str("encoding BZBA01 archive: ").put_display(&why)), frame, heap)
+        })?;
     }
     Ok(())
 }
@@ -157,7 +280,27 @@ pub(super) fn publish(
     let launcher = crate::launcher_stub::read_file_bytes(path.as_str(), heap.alloc())
         .map_err(|why| refused(blaze_text::show_with(|out| _ = out.str("reading ").str(path.as_str()).str(": ").put_display(&why)), frame, heap))?;
     let bundle = blaze_export::bundle::assemble(launcher.as_slice(), image, heap.alloc())
-        .map_err(|why| refused(blaze_text::show_with(|out| _ = out.str("embedding BZBI01 in ").str(path.as_str()).str(": ").show(&why)), frame, heap))?;
+        .map_err(|why| refused(blaze_text::show_with(|out| _ = out.str("embedding BZBA01 in ").str(path.as_str()).str(": ").show(&why)), frame, heap))?;
     super::link::write_executable(cx, fs, output, bundle.as_slice(), heap)?;
     u64::try_from(bundle.len()).map_err(|_| CliError::Usage("JIT bundle length too large"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_archive_name_is_deterministic_and_host_path_free() {
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mac = native_archive_name(hex, Platform::MacosArm64, &frame);
+        let lin_a64 = native_archive_name(hex, Platform::LinuxArm64, &frame);
+        let lin_x64 = native_archive_name(hex, Platform::LinuxX86_64, &frame);
+        assert_eq!(mac.as_str(), "lib0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.dylib");
+        assert_eq!(lin_a64.as_str(), "lib0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.so");
+        assert_eq!(lin_x64.as_str(), "lib0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.so");
+        assert!(blaze_launch::bundle_archive::validate_archive_name(mac.as_str()));
+        assert!(blaze_launch::bundle_archive::validate_archive_name(lin_a64.as_str()));
+        assert!(blaze_launch::bundle_archive::validate_archive_name(lin_x64.as_str()));
+    }
 }
