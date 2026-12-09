@@ -703,6 +703,13 @@ struct RecordingHost<'id> {
     last_test_filter: Option<UnmanagedString<'id>>,
     store_usage_calls: usize,
     last_store_query: Option<crate::StoreUsageQuery>,
+    telemetry_calls: usize,
+    kpi_calls: usize,
+    ab_calls: usize,
+    profile_txt: Option<UnmanagedString<'id>>,
+    start_txt: Option<UnmanagedString<'id>>,
+    kpis_tab: Option<UnmanagedString<'id>>,
+    ab_obs: UnmanagedVec<'id, crate::AbPairObs>,
     fail_build: bool,
 }
 
@@ -722,6 +729,13 @@ impl<'id> RecordingHost<'id> {
             last_test_filter: None,
             store_usage_calls: 0,
             last_store_query: None,
+            telemetry_calls: 0,
+            kpi_calls: 0,
+            ab_calls: 0,
+            profile_txt: None,
+            start_txt: None,
+            kpis_tab: None,
+            ab_obs: UnmanagedVec::new(),
             fail_build: false,
         }
     }
@@ -731,6 +745,10 @@ impl<'id> RecordingHost<'id> {
         self.last_build_packages.free_elements_with(alloc);
         self.last_test_packages.free_elements_with(alloc);
         self.last_test_filter.drop_with(alloc);
+        self.profile_txt.drop_with(alloc);
+        self.start_txt.drop_with(alloc);
+        self.kpis_tab.drop_with(alloc);
+        self.ab_obs.free(alloc);
     }
 }
 
@@ -843,6 +861,42 @@ impl<'id, A: core::alloc::Allocator> crate::PipelineHost<'id, A> for RecordingHo
             )
         });
         Ok(crate::TableValue::with_tty_view(columns, rows, tty_view))
+    }
+
+    fn load_run_telemetry(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<crate::RunTelemetry<'id>, UnmanagedString<'id>> {
+        self.telemetry_calls += 1;
+        Ok(crate::RunTelemetry {
+            profile_txt: self.profile_txt.as_ref().map(|s| s.clone_in(alloc)),
+            start_txt: self.start_txt.as_ref().map(|s| s.clone_in(alloc)),
+            logical_cores: 16,
+        })
+    }
+
+    fn load_kpi_ledger(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<crate::KpiLedger<'id>, UnmanagedString<'id>> {
+        self.kpi_calls += 1;
+        Ok(crate::KpiLedger {
+            repo_tab: self.kpis_tab.as_ref().map(|s| s.clone_in(alloc)),
+            local_tab: None,
+        })
+    }
+
+    fn run_ab(
+        &mut self,
+        _req: &crate::AbRequest<'id>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<UnmanagedVec<'id, crate::AbPairObs>, UnmanagedString<'id>> {
+        self.ab_calls += 1;
+        let mut out = UnmanagedVec::with_capacity_in(alloc, self.ab_obs.len());
+        for &o in self.ab_obs.iter() {
+            out.push(alloc, o);
+        }
+        Ok(out)
     }
 }
 
@@ -1413,7 +1467,7 @@ fn session_wire_validates_names_paths_and_round_trips_frames() {
 
 #[test]
 fn pipeline_store_usage_options_filter_sort_and_dual_rendering() {
-    let counting = CountingAlloc::new();
+    let counting = Counting::new(TestHeap);
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&counting, brand);
         let catalog = sample_workspace(&alloc);
@@ -1539,8 +1593,9 @@ fn pipeline_store_usage_options_filter_sort_and_dual_rendering() {
 
 #[test]
 fn pipeline_check_certify_and_cfg_matrix_options_default_zero_overhead() {
-    let counting = CountingAlloc::new();
-    with_brand(&counting, |alloc| {
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
         let catalog = sample_workspace(&alloc);
         let mut env = crate::PipelineEnv::new();
         let mut host = RecordingHost::new();
@@ -1630,6 +1685,228 @@ fn pipeline_check_certify_and_cfg_matrix_options_default_zero_overhead() {
         .expect_err("non-bool certify must fail");
         assert!(bad_certify.message.as_str().contains("certify"));
         bad_certify.free(&alloc);
+
+        host.free(&alloc);
+        env.free(&alloc);
+        catalog.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn pipeline_runs_last_bottlenecks_filter_sort_and_explain() {
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let catalog = sample_workspace(&alloc);
+        let mut env = crate::PipelineEnv::new();
+        let mut host = RecordingHost::new();
+        host.profile_txt = Some(UnmanagedString::from_str_in(
+            &alloc,
+            "phases       process start to runtime start 1000000 · runtime start to main 2000000 · open_store 15000000 · in main 950000000 (ns)\n\
+             phase used   front: user 180ms sys 20ms\n\
+             phase used   lto: user 720ms sys 30ms\n\
+             build phases mode=aot front=120ms walk=90ms (verify=35ms) lto=600ms assemble=45ms link=80ms io=25ms (compiled=120 cached=40 edge_hits=30 unkeyed=0 stubs=0)\n\
+             lto phases   bfs=15ms pgo=5ms inline=180ms prep=20ms emit=380ms (lir_hit=90/100 emit_hit=80/100 lto_thin_cache_hits=80 lto_thin_recompiled=20 hot_opt=0 mid_opt=10 cold_fast=240 direct_isel=50/100 lir_dedup=12)\n\
+             link phases  assemble=45ms eh_room=2ms order=5ms fold=8ms reloc=15ms fixups=3ms eh=2ms write=25ms uuid=1ms sign=14ms io=5ms\n",
+        ));
+
+        assert!(crate::is_pipeline_snippet("runs.last().bottlenecks()", &env, &alloc));
+        assert!(crate::is_pipeline_snippet(
+            "runs.last().where(|r| r.floor_ratio > 10).sort_by_desc(\"max_recoverable_ms\")",
+            &env,
+            &alloc
+        ));
+
+        // 1. `runs.last().bottlenecks()` ranks Lever #1 (`lto`) at row 0 and flags `cold_fast_leak`.
+        let bn = crate::eval_pipeline(
+            "runs.last().bottlenecks()",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("runs.last().bottlenecks()");
+        assert!(bn.ok);
+        assert_eq!(host.telemetry_calls, 1);
+        let s = bn.rendered.as_str();
+        for col in [
+            "phase",
+            "wall_ms",
+            "cpu_ms",
+            "avg_cores",
+            "effective_p_par",
+            "wasted_core_ms",
+            "floor_ms",
+            "floor_ratio",
+            "cold_fast_leak",
+            "max_recoverable_ms",
+        ] {
+            assert!(s.contains(col), "missing bottleneck column `{col}` in: {s}");
+        }
+        // Lever #1 (`lto`, wall=600ms) must appear before `front` (120ms) and `link` (80ms).
+        let pos_lto = s.find("lto").expect("lto present");
+        let pos_front = s.find("front").expect("front present");
+        let pos_link = s.find("link").expect("link present");
+        assert!(pos_lto < pos_front && pos_lto < pos_link, "expected lto as Lever #1: {s}");
+        assert!(s.contains("true"), "expected cold_fast_leak=true when hot_opt=0 & cold_fast=240: {s}");
+        bn.free(&alloc);
+
+        // 2. Direct query-planned filter + sort on `runs.last()`.
+        let filtered = crate::eval_pipeline(
+            "runs.last().where(|r| r.floor_ratio > 10).sort_by_desc(\"max_recoverable_ms\")",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("filtered runs.last()");
+        assert!(filtered.ok);
+        let fs = filtered.rendered.as_str();
+        assert!(fs.contains("lto"), "lto has floor_ratio > 10: {fs}");
+        assert!(fs.contains("io"), "io has floor_ratio = 25/0.5 = 50 > 10: {fs}");
+        filtered.free(&alloc);
+
+        // 3. `.explain()` renders Logical vs Optimized plan for the pipeline.
+        let exp = crate::eval_pipeline(
+            "runs.last().where(|r| r.floor_ratio > 10).sort_by_desc(\"max_recoverable_ms\").project([\"phase\", \"max_recoverable_ms\"]).take(2).explain()",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("runs.last() explain");
+        assert!(exp.ok);
+        let es = exp.rendered.as_str();
+        assert!(es.contains("== Logical Plan =="), "{es}");
+        assert!(es.contains("== Optimized Plan (bstd::frame) =="), "{es}");
+        assert!(es.contains("projected_cols=2"), "{es}");
+        assert!(es.contains("[pushed down]"), "{es}");
+        exp.free(&alloc);
+
+        // 4. `runs.spans()` exposes granular sub-phases (`lto.emit`, `link.write`).
+        let spans = crate::eval_pipeline(
+            "runs.spans()",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("runs.spans()");
+        assert!(spans.ok);
+        assert!(spans.rendered.as_str().contains("lto.emit"), "{}", spans.rendered.as_str());
+        assert!(spans.rendered.as_str().contains("link.write"), "{}", spans.rendered.as_str());
+        spans.free(&alloc);
+
+        host.free(&alloc);
+        env.free(&alloc);
+        catalog.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn pipeline_runs_kpis_bocpd_changepoints_and_ab_bayes_factor() {
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let catalog = sample_workspace(&alloc);
+        let mut env = crate::PipelineEnv::new();
+        let mut host = RecordingHost::new();
+
+        // 6 stable baseline observations (~2000ms) followed by a sharp +65% regression (~3300ms)
+        // in the exact same confounder stratum (`cold:c16:idle`).
+        host.kpis_tab = Some(UnmanagedString::from_str_in(
+            &alloc,
+            "[[revision_id crate cold_ms warm_ms inc_ms rss_mb binary_bytes fsyncs inlines parallelism brier_score cores cpu_load_milli warm_vs_cold thermal ts_epoch_s];\n\
+              [r01 blaze_cli 2000.0 180.0 42.0 1800.0 48000000 96 590000 11.2 0.08 16 140 cold nominal 1796790001]\n\
+              [r02 blaze_cli 2010.0 182.0 43.0 1805.0 48000000 96 590500 11.1 0.08 16 145 cold nominal 1796790002]\n\
+              [r03 blaze_cli 1995.0 179.0 41.0 1798.0 48000000 96 590200 11.3 0.08 16 135 cold nominal 1796790003]\n\
+              [r04 blaze_cli 2005.0 181.0 42.0 1802.0 48000000 96 590400 11.2 0.08 16 150 cold nominal 1796790004]\n\
+              [r05 blaze_cli 1998.0 180.0 42.0 1800.0 48000000 96 590100 11.2 0.08 16 142 cold nominal 1796790005]\n\
+              [r06 blaze_cli 2002.0 181.0 42.0 1801.0 48000000 96 590300 11.2 0.08 16 138 cold nominal 1796790006]\n\
+              [r07 blaze_cli 3300.0 181.0 42.0 1850.0 48200000 96 595000 10.5 0.08 16 140 cold nominal 1796790007]\n\
+              [r08 blaze_cli 3320.0 182.0 43.0 1855.0 48200000 96 595100 10.4 0.08 16 145 cold nominal 1796790008]\n\
+              [r09 blaze_cli 3290.0 180.0 41.0 1848.0 48200000 96 595200 10.6 0.08 16 141 cold nominal 1796790009]\n\
+              [r01 hello_world 21000.0 140.0 135.0 110.0 3479552 17 1432 5.6 0.03 16 120 warm nominal 1796790001]]\n",
+        ));
+
+        // 1. `runs.kpis("blaze-cli").changepoints()` normalizes `-` to `_`, filters out hello_world,
+        //    and detects the BOCPD changepoint at r07 with non-confounded Pearl stratification!
+        let cp = crate::eval_pipeline(
+            "runs.kpis(\"blaze-cli\").changepoints().where(|r| r.alert == true)",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("runs.kpis changepoints");
+        assert!(cp.ok);
+        assert_eq!(host.kpi_calls, 1);
+        let cps = cp.rendered.as_str();
+        assert!(cps.contains("r07"), "expected BOCPD changepoint alert at r07: {cps}");
+        assert!(!cps.contains("hello_world"), "crate filter must exclude hello_world: {cps}");
+        assert!(cps.contains("cold:c16:idle"), "expected Pearl back-door stratum: {cps}");
+        assert!(cps.contains("false"), "expected unconfounded shift (confounded=false): {cps}");
+        cp.free(&alloc);
+
+        // 2. `runs.ab(.{ a: "main", b: "HEAD", cmd: "...", pairs: 6 })` computes exact BF10 & verdict.
+        for (i, (a, b)) in [
+            (100.0, 82.0),
+            (102.0, 81.0),
+            (99.0, 80.0),
+            (101.0, 83.0),
+            (100.5, 81.5),
+            (99.5, 80.5),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            host.ab_obs.push(
+                &alloc,
+                crate::AbPairObs {
+                    pair_index: i,
+                    order_ab: i % 2 == 0,
+                    a_wall_ms: a,
+                    b_wall_ms: b,
+                },
+            );
+        }
+
+        let ab = crate::eval_pipeline(
+            "runs.ab(.{ a: \"main\", b: \"HEAD\", cmd: \"blaze check -p blaze-repl\", pairs: 6 })",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("runs.ab");
+        assert!(ab.ok);
+        assert_eq!(host.ab_calls, 1);
+        let abs = ab.rendered.as_str();
+        assert!(abs.contains("CausalSpeedup"), "expected CausalSpeedup with large BF10: {abs}");
+        assert!(abs.contains("bayes_factor_10"), "{abs}");
+        assert!(abs.contains("hodges_lehmann_ms"), "{abs}");
+        ab.free(&alloc);
+
+        // 3. Unknown option key on `runs.ab(...)` is strictly refused.
+        let bad_ab = crate::eval_pipeline(
+            "runs.ab(.{ a: \"main\", b: \"HEAD\", cmd: \"true\", bogus: 1 })",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect_err("unknown ab option must fail");
+        assert!(bad_ab.message.as_str().contains("bogus"));
+        bad_ab.free(&alloc);
 
         host.free(&alloc);
         env.free(&alloc);

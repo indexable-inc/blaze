@@ -43,8 +43,13 @@ use blaze_own::{
 
 use crate::ReplEdition;
 use crate::pipeline_data::{
-    CellValue, CrateSet, OutputFormat, TableValue, WorkspaceCatalog, edges_table, fixpoint_crates,
-    glob_match, push_i64, reachable_from_edge, tarjan_sccs_table,
+    CellValue, CrateSet, OutputFormat, TableValue, WorkspaceCatalog, cmp_i64_f64, edges_table,
+    fixpoint_crates, glob_match, push_f64, push_i64, reachable_from_edge, tarjan_sccs_table,
+};
+use crate::runs::{
+    AbPairObs, AbRequest, DEFAULT_AB_SEED, KpiLedger, MAX_AB_PAIRS, RunTelemetry,
+    analyze_ab_table, detect_changepoints_table, parse_kpis_table, parse_run_last_table,
+    parse_run_spans_table, rank_bottlenecks_table,
 };
 use crate::syntax::{Tok, TokKind, tokenize};
 
@@ -205,6 +210,27 @@ pub trait PipelineHost<'id, A: Allocator> {
         format: OutputFormat,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<TableValue<'id>, UnmanagedString<'id>>;
+
+    /// Load `.blaze/profile.txt`, `.blaze/start.txt`, and logical core count for `runs.last()`
+    /// and `runs.spans()`.
+    fn load_run_telemetry(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<RunTelemetry<'id>, UnmanagedString<'id>>;
+
+    /// Load layered `tools/orc/kpis.tab` + `~/.blaze/orc/kpis.tab` for `runs.kpis(...)`.
+    fn load_kpi_ledger(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<KpiLedger<'id>, UnmanagedString<'id>>;
+
+    /// Execute randomized interleaved A/B pairs (`A, B, B, A, ...`) for `runs.ab(...)`, returning
+    /// raw paired timing observations for pure sans-IO Bayes Factor `BF10` analysis.
+    fn run_ab(
+        &mut self,
+        req: &AbRequest<'id>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<UnmanagedVec<'id, AbPairObs>, UnmanagedString<'id>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -383,6 +409,7 @@ pub enum PipelineValue<'id> {
     Null,
     Bool(bool),
     Int(i64),
+    Float(f64),
     Text(UnmanagedString<'id>),
     List(UnmanagedVec<'id, PipelineValue<'id>>),
     /// Structural record `.{ k: v, ... }` or typed `BuildSpec`/`TestSpec`/`CheckSpec` map.
@@ -412,7 +439,13 @@ impl<'id> PipelineValue<'id> {
             Self::List(items) => items.iter().all(Self::is_persistent),
             Self::Record { fields, .. } => fields.iter().all(|f| f.value.is_persistent()),
             Self::Closure(cl) => cl.captures.iter().all(|c| c.value.is_persistent()),
-            Self::Null | Self::Bool(_) | Self::Int(_) | Self::Text(_) | Self::CrateSet(_) | Self::Table(_) => true,
+            Self::Null
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::Float(_)
+            | Self::Text(_)
+            | Self::CrateSet(_)
+            | Self::Table(_) => true,
         }
     }
 
@@ -421,6 +454,7 @@ impl<'id> PipelineValue<'id> {
             Self::Null => "Null",
             Self::Bool(_) => "Bool",
             Self::Int(_) => "Int",
+            Self::Float(_) => "Float",
             Self::Text(_) => "Text",
             Self::List(_) => "List",
             Self::Record { .. } => "Record",
@@ -436,6 +470,7 @@ impl<'id> PipelineValue<'id> {
             Self::Null => Self::Null,
             Self::Bool(b) => Self::Bool(*b),
             Self::Int(n) => Self::Int(*n),
+            Self::Float(n) => Self::Float(*n),
             Self::Text(s) => Self::Text(s.clone_in(alloc)),
             Self::List(items) => {
                 let mut out = UnmanagedVec::with_capacity_in(alloc, items.len());
@@ -467,7 +502,7 @@ impl<'id> PipelineValue<'id> {
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         match self {
-            Self::Null | Self::Bool(_) | Self::Int(_) => {}
+            Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) => {}
             Self::Text(s) => s.free(alloc),
             Self::List(items) => items.free_elements_with(alloc),
             Self::Record { type_tag, fields } => {
@@ -688,7 +723,9 @@ fn is_pipeline_tokens(toks: &[Tok<'_>], env: &PipelineEnv<'_>) -> bool {
         if matches!(first.text, "crates" | "edges" | "fixpoint" | "reachable_from") {
             return true;
         }
-        if first.text == "store" && toks.get(1).is_some_and(|t| t.kind == TokKind::Punct && t.text == ".") {
+        if matches!(first.text, "store" | "runs")
+            && toks.get(1).is_some_and(|t| t.kind == TokKind::Punct && t.text == ".")
+        {
             return true;
         }
         if first.text == "let" {
@@ -956,6 +993,11 @@ pub fn render_pipeline_value<'id, A: Allocator + Clone>(
         PipelineValue::Int(n) => {
             let mut s = UnmanagedString::new();
             push_i64(&mut s, alloc, *n);
+            s
+        }
+        PipelineValue::Float(n) => {
+            let mut s = UnmanagedString::new();
+            push_f64(&mut s, alloc, *n);
             s
         }
         PipelineValue::Text(s) => s.clone_in(alloc),
@@ -1268,6 +1310,17 @@ fn eval_unary<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
         v.free(alloc);
         return Ok(PipelineValue::Bool(!b));
     }
+    if p.eat_punct("-") {
+        let v = eval_unary(p, ctx, alloc)?;
+        return match v {
+            PipelineValue::Int(n) => Ok(PipelineValue::Int(n.saturating_neg())),
+            PipelineValue::Float(f) => Ok(PipelineValue::Float(-f)),
+            other => {
+                other.free(alloc);
+                Err(PipelineError::new_in("unary `-` requires Int or Float", alloc))
+            }
+        };
+    }
     eval_postfix(p, ctx, alloc)
 }
 
@@ -1414,6 +1467,15 @@ fn eval_primary<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
             return Ok(PipelineValue::Text(unescape_str_literal(tok.text, alloc)));
         }
         let clean = tok.text;
+        if clean.contains('.') {
+            if let Some(f) = parse_f64_literal(clean) {
+                return Ok(PipelineValue::Float(f));
+            }
+            let mut msg = UnmanagedString::from_str_in(alloc, "unsupported float literal `");
+            msg.push_str(alloc, tok.text);
+            msg.push(alloc, '`');
+            return Err(PipelineError { message: msg });
+        }
         let mut val: i64 = 0;
         let mut has_digit = false;
         let mut ok = !clean.is_empty();
@@ -1475,6 +1537,16 @@ fn eval_primary<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
                     "` (known: `store.usage()`, `store.usage(.{ depth: 2, by: .Kind, top: 24 })`)",
                 );
                 return Err(PipelineError { message: msg });
+            }
+            "runs" if p.peek().is_some_and(|t| t.kind == TokKind::Punct && t.text == ".") => {
+                let _ = p.bump(); // '.'
+                let Some(method) = p.bump().filter(|t| t.kind == TokKind::Ident) else {
+                    return Err(PipelineError::new_in(
+                        "expected method name after `runs.` (known: `runs.last()`, `runs.spans()`, `runs.kpis(...)`, `runs.ab(...)`)",
+                        alloc,
+                    ));
+                };
+                return eval_runs_method_call(method.text, p, ctx, alloc);
             }
             "edges" => {
                 let all = CrateSet::all(ctx.catalog, alloc);
@@ -1938,6 +2010,7 @@ fn eval_row_field<'id, A: Allocator, H: PipelineHost<'id, A>>(
         None | Some(CellValue::Null) => PipelineValue::Null,
         Some(CellValue::Bool(b)) => PipelineValue::Bool(*b),
         Some(CellValue::Int(n)) => PipelineValue::Int(*n),
+        Some(CellValue::Float(f)) => PipelineValue::Float(*f),
         Some(CellValue::Text(s)) => PipelineValue::Text(s.clone_in(alloc)),
         Some(CellValue::List(items)) => {
             let mut out = UnmanagedVec::with_capacity_in(alloc, items.len());
@@ -2351,6 +2424,218 @@ fn decode_store_usage_query<'id, A: Allocator>(
     Ok(query)
 }
 
+fn eval_runs_method_call<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
+    method: &str,
+    p: &mut Parser<'_, '_>,
+    ctx: &mut EvalCtx<'_, 'id, A, H>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<PipelineValue<'id>, PipelineError<'id>> {
+    if ctx.in_pure_callback {
+        return Err(PipelineError::new_in(
+            "`runs.*` cannot be called inside a pure `.where(...)` / `.fixpoint(...)` callback",
+            alloc,
+        ));
+    }
+    let args = parse_call_args(p, ctx, alloc)?;
+    let res = match method {
+        "last" => {
+            if !args.is_empty() {
+                Err(PipelineError::new_in("`runs.last()` takes 0 arguments", alloc))
+            } else {
+                match ctx.host.load_run_telemetry(alloc) {
+                    Ok(telemetry) => {
+                        let tbl = parse_run_last_table(&telemetry, alloc);
+                        telemetry.free(alloc);
+                        Ok(PipelineValue::Table(tbl))
+                    }
+                    Err(message) => Err(PipelineError { message }),
+                }
+            }
+        }
+        "spans" => {
+            if !args.is_empty() {
+                Err(PipelineError::new_in("`runs.spans()` takes 0 arguments", alloc))
+            } else {
+                match ctx.host.load_run_telemetry(alloc) {
+                    Ok(telemetry) => {
+                        let tbl = parse_run_spans_table(&telemetry, alloc);
+                        telemetry.free(alloc);
+                        Ok(PipelineValue::Table(tbl))
+                    }
+                    Err(message) => Err(PipelineError { message }),
+                }
+            }
+        }
+        "kpis" => {
+            let filter_res: Result<Option<&str>, PipelineError<'id>> = if args.is_empty() {
+                Ok(None)
+            } else if args.len() == 1 {
+                if let PipelineValue::Text(ref s) = args[0] {
+                    Ok(Some(s.as_str()))
+                } else {
+                    Err(PipelineError::new_in(
+                        "`runs.kpis(crate_name)` expects a crate name string (e.g. `runs.kpis(\"blaze-cli\")`)",
+                        alloc,
+                    ))
+                }
+            } else {
+                Err(PipelineError::new_in(
+                    "`runs.kpis(...)` expects 0 or 1 crate name string argument",
+                    alloc,
+                ))
+            };
+            match filter_res {
+                Err(e) => Err(e),
+                Ok(crate_filter) => match ctx.host.load_kpi_ledger(alloc) {
+                    Ok(ledger) => {
+                        let out = parse_kpis_table(&ledger, crate_filter, alloc)
+                            .map(PipelineValue::Table)
+                            .map_err(|message| PipelineError { message });
+                        ledger.free(alloc);
+                        out
+                    }
+                    Err(message) => Err(PipelineError { message }),
+                },
+            }
+        }
+        "ab" => {
+            if args.len() != 1 {
+                Err(PipelineError::new_in(
+                    "`runs.ab(...)` expects 1 options record (e.g. `runs.ab(.{ a: \"main\", b: \"HEAD\", cmd: \"blaze check\", pairs: 6 })`)",
+                    alloc,
+                ))
+            } else {
+                match decode_ab_request(&args[0], alloc) {
+                    Err(e) => Err(e),
+                    Ok(req) => match ctx.host.run_ab(&req, alloc) {
+                        Ok(obs) => {
+                            let tbl = analyze_ab_table(&req, obs.as_slice(), alloc);
+                            obs.free(alloc);
+                            req.free(alloc);
+                            Ok(PipelineValue::Table(tbl))
+                        }
+                        Err(message) => {
+                            req.free(alloc);
+                            Err(PipelineError { message })
+                        }
+                    },
+                }
+            }
+        }
+        other => {
+            let mut msg = UnmanagedString::from_str_in(alloc, "unknown `runs` method `.");
+            msg.push_str(alloc, other);
+            msg.push_str(
+                alloc,
+                "` (known: `runs.last()`, `runs.spans()`, `runs.kpis(...)`, `runs.ab(.{ a, b, cmd, pairs })`)",
+            );
+            Err(PipelineError { message: msg })
+        }
+    };
+    args.free_elements_with(alloc);
+    res
+}
+
+fn decode_ab_request<'id, A: Allocator>(
+    val: &PipelineValue<'id>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<AbRequest<'id>, PipelineError<'id>> {
+    let PipelineValue::Record { type_tag, fields } = val else {
+        return Err(PipelineError::new_in(
+            "`runs.ab(...)` expects an options record `.{ a: \"main\", b: \"HEAD\", cmd: \"...\", pairs: 6 }`",
+            alloc,
+        ));
+    };
+    if let Some(tag) = type_tag
+        && tag.as_str() != "AbRequest"
+    {
+        return Err(PipelineError::new_in(
+            "`runs.ab(...)` expects an untagged record `.{ ... }` or `AbRequest { ... }`",
+            alloc,
+        ));
+    }
+    let mut rev_a: Option<&str> = None;
+    let mut rev_b: Option<&str> = None;
+    let mut cmd: Option<&str> = None;
+    let mut pairs: usize = 6;
+    let mut seed: u64 = DEFAULT_AB_SEED;
+
+    for f in fields.iter() {
+        match f.key.as_str() {
+            "a" => match &f.value {
+                PipelineValue::Text(s) if !s.is_empty() => rev_a = Some(s.as_str()),
+                _ => {
+                    return Err(PipelineError::new_in(
+                        "`runs.ab` `a` must be a non-empty revision string",
+                        alloc,
+                    ));
+                }
+            },
+            "b" => match &f.value {
+                PipelineValue::Text(s) if !s.is_empty() => rev_b = Some(s.as_str()),
+                _ => {
+                    return Err(PipelineError::new_in(
+                        "`runs.ab` `b` must be a non-empty revision string",
+                        alloc,
+                    ));
+                }
+            },
+            "cmd" => match &f.value {
+                PipelineValue::Text(s) if !s.is_empty() => cmd = Some(s.as_str()),
+                _ => {
+                    return Err(PipelineError::new_in(
+                        "`runs.ab` `cmd` must be a non-empty command string",
+                        alloc,
+                    ));
+                }
+            },
+            "pairs" => match f.value {
+                PipelineValue::Int(n) if n >= 1 && (n as usize) <= MAX_AB_PAIRS => {
+                    pairs = n as usize;
+                }
+                _ => {
+                    return Err(PipelineError::new_in(
+                        "`runs.ab` `pairs` must be an integer in 1..=64",
+                        alloc,
+                    ));
+                }
+            },
+            "seed" => match f.value {
+                PipelineValue::Int(n) if n >= 0 => seed = n as u64,
+                _ => {
+                    return Err(PipelineError::new_in(
+                        "`runs.ab` `seed` must be a non-negative integer",
+                        alloc,
+                    ));
+                }
+            },
+            unknown => {
+                let mut msg = UnmanagedString::from_str_in(alloc, "unknown `runs.ab` option `");
+                msg.push_str(alloc, unknown);
+                msg.push_str(alloc, "` (known: a, b, cmd, pairs, seed)");
+                return Err(PipelineError { message: msg });
+            }
+        }
+    }
+
+    let Some(a) = rev_a else {
+        return Err(PipelineError::new_in("`runs.ab` requires `a` revision string", alloc));
+    };
+    let Some(b) = rev_b else {
+        return Err(PipelineError::new_in("`runs.ab` requires `b` revision string", alloc));
+    };
+    let Some(c) = cmd else {
+        return Err(PipelineError::new_in("`runs.ab` requires `cmd` command string", alloc));
+    };
+    Ok(AbRequest {
+        rev_a: UnmanagedString::from_str_in(alloc, a),
+        rev_b: UnmanagedString::from_str_in(alloc, b),
+        cmd: UnmanagedString::from_str_in(alloc, c),
+        pairs,
+        seed,
+    })
+}
+
 fn eval_fixpoint_call<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
     recv: Option<CrateSet<'id>>,
     p: &mut Parser<'_, '_>,
@@ -2675,7 +2960,13 @@ fn eval_table_method<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
                     msg.push(alloc, '`');
                     Err(PipelineError { message: msg })
                 } else {
-                    Ok(PipelineValue::Table(tb.clone_rows_in(alloc)))
+                    let mut out = tb.clone_rows_in(alloc);
+                    let mut step = UnmanagedString::from_str_in(alloc, "Sort(");
+                    step.push_str(alloc, col.as_str());
+                    step.push_str(alloc, if desc { " DESC)" } else { " ASC)" });
+                    out.push_plan_step(step.as_str(), alloc);
+                    step.free(alloc);
+                    Ok(PipelineValue::Table(out))
                 }
             } else {
                 Err(PipelineError::new_in("`sort_by(col)` expects a column name string", alloc))
@@ -2688,7 +2979,13 @@ fn eval_table_method<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
                 match usize::try_from(n) {
                     Ok(count) => {
                         tb.take_rows(count, alloc);
-                        Ok(PipelineValue::Table(tb.clone_rows_in(alloc)))
+                        let mut out = tb.clone_rows_in(alloc);
+                        let mut step = UnmanagedString::from_str_in(alloc, "Limit(");
+                        push_i64(&mut step, alloc, n);
+                        step.push(alloc, ')');
+                        out.push_plan_step(step.as_str(), alloc);
+                        step.free(alloc);
+                        Ok(PipelineValue::Table(out))
                     }
                     Err(_) => Err(PipelineError::new_in(
                         "`take(n)` expects a non-negative integer within usize range",
@@ -2710,7 +3007,10 @@ fn eval_table_method<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
             if !args.is_empty() {
                 Err(PipelineError::new_in("`distinct()` takes 0 arguments", alloc))
             } else {
-                Ok(PipelineValue::Table(tb.distinct(alloc)))
+                let mut out = tb.distinct(alloc);
+                out.copy_plan_from(&tb, alloc);
+                out.push_plan_step("Distinct()", alloc);
+                Ok(PipelineValue::Table(out))
             }
         }
         "project" => {
@@ -2729,7 +3029,18 @@ fn eval_table_method<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
                 }
                 let out = if !ok {
                     Err(PipelineError::new_in("`project` expects a list of column name strings", alloc))
-                } else if let Some(proj) = tb.project(cols.as_slice(), alloc) {
+                } else if let Some(mut proj) = tb.project(cols.as_slice(), alloc) {
+                    proj.copy_plan_from(&tb, alloc);
+                    let mut step = UnmanagedString::from_str_in(alloc, "Project([");
+                    for (i, &c) in cols.iter().enumerate() {
+                        if i > 0 {
+                            step.push_str(alloc, ", ");
+                        }
+                        step.push_str(alloc, c);
+                    }
+                    step.push_str(alloc, "])");
+                    proj.push_plan_step(step.as_str(), alloc);
+                    step.free(alloc);
                     Ok(PipelineValue::Table(proj))
                 } else {
                     Err(PipelineError::new_in("`project`: unknown column name", alloc))
@@ -2750,7 +3061,17 @@ fn eval_table_method<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
             ) = (&args[0], &args[1], &args[2])
             {
                 match tb.equi_join(other, lcol.as_str(), rcol.as_str(), alloc) {
-                    Some(joined) => Ok(PipelineValue::Table(joined)),
+                    Some(mut joined) => {
+                        joined.copy_plan_from(&tb, alloc);
+                        let mut step = UnmanagedString::from_str_in(alloc, "HashJoin(");
+                        step.push_str(alloc, lcol.as_str());
+                        step.push_str(alloc, " == ");
+                        step.push_str(alloc, rcol.as_str());
+                        step.push(alloc, ')');
+                        joined.push_plan_step(step.as_str(), alloc);
+                        step.free(alloc);
+                        Ok(PipelineValue::Table(joined))
+                    }
                     None => Err(PipelineError::new_in("`join`: unknown join column name", alloc)),
                 }
             } else {
@@ -2758,6 +3079,45 @@ fn eval_table_method<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
                     "`join(other, left_col, right_col)` expects `(Table, String, String)`",
                     alloc,
                 ))
+            }
+        }
+        "bottlenecks" => {
+            if !args.is_empty() {
+                Err(PipelineError::new_in("`bottlenecks()` takes 0 arguments", alloc))
+            } else {
+                rank_bottlenecks_table(&tb, alloc)
+                    .map(PipelineValue::Table)
+                    .map_err(|message| PipelineError { message })
+            }
+        }
+        "changepoints" => {
+            if args.is_empty() {
+                detect_changepoints_table(&tb, None, alloc)
+                    .map(PipelineValue::Table)
+                    .map_err(|message| PipelineError { message })
+            } else if args.len() == 1 {
+                if let PipelineValue::Text(ref metric) = args[0] {
+                    detect_changepoints_table(&tb, Some(metric.as_str()), alloc)
+                        .map(PipelineValue::Table)
+                        .map_err(|message| PipelineError { message })
+                } else {
+                    Err(PipelineError::new_in(
+                        "`changepoints(metric)` expects a metric column name string (default: \"cold_ms\")",
+                        alloc,
+                    ))
+                }
+            } else {
+                Err(PipelineError::new_in(
+                    "`changepoints(...)` expects 0 or 1 metric name argument",
+                    alloc,
+                ))
+            }
+        }
+        "explain" => {
+            if !args.is_empty() {
+                Err(PipelineError::new_in("`explain()` takes 0 arguments", alloc))
+            } else {
+                Ok(PipelineValue::Text(tb.explain_in(alloc)))
             }
         }
         "to_tab" => {
@@ -2785,7 +3145,7 @@ fn eval_table_method<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
             msg.push_str(alloc, other);
             msg.push_str(
                 alloc,
-                "` (known: where, sort_by, sort_by_desc, take, count, distinct, project, join, to_tab, to_json)",
+                "` (known: where, sort_by, sort_by_desc, take, count, distinct, project, join, bottlenecks, changepoints, explain, to_tab, to_json)",
             );
             Err(PipelineError { message: msg })
         }
@@ -2865,7 +3225,14 @@ fn eval_table_where<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
         }
     }
 
-    Ok(TableValue::new(columns, rows))
+    let mut out = TableValue::new(columns, rows);
+    out.copy_plan_from(tb, alloc);
+    let mut step = UnmanagedString::from_str_in(alloc, "Filter(pure: ");
+    step.push_str(alloc, body);
+    step.push(alloc, ')');
+    out.push_plan_step(step.as_str(), alloc);
+    step.free(alloc);
+    Ok(out)
 }
 
 fn eval_snippet_expr<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
@@ -3631,6 +3998,13 @@ fn encode_pipeline_value<B: Allocator + Clone>(
             put_str(&mut m, "kind", "int", &alloc);
             m.insert(String::from_str_in("v", alloc), Value::Int(Int::from_i64(*n)));
         }
+        PipelineValue::Float(n) => {
+            put_str(&mut m, "kind", "float", &alloc);
+            m.insert(
+                String::from_str_in("v", alloc),
+                Value::Float(if n.is_finite() { *n } else { 0.0 }),
+            );
+        }
         PipelineValue::Text(s) => {
             put_str(&mut m, "kind", "text", &alloc);
             put_str(&mut m, "v", s.as_str(), &alloc);
@@ -3756,10 +4130,12 @@ fn decode_pipeline_value<'id, A: Allocator + Clone>(
             "crate_set",
             "table",
             "closure",
+            "float",
         ])? {
             0 => PipelineValue::Null,
             1 => PipelineValue::Bool(f.cursor("v")?.bool()?),
             2 => PipelineValue::Int(f.take("v")?),
+            9 => PipelineValue::Float(f.cursor("v")?.f64_or_int()?),
             3 => {
                 let s: String<A> = f.take("v")?;
                 PipelineValue::Text(UnmanagedString::from_str_in(alloc, s.as_str()))
@@ -4012,6 +4388,7 @@ fn value_to_cell<'id, A: Allocator, B: Allocator>(
             Some(i) => Ok(CellValue::Int(i)),
             None => Err("table cell integer out of i64 range"),
         },
+        Value::Float(f) => Ok(CellValue::Float(*f)),
         Value::Text(s) => Ok(CellValue::Text(UnmanagedString::from_str_in(alloc, s.as_str()))),
         Value::List(items) => {
             let mut out = UnmanagedVec::with_capacity_in(alloc, items.len());
@@ -4079,6 +4456,13 @@ fn compare_pipeline_values<'id, A: Allocator>(
             ">=" => a >= b,
             _ => unreachable!(),
         }),
+        (PipelineValue::Float(a), PipelineValue::Float(b)) => Ok(cmp_f64_op(*a, *b, op)),
+        (PipelineValue::Float(a), PipelineValue::Int(b)) => {
+            Ok(cmp_ord_op(cmp_i64_f64(*b, if *a == 0.0 { 0.0 } else { *a }).reverse(), op))
+        }
+        (PipelineValue::Int(a), PipelineValue::Float(b)) => {
+            Ok(cmp_ord_op(cmp_i64_f64(*a, if *b == 0.0 { 0.0 } else { *b }), op))
+        }
         (PipelineValue::Text(a), PipelineValue::Text(b)) => Ok(match op {
             "==" => a.as_str() == b.as_str(),
             "!=" => a.as_str() != b.as_str(),
@@ -4104,6 +4488,53 @@ fn compare_pipeline_values<'id, A: Allocator>(
             Err(PipelineError { message: msg })
         }
     }
+}
+
+fn cmp_f64_op(a: f64, b: f64, op: &str) -> bool {
+    let na = if a == 0.0 { 0.0 } else { a };
+    let nb = if b == 0.0 { 0.0 } else { b };
+    cmp_ord_op(na.total_cmp(&nb), op)
+}
+
+fn cmp_ord_op(ord: core::cmp::Ordering, op: &str) -> bool {
+    match op {
+        "==" => ord == core::cmp::Ordering::Equal,
+        "!=" => ord != core::cmp::Ordering::Equal,
+        "<" => ord == core::cmp::Ordering::Less,
+        "<=" => ord != core::cmp::Ordering::Greater,
+        ">" => ord == core::cmp::Ordering::Greater,
+        ">=" => ord != core::cmp::Ordering::Less,
+        _ => unreachable!(),
+    }
+}
+
+fn parse_f64_literal(s: &str) -> Option<f64> {
+    let mut int_part = 0.0_f64;
+    let mut frac_part = 0.0_f64;
+    let mut frac_div = 1.0_f64;
+    let mut in_frac = false;
+    let mut has_digit = false;
+    for b in s.bytes() {
+        if b == b'_' {
+            continue;
+        }
+        if b == b'.' && !in_frac {
+            in_frac = true;
+            continue;
+        }
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        has_digit = true;
+        let d = f64::from(b - b'0');
+        if in_frac {
+            frac_div *= 10.0;
+            frac_part += d / frac_div;
+        } else {
+            int_part = int_part * 10.0 + d;
+        }
+    }
+    has_digit.then_some(int_part + frac_part)
 }
 
 fn unescape_str_literal<'id, A: Allocator>(

@@ -255,6 +255,8 @@ pub mod reflect;
     reason = "`Flat` is an `unsafe` property trait: its plain blanket impl and its derived one, each with its SAFETY"
 )]
 pub mod flat;
+/// Query-planned columnar SoA DataFrame engine with projection/predicate pushdown and filter fusion.
+pub mod frame;
 pub mod fs;
 /// Zero-cost Iris/Coq-proved branded token cells (`GhostToken`, `GhostCell`; `blaze-own`).
 pub use blaze_own::ghost;
