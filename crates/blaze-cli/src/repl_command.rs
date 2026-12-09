@@ -26,14 +26,14 @@ use blaze_own::{
     UnmanagedVec, Vec as OwnVec, with_brand,
 };
 use blaze_repl::{
-    ActionExecution, CellValue, CrateRecord, EvalDiagnostic, EvalResponse, MAX_SESSION_FRAME_BYTES,
-    OutputFormat, PipelineEnv, PipelineHost, REPL_SESSION_FOLDER, ReplEdition,
-    SESSION_IDLE_TIMEOUT_SECS, SessionReply, SessionRequest, StoreUsageQuery, TableValue,
-    WorkspaceCatalog, decode_session_reply, decode_session_request, decode_session_snapshot_json,
-    encode_eval_response_json, encode_session_reply, encode_session_request,
-    encode_session_snapshot_json, eval_pipeline, parse_cargo_toml_crate_record,
-    parse_workspace_edition, session_snapshot_rel, session_socket_rel, validate_session_name,
-    workspace_hash_hex,
+    AbPairObs, AbRequest, ActionExecution, CellValue, CrateRecord, EvalDiagnostic, EvalResponse,
+    KpiLedger, MAX_SESSION_FRAME_BYTES, OutputFormat, PipelineEnv, PipelineHost,
+    REPL_SESSION_FOLDER, ReplEdition, RunTelemetry, SESSION_IDLE_TIMEOUT_SECS, SessionReply,
+    SessionRequest, StoreUsageQuery, TableValue, WorkspaceCatalog, decode_session_reply,
+    decode_session_request, decode_session_snapshot_json, encode_eval_response_json,
+    encode_session_reply, encode_session_request, encode_session_snapshot_json, eval_pipeline,
+    interleaved_schedule_in, parse_cargo_toml_crate_record, parse_workspace_edition,
+    session_snapshot_rel, session_socket_rel, validate_session_name, workspace_hash_hex,
 };
 use blaze_ws_query::{parse_workspace_excludes, parse_workspace_members};
 use bstd::Cx;
@@ -69,6 +69,7 @@ const WORKER_START_POLL_DELAY: Duration = Duration::from_millis(50);
 #[derive(Clone, Copy)]
 enum Ignore {
     ManifestScan,
+    TelemetryRead,
     CleanupSocket,
     FinishConn,
     SaidInPipeline,
@@ -78,6 +79,7 @@ impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::ManifestScan => "repl-manifest-scan: absent or unreadable member manifest",
+            Ignore::TelemetryRead => "repl-telemetry-read: absent or unreadable optional profile/KPI ledger file",
             Ignore::CleanupSocket => "repl-cleanup-socket: best-effort removal of stale or closed session socket",
             Ignore::FinishConn => "repl-finish-conn: best-effort socket hang-up after frame exchange",
             Ignore::SaidInPipeline => "repl-said-in-pipeline: command error captured into structured pipeline action row",
@@ -322,6 +324,151 @@ impl<'id> PipelineHost<'id, Alloc<'static>> for CliPipelineHost<'_> {
             self.cx, self.fs, self.env, query, format, self.heap, alloc,
         )
     }
+
+    fn load_run_telemetry(
+        &mut self,
+        alloc: &BrandedAlloc<'id, Alloc<'static>>,
+    ) -> Result<RunTelemetry<'id>, UnmanagedString<'id>> {
+        let raw_alloc = self.heap.alloc();
+        let root = self.fs.root();
+        let mut read_buf = Bytes::new_in(self.cx.frame(), "repl runs telemetry read");
+        let profile_txt = read_utf8_bounded(
+            self.cx,
+            &root,
+            blaze_paths::checkout::PROFILE,
+            MAX_TELEMETRY_BYTES,
+            &mut read_buf,
+            raw_alloc,
+            Ignore::TelemetryRead,
+        )
+        .map(|s| UnmanagedString::from_str_in(alloc, s.as_str()));
+        let start_txt = read_utf8_bounded(
+            self.cx,
+            &root,
+            blaze_paths::checkout::START,
+            MAX_TELEMETRY_BYTES,
+            &mut read_buf,
+            raw_alloc,
+            Ignore::TelemetryRead,
+        )
+        .map(|s| UnmanagedString::from_str_in(alloc, s.as_str()));
+        let logical_cores = u32::try_from(self.host.cores().get()).unwrap_or(16);
+        Ok(RunTelemetry { profile_txt, start_txt, logical_cores })
+    }
+
+    fn load_kpi_ledger(
+        &mut self,
+        alloc: &BrandedAlloc<'id, Alloc<'static>>,
+    ) -> Result<KpiLedger<'id>, UnmanagedString<'id>> {
+        let raw_alloc = self.heap.alloc();
+        let root = self.fs.root();
+        let mut read_buf = Bytes::new_in(self.cx.frame(), "repl kpi ledger read");
+        let repo_tab = read_utf8_bounded(
+            self.cx,
+            &root,
+            "tools/orc/kpis.tab",
+            MAX_TELEMETRY_BYTES,
+            &mut read_buf,
+            raw_alloc,
+            Ignore::TelemetryRead,
+        )
+        .map(|s| UnmanagedString::from_str_in(alloc, s.as_str()));
+        let local_tab = match crate::store::Home::of_env(self.cx, self.fs, self.env) {
+            Ok(home) => read_utf8_bounded(
+                self.cx,
+                home.dir(),
+                "orc/kpis.tab",
+                MAX_TELEMETRY_BYTES,
+                &mut read_buf,
+                raw_alloc,
+                Ignore::TelemetryRead,
+            )
+            .map(|s| UnmanagedString::from_str_in(alloc, s.as_str())),
+            Err(err) => {
+                bstd::error::ignored(err, Ignore::TelemetryRead);
+                None
+            }
+        };
+        Ok(KpiLedger { repo_tab, local_tab })
+    }
+
+    fn run_ab(
+        &mut self,
+        req: &AbRequest<'id>,
+        alloc: &BrandedAlloc<'id, Alloc<'static>>,
+    ) -> Result<UnmanagedVec<'id, AbPairObs>, UnmanagedString<'id>> {
+        if self.cx.is_simulated() {
+            return Err(UnmanagedString::from_str_in(
+                alloc,
+                "`runs.ab(...)` requires a real host to execute interleaved revisions",
+            ));
+        }
+        if req.rev_a.as_str().starts_with('-') || req.rev_b.as_str().starts_with('-') {
+            return Err(UnmanagedString::from_str_in(
+                alloc,
+                "`runs.ab(...)` revision names must not start with `-`",
+            ));
+        }
+        let raw_alloc = self.heap.alloc();
+        let ws_dir = resolve_workspace_root(self.cx, self.env, raw_alloc);
+        let schedule = interleaved_schedule_in(req.pairs, req.seed, alloc);
+        let mut obs = UnmanagedVec::with_capacity_in(alloc, schedule.len());
+
+        for (pair_index, &order_ab) in schedule.iter().enumerate() {
+            let (first_rev, first_side, second_rev, second_side) = if order_ab {
+                (req.rev_a.as_str(), "A", req.rev_b.as_str(), "B")
+            } else {
+                (req.rev_b.as_str(), "B", req.rev_a.as_str(), "A")
+            };
+            let first_ms = match run_ab_single_command(
+                self.cx,
+                ws_dir.as_str(),
+                self.env,
+                self.clock,
+                self.host,
+                self.phases,
+                req.cmd.as_str(),
+                first_rev,
+                first_side,
+                alloc,
+            ) {
+                Ok(ms) => ms,
+                Err(err) => {
+                    obs.free(alloc);
+                    schedule.free(alloc);
+                    return Err(err);
+                }
+            };
+            let second_ms = match run_ab_single_command(
+                self.cx,
+                ws_dir.as_str(),
+                self.env,
+                self.clock,
+                self.host,
+                self.phases,
+                req.cmd.as_str(),
+                second_rev,
+                second_side,
+                alloc,
+            ) {
+                Ok(ms) => ms,
+                Err(err) => {
+                    obs.free(alloc);
+                    schedule.free(alloc);
+                    return Err(err);
+                }
+            };
+            let (a_wall_ms, b_wall_ms) = if order_ab {
+                (first_ms, second_ms)
+            } else {
+                (second_ms, first_ms)
+            };
+            obs.push(alloc, AbPairObs { pair_index, order_ab, a_wall_ms, b_wall_ms });
+        }
+
+        schedule.free(alloc);
+        Ok(obs)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -439,6 +586,83 @@ fn first_meaningful_line(text: &str) -> Option<&str> {
 }
 
 const MAX_GIT_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TELEMETRY_BYTES: usize = 4 * 1024 * 1024;
+const AB_SINGLE_RUN_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[expect(clippy::too_many_arguments, reason = "explicit capability seam for one bounded A/B command run")]
+fn run_ab_single_command<'id>(
+    cx: &Cx,
+    ws_dir: &str,
+    host_env: Option<&Env>,
+    clock: &Clock,
+    host: &Host,
+    phases: &Phases,
+    cmd: &str,
+    rev: &str,
+    side: &str,
+    alloc: &BrandedAlloc<'id, Alloc<'static>>,
+) -> Result<f64, UnmanagedString<'id>> {
+    let spawner = host
+        .spawner()
+        .map_err(|_| UnmanagedString::from_str_in(alloc, "cannot spawn command for `runs.ab(...)`"))?;
+    let args = ["-c", cmd];
+    let mut env_pairs: UnmanagedVec<'id, (&str, &str)> = UnmanagedVec::with_capacity_in(alloc, 5);
+    env_pairs.push(alloc, ("BLAZE_AB_REV", rev));
+    env_pairs.push(alloc, ("BLAZE_AB_SIDE", side));
+    if let Some(e) = host_env {
+        for key in ["PATH", "HOME", "BLAZE_HOME"] {
+            if let Ok(var) = bstd::env::VarName::new(key)
+                && let Ok(Some(val)) = e.get(&var)
+            {
+                env_pairs.push(alloc, (key, val));
+            }
+        }
+    }
+    let spec = bstd::procs::RunSpec {
+        program: "/bin/sh",
+        arg0: None,
+        args: &args,
+        env: env_pairs.as_slice(),
+        dir: ws_dir,
+        streams: bstd::procs::Streams {
+            stdin: bstd::procs::Input::Null,
+            stdout: bstd::procs::Output::Null,
+            stderr: bstd::procs::Output::Null,
+        },
+        own_group: false,
+        parent_death: bstd::procs::ParentDeath::STRONGEST,
+    };
+    let started = phases.now();
+    let started_res = spawner.start(cx, &spec);
+    env_pairs.free(alloc);
+    let bstd::procs::Started { child, .. } = started_res
+        .map_err(|_| UnmanagedString::from_str_in(alloc, "failed to invoke command for `runs.ab(...)`"))?;
+    let deadline = clock.after(AB_SINGLE_RUN_TIMEOUT);
+    let exit = match child.wait(deadline) {
+        Ok(bstd::procs::Waited::Ended(exit)) => exit,
+        Ok(bstd::procs::Waited::Running(still)) => {
+            let _ = still.kill();
+            return Err(UnmanagedString::from_str_in(
+                alloc,
+                "`runs.ab(...)` single run timed out after 120s",
+            ));
+        }
+        Err(_) => {
+            return Err(UnmanagedString::from_str_in(
+                alloc,
+                "failed waiting on `runs.ab(...)` command",
+            ));
+        }
+    };
+    let elapsed_ms = (phases.since(started) as f64) / 1_000_000.0;
+    if exit != bstd::procs::Exit::Exited(0) {
+        let mut msg = UnmanagedString::from_str_in(alloc, "`runs.ab(...)` command exited non-zero for rev `");
+        msg.push_str(alloc, rev);
+        msg.push(alloc, '`');
+        return Err(msg);
+    }
+    Ok(elapsed_ms)
+}
 
 fn resolve_workspace_root(cx: &Cx, env: Option<&Env>, alloc: Alloc<'static>) -> OwnString<Alloc<'static>> {
     if let Ok(served) = crate::engine_script_reads::Served::at_edge(cx.is_simulated(), ".", cx.frame())

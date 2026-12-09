@@ -1107,6 +1107,7 @@ pub enum CellValue<'id> {
     Null,
     Bool(bool),
     Int(i64),
+    Float(f64),
     Text(UnmanagedString<'id>),
     List(UnmanagedVec<'id, UnmanagedString<'id>>),
 }
@@ -1117,6 +1118,7 @@ impl<'id> CellValue<'id> {
             Self::Null => Self::Null,
             Self::Bool(b) => Self::Bool(*b),
             Self::Int(n) => Self::Int(*n),
+            Self::Float(n) => Self::Float(*n),
             Self::Text(s) => Self::Text(s.clone_in(alloc)),
             Self::List(items) => {
                 let mut out = UnmanagedVec::with_capacity_in(alloc, items.len());
@@ -1133,6 +1135,7 @@ impl<'id> CellValue<'id> {
             Self::Null => Value::Null,
             Self::Bool(b) => Value::Bool(*b),
             Self::Int(n) => Value::Int(Int::from_i64(*n)),
+            Self::Float(n) => Value::Float(if n.is_finite() { *n } else { 0.0 }),
             Self::Text(s) => Value::Text(String::from_str_in(s.as_str(), alloc)),
             Self::List(items) => {
                 let mut out = Vec::with_capacity_in(items.len(), alloc.clone());
@@ -1151,6 +1154,9 @@ impl<'id> CellValue<'id> {
             (_, Self::Null) => Ordering::Greater,
             (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
             (Self::Int(a), Self::Int(b)) => a.cmp(b),
+            (Self::Float(a), Self::Float(b)) => canonical_f64(*a).total_cmp(&canonical_f64(*b)),
+            (Self::Int(a), Self::Float(b)) => cmp_i64_f64(*a, canonical_f64(*b)),
+            (Self::Float(a), Self::Int(b)) => cmp_i64_f64(*b, canonical_f64(*a)).reverse(),
             (Self::Text(a), Self::Text(b)) => a.as_str().cmp(b.as_str()),
             (Self::List(a), Self::List(b)) => {
                 for (x, y) in a.iter().zip(b.iter()) {
@@ -1170,8 +1176,9 @@ impl<'id> CellValue<'id> {
             Self::Null => 0,
             Self::Bool(_) => 1,
             Self::Int(_) => 2,
-            Self::Text(_) => 3,
-            Self::List(_) => 4,
+            Self::Float(_) => 3,
+            Self::Text(_) => 4,
+            Self::List(_) => 5,
         }
     }
 
@@ -1185,6 +1192,7 @@ impl<'id> CellValue<'id> {
             Self::Bool(true) => out.push_str(alloc, "true"),
             Self::Bool(false) => out.push_str(alloc, "false"),
             Self::Int(n) => push_i64(out, alloc, *n),
+            Self::Float(n) => push_f64(out, alloc, *n),
             Self::Text(s) => out.push_str(alloc, s.as_str()),
             Self::List(items) => {
                 out.push(alloc, '[');
@@ -1202,7 +1210,7 @@ impl<'id> CellValue<'id> {
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         match self {
-            Self::Null | Self::Bool(_) | Self::Int(_) => {}
+            Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) => {}
             Self::Text(s) => s.free(alloc),
             Self::List(items) => items.free_elements_with(alloc),
         }
@@ -1231,6 +1239,7 @@ impl fmt::Debug for CellValue<'_> {
             Self::Null => f.write_str("Null"),
             Self::Bool(b) => f.debug_tuple("Bool").field(b).finish(),
             Self::Int(n) => f.debug_tuple("Int").field(n).finish(),
+            Self::Float(n) => f.debug_tuple("Float").field(n).finish(),
             Self::Text(s) => f.debug_tuple("Text").field(&s.as_str()).finish(),
             Self::List(l) => f.debug_tuple("List").field(&l.len()).finish(),
         }
@@ -1238,7 +1247,8 @@ impl fmt::Debug for CellValue<'_> {
 }
 
 /// First-class typed columnar table returned by `.inspect()`, `.table()`, `.sccs()`, `.edges()`,
-/// `store.usage(...)`, and action batch reports.
+/// `store.usage(...)`, `runs.last()`, `runs.spans()`, `runs.kpis()`, `runs.ab(...)`, and action
+/// batch reports.
 #[blaze::linear]
 pub struct TableValue<'id> {
     pub columns: UnmanagedVec<'id, UnmanagedString<'id>>,
@@ -1247,6 +1257,8 @@ pub struct TableValue<'id> {
     /// `store.usage(...)`). Used only in [`OutputFormat::Tty`] when the table is returned
     /// untransformed; ignored in [`OutputFormat::Tab`] and cleared by row transformations.
     pub tty_view: Option<UnmanagedString<'id>>,
+    /// Logical query plan steps accumulated across relational pipeline methods for `.explain()`.
+    pub plan_steps: UnmanagedVec<'id, UnmanagedString<'id>>,
 }
 
 impl<'id> TableValue<'id> {
@@ -1255,7 +1267,7 @@ impl<'id> TableValue<'id> {
         columns: UnmanagedVec<'id, UnmanagedString<'id>>,
         rows: UnmanagedVec<'id, UnmanagedVec<'id, CellValue<'id>>>,
     ) -> Self {
-        Self { columns, rows, tty_view: None }
+        Self { columns, rows, tty_view: None, plan_steps: UnmanagedVec::new() }
     }
 
     /// Construct a typed table carrying a pre-rendered custom TTY visualization.
@@ -1264,7 +1276,118 @@ impl<'id> TableValue<'id> {
         rows: UnmanagedVec<'id, UnmanagedVec<'id, CellValue<'id>>>,
         tty_view: Option<UnmanagedString<'id>>,
     ) -> Self {
-        Self { columns, rows, tty_view }
+        Self { columns, rows, tty_view, plan_steps: UnmanagedVec::new() }
+    }
+
+    /// Append a logical query-plan operator description for `.explain()`.
+    pub fn push_plan_step<A: Allocator>(&mut self, step: &str, alloc: &BrandedAlloc<'id, A>) {
+        self.plan_steps.push(alloc, UnmanagedString::from_str_in(alloc, step));
+    }
+
+    /// Copy plan steps from `src` into `self` (preserving upstream lineage across transforms).
+    pub fn copy_plan_from<A: Allocator>(&mut self, src: &Self, alloc: &BrandedAlloc<'id, A>) {
+        for s in src.plan_steps.iter() {
+            self.plan_steps.push(alloc, s.clone_in(alloc));
+        }
+    }
+
+    /// Render a crisp Logical vs Optimized query plan summary for `.explain()`.
+    pub fn explain_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> UnmanagedString<'id> {
+        let mut out = UnmanagedString::from_str_in(alloc, "== Logical Plan ==\n");
+        if self.plan_steps.is_empty() {
+            out.push_str(alloc, "  Scan(table, cols=");
+            push_i64(&mut out, alloc, self.columns.len() as i64);
+            out.push_str(alloc, ", rows=");
+            push_i64(&mut out, alloc, self.rows.len() as i64);
+            out.push_str(alloc, ")\n");
+        } else {
+            for (depth, step) in self.plan_steps.iter().rev().enumerate() {
+                for _ in 0..=depth {
+                    out.push_str(alloc, "  ");
+                }
+                out.push_str(alloc, step.as_str());
+                out.push(alloc, '\n');
+            }
+        }
+        out.push_str(alloc, "\n== Optimized Plan (bstd::frame) ==\n");
+        // Reorder pure filters before sorts/projects and push projection width down to scan.
+        let mut filters = UnmanagedVec::new();
+        let mut projects = UnmanagedVec::new();
+        let mut sorts = UnmanagedVec::new();
+        let mut limits = UnmanagedVec::new();
+        let mut others = UnmanagedVec::new();
+        let mut scan_line: Option<&str> = None;
+        for step in self.plan_steps.iter() {
+            let s = step.as_str();
+            if s.starts_with("Scan(") {
+                scan_line = Some(s);
+            } else if s.starts_with("Filter(") {
+                filters.push(alloc, s);
+            } else if s.starts_with("Project(") {
+                projects.push(alloc, s);
+            } else if s.starts_with("Sort(") {
+                sorts.push(alloc, s);
+            } else if s.starts_with("Limit(") {
+                limits.push(alloc, s);
+            } else {
+                others.push(alloc, s);
+            }
+        }
+        let mut depth = 1usize;
+        for &l in limits.iter().rev() {
+            push_indent(&mut out, depth, alloc);
+            out.push_str(alloc, l);
+            out.push(alloc, '\n');
+            depth += 1;
+        }
+        for &p in projects.iter().rev() {
+            push_indent(&mut out, depth, alloc);
+            out.push_str(alloc, p);
+            out.push(alloc, '\n');
+            depth += 1;
+        }
+        for &s in sorts.iter().rev() {
+            push_indent(&mut out, depth, alloc);
+            out.push_str(alloc, s);
+            out.push(alloc, '\n');
+            depth += 1;
+        }
+        for &o in others.iter().rev() {
+            push_indent(&mut out, depth, alloc);
+            out.push_str(alloc, o);
+            out.push(alloc, '\n');
+            depth += 1;
+        }
+        if filters.len() > 1 {
+            push_indent(&mut out, depth, alloc);
+            out.push_str(alloc, "Filter(fused ");
+            push_i64(&mut out, alloc, filters.len() as i64);
+            out.push_str(alloc, " pure predicates)\n");
+            depth += 1;
+        } else if let Some(&f) = filters.as_slice().first() {
+            push_indent(&mut out, depth, alloc);
+            out.push_str(alloc, f);
+            out.push_str(alloc, " [pushed down]\n");
+            depth += 1;
+        }
+        push_indent(&mut out, depth, alloc);
+        if let Some(scan) = scan_line {
+            out.push_str(alloc, scan);
+        } else {
+            out.push_str(alloc, "Scan(table)");
+        }
+        out.push_str(alloc, " [projected_cols=");
+        push_i64(&mut out, alloc, self.columns.len() as i64);
+        out.push_str(alloc, ", out_rows=");
+        push_i64(&mut out, alloc, self.rows.len() as i64);
+        out.push_str(alloc, "]");
+
+        filters.free(alloc);
+        projects.free(alloc);
+        sorts.free(alloc);
+        limits.free(alloc);
+        others.free(alloc);
+        out
     }
 
     pub fn col_index(&self, name: &str) -> Option<usize> {
@@ -1296,7 +1419,11 @@ impl<'id> TableValue<'id> {
             }
             rows.push(alloc, row);
         }
-        Self { columns, rows, tty_view: None }
+        let mut plan_steps = UnmanagedVec::with_capacity_in(alloc, self.plan_steps.len());
+        for s in self.plan_steps.iter() {
+            plan_steps.push(alloc, s.clone_in(alloc));
+        }
+        Self { columns, rows, tty_view: None, plan_steps }
     }
 
     /// Sort rows by column `col_name` (ascending or descending), returning `false` if column absent.
@@ -1413,7 +1540,7 @@ impl<'id> TableValue<'id> {
                     candidate = UnmanagedString::from_str_in(alloc, "right_");
                     candidate.push_str(alloc, c.as_str());
                     candidate.push(alloc, '_');
-                    push_i64(&mut candidate, suffix as i64, alloc);
+                    push_i64(&mut candidate, alloc, suffix as i64);
                     suffix += 1;
                 }
                 columns.push(alloc, candidate);
@@ -1622,6 +1749,7 @@ impl<'id> TableValue<'id> {
         }
         rows.free(alloc);
         self.tty_view.drop_with(alloc);
+        self.plan_steps.free_elements_with(alloc);
     }
 }
 
@@ -1945,4 +2073,93 @@ pub(crate) fn push_i64<'id, A: Allocator>(
     if let Ok(s) = core::str::from_utf8(&buf[i..]) {
         out.push_str(alloc, s);
     }
+}
+
+#[inline]
+fn canonical_f64(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else if v.is_nan() {
+        f64::NAN
+    } else {
+        v
+    }
+}
+
+/// Exact comparison between `i64` and `f64` without precision-lossy rounding for `|a| > 2^53`.
+pub(crate) fn cmp_i64_f64(a: i64, b: f64) -> Ordering {
+    if b.is_nan() {
+        return Ordering::Less;
+    }
+    if b < (i64::MIN as f64) {
+        return Ordering::Greater;
+    }
+    if b >= 9_223_372_036_854_775_808.0_f64 {
+        return Ordering::Less;
+    }
+    let b_trunc = b as i64;
+    match a.cmp(&b_trunc) {
+        Ordering::Equal => (0.0_f64).total_cmp(&(b - (b_trunc as f64))),
+        other => other,
+    }
+}
+
+fn push_indent<'id, A: Allocator>(
+    out: &mut UnmanagedString<'id>,
+    depth: usize,
+    alloc: &BrandedAlloc<'id, A>,
+) {
+    for _ in 0..depth {
+        out.push_str(alloc, "  ");
+    }
+}
+
+struct StackFmt {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl StackFmt {
+    const fn new() -> Self {
+        Self { buf: [0u8; 64], len: 0 }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl fmt::Write for StackFmt {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = self.buf.len().saturating_sub(self.len);
+        let take = bytes.len().min(avail);
+        self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+        self.len += take;
+        Ok(())
+    }
+}
+
+pub(crate) fn push_f64<'id, A: Allocator>(
+    out: &mut UnmanagedString<'id>,
+    alloc: &BrandedAlloc<'id, A>,
+    val: f64,
+) {
+    use fmt::Write as _;
+    let mut sb = StackFmt::new();
+    let v = if val.is_finite() {
+        if val == 0.0 { 0.0 } else { val }
+    } else {
+        0.0
+    };
+    let _ = write!(&mut sb, "{v:.2}");
+    let text = sb.as_str();
+    let trimmed = if text.ends_with(".00") {
+        &text[..text.len() - 3]
+    } else if text.contains('.') && text.ends_with('0') {
+        &text[..text.len() - 1]
+    } else {
+        text
+    };
+    out.push_str(alloc, trimmed);
 }

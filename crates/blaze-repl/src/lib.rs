@@ -38,6 +38,7 @@ use blaze_own::{BrandedAlloc, DropWith, String, UnmanagedString, UnmanagedVec, V
 
 pub mod pipeline;
 pub mod pipeline_data;
+pub mod runs;
 pub mod session_wire;
 
 mod session;
@@ -58,6 +59,11 @@ pub use pipeline_data::{
     CellValue, CrateRecord, CrateSet, MAX_CATALOG_CRATES, MAX_FIXPOINT_ITERS, OutputFormat,
     TableValue, WorkspaceCatalog, edges_table, fixpoint_crates, glob_match,
     parse_cargo_toml_crate_record, parse_workspace_edition, reachable_from_edge, tarjan_sccs_table,
+};
+pub use runs::{
+    AbPairObs, AbRequest, BOCPD_ALERT_THRESHOLD, DEFAULT_AB_SEED, KpiLedger, MAX_AB_PAIRS,
+    RunTelemetry, analyze_ab_table, detect_changepoints_table, interleaved_schedule_in,
+    parse_kpis_table, parse_run_last_table, parse_run_spans_table, rank_bottlenecks_table,
 };
 pub use session::{
     CellVarUse, CommitOutcome, ItemEntry, RenderOpts, RenderedCell, ReplSession, StagedBinding,
