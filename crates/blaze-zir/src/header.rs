@@ -17,7 +17,8 @@ use parser::SyntaxKind::{
 use crate::syntax::parser_edition;
 
 /// An impl's header: its flags, its type and const parameters' names, the trait it implements
-/// (none for an inherent impl) and its self type, each a slice of the header's text, trimmed.
+/// (none for an inherent impl), its self type, and any `by <expr>` trait delegation target,
+/// each a slice of the header's text, trimmed.
 #[derive(Debug)]
 pub struct ImplHeader<'t, 'a> {
     pub flags: ImplFlags,
@@ -26,6 +27,8 @@ pub struct ImplHeader<'t, 'a> {
     /// The trait's path, without a negative impl's `!`.
     pub trait_: Option<&'t str>,
     pub self_ty: &'t str,
+    /// Optional trait delegation expression (`impl Trait for Wrapper by self.inner`).
+    pub delegate_expr: Option<&'t str>,
 }
 
 /// Why a header did not read.
@@ -133,15 +136,21 @@ pub fn impl_header<'t, 'a>(
         flags = flags.union(ImplFlags::NEGATIVE);
         at += 1;
     }
-    // The trait ends at the first `for` at depth 0; the self type at `where`, `{` or `;`.
+    // The trait ends at the first `for` at depth 0; the self type at contextual `by` (when a
+    // trait impl already has a self type), `where`, `{`, or `;`.
     let mut depth = Brackets::default();
     let mut split = None;
     let mut end = toks.len();
+    let mut delegate_by: Option<usize> = None;
     for i in at..toks.len() {
         let kind = toks[i].kind;
         if depth.is_top() {
             if kind == FOR_KW && split.is_none() && i > at {
                 split = Some(i);
+            } else if split.is_some_and(|sp| i > sp + 1) && kind == IDENT && word(&toks[i]) == "by" {
+                end = i;
+                delegate_by = Some(i);
+                break;
             } else if matches!(kind, WHERE_KW | L_CURLY | SEMICOLON) {
                 end = i;
                 break;
@@ -157,12 +166,192 @@ pub fn impl_header<'t, 'a>(
     let span = |from: usize, to: usize| -> Option<&'t str> {
         (from < to).then(|| text.get(toks[from].start..toks[to - 1].end).map(str::trim)).flatten()
     };
+    // Extract optional `by <expr>` delegation target either directly after self_ty or after
+    // a `where` clause (before `{` or `;`).
+    let mut delegate_expr = None;
+    if let Some(by_idx) = delegate_by {
+        let mut d = Brackets::default();
+        let mut del_end = toks.len();
+        for i in by_idx + 1..toks.len() {
+            let kind = toks[i].kind;
+            if d.is_top() && matches!(kind, WHERE_KW | L_CURLY | SEMICOLON) {
+                del_end = i;
+                break;
+            }
+            if d.step(tok_delim(&toks, i)).is_err() {
+                return Err(HeaderError::Unclosed);
+            }
+        }
+        if !d.is_top() {
+            return Err(HeaderError::Unclosed);
+        }
+        delegate_expr = span(by_idx + 1, del_end);
+    } else if split.is_some() && toks.get(end).is_some_and(|t| t.kind == WHERE_KW) {
+        // Scan after `where` at depth 0 for a trailing `by <expr>` before `{` or `;`.
+        let mut d = Brackets::default();
+        let mut post_by: Option<usize> = None;
+        let mut del_end = toks.len();
+        for i in end + 1..toks.len() {
+            let kind = toks[i].kind;
+            if d.is_top() {
+                if matches!(kind, L_CURLY | SEMICOLON) {
+                    del_end = i;
+                    break;
+                }
+                if post_by.is_none() && kind == IDENT && word(&toks[i]) == "by" {
+                    let prev_ok = i > end + 1
+                        && !matches!(
+                            toks[i - 1].kind,
+                            WHERE_KW | SyntaxKind::COLON | SyntaxKind::PLUS
+                        );
+                    let next_ok = toks.get(i + 1).is_some_and(|n| {
+                        !matches!(
+                            n.kind,
+                            SyntaxKind::COLON
+                                | SyntaxKind::COLON2
+                                | COMMA
+                                | SyntaxKind::PLUS
+                                | L_CURLY
+                                | SEMICOLON
+                        )
+                    });
+                    if prev_ok && next_ok {
+                        post_by = Some(i);
+                    }
+                }
+            }
+            if d.step(tok_delim(&toks, i)).is_err() {
+                return Err(HeaderError::Unclosed);
+            }
+        }
+        if !d.is_top() {
+            return Err(HeaderError::Unclosed);
+        }
+        if let Some(by_idx) = post_by {
+            delegate_expr = span(by_idx + 1, del_end);
+        }
+    }
     let (trait_, self_ty) = match split {
         Some(split) => (span(at, split), span(split + 1, end)),
         None => (None, span(at, end)),
     };
     let self_ty = self_ty.ok_or(HeaderError::NoSelfType)?;
-    Ok(ImplHeader { flags, params, trait_, self_ty })
+    Ok(ImplHeader { flags, params, trait_, self_ty, delegate_expr })
+}
+
+/// Zero-allocation extraction of the optional `by <expr>` trait delegation target from an
+/// `impl` header or full `impl` item text.
+///
+/// Returns `None` immediately without lexing when `"by"` does not appear in `text`.
+pub fn impl_delegate_expr<'t>(text: &'t str, edition: Edition) -> Option<&'t str> {
+    if !text.contains("by") {
+        return None;
+    }
+    let lexed = parser::LexedStr::new(parser_edition(edition), text);
+    if lexed.errors().next().is_some() {
+        return None;
+    }
+    let mut offset = 0usize;
+    let mut depth = Brackets::default();
+    let mut prev: Option<(SyntaxKind, usize)> = None;
+    let mut seen_impl = false;
+    let mut seen_for = false;
+    let mut seen_self_tok = false;
+    let mut in_where = false;
+    let mut prev_top_kind: Option<SyntaxKind> = None;
+    let mut by_end: Option<usize> = None;
+    let mut expr_start: Option<usize> = None;
+    let mut expr_end: usize = 0;
+
+    for i in 0..lexed.len() {
+        let start = offset;
+        let len = lexed.text_len(i);
+        offset += len;
+        let kind = lexed.kind(i);
+        if kind.is_trivia() {
+            continue;
+        }
+        let d = delim(kind, prev == Some((MINUS, start)));
+        prev = Some((kind, offset));
+        let word = text.get(start..offset).unwrap_or("");
+        if depth.is_top() {
+            if let Some(after_by) = by_end {
+                if matches!(kind, WHERE_KW | L_CURLY | SEMICOLON) {
+                    break;
+                }
+                if expr_start.is_none() && start >= after_by {
+                    expr_start = Some(start);
+                }
+                expr_end = offset;
+            } else if !seen_impl {
+                if kind == IMPL_KW {
+                    seen_impl = true;
+                }
+            } else if !seen_for {
+                if kind == FOR_KW {
+                    seen_for = true;
+                } else if matches!(kind, WHERE_KW | L_CURLY | SEMICOLON) {
+                    return None;
+                }
+            } else if !in_where {
+                if kind == WHERE_KW {
+                    in_where = true;
+                    prev_top_kind = Some(WHERE_KW);
+                } else if matches!(kind, L_CURLY | SEMICOLON) {
+                    return None;
+                } else if seen_self_tok && kind == IDENT && word == "by" {
+                    by_end = Some(offset);
+                } else {
+                    seen_self_tok = true;
+                }
+            } else {
+                if matches!(kind, L_CURLY | SEMICOLON) {
+                    return None;
+                }
+                if kind == IDENT
+                    && word == "by"
+                    && prev_top_kind.is_some_and(|pk| {
+                        !matches!(pk, WHERE_KW | SyntaxKind::COLON | SyntaxKind::PLUS)
+                    })
+                {
+                    // Peek next non-trivia token to avoid matching `where by: Trait` or `where T: by,`.
+                    let mut next_kind = None;
+                    for j in i + 1..lexed.len() {
+                        let nk = lexed.kind(j);
+                        if !nk.is_trivia() {
+                            next_kind = Some(nk);
+                            break;
+                        }
+                    }
+                    if next_kind.is_some_and(|nk| {
+                        !matches!(
+                            nk,
+                            SyntaxKind::COLON
+                                | SyntaxKind::COLON2
+                                | COMMA
+                                | SyntaxKind::PLUS
+                                | L_CURLY
+                                | SEMICOLON
+                        )
+                    }) {
+                        by_end = Some(offset);
+                    }
+                }
+                prev_top_kind = Some(kind);
+            }
+        } else if by_end.is_some() {
+            if expr_start.is_none() {
+                expr_start = Some(start);
+            }
+            expr_end = offset;
+        }
+        if depth.step(d).is_err() {
+            return None;
+        }
+    }
+    let s = expr_start?;
+    let slice = text.get(s..expr_end)?.trim();
+    (!slice.is_empty()).then_some(slice)
 }
 
 /// Why an item's declared lifetimes were not counted ([`declared_lifetimes`]).

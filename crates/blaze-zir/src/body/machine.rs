@@ -356,6 +356,8 @@ pub(crate) struct Entry {
     pub(crate) label: u64,
     /// Where its jumps start in `jumps`.
     pub(crate) jumps: u32,
+    /// The scope stack depth when this entry was pushed (for disarming `errdefer` on break/continue).
+    pub(crate) scope_depth: u32,
 }
 
 /// The machine. `'t` the item's text, `'c` the cfg set, `'a` the allocator of its output, `'s`
@@ -429,11 +431,14 @@ struct MachineBuffers {
     /// Each local hygiene an expansion's words carry, with the definition its template
     /// resolves locals and labels at (def_site.rs).
     template_sites: cap::Vec<def_site::TemplateSite>,
+    /// Active `errdefer` armed flags `(scope_depth, pat)`, with `(depth, PatId(NONE))` as a
+    /// closure/async/const barrier matching `Jk::Barrier`.
+    errdefers: cap::Vec<(u32, PatId)>,
 }
 
 impl MachineBuffers {
     fn release((buffers, alloc): (Self, Alloc<'_>)) {
-        let Self { frames, idents, locals, top, pending, entries, jumps, coros, scopes, words, local_macros, template_sites } = buffers;
+        let Self { frames, idents, locals, top, pending, entries, jumps, coros, scopes, words, local_macros, template_sites, errdefers } = buffers;
         frames.drop_with(alloc);
         idents.drop_with(alloc);
         locals.drop_with(alloc);
@@ -446,6 +451,7 @@ impl MachineBuffers {
         words.drop_with(alloc);
         local_macros.drop_with(alloc);
         template_sites.drop_with(alloc);
+        errdefers.drop_with(alloc);
     }
 }
 
@@ -638,6 +644,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             words: cap::Vec::new(),
             local_macros: cap::Vec::new(),
             template_sites: cap::Vec::new(),
+            errdefers: cap::Vec::new(),
         };
         let mut m = Machine {
             text,
@@ -1213,6 +1220,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         }
         if f.flags & F_SCOPE != 0 {
             self.buffers.0.scopes.pop();
+            // Drop any `errdefer` flags scoped to a block that exited via cfg-out/error cleanup.
+            let cur_depth = idx(self.buffers.0.scopes.len());
+            while self.buffers.0.errdefers.last().is_some_and(|&(d, p)| p.0 != NONE && d > cur_depth) {
+                self.buffers.0.errdefers.pop();
+            }
             // The block's own `macro_rules!` go out of scope with it.
             while self.buffers.0.local_macros.last().is_some_and(|l| l.depth as usize > self.buffers.0.scopes.len()) {
                 self.buffers.0.local_macros.pop();
@@ -1370,7 +1382,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     fn should_skip(&self, kind: SyntaxKind) -> bool {
-        if matches!(kind, TOKEN_TREE | CONST_ARG | USE_TREE | ITEM_LIST | EXTERN_ITEM_LIST | DOC_COMMENT) {
+        if matches!(kind, TOKEN_TREE | CONST_ARG | USE_TREE | ITEM_LIST | EXTERN_ITEM_LIST | DOC_COMMENT | IMPL_DELEGATE) {
             return true;
         }
         let Some(p) = self.buffers.0.frames.last() else { return false };
@@ -1486,11 +1498,22 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     fn push_entry(&mut self, kind: Jk, label: u64) {
         let jumps = idx(self.buffers.0.jumps.len());
-        with alloc = self.scratch { self.buffers.0.entries.push(Entry { kind, label, jumps }) };
+        let scope_depth = idx(self.buffers.0.scopes.len());
+        with alloc = self.scratch { self.buffers.0.entries.push(Entry { kind, label, jumps, scope_depth }) };
+        if kind == Jk::Barrier {
+            with alloc = self.scratch { self.buffers.0.errdefers.push((scope_depth, PatId(NONE))) };
+        }
     }
 
     fn pop_entry(&mut self, target: u32) {
         let Some(e) = self.buffers.0.entries.pop() else { return };
+        if e.kind == Jk::Barrier {
+            while let Some((_, pat)) = self.buffers.0.errdefers.pop() {
+                if pat.0 == NONE {
+                    break;
+                }
+            }
+        }
         let me = idx(self.buffers.0.entries.len());
         let mut keep = e.jumps as usize;
         for i in e.jumps as usize..self.buffers.0.jumps.len() {
@@ -3021,22 +3044,58 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     Some(name) => self.find_label(name, want_loop),
                     None => self.find_entry(0, want_loop, usize::MAX),
                 };
-                let e = if want_loop {
-                    self.put_expr(Expr::Continue { target: None }, r)
-                } else {
-                    self.put_expr(Expr::Break { value, target: None }, r)
+                let (outer, jump) = match found {
+                    Ok(entry) => {
+                        let target_depth = self.buffers.0.entries[entry].scope_depth;
+                        let mut exited = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<PatId>| with alloc = alloc { v.free() });
+                        for &(d, pat) in self.buffers.0.errdefers.iter().rev() {
+                            if pat.0 == NONE || d <= target_depth {
+                                break;
+                            }
+                            exited.push(pat);
+                        }
+                        if exited.is_empty() {
+                            let j = if want_loop {
+                                self.put_expr(Expr::Continue { target: None }, r)
+                            } else {
+                                self.put_expr(Expr::Break { value, target: None }, r)
+                            };
+                            (j, j)
+                        } else {
+                            self.errdefer_wrap_jump(want_loop, value, exited.as_slice(), r)
+                        }
+                    }
+                    Err(_) => {
+                        let j = if want_loop {
+                            self.put_expr(Expr::Continue { target: None }, r)
+                        } else {
+                            self.put_expr(Expr::Break { value, target: None }, r)
+                        };
+                        (j, j)
+                    }
                 };
                 match found {
-                    Ok(entry) => self.add_jump(entry, e),
+                    Ok(entry) => self.add_jump(entry, jump),
                     Err(kind) => self.diag(kind, r),
                 }
-                self.push(V::Expr, e.0, r);
+                self.push(V::Expr, outer.0, r);
                 return;
             }
             RETURN_EXPR => {
                 let v = self.first(f, V::Expr).map(|v| ExprId(v.id));
                 self.done(f);
-                Expr::Return { value: v }
+                let mut active = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<PatId>| with alloc = alloc { v.free() });
+                for &(_, pat) in self.buffers.0.errdefers.iter().rev() {
+                    if pat.0 == NONE {
+                        break;
+                    }
+                    active.push(pat);
+                }
+                if active.is_empty() {
+                    Expr::Return { value: v }
+                } else {
+                    self.errdefer_wrap_return(v, active.as_slice(), r)
+                }
             }
             BECOME_EXPR => {
                 let v = self.first(f, V::Expr);
@@ -3081,6 +3140,24 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let e = e.map_or_else(|| self.put_expr(Expr::Missing, r), |e| ExprId(e.id));
                 let e = self.defer_op(e, r);
                 self.push(V::Expr, e.0, r);
+                return;
+            }
+            ERRDEFER_EXPR => {
+                let e = self.first(f, V::Expr);
+                self.done(f);
+                if !matches!(self.parent_kind(), Some(EXPR_STMT | STMT_LIST)) {
+                    self.diag(DiagKind::Syntax, r);
+                    let m = self.put_expr(Expr::Missing, r);
+                    self.push(V::Expr, m.0, r);
+                    return;
+                }
+                let body = e.map_or_else(|| self.put_expr(Expr::Missing, r), |e| ExprId(e.id));
+                let is_block = matches!(Expr::decode(self.out.buffers.0.exprs[body.ix()]), Ok(Expr::Block { .. }));
+                let (armed, init_stmt, defer_stmt) = self.errdefer_arm(body, is_block, r);
+                let scope_depth = idx(self.buffers.0.scopes.len());
+                with alloc = self.scratch { self.buffers.0.errdefers.push((scope_depth, armed)) };
+                self.push(V::Stmt, init_stmt.0, r);
+                self.push(V::Stmt, defer_stmt.0, r);
                 return;
             }
             CLOSURE_EXPR => self.closure(f, r),
@@ -3483,6 +3560,14 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             if let Some(t) = t {
                 with alloc = self.scratch { self.vals.0.push(t) };
             }
+            return;
+        }
+        if let Some(t) = t
+            && t.v == V::Tok(F_STRING)
+            && self.parent_kind() != Some(LITERAL_PAT)
+        {
+            let e = self.f_string_expr(t.range, t.range);
+            self.push(V::Expr, e.0, t.range);
             return;
         }
         let lit = t.and_then(|t| match t.v {
@@ -4081,16 +4166,22 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         self.push(V::Pred(answer), NONE, r);
     }
 
-    fn binary(&mut self, f: &Frame, _r: Range) -> Expr {
+    fn binary(&mut self, f: &Frame, r: Range) -> Expr {
         let lhs = self.kid(f, 0, |v| v == V::Expr);
         let rhs = self.kid(f, 1, |v| v == V::Expr);
         let op = self.vals.0[f.base as usize..].iter().find_map(|v| match v.v {
-            V::Tok(k) if k == EQ || bin_op(k).is_some() => Some(k),
+            V::Tok(k) if matches!(k, EQ | QUESTION_COLON | PIPE_GT) || bin_op(k).is_some() => Some(k),
             _ => None,
         });
         self.done(f);
         let (Some(lhs), Some(rhs), Some(op)) = (lhs, rhs, op) else { return Expr::Missing };
         let (lhs, rhs) = (ExprId(lhs.id), ExprId(rhs.id));
+        if op == QUESTION_COLON {
+            return self.elvis_op(lhs, rhs, r);
+        }
+        if op == PIPE_GT {
+            return self.pipe_op(lhs, rhs, r);
+        }
         if op == EQ {
             // An assignee that is a tuple, a slice, a tuple struct or a struct (in parentheses
             // or not) destructures; `..` alone and `_` alone stay one assignment.
@@ -4202,6 +4293,38 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
         }
         self.done(f);
+        // Pop any `errdefer` flags scoped to this block and disarm them on normal completion
+        // (or conditionally on `Try::branch(tail)` for a function's root block).
+        let scope_depth = idx(self.buffers.0.scopes.len());
+        let mut local_errdefers = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<PatId>| with alloc = alloc { v.free() });
+        while self.buffers.0.errdefers.last().is_some_and(|&(d, p)| p.0 != NONE && d == scope_depth) {
+            if let Some((_, pat)) = self.buffers.0.errdefers.pop() {
+                local_errdefers.push(pat);
+            }
+        }
+        if !local_errdefers.is_empty() {
+            let parent_plain_block = self.buffers.0.frames.last().is_some_and(|fr| {
+                fr.kind == BLOCK_EXPR && fr.flags & (F_TRY | F_ASYNC | F_GEN | F_CONST) == 0
+            });
+            let is_fn_root = self.mode == Mode::Body
+                && parent_plain_block
+                && ((self.root_depth != usize::MAX
+                    && self.buffers.0.frames.len() == self.root_depth + 2
+                    && self.buffers.0.frames.get(self.root_depth).is_some_and(|fr| fr.kind == FN))
+                    || (self.buffers.0.frames.len() >= 2
+                        && self.buffers.0.frames[self.buffers.0.frames.len() - 2].kind == CLOSURE_EXPR
+                        && self.buffers.0.frames[self.buffers.0.frames.len() - 2].flags
+                            & (F_ASYNC | F_GEN | F_CONST)
+                            == 0));
+            match tail {
+                Some(t) => {
+                    tail = Some(self.errdefer_wrap_tail(t, local_errdefers.as_slice(), is_fn_root, r));
+                }
+                None => {
+                    self.errdefer_disarm_stmts(local_errdefers.as_slice(), r, &mut *ids);
+                }
+            }
+        }
         let stmts = self.put_ids_of(&ids);
         let mut node = Node::of(0);
         node.a = stmts.start;
@@ -4484,6 +4607,22 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             flags |= sig::TRAIT_ALIAS;
         }
         let has_for = self.has_tok(f, FOR_KW);
+        let delegate = if f.kind == IMPL {
+            self.first(f, V::Skipped(IMPL_DELEGATE)).and_then(|v| {
+                let raw = v.range.of(self.text());
+                let after_by = raw.strip_prefix("by")?;
+                let trimmed = after_by.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let lead = after_by.len() - after_by.trim_start().len();
+                let start = v.range.start + 2 + idx(lead);
+                let end = start + idx(trimmed.len());
+                Some((start, end))
+            })
+        } else {
+            None
+        };
         self.done(f);
         if matches!(f.kind, FN | CONST | STATIC) && body {
             flags |= sig::HAS_BODY;
@@ -4518,6 +4657,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         h[head::FLAGS] = flags;
         h[head::EFFECT_ROW] = opt(effect_row);
         h[head::MACHINE] = opt(machine_row);
+        if let Some((start, end)) = delegate {
+            h[head::DELEGATE] = start;
+            h[head::DELEGATE + 1] = end;
+        }
         let set_list = |h: &mut crate::body::view::Head, word: usize, l: Option<List>| {
             if let Some(l) = l {
                 h[word] = l.start;

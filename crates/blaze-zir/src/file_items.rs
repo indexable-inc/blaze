@@ -27,7 +27,8 @@ use blaze_surface::{
 pub use crate::parser_edition;
 pub use crate::{
     Bodies, GenericsError, HeaderError, ImplHeader, body_paths, declared_lifetimes,
-    detect_blaze_extensions, impl_header, impl_may_dangle_params, nested, place_bytes, syntax_kind,
+    detect_blaze_extensions, impl_delegate_expr, impl_header, impl_may_dangle_params, nested,
+    place_bytes, syntax_kind,
     token_place,
 };
 pub use crate::{BpTree, BpTreeBuilder, BpTreeError, BpTreeView};

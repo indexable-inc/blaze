@@ -1037,8 +1037,8 @@ fn lex_placed_in<'a>(
     mut places: Option<&mut AVec<'_, (u32, u32)>>,
 ) -> Result<TokenStream<'a>, LexError> using alloc: Alloc<'a> {
     use parser::SyntaxKind::{
-        INNER_DOC_COMMENT, L_BRACK, L_CURLY, L_PAREN, LIFETIME_IDENT, OUTER_DOC_COMMENT, R_BRACK,
-        R_CURLY, R_PAREN, REGEX_STRING, UNDERSCORE,
+        F_STRING, INNER_DOC_COMMENT, L_BRACK, L_CURLY, L_PAREN, LIFETIME_IDENT, OUTER_DOC_COMMENT,
+        R_BRACK, R_CURLY, R_PAREN, REGEX_STRING, UNDERSCORE,
     };
 
     let lexed = parser::LexedStr::new(parser_edition(edition), text);
@@ -1130,9 +1130,9 @@ fn lex_placed_in<'a>(
             let name = token.get(1..).ok_or(refused)?;
             out.push(TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone }, name, ctx)?;
             last = Some((out.len() - 1, offset));
-        } else if kind == REGEX_STRING {
-            // `re"..."` regex pattern literals are Blaze-edition syntax, never silently dropped in
-            // Rust `macro_rules!` token trees.
+        } else if kind == REGEX_STRING || kind == F_STRING {
+            // `re"..."` regex pattern literals and `f"..."` interpolated strings are Blaze syntax,
+            // never silently dropped in Rust `macro_rules!` token trees.
             return Err(refused);
         }
         // Anything else (spaces, comments, a shebang) is not a token.

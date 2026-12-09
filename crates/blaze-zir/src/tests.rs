@@ -986,3 +986,89 @@ fn record_type_omission_and_multi_spread_lower_to_zir() {
     drop(body);
     file.drop_with(alloc);
 }
+
+#[test]
+fn elvis_pipe_errdefer_fstring_and_delegation_lower_cleanly_in_zir() {
+    let alloc = blaze_own::testing::heap().alloc();
+
+    // 1. Elvis `?:` + `try { ... }` desugar into Option `match` + `Try` lang items with zero errors.
+    let elvis_src = "fn f(a: Option<i32>, u: Option<U>) -> i32 { let _ = a ?: 7; try { u?.profile?.age } ?: expensive() }";
+    let elvis_body = body::lower_body(elvis_src, body::Edition::E2024, &mut TestCfg, &mut body::NoModule, alloc)
+        .expect("elvis body lowers");
+    let ev = elvis_body.view();
+    assert!(ev.diags.is_empty(), "elvis diags: {:?}", ev.diags);
+    assert!(ev.unhandled.is_empty(), "elvis unhandled: {:?}", ev.unhandled);
+    assert!(ev.langs & body::LangItem::OptionSome.bit() != 0, "elvis must reference Option::Some");
+    assert!(ev.langs & body::LangItem::OptionNone.bit() != 0, "elvis must reference Option::None");
+    assert!(ev.langs & body::LangItem::TryTraitFromOutput.bit() != 0, "try block must reference Try::from_output");
+
+    // 2. Pipe `x |> double |> add(3)` desugars directly to nested `Expr::Call` (`add(double(x), 3)`).
+    let pipe_src = "fn f(x: i32) -> i32 { x |> double |> add(3) }";
+    let pipe_body = body::lower_body(pipe_src, body::Edition::E2024, &mut TestCfg, &mut body::NoModule, alloc)
+        .expect("pipe body lowers");
+    let pv = pipe_body.view();
+    assert!(pv.diags.is_empty(), "pipe diags: {:?}", pv.diags);
+    assert!(pv.unhandled.is_empty(), "pipe unhandled: {:?}", pv.unhandled);
+    let mut call_arg_counts = std::vec::Vec::new();
+    for i in 0..pv.exprs.len() {
+        let e = pv.expr(body::ExprId(i as u32)).expect("expr");
+        assert!(!matches!(e, body::Expr::Binary { .. }), "pipe must not remain a Binary node");
+        if let body::Expr::Call { args, .. } = e {
+            call_arg_counts.push(args.len);
+        }
+    }
+    assert_eq!(call_arg_counts, std::vec![1, 2], "expected double(x) [1 arg] and add(double(x), 3) [2 args]");
+
+    // 3. `errdefer` emits `Stmt::Let` + `Stmt::Expr(Expr::Defer(..))` directly inside the block's
+    //    statement list, plus `Try::branch` disarming on `Ok`/`Some` returns and root tail.
+    let errdefer_src = "fn load() -> Result<i32, ()> { errdefer { cleanup(); } if fail() { return Err(()); } Ok(1) }";
+    let errdefer_body = body::lower_body(errdefer_src, body::Edition::E2024, &mut TestCfg, &mut body::NoModule, alloc)
+        .expect("errdefer body lowers");
+    let dv = errdefer_body.view();
+    assert!(dv.diags.is_empty(), "errdefer diags: {:?}", dv.diags);
+    assert!(dv.unhandled.is_empty(), "errdefer unhandled: {:?}", dv.unhandled);
+    let root = body::ExprId(dv.head_opt(body::head::ROOT).expect("root expr"));
+    let body::Expr::Block { stmts: root_stmts, .. } = dv.expr(root).expect("root block") else {
+        panic!("expected root block");
+    };
+    let root_stmt_ids = dv.ids(root_stmts).expect("root stmt ids");
+    let mut saw_let = false;
+    let mut saw_defer_stmt = false;
+    for &sid in root_stmt_ids {
+        match dv.stmt(body::StmtId(sid)).expect("stmt") {
+            body::Stmt::Let { .. } => saw_let = true,
+            body::Stmt::Expr { expr, .. } if matches!(dv.expr(expr), Ok(body::Expr::Defer(_))) => {
+                saw_defer_stmt = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_let && saw_defer_stmt, "errdefer must place both armed-flag let and Expr::Defer in root block stmts");
+    assert!(dv.langs & body::LangItem::TryTraitBranch.bit() != 0, "errdefer return/tail must check Try::branch");
+    assert!(dv.langs & body::LangItem::TryTraitFromOutput.bit() != 0, "errdefer ok path must use Try::from_output");
+    assert!(dv.langs & body::LangItem::TryTraitFromResidual.bit() != 0, "errdefer err path must use FromResidual");
+
+    // 4. `f"hello \u{1f600} {user.name} ({items.len():x}) {'a: loop { break 'a 1; }}"` lowers to
+    //    `Expr::FormatArgs` keeping `\u{1f600}` intact as text and not splitting on `'a:`.
+    let fstr_src = r#"fn fmt_user(user: &U, items: &[i32]) { let _ = f"hello \u{1f600} {user.name} ({items.len():x}) {'a: loop { break 'a 1; }}"; }"#;
+    let fstr_body = body::lower_body(fstr_src, body::Edition::E2024, &mut TestCfg, &mut body::NoModule, alloc)
+        .expect("f-string body lowers");
+    let fv = fstr_body.view();
+    assert!(fv.diags.is_empty(), "f-string diags: {:?}", fv.diags);
+    assert!(fv.unhandled.is_empty(), "f-string unhandled: {:?}", fv.unhandled);
+    let fmt_row = (0..fv.exprs.len()).find_map(|i| match fv.expr(body::ExprId(i as u32)) {
+        Ok(body::Expr::FormatArgs { row }) => Some(row),
+        _ => None,
+    }).expect("f-string must lower to Expr::FormatArgs");
+    let fa = fv.format_args(fv.row(fmt_row).expect("row")).expect("FormatArgs");
+    assert_eq!(fa.args.len, 3, "expected 3 interpolated expression args");
+    assert_eq!(fa.pieces.len, 6, "expected 3 text pieces + 3 arg pieces");
+
+    // 5. Trait delegation signature stores `delegate_expr` in `head::DELEGATE`.
+    let del_src = "impl Greeter for Wrapper by self.inner;";
+    let del_sig = body::lower_signature(del_src, body::Edition::E2024, &mut TestCfg, alloc)
+        .expect("delegated impl signature lowers");
+    let sv = del_sig.view();
+    assert!(sv.diags.is_empty(), "delegated impl diags: {:?}", sv.diags);
+    assert_eq!(sv.delegate_expr(), Some("self.inner"));
+}

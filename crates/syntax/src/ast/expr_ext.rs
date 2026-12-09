@@ -225,6 +225,9 @@ impl ast::BinExpr {
                 T![|=]  => BinaryOp::Assignment { op: Some(ArithOp::BitOr) },
                 T![&=]  => BinaryOp::Assignment { op: Some(ArithOp::BitAnd) },
 
+                T![?:]  => BinaryOp::Coalesce,
+                T![|>]  => BinaryOp::Pipe,
+
                 _ => return None,
             };
             Some((c, bin_op))

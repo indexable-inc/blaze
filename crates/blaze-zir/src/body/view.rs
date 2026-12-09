@@ -7,7 +7,7 @@ pub use blaze_surface::Range;
 use crate::body::form::*;
 
 /// The number of words in the in-memory item head.
-pub const HEAD_WORDS: usize = head::MACHINE + 1;
+pub const HEAD_WORDS: usize = head::DELEGATE + 2;
 
 /// What a lowering is about, beyond its columns: the root of a body, or the parts of a
 /// signature. Words by [`Head`]'s constants; lists are (start, len) pairs.
@@ -72,6 +72,8 @@ pub mod head {
     pub const EFFECT_ROW: usize = 37;
     /// Optional verified state machine (`RowIdx` of [`MachineItem`]) on a `machine` signature, or `NONE`.
     pub const MACHINE: usize = 38;
+    /// Optional trait delegation expression byte range (`start`, `end`) for `impl Trait for T by <expr>`, or `NONE`.
+    pub const DELEGATE: usize = 39;
 }
 
 /// A finished lowering and the item text used to interpret its ranges.
@@ -748,6 +750,13 @@ impl<'b> ZirBodyView<'b> {
 
     pub fn machine_transition(&self, n: Node) -> Result<MachineTransition, BadRow> {
         MachineTransition::decode(n)
+    }
+
+    /// Optional trait delegation expression slice (`by <expr>`) on an `impl` signature.
+    pub fn delegate_expr(&self) -> Option<&'b str> {
+        let start = self.head_opt(head::DELEGATE)?;
+        let end = self.head_opt(head::DELEGATE + 1)?;
+        self.text_at(BodyRange::building(Range::new(start, end))).ok()
     }
 }
 

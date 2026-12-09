@@ -201,6 +201,11 @@ impl<'t, S: Sink> Parser<'t, S> {
         self.inp.contextual_kind(self.pos) == SyntaxKind::REGEX_STRING
     }
 
+    /// Whether the current token is an expression-interpolated string literal (`f"..."`).
+    pub(crate) fn at_f_string(&self) -> bool {
+        self.inp.contextual_kind(self.pos) == SyntaxKind::F_STRING
+    }
+
     /// Whether `re"..."` / `re#"..."#` regex pattern literals are enabled at the current token
     /// (Blaze editions / extension-enabled files; never enabled on plain Rust `2015`..`2024`).
     pub(crate) fn regex_pat_gate(&self) -> bool {
@@ -625,6 +630,12 @@ impl<'t, S: Sink> Parser<'t, S> {
             T![>>] => self.at_composite2(n, T![>], T![>]),
             T![|=] => self.at_composite2(n, T![|], T![=]),
             T![||] => self.at_composite2(n, T![|], T![|]),
+            T![|>] => self.at_composite2(n, T![|], T![>]),
+            // Elvis `?:` must never match `?::` (e.g. `T: ?::core::marker::Sized`).
+            T![?:] => {
+                self.at_composite2(n, T![?], T![:])
+                    && !self.at_composite3(n, T![?], T![:], T![:])
+            }
 
             T![...] => self.at_composite3(n, T![.], T![.], T![.]),
             T![..=] => self.at_composite3(n, T![.], T![.], T![=]),
@@ -660,7 +671,9 @@ impl<'t, S: Sink> Parser<'t, S> {
             | T![>=]
             | T![>>]
             | T![|=]
-            | T![||] => 2,
+            | T![||]
+            | T![|>]
+            | T![?:] => 2,
 
             T![...] | T![..=] | T![<<=] | T![>>=] => 3,
             _ => 1,

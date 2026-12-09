@@ -23,6 +23,10 @@ pub enum ExprPrecedence {
     LAnd,
     // == != < > <= >=
     Compare,
+    // ?:
+    Coalesce,
+    // |>
+    Pipe,
     // |
     BitOr,
     // ^
@@ -103,6 +107,8 @@ pub fn precedence(expr: &ast::Expr) -> ExprPrecedence {
                     ast::ArithOp::BitAnd => ExprPrecedence::BitAnd,
                 },
                 BinaryOp::CmpOp(_) => ExprPrecedence::Compare,
+                BinaryOp::Coalesce => ExprPrecedence::Coalesce,
+                BinaryOp::Pipe => ExprPrecedence::Pipe,
                 BinaryOp::Assignment { .. } => ExprPrecedence::Assign,
             },
             None => ExprPrecedence::Unambiguous,
@@ -364,25 +370,27 @@ impl Expr {
                         And => (9, 10),
                     },
                     CmpOp(_) => (11, 11),
+                    Coalesce => (14, 13),
+                    Pipe => (15, 16),
                     ArithOp(op) => match op {
-                        BitOr => (13, 14),
-                        BitXor => (15, 16),
-                        BitAnd => (17, 18),
-                        Shl | Shr => (19, 20),
-                        Add | Sub => (21, 22),
-                        Mul | Div | Rem => (23, 24),
+                        BitOr => (17, 18),
+                        BitXor => (19, 20),
+                        BitAnd => (21, 22),
+                        Shl | Shr => (23, 24),
+                        Add | Sub => (25, 26),
+                        Mul | Div | Rem => (27, 28),
                     },
                 }
             }
 
-            CastExpr(_) => (25, 26),
+            CastExpr(_) => (29, 30),
 
-            RefExpr(_) | LetExpr(_) | PrefixExpr(_) => (0, 27),
+            RefExpr(_) | LetExpr(_) | PrefixExpr(_) => (0, 31),
 
             AwaitExpr(_) | CallExpr(_) | MethodCallExpr(_) | IndexExpr(_) | TryExpr(_)
-            | MacroExpr(_) => (29, 0),
+            | MacroExpr(_) => (33, 0),
 
-            FieldExpr(_) => (31, 32),
+            FieldExpr(_) => (35, 36),
 
             ArrayExpr(_)
             | TupleExpr(_)

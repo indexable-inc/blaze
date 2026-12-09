@@ -68,13 +68,33 @@ pub(super) fn impl_<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     } else {
         false
     };
+    let mut has_delegate = false;
+    if is_trait_impl && p.at_contextual_kw(T![by]) {
+        impl_delegate_clause(p);
+        has_delegate = true;
+    }
     generic_params::opt_where_clause(p);
+    if is_trait_impl && !has_delegate && p.at_contextual_kw(T![by]) {
+        impl_delegate_clause(p);
+        has_delegate = true;
+    }
     if p.at(T!['{']) {
         assoc_items_with_mode(p, false, is_trait_impl);
+    } else if has_delegate && p.eat(T![;]) {
+        // Full trait delegation with zero explicit overrides: `impl Trait for T by self.inner;`
     } else {
-        p.error("expected `{`");
+        p.error(if has_delegate { "expected `{` or `;`" } else { "expected `{`" });
     }
     m.complete(p, IMPL);
+}
+
+/// Parses a contextual trait delegation clause: `by <expr>` on `impl Trait for T by <expr> ...`.
+fn impl_delegate_clause<S: Sink>(p: &mut Parser<'_, S>) {
+    assert!(p.at_contextual_kw(T![by]));
+    let m = p.start();
+    p.bump_remap(T![by]);
+    p.in_full(expressions::expr_no_struct);
+    m.complete(p, IMPL_DELEGATE);
 }
 
 // test assoc_item_list
