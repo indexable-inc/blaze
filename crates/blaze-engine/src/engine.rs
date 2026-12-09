@@ -1532,50 +1532,108 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             bloom_skipped_by_reader: BTreeMap::new_in(alloc),
             bloom_skipped_count: BTreeMap::new_in(alloc),
         };
-        let owed_before: SVec<'a, Planned> = engine.view.owed_tasks();
+        let mut owed_before: SVec<'a, Planned> = engine.view.owed_tasks();
         if !owed_before.is_empty() {
             engine.has_prior_rows = true;
+            owed_before.sort_unstable_by_key(|planned| (planned.file, planned.name));
         }
         let cells: SVec<'a, CellId> = engine.view.owed_cells();
         if !cells.is_empty() {
             engine.has_prior_rows = true;
         }
-        for (file, plan) in edit.files.iter() {
-            let old = engine.view.take_file_members(*file)?;
-            if !old.names.is_empty() {
-                engine.has_prior_rows = true;
-            }
-            let mut names: SVec<'a,Name> = Vec::with_capacity_in(plan.len(), alloc);
-            for planned in plan.iter() {
-                names.push(planned.name);
-                engine.planned.insert(planned.name, *planned);
-                let count = engine.edit_counts.entry(planned.phase).or_insert(0);
-                *count = count.saturating_add(1);
-            }
-            names.sort_unstable();
-            for name in old.names.iter() {
-                if names.binary_search(name).is_err() {
-                    engine.view.unowe(*name);
-                    engine.report.retired += u32::from(engine.view.row(*name)?.is_some());
-                    engine.remove_row(*name, None)?;
+        if engine.plant == Plant::None {
+            let mut retire_stack: SVec<'a, Name> = Vec::new_in(alloc);
+            let mut file_entries: SVec<'a, (Name, Option<SVec<'a, (Name, Option<Key>)>>, SVec<'a, Name>, usize)> =
+                Vec::with_capacity_in(edit.files.len(), alloc);
+            for (file_idx, (file, plan)) in edit.files.iter().enumerate() {
+                let old = engine.view.take_file_members(*file)?;
+                if !old.names.is_empty() {
+                    engine.has_prior_rows = true;
+                }
+                let mut names: SVec<'a, Name> = Vec::with_capacity_in(plan.len(), alloc);
+                for planned in plan.iter() {
+                    names.push(planned.name);
+                    engine.planned.insert(planned.name, *planned);
+                    let count = engine.edit_counts.entry(planned.phase).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+                names.sort_unstable();
+                for name in old.names.iter() {
+                    if names.binary_search(name).is_err() {
+                        engine.view.unowe(*name);
+                        retire_stack.push(*name);
+                    }
+                }
+                let owed_start = owed_before.partition_point(|planned| planned.file < *file);
+                for planned in owed_before.get(owed_start..).unwrap_or(&[]) {
+                    if planned.file != *file {
+                        break;
+                    }
+                    if names.binary_search(&planned.name).is_err() {
+                        engine.view.unowe(planned.name);
+                        retire_stack.push(planned.name);
+                    }
+                }
+                if !plan.is_empty() {
+                    file_entries.push((*file, old.standing, names, file_idx));
                 }
             }
-            for planned in owed_before.iter() {
-                if planned.file == *file && names.binary_search(&planned.name).is_err() {
-                    engine.view.unowe(planned.name);
-                    engine.report.retired += u32::from(engine.view.row(planned.name)?.is_some());
-                    engine.remove_row(planned.name, None)?;
+            engine.retire_batch(retire_stack, None)?;
+            for (file, standing, names, file_idx) in file_entries.into_iter() {
+                let Some((_, plan)) = edit.files.get(file_idx) else { continue };
+                let standing_ref = standing.as_deref();
+                for planned in plan.iter() {
+                    let key = tools.key(planned.name, &planned.source);
+                    if !engine.view.member_stands_with(file, standing_ref, planned.name, key)? {
+                        engine.candidate(*planned, None)?;
+                    }
+                }
+                if !names.is_empty() {
+                    engine.view.put_file(file, names);
                 }
             }
-            let standing = old.standing.as_deref();
-            for planned in plan.iter() {
-                let key = tools.key(planned.name, &planned.source);
-                if !engine.view.member_stands_with(*file, standing, planned.name, key)? {
-                    engine.candidate(*planned, None)?;
+        } else {
+            for (file, plan) in edit.files.iter() {
+                let old = engine.view.take_file_members(*file)?;
+                if !old.names.is_empty() {
+                    engine.has_prior_rows = true;
                 }
-            }
-            if !names.is_empty() {
-                engine.view.put_file(*file, names);
+                let mut names: SVec<'a, Name> = Vec::with_capacity_in(plan.len(), alloc);
+                for planned in plan.iter() {
+                    names.push(planned.name);
+                    engine.planned.insert(planned.name, *planned);
+                    let count = engine.edit_counts.entry(planned.phase).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+                names.sort_unstable();
+                for name in old.names.iter() {
+                    if names.binary_search(name).is_err() {
+                        engine.view.unowe(*name);
+                        engine.report.retired += u32::from(engine.view.row(*name)?.is_some());
+                        engine.remove_row(*name, None)?;
+                    }
+                }
+                let owed_start = owed_before.partition_point(|planned| planned.file < *file);
+                for planned in owed_before.get(owed_start..).unwrap_or(&[]) {
+                    if planned.file != *file {
+                        break;
+                    }
+                    if names.binary_search(&planned.name).is_err() {
+                        engine.view.unowe(planned.name);
+                        engine.report.retired += u32::from(engine.view.row(planned.name)?.is_some());
+                        engine.remove_row(planned.name, None)?;
+                    }
+                }
+                let standing = old.standing.as_deref();
+                for planned in plan.iter() {
+                    let key = tools.key(planned.name, &planned.source);
+                    if !engine.view.member_stands_with(*file, standing, planned.name, key)? {
+                        engine.candidate(*planned, None)?;
+                    }
+                }
+                if !names.is_empty() {
+                    engine.view.put_file(*file, names);
+                }
             }
         }
         let owed: SVec<'a,Planned> = engine.view.owed_tasks();
@@ -2165,18 +2223,31 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             return Err(EngineError::TwoValues { name: pair[0] });
         }
         let old = self.view.take_file_members(by)?;
-        for name in old.names.iter() {
-            if names.binary_search(name).is_ok() {
-                continue;
+        if self.plant == Plant::None {
+            let mut stack: SVec<'a, Name> = Vec::new_in(alloc);
+            for name in old.names.iter() {
+                if names.binary_search(name).is_ok() {
+                    continue;
+                }
+                self.view.unowe(*name);
+                self.planned.remove(name);
+                stack.push(*name);
             }
-            if self.plant == Plant::GrownNotRetired {
-                // The planted bug: dropped from the plan, its row kept.
-                continue;
+            self.retire_batch(stack, Some(after))?;
+        } else {
+            for name in old.names.iter() {
+                if names.binary_search(name).is_ok() {
+                    continue;
+                }
+                if self.plant == Plant::GrownNotRetired {
+                    // The planted bug: dropped from the plan, its row kept.
+                    continue;
+                }
+                self.view.unowe(*name);
+                self.planned.remove(name);
+                self.report.retired += u32::from(self.view.row(*name)?.is_some());
+                self.remove_row(*name, Some(after))?;
             }
-            self.view.unowe(*name);
-            self.planned.remove(name);
-            self.report.retired += u32::from(self.view.row(*name)?.is_some());
-            self.remove_row(*name, Some(after))?;
         }
         let standing = old.standing.as_deref();
         for one in planned.iter() {
@@ -2245,14 +2316,27 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         // As a changed file's plan at the request's start (`with_index_in`): what the last answer
         // planned of the file and this plan does not is retired.
         let old = self.view.take_file_members(file)?;
-        for name in old.names.iter() {
-            if names.binary_search(name).is_ok() {
-                continue;
+        if self.plant == Plant::None {
+            let mut stack: SVec<'a, Name> = Vec::new_in(alloc);
+            for name in old.names.iter() {
+                if names.binary_search(name).is_ok() {
+                    continue;
+                }
+                self.view.unowe(*name);
+                self.planned.remove(name);
+                stack.push(*name);
             }
-            self.view.unowe(*name);
-            self.planned.remove(name);
-            self.report.retired += u32::from(self.view.row(*name)?.is_some());
-            self.remove_row(*name, Some(own.phase))?;
+            self.retire_batch(stack, Some(own.phase))?;
+        } else {
+            for name in old.names.iter() {
+                if names.binary_search(name).is_ok() {
+                    continue;
+                }
+                self.view.unowe(*name);
+                self.planned.remove(name);
+                self.report.retired += u32::from(self.view.row(*name)?.is_some());
+                self.remove_row(*name, Some(own.phase))?;
+            }
         }
         for one in planned.iter() {
             self.planned.insert(one.name, *one);
@@ -2308,6 +2392,15 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             return Err(EngineError::OutOfTurn);
         }
         let old = self.view.take_file(file)?;
+        if self.plant == Plant::None {
+            let mut stack: SVec<'a, Name> = Vec::with_capacity_in(old.len(), self.alloc);
+            for name in old.iter() {
+                self.view.unowe(*name);
+                self.planned.remove(name);
+                stack.push(*name);
+            }
+            return self.retire_batch(stack, self.passed);
+        }
         for name in old.iter() {
             self.view.unowe(*name);
             self.planned.remove(name);
@@ -2749,14 +2842,15 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         self.clear_bloom_skipped_for_cell(id);
         let mut readers = core::mem::replace(&mut self.names, Vec::new_in(self.alloc));
         self.readers_into(id, &mut readers)?;
-        if !self.has_prior_rows && self.plant == Plant::None && readers.is_empty() {
-            if self.view.stale_of(&id).is_some() {
+        if readers.is_empty() {
+            if self.has_prior_rows || self.plant != Plant::None || self.view.stale_of(&id).is_some() {
                 self.view.count_stale(id, 0);
             }
             self.names = readers;
             return Ok(());
         }
         let now = self.view.digest(&id);
+        let saw_cell = self.view.prepare_saw(id, now);
         let mut found = core::mem::replace(&mut self.found, Vec::new_in(self.alloc));
         found.clear();
         let mut stale = 0u32;
@@ -2789,7 +2883,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             // A reader whose row saw today's digest of the cell is today's for it: the maker of
             // an inline record, or a reader merged in the same phase (invariant 4). A made row
             // is a candidate like any; the phase decides whether it is still needed (invariant 10).
-            let (saw, compared) = self.view.saw(*reader, id, now)?;
+            let (saw, compared) = self.view.saw_prepared(*reader, &saw_cell)?;
             self.report.settle.saw_calls += 1;
             self.report.settle.compared += u64::from(compared);
             match saw {
@@ -2854,6 +2948,61 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         self.view.set_cell(id, digest);
         self.moved.insert(id, ());
         self.readers_of_masked(id, mask, phase)
+    }
+
+    /// Two-phase batch retirement (`self.plant == Plant::None`): detaches every retired row and
+    /// all recursive grown rows first (removing their reader edges while keeping pre-batch cell
+    /// digests stable for `take_row` stale accounting), checks unique surviving orphan definers
+    /// once each, tombstones all retired cells to absent, and only then wakes surviving live
+    /// readers — turning `O(R * readers * reads)` into `O(R + surviving_readers)`.
+    fn retire_batch(&mut self, mut stack: SVec<'a, Name>, phase: Option<Phase>) -> Result<(), EngineError> {
+        if stack.is_empty() {
+            return Ok(());
+        }
+        let alloc = self.alloc;
+        let mut orphan_candidates: SSet<'a, Name> = BTreeSet::new_in(alloc);
+        let mut retired_cells: SVec<'a, CellId> = Vec::new_in(alloc);
+        while let Some(name) = stack.pop() {
+            let Some(row) = self.view.take_row(name)? else { continue };
+            self.report.retired += 1;
+            self.clear_bloom_skipped_for_reader(name);
+            self.view.set_findings(name, false);
+            self.index.reserve(row.reads.len());
+            for id in row.reads.iter() {
+                self.index.write(*id, name, false);
+                if id.of != name {
+                    orphan_candidates.insert(id.of);
+                }
+            }
+            for (cell, _) in row.defines.iter() {
+                retired_cells.push(CellId { of: name, cell: *cell });
+            }
+            if row.facts.file != name {
+                let grown = self.view.take_file(name)?;
+                for one in grown.iter() {
+                    self.view.unowe(*one);
+                    if self.planned.get(one).is_some_and(|p| p.file == name) {
+                        self.planned.remove(one);
+                    }
+                    stack.push(*one);
+                }
+            }
+        }
+        for &definer in orphan_candidates.iter() {
+            if self.view.row(definer)?.is_some_and(|row| row.inline) {
+                self.orphans.insert(definer);
+            }
+        }
+        retired_cells.sort_unstable();
+        retired_cells.dedup();
+        for &id in retired_cells.iter() {
+            self.view.set_cell(id, None);
+            self.moved.insert(id, ());
+        }
+        for &id in retired_cells.iter() {
+            self.readers_of(id, phase)?;
+        }
+        Ok(())
     }
 
     /// Removes `name`'s row: its reads leave the reverse index and its cells move to absent. A
@@ -3457,5 +3606,262 @@ mod readers_csr_tests {
         assert_eq!(e3.next_phase().expect("bodies v3"), Some(Phase::new(Stage::Bodies, 0)));
         let woken_v3: SVec<'_, Name> = Vec::from_iter_in(e3.tasks().iter().map(|t| t.planned.name), alloc);
         assert!(woken_v3.contains(&miss_reader), "unmasked structural diff must wake previously skipped reader");
+    }
+
+    /// Rule-23 causal test: retiring a large interconnected prior answer (1,000 rows all reading
+    /// a shared hub cell + chained dependencies) in a single scoped request must batch-detach all
+    /// retired rows before waking readers — causing 0 `saw_calls` for doomed readers while still
+    /// waking any surviving live reader that depended on a retired cell.
+    #[test]
+    fn bulk_retire_skips_doomed_reader_saw_calls_and_wakes_only_surviving_readers() {
+        let alloc = blaze_own::testing::heap().shared();
+        let tools = Tools([Tool(ContentId([0x33; 32])); key::KINDS]);
+        let make_id = |tag: u8, n: u32| -> ContentId {
+            let mut b = [0u8; 32];
+            b[0] = tag;
+            b[1..5].copy_from_slice(&n.to_le_bytes());
+            ContentId(b)
+        };
+        let retired_count = 1_000u32;
+        let hub_file = Name::new(Kind::FileItems, make_id(1, 0));
+        let hub_name = Name::new(Kind::CrateScope, make_id(2, 0));
+        let hub_cell = Cell([0xAA; 16]);
+        let hub_cid = CellId { of: hub_name, cell: hub_cell };
+        let survivor_file = Name::new(Kind::FileItems, make_id(1, 9_999));
+        let survivor_name = Name::new(Kind::BodyCheck, make_id(3, 9_999));
+        let phase_names = Phase::new(Stage::Names, 0);
+        let phase_bodies = Phase::new(Stage::Bodies, 0);
+
+        let mut prior = Answer::new_in(alloc);
+        prior.serial = Gen(1);
+        let mut reader_pairs: SVec<'_, (CellId, Name)> = Vec::new_in(alloc);
+        let hub_out = make_id(9, 0);
+        let hub_src = make_id(8, 0);
+        let mut hub_defs = Vec::new_in(alloc);
+        hub_defs.push((hub_cell, hub_out));
+        prior.cells.insert(hub_cid, (hub_out, Gen(1)));
+        prior.rows.insert(
+            hub_name,
+            Row {
+                key: tools.key(hub_name, &hub_src),
+                phase: phase_names,
+                file: hub_file,
+                source: hub_src,
+                out: hub_out,
+                serial: Gen(1),
+                defines: hub_defs,
+                reads: Vec::new_in(alloc),
+                by_cell: Vec::new_in(alloc),
+                findings: 0,
+                inline: false,
+                failed: false,
+            },
+        );
+        let mut hub_members = Vec::new_in(alloc);
+        hub_members.push(hub_name);
+        prior.by_file.insert(hub_file, hub_members);
+
+        let mut retired_files: SVec<'_, Name> = Vec::with_capacity_in(100, alloc);
+        retired_files.push(hub_file);
+        let mut prev_chain: Option<(CellId, ContentId)> = None;
+        for f in 1u32..100 {
+            let file = Name::new(Kind::FileItems, make_id(1, f));
+            retired_files.push(file);
+            let mut members = Vec::with_capacity_in(10, alloc);
+            for k in 0u32..10 {
+                let idx = (f - 1) * 10 + k + 1;
+                if idx >= retired_count {
+                    break;
+                }
+                let name = Name::new(Kind::BodyCheck, make_id(3, idx));
+                let src = make_id(8, idx);
+                let out = make_id(9, idx);
+                let mut cell_bytes = [0u8; 16];
+                cell_bytes[..4].copy_from_slice(&idx.to_le_bytes());
+                let own_cell = Cell(cell_bytes);
+                let own_cid = CellId { of: name, cell: own_cell };
+                let mut defines = Vec::with_capacity_in(1, alloc);
+                defines.push((own_cell, out));
+                prior.cells.insert(own_cid, (out, Gen(1)));
+                let mut reads = Vec::with_capacity_in(2, alloc);
+                reads.push((hub_cid, hub_out));
+                reader_pairs.push((hub_cid, name));
+                if let Some((prev_cid, prev_out)) = prev_chain {
+                    reads.push((prev_cid, prev_out));
+                    reader_pairs.push((prev_cid, name));
+                }
+                let bc = by_cell(name, &reads, alloc).expect("by_cell");
+                prev_chain = Some((own_cid, out));
+                prior.rows.insert(
+                    name,
+                    Row {
+                        key: tools.key(name, &src),
+                        phase: phase_bodies,
+                        file,
+                        source: src,
+                        out,
+                        serial: Gen(1),
+                        defines,
+                        reads,
+                        by_cell: bc,
+                        findings: 0,
+                        inline: false,
+                        failed: false,
+                    },
+                );
+                members.push(name);
+            }
+            members.sort_unstable();
+            prior.by_file.insert(file, members);
+        }
+        // Recursive grown task owned by `hub_name` (whose `file == hub_file != hub_name`),
+        // verifying `retire_batch` cascades through `take_file(hub_name)` with 0 doomed saw_calls.
+        let grown_child = Name::new(Kind::BodyCheck, make_id(4, 7_777));
+        let grown_src = make_id(8, 7_777);
+        let grown_out = make_id(9, 7_777);
+        let mut grown_reads = Vec::with_capacity_in(1, alloc);
+        grown_reads.push((hub_cid, hub_out));
+        let grown_bc = by_cell(grown_child, &grown_reads, alloc).expect("grown by_cell");
+        reader_pairs.push((hub_cid, grown_child));
+        prior.rows.insert(
+            grown_child,
+            Row {
+                key: tools.key(grown_child, &grown_src),
+                phase: phase_bodies,
+                file: hub_name,
+                source: grown_src,
+                out: grown_out,
+                serial: Gen(1),
+                defines: Vec::new_in(alloc),
+                reads: grown_reads,
+                by_cell: grown_bc,
+                findings: 0,
+                inline: false,
+                failed: false,
+            },
+        );
+        let mut grown_members = Vec::with_capacity_in(1, alloc);
+        grown_members.push(grown_child);
+        prior.by_file.insert(hub_name, grown_members);
+
+        // Surviving task in a separate file that does NOT read the retired hub cell.
+        let surv_src = make_id(8, 9_999);
+        let surv_out = make_id(9, 9_999);
+        prior.rows.insert(
+            survivor_name,
+            Row {
+                key: tools.key(survivor_name, &surv_src),
+                phase: phase_bodies,
+                file: survivor_file,
+                source: surv_src,
+                out: surv_out,
+                serial: Gen(1),
+                defines: Vec::new_in(alloc),
+                reads: Vec::new_in(alloc),
+                by_cell: Vec::new_in(alloc),
+                findings: 0,
+                inline: false,
+                failed: false,
+            },
+        );
+        let mut surv_members = Vec::new_in(alloc);
+        surv_members.push(survivor_name);
+        prior.by_file.insert(survivor_file, surv_members);
+        prior.readers = Readers::from_pairs(reader_pairs, alloc);
+
+        // Retire all 100 files (991 direct + 1 recursively grown = 992 rows) at once while
+        // keeping `survivor_file`.
+        let mut edit_files: SVec<'_, (Name, &[Planned])> = Vec::with_capacity_in(retired_files.len(), alloc);
+        for &f in retired_files.iter() {
+            edit_files.push((f, &[]));
+        }
+        let mut eng = Engine::new_in(
+            tools,
+            prior,
+            &Edit { files: &edit_files },
+            Everything,
+            Plant::None,
+            alloc,
+        )
+        .expect("bulk retire engine");
+        assert_eq!(eng.next_phase().expect("no phases needed"), None);
+        let fin = eng.finish().expect("bulk retire finish");
+        assert_eq!(fin.report.retired, 992, "every direct + recursively grown retired row is counted");
+        assert!(!fin.answer.rows.contains_key(&grown_child), "recursively grown child must be retired");
+        assert_eq!(
+            fin.report.settle.saw_calls, 0,
+            "causal: two-phase batch retirement must make 0 saw_calls for doomed readers (not O(retired * readers))"
+        );
+        assert!(fin.answer.owed_cells.is_empty(), "all retired cells settle cleanly");
+        assert!(fin.answer.rows.contains_key(&survivor_name), "surviving row stays intact");
+
+        // Twin check: a surviving reader of the retired hub cell MUST still wake and run.
+        let mut prior2 = Answer::new_in(alloc);
+        prior2.serial = Gen(1);
+        let mut defs2 = Vec::new_in(alloc);
+        defs2.push((hub_cell, hub_out));
+        prior2.cells.insert(hub_cid, (hub_out, Gen(1)));
+        prior2.rows.insert(
+            hub_name,
+            Row {
+                key: tools.key(hub_name, &hub_src),
+                phase: phase_names,
+                file: hub_file,
+                source: hub_src,
+                out: hub_out,
+                serial: Gen(1),
+                defines: defs2,
+                reads: Vec::new_in(alloc),
+                by_cell: Vec::new_in(alloc),
+                findings: 0,
+                inline: false,
+                failed: false,
+            },
+        );
+        let mut hub_m2 = Vec::new_in(alloc);
+        hub_m2.push(hub_name);
+        prior2.by_file.insert(hub_file, hub_m2);
+
+        let mut surv_reads = Vec::new_in(alloc);
+        surv_reads.push((hub_cid, hub_out));
+        let mut surv_bc = Vec::new_in(alloc);
+        surv_bc.push(0u32);
+        prior2.rows.insert(
+            survivor_name,
+            Row {
+                key: tools.key(survivor_name, &surv_src),
+                phase: phase_bodies,
+                file: survivor_file,
+                source: surv_src,
+                out: surv_out,
+                serial: Gen(1),
+                defines: Vec::new_in(alloc),
+                reads: surv_reads,
+                by_cell: surv_bc,
+                findings: 0,
+                inline: false,
+                failed: false,
+            },
+        );
+        let mut surv_m2 = Vec::new_in(alloc);
+        surv_m2.push(survivor_name);
+        prior2.by_file.insert(survivor_file, surv_m2);
+        let mut pairs2 = Vec::new_in(alloc);
+        pairs2.push((hub_cid, survivor_name));
+        prior2.readers = Readers::from_pairs(pairs2, alloc);
+
+        let retire_hub = [(hub_file, &[][..])];
+        let mut eng2 = Engine::new_in(
+            tools,
+            prior2,
+            &Edit { files: &retire_hub },
+            Everything,
+            Plant::None,
+            alloc,
+        )
+        .expect("retire hub with live survivor");
+        assert_eq!(eng2.next_phase().expect("survivor wakes"), Some(phase_bodies));
+        assert_eq!(eng2.tasks().len(), 1);
+        assert_eq!(eng2.tasks().first().map(|t| t.planned.name), Some(survivor_name));
     }
 }

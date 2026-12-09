@@ -4032,4 +4032,348 @@ mod codex_regression_tests {
             assert_eq!(sb.as_slice(), pb.as_slice());
         }
     }
+
+    /// Rule-23 causal test: querying 10 keys on a 50,000-row compact `BEP8` + `BEX2` prior answer
+    /// must touch and hash only `O(|Q|)` pages/rows (`rows_hashed <= 50`, NOT `50,000`), reject
+    /// non-matching digests via the inline 16-byte `CELLS` prefix with 0 `Ask::Row` opens, answer
+    /// `Overlay::saw` on moved cells with 0 `read_of_gen` comparisons, and scan `READERS` blooms
+    /// in a single page lookup instead of per-reader rescans.
+    #[test]
+    fn large_compact_answer_queries_only_requested_keys_without_full_store_rehash() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::OnceLock;
+
+        let alloc = blaze_own::testing::heap().shared();
+        let make_id = |seed: u64, n: u32| -> ContentId {
+            // Deterministic SplitMix64 mixing so leading page bits spread uniformly across pages
+            // without burning 50k BLAKE3 calls during test fixture construction.
+            let mix = |mut x: u64| -> u64 {
+                x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                x ^ (x >> 31)
+            };
+            let w0 = mix(seed ^ u64::from(n));
+            let w1 = mix(w0);
+            let w2 = mix(w1);
+            let w3 = mix(w2);
+            let mut b = [0u8; 32];
+            b[0..8].copy_from_slice(&w0.to_le_bytes());
+            b[8..16].copy_from_slice(&w1.to_le_bytes());
+            b[16..24].copy_from_slice(&w2.to_le_bytes());
+            b[24..32].copy_from_slice(&w3.to_le_bytes());
+            ContentId(b)
+        };
+
+        const TOTAL_ROWS: u32 = 50_000;
+        const QUERIED: usize = 10;
+        const BLOOM_READERS: u32 = 32;
+
+        let mut kept = Kept::new_in(alloc);
+        kept.answer.serial = Gen(7);
+        let phase = Phase::new(Stage::Bodies, 0);
+        let hub_file = Name::new(Kind::FileItems, make_id(0x1111, 0));
+        let hub_name = Name::new(Kind::CrateScope, make_id(0x2222, 0));
+        let hub_cell = Cell([0x55; 16]);
+        let hub_cid = CellId { of: hub_name, cell: hub_cell };
+        let hub_out = make_id(0x3333, 0);
+        let hub_src = make_id(0x4444, 0);
+
+        let mut hub_defs = Vec::with_capacity_in(1, alloc);
+        hub_defs.push((hub_cell, hub_out));
+        kept.answer.cells.insert(hub_cid, (hub_out, Gen(7)));
+        kept.answer.rows.insert(
+            hub_name,
+            Row {
+                key: Key(hub_src),
+                phase: Phase::new(Stage::Names, 0),
+                file: hub_file,
+                source: hub_src,
+                out: hub_out,
+                serial: Gen(7),
+                defines: hub_defs,
+                reads: Vec::new_in(alloc),
+                by_cell: Vec::new_in(alloc),
+                findings: 0,
+                inline: false,
+                failed: false,
+            },
+        );
+        kept.answer.by_file.entry(hub_file).or_insert_with(|| Vec::new_in(alloc)).push(hub_name);
+        kept.places.insert(hub_file, FilePlace { unit: hub_file, edition: 3, flags: 0 });
+        kept.records.insert(hub_name, Key(hub_out));
+
+        let mut queried_rows: SVec<'_, (Name, CellId, ContentId)> = Vec::with_capacity_in(QUERIED, alloc);
+        let mut bloom_reader_names: SVec<'_, Name> = Vec::with_capacity_in(usize::try_from(BLOOM_READERS).unwrap_or(0), alloc);
+        let mut expected_even_readers: SVec<'_, Name> = Vec::with_capacity_in(usize::try_from(BLOOM_READERS / 2).unwrap_or(0), alloc);
+        let mut reader_pairs: SVec<'_, (CellId, Name)> = Vec::with_capacity_in(usize::try_from(BLOOM_READERS).unwrap_or(0), alloc);
+        let stride = TOTAL_ROWS / u32::try_from(QUERIED).unwrap_or(1);
+
+        for i in 1..TOTAL_ROWS {
+            let file_id = i / 50 + 1;
+            let file = Name::new(Kind::FileItems, make_id(0x1111, file_id));
+            let name = Name::new(Kind::BodyCheck, make_id(0x5555, i));
+            let src = make_id(0x6666, i);
+            let out = make_id(0x7777, i);
+            let mut cbytes = [0u8; 16];
+            cbytes[..4].copy_from_slice(&i.to_le_bytes());
+            let cell = Cell(cbytes);
+            let cid = CellId { of: name, cell };
+
+            let mut defines = Vec::with_capacity_in(1, alloc);
+            defines.push((cell, out));
+            let mut reads = Vec::new_in(alloc);
+            let mut by_cell = Vec::new_in(alloc);
+            if i <= BLOOM_READERS {
+                reads.push((hub_cid, hub_out));
+                by_cell.push(0u32);
+                reader_pairs.push((hub_cid, name));
+                // Even readers watch bit 1, odd readers watch bit 2.
+                let bit = if i % 2 == 0 {
+                    expected_even_readers.push(name);
+                    1u128 << 1
+                } else {
+                    1u128 << 2
+                };
+                kept.answer.reader_blooms.insert((hub_cid, name), crate::overlay::ModBloom(bit));
+                bloom_reader_names.push(name);
+            }
+            kept.answer.cells.insert(cid, (out, Gen(7)));
+            kept.answer.by_file.entry(file).or_insert_with(|| Vec::new_in(alloc)).push(name);
+            kept.places.entry(file).or_insert(FilePlace { unit: file, edition: 3, flags: 0 });
+            kept.answer.rows.insert(
+                name,
+                Row {
+                    key: Key(src),
+                    phase,
+                    file,
+                    source: src,
+                    out,
+                    serial: Gen(7),
+                    defines,
+                    reads,
+                    by_cell,
+                    findings: 0,
+                    inline: false,
+                    failed: false,
+                },
+            );
+            kept.records.insert(name, Key(out));
+            if i % stride == 1 && queried_rows.len() < QUERIED {
+                queried_rows.push((name, cid, out));
+            }
+        }
+        assert_eq!(queried_rows.len(), QUERIED);
+        kept.answer.readers = crate::engine::Readers::from_pairs(reader_pairs, alloc);
+        for members in kept.answer.by_file.values_mut() {
+            members.sort_unstable();
+        }
+        bloom_reader_names.sort_unstable();
+        expected_even_readers.sort_unstable();
+
+        // Encode all 50,000 rows into compact BEP8 + BEX2 at `MOST_BITS` (32,768 content pages,
+        // ~1.5 rows/page average).
+        let mut tasks = TaskTable::new_in(alloc);
+        let encoded = encode_compact_at_bits(&kept, &mut tasks, MOST_BITS, alloc).expect("encode 50k compact");
+        let mut store: BTreeMap<Key, &[u8], _> = BTreeMap::new_in(alloc);
+        for (k, bytes) in encoded.puts.iter() {
+            store.insert(*k, bytes.as_slice());
+        }
+        let root = decode_root_with(
+            Sealed::hashed(encoded.root, store.get(&encoded.root).copied().expect("root bytes")).expect("sealed root"),
+            |k| store.get(&k).map(|b| Sealed::hashed(k, b)),
+            alloc,
+        )
+        .expect("decode root");
+        let decoded_tasks = TaskTable::decode_all(
+            &root.task_chunks,
+            |k| store.get(&k).map(|b| Sealed::hashed(k, b)),
+            alloc,
+        )
+        .expect("decode task table");
+
+        struct CountingStored<'p> {
+            root: &'p Root<'p>,
+            tasks: &'p TaskTable<'p>,
+            store: &'p BTreeMap<Key, &'p [u8], SharedAlloc<'static>>,
+            shard_locks: Vec<OnceLock<RadixShard<'static>>, SharedAlloc<'static>>,
+            page_locks: Vec<OnceLock<blaze_own::Box<VerifiedPage<'p>, SharedAlloc<'static>>>, SharedAlloc<'static>>,
+            alloc: SharedAlloc<'static>,
+            pages_hashed: AtomicUsize,
+            rows_hashed: AtomicUsize,
+            row_asks: AtomicUsize,
+            readers_asks: AtomicUsize,
+            header_calls: AtomicUsize,
+        }
+
+        impl<'p> CountingStored<'p> {
+            fn page_at(&self, index: usize) -> Result<Option<&VerifiedPage<'p>>, PagesError> {
+                let page_key = if !self.root.is_radix() {
+                    self.root.pages.get(index).copied().unwrap_or_default()
+                } else {
+                    let (shard_idx, slot_idx) = Root::shard_of(index);
+                    let shard_key = self.root.page_shards.get(shard_idx).copied().unwrap_or_default();
+                    if shard_key == Key::default() {
+                        return Ok(None);
+                    }
+                    let shard_lock = self.shard_locks.get(shard_idx).ok_or(PagesError::Count {
+                        page: ROOT_PAGE,
+                        count: u32::try_from(shard_idx).unwrap_or(u32::MAX),
+                    })?;
+                    let shard = shard_lock.get_or_init(|| {
+                        let bytes = self.store.get(&shard_key).copied().expect("shard bytes");
+                        let sealed = Sealed::hashed(shard_key, bytes).expect("radix shard");
+                        decode_radix_shard(sealed, u32::try_from(shard_idx).unwrap_or(u32::MAX), self.root.bits, self.alloc)
+                            .expect("decode shard")
+                    });
+                    shard.keys.get(slot_idx).copied().unwrap_or_default()
+                };
+                if page_key == Key::default() {
+                    return Ok(None);
+                }
+                let lock = self.page_locks.get(index).ok_or(PagesError::Count {
+                    page: ROOT_PAGE,
+                    count: u32::try_from(index).unwrap_or(u32::MAX),
+                })?;
+                let vp = lock.get_or_init(|| {
+                    let bytes = self.store.get(&page_key).copied().expect("page bytes");
+                    let sealed = Sealed::hashed(page_key, bytes).expect("sealed page");
+                    let opened = VerifiedPage::open(sealed, u32::try_from(index).unwrap_or(u32::MAX), self.root.bits)
+                        .expect("open compact page");
+                    self.pages_hashed.fetch_add(1, Ordering::Relaxed);
+                    self.rows_hashed.fetch_add(opened.row_task_ids().count(), Ordering::Relaxed);
+                    blaze_own::Box::new_in(opened, self.alloc)
+                });
+                Ok(Some(vp))
+            }
+        }
+
+        impl crate::StoredPages for CountingStored<'_> {
+            fn page(&self, name: Name) -> Result<Option<&VerifiedPage<'_>>, PagesError> {
+                self.page_at(usize::try_from(content_page_of(name, self.root.bits)).unwrap_or(usize::MAX))
+            }
+            fn page_for(&self, name: Name, ask: crate::Ask) -> Result<Option<&VerifiedPage<'_>>, PagesError> {
+                match ask {
+                    crate::Ask::Row => {
+                        self.row_asks.fetch_add(1, Ordering::Relaxed);
+                    }
+                    crate::Ask::Readers => {
+                        self.readers_asks.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+                self.page_at(usize::try_from(page_for_ask(name, ask, self.root.bits)).unwrap_or(usize::MAX))
+            }
+            fn task_table(&self) -> Result<Option<&TaskTable<'_>>, PagesError> {
+                Ok(Some(self.tasks))
+            }
+            fn header(&self, name: Name) -> Result<Option<Header>, PagesError> {
+                self.header_calls.fetch_add(1, Ordering::Relaxed);
+                let Some(page) = self.page_at(usize::try_from(content_page_of(name, self.root.bits)).unwrap_or(usize::MAX))? else {
+                    return Ok(None);
+                };
+                let Some(row) = page.row_with_tasks(name, self.tasks) else {
+                    return Ok(None);
+                };
+                Ok(Some(Header {
+                    facts: row.facts,
+                    reads: u32::try_from(row.reads_len()).unwrap_or(u32::MAX),
+                    defines: u32::try_from(row.defines().len()).unwrap_or(u32::MAX),
+                    record: page.record_with_tasks(name, self.tasks),
+                }))
+            }
+            fn finding(&self, _: Name) -> Option<u32> {
+                None
+            }
+            fn refusal(&self) -> Option<PagesError> {
+                None
+            }
+            fn visit_rows(&self, _: &mut dyn FnMut(Name) -> Result<(), crate::LastError>) -> Result<(), crate::LastError> {
+                panic!("causal test must never perform an exhaustive visit_rows scan")
+            }
+        }
+
+        let shard_locks = Vec::from_iter_in((0..root.page_shards.len()).map(|_| OnceLock::new()), alloc);
+        let page_locks = Vec::from_iter_in((0..root.page_count()).map(|_| OnceLock::new()), alloc);
+        let counting = CountingStored {
+            root: &root,
+            tasks: &decoded_tasks,
+            store: &store,
+            shard_locks,
+            page_locks,
+            alloc,
+            pages_hashed: AtomicUsize::new(0),
+            rows_hashed: AtomicUsize::new(0),
+            row_asks: AtomicUsize::new(0),
+            readers_asks: AtomicUsize::new(0),
+            header_calls: AtomicUsize::new(0),
+        };
+        let answer = Answer::from_pages(&counting, root.serial, alloc);
+
+        // 1. Query 10 keys out of 50,000: O(|Q|) pages & rows hashed, NOT 50,000!
+        for &(name, cid, expected_out) in queried_rows.iter() {
+            let facts = answer.row_facts(name).expect("row_facts").expect("row exists");
+            assert_eq!(facts.out, expected_out);
+            // Verify 16-byte prefix fast path AND full 32-byte tail verification on prefix collision.
+            let different = ContentId([0xEE; 32]);
+            let mut same_prefix_diff_tail = expected_out.0;
+            same_prefix_diff_tail[31] ^= 0xFF;
+            assert!(!crate::LastAnswer::content_eq(&answer, cid, &different));
+            assert!(!crate::LastAnswer::content_eq(&answer, cid, &ContentId(same_prefix_diff_tail)));
+            assert!(crate::LastAnswer::content_eq(&answer, cid, &expected_out));
+        }
+        let pages_hashed = counting.pages_hashed.load(Ordering::Relaxed);
+        let rows_hashed = counting.rows_hashed.load(Ordering::Relaxed);
+        assert!(
+            pages_hashed <= QUERIED,
+            "causal: querying {QUERIED} keys must hash <= {QUERIED} pages, got {pages_hashed}"
+        );
+        assert!(
+            rows_hashed <= 50,
+            "causal: querying {QUERIED} keys out of {TOTAL_ROWS} rows must hash <= 50 rows, got {rows_hashed}"
+        );
+        assert_eq!(
+            counting.row_asks.load(Ordering::Relaxed),
+            0,
+            "causal: row_facts + content_eq must not issue extra Ask::Row lookups"
+        );
+
+        // 2. Overlay::saw on a moved cell over compact BEP8 must bypass `read_of_gen` and `header`.
+        let mut overlay = crate::Overlay::new_in(answer, Gen(8), crate::Plant::None, alloc).expect("overlay");
+        let new_hub_out = ContentId([0xDD; 32]);
+        overlay.set_cell(hub_cid, Some(new_hub_out));
+        let headers_before = counting.header_calls.load(Ordering::Relaxed);
+        for &reader in bloom_reader_names.iter().take(10) {
+            let (saw, compared) = overlay.saw(reader, hub_cid, new_hub_out).expect("saw");
+            assert_eq!(saw, Some(false));
+            assert_eq!(
+                compared, 0,
+                "causal: moved cell on compact BEP8 gen_reads row must not scan reads list"
+            );
+        }
+        assert_eq!(
+            counting.header_calls.load(Ordering::Relaxed),
+            headers_before,
+            "causal: saw on moved cell must not call StoredPages::header / row_facts_v7"
+        );
+
+        // 3. Batch `wake_with_mask_from_readers` over 32 readers opens the `READERS` page ONCE.
+        let readers_before = counting.readers_asks.load(Ordering::Relaxed);
+        let mut woken = Vec::new_in(alloc);
+        overlay.wake_with_mask_from_readers(
+            crate::CellDelta::masked(hub_cid, 1u128 << 1),
+            bloom_reader_names.as_slice(),
+            &mut woken,
+        );
+        assert_eq!(
+            woken.as_slice(),
+            expected_even_readers.as_slice(),
+            "mask `1 << 1` must wake the exact set of even Bloom readers"
+        );
+        assert_eq!(
+            counting.readers_asks.load(Ordering::Relaxed) - readers_before,
+            1,
+            "causal: wake_with_mask_from_readers must scan the READERS page once, not once per reader"
+        );
+    }
 }

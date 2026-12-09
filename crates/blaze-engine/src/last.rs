@@ -224,6 +224,19 @@ pub trait LastAnswer {
             Found::ReadAt(serial) => self.moved(cell) <= serial,
         })
     }
+    /// Fast generation-mode check for `Overlay::saw` when `cell` already moved in this request:
+    /// returns `Ok(Some(exists))` if `task` lives in a generation-checked form (no seen digests),
+    /// where both `Found::ReadAt` and `Found::NotRead` evaluate to `saw = false` without scanning
+    /// the row's read list. Returns `Ok(None)` if `task` may store seen digests.
+    fn row_exists_if_gen_reads(&self, _task: Self::Task) -> Result<Option<bool>, LastError> {
+        Ok(None)
+    }
+    /// Whether `cell`'s stored content ID in the last answer equals `want`. Compact page forms
+    /// reject non-matching digests in O(1) via their inline 16-byte BLAKE3 prefix in `CELLS`
+    /// without opening the definer's `ROWS.defines` entry.
+    fn content_eq(&self, cell: Self::Cell, want: &ContentId) -> bool {
+        self.content(cell) == *want
+    }
     /// What `cell` holds today ([`CellDigest::ABSENT`]: nothing defines it).
     fn digest(&self, cell: Self::Cell) -> CellDigest;
     /// The full content ID a task observes, identical across a restart. An undefined cell
@@ -247,6 +260,23 @@ pub trait LastAnswer {
     /// negatives).
     fn reader_bloom(&self, _cell: Self::Cell, _task: Self::Task) -> Option<crate::overlay::ModBloom> {
         None
+    }
+
+    /// Batch lookup of non-`ALL` `ModBloom` filters for `tasks` on `cell`: calls
+    /// `visit(index, bloom)` for each `tasks[index]` that has an attached Bloom filter. Compact
+    /// delta-varint `READERS` pages override this to scan `(ids, blooms)` once in `O(readers)`
+    /// instead of `O(readers^2)` per-reader varint rescans.
+    fn for_each_reader_bloom(
+        &self,
+        cell: Self::Cell,
+        tasks: &[Self::Task],
+        mut visit: impl FnMut(usize, crate::overlay::ModBloom),
+    ) {
+        for (index, &task) in tasks.iter().enumerate() {
+            if let Some(bloom) = self.reader_bloom(cell, task) {
+                visit(index, bloom);
+            }
+        }
     }
 
     /// The tasks whose row names `file` as the file that lists them (`Answer::by_file`: an
