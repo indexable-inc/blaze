@@ -111,10 +111,15 @@ using alloc: Alloc<'a> {
         adjusted: &[(AdjustKind, PTy)],
     ) -> Result<Operand, BuildError>
 using alloc: Alloc<'a> {
-        if let Some(place) = self.captured_place(expr, ix(adjusted.len())?)?
-            && adjusted.iter().all(|(kind, _)| matches!(kind, AdjustKind::Deref { .. }))
-        {
-            return self.consume(place);
+        let deref_prefix = adjusted
+            .iter()
+            .take_while(|(kind, _)| matches!(kind, AdjustKind::Deref { .. }))
+            .count();
+        for prefix in (1..=deref_prefix).rev() {
+            if let Some(place) = self.captured_place(expr, ix(prefix)?)? {
+                let current = self.consume(place)?;
+                return self.apply_adjustments(expr, current, &adjusted[prefix..]);
+            }
         }
         let place_kind = self.classify_place_expr(expr)?;
         let promoted = adjusted.first().copied().filter(|(kind, _)| {

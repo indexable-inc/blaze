@@ -38,6 +38,7 @@ struct Top100World {
     give_implied: bool,
     variances: AVec<'static, (ItemKey, &'static [Variance])>,
     c_variadics: AVec<'static, ItemKey>,
+    oti: Option<crate::OwnerTraitImpl>,
 }
 
 impl Default for Top100World {
@@ -56,6 +57,7 @@ impl Default for Top100World {
             give_implied: false,
             variances: AVec::new_in(a),
             c_variadics: AVec::new_in(a),
+            oti: None,
         }
     }
 }
@@ -154,6 +156,9 @@ impl Facts for Top100World {
     }
     fn param_copy(&self, _: u32) -> bool {
         false
+    }
+    fn owner_trait_impl(&self, trait_: ItemKey) -> Option<crate::OwnerTraitImpl> {
+        self.oti.filter(|o| o.trait_ == trait_)
     }
 }
 
@@ -889,4 +894,500 @@ fn c_variadic_call_accepts_lifetime_bearing_trailing_args_soundly() {
         matches!(err, Err(Refusal { form: Form::OneRule { why: OneRuleWhy::Malformed { why: MalformedWhy::ValueArgs, .. }, .. }, .. })),
         "NEGATIVE: non-variadic arity mismatch with ref arg must still refuse ValueArgs, got {err:?}"
     );
+}
+
+/// 6. Wave 19B (`ParamOutlivesUnread` in `ascii`, `widestring`, `toml`, `clap_builder`, `zerovec`):
+/// `s.get_mut(r)` where `R: SliceIndex<[u8], Output = [u8]>` normalizes
+/// `<R as SliceIndex<[u8]>>::Output` through the caller's `ExProj` clause before demanding
+/// `ρ_R: 'a`, so `Lower` succeeds cleanly without constraining `ρ_R` (which `blaze-ladder` turns
+/// into `ParamOutlivesUnread { param: 0 }`).
+/// - POSITIVE: `where R: SliceIndex<Bytes, Output = Bytes>` passes with 0 findings.
+/// - NEGATIVE CONTROL 1: without `Output = Bytes` (only `R: SliceIndex<Bytes>`), `Lower` MUST
+///   still constrain `ρ_R: 'a` and report `UnprovenOutlives` (mapped to `ParamOutlivesUnread` by
+///   `blaze-ladder`).
+/// - NEGATIVE CONTROL 2: returning `&'a mut Bytes` as unrelated `&'b mut Bytes` MUST still report
+///   `UnprovenOutlives`.
+#[test]
+fn slice_index_exproj_get_avoids_param_outlives_unread_end_to_end() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        ExProjOk,
+        NoExProjDemandsParamOutlives,
+        BadLifetimeOutlives,
+    }
+
+    fn run_case(case: Case) -> Result<Run, Refusal> {
+        let mut fx = Fx::new();
+        let sized = fx.tr("Sized", 1, Default::default(), &[]);
+        fx.lang(LangItem::Sized, sized);
+        let bytes_k = fx.strukt("Bytes", 0, &[]);
+        let slice_u8 = fx.adt(bytes_k, &[]);
+        let slice_ref_k = fx.strukt("SliceRef", 0, &[]);
+        let slice_ref = fx.adt(slice_ref_k, &[]);
+        let ref_slice = fx.r(Mutbl::Not, slice_u8);
+        let p0 = fx.param(0);
+        let slice_idx_tr = fx.tr("SliceIndex", 2, Default::default(), &["Output"]);
+        let p0_out = fx.alias(slice_idx_tr, "Output", &[p0, slice_u8]);
+        let ref_p0_out = fx.r(Mutbl::Not, p0_out);
+
+        let p0_slice_idx = fx.bound(slice_idx_tr, &[p0, slice_u8]);
+        let p0_slice_proj = fx.proj(slice_idx_tr, &[p0, slice_u8], "Output", slice_u8);
+        let slice_get = fx.func("slice_get", 1, &[slice_ref, p0], ref_p0_out, [p0_slice_idx].into_iter().collect());
+
+        let unit = fx.unit();
+        let caller_clauses = match case {
+            Case::ExProjOk | Case::BadLifetimeOutlives => [p0_slice_idx, p0_slice_proj].into_iter().collect(),
+            Case::NoExProjDemandsParamOutlives => [p0_slice_idx].into_iter().collect(),
+        };
+        let caller_out = match case {
+            Case::ExProjOk | Case::BadLifetimeOutlives => ref_slice,
+            Case::NoExProjDemandsParamOutlives => unit,
+        };
+        let caller = fx.func("get_range", 1, &[slice_ref, p0], caller_out, caller_clauses);
+
+        let ex_args = fx.list(&[p0, slice_u8]);
+        let ex_trait = fx.ty(PNode::ExTrait(slice_idx_tr, ex_args));
+        let ex_proj = fx.ty(PNode::ExProj { trait_: slice_idx_tr, name: Name::of("Output"), args: ex_args, term: slice_u8 });
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.adt(bytes_k, 0);
+        decls.adt(slice_ref_k, 1);
+        decls.trait_(slice_idx_tr, 0);
+        decls.alias(slice_idx_tr, "Output", 0);
+        // `slice_get<'a, I>(s: SliceRef<'a>, idx: I) -> &'a <I as SliceIndex<Bytes>>::Output`
+        // `SliceRef<'a>` is invariant (no reborrow), so `'a` is exact universal `'o0` and
+        // `<I as SliceIndex<Bytes>>::Output: 'a` directly demands `ρ_R: 'a` if unnormalized.
+        decls.func(slice_get, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[slice_ref, p0], output: ref_p0_out, slots: &[P0, P0] });
+        match case {
+            Case::ExProjOk => {
+                decls.func(caller, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[slice_ref, p0], output: ref_slice, slots: &[P0, P0] });
+                decls.clause(caller, 0, 0, ex_trait, &[]);
+                decls.clause(caller, 1, 0, ex_proj, &[]);
+            }
+            Case::NoExProjDemandsParamOutlives => {
+                decls.func(caller, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[slice_ref, p0], output: unit, slots: &[P0] });
+                decls.clause(caller, 0, 0, ex_trait, &[]);
+            }
+            Case::BadLifetimeOutlives => {
+                decls.func(caller, FnHead { lifetimes: 2, late: &[0, 1], outlives: &[], inputs: &[slice_ref, p0], output: ref_slice, slots: &[P0, P1] });
+                decls.clause(caller, 0, 0, ex_trait, &[]);
+                decls.clause(caller, 1, 0, ex_proj, &[]);
+            }
+        }
+
+        let mut world = Top100World::default();
+        const INV: [Variance; 1] = [Variance::In];
+        world.variances.push((slice_ref_k, &INV));
+        world.adts.push((
+            slice_ref_k,
+            AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false },
+        ));
+
+        let mut b = Bb::new();
+        let ps = b.param("s");
+        let pr = b.param("r");
+        let ls = b.local(ps);
+        let lr = b.local(pr);
+        let pf = b.path(&["slice_get"]);
+        let call = b.call(pf, &[ls, lr]);
+        let root = match case {
+            Case::NoExProjDemandsParamOutlives => {
+                let st = b.semi(call);
+                b.block(&[st], None)
+            }
+            Case::ExProjOk | Case::BadLifetimeOutlives => b.block(&[], Some(call)),
+        };
+        run_world(&fx, &b, caller, root, &world, &decls)
+    }
+
+    let ok = run_case(Case::ExProjOk).expect("POSITIVE: R: SliceIndex<Bytes, Output = Bytes> must check cleanly");
+    assert!(ok.lines.is_empty(), "POSITIVE get_range: {:?}", ok.lines);
+
+    let unread = run_case(Case::NoExProjDemandsParamOutlives).expect("NEGATIVE CONTROL 1: without Output = Bytes, must check and fail UnprovenOutlives on ρ_R");
+    assert!(
+        unread.lines.iter().any(|l| l.contains("UnprovenOutlives")),
+        "NEGATIVE CONTROL 1: without Output = Bytes, unnormalized alias must still demand ρ_R: 'a (UnprovenOutlives), got {:?}",
+        unread.lines
+    );
+
+    let bad_lt = run_case(Case::BadLifetimeOutlives).expect("NEGATIVE CONTROL 2: unrelated lifetimes must check and report error");
+    assert!(
+        bad_lt.lines.iter().any(|l| l.contains("UnprovenOutlives")),
+        "NEGATIVE CONTROL 2: returning &'a mut Bytes as &'b mut Bytes must report UnprovenOutlives: {:?}",
+        bad_lt.lines
+    );
+}
+
+/// 7. Wave 19B (`OneRule { why: Unselected { why: NoBound } }` in `itertools` `TupleCombinations::fold`):
+/// A `Keyed::Unknown` non-`Impl` row at a call (`Selected::Generic` on an unrelated alias
+/// `<T as HasComb>::Comb: Iter`) must NOT shadow `owner_trait_impl(Iter)` for `<TC<T> as Iter>::Item`.
+/// - POSITIVE: with `owner_trait_impl(Iter)` = `impl<T> Iter for TC<T> { type Item = T; }` and a
+///   `Selected::Generic` row on `<T as HasComb>::Comb`, `pass_item::<TC<T>>(x)` resolves cleanly.
+/// - NEGATIVE CONTROL 1: returning `&'a T` as unrelated `&'b T` still reports `UnprovenOutlives`.
+/// - NEGATIVE CONTROL 2: without `owner_trait_impl`, the `Selected::Generic` row STILL refuses
+///   `Form::OneRule { why: OneRuleWhy::Unselected { .. }, .. }` (no bogus impl fabricated).
+#[test]
+fn loose_generic_row_at_call_does_not_shadow_owner_trait_impl() {
+    use blaze_typeck::{List, Projected, Selected};
+
+    #[derive(Clone, Copy)]
+    enum Case {
+        WithOtiOk,
+        WithOtiBadLifetime,
+        WithoutOtiRefuses,
+    }
+
+    fn run_case(case: Case) -> Result<Run, Refusal> {
+        let mut fx = Fx::new();
+        let p0 = fx.param(0);
+        let tc_k = fx.strukt("TC", 1, &[]);
+        let tc_p0 = fx.adt(tc_k, &[p0]);
+        let has_comb = fx.tr("HasComb", 1, Default::default(), &["Comb"]);
+        let iter_tr = fx.tr("Iter", 1, Default::default(), &["Item"]);
+        let p0_item = fx.alias(iter_tr, "Item", &[p0]);
+        let ref_p0_item = fx.r(Mutbl::Not, p0_item);
+        let ref_p0 = fx.r(Mutbl::Not, p0);
+        let comb_alias = fx.alias(has_comb, "Comb", &[p0]);
+        let comb_iter = fx.bound(iter_tr, &[comb_alias]);
+        let p0_has_comb = fx.bound(has_comb, &[p0]);
+
+        let imp_tc = fx.imp("impl<T> Iter for TC<T>", 1, tc_p0, Some((iter_tr, &[])), &[("Item", p0)], Default::default());
+        let pass_item = fx.func("pass_item", 1, &[ref_p0_item], ref_p0_item, Default::default());
+        let caller = fx.func("tc_fold", 1, &[ref_p0], ref_p0, [p0_has_comb, comb_iter].into_iter().collect());
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.adt(tc_k, 0);
+        decls.trait_(has_comb, 0);
+        decls.trait_(iter_tr, 0);
+        decls.alias(iter_tr, "Item", 0);
+        decls.imp(imp_tc, ImplHead { lifetimes: 0, outlives: &[], self_ty: tc_p0, self_slots: &[], trait_ref: Some((iter_tr, &[], &[])) });
+        decls.impl_assoc(imp_tc, "Item", p0, &[]);
+        decls.func(pass_item, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[ref_p0_item], output: ref_p0_item, slots: &[P0, P0] });
+        match case {
+            Case::WithOtiOk | Case::WithoutOtiRefuses => {
+                decls.func(caller, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[ref_p0], output: ref_p0, slots: &[P0, P0] });
+            }
+            Case::WithOtiBadLifetime => {
+                decls.func(caller, FnHead { lifetimes: 2, late: &[0, 1], outlives: &[], inputs: &[ref_p0], output: ref_p0, slots: &[P0, P1] });
+            }
+        }
+
+        let mut world = Top100World::default();
+        world.inst_drop = Some(false);
+        const CO: [Variance; 1] = [Variance::Co];
+        world.variances.push((tc_k, &CO));
+        if matches!(case, Case::WithOtiOk | Case::WithOtiBadLifetime) {
+            world.oti = Some(crate::OwnerTraitImpl {
+                imp: imp_tc,
+                trait_: iter_tr,
+                generics: 1,
+                self_shape: crate::SelfShape::Adt(tc_k),
+                is_enclosing: true,
+            });
+        }
+
+        let mut b = Bb::new();
+        let px = b.param("x");
+        let lx = b.local(px);
+        let b_p0 = b.ty(PNode::Param(0));
+        let b_p0_l = b.t.intern_list(&[b_p0]).expect("p0 list");
+        let b_tc = b.ty(PNode::Adt(tc_k, b_p0_l));
+        let pf = b.path_args("pass_item", &[b_tc]);
+        let call = b.call(pf, &[lx]);
+        let root = b.block(&[], Some(call));
+        let view = b.view(caller, root);
+        let mut c = crate::region_fixture::checked(&fx, &view);
+
+        // Inject the exact `Keyed::Unknown` non-`Impl` row at `call`: `<<T as HasComb>::Comb as Iter>::Item`
+        // (`Selected::Generic`) alongside `<TC<T> as Iter>::Item` (removing any auto-filed Impl row).
+        c.selected.retain(|r| !(r.expr == call && r.trait_ == iter_tr));
+        let comb_ty = c.types.intern(PNode::Alias { trait_: has_comb, name: Name::of("Comb"), args: List::EMPTY }).expect("alias");
+        let comb_args = c.types.intern_list(&[comb_ty]).expect("comb args");
+        c.selected.push(Projected {
+            expr: call,
+            at: 0,
+            trait_: iter_tr,
+            name: Some(Name::of("Item")),
+            args: comb_args,
+            global_env: false,
+            selected: Selected::Generic,
+        });
+        c.selected.sort_by_key(|r| (r.expr, r.name.is_none()));
+        crate::region_fixture::lower(&fx, &view, &mut c, &world, &decls, crate::Plant::None)
+    }
+
+    let ok = run_case(Case::WithOtiOk).expect("POSITIVE: loose Generic row on alias must not shadow owner_trait_impl");
+    assert!(ok.lines.is_empty(), "POSITIVE tc_fold: {:?}", ok.lines);
+
+    let bad_lt = run_case(Case::WithOtiBadLifetime).expect("NEGATIVE CONTROL 1: unrelated lifetimes must check and fail");
+    assert!(
+        bad_lt.lines.iter().any(|l| l.contains("UnprovenOutlives")),
+        "NEGATIVE CONTROL 1: returning &'a T as &'b T must report UnprovenOutlives: {:?}",
+        bad_lt.lines
+    );
+
+    let no_oti = run_case(Case::WithoutOtiRefuses);
+    assert!(
+        matches!(no_oti, Err(Refusal { form: Form::OneRule { why: OneRuleWhy::Unselected { .. }, .. }, .. })),
+        "NEGATIVE CONTROL 2: without owner_trait_impl, loose Generic row must still refuse Unselected, got {no_oti:?}"
+    );
+}
+
+/// 8. Wave 19B (`serde@1.0.229`, `tokio-util@0.7.20`, `brotli@9.1.5`): `lay_through_owner_exproj`
+/// lays a signature projection (`<V as Visitor<'de>>::Value`) whose root selection is
+/// `Selected::ParamEnv` through the matching owner `ExProj` `where`-clause
+/// (`where V: Visitor<'de, Value = Content<'de>>`) instead of giving `Value`'s region slots
+/// unrelated placeholders.
+/// - POSITIVE: returning `Content<'de>` as `V::Value` under `where V: Visitor<'de, Value = Content<'de>>`
+///   succeeds with 0 findings and `coarse.is_none()`.
+/// - NEGATIVE CONTROL 1: returning `Content<'other>` as `V::Value` (`= Content<'de>`) MUST still
+///   report `UnprovenOutlives`.
+/// - NEGATIVE CONTROL 2: when the `where`-clause bounds `Visitor<'other, Value = Content<'other>>`
+///   while the return type writes `<V as Visitor<'de>>::Value`, the mismatched input region MUST NOT
+///   equate `'other` with `'de` (falls back to placeholder -> reports `UnprovenOutlives`).
+#[test]
+fn param_env_exproj_lays_visitor_value_regions_for_serde() {
+    use blaze_typeck::{Projected, Selected};
+
+    #[derive(Clone, Copy)]
+    enum Case {
+        MatchingDeOk,
+        WrongReturnLifetimeBad,
+        MismatchedClauseLifetimeBad,
+    }
+
+    fn run_case(case: Case) -> Result<Run, Refusal> {
+        let mut fx = Fx::new();
+        let p0 = fx.param(0);
+        let content_k = fx.strukt("Content", 0, &[]);
+        let content_ty = fx.adt(content_k, &[]);
+        let visitor_tr = fx.tr("Visitor", 1, Default::default(), &["Value"]);
+        let v_val = fx.alias(visitor_tr, "Value", &[p0]);
+        let v_vis = fx.bound(visitor_tr, &[p0]);
+        let v_proj = fx.proj(visitor_tr, &[p0], "Value", content_ty);
+        let caller = fx.func("deserialize_any", 1, &[content_ty], v_val, [v_vis, v_proj].into_iter().collect());
+        let p0_list = fx.list(&[p0]);
+        let ex_proj = fx.ty(PNode::ExProj { trait_: visitor_tr, name: Name::of("Value"), args: p0_list, term: content_ty });
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.adt(content_k, 1);
+        decls.trait_(visitor_tr, 1);
+        decls.alias(visitor_tr, "Value", 1);
+        match case {
+            Case::MatchingDeOk => {
+                // `fn deserialize_any<'de, V>(c: Content<'de>) -> <V as Visitor<'de>>::Value`
+                // `where V: Visitor<'de, Value = Content<'de>>`
+                decls.func(caller, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[content_ty], output: v_val, slots: &[P0, P0] });
+                decls.clause(caller, 0, 0, ex_proj, &[P0, P0]);
+            }
+            Case::WrongReturnLifetimeBad => {
+                // `fn deserialize_any<'de, 'other, V>(c: Content<'other>) -> <V as Visitor<'de>>::Value`
+                // `where V: Visitor<'de, Value = Content<'de>>`
+                decls.func(caller, FnHead { lifetimes: 2, late: &[0, 1], outlives: &[], inputs: &[content_ty], output: v_val, slots: &[P1, P0] });
+                decls.clause(caller, 0, 0, ex_proj, &[P0, P0]);
+            }
+            Case::MismatchedClauseLifetimeBad => {
+                // `fn deserialize_any<'de, 'other, V>(c: Content<'other>) -> <V as Visitor<'de>>::Value`
+                // `where V: Visitor<'other, Value = Content<'other>>` (does NOT match `Visitor<'de>`!)
+                decls.func(caller, FnHead { lifetimes: 2, late: &[0, 1], outlives: &[], inputs: &[content_ty], output: v_val, slots: &[P1, P0] });
+                decls.clause(caller, 0, 0, ex_proj, &[P1, P1]);
+            }
+        }
+
+        let mut world = Top100World::default();
+        world.inst_drop = Some(false);
+        const CO: [Variance; 1] = [Variance::Co];
+        world.variances.push((content_k, &CO));
+        world.adts.push((
+            content_k,
+            AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false },
+        ));
+
+        let mut b = Bb::new();
+        let pc = b.param("c");
+        let lc = b.local(pc);
+        let root = b.block(&[], Some(lc));
+        let view = b.view(caller, root);
+        let mut c = crate::region_fixture::checked(&fx, &view);
+
+        // Record `Selected::ParamEnv { clause: 0 }` at `root` (exact `serde` signature selection).
+        c.selected.retain(|r| !(r.expr == root && r.trait_ == visitor_tr));
+        let b_p0 = c.types.intern(PNode::Param(0)).expect("p0");
+        let b_args = c.types.intern_list(&[b_p0]).expect("args");
+        c.selected.push(Projected {
+            expr: root,
+            at: 0,
+            trait_: visitor_tr,
+            name: Some(Name::of("Value")),
+            args: b_args,
+            global_env: false,
+            selected: Selected::ParamEnv { clause: 0 },
+        });
+        c.selected.sort_by_key(|r| (r.expr, r.name.is_none()));
+        crate::region_fixture::lower(&fx, &view, &mut c, &world, &decls, crate::Plant::None)
+    }
+
+    let ok = run_case(Case::MatchingDeOk).expect("POSITIVE: ParamEnv ExProj Visitor<'de, Value = Content<'de>> must lay 'de cleanly");
+    assert!(ok.lines.is_empty(), "POSITIVE serde deserialize_any: {:?}", ok.lines);
+    assert!(ok.coarse.is_none(), "POSITIVE serde must not be coarse: {:?}", ok.coarse);
+
+    let bad_ret = run_case(Case::WrongReturnLifetimeBad).expect("NEGATIVE CONTROL 1: Content<'other> as Content<'de> must check and fail");
+    assert!(
+        bad_ret.lines.iter().any(|l| l.contains("UnprovenOutlives")),
+        "NEGATIVE CONTROL 1: returning Content<'other> as V::Value (= Content<'de>) must report UnprovenOutlives: {:?}",
+        bad_ret.lines
+    );
+
+    let bad_clause = run_case(Case::MismatchedClauseLifetimeBad).expect("NEGATIVE CONTROL 2: mismatched Visitor<'other> clause must not match Visitor<'de>");
+    assert!(
+        bad_clause.lines.iter().any(|l| l.contains("UnprovenOutlives")),
+        "NEGATIVE CONTROL 2: Visitor<'other, Value = Content<'other>> must NOT match Visitor<'de>::Value: {:?}",
+        bad_clause.lines
+    );
+}
+
+/// 9. Wave 19B (`OneRule { why: Unselected }` in `fallible-iterator` + `textwrap` + `hmac` +
+/// `petgraph` + `axum-core`): verifies both `blaze-typeck/src/rules/writeback/selected_rows.rs`
+/// fixes directly through `region_fixture::checked`:
+/// - (a) `owner_proj_eqs` tracks per-param rigidity: `U: FI<Error = T::Error>` keeps `T::Error`
+///   rigid so `need_from::<E, E>(e)` selects reflexive `Selected::Impl`; negative control
+///   `T: FI<Error = E>` equates `T::Error` and matches `Selected::ParamEnv { clause: 2 }`.
+/// - (b) `may_equal_in_env` compares `PNode::Opaque(k, ..)` by key: generic `G: IntoIter` does
+///   NOT shadow `impl<T: Iter> IntoIter for T` on `Opaque`; negative control `Opaque: IntoIter`
+///   keeps `Selected::OpaqueBound` (not bypassing to `Selected::Impl`).
+#[test]
+fn selected_rows_other_param_proj_eq_and_opaque_end_to_end() {
+    // Part A: `U: FI<Error = T::Error>` vs `T: FI<Error = E>`
+    {
+        let mut fx = Fx::new();
+        let sized = fx.tr("Sized", 1, Default::default(), &[]);
+        fx.lang(LangItem::Sized, sized);
+        let (p0, p1, p2) = (fx.param(0), fx.param(1), fx.param(2));
+        let unit = fx.unit();
+
+        let fi = fx.tr("FI", 1, Default::default(), &["Error"]);
+        let my_from = fx.tr("MyFrom", 2, Default::default(), &[]);
+        let impl_refl = fx.imp("impl<A> MyFrom<A> for A", 1, p0, Some((my_from, &[p0])), &[], Default::default());
+
+        let p0_from_p1 = fx.bound(my_from, &[p0, p1]);
+        fx.func("need_from", 2, &[p1], unit, [p0_from_p1].into_iter().collect());
+
+        let t_fi = fx.bound(fi, &[p0]);
+        let u_fi = fx.bound(fi, &[p1]);
+        let t_err = fx.alias(fi, "Error", &[p0]);
+        let u_err_eq_t_err = fx.proj(fi, &[p1], "Error", t_err);
+        let e_from_t_err = fx.bound(my_from, &[p2, t_err]);
+        let caller_ok = fx.func("caller_ok", 3, &[p2], unit, [t_fi, u_fi, u_err_eq_t_err, e_from_t_err].into_iter().collect());
+
+        let t_err_eq_e = fx.proj(fi, &[p0], "Error", p1);
+        let e1_from_t_err = fx.bound(my_from, &[p1, t_err]);
+        let caller_equated = fx.func("caller_equated", 2, &[p1], unit, [t_fi, t_err_eq_e, e1_from_t_err].into_iter().collect());
+        fx.finish();
+
+        // Positive: `U: FI<Error = T::Error>` keeps `T::Error` rigid -> `Selected::Impl(impl_refl)`.
+        let mut b = Bb::new();
+        let e_param = b.param("e");
+        let le = b.local(e_param);
+        let b_e = b.ty(PNode::Param(2));
+        let f = b.path_args("need_from", &[b_e, b_e]);
+        let call = b.call(f, &[le]);
+        let root = b.block(&[], Some(call));
+        let view = b.view(caller_ok, root);
+        let c = crate::region_fixture::checked(&fx, &view);
+        assert!(c.diags.is_empty(), "Part A POSITIVE diags: {:?}", c.diags);
+        let rows = c.call_selections(call);
+        assert!(
+            rows.iter().any(|r| r.trait_ == my_from && r.name.is_none() && matches!(r.selected, blaze_typeck::Selected::Impl { imp, .. } if imp == impl_refl)),
+            "Part A POSITIVE: expected Selected::Impl(impl_refl), got {rows:?}"
+        );
+
+        // Negative control: `T: FI<Error = E>` equates `T::Error` -> clause 2 (`E: MyFrom<T::Error>`)
+        // matches via `Selected::ParamEnv { clause: 2 }` rather than bypassing to `Selected::Impl`.
+        let mut b2 = Bb::new();
+        let e2 = b2.param("e");
+        let le2 = b2.local(e2);
+        let b_e2 = b2.ty(PNode::Param(1));
+        let f2 = b2.path_args("need_from", &[b_e2, b_e2]);
+        let call2 = b2.call(f2, &[le2]);
+        let root2 = b2.block(&[], Some(call2));
+        let view2 = b2.view(caller_equated, root2);
+        let c2 = crate::region_fixture::checked(&fx, &view2);
+        assert!(c2.diags.is_empty(), "Part A NEGATIVE diags: {:?}", c2.diags);
+        let rows2 = c2.call_selections(call2);
+        assert!(
+            rows2.iter().any(|r| r.trait_ == my_from && r.name.is_none() && matches!(r.selected, blaze_typeck::Selected::ParamEnv { clause: 2 })),
+            "Part A NEGATIVE CONTROL: expected Selected::ParamEnv {{ clause: 2 }}, got {rows2:?}"
+        );
+    }
+
+    // Part B: `G: IntoIter` vs `Opaque(k): IntoIter`
+    {
+        let mut fx = Fx::new();
+        let sized = fx.tr("Sized", 1, Default::default(), &[]);
+        fx.lang(LangItem::Sized, sized);
+        let p0 = fx.param(0);
+        let u8_ = fx.u8();
+        let ref_u8 = fx.r(Mutbl::Not, u8_);
+        let unit = fx.unit();
+
+        let iter_tr = fx.tr("Iter", 1, Default::default(), &["Item"]);
+        let into_iter_tr = fx.tr("IntoIter", 1, Default::default(), &["Item"]);
+        let p0_iter = fx.bound(iter_tr, &[p0]);
+        let p0_item = fx.alias(iter_tr, "Item", &[p0]);
+        let impl_into_iter = fx.imp(
+            "impl<T: Iter> IntoIter for T",
+            1,
+            p0,
+            Some((into_iter_tr, &[])),
+            &[("Item", p0_item)],
+            [p0_iter].into_iter().collect(),
+        );
+
+        let op_k = fx.opaque_key("BreakApartOpaque");
+        let op_args = fx.list(&[ref_u8]);
+        let op_ty = fx.ty(PNode::Opaque(op_k, op_args));
+        let op_iter = fx.bound(iter_tr, &[op_ty]);
+        let op_item_ref = fx.proj(iter_tr, &[op_ty], "Item", ref_u8);
+        let op_sized = fx.bound(sized, &[op_ty]);
+        fx.set_opaque_bounds(op_k, [op_iter, op_item_ref, op_sized].into_iter().collect());
+
+        fx.func("make_opaque", 0, &[], op_ty, Default::default());
+        let p0_into = fx.bound(into_iter_tr, &[p0]);
+        fx.func("extend_with", 1, &[p0], unit, [p0_into].into_iter().collect());
+
+        let caller_ok = fx.func("caller_ok", 1, &[], unit, [p0_into].into_iter().collect());
+        let op_into = fx.bound(into_iter_tr, &[op_ty]);
+        let caller_same_opaque = fx.func("caller_same_opaque", 0, &[], unit, [op_into].into_iter().collect());
+        fx.finish();
+
+        // Positive: generic `G: IntoIter` must not shadow `impl<T: Iter> IntoIter for T` for `Opaque`.
+        let mut b = Bb::new();
+        let mk = b.path(&["make_opaque"]);
+        let op_val = b.call(mk, &[]);
+        let ext = b.path(&["extend_with"]);
+        let call = b.call(ext, &[op_val]);
+        let root = b.block(&[], Some(call));
+        let view = b.view(caller_ok, root);
+        let c = crate::region_fixture::checked(&fx, &view);
+        assert!(c.diags.is_empty(), "Part B POSITIVE diags: {:?}", c.diags);
+        let rows = c.call_selections(call);
+        assert!(
+            rows.iter().any(|r| r.trait_ == into_iter_tr && r.name.is_none() && matches!(r.selected, blaze_typeck::Selected::Impl { imp, .. } if imp == impl_into_iter)),
+            "Part B POSITIVE: expected Selected::Impl(impl_into_iter), got {rows:?}"
+        );
+
+        // Negative control: caller clause `Opaque(k): IntoIter` keeps `Selected::OpaqueBound`
+        // (via `any_clause_may_match` -> `source_not_ground`) instead of bypassing to `Selected::Impl`.
+        let view2 = b.view(caller_same_opaque, root);
+        let c2 = crate::region_fixture::checked(&fx, &view2);
+        assert!(c2.diags.is_empty(), "Part B NEGATIVE diags: {:?}", c2.diags);
+        let rows2 = c2.call_selections(call);
+        assert!(
+            rows2.iter().any(|r| r.trait_ == into_iter_tr && r.name.is_none() && matches!(r.selected, blaze_typeck::Selected::OpaqueBound)),
+            "Part B NEGATIVE CONTROL: expected Selected::OpaqueBound, got {rows2:?}"
+        );
+    }
 }

@@ -1130,3 +1130,163 @@ fn impl_header_alias_selects_nested_assoc_impl() {
         );
     }
 }
+
+/// Wave 19B (1a): `owner_proj_eqs` tracks which `Param(p)` a `where` projection equality binds,
+/// so `U: FI<Error = T::Error>` (`fallible-iterator` `try_fold`/`try_rfold`) does NOT strip
+/// rigidity from `T::Error` in `E: MyFrom<T::Error>`.
+/// - POSITIVE: `caller_ok<T: FI, U: FI<Error = T::Error>, E: MyFrom<T::Error>>` calling
+///   `need_from::<E, E>(e)` selects reflexive `impl<A> MyFrom<A> for A` (`Selected::Impl`).
+/// - NEGATIVE CONTROL: `caller_equated<T: FI<Error = E>, E: MyFrom<T::Error>>` equates `T::Error`
+///   itself, so `E: MyFrom<T::Error>` matches clause 2 via `Selected::ParamEnv { clause: 2 }`.
+#[test]
+fn other_param_proj_eq_keeps_alias_rigid_for_from_reflexive_impl() {
+    use crate::portable::PNode;
+
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, clauses(&[]), &[]);
+    fx.lang(LangItem::Sized, sized);
+    let (p0, p1, p2) = (fx.param(0), fx.param(1), fx.param(2));
+    let unit = fx.unit();
+
+    let fi = fx.tr("FI", 1, clauses(&[]), &["Error"]);
+    let my_from = fx.tr("MyFrom", 2, clauses(&[]), &[]);
+    let impl_refl = fx.imp("impl<A> MyFrom<A> for A", 1, p0, Some((my_from, &[p0])), &[], clauses(&[]));
+
+    let p0_from_p1 = fx.bound(my_from, &[p0, p1]);
+    fx.func("need_from", 2, &[p1], unit, clauses(&[p0_from_p1]));
+
+    // Positive: `fn caller_ok<T, U, E>(e: E) where T: FI, U: FI<Error = T::Error>, E: MyFrom<T::Error>`
+    let t_fi = fx.bound(fi, &[p0]);
+    let u_fi = fx.bound(fi, &[p1]);
+    let t_err = fx.alias(fi, "Error", &[p0]);
+    let u_err_eq_t_err = fx.proj(fi, &[p1], "Error", t_err);
+    let e_from_t_err = fx.bound(my_from, &[p2, t_err]);
+    let caller_ok = fx.func("caller_ok", 3, &[p2], unit, clauses(&[t_fi, u_fi, u_err_eq_t_err, e_from_t_err]));
+
+    // Negative control: `fn caller_equated<T, E>(e: E) where T: FI<Error = E>, E: MyFrom<T::Error>`
+    let t_err_eq_e = fx.proj(fi, &[p0], "Error", p1);
+    let e1_from_t_err = fx.bound(my_from, &[p1, t_err]);
+    let caller_equated = fx.func("caller_equated", 2, &[p1], unit, clauses(&[t_fi, t_err_eq_e, e1_from_t_err]));
+    fx.finish();
+
+    // Positive: `need_from::<E, E>(e)` selects `impl_refl`.
+    {
+        let mut b = Bb::new();
+        let e_param = b.param("e");
+        let le = b.local(e_param);
+        let b_e = b.ty(PNode::Param(2));
+        let f = b.path_args("need_from", &[b_e, b_e]);
+        let call = b.call(f, &[le]);
+        let root = b.block(&[], Some(call));
+        let c = check_body(&fx, &b, caller_ok, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "POSITIVE diags: {:?}", c.diags);
+        let rows = c.call_selections(call);
+        assert!(
+            rows.iter().any(|r| r.trait_ == my_from && r.name.is_none() && matches!(r.selected, Selected::Impl { imp, .. } if imp == impl_refl)),
+            "POSITIVE: `U: FI<Error = T::Error>` must not strip rigidity from `T::Error`: {rows:?}"
+        );
+    }
+
+    // Negative control: `T: FI<Error = E>` DOES equate `T::Error` -> clause 2 (`E: MyFrom<T::Error>`)
+    // matches via `Selected::ParamEnv { clause: 2 }` rather than bypassing to `Selected::Impl`.
+    {
+        let mut b = Bb::new();
+        let e_param = b.param("e");
+        let le = b.local(e_param);
+        let b_e = b.ty(PNode::Param(1));
+        let f = b.path_args("need_from", &[b_e, b_e]);
+        let call = b.call(f, &[le]);
+        let root = b.block(&[], Some(call));
+        let c = check_body(&fx, &b, caller_equated, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "NEGATIVE diags: {:?}", c.diags);
+        let rows = c.call_selections(call);
+        assert!(
+            rows.iter().any(|r| r.trait_ == my_from && r.name.is_none() && matches!(r.selected, Selected::ParamEnv { clause: 2 })),
+            "NEGATIVE CONTROL: `T: FI<Error = E>` matches clause 2 via Selected::ParamEnv: {rows:?}"
+        );
+    }
+}
+
+/// Wave 19B (1b): `may_equal_in_env` compares `PNode::Opaque(k, ..)` by opaque key instead of
+/// treating it as a wildcard, so a generic caller's `G: IntoIter` (`textwrap` `break_apart` +
+/// `Extend::extend`) does NOT shadow `impl<T: Iter> IntoIter for T`.
+/// - POSITIVE: `caller_ok<G: IntoIter>()` calling `extend_with(make_opaque())` selects `Selected::Impl`.
+/// - NEGATIVE CONTROL: `caller_same_opaque() where Opaque: IntoIter` assumes `IntoIter` on the exact
+///   same `Opaque(k)` and keeps `Selected::OpaqueBound` (never bypassing to `Selected::Impl`).
+#[test]
+fn opaque_return_is_not_shadowed_by_generic_param_clause() {
+    use crate::portable::PNode;
+
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, clauses(&[]), &[]);
+    fx.lang(LangItem::Sized, sized);
+    let p0 = fx.param(0);
+    let u8_ = fx.u8();
+    let ref_u8 = fx.r(Mutbl::Not, u8_);
+    let unit = fx.unit();
+
+    let iter_tr = fx.tr("Iter", 1, clauses(&[]), &["Item"]);
+    let into_iter_tr = fx.tr("IntoIter", 1, clauses(&[]), &["Item"]);
+    let p0_iter = fx.bound(iter_tr, &[p0]);
+    let p0_item = fx.alias(iter_tr, "Item", &[p0]);
+    let impl_into_iter = fx.imp(
+        "impl<T: Iter> IntoIter for T",
+        1,
+        p0,
+        Some((into_iter_tr, &[])),
+        &[("Item", p0_item)],
+        clauses(&[p0_iter]),
+    );
+
+    let op_k = fx.opaque_key("BreakApartOpaque");
+    let op_args = fx.list(&[ref_u8]);
+    let op_ty = fx.ty(PNode::Opaque(op_k, op_args));
+    let op_iter = fx.bound(iter_tr, &[op_ty]);
+    let op_item_ref = fx.proj(iter_tr, &[op_ty], "Item", ref_u8);
+    let op_sized = fx.bound(sized, &[op_ty]);
+    fx.set_opaque_bounds(op_k, clauses(&[op_iter, op_item_ref, op_sized]));
+
+    fx.func("make_opaque", 0, &[], op_ty, clauses(&[]));
+    let p0_into = fx.bound(into_iter_tr, &[p0]);
+    fx.func("extend_with", 1, &[p0], unit, clauses(&[p0_into]));
+
+    let caller_ok = fx.func("caller_ok", 1, &[], unit, clauses(&[p0_into]));
+    let op_into = fx.bound(into_iter_tr, &[op_ty]);
+    let caller_same_opaque = fx.func("caller_same_opaque", 0, &[], unit, clauses(&[op_into]));
+    fx.finish();
+
+    // Positive: generic `G: IntoIter` in caller must not shadow `impl<T: Iter> IntoIter for T` for `Opaque`.
+    {
+        let mut b = Bb::new();
+        let mk = b.path(&["make_opaque"]);
+        let op_val = b.call(mk, &[]);
+        let ext = b.path(&["extend_with"]);
+        let call = b.call(ext, &[op_val]);
+        let root = b.block(&[], Some(call));
+        let c = check_body(&fx, &b, caller_ok, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "POSITIVE diags: {:?}", c.diags);
+        let rows = c.call_selections(call);
+        assert!(
+            rows.iter().any(|r| r.trait_ == into_iter_tr && r.name.is_none() && matches!(r.selected, Selected::Impl { imp, .. } if imp == impl_into_iter)),
+            "POSITIVE: `G: IntoIter` must not shadow `impl<T: Iter> IntoIter for T` on `Opaque`: {rows:?}"
+        );
+    }
+
+    // Negative control: caller clause on the same `Opaque(k): IntoIter` keeps `Selected::OpaqueBound`
+    // (via `any_clause_may_match` -> `source_not_ground`) instead of bypassing to `Selected::Impl`.
+    {
+        let mut b = Bb::new();
+        let mk = b.path(&["make_opaque"]);
+        let op_val = b.call(mk, &[]);
+        let ext = b.path(&["extend_with"]);
+        let call = b.call(ext, &[op_val]);
+        let root = b.block(&[], Some(call));
+        let c = check_body(&fx, &b, caller_same_opaque, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "NEGATIVE diags: {:?}", c.diags);
+        let rows = c.call_selections(call);
+        assert!(
+            rows.iter().any(|r| r.trait_ == into_iter_tr && r.name.is_none() && matches!(r.selected, Selected::OpaqueBound)),
+            "NEGATIVE CONTROL: caller clause `Opaque(k): IntoIter` keeps Selected::OpaqueBound: {rows:?}"
+        );
+    }
+}

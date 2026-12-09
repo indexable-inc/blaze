@@ -442,6 +442,85 @@ impl<'n, H: Heads + ?Sized, S: NamesSource<'n>> tc::regions::Arity for HeadsArit
     }
 }
 
+impl<'n, H: Heads + ?Sized, S: NamesSource<'n>> super::heads_regions::SuperSlots for HeadsArity<'_, H, S> {
+    fn resolve(
+        &self,
+        sub: ItemKey,
+        sup: ItemKey,
+        sub_slots: &[tc::regions::Region],
+        out: &mut blaze_own::Vec<tc::regions::Region, Alloc<'static>>,
+    ) -> bool {
+        const MAX_LTS: usize = 16;
+        const MAX_STATES: usize = 64;
+        if sub_slots.len() > MAX_LTS {
+            return false;
+        }
+        let Some(sub_lib) = self.names.key_beginning(sub.0.to_be_bytes()) else { return false };
+        let Some(sup_lib) = self.names.key_beginning(sup.0.to_be_bytes()) else { return false };
+        let mut init = [None; MAX_LTS];
+        for (dst, &src) in init.iter_mut().zip(sub_slots.iter()) {
+            *dst = Some(src);
+        }
+        let mut queue: [(LibKey, [Option<tc::regions::Region>; MAX_LTS], usize); MAX_STATES] =
+            [(sub_lib, init, sub_slots.len()); MAX_STATES];
+        let mut qlen = 1usize;
+        let mut head = 0usize;
+        let mut found: Option<([tc::regions::Region; MAX_LTS], usize)> = None;
+        while head < qlen {
+            let Some(&(cur_lib, cur_regs, cur_len)) = queue.get(head) else { return false };
+            head += 1;
+            let Some(sl) = self.heads.trait_super_lifetimes(cur_lib) else { continue };
+            for &(next_lib, e_start, e_end) in sl.edges.iter() {
+                let (Ok(es), Ok(ee)) = (usize::try_from(e_start), usize::try_from(e_end)) else {
+                    return false;
+                };
+                let Some(edge_args) = sl.args.get(es..ee) else { return false };
+                if edge_args.len() > MAX_LTS {
+                    return false;
+                }
+                let mut mapped = [None; MAX_LTS];
+                for (dst, &arg) in mapped.iter_mut().zip(edge_args.iter()) {
+                    *dst = match arg {
+                        SuperLifetime::Static => Some(tc::regions::Region::Static),
+                        SuperLifetime::Param(idx) => match usize::try_from(idx) {
+                            Ok(i) if i < cur_len => cur_regs.get(i).copied().flatten(),
+                            _ => None,
+                        },
+                        SuperLifetime::Other => None,
+                    };
+                }
+                let mlen = edge_args.len();
+                if next_lib == sup_lib {
+                    let Some(mapped_slice) = mapped.get(..mlen) else { return false };
+                    let mut concrete = [tc::regions::Region::Static; MAX_LTS];
+                    for (dst, &slot) in concrete.iter_mut().zip(mapped_slice.iter()) {
+                        let Some(r) = slot else { return false };
+                        *dst = r;
+                    }
+                    match found {
+                        None => found = Some((concrete, mlen)),
+                        Some((prev, plen)) if plen == mlen && prev.get(..plen) == concrete.get(..mlen) => {}
+                        Some(_) => return false,
+                    }
+                    continue;
+                }
+                let seen = queue
+                    .get(..qlen)
+                    .is_some_and(|s| s.iter().any(|&(k, r, l)| k == next_lib && l == mlen && r.get(..l) == mapped.get(..mlen)));
+                if !seen {
+                    let Some(slot) = queue.get_mut(qlen) else { return false };
+                    *slot = (next_lib, mapped, mlen);
+                    qlen += 1;
+                }
+            }
+        }
+        let Some((regs, len)) = found else { return false };
+        let Some(slice) = regs.get(..len) else { return false };
+        out.extend_from_slice(slice);
+        true
+    }
+}
+
 /// Whose declared lifetimes [`declared_lifetimes`] reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Declared {

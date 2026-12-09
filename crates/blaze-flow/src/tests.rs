@@ -3264,3 +3264,97 @@ fn linear_scaling_large_drop_and_borrow_body_and_bit_parallel_loan_mask() {
     assert!(mrec.moves.is_empty());
     assert!(mrec.borrows.is_empty());
 }
+
+/// Match guard fake shallow borrow (`BorrowKind::Shallow`) over a scrutinee whose variant payload
+/// is already mutably borrowed by a `ref mut` pattern binding (`miniz_oxide` `CallbackOut::Buf(ref
+/// mut cb) if cb.out_buf.len() ...`):
+/// - POSITIVE: `cb = &mut (*self as Buf).0` followed by `fake = &shallow (*self)`, reading through
+///   `cb` in the guard, `FakeUse(fake)`, and writing through `cb` in the arm body -> accepted AND
+///   certified by `cert::certify_flow`.
+/// - NEGATIVE 1: writing `*self` during the guard while `fake = &shallow (*self)` is live -> MUST
+///   be rejected by both `check` and `cert::certify_flow`.
+/// - NEGATIVE 2: real discriminant `Switch` on `*self` while `cb = &mut (*self as Buf).0` is live
+///   -> MUST still be rejected (`E0503`), proving only erased fake borrows skip the issuance read.
+#[test]
+fn shallow_fake_borrow_allows_pattern_ref_mut_but_blocks_guard_writes() {
+    let alloc = crate::test_alloc();
+    let sp = Span { lo: 0, hi: 0 };
+
+    // POSITIVE: `cb = &mut (*_1 as V0).0; fake = &shallow (*_1); _ = *cb; fake = fake; *cb = const;`
+    {
+        let mut b = FlowBuilder::new_in(5, 1, alloc);
+        let deref_self = b.project(Place(1), Proj::Deref);
+        let variant_buf = b.project(deref_self, Proj::Downcast(0));
+        let payload = b.project(variant_buf, Proj::Field(0));
+        let cb_deref = b.project(Place(2), Proj::Deref);
+        let o_cb = b.origin(false);
+        let o_fake = b.origin(false);
+        b.mentions(2, o_cb);
+        b.mentions(3, o_fake);
+        let bb = b.block();
+        b.start(bb);
+        b.borrow(Place(2), BorrowKind::Mut, payload, o_cb, sp);
+        b.borrow(Place(3), BorrowKind::Shallow, deref_self, o_fake, sp);
+        // Guard reads through `cb`, then `FakeUse(fake)`.
+        b.assign(Place(4), Operand::Copy(cb_deref), sp);
+        b.assign(Place(3), Operand::Copy(Place(3)), sp);
+        // Arm body mutates through `cb`.
+        b.assign(cb_deref, Operand::Const, sp);
+        b.assign(Place(0), Operand::Const, sp);
+        b.ret(sp);
+        let flow = b.finish().expect("valid positive flow");
+        let rec = crate::record::check(&flow, alloc).expect("check");
+        assert!(
+            rec.moves.is_empty() && rec.borrows.is_empty(),
+            "POSITIVE: ref mut + &shallow guard must pass: moves={:?} borrows={:?}",
+            rec.moves,
+            rec.borrows,
+        );
+        assert!(rec.proof.is_some(), "POSITIVE: check must mint Checked proof");
+        assert!(crate::cert::certify_flow(&flow, alloc).is_ok(), "POSITIVE: TCB verifier must certify");
+    }
+
+    // NEGATIVE 1: guard writes `*self` while `&shallow (*self)` is live (no `ref mut` binding at all).
+    {
+        let mut b = FlowBuilder::new_in(4, 1, alloc);
+        let deref_self = b.project(Place(1), Proj::Deref);
+        let o_fake = b.origin(false);
+        b.mentions(2, o_fake);
+        let bb = b.block();
+        b.start(bb);
+        b.borrow(Place(2), BorrowKind::Shallow, deref_self, o_fake, sp);
+        // Guard mutates `*self` before `FakeUse(fake)`.
+        b.assign(deref_self, Operand::Const, sp);
+        b.assign(Place(2), Operand::Copy(Place(2)), sp);
+        b.assign(Place(0), Operand::Const, sp);
+        b.ret(sp);
+        let flow = b.finish().expect("valid negative1 flow");
+        let rec = crate::record::check(&flow, alloc).expect("check");
+        assert!(!rec.borrows.is_empty(), "NEGATIVE 1: writing scrutinee while &shallow is live must fail");
+        assert!(crate::cert::certify_flow(&flow, alloc).is_err(), "NEGATIVE 1: TCB verifier must reject");
+    }
+
+    // NEGATIVE 2: real `Switch` on `*self` while `cb = &mut (*self as V0).0` is live -> MUST fail.
+    {
+        let mut b = FlowBuilder::new_in(4, 1, alloc);
+        let deref_self = b.project(Place(1), Proj::Deref);
+        let variant_buf = b.project(deref_self, Proj::Downcast(0));
+        let payload = b.project(variant_buf, Proj::Field(0));
+        let cb_deref = b.project(Place(2), Proj::Deref);
+        let o_cb = b.origin(false);
+        b.mentions(2, o_cb);
+        let bb0 = b.block();
+        let bb1 = b.block();
+        b.start(bb0);
+        b.borrow(Place(2), BorrowKind::Mut, payload, o_cb, sp);
+        b.switch(deref_self, &[bb1], sp);
+        b.start(bb1);
+        b.assign(cb_deref, Operand::Const, sp);
+        b.assign(Place(0), Operand::Const, sp);
+        b.ret(sp);
+        let flow = b.finish().expect("valid negative2 flow");
+        let rec = crate::record::check(&flow, alloc).expect("check");
+        assert!(!rec.borrows.is_empty(), "NEGATIVE 2: Switch on *self while payload is mutably borrowed must fail");
+        assert!(crate::cert::certify_flow(&flow, alloc).is_err(), "NEGATIVE 2: TCB verifier must reject");
+    }
+}

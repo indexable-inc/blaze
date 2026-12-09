@@ -260,8 +260,10 @@ struct Walk<'w, 'c, A: Allocator + Copy> {
     outlives_log_overflow: bool,
     /// How many impls' where-clauses are being related around this point ([`Walk::impl_where`]).
     nested: u32,
-    /// Guard against re-entrant alias normalization inside [`Walk::erased_sides_norm`].
-    in_erased_norm: bool,
+    /// Re-entrancy depth inside [`Walk::erased_sides_norm`], capped at `MAX_ERASED_NORM_DEPTH`
+    /// so multi-step normalization (e.g. `Map<I, Opaque>::Item` checking `Opaque: FnMut<(I::Item,)>`)
+    /// can normalize inner aliases while remaining strictly bounded.
+    erased_norm_depth: u8,
     /// Active and already-proven `(imp, env)` pairs whose impl parameters are all bound,
     /// preventing coinductive self-referential `impl_where` cycles and redundant re-proofs
     /// across giant trait stacks.
@@ -271,6 +273,9 @@ struct Walk<'w, 'c, A: Allocator + Copy> {
     comp_stack: [Option<CompFrame<'c>>; COMP_STACK_CAP],
     comp_sp: usize,
 }
+
+/// Maximum re-entrancy depth for [`Walk::erased_sides_norm`].
+const MAX_ERASED_NORM_DEPTH: u8 = 4;
 
 /// Maximum number of trait/projection arguments cached in normalized form for [`AskAt`].
 const MAX_NORM_ARGS: usize = 8;
@@ -662,7 +667,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         if self.erased_sides_raw(a, b) {
             return true;
         }
-        if self.in_erased_norm {
+        if self.erased_norm_depth >= MAX_ERASED_NORM_DEPTH {
             return false;
         }
         self.erased_sides_norm(a, b, false, false)
@@ -677,7 +682,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         if self.erased_sides_raw(clause_arg, goal_arg) {
             return true;
         }
-        if self.in_erased_norm {
+        if self.erased_norm_depth >= MAX_ERASED_NORM_DEPTH {
             return false;
         }
         self.erased_sides_norm(clause_arg, goal_arg, allow_alias, true)
@@ -803,7 +808,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         self.budget = self.budget.min(4096);
         let env_mark = self.envs.len();
         let seen_mark = self.impl_seen.len();
-        self.in_erased_norm = true;
+        self.erased_norm_depth = self.erased_norm_depth.saturating_add(1);
         let mut stack: [Option<NormFrame<'c>>; MAX_FRAMES] = [None; MAX_FRAMES];
         let mut sp = 0usize;
         let mut budget = 1024u32;
@@ -958,7 +963,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 sp = top_idx;
             }
         }
-        self.in_erased_norm = false;
+        self.erased_norm_depth = self.erased_norm_depth.saturating_sub(1);
         self.impl_seen.truncate(seen_mark);
         self.truncate_envs(env_mark);
         self.budget = saved_budget.saturating_sub(1);
@@ -2390,25 +2395,32 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                                 if self.alias_assumed_outlives(cur, region)? {
                                     continue;
                                 }
-                                // Builtin `<async { .. } as Future>::Output` (and `<async { .. } as IntoFuture>::Output`):
-                                // slice the future's trailing `count(output)` output slots so
-                                // `F::Output: 'r` constrains only `Output`'s slots (and any
-                                // captures linked to them by `coroutine.rs`'s requirements), never
-                                // unrelated captures of `F`.
-                                let kids = self.kids_of(cur)?;
-                                if kids.len() == 1
-                                    && name == blaze_typeck::Name::of("Output")
-                                    && (self.selected.is_future_trait(trait_) || self.selected.is_into_future_trait(trait_))
+                                // Normalize through non-impl sources (caller `ExProj` bounds such
+                                // as `R: SliceIndex<[u8], Output = [u8]>`, associated-type item
+                                // bounds, opaque/dyn projections, builtin `FnOnce::Output` and
+                                // `<async { .. } as Future/IntoFuture>::Output`) before falling
+                                // back to requiring the alias's own arguments to outlive `region`
+                                // (which would spuriously demand `R: 'a` -> `ParamOutlivesUnread`).
+                                if self.fits(cur).is_ok()
                                     && let Ok(own) = self.own(cur)
+                                    && let Ok(kids) = self.kids_of(cur)
+                                    && kids.len() != 0
                                     && let Some((_, rest)) = cur.slots.split(own)
-                                    && let Ok((subj, _)) = self.kid(cur, &kids, rest, 0)
-                                    && let Ok(Resolved::Side(raw_subj)) = self.resolve(subj)
+                                    && let Ok((raw_subj, _)) = self.kid(cur, &kids, rest, 0)
+                                    && let Ok(Resolved::Side(raw_subj)) = self.resolve(raw_subj)
                                 {
-                                    let subj = self.try_normalize_subject(raw_subj, d)?;
-                                    if let Ok(PNode::Future(_, output, _)) = self.node(subj) {
-                                        let out_side = self.future_output_side(cur.ty, subj, output)?;
-                                        enter = Some((out_side, d + 1));
-                                        continue;
+                                    let subj = match self.try_normalize_subject(raw_subj, d) {
+                                        Ok(s) => s,
+                                        Err(Refused::Unselected { .. }) => raw_subj,
+                                        Err(e) => return Err(e),
+                                    };
+                                    match self.try_normalize_non_impl(cur, kids.len(), subj, trait_, name) {
+                                        Ok(Some(val)) => {
+                                            enter = Some((val, d + 1));
+                                            continue;
+                                        }
+                                        Ok(None) | Err(Refused::Unselected { .. }) => {}
+                                        Err(e) => return Err(e),
                                     }
                                 }
                             }
@@ -2823,7 +2835,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         // Speculative erased-equality normalization only reads the impl's associated type head;
         // when all impl type parameters are already bound by the header walk, running `impl_where`
         // cannot bind any type parameter and would emit redundant speculative work/constraints.
-        if self.in_erased_norm && self.envs.all_types_bound(env) {
+        if self.erased_norm_depth > 0 && self.envs.all_types_bound(env) {
             return Ok(());
         }
         let cacheable = self.envs.all_impl_bound(env, lifetimes);
@@ -3969,7 +3981,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         if self.erased_sides(c_self, subject) {
             return Ok(true);
         }
-        if !self.in_erased_norm
+        if self.erased_norm_depth == 0
             && let Some((_, crest)) = clause.slots.split(c_own)
             && let Ok((c0, _)) = self.kid(clause, ckids, crest, 0)
             && let Ok(Resolved::Side(c0)) = self.resolve(c0)
@@ -4432,7 +4444,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             // alongside `RpcNodeCoreFor<N>: TempoEthApiBounds`), then `X` (`RpcNodeCoreFor<N>`)
             // is also an ancestor whose trait bounds constrain `cur` even after `blaze-typeck`
             // normalized `<X as Tr>::Assoc` to `cur` in body types.
-            if !self.in_erased_norm
+            if self.erased_norm_depth == 0
                 && matches!(self.node(cur), Ok(PNode::Alias { .. } | PNode::Param(_)))
                 && let Some(oenv) = self.envs.owner_env()
             {
@@ -4498,7 +4510,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 *slot = Some(inner);
                 qtail += 1;
             }
-            if !self.in_erased_norm && matches!(self.node(inner), Ok(PNode::Alias { .. })) && self.fits(inner).is_ok() {
+            if self.erased_norm_depth == 0 && matches!(self.node(inner), Ok(PNode::Alias { .. })) && self.fits(inner).is_ok() {
                 let (norm, did) = self.try_normalize_subject_flag(inner, 0)?;
                 if did {
                     if let Some(slot) = out.get_mut(len) {
@@ -5350,7 +5362,7 @@ fn walker<'w, 'c, 'k: 'c, A: Allocator + Copy>(
         outlives_log_len: 0,
         outlives_log_overflow: false,
         nested: 0,
-        in_erased_norm: false,
+        erased_norm_depth: 0,
         impl_seen,
         walk_stack: [None; WALK_STACK_CAP],
         walk_sp: 0,

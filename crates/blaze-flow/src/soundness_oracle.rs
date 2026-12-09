@@ -1419,22 +1419,24 @@ pub fn explore_concrete_ub<'a, A: Allocator>(
                             }
                             let mut updated = *br;
                             updated.index_choice = idx_choice;
-                            apply_loan_conflicts(
-                                flow,
-                                &mut updated.state,
-                                &mut updated.causes,
-                                res.local,
-                                res.cell_mask,
-                                AccessSpec {
-                                    stmt,
-                                    place,
-                                    write: is_write,
-                                    deep: is_deep,
-                                    drop: false,
-                                    is_borrow_or_activate: true,
-                                    except: None,
-                                },
-                            );
+                            if bkind != BorrowKind::Shallow {
+                                apply_loan_conflicts(
+                                    flow,
+                                    &mut updated.state,
+                                    &mut updated.causes,
+                                    res.local,
+                                    res.cell_mask,
+                                    AccessSpec {
+                                        stmt,
+                                        place,
+                                        write: is_write,
+                                        deep: is_deep,
+                                        drop: false,
+                                        is_borrow_or_activate: true,
+                                        except: None,
+                                    },
+                                );
+                            }
                             if loan_idx < MAX_TRACKED_LOANS {
                                 updated.state.loan_cell_mask[loan_idx] = res.cell_mask;
                                 updated.incoming_loans |= loan_bit;

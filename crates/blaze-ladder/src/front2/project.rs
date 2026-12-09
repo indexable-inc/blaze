@@ -939,10 +939,40 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         }
         // Type checking normally materializes callee heads. The effect driver's early
         // exit inspects their parameter bounds, so an absent head must never look unmarked.
+        // Borrow checking (`gather_callees_and_seeds`) also reads the heads and regions of
+        // `PNode::FnDef(key, _)` value items (e.g. `unwrap_or_else(PoisonError::into_inner)`)
+        // and callable `Def::Static`/`Def::Const` items; a member key whose container has not
+        // been materialized in this fresh world has no `r.keys.origin(key)` entry yet, so fall
+        // back to a full check whenever any such item head cannot be ensured.
+        let mut ensure_or_bail = |key: blaze_typeck::ItemKey| -> bool {
+            if !r.store.fns.contains_key(&key) && !r.store.ctors.contains_key(&key) {
+                ensure_effect_item(&mut r, key);
+                if !r.store.fns.contains_key(&key) && !r.store.ctors.contains_key(&key) {
+                    return false;
+                }
+            }
+            true
+        };
         for &callee in checked.callees.column::<1>() {
-            if !r.store.fns.contains_key(&callee) && !r.store.ctors.contains_key(&callee) {
-                ensure_effect_item(&mut r, callee);
-                if !r.store.fns.contains_key(&callee) && !r.store.ctors.contains_key(&callee) {
+            if !ensure_or_bail(callee) {
+                return None;
+            }
+        }
+        let mut has_value_callable = false;
+        for node in checked.types.view().nodes() {
+            if let blaze_typeck::PNode::FnDef(key, _) = *node {
+                if !ensure_or_bail(key) {
+                    return None;
+                }
+            } else if matches!(*node, blaze_typeck::PNode::FnPtr(..) | blaze_typeck::PNode::Dynamic(_)) {
+                has_value_callable = true;
+            }
+        }
+        if has_value_callable {
+            for &def in checked.expr_defs.column::<1>() {
+                if let blaze_typeck::Def::Static(key, _) | blaze_typeck::Def::Const(key) = def
+                    && !ensure_or_bail(key)
+                {
                     return None;
                 }
             }

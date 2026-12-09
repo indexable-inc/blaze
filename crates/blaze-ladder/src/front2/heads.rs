@@ -2614,7 +2614,7 @@ fn opaque_filed<'n, H: Heads, S: NamesSource<'n>>(
     let laid = lay_listed(b, tys, env, v, (op, &[]), self_regions, captures, alloc)?;
     let arity = HeadsArity { heads, opaques: captures.counts, names: b.resolver.names };
     let made = [(me, captured)];
-    let cx = hreg::Cx { v, facts: &arity, written: &laid, scope, made: &made, alloc };
+    let cx = hreg::Cx { v, facts: &arity, supers: Some(&arity), written: &laid, scope, made: &made, alloc };
     // Where the two producers meet: the captured lifetimes by the opaque's rule and its
     // `use<..>`, read again from its text.
     let mut by_rule: blaze_own::Vec<Region, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
@@ -2651,7 +2651,7 @@ fn async_future_filed<'n, H: Heads, S: NamesSource<'n>>(
     let laid = lay_listed(b, tys, env, v, (op, &[]), self_regions, captures, alloc)?;
     let arity = HeadsArity { heads, opaques: captures.counts, names: b.resolver.names };
     let made = [(me, captured)];
-    let cx = hreg::Cx { v, facts: &arity, written: &laid, scope, made: &made, alloc };
+    let cx = hreg::Cx { v, facts: &arity, supers: Some(&arity), written: &laid, scope, made: &made, alloc };
     let head = match hreg::opaque_regions(&cx, tys, op, count, captured) {
         Ok(h) => h,
         Err(why) => return Ok(Err(RegionGap::Clauses(why))),
@@ -2708,7 +2708,7 @@ fn with_own_param_bounds<'n, H: Heads, S: NamesSource<'n>>(
     let mut ptypes: blaze_own::Vec<lf::TypeId, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
     let _ = hreg::param_bound_types(v, tys.view(), preds, &mut ptypes);
     let laid = lay_written(b, tys, env, v, &ptypes, given, opaques, alloc)?;
-    let cx = hreg::Cx { v, facts: arity, written: &laid, scope, made: &[], alloc };
+    let cx = hreg::Cx { v, facts: arity, supers: None, written: &laid, scope, made: &[], alloc };
     let mut cols: blaze_own::Vec<tc::region_facts::ClauseRegions<Alloc<'static>>, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
     hreg::param_bound_clauses(&cx, tys, preds, &mut cols);
     extract_elaborated_param_bounds(tys.view(), regions_store, arity, &cols, &mut merged, alloc);
@@ -2796,7 +2796,7 @@ fn const_regions<'n, H: Heads, S: NamesSource<'n>>(
                     let mut hr = HeadRegions::new_in(params, alloc);
                     hr.sig = Some(sig_col);
                     let laid = lay_listed(b, tys, env, v, (preds, &[]), given, Captures::NONE, alloc)?;
-                    let cx = hreg::Cx { v, facts: &arity, written: &laid, scope, made: &[], alloc };
+                    let cx = hreg::Cx { v, facts: &arity, supers: Some(&arity), written: &laid, scope, made: &[], alloc };
                     match hreg::fill_clauses(&cx, tys, preds, container_heads, &mut hr) {
                         Ok(()) => super::head_record::FiledRegions::new(hr, &arity, tys.view(), alloc).map_err(RegionGap::Record),
                         Err(why) => Err(RegionGap::Clauses(why)),
@@ -2839,6 +2839,18 @@ impl<'n, H: Heads + ?Sized, S: NamesSource<'n>> tc::regions::Arity for MemberAri
     }
     fn trait_lifetimes(&self, trait_: ItemKey) -> tc::regions::Count {
         tc::regions::Arity::trait_lifetimes(&self.heads, trait_)
+    }
+}
+
+impl<'n, H: Heads + ?Sized, S: NamesSource<'n>> hreg::SuperSlots for MemberArity<'_, H, S> {
+    fn resolve(
+        &self,
+        sub: ItemKey,
+        sup: ItemKey,
+        sub_slots: &[Region],
+        out: &mut blaze_own::Vec<Region, Alloc<'static>>,
+    ) -> bool {
+        hreg::SuperSlots::resolve(&self.heads, sub, sup, sub_slots, out)
     }
 }
 
@@ -6804,7 +6816,7 @@ impl<'n> Store<'n> {
                         ident.push(Region::Param(i));
                     }
                     let made = [(alias, &ident[..])];
-                    let cx = hreg::Cx { v: &mv, facts: &arity, written: &laid, scope: &assoc_scope, made: &made, alloc };
+                    let cx = hreg::Cx { v: &mv, facts: &arity, supers: Some(&arity), written: &laid, scope: &assoc_scope, made: &made, alloc };
                     let head = hreg::clause_regions(&cx, &mut self.tys, &ap, pcount, None).map_err(RegionGap::Clauses);
                     let view = self.tys.view();
                     Ok(AssocRound::Made(head.and_then(|h| super::head_record::FiledRegions::new(h, &arity, view, alloc).map_err(RegionGap::Record))))
@@ -6883,7 +6895,7 @@ impl<'n> Store<'n> {
                 if let Ok(own_bounds) = with_own_param_bounds(&b, &mut self.tys, &self.regions, &arity, &env, v, &preds, &scope, SelfGiven::NONE, Captures::NONE, alloc)
                     && let Ok(laid) = lay_listed(&b, &mut self.tys, &env, v, (&preds, &[]), SelfGiven { param_bounds: &own_bounds, ..SelfGiven::NONE }, Captures::NONE, alloc)
                 {
-                    let cx = hreg::Cx { v, facts: &arity, written: &laid, scope: &scope, made: &[], alloc };
+                    let cx = hreg::Cx { v, facts: &arity, supers: Some(&arity), written: &laid, scope: &scope, made: &[], alloc };
                     if let Ok(h) = hreg::clause_regions(&cx, &mut self.tys, &preds, scope.params(), None) {
                         let view = self.tys.view();
                         for cv in h.clauses.iter() {
@@ -6931,7 +6943,7 @@ impl<'n> Store<'n> {
             let own_bounds = with_own_param_bounds(&b, &mut self.tys, &self.regions, &arity, &env, v, &preds, &scope, SelfGiven::NONE, Captures::NONE, alloc)?;
             let trait_given = SelfGiven { param_bounds: &own_bounds, ..SelfGiven::NONE };
             let laid = lay_listed(&b, &mut self.tys, &env, v, (&preds, &[]), trait_given, Captures::NONE, alloc)?;
-            let cx = hreg::Cx { v, facts: &arity, written: &laid, scope: &scope, made: &[], alloc };
+            let cx = hreg::Cx { v, facts: &arity, supers: Some(&arity), written: &laid, scope: &scope, made: &[], alloc };
             let own = hreg::clause_regions(&cx, &mut self.tys, &preds, scope.params(), None);
             let members = match &own {
                 Ok(h) => {
@@ -7080,7 +7092,7 @@ impl<'n> Store<'n> {
                                         ident.push(Region::Param(i));
                                     }
                                     let made = [(alias, &ident[..])];
-                                    let cx = hreg::Cx { v: mv, facts: &arity, written: &laid, scope: &assoc_scope, made: &made, alloc };
+                                    let cx = hreg::Cx { v: mv, facts: &arity, supers: Some(&arity), written: &laid, scope: &assoc_scope, made: &made, alloc };
                                     let head = hreg::clause_regions(&cx, &mut self.tys, &ap, assoc_scope.params(), None).map_err(RegionGap::Clauses);
                                     let view = self.tys.view();
                                     head.and_then(|h| super::head_record::FiledRegions::new(h, &arity, view, alloc).map_err(RegionGap::Record))
@@ -7331,7 +7343,7 @@ impl<'n> Store<'n> {
             let own_bounds = with_own_param_bounds(&b, &mut self.tys, &self.regions, &arity, &env, v, &preds, &scope, SelfGiven::NONE, Captures::NONE, alloc)?;
             let adt_given = SelfGiven { param_bounds: &own_bounds, ..SelfGiven::NONE };
             let laid = lay_listed(&b, &mut self.tys, &env, v, (&preds, &written.0), adt_given, Captures::NONE, alloc)?;
-            let cx = hreg::Cx { v, facts: &arity, written: &laid, scope: &scope, made: &[], alloc };
+            let cx = hreg::Cx { v, facts: &arity, supers: Some(&arity), written: &laid, scope: &scope, made: &[], alloc };
             let mut head = hreg::adt_regions(&cx, &mut self.tys, &preds, &field_at.0).map_err(RegionGap::Clauses);
             if let Ok(ref mut h) = head {
                 for (vi, var) in variants.iter().enumerate() {
@@ -7723,7 +7735,7 @@ impl<'n> Store<'n> {
             let header_read = hreg::header_types(v, self_written, trait_path, &mut header);
             let laid = lay_written(&b, &mut self.tys, &env, v, &header, SelfGiven::from(self_given), Captures::NONE, alloc)?;
             let arity = HeadsArity { heads: &self.maps, opaques: &[], names };
-            let cx = hreg::Cx { v, facts: &arity, written: &laid, scope: &scope, made: &[], alloc };
+            let cx = hreg::Cx { v, facts: &arity, supers: Some(&arity), written: &laid, scope: &scope, made: &[], alloc };
             let trait_ref = match (trait_path, written) {
                 (Some(path), Some((tk, args))) => Some(hreg::TraitRef { path, trait_: checker_of(tk), args }),
                 _ => None,
@@ -7956,12 +7968,12 @@ impl<'n> Store<'n> {
                             };
                             let arity = HeadsArity { heads: &self.maps, opaques: &[], names };
                             if !own_lifetimes {
-                                let cx = hreg::Cx { v: mv, facts: &arity, written: &laid, scope: &scope, made: &[], alloc };
+                                let cx = hreg::Cx { v: mv, facts: &arity, supers: Some(&arity), written: &laid, scope: &scope, made: &[], alloc };
                                 with alloc = alloc {
                                     assoc_cols.0.push(hreg::impl_assoc(&cx, self.tys.view(), hreg::AssocAt { name: assoc_name, written: written_t, ty: value }));
                                 }
                             } else if let Ok(gat_scope) = scope.with_gat_lifetimes(mv, alloc) {
-                                let cx = hreg::Cx { v: mv, facts: &arity, written: &laid, scope: &gat_scope, made: &[], alloc };
+                                let cx = hreg::Cx { v: mv, facts: &arity, supers: Some(&arity), written: &laid, scope: &gat_scope, made: &[], alloc };
                                 if let Ok(col) = hreg::impl_assoc(&cx, self.tys.view(), hreg::AssocAt { name: assoc_name, written: written_t, ty: value }) {
                                     with alloc = alloc {
                                         assoc_cols.0.push(Ok(col));
@@ -7978,7 +7990,7 @@ impl<'n> Store<'n> {
                 res?;
             }
             let laid = lay_listed(&b, &mut self.tys, &env, v, (&preds, &[]), impl_given, Captures::NONE, alloc)?;
-            let cx = hreg::Cx { v, facts: &arity, written: &laid, scope: &scope, made: &[], alloc };
+            let cx = hreg::Cx { v, facts: &arity, supers: Some(&arity), written: &laid, scope: &scope, made: &[], alloc };
             let head = header_head.and_then(|mut h| {
                 hreg::fill_clauses(&cx, &mut self.tys, &preds, None, &mut h)?;
                 assoc_cols.0.reverse();
@@ -9224,7 +9236,7 @@ impl<'n> Store<'n> {
                         let own_bounds = with_own_param_bounds(&b, &mut self.tys, &self.regions, &arity, &env, v, preds, &fn_scope, self_laid, sink.captures(), alloc)?;
                         let fn_given = SelfGiven { param_bounds: &own_bounds, ..self_laid };
                         let laid = lay_listed(&b, &mut self.tys, &env, v, (preds, &[]), fn_given, sink.captures(), alloc)?;
-                        let cx = hreg::Cx { v, facts: &arity, written: &laid, scope: &fn_scope, made: &[], alloc };
+                        let cx = hreg::Cx { v, facts: &arity, supers: Some(&arity), written: &laid, scope: &fn_scope, made: &[], alloc };
                         match hreg::fill_clauses(&cx, &mut self.tys, preds, container_heads, &mut hr) {
                             Ok(()) => {
                                 let view = self.tys.view();
