@@ -2,7 +2,10 @@
 
 <p>
   <a href="https://ix.dev/blaze/">
-    <img alt="blaze — The Rust compiler built for AI agents" src="docs/assets/blaze-og.webp" width="100%">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/brand/fire/header-dark.webp">
+      <img alt="blaze" src="docs/brand/fire/header-light.webp" width="344" height="184">
+    </picture>
   </a>
 </p>
 

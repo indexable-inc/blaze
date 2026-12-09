@@ -1,28 +1,21 @@
 /**
- * Regenerates all README visual assets directly from `site/`'s sources of truth:
- *   1. `docs/assets/blaze-og.webp` — optimized animated WebP from `site/static/og.mp4`
- *      using temporal dead-band stabilization + cropped zero-RGB transparent delta patches
- *      encoded with `cwebp -m 6` and muxed with `webpmux` (nearly 2x smaller than the MP4,
- *      ~4x smaller than naive ffmpeg libwebp_anim, and fast VP8 hardware decode).
- *   2. `docs/assets/blaze-scoreboard-{light,dark}.svg` — pixel-faithful CRT scoreboard
+ * Regenerates README SVG assets directly from `site/`'s sources of truth:
+ *   1. `docs/assets/blaze-scoreboard-{light,dark}.svg` — pixel-faithful CRT scoreboard
  *      generated directly from `site/gen/home.ts` (`SPEED_ROWS` & `SPEED_NOTE`) and
  *      `site/styles/home.css`'s exact casing/CRT palette.
- *   3. `docs/assets/btn-*-{light,dark}.svg` and `docs/assets/status-*-{light,dark}.svg` —
+ *   2. `docs/assets/btn-*-{light,dark}.svg` and `docs/assets/status-*-{light,dark}.svg` —
  *      bespoke light/dark bevelled SVG link buttons & status pills matching `ix.dev/blaze`
  *      so `README.md` has zero bare links, zero emojis, and zero third-party badge clutter.
  *
  * Usage:
  *   cd site && bun run og
  */
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 const SITE_DIR = path.resolve(import.meta.dir, '..');
 const REPO_ROOT = path.resolve(SITE_DIR, '..');
 const OUT_DIR = path.join(REPO_ROOT, 'docs/assets');
-const OG_MP4 = path.join(SITE_DIR, 'static/og.mp4');
 const HOME_TS = path.join(SITE_DIR, 'gen/home.ts');
 
 mkdirSync(OUT_DIR, { recursive: true });
@@ -68,188 +61,7 @@ function esc(s: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Locate libwebp tools (cwebp + webpmux) via PATH or sibling of magick/ffmpeg
-// ---------------------------------------------------------------------------
-function resolveLibwebpBin(tool: 'cwebp' | 'webpmux'): string | null {
-	const which = spawnSync('which', [tool], { encoding: 'utf8' });
-	if (which.status === 0 && which.stdout.trim()) return which.stdout.trim();
-	for (const host of ['magick', 'ffmpeg']) {
-		const hostPath = spawnSync('which', [host], { encoding: 'utf8' }).stdout.trim();
-		if (!hostPath) continue;
-		const probe = process.platform === 'darwin' ? ['otool', ['-L', hostPath]] : ['ldd', [hostPath]];
-		const out = spawnSync(probe[0] as string, probe[1] as string[], { encoding: 'utf8' }).stdout;
-		const m = out.match(/(\/[^\s]+libwebp(?:\.\d+)*\.(?:dylib|so(?:\.\d+)*))/);
-		if (m) {
-			const candidate = path.resolve(path.dirname(m[1]), '..', 'bin', tool);
-			if (existsSync(candidate)) return candidate;
-		}
-	}
-	return null;
-}
-
-// ---------------------------------------------------------------------------
-// 3. Encode optimized animated WebP (docs/assets/blaze-og.webp)
-// ---------------------------------------------------------------------------
-function buildAnimatedOgWebp(): { width: number; height: number; fps: number; frames: number; bytes: number; encoder: string } {
-	const width = 900;
-	const height = 472;
-	const fps = 10;
-	const thresh = 16; // suppresses H.264 ±1..3 shimmer while keeping crisp moving pixel-art edges
-	const outPath = path.join(OUT_DIR, 'blaze-og.webp');
-
-	const cwebp = resolveLibwebpBin('cwebp');
-	const webpmux = resolveLibwebpBin('webpmux');
-
-	if (!cwebp || !webpmux) {
-		const res = spawnSync(
-			'ffmpeg',
-			[
-				'-nostdin',
-				'-y',
-				'-v',
-				'error',
-				'-i',
-				OG_MP4,
-				'-vf',
-				`fps=${fps},scale=${width}:${height}:flags=lanczos`,
-				'-c:v',
-				'libwebp_anim',
-				'-loop',
-				'0',
-				'-compression_level',
-				'4',
-				'-quality',
-				'72',
-				'-preset',
-				'picture',
-				'-an',
-				outPath,
-			],
-			{ encoding: 'utf8' },
-		);
-		if (res.status !== 0) throw new Error(`ffmpeg failed: ${res.stderr}`);
-		return { width, height, fps, frames: 0, bytes: statSync(outPath).size, encoder: 'ffmpeg/libwebp_anim' };
-	}
-
-	const rawRes = spawnSync(
-		'ffmpeg',
-		[
-			'-nostdin',
-			'-v',
-			'error',
-			'-i',
-			OG_MP4,
-			'-vf',
-			`fps=${fps},scale=${width}:${height}:flags=lanczos`,
-			'-f',
-			'rawvideo',
-			'-pix_fmt',
-			'rgb24',
-			'pipe:1',
-		],
-		{ maxBuffer: 256 * 1024 * 1024 },
-	);
-	if (rawRes.status !== 0) throw new Error(`ffmpeg raw extract failed: ${rawRes.stderr?.toString()}`);
-	const raw = rawRes.stdout as Buffer;
-	const frameBytes = width * height * 3;
-	const nFrames = Math.floor(raw.length / frameBytes);
-	if (nFrames < 2) throw new Error(`Expected >=2 frames from ${OG_MP4}, got ${nFrames}`);
-
-	const workDir = mkdtempSync(path.join(tmpdir(), 'blaze-og-webp-'));
-	try {
-		const writePng = (filePath: string, buf: Buffer, w: number, h: number, pixFmt: 'rgb24' | 'rgba') => {
-			const r = spawnSync(
-				'ffmpeg',
-				['-nostdin', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', pixFmt, '-s', `${w}x${h}`, '-i', 'pipe:0', filePath],
-				{ input: buf },
-			);
-			if (r.status !== 0) throw new Error(`ffmpeg png write failed: ${r.stderr?.toString()}`);
-		};
-
-		const prev = Buffer.from(raw.subarray(0, frameBytes));
-		const delay = Math.round(1000 / fps);
-		const muxArgs: string[] = [];
-
-		// Frame 0: full crisp keyframe (opaque)
-		const f0Png = path.join(workDir, 'f0000.png');
-		const f0Webp = path.join(workDir, 'f0000.webp');
-		writePng(f0Png, prev, width, height, 'rgb24');
-		const r0 = spawnSync(cwebp, ['-quiet', '-q', '82', '-m', '6', f0Png, '-o', f0Webp], { encoding: 'utf8' });
-		if (r0.status !== 0) throw new Error(`cwebp frame 0 failed: ${r0.stderr}`);
-		muxArgs.push('-frame', f0Webp, `+${delay}+0+0+0+b`);
-
-		let emitted = 1;
-		for (let f = 1; f < nFrames; f++) {
-			const off = f * frameBytes;
-			let minX = width;
-			let minY = height;
-			let maxX = -1;
-			let maxY = -1;
-			for (let y = 0; y < height; y++) {
-				for (let x = 0; x < width; x++) {
-					const idx = (y * width + x) * 3;
-					if (
-						Math.abs(raw[off + idx] - prev[idx]) > thresh ||
-						Math.abs(raw[off + idx + 1] - prev[idx + 1]) > thresh ||
-						Math.abs(raw[off + idx + 2] - prev[idx + 2]) > thresh
-					) {
-						if (x < minX) minX = x;
-						if (y < minY) minY = y;
-						if (x > maxX) maxX = x;
-						if (y > maxY) maxY = y;
-					}
-				}
-			}
-			if (maxX < minX) continue;
-			// WebP ANMF frame offsets must be even
-			minX &= ~1;
-			minY &= ~1;
-			const bw = maxX - minX + 1;
-			const bh = maxY - minY + 1;
-			// Zero-initialized RGBA => unchanged pixels are literal (0,0,0,0) so VP8 skips empty macroblocks
-			const patch = Buffer.alloc(bw * bh * 4);
-			for (let y = 0; y < bh; y++) {
-				for (let x = 0; x < bw; x++) {
-					const srcIdx = ((minY + y) * width + (minX + x)) * 3;
-					if (
-						Math.abs(raw[off + srcIdx] - prev[srcIdx]) > thresh ||
-						Math.abs(raw[off + srcIdx + 1] - prev[srcIdx + 1]) > thresh ||
-						Math.abs(raw[off + srcIdx + 2] - prev[srcIdx + 2]) > thresh
-					) {
-						const dstIdx = (y * bw + x) * 4;
-						patch[dstIdx] = raw[off + srcIdx];
-						patch[dstIdx + 1] = raw[off + srcIdx + 1];
-						patch[dstIdx + 2] = raw[off + srcIdx + 2];
-						patch[dstIdx + 3] = 255;
-						prev[srcIdx] = raw[off + srcIdx];
-						prev[srcIdx + 1] = raw[off + srcIdx + 1];
-						prev[srcIdx + 2] = raw[off + srcIdx + 2];
-					}
-				}
-			}
-			const pngPath = path.join(workDir, `f${String(f).padStart(4, '0')}.png`);
-			const webpPath = path.join(workDir, `f${String(f).padStart(4, '0')}.webp`);
-			writePng(pngPath, patch, bw, bh, 'rgba');
-			const rc = spawnSync(cwebp, ['-quiet', '-q', '66', '-alpha_q', '100', '-m', '6', pngPath, '-o', webpPath], {
-				encoding: 'utf8',
-			});
-			if (rc.status !== 0) throw new Error(`cwebp frame ${f} failed: ${rc.stderr}`);
-			muxArgs.push('-frame', webpPath, `+${delay}+${minX}+${minY}+0+b`);
-			emitted++;
-		}
-
-		const rm = spawnSync(webpmux, [...muxArgs, '-loop', '0', '-bgcolor', '18,23,19,255', '-o', outPath], {
-			encoding: 'utf8',
-		});
-		if (rm.status !== 0) throw new Error(`webpmux failed: ${rm.stderr}`);
-		return { width, height, fps, frames: emitted, bytes: statSync(outPath).size, encoder: 'cwebp+webpmux (zero-RGB delta)' };
-	} finally {
-		rmSync(workDir, { recursive: true, force: true });
-	}
-}
-
-// ---------------------------------------------------------------------------
-// 4. Website-derived CRT Scoreboard SVG (light & dark outer typography,
+// 2. Website-derived CRT Scoreboard SVG (light & dark outer typography,
 //    authentic `.machine` vintage CRT bezel matching site/styles/home.css)
 // ---------------------------------------------------------------------------
 const SANS = `-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif`;
@@ -540,14 +352,6 @@ function buildStatusSvg(s: StatusSpec, mode: 'light' | 'dark'): string {
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
-const skipWebp = process.argv.includes('--svg-only');
-if (!skipWebp) {
-	const og = buildAnimatedOgWebp();
-	console.log(
-		`blaze-og.webp: ${og.width}x${og.height} @ ${og.fps}fps (${og.frames} frames) -> ${(og.bytes / 1024).toFixed(1)} KB [${og.encoder}]`,
-	);
-}
-
 const { rows, note } = loadSpeedData();
 for (const mode of ['light', 'dark'] as const) {
 	writeFileSync(path.join(OUT_DIR, `blaze-scoreboard-${mode}.svg`), buildScoreboardSvg(mode, rows, note));
