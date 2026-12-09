@@ -226,23 +226,40 @@ impl Drop for ParMapScratchGuard {
     }
 }
 
-/// Stage-scoped compiled declarative macro cache (`Prepares`), shared across all crates in one
-/// `Names` stage so `core`/`std`/`serde`/`cfg_if!` macros are lexed and compiled once per build
-/// and freed cleanly when the stage finishes (rule 70).
-pub(crate) struct SharedPrepares(blaze_scope::resolve::SharedPrepares<bstd::mem::SharedBump>);
+/// Stage-scoped compiled declarative macro cache (`Prepares`) and optional Wave-0 pre-parsed ZIR
+/// outline cache (`PreparsedOutlines`), shared across all crates in one `Names` stage so
+/// `core`/`std`/`serde`/`cfg_if!` macros and source outlines are built once per build and freed
+/// cleanly when the stage finishes (rule 70).
+pub(crate) struct SharedPrepares {
+    inner: blaze_scope::resolve::SharedPrepares<bstd::mem::SharedBump>,
+    outlines: Option<crate::engine_names::engine_outlines::PreparsedOutlines>,
+}
 
 impl SharedPrepares {
-    pub(crate) fn new(kept: blaze_own::SharedAlloc<'static>) -> Result<Self, blaze_mem::MemError> {
+    pub(crate) fn with_outlines(
+        kept: blaze_own::SharedAlloc<'static>,
+        outlines: crate::engine_names::engine_outlines::PreparsedOutlines,
+    ) -> Result<Self, blaze_mem::MemError> {
         let bump = bstd::mem::SharedBump::new(PREPARES_RESERVE, Tag::Expand)?;
-        Ok(Self(blaze_scope::resolve::SharedPrepares::new(bump, kept)))
+        Ok(Self {
+            inner: blaze_scope::resolve::SharedPrepares::new(bump, kept),
+            outlines: Some(outlines),
+        })
     }
 
     pub(crate) fn share(&self) -> Self {
-        Self(self.0.share())
+        Self {
+            inner: self.inner.share(),
+            outlines: self.outlines.as_ref().map(crate::engine_names::engine_outlines::PreparsedOutlines::share),
+        }
+    }
+
+    pub(crate) fn outlines(&self) -> Option<&crate::engine_names::engine_outlines::PreparsedOutlines> {
+        self.outlines.as_ref()
     }
 
     fn prepares(&self) -> &Prepares<'static> {
-        self.0.prepares()
+        self.inner.prepares()
     }
 }
 
@@ -417,6 +434,8 @@ struct FilePar<'p> {
     in_par_map: AtomicUsize,
     /// D189 block-scope strategy selected by the enclosing [`ScopeJob`].
     block_scopes: blaze_scope::surface::BlockScopes,
+    /// Stage-wide Wave-0 pre-parsed ZIR outline cache (`None` outside `engine_names`).
+    outlines: Option<&'p crate::engine_names::engine_outlines::PreparsedOutlines>,
 }
 
 struct ParMapGuard<'a>(&'a AtomicUsize);
@@ -605,6 +624,132 @@ impl Par for FilePar<'_> {
         out: &mut blaze_own::AVec<'a, blaze_zir::file_items::Outline<'a>>,
     ) -> Result<(), blaze_scope::resolve::NamesError<'a>> {
         let par_workers = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
+        if let Some(cache) = self.outlines {
+            use crate::engine_names::engine_outlines::OutlineCacheKey;
+            if files.len() == 1 {
+                let text = files[0].1;
+                let key = OutlineCacheKey::of(text, edition, defaults);
+                if let Some(hit) = cache.get_key_into(&key, alloc) {
+                    out.push(hit);
+                    return Ok(());
+                }
+                let parsed = blaze_scope::resolve::SharedOutline::parse_with_defaults(text, edition, defaults, self.heap);
+                out.push(parsed.copy_into(alloc));
+                cache.insert_key(key, parsed);
+                return Ok(());
+            }
+            let n = files.len();
+            let mut cached_slots: blaze_own::Vec<Option<blaze_zir::file_items::Outline<'a>>, blaze_own::Alloc<'a>> =
+                blaze_own::Vec::with_capacity_in(n, alloc);
+            let mut misses: blaze_own::Vec<(usize, OutlineCacheKey), Global> = blaze_own::Vec::new_in(Global);
+            for (idx, &(_, text)) in files.iter().enumerate() {
+                let key = OutlineCacheKey::of(text, edition, defaults);
+                if let Some(hit) = cache.get_key_into(&key, alloc) {
+                    cached_slots.push(Some(hit));
+                } else {
+                    cached_slots.push(None);
+                    misses.push((idx, key));
+                }
+            }
+            if !misses.is_empty() {
+                let heap = self.heap;
+                if misses.len() < 2 || par_workers <= 1 {
+                    for &(idx, key) in misses.iter() {
+                        let Some(&(_, text)) = files.get(idx) else { continue };
+                        let parsed = blaze_scope::resolve::SharedOutline::parse_with_defaults(text, edition, defaults, heap);
+                        if let Some(slot) = cached_slots.get_mut(idx) {
+                            *slot = Some(parsed.copy_into(alloc));
+                        }
+                        cache.insert_key(key, parsed);
+                    }
+                } else {
+                    let miss_count = misses.len();
+                    let misses_slice = misses.as_slice();
+                    let next = AtomicUsize::new(0);
+                    let next_ref = &next;
+                    let scope = self.cx.scope();
+                    scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
+                    let helpers = par_workers.saturating_sub(1).min(miss_count.saturating_sub(1));
+                    let mut jobs = blaze_own::Vec::with_capacity_in(helpers, alloc);
+                    for _ in 0..helpers {
+                        jobs.push(scope.may_overlap("names: outline module file", 64 << 10, move |_| {
+                            let mut local: blaze_own::Vec<(usize, blaze_scope::resolve::SharedOutline<'static>), blaze_own::SharedAlloc<'static>> =
+                                blaze_own::Vec::new_in(heap);
+                            loop {
+                                let m = next_ref.fetch_add(1, Ordering::Relaxed);
+                                let Some(&(file_idx, _)) = misses_slice.get(m) else { break };
+                                let Some(&(_, text)) = files.get(file_idx) else { break };
+                                let parsed = blaze_scope::resolve::SharedOutline::parse_with_defaults(text, edition, defaults, heap);
+                                local.push((m, parsed));
+                            }
+                            Ok::<_, core::convert::Infallible>(local)
+                        }));
+                    }
+                    let mut miss_slots: blaze_own::Vec<Option<blaze_scope::resolve::SharedOutline<'static>>, blaze_own::SharedAlloc<'static>> =
+                        blaze_own::Vec::with_capacity_in(miss_count, heap);
+                    miss_slots.resize_with(miss_count, || None);
+                    loop {
+                        let m = next_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(file_idx, _)) = misses_slice.get(m) else { break };
+                        let Some(&(_, text)) = files.get(file_idx) else { break };
+                        let parsed = blaze_scope::resolve::SharedOutline::parse_with_defaults(text, edition, defaults, heap);
+                        if let Some(slot) = miss_slots.get_mut(m) {
+                            *slot = Some(parsed);
+                        }
+                    }
+                    let mut failed = None;
+                    for job in jobs {
+                        match job.join(self.cx) {
+                            Ok(local) => {
+                                for (m, parsed) in local {
+                                    if let Some(slot) = miss_slots.get_mut(m) {
+                                        *slot = Some(parsed);
+                                    }
+                                }
+                            }
+                            Err(why) => {
+                                failed.get_or_insert((krate, why));
+                            }
+                        }
+                    }
+                    let joined = scope.join(self.cx);
+                    if let Some((path, why)) = failed.or_else(|| joined.err().map(|why| (krate, why))) {
+                        let words = blaze_own::format_in!(self.heap, "{why}");
+                        return Err(blaze_scope::resolve::NamesError::OutlineWorker {
+                            krate,
+                            path,
+                            why: blaze_own::Box::leak_static(words.into_boxed_str()),
+                        });
+                    }
+                    for (m, slot) in miss_slots.into_iter().enumerate() {
+                        let Some(&(file_idx, key)) = misses_slice.get(m) else { continue };
+                        let parsed = match slot {
+                            Some(file) => file,
+                            None => {
+                                let Some(&(_, text)) = files.get(file_idx) else { continue };
+                                blaze_scope::resolve::SharedOutline::parse_with_defaults(text, edition, defaults, heap)
+                            }
+                        };
+                        if let Some(dst) = cached_slots.get_mut(file_idx) {
+                            *dst = Some(parsed.copy_into(alloc));
+                        }
+                        cache.insert_key(key, parsed);
+                    }
+                }
+            }
+            out.reserve(n);
+            for (idx, slot) in cached_slots.into_iter().enumerate() {
+                match slot {
+                    Some(outlined) => out.push(outlined),
+                    None => {
+                        let Some(&(_, text)) = files.get(idx) else { continue };
+                        let parsed = blaze_scope::resolve::SharedOutline::parse_with_defaults(text, edition, defaults, self.heap);
+                        out.push(parsed.into_frame(alloc));
+                    }
+                }
+            }
+            return Ok(());
+        }
         if files.len() < 2 || par_workers <= 1 {
             return self.meter.outline_files(krate, files, edition, defaults, alloc, out);
         }
@@ -785,7 +930,7 @@ fn blocks_differential(
                 proc_exports_cache: core::cell::OnceCell::new(),
                 activity: job.board.map(|board| (board, job.clock)),
             };
-            let par = FilePar { cx: &span, meter: metered, heap: job.kept, workers: job.workers, oracle: NamesOracle::Off, now, seen: RefCell::new(None), in_par_map: AtomicUsize::new(0), block_scopes: blaze_scope::surface::BlockScopes::Modules };
+            let par = FilePar { cx: &span, meter: metered, heap: job.kept, workers: job.workers, oracle: NamesOracle::Off, now, seen: RefCell::new(None), in_par_map: AtomicUsize::new(0), block_scopes: blaze_scope::surface::BlockScopes::Modules, outlines: None };
             // The differential's two solves take bytes and check them again: an oracle's path,
             // off the command's (`--block-scopes=bodies` only).
             let deps = with alloc = alloc {
@@ -988,6 +1133,7 @@ fn resolve_single_pass(
             seen: RefCell::new(None),
             in_par_map: AtomicUsize::new(0),
             block_scopes,
+            outlines: shared_prepares.and_then(SharedPrepares::outlines),
         };
         let solved = crate::work::unwinding(|| match shared_prepares {
             Some(shared) => resolve_crate_verified_with(&job.input, job.deps, job.sysroot, &par_texts, job.at, &par, shared.prepares(), resolve_opts, bump),
