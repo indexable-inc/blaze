@@ -30,7 +30,7 @@ use bfind_extract::{
 };
 use blaze_own::{Heap, SharedAlloc, String as OwnString, Vec as OwnVec};
 use blaze_sys::posix::io::{
-    Advice, CWD, FlockOp, MapFlags, OpenFlags, OwnedFd, Prot, close, flock, madvise, mmap, munmap,
+    Advice, CWD, LockOp, MapFlags, OpenFlags, OwnedFd, Prot, close, flock, madvise, mmap, munmap,
     openat, pread, pwrite,
 };
 use blaze_sys::posix::proc::stat_fd;
@@ -4174,7 +4174,7 @@ where
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        match flock(lock_fd.fd(), FlockOp::ExclusiveNonBlock) {
+        match flock(lock_fd.fd(), LockOp::EXCLUSIVE | LockOp::NONBLOCK) {
             Ok(()) => break,
             Err(e) if e == Errno::Again || e == Errno::Intr => {
                 if Instant::now() >= deadline {
@@ -4204,7 +4204,7 @@ where
         Ok(len)
     })();
 
-    let _ = flock(lock_fd.fd(), FlockOp::Unlock);
+    let _ = flock(lock_fd.fd(), LockOp::UNLOCK);
     let _ = close(lock_fd);
     result
 }

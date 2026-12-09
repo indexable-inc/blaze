@@ -278,12 +278,13 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
             MOST_WALKED,
             self.scratch,
             &mut self.made_buf,
+            self.heap.shared(),
         );
         *self.verify_ns = self.verify_ns.saturating_add(verify_maker.verify_ns);
         let verified_closed = verify_maker.last_verified_closed;
         drop(verify_maker);
         match step {
-            Ok((Stepped::Found(key), was_edge_hit, resolved_lir_key, _)) => {
+            Ok((Stepped::Found(key), was_edge_hit, resolved_lir_key, _, _)) => {
                 *self.cached += 1;
                 if let Some(lk) = resolved_lir_key {
                     with alloc = self.heap.alloc() { set_row_lir_key(self.row_lir_keys, row, lk); }
@@ -308,9 +309,13 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                 )?;
                 with alloc = self.heap.alloc() { self.outcomes.push(outcome); }
             }
-            Ok((Stepped::Made(key), _, resolved_lir_key, _)) => {
-                *self.compiled += 1;
-                if kind == RowKind::Instance {
+            Ok((Stepped::Made(key), _, resolved_lir_key, _, adopted_handoff)) => {
+                if adopted_handoff {
+                    *self.cached += 1;
+                } else {
+                    *self.compiled += 1;
+                }
+                if !adopted_handoff && kind == RowKind::Instance {
                     match self.dep_air_pool.keep(self.ids.lookup(), self.snapshot, tabled, || {
                         self.maker.encode_air_in(tabled, self.heap.shared())
                     }) {
@@ -361,7 +366,7 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                     with alloc = self.heap.alloc() { self.outcomes.push(RowOutcome::Keyed(key)); }
                 }
             }
-            Ok((Stepped::Unkeyed(_), _, _, captured_lir)) => {
+            Ok((Stepped::Unkeyed(_), _, _, captured_lir, _)) => {
                 *self.unkeyed += 1;
                 if let Some(top) = self.top_stats.as_deref_mut()
                     && let Some(sizes) = self.maker.take_last_make()
@@ -607,6 +612,13 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                     enclosers,
                     lir_key_spec,
                     verify_candidate,
+                    code_flight: self
+                        .codes
+                        .flight_root()
+                        .zip(pend.key().and_then(|key| {
+                            cold_flight_key(key, lir_only_instance, lir_key_ctx)
+                        }))
+                        .map(|(root, key)| (root.to_path_buf(), key, lir_only_instance)),
                 };
                 if let Some(slot) = self.pending_rows.get_mut(rel) {
                     *slot = Some(pend);
@@ -835,7 +847,11 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                         found_outcome(self.codes, key)
                     }
                     Stepped::Made(key) => {
-                        *self.compiled += 1;
+                        if done.adopted_handoff {
+                            *self.cached += 1;
+                        } else {
+                            *self.compiled += 1;
+                        }
                         let is_closed = if let Some(ik) = instance_key {
                             Some(record_verified_any(
                                 self.verified,
@@ -1346,13 +1362,14 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
                 MOST_WALKED,
                 &mut state.scratch,
                 &mut serial_made_buf,
+                inputs.heap.shared(),
             );
             uncached_verifies = uncached_verifies.saturating_add(verify_maker.uncached_verifies);
             state.counts.verify_ns = state.counts.verify_ns.saturating_add(verify_maker.verify_ns);
             let verified_closed = verify_maker.last_verified_closed;
             drop(verify_maker);
             match step {
-                Ok((Stepped::Found(key), was_edge_hit, resolved_lir_key, _)) => {
+                Ok((Stepped::Found(key), was_edge_hit, resolved_lir_key, _, _)) => {
                     state.counts.cached += 1;
                     if let Some(lk) = resolved_lir_key {
                         with alloc = inputs.heap.alloc() { set_row_lir_key(&mut state.row_lir_keys, row, lk); }
@@ -1377,9 +1394,13 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
                     )?;
                     with alloc = inputs.heap.alloc() { state.outcomes.push(outcome); }
                 }
-                Ok((Stepped::Made(key), _, resolved_lir_key, _)) => {
-                    state.counts.compiled += 1;
-                    if kind == RowKind::Instance {
+                Ok((Stepped::Made(key), _, resolved_lir_key, _, adopted_handoff)) => {
+                    if adopted_handoff {
+                        state.counts.cached += 1;
+                    } else {
+                        state.counts.compiled += 1;
+                    }
+                    if !adopted_handoff && kind == RowKind::Instance {
                         match inputs.dep_air_pool.keep(ids.lookup(), inputs.crates.snapshot(), tabled, || {
                             state.maker.encode_air_in(tabled, inputs.heap.shared())
                         }) {
@@ -1428,7 +1449,7 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
                         with alloc = inputs.heap.alloc() { state.outcomes.push(RowOutcome::Keyed(key)); }
                     }
                 }
-                Ok((Stepped::Unkeyed(_), _, _, captured_lir)) => {
+                Ok((Stepped::Unkeyed(_), _, _, captured_lir, _)) => {
                     state.counts.unkeyed += 1;
                     if let Some(top) = state.top_stats.as_mut()
                         && let Some(sizes) = state.maker.take_last_make()

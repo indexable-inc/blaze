@@ -162,6 +162,7 @@ blaze-text.workspace = true
 blaze-code-db.workspace = true
 blaze-git.workspace = true
 blaze-git-fetch.workspace = true
+blaze-sha1.workspace = true
 # `check`'s lints (lints.rs): the rules over a file's lint units, their findings and words; the
 # root manifest's `[workspace.metadata.blaze] lints` step read with blaze-toml.
 blaze-lint.workspace = true
@@ -195,7 +196,6 @@ blaze-own = { workspace = true, features = ["std", "testing"] }
 blaze-tar.workspace = true
 blaze-deflate.workspace = true
 blaze-git-fetch.workspace = true
-blaze-sha1.workspace = true
 # The HTTP origin's test publishes a signed origin (`read::publish`, behind `sign`) of segments
 # sealed by blaze-cas.
 blaze-remote = { workspace = true, default-features = false, features = ["sign"] }

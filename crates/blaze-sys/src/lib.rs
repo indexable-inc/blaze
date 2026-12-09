@@ -147,6 +147,9 @@ pub mod macos_proc;
 #[cfg(unix)]
 pub mod posix;
 
+pub mod power;
+pub use power::{PowerSource, performance_cores, power_source};
+
 /// The process's facts (page size, clock ticks, capability words, the vDSO's address): one
 /// value handed in, with one source per kind of process (D185).
 #[cfg(unix)]

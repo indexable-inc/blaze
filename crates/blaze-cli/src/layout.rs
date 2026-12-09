@@ -50,7 +50,7 @@ pub enum Why {
     Bootstrap,
     /// Read by the store's collector to keep what the binaries that ran use.
     Collector,
-    /// A live helper listens in it.
+    /// Live processes coordinate through it.
     LiveHelper,
     /// Fetched over the network: a clean never makes the next command fetch it again.
     Fetched,
@@ -65,7 +65,7 @@ impl fmt::Display for Why {
         f.write_str(match self {
             Why::Bootstrap => "made by the bootstrap builder, no command rebuilds it",
             Why::Collector => "the store's collector reads it to keep what the binaries that ran use",
-            Why::LiveHelper => "a live journal helper's socket is in it",
+            Why::LiveHelper => "live processes coordinate through it",
             Why::Fetched => "fetched over the network; a clean never makes the next command fetch it again",
             Why::History => "each run's telemetry, history no command makes again",
             Why::Ignore => "keeps blaze's folder out of the checkout's git status; not state",
@@ -133,10 +133,12 @@ const OWN_PATH: &blaze_paths::ConstPath = &blaze_paths::home::paths::ROOT.join("
 
 /// THE TABLE. A row's path is its writer's constant where the writer names it whole, else the
 /// writer's parts joined (the test below holds each equal to its writer's).
-pub const LAYOUT: [Row; 24] = [
+pub const LAYOUT: [Row; 26] = [
     CHECKOUT,
     STORE,
     home(blaze_paths::home::BINS, "immutable CAS blaze binary snapshots with atomic current/previous symlinks (bin_shelf.rs)", true, Scope::Kept(Why::Bootstrap)),
+    home(blaze_paths::home::SLOTS, "kernel-locked CPU slot files `<0..N>.lock` shared across worktrees (blaze-core cpu_slots.rs)", true, Scope::Kept(Why::LiveHelper)),
+    home(blaze_paths::home::INFLIGHT, "per-key compiler lock files (single_flight.rs)", true, Scope::Kept(Why::LiveHelper)),
     home(crate::toolchain::SHELF, "the toolchain shelf: the pinned std records and clang (toolchain.rs; blaze-proc-macro native_setting.rs `SHELF_DIR`)", true, Scope::Kept(Why::Fetched)),
     home(crate::fetch::SOURCES, "the locked dependency sources, one record a unit (fetch.rs)", true, Scope::Kept(Why::Fetched)),
     home(crate::remote_checkout::REMOTE_CHECKOUTS, "content-addressed remote GitHub checkouts, `<40-hex-sha>` (remote_checkout.rs)", true, Scope::Kept(Why::Fetched)),
@@ -177,7 +179,7 @@ pub const LAYOUT: [Row; 24] = [
 
 // The table's promises, checked when it compiles (rule 76): `--all` removes only rebuildable
 // home folders; [`CHECKOUT`] and [`STORE`] are the one row of their scope; every path is
-// `.blaze` or beneath `.blaze/`.
+// `.blaze` or beneath `.blaze/`; rows for the same place never overlap.
 const _: () = {
     let (mut checkouts, mut stores, mut i) = (0, 0, 0);
     while i < LAYOUT.len() {
@@ -192,13 +194,41 @@ const _: () = {
             stores += 1;
         }
         let path = row.path.as_bytes();
-        let is_root = path.len() == 6 && path[0] == b'.' && path[1] == b'b' && path[2] == b'l' && path[3] == b'a' && path[4] == b'z' && path[5] == b'e';
-        let under_root = path.len() > 7 && path[0] == b'.' && path[1] == b'b' && path[6] == b'/';
+        let root = b".blaze";
+        let is_root = path.len() == root.len() && starts_with(path, root);
+        let under_root = path.len() > 7 && starts_with(path, b".blaze/");
         assert!(is_root || under_root, "a row's path is `.blaze` or beneath `.blaze/`");
+        let mut j = 0;
+        while j < i {
+            let other = &LAYOUT[j];
+            if matches!((row.place, other.place), (Place::Home, Place::Home) | (Place::Checkout, Place::Checkout)) {
+                let other = other.path.as_bytes();
+                assert!(!at_or_beneath(path, other) && !at_or_beneath(other, path), "layout rows of one place must not overlap");
+            }
+            j += 1;
+        }
         i += 1;
     }
     assert!(checkouts == 1 && stores == 1, "one row of the checkout's scope, one of the store's");
 };
+
+const fn starts_with(path: &[u8], prefix: &[u8]) -> bool {
+    if path.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if path[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn at_or_beneath(path: &[u8], parent: &[u8]) -> bool {
+    starts_with(path, parent) && (path.len() == parent.len() || path[parent.len()] == b'/')
+}
 
 /// The rows `scope` names, in the table's order.
 pub fn of(scope: Scope) -> impl Iterator<Item = &'static Row> {
@@ -223,7 +253,7 @@ mod tests {
     }
 
     fn beneath(path: &str, row: &str) -> bool {
-        path == row || path.strip_prefix(row).is_some_and(|rest| rest.starts_with('/'))
+        at_or_beneath(path.as_bytes(), row.as_bytes())
     }
 
     /// Every writer's path constant is a row (the shelf's clang beneath one); no two rows of
@@ -235,6 +265,8 @@ mod tests {
         let v2 = crate::scripts::STORE_UNDER_HOME;
         let home_paths = [
             std::string::String::from(crate::clean::HOME_STORE),
+            std::string::String::from(blaze_paths::home::SLOTS),
+            std::string::String::from(blaze_paths::home::INFLIGHT),
             std::format!("{blaze}/{}", crate::store::plain_place::STORE_ROOT),
             std::string::String::from(crate::toolchain::SHELF),
             std::string::String::from(crate::fetch::SOURCES),
@@ -257,6 +289,14 @@ mod tests {
         for path in home_paths.iter() {
             let row = row_of(Place::Home, path).unwrap_or_else(|| panic!("the home's {path} is written and in no row"));
             assert_eq!(row.path, path.as_str(), "the home's {path} is beneath a row, not one");
+        }
+        for folder in [
+            blaze_paths::home::names::INFLIGHT,
+            crate::git_replay::REPLAY_ROOT,
+            crate::native_cc_cache::CC_OBJECTS_ROOT,
+        ] {
+            let path = std::format!("{}/{folder}", crate::clean::HOME_STORE);
+            assert_eq!(row_of(Place::Home, &path).map(|row| row.scope), Some(Scope::Store));
         }
         let clang = row_of(Place::Home, blaze_proc_macro::native_setting::SHELF_DIR).expect("the shelf's clang");
         assert_eq!(clang.path, crate::toolchain::SHELF, "the clang shelf is not beneath the toolchain shelf");

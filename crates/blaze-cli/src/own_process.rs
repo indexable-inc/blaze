@@ -4629,6 +4629,7 @@ where
             enclosers: job.enclosers,
             lir_key_spec: None,
             verify_candidate: None,
+            code_flight: None,
         };
         let Some(pool) = self.pool.as_ref() else {
             return Err(LoopError::Parent(ParentError::NothingAsked));

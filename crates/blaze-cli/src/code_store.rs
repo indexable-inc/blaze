@@ -34,10 +34,95 @@ use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_ids::ContentId;
 use blaze_keyed::kind::ReservedTag;
 use blaze_keyed::store::Put;
+use blaze_ladder::body_ids::{EntryForm, Form, LIR_STUB_MAGIC};
 use blaze_ladder::code_records::{CodeClass, CodeKey, CodeStore, StoreError};
+use blaze_ladder::run::make_one::export_lto::BuiltLirView;
 use blaze_own::Vec as OwnVec;
 
+use crate::single_flight::{
+    FlightError, FlightKey, FlightRunError, OsSingleFlight, SingleFlightLimits,
+};
 use crate::store::plain_place::{COMMIT_BYTES, StoreAlloc};
+
+/// A cold record may carry the LIR that must be staged before its walk stub is published.
+pub(crate) struct CodeHandoff {
+    pub(crate) entry: std::vec::Vec<u8>,
+    pub(crate) lir: Option<std::vec::Vec<u8>>,
+}
+
+impl CodeHandoff {
+    pub(crate) fn from_record(entry: &[u8], lir: Option<&[u8]>, lir_only: bool) -> Option<Self> {
+        if entry.starts_with(LIR_STUB_MAGIC) != lir_only {
+            return None;
+        }
+        let lir = if lir_only { Some(lir?.to_vec()) } else { None };
+        Some(Self { entry: entry.to_vec(), lir })
+    }
+
+    fn decode(mut bytes: std::vec::Vec<u8>, lir_only: bool) -> Option<Self> {
+        if !lir_only {
+            return Some(Self { entry: bytes, lir: None });
+        }
+        let len_at = bytes.len().checked_sub(4)?;
+        let lir_len = u32::from_le_bytes(bytes[len_at..].try_into().ok()?) as usize;
+        let lir_at = len_at.checked_sub(lir_len)?;
+        bytes.truncate(len_at);
+        let lir = bytes.split_off(lir_at);
+        BuiltLirView::open(&lir).ok()?;
+        Some(Self { entry: bytes, lir: Some(lir) })
+    }
+
+    fn publish(mut self, driver: &OsSingleFlight, key: FlightKey) -> std::io::Result<()> {
+        if let Some(lir) = self.lir {
+            let len = u32::try_from(lir.len()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+            self.entry.extend_from_slice(&lir);
+            self.entry.extend_from_slice(&len.to_le_bytes());
+        }
+        driver.store_handoff_bytes(key, &self.entry)
+    }
+}
+
+pub(crate) fn single_flight_code_entry<E>(
+    store_root: &std::path::Path,
+    key: CodeKey,
+    lir_only: bool,
+    mut verify: impl FnMut(&[u8]) -> Result<bool, E>,
+    compile: impl FnOnce() -> Result<Option<CodeHandoff>, E>,
+) -> Result<Option<CodeHandoff>, FlightRunError<E>> {
+    let flight = OsSingleFlight::new(store_root.to_path_buf(), SingleFlightLimits::default());
+    let key = FlightKey::code(key.0.0);
+    let io =
+        |source| FlightRunError::Flight(FlightError::Io { path: flight.handoff_path(key), source });
+    flight.execute_or_wait(
+        key,
+        || {
+            let Some(entry) = flight
+                .load_handoff_bytes(key)
+                .map_err(&io)?
+                .and_then(|bytes| CodeHandoff::decode(bytes, lir_only))
+            else {
+                return Ok(None);
+            };
+            if entry.entry.starts_with(LIR_STUB_MAGIC) != lir_only {
+                return Ok(None);
+            }
+            let rows = EntryForm.reads(&entry.entry).map_err(|why| {
+                io(std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string()))
+            })?;
+            if rows == 0 || verify(&entry.entry).map_err(FlightRunError::Compile)? {
+                Ok(Some(Some(entry)))
+            } else {
+                Ok(None)
+            }
+        },
+        || {
+            if let Some(entry) = compile().map_err(FlightRunError::Compile)? {
+                entry.publish(&flight, key).map_err(&io)?;
+            }
+            Ok(None)
+        },
+    )
+}
 
 // Every code entry is filed under [`ReservedTag::Code`] in the plain store's index (blaze-keyed's
 // registry of reserved tags). A record under a code key with another tag is refused by name,
@@ -47,9 +132,7 @@ use crate::store::plain_place::{COMMIT_BYTES, StoreAlloc};
 /// command's [`Lent`]; every byte a get returns lives as long.
 pub(crate) struct HomeCodeStore<'m, D: Driver> {
     lent: &'m Lent<D, StoreAlloc>,
-    /// Commits made on the command's path (the arena past `COMMIT_BYTES`).
-    #[allow(dead_code, reason = "read by the tests; the profile row that shows it is owed")]
-    pub commits: u32,
+    flight_root: Option<std::path::PathBuf>,
     /// Every key this run's code came from or went to: each entry found or put, each pointer
     /// found or pointed and its target. The program's root names exactly these and the start
     /// list's (store/roots.rs `keep_program`): code reaches the store through this handle
@@ -101,7 +184,7 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
         let lent_pointers = RefCell::new(Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None }));
         HomeCodeStore {
             lent,
-            commits: 0,
+            flight_root: None,
             opened_gen,
             reached: RefCell::new(std::vec::Vec::new_in(alloc)), toolchain: std::vec::Vec::new_in(alloc),
             lent_entries,
@@ -112,6 +195,26 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
             #[cfg(test)]
             pin_lir_payloads: true,
         }
+    }
+
+    pub(crate) fn with_flight_home(
+        mut self,
+        cx: &bstd::Cx,
+        home: Option<crate::store::HomeRoot<'_>>,
+    ) -> Self {
+        if !cx.is_simulated() && cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            self.flight_root = home.map(|home| match home {
+                crate::store::HomeRoot::BlazeHome(path) => std::path::PathBuf::from(path),
+                crate::store::HomeRoot::UserHome(path) => {
+                    std::path::Path::new(path).join(crate::store::HOME_FOLDER)
+                }
+            });
+        }
+        self
+    }
+
+    pub(crate) fn flight_root(&self) -> Option<&std::path::Path> {
+        self.flight_root.as_deref()
     }
 
     fn pin_committed(&self, key: CodeKey, cas: CasKey) -> Result<(), StoreError> {
@@ -132,7 +235,6 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
     /// sweeping an unrooted mid-walk segment can always be restored by [`Self::ensure_persisted`].
     pub(crate) fn commit_and_pin(&mut self, key: CodeKey) -> Result<(), StoreError> {
         self.lent.commit().map_err(|error| refused(key, error))?;
-        self.commits += 1;
         let mut idx = 0usize;
         while idx < self.pending_puts.len() {
             let cas = self.pending_puts[idx];
@@ -314,7 +416,6 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
                 self.commit_and_pin(key)?;
             } else {
                 self.lent.commit().map_err(|error| refused(key, error))?;
-                self.commits += 1;
             }
         }
         let cas = CasKey(key.0);

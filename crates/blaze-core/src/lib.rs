@@ -86,6 +86,7 @@ pub mod cgroup;
     reason = "getpriority and setpriority on the calling process, each one call behind a safe function"
 )]
 pub mod cores;
+pub mod cpu_slots;
 pub mod create_process;
 pub mod decimal;
 mod descriptors;

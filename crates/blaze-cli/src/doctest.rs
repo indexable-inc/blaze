@@ -1862,6 +1862,10 @@ fn execute_single_doctest(
         argv.push("--workers".to_owned());
         argv.push(format!("{}", workers.get()));
     }
+    if flags.power != blaze_core::cores::PowerMode::Auto {
+        argv.push("--power".to_owned());
+        argv.push(flags.power.as_str().to_owned());
+    }
     if let Some(driver) = flags.driver {
         argv.push("--driver".to_owned());
         argv.push(match driver {

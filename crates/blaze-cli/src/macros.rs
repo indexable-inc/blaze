@@ -715,7 +715,16 @@ pub(crate) fn run<'b>(
         Err(ModuleError::Missing { name: package, version, key }) => {
             if let Some(inputs) = compile {
                 let _compile_cx = cx.span("macro module: self-compile proc-macro to native shared library");
-                match crate::native_module_compile::compile_proc_macro(&cx, &modules, inputs, identity, listed.dep_probes, slot) {
+                match crate::native_module_compile::single_flight_proc_macro(
+                    &modules,
+                    &key,
+                    || match identity.with_id(|id| find_module(&modules, id)) {
+                        Ok((_, digest)) => Ok(Some(digest)),
+                        Err(ModuleError::Missing { .. }) => Ok(None),
+                        Err(error) => Err(crate::native_module_compile::SelfCompileError::StoreError(error.to_string())),
+                    },
+                    || crate::native_module_compile::compile_proc_macro(&cx, &modules, inputs, identity, listed.dep_probes, slot),
+                ) {
                     Ok(module_sha256) => {
                         let mut made = Made::new_in(name, held);
                         made.out = ContentId::of(OUT_DOMAIN, module_sha256.as_bytes());

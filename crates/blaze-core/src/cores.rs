@@ -18,6 +18,17 @@
 
 use core::{fmt, num::NonZero};
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use blaze_sys::power::PowerSource;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerSource {
+    Ac,
+    Battery,
+    Unknown,
+}
+
 /// The variable that sets the budget and the priority.
 pub const VAR: &str = "BLAZE_CORES";
 
@@ -43,6 +54,58 @@ pub enum Setting {
     Exactly(NonZero<usize>),
 }
 
+/// How aggressively a command uses the host's CPUs.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PowerMode {
+    #[default]
+    Auto,
+    Eco,
+    Max,
+}
+
+impl PowerMode {
+    pub fn parse(mode: &str) -> Option<Self> {
+        match mode {
+            "auto" => Some(Self::Auto),
+            "eco" => Some(Self::Eco),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Eco => "eco",
+            Self::Max => "max",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QosPolicy {
+    Full,
+    Default,
+    Utility,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostEnvironment {
+    pub total_cores: NonZero<usize>,
+    pub perf_cores: Option<NonZero<usize>>,
+    pub power_source: PowerSource,
+    pub is_headless_or_ci: bool,
+    pub is_macos: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PowerPlan {
+    pub mode: PowerMode,
+    pub budget: NonZero<usize>,
+    pub qos: QosPolicy,
+    pub nice: Option<i32>,
+}
+
 /// The process's budget: how many cores its work runs on, and whether it runs at background
 /// priority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +118,34 @@ pub struct Cores {
 }
 
 impl Cores {
+    /// Resolves the worker budget and thread priority from an observed host.
+    pub fn resolve_power(mode: PowerMode, env: HostEnvironment, setting: Setting) -> PowerPlan {
+        let eco_budget = || split(env.perf_cores.unwrap_or(env.total_cores), 2);
+        let (budget, qos, nice) = match (mode, setting) {
+            (PowerMode::Max, Setting::Exactly(n)) => (n, QosPolicy::Full, None),
+            (PowerMode::Max, _) | (PowerMode::Auto, Setting::All) => {
+                (env.total_cores, QosPolicy::Full, None)
+            }
+            (PowerMode::Eco, _) => (eco_budget(), QosPolicy::Utility, Some(NICE)),
+            (PowerMode::Auto, Setting::Exactly(n)) => (n, QosPolicy::Default, Some(NICE)),
+            (PowerMode::Auto, Setting::Default)
+                if env.is_macos && env.power_source == PowerSource::Battery =>
+            {
+                (eco_budget(), QosPolicy::Utility, Some(NICE))
+            }
+            (PowerMode::Auto, Setting::Default) if env.is_headless_or_ci => {
+                (env.total_cores, QosPolicy::Full, None)
+            }
+            (PowerMode::Auto, Setting::Default) => {
+                let total = env.total_cores.get();
+                let reserve = RESERVED.min(total / 8);
+                let budget = NonZero::new(total - reserve).unwrap_or(NonZero::<usize>::MIN);
+                (budget, QosPolicy::Default, Some(NICE))
+            }
+        };
+        PowerPlan { mode, budget, qos, nice }
+    }
+
     /// The budget `setting` gives on a machine of `machine` cores.
     pub fn resolve(setting: Setting, machine: NonZero<usize>) -> Cores {
         let budget = match setting {
@@ -184,6 +275,26 @@ pub fn machine() -> Result<NonZero<usize>, CoresError> {
     std::thread::available_parallelism().map_err(|why| CoresError::Machine { why: why.to_string() })
 }
 
+/// Reads the host facts used by the power policy.
+pub fn detect_host_environment(
+    total_cores: NonZero<usize>,
+    is_ci: bool,
+    has_display: bool,
+) -> HostEnvironment {
+    let perf_cores = blaze_sys::power::performance_cores()
+        .and_then(|n| usize::try_from(n).ok())
+        .and_then(NonZero::new);
+    let power_source = blaze_sys::power::power_source();
+    HostEnvironment {
+        total_cores,
+        perf_cores,
+        power_source,
+        // A Mac desktop generally has neither X11 nor Wayland in its environment.
+        is_headless_or_ci: is_ci || (cfg!(target_os = "linux") && !has_display),
+        is_macos: cfg!(target_os = "macos"),
+    }
+}
+
 /// This process's budget, from its own `BLAZE_CORES` and the machine, read once: every site
 /// that sizes parallelism asks this, so one process never runs two budgets.
 ///
@@ -225,6 +336,26 @@ impl core::error::Error for PriorityError {}
 /// The nice value a lowered process runs at.
 pub const NICE: i32 = 10;
 
+/// Applies the plan on the calling thread, before it starts workers.
+pub fn apply_power_plan(plan: &PowerPlan) -> Result<(), PriorityError> {
+    if let Some(nice) = plan.nice {
+        nice_at_least(nice)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use crate::threads::qos::{Qos, set_this_thread};
+
+        let class = match plan.qos {
+            QosPolicy::Full => return Ok(()),
+            QosPolicy::Default => Qos::Default,
+            QosPolicy::Utility => Qos::Utility,
+        };
+        set_this_thread(class, 0)
+            .map_err(|error| PriorityError { call: error.call, why: error.into() })?;
+    }
+    Ok(())
+}
+
 /// Lowers this process to background priority when `cores` says so ([`Cores::lowered`]), so
 /// every thread it starts and every process it spawns (linkers, build scripts, tests, the
 /// daemon a CLI starts) inherits it. Call it on the main thread before any other thread
@@ -259,7 +390,7 @@ pub fn lower(cores: &Cores) -> Result<(), PriorityError> {
     nice_at_least(NICE)
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn nice_at_least(nice: i32) -> Result<(), PriorityError> {
     use blaze_sys::posix::proc;
     // A refused read is taken as below `nice` (as libc's -1 was), so the set below decides,
@@ -280,7 +411,7 @@ fn nice_at_least(nice: i32) -> Result<(), PriorityError> {
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn nice_at_least(_nice: i32) -> Result<(), PriorityError> {
     Err(PriorityError {
         call: "lowering the process's priority",
@@ -300,6 +431,80 @@ mod tests {
 
     fn n(it: usize) -> NonZero<usize> {
         NonZero::new(it).unwrap()
+    }
+
+    #[test]
+    fn power_mode_values_round_trip() {
+        assert_eq!(PowerMode::default(), PowerMode::Auto);
+        for mode in [PowerMode::Auto, PowerMode::Eco, PowerMode::Max] {
+            assert_eq!(PowerMode::parse(mode.as_str()), Some(mode));
+        }
+        for invalid in ["", "AUTO", " eco", "full"] {
+            assert_eq!(PowerMode::parse(invalid), None);
+        }
+    }
+
+    #[test]
+    fn power_plans_follow_host_and_core_overrides() {
+        use PowerMode::{Auto, Eco, Max};
+        use PowerSource::{Ac, Battery, Unknown};
+        use QosPolicy::{Default, Full, Utility};
+
+        let all = parse(Some(OsStr::new("all"))).unwrap();
+        let exact = parse(Some(OsStr::new("40"))).unwrap();
+        let unset = parse(None).unwrap();
+        for (macos, headless, source, perf_cores, auto, eco) in [
+            (true, false, Battery, Some(n(8)), (4, Utility, Some(NICE)), 4),
+            (true, true, Battery, Some(n(8)), (4, Utility, Some(NICE)), 4),
+            (true, false, Ac, Some(n(8)), (16, Default, Some(NICE)), 4),
+            (true, true, Ac, Some(n(8)), (18, Full, None), 4),
+            (false, true, Unknown, None, (18, Full, None), 9),
+            (false, false, Ac, None, (16, Default, Some(NICE)), 9),
+            (false, false, Battery, None, (16, Default, Some(NICE)), 9),
+        ] {
+            let env = HostEnvironment {
+                total_cores: n(18),
+                perf_cores,
+                power_source: source,
+                is_headless_or_ci: headless,
+                is_macos: macos,
+            };
+            for (mode, setting, (budget, qos, nice)) in [
+                (Auto, unset, auto),
+                (Auto, all, (18, Full, None)),
+                (Auto, exact, (40, Default, Some(NICE))),
+                (Eco, unset, (eco, Utility, Some(NICE))),
+                (Eco, all, (eco, Utility, Some(NICE))),
+                (Eco, exact, (eco, Utility, Some(NICE))),
+                (Max, unset, (18, Full, None)),
+                (Max, all, (18, Full, None)),
+                (Max, exact, (40, Full, None)),
+            ] {
+                assert_eq!(
+                    Cores::resolve_power(mode, env, setting),
+                    PowerPlan { mode, budget: n(budget), qos, nice },
+                    "{env:?}, {setting:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn small_hosts_keep_at_least_one_core() {
+        for (total, auto, eco) in [(1, 1, 1), (7, 7, 3), (8, 7, 4), (16, 14, 8)] {
+            let env = HostEnvironment {
+                total_cores: n(total),
+                perf_cores: None,
+                power_source: PowerSource::Ac,
+                is_headless_or_ci: false,
+                is_macos: false,
+            };
+            assert_eq!(
+                Cores::resolve_power(PowerMode::Auto, env, Setting::Default).budget,
+                n(auto)
+            );
+            assert_eq!(Cores::resolve_power(PowerMode::Eco, env, Setting::Default).budget, n(eco));
+        }
     }
 
     #[test]
