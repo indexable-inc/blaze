@@ -557,9 +557,9 @@ function renderFilmPoster(repoRoot: string, film: FilmScript, href: (p: string) 
 }
 
 /**
- * The animated pixel-fire "blaze" wordmark (`43x23` grid at `688x368`), matching README and the Flecs subpages:
- * - `dark`: dark-surface wordmark (`/` hero and `/` footer) with `-still.webp` under `prefers-reduced-motion: reduce`.
- * - `auto`: light/dark `<picture>` (`/charter`) choosing both `prefers-color-scheme` and `prefers-reduced-motion`.
+ * The static pixel-fire "blaze" wordmark (`43x23` grid at `688x368`), matching README's animated mark:
+ * - `dark`: dark-surface still (`/` hero and `/` footer).
+ * - `auto`: light/dark `<picture>` (`/charter`) choosing `prefers-color-scheme`.
  */
 function renderWordmark(
 	href: (p: string) => string,
@@ -568,23 +568,14 @@ function renderWordmark(
 ): string {
 	const imgAttrs = `width="688" height="368" alt="${esc(opts.alt)}" decoding="async"${opts.lazy ? ' loading="lazy"' : ''}`;
 	const darkStill = esc(href('/brand/blaze-dark-still.webp'));
-	const darkAnim = esc(href('/brand/blaze-dark.webp'));
 	if (theme === 'dark') {
-		return (
-			`<picture class="logo-mark">` +
-			`<source media="(prefers-reduced-motion: reduce)" srcset="${darkStill}" />` +
-			`<img src="${darkAnim}" ${imgAttrs} />` +
-			`</picture>`
-		);
+		return `<span class="logo-mark"><img src="${darkStill}" ${imgAttrs} /></span>`;
 	}
 	const lightStill = esc(href('/brand/blaze-light-still.webp'));
-	const lightAnim = esc(href('/brand/blaze-light.webp'));
 	return (
 		`<picture class="logo-mark">` +
-		`<source media="(prefers-color-scheme: light) and (prefers-reduced-motion: reduce)" srcset="${lightStill}" />` +
-		`<source media="(prefers-reduced-motion: reduce)" srcset="${darkStill}" />` +
-		`<source media="(prefers-color-scheme: light)" srcset="${lightAnim}" />` +
-		`<img src="${darkAnim}" ${imgAttrs} />` +
+		`<source media="(prefers-color-scheme: light)" srcset="${lightStill}" />` +
+		`<img src="${darkStill}" ${imgAttrs} />` +
 		`</picture>`
 	);
 }
@@ -881,17 +872,18 @@ ${renderDefs()}
 
   <section class="hero machine" id="top">
     ${renderBar(href, ycSvg, 'home')}
-    <figure class="print">
+    <figure class="print" data-hero="${esc(opening('/js/hero.js'))}" data-hero-sound="${esc(opening('/js/hero-sound.js'))}" data-igniter="${esc(href('/sound/igniter.wav'))}" data-thorn="${esc(href('/sound/thorn.wav'))}" data-squirrel="${esc(href('/sound/squirrel.wav'))}" data-hero-state="${esc(opening('/brand/first-fire.sim'))}">
       <picture class="print-still">
         <source media="(max-width: 700px)" srcset="${esc(opening('/brand/first-fire-phone-poster.webp'))}" width="400" height="500" />
         <img src="${esc(opening('/brand/first-fire-poster.webp'))}" width="1200" height="674" fetchpriority="high" alt="An isometric pixel-art scene: in an overgrown clearing a small robot types at an old terminal wired to a huge sleeping furnace-engine covered in vines. A little fox with a flame on its tail sits beside it." />
       </picture>
-      <video class="print-live" autoplay loop muted playsinline preload="auto" poster="${esc(opening('/brand/first-fire-poster.webp'))}" width="1200" height="674" aria-hidden="true">
+      <video class="print-video" autoplay loop muted playsinline preload="auto" poster="${esc(opening('/brand/first-fire-poster.webp'))}" width="1200" height="674" aria-hidden="true">
         <source media="(max-width: 700px)" src="${esc(opening('/brand/first-fire-phone-hero.webm'))}" type="video/webm" />
         <source media="(max-width: 700px)" src="${esc(opening('/brand/first-fire-phone-hero.mp4'))}" type="video/mp4" />
         <source src="${esc(opening('/brand/first-fire-hero.webm'))}" type="video/webm" />
         <source src="${esc(opening('/brand/first-fire-hero.mp4'))}" type="video/mp4" />
       </video>
+      <canvas class="print-live" aria-hidden="true"></canvas>
       <span class="print-shade" aria-hidden="true"></span>
     </figure>
     ${dither('dither-hero', 'page')}

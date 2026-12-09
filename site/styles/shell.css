@@ -20,12 +20,8 @@
 .brand:hover { background: var(--s-tint); }
 .logo, .logo img { display: block; }
 .brand .logo img { width: 92px; height: auto; }
-/* The small logo burns only while the pointer is on it (or it has focus): the still first frame until then. */
+/* Keep the sidebar/mobile logo static (never swap to `.logo.anim`). */
 .logo.anim { display: none; }
-@media (prefers-reduced-motion: no-preference) {
-	.brand:hover .logo.still, .brand:focus-visible .logo.still, .mbrand:hover .logo.still, .mbrand:focus-visible .logo.still { display: none; }
-	.brand:hover .logo.anim, .brand:focus-visible .logo.anim, .mbrand:hover .logo.anim, .mbrand:focus-visible .logo.anim { display: block; }
-}
 .closebtn { display: none; }
 .searchbtn { display: flex; align-items: center; gap: 8px; flex: none; height: 34px; margin: 0 8px 10px 0; padding: 0 8px 0 10px; border: 0; border-radius: 999px; background: var(--s-tint); color: var(--ink-3); font: inherit; font-size: 13.5px; cursor: pointer; transition: background-color 0.15s, color 0.15s; }
 .searchbtn[hidden] { display: none; }
