@@ -25,6 +25,8 @@
 //! key: the declaration record is the same whatever bodies are asked for (the C compiler
 //! expands a `macro_fn`'s macro in the unit; the record needs only that the macro exists).
 
+use core::fmt;
+
 use blaze_format_core::{FormatError, Own, Placed, Slice, Writer, WriterOpts, open_as, schema_of, Part, Record, SchemaHash};
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AString, AVec, Alloc, Vec};
@@ -110,6 +112,67 @@ pub enum CDialect {
     Gnu11 = 0,
     Gnu17 = 1,
     Gnu23 = 2,
+    C11 = 3,
+    C17 = 4,
+    C23 = 5,
+}
+
+impl CDialect {
+    pub const ALL: [Self; 6] = [Self::C11, Self::C17, Self::C23, Self::Gnu11, Self::Gnu17, Self::Gnu23];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::C11 => "c11",
+            Self::C17 => "c17",
+            Self::C23 => "c23",
+            Self::Gnu11 => "gnu11",
+            Self::Gnu17 => "gnu17",
+            Self::Gnu23 => "gnu23",
+        }
+    }
+
+    pub const fn is_c23(self) -> bool {
+        matches!(self, Self::C23 | Self::Gnu23)
+    }
+}
+
+/// The safety mode selected for a native C unit or function.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(u8)]
+pub enum CSafetyMode {
+    CheckedPointers = 0,
+    RawC = 1,
+    LeanSfi = 2,
+}
+
+impl CSafetyMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::CheckedPointers, Self::RawC, Self::LeanSfi]
+            .into_iter()
+            .find(|mode| mode.as_str() == s)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CheckedPointers => "checked",
+            Self::RawC => "raw",
+            Self::LeanSfi => "sfi",
+        }
+    }
+
+    pub const fn default_for_blaze_edition(is_blaze_edition: bool) -> Self {
+        if is_blaze_edition { Self::CheckedPointers } else { Self::RawC }
+    }
+
+    pub const fn tag_byte(self) -> u8 {
+        self as u8
+    }
+}
+
+impl fmt::Display for CSafetyMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// What a request key is computed from: all of it text or facts known before the work.

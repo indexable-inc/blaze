@@ -1321,7 +1321,7 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                         SimVal::Scalar(sum)
                     }
                     Op::Call | Op::TailCall => {
-                        let callee = self.callees.lookup_callee(o.reference())
+                        let callee = self.callees.lookup_callee_from(view, o.reference())
                             .ok_or(EvalOutcome::EvalFailed("missing direct callee"))?;
                         let _ = o.sig();
                         scratch.clear();
@@ -1332,7 +1332,12 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                             self.mem.kill_stack_slots(first_slot..first_slot + view.slots.len(), alloc);
                             return self.frame(callee.view, scratch.as_slice(), depth + 1, alloc);
                         }
-                        if let Some(value) = self.mem.allocator_call(callee.name, scratch.as_slice(), alloc)? {
+                        let builtin = if self.callees.models_rust_allocators() {
+                            self.mem.allocator_call(callee.name, scratch.as_slice(), alloc)?
+                        } else {
+                            None
+                        };
+                        if let Some(value) = builtin {
                             value
                         } else {
                             let ret = self.frame(callee.view, scratch.as_slice(), depth + 1, alloc)?;

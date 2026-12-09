@@ -7,7 +7,7 @@ use core::alloc::Allocator;
 use core::mem::size_of;
 
 use blaze_c::{
-    CAbi, CDialect, CTarget, Define, DefineValue, Endian, FileNo, FrontEffect, FrontState,
+    CAbi, CDialect, CSafetyMode, CTarget, Define, DefineValue, Endian, FileNo, FrontEffect, FrontState,
     HeaderId, Place, RelPath, Request, Root, Scalar, SearchList,
 };
 use blaze_own::testing::{Counting, TestHeap};
@@ -26,7 +26,7 @@ use crate::pp::{
     PpToken, Preprocessor, Sym,
 };
 use crate::source::{SourceMap, Span};
-use crate::AroFrontEnd;
+use crate::{AroFrontEnd, FrontParseError, ParseError};
 
 fn arm64_macos_target() -> CTarget<'static> {
     CTarget {
@@ -981,6 +981,338 @@ fn ast_soa_arena_and_iterative_depth_bound() {
         assert_eq!(err, AstError::DepthExceeded { max_depth: MOST_DEPTH });
 
         ast.drop_with(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn parser_array_parameters_loops_and_initializers() {
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let mut front = AroFrontEnd::new();
+        front
+            .preprocess_buffer(
+                &alloc,
+                arm64_macos_target(),
+                CDialect::Gnu23,
+                Lang::C,
+                RelPath::new("sum.c").expect("path"),
+                br#"
+int sum(const int a[], int n) {
+    int total = 0, offsets[4] = { 1, 2, 3, 4 };
+    for (int i = 0; i < n; ++i) {
+        if (i == 2) continue;
+        total += a[i];
+    }
+    while (n > 0) --n;
+    do { ; break; } while (n);
+    return total + offsets[1];
+}
+"#,
+            )
+            .expect("preprocess");
+        let root = front.parse_preprocessed(&alloc).expect("parse");
+        let ast = front.ast();
+        assert_eq!(ast.get(root).expect("root").kind, NodeKind::TranslationUnit);
+        assert_eq!(ast.list(ast.node_range(root).expect("declarations")), ast.roots());
+        assert_eq!(ast.roots().len(), 1);
+        let function = ast.fn_decl(ast.roots()[0]).expect("function");
+        let interner = front.preprocessor().interner();
+        assert_eq!(interner.get_bytes(function.name), b"sum");
+        assert_eq!(function.safety, None);
+        let params = ast.list(function.params);
+        assert_eq!(params.len(), 2);
+        let parameter = ast.get(params[0]).expect("array parameter");
+        assert_eq!(parameter.kind, NodeKind::ParamDecl);
+        let pointer = ast.get(NodeId(parameter.rhs)).expect("decayed pointer");
+        assert_eq!(pointer.kind, NodeKind::TyPointer);
+        let int = ast.get(NodeId(pointer.lhs)).expect("pointed-to type");
+        assert_eq!(int.flags, BuiltinTyKind::Int as u16 | (crate::ast::DeclFlags::CONST << 8));
+
+        let mut seen = [false; NodeKind::ExprVaArg as usize + 1];
+        let mut saw_offsets = false;
+        let mut saw_add_assign = false;
+        ast.walk_preorder(&alloc, root, |row, _| {
+            seen[row.kind as usize] = true;
+            match row.kind {
+                NodeKind::VarDecl => {
+                    let decl = ast.var_decl(row.id).expect("variable");
+                    if interner.get_bytes(decl.name) == b"offsets" {
+                        let array = ast.get(decl.ty).expect("array type");
+                        assert_eq!(array.kind, NodeKind::TyArray);
+                        assert_eq!(ast.int_lit_value(NodeId(array.rhs)), Some((4, false)));
+                        let list = ast.list(ast.node_range(decl.init).expect("initializer list"));
+                        assert_eq!(list.len(), 4);
+                        assert_eq!(ast.int_lit_value(list[3]), Some((4, false)));
+                        saw_offsets = true;
+                    }
+                }
+                NodeKind::StmtFor => {
+                    let parts = ast.for_stmt(row.id).expect("for parts");
+                    let init = ast.var_decl(parts.init).expect("loop initializer");
+                    assert_eq!(interner.get_bytes(init.name), b"i");
+                    assert_eq!(ast.int_lit_value(init.init), Some((0, false)));
+                    assert_eq!(ast.get(parts.cond).expect("condition").flags, BinaryOp::Lt as u16);
+                    assert_eq!(ast.get(parts.step).expect("step").flags, UnaryOp::PreInc as u16);
+                    assert_eq!(ast.get(parts.body).expect("body").kind, NodeKind::StmtCompound);
+                }
+                NodeKind::StmtIf => {
+                    let arms = ast.if_arms(row.id).expect("if arms");
+                    assert_eq!(ast.get(arms.then_stmt).expect("then arm").kind, NodeKind::StmtContinue);
+                    assert_eq!(arms.else_stmt, NodeId::NONE);
+                }
+                NodeKind::ExprBinary if row.flags == BinaryOp::AddAssign as u16 => {
+                    saw_add_assign = true;
+                }
+                _ => {}
+            }
+        })
+        .expect("walk");
+        assert!(saw_offsets);
+        assert!(saw_add_assign);
+        for kind in [
+            NodeKind::StmtFor, NodeKind::StmtIf, NodeKind::StmtWhile, NodeKind::StmtDoWhile,
+            NodeKind::StmtReturn, NodeKind::StmtContinue, NodeKind::StmtBreak, NodeKind::StmtEmpty,
+            NodeKind::ExprIndex,
+        ] {
+            assert!(seen[kind as usize], "preorder missed {kind:?}");
+        }
+        front.drop_with(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn parser_typedef_scope_members_casts_and_safety() {
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let mut front = AroFrontEnd::new();
+        let root = front
+            .preprocess_and_parse(
+                &alloc,
+                arm64_macos_target(),
+                CDialect::Gnu23,
+                Lang::C,
+                RelPath::new("layout.c").expect("path"),
+                br#"
+typedef unsigned long Count;
+typedef struct Entry { int value; } Entry;
+Count transform(Count);
+__attribute__((blaze_safety("raw"))) static Count read_entry(struct Entry *p) {
+    Entry entry;
+    Count n = (Count)(p + 1)->value + entry.value;
+    {
+        int Count = 2;
+        n += (Count) + 1;
+    }
+    __asm__("");
+    return transform(n) + sizeof(Count) + sizeof(*p) + (Count)'a' + (true ? 1 : 0);
+}
+"#,
+            )
+            .expect("preprocess and parse");
+        let ast = front.ast();
+        let interner = front.preprocessor().interner();
+        assert_eq!(ast.roots().len(), 5);
+        assert_eq!(ast.get(ast.roots()[0]).expect("typedef").kind, NodeKind::TypedefDecl);
+        let record = ast.get(ast.roots()[1]).expect("record");
+        assert_eq!(record.kind, NodeKind::RecordDecl);
+        assert_eq!(interner.get_bytes(Sym(record.lhs)), b"Entry");
+        assert_eq!(ast.list(ast.node_range(record.id).expect("fields")).len(), 1);
+        let alias = ast.get(ast.roots()[2]).expect("record typedef");
+        assert_eq!(alias.kind, NodeKind::TypedefDecl);
+        let alias_type = ast.get(NodeId(alias.rhs)).expect("record typedef type");
+        assert_eq!(alias_type.kind, NodeKind::TyRecord);
+        assert_eq!(NodeId(alias_type.rhs), record.id);
+
+        let proto = ast.fn_decl(ast.roots()[3]).expect("prototype");
+        assert_eq!(proto.body, NodeId::NONE);
+        assert_eq!(ast.get(ast.list(proto.params)[0]).expect("unnamed parameter").lhs, Sym::NONE.0);
+        let function = ast.fn_decl(ast.roots()[4]).expect("definition");
+        assert_eq!(function.safety, Some(CSafetyMode::RawC));
+        assert_eq!(ast.get(ast.roots()[4]).expect("definition row").flags, 2);
+        let mut casts = 0;
+        let mut members = [false; 2];
+        let mut seen = [false; 6];
+        ast.walk_preorder(&alloc, root, |row, _| match row.kind {
+            NodeKind::ExprCast => {
+                casts += 1;
+                let ty = ast.get(NodeId(row.lhs)).expect("cast type");
+                assert_eq!(ty.kind, NodeKind::TyNamed);
+                assert_eq!(interner.get_bytes(Sym(ty.lhs)), b"Count");
+            }
+            NodeKind::ExprMember => {
+                assert_eq!(interner.get_bytes(Sym(row.rhs)), b"value");
+                members[row.flags as usize] = true;
+                if row.flags == 1 {
+                    let base = ast.get(NodeId(row.lhs)).expect("arrow base");
+                    assert_eq!(base.kind, NodeKind::ExprBinary);
+                    assert_eq!(base.flags, BinaryOp::Add as u16);
+                }
+            }
+            NodeKind::ExprSizeofType => seen[0] = true,
+            NodeKind::ExprSizeofExpr => seen[1] = true,
+            NodeKind::ExprCall => {
+                let callee = ast.get(NodeId(row.lhs)).expect("callee");
+                assert_eq!(callee.kind, NodeKind::ExprIdent);
+                assert_eq!(interner.get_bytes(Sym(callee.lhs)), b"transform");
+                assert_eq!(ast.list(ast.node_range(row.id).expect("arguments")).len(), 1);
+                seen[2] = true;
+            }
+            NodeKind::StmtAsm => seen[3] = true,
+            NodeKind::ExprCharLit if row.lhs == u32::from(b'a') => seen[4] = true,
+            NodeKind::ExprBoolLit if row.lhs == 1 => seen[5] = true,
+            _ => {}
+        })
+        .expect("walk");
+        assert_eq!(casts, 2);
+        assert_eq!(members, [true; 2]);
+        assert_eq!(seen, [true; 6]);
+        front.drop_with(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn parser_preserves_dialect_macro_and_integer_literal_semantics() {
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let mut front = AroFrontEnd::new();
+        let root = front
+            .preprocess_and_parse(
+                &alloc,
+                arm64_macos_target(),
+                CDialect::C11,
+                Lang::C,
+                RelPath::new("literals.c").expect("path"),
+                br#"
+#define NULL ((void *)0)
+int true;
+int nullptr;
+void *pointer = NULL;
+unsigned long high = 0x8000000000000000;
+unsigned long high_with_suffix = 0x8000000000000000L;
+long promoted = 0x100000000;
+unsigned int narrow = 0x80000000;
+"#,
+            )
+            .expect("preprocess and parse C11");
+        let ast = front.ast();
+        assert_eq!(ast.list(ast.node_range(root).expect("declarations")).len(), 7);
+        for (&decl, expected) in ast.roots()[..2].iter().zip([b"true".as_slice(), b"nullptr"]) {
+            let name = ast.var_decl(decl).expect("C11 variable").name;
+            assert_eq!(front.preprocessor().interner().get_bytes(name), expected);
+        }
+        let pointer = ast.var_decl(ast.roots()[2]).expect("pointer declaration");
+        let cast = ast.get(pointer.init).expect("expanded NULL");
+        assert_eq!(cast.kind, NodeKind::ExprCast);
+        assert_eq!(ast.int_lit_value(NodeId(cast.rhs)), Some((0, false)));
+        for (&decl, (bits, unsigned, wide)) in ast.roots()[3..].iter().zip([
+            (0x8000000000000000, true, true),
+            (0x8000000000000000, true, true),
+            (0x100000000, false, true),
+            (0x80000000, true, false),
+        ]) {
+            let init = ast.var_decl(decl).expect("integer declaration").init;
+            assert_eq!(ast.int_lit_value(init), Some((bits, unsigned)));
+            assert_eq!(ast.get(init).expect("literal").flags & 2 != 0, wide);
+        }
+        front.drop_with(&alloc);
+    });
+    counting.assert_empty();
+    assert_eq!(parse_int_literal(b"18446744073709551616U"), None);
+    assert_eq!(parse_int_literal(b"0x10000000000000000"), None);
+    assert_eq!(parse_int_literal(b"0x'1234"), None);
+    assert_eq!(parse_int_literal(b"1'U"), None);
+    assert_eq!(parse_int_literal(b"1wB"), None);
+}
+
+#[test]
+fn parser_marks_packed_definitions_after_pack_is_restored() {
+    let counting = Counting::new(TestHeap);
+    for source in [
+        b"#pragma pack(push, 1)\nstruct Pair { char a; int b; };\n#pragma pack(pop)\n".as_slice(),
+        b"void f(void) {\n#pragma pack(push, 1)\nstruct Pair { char a; int b; };\n#pragma pack(pop)\n}\n",
+    ] {
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            let mut front = AroFrontEnd::new();
+            front.preprocess_and_parse(
+                &alloc,
+                arm64_macos_target(),
+                CDialect::Gnu23,
+                Lang::C,
+                RelPath::new("pack.c").expect("path"),
+                source,
+            ).expect("parse packed record");
+            let ast = front.ast();
+            assert_eq!(front.preprocessor().current_pack(), None);
+            let marker = ast.get(ast.roots()[1]).expect("packed record marker");
+            assert_eq!(marker.kind, NodeKind::PragmaPack);
+            assert_eq!(marker.lhs, 1);
+            front.drop_with(&alloc);
+        });
+        counting.assert_empty();
+    }
+}
+
+#[test]
+fn parser_refusals_restore_ast_and_release_scratch() {
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let mut front = AroFrontEnd::new();
+        assert!(matches!(
+            front.parse_preprocessed(&alloc),
+            Err(ParseError::PreprocessorIncomplete { state: FrontState::Begin })
+        ));
+        let prior = front.ast_mut()
+            .push_int_lit(&alloc, 42, false, Span::SYNTHETIC)
+            .expect("prior node");
+        front.ast_mut().push_root(&alloc, prior).expect("prior root");
+        assert!(matches!(
+            front.preprocess_and_parse(
+                &alloc,
+                arm64_macos_target(),
+                CDialect::Gnu23,
+                Lang::C,
+                RelPath::new("broken.c").expect("path"),
+                b"int good = 1; int broken = ;",
+            ),
+            Err(FrontParseError::Parse(ParseError::Syntax { .. }))
+        ));
+        let ast = front.ast();
+        assert_eq!(ast.roots(), &[prior]);
+        assert_eq!(ast.len(), 1);
+        assert!(ast.extra().is_empty());
+        assert_eq!(ast.int_lit_value(prior), Some((42, false)));
+        front.drop_with(&alloc);
+
+        const PREFIX: &[u8] = b"int deep(void) { return ";
+        const SUFFIX: &[u8] = b"1; }";
+        const SUFFIX_AT: usize = PREFIX.len() + MOST_DEPTH + 8;
+        let mut source = [b'!'; SUFFIX_AT + SUFFIX.len()];
+        source[..PREFIX.len()].copy_from_slice(PREFIX);
+        source[SUFFIX_AT..].copy_from_slice(SUFFIX);
+        let mut front = AroFrontEnd::new();
+        assert!(matches!(
+            front.preprocess_and_parse(
+                &alloc,
+                arm64_macos_target(),
+                CDialect::Gnu23,
+                Lang::C,
+                RelPath::new("deep.c").expect("path"),
+                &source,
+            ),
+            Err(FrontParseError::Parse(ParseError::Ast(AstError::DepthExceeded { max_depth })))
+                if max_depth == MOST_DEPTH
+        ));
+        assert!(front.ast().is_empty());
+        assert!(front.ast().roots().is_empty());
+        front.drop_with(&alloc);
     });
     counting.assert_empty();
 }

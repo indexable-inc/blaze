@@ -30,7 +30,7 @@ use blaze_own::{
 };
 
 use crate::lex::{
-    Lang, Lexer, RawToken, TokenFlags, TokenKind, is_ident_continue, parse_char_literal,
+    Keyword, Lang, Lexer, RawToken, TokenFlags, TokenKind, is_ident_continue, parse_char_literal,
     parse_int_literal,
 };
 use crate::source::{SourceError, SourceMap, Span};
@@ -1142,6 +1142,13 @@ impl<'id> Preprocessor<'id> {
         self.output.as_slice()
     }
 
+    pub(crate) fn keyword(&self, token: PpToken) -> Option<Keyword> {
+        if token.kind != TokenKind::Ident {
+            return None;
+        }
+        Keyword::from_bytes(self.interner.get_bytes(token.sym), self.dialect, self.lang)
+    }
+
     /// Recorded `#warning` diagnostics.
     #[inline]
     pub fn warnings(&self) -> &[PpWarning] {
@@ -1396,9 +1403,9 @@ impl<'id> Preprocessor<'id> {
         self.define_simple_text(alloc, "__STDC__", "1")?;
         self.define_simple_text(alloc, "__STDC_HOSTED__", "1")?;
         let stdc_ver = match dialect {
-            CDialect::Gnu11 => "201112L",
-            CDialect::Gnu17 => "201710L",
-            CDialect::Gnu23 => "202311L",
+            CDialect::C11 | CDialect::Gnu11 => "201112L",
+            CDialect::C17 | CDialect::Gnu17 => "201710L",
+            CDialect::C23 | CDialect::Gnu23 => "202311L",
         };
         self.define_simple_text(alloc, "__STDC_VERSION__", stdc_ver)?;
         self.define_simple_text(alloc, "__GNUC__", "4")?;
@@ -4110,7 +4117,7 @@ impl<'a, 'id> ExprEval<'a, 'id> {
             }
             TokenKind::Ident => {
                 // C23 / C++ `true` = 1, `false` = 0; any remaining unknown identifier = 0.
-                if (matches!(self.pp.dialect, CDialect::Gnu23) || matches!(self.pp.lang, Lang::Cxx))
+                if (self.pp.dialect.is_c23() || matches!(self.pp.lang, Lang::Cxx))
                     && t.sym == self.pp.sym_true
                 {
                     Ok(PpValue::signed(1))
