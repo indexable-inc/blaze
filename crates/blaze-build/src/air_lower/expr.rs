@@ -11,20 +11,7 @@ use blaze_typeck::{
     Lit, Mutbl, PNode, PTy, PatId, StructBase, UnOp as RustUn, UsingPassMode,
 };
 
-/// Exhaustive syntactic classification of AIR place expressions.
-/// Every place-aware lowering entry (`place`, `raw_operand`, `place_base`, `lower_never`)
-/// routes through `classify_place_expr` so adding a new place form cannot silently diverge
-/// into a temporary value copy.
-#[derive(Clone, Copy)]
-enum PlaceKind {
-    Local(PatId),
-    Static { item: ItemKey, mutbl: Mutbl },
-    Field { base: ExprId },
-    TupleField { base: ExprId, index: u32 },
-    Index { base: ExprId, index: ExprId },
-    Deref { operand: ExprId },
-}
-
+use super::place::{PlaceKind, is_copy_pty};
 use super::{Lower, ix, malformed};
 use crate::{BecomeRefusal, BuildError, Instance, Intrinsic, WitnessBuiltin, ground, intrinsics::Which};
 
@@ -58,9 +45,11 @@ using alloc: Alloc<'a> {
         result
     }
 
-    fn unadjusted_parens(&self, mut expr: ExprId) -> Result<ExprId, BuildError> {
+    pub(super) fn unadjusted_parens(&self, mut expr: ExprId) -> Result<ExprId, BuildError> {
         while let Expr::Paren(inner) = self.expr(expr)? {
-            if !self.adjustments(expr).is_empty() || self.outlined_cold_expr(expr).is_some() {
+            if self.checked.adjusts.column::<0>().binary_search(&expr).is_ok()
+                || self.outlined_cold_expr(expr).is_some()
+            {
                 break;
             }
             expr = inner;
@@ -91,38 +80,11 @@ using alloc: Alloc<'a> {
 
     pub(super) fn consume(&self, place: PlaceId) -> Result<Operand, BuildError> {
         let ty = self.air.0.places[place.index()].ty;
-        let copy = self.copy_type(self.ground_types[ty.index()], 0)?;
+        // Checked AIR has no trait-level Copy answer for a grounded nominal type.
+        let copy = is_copy_pty(
+            self.subst.ground.view(), self.ground_types[ty.index()], None, self.backing,
+        )?;
         Ok(if copy { Operand::Copy(place) } else { Operand::Move(place) })
-    }
-
-    fn copy_type(&self, ty: PTy, depth: u32) -> Result<bool, BuildError> {
-        if depth == 256 {
-            return Err(malformed("AIR Copy type nesting exceeds 256 levels"));
-        }
-        let types = self.subst.ground.view();
-        Ok(match types.node(ty).map_err(|_| malformed("AIR operand type"))? {
-            PNode::Bool
-            | PNode::Char
-            | PNode::Int(_)
-            | PNode::Uint(_)
-            | PNode::Float(_)
-            | PNode::Ref(Mutbl::Not, _)
-            | PNode::Ptr(..)
-            | PNode::FnDef(..)
-            | PNode::FnPtr(..) => true,
-            PNode::Pat(base, _) | PNode::Array(base, _) => self.copy_type(base, depth + 1)?,
-            PNode::Tuple(fields) | PNode::Record(_, fields) | PNode::Union(fields) => {
-                for &field in
-                    types.list(fields).map_err(|_| malformed("AIR copy operand fields"))?
-                {
-                    if !self.copy_type(field, depth + 1)? {
-                        return Ok(false);
-                    }
-                }
-                true
-            }
-            _ => false,
-        })
     }
 
     fn to_place(&mut self, operand: Operand, expr: ExprId) -> Result<PlaceId, BuildError>
@@ -131,9 +93,10 @@ using alloc: Alloc<'a> {
             Operand::Copy(place) | Operand::Move(place) => Ok(place),
             Operand::Const(id) => {
                 let ty = self.air.0.consts[id.index()].ty;
-                let place = self.temp(ty, expr)?;
-                self.assign(place, Value::Use(operand), self.span(expr))?;
-                Ok(place)
+                self.assert_no_forbidden_stack_copy(
+                    self.classify_place_expr(expr)?, self.ground_types[ty.index()],
+                )?;
+                self.materialize(operand, expr)
             }
         }
     }
@@ -149,8 +112,10 @@ using alloc: Alloc<'a> {
         {
             return self.consume(place);
         }
+        let place_kind = self.classify_place_expr(expr)?;
         let promoted = adjusted.first().copied().filter(|(kind, _)| {
             matches!(kind, AdjustKind::Borrow { mutbl: Mutbl::Not, raw: false, .. })
+                && place_kind != Some(PlaceKind::Static)
                 && self.checked.promoted.binary_search(&expr).is_ok()
         });
         let (current, adjusted) = if let Some((_, ty)) = promoted
@@ -158,6 +123,12 @@ using alloc: Alloc<'a> {
         {
             let ty = self.check_type(ty)?;
             (self.constant(ty, ConstKind::Promoted(expr.0))?, &adjusted[1..])
+        } else if matches!(
+            adjusted.first(),
+            Some((AdjustKind::Borrow { .. } | AdjustKind::Deref { .. }, _))
+        ) && place_kind.is_some() {
+            // The first adjustment uses the place without reading its value.
+            (Operand::Copy(self.place(expr)?), adjusted)
         } else {
             (self.raw_operand(expr)?, adjusted)
         };
@@ -300,39 +271,25 @@ using alloc: Alloc<'a> {
             let place = self.place(expr)?;
             return self.consume(place);
         }
-        match self.expr(expr)? {
-            Expr::Lit(lit) => self.literal(expr, lit),
-            Expr::Paren(inner) => self.operand(inner),
-            _ => {
-                if matches!(self.expr_def(expr), Some(Def::Static(..))) {
-                    return Err(malformed(
-                        "a static lowered as a temporary value instead of a place",
-                    ));
-                }
-                let dest = self.temp(ty, expr)?;
-                self.unadjusted(expr, dest)?;
-                if self.current.is_none() {
-                    let dead = self.block(BlockKind::Normal)?;
-                    self.begin(dead)?;
-                }
-                self.consume(dest)
-            }
+        let form = self.expr(expr)?;
+        if let Expr::Lit(lit) = form {
+            return self.literal(expr, lit);
         }
-    }
-
-    fn classify_place_expr(&self, expr: ExprId) -> Result<Option<PlaceKind>, BuildError> {
-        Ok(match self.expr(expr)? {
-            Expr::Local(pat) => Some(PlaceKind::Local(pat)),
-            Expr::Field { base, .. } => Some(PlaceKind::Field { base }),
-            Expr::TupleField { base, index } => Some(PlaceKind::TupleField { base, index }),
-            Expr::Index { base, index } => Some(PlaceKind::Index { base, index }),
-            Expr::Unary { op: RustUn::Deref, operand } => Some(PlaceKind::Deref { operand }),
-            Expr::Path(_) => match self.expr_def(expr) {
-                Some(Def::Static(item, mutbl)) => Some(PlaceKind::Static { item, mutbl }),
-                _ => None,
-            },
-            _ => None,
-        })
+        if let Expr::Paren(inner) = form {
+            return self.operand(inner);
+        }
+        if matches!(self.expr_def(expr), Some(Def::Static(..))) {
+            return Err(malformed(
+                "a static lowered as a temporary value instead of a place",
+            ));
+        }
+        let dest = self.temp(ty, expr)?;
+        self.unadjusted(expr, dest)?;
+        if self.current.is_none() {
+            let dead = self.block(BlockKind::Normal)?;
+            self.begin(dead)?;
+        }
+        self.consume(dest)
     }
 
     fn lower_never(&mut self, expr: ExprId) -> Result<(), BuildError> using alloc: Alloc<'a> {
@@ -360,41 +317,48 @@ using alloc: Alloc<'a> {
 
     pub(super) fn place(&mut self, expr: ExprId) -> Result<PlaceId, BuildError> using alloc: Alloc<'a>
     {
-        let expr = self.unadjusted_parens(expr)?;
-        if let Some(place) = self.captured_place(expr, 0)? {
-            return Ok(place);
-        }
-        if let Expr::Paren(inner) = self.expr(expr)? {
-            return self.place(inner);
-        }
+        let mut expr = self.unadjusted_parens(expr)?;
+        let form = loop {
+            if let Some(place) = self.captured_place(expr, 0)? {
+                return Ok(place);
+            }
+            let form = self.expr(expr)?;
+            let Expr::Paren(inner) = form else { break form };
+            expr = self.unadjusted_parens(inner)?;
+        };
         let raw = self.raw_ty(expr)?;
         let ty = self.check_type(raw)?;
-        let Some(kind) = self.classify_place_expr(expr)? else {
-            let msg = if matches!(self.expr(expr)?, Expr::Path(_)) {
-                "an AIR path that does not denote a place"
-            } else {
-                "an expression that is not an AIR place"
-            };
-            return Err(self.unsupported(expr, msg));
-        };
-        match kind {
-            PlaceKind::Local(pat) => self.binding(pat),
-            PlaceKind::TupleField { base, index } => {
+        match self.classify_place_expr(expr)? {
+            Some(PlaceKind::Local) => {
+                let Expr::Local(pat) = form else { return Err(malformed("an AIR local place")) };
+                self.binding(pat)
+            }
+            Some(PlaceKind::TupleField) => {
+                let Expr::TupleField { base, index } = form else {
+                    return Err(malformed("an AIR tuple field place"));
+                };
                 let base = self.place_base(base)?;
                 self.project(base, Proj::Field(index), ty)
             }
-            PlaceKind::Field { base } => {
-                let Some(row) = self.checked.fields.column::<0>().iter().position(|&e| e == expr)
-                else {
-                    return Err(malformed("missing checked field projection"));
+            Some(PlaceKind::Field) => {
+                let Expr::Field { base, .. } = form else {
+                    return Err(malformed("an AIR field place"));
                 };
+                let rows = self.checked.fields.column::<0>();
+                let row = rows.partition_point(|&e| e < expr);
+                if rows.get(row) != Some(&expr) {
+                    return Err(malformed("missing checked field projection"));
+                }
                 let variant = self.checked.fields.column::<1>()[row];
                 let index = self.checked.fields.column::<2>()[row];
                 let base = self.place_base(base)?;
                 let base = self.variant_place(base, variant)?;
                 self.project(base, Proj::Field(index), ty)
             }
-            PlaceKind::Index { base, index } => {
+            Some(PlaceKind::Index) => {
+                let Expr::Index { base, index } = form else {
+                    return Err(malformed("an AIR index place"));
+                };
                 let base_expr = base;
                 let base_ty = self.adjusted_type(base_expr)?;
                 let index_ty = self.adjusted_type(index)?;
@@ -486,7 +450,10 @@ using alloc: Alloc<'a> {
                 }
                 self.project(base, Proj::Index(self.air.0.places[idx.index()].local), ty)
             }
-            PlaceKind::Deref { operand } => {
+            Some(PlaceKind::Deref) => {
+                let Expr::Unary { operand, .. } = form else {
+                    return Err(malformed("an AIR dereference place"));
+                };
                 let base = self.place_base(operand)?;
                 if self.adjustments(operand).last().is_some_and(|(kind, _)| {
                     matches!(kind, AdjustKind::Deref { overloaded: Some(_) })
@@ -500,7 +467,10 @@ using alloc: Alloc<'a> {
                 }
                 self.project(base, Proj::Deref, ty)
             }
-            PlaceKind::Static { item, mutbl } => {
+            Some(PlaceKind::Static) => {
+                let Some(Def::Static(item, mutbl)) = self.expr_def(expr) else {
+                    return Err(self.unsupported(expr, "an AIR path that does not denote a place"));
+                };
                 let facts =
                     self.adts.static_item(item).ok_or(BuildError::NoStatic { expr, item })?;
                 let ground = self.ground_types[ty.index()];
@@ -522,6 +492,14 @@ using alloc: Alloc<'a> {
                 };
                 self.assign(tmp, value, self.span(expr))?;
                 self.project(tmp, Proj::Deref, ty)
+            }
+            None => {
+                let msg = if matches!(form, Expr::Path(_)) {
+                    "an AIR path that does not denote a place"
+                } else {
+                    "an expression that is not an AIR place"
+                };
+                Err(self.unsupported(expr, msg))
             }
         }
     }
@@ -626,13 +604,16 @@ using alloc: Alloc<'a> {
     }
 
     pub(super) fn expr_def(&self, expr: ExprId) -> Option<Def> {
-        let at = self.checked.expr_defs.column::<0>().iter().position(|&e| e == expr)?;
-        self.checked.expr_defs.column::<1>().get(at).copied()
+        let rows = self.checked.expr_defs.column::<0>();
+        let at = rows.partition_point(|&e| e < expr);
+        (rows.get(at) == Some(&expr)).then(|| self.checked.expr_defs.column::<1>()[at])
     }
 
     fn callee_of(&self, expr: ExprId) -> Option<(ItemKey, List)> {
-        let row = self.checked.callees.column::<0>().iter().position(|&e| e == expr)?;
-        Some((self.checked.callees.column::<1>()[row], self.checked.callees.column::<2>()[row]))
+        let rows = self.checked.callees.column::<0>();
+        let row = rows.partition_point(|&e| e < expr);
+        (rows.get(row) == Some(&expr))
+            .then(|| (self.checked.callees.column::<1>()[row], self.checked.callees.column::<2>()[row]))
     }
 
     pub(super) fn ground_args(&mut self, args: List) -> Result<List, BuildError> {
@@ -972,14 +953,7 @@ using alloc: Alloc<'a> {
         if field_types.is_empty() {
             return Ok(());
         }
-        let tuple = match operand {
-            Operand::Copy(place) | Operand::Move(place) => place,
-            Operand::Const(_) => {
-                let place = self.temp(ty, expr)?;
-                self.assign(place, Value::Use(operand), self.span(expr))?;
-                place
-            }
-        };
+        let tuple = self.to_place(operand, expr)?;
         for (field, ty) in field_types.into_iter().enumerate() {
             let ty = self.air_type(ty)?;
             let place = self.project(tuple, Proj::Field(ix(field)?), ty)?;
@@ -1192,9 +1166,7 @@ using alloc: Alloc<'a> {
             let operand = self.operand(field.expr)?;
             // Written fields are evaluated in source order. Materialize a use before
             // another initializer can modify its source.
-            let ty = self.operand_type(operand);
-            let place = self.temp(ty, field.expr)?;
-            self.assign(place, Value::Use(operand), self.span(field.expr))?;
+            let place = self.materialize(operand, field.expr)?;
             ordered[index] = Some(self.consume(place)?);
         }
         if let StructBase::Expr(base) = base {
@@ -1326,18 +1298,14 @@ using alloc: Alloc<'a> {
         }
         let span = self.span(expr);
         let ty = self.air.0.places[dest.index()].ty;
+        if self.classify_place_expr(expr)?.is_some() {
+            let place = self.place(expr)?;
+            return self.assign(dest, Value::Use(self.consume(place)?), span);
+        }
         match self.expr(expr)? {
             Expr::Lit(lit) => {
                 let value = self.literal(expr, lit)?;
                 self.assign(dest, Value::Use(value), span)
-            }
-            Expr::Local(_)
-            | Expr::Field { .. }
-            | Expr::TupleField { .. }
-            | Expr::Index { .. }
-            | Expr::Unary { op: RustUn::Deref, .. } => {
-                let place = self.place(expr)?;
-                self.assign(dest, Value::Use(self.consume(place)?), span)
             }
             Expr::Path(_) => self.path(expr, dest, span),
             Expr::Paren(inner) => self.lower_into(inner, dest),
@@ -1547,8 +1515,9 @@ using alloc: Alloc<'a> {
             }
             Expr::OffsetOf { ty, fields } => self.offset_of(expr, ty, fields, dest),
             Expr::FormatArgs { args, uses } => self.format_args(expr, dest, args, uses),
-            Expr::Missing | Expr::Underscore => {
-                Err(malformed("a non-value expression used as an AIR value"))
+            Expr::Missing | Expr::Underscore | Expr::Local(_) | Expr::Field { .. }
+            | Expr::TupleField { .. } | Expr::Index { .. } => {
+                Err(malformed("an expression sent to non-place AIR value lowering"))
             }
         }
     }
@@ -1774,10 +1743,6 @@ using alloc: Alloc<'a> {
                     return self.aggregate(expr, dest, &[], AggregateKind::Adt(variant));
                 }
                 Some(Def::Const(_) | Def::TyParam(_)) => self.const_path_kind(expr)?,
-                Some(Def::Static(..)) => {
-                    let place = self.place(expr)?;
-                    return self.assign(dest, Value::Use(self.consume(place)?), span);
-                }
                 _ => return Err(self.unsupported(expr, "an unresolved AIR value path")),
             }
         };
@@ -1850,10 +1815,15 @@ using alloc: Alloc<'a> {
         if matches!(operand, Operand::Const(_)) {
             return Ok(operand);
         }
-        let ty = self.operand_type(operand);
-        let tmp = self.temp(ty, expr)?;
-        self.assign(tmp, Value::Use(operand), self.span(expr))?;
+        let tmp = self.materialize(operand, expr)?;
         self.consume(tmp)
+    }
+
+    fn materialize(&mut self, operand: Operand, expr: ExprId) -> Result<PlaceId, BuildError>
+    using alloc: Alloc<'a> {
+        let tmp = self.temp(self.operand_type(operand), expr)?;
+        self.assign(tmp, Value::Use(operand), self.span(expr))?;
+        Ok(tmp)
     }
 
     fn int_min(&self, ty: AirTy) -> Result<Option<u128>, BuildError> {
@@ -2127,11 +2097,7 @@ using alloc: Alloc<'a> {
         {
             let source = match operand {
                 Operand::Copy(place) => place,
-                Operand::Move(_) | Operand::Const(_) => {
-                    let temp = self.temp(self.operand_type(operand), expr)?;
-                    self.assign(temp, Value::Use(operand), span)?;
-                    temp
-                }
+                Operand::Move(_) | Operand::Const(_) => self.materialize(operand, expr)?,
             };
             let operand = self.enum_discriminant(expr, source, item)?;
             return self.assign(dest, Value::Cast { kind: CastKind::IntToInt, operand, ty }, span);

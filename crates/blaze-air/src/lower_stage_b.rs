@@ -540,10 +540,6 @@ pub trait StageBLowerCx {
         Err(StageBError::Layout { ty })
     }
 
-    fn noalias(&mut self, _local: Local) -> bool {
-        false
-    }
-
     fn span_ref(&mut self, _span: Span) -> Option<SpanRef> {
         None
     }
@@ -1071,12 +1067,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 if pass == CallPass::Ignore {
                     continue;
                 }
-                for (i, mut param) in pass.registers(false).into_iter()
-                    .filter(|param| !param.ty.is_none()).enumerate()
-                {
-                    if i == 0 && param.ty.is_ptr() && self.cx.noalias(id) {
-                        param.facts.bits |= blaze_lir::func::ParamFactsRec::NOALIAS;
-                    }
+                for param in pass.registers(false).into_iter().filter(|param| !param.ty.is_none()) {
                     params.push(param);
                 }
                 arguments.push((id, pass));
@@ -1471,7 +1462,8 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                         let base = parent_row.parent.ok_or(StageBError::Place { place: id })?;
                         (self.view.places[base.0 as usize].ty, Some(variant))
                     }
-                    _ => (parent_ty, None),
+                    None | Some(Proj::Field(_) | Proj::Fields(_) | Proj::Deref | Proj::DerefBox
+                        | Proj::Index(_) | Proj::ConstIndex { .. } | Proj::Subslice { .. }) => (parent_ty, None),
                 };
                 let layout = self.cx.layout_of(base_ty, self.tys)?;
                 let fields = match (layout.enum_tag(), variant) {
@@ -1562,7 +1554,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                     _ => Err(StageBError::Place { place: id }),
                 }
             }
-            _ => Err(self.unsupported("multi-field projection")),
+            Proj::Fields(_) => Err(self.unsupported("multi-field projection")),
         }
     }
 

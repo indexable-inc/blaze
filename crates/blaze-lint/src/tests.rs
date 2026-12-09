@@ -738,6 +738,26 @@ fn new_rules_are_off_until_named() {
 }
 
 #[test]
+fn ir_and_error_cause_rules_are_registered_with_deny_defaults() {
+    for (rule, template, id, name, lint) in [
+        (Rule::WildcardInIrMatch, Template::WildcardInIrMatch, 99, "wildcard-in-ir-match", "wildcard_in_ir_match"),
+        (Rule::SwallowedErrorCause, Template::SwallowedErrorCause, 100, "swallowed-error-cause", "swallowed_error_cause"),
+    ] {
+        assert_eq!(rule.id(), id);
+        assert_eq!(template as u16, id + crate::rules::TEMPLATE_BASE);
+        assert_eq!(template.rule(), rule);
+        assert_eq!(rule.name(), name);
+        assert_eq!(rule.lint(), Some(lint));
+        assert_eq!(Rule::from_name(name), Some(rule));
+        assert_eq!(Rule::from_lint(lint), Some(rule));
+        for step in [Step::Rust, Step::Suggest, Step::Edition, Step::Strict] {
+            assert_eq!(step.rules().runs(rule), matches!(step, Step::Edition | Step::Strict));
+            assert_eq!(step.levels().of(rule), Level::Error);
+        }
+    }
+}
+
+#[test]
 fn process_static() {
     let rule = Rule::ProcessStatic;
     let only = RuleSet::only(&[rule]);
@@ -3379,13 +3399,25 @@ fn constant_time_scope_and_div_lint() {
 
 #[test]
 fn tok_size_and_word_table_invariants() {
-    use crate::sequences::{NO_WORD, SEQ_WORD_COUNT, SYMS, WORDS};
+    use crate::sequences::{
+        NO_WORD, SEQ_WORD_COUNT, SYMS, W_MAP_ERR, WC_MOD_ANY, WC_MOD_SWALLOWED_ERROR,
+        WC_MOD_WILDCARD_IR, WORD_CLASS, WORDS,
+    };
     assert_eq!(core::mem::size_of::<crate::engine::Tok>(), 12, "Tok must stay 12 bytes with packed flags");
     assert!(WORDS.len() < NO_WORD as usize, "WORDS must fit in 10-bit word id");
     assert!(SYMS <= 160, "SEQ_DFA symbol alphabet stayed compact: {SYMS}");
     assert!(SEQ_WORD_COUNT < WORDS.len());
+    assert_eq!(WORDS[W_MAP_ERR as usize], "map_err");
+    let new_classes = WC_MOD_WILDCARD_IR | WC_MOD_SWALLOWED_ERROR;
+    assert_eq!(WC_MOD_ANY & new_classes, new_classes);
     // Every word in WORDS is unique.
     for (i, a) in WORDS.iter().enumerate() {
+        let expected = match *a {
+            "match" => WC_MOD_WILDCARD_IR,
+            "map_err" | "Err" => WC_MOD_SWALLOWED_ERROR,
+            _ => 0,
+        };
+        assert_eq!(WORD_CLASS[i] & new_classes, expected, "dispatch classes for {a}");
         for (j, b) in WORDS.iter().enumerate().skip(i + 1) {
             assert_ne!(a, b, "duplicate word in WORDS at {i} and {j}: {a}");
         }

@@ -82,8 +82,9 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     // Then blaze-lint's 30 module rules (`blaze::discarded_error` .. `blaze::unproven_unsafe`),
     // less the unimplemented `blaze::dropped_error` that `blaze::discarded_error` replaced, plus
     // the 6 functional-style lints (`blaze::manual_any_all_find` ..
-    // `blaze::manual_option_result_combinator`), plus `blaze::prefer_expect_over_allow`.
-    assert_eq!(blaze_lints().len(), 310);
+    // `blaze::manual_option_result_combinator`), plus `blaze::prefer_expect_over_allow`,
+    // `blaze::wildcard_in_ir_match`, and `blaze::swallowed_error_cause`.
+    assert_eq!(blaze_lints().len(), 312);
     assert_eq!(crate::lint("blaze::unused_dependency").expect("blaze::unused_dependency").default_level, Level::Deny);
     assert!(!lint.is_externally_loaded);
     // The compiler's own and the release build's; blaze-lints loads every other.
@@ -157,6 +158,8 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         "blaze::pod_invariant",
         "blaze::zeroable_invariant",
         "blaze::prefer_expect_over_allow",
+        "blaze::wildcard_in_ir_match",
+        "blaze::swallowed_error_cause",
         // A dependency doing what the workspace did not grant it.
         "blaze::dependency_capability",
         "blaze::dependency_unsafe",
@@ -1102,7 +1105,7 @@ fn lint_options_are_rustcs_flags_in_order() {
 }
 
 /// Verifies default-warn perf lints (`blaze::shared_lock`, ...) and deny-by-default
-/// `blaze::prefer_expect_over_allow` are registered in `blaze::general`.
+/// correctness lints are registered in `blaze::general`.
 #[test]
 fn high_perf_warn_by_default_lints_are_registered_in_general() {
     let store = Store::default();
@@ -1124,12 +1127,12 @@ fn high_perf_warn_by_default_lints_are_registered_in_general() {
         assert_eq!(store.check(short, Some(BLAZE_TOOL)), Checked::Tool(entry.id().alone(), None));
     }
 
-    let expect_lint = lint("blaze::prefer_expect_over_allow").expect("missing lint `blaze::prefer_expect_over_allow`");
-    assert_eq!(expect_lint.default_level, Level::Deny, "`blaze::prefer_expect_over_allow` must deny by default");
-    assert!(expect_lint.is_externally_loaded, "`blaze::prefer_expect_over_allow` is externally loaded by blaze-lint");
-    assert!(general.has(expect_lint.id()), "`blaze::prefer_expect_over_allow` must belong to `blaze::general`");
-    assert_eq!(
-        store.check("prefer_expect_over_allow", Some(BLAZE_TOOL)),
-        Checked::Tool(expect_lint.id().alone(), None)
-    );
+    for short in ["prefer_expect_over_allow", "wildcard_in_ir_match", "swallowed_error_cause"] {
+        let full = format!("blaze::{short}");
+        let entry = lint(&full).unwrap_or_else(|| panic!("missing lint `{full}`"));
+        assert_eq!(entry.default_level, Level::Deny, "`{full}` must deny by default");
+        assert!(entry.is_externally_loaded, "`{full}` is externally loaded by blaze-lint");
+        assert!(general.has(entry.id()), "`{full}` must belong to `blaze::general`");
+        assert_eq!(store.check(short, Some(BLAZE_TOOL)), Checked::Tool(entry.id().alone(), None));
+    }
 }

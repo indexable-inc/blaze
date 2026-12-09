@@ -301,6 +301,35 @@ impl ConstParams<'_> {
     }
 }
 
+/// Canonical classification of a `using` parameter name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UsingCap {
+    Alloc,
+    CallerLocation,
+    Witness,
+    Custom(Name),
+}
+
+impl UsingCap {
+    pub const fn from_name(name: Name) -> Self {
+        match name {
+            UsingParam::ALLOC_NAME => Self::Alloc,
+            UsingParam::CALLER_LOCATION_NAME => Self::CallerLocation,
+            UsingParam::WITNESS_NAME => Self::Witness,
+            name => Self::Custom(name),
+        }
+    }
+
+    pub const fn name(self) -> Name {
+        match self {
+            Self::Alloc => UsingParam::ALLOC_NAME,
+            Self::CallerLocation => UsingParam::CALLER_LOCATION_NAME,
+            Self::Witness => UsingParam::WITNESS_NAME,
+            Self::Custom(name) => name,
+        }
+    }
+}
+
 /// One `using` capability parameter declared on a function signature (`using alloc: &Alloc`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct UsingParam {
@@ -310,6 +339,29 @@ pub struct UsingParam {
     pub mutbl: Mutbl,
     /// 0-based index into `FnSig::inputs` (always trailing: `explicit_input_count()..inputs.len()`).
     pub param_index: u32,
+}
+
+impl UsingParam {
+    pub const ALLOC_NAME: Name = Name::of("alloc");
+    // Hidden ABI names cannot be written as source parameter identifiers.
+    pub const CALLER_LOCATION_NAME: Name = Name::of("$caller_location");
+    pub const WITNESS_NAME: Name = Name::of("$witness");
+
+    pub const fn cap(self) -> UsingCap {
+        UsingCap::from_name(self.name)
+    }
+
+    pub const fn from_cap(cap: UsingCap, mutbl: Mutbl, param_index: u32) -> Self {
+        Self { name: cap.name(), mutbl, param_index }
+    }
+
+    pub const fn caller_location(param_index: u32) -> Self {
+        Self::from_cap(UsingCap::CallerLocation, Mutbl::Not, param_index)
+    }
+
+    pub const fn witness(param_index: u32) -> Self {
+        Self::from_cap(UsingCap::Witness, Mutbl::Not, param_index)
+    }
 }
 
 /// A fn item's signature (a method's too), in its own portable table.
@@ -358,6 +410,26 @@ pub struct FnSig<'w> {
 }
 
 impl FnSig<'_> {
+    pub fn has_using_cap(&self, cap: UsingCap) -> bool {
+        self.using_params.iter().any(|param| param.cap() == cap)
+    }
+
+    pub fn tracks_caller(&self) -> bool {
+        self.caller_location_param().is_some()
+    }
+
+    pub fn caller_location_param(&self) -> Option<UsingParam> {
+        self.using_params.iter().copied().find(|param| param.cap() == UsingCap::CallerLocation)
+    }
+
+    /// Inputs handled by ordinary argument lowering. The caller-location pointer is
+    /// supplied by the call ABI.
+    pub fn call_inputs(&self) -> impl Iterator<Item = PTy> + '_ {
+        let hidden = self.caller_location_param().map(|param| param.param_index as usize);
+        self.inputs.iter().copied().enumerate()
+            .filter_map(move |(index, ty)| (hidden != Some(index)).then_some(ty))
+    }
+
     /// Number of user-written explicit parameters (`inputs.len() - using_params.len()`).
     #[inline]
     pub const fn explicit_input_count(&self) -> usize {

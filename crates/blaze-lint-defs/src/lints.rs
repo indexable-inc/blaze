@@ -693,4 +693,8 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::prefer_expect_over_allow", Deny, "detects `#[allow(...)]` / `#![allow(...)]` attributes and `#[expect(...)]` / `#![expect(...)]` attributes omitting a non-empty `reason = \"...\"` in first-party code; use `#[expect(..., reason = \"...\")]` so every suppression documents why and self-deletes when the lint stops firing")
         .externally_loaded(),
+    l("blaze::wildcard_in_ir_match", Deny, "detects wildcard arms in IR matches that hide unhandled variants")
+        .externally_loaded(),
+    l("blaze::swallowed_error_cause", Deny, "detects error conversions that discard the original cause")
+        .externally_loaded(),
 ];

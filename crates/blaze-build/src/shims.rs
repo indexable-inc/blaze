@@ -766,7 +766,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         callee: Instance,
         site_item: ItemKey,
     ) -> Result<Option<Value>, BuildError> {
-        if self.adts.track_caller(callee, self.subst.ground)? != Some(true) {
+        if !self.adts.using_caps(callee, self.subst.ground)?.tracks_caller() {
             return Ok(None);
         }
         self.def_site_location(callee.item, site_item).map(Some)
@@ -1331,7 +1331,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
     ) -> Result<Option<blaze_lir::Block>, BuildError> {
         match step {
             DropStep::DropImpl { instance, p, meta, may_unwind } => {
-                let loc = if self.adts.track_caller(instance, self.subst.ground)? == Some(true) {
+                let loc = if self.adts.using_caps(instance, self.subst.ground)?.tracks_caller() {
                     let site_item = self
                         .adts
                         .lang_fn("drop_in_place")
@@ -1949,7 +1949,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                         self.malformed("a fn item shim whose args do not match `subst.args`")
                     );
                 }
-                if sig.inputs.len() != inputs.len() {
+                if sig.call_inputs().count() != inputs.len() {
                     return Err(
                         self.malformed("a fn item shim whose tuple and signature differ in length")
                     );
@@ -2041,7 +2041,9 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         }
         let (target, loc) = match direct_inst {
             Some(inst) => {
-                let loc = if self.adts.track_caller(inst, self.subst.ground)? == Some(true) {
+                let loc = if sig.is_some_and(FnSig::tracks_caller)
+                    || self.adts.using_caps(inst, self.subst.ground)?.tracks_caller()
+                {
                     let name = match which {
                         FnTrait::Fn => "Fn::call",
                         FnTrait::FnMut => "FnMut::call_mut",
@@ -2213,10 +2215,10 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         if abi == Abi::RustCall {
             return Err(self.malformed("a \"rust-call\" fn taken as a fn pointer"));
         }
-        let n = sig.inputs.len();
+        let n = sig.call_inputs().count();
         let mut in_lays: Vec<LayoutId, A> = Vec::with_capacity_in(n, self.alloc);
         let mut in_passes: Vec<Pass, A> = Vec::with_capacity_in(n, self.alloc);
-        for &t in sig.inputs.iter() {
+        for t in sig.call_inputs() {
             let g = ground(
                 sig.types,
                 t,
@@ -2267,7 +2269,11 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .intern_list(self.subst.args)
             .map_err(|_| self.malformed("the ground table is full"))?;
         let target_inst = Instance { item: callee, args };
-        let loc = self.def_site_caller_arg(target_inst, callee)?;
+        let loc = if sig.tracks_caller() {
+            Some(self.def_site_location(callee, callee)?)
+        } else {
+            self.def_site_caller_arg(target_inst, callee)?
+        };
         if loc.is_none() {
             return Err(BuildError::TrackCaller {
                 expr: None,

@@ -129,6 +129,8 @@ pub(crate) const WORDS: &[&str] = &[
     // Wave 2 syntax lints
     "option_env", "MaybeUninit", "replace", "from_mode", "splitn", "step_by", "skip",
     "resize", "OpenOptions",
+    // IR exhaustiveness and error provenance.
+    "exhaustive_ir", "map_err",
 ];
 
 const _: () = {
@@ -499,6 +501,8 @@ pub(crate) const WC_MOD_COMPILE_PAT: u64 = 1 << 19;
 pub(crate) const WC_MOD_ZIP: u64 = 1 << 20;
 pub(crate) const WC_MOD_COLLECT: u64 = 1 << 21;
 pub(crate) const WC_DECL_INTRO: u64 = 1 << 22;
+pub(crate) const WC_MOD_WILDCARD_IR: u64 = 1 << 23;
+pub(crate) const WC_MOD_SWALLOWED_ERROR: u64 = 1 << 24;
 pub(crate) const WC_MOD_ANY: u64 = WC_MOD_DISCARDED
     | WC_MOD_HOST_TARGET
     | WC_MOD_CORE_ASSERT
@@ -510,7 +514,9 @@ pub(crate) const WC_MOD_ANY: u64 = WC_MOD_DISCARDED
     | WC_MOD_PTR_CHASE
     | WC_MOD_COMPILE_PAT
     | WC_MOD_ZIP
-    | WC_MOD_COLLECT;
+    | WC_MOD_COLLECT
+    | WC_MOD_WILDCARD_IR
+    | WC_MOD_SWALLOWED_ERROR;
 
 /// Bitmask of trigger tokens observed during `Pass::lex_run` (64 bits), allowing optional passes
 /// and fused checks to skip in O(1) when their trigger token never appeared in the unit.
@@ -549,6 +555,7 @@ pub(crate) const SAW_ATTR_SPECIAL: u64 = 1 << 31;
 pub(crate) const SAW_ZIP: u64 = 1 << 32;
 pub(crate) const SAW_COMPILE_PAT: u64 = 1 << 33;
 pub(crate) const SAW_COLLECT: u64 = 1 << 34;
+pub(crate) const SAW_EXHAUSTIVE_IR: u64 = 1 << 35;
 
 /// Word indices in [`WORDS`] for O(1) integer dispatch without string comparisons.
 pub(crate) const W_USE: u16 = word("use");
@@ -625,6 +632,7 @@ pub(crate) const W_NAKED_ASM: u16 = word("naked_asm");
 pub(crate) const W_OK: u16 = word("ok");
 pub(crate) const W_UNDERSCORE: u16 = word("_");
 pub(crate) const W_ERR: u16 = word("Err");
+pub(crate) const W_MAP_ERR: u16 = word("map_err");
 pub(crate) const W_IF: u16 = word("if");
 pub(crate) const W_IS_OK: u16 = word("is_ok");
 pub(crate) const W_IS_ERR: u16 = word("is_err");
@@ -741,6 +749,8 @@ pub(crate) const WORD_CLASS: [u64; WORDS.len()] = {
     );
     mark_all(&mut table, &["zip"], WC_MOD_ZIP);
     mark_all(&mut table, &["collect"], WC_MOD_COLLECT);
+    mark_all(&mut table, &["match"], WC_MOD_WILDCARD_IR);
+    mark_all(&mut table, &["map_err", "Err"], WC_MOD_SWALLOWED_ERROR);
     let mut at = 0;
     while at < RENAMES.len() {
         table[word(RENAMES[at].old) as usize] |= WC_RENAME;
@@ -813,6 +823,7 @@ pub(crate) const WORD_TRIGGERS: [u64; WORDS.len()] = {
         SAW_COMPILE_PAT,
     );
     mark_all(&mut table, &["collect"], SAW_COLLECT);
+    mark_all(&mut table, &["exhaustive_ir"], SAW_EXHAUSTIVE_IR);
     // Any word that starts a sequence pattern sets `SAW_SEQ`.
     let mut k = 0;
     while k < SEQS.len() {

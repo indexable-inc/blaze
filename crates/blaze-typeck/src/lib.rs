@@ -141,7 +141,7 @@ pub use ty::{Cause, ClosureKind, FulfillError, FulfillErrorKind, Goal, Obligatio
 pub use world::{
     Adt, AdtHeader, AdtKind, AdtVariantNames, AliasDef, ArgsAfterSelf, Asking, SplitSelf, AssocGenerics, AssocItem, AssocKind, AssocParent, AssocTyDef, ClosureFacts, ConstCallStatus, CoroutineFacts, ConstHolds, ConstParams, CostClass, CostContract, CtorKind, Def, Fetch, Field, FnSig,
     Hidden, ImplHeader, ImplPolarity, InteriorIs, Missing, Needs, PClause, PathRes, Predicates, Prim, Question, ReadList, Reads, RecordKind, Seal, Shape, SyncCost,
-    TraitDef, TraitDefaults, TraitFlags, TraitMembers, TypeAttrs, DiscrRepr, UsingParam, Variant, World, ground_args_digest,
+    TraitDef, TraitDefaults, TraitFlags, TraitMembers, TypeAttrs, DiscrRepr, UsingCap, UsingParam, Variant, World, ground_args_digest,
 };
 
 use machine::{Machine, Plant};

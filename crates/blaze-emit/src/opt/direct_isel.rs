@@ -17,14 +17,14 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_code::record::{Held, Space, TrapKind};
+use blaze_code::record::{Held, MOST_PART_ALIGN, Space, TrapKind};
 use blaze_lir::{
     AtomicRmw, Block, BlockKind, BuildError, Flags, FloatCond, IntCond, LirSink, LirTables,
     LirTablesView, Op, Sink, Ty, Value,
-    func::{Conv, DataId, ParamKind, RefId, RefKind, SigId, SlotId, SlotKind, SlotRec},
+    func::{Conv, DataId, FnAttrs, ParamKind, RefId, RefKind, Sig, SigId, SigRec, SlotId, SlotKind, SlotRec},
 };
 use blaze_own::{Alloc, Vec};
-use blaze_tier::{CallClobbers, Emitted, Machine, Names, Outside, TierError, TierName};
+use blaze_tier::{CallClobbers, Emitted, Machine, Names, Os, Outside, TierError, TierName};
 
 use crate::pass::{BRK_DIV_OVERFLOW, BRK_DIV_ZERO, BRK_UNREACHABLE};
 
@@ -67,17 +67,283 @@ use super::mra::mra_fast::{allocate_mfunc_fast_with_traffic, allocate_mfunc_tpde
 const NONE_U32: u32 = u32::MAX;
 const MOST_SLOT_ALIGN: u8 = 12;
 
-/// Operations excluded by cold scalar tier policy before instruction selection.
+/// Whether a scalar element can be selected without soft-float legalization.
+pub fn direct_type_admitted(ty: Ty) -> bool {
+    !matches!(ty.elem(), blaze_lir::ty::Scalar::F16 | blaze_lir::ty::Scalar::F128)
+}
+
+/// Operation-only filter for callers that have not decoded operands or resolved names.
 pub fn cold_direct_op(op: Op) -> bool {
-    !matches!(
-        op,
-        Op::TargetIntrinsic | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer
-            | Op::DynAlloca | Op::Asm | Op::AsmBr | Op::Invoke | Op::InvokeIndirect | Op::Resume
-            | Op::Suspend | Op::Cancelled | Op::Swizzle | Op::MaskedLoad | Op::MaskedStore
-            | Op::Gather | Op::Scatter | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
-            | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin
-            | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
-    )
+    !matches!(direct_op_rule(op), DirectOpRule::Unsupported)
+}
+
+enum DirectOpRule {
+    Supported,
+    Unsupported,
+    Param,
+    IntAlu,
+    NarrowIntAlu,
+    FloatAlu,
+    Load,
+    Store,
+    Select,
+    IntExtend,
+    IntTruncate,
+    IntToFloat,
+    FloatToInt,
+    FloatConvert,
+    Bitcast,
+    IntCompare,
+    FloatCompare,
+    Overflow,
+    AtomicStore,
+    CompareExchange,
+    Freeze,
+    ScalarIdentity,
+    PtrAdd,
+    BulkMemory,
+    Switch,
+    Tls,
+    VectorResult,
+    VectorLanes,
+    VectorShuffle,
+    VectorExtract,
+    VectorMask,
+}
+
+fn direct_op_rule(op: Op) -> DirectOpRule {
+    match op {
+        Op::Load => DirectOpRule::Load,
+        Op::Store => DirectOpRule::Store,
+        Op::Select => DirectOpRule::Select,
+        Op::Zext | Op::Sext => DirectOpRule::IntExtend,
+        Op::Trunc => DirectOpRule::IntTruncate,
+        Op::UitoFp | Op::SitoFp => DirectOpRule::IntToFloat,
+        Op::FptoUi | Op::FptoSi => DirectOpRule::FloatToInt,
+        Op::Fpext | Op::Fptrunc => DirectOpRule::FloatConvert,
+        Op::Bitcast => DirectOpRule::Bitcast,
+        Op::Icmp => DirectOpRule::IntCompare,
+        Op::Fcmp => DirectOpRule::FloatCompare,
+        Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
+            | Op::UmulOverflow | Op::SmulOverflow => DirectOpRule::Overflow,
+        Op::AtomicStore => DirectOpRule::AtomicStore,
+        Op::Cmpxchg => DirectOpRule::CompareExchange,
+        Op::Freeze => DirectOpRule::Freeze,
+        Op::PtrAddr | Op::Expose | Op::FromExposed => DirectOpRule::ScalarIdentity,
+        Op::PtrAdd => DirectOpRule::PtrAdd,
+        Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp => DirectOpRule::BulkMemory,
+        Op::Switch => DirectOpRule::Switch,
+        Op::TlsAddr => DirectOpRule::Tls,
+        Op::Vconst => DirectOpRule::VectorResult,
+        Op::Splat | Op::Insert => DirectOpRule::VectorLanes,
+        Op::Shuffle => DirectOpRule::VectorShuffle,
+        Op::Extract => DirectOpRule::VectorExtract,
+        Op::Bitmask => DirectOpRule::VectorMask,
+        Op::Param => DirectOpRule::Param,
+        Op::Iconst | Op::IconstWide | Op::Add | Op::Sub | Op::Mul | Op::Neg
+            | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr
+            | Op::Rotl | Op::Rotr | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap
+            | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem
+            | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat
+            | Op::Bitrev => DirectOpRule::IntAlu,
+        Op::Umulhi | Op::Smulhi | Op::Umin | Op::Umax | Op::Smin | Op::Smax
+            | Op::AtomicLoad | Op::AtomicRmw
+            => DirectOpRule::NarrowIntAlu,
+        Op::Fconst | Op::FconstWide | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv
+            | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
+            | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil
+            | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd
+            => DirectOpRule::FloatAlu,
+        Op::TargetIntrinsic | Op::FrameAddress | Op::ReturnAddress
+            | Op::StackPointer | Op::DynAlloca | Op::Asm | Op::AsmBr | Op::Invoke
+            | Op::InvokeIndirect | Op::Resume | Op::Suspend | Op::Cancelled
+            | Op::Swizzle | Op::MaskedLoad | Op::MaskedStore | Op::Gather
+            | Op::Scatter | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
+            | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax
+            | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul
+            | Op::ReduceFmin | Op::ReduceFmax | Op::AddrSpaceCast | Op::GpuBarrier
+            | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
+            | Op::TexSample | Op::RayQuery => DirectOpRule::Unsupported,
+        Op::Null | Op::Uninit | Op::Assume
+            | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::SlotAddr
+            | Op::SlotLive | Op::SlotDead | Op::Fence | Op::Call | Op::CallIndirect
+            | Op::Project | Op::Jump | Op::Br | Op::Return
+            | Op::Unreachable | Op::Trap | Op::TailCall | Op::TailCallIndirect
+            | Op::StackSave | Op::StackRestore => DirectOpRule::Supported,
+    }
+}
+
+/// Shared operation admission for direct selection.
+pub fn direct_op_admission(
+    op: Op, ty: Ty, data: u32, extra: &[u32], value_ty: impl Fn(Value) -> Ty, has_tls: bool,
+) -> Result<(), &'static str> {
+    if !direct_type_admitted(ty) {
+        return Err("unsupported float type");
+    }
+    let operand_ty = |index: usize| extra.get(index).map_or(Ty::NONE, |&word| value_ty(Value(word)));
+    let data_ty = || value_ty(Value(data));
+    let check = |admitted: bool, what| admitted.then_some(()).ok_or(what);
+    let vector_alu = || vec128_alu_op(op, ty).is_some() || is_direct_vec64_alu(op, ty);
+    match direct_op_rule(op) {
+        DirectOpRule::Supported => Ok(()),
+        DirectOpRule::Unsupported => Err("outside DirectFastIselSink cold scalar subset"),
+        DirectOpRule::Param => check(is_supported_value_ty(ty)
+            || vreg_class_for_ty(ty) == Some(VRegClass::Vec128), "unsupported block parameter type"),
+        DirectOpRule::IntAlu => check(is_scalar_int_or_ptr(ty) || ty == Ty::I128 || vector_alu(), "unsupported integer operation type"),
+        DirectOpRule::NarrowIntAlu => check(is_scalar_int_or_ptr(ty) || vector_alu(), "unsupported narrow integer operation type"),
+        DirectOpRule::FloatAlu => check(is_scalar_fp(ty) || vector_alu(), "unsupported float operation type"),
+        DirectOpRule::Load => check(is_supported_value_ty(ty), "non-scalar load"),
+        DirectOpRule::Store => check(is_supported_value_ty(operand_ty(0)), "non-scalar store"),
+        DirectOpRule::Select => {
+            check(operand_ty(0) == Ty::I1, "select requires a scalar predicate")?;
+            check(is_supported_value_ty(ty), "unsupported select result type")
+        }
+        DirectOpRule::IntExtend => check(is_scalar_int_or_ptr(data_ty())
+            && (is_scalar_int_or_ptr(ty) || ty == Ty::I128), "unsupported integer extension"),
+        DirectOpRule::IntTruncate => check(is_scalar_int_or_ptr(ty)
+            && (is_scalar_int_or_ptr(data_ty()) || data_ty() == Ty::I128), "unsupported integer truncation"),
+        DirectOpRule::IntToFloat => check(is_scalar_int_or_ptr(data_ty()) && is_scalar_fp(ty), "non-scalar int-to-fp"),
+        DirectOpRule::FloatToInt => check(is_scalar_fp(data_ty()) && is_scalar_int_or_ptr(ty), "non-scalar fp-to-int"),
+        DirectOpRule::FloatConvert => check(is_scalar_fp(data_ty()) && is_scalar_fp(ty), "non-f32/f64 fpext/fptrunc"),
+        DirectOpRule::Bitcast => {
+            let src = data_ty();
+            check((is_supported_scalar(src) && is_supported_scalar(ty)) || (is_q128_ty(src) && is_q128_ty(ty)),
+                "unsupported bitcast types")
+        }
+        DirectOpRule::IntCompare => {
+            let src = operand_ty(1);
+            check(is_scalar_int_or_ptr(src) || src == Ty::I128
+                || (is_vec128(src) && vec_mask_elem_size(ty).is_some()), "unsupported icmp operand type")
+        }
+        DirectOpRule::FloatCompare => check(is_scalar_fp(operand_ty(1)), "non-f32/f64 fcmp"),
+        DirectOpRule::Overflow => {
+            let src = operand_ty(0);
+            check(is_scalar_int_or_ptr(src) || src == Ty::I128, "non-scalar overflow arithmetic")
+        }
+        DirectOpRule::AtomicStore => check(is_scalar_int_or_ptr(operand_ty(0)), "non-scalar-64 atomic_store"),
+        DirectOpRule::CompareExchange => check(is_scalar_int_or_ptr(operand_ty(1)), "non-scalar-64 cmpxchg"),
+        DirectOpRule::Freeze => check(is_supported_value_ty(ty)
+            || vreg_class_for_ty(ty) == Some(VRegClass::Vec128), "unsupported freeze type"),
+        DirectOpRule::ScalarIdentity => check(is_supported_scalar(ty), "unsupported pointer cast type"),
+        DirectOpRule::PtrAdd => check(ty == Ty::PTR && is_scalar_int_or_ptr(operand_ty(1)), "unsupported ptr_add operands"),
+        DirectOpRule::BulkMemory => check(is_scalar_int_or_ptr(operand_ty(2)), "unsupported bulk memory length"),
+        DirectOpRule::Switch => {
+            let src = operand_ty(0);
+            check(is_scalar_int_or_ptr(src) || src == Ty::I128, "non-integer switch")
+        }
+        DirectOpRule::Tls => check(has_tls, "TLS symbol resolution is unavailable"),
+        DirectOpRule::VectorResult => check(is_vec128(ty), "expected a 128-bit vector result"),
+        DirectOpRule::VectorLanes => check(splat_kind_for_ty(ty).is_some(), "unsupported vector lanes"),
+        DirectOpRule::VectorShuffle => {
+            let lanes = ty.lanes();
+            check(is_vec128(ty) && operand_ty(0) == ty && operand_ty(1) == ty
+                && matches!(lanes, 1 | 2 | 4 | 8 | 16)
+                && extra.get(3..).is_some_and(|mask| {
+                    mask.len() == to_idx(lanes) && mask.iter().all(|&lane| lane < 2 * lanes)
+                }), "shuffle on unsupported vector type or mask")
+        }
+        DirectOpRule::VectorExtract => check(splat_kind_for_ty(operand_ty(0)).is_some(), "unsupported vector extract lanes"),
+        DirectOpRule::VectorMask => check(vec_mask_elem_size(data_ty()).is_some(), "unsupported vector mask lanes"),
+    }
+}
+
+fn is_direct_vec64_alu(op: Op, ty: Ty) -> bool {
+    matches!(splat_kind_for_ty(ty), Some(SplatKind::Int { elem_size: 3 }))
+        && matches!(op, Op::Mul | Op::Smin | Op::Smax | Op::Umin | Op::Umax)
+}
+
+/// Entry ABI checks and the return register masks used by the selector.
+pub fn direct_entry_admission(
+    attrs: u32, sig: Sig<'_>,
+) -> Result<(u32, u32), (Op, &'static str)> {
+    if attrs & FnAttrs::NAKED != 0 {
+        return Err((Op::Param, "naked function"));
+    }
+    if sig.conv != Conv::C as u8 || sig.bits & SigRec::VARIADIC != 0 {
+        return Err((Op::Param, "non-C or variadic function signature"));
+    }
+    for param in sig.params {
+        match ParamKind::from_byte(param.kind) {
+            Some(ParamKind::Value | ParamKind::Sret) => {}
+            Some(ParamKind::Byval) => return Err((Op::Param, "byval entry parameter")),
+            None => return Err((Op::Param, "invalid entry parameter kind")),
+        }
+        let ty = Ty(param.ty);
+        if !is_supported_scalar(ty) && ty != Ty::I128 {
+            return Err((Op::Param, "unsupported block/function parameter type"));
+        }
+    }
+
+    direct_return_masks(sig.rets).map_err(|why| (Op::Return, why))
+}
+
+fn direct_return_masks(rets: &[blaze_lir::func::ParamRec]) -> Result<(u32, u32), &'static str> {
+    let mut gr = 0;
+    let mut fr = 0;
+    for ret in rets {
+        let ty = Ty(ret.ty);
+        if ty == Ty::I128 {
+            gr += 2;
+        } else if is_scalar_fp(ty) {
+            fr += 1;
+        } else if is_supported_scalar(ty) {
+            gr += 1;
+        } else {
+            return Err("unsupported return type");
+        }
+        if gr > 8 {
+            return Err("too many GPR return lanes");
+        }
+        if fr > 8 {
+            return Err("too many FP returns");
+        }
+    }
+    Ok(((1u32 << gr) - 1, (1u32 << fr) - 1))
+}
+
+/// Whether the direct selector can place this slot in its local stack frame.
+pub fn direct_slot_admitted(rec: SlotRec) -> bool {
+    match SlotKind::from_byte(rec.kind) {
+        Some(SlotKind::Temp | SlotKind::Named | SlotKind::ArgSpill) => rec.align <= MOST_SLOT_ALIGN,
+        Some(SlotKind::WorkgroupShared) | None => false,
+    }
+}
+
+/// Check the ABI of an outgoing C call before placing arguments. Planning without a target
+/// OS requires tail-call arguments to fit the stricter AAPCS64 register layout.
+pub fn direct_call_admission(
+    sig: Sig<'_>, tail: bool, tables: &LirTablesView<'_>, os: Option<Os>,
+) -> Result<(), &'static str> {
+    if sig.conv != Conv::C as u8 || sig.bits & SigRec::VARIADIC != 0 {
+        return Err("non-C or variadic call signature");
+    }
+    let mut tail_abi = AbiWalk::new(os.unwrap_or(Os::Linux), false);
+    for param in sig.params {
+        let ty = Ty(param.ty);
+        if !is_supported_scalar(ty) && ty != Ty::I128 {
+            return Err("non-scalar call parameter type");
+        }
+        match ParamKind::from_byte(param.kind) {
+            Some(ParamKind::Value | ParamKind::Sret) => {}
+            Some(ParamKind::Byval) => {
+                if tail {
+                    return Err("byval tail call argument");
+                }
+                let facts = param.facts.checked_sub(1).and_then(|row| tables.param_facts.get(row as usize));
+                if ty != Ty::PTR || facts.is_none_or(|facts| facts.align > 4) {
+                    return Err("byval requires a pointer and alignment up to 16 bytes");
+                }
+            }
+            None => return Err("invalid call parameter kind"),
+        }
+        if tail && !matches!(tail_abi.next_param(param), Some(AbiLoc::Gpr(_) | AbiLoc::Fp(_) | AbiLoc::GprPair(..))) {
+            return Err("stacked tail call argument");
+        }
+    }
+    if sig.rets.len() > 1 && sig.rets.iter().any(|ret| Ty(ret.ty) == Ty::I128) {
+        return Err("i128 in a multi-return call");
+    }
+    direct_return_masks(sig.rets).map(|_| ())
 }
 
 #[inline]
@@ -884,7 +1150,13 @@ impl<'a> DirectFastIselSink<'a> {
                     what: "missing data row",
                 });
             };
-            let align_exp = u8_of(data.align).unwrap_or(0).min(12);
+            let Some(align_exp) = u8_of(data.align).filter(|&align| align <= MOST_PART_ALIGN) else {
+                return Err(DirectIselError::UnsupportedOp {
+                    op: Op::DataAddr,
+                    inst: inst.0,
+                    what: "data align > 4 KiB",
+                });
+            };
             let align = 1u32 << u32::from(align_exp);
             let cur = u32_of(self.relro.relro.len())
                 .ok_or(DirectIselError::Tier(TierError::TooLarge { tier: TierName::Optimizer, what: "relro" }))?;
@@ -1088,23 +1360,12 @@ impl<'a> DirectFastIselSink<'a> {
             self.fail_unsupported(op, val, "C tail call from a preserve-all function");
             return;
         }
-        if sig.conv != Conv::C as u8 || (sig.bits & blaze_lir::func::SigRec::VARIADIC) != 0 {
-            self.fail_unsupported(op, val, "non-C or variadic call signature");
+        if let Err(what) = direct_call_admission(sig, tail, tables, Some(self.opts.machine.os)) {
+            self.fail_unsupported(op, val, what);
             return;
         }
         if arg_words.len() != sig.params.len() {
             self.fail_unsupported(op, val, "variadic or mismatched call arguments");
-            return;
-        }
-        for p in sig.params.iter().chain(sig.rets.iter()) {
-            let ty = Ty(p.ty);
-            if !is_supported_scalar(ty) && ty != Ty::I128 {
-                self.fail_unsupported(op, val, "non-scalar call parameter/return type");
-                return;
-            }
-        }
-        if sig.rets.len() > 1 && sig.rets.iter().any(|r| Ty(r.ty) == Ty::I128) {
-            self.fail_unsupported(op, val, "i128 in a multi-return call");
             return;
         }
 
@@ -1133,10 +1394,6 @@ impl<'a> DirectFastIselSink<'a> {
         let mut walk = AbiWalk::new(self.opts.machine.os, false);
         let mut byval_ptrs: Vec<(usize, MReg), Alloc<'a>> = Vec::new_in(self.alloc);
         if sig.params.iter().any(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Byval)) {
-            if tail {
-                self.fail_unsupported(op, val, "byval tail call argument");
-                return;
-            }
             let Some(mut cursor) = sig.params.iter()
                 .try_for_each(|param| walk.next_param(param).map(|_| ()))
                 .and_then(|()| walk.stack.aligned16())
@@ -1150,10 +1407,7 @@ impl<'a> DirectFastIselSink<'a> {
                 if ParamKind::from_byte(param.kind) != Some(ParamKind::Byval) {
                     continue;
                 }
-                let Some(facts) = tables.facts(param).filter(|f| f.align <= 4 && Ty(param.ty) == Ty::PTR) else {
-                    self.fail_unsupported(op, val, "byval requires a pointer and alignment up to 16 bytes");
-                    return;
-                };
+                let facts = tables.facts(param).expect("admitted byval parameter has facts");
                 let Some((off, end)) = align_up_u32(cursor, 1 << facts.align)
                     .and_then(|off| off.checked_add(facts.size).map(|end| (off, end)))
                 else {
@@ -1191,10 +1445,6 @@ impl<'a> DirectFastIselSink<'a> {
             };
             let arg_val = Value(arg_w);
             let byval = byval_ptrs.next_if(|entry| entry.0 == idx).map(|entry| entry.1);
-            if tail && matches!(loc, AbiLoc::Stack { .. } | AbiLoc::Stack128 { .. }) {
-                self.fail_unsupported(op, val, "stacked tail call argument");
-                return;
-            }
             match loc {
                 AbiLoc::Gpr(r) => {
                     let sr = byval.unwrap_or_else(|| self.get_val(arg_val, true));
@@ -1663,74 +1913,16 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             return;
         }
         if self.is_entry_block {
-            let fn_attrs = tables.head.attrs;
-            if (fn_attrs & blaze_lir::func::FnAttrs::NAKED) != 0 {
-                self.fail(DirectIselError::UnsupportedOp {
-                    op: Op::Param,
-                    inst: 0,
-                    what: "naked function",
-                });
-                return;
-            }
             self.entry_sig_id = SigId(tables.head.sig);
-            let fn_sig = tables.sig(self.entry_sig_id);
-            if fn_sig.conv != Conv::C as u8
-                || (fn_sig.bits & blaze_lir::func::SigRec::VARIADIC) != 0
-            {
-                self.fail(DirectIselError::UnsupportedOp {
-                    op: Op::Param,
-                    inst: 0,
-                    what: "non-C or variadic function signature",
-                });
-                return;
-            }
-            let mut ret_gpr_mask: u32 = 0;
-            let mut ret_fp_mask: u32 = 0;
-            let mut gr: u8 = 0;
-            let mut fr: u8 = 0;
-            for r in fn_sig.rets {
-                let ty = Ty(r.ty);
-                if ty == Ty::I128 {
-                    if gr > 6 {
-                        self.fail(DirectIselError::UnsupportedOp { op: Op::Return, inst: 0, what: "too many GPR return lanes" });
-                        return;
-                    }
-                    ret_gpr_mask |= 3u32 << u32::from(gr);
-                    gr += 2;
-                    continue;
-                }
-                if !is_supported_scalar(ty) {
-                    self.fail(DirectIselError::UnsupportedOp {
-                        op: Op::Return,
-                        inst: 0,
-                        what: "unsupported return type",
-                    });
+            let (ret_gpr_mask, ret_fp_mask) = match direct_entry_admission(
+                tables.head.attrs, tables.sig(self.entry_sig_id),
+            ) {
+                Ok(masks) => masks,
+                Err((op, what)) => {
+                    self.fail_unsupported(op, Value(0), what);
                     return;
                 }
-                if is_scalar_fp(ty) {
-                    if fr >= 8 {
-                        self.fail(DirectIselError::UnsupportedOp {
-                            op: Op::Return,
-                            inst: 0,
-                            what: "too many FP returns",
-                        });
-                        return;
-                    }
-                    ret_fp_mask |= 1u32 << u32::from(fr);
-                    fr += 1;
-                } else {
-                    if gr >= 8 {
-                        self.fail(DirectIselError::UnsupportedOp {
-                            op: Op::Return,
-                            inst: 0,
-                            what: "too many GPR returns",
-                        });
-                        return;
-                    }
-                    ret_gpr_mask |= 1u32 << u32::from(gr);
-                    gr += 1;
-                }
-            }
+            };
             self.ret_gpr_mask = ret_gpr_mask;
             self.ret_fp_mask = ret_fp_mask;
             self.mfunc.ret_live_gprs = DEFAULT_RET_LIVE_GPRS | ret_gpr_mask;
@@ -1741,7 +1933,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
 
     fn push_slot(&mut self, rec: SlotRec) -> SlotId {
         let id = u32_of(self.slot_rel_offs.len()).unwrap_or(u32::MAX);
-        if rec.kind == SlotKind::WorkgroupShared as u8 || rec.align > MOST_SLOT_ALIGN {
+        if !direct_slot_admitted(rec) {
             self.fail(DirectIselError::UnsupportedOp {
                 op: Op::SlotAddr,
                 inst: self.vals_len_u32(),
@@ -1810,6 +2002,11 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
         if self.error.is_some() {
             return;
         }
+        let value_ty = |v: Value| self.vals.get(v.index()).map_or(Ty::NONE, |entry| entry.ty);
+        if let Err(what) = direct_op_admission(op, ty, data, extra, value_ty, true) {
+            self.fail_unsupported(op, val, what);
+            return;
+        }
 
         if op != Op::Param {
             self.flush_entry_params();
@@ -1837,9 +2034,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             return;
         }
 
-        if matches!(splat_kind_for_ty(ty), Some(SplatKind::Int { elem_size: 3 }))
-            && matches!(op, Op::Mul | Op::Smin | Op::Smax | Op::Umin | Op::Umax)
-        {
+        if is_direct_vec64_alu(op, ty) {
             let a = self.get_val(Value(extra[0]), false);
             let b = self.get_val(Value(extra[1]), false);
             let dst = self.alloc_res_vreg(val, ty).expect("supported 64-bit lane ALU result");
@@ -1993,7 +2188,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Vconst if is_vec128(ty) => {
+            Op::Vconst => {
                 let mut bytes = [0; 16];
                 for (chunk, word) in bytes.chunks_exact_mut(4).zip(extra) {
                     chunk.copy_from_slice(&word.to_le_bytes());
@@ -2003,11 +2198,8 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 self.vals[val.index()].vreg = reg.0;
             }
 
-            Op::Splat if is_vec128(ty) => {
-                let Some(kind) = splat_kind_for_ty(ty) else {
-                    self.fail_unsupported(op, val, "unsupported vector splat lanes");
-                    return;
-                };
+            Op::Splat => {
+                let kind = splat_kind_for_ty(ty).expect("admitted splat lanes");
                 let source = self.get_val(Value(data), matches!(kind, SplatKind::Int { .. }));
                 if matches!(kind, SplatKind::Identity128) {
                     self.bind_alias(val, source, ty);
@@ -2018,10 +2210,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
 
             Op::Extract => {
                 let source = Value(extra[0]);
-                let Some(kind) = splat_kind_for_ty(self.vals[source.index()].ty) else {
-                    self.fail_unsupported(op, val, "unsupported vector extract lanes");
-                    return;
-                };
+                let kind = splat_kind_for_ty(self.vals[source.index()].ty).expect("admitted extract lanes");
                 let source = self.get_val(source, false);
                 if matches!(kind, SplatKind::Identity128) {
                     self.bind_alias(val, source, ty);
@@ -2030,11 +2219,8 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Insert if is_vec128(ty) => {
-                let Some(kind) = splat_kind_for_ty(ty) else {
-                    self.fail_unsupported(op, val, "unsupported vector insert lanes");
-                    return;
-                };
+            Op::Insert => {
+                let kind = splat_kind_for_ty(ty).expect("admitted insert lanes");
                 let lane_value = self.get_val(Value(extra[1]), matches!(kind, SplatKind::Int { .. }));
                 if matches!(kind, SplatKind::Identity128) {
                     self.bind_alias(val, lane_value, ty);
@@ -2046,19 +2232,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Shuffle if is_vec128(ty) => {
+            Op::Shuffle => {
                 let a = Value(extra[0]);
                 let b = Value(extra[1]);
                 let lanes = to_idx(ty.lanes());
-                if self.vals[a.index()].ty != ty
-                    || self.vals[b.index()].ty != ty
-                    || !matches!(lanes, 1 | 2 | 4 | 8 | 16)
-                    || extra[3..].len() != lanes
-                    || extra[3..].iter().any(|&lane| lane >= 2 * ty.lanes())
-                {
-                    self.fail_unsupported(op, val, "shuffle on unsupported vector type or mask");
-                    return;
-                }
                 let ar = self.get_val(a, false);
                 let br = self.get_val(b, false);
                 let result = emit_vec_shuffle_raw(&mut self.mfunc, ar, br, lanes, &extra[3..], materialize_vec16_bytes_raw);
@@ -2067,10 +2244,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
 
             Op::Bitmask => {
                 let source = Value(data);
-                let Some(elem_size) = vec_mask_elem_size(self.vals[source.index()].ty) else {
-                    self.fail_unsupported(op, val, "unsupported vector mask lanes");
-                    return;
-                };
+                let elem_size = vec_mask_elem_size(self.vals[source.index()].ty).expect("admitted mask lanes");
                 let mask = self.get_val(source, false);
                 if let Some(dst) = self.alloc_res_vreg(val, ty) {
                     emit_vec_bitmask_raw(&mut self.mfunc, dst, mask, elem_size);
@@ -2858,10 +3032,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let c = Value(extra[0]);
                 let t = Value(extra[1]);
                 let f = Value(extra[2]);
-                if self.vals[c.index()].ty != Ty::I1 {
-                    self.fail_unsupported(op, val, "select requires a scalar predicate");
-                    return;
-                }
                 if is_vec128(ty) || (ty == Ty::I128
                     && self.vals[t.index()].vreg != NONE_U32
                     && self.vals[f.index()].vreg != NONE_U32)
@@ -2930,13 +3100,9 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             Op::Zext => {
                 let a = Value(data);
                 let src_ty = self.vals.get(a.index()).map_or(Ty::NONE, |e| e.ty);
-                if ty == Ty::I128 && is_scalar_int_or_ptr(src_ty) {
+                if ty == Ty::I128 {
                     let lo = self.get_val(a, false);
                     self.bind_i128_pair(val, lo, MReg::XZR);
-                    return;
-                }
-                if !is_scalar_int_or_ptr(src_ty) || !is_scalar_int_or_ptr(ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 zext");
                     return;
                 }
                 if let Some(bits) = self.get_const_u64(a) {
@@ -2952,7 +3118,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             Op::Sext => {
                 let a = Value(data);
                 let src_ty = self.vals.get(a.index()).map_or(Ty::NONE, |e| e.ty);
-                if ty == Ty::I128 && is_scalar_int_or_ptr(src_ty) {
+                if ty == Ty::I128 {
                     let ar = self.get_val(a, false);
                     let lo = emit_sign_extend_raw(&mut self.mfunc, ar, int_bits(src_ty), true);
                     let hi = self.mfunc.alloc_vreg(VRegClass::Gpr64);
@@ -2960,10 +3126,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                         MOp::Sbfm { dst: MReg::V(hi), rn: lo, immr: 63, imms: 63, wide: true }, MInstFlags::NONE,
                     );
                     self.bind_i128_pair(val, lo, MReg::V(hi));
-                    return;
-                }
-                if !is_scalar_int_or_ptr(src_ty) || !is_scalar_int_or_ptr(ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 sext");
                     return;
                 }
                 let from_bits = int_bits(src_ty);
@@ -3002,10 +3164,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                             emit_narrow_mask_raw(&mut self.mfunc, MReg::V(dst), lo, bits);
                         }
                     }
-                    return;
-                }
-                if !is_scalar_int_or_ptr(src_ty) || !is_scalar_int_or_ptr(ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 trunc");
                     return;
                 }
                 let to_bits = int_bits(ty);
@@ -3143,10 +3301,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Load => {
-                if !is_supported_value_ty(ty) {
-                    self.fail_unsupported(op, val, "non-scalar load");
-                    return;
-                }
                 let ptr = Value(extra.first().copied().unwrap_or(0));
                 let off = extra.get(1).copied().unwrap_or(0).cast_signed();
                 let size = mem_size_for_ty(ty).unwrap_or(MemSize::X64);
@@ -3896,14 +4050,114 @@ mod tests {
     use blaze_lir::{
         BlockKind, Builder, Flags, Full, IntCond, Op, Sink, Ty, Value, VerifiedFunc,
         builder::{MemAttrs, Param, Variadic},
-        func::{Conv, RefKind, SlotKind},
+        func::{Conv, Head, LirTables, ParamFactsRec, ParamKind, ParamRec, RefKind, Sig, SlotKind, SlotRec},
     };
     use blaze_own::{Alloc, testing::heap};
     use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RoutinePlaces};
 
-    use super::{DirectFastIselSink, DirectIselError, DirectIselOpts, DirectIselOut};
+    use super::{
+        DirectFastIselSink, DirectIselError, DirectIselOpts, DirectIselOut, direct_call_admission,
+        direct_entry_admission, direct_op_admission, direct_slot_admitted,
+    };
     use crate::opt::CallMode;
     use crate::opt::misel::{MIseOpts, emit_mfunc_ssa_a64_with_verify};
+
+    #[test]
+    fn direct_admission_checks_abi_slots_and_tls() {
+        let returns = [
+            ParamRec { ty: Ty::I64.0, ..ParamRec::default() },
+            ParamRec { ty: Ty::I128.0, ..ParamRec::default() },
+        ];
+        let byval = [ParamRec {
+            ty: Ty::PTR.0, kind: ParamKind::Byval as u8, facts: 1, ..ParamRec::default()
+        }];
+        let entry = Sig { conv: Conv::C as u8, bits: 0, params: &[], rets: &returns };
+        assert_eq!(direct_entry_admission(0, entry), Ok((0b111, 0)));
+        let excess_returns = [returns[1]; 5];
+        assert_eq!(
+            direct_entry_admission(0, Sig { rets: &excess_returns, ..entry }),
+            Err((Op::Return, "too many GPR return lanes")),
+        );
+        assert_eq!(
+            direct_entry_admission(0, Sig { params: &byval, ..entry }),
+            Err((Op::Param, "byval entry parameter")),
+        );
+
+        let mut tables = LirTables::new_in(Head::default(), heap().alloc());
+        tables.param_facts.push(ParamFactsRec { align: 4, size: 40, ..ParamFactsRec::default() });
+        let call = Sig { params: &byval, rets: &[], ..entry };
+        assert_eq!(direct_call_admission(call, false, &tables.view(), None), Ok(()));
+        assert_eq!(direct_call_admission(call, true, &tables.view(), None), Err("byval tail call argument"));
+        assert_eq!(
+            direct_call_admission(entry, false, &tables.view(), None),
+            Err("i128 in a multi-return call"),
+        );
+        let stacked = [returns[0]; 9];
+        let call = Sig { params: &stacked, rets: &[], ..entry };
+        assert_eq!(
+            direct_call_admission(call, true, &tables.view(), None),
+            Err("stacked tail call argument"),
+        );
+        let excess_returns = [returns[0]; 9];
+        assert_eq!(
+            direct_call_admission(Sig { rets: &excess_returns, ..entry }, false, &tables.view(), None),
+            Err("too many GPR return lanes"),
+        );
+
+        let slot = SlotRec { size: 16, align: 12, kind: SlotKind::Temp as u8, pad: [0; 2] };
+        assert!(direct_slot_admitted(slot));
+        assert!(!direct_slot_admitted(SlotRec { align: 13, ..slot }));
+        assert!(!direct_slot_admitted(SlotRec { kind: SlotKind::WorkgroupShared as u8, ..slot }));
+        for has_tls in [false, true] {
+            assert_eq!(
+                direct_op_admission(Op::TlsAddr, Ty::PTR, 0, &[], |_| Ty::NONE, has_tls).is_ok(),
+                has_tls,
+            );
+        }
+    }
+
+    #[test]
+    fn direct_admission_checks_operand_and_vector_shapes() {
+        use blaze_lir::ty::Scalar;
+
+        assert!(direct_op_admission(Op::Zext, Ty::I128, 0, &[], |_| Ty::I8, false).is_ok());
+        assert!(direct_op_admission(Op::Zext, Ty::I128, 0, &[], |_| Ty::F32, false).is_err());
+        for op in [
+            Op::Udiv, Op::Sdiv, Op::Urem, Op::Srem,
+            Op::UaddSat, Op::SaddSat, Op::UsubSat, Op::SsubSat,
+        ] {
+            assert!(direct_op_admission(op, Ty::I128, 0, &[0, 1], |_| Ty::I128, false).is_ok());
+        }
+        let narrow = Ty::vector(Scalar::I32, 2).unwrap();
+        let wide = Ty::vector(Scalar::I32, 4).unwrap();
+        assert!(direct_op_admission(Op::Add, narrow, 0, &[0, 1], |_| narrow, false).is_err());
+        assert!(direct_op_admission(Op::Add, wide, 0, &[0, 1], |_| wide, false).is_ok());
+        assert!(direct_op_admission(Op::Select, narrow, 0, &[0, 1, 2], |_| Ty::I1, false).is_err());
+        let admit_shuffle = |mask: &[u32]| direct_op_admission(Op::Shuffle, wide, 0, mask, |_| wide, false);
+        assert!(admit_shuffle(&[0, 1, 4, 0, 1, 2, 7]).is_ok());
+        assert!(admit_shuffle(&[0, 1, 4, 0, 1, 2, 8]).is_err());
+    }
+
+    #[test]
+    fn direct_selection_rejects_data_alignment_above_record_limit() {
+        let alloc = heap().alloc();
+        let sink = DirectFastIselSink::new(
+            &TestNames, DirectIselOpts::new(MAC_A64, CallMode::DirectBl), alloc,
+        );
+        let mut b = Builder::<_, DirectFastIselSink<'_>>::with_sink(64, alloc, sink);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let data = b.data(&[0], u32::from(blaze_code::record::MOST_PART_ALIGN) + 1, &[]);
+        let addr = b.data_addr(data);
+        b.ret(&[addr]);
+        let selected = b.finish_sink().expect("LIR permits this data alignment");
+        assert!(matches!(
+            selected,
+            Err(DirectIselError::UnsupportedOp { op: Op::DataAddr, what: "data align > 4 KiB", .. })
+        ));
+    }
 
     struct TestNames;
     impl Names for TestNames {

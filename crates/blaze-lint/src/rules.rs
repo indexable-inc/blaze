@@ -70,9 +70,11 @@ pub(crate) mod scope_track;
 pub(crate) mod sequential_float_accum;
 pub(crate) mod shared_lock;
 pub(crate) mod string_dispatch;
+pub(crate) mod swallowed_error_cause;
 pub(crate) mod temp_vec_between_loops;
 pub(crate) mod thread_bound_cache;
 pub(crate) mod verified_by_construction;
+pub(crate) mod wildcard_in_ir_match;
 pub(crate) mod zip_truncating;
 
 /// A module rule's template is its rule's id plus this: one template a module rule, its kinds
@@ -122,6 +124,8 @@ pub(crate) const MODULES: &[&Module] = &[
     &impure_combinator_capture::RULE,
     &manual_option_result_combinator::RULE,
     &prefer_expect_over_allow::RULE,
+    &wildcard_in_ir_match::RULE,
+    &swallowed_error_cause::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
