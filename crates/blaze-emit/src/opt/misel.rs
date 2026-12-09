@@ -451,18 +451,35 @@ pub fn emit_tpde_stream_a64<'a>(
     let addresses = A64MemOperands::new(view, &[], alloc);
     let view = addresses.as_ref().map_or(view, |a| a.view(view));
 
-    // 1. Lay out local stack slots at `SP + 0..stack_bytes` (below spill slots).
-    let mut slot_off: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(view.slots.len(), alloc);
-    let mut stack_bytes: u32 = 0;
-    for slot in view.slots {
-        let align = 1u32 << u32::from(slot.align);
-        let off = align_up_u32(stack_bytes, align)
-            .ok_or(TierError::TooLarge { tier: TierName::Fast, what: "local stack slots" })?;
-        slot_off.push(off);
-        stack_bytes = off
-            .checked_add(slot.size)
-            .ok_or(TierError::TooLarge { tier: TierName::Fast, what: "local stack slots" })?;
-    }
+    // 1. Lay out local stack slots at `SP + 0..stack_bytes` (below spill slots), running
+    //    lifetime-colored `pack_slots` for multi-slot frames > 1 KiB so JIT Tier-0 functions
+    //    reuse disjoint/dead local slots instead of bloating stack frames past macOS's 8 MiB limit.
+    let raw_slot_bytes: u64 = view.slots.iter().map(|s| u64::from(s.size)).sum();
+    let (slot_off, stack_bytes) = if view.slots.len() > 1 && raw_slot_bytes > 1024 {
+        let packed = crate::pass::frame::pack_slots(
+            view,
+            0,
+            crate::pass::FRAME_LIMIT,
+            alloc,
+        )
+        .map_err(|_| TierError::TooLarge { tier: TierName::Fast, what: "local stack slots" })?;
+        let end_u32 = u32::try_from(packed.end)
+            .map_err(|_| TierError::TooLarge { tier: TierName::Fast, what: "local stack slots" })?;
+        (packed.slot_at, end_u32)
+    } else {
+        let mut slot_off: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(view.slots.len(), alloc);
+        let mut stack_bytes: u32 = 0;
+        for slot in view.slots {
+            let align = 1u32 << u32::from(slot.align);
+            let off = align_up_u32(stack_bytes, align)
+                .ok_or(TierError::TooLarge { tier: TierName::Fast, what: "local stack slots" })?;
+            slot_off.push(off);
+            stack_bytes = off
+                .checked_add(slot.size)
+                .ok_or(TierError::TooLarge { tier: TierName::Fast, what: "local stack slots" })?;
+        }
+        (slot_off, stack_bytes)
+    };
 
     // 2. Pass 1: loop-contiguous RPO + coarse liveness + X19..=X26 innermost-loop φ pinning.
     let plan = TpdeLivenessPlan::analyze_lir(view, alloc);

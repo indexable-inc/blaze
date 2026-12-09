@@ -485,9 +485,9 @@ fn stack_bounds(_sp: u64) -> Option<(u64, u64)> {
     None
 }
 
-/// How far above `sp` a Linux walk may read: 8 MiB, the default main-thread stack rlimit.
+/// How far above `sp` a Linux walk may read: 64 MiB, matching the launcher's raised JIT stack ceiling.
 #[cfg(target_os = "linux")]
-const LINUX_STACK_REACH: u64 = 8 << 20;
+const LINUX_STACK_REACH: u64 = 64 << 20;
 
 /// One word of the stack at `at`, already inside [`stack_bounds`] and 16-byte aligned (or 8
 /// past such): macOS's bounds are the thread's mapped stack above its `sp`, so it is read in
