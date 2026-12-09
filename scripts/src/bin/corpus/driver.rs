@@ -874,11 +874,13 @@ struct BlazeShrinkOracle<'a> {
 }
 
 impl<'a> ShrinkOracle for BlazeShrinkOracle<'a> {
+    type FailKind = FailKind;
+
     fn test_crate(
         &mut self,
         files: &BTreeMap<String, String>,
         active_deps: &[String],
-    ) -> OracleVerdict {
+    ) -> OracleVerdict<FailKind> {
         self.call_idx += 1;
         let Ok(tmp) = TempDir::new("blaze-perses-cand-") else {
             return OracleVerdict {
@@ -1076,11 +1078,10 @@ fn shrink_cluster_example(
     let active_deps = extract_manifest_dep_names(&manifest_template);
     let mut oracle =
         BlazeShrinkOracle { args, env: child_env, logs_dir, manifest_template, call_idx: 0 };
-    let target = ShrinkTarget {
-        cluster_id: cluster.cluster_id.clone(),
-        require_valid_rust: args.harness.require_valid_rust
-            && cluster.fail_kind_tag == "compile_err",
-    };
+    let target = ShrinkTarget::new(
+        cluster.cluster_id.clone(),
+        args.harness.require_valid_rust && cluster.fail_kind_tag == "compile_err",
+    );
     let report =
         perses::shrink_crate(&files, &entry_file, &active_deps, &target, &mut oracle, alloc);
     cleanup_crate_workspace(&shrink_dir);
@@ -1090,7 +1091,7 @@ fn shrink_cluster_example(
     let meta = ReproHeaderMeta {
         original_crate: cluster.fastest_example.clone(),
         cluster_id: cluster.cluster_id.clone(),
-        fail_layer: cluster.fail_layer,
+        fail_layer: cluster.fail_layer.as_str().to_owned(),
         fail_kind_tag: cluster.fail_kind_tag.clone(),
         blast_radius: cluster.blast_radius,
         direct_failures: cluster.direct_failures.len(),

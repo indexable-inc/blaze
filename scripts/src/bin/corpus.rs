@@ -10,7 +10,7 @@
 //!     blaze run -q -p scripts --bin corpus -- selftest
 
 // `#[expect(blaze::..)]` names a blaze lint; inert under rustc.
-#![feature(register_tool)]
+#![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![forbid(unsafe_code)]
 
@@ -94,6 +94,8 @@ use blaze_script::{
 mod ledger;
 #[path = "corpus/mirror.rs"]
 mod mirror;
+#[path = "smith/slicer.rs"]
+mod slicer;
 #[path = "corpus/perses.rs"]
 mod perses;
 #[path = "corpus/scheduler.rs"]
