@@ -1,6 +1,6 @@
 ---
 name: compiler-correctness
-description: "What blaze must compile and how: never rustc, every program the pinned nightly builds behaves the same (except rustc soundness holes), usefulness over parity with rustc and cargo, semantics in the front end's crates (asking for items through `Items` and `Source`), keys that cover every input and are computed from text before the work, checks done once with a proof type later code takes, positions item-relative in every key and record, deterministic output, the 3-layer Author/Lints vs Optimizer contract (author + types/lints own layout `#[repr(soa)]`, effects `#[blaze::pure]`/`using`, explicit allocation & complexity via check-time lints + PGO diagnostics rather than heuristic heroics; functional composition `.iter().map/filter/fold`/`zip_exact`/associative `reduce`/`machine`/`#[repr(wire)]` deterministically erased via `defunc`/inlining/SROA/`PURE`/`stream_fusion`/`bce_hoist`/TCO; optimizer alone owns silicon lowering — regalloc, `NEON`/`SVE`/`SME2`/`AVX`/GPU width, unrolling, scheduling, keeping auto-SoA/heap-to-stack cheap only as a crates.io safety net), and Blaze's 3-tier native execution & confinement model: Tier 0 (`#[blaze::reflect]` + `inline for` + `#[blaze::soa]`, zero proc macros for Blaze/`bstd` code), Tier 1 (pure-Rust proc macros, `build.rs`, and generic Rust `std` compiled to Lean-4-verified base-relative AArch64 SFI via `blaze-sfi-verify`, zero `SVC`, `x26` base + in-slice shadow stack + `x23` `std::sys::pal::ix` / deterministic `host_comptime_frame`, 100% sandboxed, deterministic, and relocatable/live-migratable across nodes at native speed without WASM), and Tier 2 (`Command::new` `build.rs` and explicit opt-in `unsafe`/C/FFI confined in Blaze's cross-OS deterministic hypervisor `hvbox`/KVM/WHPX driving one sans-IO `DeterministicSentry`, never silently falling back to unconfined execution). A cache of a function's results keyed by code identity, and what the store holds, are the `memory-and-data` skill. Load before changing the front end, optimizer/passes, codegen, the linker, caching or store keys, diagnostics, proc-macro or build-script execution, or the sandbox."
+description: "What blaze must compile and how: never rustc, every program the pinned nightly builds behaves the same (except rustc soundness holes), usefulness over parity with rustc and cargo, semantics in the front end's crates (asking for items through `Items` and `Source`), keys that cover every input and are computed from text before the work, checks done once with a proof type later code takes, positions item-relative in every key and record, deterministic output, **4 orthogonal PL unifications** — (1) one `using` capability lowering (`using caller: Location` for `#[track_caller]`, `using alloc: Alloc<'_>`, trait witnesses — zero ad-hoc side channels), (2) exhaustive pattern-typed IR subsets (`Expr`/`Pat`/`Def`/`Op`/`PNode`, `wildcard-in-ir-match` denied — zero `_ =>` classifier drift), (3) lossless union errors (`ErrA | ErrB` / attached causes — never lossy `map_err(|_| Generic)`), and (4) one `LinearObligation` (`Drop`/`DropWith`/`#[blaze::linear]`) + one `machine` (`async`/actors/generators) — the 3-layer Author/Lints vs Optimizer contract (author + types/lints own layout `#[repr(soa)]`, effects `#[blaze::pure]`/`using`, explicit allocation & complexity via check-time lints + PGO diagnostics rather than heuristic heroics; functional composition `.iter().map/filter/fold`/`zip_exact`/associative `reduce`/`machine`/`#[repr(wire)]` deterministically erased via `defunc`/inlining/SROA/`PURE`/`stream_fusion`/`bce_hoist`/TCO; optimizer alone owns silicon lowering — regalloc, `NEON`/`SVE`/`SME2`/`AVX`/GPU width, unrolling, scheduling, keeping auto-SoA/heap-to-stack cheap only as a crates.io safety net), and Blaze's 3-tier native execution & confinement model: Tier 0 (`#[blaze::reflect]` + `inline for` + `#[blaze::soa]`, zero proc macros for Blaze/`bstd` code), Tier 1 (pure-Rust proc macros, `build.rs`, and generic Rust `std` compiled to Lean-4-verified base-relative AArch64 SFI via `blaze-sfi-verify`, zero `SVC`, `x26` base + in-slice shadow stack + `x23` `std::sys::pal::ix` / deterministic `host_comptime_frame`, 100% sandboxed, deterministic, and relocatable/live-migratable across nodes at native speed without WASM), and Tier 2 (`Command::new` `build.rs` and explicit opt-in `unsafe`/C/FFI confined in Blaze's cross-OS deterministic hypervisor `hvbox`/KVM/WHPX driving one sans-IO `DeterministicSentry`, never silently falling back to unconfined execution). A cache of a function's results keyed by code identity, and what the store holds, are the `memory-and-data` skill. Load before changing the front end, optimizer/passes, codegen, the linker, caching or store keys, diagnostics, proc-macro or build-script execution, or the sandbox."
 ---
 
 # Compiler correctness
@@ -162,39 +162,46 @@ blaze vertically owns and may freely modify **ANY layer of the stack** — langu
 pinned nightly (`std`/`core`/`alloc`), `bstd`, MIR/LIR, ABI, JIT/opt optimizer, runtime, builder,
 and CLI/REPL/MCP — specifically to **hit the speed-of-light & hardware floor and make the old/slow
 way impossible**: the limits of stable Rust, upstream `std`, legacy protocols, and rustc's
-unfinished features are NEVER blaze's limits. Never ship band-aid or incremental workarounds (and
-NEVER Python, `no-python-dogfood-blaze`) when the end-design is cleaner, and never default to heavy
-external-world runtime indirections — second ISAs (Wasm/LFI), extra JITs (Wasmtime/Cranelift),
-child-process IPC, fragile `libc` interposition, or stored allocator fields in `#![blaze::sans_io]`
-ADTs — when the compiler, pinned `std` overlay, `bstd`, linear typestates (`Boot`,
-`#[blaze::linear]`), protocol/layout primitives (`machine`, `#[repr(wire)]`, `#[repr(soa)]`),
-contextual teardown (`DropWith<Alloc<'_>>` + `region` + unified `using alloc` containers), or
-capability/effect types (`using`, `#[blaze::capability]`, `SyscallSet`, `blaze::process_static`) we
-own can solve it directly in-process at compile time at the hardware/wire floor. **Dogfood & grow
-`bstd` as a mega standard library (`one-concept-one-home`):** whatever you build — tools, apps,
-demos, compiler passes, harnesses, or PoCs — MUST actively dogfood `bstd`, and whenever you build
-ANY reusable primitive (storage, concurrency, actors, alloc-brand, containers, telemetry, codecs,
-parsers, protocols, crypto, UI/GPU, math, testing) that could help other programs, ALWAYS
-add/graduate it directly into `bstd` rather than siloing it inside one app or crate, and port
-callers in one `whole-ports` sweep (zero backward compatibility; break `bstd` freely whenever a
-cleaner 2040 abstraction emerges). Whenever code gets ugly, janky, slow, or duplicated because Rust,
-`std`, or `bstd` lacks a primitive (compile-time reflection, `inline for`, const-generic arithmetic,
-`#[repr(wire)]` zero-copy codecs, `#[repr(soa)]` packing, `machine` state machines, SIMD intrinsics,
-`#[blaze::pure]`/effects, allocator/SoA hooks, or `std`/`core` internals), DO NOT write a clunky
-workaround: extend the language, modify pinned `std`/`core`/`alloc` or `bstd`, and delete the
-jank/boilerplate completely (`one-concept-one-home`, `whole-ports`). Use opt-in extensions that
-change no plain Rust program that does not use them (`superset-of-rust`), and dogfood them across
-blaze's own crates (`blaze-uses-its-extensions`). Any abstraction paying runtime cost (`dyn`, clone,
-heap box, lock, copy hop, duplicate solver/IR) or manual boilerplate solely because the language or
-stdlib cannot express it statically is a bug to fix at the language/stdlib layer
-(`guard-the-cause`). The same holds for the whole tree: a design that says "this would use X, but X
-is not in the tree" is not finished. The missing piece is part of the work: specify it, build it in
-its right home and use it, in the same lane or one started at once, with a decision row so it is
-tracked. An interim form is allowed only while the piece is being built: it is marked at the spot
-(`// when <piece> lands: <what changes>`), listed in the lane's report and its decision row, and
-removed when the piece lands. Never leave the weaker design standing with a note that the tree
-lacked something. If the piece is large, say so (`flag-jank-or-monumentous-in-all-caps`) and start
-it; do not quietly scope it out.
+unfinished features are NEVER blaze's limits. **Enforce Blaze's 4 Orthogonal PL Unifications
+(`one-concept-one-home`):** (1) **One `using` capability mechanism:** unify `#[track_caller]`
+(`using caller: Location`), `alloc` (`using alloc: Alloc<'_>`), and trait witnesses under ONE
+`using` capability lowering — zero ad-hoc special-case side channels. (2) **Exhaustive IR subsets
+(no wildcard drift):** classify IR nodes (`Expr`, `Pat`, `Def`, `Op`, `PNode`) via pattern-typed
+subsets / exhaustive enums (`wildcard-in-ir-match` denied on IR enums — zero duplicated hand-written
+`_ =>` classifiers). (3) **Lossless union errors (`ErrA | ErrB`):** never swallow underlying causes
+via lossy `map_err(|_| Generic)` — preserve causal error provenance via structural union errors /
+attached causes. (4) **One `LinearObligation` + one `machine`:** unify `Drop`, `DropWith`, and
+`#[blaze::linear]` into one linear-obligation lowering, and `async`/actors/generators into
+`machine`. Never ship band-aid or incremental workarounds (and NEVER Python,
+`no-python-dogfood-blaze`) when the end-design is cleaner, and never default to heavy external-world
+runtime indirections — second ISAs (Wasm/LFI), extra JITs (Wasmtime/Cranelift), child-process IPC,
+fragile `libc` interposition, or stored allocator fields in `#![blaze::sans_io]` ADTs — when the
+compiler, pinned `std` overlay, `bstd`, linear typestates (`Boot`, `#[blaze::linear]`),
+protocol/layout primitives (`machine`, `#[repr(wire)]`, `#[repr(soa)]`), contextual teardown
+(`DropWith<Alloc<'_>>` + `region` + unified `using alloc` containers), or capability/effect types
+(`using`, `#[blaze::capability]`, `SyscallSet`, `blaze::process_static`) we own can solve it
+directly in-process at compile time at the hardware/wire floor. **Dogfood & grow `bstd` as a mega
+standard library (`one-concept-one-home`):** whatever you build — tools, apps, demos, compiler
+passes, harnesses, or PoCs — MUST actively dogfood `bstd`, and whenever you build ANY reusable
+primitive (storage, concurrency, actors, alloc-brand, containers, telemetry, codecs, parsers,
+protocols, crypto, UI/GPU, math, testing) that could help other programs, ALWAYS add/graduate it
+directly into `bstd` rather than siloing it inside one app or crate, and port callers in one
+`whole-ports` sweep (zero backward compatibility; break `bstd` freely whenever a cleaner 2040
+abstraction emerges). Whenever code gets ugly, janky, slow, or duplicated because Rust, `std`, or
+`bstd` lacks a primitive, DO NOT write a clunky workaround: extend the language, modify pinned
+`std`/`core`/`alloc` or `bstd`, and delete the jank/boilerplate completely (`one-concept-one-home`,
+`whole-ports`). Use opt-in extensions that change no plain Rust program that does not use them
+(`superset-of-rust`), and dogfood them across blaze's own crates (`blaze-uses-its-extensions`). Any
+abstraction paying runtime cost (`dyn`, clone, heap box, lock, copy hop, duplicate solver/IR) or
+manual boilerplate solely because the language or stdlib cannot express it statically is a bug to
+fix at the language/stdlib layer (`guard-the-cause`). The same holds for the whole tree: a design
+that says "this would use X, but X is not in the tree" is not finished. The missing piece is part of
+the work: specify it, build it in its right home and use it, in the same lane or one started at
+once, with a decision row so it is tracked. An interim form is allowed only while the piece is being
+built: it is marked at the spot (`// when <piece> lands: <what changes>`), listed in the lane's
+report and its decision row, and removed when the piece lands. Never leave the weaker design
+standing with a note that the tree lacked something. If the piece is large, say so
+(`flag-jank-or-monumentous-in-all-caps`) and start it; do not quietly scope it out.
 
 See [docs/plan/design/edition.md](../../../docs/plan/design/edition.md).
 

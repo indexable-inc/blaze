@@ -124,42 +124,40 @@ Merged into rule 43, `dst-not-review` (`testing` skill).
 
 ## sharpen-your-tools (rule 88)
 
-**`Any% No-Reset RSG` Critical-Path Discipline (compiler dev, CI/releases, debugging, and agent
-orchestration):** (1) **Shortest critical path:** always take the fastest sound route from the
-current state to the verified goal — never sit behind an hour-long remote CI/release loop when a
-~5–8 min local recovery build (`blaze-builds-blaze`), in-place repair, or cheaper local falsifier
-unblocks the next step. (2) **Zero idle waiting (`Max`, never `Sum`):** while any unavoidable slow
-loop (CI, release, benchmark, long build) runs, keep advancing independent tracks, auditing seams
-(`every-command-has-a-timeout`), or pre-staging the next wave in parallel via subagents — never idle
-behind a phase barrier (`pipeline-dont-barrier`, `agents-are-a-cost`). (3) **No-reset recovery:**
-recover from failures in place — fix the failing seam, drop only the failing branch from a batch, or
-repair the broken local binary/artifact — rather than throwing away valid work, wiping warm
-caches/worktrees, or resetting from scratch. **Fail-Fast by Cost Order (Cheapest Falsifier First) &
-Tightest Loop (`µs/ms -> ms -> s -> min`):** In every pipeline — compiler phases, CI/release
-workflows, network/storage protocols, test suites, and agent edit-verify loops — order checks
-strictly by ascending cost (**µs/ms graph/hash/schema/version/pin/flag invariants -> ms
-syntax/signatures/wire framing -> fast `gpt-6.2-sol -c model_reasoning_effort=low` pre-test diff
-review -> s targeted unit/DST/check -> min full build/release/real-project run**) so cheap
-invariants fail at millisecond 0. **Never hide a cheap check behind an expensive stage** (e.g. never
-wait for a full `std` compile, workspace build, or multi-minute release job to discover a broken
-dependency graph, mismatched pin/hash/schema, bad CLI flag, unwired caller, or obvious bug/missing
-edge case/compile error that a µs/ms check or fast pre-test diff review catches up front). Never pay
-for a huge loop (compiling all of `std`, checking the full workspace, or building a standalone
-AOT/release binary) when a smaller loop (`#![no_std]` fixture, single-crate test, or filtered
-unit/DST/E2E check) proves the exact seam in milliseconds or seconds; escalate to the large loop
-only *after* cheaper falsifiers and the tight loop are green. Always optimize the edit-verify
-feedback loop before iterating on a bug, feature, or perf target: if verifying a single change takes
-minutes (e.g. a full AOT self-rebuild, cache-busting recompiles, or an end-to-end suite that fails
-only at the very end), STOP immediately and build a faster loop first — an isolated
-`#![no_std]`/unit/DST repro (ms), targeted single-crate test or `--jit` execution (seconds),
-fail-fast stage diagnostics, or fixing the cache-busting/architectural bottleneck — **even when
-doing so requires a substantial rearchitecture up front**. Never accept multi-minute blind loops
-when a smaller interval or rearchitecture can make verification fast. Reach for `blaze query`
-(`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`, and
-`blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT` function symbols
-so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual IR dumpers
-(`mfmt`), and wire single-function diff/regression harnesses before grinding. Sharpening the loop
-pays for itself on iteration two and compounds across every agent that touches the tree.
+**`Any% No-Reset RSG` & Expected-Wall-Time Discipline (compiler dev, CI/releases, debugging, and
+agent orchestration):** (1) **Expected-time gate & fast-loop-first (`E[T] = T / P(pass)`):** Before
+launching ANY `> 2 min` command (full build, `--aot-experimental`, CI, release, long benchmark),
+compute expected wall time `E[T] = T / P(pass)` — never launch a long command with low or zero
+`P(pass)` when a cheaper falsifier or fix raises `P(pass)` first. **Memoize `forbid(binary, mode)`
+traps (`P = 0`):** once a `(binary, mode)` combination is known broken/dead, record it immediately
+so no lane re-burns minutes on a `P = 0` run. **Fix the broken fast inner loop instead of routing
+around it:** when a ~2m fast inner loop (lazy-JIT build, targeted unit/DST test) breaks, fix that
+fast inner loop directly rather than routing around it with a 10× slower outer loop
+(`--aot-experimental`, full workspace rebuild, or remote CI). **Attach explicit `at <t>` soft-budget
+checkpoints:** every `> 2 min` run declares concrete `at <t>` checkpoints (e.g. `at 30s`, `at 2m`)
+to verify live spans/progress or kill and pivot early instead of blindly waiting out the hard
+timeout. (2) **Zero idle waiting & zero-queue disjoint dispatch (`Max`, never `Sum`):** while any
+unavoidable slow loop runs, dispatch zero-CPU coding workers on disjoint files/temp worktrees in
+that same turn (`agents-are-a-cost`), audit seams (`every-command-has-a-timeout`), or pre-stage the
+next wave in parallel — never idle behind a phase barrier (`pipeline-dont-barrier`). (3) **No-reset
+recovery:** recover from failures in place — fix the failing seam, drop only the failing branch from
+a batch, or repair the broken local binary via local recovery (`blaze-builds-blaze`) — rather than
+throwing away valid work, wiping warm caches/worktrees, or waiting hours on slow remote CI.
+**Fail-Fast by Cost Order (Cheapest Falsifier First) & Tightest Loop (`µs/ms -> ms -> s -> min`):**
+In every pipeline — compiler phases, CI/release workflows, network/storage protocols, test suites,
+and agent edit-verify loops — order checks strictly by ascending cost (**µs/ms
+graph/hash/schema/version/pin/flag invariants -> ms syntax/signatures/wire framing -> fast
+`gpt-6.2-sol -c model_reasoning_effort=low` pre-test diff review -> s targeted unit/DST/check -> min
+full build/release/real-project run**) so cheap invariants fail at millisecond 0. **Never hide a
+cheap check behind an expensive stage** and never pay for a huge loop (`std` compile, full workspace
+check, standalone AOT/release binary) when a smaller loop (`#![no_std]` fixture, single-crate test,
+filtered unit/DST/E2E check) proves the exact seam in ms/s; escalate only *after* cheaper falsifiers
+and the tight loop are green. If verifying a single change takes minutes, STOP immediately and build
+a faster loop first — **even when doing so requires a substantial rearchitecture up front**. Reach
+for `blaze query` (`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze
+codemod`, and `blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT`
+function symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual
+IR dumpers (`mfmt`), and wire single-function diff/regression harnesses before grinding.
 
 ## failing-e2e-first (rule 102)
 

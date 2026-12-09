@@ -1,6 +1,6 @@
 ---
 name: changing-code
-description: "How a change that spans the tree is made: open your third eye to the speed-of-light and hardware floor (rethinking legacy protocols, cache tarballs, sequential probes, multi-RTT handshakes, and phase barriers from scratch, and making the old/slow way impossible via `using`, `machine`, `#[blaze::linear]`, `#[repr(wire)]`, `#[repr(soa)]`, proof tokens, and deny-by-default lints), **Subtraction-First / Delete-on-Sight** (treat ALL surrounding scaffolding — slow runners, sidecar scripts, duplicate workflows/jobs, dead crates, dual pipelines, external task runners/wrappers — as mutable product surface, never fixed scenery; absorb into `blaze`/`bstd` and delete the legacy layer unprompted in the same wave, aiming for negative net LOC), a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, `blaze codemod`, astlog or `ast-grep` (defaulting to code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c model_reasoning_effort=low` for heavy codebase exploration, bug diagnosis, big/mechanical code edits in an isolated git worktree paired with `blaze codemod` where syntax-driven, and a fast pre-test/pre-build diff review before running builds or tests — escalating to `medium`/`high` only when stuck on a hard bug; zero git push/merge/PR/CI/Cloudflare/deploy actions; our own `inherit`-model workers orchestrate, verify, and land), zero backward compatibility — everything (language, `bstd`, APIs, CLI, formats, wire) can break at any time because LLMs rewrite callers trivially, so always delete old shapes/shims/aliases/deprecated wrappers and ship the cleanest 2040 abstraction in one whole port, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, **Prevent-by-Construction on Failure** (on any build, test, CI, or runtime failure, explain in plain prose why it failed and what cleaner code, type/invariant, PL/`bstd` feature, or lint prevents the entire failure class by construction, and implement it — never point-patch), root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), questioning and replacing flawed architectures/primitives before optimizing (never micro-optimizing a broken design), designing every architecture, primitive, and UX for 2040 (not incremental 2026 patches) with everything LLM-first (typed callable APIs in `blaze-repl` & `blaze-shell`/`blaze-sh` + dual non-terminal/terminal front ends over one typed core, never weakening LLM power), a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, optimizing an existing design, rethinking a protocol/system, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
+description: "How a change that spans the tree is made: open your third eye to the speed-of-light and hardware floor (rethinking legacy protocols, cache tarballs, sequential probes, multi-RTT handshakes, and phase barriers from scratch, and locking optimal paths via the 4 orthogonal PL unifications — one `using` capability lowering for `caller`/`alloc`/witnesses, exhaustive IR subsets with `wildcard-in-ir-match` denied, lossless `ErrA | ErrB` union errors with zero lossy `map_err`, and one `LinearObligation` + one `machine` — plus `#[repr(wire)]`, `#[repr(soa)]`, proof tokens, and deny-by-default lints), **Subtraction-First / Delete-on-Sight** (treat ALL surrounding scaffolding — slow runners, sidecar scripts, duplicate workflows/jobs, dead crates, dual pipelines, external task runners/wrappers — as mutable product surface, never fixed scenery; absorb into `blaze`/`bstd` and delete the legacy layer unprompted in the same wave, aiming for negative net LOC), a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, `blaze codemod`, astlog or `ast-grep` (defaulting to code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c model_reasoning_effort=low` for heavy codebase exploration, bug diagnosis, big/mechanical code edits in an isolated git worktree paired with `blaze codemod` where syntax-driven, and a fast pre-test/pre-build diff review before running builds or tests — escalating to `medium`/`high` only when stuck on a hard bug; zero git push/merge/PR/CI/Cloudflare/deploy actions; our own `inherit`-model workers orchestrate, verify, and land), zero backward compatibility — everything (language, `bstd`, APIs, CLI, formats, wire) can break at any time because LLMs rewrite callers trivially, so always delete old shapes/shims/aliases/deprecated wrappers and ship the cleanest 2040 abstraction in one whole port, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, **Prevent-by-Construction on Failure** (on any build, test, CI, or runtime failure, explain in plain prose why it failed and what cleaner code, type/invariant, PL/`bstd` feature, or lint prevents the entire failure class by construction, and implement it — never point-patch), root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), questioning and replacing flawed architectures/primitives before optimizing (never micro-optimizing a broken design), designing every architecture, primitive, and UX for 2040 (not incremental 2026 patches) with everything LLM-first (typed callable APIs in `blaze-repl` & `blaze-shell`/`blaze-sh` + dual non-terminal/terminal front ends over one typed core, never weakening LLM power), a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, optimizing an existing design, rethinking a protocol/system, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
 ---
 
 # Changing code across blaze
@@ -114,32 +114,42 @@ See [docs/contributing.md#documents](../../../docs/contributing.md#documents).
 Each concept has strictly ONE canonical name, one type, one constant/path, one rule, and one place
 it is computed: **zero aliases** — never keep or add aliases, synonyms, or backwards-compat flag/API
 names for anything (CLI flags, commands, config keys, env vars, types, or methods; `whole-ports`).
-**Zero-scaffolding single home:** extend one-concept-one-home beyond Rust symbols to surrounding
-build, CI, and developer infrastructure — prefer native core capabilities (`blaze lint`, `blaze ci`,
-`blaze release`, `blaze mcp`, `blaze codemod`) over external task runners (`justfile`, `Makefile`),
-Python/shell glue, wrapper tools, duplicate workflows/jobs, or sidecar workspaces. Whenever a core
-capability covers or can absorb a sidecar layer, fold the needed logic into `blaze`/`bstd` and
-delete the wrapper in the same wave without waiting to be asked (`whole-ports`, aiming for negative
-net LOC). **Closed-vocabulary DRY:** every closed vocabulary — wire/magic tags, CLI flags, env vars,
-paths, JSON/CBOR/schema keys — and every shared formatting, parsing, or escaping helper MUST live in
-ONE canonical enum or `const` table (`bstd::reflect::Enum` / `#[comptime]`) or shared helper, never
-repeated raw string literals or copy-pasted helpers across modules. Two names for one concept, two
-types for one thing (a `BuiltFor` in two crates), repeated raw literals/helpers across crates or
-tests, two copies of a rule (what a key covers), or two paths/pipelines/runners for one job are all
-bugs. Prefer creating small, zero-dependency (`#![no_std]`, `core`-only) leaf crates to unify shared
-primitives, paths, and wire constants over duplicating them across crates or tests: a leaf crate
-sits at the bottom of the graph so bare crates, tests, and scripts share one nominal source of truth
-with zero extra dependencies or cycles, making layout/protocol changes a 1-file edit instead of an
-800-line grep. Before writing a helper, constant, or path (hex, hashing, paths/layout, encoder,
-matcher, codec, table), find its home in `tools/homes.txt`; a new home adds its row. Code that
-replaces other code adds its `tools/switches.txt` row in the same change; the change deleting the
-old path removes it. On duplicated logic, scattered literals, or redundant wrappers/sidecars, spawn
-a subagent to unify or absorb into one home, sweep callers, ban the copies with a gate check or
-`replacement` (`edit-rust-by-syntax`) and land it; never merely file an issue. Gate checks:
-`homes-check`, `switches-check`, `orphans-check` (a library crate nothing depends on is listed with
-a reason in `tools/ratchets/orphans.txt`) and `dups check` (`tools/ratchets/dups.txt`). CLIs use
-`bstd::cli`, never `clap`; `blaze-cli-spec` (`BLAZE_APP`) is the one source for `blaze` and
-`blaze-shell` completions.
+**4 Orthogonal PL Unifications (one mechanism per concept; `own-the-language`):** (1) **One `using`
+capability mechanism** — unify `#[track_caller]` (`using caller: Location`), `alloc` (`using alloc:
+Alloc<'_>`), and trait witnesses under ONE `using` capability lowering with zero ad-hoc special-case
+side channels; (2) **Exhaustive IR subsets (zero wildcard drift)** — classify IR nodes (`Expr`,
+`Pat`, `Def`, `Op`, `PNode`) via pattern-typed subsets / exhaustive enums (`wildcard-in-ir-match`
+denied on IR enums; zero duplicated hand-written `_ =>` classifiers); (3) **Lossless union errors
+(`ErrA | ErrB`)** — never swallow underlying causes via lossy `map_err(|_| Generic)`, preserving
+causal error provenance via structural union errors / attached causes; (4) **One `LinearObligation`
++ one `machine`** — unify `Drop`, `DropWith`, and `#[blaze::linear]` into one linear-obligation
+lowering, and `async`/actors/generators into `machine`. **Zero-scaffolding single home:** extend
+one-concept-one-home beyond Rust symbols to surrounding build, CI, and developer infrastructure —
+prefer native core capabilities (`blaze lint`, `blaze ci`, `blaze release`, `blaze mcp`, `blaze
+codemod`) over external task runners (`justfile`, `Makefile`), Python/shell glue, wrapper tools,
+duplicate workflows/jobs, or sidecar workspaces. Whenever a core capability covers or can absorb a
+sidecar layer, fold the needed logic into `blaze`/`bstd` and delete the wrapper in the same wave
+without waiting to be asked (`whole-ports`, aiming for negative net LOC). **Closed-vocabulary DRY:**
+every closed vocabulary — wire/magic tags, CLI flags, env vars, paths, JSON/CBOR/schema keys — and
+every shared formatting, parsing, or escaping helper MUST live in ONE canonical enum or `const`
+table (`bstd::reflect::Enum` / `#[comptime]`) or shared helper, never repeated raw string literals
+or copy-pasted helpers across modules. Two names for one concept, two types for one thing (a
+`BuiltFor` in two crates), repeated raw literals/helpers across crates or tests, two copies of a
+rule (what a key covers), or two paths/pipelines/runners for one job are all bugs. Prefer creating
+small, zero-dependency (`#![no_std]`, `core`-only) leaf crates to unify shared primitives, paths,
+and wire constants over duplicating them across crates or tests: a leaf crate sits at the bottom of
+the graph so bare crates, tests, and scripts share one nominal source of truth with zero extra
+dependencies or cycles, making layout/protocol changes a 1-file edit instead of an 800-line grep.
+Before writing a helper, constant, or path (hex, hashing, paths/layout, encoder, matcher, codec,
+table), find its home in `tools/homes.txt`; a new home adds its row. Code that replaces other code
+adds its `tools/switches.txt` row in the same change; the change deleting the old path removes it.
+On duplicated logic, scattered literals, or redundant wrappers/sidecars, spawn a subagent to unify
+or absorb into one home, sweep callers, ban the copies with a gate check or `replacement`
+(`edit-rust-by-syntax`) and land it; never merely file an issue. Gate checks: `homes-check`,
+`switches-check`, `orphans-check` (a library crate nothing depends on is listed with a reason in
+`tools/ratchets/orphans.txt`) and `dups check` (`tools/ratchets/dups.txt`). CLIs use `bstd::cli`,
+never `clap`; `blaze-cli-spec` (`BLAZE_APP`) is the one source for `blaze` and `blaze-shell`
+completions.
 
 ## scripts-take-typed-input (rule 42)
 
