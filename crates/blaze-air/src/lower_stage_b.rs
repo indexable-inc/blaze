@@ -2569,7 +2569,8 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         &mut self, dest: PlaceId, kind: AggregateKind, ty: AirTy, operands: Range,
     ) -> Result<(), StageBError> using alloc: Alloc<'_> {
         let layout = self.cx.layout_of(ty, self.tys)?;
-        if layout.size == 0 {
+        let size = layout.size;
+        if size == 0 {
             return Ok(());
         }
         let variant = match (layout.enum_tag(), kind) {
@@ -2592,12 +2593,12 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         let addr = self.address(dest)?;
         if fields.iter().any(|f| f.bit.is_some()) {
             let zero = self.builder.iconst(Ty::I8, 0);
-            let bytes = self.builder.iconst(self.builder.usize_ty(), u128::from(layout.size));
+            let bytes = self.builder.iconst(self.builder.usize_ty(), u128::from(size));
             self.builder.bulk(Op::Memset, Flags::NONE, addr, zero, bytes, MemAttrs::default());
         }
         for (&field, &value) in fields.iter().zip(values.iter()) {
             if let Some(bf) = field.bit {
-                self.write_bitfield(addr, layout.size, bf, value)?;
+                self.write_bitfield(addr, size, bf, value)?;
             } else {
                 self.write_field(addr, field, value)?;
             }

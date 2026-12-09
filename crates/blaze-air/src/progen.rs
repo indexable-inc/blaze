@@ -270,9 +270,9 @@ pub fn generate_case<'a, S: ProgenSource>(src: &mut S, alloc: Alloc<'a>) -> Gene
             helper.set_attrs(FnAttrs::default().with_pure());
             let entry = helper.create_block(BlockKind::Normal);
             helper.begin(entry);
-            let a = helper.param(Ty::I64);
-            let b = helper.param(Ty::I64);
-            let payload = helper.binary(algebra, Flags::NONE, a, b);
+            let p0 = helper.param(Ty::I64);
+            let p1 = helper.param(Ty::I64);
+            let payload = helper.binary(algebra, Flags::NONE, p0, p1);
             helper.ret(&[payload]);
             callee = Some(finish(helper, alloc));
             let reference = b.reference(RefKind::Func, 0);

@@ -8,7 +8,8 @@ use core::fmt::{self, Write as _};
 
 use blaze_cli_spec::blaze_app::BLAZE_APP;
 use blaze_own::{AString, Alloc, Erased, Heap, SharedAlloc, Vec};
-use blaze_report::frame::{self, Caps, Choice, FixBox, FixOption, Severity};
+use blaze_report::Severity;
+use blaze_report::frame::{self, Caps, Choice, FixBox, FixOption};
 use bstd::Cx;
 use bstd::args::Args;
 use bstd::cli::{ParseOutcome, parse_in};
@@ -305,7 +306,8 @@ impl CodeDbQueryTransport for HttpCodeDbQueryTransport {
 
             const TIMEOUT: Duration = Duration::from_secs(30);
             let failed = QueryTransportError::RequestFailed;
-            let timeout = cx.remaining(TIMEOUT).map_err(|_| QueryTransportError::TimedOut)?;
+            let bound = cx.bound();
+            let timeout = bound.remaining(TIMEOUT).map_err(|_| QueryTransportError::TimedOut)?;
             let shared = self.heap.shared();
             let wire = request.to_http(shared)?;
             let places = blaze_http::roots::Places { cert_file: None, cert_dir: None };
@@ -316,7 +318,7 @@ impl CodeDbQueryTransport for HttpCodeDbQueryTransport {
             let (tx, rx) = blaze_core::chan::unbounded();
             handle.fetch(wire, timeout, 0, &tx);
             drop(tx);
-            let wait = cx.remaining(TIMEOUT).map_err(|_| QueryTransportError::TimedOut)?;
+            let wait = bound.remaining(TIMEOUT).map_err(|_| QueryTransportError::TimedOut)?;
             match blaze_http::mailbox::answer("Code DB query", &rx, wait) {
                 Ok(Some((0, Fetched::Answered { status, headers, body, .. }))) => {
                     let wire_format = classify_response_headers(headers.as_slice());

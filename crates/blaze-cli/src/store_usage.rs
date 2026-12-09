@@ -2267,6 +2267,26 @@ fn open_home_ro<'a>(
     Ok((opened, label))
 }
 
+/// Why `store_usage.rs` drops an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum Ignore {
+    ReplTtyEnv,
+    ReplErrorFormatted,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::ReplTtyEnv => {
+                "repl-tty-env: optional terminal capability env var could not be read; falling back to defaults"
+            }
+            Ignore::ReplErrorFormatted => {
+                "repl-error-formatted: CLI error was formatted into the REPL error string returned to the caller"
+            }
+        }
+    }
+}
+
 fn detect_repl_tty_caps(env: Option<&Env>) -> Caps {
     const NAMES: [&str; 15] = [
         "TERM", "TERM_PROGRAM", "CLICOLOR_FORCE", "CI", "NO_COLOR", "COLORTERM", "TMUX", "STY",
@@ -2274,7 +2294,13 @@ fn detect_repl_tty_caps(env: Option<&Env>) -> Caps {
     ];
     let mut values: [Option<&str>; 15] = [None; 15];
     for (slot, name) in values.iter_mut().zip(NAMES) {
-        *slot = crate::env_var(env, name).ok().flatten();
+        *slot = match crate::env_var(env, name) {
+            Ok(value) => value,
+            Err(err) => {
+                bstd::error::ignored(err, Ignore::ReplTtyEnv);
+                None
+            }
+        };
     }
     let var = |name: &str| NAMES.iter().position(|&n| n == name).and_then(|at| values[at]);
     let cols = var("COLUMNS")
@@ -2300,6 +2326,7 @@ pub(crate) fn collect_for_repl<'id>(
         Ok(pair) => pair,
         Err(err) => {
             let msg = bstd::mem::format_in!(cx.frame(), "{err}");
+            bstd::error::ignored(err, Ignore::ReplErrorFormatted);
             return Err(UnmanagedString::from_str_in(alloc, msg.as_str()));
         }
     };
@@ -2362,24 +2389,24 @@ pub(crate) fn run(
     }
 
     let depth = match parsed.opt("depth") {
-        Some(raw) => raw
-            .parse::<usize>()
-            .ok()
-            .filter(|&d| d <= 16)
-            .ok_or(CliError::Usage("`--depth` / `-d` must be an integer in 0..=16"))?,
+        Some(raw) => match raw.parse::<usize>().ok().filter(|&d| d <= 16) {
+            Some(depth) => depth,
+            None => return Err(CliError::Usage("`--depth` / `-d` must be an integer in 0..=16")),
+        },
         None => DEFAULT_DEPTH,
     };
     let top = match parsed.opt("top") {
-        Some(raw) => raw
-            .parse::<usize>()
-            .ok()
-            .filter(|&t| (1..=256).contains(&t))
-            .ok_or(CliError::Usage("`--top` must be an integer in 1..=256"))?,
+        Some(raw) => match raw.parse::<usize>().ok().filter(|&t| (1..=256).contains(&t)) {
+            Some(top) => top,
+            None => return Err(CliError::Usage("`--top` must be an integer in 1..=256")),
+        },
         None => DEFAULT_TOP,
     };
     let by = match parsed.opt("by") {
-        Some(raw) => StoreUsageBy::parse(raw)
-            .ok_or(CliError::Usage("`--by` must be `hybrid`, `kind`, `path`, or `crate`"))?,
+        Some(raw) => match StoreUsageBy::parse(raw) {
+            Some(by) => by,
+            None => return Err(CliError::Usage("`--by` must be `hybrid`, `kind`, `path`, or `crate`")),
+        },
         None => StoreUsageBy::Hybrid,
     };
     let json_mode = parsed.flag("json");

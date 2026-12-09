@@ -950,22 +950,24 @@ fn lower_pure_ir_with_returns<'a>(
     let ir = verified.as_ir();
     let mut b: Builder<Alloc<'a>> = Builder::new_in(64, alloc);
 
-    let mut sig_params = with alloc = alloc {
-        LinearGuard::new(Vec::<Param>::with_capacity(ir.params.len()), |v: Vec<Param>| {
+    let mut sig_params = LinearGuard::new(
+        with alloc = alloc { Vec::<Param>::with_capacity(ir.params.len()) },
+        move |v: Vec<Param>| {
             v.drop_with(alloc);
-        })
-    };
+        },
+    );
     for &ty in ir.params.iter() {
         with alloc = alloc {
             sig_params.push(Param::of(pure_ty_to_lir(ty)));
         }
     }
 
-    let mut sig_rets = with alloc = alloc {
-        LinearGuard::new(Vec::<Param>::with_capacity(selected_returns.len()), |v: Vec<Param>| {
+    let mut sig_rets = LinearGuard::new(
+        with alloc = alloc { Vec::<Param>::with_capacity(selected_returns.len()) },
+        move |v: Vec<Param>| {
             v.drop_with(alloc);
-        })
-    };
+        },
+    );
     for &ret_id in selected_returns {
         let ret_ty = ir.nodes[ret_id.index()].ty;
         with alloc = alloc {
@@ -979,11 +981,12 @@ fn lower_pure_ir_with_returns<'a>(
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
 
-    let mut param_vals = with alloc = alloc {
-        LinearGuard::new(Vec::<Value>::with_capacity(ir.params.len()), |v: Vec<Value>| {
+    let mut param_vals = LinearGuard::new(
+        with alloc = alloc { Vec::<Value>::with_capacity(ir.params.len()) },
+        move |v: Vec<Value>| {
             v.drop_with(alloc);
-        })
-    };
+        },
+    );
     for &ty in ir.params.iter() {
         let v = b.param(pure_ty_to_lir(ty));
         with alloc = alloc {
@@ -1013,11 +1016,12 @@ fn lower_pure_ir_with_returns<'a>(
             b.call(Flags::PURE, r, sig, &[arg])
         };
 
-    let mut node_vals = with alloc = alloc {
-        LinearGuard::new(Vec::<Value>::with_capacity(ir.nodes.len()), |v: Vec<Value>| {
+    let mut node_vals = LinearGuard::new(
+        with alloc = alloc { Vec::<Value>::with_capacity(ir.nodes.len()) },
+        move |v: Vec<Value>| {
             v.drop_with(alloc);
-        })
-    };
+        },
+    );
 
     for &PureNode { ty, op } in ir.nodes.iter() {
         let val = match op {
@@ -1131,11 +1135,12 @@ fn lower_pure_ir_with_returns<'a>(
         }
     }
 
-    let mut ret_vals = with alloc = alloc {
-        LinearGuard::new(Vec::<Value>::with_capacity(selected_returns.len()), |v: Vec<Value>| {
+    let mut ret_vals = LinearGuard::new(
+        with alloc = alloc { Vec::<Value>::with_capacity(selected_returns.len()) },
+        move |v: Vec<Value>| {
             v.drop_with(alloc);
-        })
-    };
+        },
+    );
     for &ret_id in selected_returns {
         with alloc = alloc {
             ret_vals.push(node_vals[ret_id.index()]);
@@ -1998,8 +2003,10 @@ fn build_sqrt_f64<'a>(alloc: Alloc<'a>) -> Result<VerifiedFunc<Alloc<'a>>, Build
     let is_zero = b.fcmp(FloatCond::Oeq, x, zero);
     let is_neg = b.fcmp(FloatCond::Olt, x, zero);
     let is_pos = b.fcmp(FloatCond::Ogt, x, zero);
-    let is_finite_pos = b.binary(Op::And, Flags::NONE, is_pos, b.fcmp(FloatCond::Olt, x, pos_inf));
-    let is_subnormal = b.binary(Op::And, Flags::NONE, is_finite_pos, b.fcmp(FloatCond::Olt, x, min_normal));
+    let is_lt_pos_inf = b.fcmp(FloatCond::Olt, x, pos_inf);
+    let is_finite_pos = b.binary(Op::And, Flags::NONE, is_pos, is_lt_pos_inf);
+    let is_lt_min_normal = b.fcmp(FloatCond::Olt, x, min_normal);
+    let is_subnormal = b.binary(Op::And, Flags::NONE, is_finite_pos, is_lt_min_normal);
 
     // Normalize positive subnormals by 2^54 before Newton-Raphson, then scale back by 2^-27.
     let x_scaled = b.binary(Op::Fmul, Flags::NONE, x, two_pow_54);
@@ -2151,11 +2158,12 @@ mod tests {
         math: &PureMathLibrary<'_>,
         alloc: Alloc<'_>,
     ) -> [f64; N] {
-        let mut sim_args = with alloc = alloc {
-            LinearGuard::new(Vec::<SimVal>::with_capacity(args.len()), |v: Vec<SimVal>| {
+        let mut sim_args = LinearGuard::new(
+            with alloc = alloc { Vec::<SimVal>::with_capacity(args.len()) },
+            move |v: Vec<SimVal>| {
                 v.drop_with(alloc);
-            })
-        };
+            },
+        );
         for &a in args {
             with alloc = alloc {
                 sim_args.push(SimVal::Scalar(u128::from(a.to_bits())));

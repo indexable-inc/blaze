@@ -2853,7 +2853,7 @@ mod unified_gc_tests {
         let probe = FixedPids(&[]);
 
         // Direct LRU cap check on `elf-inodes-v1` (cap 400B -> 75% low watermark 300B -> evicts oldest 2).
-        let mut lru_ctx = super::AuxSweepCtx::new(now_ns, AuxLimits::DEFAULT, SOURCES_MAX_BYTES, PROC_MACRO_MAX_BYTES, false, AuxSweepPlant::None);
+        let mut lru_ctx = super::AuxSweepCtx::new(now_ns, AuxLimits::DEFAULT, SOURCES_MAX_BYTES, PROC_MACRO_MAX_BYTES, None, false, AuxSweepPlant::None);
         super::sweep_expired_dirs_shared_cap(&cx, home.dir(), &[dir], CACHE_EXPIRY_NS, 400, &mut lru_ctx);
         assert_eq!(lru_ctx.summary.files, 2, "oldest 2 elf-inodes-v1 records must evict under cap");
         assert!(home.dir().stat(&cx, &Path::new(&std::format!("{dir}/old-rec")).expect("p")).expect("s").is_none());
@@ -2894,7 +2894,7 @@ mod unified_gc_tests {
         put("store/.metadata_never_index", b"");
 
         let now_ns = clock.wall().as_ns();
-        let mut ctx = super::AuxSweepCtx::new(now_ns, AuxLimits::DEFAULT, SOURCES_MAX_BYTES, PROC_MACRO_MAX_BYTES, false, AuxSweepPlant::None);
+        let mut ctx = super::AuxSweepCtx::new(now_ns, AuxLimits::DEFAULT, SOURCES_MAX_BYTES, PROC_MACRO_MAX_BYTES, None, false, AuxSweepPlant::None);
         let entries = home.dir().entries(&cx, &Path::new("sources").expect("p")).expect("entries").expect("some");
         assert_eq!(entries.len(), 2);
         for i in 0..entries.len() {

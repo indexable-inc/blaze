@@ -723,8 +723,11 @@ impl EvalMem {
                 if offset != 0 {
                     return Err(EvalOutcome::EvalFailed("dealloc of non-base pointer"));
                 }
-                let buf = self.bufs.get_mut(id as usize).filter(|b| b.alive)
-                    .ok_or(ub(UbKind::DanglingPointer))?;
+                let idx = id as usize;
+                if idx >= self.bufs.len() || !self.bufs[idx].alive {
+                    return Err(ub(UbKind::DanglingPointer));
+                }
+                let buf = &mut self.bufs[idx];
                 if buf.is_stack_slot || buf.readonly {
                     return Err(EvalOutcome::EvalFailed("dealloc of non-heap buffer"));
                 }

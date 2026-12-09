@@ -17,7 +17,7 @@ use blaze_data::{Cursor, Int, Map, ShapeError, ToValue, Value};
 use blaze_json::{
     Limits as JsonLimits, WriteOptions as JsonWriteOptions, read_in, to_string_in,
 };
-use blaze_own::{BrandedAlloc, DropWith, String, UnmanagedString};
+use blaze_own::{BrandedAlloc, DropWith, String, UnmanagedString, replace_linear};
 
 use crate::{EvalResponse, OutputFormat, ReplEdition, decode_eval_response_json};
 
@@ -273,7 +273,9 @@ pub fn decode_session_request<'id, A: Allocator + Clone>(
             3 => SessionRequest::Ping,
             _ => unreachable!(),
         };
-        built = Some(req);
+        if let Some(old) = replace_linear(&mut built, Some(req)) {
+            old.free(alloc);
+        }
         Ok(())
     });
     match parsed {
@@ -370,7 +372,9 @@ pub fn decode_session_reply<'id, A: Allocator + Clone>(
             }
             _ => unreachable!(),
         };
-        built = Some(reply);
+        if let Some(old) = replace_linear(&mut built, Some(reply)) {
+            old.free(alloc);
+        }
         Ok(())
     });
     match parsed {

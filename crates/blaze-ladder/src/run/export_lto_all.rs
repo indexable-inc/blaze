@@ -1765,7 +1765,7 @@ impl BatchOrigin {
 fn is_static_hot_core(view: blaze_lir::View<'_>, loop_heat: LoopHeat) -> bool {
     loop_heat.max_depth >= 2
         || loop_heat.loop_blocks >= 4
-        || (loop_heat.max_depth >= 1 && matches!(view.head.attrs.inline(), Inline::Always | Inline::Hint))
+        || (loop_heat.max_depth >= 1 && matches!(FnAttrs(view.head.attrs).inline(), Inline::Always | Inline::Hint))
 }
 
 /// Selects the emit tier using body attributes, the resolved PGO cutoff, and loop structure.

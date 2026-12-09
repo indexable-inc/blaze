@@ -103,6 +103,7 @@ enum SysrootIgnore {
     ProgressLine,
     CancelWakeup,
     SymlinkExists,
+    SupersededPumpError,
 }
 
 impl bstd::error::Why for SysrootIgnore {
@@ -113,6 +114,9 @@ impl bstd::error::Why for SysrootIgnore {
             SysrootIgnore::ProgressLine => "progress lines on stderr are informational and must not abort a verified fetch",
             SysrootIgnore::CancelWakeup => "worker channel already closed after an earlier decode failure",
             SysrootIgnore::SymlinkExists => "v2/toolchain compatibility symlink already exists",
+            SysrootIgnore::SupersededPumpError => {
+                "superseded-pump-error: worker timeout or decode failure already diagnosed the streaming abort, superseding the pump's secondary error"
+            }
         }
     }
 }
@@ -659,6 +663,12 @@ where
                 }
                 Err(chan::RecvTimeoutError::Timeout) => {
                     abort.store(true, Ordering::Release);
+                    match pump_res {
+                        Ok(()) => {}
+                        Err(pump_err) => {
+                            bstd::error::ignored(pump_err, SysrootIgnore::SupersededPumpError);
+                        }
+                    }
                     return Err(SysrootError::WorkerWait {
                         what: "sysroot segment verification worker",
                         within: WORKER_RESULT_TIMEOUT,
@@ -669,12 +679,24 @@ where
         }
 
         if send_timed_out {
+            match pump_res {
+                Ok(()) => {}
+                Err(pump_err) => {
+                    bstd::error::ignored(pump_err, SysrootIgnore::SupersededPumpError);
+                }
+            }
             return Err(SysrootError::WorkerWait {
                 what: "sysroot segment verification worker queue",
                 within: WORKER_RESULT_TIMEOUT,
             });
         }
         if let Some(err) = first_worker_err {
+            match pump_res {
+                Ok(()) => {}
+                Err(pump_err) => {
+                    bstd::error::ignored(pump_err, SysrootIgnore::SupersededPumpError);
+                }
+            }
             return Err(SysrootError::Bundle(err));
         }
         pump_res?;
@@ -1245,6 +1267,21 @@ mod tests {
     use super::*;
     use crate::store::{Facts, Home};
 
+    #[derive(Clone, Copy)]
+    enum TestIgnore {
+        UnexpectedInAssert,
+    }
+
+    impl bstd::error::Why for TestIgnore {
+        fn id(self) -> &'static str {
+            match self {
+                TestIgnore::UnexpectedInAssert => {
+                    "unexpected-in-assert: test assertion formatted an unexpected error before panicking"
+                }
+            }
+        }
+    }
+
     #[test]
     fn default_sysroot_url_and_hex_digest_parser() {
         let tc = ToolchainId([0xAB; 32]);
@@ -1259,8 +1296,24 @@ mod tests {
         let parsed = parse_hex_32("--digest", &"0123456789abcdef".repeat(4)).expect("valid hex digest");
         assert_eq!(parsed[0], 0x01);
         assert_eq!(parsed[7], 0xef);
-        assert!(parse_hex_32("--digest", "too-short").is_err());
-        assert!(parse_hex_32("--sha256", &"ZZ".repeat(32)).is_err());
+        match parse_hex_32("--digest", "too-short") {
+            Err(SysrootError::InvalidHexDigest { .. }) => {}
+            Err(err) => {
+                let shown = format!("{err}");
+                bstd::error::ignored(err, TestIgnore::UnexpectedInAssert);
+                panic!("expected InvalidHexDigest for too-short digest, got: {shown}");
+            }
+            Ok(bytes) => panic!("expected InvalidHexDigest, got Ok({bytes:?})"),
+        }
+        match parse_hex_32("--sha256", &"ZZ".repeat(32)) {
+            Err(SysrootError::InvalidHexDigest { .. }) => {}
+            Err(err) => {
+                let shown = format!("{err}");
+                bstd::error::ignored(err, TestIgnore::UnexpectedInAssert);
+                panic!("expected InvalidHexDigest for non-hex digest, got: {shown}");
+            }
+            Ok(bytes) => panic!("expected InvalidHexDigest, got Ok({bytes:?})"),
+        }
     }
 
     #[test]
@@ -1376,7 +1429,14 @@ mod tests {
             heap,
         )
         .expect_err("wrong sha256 must fail");
-        assert!(matches!(sha_err, SysrootError::Sha256Mismatch { .. }), "got: {sha_err}");
+        match sha_err {
+            SysrootError::Sha256Mismatch { .. } => {}
+            other => {
+                let shown = format!("{other}");
+                bstd::error::ignored(other, TestIgnore::UnexpectedInAssert);
+                panic!("expected Sha256Mismatch, got: {shown}");
+            }
+        }
         assert!(!bad_lent.has_root(RootName::toolchain(tc).as_str()));
         assert!(!bad_shelf.exists());
 
@@ -1400,7 +1460,14 @@ mod tests {
             heap,
         )
         .expect_err("tampered bundle must be rejected");
-        assert!(matches!(tamper_err, SysrootError::Bundle(_)), "got: {tamper_err}");
+        match tamper_err {
+            SysrootError::Bundle(_) => {}
+            other => {
+                let shown = format!("{other}");
+                bstd::error::ignored(other, TestIgnore::UnexpectedInAssert);
+                panic!("expected Bundle error, got: {shown}");
+            }
+        }
         assert!(!bad_lent.has_root(RootName::toolchain(tc).as_str()));
         assert!(bad_lent.get(&k_span).expect("probe span").is_none());
         assert!(!bad_shelf.exists());

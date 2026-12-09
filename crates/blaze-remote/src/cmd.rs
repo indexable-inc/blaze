@@ -794,7 +794,14 @@ pub fn install_store_bundle<SA: core::alloc::Allocator + Clone>(
         let dst = batch.get_or_insert_with(|| blaze_cas::plain::Batch::new(ns));
         for (key, tag, payload) in verified.iter() {
             if let Err(err) = dst.put(blaze_cas::Key(key), tag, payload) {
-                put_err = Some(err);
+                if let Some(prev) = blaze_own::replace_linear(&mut put_err, Some(err)) {
+                    match prev {
+                        blaze_cas::plain::PutError::Mismatch(_)
+                        | blaze_cas::plain::PutError::TooLong { .. }
+                        | blaze_cas::plain::PutError::NotWritable { .. }
+                        | blaze_cas::plain::PutError::Machine { .. } => {}
+                    }
+                }
                 return Err("batch put failed");
             }
         }

@@ -1245,8 +1245,9 @@ pub(crate) fn parse_flags_in<'a>(
         flags.bundle = true;
     }
     if let Some(lto_raw) = parsed.opt("lto") {
-        let lto = blaze_api::LtoMode::parse(lto_raw)
-            .ok_or(CliError::Usage("invalid `--lto` mode (valid: `thin`, `full`)"))?;
+        let Some(lto) = blaze_api::LtoMode::parse(lto_raw) else {
+            return Err(CliError::Usage("invalid `--lto` mode (valid: `thin`, `full`)"));
+        };
         flags.lto_mode = Some(lto);
     }
     if let Some(emit_raw) = parsed.opt("emit") {
@@ -1367,8 +1368,10 @@ pub(crate) fn parse_flags_in<'a>(
 }
 
 pub(crate) fn parse_power(word: &str) -> Result<blaze_core::cores::PowerMode, CliError> {
-    blaze_core::cores::PowerMode::parse(word)
-        .ok_or(CliError::Usage("--power takes auto, eco, or max"))
+    match blaze_core::cores::PowerMode::parse(word) {
+        Some(mode) => Ok(mode),
+        None => Err(CliError::Usage("--power takes auto, eco, or max")),
+    }
 }
 
 pub(crate) struct SwarmWorkerLease {
@@ -4605,13 +4608,25 @@ mod tests {
         assert!(sa_full_rerun.contains("--lto=full"), "{sa_full_rerun}");
 
         let bad_lto_args = make_args(&["blaze", "build", "--emit=standalone", "--lto=ultra"]);
-        assert!(flags(&bad_lto_args).is_err(), "invalid --lto must be refused strictly");
+        match flags(&bad_lto_args) {
+            Err(CliError::Usage(_)) => {}
+            Ok(_) => panic!("invalid --lto must be refused strictly"),
+            Err(err) => panic!("unexpected error for invalid --lto: {err}"),
+        }
 
         // Mixing `--emit=...` with legacy `--aot-experimental` / `--compile-all` is refused!
         let mix1 = make_args(&["blaze", "build", "--emit=jit", "--aot-experimental"]);
-        assert!(flags(&mix1).is_err());
+        match flags(&mix1) {
+            Err(CliError::Usage(_)) => {}
+            Ok(_) => panic!("mixing --emit=jit and --aot-experimental must be refused"),
+            Err(err) => panic!("unexpected error for mix1: {err}"),
+        }
         let mix2 = make_args(&["blaze", "build", "--emit=standalone", "--compile-all"]);
-        assert!(flags(&mix2).is_err());
+        match flags(&mix2) {
+            Err(CliError::Usage(_)) => {}
+            Ok(_) => panic!("mixing --emit=standalone and --compile-all must be refused"),
+            Err(err) => panic!("unexpected error for mix2: {err}"),
+        }
 
         // 2. Positional `{...}` strict JSON spec expansion + FixBox rejection on unknown keys.
         let world = SimWorld::new(1, Limits::USUAL);
@@ -4660,7 +4675,10 @@ mod tests {
         let bad_args = make_args(&["blaze", "build", r#"{"emit":"lazy","bogus":1}"#]);
         let outcome = expand_json_spec_args(&cx, "build", &bad_args, &err_out, heap).expect("bad json");
         assert!(matches!(outcome, JsonSpecExpansion::ReportedError));
-        let rendered_err = io.script(|host| host.err.clone());
+        let rendered_err = std::string::String::from_utf8(
+            io.script(|host| host.err.clone()).expect("a simulated host"),
+        )
+        .expect("UTF-8");
         assert!(rendered_err.contains("invalid `build` JSON spec"), "{rendered_err}");
         assert!(rendered_err.contains("blaze eval"), "{rendered_err}");
 

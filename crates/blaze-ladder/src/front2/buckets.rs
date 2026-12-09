@@ -699,8 +699,8 @@ fn shape_step<'n, S: NamesSource<'n>>(names: S, module: LibKey, params: &[(Name,
                 Ok(f) if usize::try_from(f.consumed).ok() == Some(texts.len()) => match f.kind {
                     Kind::Builtin(name) => prim_shape(name),
                     Kind::TypeAlias => return Some(Written::Alias(f.key)),
-                    Kind::WideInt { signed: true, bits } => tc::IntTy::bits(bits).map(Shape::Int),
-                    Kind::WideInt { signed: false, bits } => tc::UintTy::bits(bits).map(Shape::Uint),
+                    Kind::WideInt { signed: true, bits } => blaze_typeck::IntTy::bits(bits).map(Shape::Int),
+                    Kind::WideInt { signed: false, bits } => blaze_typeck::UintTy::bits(bits).map(Shape::Uint),
                     _ => None,
                 },
                 Ok(_) => None,
@@ -1045,11 +1045,11 @@ fn row_self<'n, S: NamesSource<'n>>(names: S, row: &ImplRow<'n>, kept: &mut RowN
                                         Err(NoCheckerType) => SelfAt::NoCheckerType,
                                     }
                                 }
-                                Kind::WideInt { signed: true, bits } => match tc::IntTy::bits(bits) {
+                                Kind::WideInt { signed: true, bits } => match blaze_typeck::IntTy::bits(bits) {
                                     Some(i) => SelfAt::Shape(Some(Shape::Int(i))),
                                     None => SelfAt::NoCheckerType,
                                 },
-                                Kind::WideInt { signed: false, bits } => match tc::UintTy::bits(bits) {
+                                Kind::WideInt { signed: false, bits } => match blaze_typeck::UintTy::bits(bits) {
                                     Some(u) => SelfAt::Shape(Some(Shape::Uint(u))),
                                     None => SelfAt::NoCheckerType,
                                 },

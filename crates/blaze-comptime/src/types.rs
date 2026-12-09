@@ -1847,7 +1847,7 @@ impl ComptimeTypeArena {
     /// Evaluates `KeyOf<T>` (`Type::key_of(T)`): synthesizes a compact 1-byte `#[repr(u8)]` unit
     /// enum with one variant per reflected field of `T`, carrying compile-time field metadata
     /// (`field_name`, `field_index`, `field_ty`, `field_ty_id`, `byte_offset`).
-    pub fn key_of(&mut self, target: ComptimeType) -> Result<ComptimeType, TypeSynthesisError>
+    pub fn synthesize_key_of(&mut self, target: ComptimeType) -> Result<ComptimeType, TypeSynthesisError>
     using alloc: Alloc<'_>
     {
         synthesize_key_of(self, target)

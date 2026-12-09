@@ -54,6 +54,7 @@ enum Ignore {
     CleanupCell,
     CleanupSessionDir,
     SaidInEval,
+    LoadWorkspaceCatalog,
 }
 
 impl bstd::error::Why for Ignore {
@@ -67,6 +68,9 @@ impl bstd::error::Why for Ignore {
             }
             Ignore::SaidInEval => {
                 "mcp-said-in-eval: CLI error already formatted and returned inside the JSON-RPC `blaze_eval` EvalResponse"
+            }
+            Ignore::LoadWorkspaceCatalog => {
+                "mcp-load-workspace-catalog: best-effort workspace catalog scan for MCP pipeline eval; falls back to empty catalog"
             }
         }
     }
@@ -201,7 +205,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         catalog: WorkspaceCatalog<'id>,
         alloc: &BrandedAlloc<'id, Alloc<'a>>,
     ) {
-        if let Some(old) = self.workspace_catalog.replace(catalog) {
+        if let Some(old) = replace_linear(&mut self.workspace_catalog, Some(catalog)) {
             old.free(alloc);
         }
     }
@@ -363,11 +367,14 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
 
         if is_pipeline_snippet(code, &self.pipeline_env, alloc) {
             if self.workspace_catalog.is_none() {
-                if let Ok(cat) = crate::repl_command::load_workspace_catalog(cx, &fs.root(), heap, alloc) {
-                    self.workspace_catalog = Some(cat);
-                } else {
-                    self.workspace_catalog = Some(WorkspaceCatalog::empty());
-                }
+                let cat = match crate::repl_command::load_workspace_catalog(cx, &fs.root(), heap, alloc) {
+                    Ok(cat) => cat,
+                    Err(err) => {
+                        bstd::error::ignored(err, Ignore::LoadWorkspaceCatalog);
+                        WorkspaceCatalog::empty()
+                    }
+                };
+                self.workspace_catalog = Some(cat);
             }
             let Some(catalog) = self.workspace_catalog.as_ref() else {
                 unreachable!("workspace_catalog initialized above");

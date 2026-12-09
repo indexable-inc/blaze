@@ -1014,8 +1014,8 @@ impl TypeAttrs {
         let code = match d {
             DiscrRepr::Unread => 0,
             DiscrRepr::Int(IntTy::Bits(_)) | DiscrRepr::Uint(UintTy::Bits(_)) => 0,
-            DiscrRepr::Int(i) => 1 + u64::from(i.code()),
-            DiscrRepr::Uint(u) => 7 + u64::from(u.code()),
+            DiscrRepr::Int(i) => 1 + i.code() as u64,
+            DiscrRepr::Uint(u) => 7 + u.code() as u64,
         };
         TypeAttrs((self.0 & !Self::DISCR) | (code << 8))
     }

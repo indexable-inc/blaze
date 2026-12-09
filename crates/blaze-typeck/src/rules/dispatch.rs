@@ -227,7 +227,7 @@ tags!(Pat, PatTag, PAT_TAG_COUNT, PAT_DISPATCH_MASK;
     Missing [] => 0, Wild [] => 0, Bind [{ .. }] => UnusedVariables.bit(), Tuple [{ .. }] => 0,
     Ref [{ .. }] => 0, Lit [(..)] => 0, NegLit [(..)] => 0, Path [(..)] => 0, TupleStruct [{ .. }] => 0,
     Struct [{ .. }] => 0, Record [{ .. }] => 0, Or [{ .. }] => UnusedVariables.bit(),
-    Slice [{ .. }] => 0, Range [{ .. }] => 0,
+    Slice [{ .. }] => 0, Range [{ .. }] => 0, Regex [{ .. }] => 0,
 );
 
 tags!(Stmt, StmtTag, STMT_TAG_COUNT, STMT_DISPATCH_MASK;

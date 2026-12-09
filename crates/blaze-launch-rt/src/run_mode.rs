@@ -4077,7 +4077,7 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
         unsafe impl Send for SendEntry {}
 
         let shared_ref = &shared;
-        let run_entry = |entry_args: SendEntry| -> Result<EntryExit, RunModeError> {
+        let run_entry = move |entry_args: SendEntry| -> Result<EntryExit, RunModeError> {
             let adopted = match crate::threads::adopt_scoped(shared_ref) {
                 Ok(adopted) => adopted,
                 Err(_) => stop_with(format_args!("blaze: the program could not start: pthread_key_create failed")),
@@ -4134,17 +4134,19 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
             // macOS defaults the OS main thread to 8 MiB (non-growable post-exec), which large
             // lazy-JIT frames or deep recursive passes (`blaze-scripts ratchets`) can overflow
             // with `si_addr == sp`. Execute guest `main()` on a dedicated 64 MiB stack thread.
-            let entry_thread = thread::Builder::new()
-                .name("blaze-jit-main".to_owned())
-                .stack_size(JIT_ENTRY_STACK_BYTES)
-                .spawn_scoped(scope, move || run_entry(entry_args));
-            match entry_thread {
-                Ok(handle) => match handle.join() {
-                    Ok(res) => res,
-                    Err(_) => Err(RunModeError::Thread { what: "jit entry (panicked)" }),
-                },
-                Err(_) => Err(RunModeError::Thread { what: "jit entry (64 MiB stack)" }),
-            }
+            thread::scope(|entry_scope| {
+                let entry_thread = thread::Builder::new()
+                    .name("blaze-jit-main".to_owned())
+                    .stack_size(JIT_ENTRY_STACK_BYTES)
+                    .spawn_scoped(entry_scope, move || run_entry(entry_args));
+                match entry_thread {
+                    Ok(handle) => match handle.join() {
+                        Ok(res) => res,
+                        Err(_) => Err(RunModeError::Thread { what: "jit entry (panicked)" }),
+                    },
+                    Err(_) => Err(RunModeError::Thread { what: "jit entry (64 MiB stack)" }),
+                }
+            })
         } else {
             run_entry(entry_args)
         };

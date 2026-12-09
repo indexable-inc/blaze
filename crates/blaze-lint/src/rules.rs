@@ -563,7 +563,7 @@ fn path_end(view: &View<'_, '_>, mut at: usize) -> Option<(usize, usize)> {
     }
 }
 
-const STREAM_TEMPLATES: [Template; 22] = [
+const STREAM_TEMPLATES: [Template; 23] = [
     Template::QueryOption,
     Template::RawKeyBytes,
     Template::FreestandingBound,

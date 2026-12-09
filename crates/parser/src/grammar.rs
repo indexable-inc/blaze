@@ -398,7 +398,9 @@ fn interp_name<S: Sink>(p: &mut Parser<'_, S>) {
     while p.at(T!['{']) || p.at(IDENT) {
         if p.at(T!['{']) {
             p.bump(T!['{']);
-            p.in_full(expressions::expr);
+            p.in_full(|p| {
+                expressions::expr(p);
+            });
             p.expect(T!['}']);
         } else {
             p.bump(IDENT);

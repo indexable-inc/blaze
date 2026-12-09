@@ -11,7 +11,19 @@ use core::cmp::Ordering;
 use core::fmt;
 
 use blaze_data::{Int, Map, Value};
-use blaze_own::{Alloc, BrandedAlloc, DropWith, String, UnmanagedString, UnmanagedVec, Vec};
+use blaze_own::{
+    Alloc, BrandedAlloc, DropWith, String, UnmanagedString, UnmanagedVec, Vec, replace_linear,
+};
+
+/// Linear-preserving counterpart to `slice::sort_unstable_by`: permutes elements in place
+/// without dropping any element.
+#[inline]
+pub(crate) fn sort_linear_by<T, F: FnMut(&T, &T) -> Ordering>(
+    #[blaze::consumes] slice: &mut [T],
+    compare: F,
+) {
+    slice.sort_unstable_by(compare);
+}
 
 /// Maximum workspace crates indexed in one catalog (Rule 18 bounded work).
 pub const MAX_CATALOG_CRATES: usize = 4096;
@@ -181,9 +193,7 @@ impl<'id> WorkspaceCatalog<'id> {
         alloc: &BrandedAlloc<'id, A>,
     ) -> Self {
         // Canonicalize base ordering by crate name for 100% deterministic indices & fingerprint.
-        crates
-            .as_mut_slice()
-            .sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        sort_linear_by(crates.as_mut_slice(), |a, b| a.name.as_str().cmp(b.name.as_str()));
 
         let n = crates.len().min(MAX_CATALOG_CRATES);
         while crates.len() > n {
@@ -875,7 +885,7 @@ pub fn fixpoint_crates<'id, A: Allocator, E>(
         };
         let next = acc.union(catalog, &delta, alloc);
         delta.free(alloc);
-        let converged = next == acc;
+        let converged = next.indices() == acc.indices();
         acc.free(alloc);
         acc = next;
         if converged {
@@ -1400,7 +1410,11 @@ impl<'id> TableValue<'id> {
 
     pub fn clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self {
         let mut out = self.clone_rows_in(alloc);
-        out.tty_view = self.tty_view.as_ref().map(|v| v.clone_in(alloc));
+        if let Some(old) =
+            replace_linear(&mut out.tty_view, self.tty_view.as_ref().map(|v| v.clone_in(alloc)))
+        {
+            old.free(alloc);
+        }
         out
     }
 
@@ -1431,7 +1445,7 @@ impl<'id> TableValue<'id> {
         let Some(col_idx) = self.col_index(col_name) else {
             return false;
         };
-        self.rows.as_mut_slice().sort_unstable_by(|a, b| {
+        sort_linear_by(self.rows.as_mut_slice(), |a, b| {
             let ca = a.as_slice().get(col_idx);
             let cb = b.as_slice().get(col_idx);
             let ord = match (ca, cb) {
@@ -1500,10 +1514,10 @@ impl<'id> TableValue<'id> {
         for r in self.rows.iter() {
             let mut row = UnmanagedVec::with_capacity_in(alloc, col_indices.len());
             for &idx in col_indices.iter() {
-                let cell = r
-                    .as_slice()
-                    .get(idx)
-                    .map_or(CellValue::Null, |c| c.clone_in(alloc));
+                let cell = match r.as_slice().get(idx) {
+                    Some(c) => c.clone_in(alloc),
+                    None => CellValue::Null,
+                };
                 row.push(alloc, cell);
             }
             rows.push(alloc, row);

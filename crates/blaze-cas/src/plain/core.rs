@@ -5956,7 +5956,7 @@ impl<A: Allocator + Clone> Plain<A> {
             })
             .chain(self.staged_segments.iter().filter(|item| {
                 !nexts.iter().any(|it| match it {
-                    NextCommit::Planned(p) => p.sealed.described.id == item.seg.id,
+                    NextCommit::Planned(p) => p.sealed.described.digest == item.seg.digest,
                     NextCommit::Materialize { seg, .. } => seg.id == item.seg.id,
                     NextCommit::Laid(_) => false,
                 })
@@ -9643,7 +9643,7 @@ impl<A: Allocator + Clone> Plain<A> {
         if left == 0 {
             self.start_flip(change, effects);
         } else {
-            self.put_path.barriers += left as u64;
+            self.put_path.barriers += left.saturate::<u32>();
             self.phase = Phase::OrderingStaged { change: Box::new(change), left };
         }
     }
@@ -10782,7 +10782,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut released_commit = false;
         let then = match flip.change {
             Change::Commit { scope, segs, roots, .. } => {
-                for item in self.staged_segments.drain(..) {
+                for item in core::mem::replace(&mut self.staged_segments, self.alloc_vec()) {
                     if late_stage_sync {
                         self.late_sync.push(item.canonical_file.share());
                     }
@@ -12494,7 +12494,7 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         // This owns every private name during ordering and installation, including the
         // source of a failed rename. Installed sources are already absent.
-        for item in self.staged_segments.drain(..) {
+        for item in core::mem::replace(&mut self.staged_segments, self.alloc_vec()) {
             effects.push(Effect::Remove { file: item.temp_file, tag: cleanup });
         }
         self.pending_sidecar.clear();

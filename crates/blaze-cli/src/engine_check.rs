@@ -18686,7 +18686,7 @@ mod r4_tests {
     use bstd::test::BUDGET;
 
     use super::{
-        CheckDemand, CheckLints, CheckScope, Opts, Place, REQUEST_FRAME, check,
+        CheckDemand, CheckLints, CheckScope, Checked, Opts, Place, REQUEST_FRAME, check,
         is_soundness_root_attr, manifest_dir_for, parse_impl_header,
         resolve_test_target_selection, scan_format_captures, stats_line,
     };

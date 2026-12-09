@@ -346,7 +346,10 @@ pub(crate) fn resolve_opt_in_code_db_auth(
     let parse_endpoint = |url: &str| RemoteCasEndpoint::parse(url).map_err(|error| to_cli_error(&error));
     let endpoint = match endpoint_override {
         Some(url) => Some(parse_endpoint(url)?),
-        None => crate::env_var(env, BLAZE_CODE_DB_URL_VAR)?.map(parse_endpoint).transpose()?,
+        None => match crate::env_var(env, BLAZE_CODE_DB_URL_VAR)? {
+            Some(url) => Some(parse_endpoint(url)?),
+            None => None,
+        },
     };
     if let Some(endpoint) = endpoint {
         if endpoint.mode.org_id_str().is_none() {
@@ -354,10 +357,10 @@ pub(crate) fn resolve_opt_in_code_db_auth(
         }
         if let Some(raw_token) = crate::env_var(env, BLAZE_TOKEN_VAR)? {
             let token_is_for_endpoint = if endpoint_override.is_some() {
-                crate::env_var(env, BLAZE_CODE_DB_URL_VAR)?
-                    .map(parse_endpoint)
-                    .transpose()?
-                    .is_none_or(|configured| configured.same_namespace_origin(&endpoint))
+                match crate::env_var(env, BLAZE_CODE_DB_URL_VAR)? {
+                    Some(url) => parse_endpoint(url)?.same_namespace_origin(&endpoint),
+                    None => true,
+                }
             } else {
                 true
             };

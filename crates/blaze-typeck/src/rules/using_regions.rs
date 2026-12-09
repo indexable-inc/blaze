@@ -1843,7 +1843,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         if self.is_intrinsic_or_coherent_trait(tr)? {
                             return Ok(ScopedParamKind::ForbiddenIntrinsic);
                         }
-                        bounds.push((tr, TyList::EMPTY));
+                        let empty = self.ty.mk_list(&[])?;
+                        bounds.push((tr, empty));
                     }
                     _ => {}
                 }

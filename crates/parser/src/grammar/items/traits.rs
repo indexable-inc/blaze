@@ -200,7 +200,9 @@ fn trait_law_item_here<S: Sink>(p: &mut Parser<'_, S>) {
     }
     p.expect(T![:]);
     // Laws are part of the trait's verified specification: parse in full even in outline mode.
-    p.in_full(expressions::expr);
+    p.in_full(|p| {
+        expressions::expr(p);
+    });
     p.expect(T![;]);
     m.complete(p, SPEC_CLAUSE);
 }
@@ -240,7 +242,9 @@ fn impl_proof_item_here<S: Sink>(p: &mut Parser<'_, S>) {
             p.error("expected theorem path after proof scheme `:`");
         }
     } else {
-        p.in_full(expressions::expr);
+        p.in_full(|p| {
+            expressions::expr(p);
+        });
     }
     p.expect(T![;]);
     m.complete(p, SPEC_CLAUSE);

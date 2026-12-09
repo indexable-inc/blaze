@@ -689,7 +689,7 @@ pub(crate) fn local_impl_header(text: &str) -> Option<&str> {
     head.get(at..)
 }
 
-fn push_int_name(out: &mut String, i: IntTy) {
+fn push_int_name(out: &mut String, i: IntTy) using alloc: Alloc<'_> {
     match i {
         IntTy::Isize => out.push_str("isize"),
         IntTy::I8 => out.push_str("i8"),
@@ -701,7 +701,7 @@ fn push_int_name(out: &mut String, i: IntTy) {
     }
 }
 
-fn push_uint_name(out: &mut String, u: UintTy) {
+fn push_uint_name(out: &mut String, u: UintTy) using alloc: Alloc<'_> {
     match u {
         UintTy::Usize => out.push_str("usize"),
         UintTy::U8 => out.push_str("u8"),

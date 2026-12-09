@@ -41,6 +41,27 @@ pub fn replay_bypasses() -> u64 {
     BYPASSES.load(Ordering::Relaxed)
 }
 
+/// Why `git_replay.rs` drops an error and falls back to bypassing whole-command replay
+/// ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum Ignore {
+    OpenBypass,
+    CaptureEnvBypass,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::OpenBypass => {
+                "git-replay-open-bypass: optional clean-tree replay skipped when command setup returns an error; normal execution will surface it"
+            }
+            Ignore::CaptureEnvBypass => {
+                "git-replay-env-bypass: optional clean-tree replay skipped when environment variable inspection fails; normal execution will surface it"
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GitReplayPlant {
     None,
@@ -739,9 +760,6 @@ impl CommandReplay {
         if cx.is_simulated()
             || flags.origin.is_some()
             || flags.origin_key.is_some()
-            || crate::store::remote_cas_client::resolve_remote_cache_url(flags.remote_cache, env)
-                .ok()?
-                .is_some()
             || flags.stats
             || flags.status_every.is_some()
             || flags.fix.is_some()
@@ -762,11 +780,29 @@ impl CommandReplay {
         {
             return None;
         }
+        match crate::store::remote_cas_client::resolve_remote_cache_url(flags.remote_cache, env) {
+            Ok(None) => {}
+            Ok(Some(_)) => return None,
+            Err(err) => {
+                bstd::error::ignored(err, Ignore::OpenBypass);
+                return None;
+            }
+        }
         let frame = cx.frame();
         let checkout = crate::checkout::checkout(flags.dir, frame).ok()?;
-        let located =
-            crate::run_package::locate_with_manifest(cx, fs, &checkout, flags.manifest_path, frame)
-                .ok()?;
+        let located = match crate::run_package::locate_with_manifest(
+            cx,
+            fs,
+            &checkout,
+            flags.manifest_path,
+            frame,
+        ) {
+            Ok(located) => located,
+            Err(err) => {
+                bstd::error::ignored(err, Ignore::OpenBypass);
+                return None;
+            }
+        };
         if located.source_tree.is_some()
             || command == ReplayCommandKind::Check
                 && (located.manifest.is_some_and(|path| path != "Cargo.toml")
@@ -786,9 +822,28 @@ impl CommandReplay {
         {
             return None;
         }
-        let home = crate::store::HomeRoot::from_env(env).ok()??;
-        let store = crate::store::Home::of(cx, fs, Some(home)).ok()?;
-        let secret = store.load_env_secret(cx, rng, frame).ok()?;
+        let home = match crate::store::HomeRoot::from_env(env) {
+            Ok(Some(home)) => home,
+            Ok(None) => return None,
+            Err(err) => {
+                bstd::error::ignored(err, Ignore::OpenBypass);
+                return None;
+            }
+        };
+        let store = match crate::store::Home::of(cx, fs, Some(home)) {
+            Ok(store) => store,
+            Err(err) => {
+                bstd::error::ignored(err, Ignore::OpenBypass);
+                return None;
+            }
+        };
+        let secret = match store.load_env_secret(cx, rng, frame) {
+            Ok(secret) => secret,
+            Err(err) => {
+                bstd::error::ignored(err, Ignore::OpenBypass);
+                return None;
+            }
+        };
         let store_path = home.format_subpath(blaze_paths::home::names::STORE, frame);
         // Check can replay before opening the engine and its worker lease.
         let mut replay_fs =
@@ -813,10 +868,17 @@ impl CommandReplay {
         }
         let mut toolchain = blaze_ids::Hasher::new("blaze-cli git replay toolchain 1");
         toolchain.part(host.build_id().ok()?.as_bytes()).update(&blaze_toolchain::PINNED.0);
+        let target = match flags.target_triple() {
+            Ok(target) => target,
+            Err(err) => {
+                bstd::error::ignored(err, Ignore::OpenBypass);
+                return None;
+            }
+        };
         Some(Self {
             fs: replay_fs,
             toolchain_id: toolchain.finish().0,
-            target: flags.target_triple().ok()?,
+            target,
             command,
             flags_digest: flags_hash.finish().0,
             packages_digest: packages_hash.finish().0,
@@ -928,7 +990,14 @@ impl OsGitReplay {
             hex_digest(self.env_secret.hash_env_opt("blaze-cli git replay env 1", Some(value)))
         };
         for name in REQUIRED {
-            let value = crate::env_var(env, name).ok()?.map(|value| digest(value.as_bytes()));
+            let raw = match crate::env_var(env, name) {
+                Ok(value) => value,
+                Err(err) => {
+                    bstd::error::ignored(err, Ignore::CaptureEnvBypass);
+                    return None;
+                }
+            };
+            let value = raw.map(|value| digest(value.as_bytes()));
             self.command_env.push(((*name).to_owned(), value));
         }
         if let Some(env) = env {
@@ -936,7 +1005,14 @@ impl OsGitReplay {
                 let name = name.to_str().ok()?;
                 if !REQUIRED.contains(&name) {
                     let value = if name.starts_with("BLAZE_") || name.starts_with("CARGO_") {
-                        crate::env_var(Some(env), name).ok()?.map(|value| digest(value.as_bytes()))
+                        let raw = match crate::env_var(Some(env), name) {
+                            Ok(value) => value,
+                            Err(err) => {
+                                bstd::error::ignored(err, Ignore::CaptureEnvBypass);
+                                return None;
+                            }
+                        };
+                        raw.map(|value| digest(value.as_bytes()))
                     } else {
                         Some(digest(value.as_bytes()))
                     };

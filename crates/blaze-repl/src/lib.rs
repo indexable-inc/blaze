@@ -34,7 +34,9 @@ use blaze_json::{
     FromJsonError, Limits as JsonLimits, WriteOptions as JsonWriteOptions, read_in,
     to_string_in,
 };
-use blaze_own::{BrandedAlloc, DropWith, String, UnmanagedString, UnmanagedVec, Vec};
+use blaze_own::{
+    BrandedAlloc, DropWith, String, UnmanagedString, UnmanagedVec, Vec, replace_linear,
+};
 
 pub mod pipeline;
 pub mod pipeline_data;
@@ -397,15 +399,20 @@ pub fn decode_eval_response_json<'id, A: Allocator + Clone>(
             diagnostics.push(alloc, EvalDiagnostic::from_api(d, alloc));
         }
 
-        built = Some(EvalResponse {
-            ok,
-            turn,
-            value: value_opt.map(|s| UnmanagedString::from_str_in(alloc, s.as_str())),
-            stdout: UnmanagedString::from_str_in(alloc, stdout_s.as_str()),
-            stderr: UnmanagedString::from_str_in(alloc, stderr_s.as_str()),
-            diagnostics,
-            wall_ms,
-        });
+        if let Some(old) = replace_linear(
+            &mut built,
+            Some(EvalResponse {
+                ok,
+                turn,
+                value: value_opt.map(|s| UnmanagedString::from_str_in(alloc, s.as_str())),
+                stdout: UnmanagedString::from_str_in(alloc, stdout_s.as_str()),
+                stderr: UnmanagedString::from_str_in(alloc, stderr_s.as_str()),
+                diagnostics,
+                wall_ms,
+            }),
+        ) {
+            old.free(alloc);
+        }
         Ok::<(), ShapeError<A>>(())
     });
     match parsed {

@@ -1127,8 +1127,21 @@ pub(super) fn with_output_lock(
 ) -> bool {
     #[cfg(unix)]
     {
-        if ensure_output_parent_dir(cx, fs, output_path, heap).is_err() {
-            return false;
+        match ensure_output_parent_dir(cx, fs, output_path, heap) {
+            Ok(()) => {}
+            Err(err) => {
+                #[derive(Clone, Copy)]
+                struct ReplayLockPrepFailed;
+
+                impl bstd::error::Why for ReplayLockPrepFailed {
+                    fn id(self) -> &'static str {
+                        "replay-lock-prep-failed: returning false skips replay and falls through to the full build path which surfaces the output-path error"
+                    }
+                }
+
+                bstd::error::ignored(err, ReplayLockPrepFailed);
+                return false;
+            }
         }
         let sidecar = crate::guarded::format_scratch(
             heap.alloc(),

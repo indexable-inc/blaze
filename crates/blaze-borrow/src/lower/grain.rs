@@ -971,7 +971,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     return false;
                 }
                 let (Ok(nx), Ok(ny)) = (heads.node(x), heads.node(y)) else { return false };
-                if !blaze_borrow::head_eq(nx, ny) {
+                if !crate::head_eq(nx, ny) {
                     return false;
                 }
                 let (Ok(kx), Ok(ky)) = (heads.kids(x), heads.kids(y)) else { return false };

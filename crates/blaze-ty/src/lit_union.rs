@@ -478,11 +478,11 @@ impl<'a, 's> LiteralUnionSet<'a, 's> {
     /// Computes the canonical union `self ∪ other` in O(N + M) sorted merge.
     ///
     /// Example: `("GET" | "POST") | "DELETE" == "DELETE" | "GET" | "POST"`.
-    pub fn union(
+    pub fn union<'b>(
         &self,
         other: &LiteralUnionSet<'_, 's>,
-        alloc: Alloc<'a>,
-    ) -> Result<Self, LiteralUnionError> {
+        alloc: Alloc<'b>,
+    ) -> Result<LiteralUnionSet<'b, 's>, LiteralUnionError> {
         let a = self.atoms.as_slice();
         let b = other.atoms.as_slice();
         let mut out = GuardedVec::with_capacity_in(a.len().saturating_add(b.len()), alloc);
@@ -513,11 +513,15 @@ impl<'a, 's> LiteralUnionSet<'a, 's> {
         if out.len() > MAX_LITERAL_UNION_ATOMS {
             return Err(LiteralUnionError::TooManyMembers { count: out.len() });
         }
-        Ok(Self { atoms: out })
+        Ok(LiteralUnionSet { atoms: out })
     }
 
     /// Computes the canonical intersection `self ∩ other` in O(N + M) sorted merge.
-    pub fn intersect(&self, other: &LiteralUnionSet<'_, 's>, alloc: Alloc<'a>) -> Self {
+    pub fn intersect<'b>(
+        &self,
+        other: &LiteralUnionSet<'_, 's>,
+        alloc: Alloc<'b>,
+    ) -> LiteralUnionSet<'b, 's> {
         let a = self.atoms.as_slice();
         let b = other.atoms.as_slice();
         let mut out = GuardedVec::with_capacity_in(a.len().min(b.len()), alloc);
@@ -533,13 +537,17 @@ impl<'a, 's> LiteralUnionSet<'a, 's> {
                 }
             }
         }
-        Self { atoms: out }
+        LiteralUnionSet { atoms: out }
     }
 
     /// Computes the canonical set difference `self \ other` in O(N + M) sorted merge.
     ///
     /// Powers smartcast narrowing: `("GET" | "POST" | "DELETE") \ {"GET"} == "POST" | "DELETE"`.
-    pub fn subtract(&self, other: &LiteralUnionSet<'_, 's>, alloc: Alloc<'a>) -> Self {
+    pub fn subtract<'b>(
+        &self,
+        other: &LiteralUnionSet<'_, 's>,
+        alloc: Alloc<'b>,
+    ) -> LiteralUnionSet<'b, 's> {
         let a = self.atoms.as_slice();
         let b = other.atoms.as_slice();
         let mut out = GuardedVec::with_capacity_in(a.len(), alloc);
@@ -562,7 +570,7 @@ impl<'a, 's> LiteralUnionSet<'a, 's> {
         if let Some(rest) = a.get(i..) {
             out.extend_from_slice(rest);
         }
-        Self { atoms: out }
+        LiteralUnionSet { atoms: out }
     }
 
     /// Convenience for subtracting a single literal atom (`self \ {atom}`).

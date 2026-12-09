@@ -393,8 +393,9 @@ fn file_location(cx: &Cx, fs: &Fs, raw: &str, alloc: Alloc<'_>) -> Result<(Dir<R
         return Ok((fs.root(), Path::new(normalized.as_str())?));
     };
     let root = &raw[..raw.len() - relative.len()];
-    let (folder, leaf) = normalized.rsplit_once('/')
-        .ok_or(CliError::Usage("blaze size: absolute paths must name a file below a directory"))?;
+    let Some((folder, leaf)) = normalized.rsplit_once('/') else {
+        return Err(CliError::Usage("blaze size: absolute paths must name a file below a directory"));
+    };
     let dir = fs.home(cx, root, &Path::new(folder)?)
         .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
     Ok((dir, Path::new(leaf)?))
@@ -407,9 +408,13 @@ fn read_input<T>(
     decode: impl FnOnce(&[u8]) -> Result<T, CliError>,
 ) -> Result<T, CliError> {
     let file = dir.open_read(cx, path)?;
-    let size = dir.stat(cx, path)?.ok_or(CliError::Text { what: "blaze size: input vanished before reading" })?.len;
-    let reserve = usize::try_from(size).ok().and_then(|size| size.checked_add(64 << 10))
-        .ok_or(CliError::Text { what: "blaze size: input exceeds this machine's address space" })?;
+    let Some(stat) = dir.stat(cx, path)? else {
+        return Err(CliError::Text { what: "blaze size: input vanished before reading" });
+    };
+    let size = stat.len;
+    let Some(reserve) = usize::try_from(size).ok().and_then(|size| size.checked_add(64 << 10)) else {
+        return Err(CliError::Text { what: "blaze size: input exceeds this machine's address space" });
+    };
     // This command reads arbitrary binaries, which can exceed the normal request frame.
     // The input bytes die as soon as the parser has copied the names it needs.
     let input = Frame::with_reserve(reserve, Tag::Other)
@@ -432,24 +437,26 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, env: Option<&Env>, out: &Out, h
         return Err(CliError::Usage("blaze size requires exactly one binary path"));
     };
     let (bin_dir, bin_path) = file_location(cx, fs, bin, alloc)?;
-    let mut report = read_input(cx, &bin_dir, &bin_path, |bytes| {
-        formats::analyze(bytes, alloc)
-            .ok_or(CliError::Text { what: "blaze size: malformed or unsupported binary (expected Mach-O 64, ELF 64, or PE)" })
+    let mut report = read_input(cx, &bin_dir, &bin_path, |bytes| match formats::analyze(bytes, alloc) {
+        Some(report) => Ok(report),
+        None => Err(CliError::Text { what: "blaze size: malformed or unsupported binary (expected Mach-O 64, ELF 64, or PE)" }),
     })?;
     report.sort();
 
     let baseline = if let Some(path) = parsed.opt("diff") {
         let (dir, path) = file_location(cx, fs, path, alloc)?;
-        Some(read_input(cx, &dir, &path, |bytes| {
-            parse_baseline(bytes, alloc).ok_or(CliError::Text { what: "blaze size: invalid baseline JSON" })
+        Some(read_input(cx, &dir, &path, |bytes| match parse_baseline(bytes, alloc) {
+            Some(baseline) => Ok(baseline),
+            None => Err(CliError::Text { what: "blaze size: invalid baseline JSON" }),
         })?)
     } else {
         None
     };
 
     let rendered = if let Some(baseline) = &baseline {
-        let diff = diff(baseline, &report, alloc)
-            .ok_or(CliError::Text { what: "blaze size: aggregate size overflows the byte count" })?;
+        let Some(diff) = diff(baseline, &report, alloc) else {
+            return Err(CliError::Text { what: "blaze size: aggregate size overflows the byte count" });
+        };
         if parsed.flag("json") {
             render_diff_json(&diff, alloc)?
         } else {
@@ -486,6 +493,21 @@ mod tests {
     use blaze_own::Erased;
     use bstd::args::ArgList;
     use bstd::io::{Io, Limits, SimWorld};
+
+    #[derive(Clone, Copy)]
+    enum TestIgnore {
+        UnexpectedInAssert,
+    }
+
+    impl bstd::error::Why for TestIgnore {
+        fn id(self) -> &'static str {
+            match self {
+                TestIgnore::UnexpectedInAssert => {
+                    "unexpected-in-assert: test assertion formatted an unexpected error before panicking"
+                }
+            }
+        }
+    }
 
     fn fixture<'a>(total: u64, symbols: &[(&str, u64)], alloc: Alloc<'a>) -> SizeReport<'a> {
         let mut sections = AVec::new_in(alloc);
@@ -558,7 +580,15 @@ mod tests {
         let bin = Path::new("program").expect("path");
         let dir = fs.root();
         let extra = args(&["blaze", "size", "program", "--", "extra"]);
-        assert!(matches!(run(&cx, &extra, &fs, None, &out, heap), Err(CliError::Usage(_))));
+        match run(&cx, &extra, &fs, None, &out, heap) {
+            Err(CliError::Usage(_)) => {}
+            Err(err) => {
+                let shown = std::format!("{err:?}");
+                bstd::error::ignored(err, TestIgnore::UnexpectedInAssert);
+                panic!("expected CliError::Usage, got Err({shown})");
+            }
+            Ok(status) => panic!("expected CliError::Usage, got Ok({status:?})"),
+        }
         dir.publish(&cx, &bin, Content::bytes(&elf[..64]), Durable::No).expect("initial binary");
         let save = args(&["blaze", "size", "program", "--save-baseline", "baseline.json", "--json"]);
         assert_eq!(run(&cx, &save, &fs, None, &out, heap).expect("save baseline"), Status::OK);

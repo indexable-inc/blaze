@@ -3388,7 +3388,7 @@ fn hash_type_ref(h: &mut Hasher, pool: &[GqlTypeNode<'_>], id: GqlTypeRefId, dep
     }
 }
 
-fn enum_type_key(schema: &GqlSchema<'_>, def: &GqlTypeDef<'_>) -> TypeKey {
+fn enum_type_key<'a>(schema: &GqlSchema<'a>, def: &GqlTypeDef<'a>) -> TypeKey {
     let mut h = Hasher::new(ENUM_KEY_DOMAIN);
     hash_str(&mut h, def.name);
     let vals = schema.enum_values_of(def);

@@ -7772,6 +7772,7 @@ impl<'f> BodiesStage<'f> {
                 pack_outlines: stage.pack_outlines.as_ref().map(blaze_own::Share::share),
                 found: None,
                 ones: &[],
+                ones_by_name: &[],
                 outlined: handles.outlined,
                 root: handles.root,
                 fs: &handles.env.fs,

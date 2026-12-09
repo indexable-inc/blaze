@@ -268,7 +268,7 @@ impl<T, V> fmt::Debug for Pluck<'_, T, V> {
     }
 }
 
-impl<'a, T, V> Iterator for Pluck<'a, T, V> {
+impl<'a, T, V: 'a> Iterator for Pluck<'a, T, V> {
     type Item = &'a V;
 
     #[inline]
@@ -296,7 +296,7 @@ impl<'a, T, V> Iterator for Pluck<'a, T, V> {
     }
 }
 
-impl<T, V> DoubleEndedIterator for Pluck<'_, T, V> {
+impl<'a, T, V: 'a> DoubleEndedIterator for Pluck<'a, T, V> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
         self.iter.next_back().map(|row| self.key.get(row))
@@ -308,14 +308,14 @@ impl<T, V> DoubleEndedIterator for Pluck<'_, T, V> {
     }
 }
 
-impl<T, V> ExactSizeIterator for Pluck<'_, T, V> {
+impl<'a, T, V: 'a> ExactSizeIterator for Pluck<'a, T, V> {
     #[inline]
     fn len(&self) -> usize {
         self.iter.len()
     }
 }
 
-impl<T, V> FusedIterator for Pluck<'_, T, V> {}
+impl<'a, T, V: 'a> FusedIterator for Pluck<'a, T, V> {}
 
 /// Zero-allocation mutable iterator projecting `&'a mut V` from every row in `&'a mut [T]`.
 pub struct PluckMut<'a, T, V> {
@@ -332,7 +332,7 @@ impl<T, V> fmt::Debug for PluckMut<'_, T, V> {
     }
 }
 
-impl<'a, T, V> Iterator for PluckMut<'a, T, V> {
+impl<'a, T, V: 'a> Iterator for PluckMut<'a, T, V> {
     type Item = &'a mut V;
 
     #[inline]
@@ -360,7 +360,7 @@ impl<'a, T, V> Iterator for PluckMut<'a, T, V> {
     }
 }
 
-impl<T, V> DoubleEndedIterator for PluckMut<'_, T, V> {
+impl<'a, T, V: 'a> DoubleEndedIterator for PluckMut<'a, T, V> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
         self.iter.next_back().map(|row| self.key.get_mut(row))
@@ -372,14 +372,14 @@ impl<T, V> DoubleEndedIterator for PluckMut<'_, T, V> {
     }
 }
 
-impl<T, V> ExactSizeIterator for PluckMut<'_, T, V> {
+impl<'a, T, V: 'a> ExactSizeIterator for PluckMut<'a, T, V> {
     #[inline]
     fn len(&self) -> usize {
         self.iter.len()
     }
 }
 
-impl<T, V> FusedIterator for PluckMut<'_, T, V> {}
+impl<'a, T, V: 'a> FusedIterator for PluckMut<'a, T, V> {}
 
 /// Zero-allocation iterator projecting a pair of fields `(&'a A, &'a B)` from every row in `&'a [T]`.
 pub struct PluckPair<'a, T, A, B> {
@@ -405,7 +405,7 @@ impl<T, A, B> fmt::Debug for PluckPair<'_, T, A, B> {
     }
 }
 
-impl<'a, T, A, B> Iterator for PluckPair<'a, T, A, B> {
+impl<'a, T, A: 'a, B: 'a> Iterator for PluckPair<'a, T, A, B> {
     type Item = (&'a A, &'a B);
 
     #[inline]
@@ -424,7 +424,7 @@ impl<'a, T, A, B> Iterator for PluckPair<'a, T, A, B> {
     }
 }
 
-impl<T, A, B> DoubleEndedIterator for PluckPair<'_, T, A, B> {
+impl<'a, T, A: 'a, B: 'a> DoubleEndedIterator for PluckPair<'a, T, A, B> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
         self.iter.next_back().map(|row| (self.a.get(row), self.b.get(row)))
@@ -436,14 +436,14 @@ impl<T, A, B> DoubleEndedIterator for PluckPair<'_, T, A, B> {
     }
 }
 
-impl<T, A, B> ExactSizeIterator for PluckPair<'_, T, A, B> {
+impl<'a, T, A: 'a, B: 'a> ExactSizeIterator for PluckPair<'a, T, A, B> {
     #[inline]
     fn len(&self) -> usize {
         self.iter.len()
     }
 }
 
-impl<T, A, B> FusedIterator for PluckPair<'_, T, A, B> {}
+impl<'a, T, A: 'a, B: 'a> FusedIterator for PluckPair<'a, T, A, B> {}
 
 /// Returns a zero-allocation iterator yielding `&V` for the field selected by `key` across `rows`.
 #[inline]

@@ -1224,7 +1224,7 @@ mod runs_dst {
         };
         let folder = Folder { tape, home, log: RefCell::new(Log::default()) };
         let probe = Probe { tape, home };
-        let mut ctx = AuxSweepCtx::new(now_ns, AuxLimits::DEFAULT, 0, 0, false, AuxSweepPlant::None);
+        let mut ctx = AuxSweepCtx::new(now_ns, AuxLimits::DEFAULT, 0, 0, None, false, AuxSweepPlant::None);
         sweep_runs_in(frame, &folder, &probe, viewer, &mut ctx, plant);
         let log = folder.log.into_inner();
         if let Some(broken) = log.broken {

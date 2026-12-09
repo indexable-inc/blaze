@@ -300,7 +300,7 @@ impl fmt::Display for FrameError<'_> {
 // ---------------------------------------------------------------------------
 
 /// Contiguous columnar storage for one [`Column`] (zero per-row object heap allocations).
-#[blaze::linear]
+/// Structurally linear through its [`UnmanagedVec`] payloads (unmarked so matching `Null` proves empty).
 pub enum ColumnData<'id> {
     Int64(UnmanagedVec<'id, i64>),
     Float64(UnmanagedVec<'id, f64>),
@@ -759,7 +759,7 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for DataFrame<'id
 // ---------------------------------------------------------------------------
 
 /// Typed expression node stored in [`LogicalPlan`]'s flat expression arena.
-#[blaze::linear]
+/// Structurally linear through its [`UnmanagedString`] payloads (unmarked so matching `Copy` variants proves empty).
 pub enum ExprNode<'id> {
     Col(usize),
     LitInt(i64),
@@ -881,7 +881,8 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for AggSpec<'id> 
 }
 
 /// Relational operator node in [`LogicalPlan`].
-#[blaze::linear]
+/// Structurally linear through its [`UnmanagedVec`]/[`UnmanagedString`]/[`AggSpec`] payloads
+/// (unmarked so matching `Copy` variants proves empty).
 pub enum PlanOp<'id> {
     /// Constant-false folded empty relation (0 columns scanned, 0 rows scanned).
     Empty {
@@ -2444,8 +2445,7 @@ fn order_join_build_sides(plan: &mut LogicalPlan<'_>, id: PlanId, stats: &mut Op
             if chosen != prev {
                 stats.join_build_swaps += 1;
             }
-            if let Some(PlanOp::HashJoin { build_side, .. }) = plan.nodes.as_mut_slice().get_mut(id.0)
-            {
+            if let Some(PlanOp::HashJoin { build_side, .. }) = plan.nodes.get_mut(id.0) {
                 *build_side = chosen;
             }
             est_l.min(est_r)

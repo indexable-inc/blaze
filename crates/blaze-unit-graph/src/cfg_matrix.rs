@@ -437,7 +437,10 @@ impl Cnf {
     using alloc: Alloc<'_>
     {
         let mut offs = CapVec::new();
-        offs.try_push(0).map_err(|_| CfgMatrixError::AllocFailed)?;
+        if offs.try_push(0).is_err() {
+            offs.free();
+            return Err(CfgMatrixError::AllocFailed);
+        }
         Ok(Self { num_vars, lits: CapVec::new(), offs, trivially_unsat: false })
     }
 
@@ -1430,19 +1433,43 @@ using alloc: Alloc<'_>
         }
     }
 
-    // Sort slices canonically (`sort_unstable_by` is `core`-only in `#![no_std]`) and compute pruned combination count against raw `2^N` in `u128`.
-    slices.as_mut_slice().sort_unstable_by(|a, b| a.atoms.as_slice().cmp(b.atoms.as_slice()));
+    // Sort slices canonically without passing linear `CfgSlice` values through a non-linear
+    // generic slice sort (`core::slice::sort_unstable_by`), keeping every linear move explicit.
+    let mut sorted_slices = LinearGuard::new(CapVec::<CfgSlice>::new(), |mut v: CapVec<CfgSlice>| {
+        with alloc = alloc {
+            while let Some(s) = v.pop() {
+                s.drop_with(alloc);
+            }
+            v.free();
+        }
+    });
+    while !slices.is_empty() {
+        let mut best = 0usize;
+        let len = slices.len();
+        let mut idx = 1usize;
+        while idx < len {
+            if slices.as_slice()[idx].atoms.as_slice() < slices.as_slice()[best].atoms.as_slice() {
+                best = idx;
+            }
+            idx += 1;
+        }
+        let next = slices.remove_swap(best);
+        if let Err(refused) = sorted_slices.try_push(next) {
+            refused.value.drop_with(alloc);
+            return Err(CfgMatrixError::AllocFailed);
+        }
+    }
 
     let raw_combos: u128 = if base_var_count >= 127 {
         u128::MAX
     } else {
         1u128 << u32::try_from(base_var_count).unwrap_or(127)
     };
-    let slice_len_u128 = u128::try_from(slices.len()).unwrap_or(u128::MAX);
+    let slice_len_u128 = u128::try_from(sorted_slices.len()).unwrap_or(u128::MAX);
     let pruned_count = u64::try_from(raw_combos.saturating_sub(slice_len_u128)).unwrap_or(u64::MAX);
 
     Ok(CfgMatrixPlan {
-        slices: LinearGuard::dismiss(slices),
+        slices: LinearGuard::dismiss(sorted_slices),
         unreachable_cfgs: LinearGuard::dismiss(unreachable_cfgs),
         pruned_count,
     })

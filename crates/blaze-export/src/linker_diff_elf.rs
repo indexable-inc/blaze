@@ -273,26 +273,54 @@ fn relocs(
 }
 
 fn dedup_relocs(relocs: &mut Vec<RelocInfo>) using alloc: Alloc<'_> {
-    relocs.as_mut_slice().sort_unstable_by(|a, b| {
-        (a.offset, a.value()).cmp(&(b.offset, b.value()))
-    });
-    let mut kept = 0;
-    for index in 0..relocs.len() {
-        let b = &relocs[index];
-        if kept != 0 {
-            let a = &relocs[kept - 1];
+    let n = relocs.len();
+    if n <= 1 {
+        return;
+    }
+    let mut order = Vec::with_capacity(n);
+    let mut loc = Vec::with_capacity(n);
+    let mut who = Vec::with_capacity(n);
+    for i in 0..n {
+        order.push(i);
+        loc.push(i);
+        who.push(i);
+    }
+    {
+        let view = relocs.as_slice();
+        order.as_mut_slice().sort_unstable_by(|&a, &b| {
+            let ra = &view[a];
+            let rb = &view[b];
+            (ra.offset, ra.value()).cmp(&(rb.offset, rb.value()))
+        });
+    }
+    let mut rev_sorted: Vec<RelocInfo> = Vec::with_capacity(n);
+    for &orig in order.as_slice().iter().rev() {
+        let idx = loc[orig];
+        let last = relocs.len() - 1;
+        let item = relocs.remove_swap(idx);
+        if idx != last {
+            let moved = who[last];
+            who[idx] = moved;
+            loc[moved] = idx;
+        }
+        rev_sorted.push(item);
+    }
+    order.free();
+    loc.free();
+    who.free();
+    while let Some(item) = rev_sorted.pop() {
+        if !relocs.is_empty() {
+            let a = &relocs[relocs.len() - 1];
             if (a.offset, a.kind, a.addend, a.is_bind, a.symbol.as_str())
-                == (b.offset, b.kind, b.addend, b.is_bind, b.symbol.as_str())
+                == (item.offset, item.kind, item.addend, item.is_bind, item.symbol.as_str())
             {
+                item.drop_with(alloc);
                 continue;
             }
         }
-        relocs.as_mut_slice().swap(kept, index);
-        kept += 1;
+        relocs.push(item);
     }
-    while relocs.len() > kept {
-        relocs.pop().unwrap().drop_with(alloc);
-    }
+    rev_sorted.free();
 }
 
 fn load_bytes<'a>(file: &'a [u8], programs: Table<'_>, addr: u64) -> Result<(&'a [u8], u64), DiffError> {

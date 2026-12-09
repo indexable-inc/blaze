@@ -19,7 +19,7 @@ use core::f64::consts::{LN_2, PI};
 use blaze_data::Value;
 use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, UnmanagedString, UnmanagedVec};
 
-use crate::pipeline_data::{CellValue, TableValue, push_i64};
+use crate::pipeline_data::{CellValue, TableValue, push_i64, sort_linear_by};
 
 const BOCPD_MAX_RUN_LEN: usize = 128;
 const BOCPD_HAZARD: f64 = 1.0 / 40.0;
@@ -335,7 +335,7 @@ pub fn rank_bottlenecks_table<'id, A: Allocator>(
     }
 
     // Sort descending by `max_recoverable_ms` (col 9), tie-break `wall_ms` (col 1) desc, `phase` (col 0) asc.
-    rows.as_mut_slice().sort_unstable_by(|a, b| {
+    sort_linear_by(rows.as_mut_slice(), |a, b| {
         let ra = cell_as_f64(a.as_slice().get(9)).unwrap_or(0.0);
         let rb = cell_as_f64(b.as_slice().get(9)).unwrap_or(0.0);
         match rb.total_cmp(&ra) {
@@ -490,7 +490,7 @@ fn build_bottleneck_table_from_spans<'id, A: Allocator>(
 
     if sort_desc {
         let rec_col = columns.len().saturating_sub(1);
-        rows.as_mut_slice().sort_unstable_by(|a, b| {
+        sort_linear_by(rows.as_mut_slice(), |a, b| {
             let ra = cell_as_f64(a.as_slice().get(rec_col)).unwrap_or(0.0);
             let rb = cell_as_f64(b.as_slice().get(rec_col)).unwrap_or(0.0);
             rb.total_cmp(&ra)
@@ -870,7 +870,7 @@ pub fn parse_kpis_table<'id, A: Allocator + Clone>(
                 ));
             }
         };
-        let Value::List(entries) = parsed else {
+        let Value::List(entries) = &parsed else {
             columns.free_elements_with(alloc);
             free_rows(rows, alloc);
             return Err(UnmanagedString::from_str_in(

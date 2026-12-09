@@ -19,10 +19,10 @@ use bstd::path::Path;
 use crate::CliError;
 
 /// Maximum workspace member manifests scanned when building the package graph.
-const MAX_WORKSPACE_MEMBERS: usize = 512;
+pub(crate) const MAX_WORKSPACE_MEMBERS: usize = 512;
 
 /// Maximum bytes read from any single `Cargo.toml` manifest.
-const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy)]
 enum Ignore {
@@ -146,9 +146,13 @@ impl WorkspaceGraph {
         let Some(package) = root.get("package") else {
             return Ok(());
         };
-        let name = package.get("name").and_then(|item| item.as_str())
+        let Some(name) = package
+            .get("name")
+            .and_then(|item| item.as_str())
             .filter(|name| !name.is_empty())
-            .ok_or(CliError::Usage("package selector: [package] requires a nonempty string name"))?;
+        else {
+            return Err(CliError::Usage("package selector: [package] requires a nonempty string name"));
+        };
         if self.packages.iter().any(|pkg| pkg.name.as_str() == name) {
             return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
                 "package selector: duplicate workspace package name {name}"
@@ -234,7 +238,7 @@ impl WorkspaceGraph {
         let mut cursor = 0;
         while let Some(&next) = pending.get(cursor) {
             cursor += 1;
-            let mut visit = |i| {
+            let mut visit = |i: usize| {
                 if !core::mem::replace(&mut reached[i], true) && !seeds[i] {
                     pending.push(i);
                 }
@@ -496,6 +500,86 @@ impl<'a> SelectorParser<'a> {
     }
 }
 
+/// Reads a single UTF-8 file up to `max_bytes` from `root` into `alloc`, reusing `read_buf`.
+/// Returns `None` if the path is invalid, absent, a directory, larger than `max_bytes`,
+/// non-UTF-8, or fails with an ignored scan IO error.
+pub(crate) fn read_utf8_bounded<'a, W: bstd::error::Why>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    rel_path: &str,
+    max_bytes: usize,
+    read_buf: &mut Bytes<'_>,
+    alloc: Alloc<'a>,
+    ignore: W,
+) -> Option<OwnString<Alloc<'a>>> {
+    let path = Path::new(rel_path).ok()?;
+    read_buf.clear();
+    match root.read_range_confined(cx, &path, 0, max_bytes.saturating_add(1), read_buf) {
+        Ok(_) if read_buf.as_slice().len() <= max_bytes => core::str::from_utf8(read_buf.as_slice())
+            .ok()
+            .map(|text| OwnString::from_str_in(text, alloc)),
+        Ok(_) => None,
+        Err(err) => {
+            bstd::error::ignored(err, ignore);
+            None
+        }
+    }
+}
+
+/// Discovers workspace member directory paths from `root_toml` using the same `blaze_toml`
+/// manifest parser and glob expansion as `-p` package selectors.
+pub(crate) fn discover_workspace_member_dirs(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    root_toml: &str,
+    alloc: Alloc<'static>,
+) -> Result<AVec<'static, AString<'static>>, CliError> {
+    let (has_workspace, raw_members, raw_excludes) =
+        Document::with_parsed(root_toml, Limits::CARGO, alloc, |doc| {
+            let workspace = doc.root().get("workspace");
+            Ok::<_, CliError>((
+                workspace.is_some(),
+                workspace_patterns(workspace, "members", alloc)?,
+                workspace_patterns(workspace, "exclude", alloc)?,
+            ))
+        })
+        .map_err(|error| invalid_manifest("Cargo.toml", root_toml, &error))??;
+    if !has_workspace {
+        return Ok(OwnVec::new_in(alloc));
+    }
+    let mut excludes = OwnVec::with_capacity_in(raw_excludes.len(), alloc);
+    for raw in raw_excludes.iter() {
+        excludes.push(member_pattern(raw.as_str(), alloc)?);
+    }
+    let member_dirs = expand_member_patterns(cx, root, raw_members.as_slice(), excludes.as_slice(), alloc)?;
+    let mut out = OwnVec::with_capacity_in(member_dirs.len(), alloc);
+    for member in member_dirs {
+        out.push(member.dir);
+    }
+    Ok(out)
+}
+
+fn expand_member_patterns(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    raw_members: &[AString<'static>],
+    excludes: &[MemberPattern<'_>],
+    alloc: Alloc<'static>,
+) -> Result<AVec<'static, MemberDir>, CliError> {
+    let is_excluded = |dir: &str| excludes.iter().any(|pattern| pattern.excludes(dir));
+    let mut member_dirs = OwnVec::new_in(alloc);
+    for raw in raw_members.iter() {
+        let pattern = member_pattern(raw.as_str(), alloc)?;
+        let explicit = !pattern.parts.iter().any(Pattern::has_metachars);
+        for dir in pattern.expand(cx, root, alloc)? {
+            if explicit || !is_excluded(dir.as_str()) {
+                add_member_dir(&mut member_dirs, dir, explicit)?;
+            }
+        }
+    }
+    Ok(member_dirs)
+}
+
 /// Loads the workspace package graph from `Cargo.toml` and all member manifests under `root`.
 fn load_workspace_graph(
     cx: &Cx,
@@ -532,16 +616,8 @@ fn load_workspace_graph(
             excludes.push(member_pattern(raw.as_str(), alloc)?);
         }
         let is_excluded = |dir: &str| excludes.iter().any(|pattern| pattern.excludes(dir));
-        let mut member_dirs = OwnVec::new_in(alloc);
-        for raw in raw_members.iter() {
-            let pattern = member_pattern(raw.as_str(), alloc)?;
-            let explicit = !pattern.parts.iter().any(Pattern::has_metachars);
-            for dir in pattern.expand(cx, root, alloc)? {
-                if explicit || !is_excluded(dir.as_str()) {
-                    add_member_dir(&mut member_dirs, dir, explicit)?;
-                }
-            }
-        }
+        let mut member_dirs =
+            expand_member_patterns(cx, root, raw_members.as_slice(), excludes.as_slice(), alloc)?;
 
         let mut loader = crate::source_io::WorkspaceSourceLoader::open(cx, root);
         let mut total_manifest_bytes = 0usize;
@@ -585,10 +661,16 @@ fn load_workspace_graph(
                         let parsed = Document::with_parsed(toml, Limits::CARGO, alloc, |doc| {
                             graph.add_package(pending[idx].dir.as_str(), doc.root(), &inherited_paths, alloc)
                         });
-                        invalid = match parsed {
-                            Ok(result) => result.err(),
+                        let new_err = match parsed {
+                            Ok(Ok(())) => None,
+                            Ok(Err(err)) => Some(err),
                             Err(error) => Some(invalid_manifest(path_refs[idx], toml, &error)),
                         };
+                        if let Some(err) = new_err
+                            && let Some(prev) = blaze_own::replace_linear(&mut invalid, Some(err))
+                        {
+                            bstd::error::ignored(prev, Ignore::ManifestScanIo);
+                        }
                     }
                 },
             );
@@ -657,7 +739,7 @@ struct MemberPattern<'a> {
     parts: AVec<'static, Pattern<'a, Alloc<'static>>>,
 }
 
-fn member_pattern(raw: &str, alloc: Alloc<'static>) -> Result<MemberPattern<'_>, CliError> {
+fn member_pattern<'a>(raw: &'a str, alloc: Alloc<'static>) -> Result<MemberPattern<'a>, CliError> {
     let mut parts = OwnVec::new_in(alloc);
     if raw.starts_with('/') || raw.as_bytes().get(1) == Some(&b':') || raw.contains(['\\', '\0']) {
         return Err(CliError::Usage("package selector: workspace member patterns must be checkout-relative"));
@@ -930,7 +1012,7 @@ impl GitFiles for CheckoutGitFiles<'_> {
 ///
 /// Fails with a typed [`CliError`] if `root` is not inside a readable git repository or if git
 /// status cannot be evaluated, including staged changes the status reader cannot prove.
-fn detect_changed_files<'a>(
+pub(crate) fn detect_changed_files<'a>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     frame: &Frame,

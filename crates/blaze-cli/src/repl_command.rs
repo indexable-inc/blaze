@@ -35,7 +35,6 @@ use blaze_repl::{
     interleaved_schedule_in, parse_cargo_toml_crate_record, parse_workspace_edition,
     session_snapshot_rel, session_socket_rel, validate_session_name, workspace_hash_hex,
 };
-use blaze_ws_query::{parse_workspace_excludes, parse_workspace_members};
 use bstd::Cx;
 use bstd::Stopped;
 use bstd::args::Args;
@@ -54,8 +53,8 @@ use bstd::rng::Rng;
 use crate::mcp_command::ReplDriver;
 use crate::phases::Phases;
 use crate::pkg_selector::{
-    MAX_MANIFEST_BYTES, MAX_WORKSPACE_MEMBERS, detect_changed_files, expand_member_dirs,
-    read_utf8_bounded,
+    MAX_MANIFEST_BYTES, MAX_WORKSPACE_MEMBERS, detect_changed_files,
+    discover_workspace_member_dirs, read_utf8_bounded,
 };
 use crate::{CapturePair, CliError, build, check_command, engine_start};
 
@@ -73,6 +72,12 @@ enum Ignore {
     CleanupSocket,
     FinishConn,
     SaidInPipeline,
+    SaidInSessionReply,
+    WorkerConnRead,
+    SaveOnClose,
+    SecondaryOutputError,
+    SpawnWorkerEnv,
+    ProbeSession,
 }
 
 impl bstd::error::Why for Ignore {
@@ -83,6 +88,12 @@ impl bstd::error::Why for Ignore {
             Ignore::CleanupSocket => "repl-cleanup-socket: best-effort removal of stale or closed session socket",
             Ignore::FinishConn => "repl-finish-conn: best-effort socket hang-up after frame exchange",
             Ignore::SaidInPipeline => "repl-said-in-pipeline: command error captured into structured pipeline action row",
+            Ignore::SaidInSessionReply => "repl-said-in-session-reply: snapshot error formatted into structured SessionReply::Error",
+            Ignore::WorkerConnRead => "repl-worker-conn-read: client connection closed or errored while reading session request frame",
+            Ignore::SaveOnClose => "repl-save-on-close: best-effort snapshot save while shutting down session worker",
+            Ignore::SecondaryOutputError => "repl-secondary-output-error: secondary output write error dropped while propagating primary snapshot save error",
+            Ignore::SpawnWorkerEnv => "repl-spawn-worker-env: HOME unavailable when spawning optional background session worker",
+            Ignore::ProbeSession => "repl-probe-session: best-effort ping failed while listing workspace sessions",
         }
     }
 }
@@ -114,6 +125,7 @@ pub(crate) fn load_workspace_catalog<'id>(
     };
 
     let ws_edition = parse_workspace_edition(root_toml.as_str());
+    let member_dirs = discover_workspace_member_dirs(cx, root, root_toml.as_str(), raw_alloc)?;
     let mut records: UnmanagedVec<'id, CrateRecord<'id>> = UnmanagedVec::new();
 
     let (root_has_lib, root_has_bin) = probe_crate_targets(cx, root, "");
@@ -127,16 +139,6 @@ pub(crate) fn load_workspace_catalog<'id>(
     ) {
         records.push(alloc, rec);
     }
-
-    let raw_members = parse_workspace_members(root_toml.as_str(), raw_alloc);
-    let raw_excludes = parse_workspace_excludes(root_toml.as_str(), raw_alloc);
-    let member_dirs = expand_member_dirs(
-        cx,
-        root,
-        raw_members.as_slice(),
-        raw_excludes.as_slice(),
-        raw_alloc,
-    );
 
     let mut manifest_paths: OwnVec<OwnString<Alloc<'static>>, Alloc<'static>> =
         OwnVec::with_capacity_in(member_dirs.len(), raw_alloc);
@@ -246,6 +248,7 @@ impl<'id> PipelineHost<'id, Alloc<'static>> for CliPipelineHost<'_> {
             }
             Err(err) => {
                 let msg = bstd::mem::format_in!(self.cx.frame(), "{err}");
+                bstd::error::ignored(err, Ignore::SaidInPipeline);
                 out.free_elements_with(alloc);
                 return Err(UnmanagedString::from_str_in(alloc, msg.as_str()));
             }
@@ -958,7 +961,7 @@ fn load_snapshot_into_driver<'id>(
     let path = Path::new(snap_rel)?;
     let mut bytes = Bytes::new_in(cx.frame(), "read blzrepl snapshot");
     match home_dir.read_all(cx, &path, &mut bytes) {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(err) if err.kind == FsKind::NotFound => return Ok(()),
         Err(err) => return Err(CliError::from(err)),
     }
@@ -976,7 +979,7 @@ fn load_snapshot_into_driver<'id>(
             Ok(())
         }
         Err(err) => {
-            let msg = crate::format_usage_text(err.message.as_str());
+            let msg = crate::format_usage_text(&err.message.as_str());
             err.free(alloc);
             Err(CliError::UsageText(msg))
         }
@@ -1065,7 +1068,7 @@ fn send_session_rpc<'id>(
         Ok(p) => p,
         Err(err) => {
             let _ = conn.finish(&cx.until(clock.after(CONNECT_TIMEOUT)));
-            let msg = crate::format_usage_text(err.as_str());
+            let msg = crate::format_usage_text(&err.as_str());
             err.free(alloc);
             return Err(SessionRpcError::Failed(CliError::UsageText(msg)));
         }
@@ -1080,17 +1083,23 @@ fn send_session_rpc<'id>(
     }
     let read_res = read_conn_line(&cx.until(clock.after(timeout)), &conn, cx.frame());
     let _ = conn.finish(&cx.until(clock.after(CONNECT_TIMEOUT)));
-    let raw_reply = read_res.map_err(SessionRpcError::Failed)?;
+    let raw_reply = match read_res {
+        Ok(reply) => reply,
+        Err(err) => return Err(SessionRpcError::Failed(err)),
+    };
     let Some(bytes) = raw_reply else {
         return Err(SessionRpcError::Failed(CliError::Text {
             what: "REPL session worker closed connection without reply",
         }));
     };
-    decode_session_reply(bytes.as_slice(), alloc).map_err(|err| {
-        let msg = crate::format_usage_text(err.as_str());
-        err.free(alloc);
-        SessionRpcError::Failed(CliError::UsageText(msg))
-    })
+    match decode_session_reply(bytes.as_slice(), alloc) {
+        Ok(reply) => Ok(reply),
+        Err(err) => {
+            let msg = crate::format_usage_text(&err.as_str());
+            err.free(alloc);
+            Err(SessionRpcError::Failed(CliError::UsageText(msg)))
+        }
+    }
 }
 
 fn try_spawn_session_worker(
@@ -1102,7 +1111,13 @@ fn try_spawn_session_worker(
 ) -> bool {
     let Ok(spawner) = host.spawner() else { return false };
     let Ok(exe) = host.exe() else { return false };
-    let home_val = crate::user_home(env).ok().flatten();
+    let home_val = match crate::user_home(env) {
+        Ok(val) => val,
+        Err(err) => {
+            bstd::error::ignored(err, Ignore::SpawnWorkerEnv);
+            None
+        }
+    };
     let env_pair = home_val.map(|h| [("HOME", h)]);
     let env_slice: &[(&str, &str)] = match &env_pair {
         Some(p) => p.as_slice(),
@@ -1158,10 +1173,12 @@ pub(crate) fn run(
     let flag_close = parsed.flag("close");
     let flag_sessions = parsed.flag("sessions");
     let edition = match parsed.opt("edition") {
-        Some(ed) => Some(
-            ReplEdition::parse(ed)
-                .ok_or(CliError::Usage("`--edition` must be `blaze-2026.11` or `2024`"))?,
-        ),
+        Some(ed) => {
+            let Some(parsed_ed) = ReplEdition::parse(ed) else {
+                return Err(CliError::Usage("`--edition` must be `blaze-2026.11` or `2024`"));
+            };
+            Some(parsed_ed)
+        }
         None => None,
     };
 
@@ -1422,10 +1439,7 @@ fn eval_in_named_session(
                 edition,
                 format,
             },
-            |mut r| {
-                r.cleanup_scratch(cx, fs, raw_alloc);
-                r.free(&alloc);
-            },
+            |r| r.free(&alloc),
         );
         if !cx.is_simulated() && socket_fits_home(home_text, sock_rel.as_str()) {
             match send_session_rpc(cx, home_dir, clock, sock_rel.as_str(), &req, RPC_TIMEOUT, &alloc) {
@@ -1495,8 +1509,15 @@ fn eval_in_named_session(
         let ok = resp.ok;
         let write_res = emit_eval_output(cx, out, &resp, json_mode, &alloc);
         resp.free(&alloc);
-        save_res?;
-        write_res?;
+        match (save_res, write_res) {
+            (Ok(()), Ok(())) => {}
+            (Err(save_err), Ok(())) => return Err(save_err),
+            (Ok(()), Err(write_err)) => return Err(write_err),
+            (Err(save_err), Err(write_err)) => {
+                bstd::error::ignored(write_err, Ignore::SecondaryOutputError);
+                return Err(save_err);
+            }
+        }
         Ok(if ok { Status::OK } else { Status::FAILED })
     })
 }
@@ -1633,69 +1654,82 @@ fn serve_session_worker(
             let _ = conns_frame.scope(|frame| {
                 let raw_line = match read_conn_line(&cx.until(clock.after(RPC_TIMEOUT)), &conn, frame) {
                     Ok(Some(b)) => b,
-                    _ => return,
+                    Ok(None) => return,
+                    Err(err) => {
+                        bstd::error::ignored(err, Ignore::WorkerConnRead);
+                        return;
+                    }
                 };
                 let reply = match decode_session_request(raw_line.as_slice(), &alloc) {
-                    Ok(SessionRequest::Eval { code, reset, edition, format }) => {
-                        let resp = repl.eval_formatted(
-                            cx,
-                            code.as_str(),
-                            reset,
-                            edition,
-                            format,
-                            fs,
-                            env,
-                            net,
-                            host,
-                            clock,
-                            rng,
-                            phases,
-                            heap,
-                            &alloc,
-                        );
-                        code.free(&alloc);
-                        if let Err(err) = save_snapshot_from_driver(
-                            cx, home_dir, home_text, snap_rel.as_str(), &repl, &alloc,
-                        ) {
-                            resp.free(&alloc);
-                            let msg = bstd::mem::format_in!(frame, "failed saving session snapshot: {err}");
-                            SessionReply::Error(UnmanagedString::from_str_in(&alloc, msg.as_str()))
-                        } else {
-                            SessionReply::Eval(resp)
-                        }
-                    }
-                    Ok(SessionRequest::Reset) => {
-                        repl.reset_all(cx, fs, &alloc);
-                        if let Err(err) = save_snapshot_from_driver(
-                            cx, home_dir, home_text, snap_rel.as_str(), &repl, &alloc,
-                        ) {
-                            let msg = bstd::mem::format_in!(frame, "failed saving reset snapshot: {err}");
-                            SessionReply::Error(UnmanagedString::from_str_in(&alloc, msg.as_str()))
-                        } else {
-                            SessionReply::Eval(EvalResponse::ok(
-                                0,
-                                Some(UnmanagedString::from_str_in(&alloc, "session reset")),
-                                UnmanagedString::new(),
-                                UnmanagedString::new(),
-                                0,
-                            ))
-                        }
-                    }
-                    Ok(SessionRequest::Ping) => {
-                        let idle_secs = clock.now().since(last_activity).unwrap_or(Duration::ZERO).as_secs();
-                        SessionReply::Pong {
-                            turn: repl.turn(),
-                            bindings: repl.total_bindings() as u64,
-                            items: repl.items_count() as u64,
-                            idle_secs,
-                        }
-                    }
-                    Ok(SessionRequest::Close) => {
-                        let _ = save_snapshot_from_driver(
-                            cx, home_dir, home_text, snap_rel.as_str(), &repl, &alloc,
-                        );
-                        should_close = true;
-                        SessionReply::Closed
+                    Ok(req) => {
+                        let out_reply = match &req {
+                            SessionRequest::Eval { code, reset, edition, format } => {
+                                let resp = repl.eval_formatted(
+                                    cx,
+                                    code.as_str(),
+                                    *reset,
+                                    *edition,
+                                    *format,
+                                    fs,
+                                    env,
+                                    net,
+                                    host,
+                                    clock,
+                                    rng,
+                                    phases,
+                                    heap,
+                                    &alloc,
+                                );
+                                if let Err(err) = save_snapshot_from_driver(
+                                    cx, home_dir, home_text, snap_rel.as_str(), &repl, &alloc,
+                                ) {
+                                    resp.free(&alloc);
+                                    let msg = bstd::mem::format_in!(frame, "failed saving session snapshot: {err}");
+                                    bstd::error::ignored(err, Ignore::SaidInSessionReply);
+                                    SessionReply::Error(UnmanagedString::from_str_in(&alloc, msg.as_str()))
+                                } else {
+                                    SessionReply::Eval(resp)
+                                }
+                            }
+                            SessionRequest::Reset => {
+                                repl.reset_all(cx, fs, &alloc);
+                                if let Err(err) = save_snapshot_from_driver(
+                                    cx, home_dir, home_text, snap_rel.as_str(), &repl, &alloc,
+                                ) {
+                                    let msg = bstd::mem::format_in!(frame, "failed saving reset snapshot: {err}");
+                                    bstd::error::ignored(err, Ignore::SaidInSessionReply);
+                                    SessionReply::Error(UnmanagedString::from_str_in(&alloc, msg.as_str()))
+                                } else {
+                                    SessionReply::Eval(EvalResponse::ok(
+                                        0,
+                                        Some(UnmanagedString::from_str_in(&alloc, "session reset")),
+                                        UnmanagedString::new(),
+                                        UnmanagedString::new(),
+                                        0,
+                                    ))
+                                }
+                            }
+                            SessionRequest::Ping => {
+                                let idle_secs = clock.now().since(last_activity).unwrap_or(Duration::ZERO).as_secs();
+                                SessionReply::Pong {
+                                    turn: repl.turn(),
+                                    bindings: repl.total_bindings() as u64,
+                                    items: repl.items_count() as u64,
+                                    idle_secs,
+                                }
+                            }
+                            SessionRequest::Close => {
+                                if let Err(err) = save_snapshot_from_driver(
+                                    cx, home_dir, home_text, snap_rel.as_str(), &repl, &alloc,
+                                ) {
+                                    bstd::error::ignored(err, Ignore::SaveOnClose);
+                                }
+                                should_close = true;
+                                SessionReply::Closed
+                            }
+                        };
+                        req.free(&alloc);
+                        out_reply
                     }
                     Err(msg) => SessionReply::Error(msg),
                 };
@@ -1708,12 +1742,15 @@ fn serve_session_worker(
                     Err(enc_err) => {
                         reply.free(&alloc);
                         let err_reply = SessionReply::Error(enc_err);
-                        if let Ok(encoded) = encode_session_reply(&err_reply, &alloc) {
-                            let _ = conn.send_vectored(
-                                &cx.until(clock.after(RPC_TIMEOUT)),
-                                &[encoded.as_bytes(), b"\n"],
-                            );
-                            encoded.free(&alloc);
+                        match encode_session_reply(&err_reply, &alloc) {
+                            Ok(encoded) => {
+                                let _ = conn.send_vectored(
+                                    &cx.until(clock.after(RPC_TIMEOUT)),
+                                    &[encoded.as_bytes(), b"\n"],
+                                );
+                                encoded.free(&alloc);
+                            }
+                            Err(err2) => err2.free(&alloc),
                         }
                         err_reply.free(&alloc);
                     }
@@ -1842,8 +1879,15 @@ fn run_interactive_repl(
             };
             let write_res = emit_eval_output(cx, out, &resp, json_mode, &alloc);
             resp.free(&alloc);
-            save_res?;
-            write_res?;
+            match (save_res, write_res) {
+                (Ok(()), Ok(())) => {}
+                (Err(save_err), Ok(())) => return Err(save_err),
+                (Ok(()), Err(write_err)) => return Err(write_err),
+                (Err(save_err), Err(write_err)) => {
+                    bstd::error::ignored(write_err, Ignore::SecondaryOutputError);
+                    return Err(save_err);
+                }
+            }
         }
         Ok(Status::OK)
     })
@@ -1891,9 +1935,13 @@ fn list_sessions(
                 }
             }
         }
-        names
-            .as_mut_slice()
-            .sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        fn sort_linear_slice<T, F: FnMut(&T, &T) -> core::cmp::Ordering>(
+            #[blaze::consumes] slice: &mut [T],
+            compare: F,
+        ) {
+            slice.sort_unstable_by(compare);
+        }
+        sort_linear_slice(names.as_mut_slice(), |a, b| a.as_str().cmp(b.as_str()));
 
         let cols = ["session", "status", "turn", "bindings", "items", "snapshot"];
         let mut columns = UnmanagedVec::with_capacity_in(&alloc, cols.len());
@@ -1916,12 +1964,25 @@ fn list_sessions(
             ping.free(&alloc);
 
             let (status, turn, bindings, items) = match ping_res {
-                Ok(SessionReply::Pong { turn, bindings, items, .. }) => ("warm", turn as i64, bindings as i64, items as i64),
-                Ok(other) => {
-                    other.free(&alloc);
-                    ("persisted", 0, 0, 0)
+                Ok(reply) => {
+                    let info = match &reply {
+                        SessionReply::Pong { turn, bindings, items, .. } => {
+                            ("warm", *turn as i64, *bindings as i64, *items as i64)
+                        }
+                        SessionReply::Eval(_) | SessionReply::Closed | SessionReply::Error(_) => {
+                            ("persisted", 0, 0, 0)
+                        }
+                    };
+                    reply.free(&alloc);
+                    info
                 }
-                Err(_) => (if has_snap { "persisted" } else { "stale" }, 0, 0, 0),
+                Err(SessionRpcError::ConnectFailed) => {
+                    (if has_snap { "persisted" } else { "stale" }, 0, 0, 0)
+                }
+                Err(SessionRpcError::Failed(err)) => {
+                    bstd::error::ignored(err, Ignore::ProbeSession);
+                    (if has_snap { "persisted" } else { "stale" }, 0, 0, 0)
+                }
             };
             let mut row = UnmanagedVec::with_capacity_in(&alloc, 6);
             row.push(&alloc, CellValue::Text(name.clone_in(&alloc)));
@@ -1937,18 +1998,19 @@ fn list_sessions(
         names.free_elements_with(&alloc);
 
         let tbl = TableValue::new(columns, rows);
-        let write_res = if json_mode {
+        let write_res: Result<(), CliError> = if json_mode {
             let val = tbl.to_data_value(raw_alloc);
-            let rendered = blaze_json::to_string_in(
+            match bstd::json::to_string_in(
                 &val,
-                blaze_json::WriteOptions::COMPACT,
+                bstd::json::WriteOptions::COMPACT,
                 raw_alloc,
-            )
-            .map_err(|_| CliError::Text { what: "cannot encode sessions as JSON" })?;
-            out.line(cx, rendered.as_str())
+            ) {
+                Ok(rendered) => out.line(cx, rendered.as_str()).map_err(CliError::from),
+                Err(_) => Err(CliError::Text { what: "cannot encode sessions as JSON" }),
+            }
         } else {
             let rendered = tbl.render_in(format, &alloc);
-            let res = out.line(cx, rendered.as_str());
+            let res = out.line(cx, rendered.as_str()).map_err(CliError::from);
             rendered.free(&alloc);
             res
         };
@@ -1982,11 +2044,14 @@ fn close_session(
         let close_res = send_session_rpc(cx, home_dir, clock, sock_rel.as_str(), &req, PING_TIMEOUT, &alloc);
         req.free(&alloc);
         match close_res {
-            Ok(SessionReply::Closed) | Err(SessionRpcError::ConnectFailed) => {}
-            Ok(other) => {
-                other.free(&alloc);
-                return Err(CliError::Text { what: "REPL session worker did not acknowledge close" });
+            Ok(reply) => {
+                let is_closed = matches!(&reply, SessionReply::Closed);
+                reply.free(&alloc);
+                if !is_closed {
+                    return Err(CliError::Text { what: "REPL session worker did not acknowledge close" });
+                }
             }
+            Err(SessionRpcError::ConnectFailed) => {}
             Err(SessionRpcError::Failed(err)) => return Err(err),
         }
         if let Ok(sp) = Path::new(sock_rel.as_str()) {
@@ -2025,21 +2090,24 @@ fn reset_named_session(
         let reset_res = send_session_rpc(cx, home_dir, clock, sock_rel.as_str(), &req, PING_TIMEOUT, &alloc);
         req.free(&alloc);
         match reset_res {
-            Ok(SessionReply::Eval(resp)) => {
-                let ok = resp.ok;
-                resp.free(&alloc);
-                if !ok {
-                    return Err(CliError::Text { what: "REPL session worker failed to reset session" });
-                }
-            }
-            Ok(SessionReply::Error(msg)) => {
-                let text = crate::format_usage_text(msg.as_str());
-                msg.free(&alloc);
-                return Err(CliError::UsageText(text));
-            }
-            Ok(other) => {
-                other.free(&alloc);
-                return Err(CliError::Text { what: "unexpected reply from REPL session worker on reset" });
+            Ok(reply) => {
+                let outcome = match &reply {
+                    SessionReply::Eval(resp) => {
+                        if resp.ok {
+                            Ok(())
+                        } else {
+                            Err(CliError::Text { what: "REPL session worker failed to reset session" })
+                        }
+                    }
+                    SessionReply::Error(msg) => {
+                        Err(CliError::UsageText(crate::format_usage_text(&msg.as_str())))
+                    }
+                    SessionReply::Pong { .. } | SessionReply::Closed => {
+                        Err(CliError::Text { what: "unexpected reply from REPL session worker on reset" })
+                    }
+                };
+                reply.free(&alloc);
+                outcome?;
             }
             Err(SessionRpcError::ConnectFailed) => {}
             Err(SessionRpcError::Failed(err)) => return Err(err),

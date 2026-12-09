@@ -1687,18 +1687,25 @@ impl<'f> ScriptsStage<'f> {
         if drive.inputs.iter().any(|input| {
             input.name.kind == Kind::MacroModule && input.out == patched_script_module(input.name.subject)
         }) {
-            let world = names.names.as_ref().ok_or(CliError::Text {
-                what: "the names world of a patched build script is missing",
-            })?;
-            let run = world.script_run(name.subject).ok_or(CliError::Text {
-                what: "the run row of a patched build script is missing",
-            })?;
+            let Some(world) = names.names.as_ref() else {
+                return Err(CliError::Text {
+                    what: "the names world of a patched build script is missing",
+                });
+            };
+            let Some(run) = world.script_run(name.subject) else {
+                return Err(CliError::Text {
+                    what: "the run row of a patched build script is missing",
+                });
+            };
             let made = world.made_or_make(cx, handles.root, store, handles.env, crate::names::NeededBy::ScriptJob)?
                 .map_err(EngineCheckError::NamesWorld)?;
             let erased = blaze_own::Erased::new(jobs);
             let alloc = erased.handle();
-            let PatchedScript { unit, served, side_cfg, output: patched } = try_patched_build_script(handles, world, made, run, alloc)
-                .ok_or(CliError::Text { what: "a patched build-script module no longer admits its run" })?;
+            let Some(PatchedScript { unit, served, side_cfg, output: patched }) =
+                try_patched_build_script(handles, world, made, run, alloc)
+            else {
+                return Err(CliError::Text { what: "a patched build-script module no longer admits its run" });
+            };
             let library = &made.graph().units[served.index()];
             let env = blaze_build_script::env::env(&blaze_build_script::env::Given {
                 package: blaze_build_script::env::PackageFacts {
@@ -1711,9 +1718,11 @@ impl<'f> ScriptsStage<'f> {
                 host: crate::graph::TRIPLE,
                 deps: &[],
             }, alloc);
-            let out_dir = env.get("OUT_DIR").ok_or(CliError::Text {
-                what: "the environment of a patched build script is missing OUT_DIR",
-            })?;
+            let Some(out_dir) = env.get("OUT_DIR") else {
+                return Err(CliError::Text {
+                    what: "the environment of a patched build script is missing OUT_DIR",
+                });
+            };
             let mut outputs = blaze_build_script::outputs::Outputs::new_in(out_dir, alloc);
             let own = |text: &str| blaze_own::AString::from_str_in(text, alloc);
             outputs.cfgs.extend(patched.cfgs.iter().map(|(key, value)| {
@@ -3262,7 +3271,14 @@ mod readiness_tests {
         let frame = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other).expect("frame");
         let erased = blaze_own::Erased::new(&frame);
         let a = erased.handle();
-        let make_unit = |pkg: u32, name: &str, kind: blaze_unit_graph::UnitKind<'_>, deps: &[u32], bs: Option<u32>| {
+        fn make_unit<'a>(
+            a: blaze_own::Alloc<'a>,
+            pkg: u32,
+            name: &str,
+            kind: blaze_unit_graph::UnitKind<'a>,
+            deps: &[u32],
+            bs: Option<u32>,
+        ) -> blaze_unit_graph::Unit<'a> {
             let mut dep_vec = Vec::new_in(a);
             for &d in deps {
                 dep_vec.push(blaze_unit_graph::UnitDep {
@@ -3286,12 +3302,12 @@ mod readiness_tests {
                 build_script: bs.map(UnitId),
                 links: None,
             }
-        };
+        }
         let mut units = Vec::new_in(a);
-        units.push(make_unit(0, "dep_lib", blaze_unit_graph::UnitKind::BuildScript, &[], None));
-        units.push(make_unit(0, "dep_lib", blaze_unit_graph::UnitKind::Lib, &[], Some(0)));
-        units.push(make_unit(1, "broken_dev", blaze_unit_graph::UnitKind::BuildScript, &[1], None));
-        units.push(make_unit(2, "opt_dep", blaze_unit_graph::UnitKind::BuildScript, &[1], None));
+        units.push(make_unit(a, 0, "dep_lib", blaze_unit_graph::UnitKind::BuildScript, &[], None));
+        units.push(make_unit(a, 0, "dep_lib", blaze_unit_graph::UnitKind::Lib, &[], Some(0)));
+        units.push(make_unit(a, 1, "broken_dev", blaze_unit_graph::UnitKind::BuildScript, &[1], None));
+        units.push(make_unit(a, 2, "opt_dep", blaze_unit_graph::UnitKind::BuildScript, &[1], None));
         let graph = blaze_unit_graph::UnitGraph {
             resolver: blaze_unit_graph::Resolver::V2,
             units,

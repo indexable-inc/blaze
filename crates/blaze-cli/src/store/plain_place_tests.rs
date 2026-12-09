@@ -32,6 +32,8 @@ enum TestIgnore {
     LineAsserted,
     /// The test injected ENOSPC and verified the commit refused.
     NoSpace,
+    /// A simulation oracle check observed an unexpected store error and returned a typed `Broken::Oracle`.
+    OracleMismatch,
 }
 
 impl bstd::error::Why for TestIgnore {
@@ -39,6 +41,7 @@ impl bstd::error::Why for TestIgnore {
         match self {
             TestIgnore::LineAsserted => "line-asserted: the test built the refusal to assert its printed line, which it did; the refusal has no other use",
             TestIgnore::NoSpace => "no-space: the test verified that the injected space exhaustion refused the commit",
+            TestIgnore::OracleMismatch => "oracle-mismatch: the simulation oracle converted an unexpected store error into its typed Broken::Oracle refusal",
         }
     }
 }
@@ -802,8 +805,14 @@ fn coalesced_history(tape: &Tape, swarm: StorageFaultSwarm, plant: PlacePlant, e
         place.put(key(n), false, &bytes).expect("an equal staged put is a no-op");
         require(lent.uncommitted_bytes() == 0, FlushBroken::ArenaRetained)?;
         let other = [bytes[0] ^ 0xff; 1025];
-        require(matches!(place.put(key(n), false, &other), Err(PlaceError::Lent(LentError::TwoValues { .. }))),
-            FlushBroken::DifferentStagedValueAccepted)?;
+        match place.put(key(n), false, &other) {
+            Err(PlaceError::Lent(LentError::TwoValues { .. })) => {}
+            Err(err) => {
+                bstd::error::ignored(err, TestIgnore::OracleMismatch);
+                return Err(Broken::Oracle(FlushBroken::DifferentStagedValueAccepted));
+            }
+            Ok(()) => return Err(Broken::Oracle(FlushBroken::DifferentStagedValueAccepted)),
+        }
     }
 
     let at_phase_cut = matches!(end, CoalescedEnd::Stage(n) if n <= PHASES);
@@ -834,9 +843,15 @@ fn coalesced_history(tape: &Tape, swarm: StorageFaultSwarm, plant: PlacePlant, e
         let staged = lent.staged_segments_len();
         if let CoalescedEnd::DuringClose(cut) = end {
             trace.borrow_mut().cut = Some(cut);
-            let result = after_answer(&test_cx(), &lent, 0);
-            require(matches!(result, Err(PlaceError::Lent(LentError::Store { why: StoreError::Unfinished { .. }, .. }))) && trace.borrow().interrupted,
-                FlushBroken::FaultNotReached)?;
+            match after_answer(&test_cx(), &lent, 0) {
+                Err(PlaceError::Lent(LentError::Store { why: StoreError::Unfinished { .. }, .. })) => {}
+                Err(err) => {
+                    bstd::error::ignored(err, TestIgnore::OracleMismatch);
+                    return Err(Broken::Oracle(FlushBroken::FaultNotReached));
+                }
+                Ok(_) => return Err(Broken::Oracle(FlushBroken::FaultNotReached)),
+            }
+            require(trace.borrow().interrupted, FlushBroken::FaultNotReached)?;
             let trace = trace.borrow();
             match cut {
                 FinalCut::AfterFirstStagedBarrier => require(trace.staged_barriers == 1 && trace.staged_installs == 0
@@ -886,7 +901,13 @@ fn coalesced_history(tape: &Tape, swarm: StorageFaultSwarm, plant: PlacePlant, e
 
     let reopened = flush_process(&disk, 3, 2);
     let place = PlainPlace::new(&reopened, false);
-    require(place.map_all().is_ok(), FlushBroken::MissingOrWrongRecord)?;
+    match place.map_all() {
+        Ok(()) => {}
+        Err(err) => {
+            bstd::error::ignored(err, TestIgnore::OracleMismatch);
+            return Err(Broken::Oracle(FlushBroken::MissingOrWrongRecord));
+        }
+    }
     let v2 = fate_group_is(&place, 4, &reach);
     let whole = match end {
         CoalescedEnd::Completed | CoalescedEnd::UnsyncedStagedSegment => v2,
@@ -895,17 +916,35 @@ fn coalesced_history(tape: &Tape, swarm: StorageFaultSwarm, plant: PlacePlant, e
     };
     require(whole, FlushBroken::PartialFateGroup)?;
     for n in if v2 { 3..=4 } else { 1..=2 } {
-        require(matches!(place.with_bytes(key(n), |bytes| bytes == value(n).as_slice()), Ok(Some(true))),
-            FlushBroken::MissingOrWrongRecord)?;
+        match place.with_bytes(key(n), |bytes| bytes == value(n).as_slice()) {
+            Ok(Some(true)) => {}
+            Ok(_) => return Err(Broken::Oracle(FlushBroken::MissingOrWrongRecord)),
+            Err(err) => {
+                bstd::error::ignored(err, TestIgnore::OracleMismatch);
+                return Err(Broken::Oracle(FlushBroken::MissingOrWrongRecord));
+            }
+        }
     }
     if v2 {
         for n in phase_keys {
-            require(matches!(place.with_bytes(key(n), |bytes| bytes == phase_payload(n).as_slice()), Ok(Some(true))),
-                FlushBroken::MissingOrWrongRecord)?;
+            match place.with_bytes(key(n), |bytes| bytes == phase_payload(n).as_slice()) {
+                Ok(Some(true)) => {}
+                Ok(_) => return Err(Broken::Oracle(FlushBroken::MissingOrWrongRecord)),
+                Err(err) => {
+                    bstd::error::ignored(err, TestIgnore::OracleMismatch);
+                    return Err(Broken::Oracle(FlushBroken::MissingOrWrongRecord));
+                }
+            }
         }
         for n in BATCH_START..PAYLOAD_END {
-            require(matches!(place.with_bytes(key(n), |bytes| bytes == payload(n).as_slice()), Ok(Some(true))),
-                FlushBroken::MissingOrWrongRecord)?;
+            match place.with_bytes(key(n), |bytes| bytes == payload(n).as_slice()) {
+                Ok(Some(true)) => {}
+                Ok(_) => return Err(Broken::Oracle(FlushBroken::MissingOrWrongRecord)),
+                Err(err) => {
+                    bstd::error::ignored(err, TestIgnore::OracleMismatch);
+                    return Err(Broken::Oracle(FlushBroken::MissingOrWrongRecord));
+                }
+            }
         }
     }
     Ok(())

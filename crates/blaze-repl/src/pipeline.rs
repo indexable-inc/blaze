@@ -1312,14 +1312,13 @@ fn eval_unary<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
     }
     if p.eat_punct("-") {
         let v = eval_unary(p, ctx, alloc)?;
-        return match v {
+        let out = match &v {
             PipelineValue::Int(n) => Ok(PipelineValue::Int(n.saturating_neg())),
-            PipelineValue::Float(f) => Ok(PipelineValue::Float(-f)),
-            other => {
-                other.free(alloc);
-                Err(PipelineError::new_in("unary `-` requires Int or Float", alloc))
-            }
+            PipelineValue::Float(f) => Ok(PipelineValue::Float(-*f)),
+            _ => Err(PipelineError::new_in("unary `-` requires Int or Float", alloc)),
         };
+        v.free(alloc);
+        return out;
     }
     eval_postfix(p, ctx, alloc)
 }
@@ -1721,7 +1720,7 @@ fn parse_record_body<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<PipelineValue<'id>, PipelineError<'id>> {
     p.expect_delim("{", alloc)?;
-    let mut fields = UnmanagedVec::new();
+    let mut fields: UnmanagedVec<'id, RecordField<'id>> = UnmanagedVec::new();
     while !p.peek().is_some_and(|t| t.text == "}") {
         let Some(key_tok) = p.bump().filter(|t| t.kind == TokKind::Ident) else {
             fields.free_elements_with(alloc);
@@ -1731,7 +1730,7 @@ fn parse_record_body<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
             fields.free_elements_with(alloc);
             return Err(PipelineError::new_in("expected `:` after record field name", alloc));
         }
-        if fields.iter().any(|existing| existing.key.as_str() == key_tok.text) {
+        if fields.iter().any(|existing: &RecordField<'id>| existing.key.as_str() == key_tok.text) {
             let mut msg = UnmanagedString::from_str_in(alloc, "duplicate record field `");
             msg.push_str(alloc, key_tok.text);
             msg.push(alloc, '`');
@@ -2310,7 +2309,7 @@ fn filter_cycle_rows<'id, A: Allocator>(
     for c in table.columns.iter() {
         columns.push(alloc, c.clone_in(alloc));
     }
-    let mut rows = UnmanagedVec::new();
+    let mut rows: UnmanagedVec<'id, UnmanagedVec<'id, CellValue<'id>>> = UnmanagedVec::new();
     for r in table.rows.iter() {
         let keep = is_cycle_col
             .and_then(|ci| r.as_slice().get(ci))
@@ -3172,7 +3171,7 @@ fn eval_table_where<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
     for c in tb.columns.iter() {
         columns.push(alloc, c.clone_in(alloc));
     }
-    let mut rows = UnmanagedVec::new();
+    let mut rows: UnmanagedVec<'id, UnmanagedVec<'id, CellValue<'id>>> = UnmanagedVec::new();
 
     for r in tb.rows.iter() {
         let mut rcols = UnmanagedVec::with_capacity_in(alloc, tb.columns.len());
@@ -3920,9 +3919,9 @@ pub fn decode_session_snapshot_json<'id, A: Allocator + Clone>(
             cursor.invalid("workspace_fingerprint", &"expected 64 lowercase hex chars")
         })?;
 
-        let mut env = PipelineEnv::new();
         let b_cursor = f.cursor("bindings")?;
         let items = b_cursor.list()?;
+        let mut env = PipelineEnv::new();
         for item_val in items.iter() {
             let ic = Cursor::root(item_val, raw_alloc.clone());
             let mut built_entry: Option<(String<A>, PipelineValue<'id>)> = None;
@@ -3930,7 +3929,9 @@ pub fn decode_session_snapshot_json<'id, A: Allocator + Clone>(
                 let name: String<A> = ef.take("name")?;
                 let vc = ef.cursor("value")?;
                 let pv = decode_pipeline_value(&vc, catalog, alloc)?;
-                built_entry = Some((name, pv));
+                if let Some((_, old_pv)) = replace_linear(&mut built_entry, Some((name, pv))) {
+                    old_pv.free(alloc);
+                }
                 Ok(())
             });
             match entry_res {
@@ -3952,7 +3953,11 @@ pub fn decode_session_snapshot_json<'id, A: Allocator + Clone>(
                 }
             }
         }
-        built_snapshot = Some((edition, turn, fp, env));
+        if let Some((_, _, _, old_env)) =
+            replace_linear(&mut built_snapshot, Some((edition, turn, fp, env)))
+        {
+            old_env.free(alloc);
+        }
         Ok(())
     });
 
@@ -4158,7 +4163,8 @@ fn decode_pipeline_value<'id, A: Allocator + Clone>(
             5 => {
                 let type_tag: Option<String<A>> = f.take_opt("type_tag")?;
                 let flist = f.cursor("fields")?.list()?;
-                let mut fields = UnmanagedVec::with_capacity_in(alloc, flist.len());
+                let mut fields: UnmanagedVec<'id, RecordField<'id>> =
+                    UnmanagedVec::with_capacity_in(alloc, flist.len());
                 for item in flist {
                     let ic = Cursor::root(item, raw_alloc.clone());
                     let mut built_pair: Option<(String<A>, PipelineValue<'id>)> = None;
@@ -4166,13 +4172,18 @@ fn decode_pipeline_value<'id, A: Allocator + Clone>(
                         let k: String<A> = ff.take("k")?;
                         let vc = ff.cursor("v")?;
                         let v = decode_pipeline_value(&vc, catalog, alloc)?;
-                        built_pair = Some((k, v));
+                        if let Some((_, old_v)) = replace_linear(&mut built_pair, Some((k, v))) {
+                            old_v.free(alloc);
+                        }
                         Ok::<(), ShapeError<A>>(())
                     });
                     match pair {
                         Ok(()) => {
                             let (k, v) = built_pair.expect("record field populated");
-                            if fields.iter().any(|existing| existing.key.as_str() == k.as_str()) {
+                            if fields
+                                .iter()
+                                .any(|existing: &RecordField<'id>| existing.key.as_str() == k.as_str())
+                            {
                                 v.free(alloc);
                                 fields.free_elements_with(alloc);
                                 return Err(ic.invalid("record.fields", &"duplicate record field key"));
@@ -4217,7 +4228,8 @@ fn decode_pipeline_value<'id, A: Allocator + Clone>(
                 for col in cols_v.iter() {
                     columns.push(alloc, UnmanagedString::from_str_in(alloc, col.as_str()));
                 }
-                let mut rows = UnmanagedVec::with_capacity_in(alloc, rows_v.len());
+                let mut rows: UnmanagedVec<'id, UnmanagedVec<'id, CellValue<'id>>> =
+                    UnmanagedVec::with_capacity_in(alloc, rows_v.len());
                 for r in rows_v {
                     let Value::List(cells_v) = r else {
                         columns.free_elements_with(alloc);
@@ -4284,7 +4296,11 @@ fn decode_pipeline_value<'id, A: Allocator + Clone>(
                             let name: String<A> = cf.take("name")?;
                             let vc = cf.cursor("value")?;
                             let v = decode_pipeline_value(&vc, catalog, alloc)?;
-                            built_cap = Some((name, v));
+                            if let Some((_, old_v)) =
+                                replace_linear(&mut built_cap, Some((name, v)))
+                            {
+                                old_v.free(alloc);
+                            }
                             Ok::<(), ShapeError<A>>(())
                         });
                         match pair {
@@ -4323,19 +4339,27 @@ fn decode_pipeline_value<'id, A: Allocator + Clone>(
                         let env_hex: String<A> = cf.take("env_hex")?;
                         let base_offset: u64 = cf.take("base_offset")?;
                         let ulist: Vec<String<A>, A> = cf.take("using_caps")?;
-                        let env_bytes = decode_hex_bytes(env_hex.as_str(), alloc).ok_or_else(|| {
-                            comp_c.invalid("compiled.env_hex", &"expected even-length hex string")
-                        })?;
+                        let Some(env_bytes) = decode_hex_bytes(env_hex.as_str(), alloc) else {
+                            return Err(comp_c.invalid(
+                                "compiled.env_hex",
+                                &"expected even-length hex string",
+                            ));
+                        };
                         let mut cucaps = UnmanagedVec::with_capacity_in(alloc, ulist.len());
                         for u in ulist.iter() {
                             cucaps.push(alloc, UnmanagedString::from_str_in(alloc, u.as_str()));
                         }
-                        built_comp = Some(CompiledClosureRef {
-                            code_id,
-                            env_bytes,
-                            base_offset,
-                            using_caps: cucaps,
-                        });
+                        if let Some(old_comp) = replace_linear(
+                            &mut built_comp,
+                            Some(CompiledClosureRef {
+                                code_id,
+                                env_bytes,
+                                base_offset,
+                                using_caps: cucaps,
+                            }),
+                        ) {
+                            old_comp.free(alloc);
+                        }
                         Ok::<(), ShapeError<A>>(())
                     });
                     match parsed_comp {
@@ -4363,7 +4387,9 @@ fn decode_pipeline_value<'id, A: Allocator + Clone>(
             }
             _ => unreachable!("`one_of` returns an index into the 9-element slice"),
         };
-        built = Some(val);
+        if let Some(old_val) = replace_linear(&mut built, Some(val)) {
+            old_val.free(alloc);
+        }
         Ok(())
     });
     match res {

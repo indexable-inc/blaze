@@ -207,7 +207,7 @@ pub enum KillReason {
 
 /// Original declared type domain of a registered [`PlaceKey`].
 #[derive(Debug)]
-pub enum PlaceDomain<'a, 's = 'static> {
+pub enum PlaceDomain<'a, 's> {
     /// Structural union `A | B | C` (canonicalized member list, `len >= 2`).
     Union(Vec<Ty, Alloc<'a>>),
     /// `Option<inner_ty>`.
@@ -261,7 +261,7 @@ impl<'a, 's> PlaceDomain<'a, 's> {
 
 /// Active narrowed static type/variant fact proven true for a [`PlaceKey`] at the current CFG point.
 #[derive(Debug)]
-pub enum NarrowFact<'a, 's = 'static> {
+pub enum NarrowFact<'a, 's> {
     /// Narrowed to one concrete [`Ty`] (e.g. `User` from `User | NotFound | Timeout`).
     Exact(Ty),
     /// Narrowed to a residual structural union of 2+ remaining members (sorted, deduplicated).
@@ -387,7 +387,7 @@ pub struct CondId(pub u32);
 
 /// Logical predicate node evaluated by [`NarrowEnv`] to produce positive and complement narrowings.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum CondNode<'s = 'static> {
+pub enum CondNode<'s> {
     /// `place is target_ty`
     IsType { place: PlaceKey, target_ty: Ty },
     /// `place is Some` / `place != None` / `place.is_some()`
@@ -413,7 +413,7 @@ pub enum CondNode<'s = 'static> {
 }
 
 /// Flat arena storing condition AST nodes without heap-per-node `Box` allocations.
-pub struct CondArena<'a, 's = 'static> {
+pub struct CondArena<'a, 's> {
     nodes: Vec<CondNode<'s>, Alloc<'a>>,
 }
 
@@ -545,7 +545,7 @@ struct BlockFrame<'a, 's> {
 }
 
 /// Flow-sensitive borrowck-safe narrowing environment for one function body.
-pub struct NarrowEnv<'a, 's = 'static> {
+pub struct NarrowEnv<'a, 's> {
     alloc: Alloc<'a>,
     places: Vec<PlaceMeta<'a, 's>, Alloc<'a>>,
     active: NarrowMap<'a, 's>,
@@ -1205,9 +1205,9 @@ impl<'a, 's> NarrowEnv<'a, 's> {
 }
 
 /// Lattice meet (`a ∧ b`, conjunction) of two [`NarrowFact`]s for the same place.
-fn meet_facts<'a, 's>(
-    a: &NarrowFact<'_, 's>,
-    b: &NarrowFact<'_, 's>,
+fn meet_facts<'a, 'b, 's>(
+    a: &NarrowFact<'b, 's>,
+    b: &NarrowFact<'b, 's>,
     alloc: Alloc<'a>,
 ) -> NarrowFact<'a, 's> {
     match (a, b) {
@@ -1315,9 +1315,9 @@ fn meet_facts<'a, 's>(
 /// Lattice join (`a ∨ b`, disjunction / CFG merge) of two [`NarrowFact`]s for the same place.
 ///
 /// Returns `None` when the join widens all the way back to the un-narrowed original type.
-fn join_facts<'a, 's>(
-    a: &NarrowFact<'_, 's>,
-    b: &NarrowFact<'_, 's>,
+fn join_facts<'a, 'b, 's>(
+    a: &NarrowFact<'b, 's>,
+    b: &NarrowFact<'b, 's>,
     alloc: Alloc<'a>,
 ) -> Option<NarrowFact<'a, 's>> {
     match (a, b) {

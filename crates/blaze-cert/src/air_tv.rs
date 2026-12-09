@@ -252,7 +252,7 @@ const fn to_signed(val: u64, width: u8) -> i64 {
     if width >= 64 {
         masked.cast_signed()
     } else {
-        let shift = u32::from(64 - width);
+        let shift = (64 - width) as u32;
         masked.wrapping_shl(shift).cast_signed().wrapping_shr(shift)
     }
 }

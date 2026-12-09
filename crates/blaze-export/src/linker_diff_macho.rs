@@ -81,7 +81,7 @@ pub(super) fn parse(file: &[u8], image: &mut BinaryImage) -> Result<(), DiffErro
     if let Some(command) = symbol_command {
         symtab(file, command, image)?;
     }
-    image.symbols.as_mut_slice().sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+    sort_symbols_by(&mut image.symbols, |a, b| a.name.as_str().cmp(b.name.as_str()));
     let symtab_len = image.symbols.len();
     let base = text.map_or(0, |seg| seg.vaddr);
     if let Some(trie) = exports.filter(|trie| !trie.is_empty()) {
@@ -172,13 +172,55 @@ fn symtab(file: &[u8], command: &[u8], image: &mut BinaryImage) -> Result<(), Di
     Ok(())
 }
 
-fn size_symbols(image: &mut BinaryImage) {
-    image.symbols.as_mut_slice().sort_unstable_by(|a, b| {
+fn sort_symbols_by(
+    symbols: &mut Vec<SymbolInfo>,
+    cmp: fn(&SymbolInfo, &SymbolInfo) -> core::cmp::Ordering,
+) using alloc: Alloc<'_> {
+    let n = symbols.len();
+    if n <= 1 {
+        return;
+    }
+    let mut order = Vec::with_capacity(n);
+    let mut loc = Vec::with_capacity(n);
+    let mut who = Vec::with_capacity(n);
+    for i in 0..n {
+        order.push(i);
+        loc.push(i);
+        who.push(i);
+    }
+    {
+        let view = symbols.as_slice();
+        order.as_mut_slice().sort_unstable_by(|&a, &b| cmp(&view[a], &view[b]));
+    }
+    let mut rev_sorted: Vec<SymbolInfo> = Vec::with_capacity(n);
+    for &orig in order.as_slice().iter().rev() {
+        let idx = loc[orig];
+        let last = symbols.len() - 1;
+        let item = symbols.remove_swap(idx);
+        if idx != last {
+            let moved = who[last];
+            who[idx] = moved;
+            loc[moved] = idx;
+        }
+        rev_sorted.push(item);
+    }
+    order.free();
+    loc.free();
+    who.free();
+    while let Some(item) = rev_sorted.pop() {
+        symbols.push(item);
+    }
+    rev_sorted.free();
+}
+
+fn size_symbols(image: &mut BinaryImage) using alloc: Alloc<'_> {
+    sort_symbols_by(&mut image.symbols, |a, b| {
         (a.section_index, a.addr, a.name.as_str()).cmp(&(b.section_index, b.addr, b.name.as_str()))
     });
     let mut next = None;
     let mut this = None;
-    for symbol in image.symbols.iter_mut().rev() {
+    for idx in (0..image.symbols.len()).rev() {
+        let symbol = &mut image.symbols[idx];
         if symbol.kind == SymbolKind::Imported || symbol.section_index == 0 {
             continue;
         }

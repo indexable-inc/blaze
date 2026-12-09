@@ -437,9 +437,12 @@ fn file_and_stdin_inputs_and_option_validation() {
             &mut transport,
             &mut empty_stdin,
         );
-        assert!(matches!(err, Err(CliError::Usage(_))), "expected usage error for {argv:?}, got {err:?}");
-        if let Err(err) = err {
-            assert!(!std::format!("{err}").contains(TOKEN));
+        if let Err(ref e) = err {
+            assert!(!std::format!("{e}").contains(TOKEN));
+        }
+        match err {
+            Err(CliError::Usage(_)) => {}
+            other => panic!("expected usage error for {argv:?}, got {other:?}"),
         }
     }
     assert_eq!(transport.calls, calls_before);
@@ -694,6 +697,11 @@ fn plaintext_query_endpoint_is_refused_before_transport() {
         &mut transport,
         &mut stdin,
     );
-    assert!(matches!(refused, Err(CliError::Usage("blaze query: the Code DB endpoint must use HTTPS"))));
+    match refused {
+        Err(CliError::Usage(msg)) => {
+            assert_eq!(msg, "blaze query: the Code DB endpoint must use HTTPS");
+        }
+        other => panic!("expected HTTPS refusal, got {other:?}"),
+    }
     assert_eq!(transport.calls, 0);
 }

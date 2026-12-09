@@ -305,7 +305,9 @@ impl LawObligation {
             self.algebraic_form.map_or(0xFF, AlgebraicLawForm::tag),
         ]);
         match self.proof_hint {
-            LawProofHint::Auto => h.update(&[0u8]),
+            LawProofHint::Auto => {
+                h.update(&[0u8]);
+            }
             LawProofHint::LeanRef(thm) => {
                 h.update(&[1u8]);
                 h.update(thm.as_str().as_bytes());
@@ -314,9 +316,11 @@ impl LawObligation {
                 h.update(&[2u8]);
                 h.update(expr.kept().as_bytes());
             }
-            LawProofHint::ExternalRequired => h.update(&[3u8]),
+            LawProofHint::ExternalRequired => {
+                h.update(&[3u8]);
+            }
         }
-        ProofDigest(*h.finalize().as_bytes())
+        ProofDigest(h.finalize())
     }
 }
 
@@ -459,7 +463,7 @@ pub fn check_law_obligation<'id>(
             digest: proof.digest(),
             steps_used: proof.steps_used(),
         }),
-        Verdict::Counterexample { model, steps_used } => {
+        Verdict::Counterexample { model, steps_used, .. } => {
             let mut values = [0i128; 3];
             let count = usize::from(arity).min(3);
             let mut idx = 0usize;
@@ -654,7 +658,7 @@ fn falsifier_pass_digest(tag: &str, vectors_tested: u32) -> ProofDigest {
     h.update(&[0u8]);
     h.update(tag.as_bytes());
     h.update(&vectors_tested.to_le_bytes());
-    ProofDigest(*h.finalize().as_bytes())
+    ProofDigest(h.finalize())
 }
 
 /// Deterministic bounded falsifier for `Ord` laws (reflexive, antisymmetric, transitive) over
@@ -1067,7 +1071,7 @@ pub fn emit_lean_law_obligation<W: fmt::Write>(ob: &LawObligation, out: &mut W) 
     let trait_name = ob.law.trait_name.kept();
     let law_name = ob.law.law_name.kept();
     let target = ob.impl_target.kept();
-    let theorem_leaf = match ob.proof_hint {
+    let theorem_leaf = match &ob.proof_hint {
         LawProofHint::LeanRef(thm) => thm.as_str().rsplit('.').next().unwrap_or(law_name),
         LawProofHint::Auto | LawProofHint::InlineExpr(_) | LawProofHint::ExternalRequired => {
             law_name

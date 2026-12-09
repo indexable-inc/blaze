@@ -1117,7 +1117,10 @@ impl<A: Allocator> CompleteDfa<A> {
     }
 
     /// Build the 1-state complete DFA accepting the empty language `∅`.
-    fn empty_language(num_classes: usize, alloc: A) -> Result<Self, RegexDfaError> {
+    fn empty_language(num_classes: usize, alloc: A) -> Result<Self, RegexDfaError>
+    where
+        A: Copy,
+    {
         let mut transitions =
             Vec::try_with_capacity_in(num_classes, alloc).map_err(RegexDfaError::alloc)?;
         for _ in 0..num_classes {

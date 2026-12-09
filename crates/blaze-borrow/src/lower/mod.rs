@@ -5182,7 +5182,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     #[expect(clippy::too_many_arguments, reason = "one signature projection laid through owner ExProj")]
     fn lay_through_owner_exproj(
         &self,
-        heads: &blaze_borrow::Columns<'_>,
+        heads: &crate::Columns<'_>,
         trait_: ItemKey,
         name: Name,
         d: PTy,
@@ -5191,7 +5191,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         out: &mut Vec<Option<Region>, A>,
         e: ExprId,
     ) -> Result<bool, Refusal> {
-        use blaze_borrow::{Kids, RegionTypes};
+        use crate::{Kids, RegionTypes};
         let Ok(owner_clauses) = self.facts.regions().clauses(self.body.owner) else {
             return Ok(false);
         };
@@ -5211,7 +5211,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     return false;
                 }
                 let (Ok(nx), Ok(ny)) = (heads.node(x), heads.node(y)) else { return false };
-                if !blaze_borrow::head_eq(nx, ny) {
+                if !crate::head_eq(nx, ny) {
                     return false;
                 }
                 let (Ok(kx), Ok(ky)) = (heads.kids(x), heads.kids(y)) else { return false };
