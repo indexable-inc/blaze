@@ -39,6 +39,11 @@ pub use scoped::{binary_search, is_sorted, sort};
 
 /// Scoped behavioral equality strategy for values of type `T`.
 ///
+/// # Canonical Trait Laws (enforced by `blaze-verify::laws` & [`check_hash_eq_laws`])
+/// - `law eq_reflexive(&self, a: &T): self.eq(a, a);`
+/// - `law eq_symmetric(&self, a: &T, b: &T): self.eq(a, b) == self.eq(b, a);`
+/// - `law eq_transitive(&self, a: &T, b: &T, c: &T): !(self.eq(a, b) && self.eq(b, c)) || self.eq(a, c);`
+///
 /// The trailing defaulted type parameter `Canonical = NaturalOrd` declares the zero-sized
 /// canonical default witness for Blaze's scoped `using` fallback (Rule 3) while remaining 100%
 /// compatible with plain Rust without requiring unstable feature flags in downstream crates.
@@ -54,6 +59,12 @@ pub trait EqStrategy<T: ?Sized, Canonical = NaturalOrd> {
 }
 
 /// Scoped behavioral total ordering strategy for values of type `T`.
+///
+/// # Canonical Trait Laws (enforced by `blaze-verify::laws` & [`check_ord_laws`])
+/// - `law reflexive(&self, a: &T): self.cmp(a, a) == Ordering::Equal;`
+/// - `law antisymmetric(&self, a: &T, b: &T): self.cmp(a, b) == self.cmp(b, a).reverse();`
+/// - `law transitive(&self, a: &T, b: &T, c: &T): !(self.le(a, b) && self.le(b, c)) || self.le(a, c);`
+/// - `law eq_consistent(&self, a: &T, b: &T): self.eq(a, b) == (self.cmp(a, b) == Ordering::Equal);`
 ///
 /// The trailing defaulted type parameter `Canonical = NaturalOrd` declares the zero-sized
 /// canonical default witness used automatically when no `with ord = ...` scope is active.
@@ -94,8 +105,8 @@ pub trait OrdStrategy<T: ?Sized, Canonical = NaturalOrd>: EqStrategy<T, Canonica
 
 /// Scoped behavioral hashing + equivalence strategy for keys of type `T`.
 ///
-/// Implementations MUST uphold the standard hash consistency law:
-/// `self.eq(a, b)` implies `self.hash_with(a, h) == self.hash_with(b, h)`.
+/// # Canonical Trait Laws (enforced by `blaze-verify::laws` & [`check_hash_eq_laws`])
+/// - `law hash_eq_consistent(&self, a: &T, b: &T): !self.eq(a, b) || self.hash_u64(a) == self.hash_u64(b);`
 ///
 /// The trailing defaulted type parameter `Canonical = DefaultHash` declares the zero-sized
 /// canonical default witness used automatically when no `with hash = ...` scope is active.
@@ -328,6 +339,154 @@ const _: () = assert!(size_of::<AsciiCaseInsensitiveOrd>() == 0);
 const _: () = assert!(size_of::<DefaultHash>() == 0);
 const _: () = assert!(size_of::<AsciiCaseInsensitiveHash>() == 0);
 
+// ---- Lawful trait verification helpers (`OrdStrategy`, `EqStrategy`, `HashStrategy`) --------
+
+/// Exact counterexample returned by [`check_ord_laws`] when an [`OrdStrategy`] violates reflexivity,
+/// antisymmetry, transitivity, or `EqStrategy` consistency.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OrdLawViolation<T> {
+    /// `ord.cmp(a, a) != Ordering::Equal`.
+    NotReflexive { a: T, got: Ordering },
+    /// `ord.cmp(a, b) != ord.cmp(b, a).reverse()`.
+    NotAntisymmetric { a: T, b: T, ab: Ordering, ba: Ordering },
+    /// Transitivity failed for `(a, b, c)` under `ord.cmp`.
+    NotTransitive { a: T, b: T, c: T, ab: Ordering, bc: Ordering, ac: Ordering },
+    /// `ord.eq(a, b)` disagreed with `ord.cmp(a, b) == Ordering::Equal`.
+    EqInconsistent { a: T, b: T, eq: bool, cmp: Ordering },
+    /// Derived comparison helper (`lt`, `le`, `gt`, or `ge`) disagreed with `ord.cmp(a, b)`.
+    DerivedCmpInconsistent { a: T, b: T, cmp: Ordering },
+}
+
+/// Exact counterexample returned by [`check_hash_eq_laws`] when an [`EqStrategy`] / [`HashStrategy`]
+/// violates equivalence-relation axioms or `eq(a, b) => hash(a) == hash(b)`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HashEqLawViolation<T> {
+    /// `hash.eq(a, a)` returned `false`.
+    NotReflexive { a: T },
+    /// `hash.eq(a, b) != hash.eq(b, a)`.
+    NotSymmetric { a: T, b: T },
+    /// `hash.eq(a, b) && hash.eq(b, c)` but `!hash.eq(a, c)`.
+    NotTransitive { a: T, b: T, c: T },
+    /// `hash.eq(a, b)` returned `true` while `hash.hash_u64(a) != hash.hash_u64(b)`.
+    HashInconsistent { a: T, b: T, hash_a: u64, hash_b: u64 },
+}
+
+/// Verifies all [`OrdStrategy`] laws (`reflexive`, `antisymmetric`, `transitive`, and
+/// `eq_consistent`) over every combination in `samples`, returning the exact violating tuple on
+/// the first counterexample.
+pub fn check_ord_laws<T: Copy, O: OrdStrategy<T> + ?Sized>(
+    ord: &O,
+    samples: &[T],
+) -> Result<(), OrdLawViolation<T>> {
+    // 1. Reflexivity: cmp(a, a) == Equal.
+    for &a in samples {
+        let got = ord.cmp(&a, &a);
+        if got != Ordering::Equal {
+            return Err(OrdLawViolation::NotReflexive { a, got });
+        }
+    }
+
+    // 2. Antisymmetry + Eq consistency.
+    for &a in samples {
+        for &b in samples {
+            let ab = ord.cmp(&a, &b);
+            let ba = ord.cmp(&b, &a);
+            if ab != ba.reverse() {
+                return Err(OrdLawViolation::NotAntisymmetric { a, b, ab, ba });
+            }
+            let eq = ord.eq(&a, &b);
+            if eq != (ab == Ordering::Equal) {
+                return Err(OrdLawViolation::EqInconsistent { a, b, eq, cmp: ab });
+            }
+            if ord.lt(&a, &b) != (ab == Ordering::Less)
+                || ord.le(&a, &b) != (ab != Ordering::Greater)
+                || ord.gt(&a, &b) != (ab == Ordering::Greater)
+                || ord.ge(&a, &b) != (ab != Ordering::Less)
+            {
+                return Err(OrdLawViolation::DerivedCmpInconsistent { a, b, cmp: ab });
+            }
+        }
+    }
+
+    // 3. Transitivity (weak and strict total-order transitivity).
+    for &a in samples {
+        for &b in samples {
+            let ab = ord.cmp(&a, &b);
+            if ab == Ordering::Greater {
+                continue;
+            }
+            for &c in samples {
+                let bc = ord.cmp(&b, &c);
+                if bc == Ordering::Greater {
+                    continue;
+                }
+                let ac = ord.cmp(&a, &c);
+                let violated = match (ab, bc) {
+                    (Ordering::Equal, Ordering::Equal) => ac != Ordering::Equal,
+                    (Ordering::Less, _) | (_, Ordering::Less) => ac != Ordering::Less,
+                    _ => false,
+                };
+                if violated {
+                    return Err(OrdLawViolation::NotTransitive { a, b, c, ab, bc, ac });
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Verifies all [`EqStrategy`] and [`HashStrategy`] laws (`eq_reflexive`, `eq_symmetric`,
+/// `eq_transitive`, and `hash_eq_consistent`) over every combination in `samples`, returning the
+/// exact violating tuple on the first counterexample.
+pub fn check_hash_eq_laws<T: Copy, H: HashStrategy<T> + ?Sized>(
+    hash: &H,
+    samples: &[T],
+) -> Result<(), HashEqLawViolation<T>> {
+    for &a in samples {
+        if !hash.eq(&a, &a) {
+            return Err(HashEqLawViolation::NotReflexive { a });
+        }
+    }
+
+    for &a in samples {
+        for &b in samples {
+            let ab = hash.eq(&a, &b);
+            let ba = hash.eq(&b, &a);
+            if ab != ba {
+                return Err(HashEqLawViolation::NotSymmetric { a, b });
+            }
+            if ab {
+                let ha = hash.hash_u64(&a);
+                let hb = hash.hash_u64(&b);
+                if ha != hb {
+                    return Err(HashEqLawViolation::HashInconsistent {
+                        a,
+                        b,
+                        hash_a: ha,
+                        hash_b: hb,
+                    });
+                }
+            }
+        }
+    }
+
+    for &a in samples {
+        for &b in samples {
+            if !hash.eq(&a, &b) {
+                continue;
+            }
+            for &c in samples {
+                if hash.eq(&b, &c) && !hash.eq(&a, &c) {
+                    return Err(HashEqLawViolation::NotTransitive { a, b, c });
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 // ---- Portable zero-alloc slice algorithms over `OrdStrategy<T>` -----------------------------
 
 /// Sorts `slice` in place using ordering strategy `ord` (zero allocations, `#![no_std]`).
@@ -339,7 +498,7 @@ pub fn sort_with<T, O: OrdStrategy<T> + ?Sized>(slice: &mut [T], ord: &O) {
 /// Returns `true` iff `slice` is non-decreasing under ordering strategy `ord`.
 #[inline]
 pub fn is_sorted_with<T, O: OrdStrategy<T> + ?Sized>(slice: &[T], ord: &O) -> bool {
-    slice.windows(2).all(|w| ord.le(&w[0], &w[1]))
+    slice.windows(2).all(|w| ord.cmp(&w[0], &w[1]) != Ordering::Greater)
 }
 
 /// Binary-searches a slice sorted under `ord` for `target`.
@@ -687,5 +846,91 @@ mod tests {
         assert!(!ci_set.insert("BLAZE"));
         assert!(ci_set.contains(&"blaze"));
         assert_eq!(ci_set.len(), 1);
+    }
+
+    #[test]
+    fn built_in_ord_and_hash_strategies_satisfy_all_trait_laws() {
+        let ints = [-100i64, -1, 0, 1, 7, 42, i64::MIN, i64::MAX];
+        assert_eq!(check_ord_laws(&NaturalOrd, &ints), Ok(()));
+        assert_eq!(check_ord_laws(&ReverseOrd, &ints), Ok(()));
+        assert_eq!(check_hash_eq_laws(&DefaultHash, &ints), Ok(()));
+
+        let words = ["", "a", "A", "alpha", "Alpha", "ALPHA", "beta", "Beta", "gamma"];
+        assert_eq!(check_ord_laws(&NaturalOrd, &words), Ok(()));
+        assert_eq!(check_ord_laws(&ReverseOrd, &words), Ok(()));
+        assert_eq!(check_ord_laws(&AsciiCaseInsensitiveOrd, &words), Ok(()));
+        assert_eq!(check_hash_eq_laws(&DefaultHash, &words), Ok(()));
+        assert_eq!(check_hash_eq_laws(&AsciiCaseInsensitiveHash, &words), Ok(()));
+
+        let weights = [50, 10, 30, 10];
+        let weighted = WeightedOrd::new(&weights);
+        assert_eq!(check_ord_laws(&weighted, &[0usize, 1, 2, 3, 4]), Ok(()));
+    }
+
+    #[test]
+    fn broken_nan_nontransitive_and_inconsistent_hash_strategies_fail_law_check() {
+        // 1. Planted `NaN`-like comparator (sentinel 99 always returns `Less`).
+        struct NanLikeOrd;
+        impl EqStrategy<i32> for NanLikeOrd {
+            fn eq(&self, a: &i32, b: &i32) -> bool {
+                *a != 99 && *b != 99 && a == b
+            }
+        }
+        impl OrdStrategy<i32> for NanLikeOrd {
+            fn cmp(&self, a: &i32, b: &i32) -> Ordering {
+                if *a == 99 || *b == 99 { Ordering::Less } else { a.cmp(b) }
+            }
+        }
+        assert_eq!(
+            check_ord_laws(&NanLikeOrd, &[0, 1, 99]),
+            Err(OrdLawViolation::NotReflexive { a: 99, got: Ordering::Less })
+        );
+
+        // 2. Planted non-transitive rock-paper-scissors comparator (`0 < 1 < 2 < 0`).
+        struct CyclicOrd;
+        impl EqStrategy<u8> for CyclicOrd {
+            fn eq(&self, a: &u8, b: &u8) -> bool {
+                a == b
+            }
+        }
+        impl OrdStrategy<u8> for CyclicOrd {
+            fn cmp(&self, a: &u8, b: &u8) -> Ordering {
+                match (*a, *b) {
+                    (0, 1) | (1, 2) | (2, 0) => Ordering::Less,
+                    (1, 0) | (2, 1) | (0, 2) => Ordering::Greater,
+                    _ => a.cmp(b),
+                }
+            }
+        }
+        assert_eq!(
+            check_ord_laws(&CyclicOrd, &[0u8, 1, 2]),
+            Err(OrdLawViolation::NotTransitive {
+                a: 0,
+                b: 1,
+                c: 2,
+                ab: Ordering::Less,
+                bc: Ordering::Less,
+                ac: Ordering::Greater,
+            })
+        );
+
+        // 3. Planted inconsistent hash strategy: case-insensitive `eq`, case-sensitive `hash`!
+        struct BrokenCiHash;
+        impl EqStrategy<&str, DefaultHash> for BrokenCiHash {
+            fn eq(&self, a: &&str, b: &&str) -> bool {
+                (*a).eq_ignore_ascii_case(b)
+            }
+        }
+        impl HashStrategy<&str> for BrokenCiHash {
+            fn hash_with<H: Hasher>(&self, value: &&str, state: &mut H) {
+                value.hash(state);
+            }
+        }
+        match check_hash_eq_laws(&BrokenCiHash, &["Alpha", "alpha"]) {
+            Err(HashEqLawViolation::HashInconsistent { a, b, .. }) => {
+                assert_eq!((a, b), ("Alpha", "alpha"));
+            }
+            other => panic!("expected HashInconsistent counterexample, got {other:?}"),
+        }
     }
 }

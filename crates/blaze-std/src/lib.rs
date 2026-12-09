@@ -364,6 +364,9 @@ pub mod view;
 pub mod record_ty;
 /// Zero-cost, `#![forbid(unsafe_code)]` finite const value-set pattern types (`ValueSet`, `FinitePat`, `InSet`, `bstd::define_value_set!`).
 pub mod pat_ty;
+/// First-class extensible `PatternDomain<T>` (`IntIntervalDomain`, `SemverDomain`, `Ipv4CidrDomain`)
+/// for domain refinement subtyping, dead-arm detection, and exhaustive `match` witnesses.
+pub mod pattern_domain;
 /// Zero-copy shared Prefabs (`LocalShare` + `TypeSet!`) and reactive Templates with retractions.
 /// Zero-unsafe, sans-IO, Flecs 4.2-equivalent archetype Entity-Component-System (`World`,
 /// generational `Entity`, `(Rel, Target)` pairs with `ChildOf` cascade & `IsA` prefab inheritance,
