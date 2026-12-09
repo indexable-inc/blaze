@@ -1,6 +1,6 @@
 ---
 status: current
-summary: "Blaze's 2040 philosophy: LLM-first strict explicit language and bstd, zero-LCD hardware-floor native primitives, self-hosted content-addressed formal verification, Code DB as source of truth, and universal sandboxed SFI/hypervisor execution and direct-style actors."
+summary: "Blaze's 2040 philosophy: LLM-first strict explicit language and bstd, zero-LCD hardware-floor native primitives, self-hosted content-addressed formal verification, opt-in semantic queries via private ix Code DB, and universal sandboxed SFI/hypervisor execution and direct-style actors."
 ---
 # Blaze 2040 Philosophy
 
@@ -20,7 +20,7 @@ Optimize for **unambiguous intent, local verifiability, and machine-checkable co
   3. **View Borrows:** Disjoint structural field projections (`&self.{a, b}`, `&mut self.{x}`) eliminating artificial struct splitting and borrow-checker contortions.
   4. **`&out T`:** First-class write-only uninitialized out-references eliminating `MaybeUninit` ceremony, redundant zero-initialization, and return-value moves.
   5. **Parametric `#[blaze::linear]` + `DropWith<C>`:** Must-use linear obligations discharged explicitly with a typed context or allocator `C` — zero hidden drop side effects and zero stored allocators.
-  6. **First-Class `comptime` via NbE:** Normalization-by-Evaluation (`crates/blaze-code-db/src/nbe.rs`) delivering canonical beta-eta normal forms and compile-time reflection (`#[blaze::reflect]`, `inline for`) without opaque proc macros.
+  6. **First-Class `comptime`:** Compile-time reflection (`#[blaze::reflect]`, `inline for`) without opaque proc macros.
   7. **Universal `become` + `machine`:** Guaranteed tail calls (`become`) and first-class finite state machines (`machine`) lowered directly to zero-overhead, Myhill-Nerode minimized dispatch.
   8. **`#[repr(soa|wire(v1))]`:** Declarative Structure-of-Arrays memory layouts (`#[repr(soa)]`) and canonical versioned zero-copy wire formats (`#[repr(wire(v1))]`) owned by the compiler rather than ad-hoc derive macros.
 - **Semantic deny-by-default `unused-dependency`:** Every declared dependency must be genuinely referenced by the crate's lexed/resolved code (`crates/blaze-cli/src/unused_deps.rs`, enforced strictly in `blaze ci`), preventing phantom dependency graphs, wasted compile time, and excess capability surface.
@@ -65,12 +65,12 @@ Formal verification must be **incremental, compositional, and native to the lang
   - **Defunctionalization** (`crates/blaze-lir/src/defunc.rs`) converting higher-order closures and indirect calls into direct, statically analyzable tagged dispatch.
   - **Myhill-Nerode FSM Minimization** (`crates/blaze-machine/src/myhill_nerode.rs`) collapsing observationally equivalent `machine` states to the unique canonical minimal automaton.
 
-## 4. Code DB, Unified `bzcode10`, Persistent `WarmCodeImage` & Join-Semilattice `.blzpgo`
+## 4. Item Records, Unified `bzcode10`, Persistent `WarmCodeImage` & Join-Semilattice `.blzpgo`
 
 Text files on disk are a **human/Git projection and export format**, not the compiler's primary representation.
 
-- **Foundational shift to alpha-equivalent `SemanticItemId` identity:** Every item is identified by its De Bruijn canonical BLAKE3 `SemanticItemId` (`crates/blaze-code-db/src/semantic_id.rs`), ignoring local names, whitespace, comments, and source spans, and referencing callees by their `SemanticItemId` Merkle DAG. Renaming locals, reformatting, or moving a function across files/modules updates only the human-path projection and invalidates **zero** callers, proof certificates, `.blzpgo` profiles, or `WarmCodeImage` slots.
-- **Queryable item-grained Code DB:** Normalized ASTs, inline specs, `unsafe` proof obligations, proof certificates, call/dependency graphs, lint findings, and performance profiles live as immutable content-addressed item records (`crates/blaze-cas`, `crates/blaze-code-db`).
+- **Item-grained compilation:** Local checks and builds operate offline on source files and content-addressed compiler records.
+- **Semantic Code DB:** The private ix service provides semantic queries through `blaze query` after `blaze login` connects an organization.
 - **ONE unified `bzcode10` JIT=AOT codegen pipeline:** Interactive JIT execution and standalone AOT binaries share **one** optimizing pipeline emitting `bzcode10` machine-code records (`crates/blaze-tier/src/record/form.rs`). There is no split debug-JIT vs separate LLVM-AOT backend that diverges in semantics or performance.
 - **Persistent zero-re-JIT `WarmCodeImage`:** Compiled slot images (`WarmCodeImage` / `BZBI01`, planned via `crates/blaze-run/src/warm_reuse.rs`) persist cleanly on disk and `mmap` straight from the kernel page cache on unchanged reruns (`DirectMmap`: zero re-JIT, zero SOTA CAS rescan, zero image rewrite, zero heap allocation). On incremental edits, unchanged slots carry forward directly from the prior image while only edited or newly hot slots compile or tier up.
 - **Content-addressed join-semilattice `.blzpgo` profiles:** Portable profiles (`BLZPGO01`, `crates/blaze-lir/src/portable_pgo.rs`) live separately from compiled code and are keyed strictly by content identity — never host paths, timestamps, or checkout-local IDs. Merging profiles is a commutative, associative, idempotent join-semilattice (`a ⊔ b` via pointwise per-bucket `max` across `CiShard`, `ReleaseAttested`, and `LocalRun`), so profiles from CI shards, attested releases (`profile.blzpgo`), and local runs combine in any order with zero double-counting.

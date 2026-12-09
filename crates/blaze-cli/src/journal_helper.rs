@@ -38,7 +38,6 @@ use core::fmt;
 use core::time::Duration;
 use std::sync::Arc;
 
-use blaze_code_db::{CodeDbError, LtHash};
 use blaze_own::Vec;
 use blaze_proc_macro::script_sandbox::RootUnresolved;
 use blaze_text::{Put, Show, Writes as _, adapt::PutDisplay as _};
@@ -63,7 +62,7 @@ use crate::journal_ask::{Me, ReadFail, SocketFits, read_frame};
 use crate::journal_wire::Nanos;
 use crate::journal_wire::helper::{self, Ask, Helper, JournalAt};
 use crate::journal_wire::since::{self, Answer, AskId, Death, Fault, SinceError, Step};
-use crate::source_tree::{Lookup, SourceTree};
+use crate::source_tree::{Lookup, LtHash, SourceError, SourceTree};
 
 // A cursor's bytes fit a journal place, so `journal_at` never refuses one.
 const _: () = assert!(Cursor::BYTES <= JournalAt::MOST);
@@ -124,7 +123,7 @@ pub(crate) enum HelperError {
     SourceWalk(Arc<str>),
     SourceEdit {
         path: Arc<str>,
-        error: CodeDbError,
+        error: SourceError,
     },
     SourceSubtree {
         path: Arc<str>,

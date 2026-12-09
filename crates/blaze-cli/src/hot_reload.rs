@@ -19,7 +19,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use blaze_code_db::{CodeDbError, LtHash};
 use blaze_launch::wire::run::{BYTES_PART_MOST, Down, FnSigHash, HotPatchUp, PatchBind, SlotSig};
 use blaze_launch::wire::{List, RecordId, WireError};
 use blaze_launch::{Slot, Txn};
@@ -33,7 +32,9 @@ use blaze_zir::{Bodies, Edition, ItemBodyHash, ItemCutoff, ItemKind, ItemSigHash
 
 use crate::guarded::Scratch;
 use crate::run_parent::{Needs, WireOut};
-use crate::source_tree::{SourceTree, SourceTreeStatsSnapshot};
+use crate::source_tree::{SourceError, SourceTree};
+#[cfg(test)]
+use crate::source_tree::{LtHash, SourceTreeStatsSnapshot};
 
 /// Maximum source directories visited while discovering `.rs` files to watch (Rule 18).
 const MAX_WALK_DIRS: usize = 256;
@@ -44,7 +45,7 @@ pub(crate) enum HotReloadError {
     Watch(WatchError),
     Io { path: PathBuf, why: std::io::ErrorKind },
     Syntax { path: PathBuf, line: usize, diagnostic: std::string::String },
-    Source { path: PathBuf, why: CodeDbError },
+    Source { path: PathBuf, why: SourceError },
     WatchCoverage { what: &'static str },
     Wire(WireError),
 }
@@ -180,6 +181,7 @@ pub(crate) struct LiveReloadSession {
     checkout_dir: PathBuf,
     heap: &'static Heap,
     source_tree: Arc<SourceTree>,
+    #[cfg(test)]
     last_delta_items: usize,
     watcher: FsWatcher,
     debouncer: WatchDebouncer,
@@ -204,6 +206,7 @@ impl LiveReloadSession {
             checkout_dir: checkout_dir.to_path_buf(),
             heap,
             source_tree: Arc::new(SourceTree::new_virtual(heap)),
+            #[cfg(test)]
             last_delta_items: 0,
             watcher,
             debouncer: WatchDebouncer::new(DebounceOpts::DEFAULT),
@@ -223,15 +226,18 @@ impl LiveReloadSession {
         Ok(session)
     }
 
-    pub(crate) fn workspace_lthash(&self) -> LtHash {
+    #[cfg(test)]
+    fn workspace_lthash(&self) -> LtHash {
         self.source_tree.workspace_lthash()
     }
 
-    pub(crate) fn stats_snapshot(&self) -> SourceTreeStatsSnapshot {
+    #[cfg(test)]
+    fn stats_snapshot(&self) -> SourceTreeStatsSnapshot {
         self.source_tree.stats_snapshot()
     }
 
-    pub(crate) fn last_delta_items(&self) -> usize {
+    #[cfg(test)]
+    fn last_delta_items(&self) -> usize {
         self.last_delta_items
     }
 
@@ -507,7 +513,10 @@ impl LiveReloadSession {
     ) -> Result<AVec<'static, (PathBuf, AString<'static>, bool)>, HotReloadError> {
         if batch.overflowed || self.watch_lost {
             self.watch_lost = true;
-            self.last_delta_items = 0;
+            #[cfg(test)]
+            {
+                self.last_delta_items = 0;
+            }
             return Err(HotReloadError::WatchCoverage {
                 what: "source watch events were lost",
             });
@@ -526,7 +535,10 @@ impl LiveReloadSession {
             // Neither acknowledge successful siblings nor consume their pending deltas when
             // the caller receives an error for the batch. Retry them with the next save.
             self.retry_paths = paths;
-            self.last_delta_items = 0;
+            #[cfg(test)]
+            {
+                self.last_delta_items = 0;
+            }
             return Err(error);
         }
         for (path, snapshot) in snapshots {
@@ -537,9 +549,14 @@ impl LiveReloadSession {
             }
         }
         self.retry_paths.clear();
-        let mut items = 0;
-        self.source_tree.drain_deltas(|delta| items += delta.items.len());
-        self.last_delta_items = items;
+        #[cfg(test)]
+        {
+            let mut items = 0;
+            self.source_tree.drain_deltas(|delta| items += delta.items.len());
+            self.last_delta_items = items;
+        }
+        #[cfg(not(test))]
+        self.source_tree.drain_deltas(|_| {});
         Ok(changed_fns)
     }
 
@@ -742,10 +759,10 @@ fn read_source<'a>(path: &Path, alloc: Alloc<'a>) -> Result<Option<AString<'a>>,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_code_db::file_contribution;
     use blaze_launch::wire::run::HotPatchRefuse;
     use blaze_launch::wire::split;
     use blaze_own::testing::heap as test_heap;
+    use crate::source_tree::file_contribution;
 
     #[test]
     fn function_snapshots_use_rust_syntax_and_scoped_identity() {
@@ -818,7 +835,7 @@ mod tests {
         assert!(session.retry_paths.is_empty());
         let mut cold = LtHash::zero();
         for path in ["a.rs", "b.rs"] {
-            cold.add_contribution(&file_contribution(path, modified.as_bytes(), true));
+            cold.add(&file_contribution(path, modified.as_bytes(), true));
         }
         assert_eq!(session.workspace_lthash().to_bytes(), cold.to_bytes());
 
@@ -860,7 +877,7 @@ mod tests {
                 let mut root = LtHash::zero();
                 for path in &paths {
                     match fs::read(dir.join(path)) {
-                        Ok(bytes) => root.add_contribution(&file_contribution(path, &bytes, true)),
+                        Ok(bytes) => root.add(&file_contribution(path, &bytes, true)),
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                         Err(err) => panic!("cannot recompute {path}: {err}"),
                     }
@@ -881,7 +898,7 @@ mod tests {
             }
             let expected = cold();
             let unreported = dir.join(paths.last().expect("unreported file"));
-            fs::write(unreported, "fn value() -> u32 { 3 }\n").expect("unreported edit");
+            fs::write(&unreported, "fn value() -> u32 { 3 }\n").expect("unreported edit");
             assert_eq!(session.inspect_batch_changes(&batch).expect("edit batch").len(), 2);
             assert_eq!(session.workspace_lthash().to_bytes(), expected);
             let after = session.stats_snapshot();
@@ -902,7 +919,7 @@ mod tests {
             assert_eq!(session.stats_snapshot(), after);
             assert_eq!(session.workspace_lthash().to_bytes(), expected);
 
-            fs::write(dir.join(paths.last().unwrap()), "fn value() -> u32 { 1 }\n")
+            fs::write(unreported, "fn value() -> u32 { 1 }\n")
                 .expect("restore unreported file");
             fs::remove_file(&batch.paths[0]).expect("delete watched file");
             let deleted = session.inspect_batch_changes(&batch).expect("deletion batch");
@@ -1009,7 +1026,7 @@ mod tests {
                     assert_eq!(txn, Txn(1));
                     assert!(!together);
                     assert_eq!(binds.len(), 1);
-                    let b = binds.iter().next().unwrap();
+                    let b = binds.iter().next().expect("single slot binding");
                     assert_eq!(b.slot, Slot(1));
                     assert_eq!(b.record, rec_v2);
                     assert_eq!(b.sig_hash, sig_tick);

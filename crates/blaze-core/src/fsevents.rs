@@ -1282,7 +1282,6 @@ fn collect_exclusion_paths(real_dir: &Path, cookies: &Path) -> FixedVec<PathBuf,
     } else {
         // Sync cookies live under `.blaze/fsevents/<owner>`; exclude noisy sibling dirs instead.
         push_exclusion_if_safe(&mut out, cookies, real_dir.join(blaze_paths::home::STORE));
-        push_exclusion_if_safe(&mut out, cookies, blaze_dir.join("codedb"));
     }
 
     if out.len() < MAX_FSEVENTS_EXCLUSIONS

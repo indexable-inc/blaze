@@ -32,7 +32,6 @@ blaze-check	105
 blaze-cli	815
 blaze-cli-spec	9
 blaze-code	99
-blaze-code-db	161
 blaze-codemod	6
 blaze-columns	8
 blaze-comptime-sys	186
@@ -90,8 +89,6 @@ blaze-pbr	64
 blaze-phf	26
 blaze-preview	2
 blaze-proc-macro	193
-blaze-project	6
-blaze-project-ruby	5
 blaze-radix	30
 blaze-record	7
 blaze-remote	323
@@ -137,7 +134,6 @@ blaze-verify	127
 blaze-vim	23
 blaze-vt	153
 blaze-world	161
-blaze-ws-query	24
 blaze-zir	160
 edition	1
 gpu	761

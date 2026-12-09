@@ -21,7 +21,6 @@ blaze-causal	14
 blaze-cert	3
 blaze-check	7
 blaze-cli	142
-blaze-code-db	1
 blaze-codemod	1
 blaze-columns	33
 blaze-consteval	47

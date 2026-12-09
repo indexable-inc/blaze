@@ -1,4 +1,4 @@
-//! Local opt-in credentials for the Org Code DB sync client.
+//! Local opt-in credentials for ix Code DB and explicitly configured Remote CAS.
 
 use core::fmt;
 
@@ -21,7 +21,7 @@ use bstd::{
 
 use crate::store::{
     Home, HomeRoot,
-    remote_cas_client::{RemoteCasClientError, RemoteCasEndpoint, resolve_remote_cache_url, to_cli_error},
+    remote_cas_client::{RemoteCasClientError, RemoteCasEndpoint, to_cli_error},
 };
 use crate::{CliError, Status};
 
@@ -55,6 +55,10 @@ impl RedactedToken {
             return Err(RemoteCasClientError::Cas(RemoteCasError::FormattedTextOverflow));
         }
         Ok(header)
+    }
+
+    pub(crate) fn appears_in(&self, text: &str) -> bool {
+        text.contains(self.0.as_str())
     }
 }
 
@@ -117,12 +121,12 @@ impl OrgCodeDbAuth {
 
     fn display_url(&self) -> &str {
         let url = self.endpoint.base_url.as_str();
-        if url.contains(self.token.0.as_str()) { REDACTED } else { url }
+        if self.token.appears_in(url) { REDACTED } else { url }
     }
 
     fn display_org(&self) -> &str {
         let org = self.org();
-        if org.contains(self.token.0.as_str()) { REDACTED } else { org }
+        if self.token.appears_in(org) { REDACTED } else { org }
     }
 }
 
@@ -337,18 +341,31 @@ pub(crate) struct ResolvedRemoteCas {
 }
 
 pub(crate) fn resolve_opt_in_code_db_auth(
-    cx: &Cx, fs: &Fs, env: Option<&Env>, flag: Option<&str>, frame: &Frame,
+    cx: &Cx, fs: &Fs, env: Option<&Env>, endpoint_override: Option<&str>, frame: &Frame,
 ) -> Result<Option<ResolvedRemoteCas>, CliError> {
-    let url = match resolve_remote_cache_url(flag, env)? {
-        Some(url) => Some(url),
-        None => crate::env_var(env, BLAZE_CODE_DB_URL_VAR)?,
+    let parse_endpoint = |url: &str| RemoteCasEndpoint::parse(url).map_err(|error| to_cli_error(&error));
+    let endpoint = match endpoint_override {
+        Some(url) => Some(parse_endpoint(url)?),
+        None => crate::env_var(env, BLAZE_CODE_DB_URL_VAR)?.map(parse_endpoint).transpose()?,
     };
-    let endpoint = url.map(RemoteCasEndpoint::parse).transpose().map_err(|error| to_cli_error(&error))?;
-    if let Some(endpoint) = endpoint
-        && let Some(token) = crate::env_var(env, BLAZE_TOKEN_VAR)?
-    {
-        let bearer_token = Some(RedactedToken::parse(token).map_err(auth_cli_error)?);
-        return Ok(Some(ResolvedRemoteCas { endpoint, bearer_token }));
+    if let Some(endpoint) = endpoint {
+        if endpoint.mode.org_id_str().is_none() {
+            return Ok(Some(ResolvedRemoteCas { endpoint, bearer_token: None }));
+        }
+        if let Some(raw_token) = crate::env_var(env, BLAZE_TOKEN_VAR)? {
+            let token_is_for_endpoint = if endpoint_override.is_some() {
+                crate::env_var(env, BLAZE_CODE_DB_URL_VAR)?
+                    .map(parse_endpoint)
+                    .transpose()?
+                    .is_none_or(|configured| configured.same_namespace_origin(&endpoint))
+            } else {
+                true
+            };
+            if token_is_for_endpoint {
+                let bearer_token = Some(RedactedToken::parse(raw_token).map_err(auth_cli_error)?);
+                return Ok(Some(ResolvedRemoteCas { endpoint, bearer_token }));
+            }
+        }
     }
     let saved = match HomeRoot::from_env(env)? {
         Some(root) => {
@@ -367,7 +384,6 @@ pub(crate) fn resolve_opt_in_code_db_auth(
     })
 }
 
-#[expect(clippy::too_many_arguments, reason = "explicit command capabilities")]
 pub(crate) fn run_login(
     cx: &Cx, args: &Args, fs: &Fs, env: Option<&Env>, rng: &mut Rng, out: &Out, heap: &'static Heap,
 ) -> Result<Status, CliError> {
@@ -681,7 +697,7 @@ mod tests {
             .expect("resolve logged-out");
         assert!(resolved.is_none(), "logged-out mode must opt out cleanly");
 
-        let mut transport = RecordingAuthTransport::new(std::vec::Vec::new(), [0; 32], b"");
+        let transport = RecordingAuthTransport::new(std::vec::Vec::new(), [0; 32], b"");
         let mut saw_session = false;
         with_remote_cas_session(&cx, &fs, env.as_ref(), None, false, &frame, heap, |session| {
             saw_session = session.is_some();
@@ -859,12 +875,14 @@ mod tests {
             assert_eq!(meta.permissions().mode() & 0o777, 0o600, "auth.json must be strictly 0600");
 
             // Widening permissions to 0644 MUST be refused loudly on reload.
-            std::fs::set_permissions(&auth_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::set_permissions(&auth_file, std::fs::Permissions::from_mode(0o644))
+                .expect("open credential file permissions for the refusal test");
             let err = load_auth_json(&cx, home.dir(), &frame).unwrap_err();
             assert!(matches!(err, AuthError::OpenMode { mode: 0o644 }), "expected OpenMode, got {err:?}");
 
             // Restoring 0600 allows clean reload.
-            std::fs::set_permissions(&auth_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&auth_file, std::fs::Permissions::from_mode(0o600))
+                .expect("restore private credential file permissions");
         }
 
         let reloaded = load_auth_json(&cx, home.dir(), &frame)

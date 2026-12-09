@@ -722,7 +722,7 @@ impl RemoteCasTransport for HttpRemoteCasTransport {
                     blaze_own::String::from_str_in(val, shared),
                 ));
             }
-            let https_only = url.starts_with("https://");
+            let https_only = auth_header.is_some() || url.starts_with("https://");
             let request = Request {
                 method: Method::Get,
                 url: blaze_own::String::from_str_in(url, shared),
@@ -854,7 +854,7 @@ impl HttpRemoteCasTransport {
             body: blaze_own::Vec::from_slice_in(body, shared),
             gzip: false,
             most: max_resp_bytes,
-            https_only: url.starts_with("https://"),
+            https_only: auth_header.is_some() || url.starts_with("https://"),
         };
         handle.fetch(request, REMOTE_CAS_TIMEOUT, key, tx);
         Ok(())
@@ -1229,7 +1229,7 @@ impl BootRibbonPrefetch {
                     blaze_own::String::from_str_in(val, shared),
                 ));
             }
-            let https_only = ribbon_url.as_str().starts_with("https://");
+            let https_only = effective_auth.is_some() || ribbon_url.as_str().starts_with("https://");
             let request = Request {
                 method: Method::Get,
                 url: blaze_own::String::from_str_in(ribbon_url.as_str(), shared),
@@ -1416,7 +1416,7 @@ impl BootSeedPrefetch {
                     blaze_own::String::from_str_in(val, shared),
                 ));
             }
-            let https_only = seed_url.as_str().starts_with("https://");
+            let https_only = auth_header.is_some() || seed_url.as_str().starts_with("https://");
             let request = Request {
                 method: Method::Get,
                 url: blaze_own::String::from_str_in(seed_url.as_str(), shared),
@@ -2721,7 +2721,10 @@ pub(crate) fn with_remote_cas_session<R>(
     heap: &'static blaze_own::Heap,
     f: impl for<'s> FnOnce(Option<RemoteCasRef<'s>>) -> Result<R, CliError>,
 ) -> Result<R, CliError> {
-    let Some(resolved) = crate::auth_command::resolve_opt_in_code_db_auth(cx, fs, env, flag, frame)? else {
+    let Some(url) = resolve_remote_cache_url(flag, env)? else {
+        return f(None);
+    };
+    let Some(resolved) = crate::auth_command::resolve_opt_in_code_db_auth(cx, fs, env, Some(url), frame)? else {
         return f(None);
     };
     let read_seed_path = |var: &str| match crate::env_var(env, var)? {

@@ -139,7 +139,7 @@ impl<'a> Config<'a> {
 
 /// One request: `method` of `url` with `headers` and `body`, after its redirects (each asked
 /// with the same method, headers and body, as blaze-registry's client always asked them).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Request<'a> {
     pub method: Method,
     /// An `http` or `https` URL as blaze-url takes it: ASCII, no user part, no backslash.
@@ -159,6 +159,28 @@ pub struct Request<'a> {
     pub most: u64,
     /// Whether it is asked, and its redirects followed, over HTTPS only.
     pub https_only: bool,
+}
+
+impl fmt::Debug for Request<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut request = f.debug_struct("Request");
+        request.field("method", &self.method);
+        if self.headers.iter().any(|(name, _)| {
+            name.as_str().eq_ignore_ascii_case("authorization")
+                || name.as_str().eq_ignore_ascii_case("proxy-authorization")
+        }) {
+            return request.finish_non_exhaustive();
+        }
+        request
+            .field("url", &self.url)
+            .field("range", &self.range)
+            .field("headers", &self.headers)
+            .field("body", &self.body)
+            .field("gzip", &self.gzip)
+            .field("most", &self.most)
+            .field("https_only", &self.https_only)
+            .finish()
+    }
 }
 
 impl<'a> Request<'a> {

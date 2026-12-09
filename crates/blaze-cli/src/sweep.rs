@@ -768,9 +768,13 @@ pub(crate) fn stat_checkout_entry(cx: &Cx, root: &Dir<ReadWrite>, path: &str) ->
 /// Reads all bytes of a checkout-relative path or canonical above-checkout path
 /// (`"../../far/code.rs"`) into `into`.
 pub(crate) fn read_checkout_file(cx: &Cx, root: &Dir<ReadWrite>, path: &str, into: &mut Bytes<'_>) -> Result<usize, Unread> {
-    let active_tree = crate::source_tree::active_source_tree();
-    if let Some(tree) = active_tree.as_ref() {
-        match tree.read_file(path, into) {
+    if let Some(tree) = crate::source_tree::active_source_tree() {
+        let read = tree.read_file(path, into).map_err(|why| Unread::Fs(bstd::fs::FsError {
+            op: bstd::fs::FsOp::Read,
+            path: root.name().clone(),
+            kind: FsKind::Stopped(why),
+        }))?;
+        match read {
             crate::source_tree::Lookup::Hit(Some(n)) => return Ok(n),
             crate::source_tree::Lookup::Hit(None) => {
                 return Err(Unread::Fs(bstd::fs::FsError {
@@ -784,17 +788,13 @@ pub(crate) fn read_checkout_file(cx: &Cx, root: &Dir<ReadWrite>, path: &str, int
     }
     let Some((up, tail)) = split_above(path) else {
         let file = Path::new(path)?;
-        let n = if path.ends_with(".rs")
+        return if path.ends_with(".rs")
             && let Some(inputs) = crate::multi_target::active()
         {
-            inputs.read_source(cx, root, &file, into)?
+            Ok(inputs.read_source(cx, root, &file, into)?)
         } else {
-            root.read_all(cx, &file, into)?
+            Ok(root.read_all(cx, &file, into)?)
         };
-        if let Some(tree) = active_tree.as_ref() {
-            tree.record_disk_read(path, into.as_slice(), None);
-        }
-        return Ok(n);
     };
     match resolve_above(cx, root, bstd::fs::FsOp::Read, up, tail)? {
         AboveTarget::Dir { dir, path } => Ok(dir.read_all(cx, &path, into)?),
@@ -1796,8 +1796,7 @@ impl<S: Stamps> Follow<S> {
         let mut crates: Vec<usize, &Frame> = Vec::new_in(frame);
         let unmarked = |i: usize| marked.is_some_and(|marked| !marked.get(i).copied().unwrap_or(true));
         let active_source_tree = crate::source_tree::active_source_tree();
-        // When `SourceTree` is authoritative (zero-unpack remote PACK v2 or verified BaseTree+DirtyOverlay),
-        // skip batched disk `Looked` when every row can be served from `SourceTree` directly.
+        // Remote Git packs and generated sources serve checkout paths in memory.
         let skip_disk_looks = active_source_tree
             .as_ref()
             .is_some_and(|t| !t.has_disk_backing());

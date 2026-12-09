@@ -57,7 +57,6 @@ pub(crate) mod lit_path;
 pub mod machine_check;
 pub(crate) mod match_exhaust;
 pub(crate) mod method;
-pub mod nbe_norm;
 pub(crate) mod obligation_site;
 pub(crate) mod mut_places;
 pub(crate) mod op;

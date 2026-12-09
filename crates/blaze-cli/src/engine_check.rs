@@ -1458,7 +1458,7 @@ fn edge_at<'l, R>(
     let (checkout_at, member): (&str, &str) = (located.at, located.member);
     let root = located.root;
     let active_source_tree = located.source_tree.unwrap_or_else(|| {
-        std::sync::Arc::new(crate::source_tree::SourceTree::open_local(cx, &root, user_home_dir, frame, heap))
+        std::sync::Arc::new(crate::source_tree::SourceTree::open_local(&root, heap))
     });
     let _source_tree_guard = crate::source_tree::ActiveSourceTreeGuard::enter(Some(active_source_tree));
     let worker_lease = crate::acquire_swarm_workers(cx, fs, flags, host, env, home_root)?;

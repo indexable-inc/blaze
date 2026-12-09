@@ -33,7 +33,6 @@ blaze-surface.workspace = true
 blaze-format-core.workspace = true
 blaze-machine.workspace = true
 blaze-formal.workspace = true
-blaze-code-db.workspace = true
 blaze-lint-defs.workspace = true
 blaze-phf.workspace = true
 edition.workspace = true
