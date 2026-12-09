@@ -19,7 +19,7 @@
 .brand { display: block; padding: 2px 6px; border-radius: 8px; line-height: 0; }
 .brand:hover { background: var(--s-tint); }
 .logo, .logo img { display: block; }
-.brand .logo img { width: 92px; height: auto; }
+.brand .logo img { width: 112px; height: 32px; image-rendering: pixelated; }
 /* Keep the sidebar/mobile logo static (never swap to `.logo.anim`). */
 .logo.anim { display: none; }
 .closebtn { display: none; }
@@ -159,7 +159,7 @@ main.wide { max-width: none; }
 	.menubtn { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; border: 0; border-radius: 8px; box-shadow: inset 0 0 0 1px var(--line-2); background: none; color: var(--ink-1); font: inherit; font-size: 13.5px; text-decoration: none; cursor: pointer; }
 	.menubtn[hidden] { display: none; }
 	.mbrand { flex: 1; line-height: 0; }
-	.mbrand .logo img { width: 60px; height: auto; }
+	.mbrand .logo img { width: 112px; height: 32px; image-rendering: pixelated; }
 	.grid { padding: 0 12px; }
 	.head { padding-top: 24px; }
 	.pager { flex-direction: column; }

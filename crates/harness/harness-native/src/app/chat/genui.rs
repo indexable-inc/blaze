@@ -1074,7 +1074,7 @@ mod tests {
         world.set(Clock::default());
         world.set(Viewport { w: 900.0, h: 2600.0 });
         let a = super::wire::test_al();
-        let icon = format!("{}/../../../docs/brand/blaze-icon-dark-180.png", env!("CARGO_MANIFEST_DIR"));
+        let icon = format!("{}/../../../docs/brand/icon-1024.png", env!("CARGO_MANIFEST_DIR"));
         let t = |s: &str| blaze_data::value!(in a; {"type": "Text", "props": {"text": s}, "children": []});
         let lines: Vec<Value> = (0..12).map(|i| t(&format!("line {i}"))).collect();
         let tree = |dialog: bool, sheet: bool, floats: bool| {
@@ -1323,7 +1323,7 @@ mod tests {
         world.set(Clock::default());
         world.set(Viewport { w: 900.0, h: 2600.0 });
         let a = super::wire::test_al();
-        let icon = format!("{}/../../../docs/brand/blaze-icon-dark-180.png", env!("CARGO_MANIFEST_DIR"));
+        let icon = format!("{}/../../../docs/brand/icon-1024.png", env!("CARGO_MANIFEST_DIR"));
         let ui = blaze_data::value!(in a; [
             {"type": "Shader", "props": {"msl": "// msl", "key": "00000000000000ab", "uniforms": [
                 {"name": "gain", "lanes": 1, "value": [0, 0, 0, 0], "from": "gain"},

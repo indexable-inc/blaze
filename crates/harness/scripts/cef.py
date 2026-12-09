@@ -328,7 +328,7 @@ async def install(inp: Input) -> None:
         iconset = Path(work) / f"{NATIVE_APP}.iconset"
         iconset.mkdir()
         # The canonical blaze brand asset, shared with the website; never invent a second app mark.
-        icon = HARNESS.parents[1] / "docs/brand/blaze-icon-dark-1024.png"
+        icon = HARNESS.parents[1] / "docs/brand/icon-1024.png"
         for size in (16, 32, 128, 256, 512):
             for scale in (1, 2):
                 pixels = str(size * scale)

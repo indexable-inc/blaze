@@ -3,8 +3,8 @@
 <p>
   <a href="https://ix.dev/blaze/">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/brand/fire/header-dark.webp">
-      <img alt="blaze" src="docs/brand/fire/header-light.webp" width="344" height="184">
+      <source media="(prefers-color-scheme: dark)" srcset="docs/brand/readme-dark.gif">
+      <img alt="blaze" src="docs/brand/readme-light.gif" width="148" height="192">
     </picture>
   </a>
 </p>
