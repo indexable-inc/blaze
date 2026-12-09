@@ -1580,3 +1580,219 @@ fn inferred_return_type_holes_and_result_error_union() {
         assert_eq!(tv3.list(u_l3).expect("union3").len(), 2);
     }
 }
+
+/// Bidirectional inferred enum variant literals and patterns (`.Variant`, `.Variant(a)`,
+/// `.Variant { x: 1 }`, `.Variant(.{ link: .Full })`), binary comparisons in both orders,
+/// `match` arms with reference ergonomics, exact `Def::Ctor` recording for zero-duplicate
+/// AIR lowering, and crisp diagnostics for unknown expected type, non-enum expected type,
+/// and unknown variant name.
+#[test]
+fn inferred_enum_variants_resolve_bidirectionally_and_diagnose_errors() {
+    use crate::body::{BinOp, IntSuffix};
+    use crate::fixture::{Bb, Fx};
+    use crate::ids::{CtorKind, LangItem, List, Mutbl, UintTy};
+    use crate::portable::PNode;
+    use crate::world::Def;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fx = Fx::new();
+        let u32_ = fx.u32();
+        let bool_ = fx.ty(PNode::Bool);
+        let unit = fx.unit();
+
+        // enum Link { Full, Incremental }
+        let (link_adt, _) = fx.enum_full(
+            "Link",
+            0,
+            &[("Full", CtorKind::Unit, &[]), ("Incremental", CtorKind::Unit, &[])],
+        );
+        let link_ty = fx.adt(link_adt, &[]);
+
+        // Closed record `{ link: Link }`
+        let link_rec = fx.record(&[("link", link_ty)]);
+
+        // enum Mode { Precompiled, Tuple(u32), Nested({ link: Link }), Standalone { link: Link } }
+        let (mode_adt, _) = fx.enum_full(
+            "Mode",
+            0,
+            &[
+                ("Precompiled", CtorKind::Unit, &[]),
+                ("Tuple", CtorKind::Tuple, &[("0", u32_)]),
+                ("Nested", CtorKind::Tuple, &[("0", link_rec)]),
+                ("Standalone", CtorKind::Braces, &[("link", link_ty)]),
+            ],
+        );
+        let mode_ty = fx.adt(mode_adt, &[]);
+        let ref_mode_ty = fx.r(Mutbl::Not, mode_ty);
+        let cfg_rec = fx.record(&[("emit", mode_ty), ("link", link_ty)]);
+
+        // PartialEq for Mode (for `mode == .Precompiled` and `.Precompiled == mode`)
+        let p0 = fx.param(0);
+        let p1 = fx.param(1);
+        let (rp0, rp1) = (fx.r(Mutbl::Not, p0), fx.r(Mutbl::Not, p1));
+        let partial_eq = fx.tr("PartialEq", 2, std::vec![], &[]);
+        fx.lang(LangItem::PartialEq, partial_eq);
+        fx.trait_fn(partial_eq, "eq", true, &[rp0, rp1], bool_);
+        fx.imp("eq for Mode", 0, mode_ty, Some((partial_eq, &[mode_ty])), &[], std::vec![]);
+
+        let _take_mode = fx.func("take_mode", 0, &[mode_ty], unit, std::vec![]);
+        let _take_cfg = fx.func("take_cfg", 0, &[cfg_rec], unit, std::vec![]);
+        let owner_ok = fx.func("ok_cases", 0, &[mode_ty, ref_mode_ty], mode_ty, std::vec![]);
+        let owner_unconstrained = fx.func("err_unconstrained", 0, &[], unit, std::vec![]);
+        let owner_not_enum = fx.func("err_not_enum", 0, &[], u32_, std::vec![]);
+        let owner_unknown = fx.func("err_unknown", 0, &[], mode_ty, std::vec![]);
+        fx.finish();
+
+        let expr_def = |checked: &crate::Checked<'_>, e: ExprId| -> Option<Def> {
+            let idx = checked.expr_defs.column::<0>().binary_search(&e).ok()?;
+            checked.expr_defs.column::<1>().get(idx).copied()
+        };
+        let pat_def = |checked: &crate::Checked<'_>, p: PatId| -> Option<Def> {
+            let idx = checked.pat_defs.column::<0>().binary_search(&p).ok()?;
+            checked.pat_defs.column::<1>().get(idx).copied()
+        };
+
+        // 1. Happy path: fn args, let, record fields, nested tuple(.{ link: .Full }), struct
+        //    variant, match arms (on `&Mode` for match ergonomics), `==` in both directions,
+        //    and return tail!
+        let mut b = Bb::new();
+        let p_mode = b.param("mode");
+        let p_ref_mode = b.param("ref_mode");
+        let b_mode_ty = b.ty(PNode::Adt(mode_adt, List::EMPTY));
+
+        // take_mode(.Precompiled)
+        let f_tm1 = b.path(&["take_mode"]);
+        let e_unit = b.inferred_variant("Precompiled");
+        let call1 = b.call(f_tm1, &[e_unit]);
+        let s1 = b.semi(call1);
+
+        // take_mode(.Tuple(42u32))
+        let f_tm2 = b.path(&["take_mode"]);
+        let e_tuple_ctor = b.inferred_variant("Tuple");
+        let e_42 = b.int(Some(IntSuffix::Uint(UintTy::U32)));
+        let e_tuple = b.call(e_tuple_ctor, &[e_42]);
+        let call2 = b.call(f_tm2, &[e_tuple]);
+        let s2 = b.semi(call2);
+
+        // take_mode(.Nested(.{ link: .Full }))
+        let f_tm3 = b.path(&["take_mode"]);
+        let e_nested_ctor = b.inferred_variant("Nested");
+        let e_full = b.inferred_variant("Full");
+        let e_inner_rec = b.record_lit(&[("link", e_full)], true);
+        let e_nested = b.call(e_nested_ctor, &[e_inner_rec]);
+        let call3 = b.call(f_tm3, &[e_nested]);
+        let s3 = b.semi(call3);
+
+        // let m: Mode = .Standalone { link: .Incremental };
+        let e_inc = b.inferred_variant("Incremental");
+        let e_struct = b.inferred_variant_struct("Standalone", &[("link", e_inc)], None);
+        let p_m = b.bind("m");
+        let s4 = b.let_(p_m, Some(b_mode_ty), e_struct);
+
+        // take_cfg(.{ emit: .Precompiled, link: .Full })
+        let f_tc = b.path(&["take_cfg"]);
+        let e_rec_emit = b.inferred_variant("Precompiled");
+        let e_rec_link = b.inferred_variant("Full");
+        let e_cfg = b.record_lit(&[("emit", e_rec_emit), ("link", e_rec_link)], true);
+        let call5 = b.call(f_tc, &[e_cfg]);
+        let s5 = b.semi(call5);
+
+        // mode == .Precompiled  and  .Precompiled == mode
+        let l_mode1 = b.local(p_mode);
+        let e_cmp_rhs = b.inferred_variant("Precompiled");
+        let cmp1 = b.bin(BinOp::Eq, l_mode1, e_cmp_rhs);
+        let s6 = b.semi(cmp1);
+
+        let e_cmp_lhs = b.inferred_variant("Precompiled");
+        let l_mode2 = b.local(p_mode);
+        let cmp2 = b.bin(BinOp::Eq, e_cmp_lhs, l_mode2);
+        let s7 = b.semi(cmp2);
+
+        // match ref_mode { .Precompiled => .Precompiled, .Tuple(_) => .Precompiled,
+        //                  .Nested(_) => .Precompiled, .Standalone { link: _ } => .Precompiled }
+        let l_ref_mode = b.local(p_ref_mode);
+        let pat_unit = b.inferred_variant_pat("Precompiled");
+        let arm1 = b.inferred_variant("Precompiled");
+        let w_tup = b.wild();
+        let pat_tup = b.inferred_variant_tuple_pat("Tuple", &[w_tup]);
+        let arm2 = b.inferred_variant("Precompiled");
+        let w_nest = b.wild();
+        let pat_nest = b.inferred_variant_tuple_pat("Nested", &[w_nest]);
+        let arm3 = b.inferred_variant("Precompiled");
+        let w_link = b.wild();
+        let pat_struct = b.inferred_variant_struct_pat("Standalone", &[("link", w_link)], false);
+        let arm4 = b.inferred_variant("Precompiled");
+        let root_ok = b.match_(
+            l_ref_mode,
+            &[(pat_unit, arm1), (pat_tup, arm2), (pat_nest, arm3), (pat_struct, arm4)],
+        );
+        let body_ok = b.block(&[s1, s2, s3, s4, s5, s6, s7], Some(root_ok));
+        let view_ok = b.view(owner_ok, body_ok);
+        let mut ctx_ok = crate::InferCtx::new_in(alloc);
+        let checked_ok = match crate::check(&view_ok, &fx, &mut ctx_ok, &crate::Needs::new_in(alloc), alloc).expect("check ok") {
+            crate::Outcome::Done(c) => c,
+            crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
+        };
+        assert!(checked_ok.diags.is_empty(), "unexpected diagnostics: {:?}", checked_ok.diags);
+        // Verify exact `Def::Ctor` recording in side tables for zero-duplicate AIR lowering!
+        assert_eq!(expr_def(&checked_ok, e_unit), Some(Def::Ctor { adt: mode_adt, variant: 0, kind: CtorKind::Unit }));
+        assert_eq!(expr_def(&checked_ok, e_tuple_ctor), Some(Def::Ctor { adt: mode_adt, variant: 1, kind: CtorKind::Tuple }));
+        assert_eq!(expr_def(&checked_ok, e_nested_ctor), Some(Def::Ctor { adt: mode_adt, variant: 2, kind: CtorKind::Tuple }));
+        assert_eq!(expr_def(&checked_ok, e_full), Some(Def::Ctor { adt: link_adt, variant: 0, kind: CtorKind::Unit }));
+        assert_eq!(expr_def(&checked_ok, e_struct), Some(Def::Ctor { adt: mode_adt, variant: 3, kind: CtorKind::Braces }));
+        assert_eq!(expr_def(&checked_ok, e_inc), Some(Def::Ctor { adt: link_adt, variant: 1, kind: CtorKind::Unit }));
+        assert_eq!(expr_def(&checked_ok, e_cmp_rhs), Some(Def::Ctor { adt: mode_adt, variant: 0, kind: CtorKind::Unit }));
+        assert_eq!(expr_def(&checked_ok, e_cmp_lhs), Some(Def::Ctor { adt: mode_adt, variant: 0, kind: CtorKind::Unit }));
+        assert_eq!(pat_def(&checked_ok, pat_unit), Some(Def::Ctor { adt: mode_adt, variant: 0, kind: CtorKind::Unit }));
+        assert_eq!(pat_def(&checked_ok, pat_tup), Some(Def::Ctor { adt: mode_adt, variant: 1, kind: CtorKind::Tuple }));
+        assert_eq!(pat_def(&checked_ok, pat_nest), Some(Def::Ctor { adt: mode_adt, variant: 2, kind: CtorKind::Tuple }));
+        assert_eq!(pat_def(&checked_ok, pat_struct), Some(Def::Ctor { adt: mode_adt, variant: 3, kind: CtorKind::Braces }));
+
+        // 2. Unconstrained inferred variant: `let _x = .Precompiled;` -> InferredVariantNeedsType
+        let mut b_u = Bb::new();
+        let e_u = b_u.inferred_variant("Precompiled");
+        let p_u = b_u.bind("_x");
+        let s_u = b_u.let_(p_u, None, e_u);
+        let root_u = b_u.block(&[s_u], None);
+        let view_u = b_u.view(owner_unconstrained, root_u);
+        let mut ctx_u = crate::InferCtx::new_in(alloc);
+        let checked_u = match crate::check(&view_u, &fx, &mut ctx_u, &crate::Needs::new_in(alloc), alloc).expect("check unconstrained") {
+            crate::Outcome::Done(c) => c,
+            crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
+        };
+        assert!(
+            checked_u.diags.iter().any(|d| d.code == DiagCode::InferredVariantNeedsType),
+            "expected InferredVariantNeedsType, got {:?}",
+            checked_u.diags
+        );
+
+        // 3. Non-enum expected type: `fn err_not_enum() -> u32 { .Precompiled }` -> InferredVariantNotEnum
+        let mut b_n = Bb::new();
+        let e_n = b_n.inferred_variant("Precompiled");
+        let view_n = b_n.view(owner_not_enum, e_n);
+        let mut ctx_n = crate::InferCtx::new_in(alloc);
+        let checked_n = match crate::check(&view_n, &fx, &mut ctx_n, &crate::Needs::new_in(alloc), alloc).expect("check not enum") {
+            crate::Outcome::Done(c) => c,
+            crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
+        };
+        assert!(
+            checked_n.diags.iter().any(|d| d.code == DiagCode::InferredVariantNotEnum),
+            "expected InferredVariantNotEnum, got {:?}",
+            checked_n.diags
+        );
+
+        // 4. Unknown variant on known enum: `fn err_unknown() -> Mode { .Bogus }` -> InferredVariantUnknown
+        let mut b_k = Bb::new();
+        let e_k = b_k.inferred_variant("Bogus");
+        let view_k = b_k.view(owner_unknown, e_k);
+        let mut ctx_k = crate::InferCtx::new_in(alloc);
+        let checked_k = match crate::check(&view_k, &fx, &mut ctx_k, &crate::Needs::new_in(alloc), alloc).expect("check unknown variant") {
+            crate::Outcome::Done(c) => c,
+            crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
+        };
+        assert!(
+            checked_k.diags.iter().any(|d| d.code == DiagCode::InferredVariantUnknown),
+            "expected InferredVariantUnknown, got {:?}",
+            checked_k.diags
+        );
+    }

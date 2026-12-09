@@ -545,6 +545,9 @@ pub enum Rule {
     BlazeEditionMacroRules = 103,
     BlazeEditionDerefImpl = 104,
     BlazeEditionManualFuture = 105,
+    /// Silent numeric and raw-pointer `as` casts on Blaze editions: `blaze::blaze_edition_as_cast`,
+    /// rules/blaze_edition_as_cast.rs.
+    BlazeEditionAsCast = 106,
 }
 
 impl Rule {
@@ -1140,6 +1143,7 @@ pub enum Template {
     BlazeEditionMacroRules = 1103,
     BlazeEditionDerefImpl = 1104,
     BlazeEditionManualFuture = 1105,
+    BlazeEditionAsCast = 1106,
 }
 
 impl Template {
@@ -1880,6 +1884,11 @@ pub struct RuleSet {
 
 impl RuleSet {
     pub(crate) const BLAZE_EDITION_MASK: u128 = RuleSet::only(&Rule::BLAZE_EDITION).enabled;
+    /// Every rule that is strictly a Blaze-edition rule (complete no-op on Rust 2015-2024):
+    /// the mandatory unsuppressible gates in [`Self::BLAZE_EDITION_MASK`] plus
+    /// [`Rule::BlazeEditionAsCast`].
+    pub(crate) const BLAZE_EDITION_ONLY_MASK: u128 =
+        Self::BLAZE_EDITION_MASK | Rule::BlazeEditionAsCast.bit();
 
     /// Every rule, with [`RENAMES`].
     pub const ALL: RuleSet = RuleSet { enabled: u128::MAX, renames: &RENAMES };
@@ -1908,8 +1917,11 @@ impl RuleSet {
 
     /// The same set with its Blaze edition gates made consistent with the active edition.
     pub(crate) const fn with_edition(self, blaze_edition: bool) -> RuleSet {
-        let gates = Self::BLAZE_EDITION_MASK;
-        let enabled = if blaze_edition { self.enabled | gates } else { self.enabled & !gates };
+        let enabled = if blaze_edition {
+            self.enabled | Self::BLAZE_EDITION_MASK
+        } else {
+            self.enabled & !Self::BLAZE_EDITION_ONLY_MASK
+        };
         RuleSet { enabled, ..self }
     }
 
@@ -2035,7 +2047,7 @@ impl Step {
         Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 38] = [
+    pub const EDITION: [Rule; 39] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -2074,6 +2086,7 @@ impl Step {
         Rule::PreferExpectOverAllow,
         Rule::WildcardInIrMatch,
         Rule::SwallowedErrorCause,
+        Rule::BlazeEditionAsCast,
     ];
 
     /// The step as configuration writes it (`rust`, `suggest`, `edition`, `strict`).
@@ -2127,7 +2140,8 @@ impl Step {
                 .with(Rule::ManualOptionResultCombinator)
                 .with(Rule::PreferExpectOverAllow)
                 .with(Rule::WildcardInIrMatch)
-                .with(Rule::SwallowedErrorCause),
+                .with(Rule::SwallowedErrorCause)
+                .with(Rule::BlazeEditionAsCast),
         }
     }
 
@@ -2161,6 +2175,7 @@ impl Step {
             .with(Rule::PreferExpectOverAllow, Level::Error)
             .with(Rule::WildcardInIrMatch, Level::Error)
             .with(Rule::SwallowedErrorCause, Level::Error)
+            .with(Rule::BlazeEditionAsCast, Level::Error)
     }
 }
 

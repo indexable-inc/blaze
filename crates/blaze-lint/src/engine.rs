@@ -1486,7 +1486,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let run_battery = self.rules.runs(Rule::PreferBstdBattery);
         let run_module_stream = !top_level_imports && crate::rules::Stream::enabled(self.rules);
         let run_edition = !top_level_imports && self.scope.blaze_edition
-            && self.rules.runs_any(RuleSet::BLAZE_EDITION_MASK);
+            && self.rules.runs_any(RuleSet::BLAZE_EDITION_ONLY_MASK);
         let mut module_stream = crate::rules::Stream::new(self.saw, run_module_stream);
         let run_mut_borrows = self.saw_let_mut && (self.saw & SAW_AMP) != 0
             && self.rules.runs(Rule::MutForUniqBorrow);

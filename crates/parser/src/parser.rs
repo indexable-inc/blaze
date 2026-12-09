@@ -158,6 +158,13 @@ impl<'t, S: Sink> Parser<'t, S> {
         self.inp.extensions_at(self.pos).records()
     }
 
+    /// Whether the current token, a leading `.`, is of a crate that enables inferred enum variant
+    /// literals and patterns (`edition = "blaze-2026.11"` or `#![blaze::enum_literals]`):
+    /// `.Variant`, `.Variant(args...)`, `.Variant { fields... }`.
+    pub(crate) fn enum_literals_gate(&self) -> bool {
+        self.inp.extensions_at(self.pos).enum_literals()
+    }
+
     /// Whether the current token is of a crate that says `#![blaze::compute]`: only then does the
     /// grammar read pure parallel comprehensions (`for [i: N] { ... }`), algebraic reductions
     /// (`sum[k: K](...)`), and multi-index tensor accesses (`a[i, k]`).

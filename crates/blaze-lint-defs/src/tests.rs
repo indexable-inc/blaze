@@ -92,9 +92,9 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     // less the unimplemented `blaze::dropped_error` that `blaze::discarded_error` replaced, plus
     // the 6 functional-style lints (`blaze::manual_any_all_find` ..
     // `blaze::manual_option_result_combinator`), plus `blaze::prefer_expect_over_allow`,
-    // `blaze::wildcard_in_ir_match`, `blaze::swallowed_error_cause`, and the five Blaze
+    // `blaze::wildcard_in_ir_match`, `blaze::swallowed_error_cause`, and the six Blaze
     // edition source gates.
-    assert_eq!(blaze_lints().len(), 317);
+    assert_eq!(blaze_lints().len(), 318);
     assert_eq!(crate::lint("blaze::unused_dependency").expect("blaze::unused_dependency").default_level, Level::Deny);
     assert!(!lint.is_externally_loaded);
     // The compiler's own and the release build's; blaze-lints loads every other.
@@ -142,6 +142,7 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         ("blaze::blaze_edition_macro_rules", false),
         ("blaze::blaze_edition_deref_impl", false),
         ("blaze::blaze_edition_manual_future", false),
+        ("blaze::blaze_edition_as_cast", false),
     ];
     assert_eq!(edition.lints.len(), warns.len());
     for it in edition.lints.iter() {

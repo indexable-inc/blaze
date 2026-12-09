@@ -2657,10 +2657,16 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let e = match f.kind {
             PATH_EXPR => {
                 let p = self.first(f, V::Path);
+                let name = self.kid(f, 0, |v| matches!(v, V::NameRef(_)));
                 self.done(f);
-                match p {
-                    Some(p) => self.path_expr(PathIdx(p.id)),
-                    None => Expr::Missing,
+                match (p, name) {
+                    (Some(p), _) => self.path_expr(PathIdx(p.id)),
+                    (None, Some(n)) => Expr::InferredVariant {
+                        name: NameIdx(n.id),
+                        fields: None,
+                        base: StructBase::None,
+                    },
+                    _ => Expr::Missing,
                 }
             }
             PAREN_EXPR => {
@@ -2812,13 +2818,14 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 return;
             }
             RECORD_EXPR => {
-                // A leading dot disambiguates anonymous syntax in the parser. Only a
-                // path child makes this expression a nominal struct literal.
+                // A leading dot disambiguates anonymous record syntax (`.{ .. }`) and inferred
+                // enum struct variants (`.Variant { .. }`) from nominal struct literals.
                 let path = self.first(f, V::Path);
+                let name = self.kid(f, 0, |v| matches!(v, V::NameRef(_)));
                 let fields = self.first(f, V::List(L::Inits));
                 self.done(f);
-                match (path, fields) {
-                    (Some(p), Some(l)) => {
+                match (path, name, fields) {
+                    (Some(p), _, Some(l)) => {
                         let base = match l.node.b {
                             1 => StructBase::Expr(ExprId(l.node.c)),
                             2 => StructBase::Defaults,
@@ -2826,7 +2833,19 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                         };
                         Expr::Struct { path: PathIdx(p.id), fields: List { start: l.id, len: l.node.a }, base }
                     }
-                    (None, Some(l)) => {
+                    (None, Some(n), Some(l)) => {
+                        let base = match l.node.b {
+                            1 => StructBase::Expr(ExprId(l.node.c)),
+                            2 => StructBase::Defaults,
+                            _ => StructBase::None,
+                        };
+                        Expr::InferredVariant {
+                            name: NameIdx(n.id),
+                            fields: Some(List { start: l.id, len: l.node.a }),
+                            base,
+                        }
+                    }
+                    (None, None, Some(l)) => {
                         let base = match l.node.b {
                             1 => StructBase::Expr(ExprId(l.node.c)),
                             2 => StructBase::Defaults,
@@ -3152,11 +3171,16 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             TUPLE_PAT | TUPLE_STRUCT_PAT => {
                 let path = self.first(f, V::Path);
+                let name = self.kid(f, 0, |v| matches!(v, V::NameRef(_)));
                 let (elems, rest) = self.pats_without_rest(f);
                 self.done(f);
-                match (f.kind, path) {
-                    (TUPLE_PAT, _) => Pat::Tuple { elems, rest },
-                    (_, Some(p)) => Pat::TupleStruct { path: PathIdx(p.id), elems, rest },
+                match (f.kind, path, name) {
+                    (TUPLE_PAT, _, _) => Pat::Tuple { elems, rest },
+                    (_, Some(p), _) => Pat::TupleStruct { path: PathIdx(p.id), elems, rest },
+                    (_, None, Some(n)) => Pat::InferredVariant {
+                        name: NameIdx(n.id),
+                        kind: InferredVariantPat::Tuple { elems, rest },
+                    },
                     _ => Pat::Missing,
                 }
             }
@@ -3191,20 +3215,36 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             PATH_PAT => {
                 let p = self.first(f, V::Path);
+                let name = self.kid(f, 0, |v| matches!(v, V::NameRef(_)));
                 self.done(f);
-                p.map_or(Pat::Missing, |p| Pat::Path(PathIdx(p.id)))
+                match (p, name) {
+                    (Some(p), _) => Pat::Path(PathIdx(p.id)),
+                    (None, Some(n)) => Pat::InferredVariant {
+                        name: NameIdx(n.id),
+                        kind: InferredVariantPat::Unit,
+                    },
+                    _ => Pat::Missing,
+                }
             }
             RECORD_PAT => {
                 let path = self.first(f, V::Path);
+                let name = self.kid(f, 0, |v| matches!(v, V::NameRef(_)));
                 let fields = self.first(f, V::List(L::PatFields));
                 self.done(f);
-                match (path, fields) {
-                    (Some(p), Some(l)) => Pat::Struct {
+                match (path, name, fields) {
+                    (Some(p), _, Some(l)) => Pat::Struct {
                         path: PathIdx(p.id),
                         fields: List { start: l.id, len: l.node.a },
                         rest: l.node.b == 1,
                     },
-                    (None, Some(l)) => Pat::Record {
+                    (None, Some(n), Some(l)) => Pat::InferredVariant {
+                        name: NameIdx(n.id),
+                        kind: InferredVariantPat::Struct {
+                            fields: List { start: l.id, len: l.node.a },
+                            rest: l.node.b == 1,
+                        },
+                    },
+                    (None, None, Some(l)) => Pat::Record {
                         fields: List { start: l.id, len: l.node.a },
                         rest: l.node.b == 1,
                     },

@@ -1349,7 +1349,7 @@ impl Conv<'_, '_, '_, '_, '_> {
         if let Some(l) = path.lang {
             let Some(scope) = path.scope else { return self.refuse("a path with no scope", r) };
             let at = PathIdx(len(self.out.paths.len()));
-            self.out.paths.push(tc::BodyPath { scope, segments: List::EMPTY, lang: Some(lang(l)), anchor: None });
+            self.out.paths.push(tc::BodyPath { scope, segments: List::EMPTY, lang: Some(lang(l)), anchor: None, inferred_enum: false });
             self.out.path_marks.push(None);
             self.out.path_ns.push(ns);
             return Ok(at);
@@ -1426,7 +1426,7 @@ impl Conv<'_, '_, '_, '_, '_> {
         let at = PathIdx(len(self.out.paths.len()));
         let segments = List { start, len: len(segs.len()) };
         let mark = self.v.mark_of_path(p)?;
-        self.out.paths.push(tc::BodyPath { scope, segments, lang: None, anchor });
+        self.out.paths.push(tc::BodyPath { scope, segments, lang: None, anchor, inferred_enum: false });
         self.out.path_marks.push(mark);
         self.out.path_ns.push(ns);
         Ok(at)
@@ -1458,10 +1458,38 @@ impl Conv<'_, '_, '_, '_, '_> {
         let at = PathIdx(len(self.out.paths.len()));
         let segments = List { start, len: len(segs.len()) };
         let mark = self.v.mark_of_path(p)?;
-        self.out.paths.push(tc::BodyPath { scope: path.scope.unwrap_or(scope), segments, lang: None, anchor: None });
+        self.out.paths.push(tc::BodyPath { scope: path.scope.unwrap_or(scope), segments, lang: None, anchor: None, inferred_enum: false });
         self.out.path_marks.push(mark);
         // `PathSource::Trait`: a trait is in the type namespace.
         self.out.path_ns.push(PathNs::Type);
+        Ok(at)
+    }
+
+    /// Synthesizes a single-segment inferred-enum `BodyPath` for `.Variant` (unit, tuple, or
+    /// struct variant expression or pattern). Resolved bidirectionally in `blaze-typeck` against
+    /// the expected enum type and lowered through the exact same `Def::Ctor` path as `Enum::Variant`.
+    fn inferred_variant_path(&mut self, name: NameIdx, ns: PathNs) -> Result<PathIdx, Refused> {
+        let variant_name = self.name(name)?;
+        let written = range(self.v.site(self.v.name_range(name)?)?);
+        let start = len(self.out.segments.len());
+        self.out.segments.push(tc::Segment {
+            name: variant_name,
+            generic_args: List::EMPTY,
+            has_args: false,
+        });
+        self.out.segment_ranges.resize(start as usize, tc::Range::default());
+        self.out.segment_ranges.push(written);
+        let at = PathIdx(len(self.out.paths.len()));
+        let segments = List { start, len: 1 };
+        self.out.paths.push(tc::BodyPath {
+            scope: ScopeId(0),
+            segments,
+            lang: None,
+            anchor: None,
+            inferred_enum: true,
+        });
+        self.out.path_marks.push(None);
+        self.out.path_ns.push(ns);
         Ok(at)
     }
 
@@ -1761,6 +1789,24 @@ impl Conv<'_, '_, '_, '_, '_> {
                 self.out.inline_fors.push(InlineForSite { expr: e, pat, iter, body, kind });
                 tc::Expr::Missing
             }
+            Expr::InferredVariant { name, fields: None, .. } => {
+                tc::Expr::Path(self.inferred_variant_path(name, PathNs::Value)?)
+            }
+            Expr::InferredVariant { name, fields: Some(fields), base } => {
+                let base = match base {
+                    StructBase::None => tc::StructBase::None,
+                    StructBase::Expr(b) => tc::StructBase::Expr(b),
+                    StructBase::Defaults => tc::StructBase::Defaults,
+                };
+                let path = self.inferred_variant_path(name, PathNs::Type)?;
+                let start = len(self.out.field_inits.len());
+                for &n in self.v.rows(fields)? {
+                    let f = FieldInit::decode(n)?;
+                    let field_name = self.name(f.name)?;
+                    self.out.field_inits.push(tc::FieldInit { name: field_name, expr: f.expr });
+                }
+                tc::Expr::Struct { path, fields: List { start, len: fields.len }, base }
+            }
         })
     }
 
@@ -1868,6 +1914,26 @@ impl Conv<'_, '_, '_, '_, '_> {
             Pat::Rest if self.slice_rest.get(p.0 as usize).copied().unwrap_or(false) => tc::Pat::Wild,
             Pat::Rest => tc::Pat::Missing,
             Pat::MacroCall { .. } => return self.refuse("a macro call", r),
+            Pat::InferredVariant { name, kind: InferredVariantPat::Unit } => {
+                tc::Pat::Path(self.inferred_variant_path(name, PathNs::Value)?)
+            }
+            Pat::InferredVariant { name, kind: InferredVariantPat::Tuple { elems, rest } } => {
+                tc::Pat::TupleStruct {
+                    path: self.inferred_variant_path(name, PathNs::Value)?,
+                    elems: self.pats(elems)?,
+                    rest,
+                }
+            }
+            Pat::InferredVariant { name, kind: InferredVariantPat::Struct { fields, rest } } => {
+                let path = self.inferred_variant_path(name, PathNs::Type)?;
+                let start = len(self.out.field_pats.len());
+                for &n in self.v.rows(fields)? {
+                    let f = FieldPat::decode(n)?;
+                    let field_name = self.name(f.name)?;
+                    self.out.field_pats.push(tc::FieldPat { name: field_name, pat: f.pat });
+                }
+                tc::Pat::Struct { path, fields: List { start, len: fields.len }, rest }
+            }
         })
     }
 

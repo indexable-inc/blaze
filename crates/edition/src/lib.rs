@@ -229,7 +229,7 @@ impl BlazeEdition {
     /// The blaze syntax extensions enabled by default for crates on this edition.
     pub const fn default_extensions(self) -> Extensions {
         match self {
-            BlazeEdition::Blaze2026_11 => Extensions::RECORDS,
+            BlazeEdition::Blaze2026_11 => Extensions::RECORDS.with(Extensions::ENUM_LITERALS),
             BlazeEdition::Blaze2027 => Extensions::BLAZE_2027,
         }
     }
@@ -371,6 +371,9 @@ impl Extensions {
     pub const NUMERIC: Extensions = Extensions { bits: 1 << 4 };
     /// `#![blaze::schedule]`: verified `#[blaze::schedule(...)]` lowering blocks.
     pub const SCHEDULE: Extensions = Extensions { bits: 1 << 5 };
+    /// `#![blaze::enum_literals]`: inferred enum variant literals and patterns (`.Variant`,
+    /// `.Variant(args...)`, `.Variant { fields... }`), enabled by default on `blaze-2026.11`.
+    pub const ENUM_LITERALS: Extensions = Extensions { bits: 1 << 6 };
     /// Every syntax extension enabled by default under [`BlazeEdition::Blaze2027`].
     pub const BLAZE_2027: Extensions = Extensions {
         bits: Self::UNIQ.bits
@@ -378,16 +381,18 @@ impl Extensions {
             | Self::RECORDS.bits
             | Self::COMPUTE.bits
             | Self::NUMERIC.bits
-            | Self::SCHEDULE.bits,
+            | Self::SCHEDULE.bits
+            | Self::ENUM_LITERALS.bits,
     };
     /// Every extension, in bit order: what a test walks to cover each set.
-    pub const ALL: [Extensions; 6] = [
+    pub const ALL: [Extensions; 7] = [
         Extensions::UNIQ,
         Extensions::ERROR_UNIONS,
         Extensions::RECORDS,
         Extensions::COMPUTE,
         Extensions::NUMERIC,
         Extensions::SCHEDULE,
+        Extensions::ENUM_LITERALS,
     ];
     /// How many low bits the set takes: one per extension.
     pub const BITS: u32 = Self::ALL.len() as u32;
@@ -448,6 +453,11 @@ impl Extensions {
     pub const fn schedule(self) -> bool {
         self.bits & Self::SCHEDULE.bits != 0
     }
+
+    /// Whether `#![blaze::enum_literals]` is on (enabled by default on Blaze editions).
+    pub const fn enum_literals(self) -> bool {
+        self.bits & Self::ENUM_LITERALS.bits != 0
+    }
 }
 
 #[cfg(test)]
@@ -495,14 +505,17 @@ mod blaze_edition_tests {
         assert_eq!(BlazeEdition::Blaze2027.rust(), Edition::Edition2024);
     }
 
-    /// `Blaze2027` enables closed effects by default and turns on all 6 syntax extensions;
-    /// `Blaze2026_11` keeps open effects and enables records by default.
+    /// `Blaze2027` enables closed effects by default and turns on all 7 syntax extensions;
+    /// `Blaze2026_11` keeps open effects and enables records and inferred enum literals by default.
     #[test]
     fn blaze_2027_closed_effects_and_default_extensions() {
         assert!(!BlazeEdition::Blaze2026_11.closed_effects_by_default());
         assert!(BlazeEdition::Blaze2027.closed_effects_by_default());
 
-        assert_eq!(BlazeEdition::Blaze2026_11.default_extensions(), Extensions::RECORDS);
+        assert_eq!(
+            BlazeEdition::Blaze2026_11.default_extensions(),
+            Extensions::RECORDS.with(Extensions::ENUM_LITERALS)
+        );
         assert_eq!(BlazeEdition::Blaze2027.default_extensions(), Extensions::BLAZE_2027);
 
         let all = Extensions::ALL.into_iter().fold(Extensions::NONE, Extensions::with);
@@ -513,15 +526,16 @@ mod blaze_edition_tests {
         assert!(Extensions::BLAZE_2027.compute());
         assert!(Extensions::BLAZE_2027.numeric());
         assert!(Extensions::BLAZE_2027.schedule());
+        assert!(Extensions::BLAZE_2027.enum_literals());
         assert!(!Extensions::BLAZE_2027.is_none());
     }
 
-    /// All 6 extension bits round-trip through `bits()`/`from_bits()`, unknown upper bits are
+    /// All 7 extension bits round-trip through `bits()`/`from_bits()`, unknown upper bits are
     /// refused, and every predicate checks its own bit exclusively.
     #[test]
     fn extensions_all_six_bits_round_trip() {
-        assert_eq!(Extensions::ALL.len(), 6);
-        assert_eq!(Extensions::BITS, 6);
+        assert_eq!(Extensions::ALL.len(), 7);
+        assert_eq!(Extensions::BITS, 7);
         assert!(Extensions::NONE.is_none());
         assert!(!Extensions::NONE.uniq());
         assert!(!Extensions::NONE.error_unions());
@@ -529,10 +543,11 @@ mod blaze_edition_tests {
         assert!(!Extensions::NONE.compute());
         assert!(!Extensions::NONE.numeric());
         assert!(!Extensions::NONE.schedule());
+        assert!(!Extensions::NONE.enum_literals());
 
         for raw in 0u8..=u8::MAX {
             if raw < (1u8 << Extensions::BITS) {
-                let ext = Extensions::from_bits(raw).expect("valid 6-bit mask");
+                let ext = Extensions::from_bits(raw).expect("valid 7-bit mask");
                 assert_eq!(ext.bits(), raw);
                 assert_eq!(ext.is_none(), raw == 0);
                 assert_eq!(ext.uniq(), raw & (1 << 0) != 0);
@@ -541,6 +556,7 @@ mod blaze_edition_tests {
                 assert_eq!(ext.compute(), raw & (1 << 3) != 0);
                 assert_eq!(ext.numeric(), raw & (1 << 4) != 0);
                 assert_eq!(ext.schedule(), raw & (1 << 5) != 0);
+                assert_eq!(ext.enum_literals(), raw & (1 << 6) != 0);
             } else {
                 assert_eq!(Extensions::from_bits(raw), None, "upper bit {raw:#x} must be refused");
             }

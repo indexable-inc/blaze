@@ -72,7 +72,7 @@ impl Bb {
         let start = self.segments.len() as u32;
         let name = self.ranged_segment(name, generic_args, true);
         let at = self.paths.len() as u32;
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None, inferred_enum: false });
         let expr = self.e(Expr::Path(PathIdx(at)));
         Ranged { expr, name, first_arg, anchor: None }
     }
@@ -85,7 +85,7 @@ impl Bb {
             name = self.ranged_segment(s, List::EMPTY, false);
         }
         let at = self.paths.len() as u32;
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None, inferred_enum: false });
         let expr = self.e(Expr::Path(PathIdx(at)));
         Ranged { expr, name, first_arg: None, anchor: None }
     }
@@ -96,7 +96,7 @@ impl Bb {
         let tstart = self.segments.len() as u32;
         self.ranged_segment(tr, List::EMPTY, false);
         let tpath = self.paths.len() as u32;
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start: tstart, len: 1 }, lang: None, anchor: None });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start: tstart, len: 1 }, lang: None, anchor: None, inferred_enum: false });
         let start = self.segments.len() as u32;
         let mut name = Range::default();
         for s in segments {
@@ -105,7 +105,7 @@ impl Bb {
         let at = self.paths.len() as u32;
         let ty_range = one(ANCHOR_AT + at);
         let anchor = Some(Anchor { ty, trait_: Some(PathIdx(tpath)), ty_range });
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor, inferred_enum: false });
         let expr = self.e(Expr::Path(PathIdx(at)));
         Ranged { expr, name, first_arg: None, anchor: Some(ty_range) }
     }

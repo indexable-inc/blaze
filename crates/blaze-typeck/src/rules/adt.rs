@@ -227,9 +227,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Reference, "Paths", "`Self`": "In an implementation, it refers to the type being
     /// implemented"). Still E0574: a struct or union prefix with a trailing segment, a name
     /// that is no variant, a prefix that is no ADT, more than one trailing segment.
-    pub(crate) fn struct_path(&mut self, at: At, path: PathIdx) -> Result<Option<(ItemKey, u32, TyList)>, Stop> {
+    pub(crate) fn struct_path(&mut self, at: At, path: PathIdx, expect: Expectation) -> Result<Option<(ItemKey, u32, TyList)>, Stop> {
         let bp = self.body.path(path)?;
         let segs = self.body.segment_list(bp.segments)?;
+        if bp.inferred_enum {
+            let Some(seg) = segs.first().copied() else {
+                return Ok(None);
+            };
+            let Some((k, variant, _, ctor, args)) = self.resolve_inferred_variant_info(at, seg.name, expect)? else {
+                return Ok(None);
+            };
+            self.defs.push((at, Def::Ctor { adt: k, variant, kind: ctor }));
+            return Ok(Some((k, variant, args)));
+        }
         let mut names: blaze_own::Vec<crate::ids::Name, Alloc<'a>> = blaze_own::Vec::with_capacity_in(segs.len(), self.alloc);
         for s in segs {
             names.push(s.name);
@@ -507,7 +517,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let inits = self.body.field_init_list(fields)?;
         if f.state == 0 {
             f.a = 0;
-            match self.struct_path(At::Expr(e), path)? {
+            match self.struct_path(At::Expr(e), path, f.expect)? {
                 Some((k, variant, args)) => {
                     let adt_ty = self.mk(TyView::Adt(k, args))?;
                     if let Some(hint) = f.expect.only_has_type() {

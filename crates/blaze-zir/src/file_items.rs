@@ -754,13 +754,17 @@ mod extensions_tests {
         );
         assert_eq!(
             detect_blaze_extensions("#![blaze::edition = \"2026.11\"]\nfn f() {}\n"),
-            Extensions::RECORDS
+            Extensions::RECORDS.with(Extensions::ENUM_LITERALS)
         );
         assert_eq!(
             detect_blaze_extensions(
                 "#![blaze::edition = \"2026.11\"]\n#![blaze::compute]\nfn f() {}\n"
             ),
-            Extensions::RECORDS.with(Extensions::COMPUTE),
+            Extensions::RECORDS.with(Extensions::ENUM_LITERALS).with(Extensions::COMPUTE),
+        );
+        assert_eq!(
+            detect_blaze_extensions("#![blaze::enum_literals]\nfn f() {}\n"),
+            Extensions::ENUM_LITERALS
         );
         assert_eq!(
             detect_blaze_extensions("#![blaze::edition = \"unknown\"]\nfn f() {}\n"),
@@ -801,6 +805,7 @@ mod extensions_tests {
             Extensions::COMPUTE,
             Extensions::NUMERIC,
             Extensions::SCHEDULE,
+            Extensions::ENUM_LITERALS,
             Extensions::BLAZE_2027,
         ];
         let surfaces = sets.map(|ext| {

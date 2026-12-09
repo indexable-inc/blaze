@@ -3717,3 +3717,67 @@ fn first_wave_crate_sources_pass_the_blaze_edition_gates() {
         assert!(found(&rules, source, scope).is_empty(), "{path}");
     }
 }
+
+#[test]
+fn blaze_edition_as_cast_errors_on_blaze_edition_and_is_noop_on_rust() {
+    let rule = Rule::BlazeEditionAsCast;
+    assert_eq!(rule.id(), 106);
+    assert_eq!(Template::BlazeEditionAsCast as u16, 1106);
+    assert_eq!(Template::BlazeEditionAsCast.rule(), rule);
+    assert_eq!(rule.name(), "blaze-edition-as-cast");
+    assert_eq!(rule.lint(), Some("blaze_edition_as_cast"));
+    assert_eq!(Rule::from_name("blaze-edition-as-cast"), Some(rule));
+    assert_eq!(Rule::from_lint("blaze_edition_as_cast"), Some(rule));
+
+    let blaze = RootMarks::read("#![blaze::edition = \"2026.11\"]");
+    let rust = RootMarks::NONE;
+    assert_eq!(blaze.levels(Levels::ADVICE).of(rule), Level::Error);
+    assert_eq!(rust.levels(Levels::ADVICE).of(rule), Level::Off);
+    assert_eq!(rust.levels(Step::Strict.levels()).of(rule), Level::Off);
+    assert!(blaze.rules(Step::Edition.rules()).runs(rule));
+    assert!(blaze.rules(Step::Strict.rules()).runs(rule));
+    assert!(!rust.rules(Step::Edition.rules()).runs(rule));
+    assert!(!rust.rules(Step::Strict.rules()).runs(rule));
+    assert!(!rust.rules(RuleSet::only(&[rule])).runs(rule));
+
+    let expected_off = blaze
+        .inherited()
+        .under(RootMarks::read("#![expect(blaze::blaze_edition_as_cast, reason = \"migrating\")]"));
+    assert_eq!(expected_off.levels(Step::Strict.levels()).of(rule), Level::Off);
+
+    let only = RuleSet::only(&[rule]);
+    let blaze_scope = blaze.scope(FILE);
+    for (src, expected_span) in [
+        ("fn f(x: i64) -> u32 { x as u32 }", "as u32"),
+        ("fn f(x: u8) -> i8 { x as i8 }", "as i8"),
+        ("fn f(x: usize) -> isize { x as isize }", "as isize"),
+        ("fn f(x: i32) -> f64 { x as f64 }", "as f64"),
+        ("fn f(x: u8) -> char { x as char }", "as char"),
+        ("fn f(x: i64) -> u32 { x as (u32) }", "as (u32)"),
+        ("fn f(x: i64) -> u32 { x as core::primitive::u32 }", "as core::primitive::u32"),
+        ("fn f(x: i64) -> u32 { x as ::std::primitive::u32 }", "as ::std::primitive::u32"),
+        ("fn f(p: *const u8) -> *const u32 { p as *const u32 }", "as *const"),
+        ("fn f(p: *mut u8) -> *mut () { p as *mut () }", "as *mut"),
+        ("fn f(p: *const u8) -> *const u32 { p as (*const u32) }", "as (*const u32)"),
+    ] {
+        let hits = found(&only, src, blaze_scope);
+        assert_eq!(hits, [("blaze-edition-as-cast", expected_span)], "{src}");
+        // Complete no-op on Rust 2015-2024 even if explicitly asked!
+        assert!(found(&only, src, FILE).is_empty(), "Rust must allow {src}");
+    }
+
+    // Controls that must NEVER fire even on Blaze editions.
+    for clean in [
+        "use core::primitive::u32 as MyU32;",
+        "use foo::bar as baz;",
+        "fn f(x: u8) -> u32 { <u32 as core::convert::From<u8>>::from(x) }",
+        "fn f(x: &u8) -> &dyn core::fmt::Debug { x as &dyn core::fmt::Debug }",
+        "fn f(x: &[u8; 4]) -> &[u8] { x as &[u8] }",
+        "fn f(g: fn(u32) -> u32) -> fn(u32) -> u32 { g as fn(u32) -> u32 }",
+        "fn f(x: u32) -> u64 { u64::from(x) }",
+        "fn f(p: *const u8) -> *const u32 { p.cast::<u32>() }",
+        "fn f() -> &'static str { \"x as u32 and p as *const u8\" }",
+    ] {
+        assert!(found(&only, clean, blaze_scope).is_empty(), "false positive on {clean}");
+    }
+}

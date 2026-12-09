@@ -166,7 +166,7 @@ impl BodyBuf {
         }
         let at = self.paths.0.len() as u32;
         with alloc = blaze_own::testing::heap().alloc() {
-            self.paths.0.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None });
+            self.paths.0.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None, inferred_enum: false });
         }
         PathIdx(at)
     }

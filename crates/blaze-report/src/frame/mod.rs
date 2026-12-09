@@ -1000,6 +1000,31 @@ const fn edition_fix_box(rule: &str) -> Option<FixBox<'static>> {
             code_lines: &["[package]", "build = false"],
         },
     ];
+    const AS_CAST: &[FixOption<'static>] = &[
+        FixOption {
+            label: "Use lossless widening with `From`",
+            file_hint: "",
+            command: "",
+            code_lines: &["let wide = u64::from(x);"],
+        },
+        FixOption {
+            label: "Use checked narrowing or sign conversion with `TryFrom`",
+            file_hint: "",
+            command: "",
+            code_lines: &["let narrow = u32::try_from(x)?;"],
+        },
+        FixOption {
+            label: "Use explicit truncation, float bitcasts, or pointer `.cast()`",
+            file_hint: "",
+            command: "",
+            code_lines: &[
+                "let low = x.truncate();",
+                "let bits = f.to_bits();",
+                "let float = f32::from_bits(bits);",
+                "let ptr = raw.cast::<u8>();",
+            ],
+        },
+    ];
     let options = match rule.as_bytes() {
         b"blaze-edition-forget" => FORGET,
         b"blaze-edition-proc-macro" => PROC_MACRO,
@@ -1007,6 +1032,7 @@ const fn edition_fix_box(rule: &str) -> Option<FixBox<'static>> {
         b"blaze-edition-deref-impl" => DEREF_IMPL,
         b"blaze-edition-manual-future" => MANUAL_FUTURE,
         b"blaze-edition-build-script" => BUILD_SCRIPT,
+        b"blaze-edition-as-cast" => AS_CAST,
         _ => return None,
     };
     Some(FixBox { title: "fix", options })

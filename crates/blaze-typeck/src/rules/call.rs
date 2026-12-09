@@ -196,12 +196,30 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(None)
     }
 
+    /// Returns whether `e` (peeling parentheses) is a leading-dot inferred enum variant path
+    /// (`.Variant` as the callee of `.Variant(args...)`).
+    fn is_inferred_variant_callee(&self, mut e: ExprId) -> Result<bool, Stop> {
+        for _ in 0..=self.body.exprs.len() {
+            match self.body.expr(e)? {
+                crate::body::Expr::Paren(inner) => e = inner,
+                crate::body::Expr::Path(p) => return Ok(self.body.path(p)?.inferred_enum),
+                _ => return Ok(false),
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn expr_call(&mut self, f: Frame, e: ExprId, callee: ExprId, args: List) -> Result<Flow, Stop> {
         let arg_ids = self.body.expr_list(args)?;
         match f.state {
             0 => {
+                let callee_expect = if self.is_inferred_variant_callee(callee)? {
+                    f.expect
+                } else {
+                    Expectation::None
+                };
                 self.resume(f, 1)?;
-                self.push_expr(callee, Expectation::None, Then::Nothing)?;
+                self.push_expr(callee, callee_expect, Then::Nothing)?;
                 Ok(Flow::Wait)
             }
             1 => {

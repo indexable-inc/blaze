@@ -343,6 +343,10 @@ fn atom_pat<S: Sink>(p: &mut Parser<'_, S>, recovery_set: TokenSet) -> Option<Co
             record_pat_field_list(p);
             m.complete(p, RECORD_PAT)
         }
+        // blaze, under `edition = "blaze-2026.11"` / `#![blaze::enum_literals]`:
+        // `.Variant`, `.Variant(a, b)`, `.Variant { x, .. }`.
+        // Leading `..` and `..=` are handled in `pattern_single_r_here` before `atom_pat`.
+        T![.] if p.nth(1) == IDENT && p.enum_literals_gate() => inferred_variant_pat(p),
         T!['('] => tuple_pat(p),
         T!['['] => slice_pat(p),
         T![!] => not_null_pat(p),
@@ -385,6 +389,25 @@ fn literal_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
 //     let Bar { .. } = ();
 //     let Bar(..) = ();
 // }
+fn inferred_variant_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
+    assert!(p.at(T![.]) && p.nth(1) == IDENT);
+    let m = p.start();
+    p.bump(T![.]);
+    name_ref(p);
+    let kind = match p.current() {
+        T!['('] => {
+            tuple_pat_fields(p);
+            TUPLE_STRUCT_PAT
+        }
+        T!['{'] => {
+            record_pat_field_list(p);
+            RECORD_PAT
+        }
+        _ => PATH_PAT,
+    };
+    m.complete(p, kind)
+}
+
 fn path_or_macro_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     assert!(paths::is_path_start(p));
     let m = p.start();

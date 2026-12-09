@@ -301,6 +301,12 @@ pub enum DiagCode {
     VerifiedByViolation,
     /// The value path resolves to the standard library's `mem::forget` in a Blaze edition.
     BlazeEditionForget,
+    /// An inferred enum variant (`.Variant`) has no known expected type (unconstrained).
+    InferredVariantNeedsType,
+    /// An inferred enum variant (`.Variant`) is checked against a known non-enum type.
+    InferredVariantNotEnum,
+    /// An inferred enum variant (`.Variant`) names a variant that does not exist on the expected enum.
+    InferredVariantUnknown,
 }
 
 impl DiagCode {
@@ -418,6 +424,9 @@ impl DiagCode {
             | DiagCode::ContractViolated
             | DiagCode::VerifiedByViolation => "E0000",
             DiagCode::BlazeEditionForget => "blaze-edition-forget",
+            DiagCode::InferredVariantNeedsType => "E0282",
+            DiagCode::InferredVariantNotEnum => "E0308",
+            DiagCode::InferredVariantUnknown => "E0599",
         }
     }
 }

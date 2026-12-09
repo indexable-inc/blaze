@@ -321,6 +321,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(())
     }
 
+    /// Returns whether `e` is a leading-dot inferred enum variant expression (`.Variant`,
+    /// `.Variant(args...)`, `.Variant { fields... }`, optionally wrapped in parentheses or `&`).
+    fn is_inferred_variant_expr(&self, mut e: ExprId) -> Result<bool, Stop> {
+        for _ in 0..=self.body.exprs.len() {
+            match self.body.expr(e)? {
+                Expr::Paren(inner) | Expr::Ref { operand: inner, .. } => e = inner,
+                Expr::Path(p) | Expr::Struct { path: p, .. } => return Ok(self.body.path(p)?.inferred_enum),
+                Expr::Call { callee, .. } => e = callee,
+                _ => return Ok(false),
+            }
+        }
+        Ok(false)
+    }
+
     /// `check_overloaded_binop` and the builtin fast path. `f.t` holds the left type, `f.u` the
     /// right variable, `f.a` the trait's output (a `Ty` index) and `f.b` what was done about
     /// the operator's trait (0: asked, does not hold; 1: registered; 2: no such lang trait;
@@ -329,6 +343,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn binop(&mut self, mut f: Frame, e: ExprId, op: BinOp, lhs: ExprId, rhs: ExprId, assign: bool) -> Result<Flow, Stop> {
         match f.state {
             0 => {
+                // Reversed comparison `.Variant == expr`: check `rhs` first so its known enum
+                // type flows into `lhs` as `Expectation::HasType(rhs_ty)`.
+                if !assign
+                    && category(op) == Category::Comparison
+                    && self.is_inferred_variant_expr(lhs)?
+                    && !self.is_inferred_variant_expr(rhs)?
+                {
+                    self.resume(f, 10)?;
+                    self.push_expr(rhs, Expectation::None, Then::Nothing)?;
+                    return Ok(Flow::Wait);
+                }
                 self.resume(f, 1)?;
                 self.push_expr(lhs, Expectation::None, Then::Nothing)?;
                 Ok(Flow::Wait)
@@ -349,11 +374,41 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 } else {
                     self.binop_lookup(&mut f, e, op, assign, rhs_var)?;
                 }
+                // Comparison with inferred variant `expr == .Variant`: supply `lhs_ty` as the
+                // expected enum type while still coercing the result to `rhs_var`.
+                let rhs_expect = if !assign
+                    && category(op) == Category::Comparison
+                    && self.is_inferred_variant_expr(rhs)?
+                {
+                    Expectation::HasType(lhs_ty)
+                } else {
+                    Expectation::HasType(rhs_var)
+                };
                 self.resume(f, 2)?;
-                self.push_expr(rhs, Expectation::HasType(rhs_var), Then::Coerce { to: rhs_var, two_phase: false })?;
+                self.push_expr(rhs, rhs_expect, Then::Coerce { to: rhs_var, two_phase: false })?;
                 Ok(Flow::Wait)
             }
-            _ => {
+            10 => {
+                let rhs_ty = self.try_structurally_resolve(self.ret)?;
+                f.u = rhs_ty;
+                self.resume(f, 11)?;
+                self.push_expr(lhs, Expectation::HasType(rhs_ty), Then::Nothing)?;
+                Ok(Flow::Wait)
+            }
+            state => {
+                if state == 11 {
+                    let lhs_ty = self.try_structurally_resolve(self.ret)?;
+                    f.t = lhs_ty;
+                    f.b = 0;
+                    f.a = self.common.err.0;
+                    let lhs_shape = builtin_ops::shape(self.view(lhs_ty));
+                    if builtin_ops::defers(op, assign, lhs_shape) {
+                        f.b = 3;
+                    } else {
+                        let rhs_ty = f.u;
+                        self.binop_lookup(&mut f, e, op, assign, rhs_ty)?;
+                    }
+                }
                 // rustc's `resolve_vars_with_obligations` on both sides: an operand whose type
                 // is a projection still pending (`count + t[1]`, `t[1]`'s type `<Table as
                 // Index<usize>>::Output`) is normalized BEFORE builtin is decided, so the

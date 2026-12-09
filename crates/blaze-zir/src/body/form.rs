@@ -1320,6 +1320,14 @@ pub enum Expr {
         iter: ExprId,
         body: ExprId,
     },
+    /// An inferred enum variant literal (`edition = "blaze-2026.11"` / `#![blaze::enum_literals]`):
+    /// - Unit variant or tuple-variant callee `.Variant`: `fields: None, base: StructBase::None`
+    /// - Struct variant `.Variant { fields.., ..base }`: `fields: Some(list), base`
+    InferredVariant {
+        name: NameIdx,
+        fields: Option<List>,
+        base: StructBase,
+    },
 }
 
 const BIN_OPS: [BinOp; 18] = [
@@ -1466,6 +1474,18 @@ impl Expr {
             E::Defer(e) => Node { a: e.0, ..n(40) },
             E::ReflectedField { base, field } => Node { a: base.0, b: field.0, ..n(41) },
             E::OutRef { operand } => Node { a: operand.0, ..n(42) },
+            E::InferredVariant { name, fields, base } => {
+                let (base_flags, c) = match base {
+                    StructBase::None => (0u16, NONE),
+                    StructBase::Expr(e) => (1u16, e.0),
+                    StructBase::Defaults => (2u16, NONE),
+                };
+                let (has_fields, b, d) = match fields {
+                    Some(l) => (4u16, l.start, l.len),
+                    None => (0u16, 0, 0),
+                };
+                Node { a: name.0, b, c, d, ..n(43).with(base_flags | has_fields) }
+            }
         }
     }
 
@@ -1586,6 +1606,19 @@ impl Expr {
             40 => E::Defer(ExprId(n.a)),
             41 => E::ReflectedField { base: ExprId(n.a), field: ExprId(n.b) },
             42 => E::OutRef { operand: ExprId(n.a) },
+            43 => {
+                if n.flags & !7 != 0 {
+                    return Err(err);
+                }
+                let fields = if n.flags & 4 != 0 { Some(list(n.b, n.d)) } else { None };
+                let base = match n.flags & 3 {
+                    0 => StructBase::None,
+                    1 => StructBase::Expr(ExprId(n.c)),
+                    2 => StructBase::Defaults,
+                    _ => return Err(err),
+                };
+                E::InferredVariant { name: NameIdx(n.a), fields, base }
+            }
             _ => return Err(err),
         })
     }
@@ -1660,6 +1693,20 @@ pub enum Pat {
         fields: List,
         rest: bool,
     },
+    /// An inferred enum variant pattern (`edition = "blaze-2026.11"` / `#![blaze::enum_literals]`):
+    /// `.Variant`, `.Variant(a, b, ..)`, or `.Variant { x, .. }`.
+    InferredVariant {
+        name: NameIdx,
+        kind: InferredVariantPat,
+    },
+}
+
+/// The payload shape of a [`Pat::InferredVariant`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InferredVariantPat {
+    Unit,
+    Tuple { elems: List, rest: Option<u32> },
+    Struct { fields: List, rest: bool },
 }
 
 fn ann_bits(ann: BindAnn) -> u16 {
@@ -1728,6 +1775,15 @@ impl Pat {
             P::Record { fields, rest } => {
                 Node { a: fields.start, b: fields.len, ..n(16).with(u16::from(rest)) }
             }
+            P::InferredVariant { name, kind } => match kind {
+                InferredVariantPat::Unit => Node { a: name.0, ..n(17).with(0) },
+                InferredVariantPat::Tuple { elems, rest } => {
+                    Node { a: name.0, b: elems.start, c: elems.len, d: opt(rest), ..n(17).with(1) }
+                }
+                InferredVariantPat::Struct { fields, rest } => {
+                    Node { a: name.0, b: fields.start, c: fields.len, ..n(17).with(if rest { 3 } else { 2 }) }
+                }
+            },
         }
     }
 
@@ -1762,6 +1818,16 @@ impl Pat {
             14 => P::Rest,
             15 => P::MacroCall { row: RowIdx(n.a) },
             16 => P::Record { fields: list(n.a, n.b), rest: n.flags & 1 != 0 },
+            17 => {
+                let kind = match n.flags {
+                    0 => InferredVariantPat::Unit,
+                    1 => InferredVariantPat::Tuple { elems: list(n.b, n.c), rest: unopt(n.d) },
+                    2 => InferredVariantPat::Struct { fields: list(n.b, n.c), rest: false },
+                    3 => InferredVariantPat::Struct { fields: list(n.b, n.c), rest: true },
+                    _ => return Err(err),
+                };
+                P::InferredVariant { name: NameIdx(n.a), kind }
+            }
             _ => return Err(err),
         })
     }
