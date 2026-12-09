@@ -4,48 +4,46 @@
 blaze owns every layer of a 2040 Rust stack (lang, comptime, std, bstd, MIR/LIR, ABI, JIT/PGO,
 builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows & bare metal.
 
-- **Open your third eye (silicon & speed-of-light):** 0-cost sans-IO cores hitting **SOL** (0-RTT
-  UDP+FEC, min RTT) & **silicon** (<=10%, 0-copy DMA/NVMe, SIMD/L1/SoA; NO TCP/HTTP/tarballs): NIC
-  -> `io_uring`/`AF_XDP` -> ConnectX `mlx5`/BlueFlame/RDMA -> ZNS/NVMe-oF/CXL/SME2/GPU/SmartNIC.
-  Name bottleneck (BLAKE3+FEC, `IXTP01`, HW SFI, CAS) & FPGA/ASIC payback.
-- **Rethink protocols & barriers (`Max`, never `Sum`):** Replace legacy protocols, tarballs, probes,
-  multi-RTT handshakes & barriers: single-flight streams, Bloom/batch deltas, racing+cancel, BDP
-  stealing, Kahn wake DAGs, 0-copy wire. Overlap net/disk/CPU/build/agents.
-- **Subtraction-first (2040 SOTA; 0 backcompat):** Absorb scaffolding/runners/wrappers into
-  `blaze`/`bstd` & delete legacy (<0 LOC; 0 Python). Unify PL: 1 `using` (caller/alloc/witness),
-  exhaustive IR subsets (0 `_ =>`), lossless `ErrA | ErrB`, 1 `LinearObligation`+`machine`,
-  `#[repr(wire/soa)]`; parallel subagents fix ALL gaps.
-- **Author/lints vs optimizer:** (1) **Author+lints** own layout (`#[repr(soa)]`), effects
-  (`#[blaze::pure]`, `using`), alloc & algos (check-time/PGO, no heuristics). (2) **Functional**
-  (`.iter().map/filter/fold`, `zip_exact`, `reduce`, `machine`, `#[repr(wire)]`) -> 0-cost
-  (`defunc`/inline/SROA/`PURE`/`stream_fusion`/`bce_hoist`/TCO). (3) **Optimizer** owns silicon
-  (regalloc, `NEON/SVE/SME2/AVX`/GPU, unroll, sched; cheap auto-SoA/heap->stack: crates.io only).
-- **Minimize `E[T_done]`:** Gate `>2m` on `E[T]=T/P`, `forbid` (`P=0`), `at <t>`; run parallel `a`
-  if `p*T_saved>(1-p)*C_contention` (defer only on `(worker,file)`/dep or higher `E[T_done]`); `>5m`
-  bug => `E[bugs_left]>=2` + `<30s` `canary_ladder`; fast hops: bootstrap only (`62`).
-- **Tradeoff order:** incremental + lints (huge crates, post-reboot, tests) > remote/P2P (R2/LAN,
-  cross-worktree) > memory > cold > non-blocking GC > disk. NEVER cache/alloc/invalidate per crate.
-- **Architecture ([bottom.md](docs/plan/design/bottom.md)):** content-addressed item records written
-  once, read in place (page cache only); stateless + expiry helper; forward wake (no dep graph);
-  **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`); opt-in `std`; no migration.
-- **LLM-first (REPL primary; minimal CLI):** `blaze repl` / stateful `blaze eval --session` /
-  `blaze_eval` MCP (+ `blaze-shell`/ADTs/`blaze-tab`/RPC, 0 SDKs) is the primary typed interface for
-  agents & power workflows; minimal CLI (`check/build/run/test/repl/eval`) for first-time humans.
-- **Scope, stack & FV:** `reth`/`tempo`/`blaze`; `check/build/run/test`; `#![no_std]` sans-IO
-  `bstd`+`using alloc`; not now: `watch`, Buck/Bazel, remote runs. `blaze` builds all (0
-  `cargo`/`rustc`); T0 `reflect`/`inline for`/`soa`; T1 Lean4 SFI `x26`/`x23` `pal::ix` (`.do`
-  V1->V2); T2 `hvbox`/KVM/WHPX Sentry. FV: 99% types, 1% `requires/ensures`, 0.01% Lean4.
-- **Before work:** Sync `origin/main` first. Root: ONLY `invoke_subagent`/`send_message` (`scripts
-  --bin tasks`). Subagents: read `must_read_blaze`, `agents/LIVE_REALITY.md`, `docs/README.md`; log
-  gaps (`agents/feature-requests.md`, `docs/philosophy.md`). HTML: `generative_ui` (`<agent-embed
+**Mandatory `.orc` gate (NO prose timeouts or magic numbers):** Before ANY `>2m`
+build/test/bench/CI/deploy or skip/deferral, run `blaze run -q -p scripts --bin swarm`
+(`validate`/`start --bg --no-ui`/`updates`/`calibrate`/`kpi`/`ab`) over
+`tools/orc/{priors,kpis,machines}.tab` and cite the receipt.
+
+- **1. Long-Horizon Decision Theory (`.orc`):** Minimize `J(a) = E[T_now] + γ·N_siblings·E[T_recur]`
+  (Bellman: root-cause/PL/lint beats patches); gate `>2m` on `priors.tab` + `forbid(bin, mode)` +
+  Bayesian checkpoints (`at <t>`); assume `E[bugs_left]>=2` & run `<30s` oracles (`canary_ladder`,
+  `smith`, `perfladder`) first; parallel side work if `p·T_saved > (1-p)·C_contention`; flag **>50%
+  speedups** with **`🚨`**; log to `kpis.tab` + `swarm -- calibrate` (Brier).
+- **2. Speed-of-Light & Silicon Floor:** Zero-cost `#![blaze::sans_io]` cores hitting `<=10%` of
+  HW/SOL floor (`Max` not `Sum`, 0-RTT UDP+FEC, single-flight, Kahn wake, LPT; NIC ->
+  `io_uring`/`AF_XDP` -> `mlx5`/RDMA -> ZNS/CXL/SME2/GPU/SmartNIC; name bottleneck + FPGA/ASIC
+  payback). Verify scaling via `perfladder` (Theil-Sen `α̂<=1.35`, Amdahl `s`, interleaved `AB`/`BA`
+  + `BF10` via `swarm -- ab`). Author+lints own layout/effects/algos; functional style erases to
+  0-cost; optimizer owns silicon.
+- **3. Subtraction-First & Prevent-by-Construction:** Zero backcompat; absorb/delete legacy
+  scaffolding & dual paths (`<0` LOC, 0 Python); 1-concept-1-home (`1 using`, exhaustive IR with 0
+  `_ =>`, `ErrA | ErrB`, `1 LinearObligation`+`machine`, `#[repr(wire/soa)]`). On every failure
+  explain why in plain prose & prevent the class via type/proof/lint/`blaze-sim` DST.
+- **4. Own the 2040 Stack & Dogfood Blaze:** `edition = "blaze-2026.11"` (see `must_read_blaze`);
+  `blaze` builds `blaze` (0 `cargo`/`rustc`/Python); LLM-first typed REPL/`blaze eval
+  --session`/`blaze_eval` MCP + `blaze-tab`/RPC (minimal CLI); T0 `reflect`/`comptime`/`soa` -> T1
+  Lean-4 SFI (`x26`/`x23` `pal::ix`) -> T2 `hvbox` Sentry; FV: 99% types, 1% `requires/ensures`,
+  0.01% Lean4.
+- **Tradeoff & Architecture ([bottom.md](docs/plan/design/bottom.md)):** incremental+lints >
+  remote/P2P > memory > cold > GC > disk (no per-crate cache/alloc). Item records written once, read
+  in place (page cache only); stateless + expiry helper; forward wake; **JIT-first (0 stubs):** lazy
+  JIT + `CodeRecord`s + PGO (`BPG1`); scope `reth`/`tempo`/`blaze`.
+- **Before work:** Sync `origin/main`. Root: ONLY `invoke_subagent`/`send_message` (`scripts --bin
+  tasks`). Subagents: read `must_read_blaze`, `agents/LIVE_REALITY.md`, `docs/README.md`; log gaps
+  (`agents/feature-requests.md`, `docs/philosophy.md`). HTML: `generative_ui` (`<agent-embed
   src="file:///..."></agent-embed>`, inline CSS/`var(--*)`, no CDN/`path`/`height`).
 
 ## Communication
 
 - **Short and high-level by default (3–6 lines).** Answer first in plain English with the outcome,
   real bottleneck, or root cause; skip status walls, checklists, and internal plumbing unless asked.
-- **Separate facts from guesses naturally.** State clearly what was directly verified vs. what is a
-  guess, in normal English (no emoji or forced percentage tags).
+- **Separate facts from guesses naturally.** State what was directly verified vs. guessed in plain
+  English (no filler emoji/percent tags; reserve `🚨` for >50% `.orc` speedup alerts).
 - **Use human numbers.** Round times and counts (`~10 minutes`, `~700 files`) and leave out commit
   hashes, run IDs, and PR lists unless asked.
 - **When something fails, explain why and how to prevent it for good** — plain prose, no emojis.
@@ -79,13 +77,13 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
 - **102. failing-e2e-first**: No unit-tested islands: live caller (blaze::test_only), no dropped sessions/stubs; red->green E2E.
 
 ### Speed and tracing (skill `perf-and-tracing`)
-- **16. slow-is-p0-traced**: Slow/large is P0: trace vs speed-of-light/HW floor, replace wrong arch; quote cold/warm/inc+cores.
-- **88. sharpen-your-tools**: argmin E[T_done]: >2m forbid/at <t>; parallel p*T_saved>(1-p)*C; >5m bug => E[bugs_left]>=2 oracle.
+- **16. slow-is-p0-traced**: Slow/large is P0: trace vs SOL/HW floor, verify via perfladder/orc ab; quote cold/warm/inc+cores.
+- **88. sharpen-your-tools**: Gate >2m via scripts --bin swarm (.orc): priors/forbid/at <t>, Bellman fix, E[bugs_left]>=2 oracle.
 - **100. pipeline-dont-barrier**: Min barriers (Max, not Sum): 0-RTT streams, Bloom deltas, racing, Kahn wake, LPT heaviest-first.
 
 ### Evidence and debugging (skill `debugging`)
 - **17. ask-the-profile-first**: Explain a slow, rerun or grown build from its profile before guessing or measuring.
-- **61. claims-from-evidence**: Separate verified facts from guesses in plain English; calibrate forecasts to misses; falsify.
+- **61. claims-from-evidence**: Separate verified facts from guesses; log to kpis.tab & calibrate via orc (Brier); falsify first.
 
 ### Design and changing code (skill `changing-code`)
 - **24. whole-ports**: Subtraction-first (0 backcompat): 1-cut migrations (delete old at once, zero dual paths) in 1 port.
@@ -100,8 +98,8 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
 ### Building, lanes and machines (skill `build-and-test`)
 - **2. blaze-builds-blaze**: blaze builds blaze (0 cargo/rustc): JIT/--bundle+PGO; local blaze/stage0 AOT recovers broken bin.
 - **34. work-on-the-mac**: Run agent work on Mac (no VM/AWS); cross-compile all OS targets on 1 fast CI runner (--target).
-- **48. agents-are-a-cost**: Root delegates; run a if E[T_done|a]<E[T_done|wait] & no (worker,file)/dep witness; 1 merge train.
-- **69. every-command-has-a-timeout**: Timeout every command; skeptical pre-mortem before/during >2m loops; a hang is a bug to report.
+- **48. agents-are-a-cost**: Root delegates; run parallel a via .orc when p*T_saved>(1-p)*C & disjoint witness; 1 merge train.
+- **69. every-command-has-a-timeout**: Timeout via .orc priors.tab (no prose guesses); pre-mortem >2m loops; a hang is a bug to report.
 - **105. no-scratch-store-bypass**: Never bypass a broken ~/.blaze/store with scratch /tmp BLAZE_HOME; stop and fix store bugs as P0.
 
 ### Landing (skill `landing`)

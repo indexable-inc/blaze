@@ -1,6 +1,6 @@
 ---
 name: debugging
-description: "How to find out why a blaze run did what it did from what it records: `.blaze/profile.txt` (each phase's tasks planned and entered, wasted entries, why tasks were entered), `.blaze/start.txt`, `--stats`, `--status-every` and the signal status, `blaze why <file[::item]>` and `blaze explain <status>`. Also the method: reproduce, capture, claim a cause, remove it and watch the effect go, never silently bypassing a broken shared `~/.blaze/store` with a scratch `/tmp` `BLAZE_HOME` (stop/escalate and fix store bugs immediately as P0), defaulting to code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c model_reasoning_effort=low` for heavy codebase exploration and bug diagnosis (escalating to `medium`/`high` only when stuck on a hard bug; zero git/PR/CI/deploy ops; our `inherit`-model workers orchestrate, verify, and land), **Prevent-by-Construction on Failure** (on any build, test, CI, or runtime failure, explain in plain prose why it failed and what cleaner code, type/invariant, PL/`bstd` feature, or lint prevents the entire failure class by construction, and implement it — never point-patch), and separating verified facts from guesses in plain English (giving probabilities or ranges only when asked for an estimate or forecast). Adding spans and making a speed claim are `perf-and-tracing`; how memory is meant to be held is `memory-and-data`. Load before debugging a slow, rerunning, memory-hungry or non-converging build, before reading the profile, and before making a claim about why a build did something."
+description: "How to find out why a blaze run did what it did from what it records: `.blaze/profile.txt` (each phase's tasks planned and entered, wasted entries, why tasks were entered), `.blaze/start.txt`, `--stats`, `--status-every` and the signal status, `blaze why <file[::item]>` and `blaze explain <status>`, plus **`.orc` causal telemetry & inner oracles**: `blaze run -q -p scripts --bin swarm -- kpi report` (BOCPD changepoint detection & Pearl back-door stratification over `tools/orc/kpis.tab`), `scripts --bin swarm -- calibrate` (Brier score & bias factor over `tools/orc/priors.tab` + `forbid(bin, mode)`), `scripts --bin swarm -- ab` (interleaved `AB`/`BA` + `BF10`), and `<30s` inner falsifiers (`canary_ladder`, `smith`, `perfladder`) assuming `E[bugs_left] >= 2` before re-entering slow outer loops. Also the method: reproduce, capture, claim a cause, remove it and watch the effect go, never silently bypassing a broken shared `~/.blaze/store` with a scratch `/tmp` `BLAZE_HOME` (stop/escalate and fix store bugs immediately as P0), defaulting to code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c model_reasoning_effort=low` for heavy codebase exploration and bug diagnosis (escalating to `medium`/`high` only when stuck on a hard bug; zero git/PR/CI/deploy ops; our `inherit`-model workers orchestrate, verify, and land), **Prevent-by-Construction on Failure** (on any build, test, CI, or runtime failure, explain in plain prose why it failed and what cleaner code, type/invariant, PL/`bstd` feature, or lint prevents the entire failure class by construction, and implement it — never point-patch), and separating verified facts from guesses in plain English. Adding spans and making a speed claim are `perf-and-tracing`; how memory is meant to be held is `memory-and-data`. Load before debugging a slow, rerunning, memory-hungry or non-converging build, before reading the profile, and before making a claim about why a build did something."
 ---
 
 # Debugging blaze from its profile
@@ -13,9 +13,11 @@ Every check already records each phase's tasks planned and entered, its wasted e
 were entered, in `.blaze/profile.txt` in the checkout; `blaze run` writes its start to
 `.blaze/start.txt`, and `--stats` prints one line at exit (a path that records nothing is
 unfinished: `slow-is-p0-traced`). A why question (slow, rerunning, memory-hungry, idle workers,
-hung) starts with those lines, `blaze why <file[::item]>`, `blaze explain <status>` or a stack
-sample of the hang, and quotes them. A guess or a fresh experiment comes only after the lines can't
-answer, and then the gap gets a counter or a line in the profile.
+hung) starts with those lines, `blaze why <file[::item]>`, `blaze explain <status>`, `blaze run -q
+-p scripts --bin swarm -- kpi report` (BOCPD changepoints & Pearl back-door stratification over
+`tools/orc/kpis.tab`), `perfladder` scaling diagnostics, or a stack sample of the hang, and quotes
+them. A guess or a fresh experiment comes only after the lines can't answer, and then the gap gets a
+counter or a line in the profile.
 
 ## guard-the-cause (rule 54)
 
@@ -69,84 +71,102 @@ rounded human numbers like `~10 minutes` or `~700 files` — omit raw run IDs, c
 IDs, PR lists, or overly exact big numbers like `594.8s`/`294,676` unless the user asks for exact
 IDs or metrics). What you have not looked at is said as such: "not measured", "I have not checked",
 or "my guess, unverified:", and a guess is followed by the check that would settle it, run before
-the next claim builds on it. **Separate verified facts from guesses naturally (truth-seeking over
-optimism):** state clearly what you directly observed or measured in this session versus what is a
-guess, hypothesis, or untested gate — in normal English, without emoji tags or forced percentage
-tags on casual prose. Only give probabilities or ranges when the user actually asks for an estimate
-or forecast, and condition any forecast or ETA on your actual hit/miss rate in the current task (if
-the last few attempts each uncovered an unexpected failure, say so plainly and widen your range).
-Never call an unverified fix "the last bug" or give a tight single-point ETA over unverified steps;
-name what is verified and what could still fail. **Adversarial pre-flight falsification:** before
+the next claim builds on it. **Empirical KPI ledger & Brier calibration (`.orc` `scripts --bin
+swarm`):** Log every real build, check, or benchmark run via `blaze run -q -p scripts --bin swarm --
+kpi record --rev <id> --crate <name> ...` (backed by `tools/orc/kpis.tab`) and track forecast
+accuracy via `blaze run -q -p scripts --bin swarm -- calibrate` (Brier score & bias factor over
+`tools/orc/priors.tab`). Never substitute uncalibrated prose duration guesses when
+`from_history("<job_key>")` or `.orc` calibration exists. **Separate verified facts from guesses
+naturally (truth-seeking over optimism):** state clearly what you directly observed or measured in
+this session versus what is a guess, hypothesis, or untested gate — in normal English, without
+filler emoji tags or forced percentage tags on casual prose (reserve `🚨` solely for `>50%` `.orc`
+speedup alerts). Only give probabilities or ranges when the user actually asks for an estimate or
+forecast, and condition any forecast or ETA on your actual hit/miss rate in the current task (if the
+last few attempts each uncovered an unexpected failure, say so plainly and widen your range). Never
+call an unverified fix "the last bug" or give a tight single-point ETA over unverified steps; name
+what is verified and what could still fail. **Adversarial pre-flight falsification:** before
 committing to a slow build, long run, or broad claim, spend seconds actively trying to *disprove* it
-with the cheapest probe available — enumerate *all* failure instances, stubs, or callers (not just
-the first crash) and verify prerequisites hold before paying the full cost. Never turn a prior about
-how such systems usually behave (Rust release builds are LLVM-bound, a daemon restart loses state,
-this error usually means that) or a label on a status line (a task kind named `codegen` is not LLVM)
-into a sentence in the indicative. A number has its source and its tree (`measure-the-exact-tree`);
-a why has its rows (`ask-the-profile-first`); a works has its command and exit status, of the
-program itself being run: that it compiled or passed a check says only that it compiled
-(`proof-before-merge`). A pass counts only with proof that the check ran: the count of tests that
-ran (not `test result: ok`, which a filter that matched nothing prints with `0 passed`), the exit
-status and the output the measured program itself prints, a generator's last line saying what it
-wrote; the absence of a failure is evidence of nothing, and a check, a row or a gate step that can
-succeed having run nothing is a bug to fix where it is found (`blaze test` refuses a run of no test;
-a harness row goes through harness/v2/ran.py). When the evidence is lost or the tool could not run,
-say that, not the conclusion you expected. Read raw output before a filtered copy: save what a
-command printed to a file, filter only with patterns anchored to the lines they drop, and say that
-something is missing (a row, a step, a line) only after reading the raw file; an unanchored `grep
--v` once deleted the rows it was then reported a tool had not printed. A date is a claim too: say
-when something will work only with the measured run that date rests on, and otherwise name the run
-that will give the number. The same holds for proposed optimizations and roadmap estimates: never
-eyeball a projected speedup, memory drop, or size win without stating the measured total and the
-target component's measured share (Amdahl bound).
+with the cheapest probe available (`canary_ladder`, `smith`, `perfladder`) — enumerate *all* failure
+instances, stubs, or callers (not just the first crash) and verify prerequisites hold before paying
+the full cost. Never turn a prior about how such systems usually behave (Rust release builds are
+LLVM-bound, a daemon restart loses state, this error usually means that) or a label on a status line
+(a task kind named `codegen` is not LLVM) into a sentence in the indicative. A number has its source
+and its tree (`measure-the-exact-tree`); a why has its rows (`ask-the-profile-first`); a works has
+its command and exit status, of the program itself being run: that it compiled or passed a check
+says only that it compiled (`proof-before-merge`). A pass counts only with proof that the check ran:
+the count of tests that ran (not `test result: ok`, which a filter that matched nothing prints with
+`0 passed`), the exit status and the output the measured program itself prints, a generator's last
+line saying what it wrote; the absence of a failure is evidence of nothing, and a check, a row or a
+gate step that can succeed having run nothing is a bug to fix where it is found (`blaze test`
+refuses a run of no test; a harness row goes through harness/v2/ran.py). When the evidence is lost
+or the tool could not run, say that, not the conclusion you expected. Read raw output before a
+filtered copy: save what a command printed to a file, filter only with patterns anchored to the
+lines they drop, and say that something is missing (a row, a step, a line) only after reading the
+raw file; an unanchored `grep -v` once deleted the rows it was then reported a tool had not printed.
+A date is a claim too: say when something will work only with the measured run that date rests on,
+and otherwise name the run that will give the number. The same holds for proposed optimizations and
+roadmap estimates: never eyeball a projected speedup, memory drop, or size win without stating the
+measured total and the target component's measured share (Amdahl bound).
 
 ## sharpen-your-tools (rule 88)
 
-**Expected-Time Minimization (`argmin E[T_done]`) across compiler dev, CI/releases, debugging, and
-agent orchestration:** Minimize expected wall-clock time to verified completion `E[T_done]`. (1)
-**Outer-loop gate, `forbid(bin, mode)` (`P = 0`), `at <t>` checkpoints & fast-loop-first:** Before
-launching ANY `> 2 min` command (full build, `--aot-experimental`, CI, release, long benchmark),
-compute `E[T] = T / P(pass)` — never launch a long command with low or zero `P(pass)` when a cheaper
-falsifier or fix lowers `E[T_done]`. **Memoize `forbid(bin, mode)` traps (`P = 0`):** once a `(bin,
-mode)` combination is known broken/dead, record it immediately so no lane burns minutes on `E[T] =
-∞`. **Fix the broken fast inner loop instead of routing around it:** when a ~2m fast inner loop
-(lazy-JIT build, targeted unit/DST test) breaks, fix that fast inner loop directly rather than
-routing around it with a 10× slower outer loop (`--aot-experimental`, full workspace rebuild, or
-remote CI). **Attach explicit `at <t>` soft-budget checkpoints:** every `> 2 min` run declares
-concrete `at <t>` checkpoints (e.g. `at 30s`, `at 2m`) to verify live spans/progress or kill and
-pivot early instead of blindly waiting out the hard timeout. (2) **Geometric Bug Posterior
-(`E[bugs_left] >= 2`) & `< 30s` In-Process Inner Falsifier:** After fixing any bug in a `> 5m` outer
-loop (cost `T_out`), assume posterior `E[bugs_left] >= 2` (never `0` / "last bug"). With `K =
+**Mandatory `.orc` Mathematical Execution Gate (`blaze run -q -p scripts --bin swarm` +
+`tools/orc/{priors,kpis,machines}.tab`):** Minimize long-horizon expected completion time across
+compiler dev, CI/releases, debugging, and agent orchestration — NEVER fake timeouts or duration
+estimates in prose (`timeout 300s`, `"~10m"`). Before ANY `> 2 min` build, test, bench, CI, deploy,
+or skip/deferral, run `blaze run -q -p scripts --bin swarm` (`validate <plan.orc>`, `start
+<plan.orc> --bg --no-ui`, `updates <run_id>`, `status <run_id>`, `abort <run_id>`, `calibrate`, `kpi
+record`/`report`, `ab`) backed by `tools/orc/{priors,kpis,machines}.tab` (layered under
+`~/.blaze/orc/{history,kpis}.tab`) and cite the `.orc` receipt. (1) **Bellman Fix Amortization
+(`J(a) = E[T_now] + γ·N_siblings·E[T_recur]`):** Model non-trivial fixes in `.orc` (`fix "..."` with
+`five_whys`, `sibling_sites: measured(N, from: "blaze query ...")`, `t_recur`, `gamma: 0.9`) so
+long-horizon math biases structurally toward root-cause/type/PL/lint fixes over point patches. (2)
+**Outer-loop gate, `forbid(bin, mode)` (`P = 0`), Bayesian `at <t>` checkpoints & fast-loop-first:**
+Gate every `> 2 min` command on empirical `from_history("<job_key>")` priors and `E[T] = T /
+P(pass)` — never launch a long command with low or zero `P(pass)` when a cheaper falsifier or fix
+lowers `E[T_done]`. **Memoize `forbid(bin, mode)` traps (`P = 0`):** once a `(bin, mode)`
+combination is known broken/dead, record it in `.orc` history immediately so no lane burns minutes
+on `E[T] = ∞`. **Fix the broken fast inner loop instead of routing around it:** when a ~2m fast
+inner loop (lazy-JIT build, targeted unit/DST test) breaks, fix that fast inner loop directly rather
+than routing around it with a 10× slower outer loop (`--aot-experimental`, full workspace rebuild,
+or remote CI). **Attach explicit Bayesian `at <t>` survival checkpoints:** every `> 2 min` run
+declares concrete `probe every ...` + `stop_when:` + `at <t>` checkpoints to verify live
+spans/progress or abort and pivot early. (3) **Geometric Bug Posterior (`E[bugs_left] >= 2`) & `<
+30s` Inner Oracles (`canary_ladder`, `smith`, `perfladder`):** After fixing any bug in a `> 5m`
+outer loop (cost `T_out`), assume posterior `E[bugs_left] >= 2` (never `0` / "last bug"). With `K =
 E[bugs_left] >= 2`, re-entering the slow outer loop directly costs `(K + 1) * T_out`, whereas
-running/expanding a `< 30s` in-process inner falsifier (`t_in`, setup `T_oracle`, e.g. `blaze test
--p blaze-ladder --test canary_ladder` or a targeted unit/DST repro) costs `T_oracle + K*t_in + T_out
-<< (K+1)*T_out`. Always run 5-Whys to find the failure class and run/expand the `< 30s` in-process
-inner falsifier covering the remaining surface BEFORE re-entering the slow outer loop. (3)
-**Parallel / Capped-Core Side-Check Rule (No Binary "0 CPU" Taboo):** Run any capped-core falsifier
-or disjoint task `a` (isolated temp worktree, seam audit, or next-wave staging) in parallel with a
-slow build whenever `E[T_done | a] < E[T_done | wait]` (i.e. `p * T_saved > (1 - p) *
-C_contention`); NEVER skip on a binary "0 CPU" taboo or vague conflict risk — skip/defer ONLY if you
-witness either a concrete `(worker, file)` / data dependency OR `E[T_done | a] >= E[T_done | wait]`
-(`agents-are-a-cost`, `every-command-has-a-timeout`, `pipeline-dont-barrier`). (4) **No-reset
-recovery:** recover from failures in place — fix the failing seam, drop only the failing branch from
-a batch, or repair the broken local binary via local recovery (`blaze-builds-blaze`) — rather than
-throwing away valid work, wiping warm caches/worktrees, or waiting hours on slow remote CI.
-**Fail-Fast by Cost Order (Cheapest Falsifier First) & Tightest Loop (`µs/ms -> ms -> s -> min`):**
-In every pipeline — compiler phases, CI/release workflows, network/storage protocols, test suites,
-and agent edit-verify loops — order checks strictly by ascending cost (**µs/ms
-graph/hash/schema/version/pin/flag invariants -> ms syntax/signatures/wire framing -> fast
-`gpt-6.2-sol -c model_reasoning_effort=low` pre-test diff review -> s targeted unit/DST/check -> min
-full build/release/real-project run**) so cheap invariants fail at millisecond 0. **Never hide a
-cheap check behind an expensive stage** and never pay for a huge loop (`std` compile, full workspace
-check, standalone AOT/release binary) when a smaller loop (`#![no_std]` fixture, single-crate test,
-filtered unit/DST/E2E check) proves the exact seam in ms/s; escalate only *after* cheaper falsifiers
-and the tight loop are green. If verifying a single change takes minutes, STOP immediately and build
-a faster loop first — **even when doing so requires a substantial rearchitecture up front**. Reach
-for `blaze repl`/`blaze eval --session`, `blaze query`
-(`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`, and
-`blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT` function symbols
-so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual IR dumpers
-(`mfmt`), and wire single-function diff/regression harnesses before grinding.
+running/expanding `< 30s` inner oracles (`blaze test -p blaze-ladder --test canary_ladder`, `smith`,
+`perfladder`, or a targeted unit/DST repro) costs `T_oracle + K*t_in + T_out << (K+1)*T_out`. Always
+run 5-Whys to find the failure class and run/expand the `< 30s` inner oracles covering the remaining
+surface BEFORE re-entering the slow outer loop. (4) **Parallel / Capped-Core Side-Check Rule, `🚨`
+>50% Speedup Alerts & Empirical Calibration:** Run any capped-core falsifier or disjoint task `a`
+(isolated temp worktree, seam audit, or next-wave staging) in parallel with a slow build whenever
+`E[T_done | a] < E[T_done | wait]` (i.e. `p * T_saved > (1 - p) * C_contention`); NEVER skip on a
+binary "0 CPU" taboo or vague conflict risk — skip/defer ONLY with an `.orc` witness of a concrete
+`(worker, file)` / data dependency OR `E[T_done | a] >= E[T_done | wait]` (`agents-are-a-cost`,
+`every-command-has-a-timeout`, `pipeline-dont-barrier`). Flag any **>50% speedup** opportunity
+(e.g., Amdahl moldable core/machine reallocation via `tools/orc/machines.tab`) with **`🚨`**. Log
+every real run to `tools/orc/kpis.tab` (`scripts --bin swarm -- kpi record`) and calibrate forecasts
+with `scripts --bin swarm -- calibrate` (Brier score & bias factor). (5) **No-reset recovery:**
+recover from failures in place — fix the failing seam, drop only the failing branch from a batch, or
+repair the broken local binary via local recovery (`blaze-builds-blaze`) — rather than throwing away
+valid work, wiping warm caches/worktrees, or waiting hours on slow remote CI. **Fail-Fast by Cost
+Order (Cheapest Falsifier First) & Tightest Loop (`µs/ms -> ms -> s -> min`):** In every pipeline —
+compiler phases, CI/release workflows, network/storage protocols, test suites, and agent edit-verify
+loops — order checks strictly by ascending cost (**µs/ms graph/hash/schema/version/pin/flag
+invariants -> ms syntax/signatures/wire framing -> fast `gpt-6.2-sol -c model_reasoning_effort=low`
+pre-test diff review -> s targeted unit/DST/check -> min full build/release/real-project run**) so
+cheap invariants fail at millisecond 0. **Never hide a cheap check behind an expensive stage** and
+never pay for a huge loop (`std` compile, full workspace check, standalone AOT/release binary) when
+a smaller loop (`#![no_std]` fixture, single-crate test, filtered unit/DST/E2E check) proves the
+exact seam in ms/s; escalate only *after* cheaper falsifiers and the tight loop are green. If
+verifying a single change takes minutes, STOP immediately and build a faster loop first — **even
+when doing so requires a substantial rearchitecture up front**. Reach for `blaze repl`/`blaze eval
+--session`, `blaze query` (`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze
+inspect`, `blaze codemod`, and `blaze prof` before grepping or paging large files; emit local
+Mach-O/ELF `N_SECT` function symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the box,
+write clean textual IR dumpers (`mfmt`), and wire single-function diff/regression harnesses before
+grinding.
 
 ## alarm-on-any-compile-failure (rule 90)
 

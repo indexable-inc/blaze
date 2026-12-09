@@ -1,6 +1,6 @@
 ---
 name: build-and-test
-description: "How blaze is built, checked, tested and measured, and how a lane runs: `blaze` itself builds, checks, tests, and smokes everything — including Blaze (`blaze-cli`, `blaze-launcher`, `scripts`), user projects, demos, `bstd`, and extension crates — with zero `cargo` or `rustc` in normal dev, testing, or landing (JIT-first: default `blaze build` is lazy JIT+PGO with zero stubs (~60s cold, seconds incremental for `blaze-cli`), `--bundle` + PGO hot tier builds self-contained portable binaries/canaries, `--compile-all` eagerly compiles all reachable `CodeRecord`s in parallel with zero AOT linking, and `--aot-experimental` is reserved for fast ~10s `blaze-fact-shim` backend/linker smokes, explicit milestone static drops, and broken-binary recovery. NEVER use `--aot-experimental` on `blaze-cli` for local Mac upgrades, dev iteration, or daily canaries. Broken-binary recovery on Mac runs the last known-good local `blaze` / `blaze-stage0` binary with `--aot-experimental` (~5–8 min locally) — never wait hours on slow remote CI/release — keeping `pins/toolchain` strictly for fresh-machine sysroot/toolchain staging), **Expected-time minimization (`argmin E[T_done]`):** minimize expected wall-clock time to verified completion `E[T_done]`: before any `>2 min` command, gate on `E[T] = T / P(pass)`, memoize `forbid(bin, mode)` traps (`P = 0`), fix a broken fast inner loop (~2m lazy-JIT/unit test) instead of routing around it with a 10x slower outer loop (`--aot-experimental`/CI), attach explicit `at <t>` soft-budget checkpoints, recover in place without resetting valid work, and run a skeptical pre-mortem auditing every seam before launching and while waiting. **Geometric bug posterior (`E[bugs_left] >= 2`):** after fixing any bug in a `>5m` outer loop, assume posterior `E[bugs_left] >= 2` (never `0`); minimize `E[T_done]` (`T_oracle + K*t_in + T_out << (K+1)*T_out`) by running 5-Whys and running/expanding the `<30s` in-process inner falsifier (`blaze test -p blaze-ladder --test canary_ladder` / unit repro) covering the remaining surface before re-entering the slow outer loop. **Parallel / capped-core side-check & conflict-witness rule (no binary \"0 CPU\" taboo or phantom deferral):** run any capped-core falsifier or disjoint task `a` (in a temp worktree removed on merge) in parallel with a slow build whenever `E[T_done | a] < E[T_done | wait]` (i.e. `p * T_saved > (1 - p) * C_contention`); NEVER skip on a binary \"0 CPU\" taboo or vague conflict risk — skip/defer ONLY if you witness either a concrete `(worker, file)` / data dependency OR `E[T_done | a] >= E[T_done | wait]`. Never silently bypass a broken shared `~/.blaze/store` with a scratch `/tmp` `BLAZE_HOME` (stop/escalate as P0; fresh-store unit/DST tests only). Fail-fast by cost order (µs/ms graph/hash/schema -> ms syntax/sigs -> fast `gpt-6.2-sol -c model_reasoning_effort=low` pre-test diff review -> s unit/check -> min build/release). All agent work on the Mac (no VM/AWS); single-runner cross-compile in CI (`--target` + `Sysroot::Pinned` on ONE `ix-cpu-32` runner; OS runners strictly for native kernel execution checks). Timeout every command. When a P0 blocker or local `blaze` upgrade requires a clean store or makes heavy competing builds satisfy `E[T_done | a] >= E[T_done | wait]`, message those competing lanes to `HOLD`, preserve worktrees, and wake in small batches (still allowing any capped-core falsifier or disjoint edit with `E[T_done | a] < E[T_done | wait]` and no store/file conflict). Root coordinator delegates purely to subagents (code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c model_reasoning_effort=low` for exploration, diagnosis, big/mechanical edits in isolated worktrees, and pre-test diff review; zero git push/merge/PR/CI/deploy ops; `inherit`-model workers orchestrate, verify, build once, and land). How tests are written is `testing`; merge smoke is `landing`. Load before any build, check, test run, CI/release/deploy/benchmark slow loop, bisect or measurement, before any command that can hang, before splitting work across subagents, and when starting or ending a lane."
+description: "How blaze is built, checked, tested and measured, and how a lane runs: **Mandatory `.orc` mathematical gate (`blaze run -q -p scripts --bin swarm` + `tools/orc/{priors,kpis,machines}.tab`):** before ANY `>2m` build/test/bench/CI/deploy or skip/deferral, run `scripts --bin swarm` (`validate`, `start --bg --no-ui`, `updates`, `status`, `abort`, `calibrate`, `kpi record`/`report`, `ab`, `selftest`) and cite the `.orc` receipt — NEVER invent uncalibrated prose timeouts or magic numbers. Minimize long-horizon Bellman cost `J(a) = E[T_now] + γ·N_siblings·E[T_recur]` (root-cause/PL/lint fixes beat point patches); gate `>2m` runs on empirical `tools/orc/priors.tab` + `forbid(bin, mode)` memory (`P = 0`) + Bayesian survival checkpoints (`at <t>`); assume `E[bugs_left] >= 2` and run `<30s` inner oracles (`blaze test -p blaze-ladder --test canary_ladder`, `smith`, `perfladder`) before re-entering `>5m` outer loops; run capped parallel side work whenever `p·T_saved > (1-p)·C_contention` (no binary \"0 CPU\" taboo; skip ONLY on a concrete `(worker, file)`/dep witness or higher `E[T_done]`); flag any **>50% speedup** opportunity with **`🚨`**; log every real run via `scripts --bin swarm -- kpi record` (`tools/orc/kpis.tab`) and run `scripts --bin swarm -- calibrate` (Brier score). `blaze` itself builds, checks, tests, and smokes everything — including Blaze (`blaze-cli`, `blaze-launcher`, `scripts`), user projects, demos, `bstd`, and extension crates — with zero `cargo` or `rustc` in normal dev, testing, or landing (JIT-first: default `blaze build` is lazy JIT+PGO with zero stubs, `--bundle` + PGO hot tier builds portable binaries/canaries, `--compile-all` eagerly compiles reachable `CodeRecord`s with zero AOT linking, and `--aot-experimental` is reserved for fast `blaze-fact-shim` backend/linker smokes, explicit milestone static drops, and broken-binary local recovery via `blaze`/`blaze-stage0` — NEVER use `--aot-experimental` on `blaze-cli` for local upgrades/dev/canaries). Never silently bypass a broken shared `~/.blaze/store` with a scratch `/tmp` `BLAZE_HOME` (stop/escalate as P0; fresh-store unit/DST tests only). Fail-fast by cost order (µs/ms graph/hash/schema -> ms syntax/sigs -> fast `gpt-6.2-sol -c model_reasoning_effort=low` pre-test diff review -> s unit/check -> min build/release). All agent work on the Mac (no VM/AWS); single-runner cross-compile in CI (`--target` + `Sysroot::Pinned` on ONE `ix-cpu-32` runner; OS runners strictly for native kernel checks). Timeout every command via `.orc` priors. Root coordinator delegates purely to subagents (`codex` `gpt-6.2-sol -c model_reasoning_effort=low` for exploration, diagnosis, big edits in isolated worktrees, and pre-test diff review; zero git/PR/CI/deploy ops; `inherit`-model workers orchestrate, verify, build once, and land). How tests are written is `testing`; merge smoke is `landing`. Load before any build, check, test run, CI/release/deploy/benchmark slow loop, bisect or measurement, before any command that can hang, before splitting work across subagents, and when starting or ending a lane."
 ---
 
 # Building, testing and measuring blaze
@@ -173,84 +173,89 @@ editing, building, checking, testing, and PR landing to subagents so the root co
 stays tiny and it remains immediately responsive to incoming user requests at all times. Keep
 delegation purposeful (an agent costs its whole context, so write crisp interface-first briefs with
 owned paths, contracts, and checks, and never start an idle fleet just to summarise). **Parallel /
-Capped-Core Side-Check & Conflict-Witness Rule (`argmin E[T_done]`, No Binary "0 CPU" Taboo or
-Phantom Deferral):** Optimize expected wall-clock time to verified completion `E[T_done]`. Never
-treat an active checkout or running build as a single serial lock, never skip a capped-core
-falsifier or disjoint task on a binary "0 CPU" taboo, and **never defer work until "after wave/PR N
-merges" for vague conflict risk**. Run any capped-core falsifier or disjoint task `a` in parallel
-with a slow build whenever `E[T_done | a] < E[T_done | wait]` (i.e. `p * T_saved > (1 - p) *
-C_contention`). You may skip or defer `a` ONLY if you witness either (1) a concrete `(worker, file)`
-collision or data/runtime dependency, OR (2) `E[T_done | a] >= E[T_done | wait]`. Otherwise branch
-an isolated temporary worktree (removed immediately on merge) and dispatch the worker in that **same
-turn** rather than queuing behind the active worker. There is no cap on lanes beyond disjoint files
-and `E[T_done | a] < E[T_done | wait]`; if you are about to say a ready piece is "queued", "next",
-or "when a lane frees up", start it immediately instead. **DAG Task Queue (`agents/tasks.json` +
-pure-Blaze `blaze run -q -p scripts --bin tasks` / live Git-attested task coordinator):** Record
-EVERY user request and multi-step work item in the acyclic task DAG (`deps` and `touches` path
-prefixes) via `blaze run -q -p scripts --bin tasks -- '{"command": "add", ...}'` (or the live
-Git-attested task coordinator once deployed) and admin-merge queue updates immediately. Pop
-maximally parallel, mutually file-disjoint ready tasks (`{"command": "ready"}` / `{"command": "pop",
-...}`, automatically respecting active `in_progress` file locks), stage each lane's clean commit
-(`{"command": "stage", ...}`) after fast crate-local unit tests with zero redundant cold
-full-workspace builds, and mark merged items complete (`{"command": "done", ...}`) to
-Kahn-forward-wake the next parallel wave. **No option-picking or deferred-execution stalls:** Never
-pause to present a menu of options, ask which fix to pursue, or serialize independent work whenever
-multiple actionable gaps surface across disjoint areas — across (1) user criticism or design-review
-feedback, (2) benchmark, profile, or dogfooding gaps, and (3) follow-up fixes, PR/CI findings, or
-sibling-class sweeps. Briefly note any tradeoff, immediately launch ALL best long-term SOTA fixes in
-parallel subagents across disjoint paths/branches, verify once, and admin-merge unprompted (stopping
-only for truly irreversible or security/billing-boundary decisions). **Always use one unified merge
-train:** Parallel lanes work on disjoint branches and keep clean per-lane commits. Fold every ready
-disjoint branch into the same train on `origin/main`. Never run separate verification, rebase, or PR
-trains for parallel lanes. One integrator uses one warm store to build the combined tree once and
-run one check, test, and exact-tree Rule-68 `blaze-smoke 2` pass for the ready batch. If a branch
-fails, drop only that branch, verify the remaining exact tree on the same train, and land the rest
-together in one batch PR. Refresh installed binaries, mark the merged tasks done, and clean up their
-branches and worktrees. Coupled coding lanes are write-only. **Pause-and-resume lane coordination
-(`HOLD` on contention or clean-store witness):** When a P0 blocker or local `blaze` binary upgrade
-requires a clean store or causes heavy competing builds to satisfy `E[T_done | a] >= E[T_done |
-wait]`, message those competing lanes to `HOLD` (never apply a blanket binary "0 CPU" taboo to
-capped-core falsifiers or disjoint edits that satisfy `E[T_done | a] < E[T_done | wait]` and do not
-touch the contended store). Keep held worktrees intact and wake them in small batches once
-unblocked. A lane that finds itself appending to a list every other lane appends to has found a
-duplicated fact: say so, and the list becomes one declaration. Do not give one lane a numbered list
-of pieces that do not depend on each other, and do not stage intermediate piecemeal waves when the
-full ideal end-state can be written in one parallel sweep.
+Capped-Core Side-Check & Conflict-Witness Rule (`.orc` `scripts --bin swarm`, No Binary "0 CPU"
+Taboo or Phantom Deferral):** Optimize expected wall-clock time to verified completion `E[T_done]`
+using `blaze run -q -p scripts --bin swarm` + `tools/orc/{priors,machines}.tab`. Never treat an
+active checkout or running build as a single serial lock, never skip a capped-core falsifier or
+disjoint task on a binary "0 CPU" taboo, and **never defer work until "after wave/PR N merges" for
+vague conflict risk**. Run any capped-core falsifier or disjoint task `a` in parallel with a slow
+build whenever `E[T_done | a] < E[T_done | wait]` (i.e. `p * T_saved > (1 - p) * C_contention`,
+declared via `.orc` `parallel_when:`), and flag any **>50% speedup** opportunity across
+machines/cores with **`🚨`**. You may skip or defer `a` ONLY if you cite an `.orc` receipt witnessing
+either (1) a concrete `(worker, file)` collision or data/runtime dependency, OR (2) `E[T_done | a]
+>= E[T_done | wait]`. Otherwise branch an isolated temporary worktree (removed immediately on merge)
+and dispatch the worker in that **same turn** rather than queuing behind the active worker. There is
+no cap on lanes beyond disjoint files and `E[T_done | a] < E[T_done | wait]`; if you are about to
+say a ready piece is "queued", "next", or "when a lane frees up", start it immediately instead.
+**DAG Task Queue (`agents/tasks.json` + pure-Blaze `blaze run -q -p scripts --bin tasks` / live
+Git-attested task coordinator):** Record EVERY user request and multi-step work item in the acyclic
+task DAG (`deps` and `touches` path prefixes) via `blaze run -q -p scripts --bin tasks --
+'{"command": "add", ...}'` (or the live Git-attested task coordinator once deployed) and admin-merge
+queue updates immediately. Pop maximally parallel, mutually file-disjoint ready tasks (`{"command":
+"ready"}` / `{"command": "pop", ...}`, automatically respecting active `in_progress` file locks),
+stage each lane's clean commit (`{"command": "stage", ...}`) after fast crate-local unit tests with
+zero redundant cold full-workspace builds, and mark merged items complete (`{"command": "done",
+...}`) to Kahn-forward-wake the next parallel wave. **No option-picking or deferred-execution
+stalls:** Never pause to present a menu of options, ask which fix to pursue, or serialize
+independent work whenever multiple actionable gaps surface across disjoint areas — across (1) user
+criticism or design-review feedback, (2) benchmark, profile, or dogfooding gaps, and (3) follow-up
+fixes, PR/CI findings, or sibling-class sweeps. Briefly note any tradeoff, immediately launch ALL
+best long-term SOTA fixes in parallel subagents across disjoint paths/branches, verify once, and
+admin-merge unprompted (stopping only for truly irreversible or security/billing-boundary
+decisions). **Always use one unified merge train:** Parallel lanes work on disjoint branches and
+keep clean per-lane commits. Fold every ready disjoint branch into the same train on `origin/main`.
+Never run separate verification, rebase, or PR trains for parallel lanes. One integrator uses one
+warm store to build the combined tree once and run one check, test, and exact-tree Rule-68
+`blaze-smoke 2` pass for the ready batch. If a branch fails, drop only that branch, verify the
+remaining exact tree on the same train, and land the rest together in one batch PR. Refresh
+installed binaries, mark the merged tasks done, and clean up their branches and worktrees. Coupled
+coding lanes are write-only. **Pause-and-resume lane coordination (`HOLD` on contention or
+clean-store witness):** When a P0 blocker or local `blaze` binary upgrade requires a clean store or
+causes heavy competing builds to satisfy `E[T_done | a] >= E[T_done | wait]`, message those
+competing lanes to `HOLD` (never apply a blanket binary "0 CPU" taboo to capped-core falsifiers or
+disjoint edits that satisfy `E[T_done | a] < E[T_done | wait]` and do not touch the contended
+store). Keep held worktrees intact and wake them in small batches once unblocked. A lane that finds
+itself appending to a list every other lane appends to has found a duplicated fact: say so, and the
+list becomes one declaration. Do not give one lane a numbered list of pieces that do not depend on
+each other, and do not stage intermediate piecemeal waves when the full ideal end-state can be
+written in one parallel sweep.
 
 See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run).
 
 ## every-command-has-a-timeout (rule 69)
 
-Every command an agent runs, and every step of a script or a job, has a timeout of about twice its
-expected time on that machine, never none and never hours by default: a no-op or a check of one
-crate, under a minute; a hello-world cold build, a few minutes; a release build of blaze, its last
-time plus half. Set it where the command runs: the Bash tool's `timeout`, `timeout --kill-after=10s
-<seconds> <command>` in a shell (coreutils), `subprocess.run(..., timeout=...)` in Python, the
-`timeout` of `harness/v2/ran.py`'s `Command` in a harness, and a deadline on each step of a job, not
-one for the whole job. On expiry, before the kill, take the status: a stack sample of the process
-still running (`sample <pid>` on macOS, `gdb -p <pid> -batch -ex 'thread apply all bt'` on Linux)
-and the profile path the watchdog names (`bounded-progress`); the report quotes that line. A timeout
-is a finding: a hang in blaze is a bug to report with that line and file (an `agents/kb/` entry via
-`scripts/src/bin/kb.rs` at least), and the fix is in blaze. Never wait a hang out, never rerun with
-a longer limit hoping it passes (`no-fallback`), and never let a script sleep and poll with no
-bound. A wait of more than a minute (a build, a long job, a pull request's checks) runs in the
-background with a notification when it ends; the root coordinator delegates builds and long jobs to
-subagents (`agents-are-a-cost`) and never sits in a foreground wait while the user or lanes need it.
-**Expected-time minimization (`argmin E[T_done]`), `at <t>` checkpoints, & skeptical pre-mortem on
-every `>2 min` loop (CI, releases, full builds, deploys, long benchmarks):** Before launching any
-`>2 min` command, gate on `E[T] = T / P(pass)`, refuse memoized `forbid(bin, mode)` (`P = 0`) traps,
-fix a broken fast inner loop instead of routing around it via a 10x slower outer loop, and attach
-explicit `at <t>` soft-budget checkpoints (`sharpen-your-tools`) to verify live progress or pivot
-early. Never sit passively assuming it will go green — run any capped-core falsifier or disjoint
-task `a` in parallel whenever `E[T_done | a] < E[T_done | wait]` (`p * T_saved > (1 - p) *
-C_contention`; `agents-are-a-cost`) and actively audit every seam end-to-end both **before
-launching** AND **while waiting**: (1) **unwired callers & live entry points** (verify the exact
-binary, workflow job, release asset, or deploy entrypoint invokes the new path;
-`failing-e2e-first`); (2) **wire, auth, flag, env, and version parity** (protocol headers,
-tokens/OIDC, flags, env vars, schemas, target triples); (3) **stale pins & inputs** (toolchain pins,
-locked digests, images, manifests); and (4) **cache & timeout cliffs** (cold-cache fallback cost,
-artifact limits, per-step deadlines). Killing a P0 seam mismatch in seconds beats waiting out a
-doomed 30-minute run (`claims-from-evidence`, `sharpen-your-tools`).
+Every command an agent runs, and every step of a script or a job, has an empirically calibrated
+timeout grounded in `tools/orc/priors.tab` via `blaze run -q -p scripts --bin swarm` (about twice
+its calibrated expected time on that machine — NEVER an uncalibrated prose guess like `timeout 300s`
+or `"~10m"`, never none, and never hours by default). Set it where the command runs: `.orc` `prior:`
++ `stop_when:` + `at <t>` ladder (`scripts --bin swarm -- validate`/`start --bg --no-ui`/`updates`),
+the Bash tool's `timeout`, `timeout --kill-after=10s <seconds> <command>` in a shell (coreutils),
+and a deadline on each step of a job, not one for the whole job. On expiry, before the kill, take
+the status: a stack sample of the process still running (`sample <pid>` on macOS, `gdb -p <pid>
+-batch -ex 'thread apply all bt'` on Linux) and the profile path the watchdog names
+(`bounded-progress`); the report quotes that line. A timeout is a finding: a hang in blaze is a bug
+to report with that line and file (an `agents/kb/` entry via `scripts/src/bin/kb.rs` at least), and
+the fix is in blaze. Never wait a hang out, never rerun with a longer limit hoping it passes
+(`no-fallback`), and never let a script sleep and poll with no bound. A wait of more than a minute
+(a build, a long job, a pull request's checks) runs in the background with a notification when it
+ends; the root coordinator delegates builds and long jobs to subagents (`agents-are-a-cost`) and
+never sits in a foreground wait while the user or lanes need it. **Mandatory `.orc` gate, `at <t>`
+Bayesian checkpoints, & skeptical pre-mortem on every `>2 min` loop (CI, releases, full builds,
+deploys, long benchmarks):** Before launching any `>2 min` command, run `blaze run -q -p scripts
+--bin swarm` (`validate`/`start --bg --no-ui`/`calibrate`) backed by
+`tools/orc/{priors,kpis,machines}.tab`, refuse memoized `forbid(bin, mode)` (`P = 0`) traps, fix a
+broken fast inner loop instead of routing around it via a 10x slower outer loop, and attach explicit
+`at <t>` Bayesian survival checkpoints (`sharpen-your-tools`) to verify live progress or pivot
+early. Never sit passively assuming it will go green — run any capped-core falsifier
+(`canary_ladder`, `smith`, `perfladder`) or disjoint task `a` in parallel whenever `E[T_done | a] <
+E[T_done | wait]` (`p * T_saved > (1 - p) * C_contention`; `agents-are-a-cost`) and actively audit
+every seam end-to-end both **before launching** AND **while waiting**: (1) **unwired callers & live
+entry points** (verify the exact binary, workflow job, release asset, or deploy entrypoint invokes
+the new path; `failing-e2e-first`); (2) **wire, auth, flag, env, and version parity** (protocol
+headers, tokens/OIDC, flags, env vars, schemas, target triples); (3) **stale pins & inputs**
+(toolchain pins, locked digests, images, manifests); and (4) **cache & timeout cliffs** (cold-cache
+fallback cost, artifact limits, per-step deadlines). Killing a P0 seam mismatch in seconds beats
+waiting out a doomed 30-minute run (`claims-from-evidence`, `sharpen-your-tools`).
 
 ## act-on-snapshots (rule 80)
 
@@ -284,51 +289,63 @@ case in one run (key every crate of std, check every item), then fix what it lis
 
 ## sharpen-your-tools (rule 88)
 
-**Expected-Time Minimization (`argmin E[T_done]`) across compiler dev, CI/releases, debugging, and
-agent orchestration:** Minimize expected wall-clock time to verified completion `E[T_done]`. (1)
-**Outer-loop gate, `forbid(bin, mode)` (`P = 0`), `at <t>` checkpoints & fast-loop-first:** Before
-launching ANY `> 2 min` command (full build, `--aot-experimental`, CI, release, long benchmark),
-compute `E[T] = T / P(pass)` — never launch a long command with low or zero `P(pass)` when a cheaper
-falsifier or fix lowers `E[T_done]`. **Memoize `forbid(bin, mode)` traps (`P = 0`):** once a `(bin,
-mode)` combination is known broken/dead, record it immediately so no lane burns minutes on `E[T] =
-∞`. **Fix the broken fast inner loop instead of routing around it:** when a ~2m fast inner loop
-(lazy-JIT build, targeted unit/DST test) breaks, fix that fast inner loop directly rather than
-routing around it with a 10× slower outer loop (`--aot-experimental`, full workspace rebuild, or
-remote CI). **Attach explicit `at <t>` soft-budget checkpoints:** every `> 2 min` run declares
-concrete `at <t>` checkpoints (e.g. `at 30s`, `at 2m`) to verify live spans/progress or kill and
-pivot early instead of blindly waiting out the hard timeout. (2) **Geometric Bug Posterior
-(`E[bugs_left] >= 2`) & `< 30s` In-Process Inner Falsifier:** After fixing any bug in a `> 5m` outer
-loop (cost `T_out`), assume posterior `E[bugs_left] >= 2` (never `0` / "last bug"). With `K =
+**Mandatory `.orc` Mathematical Execution Gate (`blaze run -q -p scripts --bin swarm` +
+`tools/orc/{priors,kpis,machines}.tab`):** Minimize long-horizon expected completion time across
+compiler dev, CI/releases, debugging, and agent orchestration — NEVER fake timeouts or duration
+estimates in prose (`timeout 300s`, `"~10m"`). Before ANY `> 2 min` build, test, bench, CI, deploy,
+or skip/deferral, run `blaze run -q -p scripts --bin swarm` (`validate <plan.orc>`, `start
+<plan.orc> --bg --no-ui`, `updates <run_id>`, `status <run_id>`, `abort <run_id>`, `calibrate`, `kpi
+record`/`report`, `ab`) backed by `tools/orc/{priors,kpis,machines}.tab` (layered under
+`~/.blaze/orc/{history,kpis}.tab`) and cite the `.orc` receipt. (1) **Bellman Fix Amortization
+(`J(a) = E[T_now] + γ·N_siblings·E[T_recur]`):** Model non-trivial fixes in `.orc` (`fix "..."` with
+`five_whys`, `sibling_sites: measured(N, from: "blaze query ...")`, `t_recur`, `gamma: 0.9`) so
+long-horizon math biases structurally toward root-cause/type/PL/lint fixes over point patches. (2)
+**Outer-loop gate, `forbid(bin, mode)` (`P = 0`), Bayesian `at <t>` checkpoints & fast-loop-first:**
+Gate every `> 2 min` command on empirical `from_history("<job_key>")` priors and `E[T] = T /
+P(pass)` — never launch a long command with low or zero `P(pass)` when a cheaper falsifier or fix
+lowers `E[T_done]`. **Memoize `forbid(bin, mode)` traps (`P = 0`):** once a `(bin, mode)`
+combination is known broken/dead, record it in `.orc` history immediately so no lane burns minutes
+on `E[T] = ∞`. **Fix the broken fast inner loop instead of routing around it:** when a ~2m fast
+inner loop (lazy-JIT build, targeted unit/DST test) breaks, fix that fast inner loop directly rather
+than routing around it with a 10× slower outer loop (`--aot-experimental`, full workspace rebuild,
+or remote CI). **Attach explicit Bayesian `at <t>` survival checkpoints:** every `> 2 min` run
+declares concrete `probe every ...` + `stop_when:` + `at <t>` checkpoints to verify live
+spans/progress or abort and pivot early. (3) **Geometric Bug Posterior (`E[bugs_left] >= 2`) & `<
+30s` Inner Oracles (`canary_ladder`, `smith`, `perfladder`):** After fixing any bug in a `> 5m`
+outer loop (cost `T_out`), assume posterior `E[bugs_left] >= 2` (never `0` / "last bug"). With `K =
 E[bugs_left] >= 2`, re-entering the slow outer loop directly costs `(K + 1) * T_out`, whereas
-running/expanding a `< 30s` in-process inner falsifier (`t_in`, setup `T_oracle`, e.g. `blaze test
--p blaze-ladder --test canary_ladder` or a targeted unit/DST repro) costs `T_oracle + K*t_in + T_out
-<< (K+1)*T_out`. Always run 5-Whys to find the failure class and run/expand the `< 30s` in-process
-inner falsifier covering the remaining surface BEFORE re-entering the slow outer loop. (3)
-**Parallel / Capped-Core Side-Check Rule (No Binary "0 CPU" Taboo):** Run any capped-core falsifier
-or disjoint task `a` (isolated temp worktree, seam audit, or next-wave staging) in parallel with a
-slow build whenever `E[T_done | a] < E[T_done | wait]` (i.e. `p * T_saved > (1 - p) *
-C_contention`); NEVER skip on a binary "0 CPU" taboo or vague conflict risk — skip/defer ONLY if you
-witness either a concrete `(worker, file)` / data dependency OR `E[T_done | a] >= E[T_done | wait]`
-(`agents-are-a-cost`, `every-command-has-a-timeout`, `pipeline-dont-barrier`). (4) **No-reset
-recovery:** recover from failures in place — fix the failing seam, drop only the failing branch from
-a batch, or repair the broken local binary via local recovery (`blaze-builds-blaze`) — rather than
-throwing away valid work, wiping warm caches/worktrees, or waiting hours on slow remote CI.
-**Fail-Fast by Cost Order (Cheapest Falsifier First) & Tightest Loop (`µs/ms -> ms -> s -> min`):**
-In every pipeline — compiler phases, CI/release workflows, network/storage protocols, test suites,
-and agent edit-verify loops — order checks strictly by ascending cost (**µs/ms
-graph/hash/schema/version/pin/flag invariants -> ms syntax/signatures/wire framing -> fast
-`gpt-6.2-sol -c model_reasoning_effort=low` pre-test diff review -> s targeted unit/DST/check -> min
-full build/release/real-project run**) so cheap invariants fail at millisecond 0. **Never hide a
-cheap check behind an expensive stage** and never pay for a huge loop (`std` compile, full workspace
-check, standalone AOT/release binary) when a smaller loop (`#![no_std]` fixture, single-crate test,
-filtered unit/DST/E2E check) proves the exact seam in ms/s; escalate only *after* cheaper falsifiers
-and the tight loop are green. If verifying a single change takes minutes, STOP immediately and build
-a faster loop first — **even when doing so requires a substantial rearchitecture up front**. Reach
-for `blaze repl`/`blaze eval --session`, `blaze query`
-(`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`, and
-`blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT` function symbols
-so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual IR dumpers
-(`mfmt`), and wire single-function diff/regression harnesses before grinding.
+running/expanding `< 30s` inner oracles (`blaze test -p blaze-ladder --test canary_ladder`, `smith`,
+`perfladder`, or a targeted unit/DST repro) costs `T_oracle + K*t_in + T_out << (K+1)*T_out`. Always
+run 5-Whys to find the failure class and run/expand the `< 30s` inner oracles covering the remaining
+surface BEFORE re-entering the slow outer loop. (4) **Parallel / Capped-Core Side-Check Rule, `🚨`
+>50% Speedup Alerts & Empirical Calibration:** Run any capped-core falsifier or disjoint task `a`
+(isolated temp worktree, seam audit, or next-wave staging) in parallel with a slow build whenever
+`E[T_done | a] < E[T_done | wait]` (i.e. `p * T_saved > (1 - p) * C_contention`); NEVER skip on a
+binary "0 CPU" taboo or vague conflict risk — skip/defer ONLY with an `.orc` witness of a concrete
+`(worker, file)` / data dependency OR `E[T_done | a] >= E[T_done | wait]` (`agents-are-a-cost`,
+`every-command-has-a-timeout`, `pipeline-dont-barrier`). Flag any **>50% speedup** opportunity
+(e.g., Amdahl moldable core/machine reallocation via `tools/orc/machines.tab`) with **`🚨`**. Log
+every real run to `tools/orc/kpis.tab` (`scripts --bin swarm -- kpi record`) and calibrate forecasts
+with `scripts --bin swarm -- calibrate` (Brier score & bias factor). (5) **No-reset recovery:**
+recover from failures in place — fix the failing seam, drop only the failing branch from a batch, or
+repair the broken local binary via local recovery (`blaze-builds-blaze`) — rather than throwing away
+valid work, wiping warm caches/worktrees, or waiting hours on slow remote CI. **Fail-Fast by Cost
+Order (Cheapest Falsifier First) & Tightest Loop (`µs/ms -> ms -> s -> min`):** In every pipeline —
+compiler phases, CI/release workflows, network/storage protocols, test suites, and agent edit-verify
+loops — order checks strictly by ascending cost (**µs/ms graph/hash/schema/version/pin/flag
+invariants -> ms syntax/signatures/wire framing -> fast `gpt-6.2-sol -c model_reasoning_effort=low`
+pre-test diff review -> s targeted unit/DST/check -> min full build/release/real-project run**) so
+cheap invariants fail at millisecond 0. **Never hide a cheap check behind an expensive stage** and
+never pay for a huge loop (`std` compile, full workspace check, standalone AOT/release binary) when
+a smaller loop (`#![no_std]` fixture, single-crate test, filtered unit/DST/E2E check) proves the
+exact seam in ms/s; escalate only *after* cheaper falsifiers and the tight loop are green. If
+verifying a single change takes minutes, STOP immediately and build a faster loop first — **even
+when doing so requires a substantial rearchitecture up front**. Reach for `blaze repl`/`blaze eval
+--session`, `blaze query` (`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze
+inspect`, `blaze codemod`, and `blaze prof` before grepping or paging large files; emit local
+Mach-O/ELF `N_SECT` function symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the box,
+write clean textual IR dumpers (`mfmt`), and wire single-function diff/regression harnesses before
+grinding.
 
 ## alarm-on-any-compile-failure (rule 90)
 
