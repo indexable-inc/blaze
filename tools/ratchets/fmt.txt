@@ -45,7 +45,7 @@ blaze-cbor	2	0	8	2	8
 blaze-cert	8	4	120	42	49
 blaze-check	6	15	29	56	85
 blaze-cir	14	0	50	2065	95
-blaze-cli	276	6	797	3210	1236
+blaze-cli	276	6	797	3206	1236
 blaze-cli-spec	1	0	17	14	9
 blaze-code	8	0	30	47	31
 blaze-code-db	1	13	144	19	49

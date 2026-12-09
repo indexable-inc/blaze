@@ -812,10 +812,21 @@ pub fn header_types(v: &View<'_>, self_written: lf::TypeId, trait_path: Option<l
     Ok(())
 }
 
+/// Resolves a subtrait's own lifetime slots into an ancestor supertrait's lifetime slots
+/// (for supertrait associated-type equality bindings like `where P: Choice<'a, Error = u32>`
+/// where `Choice<'a>: Decode<'a>` declares `type Error`).
+pub trait SuperSlots {
+    /// Maps `sub`'s own lifetime slots `sub_slots` along transitive supertrait edges to `sup`,
+    /// pushing `sup`'s own lifetime slots onto `out`. Returns `true` iff a unique, unambiguous
+    /// mapping exists (every supertrait path to `sup` agrees and contains no `SuperLifetime::Other`).
+    fn resolve(&self, sub: ItemKey, sup: ItemKey, sub_slots: &[Region], out: &mut Vec<Region, Mem>) -> bool;
+}
+
 /// What a producer here reads.
 pub struct Cx<'c, 'n> {
     pub v: &'c View<'n>,
     pub facts: &'c dyn Arity,
+    pub supers: Option<&'c dyn SuperSlots>,
     pub written: &'c dyn Written,
     /// The item's lifetimes by name.
     pub scope: &'c Scope,
@@ -1124,11 +1135,26 @@ fn binding(
     let mut st = St { binder: parent.binder.clone_in(cx.alloc), anon: 0, next_binder: parent.next_binder };
     let mut out: Vec<Region, Mem> = Vec::new_in(cx.alloc);
     // The owner's lifetimes are the bound's when the owner is the bound's trait at the same
-    // arguments; else (`Fn(..)`'s `Output` is `FnOnce`'s) the owner's arguments must carry none
-    // of their own beyond what `made` knows.
+    // arguments; else (`Choice<'a, Error = E>` where `Choice<'a>: Decode<'a>` declares `type Error`)
+    // resolve the supertrait's lifetime slots from `parent.trait_` via `cx.supers`.
     let same = owner == parent.trait_ && table(view.list(oargs))? == table(view.list(parent.args))?;
     if same {
-        out.extend_from_slice(&parent.slots[..parent.own]);
+        if let Some(own_slots) = parent.slots.get(..parent.own) {
+            out.extend_from_slice(own_slots);
+        }
+    } else if let Some(supers) = cx.supers
+        && let blaze_typeck::regions::Count::Known(owner_own) = cx.facts.trait_lifetimes(owner)
+        && owner_own > 0
+        && let Some(parent_own_slots) = parent.slots.get(..parent.own)
+    {
+        let lo = out.len();
+        let want_own = usize::try_from(owner_own)
+            .map_err(|_| RegionsRefusal::Region(RegionError::LifetimePast { index: owner_own, count: owner_own }))?;
+        if !supers.resolve(parent.trait_, owner, parent_own_slots, &mut out)
+            || out.len().saturating_sub(lo) != want_own
+        {
+            out.truncate(lo);
+        }
     }
     for &n in read(cx.v.rows(gat), "a binding's arguments")? {
         if let lf::GenericArg::Lifetime(l) = read(lf::GenericArg::decode(n), "a generic argument")? {
@@ -1136,16 +1162,31 @@ fn binding(
         }
     }
     if same {
-        out.extend_from_slice(&parent.slots[parent.own..]);
+        if let Some(rest) = parent.slots.get(parent.own..) {
+            out.extend_from_slice(rest);
+        }
     } else {
         let parent_args = table(view.list(parent.args))?;
         let oargs_list = table(view.list(oargs))?;
-        // `Fn(A) -> B`'s `FnOnce<A>`: the owner's arguments are the bound's (a supertrait at the
-        // same arguments): each one's slots are the bound's argument's.
+        // `Fn(A) -> B`'s `FnOnce<A>` or `Choice<'a>`'s `Decode<'a>`: the owner's arguments are the
+        // bound's (a supertrait at the same arguments): each one's slots are the bound's argument's.
         if oargs_list.len() == parent_args.len() && oargs_list == parent_args {
-            out.extend_from_slice(&parent.slots[parent.own..]);
+            if let Some(rest) = parent.slots.get(parent.own..) {
+                out.extend_from_slice(rest);
+            }
         } else {
-            for &a in oargs_list {
+            for (idx, &a) in oargs_list.iter().enumerate() {
+                if idx == 0 && parent_args.first() == Some(&a) {
+                    let n = slot_count(view, a, cx.facts, cx.alloc)?;
+                    let n_usize = usize::try_from(n)
+                        .map_err(|_| RegionsRefusal::Region(RegionError::LifetimePast { index: n, count: n }))?;
+                    if let Some(end) = parent.own.checked_add(n_usize)
+                        && let Some(self_slots) = parent.slots.get(parent.own..end)
+                    {
+                        out.extend_from_slice(self_slots);
+                        continue;
+                    }
+                }
                 made(cx, view, a, nth, &mut out)?;
             }
         }
@@ -1697,7 +1738,7 @@ fn named_in_bounds((v, scope, alloc): (&View<'_>, &Scope, Mem), bounds: lf::List
                         let seg = read(lf::Segment::decode(s), "a segment")?;
                         for &n in read(v.rows(seg.args), "a segment's arguments")? {
                             match read(lf::GenericArg::decode(n), "a generic argument")? {
-                                lf::GenericArg::Type(a) => todo.push(Work::Ty(a, in_fn)),
+                                lf::GenericArg::Type(a) => todo.push(Work::Ty(a, in_fn || seg.parenthesized)),
                                 lf::GenericArg::Lifetime(l) => note(l, &bound_here, out)?,
                                 lf::GenericArg::AssocType { args, ty, .. } => {
                                     for &g in read(v.rows(args), "a binding's arguments")? {
@@ -1835,7 +1876,7 @@ mod tests {
     }
 
     fn cx<'c, 'n>(v: &'c View<'n>, facts: &'c Facts, scope: &'c Scope) -> Cx<'c, 'n> {
-        Cx { v, facts, written: &Syntax, scope, made: &[], alloc: a() }
+        Cx { v, facts, supers: None, written: &Syntax, scope, made: &[], alloc: a() }
     }
 
     fn generic_rows<'v>(v: &View<'v>) -> std::vec::Vec<lf::GenericParam> {
@@ -2180,5 +2221,145 @@ mod tests {
         let v = low.view();
         let scope = Scope::item(&v, None, 0, a()).unwrap();
         assert!(ClauseBinder::of(&v, &scope, first_binders(&v), a()).is_ok(), "CONTROL: `for<'a>` in `fn f<'b>`");
+    }
+
+    /// Wave 19B (4): `named_in_bounds` treats parenthesized `FnMut(&T, &T) -> Ordering` input
+    /// arguments as late-bound (as in `itertools::k_smallest_by_key`'s `key_to_cmp` helper), so
+    /// elided input references do NOT fail with `RegionsRefusal::Missing` (`NotLaid/OpaqueCaptures`).
+    /// - POSITIVE 1: `-> impl FnMut(&T, &T) -> Ordering` captures 0 lifetimes.
+    /// - POSITIVE 2: `fn f<'a, T>(x: &'a T) -> impl FnMut(&T) -> &'a T` captures `[Param(0)]`.
+    /// - NEGATIVE CONTROL: non-parenthesized `-> impl Iterator<Item = &T>` MUST still refuse `Missing`.
+    #[test]
+    fn opaque_parenthesized_fn_bound_treats_inputs_as_late_bound() {
+        let run_caps = |text: &'static str| -> Result<Vec<Region, Mem>, RegionsRefusal> {
+            let low = lower(text);
+            let v = low.view();
+            let scope = Scope::item(&v, None, 0, a())?;
+            let ret = lf::TypeId(v.head_opt(head::TY).expect("return type"));
+            let mut out: Vec<Region, Mem> = Vec::new_in(a());
+            captures(&v, &scope, a(), Some(ret), Capture::Named, scope.params(), None, &mut out)?;
+            Ok(out)
+        };
+
+        let cmp_caps = run_caps("fn key_to_cmp<T, K, F>(key: F) -> impl FnMut(&T, &T) -> Ordering {}")
+            .expect("POSITIVE 1: FnMut(&T, &T) -> Ordering inputs are late-bound");
+        assert!(cmp_caps.is_empty(), "POSITIVE 1: expected 0 captured lifetimes, got {cmp_caps:?}");
+
+        let ret_caps = run_caps("fn capture_ret<'a, T>(x: &'a T) -> impl FnMut(&T) -> &'a T {}")
+            .expect("POSITIVE 2: FnMut(&T) -> &'a T captures 'a");
+        assert!(ret_caps.as_slice() == [Region::Param(0)], "POSITIVE 2: expected ['a], got {ret_caps:?}");
+
+        let bad_assoc = run_caps("fn bad_assoc<T>() -> impl Iterator<Item = &T> {}");
+        assert!(
+            matches!(bad_assoc, Err(RegionsRefusal::Missing { .. })),
+            "NEGATIVE CONTROL: non-parenthesized Iterator<Item = &T> must still refuse Missing: {bad_assoc:?}"
+        );
+    }
+
+    const CHOICE_TR: ItemKey = ItemKey(0x19b2_01);
+    const DECODE_TR: ItemKey = ItemKey(0x19b2_02);
+
+    struct SuperFacts;
+    impl Arity for SuperFacts {
+        fn adt_lifetimes(&self, _: ItemKey) -> Count {
+            Count::Known(0)
+        }
+        fn opaque_captures(&self, _: ItemKey) -> Count {
+            Count::NotKnown
+        }
+        fn alias_lifetimes(&self, t: ItemKey, _: Name) -> Count {
+            if t == DECODE_TR { Count::Known(1) } else { Count::Known(0) }
+        }
+        fn trait_lifetimes(&self, t: ItemKey) -> Count {
+            if t == CHOICE_TR || t == DECODE_TR { Count::Known(1) } else { Count::NotKnown }
+        }
+    }
+
+    struct MockSupers {
+        mode: u8, // 0 = forward Param(0), 1 = Static, 2 = reject (false)
+    }
+    impl SuperSlots for MockSupers {
+        fn resolve(&self, sub: ItemKey, sup: ItemKey, sub_slots: &[Region], out: &mut Vec<Region, Mem>) -> bool {
+            if sub != CHOICE_TR || sup != DECODE_TR {
+                return false;
+            }
+            match self.mode {
+                0 => {
+                    let Some(&first) = sub_slots.first() else { return false };
+                    out.push(first);
+                    true
+                }
+                1 => {
+                    out.push(Region::Static);
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    /// Wave 19B (2): `binding` resolves a supertrait's own lifetime slots via `Cx::supers` for
+    /// supertrait associated-type equalities like `where P: Choice<'a, Error = &'a u8>` where
+    /// `Choice<'a>: Decode<'a>` declares `type Error` (`spki`, `pkcs8`, `tracing-subscriber`,
+    /// `derivative`, `backon` `[NoContainer]`).
+    /// - POSITIVE 1: `Choice<'a>: Decode<'a>` lays `<P as Decode<'a>>::Error == &'a u8` as `[Param(0), Param(0)]`.
+    /// - POSITIVE 2: `Choice<'a>: Decode<'static>` maps `Decode`'s own slot to `Region::Static` (`[Static, Param(0)]`).
+    /// - NEGATIVE CONTROL: when `SuperSlots::resolve` returns `false` (ambiguous / `Other`), laying
+    ///   refuses with `RegionsRefusal::Region(RegionError::Length { .. })` (never guesses).
+    #[test]
+    fn supertrait_binding_resolves_ancestor_lifetime_slots() {
+        let run_mode = |mode: u8| -> Result<HeadRegions<Mem>, RegionsRefusal> {
+            let low = lower("fn f<'a, P>() where P: Choice<'a, Error = &'a u8> {}");
+            let v = low.view();
+            let scope = Scope::item(&v, None, 0, a())?;
+            let mut tys = PortableTys::new_in(a());
+            let p = tys.intern(PNode::Param(0)).expect("P");
+            let u8_ = tys.intern(PNode::Uint(UintTy::U8)).expect("u8");
+            let ref_u8 = tys.intern(PNode::Ref(Mutbl::Not, u8_)).expect("&u8");
+            let args = tys.intern_list(&[p]).expect("args");
+            let where_rows = v.rows(v.list(head::WHERE)).expect("where rows");
+            let first_where = *where_rows.first().expect("first where");
+            let lf::WherePred::Type { binder, ty, bounds } = lf::WherePred::decode(first_where).expect("where pred") else {
+                panic!("expected type where pred");
+            };
+            let bound_rows = v.rows(bounds).expect("bound rows");
+            let first_bound = *bound_rows.first().expect("first bound");
+            let lf::Bound::Trait { ty: path, binder: inner, .. } = lf::Bound::decode(first_bound).expect("trait bound") else {
+                panic!("expected trait bound");
+            };
+            let seg = last_segment(&v, path)?;
+            let binders = Binders::outer(binder).with(inner)?;
+            let preds_scope = Scope::item(&v, None, 0, a())?;
+            let mut preds = Preds::new_in(preds_scope);
+            preds.push(PClause::Trait { trait_: CHOICE_TR, args }, Src::Trait { on: On::Written(ty), bound: path, binders });
+            let terms = binding_terms(&v, &seg, a())?;
+            let first_term = *terms.first().expect("Error binding term");
+            preds.push(
+                PClause::Projection { trait_: DECODE_TR, args, name: Name::of("Error"), term: ref_u8 },
+                Src::Binding { of: 0, term: first_term.0, gat: first_term.1 },
+            );
+            let supers = MockSupers { mode };
+            let c = Cx { v: &v, facts: &SuperFacts, supers: Some(&supers), written: &Syntax, scope: &scope, made: &[], alloc: a() };
+            clause_regions(&c, &mut tys, &preds, scope.params(), None)
+        };
+
+        let ok_fwd = run_mode(0).expect("POSITIVE 1: Choice<'a>: Decode<'a> lays cleanly");
+        assert!(ok_fwd.clauses.len() == 2, "POSITIVE 1: expected 2 clauses");
+        assert!(
+            ok_fwd.clauses.get(1).is_some_and(|c| c.col.as_slice() == [Region::Param(0), Region::Param(0)]),
+            "POSITIVE 1: Decode<'a>::Error == &'a u8 must have ['a, 'a]"
+        );
+
+        let ok_static = run_mode(1).expect("POSITIVE 2: Choice<'a>: Decode<'static> lays cleanly");
+        assert!(
+            ok_static.clauses.get(1).is_some_and(|c| c.col.as_slice() == [Region::Static, Region::Param(0)]),
+            "POSITIVE 2: Decode<'static>::Error == &'a u8 must have ['static, 'a]"
+        );
+
+        let err_reject = run_mode(2);
+        assert!(
+            matches!(err_reject, Err(RegionsRefusal::Region(RegionError::Length { want: 2, got: 1, .. }))),
+            "NEGATIVE CONTROL: rejected supertrait mapping must refuse cleanly with Length: {err_reject:?}"
+        );
     }
 }

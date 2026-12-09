@@ -6205,7 +6205,18 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         };
         let imp = match self.sig_impl(heads, trait_, name, key_args) {
             Ok(Some(imp)) => imp,
-            Ok(None) => return Ok(Through::Placeholders),
+            Ok(None) => {
+                if self.lay_through_owner_exproj(heads, trait_, name, d, b, mine, out, e)? {
+                    return Ok(Through::Laid);
+                }
+                return Ok(Through::Placeholders);
+            }
+            Err(ProjectionUnbound::NoRow) => {
+                if self.lay_through_owner_exproj(heads, trait_, name, d, b, mine, out, e)? {
+                    return Ok(Through::Laid);
+                }
+                return Ok(self.unbound(trait_, ProjectionUnbound::NoRow, e));
+            }
             Err(why) => return Ok(self.unbound(trait_, why, e)),
         };
         let regions = self.facts.regions();
@@ -6264,6 +6275,162 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             });
         }
         Ok(Through::Laid)
+    }
+
+    /// Lays a declared signature projection `<S as trait_>::name` (`d`, `mine`) over the body's
+    /// normalized type `b` through a unique matching `ExProj` `where`-clause on the body's own
+    /// head (e.g. `where V: Visitor<'de, Value = Content<'de>>` in `serde`, `tokio-util`,
+    /// `brotli` where typeck recorded `Selected::ParamEnv`). Returns `Ok(true)` iff a unique
+    /// unambiguous `ExProj` clause matched both erased arguments and input region slots and its
+    /// term column aligned with `b`; returns `Ok(false)` otherwise so the caller keeps sound
+    /// placeholders.
+    #[expect(clippy::too_many_arguments, reason = "one signature projection laid through owner ExProj")]
+    fn lay_through_owner_exproj(
+        &self,
+        heads: &blaze_borrow::Columns<'_>,
+        trait_: ItemKey,
+        name: Name,
+        d: PTy,
+        b: PTy,
+        mine: &[Region],
+        out: &mut Vec<Option<Region>, A>,
+        e: ExprId,
+    ) -> Result<bool, Refusal> {
+        use blaze_borrow::{Kids, RegionTypes};
+        let Ok(owner_clauses) = self.facts.regions().clauses(self.body.owner) else {
+            return Ok(false);
+        };
+        let Ok(Kids::List(d_args)) = heads.kids(d) else {
+            return Ok(false);
+        };
+        let Ok(own) = heads.own(d) else {
+            return Ok(false);
+        };
+        let head_eq_deep = |a: PTy, c: PTy| -> bool {
+            let mut stack: Vec<(PTy, PTy), A> = Vec::new_in(self.alloc);
+            stack.push((a, c));
+            let mut steps = 0u32;
+            while let Some((x, y)) = stack.pop() {
+                steps += 1;
+                if steps > 128 {
+                    return false;
+                }
+                let (Ok(nx), Ok(ny)) = (heads.node(x), heads.node(y)) else { return false };
+                if !blaze_borrow::head_eq(nx, ny) {
+                    return false;
+                }
+                let (Ok(kx), Ok(ky)) = (heads.kids(x), heads.kids(y)) else { return false };
+                if kx.len() != ky.len() {
+                    return false;
+                }
+                for k in 0..kx.len() {
+                    let (Some(cx), Some(cy)) = (kx.get(k), ky.get(k)) else { return false };
+                    stack.push((cx, cy));
+                }
+            }
+            true
+        };
+        let mut matched: Option<(PTy, &[Region], u32, Vec<(u32, Region), A>, Vec<Option<Region>, A>)> = None;
+        for cv in owner_clauses {
+            let Ok(PNode::ExProj { trait_: ct, name: cn, .. }) = heads.node(cv.col.ty()) else {
+                continue;
+            };
+            if ct != trait_ || cn != name {
+                continue;
+            }
+            let Ok(Kids::ListThen(c_args, c_term)) = heads.kids(cv.col.ty()) else {
+                continue;
+            };
+            if c_args.len() != d_args.len() || cv.col.own().len() != own.len() {
+                continue;
+            }
+            if !d_args.iter().zip(c_args.iter()).all(|(&dk, &ck)| head_eq_deep(dk, ck)) {
+                continue;
+            }
+            let Ok(c_args_u32) = u32::try_from(c_args.len()) else {
+                continue;
+            };
+            let Some(c_term_slots) = cv.col.child(c_args_u32) else {
+                continue;
+            };
+            let cv_all = cv.col.as_slice();
+            let Some(input_len) = cv_all.len().checked_sub(c_term_slots.len()) else {
+                continue;
+            };
+            let Some(cv_input_slots) = cv_all.get(..input_len) else {
+                continue;
+            };
+            if cv_input_slots.len() != mine.len() {
+                continue;
+            }
+            let mut late_map: Vec<(u32, Region), A> = Vec::new_in(self.alloc);
+            let mut binder_ok = true;
+            for (&clause_r, &arg_r) in cv_input_slots.iter().zip(mine.iter()) {
+                match clause_r {
+                    Region::Late { binder: 0, var } if var < cv.binders => {
+                        match late_map.iter().find(|&&(k, _)| k == var) {
+                            Some(&(_, prev)) if prev != arg_r => {
+                                binder_ok = false;
+                                break;
+                            }
+                            Some(_) => {}
+                            None => late_map.push((var, arg_r)),
+                        }
+                    }
+                    other => {
+                        if other != arg_r {
+                            binder_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !binder_ok {
+                continue;
+            }
+            let mut resolved_sig: Vec<Option<Region>, A> = Vec::with_capacity_in(c_term_slots.len(), self.alloc);
+            let mut term_ok = true;
+            for &r in c_term_slots {
+                match r {
+                    Region::Late { binder: 0, var } if var < cv.binders => {
+                        if let Some(&(_, sub)) = late_map.iter().find(|&&(k, _)| k == var) {
+                            resolved_sig.push(Some(sub));
+                        } else {
+                            term_ok = false;
+                            break;
+                        }
+                    }
+                    Region::Param(_) | Region::Static => resolved_sig.push(Some(r)),
+                    Region::Late { .. } => resolved_sig.push(None),
+                }
+            }
+            if !term_ok {
+                continue;
+            }
+            match &matched {
+                None => matched = Some((c_term, c_term_slots, cv.binders, late_map, resolved_sig)),
+                Some((pt, _, _, _, pr)) if *pt == c_term && pr.as_slice() == resolved_sig.as_slice() => {}
+                Some(_) => return Ok(false),
+            }
+        }
+        let Some((c_term, c_term_slots, cv_binders, late_map, _)) = matched else {
+            return Ok(false);
+        };
+        let mut vlaid: Vec<Option<Region>, A> = Vec::new_in(self.alloc);
+        if !self.lay_over_in(c_term, b, c_term_slots, &mut vlaid, false, e)? {
+            return Ok(false);
+        }
+        for &v in vlaid.iter() {
+            out.push(match v {
+                Some(Region::Late { binder: 0, var }) if var < cv_binders => {
+                    late_map.iter().find(|&&(k, _)| k == var).map(|&(_, sub)| sub)
+                }
+                Some(Region::Param(i)) => Some(Region::Param(i)),
+                Some(Region::Static) => Some(Region::Static),
+                Some(Region::Late { .. }) | None => None,
+            });
+        }
+        Ok(true)
     }
 
     /// A projection of `trait_` that could not be laid through its impl (`why`): its

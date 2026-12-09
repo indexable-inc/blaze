@@ -391,6 +391,12 @@ pub(crate) fn classify_self_compile_error<'b>(
         held,
         "{package} {version}: native proc-macro self-compilation failed (key {key}): {why}"
     );
+    if why.is_timed_out() {
+        return Did::Hole(
+            refused("native proc-macro self-compilation timed out waiting for a concurrency gate"),
+            held_str(words.as_str(), held),
+        );
+    }
     if why.is_hole() {
         return Did::Hole(
             refused("a required host tool, sysroot, or module store could not be read"),
@@ -644,6 +650,37 @@ mod tracked_key_tests {
         assert!(
             matches!(did_failed, Did::FailedSaying(_, words) if words.contains("type mismatch")),
             "deterministic crate compile failure must still return Did::FailedSaying",
+        );
+
+        // (c) Regression for indexable-inc/blaze#3379: cold-store concurrency-gate or singleflight
+        // timeouts are transient scheduling/load failures (not properties of crate inputs) and MUST
+        // return `Did::Hole` so they are never persisted as cached refusal records.
+        let timed_out_err = SelfCompileError::TimedOut(blaze_own::String::from_str_in(
+            "timed out after 1800s waiting for native compile concurrency gate",
+            blaze_own::testing::heap().shared(),
+        ));
+        assert!(timed_out_err.is_hole());
+        assert!(timed_out_err.is_timed_out());
+        let did_timeout = super::classify_self_compile_error(
+            task_name,
+            "serde_derive",
+            "1.0.228",
+            "5e52bbc7",
+            &timed_out_err,
+            &frame,
+        );
+        assert!(
+            matches!(
+                did_timeout,
+                Did::Hole(
+                    blaze_drive::TaskFailure {
+                        why: blaze_drive::Why::Refused { what, .. },
+                        ..
+                    },
+                    words,
+                ) if what.contains("timed out") && words.contains("concurrency gate")
+            ),
+            "concurrency gate timeout must return Did::Hole (never cached as a refusal)",
         );
     }
 }

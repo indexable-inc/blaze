@@ -837,17 +837,20 @@ impl<F: Facts> Selected for CallSel<'_, F> {
                 },
             }
         }
+        let loose_is_impl = loose.is_some_and(|r| matches!(r.selected, blaze_typeck::Selected::Impl { .. }));
         let found = if exact_conflict {
             return Selection::Not(NotSelected::TwoSources);
         } else if exact.is_some() {
             exact
-        } else if loose_conflict {
+        } else if loose_conflict && loose_is_impl {
             return Selection::Not(NotSelected::TwoSources);
-        } else if loose.is_some() {
+        } else if loose_is_impl {
             loose
         } else if args.count().is_some() {
             // Fall back to exact `Keyed::Same` rows recorded elsewhere in the same body
-            // (sound by Rust trait coherence: `(trait_, erased_args)` has one unique impl).
+            // (sound by Rust trait coherence: `(trait_, erased_args)` has one unique impl),
+            // before letting a `Keyed::Unknown` non-impl row (e.g. a rigid alias from another
+            // operand in the same call) shadow an exact body match or the owner's own impl.
             let mut body_exact: Option<&Projected> = None;
             let mut body_conflict = false;
             for r in self.body_rows.iter().filter(answers) {
@@ -865,9 +868,21 @@ impl<F: Facts> Selected for CallSel<'_, F> {
             if body_conflict {
                 return Selection::Not(NotSelected::TwoSources);
             }
-            body_exact
+            if body_exact.is_some() {
+                body_exact
+            } else if let Some(oti) = self.facts.owner_trait_impl(ask.trait_)
+                && args.self_shape() == Some(oti.self_shape)
+            {
+                return self.impl_at_count(ask, oti.imp, oti.generics);
+            } else if loose_conflict {
+                return Selection::Not(NotSelected::TwoSources);
+            } else {
+                loose
+            }
+        } else if loose_conflict {
+            return Selection::Not(NotSelected::TwoSources);
         } else {
-            None
+            loose
         };
         let Some(r) = found else {
             // If no call row answers, check the body owner's own enclosing trait impl (and its
