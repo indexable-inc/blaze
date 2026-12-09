@@ -1,17 +1,16 @@
-//! [`Snapshot`]: a `Send + Sync`, read-only view of the committed segments of one generation,
+//! [`Snapshot`]: a `Send + Sync`, read-only view of one generation and the command's staged segments,
 //! for the engine's pool workers to read records by key themselves (runtime.md, end state 5:
 //! nothing shared and mutable on the path of an item; a stage's tables are immutable while it
 //! runs). [`Lent`] is the command's owner of every byte and is not `Sync` (a `RefCell` over the
 //! store, with an arena of puts not yet committed), so it cannot be read from a pool; a snapshot
 //! taken from it can.
 //!
-//! WHAT IT HOLDS. The generation's local segments that are mapped and proved, in the order a
-//! [`Plain::get`] probes them (each namespace read, in [`Plain::reads`]' order; within one, the
-//! generation's probe order, largest first, ties newest first: probe.rs `order_view`), each as
-//! its manifest row and a CLONE of its [`Mapping`]. A `Mapping` is shared ownership of the bytes
-//! (an `Arc`), so the snapshot owns what it reads: it borrows nothing of the `Lent`, and a
-//! commit, a compaction or another put may run while it lives. With `Visibility::InArena`, it
-//! also holds a view of the shared arena at the take.
+//! WHAT IT HOLDS. Each namespace in [`Plain::reads`]' order starts with its staged segments
+//! (newest first), followed by the generation's mapped, proved local segments (largest first,
+//! ties newest first). The snapshot holds a clone of each [`Mapping`] and a row number used to
+//! compare pointer versions. Staged row numbers follow the manifest's last row. A `Mapping`
+//! shares ownership of the bytes, so a commit, a compaction or another put may run while the
+//! snapshot lives. With `Visibility::InArena`, it also holds a view of the arena at the take.
 //!
 //! WHAT MAKES IT SOUND, each a stated assumption with its test (no `unsafe` here: every byte is
 //! borrowed from a `Mapping` the snapshot owns, through safe slicing):
@@ -45,12 +44,10 @@
 //! [`tests::the_oracle_catches_every_snapshot_plant`], `SkipsMapAll`). It never maps, fetches or falls
 //! back to the `Lent` (rule 3): absent through a snapshot is absent from what it lists.
 //!
-//! THE ENGINE'S USE. The phase loop commits its puts (`CommandStore::commit_puts`), takes one
-//! snapshot, hands `&Snapshot` (a `Copy` reference) to the stage's workers, and drops it at the
-//! stage's end. Records the stage puts are not visible through it (c); the next stage's
-//! snapshot, taken after the next commit, sees them. Holding a snapshot over a commit is
-//! allowed (it keeps reading its own generation), but a stage that needs a newer record takes a
-//! newer snapshot; nothing refreshes one.
+//! THE ENGINE'S USE. The phase loop checkpoints its puts (`CommandStore::commit_puts_par`),
+//! takes a snapshot, hands `&Snapshot` to the stage's workers, and drops it at the stage's end.
+//! That stage's new puts become visible in the next snapshot, from its arena view or its
+//! staged segments.
 //!
 //! COST OF ONE `get` (as read here, not measured): for each listed segment, in order, until one
 //! holds the key: the `Mapping`'s bytes (one pointer through its `Arc` to the mapped extent,
@@ -198,8 +195,8 @@ pub struct Proved<'s> {
     pub proof: Proof,
 }
 
-/// A read-only snapshot of one committed generation and, with `Visibility::InArena`, its
-/// visible uncommitted puts.
+/// A read-only snapshot of one committed generation, this command's staged segments and,
+/// with `Visibility::InArena`, its visible arena puts.
 ///
 /// `Send + Sync` by construction (plain data and [`Mapping`]s, which blaze-core makes `Send +
 /// Sync`; checked below at compile time), so `&Snapshot` is handed to every worker of a pool.
@@ -373,14 +370,15 @@ impl<A: Allocator> Snapshot<A> {
 
 }
 
-/// The indexes (in `plain`'s maps) of the generation's mapped, proved local segments of `space`,
-/// in its probe order: the rows `Plain::find_in` probes for that namespace, in its order.
+/// The indexes (in `plain`'s maps) of the staged and committed segments of `space`, in the
+/// order `Plain::find_in` probes them.
 fn in_space<P: Allocator + Clone>(plain: &Plain<P>, space: Namespace) -> impl Iterator<Item = (usize, usize)> + '_ {
-    plain
+    let committed = plain
         .view
         .iter()
         .filter(move |&&row| plain.row_namespace(row) == Some(space))
-        .filter_map(move |&row| plain.mapped_row(row).map(|mapped| (row, mapped)))
+        .filter_map(move |&row| plain.mapped_row(row).map(|mapped| (row, mapped)));
+    plain.staged_rows_in(space).chain(committed)
 }
 
 /// The planted bug [`SnapshotPlant::ShortPrefix`]: a bisection that compares the first eight

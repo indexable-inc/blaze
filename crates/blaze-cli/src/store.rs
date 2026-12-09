@@ -932,6 +932,7 @@ impl<'a> HomeRoot<'a> {
 pub struct Home {
     dir: Dir<ReadWrite>,
     bg_gc: crate::gc::BgGc,
+    simulated: bool,
     #[cfg(target_os = "macos")]
     host_store_root: Option<std::path::PathBuf>,
 }
@@ -947,6 +948,7 @@ impl Home {
             Ok(dir) => Ok(Home {
                 dir,
                 bg_gc: crate::gc::BgGc::None,
+                simulated: cx.is_simulated(),
                 #[cfg(target_os = "macos")]
                 host_store_root: (!cx.is_simulated()).then(|| {
                     let base = root.format_subpath(blaze_paths::home::names::STORE, cx.frame());
@@ -984,6 +986,13 @@ impl Home {
         }
     }
 
+    fn configure_store(&self, lent: &Lent<bstd::io::LentDriver, StoreAlloc>, settings: &Settings) {
+        lent.set_commit_durability(default_local_durability(settings));
+        if !self.simulated {
+            lent.set_staged_owner_check(&blaze_cas::plain::OsPidCheck);
+        }
+    }
+
     /// The command's store, opened lazily on the world's driver lent to [`plain_place::STORE_DIR`]
     /// (one driver a process, drive.md): nothing is mapped until a get probes.
     pub fn open_store(&self, settings: &Settings, facts: Facts, alloc: StoreAlloc) -> Result<Lent<bstd::io::LentDriver, StoreAlloc>, CliError> {
@@ -996,7 +1005,7 @@ impl Home {
             alloc,
             &blaze_cas::plain::Serial,
         )?;
-        lent.set_commit_durability(default_local_durability(settings));
+        self.configure_store(&lent, settings);
         Ok(lent)
     }
 
@@ -1012,7 +1021,7 @@ impl Home {
             alloc,
             &par,
         )?;
-        lent.set_commit_durability(default_local_durability(settings));
+        self.configure_store(&lent, settings);
         Ok(lent)
     }
 
@@ -1024,7 +1033,7 @@ impl Home {
         let mut cfg = plain_place::config(dir, settings, facts, alloc);
         cfg.liveness = liveness;
         let lent = plain_place::open_par_at(driver, self.host_store_root(), cfg, alloc, &blaze_cas::plain::Serial)?;
-        lent.set_commit_durability(default_local_durability(settings));
+        self.configure_store(&lent, settings);
         Ok(lent)
     }
 }
@@ -1540,26 +1549,37 @@ impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
         Ok(self.place.root(name)?.map(|held| held.bytes))
     }
 
-    /// A phase boundary (plain_place.rs `PlainPlace::checkpoint`, by the put path's seam
-    /// `VISIBILITY`). Under `AfterCommit`: what is put so far written now, one segment a
-    /// namespace and one flip, and every arena chunk no get lent from freed (blaze-cas
-    /// `Lent::commit`), so the next phase reads these records from a segment. Under `InArena`:
-    /// a commit only past `COMMIT_BYTES` or `CHECKPOINT_AGE_NS`; the next phase reads them in
-    /// place from the shared arena. A crash after a commit keeps its records, valid by their
-    /// keys; the answer's pointer is still written last, by the commit after the answer.
+    /// A phase boundary (`PlainPlace::checkpoint`): due puts are written to command-private
+    /// mapped segments, freeing arena chunks no get lent from. `COMMIT_BYTES` (32 MiB) and
+    /// `CHECKPOINT_AGE_NS` bound staging under `InArena`; `AfterCommit` stages every boundary.
+    /// The staged segments and remaining payloads are published by the commit after the answer.
     pub fn commit_puts(&mut self) -> Result<(), CliError> {
         self.place.checkpoint()?;
         Ok(())
     }
 
-    /// Commits any uncommitted puts immediately (even below `COMMIT_BYTES`) so the current shared
-    /// arena is freed before the next stage reads from committed file-backed segment mappings.
+    /// Parallel phase checkpoint with the same command-private staging as [`Self::commit_puts`].
+    pub fn commit_puts_par(&mut self, cx: &Cx) -> Result<(), CliError> {
+        let par = CxPar::new(cx);
+        self.place.checkpoint_par(&par)?;
+        Ok(())
+    }
+
+    /// Stages due puts at a stage boundary in command-private mapped segments, using the
+    /// 32 MiB stage watermark or checkpoint age; publication follows the answer.
     pub fn flush_puts(&mut self) -> Result<(), CliError> {
         self.place.flush_puts()?;
         Ok(())
     }
 
-    /// Number of shared arenas pinned past commit on this command's `Lent`.
+    /// Parallel stage-boundary staging with the same policy as [`Self::flush_puts`].
+    pub fn flush_puts_par(&mut self, cx: &Cx) -> Result<(), CliError> {
+        let par = CxPar::new(cx);
+        self.place.flush_puts_par(&par)?;
+        Ok(())
+    }
+
+    /// Number of arenas pinned past commit on this command's `Lent`.
     #[cfg(test)]
     pub fn kept_arenas(&self) -> usize {
         self.place.kept_arenas()
@@ -1715,13 +1735,12 @@ impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
         Ok(fetched_total)
     }
 
-    /// A `Send + Sync` read-only snapshot of the records committed now (blaze-cas
+    /// A `Send + Sync` read-only snapshot of this command's local records (blaze-cas
     /// plain/snapshot.rs), its list of segments in `alloc`: the engine's phase loop takes one
-    /// after [`CommandStore::commit_puts`], hands `&Snapshot` to the stage's pool workers (who
+    /// after [`CommandStore::commit_puts_par`], hands `&Snapshot` to the stage's pool workers (who
     /// read records by key with it, in place, with no lock), and drops it at the stage's end.
-    /// Not in it: this command's puts since the last commit under `Visibility::AfterCommit`
-    /// (under `InArena` they are, from the shared arena), and any record an origin would serve
-    /// (a snapshot reads the local segments and the arena alone, never fetches).
+    /// Includes command-private staged segments, which remain unpublished until after the
+    /// answer. A snapshot never fetches records from an origin.
     pub fn snapshot_in<B: Allocator>(&self, alloc: B) -> Result<Snapshot<B>, CliError> {
         Ok(self.place.snapshot_in(alloc)?)
     }

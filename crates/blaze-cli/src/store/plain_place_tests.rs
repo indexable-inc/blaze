@@ -12,13 +12,14 @@ use core::{cell::RefCell, time::Duration};
 
 use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{Lent, LentError, Serial, Settings, record_crc};
-use blaze_core::{Boot, Completion, Driver, Effect, FileName, NoBoot, wait::Deadline};
+use blaze_core::{Boot, Completion, Done, Driver, Effect, FileName, NoBoot, Tag, wait::Deadline};
 use blaze_core::sim::{Faults, Sim};
 use blaze_drive::Key;
 use blaze_ids::ContentId;
 use blaze_keyed::{kind::ReservedTag, store::{StoreError, StoreFile}};
 use blaze_own::Share;
 use blaze_sim::{Broken, Config as SimConfig, Point, Tape};
+use blaze_sim::storage::{StorageFault, StorageFaultPoint, StorageFaultState, StorageFaultSwarm, StorageFaultTarget, TearGranularity};
 use std::alloc::Global;
 
 use super::{COMMIT_BYTES, Facts, PlaceError, PlacePlant, PlainPlace, StoreAlloc, after_answer, config, open, test_cx};
@@ -271,40 +272,93 @@ fn a_pin_keeps_a_programs_records_through_compaction_past_the_cap() {
 }
 
 /// Lets the test inject a disk fault while the writer still owns its staged roots.
-struct FlushDisk<'a>(&'a RefCell<Sim>);
+struct FlushDisk<'a> {
+    disk: &'a RefCell<Sim>,
+    trace: Option<&'a RefCell<CoalescedTrace>>,
+}
 
 impl Driver for FlushDisk<'_> {
     fn submit(&mut self, effects: &mut Vec<Effect>) {
-        self.0.borrow_mut().submit(effects);
+        if let Some(trace) = self.trace {
+            let mut trace = trace.borrow_mut();
+            if trace.interrupted || effects.iter().any(|effect| trace.cut.is_some_and(|cut| cut.before(effect))) {
+                trace.interrupted = true;
+                // The power cut takes these requests and the writer's process. With no I/O
+                // left in flight, Driven reports the unfinished commit to the test harness.
+                effects.clear();
+                return;
+            }
+            if let Some(at) = effects.iter().position(|effect| trace.cut.is_some_and(|cut| cut.after_first(effect))) {
+                // Staged barriers are submitted together. Let exactly one reach Sim; the
+                // cut happens when it completes, before any sibling barrier can complete.
+                let effect = effects.remove(at);
+                effects.clear();
+                trace.partial_tag = Some(effect.tag());
+                effects.push(effect);
+            }
+            for effect in effects.iter_mut() {
+                if trace.skip_staged_barrier && trace.unordered_staged.is_none()
+                    && let Effect::Barrier { file, tag } = effect
+                    && file.as_str().starts_with(STAGE_PREFIX)
+                {
+                    trace.unordered_staged = Some(file.share());
+                    trace.skipped_barrier_tag = Some(*tag);
+                    // Plant the missing ordering on one staged inode only. WriteBack
+                    // leaves its bytes unordered in Sim; the arena-tail barrier is real.
+                    *effect = Effect::WriteBack { file: file.share(), tag: *tag };
+                }
+                trace.observe(effect);
+            }
+        }
+        self.disk.borrow_mut().submit(effects);
     }
 
     fn poll(&mut self, out: &mut Vec<Completion>, until: Deadline) -> usize {
-        self.0.borrow_mut().poll(out, until)
+        let before = out.len();
+        self.disk.borrow_mut().poll(out, until);
+        if let Some(trace) = self.trace {
+            let mut trace = trace.borrow_mut();
+            for completion in &mut out[before..] {
+                if trace.skipped_barrier_tag == Some(completion.tag) && matches!(completion.done, Done::WrittenBack) {
+                    // Lie only to the writer, never to Sim's crash/barrier model.
+                    completion.done = Done::Ordered;
+                    trace.skipped_barrier_completed = true;
+                }
+                if trace.partial_tag == Some(completion.tag) && matches!(completion.done, Done::Ordered | Done::Renamed) {
+                    trace.interrupted = true;
+                }
+            }
+        }
+        out.len() - before
     }
 
     fn in_flight(&self) -> usize {
-        self.0.borrow().in_flight()
+        if self.trace.is_some_and(|trace| trace.borrow().interrupted) { 0 } else { self.disk.borrow().in_flight() }
     }
 
     fn now(&self) -> Duration {
-        self.0.borrow().now()
+        self.disk.borrow().now()
     }
 
     fn wall_ns(&self) -> u64 {
-        self.0.borrow().wall_ns()
+        self.disk.borrow().wall_ns()
     }
 
     fn boot(&self) -> Result<Boot, NoBoot> {
-        self.0.borrow().boot()
+        self.disk.borrow().boot()
     }
 }
 
 fn flush_process(disk: &RefCell<Sim>, nonce: u64, boot: u64) -> Lent<FlushDisk<'_>, StoreAlloc> {
+    open_flush_disk(FlushDisk { disk, trace: None }, nonce, boot)
+}
+
+fn open_flush_disk(driver: FlushDisk<'_>, nonce: u64, boot: u64) -> Lent<FlushDisk<'_>, StoreAlloc> {
     let alloc = blaze_own::testing::heap().alloc();
     let settings = Settings { durable: true, ..Settings::default() };
     let mut cfg = config(FileName::new("store").expect("store directory"), &settings, Facts { boot: Some(boot), nonce }, alloc);
     cfg.cap_bytes = u64::MAX;
-    open(FlushDisk(disk), cfg, alloc).expect("open a durable store")
+    open(driver, cfg, alloc).expect("open a durable store")
 }
 
 fn seed_fate_group(disk: &RefCell<Sim>) {
@@ -400,6 +454,10 @@ enum FlushBroken {
     ArenaRetained,
     RecoveredManifest,
     MissingOrWrongRecord,
+    DifferentStagedValueAccepted,
+    IntermediateDurability,
+    FinalDurability,
+    FaultNotReached,
 }
 
 impl core::fmt::Display for FlushBroken {
@@ -431,8 +489,7 @@ fn payload(n: u32) -> [u8; PAYLOAD_BYTES] {
 
 fn staged_roots_stay_private(place: &PlainPlace<'_, FlushDisk<'_>>) -> Result<(), Broken<FlushBroken>> {
     require(fate_group_is(place, 1, &[key(2)]), FlushBroken::PartialFateGroup)?;
-    require(place.lent.has_pending_roots(), FlushBroken::PendingRootsLost)?;
-    require(place.lent.leases_len() == 1, FlushBroken::LeaseLost)
+    require(place.lent.has_pending_roots(), FlushBroken::PendingRootsLost)
 }
 
 fn flush_history(tape: &Tape, plant: PlacePlant, end: FlushEnd) -> Result<(), Broken<FlushBroken>> {
@@ -450,6 +507,7 @@ fn flush_history(tape: &Tape, plant: PlacePlant, end: FlushEnd) -> Result<(), Br
         require(lent.uncommitted_bytes() <= watermark + PAYLOAD_BYTES as u64, FlushBroken::DirtyBytesOverWatermark)?;
         if place.commits() > commits {
             staged_roots_stay_private(&place)?;
+            require(lent.leases_len() == 0, FlushBroken::IntermediateDurability)?;
             // The put that triggered this flush is the only one still in an arena.
             require(lent.uncommitted_bytes() == PAYLOAD_BYTES as u64, FlushBroken::ArenaRetained)?;
             require(lent.counts().held_bytes == PAYLOAD_BYTES.next_multiple_of(16) as u64, FlushBroken::ArenaRetained)?;
@@ -470,6 +528,7 @@ fn flush_history(tape: &Tape, plant: PlacePlant, end: FlushEnd) -> Result<(), Br
     assert!(lent.counts().commits >= before + 2, "one batch must cross the watermark repeatedly");
     require(lent.uncommitted_bytes() <= watermark + PAYLOAD_BYTES as u64, FlushBroken::DirtyBytesOverWatermark)?;
     staged_roots_stay_private(&place)?;
+    require(lent.leases_len() == 0, FlushBroken::IntermediateDurability)?;
     tape.reach(FlushPoint::Batch);
 
     // V2 reaches every payload, including payloads from the first intermediate segment.
@@ -484,6 +543,7 @@ fn flush_history(tape: &Tape, plant: PlacePlant, end: FlushEnd) -> Result<(), Br
     }
     lent.flush_payloads_par(&Serial).expect("flush the last payloads before closing");
     staged_roots_stay_private(&place)?;
+    require(lent.leases_len() == 1 && lent.staged_segments_len() == 0, FlushBroken::LeaseLost)?;
     require(lent.uncommitted_bytes() == 0 && lent.counts().held_bytes == 0, FlushBroken::ArenaRetained)?;
 
     let committed = match end {
@@ -552,5 +612,350 @@ fn the_oracle_catches_an_incremental_flush_publishing_pending_roots() {
     blaze_sim::check(SimConfig::cases(8), |tape| {
         let result = flush_history(tape, PlacePlant::FlushPublishesPendingRoots, FlushEnd::PowerCut);
         assert!(matches!(result, Err(Broken::Oracle(FlushBroken::PartialFateGroup))), "{result:?}");
+    });
+}
+
+const PHASES: usize = 6;
+const HEAD_FILE: &str = "store/head";
+const STAGE_PREFIX: &str = "store/stage-";
+const SEGMENT_PREFIX: &str = "store/seg-";
+const LOG_PREFIX: &str = "store/manifests-";
+
+#[derive(Clone, Copy)]
+enum FinalCut {
+    DataBarrier,
+    AfterFirstStagedBarrier,
+    InstallSegment,
+    AfterFirstStagedInstall,
+    LogBarrier,
+    DirectorySync,
+    PublishHead,
+    SyncHead,
+}
+
+impl FinalCut {
+    fn after_first(self, effect: &Effect) -> bool {
+        match (self, effect) {
+            (Self::AfterFirstStagedBarrier, Effect::Barrier { file, .. }) => file.as_str().starts_with(STAGE_PREFIX),
+            (Self::AfterFirstStagedInstall, Effect::RenameUnsynced { from, to, .. }) => {
+                from.as_str().starts_with(STAGE_PREFIX) && to.as_str().starts_with(SEGMENT_PREFIX)
+            }
+            _ => false,
+        }
+    }
+
+    fn before(self, effect: &Effect) -> bool {
+        match (self, effect) {
+            (Self::DataBarrier, Effect::Barrier { file, .. }) => file.as_str().starts_with(SEGMENT_PREFIX),
+            (Self::InstallSegment, Effect::RenameUnsynced { to, .. }) => to.as_str().starts_with(SEGMENT_PREFIX),
+            (Self::LogBarrier, Effect::Barrier { file, .. }) => file.as_str().starts_with(LOG_PREFIX),
+            (Self::DirectorySync, Effect::SyncDir { .. }) => true,
+            (Self::PublishHead, Effect::WriteAt { file, .. }) | (Self::SyncHead, Effect::Sync { file, .. }) => file.as_str() == HEAD_FILE,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CoalescedTrace {
+    cut: Option<FinalCut>,
+    interrupted: bool,
+    partial_tag: Option<Tag>,
+    staged_barriers: usize,
+    staged_installs: usize,
+    skip_staged_barrier: bool,
+    unordered_staged: Option<FileName>,
+    skipped_barrier_tag: Option<Tag>,
+    skipped_barrier_completed: bool,
+    barriers: usize,
+    syncs: usize,
+    head_writes: usize,
+    flip_locks: usize,
+    log_writes: usize,
+    first_segment: Option<FileName>,
+}
+
+impl CoalescedTrace {
+    fn observe(&mut self, effect: &Effect) {
+        match effect {
+            Effect::Sync { .. } | Effect::SyncDir { .. } | Effect::Write { .. } | Effect::Rename { .. } => self.syncs += 1,
+            Effect::Barrier { file, .. } => {
+                self.barriers += 1;
+                self.staged_barriers += usize::from(file.as_str().starts_with(STAGE_PREFIX));
+            }
+            Effect::Lock { file, .. } if file.as_str() == "store/flip" => self.flip_locks += 1,
+            Effect::WriteAt { file, .. } if file.as_str() == HEAD_FILE => self.head_writes += 1,
+            Effect::WriteAt { file, .. } | Effect::Append { file, .. } if file.as_str().starts_with(LOG_PREFIX) => self.log_writes += 1,
+            Effect::WriteUnsynced { file, .. } | Effect::Truncate { file, .. } if file.as_str().starts_with(STAGE_PREFIX) => {
+                self.first_segment.get_or_insert_with(|| file.share());
+            }
+            Effect::RenameUnsynced { from, to, .. } if from.as_str().starts_with(STAGE_PREFIX) && to.as_str().starts_with(SEGMENT_PREFIX) => {
+                self.staged_installs += 1;
+                if self.unordered_staged.as_ref() == Some(from) {
+                    self.unordered_staged = Some(to.share());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn unpublished(&self) -> bool {
+        self.head_writes == 0 && self.flip_locks == 0 && self.log_writes == 0 && self.syncs == 0 && self.barriers == 0
+    }
+}
+
+struct CoalescedFault<'a> {
+    disk: &'a mut Sim,
+    file: &'a FileName,
+    durable_prefix: usize,
+    prior_head: &'a [u8],
+}
+
+impl StorageFaultTarget for CoalescedFault<'_> {
+    type Error = Broken<FlushBroken>;
+
+    fn inject_storage_fault(&mut self, fault: StorageFault) -> Result<(), Self::Error> {
+        match fault {
+            StorageFault::MissingArtifact { artifact_slot: 0 } => {
+                require(self.disk.exists(self.file), FlushBroken::FaultNotReached)?;
+                self.disk.delete(self.file);
+            }
+            StorageFault::TornTail { artifact_slot: 0, keep_bytes, .. } => {
+                let bytes = self.disk.contents(self.file);
+                let end = self.durable_prefix + keep_bytes;
+                require(end < bytes.len(), FlushBroken::FaultNotReached)?;
+                self.disk.change(self.file, &bytes[..end]);
+            }
+            StorageFault::StaleManifestRoot { lag_generations: 1 } => {
+                require(self.disk.contents(self.file).as_slice() != self.prior_head, FlushBroken::FaultNotReached)?;
+                self.disk.change(self.file, self.prior_head);
+            }
+            _ => return Err(Broken::Oracle(FlushBroken::FaultNotReached)),
+        }
+        Ok(())
+    }
+}
+
+impl CoalescedFault<'_> {
+    fn apply(&mut self, swarm: StorageFaultSwarm, tape: &Tape, required: StorageFault) -> Result<(), Broken<FlushBroken>> {
+        let state = match required {
+            StorageFault::MissingArtifact { .. } => StorageFaultState { artifacts: 1, ..StorageFaultState::default() },
+            StorageFault::TornTail { .. } => StorageFaultState {
+                artifacts: 1,
+                unsynced_tail_bytes: self.disk.contents(self.file).len().saturating_sub(self.durable_prefix),
+                ..StorageFaultState::default()
+            },
+            StorageFault::StaleManifestRoot { .. } => StorageFaultState { prior_generations: 1, ..StorageFaultState::default() },
+            _ => return Err(Broken::Oracle(FlushBroken::FaultNotReached)),
+        };
+        swarm.with(required.kind()).draw_fault(tape, state)
+            .filter(|fault| fault.kind() == required.kind()).unwrap_or(required).apply(self, tape)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CoalescedEnd {
+    Stage(usize),
+    DuringClose(FinalCut),
+    Completed,
+    UnsyncedStagedSegment,
+    StaleHead,
+}
+
+fn phase_payload(n: u32) -> [u8; 1025] {
+    [n as u8; 1025]
+}
+
+fn coalesced_history(tape: &Tape, swarm: StorageFaultSwarm, plant: PlacePlant, end: CoalescedEnd) -> Result<(), Broken<FlushBroken>> {
+    let watermark = tape.tiny_cap(256u64, 1024, "coalesced staging watermark");
+    let disk = RefCell::new(Sim::new(tape.below(u64::MAX, "disk seed"), Faults::default()));
+    seed_fate_group(&disk);
+    let trace = RefCell::new(CoalescedTrace::default());
+    let lent = open_flush_disk(FlushDisk { disk: &disk, trace: Some(&trace) }, 2, 1);
+    let generation = lent.generation();
+    let head_file = FileName::new(HEAD_FILE).expect("head file");
+    let prior_head = disk.borrow().contents(&head_file);
+    let log_id = lent.head_identity_on_disk().expect("V1 head").expect("V1 generation").log;
+    let log_file = FileName::new(&std::format!("{LOG_PREFIX}{log_id:016x}")).expect("V1 manifest log");
+    let log_prefix = disk.borrow().contents(&log_file).len();
+    *trace.borrow_mut() = CoalescedTrace {
+        skip_staged_barrier: matches!(end, CoalescedEnd::UnsyncedStagedSegment),
+        ..CoalescedTrace::default()
+    };
+
+    let mut place = PlainPlace::planted(&lent, false, plant);
+    place.watermark = watermark;
+    stage_v2_reach(&mut place);
+    let phases = match end { CoalescedEnd::Stage(n) => n.min(PHASES), _ => PHASES };
+    for phase in 0..phases {
+        let n = PAYLOAD_START + phase as u32;
+        let bytes = phase_payload(n);
+        place.put(key(n), false, &bytes).expect("put a phase payload");
+        require(place.flush_puts_if_large_par(&Serial).expect("phase boundary"), FlushBroken::FaultNotReached)?;
+        staged_roots_stay_private(&place)?;
+        require(lent.staged_segments_len() == phase + 1, FlushBroken::FaultNotReached)?;
+        require(lent.uncommitted_bytes() == 0 && lent.counts().held_bytes == 0, FlushBroken::ArenaRetained)?;
+        require(trace.borrow().unpublished() && lent.generation() == generation, FlushBroken::IntermediateDurability)?;
+        let snapshot = place.snapshot_in(Global).expect("next phase snapshot");
+        let got = snapshot.get(&CasKey(key(n).0)).expect("staged phase record");
+        require(got == Some(bytes.as_slice()), FlushBroken::MissingOrWrongRecord)?;
+        place.put(key(n), false, &bytes).expect("an equal staged put is a no-op");
+        require(lent.uncommitted_bytes() == 0, FlushBroken::ArenaRetained)?;
+        let other = [bytes[0] ^ 0xff; 1025];
+        require(matches!(place.put(key(n), false, &other), Err(PlaceError::Lent(LentError::TwoValues { .. }))),
+            FlushBroken::DifferentStagedValueAccepted)?;
+    }
+
+    let at_phase_cut = matches!(end, CoalescedEnd::Stage(n) if n <= PHASES);
+    if !at_phase_cut {
+        let batch: [_; BATCH_LEN] = core::array::from_fn(|i| payload(BATCH_START + i as u32));
+        let items: [_; BATCH_LEN] = core::array::from_fn(|i| {
+            let key = CasKey(key(BATCH_START + i as u32).0);
+            let tag = ReservedTag::Drive.tag();
+            (key, tag, batch[i].as_slice(), record_crc(&key.0, tag, &batch[i]))
+        });
+        let written = PlainPlace::put_local_batch_with_watermark(&lent, &items, watermark, &Serial).expect("stage oversized answer batch");
+        require(written == BATCH_LEN && lent.staged_segments_len() >= PHASES + 2, FlushBroken::FaultNotReached)?;
+        staged_roots_stay_private(&place)?;
+        require(lent.uncommitted_bytes() <= watermark + PAYLOAD_BYTES as u64, FlushBroken::DirtyBytesOverWatermark)?;
+        require(trace.borrow().unpublished() && lent.generation() == generation, FlushBroken::IntermediateDurability)?;
+    }
+
+    let phase_keys = PAYLOAD_START..PAYLOAD_START + PHASES as u32;
+    let mut reach: Vec<Key> = core::iter::once(3).chain(phase_keys.clone()).chain(BATCH_START..PAYLOAD_END).map(key).collect();
+    reach.sort_unstable_by_key(|key| key.0.0);
+    if !matches!(end, CoalescedEnd::Stage(_)) {
+        // The small tail still in the arena joins the staged segments in this same commit.
+        place.watermark = COMMIT_BYTES;
+        place.put(key(4), false, &value(4)).expect("put V2 head target");
+        place.pin("engine.ws", &[key(4)]).expect("finish V2 head");
+        place.pin("engine.ws.reach", &reach).expect("finish V2 reach");
+        require(trace.borrow().unpublished(), FlushBroken::IntermediateDurability)?;
+        let staged = lent.staged_segments_len();
+        if let CoalescedEnd::DuringClose(cut) = end {
+            trace.borrow_mut().cut = Some(cut);
+            let result = after_answer(&test_cx(), &lent, 0);
+            require(matches!(result, Err(PlaceError::Lent(LentError::Store { why: StoreError::Unfinished { .. }, .. }))) && trace.borrow().interrupted,
+                FlushBroken::FaultNotReached)?;
+            let trace = trace.borrow();
+            match cut {
+                FinalCut::AfterFirstStagedBarrier => require(trace.staged_barriers == 1 && trace.staged_installs == 0
+                    && trace.partial_tag.is_some(), FlushBroken::FaultNotReached)?,
+                FinalCut::AfterFirstStagedInstall => require(trace.staged_barriers == staged && trace.staged_installs == 1
+                    && trace.partial_tag.is_some(), FlushBroken::FaultNotReached)?,
+                _ => {}
+            }
+        } else {
+            after_answer(&test_cx(), &lent, 0).expect("one final durable flip");
+            let trace = trace.borrow();
+            let skipped = usize::from(matches!(end, CoalescedEnd::UnsyncedStagedSegment));
+            require(trace.head_writes == 1 && trace.flip_locks == 1 && trace.log_writes == 1 && trace.syncs <= 2
+                && trace.barriers + skipped >= staged + 2 && lent.generation() == generation + 1 && lent.staged_segments_len() == 0,
+                FlushBroken::FinalDurability)?;
+            if skipped != 0 {
+                require(trace.skipped_barrier_completed && trace.staged_barriers + 1 == staged
+                    && trace.unordered_staged.as_ref().is_some_and(|file| file.as_str().starts_with(SEGMENT_PREFIX)),
+                    FlushBroken::FaultNotReached)?;
+            }
+        }
+    }
+    drop(place);
+    drop(lent);
+
+    let tear = StorageFault::TornTail { artifact_slot: 0, keep_bytes: 0, granularity: TearGranularity::AnyByte };
+    {
+        let mut disk = disk.borrow_mut();
+        match end {
+            CoalescedEnd::Stage(1 | 2) => {
+                let trace = trace.borrow();
+                let file = trace.first_segment.as_ref().expect("a private staging file");
+                let required = if matches!(end, CoalescedEnd::Stage(1)) { StorageFault::MissingArtifact { artifact_slot: 0 } } else { tear };
+                CoalescedFault { disk: &mut disk, file, durable_prefix: 0, prior_head: &[] }.apply(swarm, tape, required)?;
+            }
+            CoalescedEnd::DuringClose(FinalCut::LogBarrier) => {
+                CoalescedFault { disk: &mut disk, file: &log_file, durable_prefix: log_prefix, prior_head: &[] }.apply(swarm, tape, tear)?;
+            }
+            CoalescedEnd::StaleHead => {
+                CoalescedFault { disk: &mut disk, file: &head_file, durable_prefix: 0, prior_head: &prior_head }
+                    .apply(swarm, tape, StorageFault::StaleManifestRoot { lag_generations: 1 })?;
+            }
+            _ => {}
+        }
+        disk.crash();
+    }
+
+    let reopened = flush_process(&disk, 3, 2);
+    let place = PlainPlace::new(&reopened, false);
+    require(place.map_all().is_ok(), FlushBroken::MissingOrWrongRecord)?;
+    let v2 = fate_group_is(&place, 4, &reach);
+    let whole = match end {
+        CoalescedEnd::Completed | CoalescedEnd::UnsyncedStagedSegment => v2,
+        CoalescedEnd::DuringClose(FinalCut::SyncHead) => v2 || fate_group_is(&place, 1, &[key(2)]),
+        _ => fate_group_is(&place, 1, &[key(2)]),
+    };
+    require(whole, FlushBroken::PartialFateGroup)?;
+    for n in if v2 { 3..=4 } else { 1..=2 } {
+        require(matches!(place.with_bytes(key(n), |bytes| bytes == value(n).as_slice()), Ok(Some(true))),
+            FlushBroken::MissingOrWrongRecord)?;
+    }
+    if v2 {
+        for n in phase_keys {
+            require(matches!(place.with_bytes(key(n), |bytes| bytes == phase_payload(n).as_slice()), Ok(Some(true))),
+                FlushBroken::MissingOrWrongRecord)?;
+        }
+        for n in BATCH_START..PAYLOAD_END {
+            require(matches!(place.with_bytes(key(n), |bytes| bytes == payload(n).as_slice()), Ok(Some(true))),
+                FlushBroken::MissingOrWrongRecord)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn coalesced_stages_and_answer_survive_storage_faults_with_one_durable_flip() {
+    const POINTS: &[blaze_sim::PointId] = &[
+        StorageFaultPoint::MissingArtifact.id(), StorageFaultPoint::TornTail.id(), StorageFaultPoint::StaleManifestRoot.id(),
+    ];
+    blaze_sim::check(SimConfig::cases(16).must_reach_points(POINTS), |tape| -> Result<(), Broken<FlushBroken>> {
+        let swarm = StorageFaultSwarm::draw(tape);
+        for stage in 0..=PHASES + 1 {
+            coalesced_history(tape, swarm, PlacePlant::None, CoalescedEnd::Stage(stage))?;
+        }
+        for cut in [FinalCut::DataBarrier, FinalCut::AfterFirstStagedBarrier, FinalCut::InstallSegment, FinalCut::AfterFirstStagedInstall,
+            FinalCut::LogBarrier, FinalCut::DirectorySync, FinalCut::PublishHead, FinalCut::SyncHead] {
+            coalesced_history(tape, swarm, PlacePlant::None, CoalescedEnd::DuringClose(cut))?;
+        }
+        coalesced_history(tape, swarm, PlacePlant::None, CoalescedEnd::Completed)?;
+        coalesced_history(tape, swarm, PlacePlant::None, CoalescedEnd::StaleHead)
+    });
+}
+
+#[test]
+fn the_coalesced_answer_oracle_catches_early_publication() {
+    blaze_sim::check(SimConfig::cases(8), |tape| {
+        let result = coalesced_history(tape, StorageFaultSwarm::CALM, PlacePlant::FlushPublishesPendingRoots, CoalescedEnd::Stage(1));
+        assert!(matches!(result, Err(Broken::Oracle(FlushBroken::PartialFateGroup))), "{result:?}");
+    });
+}
+
+/// A durable V2 head cannot make an unordered staged inode durable. Skip just one
+/// staged barrier (the selective equivalent of SkipDataSync), keeping the tail and
+/// all other barriers real, and let Sim itself draw the crash's lost/torn bytes.
+#[test]
+fn the_oracle_catches_coalesced_unsynced_staged_segment() {
+    blaze_sim::check(SimConfig::cases(8), |tape| {
+        let mut caught = false;
+        for _ in 0..32 {
+            let result = coalesced_history(tape, StorageFaultSwarm::CALM, PlacePlant::None, CoalescedEnd::UnsyncedStagedSegment);
+            match result {
+                Err(Broken::Oracle(FlushBroken::MissingOrWrongRecord | FlushBroken::PartialFateGroup)) => {
+                    caught = true;
+                    break;
+                }
+                Ok(()) => {}
+                other => panic!("the plant must reach crash recovery, not fail a trace assertion: {other:?}"),
+            }
+        }
+        assert!(caught, "the crash oracle missed an unordered staged inode across 32 power cuts");
     });
 }

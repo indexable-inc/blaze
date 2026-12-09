@@ -2732,7 +2732,7 @@ where
 
 /// Writes one local-namespace record on the answer-save path through
 /// [`crate::store::PlainPlace::put_local_batch_with_crc_par`], honoring
-/// [`crate::store::plain_place::ANSWER_BATCH_COMMIT_BYTES`] (128 MiB) so `lines`, `pointer`, and
+/// [`crate::store::plain_place::ANSWER_BATCH_COMMIT_BYTES`] (512 MiB) so `lines`, `pointer`, and
 /// `bases` do not trigger a premature 32 MiB mid-save commit right after the answer page batch;
 /// any `TwoValues` conflict delegates to `store.put_local` for the full `Clash` diagnostic.
 fn put_local_answer_one<'m, D: Driver, S: Sharing>(

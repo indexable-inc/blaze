@@ -271,6 +271,7 @@ impl<A: Allocator + Clone> Driven<Native, A> {
         };
         let mut it = Driven::with_par(driver, root, cfg, alloc, par)?;
         it.set_pid(process::id());
+        it.set_staged_owner_check(&OsPidCheck);
         it.open_files()?;
         Ok(it)
     }
@@ -827,6 +828,11 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         self.commit_scoped_par(CommitScope::All, batches, records, par)
     }
 
+    /// Writes and maps the payloads in command-private segments for a later durable commit.
+    pub fn stage_payloads_par<P: Par>(&mut self, batches: &[&Batch], records: &[LentRecord<'_>], par: &P) -> Result<Committed<A>, StoreError> {
+        self.commit_scoped_par(CommitScope::StagePayloads, batches, records, par)
+    }
+
     pub(super) fn commit_scoped_par<P: Par>(&mut self, scope: CommitScope, batches: &[&Batch], records: &[LentRecord<'_>], par: &P) -> Result<Committed<A>, StoreError> {
         // After the answer: only map/verify segments that can conflict with the batch or pending
         // roots being committed (Ribbon-filtered), unless `Plant::CommitMapsAll` or emergency
@@ -1044,6 +1050,10 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     /// [`Plain::set_pid`].
     pub fn set_pid(&mut self, pid: u32) {
         self.core.set_pid(pid)
+    }
+
+    pub(super) fn set_staged_owner_check(&mut self, check: &'static (dyn PidCheck + Sync)) {
+        self.core.set_staged_owner_check(check);
     }
 
     /// [`Plain::reclaim_dead_leases`].
