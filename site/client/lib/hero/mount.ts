@@ -271,19 +271,23 @@ async function openingRecord(url: string | undefined): Promise<Uint8Array | stri
 }
 
 /** `off` is the model's worker, started by the page's script for the frame of the still it shows (modelstart.ts). */
-export function mount(figure: HTMLElement, off: ModelOff): Handle {
+export function mount(figure: HTMLElement, off: ModelOff, onFallback?: () => void): Handle {
 	const canvas = figure.querySelector<HTMLCanvasElement>('canvas.print-live');
 	const img = figure.querySelector<HTMLImageElement>('.print-still img, img');
 	let stopped = false;
 	let cleanup = () => {};
-	if (!canvas) return (off.stop(), { stop() {} });
+	if (!canvas) return (off.stop(), onFallback?.(), { stop() {} });
 	const phone = off.phone;
 	const name: FrameName = phone ? 'phone' : 'wide';
 
 	void (async () => {
 		performance.mark('hero:mount');
 		const src = figure.dataset.hero;
-		if (!src) return console.warn('hero: the figure names no script (data-hero) to make the model with');
+		if (!src) {
+			console.warn('hero: the figure names no script (data-hero) to make the model with');
+			if (!stopped) onFallback?.();
+			return;
+		}
 		// Above white, on a screen that has the range (engine.ts `Engine.hdr`): the fire's core, sparks, a lamp's glass,
 		// the screen's letters, the brightest of a flash. `?hero-hdr=0` never, `?hero-hdr=1` whatever the screen says of
 		// itself, `?hero-hdr=map` shows in magenta where the lift is and `?hero-hdr=sim` the look with everything else
@@ -355,6 +359,7 @@ export function mount(figure: HTMLElement, off: ModelOff): Handle {
 		if (lost) {
 			console.warn("hero: the opening picture stays a still: its simulation's record:", lost);
 			if (typeof engine !== 'string') engine.destroy();
+			if (!stopped) onFallback?.();
 			return;
 		}
 		if (typeof engine === 'string') console.warn('hero: the opening picture stays a still:', engine);
@@ -370,6 +375,7 @@ export function mount(figure: HTMLElement, off: ModelOff): Handle {
 		if (typeof engine === 'string' || stopped) {
 			if (watchRange) range.removeEventListener('change', onRange);
 			if (typeof engine !== 'string') engine.destroy();
+			if (typeof engine === 'string' && !stopped) onFallback?.();
 			return;
 		}
 		// The scene's sound (ear.ts): off until a click or the speaker button; it hears each drawn frame.
