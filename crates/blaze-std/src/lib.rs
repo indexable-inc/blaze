@@ -261,6 +261,9 @@ pub use blaze_own::ghost;
 /// Unix shell glob matching (`Pattern`, `GlobSet`) and capability-confined directory globbing (`glob_dir`).
 pub mod glob;
 pub mod gpu;
+/// `gql.tada`-style GraphQL SDL parser, strict query validator, and comptime struct synthesizer
+/// (`Type::struct_from` -> `GqlVars` & `GqlResult`).
+pub mod graphql;
 /// Strict RFC 4648 §8 hexadecimal encoding and decoding (`blaze-hex`, the one home).
 pub use blaze_hex as hex;
 /// HTML/XML entity codec, zero-alloc streaming tokenizer, tag stripper, and allowlist XSS sanitizer.
