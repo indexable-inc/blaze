@@ -58,9 +58,11 @@ fn records_export_embeds_resolvable_debug_lines_for_each_platform() {
         let helper_record = record(helper_code, platform, alloc);
         let main = Symbol::of_name("main");
         let helper = Symbol::of_name("helper");
+        let helper_alias = Symbol::of_name("helper_alias");
         let functions = [
             RecordFunction { symbol: main, record: read(&main_record).unwrap(), tier: Tier::Fast },
             RecordFunction { symbol: helper, record: read(&helper_record).unwrap(), tier: Tier::Fast },
+            RecordFunction { symbol: helper_alias, record: read(&helper_record).unwrap(), tier: Tier::Fast },
         ];
         let program = RecordsProgramIn {
             name: "dwarf-export", functions: &functions, data: &[], entry: Entry::CMain { main },
@@ -85,7 +87,8 @@ fn records_export_embeds_resolvable_debug_lines_for_each_platform() {
             _ => check::elf_debug_line,
         };
         let mut image = AVec::new_in(alloc);
-        export_records_with_debug_lines(&program, Some(&debug), platform, &mut image, alloc).unwrap();
+        let exported = export_records_with_debug_lines(&program, Some(&debug), platform, &mut image, alloc).unwrap();
+        assert_eq!(exported.icf_merged_fns, 1);
         match platform {
             Platform::MacosArm64 => { check::macho(&image).unwrap(); }
             Platform::LinuxArm64 => { check::elf(&image).unwrap(); }

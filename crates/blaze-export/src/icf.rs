@@ -164,8 +164,9 @@ pub(crate) fn dedup_readonly_data(
     let mut entries = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     for (rank, &i) in by_target.iter().enumerate() {
         let datum = &data[idx(i)];
+        // Named statics have allocation identity even when their read-only bytes match.
         if datum.place == DataPlace::ReadOnly
-            && matches!(datum.target.space, Space::Static | Space::Vtable)
+            && datum.target.space == Space::Vtable
             && !datum.bytes.is_empty()
             && !is_init[idx(i)]
             && !is_custom[idx(i)]

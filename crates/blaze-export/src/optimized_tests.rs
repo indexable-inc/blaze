@@ -833,9 +833,10 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
         } else {
             ["caller_a", "caller_b"]
         };
-        let r_a = Target { space: Space::Static, symbol: sym("r_a") };
-        let r_b = Target { space: Space::Static, symbol: sym("r_b") };
+        let r_a = Target { space: Space::Vtable, symbol: sym("r_a") };
+        let r_b = Target { space: Space::Vtable, symbol: sym("r_b") };
         let distinct = Target { space: Space::Static, symbol: sym("distinct") };
+        let identical_static = Target { space: Space::Static, symbol: sym("identical_static") };
         let mut payload = [0; 16];
         payload[..8].copy_from_slice(&tape.int::<u64>("read-only payload").to_le_bytes());
         let words = [DataWord { at: 8, target: Some(func("main")), addend: 0 }];
@@ -843,6 +844,7 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
             Data { target: r_a, bytes: &payload, align: 8, words: &words, outside: &[], place: DataPlace::ReadOnly },
             Data { target: r_b, bytes: &payload, align: 32, words: &words, outside: &[], place: DataPlace::ReadOnly },
             Data { target: distinct, bytes: &payload[..8], align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly },
+            Data { target: identical_static, bytes: &payload[..8], align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly },
         ];
         let load = [ADRP_X0, LDR_X0, LDR_W0_X0, RET];
         let mut thunk = [NOP; 12];
@@ -875,12 +877,12 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
         let order = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
         let mut by_symbol = order;
         by_symbol.sort_unstable_by_key(|&i| members[i as usize].symbol);
-        let mut by_target = [0, 1, 2];
+        let mut by_target = [0, 1, 2, 3];
         by_target.sort_unstable_by_key(|&i| data[i as usize].target);
         let runner = ThreadExportRunner::new_forced(2 + tape.index(3, "export worker count"));
         with alloc = alloc {
             let dedup = LinearGuard::new(
-                icf::dedup_readonly_data(&data, &by_target, &[false; 3], &[false; 3], &[]),
+                icf::dedup_readonly_data(&data, &by_target, &[false; 4], &[false; 4], &[]),
                 move |v| with alloc = alloc { v.free() },
             );
             let plan = LinearGuard::new(
@@ -902,7 +904,7 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
             assert_eq!(plan.stats.rodata_deduped_bytes, 16);
 
             let pinned_dedup = LinearGuard::new(
-                icf::dedup_readonly_data(&data, &by_target, &[false; 3], &[false; 3], &[r_b.symbol]),
+                icf::dedup_readonly_data(&data, &by_target, &[false; 4], &[false; 4], &[r_b.symbol]),
                 move |v| with alloc = alloc { v.free() },
             );
             assert_ne!(pinned_dedup.rep[0], pinned_dedup.rep[1]);
@@ -933,6 +935,7 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
             let data_at = |target| laid.placed_data.iter().find(|p| p.target == target).unwrap().at;
             let folded_data = data_at(r_a);
             assert_eq!(folded_data, data_at(r_b));
+            assert_ne!(data_at(distinct), data_at(identical_static));
             assert_eq!(folded_data % 32, 0);
             assert_eq!(laid.fixups.iter().filter(|fixup| fixup.at == folded_data + 8).count(), 1);
         }
