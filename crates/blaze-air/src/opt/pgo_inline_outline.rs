@@ -99,6 +99,16 @@ pub struct CalleeInfo<'a> {
 /// Lookup interface for direct `Op::Call` callees during Stage B hot inlining & cold outlining.
 pub trait CalleeProvider {
     fn lookup_callee(&self, ref_id: RefId) -> Option<CalleeInfo<'_>>;
+
+    /// Resolve a reference in the function that owns its reference table.
+    fn lookup_callee_from(&self, _caller: View<'_>, ref_id: RefId) -> Option<CalleeInfo<'_>> {
+        self.lookup_callee(ref_id)
+    }
+
+    /// Rust call directories can name the interpreter's allocator intrinsics.
+    fn models_rust_allocators(&self) -> bool {
+        true
+    }
 }
 
 /// Empty callee directory for single-function Stage B compilation.
@@ -268,7 +278,7 @@ fn is_call_cold_or_panic<C: CalleeProvider>(view: View<'_>, inst: usize, callees
     }
     let mut o = view.operands(inst);
     let ref_id = o.reference();
-    if let Some(info) = callees.lookup_callee(ref_id) {
+    if let Some(info) = callees.lookup_callee_from(view, ref_id) {
         return info.is_cold
             || info.is_panic
             || (info.view.head.attrs & FnAttrs::COLD != 0)
@@ -409,6 +419,7 @@ fn callee_is_inlineable(
         || callee.len() > max_insts as usize
         || callee.blocks() == 0
         || callee.head.ptr_bits != caller.head.ptr_bits
+        || callee.features != caller.features
         || (callee.head.attrs & (FnAttrs::COLD | FnAttrs::NAKED)) != 0
         || FnAttrs(callee.head.attrs).inline() == Inline::Never
     {
@@ -893,7 +904,7 @@ pub fn inline_hot_calls<'a, C: CalleeProvider>(
                 let ref_id = o.reference();
                 let sig_id = o.sig();
                 let call_arg_count = o.values().len();
-                let Some(info) = callees.lookup_callee(ref_id) else {
+                let Some(info) = callees.lookup_callee_from(cur_view, ref_id) else {
                     continue;
                 };
                 if info.is_cold

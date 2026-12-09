@@ -9,13 +9,14 @@
 //!   predefined macros (zero host clock).
 //! - [`ast`]: Compact Struct-of-Arrays (SoA) branded AST (`u32` handles, iterative traversal
 //!   bounded by [`MOST_DEPTH`]).
+//! - [`parser`]: Parses preprocessed C declarations, statements, and expressions into the AST.
 //!
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, **zero stored allocators**
 //! (all buffers use [`blaze_own::UnmanagedVec`] / [`blaze_own::UnmanagedString`] with
 //! [`blaze_own::BrandedAlloc`] and [`blaze_own::DropWith`]).
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -31,6 +32,7 @@ use blaze_own::{BrandedAlloc, DropWith};
 
 pub mod ast;
 pub mod lex;
+pub mod parser;
 pub mod pp;
 pub mod source;
 
@@ -45,6 +47,7 @@ pub use lex::{
     Keyword, Lang, Lexer, LiteralPrefix, RawToken, TokenFlags, TokenKind, parse_char_literal,
     parse_int_literal,
 };
+pub use parser::{FrontParseError, ParseError, parse_tokens};
 pub use pp::{
     BuiltinMacro, FIXED_DATE, FIXED_TIME, FIXED_TIMESTAMP, HideSetId, Interner, MAX_COND_DEPTH,
     MAX_EXPANDED_TOKENS, MAX_EXPANSION_DEPTH, MAX_EXPR_DEPTH, MAX_INCLUDE_DEPTH, MAX_PACK_STACK,
@@ -53,8 +56,7 @@ pub use pp::{
 };
 pub use source::{MAX_SOURCE_BYTES, SourceError, SourceFile, SourceMap, Span, SpliceEntry};
 
-/// Top-level pure-Rust Aro-style C frontend state (PR 1: sans-IO preprocessor + compact SoA AST;
-/// PR 2 extends this with declaration parsing, typechecking, and ABI layout).
+/// Top-level pure-Rust Aro-style C frontend state with a sans-IO preprocessor and parser.
 ///
 /// Stores **zero** allocators; free via [`AroFrontEnd::free`] or [`DropWith::drop_with`].
 #[blaze::linear]
@@ -137,6 +139,29 @@ impl<'id> AroFrontEnd<'id> {
         source: &[u8],
     ) -> Result<(), PpError> {
         self.pp.preprocess_buffer(alloc, target, dialect, lang, filename, source)
+    }
+
+    /// Parses the completed preprocessor output and appends a translation unit to the AST.
+    pub fn parse_preprocessed<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<NodeId, ParseError> {
+        parse_tokens(alloc, &self.pp, &mut self.ast)
+    }
+
+    /// Preprocesses and parses a single in-memory source buffer with no external includes.
+    pub fn preprocess_and_parse<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        target: CTarget<'_>,
+        dialect: CDialect,
+        lang: Lang,
+        filename: RelPath<'_>,
+        source: &[u8],
+    ) -> Result<NodeId, FrontParseError> {
+        self.preprocess_buffer(alloc, target, dialect, lang, filename, source)
+            .map_err(FrontParseError::Pp)?;
+        self.parse_preprocessed(alloc).map_err(FrontParseError::Parse)
     }
 
     /// Releases all buffers owned by the preprocessor and AST back to `alloc`.

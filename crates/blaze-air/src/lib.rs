@@ -13,6 +13,7 @@ use core::{fmt, marker::PhantomData};
 #[path = "compile/mod.rs"]
 mod compiler;
 pub mod borrow;
+pub mod c_to_air;
 pub mod gpu;
 pub mod interp;
 pub mod lower_stage_b;

@@ -123,7 +123,7 @@ fn allocator_call<'v, C: CalleeProvider>(
         return None;
     }
     let mut operands = view.operands(inst);
-    let name = callees.lookup_callee(operands.reference())?.name;
+    let name = callees.lookup_callee_from(view, operands.reference())?.name;
     let sig = view.sig(operands.sig());
     let args = operands.values();
     if sig.bits & SigRec::VARIADIC != 0 || sig.params.len() != args.len() {
@@ -237,7 +237,7 @@ fn aborts_on_null<C: CalleeProvider>(view: View<'_>, callees: &C, block: Block) 
     (view.block(block).start..terminator).all(|inst| match view.op(inst) {
         Op::Param | Op::Iconst | Op::IconstWide | Op::DataAddr => true,
         Op::Call if inst + 1 == terminator => {
-            callees.lookup_callee(view.operands(inst).reference()).is_some_and(|info| {
+            callees.lookup_callee_from(view, view.operands(inst).reference()).is_some_and(|info| {
                 (view.head.attrs & FnAttrs::NOUNWIND != 0
                     || info.view.head.attrs & FnAttrs::NOUNWIND != 0)
                     && matches!(
@@ -676,7 +676,7 @@ fn optimize_heap<'a, P: RustMemOptPlantPolicy, C: CalleeProvider>(
     stats: &mut RustMemOptStats,
     alloc: Alloc<'a>,
 ) -> Result<Option<Func<Alloc<'a>>>, StageBOptError> {
-    if !view.ops.contains(&Op::Call.to_byte()) || (forward && !config.enable_heapfwd)
+    if !callees.models_rust_allocators() || !view.ops.contains(&Op::Call.to_byte()) || (forward && !config.enable_heapfwd)
         || (!forward && !config.enable_heap2stack)
     {
         return Ok(None);

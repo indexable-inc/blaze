@@ -5,7 +5,7 @@
 use core::fmt;
 
 use blaze_lir::builder::{Builder, MemAttrs, Param, Variadic};
-use blaze_lir::func::{BlockKind, Conv, FnAttrs, RefId, RefKind};
+use blaze_lir::func::{BlockKind, Conv, FnAttrs, RefId, RefKind, RefRec};
 use blaze_lir::{Flags, Func, IntCond, Op, Scalar, Ty, Value, View, verify_in};
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
@@ -364,21 +364,36 @@ impl fmt::Display for DiffMismatch {
 
 struct OutlinedCalleeProvider<'s, 'h, C> {
     helpers: &'s [OutlinedHelper<'h>],
+    root_refs: &'s [RefRec],
     base: &'s C,
+}
+
+impl<C> OutlinedCalleeProvider<'_, '_, C> {
+    fn helper(&self, ref_id: RefId) -> Option<CalleeInfo<'_>> {
+        let helper = self.helpers.iter().find(|helper| helper.ref_id == ref_id)?;
+        Some(CalleeInfo {
+            name: "outlined_helper",
+            is_cold: true,
+            is_panic: false,
+            view: helper.func.view(),
+        })
+    }
 }
 
 impl<C: CalleeProvider> CalleeProvider for OutlinedCalleeProvider<'_, '_, C> {
     fn lookup_callee(&self, ref_id: RefId) -> Option<CalleeInfo<'_>> {
-        if let Some(helper) = self.helpers.iter().find(|helper| helper.ref_id == ref_id) {
-            Some(CalleeInfo {
-                name: "outlined_helper",
-                is_cold: true,
-                is_panic: false,
-                view: helper.func.view(),
-            })
-        } else {
-            self.base.lookup_callee(ref_id)
+        self.helper(ref_id).or_else(|| self.base.lookup_callee(ref_id))
+    }
+
+    fn lookup_callee_from(&self, caller: View<'_>, ref_id: RefId) -> Option<CalleeInfo<'_>> {
+        if core::ptr::eq(caller.refs, self.root_refs) && let Some(helper) = self.helper(ref_id) {
+            return Some(helper);
         }
+        self.base.lookup_callee_from(caller, ref_id)
+    }
+
+    fn models_rust_allocators(&self) -> bool {
+        self.base.models_rust_allocators()
     }
 }
 
@@ -413,7 +428,7 @@ pub fn diff_check_pipeline<D: LoopDependenceOracle, C: CalleeProvider>(
     alloc: Alloc<'_>,
 ) -> Result<DiffVerdict, DiffMismatch> {
     diff_check_pipeline_with(view, config, toggles, alloc, |_, view, helpers| {
-        let callees = OutlinedCalleeProvider { helpers, base: &config.callees };
+        let callees = OutlinedCalleeProvider { helpers, root_refs: view.refs, base: &config.callees };
         run(view, args, init_bufs, &callees, alloc)
     })
 }
@@ -535,13 +550,15 @@ mod tests {
             let toggles = StageBPassToggles { verify_each_pass: true, ..StageBPassToggles::default() };
             diff_check_pipeline_with(
                 case.caller.view(), &StageBOptConfig::default(), toggles, alloc, |pass, view, helpers| {
-                    let callees = OutlinedCalleeProvider { helpers, base: &NoCallees };
                     if pass == "pgo_inline" && plant.has(ArithmeticPlant::RewriteAdd) {
                         let mut candidate = view.to_func_in(alloc);
                         CorruptAddToSub::apply(&mut candidate, true);
                         verify_in(candidate.view(), alloc).expect("the plant preserves structural validity");
-                        run(candidate.view(), case.args(), &[], &callees, alloc)
+                        let view = candidate.view();
+                        let callees = OutlinedCalleeProvider { helpers, root_refs: view.refs, base: &NoCallees };
+                        run(view, case.args(), &[], &callees, alloc)
                     } else {
+                        let callees = OutlinedCalleeProvider { helpers, root_refs: view.refs, base: &NoCallees };
                         run(view, case.args(), &[], &callees, alloc)
                     }
                 },

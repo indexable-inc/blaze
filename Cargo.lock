@@ -37,12 +37,15 @@ dependencies = [
 name = "blaze-air"
 version = "0.0.0"
 dependencies = [
+ "blaze-c",
+ "blaze-c-front",
  "blaze-emit",
  "blaze-format",
  "blaze-ids",
  "blaze-launch-rt",
  "blaze-lir",
  "blaze-own",
+ "blaze-sfi-verify",
  "blaze-sim",
  "blaze-tier",
  "blaze-zir",
@@ -1315,6 +1318,7 @@ dependencies = [
 name = "blaze-manifest"
 version = "0.0.0"
 dependencies = [
+ "blaze-c",
  "blaze-cond",
  "blaze-data",
  "blaze-glob",

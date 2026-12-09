@@ -1,14 +1,15 @@
 //! The native-input reader: what it takes, and that each refusal names the key, the path and
 //! why. Each test flips by the one line of the manifest or pin it writes.
 
+use blaze_own::{Alloc, String, format_in, testing::heap};
 use blaze_toml::{Document, Limits};
 
-use super::{GuestPath, NativeInputs, NativePin, TreePin};
+use super::{CSafetyMode, GuestPath, NativeInputs, NativePin, PackageNativeC, PackageNativeRefused, TreePin};
 
-fn read(text: &str) -> Result<usize, std::string::String> {
+fn read(text: &str) -> Result<usize, String<Alloc<'static>>> {
     let alloc = blaze_own::testing::heap().alloc();
     Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
-        NativeInputs::read(doc, alloc).map(|inputs| inputs.inputs.len()).map_err(|refused| refused.to_string())
+        NativeInputs::read(doc, alloc).map(|inputs| inputs.inputs.len()).map_err(|refused| format_in!(alloc, "{refused}"))
     })
     .expect("TOML")
 }
@@ -31,15 +32,14 @@ fn two_inputs_are_read_sorted_with_their_grants() {
     let inputs = Document::with_parsed(TWO, Limits::CARGO, alloc, |doc| NativeInputs::read(doc, alloc))
         .expect("TOML")
         .expect("read");
-    let names: std::vec::Vec<&str> = inputs.inputs.iter().map(|input| input.name.as_str()).collect();
-    assert_eq!(names, ["cef", "llvm"]);
+    assert!(inputs.inputs.iter().map(|input| input.name.as_str()).eq(["cef", "llvm"]));
     let llvm = inputs.get("llvm").expect("llvm");
     assert!(llvm.granted("llvm-sys", |_| false));
     assert!(!llvm.granted("blaze-stencil", |_| false), "the feature is off");
     assert!(llvm.granted("blaze-stencil", |feature| feature == "llvm-stencils"));
     assert!(!llvm.granted("cef-dll-sys", |_| true));
-    assert_eq!(std::format!("{}", inputs.get("cef").expect("cef").mount()), "/native/cef");
-    assert_eq!(std::format!("{}", GuestPath { name: "x" }), "/native/x");
+    assert_eq!(format_in!(alloc, "{}", inputs.get("cef").expect("cef").mount()).as_str(), "/native/cef");
+    assert_eq!(format_in!(alloc, "{}", GuestPath { name: "x" }).as_str(), "/native/x");
 }
 
 #[test]
@@ -70,7 +70,7 @@ fn a_missing_key_is_refused_by_its_path() {
 #[test]
 fn a_variable_blaze_sets_is_refused() {
     for var in ["OUT_DIR", "CARGO_MANIFEST_DIR", "DEP_Z_INCLUDE", "PATH", "lower"] {
-        let text = std::format!("[workspace.metadata.blaze.native.x]\npin = \"p.json\"\nenv = \"{var}\"\npackages = [\"x\"]\n");
+        let text = format_in!(heap().alloc(), "[workspace.metadata.blaze.native.x]\npin = \"p.json\"\nenv = \"{var}\"\npackages = [\"x\"]\n");
         let error = read(&text).unwrap_err();
         assert!(error.contains("x.env: not a variable name"), "{var}: {error}");
     }
@@ -87,7 +87,7 @@ fn one_variable_set_by_two_inputs_is_refused() {
 #[test]
 fn a_pin_path_that_leaves_the_workspace_is_refused() {
     for pin in ["../pins/cef.json", "/etc/cef.json", "pins//cef.json", "pins/./cef.json"] {
-        let text = std::format!("[workspace.metadata.blaze.native.x]\npin = \"{pin}\"\nenv = \"X_DIR\"\npackages = [\"x\"]\n");
+        let text = format_in!(heap().alloc(), "[workspace.metadata.blaze.native.x]\npin = \"{pin}\"\nenv = \"X_DIR\"\npackages = [\"x\"]\n");
         let error = read(&text).unwrap_err();
         assert!(error.contains("x.pin: not a workspace-relative path"), "{pin}: {error}");
     }
@@ -101,8 +101,9 @@ fn a_bad_name_or_grant_is_refused() {
     assert!(read("[workspace.metadata.blaze.native.x]\npin = \"p.json\"\nenv = \"X\"\npackages = [\"9x\"]\n").unwrap_err().contains("package name"));
 }
 
-fn pin(text: &str) -> Result<(), std::string::String> {
-    NativePin::read(text.as_bytes(), blaze_own::testing::heap().alloc()).map(|_| ()).map_err(|error| error.to_string())
+fn pin(text: &str) -> Result<(), String<Alloc<'static>>> {
+    let alloc = heap().alloc();
+    NativePin::read(text.as_bytes(), alloc).map(|_| ()).map_err(|error| format_in!(alloc, "{error}"))
 }
 
 #[test]
@@ -120,18 +121,167 @@ const ARCHIVE: &str = r#""name": "a.tar.gz", "size": 10, "sha256": "000000000000
 
 #[test]
 fn a_pin_refuses_unknown_keys_bad_digests_and_insecure_releases() {
-    let good = std::format!(r#"{{"version": "1", "release": "https://h/", "targets": {{"t": {{{ARCHIVE}}}}}}}"#);
+    let alloc = heap().alloc();
+    let good = format_in!(alloc, r#"{{"version": "1", "release": "https://h/", "targets": {{"t": {{{ARCHIVE}}}}}}}"#);
     assert_eq!(pin(&good), Ok(()));
-    let unknown = good.replace("\"size\"", "\"bytes\": 1, \"size\"");
-    assert!(pin(&unknown).unwrap_err().contains("unknown field \"bytes\""));
-    let short = good.replace("\"0000000000000000000000000000000000000000000000000000000000000000\"", "\"00\"");
-    assert!(pin(&short).unwrap_err().contains("not a SHA-256"));
-    let plain = good.replace("https://h/", "http://h/");
-    assert!(pin(&plain).unwrap_err().contains("not a release URL"));
-    let empty = good.replace("\"size\": 10", "\"size\": 0");
-    assert!(pin(&empty).unwrap_err().contains("not a archive size"));
-    let escaping = good.replace("a.tar.gz", "../a.tar.gz");
-    assert!(pin(&escaping).unwrap_err().contains("archive name"));
-    let tree = good.replace("\"PENDING\"", "\"pending\"");
-    assert!(pin(&tree).unwrap_err().contains("tree digest"));
+    for (from, to, expected) in [
+        ("\"size\"", "\"bytes\": 1, \"size\"", "unknown field \"bytes\""),
+        ("\"0000000000000000000000000000000000000000000000000000000000000000\"", "\"00\"", "not a SHA-256"),
+        ("https://h/", "http://h/", "not a release URL"),
+        ("\"size\": 10", "\"size\": 0", "not a archive size"),
+        ("a.tar.gz", "../a.tar.gz", "archive name"),
+        ("\"PENDING\"", "\"pending\"", "tree digest"),
+    ] {
+        let (before, after) = good.split_once(from).expect("fixture contains changed field");
+        let bad = format_in!(alloc, "{before}{to}{after}");
+        assert!(pin(&bad).unwrap_err().contains(expected));
+    }
+}
+
+fn read_c(text: &str) -> Result<PackageNativeC<'static>, PackageNativeRefused<'static>> {
+    let alloc = blaze_own::testing::heap().alloc();
+    Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
+        let edition = doc.root().get("package").and_then(|package| package.get("edition")).and_then(|item| item.as_str());
+        let edition = match edition {
+            Some(spelling) => edition::PackageEdition::of_manifest(spelling).expect("edition"),
+            None => edition::PackageEdition::DEFAULT,
+        };
+        PackageNativeC::read(doc, edition, alloc)
+    })
+    .expect("TOML")
+}
+
+#[test]
+fn a_flat_c_unit_reads_and_renders_all_fields() {
+    let text = r#"[package.metadata.blaze.native]
+sources = ["src/a.c", "src/b.c"]
+include_dirs = ["include", "vendor/include"]
+defines = ["FOO", "BAR=42", "EMPTY=", 'TEXT="hello=world"']
+link_libs = ["m", "stdc++", "my-lib_2"]
+safety = "checked"
+std = "c17"
+"#;
+    let parsed = read_c(text).expect("C unit");
+    assert_eq!(parsed.units.len(), 1);
+    let unit = &parsed.units[0];
+    assert_eq!(unit.name.as_str(), "default");
+    assert!(unit.sources.iter().map(|s| s.as_str()).eq(["src/a.c", "src/b.c"]));
+    assert!(unit.include_dirs.iter().map(|s| s.as_str()).eq(["include", "vendor/include"]));
+    let defines = unit.defines.iter().map(|d| (d.name.as_str(), d.value.as_ref().map(|s| s.as_str())));
+    assert!(defines.eq([("FOO", None), ("BAR", Some("42")), ("EMPTY", Some("")), ("TEXT", Some("\"hello=world\""))]));
+    assert!(unit.link_libs.iter().map(|s| s.as_str()).eq(["m", "stdc++", "my-lib_2"]));
+    assert_eq!(unit.safety, CSafetyMode::CheckedPointers);
+    assert_eq!(unit.dialect.map(blaze_c::CDialect::as_str), Some("c17"));
+    let rendered = parsed.render_toml(blaze_own::testing::heap().alloc());
+    assert!(rendered.contains(r#""TEXT=\"hello=world\"""#));
+    assert_eq!(read_c(rendered.as_str()).unwrap(), parsed);
+}
+
+#[test]
+fn native_c_defaults_follow_the_edition_when_opted_in() {
+    for (edition, safety) in [
+        ("blaze-2026.11", CSafetyMode::CheckedPointers),
+        ("blaze-2027", CSafetyMode::CheckedPointers),
+        ("2024", CSafetyMode::RawC),
+    ] {
+        let text = format_in!(heap().alloc(), "[package]\nedition = {edition:?}\n[package.metadata.blaze.native]\nsources = [\"a.c\"]\n");
+        let parsed = read_c(&text).unwrap();
+        assert_eq!(parsed.units[0].safety, safety);
+        let rendered = parsed.render_toml(blaze_own::testing::heap().alloc());
+        assert_eq!(read_c(rendered.as_str()).unwrap(), parsed);
+    }
+    let explicit = r#"[package]
+edition = "blaze-2027"
+[package.metadata.blaze.native]
+sources = ["a.c"]
+safety = "raw"
+"#;
+    assert_eq!(read_c(explicit).unwrap().units[0].safety, CSafetyMode::RawC);
+    let with_build_script = "[package]\nname = \"with-build-script\"\nedition = \"2024\"\nbuild = \"build.rs\"\n";
+    assert!(read_c(with_build_script).unwrap().units.is_empty());
+}
+
+#[test]
+fn named_c_units_are_sorted_and_rendered_with_their_own_safety() {
+    let text = r#"[package.metadata.blaze.native.fast]
+sources = ["fast.c"]
+safety = "raw"
+
+[package.metadata.blaze.native.crypto]
+sources = ["crypto.c"]
+safety = "sfi"
+std = "gnu23"
+
+[package.metadata.blaze.native."shared.util"]
+sources = ["shared.c"]
+
+[package.metadata.blaze.native.sources]
+sources = ["sources.c"]
+"#;
+    let parsed = read_c(text).unwrap();
+    let units = parsed.units.iter().map(|unit| (unit.name.as_str(), unit.safety));
+    assert!(units.eq([
+        ("crypto", CSafetyMode::LeanSfi),
+        ("fast", CSafetyMode::RawC),
+        ("shared.util", CSafetyMode::RawC),
+        ("sources", CSafetyMode::RawC),
+    ]));
+    let rendered = parsed.render_toml(blaze_own::testing::heap().alloc());
+    assert!(rendered.as_str().starts_with("[package.metadata.blaze.native.crypto]\n"));
+    assert_eq!(read_c(rendered.as_str()).unwrap(), parsed);
+}
+
+#[test]
+fn native_c_accepts_every_declared_dialect() {
+    for dialect in ["c11", "c17", "c23", "gnu11", "gnu17", "gnu23"] {
+        let text = format_in!(heap().alloc(), "[package.metadata.blaze.native]\nsources = [\"a.c\"]\nstd = {dialect:?}\n");
+        let parsed = read_c(&text).unwrap();
+        assert_eq!(parsed.units[0].dialect.map(blaze_c::CDialect::as_str), Some(dialect));
+        let rendered = parsed.render_toml(blaze_own::testing::heap().alloc());
+        assert_eq!(read_c(rendered.as_str()).unwrap(), parsed);
+    }
+}
+
+#[test]
+fn unknown_c_unit_fields_are_reported_with_the_known_fields() {
+    let flat = "[package.metadata.blaze.native]\nsources = [\"a.c\"]\nsource = [\"extra.c\"]\n";
+    let typo = "[package.metadata.blaze.native]\nsource = [\"a.c\"]\n";
+    let named = "[package.metadata.blaze.native.crypto]\nsource = [\"a.c\"]\n";
+    for (text, header) in [
+        (flat, "[package.metadata.blaze.native]"),
+        (typo, "[package.metadata.blaze.native]"),
+        (named, "[package.metadata.blaze.native.crypto]"),
+    ] {
+        let refused = read_c(text).unwrap_err();
+        let error = format_in!(heap().alloc(), "{refused}");
+        assert_eq!(&text[refused.span], header);
+        assert!(error.starts_with("Cargo.toml:1:1: [package.metadata.blaze.native]"), "{error}");
+        assert!(error.contains("unknown field \"source\""), "{error}");
+        assert!(error.contains("known: \"sources\", \"include_dirs\", \"defines\", \"link_libs\", \"safety\", \"std\""), "{error}");
+    }
+}
+
+#[test]
+fn native_c_refuses_invalid_or_missing_fields() {
+    for (body, expected) in [
+        ("include_dirs = [\"include\"]", "sources: missing"),
+        ("sources = []", "sources: not a source list"),
+        ("sources = [\"../a.c\"]", "sources[0]: not a package-relative path"),
+        ("sources = [\"C:/src/a.c\"]", "sources[0]: not a package-relative path"),
+        (r#"sources = ["a\u0000.c"]"#, "sources[0]: not a package-relative path"),
+        ("sources = [\"a.c\"]\ninclude_dirs = [\"../include\"]", "include_dirs[0]: not a package-relative path"),
+        ("sources = [\"a.c\"]\ninclude_dirs = [\"D:include\"]", "include_dirs[0]: not a package-relative path"),
+        ("sources = [\"a.c\"]\nsafety = \"fast\"", "safety: not a C safety mode"),
+        ("sources = [\"a.c\"]\nstd = \"c99\"", "std: unknown variant \"c99\""),
+        ("sources = [\"a.c\"]\nlink_libs = [\"\"]", "link_libs[0]: not a library name"),
+        ("sources = [\"a.c\"]\nlink_libs = [\"-L/tmp\"]", "link_libs[0]: not a library name"),
+        ("sources = [\"a.c\"]\ndefines = [\"=42\"]", "defines[0]: not a C definition"),
+        ("sources = [\"a.c\"]\ndefines = [\"X\", \"Y=1\", \"X=42\"]", "defines[2]: not a C definition: name already defined"),
+        ("sources = [2026-11-01]", "sources[0]: not a TOML string"),
+    ] {
+        let text = format_in!(heap().alloc(), "[package.metadata.blaze.native]\n{body}\n");
+        let refused = read_c(&text).unwrap_err();
+        let error = format_in!(heap().alloc(), "{refused}");
+        assert!(error.contains(expected), "{body}: {error}");
+    }
 }

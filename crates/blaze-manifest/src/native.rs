@@ -24,13 +24,19 @@
 //! (in its key): nothing here names a host path, so nothing of the machine reaches a key
 //! (rule 21). Fetching, verifying and unpacking the archive is blaze-fetch's `native`. Pure:
 //! text in, a table or a refusal out.
+//!
+//! Packages can also opt into declarative C compilation with `[package.metadata.blaze.native]`
+//! or name multiple C units with `[package.metadata.blaze.native.<name>]`.
 
 use core::fmt;
 use core::ops::Range;
 
+use blaze_c::CDialect;
 use blaze_data::{Cursor, FromValue, ShapeError, Value};
 use blaze_own::{Alloc, String, Vec};
-use blaze_toml::Document;
+use blaze_toml::{Document, Item};
+
+pub use blaze_c::CSafetyMode;
 
 /// The guest folder every native input is mounted under: `/native/<name>`.
 pub const MOUNT: &str = "/native";
@@ -256,10 +262,14 @@ fn read_input<'a>(name: &str, c: &Cursor<'_, '_, Alloc<'a>>) -> Result<NativeInp
     })
 }
 
-/// A workspace-relative path: not absolute, no `\`, no empty, `.` or `..` part.
+/// A workspace-relative path without a root, drive prefix, NUL or ambiguous component.
 fn relative_path(path: &str) -> Result<(), &'static str> {
-    if path.starts_with('/') || path.contains('\\') {
-        return Err("an absolute path, or one with `\\`, is no workspace-relative path");
+    let drive_prefixed = matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
+    if path.starts_with('/') || drive_prefixed || path.contains('\\') {
+        return Err("a rooted or drive-prefixed path or one with `\\` cannot be used here");
+    }
+    if path.contains('\0') {
+        return Err("a path cannot contain a NUL byte");
     }
     match path.split('/').all(|part| !part.is_empty() && part != "." && part != "..") {
         true => Ok(()),
@@ -408,6 +418,260 @@ fn hex32(text: &str) -> Option<[u8; 32]> {
         out[i] = digit(pair[0])? << 4 | digit(pair[1])?;
     }
     Some(out)
+}
+
+const PACKAGE_NATIVE: &str = "package.metadata.blaze.native";
+const DEFAULT_C_UNIT: &str = "default";
+const SOURCES: &str = "sources";
+const INCLUDE_DIRS: &str = "include_dirs";
+const DEFINES: &str = "defines";
+const LINK_LIBS: &str = "link_libs";
+const SAFETY: &str = "safety";
+const DIALECT: &str = "std";
+const C_UNIT_FIELDS: &[&str] = &[SOURCES, INCLUDE_DIRS, DEFINES, LINK_LIBS, SAFETY, DIALECT];
+
+/// A package's declarative C units, sorted by name.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PackageNativeC<'a> {
+    pub units: Vec<NativeCUnit<'a>, Alloc<'a>>,
+}
+
+/// One native C unit. Source and include paths are relative to the package directory.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NativeCUnit<'a> {
+    pub name: String<Alloc<'a>>,
+    pub sources: Vec<String<Alloc<'a>>, Alloc<'a>>,
+    pub include_dirs: Vec<String<Alloc<'a>>, Alloc<'a>>,
+    pub defines: Vec<NativeCDefine<'a>, Alloc<'a>>,
+    pub link_libs: Vec<String<Alloc<'a>>, Alloc<'a>>,
+    pub safety: CSafetyMode,
+    pub dialect: Option<CDialect>,
+}
+
+/// A preprocessor definition spelled `NAME` or `NAME=VALUE` in the manifest.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NativeCDefine<'a> {
+    pub name: String<Alloc<'a>>,
+    pub value: Option<String<Alloc<'a>>>,
+}
+
+/// Why a package's native table was refused, with its source location.
+pub struct PackageNativeRefused<'a> {
+    pub line: usize,
+    pub column: usize,
+    pub span: Range<usize>,
+    pub error: ShapeError<Alloc<'a>>,
+}
+
+impl fmt::Display for PackageNativeRefused<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Cargo.toml:{}:{}: [{PACKAGE_NATIVE}] {}", self.line, self.column, self.error)
+    }
+}
+
+impl fmt::Debug for PackageNativeRefused<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PackageNativeRefused({self})")
+    }
+}
+
+impl core::error::Error for PackageNativeRefused<'_> {}
+
+impl<'a> PackageNativeC<'a> {
+    /// Read the package's C units, with the safety default selected by its edition.
+    pub fn read(
+        manifest: &Document<'_, '_>,
+        edition: edition::PackageEdition,
+        alloc: Alloc<'a>,
+    ) -> Result<Self, PackageNativeRefused<'a>> {
+        let mut units = Vec::new_in(alloc);
+        let mut table = manifest.root();
+        for key in PACKAGE_NATIVE.split('.') {
+            let Some(child) = table.get(key) else {
+                return Ok(Self { units });
+            };
+            table = child;
+        }
+        let value = table.to_value_in(alloc);
+        let cursor = Cursor::root(&value, alloc);
+        let default_safety = CSafetyMode::default_for_blaze_edition(edition.blaze.is_some());
+        let refuse = |at: Item<'_, '_, '_>, error| {
+            let (line, column) = at.line_col();
+            PackageNativeRefused { line, column, span: at.span(), error }
+        };
+        let map = cursor.map().map_err(|error| refuse(table, error))?;
+        // A named unit may use a field name, such as `sources`, as its table key.
+        let flat_field = map.iter().any(|(key, value)| C_UNIT_FIELDS.contains(&key) && value.as_map().is_none());
+        let only_scalar_fields = !map.is_empty() && map.iter().all(|(_, value)| value.as_map().is_none());
+        if flat_field || only_scalar_fields {
+            let unit = read_c_unit(DEFAULT_C_UNIT, &cursor, table, default_safety)
+                .map_err(|error| refuse(table, error))?;
+            units.push(unit);
+        } else {
+            for (name, _) in map.iter() {
+                let at = table.get(name).unwrap_or(table);
+                let unit = cursor.field(name).map_err(|error| refuse(at, error))?;
+                units.push(read_c_unit(name, &unit, at, default_safety).map_err(|error| refuse(at, error))?);
+            }
+            units.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        }
+        Ok(Self { units })
+    }
+
+    /// Render a canonical TOML fragment for these units, with each resolved safety mode explicit.
+    pub fn render_toml<'b>(&self, alloc: Alloc<'b>) -> String<Alloc<'b>> {
+        let mut out = String::new_in(alloc);
+        let mut define_text = String::new_in(alloc);
+        for unit in self.units.iter() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push('[');
+            out.push_str(PACKAGE_NATIVE);
+            if self.units.len() != 1 || unit.name.as_str() != DEFAULT_C_UNIT {
+                out.push('.');
+                blaze_toml::write_key(unit.name.as_str(), &mut out);
+            }
+            out.push_str("]\n");
+            write_c_list(&mut out, SOURCES, &unit.sources, |text, out| blaze_toml::write_string(text.as_str(), out));
+            write_c_list(&mut out, INCLUDE_DIRS, &unit.include_dirs, |text, out| blaze_toml::write_string(text.as_str(), out));
+            write_c_list(&mut out, DEFINES, &unit.defines, |define, out| {
+                define_text.clear();
+                define_text.push_str(define.name.as_str());
+                if let Some(value) = &define.value {
+                    define_text.push('=');
+                    define_text.push_str(value.as_str());
+                }
+                blaze_toml::write_string(define_text.as_str(), out);
+            });
+            write_c_list(&mut out, LINK_LIBS, &unit.link_libs, |text, out| blaze_toml::write_string(text.as_str(), out));
+            write_c_text(&mut out, SAFETY, unit.safety.as_str());
+            if let Some(dialect) = unit.dialect {
+                write_c_text(&mut out, DIALECT, dialect.as_str());
+            }
+        }
+        out
+    }
+}
+
+fn check_c_unit_fields<'a>(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<(), ShapeError<Alloc<'a>>> {
+    c.fields(|f| {
+        for key in C_UNIT_FIELDS {
+            let _known = f.cursor_opt(key)?;
+        }
+        Ok(())
+    })
+}
+
+fn read_c_unit<'a>(
+    name: &str,
+    c: &Cursor<'_, '_, Alloc<'a>>,
+    table: Item<'_, '_, '_>,
+    default_safety: CSafetyMode,
+) -> Result<NativeCUnit<'a>, ShapeError<Alloc<'a>>> {
+    // Validate the shape first so an unknown key is reported even when `sources` is absent.
+    check_c_unit_fields(c)?;
+
+    let alloc = *c.alloc();
+    let path = |entry: &Cursor<'_, '_, Alloc<'a>>, text: &str| {
+        relative_path(text).map_err(|why| entry.invalid("package-relative path", &Says(why)))?;
+        Ok(String::from_str_in(text, alloc))
+    };
+    let sources = read_c_list(c, table, SOURCES, path)?;
+    if sources.is_empty() {
+        return Err(c.field(SOURCES)?.invalid("source list", &Says("a C unit needs at least one source")));
+    }
+    let include_dirs = read_c_list(c, table, INCLUDE_DIRS, path)?;
+    let defines = read_c_list(c, table, DEFINES, |entry, text| {
+        let (name, value) = match text.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (text, None),
+        };
+        let mut chars = name.chars();
+        if !chars.next().is_some_and(|c| c == '_' || blaze_unicode::is_xid_start(c))
+            || !chars.all(blaze_unicode::is_xid_continue)
+        {
+            return Err(entry.invalid("C definition", &Says("expected a C identifier as NAME or NAME=VALUE")));
+        }
+        Ok(NativeCDefine {
+            name: String::from_str_in(name, alloc),
+            value: value.map(|value| String::from_str_in(value, alloc)),
+        })
+    })?;
+    if defines.len() > 1 {
+        let mut names = Vec::with_capacity_in(defines.len(), alloc);
+        names.extend(defines.iter().enumerate().map(|(index, define)| (define.name.as_str(), index)));
+        names.sort_unstable();
+        for pair in names.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                return Err(c.field(DEFINES)?.index(pair[1].1)?.invalid("C definition", &Says("name already defined")));
+            }
+        }
+    }
+    let link_libs = read_c_list(c, table, LINK_LIBS, |entry, text| {
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-')) {
+            return Err(entry.invalid("library name", &Says("expected one or more ASCII letters, digits, `_`, `+` or `-`")));
+        }
+        Ok(String::from_str_in(text, alloc))
+    })?;
+    let safety = match c.field_opt(SAFETY)? {
+        None => default_safety,
+        Some(safety) => CSafetyMode::parse(safety.text()?)
+            .ok_or_else(|| safety.invalid("C safety mode", &Says("expected `checked`, `raw` or `sfi`")))?,
+    };
+    let dialect = match c.field_opt(DIALECT)? {
+        None => None,
+        Some(dialect) => Some(CDialect::ALL[dialect.one_of(&CDialect::ALL.map(CDialect::as_str))?]),
+    };
+    Ok(NativeCUnit { name: String::from_str_in(name, alloc), sources, include_dirs, defines, link_libs, safety, dialect })
+}
+
+fn read_c_list<'a, T>(
+    c: &Cursor<'_, '_, Alloc<'a>>,
+    table: Item<'_, '_, '_>,
+    key: &str,
+    mut read: impl FnMut(&Cursor<'_, '_, Alloc<'a>>, &str) -> Result<T, ShapeError<Alloc<'a>>>,
+) -> Result<Vec<T, Alloc<'a>>, ShapeError<Alloc<'a>>> {
+    let mut list = Vec::new_in(*c.alloc());
+    if let Some(field) = c.field_opt(key)? {
+        let mut items = table.get(key).into_iter().flat_map(|item| item.children());
+        field.each(|entry| {
+            // Lowering a TOML datetime produces text, but these lists take only quoted strings.
+            if items.next().is_some_and(|item| item.as_datetime().is_some()) {
+                return Err(entry.invalid("TOML string", &Says("found a datetime")));
+            }
+            list.push(read(&entry, entry.text()?)?);
+            Ok::<(), ShapeError<Alloc<'a>>>(())
+        })?;
+    }
+    Ok(list)
+}
+
+fn write_c_list<'a, T>(
+    out: &mut String<Alloc<'a>>,
+    key: &str,
+    values: &[T],
+    mut write: impl FnMut(&T, &mut String<Alloc<'a>>),
+) {
+    if values.is_empty() {
+        return;
+    }
+    out.push_str(key);
+    out.push_str(" = [");
+    for (index, value) in values.iter().enumerate() {
+        if index != 0 {
+            out.push_str(", ");
+        }
+        write(value, out);
+    }
+    out.push_str("]\n");
+}
+
+fn write_c_text(out: &mut String<Alloc<'_>>, key: &str, value: &str) {
+    out.push_str(key);
+    out.push_str(" = ");
+    blaze_toml::write_string(value, out);
+    out.push('\n');
 }
 
 #[cfg(test)]

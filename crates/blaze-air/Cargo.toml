@@ -20,12 +20,15 @@ name = "blaze-two-ir"
 path = "src/bin/blaze_two_ir.rs"
 
 [dependencies]
+blaze-c.workspace = true
+blaze-c-front.workspace = true
 blaze-emit.workspace = true
 blaze-format.workspace = true
 blaze-ids.workspace = true
 blaze-launch-rt.workspace = true
 blaze-lir.workspace = true
 blaze-own = { workspace = true, features = ["std"] }
+blaze-sfi-verify.workspace = true
 blaze-tier.workspace = true
 blaze-zir.workspace = true
 
