@@ -166,6 +166,23 @@ impl LawKind {
         }
     }
 
+    /// Stable 1-byte discriminant tag for deterministic digest hashing (zero `as` casts).
+    #[inline]
+    pub const fn tag(self) -> u8 {
+        match self {
+            LawKind::OrdReflexive => 0,
+            LawKind::OrdAntisymmetric => 1,
+            LawKind::OrdTransitive => 2,
+            LawKind::EqReflexive => 3,
+            LawKind::EqSymmetric => 4,
+            LawKind::EqTransitive => 5,
+            LawKind::HashEqConsistent => 6,
+            LawKind::PatternSubsetSound => 7,
+            LawKind::PatternExhaustiveSound => 8,
+            LawKind::Custom => 9,
+        }
+    }
+
     /// Classifies a canonical law name (as written in `law <name>(...): ...;`).
     #[inline]
     pub fn from_law_name(name: &str) -> Self {
@@ -233,6 +250,21 @@ pub enum AlgebraicLawForm {
     BrokenNonReflexiveOrd,
 }
 
+impl AlgebraicLawForm {
+    /// Stable 1-byte discriminant tag for deterministic digest hashing (zero `as` casts).
+    #[inline]
+    pub const fn tag(self) -> u8 {
+        match self {
+            AlgebraicLawForm::NaturalIntOrd => 0,
+            AlgebraicLawForm::ReverseIntOrd => 1,
+            AlgebraicLawForm::UninterpretedHashEq => 2,
+            AlgebraicLawForm::IntervalSubset => 3,
+            AlgebraicLawForm::IntervalTwoArmExhaustive => 4,
+            AlgebraicLawForm::BrokenNonReflexiveOrd => 5,
+        }
+    }
+}
+
 /// Proof hint supplied by an `impl` block (`proof <name> = ...;`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum LawProofHint {
@@ -268,9 +300,9 @@ impl LawObligation {
         h.update(&[0u8]);
         h.update(self.impl_target.kept().as_bytes());
         h.update(&[
-            self.law.kind as u8,
+            self.law.kind.tag(),
             self.law.arity,
-            self.algebraic_form.map_or(0xFF, |f| f as u8),
+            self.algebraic_form.map_or(0xFF, AlgebraicLawForm::tag),
         ]);
         match self.proof_hint {
             LawProofHint::Auto => h.update(&[0u8]),
