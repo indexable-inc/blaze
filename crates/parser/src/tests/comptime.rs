@@ -277,3 +277,92 @@ fn comptime_structural_type_aliases_and_struct_from_parse_cleanly() {
     assert_eq!(tree.iter().filter(|it| *it == "TYPE_ALIAS").count(), 2, "{tree:#?}");
     assert_eq!(tree.iter().filter(|it| *it == "PARENTHESIZED_ARG_LIST").count(), 2, "{tree:#?}");
 }
+
+#[test]
+fn comptime_for_item_level_type_lists_and_const_lists_are_blaze_edition_gated() {
+    let inline_src = r#"
+        comptime for T in [u8, u16, u32, u64] {
+            impl Marker for T {}
+        }
+    "#;
+    let const_src = r#"
+        comptime for T in PRIM_TYPES {
+            impl Marker for T {}
+        }
+    "#;
+    let rich_src = r#"
+        #[cfg(test)]
+        comptime for T in [(), bool, char, u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64] {
+            impl OwnedMarker for T {}
+            impl Codec for T {
+                fn tag() -> u8 { 0 }
+            }
+        }
+        mod inner {
+            comptime for (U, S) in [(u8, i8), (u16, i16)] {
+                impl Twin<S> for U {}
+            }
+            comptime for A in [u8, u16] {
+                comptime for B in [i8, i16] {
+                    impl Pair<B> for A {}
+                }
+            }
+        }
+    "#;
+
+    for blaze_ed in BlazeEdition::ALL {
+        let ext = blaze_ed.default_extensions();
+        let (inline_tree, inline_errors) = parse_with_extensions(inline_src, blaze_ed.rust(), ext);
+        assert!(inline_errors.is_empty(), "{blaze_ed:?}: {inline_errors:#?}\n{inline_tree:#?}");
+        assert!(
+            has_run(
+                &inline_tree,
+                &["FOR_EXPR", "COMPTIME_KW \"comptime\"", "WHITESPACE \" \"", "FOR_KW \"for\""]
+            ),
+            "{blaze_ed:?}: {inline_tree:#?}"
+        );
+        assert_eq!(inline_tree.iter().filter(|it| *it == "IMPL").count(), 1, "{inline_tree:#?}");
+        assert_eq!(
+            inline_tree.iter().filter(|it| *it == "ITEM_LIST").count(),
+            1,
+            "{inline_tree:#?}"
+        );
+
+        let (const_tree, const_errors) = parse_with_extensions(const_src, blaze_ed.rust(), ext);
+        assert!(const_errors.is_empty(), "{blaze_ed:?}: {const_errors:#?}\n{const_tree:#?}");
+        assert!(
+            has_run(
+                &const_tree,
+                &["IN_KW \"in\"", "WHITESPACE \" \"", "PATH_EXPR"]
+            ),
+            "{blaze_ed:?}: {const_tree:#?}"
+        );
+        assert_eq!(const_tree.iter().filter(|it| *it == "IMPL").count(), 1, "{const_tree:#?}");
+
+        let (rich_tree, rich_errors) = parse_with_extensions(rich_src, blaze_ed.rust(), ext);
+        assert!(rich_errors.is_empty(), "{blaze_ed:?}: {rich_errors:#?}\n{rich_tree:#?}");
+        assert_eq!(rich_tree.iter().filter(|it| *it == "FOR_EXPR").count(), 4, "{rich_tree:#?}");
+        assert_eq!(rich_tree.iter().filter(|it| *it == "IMPL").count(), 4, "{rich_tree:#?}");
+        assert_eq!(rich_tree.iter().filter(|it| *it == "TUPLE_PAT").count(), 1, "{rich_tree:#?}");
+    }
+
+    // Plain Rust editions (`Extensions::NONE`) never accept item-level `comptime for`, while
+    // keeping ordinary `fn comptime()` and `struct comptime;` 100% unaffected.
+    for edition in Edition::iter() {
+        let (_, inline_err) = parse_with_extensions(inline_src, edition, Extensions::NONE);
+        assert!(
+            !inline_err.is_empty(),
+            "plain Rust {edition:?} must reject item-level `comptime for`"
+        );
+        let (_, const_err) = parse_with_extensions(const_src, edition, Extensions::NONE);
+        assert!(
+            !const_err.is_empty(),
+            "plain Rust {edition:?} must reject item-level `comptime for` over PRIM_TYPES"
+        );
+
+        let plain = "struct comptime; fn comptime() -> u32 { 1 }";
+        let (tree, plain_errors) = parse_with_extensions(plain, edition, Extensions::NONE);
+        assert!(plain_errors.is_empty(), "{edition:?}: {plain_errors:#?}");
+        assert!(!tree.iter().any(|it| it == "COMPTIME_KW \"comptime\""), "{tree:#?}");
+    }
+}

@@ -294,6 +294,14 @@ pub fn inspect_file_view<A: Allocator + Copy>(
     store_alloc: Alloc<'static>,
     alloc: A,
 ) -> Result<FileView<A>, InspectError> {
+    let expanded_comptime = super::item_comptime_for::expand_source_item_comptime_fors(
+        source,
+        edition,
+        store_alloc,
+    )
+    .map_err(InspectError::ComptimeFor)?;
+    let source = expanded_comptime.expanded_text().unwrap_or(source);
+
     let parse_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).map_err(InspectError::Frame)?;
     let parse_erased = blaze_own::Erased::new(&parse_frame);
     let parse_alloc = parse_erased.handle();

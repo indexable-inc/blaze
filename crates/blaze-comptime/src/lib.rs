@@ -35,6 +35,7 @@ mod guest;
 mod host;
 pub mod impl_for;
 mod plant;
+pub mod prim_lists;
 pub mod types;
 pub mod wire;
 
