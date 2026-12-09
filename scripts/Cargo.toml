@@ -24,11 +24,16 @@ path = "src/bin/corpus.rs"
 name = "superopt"
 path = "src/bin/superopt.rs"
 
+[[bin]]
+name = "smith"
+path = "src/bin/smith.rs"
+
 [dependencies]
 blaze-blake3.workspace = true
 blaze-cli-spec.workspace = true
 blaze-export.workspace = true
 blaze-script.workspace = true
+blaze-sim.workspace = true
 # `lint_ratchet` & `dups`: unified per-crate ratchets and duplicate/vocab scanning over `blaze-lint`.
 blaze-lint.workspace = true
 # The workspace's one SHA-256, with no dependencies: `smoke` names the binary it ran by its hash.
@@ -53,7 +58,6 @@ edition.workspace = true
 blaze-paths.workspace = true
 
 [dev-dependencies]
-blaze-sim.workspace = true
 # Script tests: a test's root allocator (`blaze_own::testing::heap()`, D102).
 blaze-own = { workspace = true, features = ["std", "testing"] }
 

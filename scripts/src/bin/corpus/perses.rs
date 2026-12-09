@@ -1,16 +1,23 @@
-//! Automated `ZIR`-aware Perses / Hierarchical Delta-Debugging (HDD) shrinker.
+//! Automated `ZIR`-aware 1-Hop + Perses / Hierarchical Delta-Debugging (HDD) shrinker.
 //!
-//! Pure sans-IO shrinking engine parameterized over [`ShrinkOracle`] and [`ShrinkPolicy`] (rule 78):
+//! Pure sans-IO shrinking engine parameterized over [`ShrinkOracle`] and [`ShrinkPolicy`] (rule 78),
+//! shared as the ONE canonical minimizer between `corpus --shrink` and `smith minimize` / `smith fuzz`:
+//! - **Pass 0:** 1-hop `ZIR` dependency slicing (`slicer::extract_1hop_candidate_sources`) —
+//!   instantly collapses a 5,000-line file down to ~60–100 lines in O(1) oracle calls before `ddmin`.
 //! - **Pass 1:** Module/file & dependency `ddmin` + inlining small local `mod foo;` files.
 //! - **Pass 2:** `blaze_zir` top-level item `ddmin` + recursive child-item `ddmin` inside
 //!   surviving `mod`/`impl`/`trait` blocks using exact `ZIR` byte spans.
-//! - **Pass 3:** Function body hollowing (`{ loop {} }` / `{ todo!() }`) + intra-body
+//! - **Pass 3a/3b:** Function body hollowing (`{ loop {} }` / `{ todo!() }`) + intra-body
 //!   statement & balanced-brace-block `ddmin` for body-level and perf-anomaly triggers.
+//! - **Pass 3c:** Syntax-aware hierarchical reduction inside surviving bodies & declarations —
+//!   prunes redundant `match` arms, simplifies complex `let` RHS expressions to `0` /
+//!   `Default::default()` / `todo!()` / `loop {}`, drops unused `struct` fields, and drops unused
+//!   generic parameters, verifying `ZIR` syntax validity at every step.
 //! - **Pass 4:** Attribute/doc cleanup (`outline.file_attrs()` / `outline.attrs()`), dead `use`
 //!   re-pruning, and comment/blank-line cleanup.
 //!
-//! Works identically across compile errors, ICE panics, scope refusals, and perf/fuel/RSS
-//! anomalies while preserving exact `ClusterId` reproduction and syntax validity at every step.
+//! Also provides `--add-canary` export (`format_canary_test`) ready to drop straight into
+//! `crates/blaze-ladder/tests/canary_ladder.rs`.
 
 use std::{
     collections::BTreeMap,
@@ -20,9 +27,7 @@ use std::{
 
 use blaze_own::{Alloc, DropWith};
 use blaze_surface::ItemDetail;
-use blaze_zir::{Bodies, Edition};
-
-use super::ledger::{FailKind, PassLayer};
+use blaze_zir::{Bodies, Edition, Extensions};
 
 /// Zero-cost policy seam (rule 78) enabling planted-bug controls in `blaze-sim` DSTs.
 pub(crate) trait ShrinkPolicy {
@@ -39,11 +44,11 @@ impl ShrinkPolicy for ShippedShrinkPolicy {}
 
 /// Result returned by a [`ShrinkOracle`] for one candidate crate or source file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OracleVerdict {
+pub(crate) struct OracleVerdict<F> {
     pub(crate) reproduced: bool,
     pub(crate) cluster_id: Option<String>,
-    pub(crate) fail_kind: FailKind,
-    /// When `Some(true)`, the reference Rust oracle accepted the candidate as valid Rust.
+    pub(crate) fail_kind: F,
+    /// When `Some(true)`, the reference validity check accepted the candidate.
     pub(crate) valid_rust: Option<bool>,
     pub(crate) elapsed_ms: u64,
     pub(crate) fuel_used: u64,
@@ -55,10 +60,23 @@ pub(crate) struct OracleVerdict {
 pub(crate) struct ShrinkTarget {
     pub(crate) cluster_id: String,
     pub(crate) require_valid_rust: bool,
+    /// Optional function name hint for Pass 0 1-hop dependency slicing.
+    pub(crate) target_item: Option<String>,
+    /// Syntax extensions passed to `blaze_zir` (`Extensions::NONE` or `Extensions::ALL_BLAZE`).
+    pub(crate) extensions: Extensions,
 }
 
 impl ShrinkTarget {
-    pub(crate) fn matches<P: ShrinkPolicy>(&self, verdict: &OracleVerdict) -> bool {
+    pub(crate) fn new(cluster_id: String, require_valid_rust: bool) -> Self {
+        Self {
+            cluster_id,
+            require_valid_rust,
+            target_item: None,
+            extensions: Extensions::NONE,
+        }
+    }
+
+    pub(crate) fn matches<P: ShrinkPolicy, F>(&self, verdict: &OracleVerdict<F>) -> bool {
         if !verdict.reproduced {
             return false;
         }
@@ -72,19 +90,21 @@ impl ShrinkTarget {
     }
 }
 
-/// Sans-IO oracle seam driven by real `blaze` + optional pinned `rustc` in production,
-/// and an instant deterministic mock oracle in `blaze-sim` DSTs.
+/// Sans-IO oracle seam driven by real `blaze` in production, and an instant deterministic mock
+/// oracle in `blaze-sim` DSTs.
 pub(crate) trait ShrinkOracle {
+    type FailKind: Clone;
+
     fn test_crate(
         &mut self,
         files: &BTreeMap<String, String>,
         active_deps: &[String],
-    ) -> OracleVerdict;
+    ) -> OracleVerdict<Self::FailKind>;
 }
 
 /// Summary produced by a Perses shrink run.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ShrinkReport {
+pub(crate) struct ShrinkReport<F> {
     pub(crate) entry_file: String,
     pub(crate) files: BTreeMap<String, String>,
     pub(crate) active_deps: Vec<String>,
@@ -97,13 +117,18 @@ pub(crate) struct ShrinkReport {
     pub(crate) minimized_items: usize,
     pub(crate) oracle_calls: usize,
     pub(crate) syntax_rejected: usize,
+    pub(crate) pass0_sliced: bool,
+    pub(crate) pass3c_reductions: usize,
+    pub(crate) last_elapsed_ms: u64,
+    pub(crate) last_fuel_used: u64,
+    pub(crate) last_peak_rss_kb: u64,
     pub(crate) cluster_id: String,
     pub(crate) final_cluster_id: Option<String>,
-    pub(crate) final_fail_kind: FailKind,
+    pub(crate) final_fail_kind: F,
     pub(crate) reproduced_originally: bool,
 }
 
-impl ShrinkReport {
+impl<F> ShrinkReport<F> {
     pub(crate) fn line_reduction_pct(&self) -> u64 {
         if self.original_lines == 0 {
             return 0;
@@ -118,7 +143,7 @@ impl ShrinkReport {
 pub(crate) struct ReproHeaderMeta {
     pub(crate) original_crate: String,
     pub(crate) cluster_id: String,
-    pub(crate) fail_layer: PassLayer,
+    pub(crate) fail_layer: String,
     pub(crate) fail_kind_tag: String,
     pub(crate) blast_radius: usize,
     pub(crate) direct_failures: usize,
@@ -130,8 +155,10 @@ pub(crate) struct ReproHeaderMeta {
 pub(crate) struct ZirSpanItem {
     pub(crate) start: usize,
     pub(crate) end: usize,
+    pub(crate) sig: (usize, usize),
     pub(crate) body: Option<(usize, usize)>,
     pub(crate) is_fn: bool,
+    pub(crate) is_struct: bool,
     pub(crate) is_use: bool,
     pub(crate) is_container: bool,
     pub(crate) is_top_level: bool,
@@ -140,9 +167,25 @@ pub(crate) struct ZirSpanItem {
 }
 
 /// Returns `true` iff `blaze_zir` parses `source` (including deferred function bodies) with
-/// zero syntax errors.
+/// zero syntax errors under default Rust 2024 syntax.
 pub(crate) fn zir_is_syntactically_valid(source: &str, alloc: Alloc<'_>) -> bool {
-    let Ok(zir) = blaze_zir::outline_with(source, Edition::CURRENT, Bodies::Skipped, alloc) else {
+    zir_is_syntactically_valid_with(source, Extensions::NONE, alloc)
+}
+
+/// Returns `true` iff `blaze_zir` parses `source` (including deferred function bodies) with
+/// zero syntax errors under `extensions` (`Extensions::NONE` or `Extensions::ALL_BLAZE`).
+pub(crate) fn zir_is_syntactically_valid_with(
+    source: &str,
+    extensions: Extensions,
+    alloc: Alloc<'_>,
+) -> bool {
+    let Ok(zir) = blaze_zir::outline_with_extensions(
+        source,
+        Edition::CURRENT,
+        Bodies::Skipped,
+        extensions,
+        alloc,
+    ) else {
         return false;
     };
     let valid = {
@@ -155,9 +198,19 @@ pub(crate) fn zir_is_syntactically_valid(source: &str, alloc: Alloc<'_>) -> bool
     valid
 }
 
-/// Parses `source` with `blaze_zir` and extracts exact byte spans for items, bodies, and attrs.
-pub(crate) fn extract_zir_items(source: &str, alloc: Alloc<'_>) -> (Vec<ZirSpanItem>, Vec<(usize, usize)>) {
-    let Ok(zir) = blaze_zir::outline_with(source, Edition::CURRENT, Bodies::Skipped, alloc) else {
+/// Parses `source` with `blaze_zir` under `extensions` and extracts exact byte spans.
+pub(crate) fn extract_zir_items_with(
+    source: &str,
+    extensions: Extensions,
+    alloc: Alloc<'_>,
+) -> (Vec<ZirSpanItem>, Vec<(usize, usize)>) {
+    let Ok(zir) = blaze_zir::outline_with_extensions(
+        source,
+        Edition::CURRENT,
+        Bodies::Skipped,
+        extensions,
+        alloc,
+    ) else {
         return (Vec::new(), Vec::new());
     };
     let mut items = Vec::new();
@@ -179,6 +232,12 @@ pub(crate) fn extract_zir_items(source: &str, alloc: Alloc<'_>) -> (Vec<ZirSpanI
             if !valid_span(source, start, end) {
                 continue;
             }
+            let sig_abs = item.in_file(item.signature);
+            let sig = {
+                let ss = sig_abs.start as usize;
+                let se = sig_abs.end as usize;
+                if valid_span(source, ss, se) { (ss, se) } else { (start, end) }
+            };
             let body = item.body.and_then(|rel| {
                 let abs = item.in_file(rel);
                 let bs = abs.start as usize;
@@ -202,6 +261,7 @@ pub(crate) fn extract_zir_items(source: &str, alloc: Alloc<'_>) -> (Vec<ZirSpanI
                 }
             }
             let is_fn = matches!(item.detail, ItemDetail::Fn { .. });
+            let is_struct = matches!(item.detail, ItemDetail::Struct);
             let is_use = matches!(item.detail, ItemDetail::Use { .. });
             let is_container = matches!(
                 item.detail,
@@ -210,8 +270,10 @@ pub(crate) fn extract_zir_items(source: &str, alloc: Alloc<'_>) -> (Vec<ZirSpanI
             items.push(ZirSpanItem {
                 start,
                 end,
+                sig,
                 body,
                 is_fn,
+                is_struct,
                 is_use,
                 is_container,
                 is_top_level: item.parent.is_none(),
@@ -226,7 +288,16 @@ pub(crate) fn extract_zir_items(source: &str, alloc: Alloc<'_>) -> (Vec<ZirSpanI
 
 /// Counts top-level `ZIR` items in `source`.
 pub(crate) fn zir_top_level_item_count(source: &str, alloc: Alloc<'_>) -> usize {
-    let (items, _) = extract_zir_items(source, alloc);
+    zir_top_level_item_count_with(source, Extensions::NONE, alloc)
+}
+
+/// Counts top-level `ZIR` items in `source` under `extensions`.
+pub(crate) fn zir_top_level_item_count_with(
+    source: &str,
+    extensions: Extensions,
+    alloc: Alloc<'_>,
+) -> usize {
+    let (items, _) = extract_zir_items_with(source, extensions, alloc);
     items.iter().filter(|it| it.is_top_level).count()
 }
 
@@ -354,7 +425,7 @@ pub(crate) fn shrink_single_file<O: ShrinkOracle>(
     target: &ShrinkTarget,
     oracle: &mut O,
     alloc: Alloc<'_>,
-) -> ShrinkReport {
+) -> ShrinkReport<O::FailKind> {
     shrink_single_file_with_policy::<O, ShippedShrinkPolicy>(source, target, oracle, alloc)
 }
 
@@ -364,13 +435,14 @@ pub(crate) fn shrink_single_file_with_policy<O: ShrinkOracle, P: ShrinkPolicy>(
     target: &ShrinkTarget,
     oracle: &mut O,
     alloc: Alloc<'_>,
-) -> ShrinkReport {
+) -> ShrinkReport<O::FailKind> {
     let mut files = BTreeMap::new();
     files.insert("src/lib.rs".to_owned(), source.to_owned());
     shrink_crate_with_policy::<O, P>(&files, "src/lib.rs", &[], target, oracle, alloc)
 }
 
-/// Shrinks a multi-file crate (or standalone file) using the 4-pass `ZIR`-aware Perses pipeline.
+/// Shrinks a multi-file crate (or standalone file) using the 5-pass `ZIR`-aware 1-Hop + Perses
+/// pipeline.
 pub(crate) fn shrink_crate<O: ShrinkOracle>(
     files: &BTreeMap<String, String>,
     entry_file: &str,
@@ -378,7 +450,7 @@ pub(crate) fn shrink_crate<O: ShrinkOracle>(
     target: &ShrinkTarget,
     oracle: &mut O,
     alloc: Alloc<'_>,
-) -> ShrinkReport {
+) -> ShrinkReport<O::FailKind> {
     shrink_crate_with_policy::<O, ShippedShrinkPolicy>(
         files,
         entry_file,
@@ -389,7 +461,7 @@ pub(crate) fn shrink_crate<O: ShrinkOracle>(
     )
 }
 
-/// Policy-parameterized 4-pass `ZIR`-aware Perses / HDD shrinker.
+/// Policy-parameterized 5-pass `ZIR`-aware 1-Hop + Perses / HDD shrinker.
 pub(crate) fn shrink_crate_with_policy<O: ShrinkOracle, P: ShrinkPolicy>(
     files: &BTreeMap<String, String>,
     entry_file: &str,
@@ -397,11 +469,12 @@ pub(crate) fn shrink_crate_with_policy<O: ShrinkOracle, P: ShrinkPolicy>(
     target: &ShrinkTarget,
     oracle: &mut O,
     alloc: Alloc<'_>,
-) -> ShrinkReport {
+) -> ShrinkReport<O::FailKind> {
+    let extensions = target.extensions;
     let orig_source = files.get(entry_file).cloned().unwrap_or_default();
     let original_bytes = files.values().map(String::len).sum();
     let original_lines = files.values().map(|s| s.lines().count()).sum();
-    let original_items = zir_top_level_item_count(&orig_source, alloc);
+    let original_items = zir_top_level_item_count_with(&orig_source, extensions, alloc);
 
     let mut cur_files = files.clone();
     let mut cur_deps = active_deps.to_vec();
@@ -412,7 +485,10 @@ pub(crate) fn shrink_crate_with_policy<O: ShrinkOracle, P: ShrinkPolicy>(
     oracle_calls += 1;
     let mut last_cluster_id = initial.cluster_id.clone();
     let mut last_fail_kind = initial.fail_kind.clone();
-    if !target.matches::<P>(&initial) {
+    let mut last_elapsed_ms = initial.elapsed_ms;
+    let mut last_fuel_used = initial.fuel_used;
+    let mut last_peak_rss_kb = initial.peak_rss_kb;
+    if !target.matches::<P, _>(&initial) {
         return ShrinkReport {
             entry_file: entry_file.to_owned(),
             files: cur_files,
@@ -426,6 +502,11 @@ pub(crate) fn shrink_crate_with_policy<O: ShrinkOracle, P: ShrinkPolicy>(
             minimized_items: original_items,
             oracle_calls,
             syntax_rejected,
+            pass0_sliced: false,
+            pass3c_reductions: 0,
+            last_elapsed_ms,
+            last_fuel_used,
+            last_peak_rss_kb,
             cluster_id: target.cluster_id.clone(),
             final_cluster_id: last_cluster_id,
             final_fail_kind: last_fail_kind,
@@ -441,16 +522,19 @@ pub(crate) fn shrink_crate_with_policy<O: ShrinkOracle, P: ShrinkPolicy>(
         if check_entry_syntax
             && !P::ALLOW_DIFFERENT_FAILURE_FINGERPRINT
             && let Some(src) = cand_files.get(entry_file)
-            && !zir_is_syntactically_valid(src, alloc)
+            && !zir_is_syntactically_valid_with(src, extensions, alloc)
         {
             syntax_rejected += 1;
             return false;
         }
         let verdict = oracle.test_crate(cand_files, cand_deps);
         oracle_calls += 1;
-        if target.matches::<P>(&verdict) {
+        if target.matches::<P, _>(&verdict) {
             last_cluster_id = verdict.cluster_id;
             last_fail_kind = verdict.fail_kind;
+            last_elapsed_ms = verdict.elapsed_ms;
+            last_fuel_used = verdict.fuel_used;
+            last_peak_rss_kb = verdict.peak_rss_kb;
             true
         } else {
             false
@@ -460,19 +544,48 @@ pub(crate) fn shrink_crate_with_policy<O: ShrinkOracle, P: ShrinkPolicy>(
     // Pass 1: Module/file & dependency pruning + local `mod foo;` inlining.
     pass1_prune_files_and_deps(&mut cur_files, entry_file, &mut cur_deps, &mut try_crate);
 
-    // Pass 2: `ZIR` top-level item `ddmin` + recursive child-item `ddmin` inside mod/impl/trait.
-    pass2_zir_item_ddmin(&mut cur_files, entry_file, &cur_deps, alloc, &mut try_crate);
+    // Pass 0 (pre-ddmin fast jump): 1-hop `ZIR` dependency slicing jumps a 5,000-line file
+    // straight down to ~60–100 lines in O(1) oracle calls before item `ddmin`.
+    let pass0_sliced = pass0_one_hop_slice(
+        &mut cur_files,
+        entry_file,
+        &cur_deps,
+        target.target_item.as_deref(),
+        extensions,
+        alloc,
+        &mut try_crate,
+    );
 
-    // Pass 3: Function body hollowing (`{ loop {} }` / `{ todo!() }`) + intra-body stmt `ddmin`.
-    pass3_body_hollowing_and_stmts(&mut cur_files, entry_file, &cur_deps, alloc, &mut try_crate);
+    // Pass 2: `ZIR` top-level item `ddmin` + recursive child-item `ddmin` inside mod/impl/trait.
+    pass2_zir_item_ddmin(&mut cur_files, entry_file, &cur_deps, extensions, alloc, &mut try_crate);
+
+    // Pass 3a/3b: Function body hollowing (`{ loop {} }` / `{ todo!() }`) + intra-body stmt `ddmin`.
+    pass3_body_hollowing_and_stmts(
+        &mut cur_files,
+        entry_file,
+        &cur_deps,
+        extensions,
+        alloc,
+        &mut try_crate,
+    );
+
+    // Pass 3c: Syntax-aware hierarchical reduction (match arms, RHS exprs, struct fields, generics).
+    let pass3c_reductions = pass3c_hierarchical_syntax_reduction(
+        &mut cur_files,
+        entry_file,
+        &cur_deps,
+        extensions,
+        alloc,
+        &mut try_crate,
+    );
 
     // Pass 4: Attribute/doc cleanup, dead `use` re-pruning, and comment/blank-line cleanup.
-    pass4_cleanup(&mut cur_files, entry_file, &cur_deps, alloc, &mut try_crate);
+    pass4_cleanup(&mut cur_files, entry_file, &cur_deps, extensions, alloc, &mut try_crate);
 
     let final_source = cur_files.get(entry_file).cloned().unwrap_or_default();
     let minimized_bytes = cur_files.values().map(String::len).sum();
     let minimized_lines = cur_files.values().map(|s| s.lines().count()).sum();
-    let minimized_items = zir_top_level_item_count(&final_source, alloc);
+    let minimized_items = zir_top_level_item_count_with(&final_source, extensions, alloc);
 
     ShrinkReport {
         entry_file: entry_file.to_owned(),
@@ -487,11 +600,46 @@ pub(crate) fn shrink_crate_with_policy<O: ShrinkOracle, P: ShrinkPolicy>(
         minimized_items,
         oracle_calls,
         syntax_rejected,
+        pass0_sliced,
+        pass3c_reductions,
+        last_elapsed_ms,
+        last_fuel_used,
+        last_peak_rss_kb,
         cluster_id: target.cluster_id.clone(),
         final_cluster_id: last_cluster_id,
         final_fail_kind: last_fail_kind,
         reproduced_originally: true,
     }
+}
+
+/// Pass 0: Tests 1-hop `ZIR` dependency slices of the entry file before running `ddmin` so large
+/// real-world files collapse in a single oracle call.
+fn pass0_one_hop_slice<F>(
+    cur_files: &mut BTreeMap<String, String>,
+    entry_file: &str,
+    cur_deps: &[String],
+    target_item: Option<&str>,
+    extensions: Extensions,
+    alloc: Alloc<'_>,
+    try_crate: &mut F,
+) -> bool
+where
+    F: FnMut(&BTreeMap<String, String>, &[String], bool) -> bool,
+{
+    let Some(src) = cur_files.get(entry_file).cloned() else {
+        return false;
+    };
+    let candidates =
+        super::slicer::extract_1hop_candidate_sources(&src, target_item, extensions, alloc);
+    for (_fn_name, candidate_src) in candidates {
+        let mut cand_files = cur_files.clone();
+        cand_files.insert(entry_file.to_owned(), candidate_src.clone());
+        if try_crate(&cand_files, cur_deps, true) {
+            cur_files.insert(entry_file.to_owned(), candidate_src);
+            return true;
+        }
+    }
+    false
 }
 
 /// Pass 1: Prunes unused files & dependencies via `ddmin`, then attempts to inline small local
@@ -589,6 +737,7 @@ fn pass2_zir_item_ddmin<F>(
     cur_files: &mut BTreeMap<String, String>,
     entry_file: &str,
     cur_deps: &[String],
+    extensions: Extensions,
     alloc: Alloc<'_>,
     try_crate: &mut F,
 ) where
@@ -599,7 +748,7 @@ fn pass2_zir_item_ddmin<F>(
         let Some(src) = cur_files.get(entry_file).cloned() else {
             return;
         };
-        let (items, _) = extract_zir_items(&src, alloc);
+        let (items, _) = extract_zir_items_with(&src, extensions, alloc);
         let top_spans: Vec<(usize, usize)> =
             items.iter().filter(|it| it.is_top_level).map(|it| (it.start, it.end)).collect();
         if top_spans.len() <= 1 {
@@ -643,7 +792,7 @@ fn pass2_zir_item_ddmin<F>(
         let Some(cur_src) = cur_files.get(entry_file).cloned() else {
             break;
         };
-        let (fresh_items, _) = extract_zir_items(&cur_src, alloc);
+        let (fresh_items, _) = extract_zir_items_with(&cur_src, extensions, alloc);
         let containers: Vec<(usize, usize)> =
             fresh_items.iter().filter(|it| it.is_container).map(|it| (it.start, it.end)).collect();
         if container_idx >= containers.len() {
@@ -695,6 +844,7 @@ fn pass3_body_hollowing_and_stmts<F>(
     cur_files: &mut BTreeMap<String, String>,
     entry_file: &str,
     cur_deps: &[String],
+    extensions: Extensions,
     alloc: Alloc<'_>,
     try_crate: &mut F,
 ) where
@@ -707,7 +857,7 @@ fn pass3_body_hollowing_and_stmts<F>(
         let Some(src) = cur_files.get(entry_file).cloned() else {
             return;
         };
-        let (items, _) = extract_zir_items(&src, alloc);
+        let (items, _) = extract_zir_items_with(&src, extensions, alloc);
         let fn_bodies: Vec<(usize, usize)> =
             items.iter().filter(|it| it.is_fn).filter_map(|it| it.body).collect();
         if fn_index >= fn_bodies.len() {
@@ -768,6 +918,212 @@ fn pass3_body_hollowing_and_stmts<F>(
         }
         fn_index += 1;
     }
+}
+
+/// Pass 3c: Syntax-aware hierarchical reduction inside surviving bodies and declarations:
+/// 1. Prune redundant `match` arms via `ddmin`,
+/// 2. Simplify complex `let` RHS expressions to `0` / `Default::default()` / `todo!()` / `loop {}`,
+/// 3. Drop unused `struct` fields via `ddmin`,
+/// 4. Drop unused generic parameters (`<T, U>` -> `<T>` or removed completely).
+fn pass3c_hierarchical_syntax_reduction<F>(
+    cur_files: &mut BTreeMap<String, String>,
+    entry_file: &str,
+    cur_deps: &[String],
+    extensions: Extensions,
+    alloc: Alloc<'_>,
+    try_crate: &mut F,
+) -> usize
+where
+    F: FnMut(&BTreeMap<String, String>, &[String], bool) -> bool,
+{
+    let mut reductions = 0usize;
+
+    // 3c-1: Prune redundant `match` arms inside surviving non-hollowed function bodies.
+    let mut fn_index = 0usize;
+    loop {
+        let Some(src) = cur_files.get(entry_file).cloned() else {
+            return reductions;
+        };
+        let (items, _) = extract_zir_items_with(&src, extensions, alloc);
+        let fn_bodies: Vec<(usize, usize)> =
+            items.iter().filter(|it| it.is_fn).filter_map(|it| it.body).collect();
+        if fn_index >= fn_bodies.len() {
+            break;
+        }
+        let (bs, be) = fn_bodies[fn_index];
+        let trimmed = src[bs..be].trim();
+        if trimmed != "{ loop {} }" && trimmed != "{ todo!() }" && trimmed != "{}" {
+            let arm_spans = super::slicer::match_arm_spans(&src, bs, be, extensions, alloc);
+            if !arm_spans.is_empty() {
+                let orig_len = arm_spans.len();
+                let kept = ddmin_indices(orig_len, |keep_idx| {
+                    let drop_spans = complement_spans(&arm_spans, keep_idx);
+                    let cand_src = excise_spans(&src, &drop_spans);
+                    let mut cand_files = cur_files.clone();
+                    cand_files.insert(entry_file.to_owned(), cand_src);
+                    try_crate(&cand_files, cur_deps, true)
+                });
+                if kept.len() < orig_len {
+                    let drop_spans = complement_spans(&arm_spans, &kept);
+                    cur_files.insert(entry_file.to_owned(), excise_spans(&src, &drop_spans));
+                    reductions += orig_len - kept.len();
+                }
+            }
+        }
+        fn_index += 1;
+    }
+
+    // 3c-2: Simplify complex `let ... = <expr>;` RHS expressions to simpler placeholders.
+    let mut fn_index = 0usize;
+    loop {
+        let Some(src) = cur_files.get(entry_file).cloned() else {
+            return reductions;
+        };
+        let (items, _) = extract_zir_items_with(&src, extensions, alloc);
+        let fn_bodies: Vec<(usize, usize)> =
+            items.iter().filter(|it| it.is_fn).filter_map(|it| it.body).collect();
+        if fn_index >= fn_bodies.len() {
+            break;
+        }
+        let mut expr_idx = 0usize;
+        loop {
+            let Some(cur_src) = cur_files.get(entry_file).cloned() else {
+                break;
+            };
+            let (fresh_items, _) = extract_zir_items_with(&cur_src, extensions, alloc);
+            let fresh_bodies: Vec<(usize, usize)> =
+                fresh_items.iter().filter(|it| it.is_fn).filter_map(|it| it.body).collect();
+            let Some(&(fbs, fbe)) = fresh_bodies.get(fn_index) else {
+                break;
+            };
+            let spans = super::slicer::rhs_expr_spans(&cur_src, fbs, fbe, extensions, alloc);
+            if expr_idx >= spans.len() {
+                break;
+            }
+            let (es, ee) = spans[expr_idx];
+            let expr_len = ee.saturating_sub(es);
+            let mut simplified = false;
+            for replacement in ["0", "Default::default()", "todo!()", "loop {}"] {
+                if replacement.len() >= expr_len {
+                    continue;
+                }
+                let cand_src = replace_span(&cur_src, es, ee, replacement);
+                let mut cand_files = cur_files.clone();
+                cand_files.insert(entry_file.to_owned(), cand_src.clone());
+                if try_crate(&cand_files, cur_deps, true) {
+                    cur_files.insert(entry_file.to_owned(), cand_src);
+                    reductions += 1;
+                    simplified = true;
+                    break;
+                }
+            }
+            if !simplified {
+                expr_idx += 1;
+            }
+        }
+        fn_index += 1;
+    }
+
+    // 3c-3: Drop unused fields from surviving `struct` definitions via `ddmin`.
+    let mut struct_idx = 0usize;
+    loop {
+        let Some(src) = cur_files.get(entry_file).cloned() else {
+            return reductions;
+        };
+        let (items, _) = extract_zir_items_with(&src, extensions, alloc);
+        let structs: Vec<(usize, usize)> = items
+            .iter()
+            .filter(|it| it.is_struct)
+            .filter_map(|it| it.body)
+            .collect();
+        if struct_idx >= structs.len() {
+            break;
+        }
+        let (ss, se) = structs[struct_idx];
+        let field_spans = super::slicer::struct_field_spans(&src, ss, se, extensions, alloc);
+        if !field_spans.is_empty() {
+            let orig_len = field_spans.len();
+            let kept = ddmin_indices(orig_len, |keep_idx| {
+                let drop_spans = complement_spans(&field_spans, keep_idx);
+                let cand_src = excise_spans(&src, &drop_spans);
+                let mut cand_files = cur_files.clone();
+                cand_files.insert(entry_file.to_owned(), cand_src);
+                try_crate(&cand_files, cur_deps, true)
+            });
+            if kept.len() < orig_len {
+                let drop_spans = complement_spans(&field_spans, &kept);
+                cur_files.insert(entry_file.to_owned(), excise_spans(&src, &drop_spans));
+                reductions += orig_len - kept.len();
+            }
+        }
+        struct_idx += 1;
+    }
+
+    // 3c-4: Drop unused generic parameters `<T, U, ...>` from surviving top-level items.
+    let mut item_idx = 0usize;
+    loop {
+        let Some(src) = cur_files.get(entry_file).cloned() else {
+            return reductions;
+        };
+        let (items, _) = extract_zir_items_with(&src, extensions, alloc);
+        let top_sigs: Vec<(usize, usize)> =
+            items.iter().filter(|it| it.is_top_level).map(|it| it.sig).collect();
+        if item_idx >= top_sigs.len() {
+            break;
+        }
+        let (ss, se) = top_sigs[item_idx];
+        if let Some((angle_span, param_spans)) =
+            super::slicer::generic_param_spans(&src, ss, se, extensions, alloc)
+        {
+            // First try removing the entire `<...>` parameter list in one shot.
+            let drop_all = excise_spans(&src, &[angle_span]);
+            let mut cand_files = cur_files.clone();
+            cand_files.insert(entry_file.to_owned(), drop_all.clone());
+            if try_crate(&cand_files, cur_deps, true) {
+                cur_files.insert(entry_file.to_owned(), drop_all);
+                reductions += param_spans.len();
+            } else if param_spans.len() >= 2 {
+                let orig_len = param_spans.len();
+                let kept = ddmin_indices(orig_len, |keep_idx| {
+                    let cand_src = if keep_idx.is_empty() {
+                        excise_spans(&src, &[angle_span])
+                    } else {
+                        let drop_spans = complement_spans(&param_spans, keep_idx);
+                        excise_spans(&src, &drop_spans)
+                    };
+                    let mut cf = cur_files.clone();
+                    cf.insert(entry_file.to_owned(), cand_src);
+                    try_crate(&cf, cur_deps, true)
+                });
+                if kept.len() < orig_len {
+                    let next_src = if kept.is_empty() {
+                        excise_spans(&src, &[angle_span])
+                    } else {
+                        let drop_spans = complement_spans(&param_spans, &kept);
+                        excise_spans(&src, &drop_spans)
+                    };
+                    cur_files.insert(entry_file.to_owned(), next_src);
+                    reductions += orig_len - kept.len();
+                }
+            }
+        }
+        item_idx += 1;
+    }
+
+    reductions
+}
+
+fn complement_spans(spans: &[(usize, usize)], keep_idx: &[usize]) -> Vec<(usize, usize)> {
+    let mut drop_spans = Vec::with_capacity(spans.len().saturating_sub(keep_idx.len()));
+    let mut k = 0usize;
+    for (i, &span) in spans.iter().enumerate() {
+        if k < keep_idx.len() && keep_idx[k] == i {
+            k += 1;
+        } else {
+            drop_spans.push(span);
+        }
+    }
+    drop_spans
 }
 
 /// Splits the interior of a `{ ... }` function body into top-level statement / balanced-block
@@ -870,6 +1226,7 @@ fn pass4_cleanup<F>(
     cur_files: &mut BTreeMap<String, String>,
     entry_file: &str,
     cur_deps: &[String],
+    extensions: Extensions,
     alloc: Alloc<'_>,
     try_crate: &mut F,
 ) where
@@ -879,7 +1236,7 @@ fn pass4_cleanup<F>(
     let Some(src) = cur_files.get(entry_file).cloned() else {
         return;
     };
-    let (items, file_attrs) = extract_zir_items(&src, alloc);
+    let (items, file_attrs) = extract_zir_items_with(&src, extensions, alloc);
     let mut all_attrs = file_attrs;
     for item in &items {
         all_attrs.extend_from_slice(&item.attr_spans);
@@ -928,7 +1285,7 @@ fn pass4_cleanup<F>(
 
     // 4b. Re-prune `use` items that became unused after Pass 3 hollowed function bodies.
     if let Some(src) = cur_files.get(entry_file).cloned() {
-        let (items, _) = extract_zir_items(&src, alloc);
+        let (items, _) = extract_zir_items_with(&src, extensions, alloc);
         let use_spans: Vec<(usize, usize)> =
             items.iter().filter(|it| it.is_use && it.is_top_level).map(|it| (it.start, it.end)).collect();
         if !use_spans.is_empty() {
@@ -1002,28 +1359,41 @@ fn compact_lines(source: &str) -> String {
 }
 
 /// Formats a standalone minimized `.rs` repro file with a provenance & shrink-ratio header.
-pub(crate) fn format_minimized_repro(report: &ShrinkReport, meta: &ReproHeaderMeta) -> String {
+pub(crate) fn format_minimized_repro<F>(report: &ShrinkReport<F>, meta: &ReproHeaderMeta) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "//! Minimized corpus regression repro");
-    let _ = writeln!(out, "//! original_crate: {}", meta.original_crate);
-    let _ = writeln!(out, "//! cluster_id: {}", meta.cluster_id);
-    let _ = writeln!(out, "//! fail_layer: {}", meta.fail_layer.as_str());
-    let _ = writeln!(out, "//! fail_kind: {}", meta.fail_kind_tag);
-    let _ = writeln!(
+    drop(writeln!(out, "//! Minimized corpus regression repro"));
+    drop(writeln!(out, "//! original_crate: {}", meta.original_crate));
+    drop(writeln!(
+        out,
+        "//! cluster_id: {} (final: {})",
+        meta.cluster_id,
+        report.final_cluster_id.as_deref().unwrap_or(&report.cluster_id),
+    ));
+    drop(writeln!(out, "//! fail_layer: {}", meta.fail_layer));
+    drop(writeln!(out, "//! fail_kind: {}", meta.fail_kind_tag));
+    drop(writeln!(
         out,
         "//! blast_radius: {} (direct={}, blocked={})",
         meta.blast_radius, meta.direct_failures, meta.transitive_blocked
-    );
-    let _ = writeln!(
+    ));
+    drop(writeln!(
         out,
-        "//! shrink_ratio: {} -> {} lines ({} -> {} ZIR items, {}% reduction, {} oracle calls)",
+        "//! shrink_ratio: {} -> {} lines, {} -> {} bytes ({} -> {} ZIR items, {}% reduction, {} oracle calls, {} syntax rejected, pass0_1hop={}, pass3c_edits={}, last={}ms/{}fuel/{}KiB)",
         report.original_lines,
         report.minimized_lines,
+        report.original_bytes,
+        report.minimized_bytes,
         report.original_items,
         report.minimized_items,
         report.line_reduction_pct(),
         report.oracle_calls,
-    );
+        report.syntax_rejected,
+        report.pass0_sliced,
+        report.pass3c_reductions,
+        report.last_elapsed_ms,
+        report.last_fuel_used,
+        report.last_peak_rss_kb,
+    ));
     out.push('\n');
     out.push_str(report.source.trim_start_matches('\n'));
     if !out.ends_with('\n') {
@@ -1035,9 +1405,9 @@ pub(crate) fn format_minimized_repro(report: &ShrinkReport, meta: &ReproHeaderMe
 /// Persists a winning minimized repro under `<repro_dir>/<cluster_id>.rs` when standalone
 /// (single file, zero dependencies), or under `<repro_dir>/<cluster_id>/` preserving `Cargo.toml`
 /// and all surviving source files when multiple files or dependencies remain required.
-pub(crate) fn write_minimized_repro(
+pub(crate) fn write_minimized_repro<F>(
     repro_dir: &Path,
-    report: &ShrinkReport,
+    report: &ShrinkReport<F>,
     meta: &ReproHeaderMeta,
     filtered_manifest: Option<&str>,
 ) -> Result<PathBuf, String> {
