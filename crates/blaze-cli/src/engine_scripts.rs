@@ -438,6 +438,12 @@ impl<'s> ScriptQueue<'s> {
             heap: handles.env.heap,
             probes: Some(handles.probes),
             reflect_patches: handles.reflect_patches,
+            host_env: crate::native_module_compile::NativeHostEnv {
+                exe_dir: handles.env.exe_dir,
+                shelf_mode: handles.env.shelf_mode,
+                cert_file: handles.env.cert_file,
+                cert_dir: handles.env.cert_dir,
+            },
         };
         self.compile_inputs = Some(built);
         Ok(self.compile_inputs)

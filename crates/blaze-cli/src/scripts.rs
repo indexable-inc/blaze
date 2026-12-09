@@ -1832,7 +1832,7 @@ fn open_c_probes_with_sdk(
 
 /// The command's jobserver ended: its descriptor closed, its fifo removed. A drop cannot return
 /// the failure, so it is said on standard error naming the fifo (rule 3: never quiet).
-fn end_jobs(jobs: &blaze_proc_macro::jobserver::Jobserver) {
+pub(crate) fn end_jobs(jobs: &blaze_proc_macro::jobserver::Jobserver) {
     if let Err(error) = jobs.end() {
         _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("blaze: {error}\n"));
     }

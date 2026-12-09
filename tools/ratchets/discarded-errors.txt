@@ -12,7 +12,7 @@ blaze-answer	4
 blaze-apple-sdk	2
 blaze-arrow-ipc	18
 blaze-audit	27
-blaze-borrow	68
+blaze-borrow	67
 blaze-bstd-convert	355
 blaze-build	143
 blaze-build-script	97

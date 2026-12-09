@@ -6,8 +6,8 @@
  * - The page's small motions: `live` on <html> where motion is allowed, then `in` on each `[data-reveal]` (a plate) the
  *   first time it scrolls into view
  * - The scoreboard: its six projects as a picker, and "Run it", a replay of one rebuild at the measured times
- * - The opening video plays while visible when motion is allowed; on capable desktops it progressively upgrades to
- *   the live WebGPU scene after load + idle
+ * - The opening starts on a crisp pixel-art still: on capable desktops it upgrades directly to the live WebGPU scene
+ *   (zero video bytes), and falls back to the looping video on phones or when WebGPU is unavailable/fails
  */
 import type { FilmOpts, FilmPreview, FilmScript } from './lib/film-player';
 import { modelOff } from './lib/hero/modelstart';
@@ -315,10 +315,40 @@ if (heroFigure && heroVideo) {
 	let canvasLive = false;
 	let heroHandle: { stop(): void } | null = null;
 	let heroStarted = false;
-	let idleReady = false;
+	let heroFailed = false;
+	let videoActivated = false;
+
+	// Capable desktops (> 820px, WebGPU, motion allowed, not Save-Data) stay on the crisp pixel-art still
+	// (`first-fire.webp`, exact frame 0 of `first-fire.sim`) and upgrade straight to the live WebGPU scene
+	// without ever fetching `<video>`. Phones (<= 820px) and non-WebGPU / failed-WebGPU desktops activate
+	// `<video>` lazily from `data-src` so WebGPU desktops fetch 0 bytes of `.webm`/`.mp4`.
+	const desktop = matchMedia('(min-width: 821px)');
+	const saveData = () =>
+		(navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData === true;
+	const wantsLiveHero = () =>
+		desktop.matches &&
+		!calm.matches &&
+		!saveData() &&
+		Boolean((navigator as Navigator & { gpu?: unknown }).gpu) &&
+		Boolean(heroFigure.dataset.hero) &&
+		!heroFailed;
+	const wantsVideo = () => !calm.matches && !canvasLive && !saveData() && !wantsLiveHero();
+
+	const activateVideo = () => {
+		if (videoActivated) return;
+		videoActivated = true;
+		for (const source of heroVideo.querySelectorAll<HTMLSourceElement>('source[data-src]')) {
+			const src = source.dataset.src;
+			if (!src) continue;
+			source.src = src;
+			delete source.dataset.src;
+		}
+		heroVideo.preload = 'auto';
+		heroVideo.load();
+	};
 
 	const showVideoFrame = () => {
-		if (!calm.matches && !canvasLive && heroVideo.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+		if (wantsVideo() && heroVideo.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
 			heroFigure.dataset.video = '';
 		}
 	};
@@ -327,71 +357,63 @@ if (heroFigure && heroVideo) {
 			delete heroFigure.dataset.video;
 			heroHandle?.stop();
 			heroHandle = null;
+			heroStarted = false;
 			canvasLive = false;
-		} else {
+		} else if (wantsVideo() && onScreen && !document.hidden) {
+			activateVideo();
 			showVideoFrame();
 		}
 
-		if (calm.matches || canvasLive || !onScreen || document.hidden) heroVideo.pause();
-		else void heroVideo.play().catch(() => {});
+		if (!wantsVideo() || !onScreen || document.hidden) {
+			if (videoActivated) heroVideo.pause();
+		} else {
+			void heroVideo.play().catch(() => {});
+		}
 	};
 
-	// Desktop-only progressive upgrade to the crisp live WebGPU scene after load + idle while intersecting.
-	// Phones (<= 820px), Save-Data, reduced-motion, and non-WebGPU browsers never fetch hero.js.
-	const desktop = matchMedia('(min-width: 821px)');
-	const saveData = () =>
-		(navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData === true;
-	const canUpgrade = () =>
-		!heroStarted &&
-		idleReady &&
-		onScreen &&
-		!document.hidden &&
-		desktop.matches &&
-		!calm.matches &&
-		!saveData() &&
-		'gpu' in navigator &&
-		Boolean(heroFigure.dataset.hero);
+	const fallbackToVideo = () => {
+		if (heroFailed) return;
+		heroFailed = true;
+		heroHandle = null;
+		syncPlayback();
+	};
 
 	const maybeUpgradeHero = () => {
-		if (!canUpgrade()) return;
+		if (heroStarted || !onScreen || document.hidden || !wantsLiveHero()) return;
 		heroStarted = true;
 		const src = new URL(heroFigure.dataset.hero!, location.href).href;
 		const off = modelOff(src, false);
 		const watchLive = new MutationObserver(() => {
 			if (!heroFigure.hasAttribute('data-live')) return;
 			canvasLive = true;
-			heroVideo.pause();
+			if (videoActivated) heroVideo.pause();
 			watchLive.disconnect();
 		});
 		watchLive.observe(heroFigure, { attributes: true, attributeFilter: ['data-live'] });
-		(import(src) as Promise<{ default(figure: HTMLElement, off: ReturnType<typeof modelOff>): { stop(): void } }>)
+		(
+			import(src) as Promise<{
+				default(figure: HTMLElement, off: ReturnType<typeof modelOff>, onFallback?: () => void): { stop(): void };
+			}>
+		)
 			.then((m) => {
 				if (calm.matches) {
 					off.stop();
 					watchLive.disconnect();
+					heroStarted = false;
 					return;
 				}
-				heroHandle = m.default(heroFigure, off);
+				heroHandle = m.default(heroFigure, off, () => {
+					watchLive.disconnect();
+					fallbackToVideo();
+				});
 			})
 			.catch(() => {
 				off.stop();
 				watchLive.disconnect();
+				fallbackToVideo();
 			});
 	};
 
-	const scheduleIdle = () => {
-		const run = () => {
-			idleReady = true;
-			maybeUpgradeHero();
-		};
-		if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 1500 });
-		else window.setTimeout(run, 150);
-	};
-	if (document.readyState === 'complete') scheduleIdle();
-	else window.addEventListener('load', scheduleIdle, { once: true });
-
-	// Playback is controlled here after the initial HTML load.
-	heroVideo.removeAttribute('autoplay');
 	heroVideo.addEventListener('loadeddata', showVideoFrame);
 	heroVideo.addEventListener('playing', showVideoFrame);
 	heroVideo.addEventListener('error', () => delete heroFigure.dataset.video);
@@ -399,8 +421,16 @@ if (heroFigure && heroVideo) {
 		syncPlayback();
 		maybeUpgradeHero();
 	});
-	calm.addEventListener('change', syncPlayback);
+	calm.addEventListener('change', () => {
+		syncPlayback();
+		maybeUpgradeHero();
+	});
+	desktop.addEventListener('change', () => {
+		syncPlayback();
+		maybeUpgradeHero();
+	});
 	matchMedia('(max-width: 700px)').addEventListener('change', () => {
+		if (!videoActivated) return;
 		delete heroFigure.dataset.video;
 		heroVideo.load();
 		syncPlayback();
@@ -413,6 +443,7 @@ if (heroFigure && heroVideo) {
 		}).observe(heroFigure);
 	}
 	syncPlayback();
+	if (onScreen) maybeUpgradeHero();
 }
 
 // The side rail's scroll-spy (desktop)

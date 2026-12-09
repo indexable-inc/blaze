@@ -261,7 +261,7 @@ const MAX_IMPL_PROJ_DEPTH: usize = 8;
 
 /// What a declared projection laid through its selected impl gives (`Lower::through_impl`):
 /// the impl's value, its column, and its lifetime + type bindings.
-type ThroughImpl<'b, A> = Option<(PTy, &'b [Region], ImplBinds<A>)>;
+type ThroughImpl<'b, A> = Option<(PTy, FrameSlots<'b, A>, Option<ImplBinds<A>>)>;
 
 impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> {
     /// The region slots of `t` (the module doc), bounded.
@@ -579,9 +579,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                             child_stack.push((vty, b));
                             frames.push(frame);
                             frames.push(Frame {
-                                slots: FrameSlots::Borrowed(vslots),
+                                slots: vslots,
                                 at: 0,
-                                binds: Some(bound),
+                                binds: bound,
                                 stack: child_stack,
                                 steps: 0,
                                 failed: false,
@@ -818,12 +818,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 match self.through_impl_quiet(heads, at, an, cur_ty, &tmp, None, depth + norm_steps + 1, e)? {
                     Some((nty, nslots, nbinds)) => {
                         let s = arg_slots.len();
-                        for &r in nslots {
-                            arg_slots.push(nbinds.region(r));
+                        let nlen = nslots.len();
+                        if !nslots.push_mapped(0, nlen, nbinds.as_ref(), &mut arg_slots) {
+                            break;
                         }
                         cur_ty = nty;
                         cur_start = s;
-                        cur_len = nslots.len();
+                        cur_len = nlen;
                         norm_steps += 1;
                     }
                     None => break,
@@ -835,7 +836,18 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
 
         let imp = match self.sig_impl(heads, trait_, name, Some(&arg_tys)) {
             Ok(Some(imp)) => imp,
-            Ok(None) => return Ok(None),
+            Ok(None) => {
+                if let Some((c_term, resolved)) = self.through_owner_exproj(heads, trait_, name, &arg_tys, own_len, mine) {
+                    return Ok(Some((c_term, FrameSlots::Owned(resolved), None)));
+                }
+                return Ok(None);
+            }
+            Err(ProjectionUnbound::NoRow) => {
+                if let Some((c_term, resolved)) = self.through_owner_exproj(heads, trait_, name, &arg_tys, own_len, mine) {
+                    return Ok(Some((c_term, FrameSlots::Owned(resolved), None)));
+                }
+                return note(ProjectionUnbound::NoRow);
+            }
             Err(why) => return note(why),
         };
         let facts: &'b F = self.facts;
@@ -928,7 +940,135 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 }
             }
         }
-        Ok(Some((value.ty(), value.as_slice(), ImplBinds { regs, gat_base, tys: ty_binds, ty_slots })))
+        Ok(Some((value.ty(), FrameSlots::Borrowed(value.as_slice()), Some(ImplBinds { regs, gat_base, tys: ty_binds, ty_slots }))))
+    }
+
+    /// Resolves a signature projection `<S as trait_>::name` (`arg_tys`, `own_len`, `mine`) through
+    /// a unique matching `ExProj` `where`-clause on the body's own head (e.g.
+    /// `where V: Visitor<'de, Value = Content<'de>>` in `serde`, `tokio-util`, `brotli` where
+    /// typeck recorded `Selected::ParamEnv`). Returns `Some((c_term, resolved_term_slots))` iff a
+    /// unique unambiguous `ExProj` clause matched both erased arguments and input region slots;
+    /// returns `None` otherwise so callers keep sound placeholders.
+    fn through_owner_exproj(
+        &self,
+        heads: &Columns<'_>,
+        trait_: ItemKey,
+        name: Name,
+        arg_tys: &[PTy],
+        own_len: usize,
+        mine: &[Option<Region>],
+    ) -> Option<(PTy, Vec<Option<Region>, A>)> {
+        let Ok(owner_clauses) = self.facts.regions().clauses(self.body.owner) else {
+            return None;
+        };
+        let head_eq_deep = |a: PTy, c: PTy| -> bool {
+            let mut stack: Vec<(PTy, PTy), A> = Vec::new_in(self.alloc);
+            stack.push((a, c));
+            let mut steps = 0u32;
+            while let Some((x, y)) = stack.pop() {
+                steps += 1;
+                if steps > 128 {
+                    return false;
+                }
+                let (Ok(nx), Ok(ny)) = (heads.node(x), heads.node(y)) else { return false };
+                if !blaze_borrow::head_eq(nx, ny) {
+                    return false;
+                }
+                let (Ok(kx), Ok(ky)) = (heads.kids(x), heads.kids(y)) else { return false };
+                if kx.len() != ky.len() {
+                    return false;
+                }
+                for k in 0..kx.len() {
+                    let (Some(cx), Some(cy)) = (kx.get(k), ky.get(k)) else { return false };
+                    stack.push((cx, cy));
+                }
+            }
+            true
+        };
+        let mut matched: Option<(PTy, Vec<Option<Region>, A>)> = None;
+        for cv in owner_clauses {
+            let Ok(PNode::ExProj { trait_: ct, name: cn, .. }) = heads.node(cv.col.ty()) else {
+                continue;
+            };
+            if ct != trait_ || cn != name {
+                continue;
+            }
+            let Ok(Kids::ListThen(c_args, c_term)) = heads.kids(cv.col.ty()) else {
+                continue;
+            };
+            if c_args.len() != arg_tys.len() || cv.col.own().len() != own_len {
+                continue;
+            }
+            if !arg_tys.iter().zip(c_args.iter()).all(|(&dk, &ck)| head_eq_deep(dk, ck)) {
+                continue;
+            }
+            let Ok(c_args_u32) = u32::try_from(c_args.len()) else {
+                continue;
+            };
+            let Some(c_term_slots) = cv.col.child(c_args_u32) else {
+                continue;
+            };
+            let cv_all = cv.col.as_slice();
+            let Some(input_len) = cv_all.len().checked_sub(c_term_slots.len()) else {
+                continue;
+            };
+            let Some(cv_input_slots) = cv_all.get(..input_len) else {
+                continue;
+            };
+            if cv_input_slots.len() != mine.len() {
+                continue;
+            }
+            let mut late_map: Vec<(u32, Option<Region>), A> = Vec::new_in(self.alloc);
+            let mut binder_ok = true;
+            for (&clause_r, &arg_r_opt) in cv_input_slots.iter().zip(mine.iter()) {
+                match clause_r {
+                    Region::Late { binder: 0, var } if var < cv.binders => {
+                        match late_map.iter().find(|&&(k, _)| k == var) {
+                            Some(&(_, prev)) if prev != arg_r_opt => {
+                                binder_ok = false;
+                                break;
+                            }
+                            Some(_) => {}
+                            None => late_map.push((var, arg_r_opt)),
+                        }
+                    }
+                    other => {
+                        if arg_r_opt != Some(other) {
+                            binder_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !binder_ok {
+                continue;
+            }
+            let mut resolved: Vec<Option<Region>, A> = Vec::with_capacity_in(c_term_slots.len(), self.alloc);
+            let mut term_ok = true;
+            for &r in c_term_slots {
+                match r {
+                    Region::Late { binder: 0, var } if var < cv.binders => {
+                        if let Some(&(_, sub)) = late_map.iter().find(|&&(k, _)| k == var) {
+                            resolved.push(sub);
+                        } else {
+                            term_ok = false;
+                            break;
+                        }
+                    }
+                    Region::Param(_) | Region::Static => resolved.push(Some(r)),
+                    Region::Late { .. } => resolved.push(None),
+                }
+            }
+            if !term_ok {
+                continue;
+            }
+            match &matched {
+                None => matched = Some((c_term, resolved)),
+                Some((pt, pr)) if *pt == c_term && pr.as_slice() == resolved.as_slice() => {}
+                Some(_) => return None,
+            }
+        }
+        matched
     }
 
     /// Quiet variant of [`Lower::through_impl`] used for speculative normalization of an alias's
@@ -992,7 +1132,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         if self.bind_header_ty(heads, self_col.ty(), self_col.as_slice(), self_ty, decl_self, param_regs, &mut ty_binds, &mut ty_slots, e)?.is_err() {
             return Ok(None);
         }
-        Ok(Some((value.ty(), value.as_slice(), ImplBinds { regs, gat_base, tys: ty_binds, ty_slots })))
+        Ok(Some((value.ty(), FrameSlots::Borrowed(value.as_slice()), Some(ImplBinds { regs, gat_base, tys: ty_binds, ty_slots }))))
     }
 
     /// Structurally match an impl header type (`h_ty`, `h_slots`) against a concrete declared

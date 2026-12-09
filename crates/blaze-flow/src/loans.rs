@@ -59,11 +59,15 @@ pub fn for_each_access<A: Allocator>(flow: &Flow<A>, s: Stmt, mut f: impl FnMut(
         StmtKind::Assign { dest, value } => {
             for_each_operand(flow, value, |o| operand(o, &mut f));
             if let Value::Borrow { kind, place, .. } = value {
-                f(match kind {
-                    BorrowKind::Shared | BorrowKind::TwoPhase => access(place, false, true),
-                    BorrowKind::Mut | BorrowKind::Out => access(place, true, true),
-                    BorrowKind::Shallow => access(place, false, false),
-                });
+                match kind {
+                    BorrowKind::Shared | BorrowKind::TwoPhase => f(access(place, false, true)),
+                    BorrowKind::Mut | BorrowKind::Out => f(access(place, true, true)),
+                    // A match guard's fake shallow borrow is erased before runtime (no memory read
+                    // at issuance): it must not conflict with live mutable borrows bound by the
+                    // pattern (`match *self { Variant(ref mut cb) if cb.len() > 0 => ... }`), while
+                    // the `Shallow` loan issued at Mid(s) still blocks writes during the guard.
+                    BorrowKind::Shallow => {}
+                }
             }
             f(access(dest, true, false));
         }
