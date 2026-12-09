@@ -324,23 +324,25 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   gap: 16px;
   font-size: var(--fs-small);
 }
-.bar-left { display: flex; align-items: center; gap: 26px; min-width: 0; }
-/* The logo: the flame and the name in the pixel face. On the page it is ink; over the scene (.hero, below) it is
-   larger, pale and outlined in the night's dark, like a game's title. */
+.bar-left { display: flex; align-items: flex-end; gap: 26px; min-width: 0; }
+/* The pixel-fire wordmark (`43x23` grid at `688x368`; top 10 cells are flames, bottom 12 are the letters). */
 .logo {
   display: inline-flex;
   align-items: flex-end;
-  gap: 11px;
   min-height: 44px;
   color: var(--ink);
 }
-.logo-flame {
-  margin-bottom: 3px;
+.logo-mark,
+.logo-mark img {
+  display: block;
 }
-.logo-word {
-  padding-bottom: 0;
-  font: 400 33px/1 var(--pixel);
-  font-variant-ligatures: none;
+.logo-mark img {
+  width: 129px;
+  height: 69px;
+  image-rendering: pixelated;
+}
+.logo:hover .logo-mark {
+  filter: brightness(1.08);
 }
 .bar-by { display: flex; align-items: center; gap: 20px; color: var(--ink-soft); }
 .by-ix { display: inline-flex; align-items: center; gap: 2px; }
@@ -374,8 +376,14 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .hud-chip:active { translate: 0 var(--px); box-shadow: var(--box), var(--bevel); }
 .hud-chip.lnk-here { background: var(--chip); box-shadow: var(--box); color: var(--flame); }
 .chip-ext { margin-top: -2px; }
-.page-doc .bar { background: repeating-linear-gradient(90deg, var(--shade) 0 6px, transparent 6px 12px) left bottom / 100% 3px no-repeat; }
-.page-doc .bar-links { margin-right: var(--px); }
+.page-doc .bar {
+  --bar-h: 82px;
+  align-items: flex-end;
+  box-sizing: border-box;
+  padding-bottom: 10px;
+  background: repeating-linear-gradient(90deg, var(--shade) 0 6px, transparent 6px 12px) left bottom / 100% 3px no-repeat;
+}
+.page-doc .bar-links { margin-right: var(--px); margin-bottom: 2px; }
 
 /* ---------- The opening: the game's title screen ----------
    The scene edge to edge and the words in it, with no scrim: top left the logo, top right the chips; upper right the
@@ -468,34 +476,30 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .hero .bar {
   position: relative;
   z-index: 3;
-  padding: 0 var(--gutter);
+  align-items: flex-end;
+  box-sizing: border-box;
+  padding: 4px var(--gutter) 0;
   pointer-events: none;
 }
 .hero .bar a, .hero .bar button { pointer-events: auto; }
 .hero a:focus-visible, .hero button:focus-visible { outline-color: var(--flame); }
-/* The title-screen logo: one font pixel is 4 px here, and so is the dark outline, which is twice as deep under the letters. */
-.hero .logo { gap: 14px; color: #fff6dc; }
-.hero .logo-flame {
-  width: 44px;
-  height: 56px;
-  margin-bottom: 4px;
+/* The title-screen wordmark (`4px/cell`): outlined in the night's dark so it reads over any sky or rain in the scene. */
+.hero .logo-mark img {
+  width: 172px;
+  height: 92px;
   filter: drop-shadow(4px 0 0 var(--night)) drop-shadow(-4px 0 0 var(--night)) drop-shadow(0 4px 0 var(--night)) drop-shadow(0 -4px 0 var(--night));
 }
-.hero .logo-word {
-  padding-bottom: 0;
-  font-size: 44px;
-  text-shadow:
-    4px 0 0 var(--night), -4px 0 0 var(--night), 0 -4px 0 var(--night), 4px -4px 0 var(--night), -4px -4px 0 var(--night),
-    0 4px 0 var(--night), 4px 4px 0 var(--night), -4px 4px 0 var(--night), 0 8px 0 var(--night), 4px 8px 0 var(--night), -4px 8px 0 var(--night);
-}
-.hero .logo:hover .logo-word { color: var(--flame); }
-/* Who is behind it, and the chips: dark glass plates, so they read in any weather the scene has (rain is white). */
+/* Who is behind it, and the chips: dark glass plates, aligned to the vertical midpoint of the "blaze" letters. */
 .hero .bar-by {
   height: 38px;
+  margin-bottom: 9px;
   box-sizing: border-box;
   padding: 0 14px 0 13px;
   gap: 16px;
   font-size: 13px;
+}
+.hero .bar-links {
+  margin-bottom: 9px;
 }
 .hero .bar-by, .hero .hud-chip {
   background: rgba(18, 23, 19, 0.88);
@@ -1679,9 +1683,8 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   box-sizing: border-box;
 }
 .dz-night { fill: var(--night); }
-.foot-logo { gap: 9px; margin-right: 12px; color: var(--hud-ink); }
-.foot-logo .logo-flame { margin-bottom: 2px; }
-.foot-logo .logo-word { padding-bottom: 0; font-size: 22px; text-shadow: none; }
+.foot-logo { margin-right: 12px; margin-top: -10px; color: var(--hud-ink); }
+.foot-logo .logo-mark img { width: 86px; height: 46px; }
 .footer-night .footer-links { margin-right: auto; }
 .footer-night .lnk { color: var(--hud-ink); }
 .footer-night .lnk:hover, .foot-logo:hover { color: var(--flame); }
@@ -1742,7 +1745,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   .view-fig { grid-column: 6 / span 7; margin-left: 8px; }
   .view-fig > .art + .plate { margin: -36px 18px 0 15px; }
   .contents { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .hero, .ending { --col: 420px; --bar-h: 84px; }
+  .hero, .ending { --col: 420px; }
   .hero, .ending { --k: 2; }
   .hero { --veil: 0.68; }
   /* The install line a step smaller and its hint only the mark, to keep to the narrow column. */
@@ -1767,22 +1770,16 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   .bar { gap: 8px 12px; }
   .hud-chip { height: 44px; }
   .page-doc .bar-by { display: none; }
-  .hero { display: block; min-height: 0; --bar-h: 68px; }
-  .hero .bar { pointer-events: auto; }
-  .hero .logo { gap: 11px; }
-  .hero .logo-flame {
-    width: 33px;
-    height: 42px;
-    margin-bottom: 3px;
+  .hero { display: block; min-height: 0; --bar-h: 76px; }
+  .hero .bar { padding: 4px var(--gutter) 3px; pointer-events: auto; }
+  .hero .logo-mark img {
+    width: 129px;
+    height: 69px;
     filter: drop-shadow(3px 0 0 var(--night)) drop-shadow(-3px 0 0 var(--night)) drop-shadow(0 3px 0 var(--night)) drop-shadow(0 -3px 0 var(--night));
   }
-  .hero .logo-word {
-    padding-bottom: 0;
-    font-size: 33px;
-    text-shadow: none;
-  }
+  .hero .bar-links { margin-bottom: 0; }
   /* Who is behind it moves onto the scene's top left. */
-  .hero .bar-by { position: absolute; z-index: 3; top: calc(100% + 12px); left: 12px; height: 44px; gap: 12px; padding: 0 12px 0 11px; }
+  .hero .bar-by { position: absolute; z-index: 3; top: calc(100% + 12px); left: 12px; height: 44px; margin-bottom: 0; gap: 12px; padding: 0 12px 0 11px; }
   .print { position: relative; inset: auto; aspect-ratio: 16 / 10; }
   /* The picture's foot runs into the night the words stand on. */
   .print-shade { display: block; position: absolute; inset: auto 0 0; z-index: 1; height: 72px; pointer-events: none; background: linear-gradient(0deg, var(--night) 0, rgba(18, 23, 19, 0) 100%); }
@@ -1883,19 +1880,22 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   .footer-night { padding: 16px 0 22px; }
 }
 @media (max-width: 580px) {
-  .hero { --bar-h: 116px; }
-  .bar { flex-wrap: wrap; row-gap: 8px; box-sizing: border-box; min-height: var(--bar-h); height: auto; padding-block: 8px 12px; }
-  .hero .bar { padding-block: 8px 12px; }
-  .bar-links { flex: 1 0 100%; flex-wrap: wrap; gap: 8px; }
+  .hero { --bar-h: 138px; }
+  .bar { flex-wrap: wrap; row-gap: 8px; box-sizing: border-box; min-height: var(--bar-h); height: auto; padding-block: 6px 12px; }
+  .hero .bar { padding-block: 6px 12px; }
+  .bar-links, .page-doc .bar-links { flex: 1 0 100%; flex-wrap: wrap; gap: 8px; margin-bottom: 0; }
 }
-/* On narrow phones, bring the chips closer and make the hero logo a step smaller. */
+/* On narrow phones, bring the chips closer and make the wordmark a step smaller (`2px/cell`). */
 @media (max-width: 440px) {
+  .hero { --bar-h: 116px; }
   .bar-links { gap: 6px; }
   .hud-chip { padding-inline: 10px; }
   .bar .chip-ext { display: none; }
-  .hero .logo { gap: 8px; }
-  .hero .logo-flame { width: 22px; height: 28px; margin-bottom: 2px; }
-  .hero .logo-word { padding-bottom: 0; font-size: 22px; }
+  .logo-mark img,
+  .hero .logo-mark img { width: 86px; height: 46px; }
+  .hero .logo-mark img {
+    filter: drop-shadow(2px 0 0 var(--night)) drop-shadow(-2px 0 0 var(--night)) drop-shadow(0 2px 0 var(--night)) drop-shadow(0 -2px 0 var(--night));
+  }
 }
 @media (max-width: 400px) {
   .claim-x { font-size: 55px; }

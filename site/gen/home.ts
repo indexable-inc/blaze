@@ -556,6 +556,39 @@ function renderFilmPoster(repoRoot: string, film: FilmScript, href: (p: string) 
 	);
 }
 
+/**
+ * The animated pixel-fire "blaze" wordmark (`43x23` grid at `688x368`), matching README and the Flecs subpages:
+ * - `dark`: dark-surface wordmark (`/` hero and `/` footer) with `-still.webp` under `prefers-reduced-motion: reduce`.
+ * - `auto`: light/dark `<picture>` (`/charter`) choosing both `prefers-color-scheme` and `prefers-reduced-motion`.
+ */
+function renderWordmark(
+	href: (p: string) => string,
+	theme: 'dark' | 'auto',
+	opts: { alt: string; lazy?: boolean },
+): string {
+	const imgAttrs = `width="688" height="368" alt="${esc(opts.alt)}" decoding="async"${opts.lazy ? ' loading="lazy"' : ''}`;
+	const darkStill = esc(href('/brand/blaze-dark-still.webp'));
+	const darkAnim = esc(href('/brand/blaze-dark.webp'));
+	if (theme === 'dark') {
+		return (
+			`<picture class="logo-mark">` +
+			`<source media="(prefers-reduced-motion: reduce)" srcset="${darkStill}" />` +
+			`<img src="${darkAnim}" ${imgAttrs} />` +
+			`</picture>`
+		);
+	}
+	const lightStill = esc(href('/brand/blaze-light-still.webp'));
+	const lightAnim = esc(href('/brand/blaze-light.webp'));
+	return (
+		`<picture class="logo-mark">` +
+		`<source media="(prefers-color-scheme: light) and (prefers-reduced-motion: reduce)" srcset="${lightStill}" />` +
+		`<source media="(prefers-reduced-motion: reduce)" srcset="${darkStill}" />` +
+		`<source media="(prefers-color-scheme: light)" srcset="${lightAnim}" />` +
+		`<img src="${darkAnim}" ${imgAttrs} />` +
+		`</picture>`
+	);
+}
+
 /** Both pages share the logo, credits and navigation chips. `here` marks the current page. */
 function renderBar(href: (p: string) => string, ycSvg: string, here: 'home' | 'charter'): string {
 	const charter =
@@ -564,7 +597,7 @@ function renderBar(href: (p: string) => string, ycSvg: string, here: 'home' | 'c
 			: `<a class="lnk hud-chip" href="${esc(href('/charter'))}">Charter</a>`;
 	return `<header class="bar">
     <div class="bar-left">
-      <a class="logo wordmark lnk" href="${esc(href('/'))}">${flame(3, 'logo-flame')}<span class="logo-word">blaze</span></a>
+      <a class="logo wordmark lnk" href="${esc(href('/'))}">${renderWordmark(href, here === 'charter' ? 'auto' : 'dark', { alt: 'blaze' })}</a>
       <span class="bar-by">
         <span class="by-ix"><span class="by-word" aria-hidden="true">by</span><a class="brand-ix lnk" href="https://ix.dev" aria-label="Indexable" title="Indexable">${IX_MARK_SVG}</a></span>
         <span class="backed"><a class="lnk" href="https://www.ycombinator.com" target="_blank" rel="noopener noreferrer"><span class="ico" aria-hidden="true">${ycSvg}</span>Backed by Y Combinator</a></span>
@@ -966,7 +999,7 @@ ${renderDefs()}
 
   <footer class="footer footer-night machine">
     <div class="footer-in">
-      <a class="logo foot-logo lnk" href="#top" aria-label="blaze: back to the top">${flame(2, 'logo-flame')}<span class="logo-word" aria-hidden="true">blaze</span></a>
+      <a class="logo foot-logo lnk" href="#top" aria-label="blaze: back to the top">${renderWordmark(href, 'dark', { alt: '', lazy: true })}</a>
       <span class="footer-links">
         <a class="lnk" href="${esc(href('/paper.pdf'))}">Paper</a>
         <a class="lnk" href="${esc(href('/charter'))}">Charter</a>
