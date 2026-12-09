@@ -178,7 +178,7 @@ fn bytes_that_are_no_datum_do_not_read() {
     // The targets start after the head (40) and the 16 bytes.
     let first = 40 + 16;
     let mut forged = bytes.clone();
-    forged[first] = Space::Tls as u8;
+    forged[first] = Space::Tls.byte();
     assert!(matches!(DatumView::read(&forged), Err(DatumError::Space { space: Space::Tls, .. })));
     let mut swapped = bytes.clone();
     let (one, two) = swapped[first..first + 80].split_at_mut(40);

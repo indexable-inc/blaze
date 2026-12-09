@@ -63,18 +63,18 @@ pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &Tar
     });
     for desc in [target, host] {
         w.text(&desc.triple);
-        w.u32(desc.cfg.len() as u32);
+        w.count(desc.cfg.len());
         for atom in desc.cfg.iter() {
             w.atom(atom);
         }
     }
-    w.u32(graph.units.len() as u32);
+    w.count(graph.units.len());
     let target_sorted = target.cfg.windows(2).all(|p| p[0] <= p[1]);
     let host_sorted = host.cfg.windows(2).all(|p| p[0] <= p[1]);
     for (at, unit) in graph.units.iter().enumerate() {
         let (desc, desc_sorted) = if unit.for_host { (host, host_sorted) } else { (target, target_sorted) };
         if !cfg_is(unit, desc, desc_sorted) {
-            return Err(NotItsCfg { unit: UnitId(at as u32) });
+            return Err(NotItsCfg { unit: UnitId(crate::low_u32(at)) });
         }
         w.u32(unit.package.0);
         w.text(&unit.name);
@@ -102,7 +102,7 @@ pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &Tar
                 });
                 w.text(&extra.name);
                 w.u8(u8::from(extra.harness) | (u8::from(extra.test) << 1));
-                w.u32(extra.required_features.len() as u32);
+                w.count(extra.required_features.len());
                 for feature in extra.required_features.iter() {
                     w.text(feature);
                 }
@@ -116,16 +116,16 @@ pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &Tar
             }
             None => {
                 w.u8(0);
-                w.u16(unit.edition.syntax.number() as u16);
+                w.u16(u16::try_from(unit.edition.syntax.number()).expect("edition year fits in u16"));
             }
         }
         w.text(&unit.crate_name);
         w.text(&unit.root);
-        w.u32(unit.features.len() as u32);
+        w.count(unit.features.len());
         for feature in unit.features.iter() {
             w.text(feature);
         }
-        w.u32(unit.deps.len() as u32);
+        w.count(unit.deps.len());
         for dep in unit.deps.iter() {
             w.text(&dep.name);
             w.u32(dep.unit.0);
@@ -140,7 +140,7 @@ pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &Tar
         }
     }
     // Each package's metadata (`CARGO_PKG_*`), by id: what a crate's environment reads.
-    w.u32(graph.meta.len() as u32);
+    w.count(graph.meta.len());
     for (id, meta) in graph.meta.iter() {
         w.u32(id.0);
         for value in meta.values() {
@@ -148,7 +148,7 @@ pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &Tar
         }
     }
     // The targets left out by `required-features`, in the graph's order.
-    w.u32(graph.left_out.len() as u32);
+    w.count(graph.left_out.len());
     for left in graph.left_out.iter() {
         w.u32(left.package.0);
         w.text(&left.package_name);
@@ -159,7 +159,7 @@ pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &Tar
             LeftOutKind::Bench => 3,
         });
         w.text(&left.name);
-        w.u32(left.off.len() as u32);
+        w.count(left.off.len());
         for feature in left.off.iter() {
             w.text(feature);
         }
@@ -336,7 +336,7 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
         }
         let build_script = match r.u32()? {
             u32::MAX => None,
-            id if (id as usize) < n => Some(UnitId(id)),
+            id if usize::try_from(id).is_ok_and(|index| index < n) => Some(UnitId(id)),
             _ => return r.refuse("a build script past the last unit"),
         };
         let links = match r.u8()? {
@@ -631,7 +631,7 @@ impl Source {
         self.0.part(b"listing").part(dir.as_bytes());
         match entries {
             Some(entries) => {
-                self.0.part(&(entries.len() as u64).to_le_bytes());
+                self.0.part(&u64::try_from(entries.len()).expect("hash length fits in u64").to_le_bytes());
                 for e in entries {
                     self.0.part(e.name.as_bytes()).part(&[u8::from(e.is_dir)]);
                 }
@@ -645,7 +645,7 @@ impl Source {
 
     /// The target's or the host's description (`role`: `"target"` or `"host"`).
     pub fn platform(&mut self, role: &str, desc: &TargetDesc<'_>) -> &mut Source {
-        self.0.part(role.as_bytes()).part(desc.triple.as_bytes()).part(&(desc.cfg.len() as u64).to_le_bytes());
+        self.0.part(role.as_bytes()).part(desc.triple.as_bytes()).part(&u64::try_from(desc.cfg.len()).expect("hash length fits in u64").to_le_bytes());
         for atom in desc.cfg.iter() {
             self.0.part(atom.name.as_bytes());
             match &atom.value {
@@ -659,11 +659,11 @@ impl Source {
     /// What was asked: the roots (positions in the lock, which the lock's bytes fix), the
     /// features and the flags.
     pub fn ask(&mut self, ask: &Ask<'_>) -> &mut Source {
-        self.0.part(b"ask").part(&(ask.roots.len() as u64).to_le_bytes());
+        self.0.part(b"ask").part(&u64::try_from(ask.roots.len()).expect("hash length fits in u64").to_le_bytes());
         for root in ask.roots.iter() {
             self.0.part(&root.0.to_le_bytes());
         }
-        self.0.part(&(ask.features.len() as u64).to_le_bytes());
+        self.0.part(&u64::try_from(ask.features.len()).expect("hash length fits in u64").to_le_bytes());
         for f in ask.features.iter() {
             self.0.part(f.as_bytes());
         }
@@ -697,8 +697,12 @@ impl Writer<'_> {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
 
+    fn count(&mut self, len: usize) {
+        self.u32(crate::low_u32(len));
+    }
+
     fn text(&mut self, s: &str) {
-        self.u32(s.len() as u32);
+        self.count(s.len());
         self.0.extend_from_slice(s.as_bytes());
     }
 
@@ -752,7 +756,7 @@ impl<'b, 'a> Reader<'b, 'a> {
     /// A count, held to what the bytes left could hold (each element is at least 4 bytes), so
     /// no reservation is made from a number the bytes cannot back.
     fn count(&mut self) -> Result<usize, RecordRefused> {
-        let n = self.u32()? as usize;
+        let n = usize::try_from(self.u32()?).map_err(|_| RecordRefused { at: self.at, why: "a count past usize" })?;
         match n <= (self.bytes.len() - self.at) / 4 {
             true => Ok(n),
             false => self.refuse("a count past the record's end"),
@@ -846,7 +850,7 @@ impl<'b, 'a> Reader<'b, 'a> {
 
     fn unit(&mut self, n: usize) -> Result<UnitId, RecordRefused> {
         let id = self.u32()?;
-        match (id as usize) < n {
+        match usize::try_from(id).is_ok_and(|index| index < n) {
             true => Ok(UnitId(id)),
             false => self.refuse("a dependency past the last unit"),
         }

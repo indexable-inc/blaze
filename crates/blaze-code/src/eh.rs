@@ -57,7 +57,10 @@ pub const CFA_DEF_CFA_OFFSET: u8 = 0x0e;
 pub const CFA_NOP: u8 = 0x00;
 
 /// The CIE's factors: an advance counts instructions; an offset counts 8-byte words down.
-pub const CODE_ALIGN: u64 = INST as u64;
+pub const CODE_ALIGN: u64 = {
+    let bytes = INST.to_le_bytes();
+    u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], 0, 0, 0, 0])
+};
 pub const DATA_ALIGN: i64 = -8;
 
 /// Where the record's code is, and the routine its landings need.
@@ -119,7 +122,7 @@ fn finish(out: &mut AVec<'_, u8>, start: usize) -> Result<(), EhError> {
 /// `DW_CFA_offset` of `reg` at `CFA - 8 * words` (the data factor is -8).
 fn offset(out: &mut AVec<'_, u8>, reg: u16, words: u64) {
     match reg < 64 {
-        true => out.push(CFA_OFFSET | reg as u8),
+        true => out.push(CFA_OFFSET | u8::try_from(reg).expect("register below 64 fits u8")),
         false => {
             out.push(CFA_OFFSET_EXTENDED);
             blaze_leb128::write_u64_in(out, u64::from(reg));
@@ -154,7 +157,7 @@ pub fn frame_program(frame: Frame, out: &mut AVec<'_, u8>) {
     out.push(CFA_DEF_CFA_REGISTER);
     blaze_leb128::write_u64_in(out, u64::from(reg::FP));
     for (k, (at_lower, at_higher)) in frame.pairs().enumerate() {
-        let below = 16 + 16 * (k as u64 + 1);
+        let below = 16 + 16 * (u64::try_from(k).expect("frame pair index fits u64") + 1);
         out.push(CFA_ADVANCE_LOC | 1);
         offset(out, at_lower, below / 8);
         offset(out, at_higher, (below - 8) / 8);
@@ -175,7 +178,7 @@ pub fn x64_frame_program(frame: Frame, out: &mut AVec<'_, u8>) {
     blaze_leb128::write_u64_in(out, u64::from(X64_DWARF_RBP));
     for (k, reg_num) in x64_pushes(frame).enumerate() {
         out.push(CFA_ADVANCE_LOC | if reg_num == 3 { 1 } else { 2 });
-        offset(out, reg_num, 3 + k as u64);
+        offset(out, reg_num, 3 + u64::try_from(k).expect("saved register index fits u64"));
     }
 }
 
@@ -252,7 +255,8 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<
     let lsda = match lsda_word {
         Some(word) => {
             let lsda = out.len();
-            let address = at.entry_at.checked_add(lsda as u64).ok_or(EhError::TooLarge { what: "LSDA address" })?;
+            let offset = u64::try_from(lsda).expect("LSDA offset fits u64");
+            let address = at.entry_at.checked_add(offset).ok_or(EhError::TooLarge { what: "LSDA address" })?;
             out[word..word + 8].copy_from_slice(&address.to_le_bytes());
             lsda_table(unwind, out)?;
             Some(lsda)
@@ -296,16 +300,18 @@ pub fn lsda_table(unwind: &Unwind<'_>, out: &mut AVec<'_, u8>) -> Result<(), EhE
     let actions = 2 * usize::from(catch != 0) + 2 * usize::from(terminate != 0);
     // One 4-byte type entry (index 1, the catch-all) just below the type table's base.
     let types = if typed { 4 } else { 0 };
+    let table_bytes = u64::try_from(table).expect("call-site table length fits u64");
     out.push(OMIT);
     match typed {
         true => {
             out.push(UDATA4);
-            blaze_leb128::write_u64_in(out, (1 + blaze_leb128::len_u64(table as u64) + table + actions + types) as u64);
+            let type_offset = 1 + blaze_leb128::len_u64(table_bytes) + table + actions + types;
+            blaze_leb128::write_u64_in(out, u64::try_from(type_offset).expect("type table offset fits u64"));
         }
         false => out.push(OMIT),
     }
     out.push(UDATA4);
-    blaze_leb128::write_u64_in(out, table as u64);
+    blaze_leb128::write_u64_in(out, table_bytes);
     for i in 0..unwind.rows() {
         let row = unwind.row(i);
         let (lpad, entry) = match row.action {

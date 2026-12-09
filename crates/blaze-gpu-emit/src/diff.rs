@@ -19,6 +19,8 @@ use blaze_air::gpu::{
 };
 use blaze_own::{AVec, Alloc};
 
+use crate::numeric::{u32_to_f32, u32_to_usize};
+
 use crate::eval::{EvalError, EvalOutputs, eval_f32_verified};
 
 /// Symbolic differentiation direction on [`ComputeGraph`].
@@ -102,7 +104,7 @@ pub struct AuxInput {
 pub fn fill_aux_matrix<'a>(kind: AuxInputKind, alloc: Alloc<'a>) -> AVec<'a, f32> {
     match kind {
         AuxInputKind::Identity { dim } => {
-            let d = dim as usize;
+            let d = u32_to_usize(dim);
             let mut buf = AVec::from_elem_in(0.0_f32, d * d, alloc);
             for i in 0..d {
                 buf[i * d + i] = 1.0;
@@ -110,7 +112,7 @@ pub fn fill_aux_matrix<'a>(kind: AuxInputKind, alloc: Alloc<'a>) -> AVec<'a, f32
             buf
         }
         AuxInputKind::Ones { rows, cols } => {
-            let len = (rows as usize) * (cols as usize);
+            let len = u32_to_usize(rows) * u32_to_usize(cols);
             AVec::from_elem_in(1.0_f32, len, alloc)
         }
     }
@@ -181,8 +183,10 @@ impl<'a> ReverseDiffResult<'a> {
             aux_bufs.push(fill_aux_matrix(aux.kind, alloc));
         }
 
-        let out_elems =
-            self.graph.node(self.primal_output).map_or(0usize, |n| n.shape.elem_count() as usize);
+        let out_elems = self.graph.node(self.primal_output).map_or(0, |node| {
+            let bytes = node.shape.elem_count().to_le_bytes();
+            usize::from_le_bytes(core::array::from_fn(|index| bytes[index]))
+        });
         let unit_cotangent: AVec<'b, f32> = if self.cotangent_slot.is_some() && cotangent.is_none()
         {
             AVec::from_elem_in(1.0_f32, out_elems, alloc)
@@ -304,7 +308,7 @@ impl<'a> ForwardDiffResult<'a> {
 fn max_input_slot_plus_one(graph: &ComputeGraph<'_>) -> usize {
     let mut max_plus_one = 0usize;
     for (idx, node) in graph.nodes().iter().enumerate() {
-        if graph.is_dead(ComputeNodeId(idx as u32)) {
+        if graph.is_dead(ComputeNodeId(crate::numeric::usize_low_u32(idx))) {
             continue;
         }
         if let ComputeOp::Input { slot, .. } = node.op {
@@ -888,7 +892,7 @@ pub fn differentiate_reverse<'a>(
     let mut primal_inputs: AVec<'a, (ComputeNodeId, ComputeNodeId, u16)> = AVec::new_in(alloc);
 
     for (idx, node) in graph.nodes().iter().enumerate() {
-        let orig_id = ComputeNodeId(idx as u32);
+        let orig_id = ComputeNodeId(crate::numeric::usize_low_u32(idx));
         if graph.is_dead(orig_id) {
             continue;
         }
@@ -1211,7 +1215,7 @@ pub fn differentiate_reverse<'a>(
                 //   (F^{-1})^T(dy) = (1 / (W * H)) * F(dy)
                 let ndy = builder.materialize(dy, cloned_y);
                 let adj_fft = builder.graph.fft2d(ndy, !inverse, policy);
-                let n_elems = (width as f32) * (height as f32);
+                let n_elems = u32_to_f32(width) * u32_to_f32(height);
                 let scale = if inverse { 1.0_f32 / n_elems } else { n_elems };
                 let contrib = builder.scale(SymVal::Node(adj_fft), scale, policy);
                 adjoints[input.index()] = builder.add(adjoints[input.index()], contrib, policy);
@@ -1342,7 +1346,7 @@ pub fn differentiate_forward<'a>(
     let mut tangent_inputs: AVec<'a, TangentInputEntry> = AVec::new_in(alloc);
 
     for (idx, node) in graph.nodes().iter().enumerate() {
-        let orig_id = ComputeNodeId(idx as u32);
+        let orig_id = ComputeNodeId(crate::numeric::usize_low_u32(idx));
         if graph.is_dead(orig_id) {
             continue;
         }
@@ -1449,7 +1453,7 @@ pub fn differentiate_forward<'a>(
                             SymVal::zero(node.shape, node.ty, policy)
                         } else if let SymVal::Uniform { val, .. } = dx {
                             let axis_len =
-                                graph.nodes()[input.index()].shape.dim(axis).unwrap_or(1) as f32;
+                                u32_to_f32(graph.nodes()[input.index()].shape.dim(axis).unwrap_or(1));
                             builder.simplifications += 1;
                             SymVal::uniform(val * axis_len, node.shape, node.ty, policy)
                         } else {

@@ -43,7 +43,7 @@ pub struct AnswerKey {
 impl AnswerKey {
     pub fn new(list: &[u8]) -> AnswerKey {
         let mut hasher = Hasher::new(ANSWER_DOMAIN);
-        hasher.update(&(list.len() as u64).to_le_bytes()).update(list);
+        hasher.update(&u64::try_from(list.len()).expect("list length fits u64").to_le_bytes()).update(list);
         AnswerKey { hasher, values: 0 }
     }
 

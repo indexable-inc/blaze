@@ -395,7 +395,10 @@ impl Extensions {
         Extensions::ENUM_LITERALS,
     ];
     /// How many low bits the set takes: one per extension.
-    pub const BITS: u32 = Self::ALL.len() as u32;
+    pub const BITS: u32 = {
+        let bytes = Self::ALL.len().to_le_bytes();
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    };
     /// Every bit some extension has.
     const KNOWN: u8 = (1 << Self::BITS) - 1;
 

@@ -164,7 +164,7 @@ fn read_sized<S: Shelf>(shelf: &mut S, digest: &[u8; 32], expected: Option<u64>,
         return Err(Why::Size { found: size, expected: most });
     }
     let bytes = shelf.read(name.as_str(), size).map_err(|said| Why::Read { step: ReadStep::Read, said: SaidHead::shown(&said) })?;
-    let read = bytes.as_ref().len() as u64;
+    let read = u64::try_from(bytes.as_ref().len()).expect("read length fits u64");
     if read != size {
         return Err(Why::Size { found: read, expected: size });
     }

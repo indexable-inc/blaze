@@ -93,7 +93,8 @@ mod tests {
         let got = tree_digest(files, &mut scratch).unwrap();
         let mut want = AVec::new_in(alloc);
         for (path, bytes) in files {
-            want.extend_from_slice(&(path.len() as u32).to_le_bytes());
+            let len = u32::try_from(path.len()).expect("fixture path length fits in u32");
+            want.extend_from_slice(&len.to_le_bytes());
             want.extend_from_slice(path);
             want.extend_from_slice(&ContentId::of("blaze v2 spawn file 1", bytes).0);
         }

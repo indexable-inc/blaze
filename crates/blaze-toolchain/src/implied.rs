@@ -54,9 +54,17 @@ pub enum ImplicitSysroot {
 }
 
 impl ImplicitSysroot {
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            ImplicitSysroot::None => 1,
+            ImplicitSysroot::Core => 2,
+            ImplicitSysroot::Std => 3,
+        }
+    }
+
     /// The value whose byte in the record is `byte`.
     pub fn of(byte: u8) -> Option<ImplicitSysroot> {
-        [ImplicitSysroot::None, ImplicitSysroot::Core, ImplicitSysroot::Std].into_iter().find(|s| *s as u8 == byte)
+        [ImplicitSysroot::None, ImplicitSysroot::Core, ImplicitSysroot::Std].into_iter().find(|s| s.byte() == byte)
     }
 
     /// As the record's documentation and a refusal name it.
@@ -158,7 +166,8 @@ impl core::error::Error for ImpliedRefused<'_> {}
 pub const MAX_DEPTH: usize = 32;
 
 fn line_of(text: &str, at: usize) -> u32 {
-    1 + text.as_bytes()[..at.min(text.len())].iter().filter(|b| **b == b'\n').count() as u32
+    let lines = text.as_bytes()[..at.min(text.len())].iter().filter(|b| **b == b'\n').count();
+    1 + u32::from_le_bytes(lines.to_le_bytes()[..4].try_into().expect("four low bytes"))
 }
 
 /// One token of Rust's lexical grammar, as far as attributes and item heads need it.
@@ -1099,7 +1108,7 @@ pub fn first_in_cycle(deps: &[&[u32]], alloc: Alloc<'_>) -> Result<Option<usize>
     while left > 0 {
         let before = left;
         for u in 0..deps.len() {
-            if !settled[u] && deps[u].iter().all(|d| settled.get(*d as usize).copied().unwrap_or(false)) {
+            if !settled[u] && deps[u].iter().all(|d| settled.get(usize::try_from(*d).expect("unit index fits usize")).copied().unwrap_or(false)) {
                 settled[u] = true;
                 left -= 1;
             }

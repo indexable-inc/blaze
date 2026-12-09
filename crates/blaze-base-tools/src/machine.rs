@@ -118,7 +118,8 @@ impl FromMachine<'_> {
     pub fn identity_into(&self, out: &mut impl FnMut(&[u8])) {
         out(&[self.tag()]);
         let mut field = |text: &str| {
-            out(&(text.len() as u64).to_le_bytes());
+            let len = u64::try_from(text.len()).expect("field length fits in u64");
+            out(&len.to_le_bytes());
             out(text.as_bytes());
         };
         match self {

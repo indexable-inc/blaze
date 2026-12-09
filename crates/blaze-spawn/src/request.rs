@@ -23,6 +23,13 @@ pub enum Personality {
 }
 
 impl Personality {
+    const fn tag(self) -> u8 {
+        match self {
+            Personality::Xnu => 1,
+            Personality::Linux => 2,
+        }
+    }
+
     fn from_tag(tag: u8) -> Option<Personality> {
         match tag {
             1 => Some(Personality::Xnu),
@@ -280,7 +287,7 @@ impl<'a> SpawnRequest<'a> {
         let mut put = Put { out };
         put.u64(LAYOUT);
         put.id(&self.step);
-        put.u8(self.personality as u8);
+        put.u8(self.personality.tag());
         put.u16(self.machine.cpus);
         put.u32(self.machine.page);
         put.u64(self.machine.memory);

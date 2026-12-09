@@ -59,6 +59,19 @@ pub enum DeclaredKind {
 }
 
 impl DeclaredKind {
+    /// The kind's byte in a declared row.
+    pub const fn byte(self) -> u8 {
+        match self {
+            DeclaredKind::Instance => 0,
+            DeclaredKind::Static => 1,
+            DeclaredKind::Vtable => 2,
+            DeclaredKind::ThreadLocal => 3,
+            DeclaredKind::TlsDescriptor => 4,
+            DeclaredKind::TlsGetter => 5,
+            DeclaredKind::Bound => 6,
+        }
+    }
+
     /// The kind a row's byte names; `None` for a byte no kind has.
     pub fn of_byte(byte: u8) -> Option<DeclaredKind> {
         Some(match byte {
@@ -202,7 +215,7 @@ pub(super) fn seal_rows<'a>(e: &mut Emitted<'a>, old: &[u8], alloc: Alloc<'a>) -
             return Err(FormError::TooLarge { what: "names' text" });
         }
         e.text.extend_from_slice(bytes);
-        kept.push(DeclaredRow { at: at as u32, ..r });
+        kept.push(DeclaredRow { at: u32::try_from(at).map_err(|_| FormError::TooLarge { what: "names' text" })?, ..r });
     }
     drop(rows);
     e.declared = kept;
@@ -210,15 +223,15 @@ pub(super) fn seal_rows<'a>(e: &mut Emitted<'a>, old: &[u8], alloc: Alloc<'a>) -
 }
 
 fn name_in<'t>(text: &'t [u8], r: &DeclaredRow) -> Option<&'t [u8]> {
-    let from = r.at as usize;
-    text.get(from..from.checked_add(r.len as usize)?)
+    let from = usize::try_from(r.at).ok()?;
+    text.get(from..from.checked_add(usize::try_from(r.len).ok()?)?)
 }
 
 /// Appends row `r`'s 64 bytes.
 pub(super) fn put_row(out: &mut AVec<'_, u8>, r: &DeclaredRow) {
     out.extend_from_slice(&r.symbol.0);
     out.extend_from_slice(&r.item.to_le_bytes());
-    out.extend_from_slice(&[r.kind as u8, 0, 0, 0]);
+    out.extend_from_slice(&[r.kind.byte(), 0, 0, 0]);
     out.extend_from_slice(&r.at.to_le_bytes());
     out.extend_from_slice(&r.len.to_le_bytes());
     out.extend_from_slice(&[0; 4]);
@@ -275,19 +288,28 @@ pub(super) fn check(
     for i in 0..names {
         let (_, at, len) = name(i);
         if u64::from(at) != pos {
-            return Err(FormError::TextLayout { section: "names", row: i as u32 });
+            return Err(FormError::TextLayout {
+                section: "names",
+                row: u32::try_from(i).map_err(|_| FormError::TooLarge { what: "names" })?,
+            });
         }
         pos += u64::from(len);
     }
     for i in 0..declared {
         let r = row(i);
         if u64::from(r.at) != pos {
-            return Err(FormError::TextLayout { section: "declared instances", row: i as u32 });
+            return Err(FormError::TextLayout {
+                section: "declared instances",
+                row: u32::try_from(i).map_err(|_| FormError::TooLarge { what: "declared instances" })?,
+            });
         }
         pos += u64::from(r.len);
     }
-    if pos != text_len as u64 {
-        return Err(FormError::TextLayout { section: "names' text", row: (names + declared) as u32 });
+    if pos != u64::try_from(text_len).map_err(|_| FormError::TooLarge { what: "names' text" })? {
+        return Err(FormError::TextLayout {
+            section: "names' text",
+            row: super::low_u32(names.wrapping_add(declared)),
+        });
     }
     let has_target = |t: Target| -> bool {
         let (mut lo, mut hi) = (0usize, targets);
@@ -317,7 +339,9 @@ pub(super) fn check(
     for i in 0..declared {
         let r = row(i);
         if i > 0 && row(i - 1).symbol >= r.symbol {
-            return Err(FormError::DeclaredUnsorted { row: i as u32 });
+            return Err(FormError::DeclaredUnsorted {
+                row: u32::try_from(i).map_err(|_| FormError::TooLarge { what: "declared instances" })?,
+            });
         }
         if !r.kind.fits(r.item, r.len) {
             return Err(FormError::DeclaredShape { symbol: r.symbol, kind: r.kind });

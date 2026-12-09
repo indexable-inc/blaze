@@ -510,7 +510,7 @@ impl Features {
         let mut bits = self.bits;
         let mut rest = self.bits;
         while rest != 0 {
-            let i = rest.trailing_zeros() as usize;
+            let i = usize::try_from(rest.trailing_zeros()).expect("feature bit index fits in usize");
             rest &= rest - 1;
             bits |= closed[i];
         }
@@ -549,7 +549,7 @@ impl FeatureName {
         }
         let mut bytes = [0u8; Self::KEPT];
         bytes[..end].copy_from_slice(&name.as_bytes()[..end]);
-        FeatureName { bytes, len: end as u8, cut: end < name.len() }
+        FeatureName { bytes, len: u8::try_from(end).expect("kept feature name is at most 48 bytes"), cut: end < name.len() }
     }
 
     /// The kept text.

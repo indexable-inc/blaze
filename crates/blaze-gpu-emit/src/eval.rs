@@ -13,6 +13,11 @@ use blaze_air::gpu::{
 };
 use blaze_own::{AVec, Alloc};
 
+use crate::numeric::{
+    f32_trunc_integer, f64_to_f32, f64_trunc_integer, u32_to_usize, u64_low_u32, u64_to_f32,
+    u64_to_f64,
+};
+
 /// Typed error returned by [`eval_f32`] and [`eval_f32_verified`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvalError {
@@ -108,7 +113,7 @@ fn eval_graph<'a>(
     let mut values: AVec<'a, AVec<'a, f32>> = AVec::with_capacity_in(nodes.len(), alloc);
 
     for (idx, node) in nodes.iter().enumerate() {
-        let id = ComputeNodeId(idx as u32);
+        let id = ComputeNodeId(crate::numeric::usize_low_u32(idx));
         if graph.is_dead(id) {
             values.push(AVec::new_in(alloc));
             continue;
@@ -133,14 +138,14 @@ fn eval_graph<'a>(
             ComputeOp::Map { inputs: [a_id, b_id], arity, kind, .. } => {
                 let a = values[a_id.index()].as_slice();
                 let b = if arity == 2 { values[b_id.index()].as_slice() } else { a };
-                eval_map(a, b, kind, node.shape.dims[1] as usize, node.ty, alloc)
+                eval_map(a, b, kind, u32_to_usize(node.shape.dims[1]), node.ty, alloc)
             }
             ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs } => eval_matmul(
                 values[lhs.index()].as_slice(),
                 values[rhs.index()].as_slice(),
-                m as usize,
-                n as usize,
-                k as usize,
+                u32_to_usize(m),
+                u32_to_usize(n),
+                u32_to_usize(k),
                 transpose_rhs,
                 alloc,
             ),
@@ -148,8 +153,8 @@ fn eval_graph<'a>(
                 values[input.index()].as_slice(),
                 node.shape.rank,
                 axis,
-                rows as usize,
-                cols as usize,
+                u32_to_usize(rows),
+                u32_to_usize(cols),
                 alloc,
             ),
             ComputeOp::Reduce { input, op, axis } => {
@@ -182,10 +187,10 @@ fn eval_graph<'a>(
                     q: values[q.index()].as_slice(),
                     k: values[k.index()].as_slice(),
                     v: values[v.index()].as_slice(),
-                    seq_len: seq_len as usize,
-                    head_dim: head_dim as usize,
+                    seq_len: u32_to_usize(seq_len),
+                    head_dim: u32_to_usize(head_dim),
                     causal,
-                    tile_k: (tile_k as usize).max(1),
+                    tile_k: u32_to_usize(tile_k).max(1),
                     scale: f32::from_bits(scale_bits),
                 },
                 alloc,
@@ -196,15 +201,15 @@ fn eval_graph<'a>(
             ComputeOp::Fft2d { input, width, height, inverse } => eval_fft2d(
                 values[input.index()].as_slice(),
                 node.shape,
-                width as usize,
-                height as usize,
+                u32_to_usize(width),
+                u32_to_usize(height),
                 inverse,
                 alloc,
             ),
             ComputeOp::Stencil2d { input, width, height, radius, boundary } => eval_stencil2d(
                 values[input.index()].as_slice(),
-                width as usize,
-                height as usize,
+                u32_to_usize(width),
+                u32_to_usize(height),
                 radius,
                 boundary,
                 None,
@@ -213,8 +218,8 @@ fn eval_graph<'a>(
             ComputeOp::FusedMapStencil { input, map_op, width, height, radius, boundary } => {
                 eval_stencil2d(
                     values[input.index()].as_slice(),
-                    width as usize,
-                    height as usize,
+                    u32_to_usize(width),
+                    u32_to_usize(height),
                     radius,
                     boundary,
                     Some((map_op, node.ty)),
@@ -385,16 +390,16 @@ fn eval_softmax<'a>(
 }
 
 fn reduce_strides(shape: Shape, axis: u8) -> (usize, usize, usize) {
-    let rank = (shape.rank as usize).min(4);
-    let ax = axis as usize;
+    let rank = usize::from(shape.rank).min(4);
+    let ax = usize::from(axis);
     let mut outer = 1usize;
     for &d in &shape.dims[..ax] {
-        outer *= d as usize;
+        outer *= u32_to_usize(d);
     }
-    let axis_len = shape.dims[ax] as usize;
+    let axis_len = u32_to_usize(shape.dims[ax]);
     let mut inner = 1usize;
     for &d in &shape.dims[(ax + 1)..rank] {
-        inner *= d as usize;
+        inner *= u32_to_usize(d);
     }
     (outer, axis_len, inner)
 }
@@ -432,7 +437,7 @@ fn eval_fused_map_reduce<'a>(
     alloc: Alloc<'a>,
 ) -> AVec<'a, f32> {
     let (outer, axis_len, inner) = reduce_strides(in_shape, axis);
-    let cols_2d = (in_shape.dims[1] as usize).max(1);
+    let cols_2d = u32_to_usize(in_shape.dims[1]).max(1);
     let mut out = AVec::from_elem_in(0.0_f32, outer * inner, alloc);
 
     for o in 0..outer {
@@ -557,14 +562,14 @@ fn eval_flash_attention<'a>(p: FlashEval<'_>, alloc: Alloc<'a>) -> AVec<'a, f32>
 fn cast_f32(x: f32, target: ScalarTy) -> f32 {
     match target {
         ScalarTy::F16 | ScalarTy::Bf16 | ScalarTy::Fp8 | ScalarTy::F32 | ScalarTy::F64 => x,
-        ScalarTy::I8 => x as i8 as f32,
-        ScalarTy::I16 => x as i16 as f32,
-        ScalarTy::I32 => x as i32 as f32,
-        ScalarTy::I64 => x as i64 as f32,
-        ScalarTy::U8 => x as u8 as f32,
-        ScalarTy::U16 => x as u16 as f32,
-        ScalarTy::U32 => x as u32 as f32,
-        ScalarTy::U64 => x as u64 as f32,
+        ScalarTy::I8 => roundtrip_int(x, i128::from(i8::MIN), i128::from(i8::MAX)),
+        ScalarTy::I16 => roundtrip_int(x, i128::from(i16::MIN), i128::from(i16::MAX)),
+        ScalarTy::I32 => roundtrip_int(x, i128::from(i32::MIN), i128::from(i32::MAX)),
+        ScalarTy::I64 => roundtrip_int(x, i128::from(i64::MIN), i128::from(i64::MAX)),
+        ScalarTy::U8 => roundtrip_int(x, i128::from(u8::MIN), i128::from(u8::MAX)),
+        ScalarTy::U16 => roundtrip_int(x, i128::from(u16::MIN), i128::from(u16::MAX)),
+        ScalarTy::U32 => roundtrip_int(x, i128::from(u32::MIN), i128::from(u32::MAX)),
+        ScalarTy::U64 => roundtrip_int(x, i128::from(u64::MIN), i128::from(u64::MAX)),
         ScalarTy::Bool => {
             if x != 0.0 {
                 1.0
@@ -573,6 +578,36 @@ fn cast_f32(x: f32, target: ScalarTy) -> f32 {
             }
         }
     }
+}
+
+fn roundtrip_int(value: f32, min: i128, max: i128) -> f32 {
+    let integer = f32_trunc_integer(value).clamp(min, max);
+    let magnitude = u64::try_from(integer.unsigned_abs()).expect("magnitude fits in u64");
+    let rounded = u64_to_f32(magnitude);
+    if integer < 0 { -rounded } else { rounded }
+}
+
+fn f64_to_i32(value: f64) -> i32 {
+    let clamped = f64_trunc_integer(value).clamp(i128::from(i32::MIN), i128::from(i32::MAX));
+    i32::try_from(clamped).expect("clamped value fits in i32")
+}
+
+fn f64_to_i64(value: f64) -> i64 {
+    let clamped = f64_trunc_integer(value).clamp(i128::from(i64::MIN), i128::from(i64::MAX));
+    i64::try_from(clamped).expect("clamped value fits in i64")
+}
+
+fn i64_to_f64(value: i64) -> f64 {
+    let rounded = u64_to_f64(value.unsigned_abs());
+    if value < 0 { -rounded } else { rounded }
+}
+
+fn usize_to_u64(value: usize) -> u64 {
+    u64::try_from(value).expect("usize fits in u64")
+}
+
+fn usize_to_i32_bits(value: usize) -> i32 {
+    u64_low_u32(usize_to_u64(value)).cast_signed()
 }
 
 /// Pure `#![no_std]` deterministic `exp(x)` for `f32` via `f64` Cody-Waite range reduction and
@@ -597,7 +632,7 @@ pub fn exp_f32(x: f32) -> f32 {
 
     let xd = f64::from(x);
     let t = xd * INV_LN2;
-    let k = if t >= 0.0 { (t + 0.5) as i32 } else { (t - 0.5) as i32 };
+    let k = f64_to_i32(if t >= 0.0 { t + 0.5 } else { t - 0.5 });
     let kf = f64::from(k);
     let r = (xd - kf * LN2_HI) - kf * LN2_LO;
 
@@ -612,8 +647,8 @@ pub fn exp_f32(x: f32) -> f32 {
     let p = 1.0 + r * p;
 
     // The reduced exponent is always in the normal f64 range.
-    let pow2 = f64::from_bits(((i64::from(k) + 1023) as u64) << 52);
-    (p * pow2) as f32
+    let pow2 = f64::from_bits((i64::from(k) + 1023).cast_unsigned() << 52);
+    f64_to_f32(p * pow2)
 }
 
 /// Pure `#![no_std]` deterministic `(sin(theta), cos(theta))` in `f64` via quadrant reduction
@@ -624,8 +659,8 @@ fn sin_cos_f64(theta: f64) -> (f64, f64) {
     const INV_HALF_PI: f64 = 0.636_619_772_367_581_343_075_535_053_490_06;
 
     let q_float = theta * INV_HALF_PI;
-    let q_i64 = if q_float >= 0.0 { (q_float + 0.5) as i64 } else { (q_float - 0.5) as i64 };
-    let r = theta - (q_i64 as f64) * HALF_PI;
+    let q_i64 = f64_to_i64(if q_float >= 0.0 { q_float + 0.5 } else { q_float - 0.5 });
+    let r = theta - i64_to_f64(q_i64) * HALF_PI;
 
     let r2 = r * r;
     let s = -1.0 / 39_916_800.0 + r2 * (1.0 / 6_227_020_800.0);
@@ -668,11 +703,11 @@ fn fft_1d_inplace(re: &mut [f64], im: &mut [f64], inverse: bool) {
     let mut len = 2usize;
     while len <= n {
         let half = len >> 1;
-        let angle_step = sign * core::f64::consts::TAU / (len as f64);
+        let angle_step = sign * core::f64::consts::TAU / u64_to_f64(usize_to_u64(len));
         let mut base = 0usize;
         while base < n {
             for k in 0..half {
-                let (ws, wc) = sin_cos_f64(angle_step * (k as f64));
+                let (ws, wc) = sin_cos_f64(angle_step * u64_to_f64(usize_to_u64(k)));
                 let idx0 = base + k;
                 let idx1 = idx0 + half;
                 let u_re = re[idx0];
@@ -690,7 +725,7 @@ fn fft_1d_inplace(re: &mut [f64], im: &mut [f64], inverse: bool) {
     }
 
     if inverse {
-        let inv_n = 1.0_f64 / (n as f64);
+        let inv_n = 1.0_f64 / u64_to_f64(usize_to_u64(n));
         for (r, i) in re.iter_mut().zip(im.iter_mut()) {
             *r *= inv_n;
             *i *= inv_n;
@@ -748,14 +783,14 @@ fn eval_fft2d<'a>(
     if is_complex {
         let mut out = AVec::with_capacity_in(total * 2, alloc);
         for i in 0..total {
-            out.push(re[i] as f32);
-            out.push(im[i] as f32);
+            out.push(f64_to_f32(re[i]));
+            out.push(f64_to_f32(im[i]));
         }
         out
     } else {
         let mut out = AVec::with_capacity_in(total, alloc);
         for i in 0..total {
-            out.push(re[i] as f32);
+            out.push(f64_to_f32(re[i]));
         }
         out
     }
@@ -800,17 +835,19 @@ fn eval_stencil2d<'a>(
     let mut out = AVec::from_elem_in(0.0_f32, width * height, alloc);
     let r = i32::from(radius);
     let diam = 2 * usize::from(radius) + 1;
-    let inv_area = 1.0_f32 / ((diam * diam) as f32);
+    let inv_area = 1.0_f32 / u64_to_f32(usize_to_u64(diam * diam));
+    let width_u32 = u32::try_from(width).expect("width fits in u32");
+    let height_u32 = u32::try_from(height).expect("height fits in u32");
 
     for y in 0..height {
         for x in 0..width {
             let mut acc = 0.0_f32;
             let mut dy = -r;
             while dy <= r {
-                let sy = boundary.resolve_index((y as i32) + dy, height as u32);
+                let sy = boundary.resolve_index(usize_to_i32_bits(y) + dy, height_u32);
                 let mut dx = -r;
                 while dx <= r {
-                    let sx = boundary.resolve_index((x as i32) + dx, width as u32);
+                    let sx = boundary.resolve_index(usize_to_i32_bits(x) + dx, width_u32);
                     let raw = input[sy * width + sx];
                     let v = match fused_map {
                         Some((op, ty)) => apply_unary_elem_f32(raw, op, sy, sx, ty),

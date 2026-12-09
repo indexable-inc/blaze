@@ -10,6 +10,8 @@
 
 use core::fmt::{self, Write};
 
+use crate::numeric::{u32_to_f32, u32_to_usize};
+
 use blaze_air::gpu::{
     BoundaryMode, ComputeGraph, ComputeNode, ComputeNodeId, ComputeOp, ElemOp, IndexSpace,
     LoopletId, LoopletKind, LoopletProgram, MonoidOp, NumericPolicy, ScalarTy,
@@ -33,7 +35,7 @@ impl fmt::Display for PascalIdent<'_> {
             }
             if b.is_ascii_alphanumeric() {
                 let ch = if cap_next { b.to_ascii_uppercase() } else { b };
-                f.write_char(ch as char)?;
+                f.write_char(char::from(ch))?;
                 cap_next = false;
                 wrote_any = true;
             }
@@ -133,7 +135,7 @@ impl GpuTileConfig {
 pub(crate) fn count_live_inputs(graph: &ComputeGraph<'_>) -> usize {
     let mut max_slot_plus_one = 0usize;
     for (idx, node) in graph.nodes().iter().enumerate() {
-        if graph.is_dead(ComputeNodeId(idx as u32)) {
+        if graph.is_dead(ComputeNodeId(crate::numeric::usize_low_u32(idx))) {
             continue;
         }
         if let ComputeOp::Input { slot, .. } = node.op {
@@ -429,21 +431,25 @@ pub fn msl_dispatch_grid_for_target(
             ComputeOp::MatMul { m, n, k, .. } if use_msl41_matmul(m, n, k) => {
                 let (bm, bn, nsg, _swizzle_m, _relaxed) = resolved.matmul_tile(m, n);
                 return (
-                    [(n as usize).div_ceil(bn as usize), (m as usize).div_ceil(bm as usize), 1],
-                    [(nsg * 32) as usize, 1, 1],
+                    [
+                        u32_to_usize(n).div_ceil(u32_to_usize(bn)),
+                        u32_to_usize(m).div_ceil(u32_to_usize(bm)),
+                        1,
+                    ],
+                    [u32_to_usize(nsg * 32), 1, 1],
                 );
             }
             ComputeOp::FusedFlashAttention { seq_len, head_dim, causal, .. }
                 if use_msl41_flash_attention(seq_len, head_dim) =>
             {
                 if let Some(plan) = zero_sram_fa3_plan(resolved, seq_len, head_dim, causal) {
-                    let bq_tg = (plan.bq_sg * plan.nsg) as usize;
+                    let bq_tg = u32_to_usize(plan.bq_sg * plan.nsg);
                     return (
-                        [(seq_len as usize).div_ceil(bq_tg), batch.max(1), 1],
-                        [(plan.nsg * 32) as usize, 1, 1],
+                        [u32_to_usize(seq_len).div_ceil(bq_tg), batch.max(1), 1],
+                        [u32_to_usize(plan.nsg * 32), 1, 1],
                     );
                 }
-                return ([(seq_len as usize).div_ceil(32), batch.max(1), 1], [128, 1, 1]);
+                return ([u32_to_usize(seq_len).div_ceil(32), batch.max(1), 1], [128, 1, 1]);
             }
             _ => {}
         }
@@ -453,45 +459,45 @@ pub fn msl_dispatch_grid_for_target(
     match out_node.op {
         ComputeOp::MatMul { m, n, k, .. } => {
             if use_simdgroup_matmul(m, n, k) {
-                ([(n as usize) / 32, (m as usize) / 32, 1], [128, 1, 1])
+                ([u32_to_usize(n) / 32, u32_to_usize(m) / 32, 1], [128, 1, 1])
             } else {
-                let tm = tile.tile_m.min(16) as usize;
-                let tn = tile.tile_n.min(16) as usize;
-                ([(n as usize).div_ceil(tn), (m as usize).div_ceil(tm), 1], [tn, tm, 1])
+                let tm = u32_to_usize(tile.tile_m.min(16));
+                let tn = u32_to_usize(tile.tile_n.min(16));
+                ([u32_to_usize(n).div_ceil(tn), u32_to_usize(m).div_ceil(tm), 1], [tn, tm, 1])
             }
         }
         ComputeOp::FusedFlashAttention { seq_len, head_dim, .. } => {
             if use_simd_flash_attention(head_dim) {
-                ([(seq_len as usize).div_ceil(4), 1, 1], [128, 1, 1])
+                ([u32_to_usize(seq_len).div_ceil(4), 1, 1], [128, 1, 1])
             } else {
-                let tg = tile.tile_m.min(64) as usize;
-                ([(seq_len as usize).div_ceil(tg), 1, 1], [tg, 1, 1])
+                let tg = u32_to_usize(tile.tile_m.min(64));
+                ([u32_to_usize(seq_len).div_ceil(tg), 1, 1], [tg, 1, 1])
             }
         }
         ComputeOp::FusedMapReduce { input, axis, .. } | ComputeOp::Reduce { input, axis, .. } => {
             let in_shape = graph.node(input).map_or(out_node.shape, |n| n.shape);
-            let rows = if axis == 1 && in_shape.rank >= 2 { in_shape.dims[0] as usize } else { 1 };
+            let rows = if axis == 1 && in_shape.rank >= 2 { u32_to_usize(in_shape.dims[0]) } else { 1 };
             ([rows.div_ceil(64), 1, 1], [64, 1, 1])
         }
         ComputeOp::Softmax { axis, rows, cols, .. } => {
             let slices = if out_node.shape.rank == 2 && axis == 0 { cols } else { rows };
-            ([(slices as usize).div_ceil(64), 1, 1], [64, 1, 1])
+            ([u32_to_usize(slices).div_ceil(64), 1, 1], [64, 1, 1])
         }
         ComputeOp::Map { .. } | ComputeOp::Input { .. } | ComputeOp::Worklist { .. } => {
             let elems = usize::try_from(out_node.shape.elem_count()).unwrap_or(usize::MAX);
             ([elems.div_ceil(64), 1, 1], [64, 1, 1])
         }
         ComputeOp::Fft2d { width, height, .. } => {
-            let tg_threads = width.max(height).clamp(1, 256) as usize;
+            let tg_threads = u32_to_usize(width.max(height).clamp(1, 256));
             if width.saturating_mul(height) <= 2048 {
                 ([1, 1, 1], [tg_threads, 1, 1])
             } else {
-                ([height.max(width) as usize, 1, 1], [tg_threads, 1, 1])
+                ([u32_to_usize(height.max(width)), 1, 1], [tg_threads, 1, 1])
             }
         }
         ComputeOp::Stencil2d { width, height, .. }
         | ComputeOp::FusedMapStencil { width, height, .. } => {
-            ([(width as usize).div_ceil(16), (height as usize).div_ceil(16), 1], [16, 16, 1])
+            ([u32_to_usize(width).div_ceil(16), u32_to_usize(height).div_ceil(16), 1], [16, 16, 1])
         }
     }
 }
@@ -1773,7 +1779,7 @@ fn emit_msl_fft2d<W: Write>(
     writeln!(out, "    uint tg_threads = max(tpg_size.x, 1u);")?;
 
     if total <= 2048 {
-        let inv_total = 1.0_f32 / (total.max(1) as f32);
+        let inv_total = 1.0_f32 / u32_to_f32(total.max(1));
         writeln!(out, "    threadgroup float2 s_buf[{total}];")?;
         writeln!(out, "    for (uint i = tid.x; i < {total}u; i += tg_threads) {{")?;
         if is_complex {
@@ -1888,8 +1894,8 @@ fn emit_msl_fft2d<W: Write>(
         writeln!(out, "    (void)tg_id; (void)gid; (void)sg_id; (void)lane_id;")
     } else {
         let n_line = width.max(height);
-        let inv_w = 1.0_f32 / (width.max(1) as f32);
-        let inv_h = 1.0_f32 / (height.max(1) as f32);
+        let inv_w = 1.0_f32 / u32_to_f32(width.max(1));
+        let inv_h = 1.0_f32 / u32_to_f32(height.max(1));
         writeln!(out, "    threadgroup float2 s_buf[{n_line}];")?;
         writeln!(out, "    if (root->dim2 == 0u) {{")?;
         writeln!(out, "        uint row = tg_id.x;")?;
@@ -2042,7 +2048,7 @@ fn emit_msl_stencil2d<W: Write>(
 ) -> fmt::Result {
     let r = u32::from(radius);
     let diam = 2 * r + 1;
-    let inv_area = 1.0_f32 / ((diam * diam) as f32);
+    let inv_area = 1.0_f32 / u32_to_f32(diam * diam);
     let halo_w = 16 + 2 * r;
     let halo_h = 16 + 2 * r;
     let halo_elems = halo_w * halo_h;
@@ -2969,7 +2975,7 @@ fn emit_wgsl_fft2d<W: Write>(
     writeln!(out, "    const TWO_PI: f32 = 6.2831853071795864;")?;
 
     if total <= 2048 {
-        let inv_total = 1.0_f32 / (total.max(1) as f32);
+        let inv_total = 1.0_f32 / u32_to_f32(total.max(1));
         writeln!(out, "    let _wg: u32 = wg_id.x;")?;
         writeln!(out, "    for (var i: u32 = lid.x; i < {total}u; i = i + WG_X) {{")?;
         if is_complex {
@@ -3086,8 +3092,8 @@ fn emit_wgsl_fft2d<W: Write>(
         }
         writeln!(out, "    }}")?;
     } else {
-        let inv_w = 1.0_f32 / (width.max(1) as f32);
-        let inv_h = 1.0_f32 / (height.max(1) as f32);
+        let inv_w = 1.0_f32 / u32_to_f32(width.max(1));
+        let inv_h = 1.0_f32 / u32_to_f32(height.max(1));
         writeln!(out, "    if (params.dim2 == 0u) {{")?;
         writeln!(out, "        let row: u32 = wg_id.x;")?;
         writeln!(out, "        if (row >= H) {{ return; }}")?;
@@ -3240,7 +3246,7 @@ fn emit_wgsl_stencil2d<W: Write>(
 ) -> fmt::Result {
     let r = u32::from(radius);
     let diam = 2 * r + 1;
-    let inv_area = 1.0_f32 / ((diam * diam) as f32);
+    let inv_area = 1.0_f32 / u32_to_f32(diam * diam);
     let halo_w = 16 + 2 * r;
     let halo_h = 16 + 2 * r;
     let halo_elems = halo_w * halo_h;

@@ -1047,7 +1047,7 @@ fn lint_sets_are_as_sets() {
     let mut set = LintSet::EMPTY;
     let mut reference = BTreeSet::new();
     for _ in 0..10_000 {
-        let id = LintId(rng.index(index::LINT_COUNT) as u16);
+        let id = LintId(u16::try_from(rng.index(index::LINT_COUNT)).expect("lint index fits u16"));
         match rng.below(3) {
             0 => {
                 set.remove(id);
@@ -1063,7 +1063,7 @@ fn lint_sets_are_as_sets() {
     assert_eq!(set.iter().collect::<Vec<_>>(), reference.iter().copied().collect::<Vec<_>>());
     assert_eq!(set.is_empty(), reference.is_empty());
     assert_eq!(reference.iter().copied().collect::<LintSet>(), set);
-    let last = LintId((index::LINT_COUNT - 1) as u16);
+    let last = LintId(u16::try_from(index::LINT_COUNT - 1).expect("lint index fits u16"));
     let mut edges = LintSet::EMPTY;
     edges.insert(LintId(0));
     edges.insert(LintId(63));

@@ -43,7 +43,7 @@ pub(crate) fn bits(x: u32) -> u32 {
 
 /// The bytes `count` values of `width` bits pack into.
 pub(crate) fn packed_bytes(count: usize, width: u32) -> usize {
-    (count * width as usize).div_ceil(8)
+    (count * usize::try_from(width).expect("bit width fits in usize")).div_ceil(8)
 }
 
 /// Appends `values`, each minus `base`, `width` bits apiece, low bits first: exactly
@@ -58,13 +58,13 @@ pub(crate) fn pack<A: Allocator>(out: &mut Vec<u8, A>, values: impl Iterator<Ite
         acc |= u64::from(v - base) << held;
         held += width;
         while held >= 8 {
-            out.push((acc & 0xFF) as u8);
+            out.push(acc.to_le_bytes()[0]);
             acc >>= 8;
             held -= 8;
         }
     }
     if held > 0 {
-        out.push((acc & 0xFF) as u8);
+        out.push(acc.to_le_bytes()[0]);
     }
 }
 
@@ -73,16 +73,17 @@ pub(crate) fn unpack(bytes: &[u8], i: usize, base: u32, width: u32) -> u32 {
     if width == 0 {
         return base;
     }
-    let bit = i * width as usize;
+    let bit = i * usize::try_from(width).expect("bit width fits in usize");
     let at = bit / 8;
-    let shift = (bit % 8) as u32;
+    let shift = bit % 8;
     let end = (at + 8).min(bytes.len());
     let mut word = [0u8; 8];
     word[..end - at].copy_from_slice(&bytes[at..end]);
     let mask = (1u64 << width) - 1;
     // Wrapping: a segment's writer keeps every value in range; bytes from elsewhere are held to
     // their digest, and an out-of-range id is then refused where it is looked up, never a panic.
-    base.wrapping_add(((u64::from_le_bytes(word) >> shift) & mask) as u32)
+    let packed = ((u64::from_le_bytes(word) >> shift) & mask).to_le_bytes();
+    base.wrapping_add(u32::from_le_bytes([packed[0], packed[1], packed[2], packed[3]]))
 }
 
 /// The finaliser of SplitMix64: a key's bits spread over the word (keys of the simulation are
@@ -108,25 +109,30 @@ pub(crate) fn hash(parts: &[&[u8]]) -> u64 {
 
 /// The words of a filter over `n` keys: ten bits a key, a power of two, at least one.
 pub(crate) fn filter_words(n: usize) -> usize {
-    (n * 10).div_ceil(64).max(1).next_power_of_two()
+    let words = (n / 32) * 5 + ((n % 32) * 5).div_ceil(32);
+    words.max(1).next_power_of_two()
 }
 
-/// The three bits of key hash `h` in a filter of `words` words.
-fn filter_bits(h: u64, words: usize) -> [usize; 3] {
-    let m = (words * 64) as u64 - 1;
+/// The word index and bit mask of each of the three bits in a power-of-two filter.
+fn filter_bits(h: u64, words: usize) -> [(usize, u64); 3] {
+    let word_mask = u64::try_from(words - 1).expect("filter word index fits in u64");
     let step = mix(h) | 1;
-    [(h & m) as usize, (h.wrapping_add(step) & m) as usize, (h.wrapping_add(step.wrapping_mul(2)) & m) as usize]
+    [h, h.wrapping_add(step), h.wrapping_add(step.wrapping_mul(2))]
+        .map(|hash| {
+            let word = usize::try_from((hash >> 6) & word_mask).expect("masked word index fits in the filter");
+            (word, 1 << (hash & 63))
+        })
 }
 
 pub(crate) fn filter_set(words: &mut [u64], h: u64) {
-    for bit in filter_bits(h, words.len()) {
-        words[bit / 64] |= 1 << (bit % 64);
+    for (word, mask) in filter_bits(h, words.len()) {
+        words[word] |= mask;
     }
 }
 
 /// Whether the filter of `words` words at `at` in `b` may hold the key of hash `h`.
 pub(crate) fn filter_has(b: &[u8], at: usize, words: usize, h: u64) -> bool {
-    filter_bits(h, words).iter().all(|bit| (u64_at(b, at + (bit / 64) * 8) >> (bit % 64)) & 1 == 1)
+    filter_bits(h, words).into_iter().all(|(word, mask)| u64_at(b, at + word * 8) & mask != 0)
 }
 
 /// The index of `needle` in the ascending `n` u32 column at `at`, or where it would go.

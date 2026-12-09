@@ -145,7 +145,7 @@ fn every_section_round_trips_to_equal_bytes() {
     assert_eq!(view.targets(), 4, "the duplicate target is merged");
     assert_eq!(view.relocs(), 8);
     let call = view.reloc(0);
-    assert_eq!(view.target(call.target as usize), func("f"), "the call's index is renumbered");
+    assert_eq!(view.target(usize::try_from(call.target).unwrap()), func("f"), "the call's index is renumbered");
     assert_eq!(view.names(), 1, "the unused name is dropped");
     assert_eq!(view.name(Symbol::of_name("puts")), Some("puts"));
     assert_eq!(view.word(0), Word { at: 0, target: view.word(0).target, addend: 4 }, "words sorted by offset");

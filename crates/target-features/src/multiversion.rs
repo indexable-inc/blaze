@@ -222,9 +222,11 @@ impl<A: Allocator> Plan<A> {
     /// clone's level and features in order. Two plans that select differently differ in it.
     pub fn key(&self) -> ContentId {
         let mut hasher = Hasher::new(KEY_DOMAIN);
-        hasher.update(&[self.arch as u8]);
+        hasher.update(&[self.arch.discriminant()]);
         hash_set(&mut hasher, &self.unit);
-        hasher.update(&(self.clones.len() as u32).to_le_bytes());
+        hasher.update(
+            &u32::try_from(self.clones.len()).expect("at most MOST_LEVELS clones").to_le_bytes(),
+        );
         for clone in &self.clones {
             hasher.part(clone.name.as_bytes());
             hash_set(&mut hasher, &clone.features);
@@ -235,7 +237,7 @@ impl<A: Allocator> Plan<A> {
 
 /// `set` by its features' names, in the order of their bytes, counted.
 fn hash_set(hasher: &mut Hasher, set: &TargetFeatureSet) {
-    hasher.update(&(set.iter().count() as u32).to_le_bytes());
+    hasher.update(&u32::try_from(set.iter().count()).expect("feature count fits u16").to_le_bytes());
     for name in set.names() {
         hasher.part(name.as_bytes());
     }

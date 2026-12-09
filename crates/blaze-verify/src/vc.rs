@@ -315,19 +315,24 @@ pub fn generate_vcs_planted<'id>(
     };
 
     let after = vc_gen.wp_stmt(contract.body, pending, 0, alloc)?;
+    vc_gen.check_vc_cap(after.len())?;
 
     let mut out = LinearGuard::new(UnmanagedVec::new(), move |v: UnmanagedVec<'id, VcObligation>| {
         v.free(alloc);
     });
-    if after.len() > limits.max_vcs as usize {
-        return Err(VerifyError::TooManyVcs { count: after.len() as u32, limit: limits.max_vcs });
-    }
     out.try_reserve(alloc, after.len()).map_err(|_| VerifyError::AllocFailure)?;
 
     for (i, &ob) in after.iter().enumerate() {
         let guarded = vc_gen.ir.implies(contract.requires, ob.pred, alloc)?;
-        out.try_push(alloc, VcObligation { id: VcId(i as u32), kind: ob.kind, pred: guarded })
-            .map_err(|_| VerifyError::AllocFailure)?;
+        out.try_push(
+            alloc,
+            VcObligation {
+                id: VcId(u32::try_from(i).expect("VC index is bounded by max_vcs")),
+                kind: ob.kind,
+                pred: guarded,
+            },
+        )
+        .map_err(|_| VerifyError::AllocFailure)?;
     }
 
     let obligations = LinearGuard::dismiss(out);
@@ -349,8 +354,12 @@ impl<'a, 'id> VcGen<'a, 'id> {
 
     fn check_vc_cap(&self, count: usize) -> Result<(), VerifyError> {
         let limit = self.ir.limits().max_vcs;
-        if count > limit as usize {
-            return Err(VerifyError::TooManyVcs { count: count as u32, limit });
+        if count > usize::try_from(limit).expect("VC limit fits usize") {
+            let [b0, b1, b2, b3, ..] = count.to_le_bytes();
+            return Err(VerifyError::TooManyVcs {
+                count: u32::from_le_bytes([b0, b1, b2, b3]),
+                limit,
+            });
         }
         Ok(())
     }

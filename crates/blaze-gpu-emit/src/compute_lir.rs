@@ -144,7 +144,7 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
         return Err(ComputeLirError::OutputCount { count: graph.outputs().len() });
     };
     for (idx, node) in nodes.iter().enumerate() {
-        let id = ComputeNodeId(idx as u32);
+        let id = ComputeNodeId(u32::try_from(idx).expect("node index fits in u32"));
         if !graph.is_dead(id) && node.ty != ScalarTy::F32 {
             return Err(ComputeLirError::UnsupportedScalar { node: id, ty: node.ty });
         }
@@ -194,7 +194,7 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
     // Assign a dominating buffer pointer in `entry` for every live node.
     let mut node_ptrs = [Value(0); MAX_LOWER_NODES];
     for (idx, node) in nodes.iter().enumerate() {
-        let id = ComputeNodeId(idx as u32);
+        let id = ComputeNodeId(u32::try_from(idx).expect("node index fits in u32"));
         if graph.is_dead(id) {
             continue;
         }
@@ -213,7 +213,7 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
 
     // Lower every live compute node in topological order.
     for (idx, node) in nodes.iter().enumerate() {
-        let id = ComputeNodeId(idx as u32);
+        let id = ComputeNodeId(u32::try_from(idx).expect("node index fits in u32"));
         if graph.is_dead(id) {
             continue;
         }
@@ -389,7 +389,7 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
 fn effective_graph_policy(graph: &ComputeGraph<'_>, primary_out: ComputeNodeId) -> NumericPolicy {
     let mut acc: Option<NumericPolicy> = None;
     for (idx, node) in graph.nodes().iter().enumerate() {
-        if graph.is_dead(ComputeNodeId(idx as u32)) || matches!(node.op, ComputeOp::Input { .. }) {
+        if graph.is_dead(ComputeNodeId(u32::try_from(idx).expect("node index fits in u32"))) || matches!(node.op, ComputeOp::Input { .. }) {
             continue;
         }
         acc = Some(match acc {
@@ -1142,7 +1142,7 @@ fn emit_stencil2d<A: Allocator + Clone>(
     c: &EntryConsts,
 ) {
     let diam = u64::from(radius) * 2 + 1;
-    let inv_area = 1.0_f32 / ((diam * diam) as f32);
+    let inv_area = 1.0_f32 / crate::numeric::u64_to_f32(diam * diam);
 
     let c_w = b.iconst(Ty::I64, u128::from(width));
     let c_h = b.iconst(Ty::I64, u128::from(height));

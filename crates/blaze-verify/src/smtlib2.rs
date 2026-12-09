@@ -587,7 +587,10 @@ fn write_lia_int<W: Write>(w: &mut BoundedWriter<'_, W>, c: i128) -> Result<(), 
 }
 
 fn write_bv64_int<W: Write>(w: &mut BoundedWriter<'_, W>, c: i128) -> Result<(), SmtEmitError> {
-    let bits = (c as i64) as u64;
+    let bytes = c.to_le_bytes();
+    let bits = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
     write!(w, "#x{bits:016x}").map_err(|_| SmtEmitError::WriteFailed)
 }
 

@@ -41,6 +41,12 @@ mod form;
 mod place;
 pub mod stencil;
 
+// Keep the low 32 bits of fields the seal subsequently checks against section sizes.
+fn low_u32(value: usize) -> u32 {
+    let [a, b, c, d, ..] = value.to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
+}
+
 pub use declared::{Declare, Declared, DeclaredKind, DeclaredRow, Declares, declare};
 pub use form::{FLAG_X86_64, FormError, MAGIC, RecordView, Sealed, encode, read, seal, seal_x86_64};
 pub use place::{calls, page_offset, place, place_resolved, trap_at};
@@ -255,7 +261,7 @@ impl<'a> Emitted<'a> {
 
     /// Appends `target` and returns its index (equal targets are merged by [`seal`]).
     pub fn target(&mut self, target: Target) -> u32 {
-        let idx = self.targets.len() as u32;
+        let idx = low_u32(self.targets.len());
         self.targets.push(target);
         idx
     }
@@ -275,8 +281,8 @@ impl<'a> Emitted<'a> {
     fn outside_in_space(&mut self, name: &str, space: Space) -> u32 {
         let symbol = Symbol::of_name(name);
         if !self.names.iter().any(|&(s, _, _)| s == symbol) {
-            let at = self.text.len() as u32;
-            let len = name.len() as u32;
+            let at = low_u32(self.text.len());
+            let len = low_u32(name.len());
             self.text.extend_from_slice(name.as_bytes());
             self.names.push((symbol, at, len));
         }
@@ -286,8 +292,8 @@ impl<'a> Emitted<'a> {
     /// Header `header`'s live values; `None` when its range is past `live` (a malformed map,
     /// which the seal refuses by name).
     pub fn live_of(&self, header: LoopHeader) -> Option<&[Live]> {
-        let from = header.first as usize;
-        let to = from.checked_add(header.count as usize)?;
+        let from = usize::try_from(header.first).ok()?;
+        let to = from.checked_add(usize::try_from(header.count).ok()?)?;
         self.live.get(from..to)
     }
 }

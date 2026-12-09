@@ -121,7 +121,10 @@ impl Frame {
         if word & !FRAME_BITS != 0 {
             return Err(UnwindError::FrameBits { word });
         }
-        Ok(Some(Frame { x_pairs: (word & X_PAIRS) as u8, d_pairs: ((word >> D_SHIFT) & D_PAIRS) as u8 }))
+        Ok(Some(Frame {
+            x_pairs: (word & X_PAIRS).to_le_bytes()[0],
+            d_pairs: ((word >> D_SHIFT) & D_PAIRS).to_le_bytes()[0],
+        }))
     }
 
     /// The saved pairs, in the order their `stp`s come, each as its `stp` names them:
@@ -289,29 +292,33 @@ pub fn from_raw_rows<'b>(
     is_x86_64: bool,
 ) -> Result<Unwind<'b>, UnwindError> {
     let count = bytes.len() / 16;
-    check(frame, count, u64::from(code_len), is_x86_64, |i| raw_pad(bytes, i))?;
+    check(frame, count, code_len, is_x86_64, |i| raw_pad(bytes, i))?;
     Ok(Unwind { frame, is_x86_64, rows: RowsIn::Raw { bytes, count, code_len } })
 }
 
 /// Constructs an AArch64 [`Unwind`] from a frame and rows in memory for `code_len` bytes of code,
 /// checked by the same rules so any tier is unwound through by [`crate::eh::entry`].
 pub fn of_rows(frame: Option<Frame>, rows: &[Row], code_len: u32) -> Result<Unwind<'_>, UnwindError> {
-    check(frame, rows.len(), u64::from(code_len), false, |i| rows[i].pad())?;
+    check(frame, rows.len(), code_len, false, |i| rows[i].pad())?;
     Ok(Unwind { frame, is_x86_64: false, rows: RowsIn::Rows { rows, code_len } })
 }
 
 /// Like [`of_rows`], for variable-length System V AMD64 (`x86_64`) code.
 pub fn of_rows_x86_64(frame: Option<Frame>, rows: &[Row], code_len: u32) -> Result<Unwind<'_>, UnwindError> {
-    check(frame, rows.len(), u64::from(code_len), true, |i| rows[i].pad())?;
+    check(frame, rows.len(), code_len, true, |i| rows[i].pad())?;
     Ok(Unwind { frame, is_x86_64: true, rows: RowsIn::Rows { rows, code_len } })
 }
 
 /// Unwind row validation over `pads` pads of `code` bytes of code, pad `i` given by `pad(i)`.
-fn check(frame: Option<Frame>, pads: usize, code: u64, is_x86_64: bool, pad: impl Fn(usize) -> Pad) -> Result<(), UnwindError> {
+fn check(frame: Option<Frame>, pads: usize, code: u32, is_x86_64: bool, pad: impl Fn(usize) -> Pad) -> Result<(), UnwindError> {
     let Some(frame) = frame else {
         return match pads {
             0 => Ok(()),
-            n => Err(UnwindError::PadsWithoutFrame { pads: n as u32 }),
+            n => {
+                // Keep the low 32 bits of the count in this diagnostic.
+                let [a, b, c, d, ..] = n.to_le_bytes();
+                Err(UnwindError::PadsWithoutFrame { pads: u32::from_le_bytes([a, b, c, d]) })
+            }
         };
     };
     let prologue = if is_x86_64 { frame.x64_prologue() } else { frame.prologue() };
@@ -326,8 +333,8 @@ fn check(frame: Option<Frame>, pads: usize, code: u64, is_x86_64: bool, pad: imp
             return Err(UnwindError::PadInPrologue { start: pad.start, prologue });
         }
         let past = u64::from(pad.start) + u64::from(pad.len);
-        if past > code {
-            return Err(UnwindError::PadOutside { start: pad.start, len: pad.len, code: code as u32 });
+        if past > u64::from(code) {
+            return Err(UnwindError::PadOutside { start: pad.start, len: pad.len, code });
         }
         if u64::from(pad.start) < end {
             return Err(UnwindError::PadsOverlap { start: pad.start });
@@ -336,7 +343,7 @@ fn check(frame: Option<Frame>, pads: usize, code: u64, is_x86_64: bool, pad: imp
         let lands = action != Action::Continue;
         let landing_ok = match lands {
             false => pad.landing == 0,
-            true => pad.landing >= prologue && (is_x86_64 || pad.landing % INST == 0) && u64::from(pad.landing) < code,
+            true => pad.landing >= prologue && (is_x86_64 || pad.landing % INST == 0) && pad.landing < code,
         };
         if !landing_ok {
             return Err(UnwindError::PadLanding { start: pad.start, landing: pad.landing, action });

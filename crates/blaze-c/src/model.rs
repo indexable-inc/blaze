@@ -109,7 +109,21 @@ impl IntKind {
     ];
     /// The value's byte, as the record holds it.
     pub const fn byte(self) -> u8 {
-        self as u8
+        match self {
+            Self::Char => 0,
+            Self::SChar => 1,
+            Self::UChar => 2,
+            Self::Short => 3,
+            Self::UShort => 4,
+            Self::Int => 5,
+            Self::UInt => 6,
+            Self::Long => 7,
+            Self::ULong => 8,
+            Self::LongLong => 9,
+            Self::ULongLong => 10,
+            Self::Int128 => 11,
+            Self::UInt128 => 12,
+        }
     }
     /// The value of `byte`; `None` for a byte no value has.
     pub const fn from_byte(byte: u8) -> Option<IntKind> {
@@ -153,7 +167,13 @@ impl FloatKind {
     ];
     /// The value's byte, as the record holds it.
     pub const fn byte(self) -> u8 {
-        self as u8
+        match self {
+            Self::Float => 0,
+            Self::Double => 1,
+            Self::LongDouble => 2,
+            Self::Float16 => 3,
+            Self::Float128 => 4,
+        }
     }
     /// The value of `byte`; `None` for a byte no value has.
     pub const fn from_byte(byte: u8) -> Option<FloatKind> {
@@ -198,7 +218,16 @@ impl Conv {
     ];
     /// The value's byte, as the record holds it.
     pub const fn byte(self) -> u8 {
-        self as u8
+        match self {
+            Self::C => 0,
+            Self::Win64 => 1,
+            Self::SysV64 => 2,
+            Self::Stdcall => 3,
+            Self::Fastcall => 4,
+            Self::Thiscall => 5,
+            Self::Vectorcall => 6,
+            Self::Aapcs => 7,
+        }
     }
     /// The value of `byte`; `None` for a byte no value has.
     pub const fn from_byte(byte: u8) -> Option<Conv> {
@@ -228,7 +257,10 @@ impl ValueCategory {
     pub const ALL: &'static [ValueCategory] = &[ValueCategory::LValue, ValueCategory::RValue];
     /// The value's byte, as the record holds it.
     pub const fn byte(self) -> u8 {
-        self as u8
+        match self {
+            Self::LValue => 0,
+            Self::RValue => 1,
+        }
     }
     /// The value of `byte`; `None` for a byte no value has.
     pub const fn from_byte(byte: u8) -> Option<ValueCategory> {
@@ -251,7 +283,10 @@ impl RecordKind {
     pub const ALL: &'static [RecordKind] = &[RecordKind::Struct, RecordKind::Union];
     /// The value's byte, as the record holds it.
     pub const fn byte(self) -> u8 {
-        self as u8
+        match self {
+            Self::Struct => 0,
+            Self::Union => 1,
+        }
     }
     /// The value of `byte`; `None` for a byte no value has.
     pub const fn from_byte(byte: u8) -> Option<RecordKind> {
@@ -281,7 +316,11 @@ impl Relocation {
     ];
     /// The value's byte, as the record holds it.
     pub const fn byte(self) -> u8 {
-        self as u8
+        match self {
+            Self::TriviallyCopyable => 0,
+            Self::TriviallyRelocatable => 1,
+            Self::AddressOnly => 2,
+        }
     }
     /// The value of `byte`; `None` for a byte no value has.
     pub const fn from_byte(byte: u8) -> Option<Relocation> {
@@ -317,7 +356,14 @@ impl MethodKind {
     ];
     /// The value's byte, as the record holds it.
     pub const fn byte(self) -> u8 {
-        self as u8
+        match self {
+            Self::Free => 0,
+            Self::Static => 1,
+            Self::InstanceConst => 2,
+            Self::InstanceMut => 3,
+            Self::Constructor => 4,
+            Self::Destructor => 5,
+        }
     }
     /// The value of `byte`; `None` for a byte no value has.
     pub const fn from_byte(byte: u8) -> Option<MethodKind> {
@@ -362,7 +408,17 @@ impl DeclKind {
     ];
     /// The value's byte, as the record holds it.
     pub const fn byte(self) -> u8 {
-        self as u8
+        match self {
+            Self::Function => 0,
+            Self::Variable => 1,
+            Self::Typedef => 2,
+            Self::Record => 3,
+            Self::Enum => 4,
+            Self::Constant => 5,
+            Self::Macro => 6,
+            Self::Field => 7,
+            Self::Other => 8,
+        }
     }
     /// The value of `byte`; `None` for a byte no value has.
     pub const fn from_byte(byte: u8) -> Option<DeclKind> {
@@ -553,7 +609,50 @@ impl Unexpressed {
     ];
     /// The value's byte, as the record holds it.
     pub const fn byte(self) -> u8 {
-        self as u8
+        match self {
+            Self::FunctionLikeMacro => 0,
+            Self::MacroNotConstant => 1,
+            Self::InlineFunction => 2,
+            Self::CppConstruct => 3,
+            Self::Atomic => 4,
+            Self::Complex => 5,
+            Self::Vector => 6,
+            Self::BitInt => 7,
+            Self::ThreadLocal => 8,
+            Self::Unprototyped => 9,
+            Self::CallingConvention => 10,
+            Self::Bitfield => 11,
+            Self::WideString => 12,
+            Self::Attribute => 13,
+            Self::FrontEnd => 14,
+            Self::MacroIsFragment => 15,
+            Self::LongDouble => 16,
+            Self::Float16 => 17,
+            Self::Float128 => 18,
+            Self::VariadicConvention => 19,
+            Self::UnstableConvention => 20,
+            Self::LayoutNotReproduced => 21,
+            Self::NameClash => 22,
+            Self::DependsOnDropped => 23,
+            Self::ByValueNotExact => 24,
+            Self::IncompleteByValue => 25,
+            Self::StringWithNul => 26,
+            Self::ReturnsTwice => 27,
+            Self::NotAValue => 28,
+            Self::BitfieldWindow => 29,
+            Self::CppNamespace => 30,
+            Self::CppOverloads => 31,
+            Self::CppMethod => 32,
+            Self::CppBases => 33,
+            Self::CppRelocation => 34,
+            Self::CppReference => 35,
+            Self::CppMayThrow => 36,
+            Self::MacroPastesOrAssigns => 37,
+            Self::ReservedName => 40,
+            Self::NotSelected => 41,
+            Self::FunctionTypedef => 42,
+            Self::HeaderVariable => 43,
+        }
     }
     /// The value of `byte`; `None` for a byte no value has.
     pub const fn from_byte(byte: u8) -> Option<Unexpressed> {
@@ -627,7 +726,11 @@ impl Linkage {
     pub const ALL: &'static [Linkage] = &[Linkage::External, Linkage::Internal, Linkage::Inline];
     /// The value's byte, as the record holds it.
     pub const fn byte(self) -> u8 {
-        self as u8
+        match self {
+            Self::External => 0,
+            Self::Internal => 1,
+            Self::Inline => 2,
+        }
     }
     /// The value of `byte`; `None` for a byte no value has.
     pub const fn from_byte(byte: u8) -> Option<Linkage> {
@@ -1834,9 +1937,45 @@ pub(crate) fn join(lo: u32, hi: u32) -> u64 {
 }
 
 /// `v` as the nearest `f32`: what a C front end gives for a `float`-typed macro.
-#[expect(blaze::as_cast, reason = "`as` is the one rounding conversion from f64 to f32 in core")]
 fn to_f32(v: f64) -> f32 {
-    v as f32
+    let bits = v.to_bits();
+    let sign = u32::try_from(bits >> 63).expect("one sign bit") << 31;
+    let exponent = u32::try_from((bits >> 52) & 0x7ff).expect("eleven exponent bits");
+    let fraction = bits & 0x000f_ffff_ffff_ffff;
+    if exponent == 0x7ff {
+        let payload = if fraction == 0 {
+            0
+        } else {
+            // Keep the high payload bits and quiet even a NaN with only low bits set.
+            u32::try_from(fraction >> 29).expect("23 payload bits") | 0x0040_0000
+        };
+        return f32::from_bits(sign | 0x7f80_0000 | payload);
+    }
+    if exponent < 873 {
+        // Below half the least f32 subnormal, including every f64 subnormal.
+        return f32::from_bits(sign);
+    }
+    if exponent > 1150 {
+        return f32::from_bits(sign | 0x7f80_0000);
+    }
+
+    // Normal f32 values retain 24 bits; subnormals retain fewer. Round once,
+    // including the implicit leading bit, with ties going to an even result.
+    let significand = (1u64 << 52) | fraction;
+    let shift = if exponent >= 897 { 29 } else { 926 - exponent };
+    let retained = significand >> shift;
+    let remainder = significand & ((1u64 << shift) - 1);
+    let halfway = 1u64 << (shift - 1);
+    let round_up = remainder > halfway || (remainder == halfway && retained & 1 != 0);
+    let rounded = u32::try_from(retained + u64::from(round_up)).expect("at most 25 significand bits");
+    let magnitude = if exponent >= 897 {
+        // Addition carries into the exponent at powers of two and at overflow.
+        ((exponent - 897) << 23) + rounded
+    } else {
+        // Rounding can carry the largest subnormal into the smallest normal.
+        rounded
+    };
+    f32::from_bits(sign | magnitude)
 }
 
 /// Whether `text` is an identifier C (and the `$` extension) allows: what every name of the

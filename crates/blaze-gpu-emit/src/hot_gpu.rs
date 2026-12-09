@@ -129,7 +129,7 @@ const fn digest_to_u128(d: [u8; 32]) -> u128 {
 
 #[inline]
 fn hash_part(h: &mut Hasher, bytes: &[u8]) {
-    h.update(&(bytes.len() as u64).to_le_bytes());
+    h.update(&u64::try_from(bytes.len()).expect("byte count fits in u64").to_le_bytes());
     h.update(bytes);
 }
 
@@ -154,7 +154,7 @@ impl ShaderId {
     ) -> Self {
         let mut h = Hasher::new_derive_key(SHADER_ID_DOMAIN);
         hash_part(&mut h, canonical_path.as_bytes());
-        h.update(&[stage as u8, target as u8]);
+        h.update(&[stage.as_u8(), target.as_u8()]);
         hash_part(&mut h, entry_point.as_bytes());
         Self(digest_to_u128(h.finalize()))
     }
@@ -185,7 +185,7 @@ impl ShaderContentHash {
         source_bytes: &[u8],
     ) -> Self {
         let mut h = Hasher::new_derive_key(SHADER_CONTENT_DOMAIN);
-        h.update(&[stage as u8, target as u8]);
+        h.update(&[stage.as_u8(), target.as_u8()]);
         hash_part(&mut h, entry_point.as_bytes());
         hash_part(&mut h, source_bytes);
         Self(digest_to_u128(h.finalize()))
@@ -243,6 +243,28 @@ pub enum ShaderTarget {
     Msl = 1,
     Spirv = 2,
     Ptx = 3,
+}
+
+impl ShaderStage {
+    const fn as_u8(self) -> u8 {
+        match self {
+            Self::Vertex => 0,
+            Self::Fragment => 1,
+            Self::Compute => 2,
+            Self::Device => 3,
+        }
+    }
+}
+
+impl ShaderTarget {
+    const fn as_u8(self) -> u8 {
+        match self {
+            Self::Wgsl => 0,
+            Self::Msl => 1,
+            Self::Spirv => 2,
+            Self::Ptx => 3,
+        }
+    }
 }
 
 /// Borrowed descriptor of one field in a uniform buffer struct (aligned with `HotFieldSchema`).
@@ -337,7 +359,7 @@ pub fn hash_uniform_layout(
     hash_part(&mut h, type_path.as_bytes());
     h.update(&size.to_le_bytes());
     h.update(&align.to_le_bytes());
-    h.update(&(fields.len() as u64).to_le_bytes());
+    h.update(&u64::try_from(fields.len()).expect("field count fits in u64").to_le_bytes());
     for f in fields {
         hash_part(&mut h, f.name.as_bytes());
         h.update(&f.field_type_hash.to_le_bytes());
@@ -377,7 +399,7 @@ impl<'id> CompiledShaderBlob<'id> {
 pub fn binary_archive_key(blob: &CompiledShaderBlob<'_>, device_name: &str) -> ShaderContentHash {
     let mut h = Hasher::new_derive_key(BINARY_ARCHIVE_KEY_DOMAIN);
     h.update(&blob.content_hash.as_u128().to_le_bytes());
-    h.update(&[blob.target as u8, blob.stage as u8]);
+    h.update(&[blob.target.as_u8(), blob.stage.as_u8()]);
     hash_part(&mut h, device_name.as_bytes());
     ShaderContentHash(digest_to_u128(h.finalize()))
 }

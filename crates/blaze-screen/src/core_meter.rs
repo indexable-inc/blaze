@@ -98,7 +98,7 @@ impl CoreUtilization {
             }
             i += 1;
         }
-        self.count = u8::try_from(n).unwrap_or(MAX_CORES as u8);
+        self.count = u8::try_from(n).expect("core count fits in u8");
         if n > 0 {
             self.source = CoreSampleSource::OsCpu;
         } else if self.worker_slot_count > 0 {
@@ -118,7 +118,7 @@ impl CoreUtilization {
             }
             i += 1;
         }
-        self.worker_slot_count = u8::try_from(n).unwrap_or(MAX_WORKERS as u8);
+        self.worker_slot_count = u8::try_from(n).expect("worker count fits in u8");
         if self.count == 0 {
             self.source = if n > 0 { CoreSampleSource::WorkerSlots } else { CoreSampleSource::None };
         }
@@ -200,7 +200,7 @@ fn mean_pct(slice: &[u8]) -> u8 {
     for &v in slice {
         sum = sum.saturating_add(u32::from(v.min(100)));
     }
-    let n = slice.len() as u32;
+    let n = u32::try_from(slice.len()).expect("core or worker count fits in u32");
     let avg = sum.saturating_add(n / 2) / n;
     u8::try_from(avg).unwrap_or(100).min(100)
 }
@@ -229,7 +229,7 @@ impl WorkerDutyTracker {
         if count == 0 {
             return;
         }
-        let count_u8 = u8::try_from(count).unwrap_or(MAX_WORKERS as u8);
+        let count_u8 = u8::try_from(count).expect("worker count fits in u8");
         if count_u8 > self.slot_count {
             self.slot_count = count_u8;
         }

@@ -275,7 +275,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
             return self.last.definer(cell).ok_or(AnswerError::UnknownCell { cell });
         }
         match cell.0 < self.cells() {
-            true => Ok(self.dict.definer((cell.0 - self.last.cells()) as usize)),
+            true => Ok(self.dict.definer(usize::try_from(cell.0 - self.last.cells()).expect("local cell index fits in usize"))),
             false => Err(AnswerError::UnknownCell { cell }),
         }
     }
@@ -317,7 +317,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         self.give_value(task)?;
         self.known_task(row.file)?;
         if reads.len() > MAX_READS_PER_ROW {
-            return Err(AnswerError::Cap { what: "reads a row", cap: MAX_READS_PER_ROW as u64 });
+            return Err(AnswerError::Cap { what: "reads a row", cap: u64::try_from(MAX_READS_PER_ROW).expect("read cap fits in u64") });
         }
         for cell in reads.iter() {
             if cell.0 >= self.cells() {
@@ -356,7 +356,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         let width = if reads.is_empty() { 0 } else { bits(top - base) };
         put_u32(&mut packed, base);
         pack(&mut packed, reads.iter().map(|cell| cell.0), base, width);
-        let meta = reads.len() as u32 | (width << 24);
+        let meta = u32::try_from(reads.len()).expect("row read count is capped at 24 bits") | (width << 24);
         let mut kept: AVec<'m, (u32, [u8; DIGEST_BYTES])> = Vec::with_capacity_in(sorted.len(), self.alloc);
         for (cell, digest) in sorted.iter() {
             kept.push((cell.0, digest.0));
@@ -438,7 +438,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
     /// [`AnswerError::CompactionOwed`], and nothing is written.
     pub fn finish(mut self, tree: &TreeDigest, summary: &[u8], lines: &LinesKey) -> Result<Effects<'m>, AnswerError> {
         if summary.len() > MAX_SUMMARY {
-            return Err(AnswerError::Cap { what: "summary bytes", cap: MAX_SUMMARY as u64 });
+            return Err(AnswerError::Cap { what: "summary bytes", cap: u64::try_from(MAX_SUMMARY).expect("summary cap fits in u64") });
         }
         let alloc = self.alloc;
         let serial = self.serial;

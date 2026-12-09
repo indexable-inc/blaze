@@ -181,7 +181,7 @@ pub struct Board<A: Allocator> {
 
 fn name_words(need: &Need) -> [u64; NAME_WORDS] {
     let mut b = [0u8; NAME_WORDS * 8];
-    b[0] = need.fact as u8;
+    b[0] = need.fact.byte();
     b[1..33].copy_from_slice(&need.subject.0.0);
     b[33..49].copy_from_slice(&need.detail.0);
     core::array::from_fn(|i| {
@@ -208,14 +208,14 @@ impl<A: Allocator + Clone> Board<A> {
     /// `alloc` now and never again.
     pub fn new_in(slots: u32, tasks: u32, alloc: A) -> Result<Board<A>, ClaimError> {
         let table = ClaimTable::new_in(slots, tasks, alloc.clone())?;
-        let cap = table.capacity() as usize;
+        let cap = usize::try_from(table.capacity()).expect("claim capacity fits usize");
         let mut rows = Vec::new_in(alloc.clone());
         rows.try_reserve(cap).map_err(|_| ClaimError::Memory { slots, tasks })?;
         for _ in 0..cap {
             rows.push(SlotRow { name: core::array::from_fn(|_| AtomicU64::new(0)), sealed: AtomicU64::new(0), parent: AtomicU64::new(0) });
         }
         let mut tops = Vec::new_in(alloc);
-        tops.try_reserve(tasks as usize).map_err(|_| ClaimError::Memory { slots, tasks })?;
+        tops.try_reserve(usize::try_from(tasks).expect("task count fits usize")).map_err(|_| ClaimError::Memory { slots, tasks })?;
         for _ in 0..tasks {
             tops.push(AtomicU64::new(0));
         }
@@ -231,7 +231,7 @@ impl<A: Allocator> Board<A> {
 
     /// Names slot `at` (its owner, once, before it can be on any cycle it names).
     fn name(&self, at: u32, need: &Need, parent: Option<u32>) {
-        let Some(row) = self.slots.get(at as usize) else { return };
+        let Some(row) = self.slots.get(usize::try_from(at).expect("slot index fits usize")) else { return };
         for (cell, w) in row.name.iter().zip(name_words(need)) {
             cell.store(w, SeqCst);
         }
@@ -240,23 +240,23 @@ impl<A: Allocator> Board<A> {
     }
 
     fn named(&self, at: u32) -> Option<(Need, Option<u32>)> {
-        let row = self.slots.get(at as usize)?;
+        let row = self.slots.get(usize::try_from(at).expect("slot index fits usize"))?;
         if row.sealed.load(SeqCst) == 0 {
             return None;
         }
         let words: [u64; NAME_WORDS] = core::array::from_fn(|i| row.name[i].load(SeqCst));
         let parent = row.parent.load(SeqCst);
-        Some((need_of(&words)?, parent.checked_sub(1).map(|p| p as u32)))
+        Some((need_of(&words)?, parent.checked_sub(1).map(|p| u32::try_from(p).expect("parent slot is u32"))))
     }
 
     fn set_top(&self, task: TaskId, top: Option<u32>) {
-        if let Some(row) = self.tops.get(task.0 as usize) {
+        if let Some(row) = self.tops.get(usize::try_from(task.0).expect("task index fits usize")) {
             row.store(top.map_or(0, |t| u64::from(t) + 1), SeqCst);
         }
     }
 
     fn top(&self, task: TaskId) -> Option<u32> {
-        self.tops.get(task.0 as usize)?.load(SeqCst).checked_sub(1).map(|t| t as u32)
+        self.tops.get(usize::try_from(task.0).expect("task index fits usize"))?.load(SeqCst).checked_sub(1).map(|t| u32::try_from(t).expect("top slot is u32"))
     }
 }
 
@@ -497,7 +497,8 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
         }
         let state = maker.start(need);
         self.stack.push(Frame { need, claim, state, given: None });
-        self.counts.deepest = self.counts.deepest.max(self.stack.len() as u32);
+        let depth = u32::from_le_bytes(self.stack.len().to_le_bytes()[..4].try_into().expect("four low bytes"));
+        self.counts.deepest = self.counts.deepest.max(depth);
         Ok(Met::Pushed)
     }
 

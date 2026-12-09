@@ -27,6 +27,23 @@ pub mod multiversion;
 #[cfg(test)]
 mod tests;
 
+// Const table indices are zero-extended explicitly; `From` is not const.
+const fn index_from_le_bytes<const N: usize>(bytes: [u8; N]) -> usize {
+    let mut index = [0; size_of::<usize>()];
+    let mut at = 0;
+    while at < N {
+        index[at] = bytes[at];
+        at += 1;
+    }
+    usize::from_le_bytes(index)
+}
+
+// Keep the low bits, matching the table builders' narrowing operation.
+const fn low_u16(value: usize) -> u16 {
+    let bytes = value.to_le_bytes();
+    u16::from_le_bytes([bytes[0], bytes[1]])
+}
+
 /// One name of rustc's target feature tables (of every arch: `aes` of Arm, AArch64 and x86 is
 /// one feature): its index in [`NAMES`], so features order as their names' bytes do.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -54,13 +71,13 @@ impl TargetFeature {
     /// compare.
     #[inline]
     pub fn from_name(name: &str) -> Option<Self> {
-        BY_NAME_TABLE.get(name).map(|at| Self(at as u16))
+        BY_NAME_TABLE.get(name).map(|at| Self(u16::try_from(at).expect("feature index fits u16")))
     }
 
     /// The feature named `name`, in a `const`: a name no table has fails to compile.
     pub const fn named(name: &str) -> Self {
         match BY_NAME.index_const(name.as_bytes()) {
-            Some(at) => Self(at as u16),
+            Some(at) => Self(low_u16(at)),
             None => panic!("not a target feature of rustc's tables"),
         }
     }
@@ -72,12 +89,12 @@ impl TargetFeature {
 
     #[inline]
     pub const fn index(self) -> usize {
-        self.0 as usize
+        index_from_le_bytes(self.0.to_le_bytes())
     }
 
     /// Every target feature, in the order of their names' bytes.
     pub fn all() -> impl Iterator<Item = Self> {
-        (0..COUNT).map(|at| Self(at as u16))
+        (0..COUNT).map(|at| Self(u16::try_from(at).expect("feature index fits u16")))
     }
 
     /// The feature and every feature it implies on `arch`, transitively: what rustc's
@@ -118,9 +135,36 @@ pub enum TargetArch {
     Other,
 }
 
-const _: () = assert!(TargetArch::Other as usize == TARGET_FEATURE_IMPLICATIONS_RAW.len());
+const _: () = assert!(TargetArch::Other.index() == TARGET_FEATURE_IMPLICATIONS_RAW.len());
 
 impl TargetArch {
+    const fn discriminant(self) -> u8 {
+        match self {
+            Self::Arm => 0,
+            Self::AArch64 => 1,
+            Self::X86 => 2,
+            Self::Hexagon => 3,
+            Self::PowerPC => 4,
+            Self::Mips => 5,
+            Self::Nvptx => 6,
+            Self::RiscV => 7,
+            Self::Wasm => 8,
+            Self::Bpf => 9,
+            Self::Xtensa => 10,
+            Self::Csky => 11,
+            Self::LoongArch => 12,
+            Self::IbmZ => 13,
+            Self::Sparc => 14,
+            Self::M68k => 15,
+            Self::Avr => 16,
+            Self::Other => 17,
+        }
+    }
+
+    const fn index(self) -> usize {
+        index_from_le_bytes([self.discriminant()])
+    }
+
     /// The arch of a `target_arch` cfg value.
     pub fn from_target_arch(name: &str) -> Self {
         match name {
@@ -149,7 +193,7 @@ impl TargetArch {
     /// directly, in the table's order, a name possibly twice; none for [`TargetArch::Other`].
     /// What the sets built from it are checked against.
     pub fn rustc_table(self) -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
-        let table = TARGET_FEATURE_IMPLICATIONS_RAW.get(self as usize).copied().unwrap_or(&[]);
+        let table = TARGET_FEATURE_IMPLICATIONS_RAW.get(self.index()).copied().unwrap_or(&[]);
         table.iter().map(|&(name, _, implied)| (name, implied))
     }
 
@@ -157,10 +201,10 @@ impl TargetArch {
     /// reads the table into a map).
     #[inline]
     fn entry_of(self, feature: TargetFeature) -> Option<usize> {
-        let table = ENTRY_OF.get(self as usize)?;
+        let table = ENTRY_OF.get(self.index())?;
         match table[feature.index()] {
             NO_ENTRY => None,
-            entry => Some(entry as usize),
+            entry => Some(usize::from(entry)),
         }
     }
 }
@@ -350,7 +394,7 @@ const NAMES: &[&str] = &[
 const COUNT: usize = NAMES.len();
 const WORDS: usize = COUNT.div_ceil(64);
 
-const _: () = assert!(COUNT <= u16::MAX as usize);
+const _: () = assert!(COUNT <= index_from_le_bytes(u16::MAX.to_le_bytes()));
 
 type ByName = blaze_phf::Phf<{ blaze_phf::slots(COUNT) }, { blaze_phf::buckets(COUNT) }>;
 /// For building the tables below in `const`; run time reads [`BY_NAME_TABLE`].
@@ -399,7 +443,7 @@ const ENTRY_COUNT: usize = {
     count
 };
 
-const _: () = assert!(ENTRY_COUNT < NO_ENTRY as usize);
+const _: () = assert!(ENTRY_COUNT < index_from_le_bytes(NO_ENTRY.to_le_bytes()));
 
 /// The feature of each entry and the arch of its table.
 const ENTRIES: [(u16, u8); ENTRY_COUNT] = {
@@ -410,7 +454,7 @@ const ENTRIES: [(u16, u8); ENTRY_COUNT] = {
         let table = TARGET_FEATURE_IMPLICATIONS_RAW[arch];
         let mut i = 0;
         while i < table.len() {
-            entries[at] = (TargetFeature::named(table[i].0).0, arch as u8);
+            entries[at] = (TargetFeature::named(table[i].0).0, arch.to_le_bytes()[0]);
             at += 1;
             i += 1;
         }
@@ -430,7 +474,7 @@ const ENTRY_OF_TABLE: [[u16; COUNT]; ARCHES] = {
     let mut at = 0;
     while at < ENTRY_COUNT {
         let (feature, arch) = entries[at];
-        table[arch as usize][feature as usize] = at as u16;
+        table[index_from_le_bytes([arch])][index_from_le_bytes(feature.to_le_bytes())] = low_u16(at);
         at += 1;
     }
     table
@@ -451,7 +495,7 @@ const EDGES: [(u16, u16); EDGE_COUNT] = {
             let implied = table[i].2;
             let mut j = 0;
             while j < implied.len() {
-                edges[at] = (entry as u16, TargetFeature::named(implied[j]).0);
+                edges[at] = (low_u16(entry), TargetFeature::named(implied[j]).0);
                 at += 1;
                 j += 1;
             }
@@ -481,11 +525,11 @@ static IMPLIED: [TargetFeatureSet; ENTRY_COUNT] = {
         let mut e = 0;
         while e < EDGE_COUNT {
             let (from, to) = edges[e];
-            let from = from as usize;
-            let arch = entries[from].1 as usize;
-            let merged = match entry_of[arch][to as usize] {
+            let from = index_from_le_bytes(from.to_le_bytes());
+            let arch = index_from_le_bytes([entries[from].1]);
+            let merged = match entry_of[arch][index_from_le_bytes(to.to_le_bytes())] {
                 NO_ENTRY => rows[from].with(TargetFeature(to)),
-                to_entry => rows[from].union(&rows[to_entry as usize]),
+                to_entry => rows[from].union(&rows[index_from_le_bytes(to_entry.to_le_bytes())]),
             };
             if !merged.same(&rows[from]) {
                 rows[from] = merged;

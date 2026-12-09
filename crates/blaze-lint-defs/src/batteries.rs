@@ -831,11 +831,11 @@ const FIRST_LETTER_RANGES: [(u8, u8); 26] = {
     let mut i = 0usize;
     while i < LEN {
         let b = BATTERY_REPLACEMENTS[i].external_crate.as_bytes()[0];
-        let bucket = (b - b'a') as usize;
+        let bucket = super::index_from_le_bytes([b - b'a']);
         if ranges[bucket].0 == ranges[bucket].1 {
-            ranges[bucket] = (i as u8, (i + 1) as u8);
+            ranges[bucket] = (i.to_le_bytes()[0], (i + 1).to_le_bytes()[0]);
         } else {
-            ranges[bucket].1 = (i + 1) as u8;
+            ranges[bucket].1 = (i + 1).to_le_bytes()[0];
         }
         i += 1;
     }
@@ -857,7 +857,7 @@ pub fn lookup_external_crate_index(external_crate: &str) -> Option<usize> {
     if !first.is_ascii_lowercase() {
         return None;
     }
-    let (start, end) = FIRST_LETTER_RANGES[(first - b'a') as usize];
+    let (start, end) = FIRST_LETTER_RANGES[usize::from(first - b'a')];
     if start == end {
         return None;
     }

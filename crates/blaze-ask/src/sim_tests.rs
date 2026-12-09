@@ -40,7 +40,7 @@ fn heap() -> Alloc<'static> {
 const MOST_FACTS: usize = 8;
 
 fn need(f: usize) -> Need {
-    Need::whole(Fact::Head, Subject(ContentId([f as u8 + 1; 32])))
+    Need::whole(Fact::Head, Subject(ContentId([u8::try_from(f).expect("at most eight facts") + 1; 32])))
 }
 
 fn fact_of(n: &Need) -> usize {
@@ -48,7 +48,7 @@ fn fact_of(n: &Need) -> usize {
 }
 
 fn value(f: usize) -> u32 {
-    100 + f as u32
+    100 + u32::try_from(f).expect("at most eight facts")
 }
 
 struct World {
@@ -196,15 +196,15 @@ fn case(tape: &Tape, p: P) -> Result<(), Broke> {
     let w = world(tape, tape.coin("plant a cycle"));
     let alloc = blaze_own::testing::heap().alloc();
     let bodies = w.early.len();
-    let board = Board::new_in(64, bodies as u32 + 1, alloc).map_err(|e| Broke::Harness(format_in!(alloc, "{e}").as_str().into()))?;
-    let observer = TaskId(bodies as u32);
+    let board = Board::new_in(64, u32::try_from(bodies).expect("at most three bodies") + 1, alloc).map_err(|e| Broke::Harness(format_in!(alloc, "{e}").as_str().into()))?;
+    let observer = TaskId(u32::try_from(bodies).expect("at most three bodies"));
     let plant = match p {
         P::Ask(pl) => pl,
         P::Clean | P::Restart => Plant::Clean,
     };
     let mut bs: SVec<Body<'_>> = (0..bodies)
         .map(|b| Body {
-            asker: Asker::new(AskerOpts { board: &board, me: TaskId(b as u32), alloc, plant, .. }),
+            asker: Asker::new(AskerOpts { board: &board, me: TaskId(u32::try_from(b).expect("at most three bodies")), alloc, plant, .. }),
             pending: None,
             gate_i: 0,
             late_i: 0,
@@ -302,7 +302,7 @@ fn case(tape: &Tape, p: P) -> Result<(), Broke> {
             }
         }
         for t in woken {
-            if let Some(o) = bs.get_mut(t.0 as usize) {
+            if let Some(o) = bs.get_mut(usize::try_from(t.0).expect("task index fits usize")) {
                 o.parked = false;
             }
         }

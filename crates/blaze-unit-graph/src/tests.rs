@@ -1966,7 +1966,7 @@ fn host_units_resolves_target_specific_renamed_deps_weak_features_and_dep_build_
     let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V2, a());
     host_res.member(LockId(0), ps[0].facts()).expect("app");
     for i in 1..ps.len() {
-        host_res.package(LockId(i as u32), Some(ps[i].facts())).expect("pkg");
+        host_res.package(LockId(u32::try_from(i).expect("package index fits in u32")), Some(ps[i].facts())).expect("pkg");
     }
     let host_graph = match host_res.pass().expect("host pass") {
         Pass::Done(g) => g,
@@ -2080,7 +2080,7 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
         wasm_roots.push(HostUnitAsk {
             package: unit.package,
             kind,
-            side: host_graph.host_unit_side(UnitId(idx as u32)),
+            side: host_graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))),
             features,
         });
     }
@@ -2147,7 +2147,7 @@ fn host_units_resolver_v1_unifies_features_from_inactive_linux_and_active_wasi_b
     let mut wasm_res = Resolution::for_host_units(&lock, &wasi_desc, wasm_roots, Resolver::V1, a());
     wasm_res.member(LockId(0), ps[0].facts()).expect("app");
     for i in 1..ps.len() {
-        wasm_res.package(LockId(i as u32), Some(ps[i].facts())).expect("pkg");
+        wasm_res.package(LockId(u32::try_from(i).expect("package index fits in u32")), Some(ps[i].facts())).expect("pkg");
     }
     let wasm_graph = match wasm_res.pass().expect("wasi resolver 1 pass") {
         Pass::Done(g) => g,
@@ -2205,7 +2205,7 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
     let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V2, a());
     host_res.member(LockId(0), ps[0].facts()).expect("app");
     for i in 1..ps.len() {
-        host_res.package(LockId(i as u32), Some(ps[i].facts())).expect("pkg");
+        host_res.package(LockId(u32::try_from(i).expect("package index fits in u32")), Some(ps[i].facts())).expect("pkg");
     }
     let host_graph = match host_res.pass().expect("host pass") {
         Pass::Done(g) => g,
@@ -2219,7 +2219,7 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
         .find(|(_, u)| u.name.as_str() == "libc" && u.kind == UnitKind::BuildScript)
         .expect("host libc build script");
     assert_eq!(host_libc_bs.feature_side, HostFeatureSide::Host);
-    assert_eq!(host_graph.host_unit_side(UnitId(host_libc_idx as u32)), HostFeatureSide::Host);
+    assert_eq!(host_graph.host_unit_side(UnitId(u32::try_from(host_libc_idx).expect("unit index fits in u32"))), HostFeatureSide::Host);
     assert!(host_libc_bs.features.iter().map(|f| f.as_str()).eq(["default", "std"]));
 
     // Seed cross-platform host-unit resolution from all BuildScript/ProcMacro units of host_graph.
@@ -2237,7 +2237,7 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
         wasm_roots.push(HostUnitAsk {
             package: unit.package,
             kind,
-            side: host_graph.host_unit_side(UnitId(idx as u32)),
+            side: host_graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))),
             features,
         });
     }
@@ -2260,7 +2260,7 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
         .find(|(_, u)| u.name.as_str() == "libc" && u.kind == UnitKind::BuildScript)
         .expect("wasi libc build script");
     assert_eq!(wasm_libc_bs.feature_side, HostFeatureSide::Host);
-    assert_eq!(wasm_graph.host_unit_side(UnitId(wasm_libc_idx as u32)), HostFeatureSide::Host);
+    assert_eq!(wasm_graph.host_unit_side(UnitId(u32::try_from(wasm_libc_idx).expect("unit index fits in u32"))), HostFeatureSide::Host);
     assert!(wasm_libc_bs.features.iter().map(|f| f.as_str()).eq(["default", "std"]));
 
     // Encode/decode round-trip must preserve `feature_side == HostFeatureSide::Host` even with no server.
@@ -2268,7 +2268,7 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
     let decoded = record::decode(&encoded, a()).expect("decode wasm graph");
     let decoded_bs = &decoded.graph.units[wasm_libc_idx];
     assert_eq!(decoded_bs.feature_side, HostFeatureSide::Host);
-    assert_eq!(decoded.graph.host_unit_side(UnitId(wasm_libc_idx as u32)), HostFeatureSide::Host);
+    assert_eq!(decoded.graph.host_unit_side(UnitId(u32::try_from(wasm_libc_idx).expect("unit index fits in u32"))), HostFeatureSide::Host);
     assert_eq!(
         record::encode(&decoded.graph, &decoded.target, &decoded.host, a()).expect("re-encode").as_slice(),
         encoded.as_slice()
@@ -2309,7 +2309,7 @@ fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
     let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V2, a());
     host_res.member(LockId(0), ps[0].facts()).expect("app");
     for i in 1..ps.len() {
-        host_res.package(LockId(i as u32), Some(ps[i].facts())).expect("pkg");
+        host_res.package(LockId(u32::try_from(i).expect("package index fits in u32")), Some(ps[i].facts())).expect("pkg");
     }
     let host_graph = match host_res.pass().expect("host pass") {
         Pass::Done(g) => g,
@@ -2330,7 +2330,7 @@ fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
         wasm_roots.push(HostUnitAsk {
             package: unit.package,
             kind,
-            side: host_graph.host_unit_side(UnitId(idx as u32)),
+            side: host_graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))),
             features,
         });
     }
@@ -2350,7 +2350,7 @@ fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
         for (idx, u) in graph.units.iter().enumerate() {
             if u.name.as_str() == "libc" && u.kind == UnitKind::BuildScript {
                 assert!(u.features.iter().map(|f| f.as_str()).eq(["default", "std"]));
-                sides.push(graph.host_unit_side(UnitId(idx as u32)));
+                sides.push(graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))));
             }
         }
         sides.sort();
@@ -2389,7 +2389,7 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
     let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V1, a());
     host_res.member(LockId(0), ps[0].facts()).expect("app");
     for i in 1..ps.len() {
-        host_res.package(LockId(i as u32), Some(ps[i].facts())).expect("pkg");
+        host_res.package(LockId(u32::try_from(i).expect("package index fits in u32")), Some(ps[i].facts())).expect("pkg");
     }
     let host_graph = match host_res.pass().expect("host pass") {
         Pass::Done(g) => g,
@@ -2400,11 +2400,11 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
     for (idx, unit) in host_graph.units.iter().enumerate() {
         let kind = match unit.kind {
             UnitKind::BuildScript => {
-                assert_eq!(host_graph.host_unit_side(UnitId(idx as u32)), HostFeatureSide::Target);
+                assert_eq!(host_graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))), HostFeatureSide::Target);
                 HostUnitKind::BuildScript
             }
             UnitKind::ProcMacro => {
-                assert_eq!(host_graph.host_unit_side(UnitId(idx as u32)), HostFeatureSide::Host);
+                assert_eq!(host_graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))), HostFeatureSide::Host);
                 HostUnitKind::ProcMacro
             }
             _ => continue,
@@ -2416,7 +2416,7 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
         wasm_roots.push(HostUnitAsk {
             package: unit.package,
             kind,
-            side: host_graph.host_unit_side(UnitId(idx as u32)),
+            side: host_graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))),
             features,
         });
     }
@@ -2441,7 +2441,7 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
         .enumerate()
         .find(|(_, u)| u.name.as_str() == "pm" && u.kind == UnitKind::BuildScript)
         .expect("wasm pm build script");
-    assert_eq!(wasm_graph.host_unit_side(UnitId(pm_bs_idx as u32)), HostFeatureSide::Target);
+    assert_eq!(wasm_graph.host_unit_side(UnitId(u32::try_from(pm_bs_idx).expect("unit index fits in u32"))), HostFeatureSide::Target);
 }
 
 /// Issue #601 (`-Z bindeps`): a workspace containing a member with an artifact dependency loads

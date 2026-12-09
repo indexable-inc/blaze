@@ -1143,7 +1143,7 @@ fn emit_ptx_stencil2d<W: Write>(
 ) -> fmt::Result {
     let r = u32::from(radius);
     let diam = r * 2 + 1;
-    let inv_area = 1.0_f32 / ((diam * diam) as f32);
+    let inv_area = 1.0_f32 / crate::numeric::u32_to_f32(diam * diam);
     let tile_halo_w = 16 + 2 * r;
     let smem_bytes = tile_halo_w.saturating_mul(tile_halo_w).saturating_mul(4).max(16);
 
