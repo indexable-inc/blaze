@@ -2772,22 +2772,28 @@ fn optimize_export_stage_b(
     } else {
         defaults.simd_width
     };
+    let mut pgo_config = defaults.pgo_config;
+    // Per-body LTO rewrites one `ModuleBody` in place without registering synthesized helper bodies.
+    pgo_config.enable_fastpath_split = false;
+    pgo_config.enable_sese_outline = false;
     let config = StageBOptConfig {
         opt_level: defaults.opt_level,
         simd_width,
         egraph_fuel: defaults.egraph_fuel,
         autovec_fuel: defaults.autovec_fuel,
-        pgo_config: defaults.pgo_config,
+        rust_mem_config: defaults.rust_mem_config,
+        pgo_config,
         dependence_oracle: defaults.dependence_oracle,
         // The F4 record projects body and call-site weights, independently of block/edge counters.
         pgo_profile: PgoProfileView { entry_count, call_sites: call_sites.as_slice(), ..PgoProfileView::default() },
         callees: StageBCallees { body: body.id, directory },
     };
     let out = optimize_stage_b_pipeline(view, &config, scratch)?;
-    if out.func.view() == view {
+    let optimized_func = out.drop_helpers_with(scratch);
+    if optimized_func.view() == view {
         return Ok(false);
     }
-    body.func = out.func.view().to_func_in(shared);
+    body.func = optimized_func.view().to_func_in(shared);
     Ok(true)
 }
 

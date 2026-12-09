@@ -1,15 +1,16 @@
 //! Deterministic Simulation Tests (DST) and planted-bug controls for the Stage B CPU
-//! optimization pipeline (`egraph_bce`, `cpu_autovec`, `pgo_inline_outline`).
+//! optimization pipeline (`rust_mem_opt`, `egraph_bce`, `cpu_autovec`, `pgo_inline_outline`).
 //!
 //! Includes a zero-`std`, zero-`unsafe` Stage B fixture reference evaluator supporting scalar
 //! integer/float ops, 128-bit `NEON` and 256-bit `AVX2` vectors, vector loads/stores,
-//! reductions, exact trap codes, and direct calls.
+//! reductions, exact trap codes, bulk memory, relocated data, and direct calls.
+#![blaze::sans_io]
 
 use core::fmt;
 
 use blaze_lir::builder::{Builder, MemAttrs, Param, Variadic};
 use blaze_lir::eval::{Outcome as LirOutcome, Val as LirVal, run_in as lir_run_in};
-use blaze_lir::func::{BlockKind, Conv, RefId, RefKind};
+use blaze_lir::func::{BlockKind, Conv, DataId, RefId, RefKind};
 use blaze_lir::{Block, Flags, Func, IntCond, Op, Ty, Value, View};
 use blaze_own::cap::Vec;
 use blaze_own::testing::heap;
@@ -29,7 +30,8 @@ use super::pgo_inline_outline::{
     PgoInlineOutlineConfig, PgoProfileView, SliceCalleeProvider,
 };
 use super::{
-    OptLevel, StageBOptConfig, const_float_of, const_int_of, eval_fcmp_f64, eval_icmp, guard_vec,
+    OptLevel, RustMemOptConfig, StageBOptConfig, const_float_of, const_int_of, drop_outlined_helpers,
+    eval_fcmp_f64, eval_icmp, guard_vec,
     optimize_stage_b_pipeline, sign_extend, width_mask,
 };
 
@@ -52,6 +54,7 @@ enum SimVal {
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum EvalOutcome {
     Returned([u128; 2], usize),
+    ReturnedVals([SimVal; 2], usize),
     Trapped(u32),
     Unreachable,
     OutOfBounds,
@@ -67,23 +70,46 @@ struct EvalReport {
 
 struct MemBuffer {
     bytes: Vec<u8>,
+    alive: bool,
+    is_stack_slot: bool,
+    read_only: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PtrReloc {
+    buf: u32,
+    offset: usize,
+    len: usize,
+    value: SimVal,
 }
 
 struct EvalMem<'a> {
     alloc: Alloc<'a>,
     bufs: Vec<MemBuffer>,
+    data_ptr_relocs: Vec<PtrReloc>,
 }
 
 impl<'a> EvalMem<'a> {
     fn new(alloc: Alloc<'a>) -> Self {
-        Self { alloc, bufs: with alloc = alloc { Vec::new() } }
+        with alloc = alloc {
+            Self { alloc, bufs: Vec::new(), data_ptr_relocs: Vec::new() }
+        }
     }
 
     fn alloc_buf(&mut self, len: usize) -> u32 {
+        self.alloc_filled(len, 0)
+    }
+
+    fn alloc_filled(&mut self, len: usize, byte: u8) -> u32 {
         let id = self.bufs.len() as u32;
         let alloc = self.alloc;
         with alloc = alloc {
-            self.bufs.push(MemBuffer { bytes: Vec::from_elem(0u8, len) });
+            self.bufs.push(MemBuffer {
+                bytes: Vec::from_elem(byte, len),
+                alive: true,
+                is_stack_slot: false,
+                read_only: false,
+            });
         }
         id
     }
@@ -118,30 +144,182 @@ impl<'a> EvalMem<'a> {
         id
     }
 
-    fn read_bytes(&self, buf: u32, offset: i64, len: usize) -> Option<&[u8]> {
-        let b = self.bufs.get(buf as usize)?;
-        let start = usize::try_from(offset).ok()?;
-        let end = start.checked_add(len)?;
-        b.bytes.as_slice().get(start..end)
+    fn access_range(
+        &self,
+        buf: u32,
+        offset: i64,
+        len: usize,
+        write: bool,
+    ) -> Result<core::ops::Range<usize>, EvalOutcome> {
+        let b = self.bufs.get(buf as usize).ok_or(EvalOutcome::OutOfBounds)?;
+        if !b.alive {
+            return Err(EvalOutcome::EvalFailed("use of dead buffer"));
+        }
+        if write && b.read_only {
+            return Err(EvalOutcome::EvalFailed("write to read-only buffer"));
+        }
+        let start = usize::try_from(offset).map_err(|_| EvalOutcome::OutOfBounds)?;
+        let end = start.checked_add(len).ok_or(EvalOutcome::OutOfBounds)?;
+        if end > b.bytes.len() {
+            return Err(EvalOutcome::OutOfBounds);
+        }
+        Ok(start..end)
     }
 
-    fn write_bytes(&mut self, buf: u32, offset: i64, data: &[u8]) -> bool {
-        let index = buf as usize;
-        if index >= self.bufs.len() {
-            return false;
+    fn checked_read(&self, buf: u32, offset: i64, len: usize) -> Result<&[u8], EvalOutcome> {
+        let range = self.access_range(buf, offset, len, false)?;
+        Ok(&self.bufs[buf as usize].bytes.as_slice()[range])
+    }
+
+    fn forget_relocs(&mut self, buf: u32, range: core::ops::Range<usize>) {
+        if range.is_empty() {
+            return;
         }
-        let b = &mut self.bufs[index];
-        let Ok(start) = usize::try_from(offset) else {
-            return false;
-        };
-        let Some(end) = start.checked_add(data.len()) else {
-            return false;
-        };
-        if end > b.bytes.len() {
-            return false;
+        let mut i = 0;
+        while i < self.data_ptr_relocs.len() {
+            let r = self.data_ptr_relocs[i];
+            if r.buf == buf && r.offset < range.end && range.start < r.offset + r.len {
+                self.data_ptr_relocs.remove_swap(i);
+            } else {
+                i += 1;
+            }
         }
-        b.bytes.as_mut_slice()[start..end].copy_from_slice(data);
-        true
+    }
+
+    fn write_bytes(&mut self, buf: u32, offset: i64, data: &[u8]) -> Result<(), EvalOutcome> {
+        let range = self.access_range(buf, offset, data.len(), true)?;
+        self.forget_relocs(buf, range.clone());
+        self.bufs[buf as usize].bytes.as_mut_slice()[range].copy_from_slice(data);
+        Ok(())
+    }
+
+    fn record_ptr(&mut self, buf: u32, offset: usize, len: usize, value: SimVal) {
+        let alloc = self.alloc;
+        with alloc = alloc {
+            self.data_ptr_relocs.push(PtrReloc { buf, offset, len, value });
+        }
+    }
+
+    fn set_slot_liveness(&mut self, id: u32, alive: bool) {
+        let b = &mut self.bufs[id as usize];
+        b.alive = alive;
+        b.bytes.as_mut_slice().fill(if alive { 0xCC } else { 0xDD });
+        let len = b.bytes.len();
+        self.forget_relocs(id, 0..len);
+    }
+
+    fn materialize_data(
+        &mut self,
+        view: View<'_>,
+        reference: RefId,
+        data_bufs: &mut [Option<u32>],
+    ) -> Result<u32, EvalOutcome> {
+        let reference = view.reference(reference);
+        if reference.kind != RefKind::Data as u32 {
+            return Err(EvalOutcome::EvalFailed("unsupported data relocation target"));
+        }
+        let data = DataId(reference.place);
+        if let Some(buf) = data_bufs[data.index()] {
+            return Ok(buf);
+        }
+        let bytes = view.data_bytes_of(data);
+        let buf = self.alloc_buf(bytes.len());
+        data_bufs[data.index()] = Some(buf);
+        self.write_bytes(buf, 0, bytes)?;
+        let ptr_len = view.head.ptr_bits as usize / 8;
+        for reloc in view.data_relocs_of(data) {
+            let target = self.materialize_data(view, RefId(reloc.target), data_bufs)?;
+            let address = Self::ptr_addr(target, reloc.addend).to_le_bytes();
+            self.write_bytes(buf, i64::from(reloc.offset), &address[..ptr_len])?;
+            self.record_ptr(
+                buf,
+                reloc.offset as usize,
+                ptr_len,
+                SimVal::Ptr { buf: target, offset: reloc.addend },
+            );
+        }
+        self.bufs[buf as usize].read_only = true;
+        Ok(buf)
+    }
+
+    fn eval_bulk(
+        &mut self,
+        op: Op,
+        dst: SimVal,
+        src: SimVal,
+        len: usize,
+    ) -> Result<SimVal, EvalOutcome> {
+        if op == Op::Memcmp && len == 0 {
+            return Ok(SimVal::Scalar(0));
+        }
+        let SimVal::Ptr { buf: dst_buf, offset: dst_off } = dst else {
+            return Err(EvalOutcome::EvalFailed("bulk memory operation with non-ptr"));
+        };
+        if op == Op::Memset {
+            let SimVal::Scalar(byte) = src else {
+                return Err(EvalOutcome::EvalFailed("memset with non-scalar byte"));
+            };
+            let range = self.access_range(dst_buf, dst_off, len, true)?;
+            self.forget_relocs(dst_buf, range.clone());
+            self.bufs[dst_buf as usize].bytes.as_mut_slice()[range].fill(byte as u8);
+            return Ok(SimVal::Uninit);
+        }
+        let SimVal::Ptr { buf: src_buf, offset: src_off } = src else {
+            return Err(EvalOutcome::EvalFailed("bulk memory operation with non-ptr source"));
+        };
+        let source = self.checked_read(src_buf, src_off, len)?;
+        if op == Op::Memcmp {
+            let lhs = self.checked_read(dst_buf, dst_off, len)?;
+            let diff = lhs
+                .iter()
+                .zip(source)
+                .find_map(|(&a, &b)| (a != b).then_some(i32::from(a) - i32::from(b)))
+                .unwrap_or(0);
+            return Ok(SimVal::Scalar(diff as u32 as u128));
+        }
+
+        let dest = self.access_range(dst_buf, dst_off, len, true)?;
+        let alloc = self.alloc;
+        let bytes = guard_vec(with alloc = alloc { Vec::from_slice(source) }, alloc);
+        let mut relocs = guard_vec(with alloc = alloc { Vec::new() }, alloc);
+        let start = src_off as usize;
+        for &r in self.data_ptr_relocs.as_slice() {
+            if r.buf == src_buf && r.offset >= start && r.offset + r.len <= start + len {
+                with alloc = alloc {
+                    relocs.push(r);
+                }
+            }
+        }
+        self.write_bytes(dst_buf, dst_off, bytes.as_slice())?;
+        for r in relocs.as_slice() {
+            self.record_ptr(dst_buf, dest.start + (r.offset - start), r.len, r.value);
+        }
+        Ok(SimVal::Uninit)
+    }
+
+    fn eval_allocator(&mut self, name: &str, args: &[SimVal]) -> Result<SimVal, EvalOutcome> {
+        match (name, args) {
+            ("__rust_alloc" | "__rust_alloc_zeroed", [SimVal::Scalar(size), SimVal::Scalar(_)]) => {
+                let size = usize::try_from(*size).map_err(|_| EvalOutcome::OutOfBounds)?;
+                let byte = if name == "__rust_alloc" { 0xAA } else { 0 };
+                Ok(SimVal::Ptr { buf: self.alloc_filled(size, byte), offset: 0 })
+            }
+            (
+                "__rust_dealloc",
+                [SimVal::Ptr { buf, offset: 0 }, SimVal::Scalar(_), SimVal::Scalar(_)],
+            ) => {
+                let b = self.bufs.get_mut(*buf as usize).ok_or(EvalOutcome::OutOfBounds)?;
+                if b.is_stack_slot || b.read_only {
+                    return Err(EvalOutcome::EvalFailed("dealloc of non-heap buffer"));
+                }
+                if !b.alive {
+                    return Err(EvalOutcome::EvalFailed("double free"));
+                }
+                b.alive = false;
+                Ok(SimVal::Uninit)
+            }
+            _ => Err(EvalOutcome::EvalFailed("invalid allocator call")),
+        }
     }
 
     fn ptr_addr(buf: u32, offset: i64) -> u64 {
@@ -155,6 +333,7 @@ impl<'a> EvalMem<'a> {
             buf.bytes.drop_with(alloc);
         }
         self.bufs.drop_with(alloc);
+        self.data_ptr_relocs.drop_with(alloc);
     }
 }
 
@@ -265,28 +444,55 @@ fn eval_stage_b<C: CalleeProvider>(
     depth: u32,
     alloc: Alloc<'_>,
 ) -> EvalReport {
-    let fail = |why: &'static str, vops: u64| EvalReport {
-        outcome: EvalOutcome::EvalFailed(why),
-        vec_ops_executed: vops,
-    };
     if depth > MAX_CALL_DEPTH {
         return EvalReport { outcome: EvalOutcome::OutOfFuel, vec_ops_executed: 0 };
     }
-    let n_insts = view.len();
-    let mut vals = guard_vec(
-        with alloc = alloc { Vec::from_elem(SimVal::Uninit, n_insts) },
-        alloc,
-    );
     let mut slot_bufs = guard_vec(
         with alloc = alloc { Vec::with_capacity(view.slots.len()) },
         alloc,
     );
     for slot in view.slots {
-        let id = mem.alloc_buf(slot.size as usize);
+        let id = mem.alloc_filled(slot.size as usize, 0xCC);
+        mem.bufs[id as usize].is_stack_slot = true;
         with alloc = alloc {
             slot_bufs.push(id);
         }
     }
+    // Slots without an explicit SlotLive are live for the entire frame.
+    for inst in 0..view.len() {
+        if view.op(inst) == Op::SlotLive {
+            let slot = view.operands(inst).slot();
+            mem.set_slot_liveness(slot_bufs[slot.index()], false);
+        }
+    }
+    let report = eval_stage_b_frame(view, args, mem, callees, depth, alloc, slot_bufs.as_slice());
+    for &buf in slot_bufs.as_slice() {
+        mem.set_slot_liveness(buf, false);
+    }
+    report
+}
+
+fn eval_stage_b_frame<C: CalleeProvider>(
+    view: View<'_>,
+    args: &[SimVal],
+    mem: &mut EvalMem<'_>,
+    callees: &C,
+    depth: u32,
+    alloc: Alloc<'_>,
+    slot_bufs: &[u32],
+) -> EvalReport {
+    let fail = |why: &'static str, vops: u64| EvalReport {
+        outcome: EvalOutcome::EvalFailed(why),
+        vec_ops_executed: vops,
+    };
+    let mut vals = guard_vec(
+        with alloc = alloc { Vec::from_elem(SimVal::Uninit, view.len()) },
+        alloc,
+    );
+    let mut data_bufs = guard_vec(
+        with alloc = alloc { Vec::from_elem(None, view.datas.len()) },
+        alloc,
+    );
 
     let entry_params = view.params(Block(0));
     if args.len() != entry_params.len() {
@@ -331,6 +537,12 @@ fn eval_stage_b<C: CalleeProvider>(
                     let s = o.slot();
                     vals[inst] = SimVal::Ptr { buf: slot_bufs[s.index()], offset: 0 };
                 }
+                Op::DataAddr => {
+                    match mem.materialize_data(view, o.reference(), data_bufs.as_mut_slice()) {
+                        Ok(buf) => vals[inst] = SimVal::Ptr { buf, offset: 0 },
+                        Err(outcome) => return EvalReport { outcome, vec_ops_executed },
+                    }
+                }
                 Op::Assume => {
                     let SimVal::Scalar(cond) = vals[o.value().index()] else {
                         return fail("assume of non-scalar", vec_ops_executed);
@@ -339,7 +551,9 @@ fn eval_stage_b<C: CalleeProvider>(
                         return fail("violated assume", vec_ops_executed);
                     }
                 }
-                Op::SlotLive | Op::SlotDead => {}
+                Op::SlotLive | Op::SlotDead => {
+                    mem.set_slot_liveness(slot_bufs[o.slot().index()], op == Op::SlotLive);
+                }
                 Op::PtrAdd => {
                     let p = vals[o.value().index()];
                     let off_v = o.value();
@@ -371,9 +585,18 @@ fn eval_stage_b<C: CalleeProvider>(
                         return fail("vector load wider than 256 bits", vec_ops_executed);
                     }
                     let byte_len = bits.div_ceil(8) as usize;
-                    let Some(slice) = mem.read_bytes(buf, total_off, byte_len) else {
-                        return EvalReport { outcome: EvalOutcome::OutOfBounds, vec_ops_executed };
+                    let slice = match mem.checked_read(buf, total_off, byte_len) {
+                        Ok(slice) => slice,
+                        Err(outcome) => return EvalReport { outcome, vec_ops_executed },
                     };
+                    if ty == Ty::PTR {
+                        if let Some(reloc) = mem.data_ptr_relocs.as_slice().iter().find(|r| {
+                            r.buf == buf && r.offset == total_off as usize && r.len == byte_len
+                        }) {
+                            vals[inst] = reloc.value;
+                            continue;
+                        }
+                    }
                     if ty.is_vector() {
                         let mut bytes = [0u8; 32];
                         bytes[..byte_len].copy_from_slice(slice);
@@ -402,7 +625,8 @@ fn eval_stage_b<C: CalleeProvider>(
                     }
                     let byte_len = bits.div_ceil(8) as usize;
                     let mut tmp = [0u8; 32];
-                    match vals[stored_v.index()] {
+                    let stored = vals[stored_v.index()];
+                    match stored {
                         SimVal::Scalar(val_bits) => {
                             let masked = val_bits & width_mask(bits);
                             for i in 0..byte_len {
@@ -413,10 +637,31 @@ fn eval_stage_b<C: CalleeProvider>(
                             tmp[..byte_len].copy_from_slice(&bytes[..byte_len]);
                             vec_ops_executed += 1;
                         }
-                        _ => return fail("store uninit or ptr", vec_ops_executed),
+                        SimVal::Ptr { buf, offset } => {
+                            let address = EvalMem::ptr_addr(buf, offset).to_le_bytes();
+                            tmp[..byte_len].copy_from_slice(&address[..byte_len]);
+                        }
+                        SimVal::Uninit => return fail("store uninit", vec_ops_executed),
                     }
-                    if !mem.write_bytes(buf, total_off, &tmp[..byte_len]) {
+                    if let Err(outcome) = mem.write_bytes(buf, total_off, &tmp[..byte_len]) {
+                        return EvalReport { outcome, vec_ops_executed };
+                    }
+                    if matches!(stored, SimVal::Ptr { .. }) {
+                        mem.record_ptr(buf, total_off as usize, byte_len, stored);
+                    }
+                }
+                Op::Memcpy | Op::Memset | Op::Memcmp => {
+                    let dst = vals[o.value().index()];
+                    let src = vals[o.value().index()];
+                    let SimVal::Scalar(len) = vals[o.value().index()] else {
+                        return fail("bulk memory operation with non-scalar length", vec_ops_executed);
+                    };
+                    let Ok(len) = usize::try_from(len) else {
                         return EvalReport { outcome: EvalOutcome::OutOfBounds, vec_ops_executed };
+                    };
+                    match mem.eval_bulk(op, dst, src, len) {
+                        Ok(value) => vals[inst] = value,
+                        Err(outcome) => return EvalReport { outcome, vec_ops_executed },
                     }
                 }
                 Op::Add
@@ -688,7 +933,7 @@ fn eval_stage_b<C: CalleeProvider>(
                     vals[inst] = SimVal::Scalar(acc);
                     vec_ops_executed += 1;
                 }
-                Op::Call => {
+                Op::Call | Op::TailCall => {
                     let ref_id = o.reference();
                     let _sig = o.sig();
                     let cargs = o.values();
@@ -704,42 +949,65 @@ fn eval_stage_b<C: CalleeProvider>(
                             arg_vals.push(vals[a.index()]);
                         }
                     }
+                    if op == Op::Call
+                        && matches!(info.name, "__rust_alloc" | "__rust_alloc_zeroed" | "__rust_dealloc")
+                    {
+                        match mem.eval_allocator(info.name, arg_vals.as_slice()) {
+                            Ok(value) => vals[inst] = value,
+                            Err(outcome) => return EvalReport { outcome, vec_ops_executed },
+                        }
+                        continue;
+                    }
+                    if op == Op::TailCall {
+                        for &buf in slot_bufs {
+                            mem.set_slot_liveness(buf, false);
+                        }
+                    }
                     // Execute the callee directly so even panic callees report their real trap code.
                     let sub =
                         eval_stage_b(info.view, arg_vals.as_slice(), mem, callees, depth + 1, alloc);
                     vec_ops_executed += sub.vec_ops_executed;
+                    if op == Op::TailCall {
+                        return EvalReport { outcome: sub.outcome, vec_ops_executed };
+                    }
                     match sub.outcome {
                         EvalOutcome::Returned(rv, count) => {
                             if count >= 1 {
                                 vals[inst] = SimVal::Scalar(rv[0]);
                             }
                         }
+                        EvalOutcome::ReturnedVals(rv, count) => {
+                            if count >= 1 {
+                                vals[inst] = rv[0];
+                            }
+                        }
                         other => return EvalReport { outcome: other, vec_ops_executed },
                     }
                 }
-                Op::Jump => {
-                    let t = o.target();
-                    let dst_params = view.params(t.block);
-                    edge_scratch.clear();
-                    for a in t.args.iter() {
-                        with alloc = alloc {
-                            edge_scratch.push(vals[a.index()]);
+                Op::Jump | Op::Br | Op::Switch => {
+                    let chosen = match op {
+                        Op::Br => {
+                            let SimVal::Scalar(c) = vals[o.value().index()] else {
+                                return fail("br non-scalar cond", vec_ops_executed);
+                            };
+                            let then = o.target();
+                            let otherwise = o.target();
+                            if c != 0 { then } else { otherwise }
                         }
-                    }
-                    for (k, p) in dst_params.enumerate() {
-                        vals[p] = edge_scratch[k];
-                    }
-                    cur_block = t.block.0;
-                    transferred = true;
-                    break;
-                }
-                Op::Br => {
-                    let SimVal::Scalar(c) = vals[o.value().index()] else {
-                        return fail("br non-scalar cond", vec_ops_executed);
+                        Op::Switch => {
+                            let key = o.value();
+                            let SimVal::Scalar(value) = vals[key.index()] else {
+                                return fail("switch non-scalar key", vec_ops_executed);
+                            };
+                            let default = o.target();
+                            o.cases(key).find(|(words, _)| {
+                                words.iter().rev().fold(0u128, |acc, &word| {
+                                    (acc << 32) | u128::from(word)
+                                }) == value
+                            }).map_or(default, |(_, target)| target)
+                        }
+                        _ => o.target(),
                     };
-                    let t_then = o.target();
-                    let t_else = o.target();
-                    let chosen = if c != 0 { t_then } else { t_else };
                     let dst_params = view.params(chosen.block);
                     edge_scratch.clear();
                     for a in chosen.args.iter() {
@@ -759,15 +1027,23 @@ fn eval_stage_b<C: CalleeProvider>(
                     if rvals.len() > 2 {
                         return fail("return arity > 2", vec_ops_executed);
                     }
-                    let mut out = [0u128; 2];
+                    let mut scalars = [0u128; 2];
+                    let mut values = [SimVal::Uninit; 2];
+                    let mut has_ptr = false;
                     for (k, v) in rvals.iter().enumerate() {
-                        let SimVal::Scalar(bits) = vals[v.index()] else {
-                            return fail("non-scalar return", vec_ops_executed);
-                        };
-                        out[k] = bits;
+                        values[k] = vals[v.index()];
+                        match values[k] {
+                            SimVal::Scalar(bits) => scalars[k] = bits,
+                            SimVal::Ptr { .. } => has_ptr = true,
+                            _ => return fail("return of uninit or vector", vec_ops_executed),
+                        }
                     }
                     return EvalReport {
-                        outcome: EvalOutcome::Returned(out, rvals.len()),
+                        outcome: if has_ptr {
+                            EvalOutcome::ReturnedVals(values, rvals.len())
+                        } else {
+                            EvalOutcome::Returned(scalars, rvals.len())
+                        },
                         vec_ops_executed,
                     };
                 }
@@ -1256,6 +1532,7 @@ fn stage_b_opt_pipeline_equivalence_dst() {
             egraph_fuel: EgraphBceFuel::aggressive(),
             autovec_fuel: AutovecFuel::default(),
             pgo_config: PgoInlineOutlineConfig::aggressive(),
+            rust_mem_config: RustMemOptConfig::default(),
             pgo_profile: PgoProfileView::default(),
             dependence_oracle: PresburgerDependenceOracle,
             callees: NoCallees,
@@ -1270,6 +1547,7 @@ fn stage_b_opt_pipeline_equivalence_dst() {
 
         let alg = build_algebraic_kernel(k, m, c1, c2, alloc);
         let opt_alg = optimize_stage_b_pipeline(alg.view(), &cfg, alloc).expect("opt alg");
+        drop_outlined_helpers(opt_alg.outlined_helpers, alloc);
         total_egraph_rewrites += u64::from(opt_alg.stats.egraph_rewrites_applied);
 
         let lir_res = lir_run_in(alg.view(), &[LirVal::Int(x as u64 as u128)], 10_000, alloc)
@@ -1329,6 +1607,7 @@ fn stage_b_opt_pipeline_equivalence_dst() {
         }
         let bce_fn = build_bce_slice_loop(false, alloc);
         let opt_bce = optimize_stage_b_pipeline(bce_fn.view(), &cfg, alloc).expect("opt bce");
+        drop_outlined_helpers(opt_bce.outlined_helpers, alloc);
         total_bce_eliminated += u64::from(opt_bce.stats.bce_checks_eliminated);
         if has_trap_code(opt_bce.func.view(), 1) {
             return Err(Broken::Oracle(OptMismatch::StructuralInvariant {
@@ -1382,6 +1661,7 @@ fn stage_b_opt_pipeline_equivalence_dst() {
         }
         let kb_fn = build_known_bits_masked_bce(mask_k, alloc);
         let opt_kb = optimize_stage_b_pipeline(kb_fn.view(), &cfg, alloc).expect("opt kb bce");
+        drop_outlined_helpers(opt_kb.outlined_helpers, alloc);
         total_bce_eliminated += u64::from(opt_kb.stats.bce_checks_eliminated);
         if has_trap_code(opt_kb.func.view(), 7) {
             return Err(Broken::Oracle(OptMismatch::StructuralInvariant {
@@ -1434,6 +1714,7 @@ fn stage_b_opt_pipeline_equivalence_dst() {
         };
         let vec_fn = build_elementwise_loop(elem_ty, bin_op, alloc);
         let opt_vec = optimize_stage_b_pipeline(vec_fn.view(), &cfg, alloc).expect("opt vec");
+        drop_outlined_helpers(opt_vec.outlined_helpers, alloc);
         total_loops_vec += u64::from(opt_vec.stats.autovec_loops_vectorized);
 
         let mut ma = EvalMem::new(alloc);
@@ -1547,6 +1828,7 @@ fn stage_b_opt_pipeline_equivalence_dst() {
         let init_acc = tape.int_in(-100i32..=100, "red_init") as u32 as u128;
         let red_fn = build_reduction_loop(Ty::I32, red_op, alloc);
         let opt_red = optimize_stage_b_pipeline(red_fn.view(), &cfg, alloc).expect("opt red");
+        drop_outlined_helpers(opt_red.outlined_helpers, alloc);
         total_loops_vec += u64::from(opt_red.stats.autovec_loops_vectorized);
 
         let mut ma = EvalMem::new(alloc);
@@ -1601,6 +1883,7 @@ fn stage_b_opt_pipeline_equivalence_dst() {
         }
         let slp_fn = build_slp_kernel(slp_lanes, Op::Add, alloc);
         let opt_slp = optimize_stage_b_pipeline(slp_fn.view(), &cfg, alloc).expect("opt slp");
+        drop_outlined_helpers(opt_slp.outlined_helpers, alloc);
         total_slp_packs += u64::from(opt_slp.stats.autovec_slp_packs);
         if !has_vector_width(opt_slp.func.view(), simd_width.bits()) {
             return Err(Broken::Oracle(OptMismatch::StructuralInvariant {
@@ -1700,8 +1983,11 @@ fn stage_b_opt_pipeline_equivalence_dst() {
             autovec_fuel: AutovecFuel::default(),
             pgo_config: PgoInlineOutlineConfig {
                 tiny_callee_insts: 0,
+                enable_fastpath_split: false,
+                enable_sese_outline: false,
                 ..PgoInlineOutlineConfig::default()
             },
+            rust_mem_config: RustMemOptConfig::default(),
             pgo_profile: PgoProfileView {
                 entry_count: 1_000,
                 blocks: &blk_weights,
@@ -1712,6 +1998,7 @@ fn stage_b_opt_pipeline_equivalence_dst() {
             callees: provider,
         };
         let opt_pgo = optimize_stage_b_pipeline(caller.view(), &pgo_cfg, alloc).expect("opt pgo");
+        drop_outlined_helpers(opt_pgo.outlined_helpers, alloc);
         total_hot_inlines += u64::from(opt_pgo.stats.pgo_hot_inlines);
         total_cold_outlined += u64::from(opt_pgo.stats.cold_blocks_outlined);
 
@@ -2350,6 +2637,953 @@ fn count_op(view: View<'_>, target: Op) -> usize {
     count
 }
 
+// Keep reference IDs stable across the fixtures and the caller used by the escape control.
+fn rust_alloc_refs(b: &mut Builder<Alloc<'_>>) -> [RefId; 3] {
+    core::array::from_fn(|place| b.reference(RefKind::Func, place as u32))
+}
+
+fn rust_allocator_fixture<'a>(dealloc: bool, alloc: Alloc<'a>) -> Func<Alloc<'a>> {
+    let mut b = Builder::new_in(64, alloc);
+    let int = Param::of(Ty::I64);
+    let ptr = Param::of(Ty::PTR);
+    let sig = if dealloc {
+        b.sig(Conv::C, Variadic::No, &[ptr, int, int], &[])
+    } else {
+        b.sig(Conv::C, Variadic::No, &[int, int], &[ptr])
+    };
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    if dealloc {
+        let _ = b.param(Ty::PTR);
+    }
+    let _ = b.param(Ty::I64);
+    let _ = b.param(Ty::I64);
+    // The evaluator supplies the allocator semantics by name.
+    b.trap(99);
+    b.finish_verified().expect("valid allocator fixture").into_func()
+}
+
+fn rust_allocator_entries<'a>(allocate: View<'a>, deallocate: View<'a>) -> [(RefId, CalleeInfo<'a>); 3] {
+    [
+        (RefId(0), CalleeInfo { name: "__rust_alloc", is_cold: false, is_panic: false, view: allocate }),
+        (RefId(1), CalleeInfo { name: "__rust_alloc_zeroed", is_cold: false, is_panic: false, view: allocate }),
+        (RefId(2), CalleeInfo { name: "__rust_dealloc", is_cold: false, is_panic: false, view: deallocate }),
+    ]
+}
+
+enum RustHeapFixture {
+    Stack { zeroed: bool, words: u32 },
+    Forward { reverse: bool },
+    Escape,
+}
+
+fn build_rust_heap_fixture(fixture: RustHeapFixture, alloc: Alloc<'_>) -> Func<Alloc<'_>> {
+    let mut b = Builder::new_in(64, alloc);
+    let int = Param::of(Ty::I64);
+    let ptr = Param::of(Ty::PTR);
+    let sig = match fixture {
+        RustHeapFixture::Stack { .. } => b.sig(Conv::C, Variadic::No, &[int], &[int]),
+        RustHeapFixture::Forward { .. } => {
+            b.sig(Conv::C, Variadic::No, &[ptr, ptr, int], &[Param::of(Ty::I32)])
+        }
+        RustHeapFixture::Escape => b.sig(Conv::C, Variadic::No, &[int, Param::of(Ty::I1)], &[ptr]),
+    };
+    b.set_signature(sig);
+    let [allocate, allocate_zeroed, deallocate] = rust_alloc_refs(&mut b);
+    let alloc_sig = b.sig(Conv::C, Variadic::No, &[int, int], &[ptr]);
+    let free_sig = b.sig(Conv::C, Variadic::No, &[ptr, int, int], &[]);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let attrs = MemAttrs::aligned(0);
+    match fixture {
+        RustHeapFixture::Stack { zeroed, words } => {
+            let value = b.param(Ty::I64);
+            let size = b.iconst(Ty::I64, u128::from(words * 8));
+            let align = b.iconst(Ty::I64, 8);
+            let allocator = if zeroed { allocate_zeroed } else { allocate };
+            let p = b.call(Flags::NONE, allocator, alloc_sig, &[size, align]);
+            b.store(Flags::NONE, value, p, 0, attrs);
+            let loaded = b.load(Ty::I64, Flags::NONE, p, 0, attrs);
+            let result = if zeroed {
+                let untouched = b.load(Ty::I64, Flags::NONE, p, ((words - 1) * 8) as i32, attrs);
+                b.binary(Op::Add, Flags::NONE, loaded, untouched)
+            } else {
+                loaded
+            };
+            let _ = b.call(Flags::NONE, deallocate, free_sig, &[p, size, align]);
+            b.ret(&[result]);
+        }
+        RustHeapFixture::Forward { reverse } => {
+            let src = b.param(Ty::PTR);
+            let other = b.param(Ty::PTR);
+            let len = b.param(Ty::I64);
+            let align = b.iconst(Ty::I64, 1);
+            let p = b.call(Flags::NONE, allocate, alloc_sig, &[len, align]);
+            b.bulk(Op::Memcpy, Flags::NONE, p, src, len, attrs);
+            let (left, right) = if reverse { (other, p) } else { (p, other) };
+            let result = b.memcmp(left, right, len, attrs);
+            let _ = b.call(Flags::NONE, deallocate, free_sig, &[p, len, align]);
+            b.ret(&[result]);
+        }
+        RustHeapFixture::Escape => {
+            let value = b.param(Ty::I64);
+            let release = b.param(Ty::I1);
+            let free = b.create_block(BlockKind::Normal);
+            let escape = b.create_block(BlockKind::Normal);
+            let size = b.iconst(Ty::I64, 8);
+            let p = b.call(Flags::NONE, allocate, alloc_sig, &[size, size]);
+            b.store(Flags::NONE, value, p, 0, attrs);
+            b.br(Flags::NONE, release, (free, &[]), (escape, &[]));
+            b.begin(free);
+            let _ = b.call(Flags::NONE, deallocate, free_sig, &[p, size, size]);
+            b.trap(17);
+            b.begin(escape);
+            b.ret(&[p]);
+        }
+    }
+    b.finish_verified().expect("valid Rust heap fixture").into_func()
+}
+
+/// The invariant: heap elimination preserves the loaded value and the byte comparison result.
+/// The refinement: both allocator variants become stack slots, and the read-only copy forwards.
+#[test]
+fn dst_rust_mem_heap2stack_and_heapfwd_equivalence() {
+    let alloc = heap().alloc();
+    let allocate = rust_allocator_fixture(false, alloc);
+    let deallocate = rust_allocator_fixture(true, alloc);
+    let entries = rust_allocator_entries(allocate.view(), deallocate.view());
+    let defaults = StageBOptConfig::for_arch(blaze_tier::Arch::Arm64, OptLevel::O2);
+    let cfg = StageBOptConfig {
+        opt_level: defaults.opt_level,
+        simd_width: defaults.simd_width,
+        egraph_fuel: defaults.egraph_fuel,
+        autovec_fuel: defaults.autovec_fuel,
+        pgo_config: PgoInlineOutlineConfig { tiny_callee_insts: 0, ..defaults.pgo_config },
+        rust_mem_config: defaults.rust_mem_config,
+        pgo_profile: defaults.pgo_profile,
+        dependence_oracle: defaults.dependence_oracle,
+        callees: SliceCalleeProvider { entries: &entries },
+    };
+
+    blaze_sim::check(Config::cases(64), |tape: &Tape| {
+        let value = tape.int_in(i64::MIN..=i64::MAX, "stored word") as u64 as u128;
+        let words = tape.int_in(2u32..=8, "allocation words");
+        let len = tape.int_in(1usize..=8, "string length");
+        let src = [tape.int_in(1u8..=253, "source byte"); 8];
+        let mut other = src;
+        let delta = tape.int_in(-1i16..=1, "tail byte difference");
+        other[len - 1] = (i16::from(other[len - 1]) - delta) as u8;
+        let reverse = tape.coin("reverse comparison");
+        let expected_cmp = i32::from(if reverse { -delta } else { delta }) as u32 as u128;
+
+        for (kernel, fixture, expected) in [
+            ("heap2stack_alloc", RustHeapFixture::Stack { zeroed: false, words }, value),
+            ("heap2stack_zeroed", RustHeapFixture::Stack { zeroed: true, words }, value),
+            ("heapfwd_string", RustHeapFixture::Forward { reverse }, expected_cmp),
+        ] {
+            let forwards = matches!(fixture, RustHeapFixture::Forward { .. });
+            let func = build_rust_heap_fixture(fixture, alloc);
+            let opt = optimize_stage_b_pipeline(func.view(), &cfg, alloc).expect("opt Rust heap fixture");
+            let eliminated = if forwards { opt.stats.heapfwd_eliminated } else { opt.stats.heap2stack_eliminated };
+            let optimized = opt.drop_helpers_with(alloc);
+            if eliminated == 0 {
+                return Err(Broken::Oracle(OptMismatch::StructuralInvariant {
+                    kernel,
+                    why: "expected the allocation to be eliminated",
+                }));
+            }
+            let run = |view| {
+                let mut mem = EvalMem::new(alloc);
+                let result = if forwards {
+                    let src = mem.alloc_i64_slice(&[i64::from_le_bytes(src)]);
+                    let other = mem.alloc_i64_slice(&[i64::from_le_bytes(other)]);
+                    eval_stage_b(view, &[
+                        SimVal::Ptr { buf: src, offset: 0 },
+                        SimVal::Ptr { buf: other, offset: 0 },
+                        SimVal::Scalar(len as u128),
+                    ], &mut mem, &cfg.callees, 0, alloc)
+                } else {
+                    eval_stage_b(view, &[SimVal::Scalar(value)], &mut mem, &cfg.callees, 0, alloc)
+                };
+                mem.free();
+                result.outcome
+            };
+            let before = run(func.view());
+            let after = run(optimized.view());
+            if before != EvalOutcome::Returned([expected, 0], 1) || before != after {
+                return Err(Broken::Oracle(OptMismatch::ValueOrMem {
+                    kernel, before, after, mem_differs: false,
+                }));
+            }
+        }
+        Ok(())
+    });
+}
+
+#[derive(Debug)]
+enum EscapeControlFailure {
+    UseAfterReturn,
+    Unexpected(EvalOutcome, EvalOutcome),
+}
+
+impl fmt::Display for EscapeControlFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UseAfterReturn => f.write_str("promoting the escaping allocation caused use after return"),
+            Self::Unexpected(before, after) => write!(f, "unexpected escape control result {before:?} -> {after:?}"),
+        }
+    }
+}
+
+blaze_sim::plants! {
+    enum EscapeControlPlant breaks EscapeControlFailure {
+        None,
+        PromoteEscape => EscapeControlFailure::UseAfterReturn,
+    }
+}
+
+/// The invariant: a pointer returned by an allocating callee remains readable in its caller.
+/// The refinement: permitting the otherwise rejected promotion causes a dead-buffer read.
+#[test]
+fn the_oracle_catches_escape_unsafe_heap2stack() {
+    use super::rust_mem_opt::{EscapeUnsafeHeap2Stack, NoRustMemPlant, optimize_rust_mem_with_policy};
+
+    let alloc = heap().alloc();
+    let allocate = rust_allocator_fixture(false, alloc);
+    let deallocate = rust_allocator_fixture(true, alloc);
+    let allocator_entries = rust_allocator_entries(allocate.view(), deallocate.view());
+    let allocators = SliceCalleeProvider { entries: &allocator_entries };
+    let escaping = build_rust_heap_fixture(RustHeapFixture::Escape, alloc);
+    let mut b = Builder::new_in(64, alloc);
+    let int = Param::of(Ty::I64);
+    let sig = b.sig(Conv::C, Variadic::No, &[int], &[int]);
+    let escape_sig = b.sig(Conv::C, Variadic::No, &[int, Param::of(Ty::I1)], &[Param::of(Ty::PTR)]);
+    b.set_signature(sig);
+    let _ = rust_alloc_refs(&mut b);
+    let escape_ref = b.reference(RefKind::Func, 3);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let value = b.param(Ty::I64);
+    let no_release = b.iconst(Ty::I1, 0);
+    let p = b.call(Flags::NONE, escape_ref, escape_sig, &[value, no_release]);
+    let loaded = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(0));
+    b.ret(&[loaded]);
+    let caller = b.finish_verified().expect("valid caller of escaping fixture").into_func();
+
+    blaze_sim::controls(Config::cases(64), |tape: &Tape, plant: EscapeControlPlant| {
+        let value = tape.int_in(i64::MIN..=i64::MAX, "escaping word") as u64 as u128;
+        let config = super::RustMemOptConfig::default();
+        let optimized = if plant.has(EscapeControlPlant::PromoteEscape) {
+            optimize_rust_mem_with_policy::<EscapeUnsafeHeap2Stack, _>(escaping.view(), &allocators, config, alloc)
+        } else {
+            optimize_rust_mem_with_policy::<NoRustMemPlant, _>(escaping.view(), &allocators, config, alloc)
+        }.expect("opt escaping allocation");
+        let run = |view| {
+            let [allocate, zeroed, deallocate] = allocator_entries;
+            let entries = [
+                allocate,
+                zeroed,
+                deallocate,
+                (escape_ref, CalleeInfo { name: "escape_fixture", is_cold: false, is_panic: false, view }),
+            ];
+            let provider = SliceCalleeProvider { entries: &entries };
+            let mut mem = EvalMem::new(alloc);
+            let result = eval_stage_b(caller.view(), &[SimVal::Scalar(value)], &mut mem, &provider, 0, alloc);
+            mem.free();
+            result.outcome
+        };
+        let before = run(escaping.view());
+        let after = run(optimized.func.view());
+        if before == EvalOutcome::Returned([value, 0], 1) {
+            if after == before {
+                return Ok(());
+            }
+            if optimized.stats.heap2stack_eliminated > 0
+                && after == EvalOutcome::EvalFailed("use of dead buffer")
+            {
+                return Err(Broken::Oracle(EscapeControlFailure::UseAfterReturn));
+            }
+        }
+        Err(Broken::Oracle(EscapeControlFailure::Unexpected(before, after)))
+    });
+}
+
+fn build_outline_dst<'a>(fastpath: bool, limit: u128, alloc: Alloc<'a>) -> Func<Alloc<'a>> {
+    let mut b = Builder::new_in(64, alloc);
+    let params = [Param::of(Ty::I64); 2];
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &params[..if fastpath { 1 } else { 2 }],
+        &[Param::of(Ty::I64)],
+    );
+    b.set_signature(sig);
+    let helper = fastpath.then(|| b.reference(RefKind::Func, 0));
+    let entry = b.create_block(BlockKind::Normal);
+    let hot = b.create_block(BlockKind::Normal);
+    let cold = b.create_block(BlockKind::Normal);
+    let merge = (!fastpath).then(|| b.create_block(BlockKind::Normal));
+    b.begin(entry);
+    let x = b.param(Ty::I64);
+    let rare_flag = (!fastpath).then(|| b.param(Ty::I64));
+    let bound = b.iconst(Ty::I64, limit);
+    let ordinary = if let Some(flag) = rare_flag {
+        let zero = b.iconst(Ty::I64, 0);
+        b.icmp(IntCond::Eq, flag, zero)
+    } else {
+        b.icmp(IntCond::Ult, x, bound)
+    };
+    b.br(Flags::NONE, ordinary, (hot, &[]), (cold, &[]));
+
+    b.begin(hot);
+    let one = b.iconst(Ty::I64, 1);
+    let incremented = b.binary(Op::Add, Flags::NONE, x, one);
+    if let Some(merge) = merge {
+        b.jump((merge, &[incremented]));
+    } else {
+        b.ret(&[incremented]);
+    }
+
+    b.begin(cold);
+    if let Some(helper) = helper {
+        let result = b.call(Flags::NONE, helper, sig, &[x]);
+        b.ret(&[result]);
+    } else if let Some(merge) = merge {
+        let difference = b.binary(Op::Sub, Flags::NONE, x, bound);
+        let squared = b.binary(Op::Mul, Flags::NONE, difference, difference);
+        let result = b.binary(Op::Xor, Flags::NONE, squared, x);
+        b.jump((merge, &[result]));
+        b.begin(merge);
+        let result = b.param(Ty::I64);
+        b.ret(&[result]);
+    }
+    b.finish_verified().expect("valid outlining fixture").into_func()
+}
+
+/// The invariant: extracted cold helpers preserve results on both edges of the original branch.
+/// The refinement: fastpath splitting leaves a call-free caller with a tail call to the slow
+/// helper, and SESE outlining moves the cold computation behind a helper call before rejoining.
+#[test]
+fn dst_fastpath_split_and_sese_cold_outline_equivalence() {
+    use super::pgo_inline_outline::OutlinedKind;
+
+    let alloc = heap().alloc();
+    // This fixture's original hot helper has the unary signature required by the slow path.
+    let (_, original_helper, _, _) = build_pgo_hot_cold_graph(alloc);
+    let original_entries = [(RefId(0), CalleeInfo {
+        name: "outline_dst_slow_step",
+        is_cold: false,
+        is_panic: false,
+        view: original_helper.view(),
+    })];
+    blaze_sim::check(Config::cases(32), |tape: &Tape| {
+        let limit = tape.int_in(1u64..=64, "outline limit");
+        let hot = tape.int_in(0..=limit - 1, "hot input");
+        let cold = limit + tape.int_in(0u64..=64, "cold input offset");
+        for (fastpath, kernel) in [(true, "fastpath_split"), (false, "sese_cold_outline")] {
+            let before = build_outline_dst(fastpath, u128::from(limit), alloc);
+            let originals = if fastpath { &original_entries[..] } else { &[] };
+            let weights = [
+                BlockWeight { block: 0, count: 1000 },
+                BlockWeight { block: 1, count: 1000 },
+                BlockWeight { block: 2, count: 0 },
+            ];
+            let provider = SliceCalleeProvider { entries: originals };
+            let cfg = StageBOptConfig {
+                opt_level: OptLevel::O3,
+                simd_width: TargetSimdWidth::for_arch(blaze_tier::Arch::Arm64),
+                // Keep block indices stable until the outlining pass consumes the profile.
+                egraph_fuel: EgraphBceFuel { max_rewrites: 0, ..EgraphBceFuel::default() },
+                autovec_fuel: AutovecFuel::default(),
+                pgo_config: PgoInlineOutlineConfig {
+                    max_inlines_per_func: 0,
+                    ..PgoInlineOutlineConfig::default()
+                },
+                rust_mem_config: RustMemOptConfig::default(),
+                pgo_profile: PgoProfileView {
+                    entry_count: 1000,
+                    blocks: &weights,
+                    call_sites: &[],
+                    branches: &[],
+                },
+                dependence_oracle: PresburgerDependenceOracle,
+                callees: provider,
+            };
+            let opt = optimize_stage_b_pipeline(before.view(), &cfg, alloc).expect("opt outlining");
+            let result = (|| {
+                let [helper] = opt.outlined_helpers.as_slice() else {
+                    return Err(Broken::Oracle(OptMismatch::StructuralInvariant {
+                        kernel, why: "expected one outlined helper",
+                    }));
+                };
+                let view = opt.func.view();
+                let extracted = if fastpath {
+                    opt.stats.fastpath_splits > 0
+                        && helper.kind == OutlinedKind::FastPathSlow
+                        && count_op(view, Op::Call) == 0
+                        && count_op(view, Op::TailCall) == 1
+                        && (0..view.len()).any(|i| view.op(i) == Op::TailCall
+                            && view.operands(i).reference() == helper.ref_id)
+                } else {
+                    opt.stats.sese_cold_outlined > 0
+                        && matches!(helper.kind, OutlinedKind::SeseCold(_))
+                };
+                if !extracted {
+                    return Err(Broken::Oracle(OptMismatch::StructuralInvariant {
+                        kernel, why: "missing expected cold extraction",
+                    }));
+                }
+                let outlined_entry = (helper.ref_id, CalleeInfo {
+                    name: if fastpath { "f.slow" } else { "f.cold" },
+                    is_cold: true,
+                    is_panic: false,
+                    view: helper.func.view(),
+                });
+                let entries = [outlined_entry, original_entries[0]];
+                let after_provider = SliceCalleeProvider {
+                    entries: &entries[..1 + originals.len()],
+                };
+                for (rare_flag, input) in [hot, cold].into_iter().enumerate() {
+                    let args = [SimVal::Scalar(u128::from(input)), SimVal::Scalar(rare_flag as u128)];
+                    let args = &args[..if fastpath { 1 } else { 2 }];
+                    let mut before_mem = EvalMem::new(alloc);
+                    let mut after_mem = EvalMem::new(alloc);
+                    let before = eval_stage_b(
+                        before.view(), args, &mut before_mem, &cfg.callees, 0, alloc,
+                    ).outcome;
+                    let after = eval_stage_b(
+                        view, args, &mut after_mem, &after_provider, 0, alloc,
+                    ).outcome;
+                    before_mem.free();
+                    after_mem.free();
+                    if !matches!(before, EvalOutcome::Returned(_, 1)) || before != after {
+                        return Err(Broken::Oracle(OptMismatch::ValueOrMem {
+                            kernel, before, after, mem_differs: false,
+                        }));
+                    }
+                }
+                Ok(())
+            })();
+            drop_outlined_helpers(opt.outlined_helpers, alloc);
+            result?;
+        }
+        Ok(())
+    });
+}
+
+fn build_dst_enum_tag_phi<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
+    let mut b = Builder::new_in(64, alloc);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
+    b.set_signature(sig);
+    let slot = b.slot(1, 0, blaze_lir::func::SlotKind::Temp);
+    let entry = b.create_block(BlockKind::Normal);
+    let zero_arm = b.create_block(BlockKind::Normal);
+    let one_arm = b.create_block(BlockKind::Normal);
+    let merge = b.create_block(BlockKind::Normal);
+    let check = b.create_block(BlockKind::Normal);
+    let zero_result = b.create_block(BlockKind::Normal);
+    let one_result = b.create_block(BlockKind::Normal);
+    let inconsistent = b.create_block(BlockKind::Normal);
+
+    b.begin(entry);
+    let x = b.param(Ty::I32);
+    b.slot_live(slot);
+    let addr = b.slot_addr(slot);
+    let zero = b.iconst(Ty::I8, 0);
+    let one = b.iconst(Ty::I8, 1);
+    let zero32 = b.iconst(Ty::I32, 0);
+    let cond = b.icmp(IntCond::Eq, x, zero32);
+    b.br(Flags::NONE, cond, (zero_arm, &[]), (one_arm, &[]));
+
+    for (arm, tag) in [(zero_arm, zero), (one_arm, one)] {
+        b.begin(arm);
+        b.store(Flags::NONE, tag, addr, 0, MemAttrs::aligned(0));
+        b.jump((merge, &[]));
+    }
+
+    b.begin(merge);
+    let tag = b.load(Ty::I8, Flags::NONE, addr, 0, MemAttrs::aligned(0));
+    let is_zero = b.icmp(IntCond::Eq, tag, zero);
+    b.br(Flags::NONE, is_zero, (check, &[]), (one_result, &[]));
+
+    b.begin(check);
+    let tag = b.load(Ty::I8, Flags::NONE, addr, 0, MemAttrs::aligned(0));
+    let still_zero = b.icmp(IntCond::Eq, tag, zero);
+    b.br(Flags::NONE, still_zero, (zero_result, &[]), (inconsistent, &[]));
+
+    for (block, value) in [(zero_result, 19), (one_result, 47), (inconsistent, 83)] {
+        b.begin(block);
+        b.slot_dead(slot);
+        let value = b.iconst(Ty::I32, value);
+        b.ret(&[value]);
+    }
+    b.finish_verified().expect("valid enum tag phi fixture").into_func()
+}
+
+fn build_dst_pointer_bump<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
+    let mut b = Builder::new_in(64, alloc);
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(Ty::PTR), Param::of(Ty::I64)],
+        &[Param::of(Ty::I64)],
+    );
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    let loop_block = b.create_block(BlockKind::Normal);
+    let exit = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let base = b.param(Ty::PTR);
+    let count = b.param(Ty::I64);
+    let zero = b.iconst(Ty::I64, 0);
+    let one = b.iconst(Ty::I64, 1);
+    let stride = b.iconst(Ty::I64, 8);
+    b.jump((loop_block, &[base, count, zero]));
+
+    b.begin(loop_block);
+    let ptr = b.param(Ty::PTR);
+    let left = b.param(Ty::I64);
+    let acc = b.param(Ty::I64);
+    let next = b.ptr_add(Flags::NONE, ptr, stride);
+    let item = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::aligned(0));
+    let sum = b.binary(Op::Add, Flags::NONE, acc, item);
+    let remaining = b.binary(Op::Sub, Flags::NONE, left, one);
+    let again = b.icmp(IntCond::Ne, remaining, zero);
+    b.br(Flags::NONE, again, (loop_block, &[next, remaining, sum]), (exit, &[sum]));
+
+    b.begin(exit);
+    let result = b.param(Ty::I64);
+    b.ret(&[result]);
+    b.finish_verified().expect("valid pointer bump fixture").into_func()
+}
+
+fn build_dst_slicecmp<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
+    let mut b = Builder::new_in(64, alloc);
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)],
+        &[Param::of(Ty::I32)],
+    );
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let lhs = b.param(Ty::PTR);
+    let rhs = b.param(Ty::PTR);
+    let len = b.param(Ty::I64);
+    let cmp = b.memcmp(lhs, rhs, len, MemAttrs::aligned(0));
+    let zero = b.iconst(Ty::I32, 0);
+    let lt = b.icmp(IntCond::Slt, cmp, zero);
+    let gt = b.icmp(IntCond::Sgt, cmp, zero);
+    let lt = b.convert(Op::Zext, Flags::NONE, Ty::I32, lt);
+    let gt = b.convert(Op::Zext, Flags::NONE, Ty::I32, gt);
+    let sign = b.binary(Op::Sub, Flags::NONE, gt, lt);
+    b.ret(&[sign]);
+    b.finish_verified().expect("valid slice comparison fixture").into_func()
+}
+
+const DST_SWITCH_STRINGS: [&[u8]; 5] = [b"a", b"berry", b"cat", b"drizzle", b"fallback"];
+
+fn build_dst_switch_lut<'a>(
+    ints: &[u32],
+    strings: bool,
+    alloc: Alloc<'a>,
+) -> Func<Alloc<'a>> {
+    let mut b = Builder::new_in(64, alloc);
+    let inputs = [Param::of(Ty::I32)];
+    let int_result = [Param::of(Ty::I32)];
+    let str_result = [Param::of(Ty::PTR), Param::of(Ty::I64)];
+    let results: &[Param] = if strings { &str_result } else { &int_result };
+    let sig = b.sig(Conv::C, Variadic::No, &inputs, results);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    let default = b.create_block(BlockKind::Normal);
+    let n = if strings { 4 } else { ints.len() - 1 };
+    let mut cases: [(u128, (Block, &[Value])); 8] = [(0, (default, &[])); 8];
+    for (key, case) in cases[..n].iter_mut().enumerate() {
+        *case = (key as u128, (b.create_block(BlockKind::Normal), &[]));
+    }
+    b.begin(entry);
+    let key = b.param(Ty::I32);
+    b.switch(key, (default, &[]), &cases[..n]);
+    for (index, block) in cases[..n]
+        .iter()
+        .map(|&(_, (block, _))| block)
+        .chain(core::iter::once(default))
+        .enumerate()
+    {
+        b.begin(block);
+        if strings {
+            let bytes = DST_SWITCH_STRINGS[index];
+            let data = b.data(bytes, 0, &[]);
+            let ptr = b.data_addr(data);
+            let len = b.iconst(Ty::I64, bytes.len() as u128);
+            b.ret(&[ptr, len]);
+        } else {
+            let value = b.iconst(Ty::I32, u128::from(ints[index]));
+            b.ret(&[value]);
+        }
+    }
+    b.finish_verified().expect("valid dense switch fixture").into_func()
+}
+
+fn check_idiom_scalar(
+    kernel: &'static str,
+    before: View<'_>,
+    after: View<'_>,
+    args: &[SimVal],
+    expected: u128,
+    mem: &mut EvalMem<'_>,
+    alloc: Alloc<'_>,
+) -> Result<(), Broken<OptMismatch>> {
+    let before = eval_stage_b(before, args, mem, &NoCallees, 0, alloc).outcome;
+    let after = eval_stage_b(after, args, mem, &NoCallees, 0, alloc).outcome;
+    if before != EvalOutcome::Returned([expected, 0], 1) || before != after {
+        return Err(Broken::Oracle(OptMismatch::ValueOrMem {
+            kernel,
+            before,
+            after,
+            mem_differs: false,
+        }));
+    }
+    Ok(())
+}
+
+fn dst_returned_string<'m>(outcome: &EvalOutcome, mem: &'m EvalMem<'_>) -> Option<&'m [u8]> {
+    let EvalOutcome::ReturnedVals([SimVal::Ptr { buf, offset }, SimVal::Scalar(len)], 2) =
+        *outcome
+    else {
+        return None;
+    };
+    mem.checked_read(buf, offset, usize::try_from(len).ok()?).ok()
+}
+
+/// The invariant: the pipeline exercises each rewrite on an observable fixture.
+/// The refinement: tag promotion, pointer bumping, slice comparison, and dense lookups preserve
+/// the scalar result or the live bytes and length of a returned static string.
+#[test]
+fn dst_tagphi_bump_slicecmp_switch_lut_equivalence() {
+    blaze_sim::check(Config::cases(64), |tape: &Tape| {
+        let alloc = heap().alloc();
+        let cfg = StageBOptConfig::for_arch(blaze_tier::Arch::Arm64, OptLevel::O3);
+        let n = tape.int_in(1usize..=8, "pointer iteration length");
+        let words = core::array::from_fn::<_, 8, _>(|_| tape.int_in(-900i64..=900, "word"));
+        let lhs = core::array::from_fn::<_, 8, _>(|_| tape.int_in(1u8..=254, "slice byte"));
+        let strided_len = tape.int_in(2usize..=8, "slice length");
+        let arm_count = tape.int_in(4usize..=8, "switch arm count");
+        let ints = core::array::from_fn::<_, 9, _>(|_| tape.int_in(0u32..=1_000_000, "switch result"));
+        let input = tape.int_in(1u32..=1000, "nonzero enum input");
+
+        let tagphi = build_dst_enum_tag_phi(alloc);
+        let bump = build_dst_pointer_bump(alloc);
+        let compare = build_dst_slicecmp(alloc);
+        let switch_int = build_dst_switch_lut(&ints[..=arm_count], false, alloc);
+        let switch_str = build_dst_switch_lut(&[], true, alloc);
+
+        for (kernel, baseline) in [
+            ("tagphi", tagphi),
+            ("bump", bump),
+            ("slicecmp", compare),
+            ("integer switch LUT", switch_int),
+            ("string switch LUT", switch_str),
+        ] {
+            let optimized = optimize_stage_b_pipeline(baseline.view(), &cfg, alloc)
+                .expect("optimize Rust idiom");
+            let reached = match kernel {
+                "tagphi" => optimized.stats.tagphi_promoted,
+                "bump" => optimized.stats.bump_rewrites,
+                "slicecmp" => optimized.stats.slicecmp_inlined,
+                _ => optimized.stats.switch_lut_emitted,
+            };
+            let optimized = optimized.drop_helpers_with(alloc);
+            if reached == 0 {
+                return Err(Broken::Oracle(OptMismatch::StructuralInvariant {
+                    kernel,
+                    why: "expected rewrite was not reached",
+                }));
+            }
+
+            let mut mem = EvalMem::new(alloc);
+            let result = (|| {
+                let scalar = |args: &[SimVal], expected, mem: &mut EvalMem<'_>| {
+                    check_idiom_scalar(
+                        kernel, baseline.view(), optimized.view(), args, expected, mem, alloc,
+                    )
+                };
+                match kernel {
+                    "tagphi" => {
+                        scalar(&[SimVal::Scalar(0)], 19, &mut mem)?;
+                        scalar(&[SimVal::Scalar(u128::from(input))], 47, &mut mem)?;
+                    }
+                    "bump" => {
+                        let buf = mem.alloc_i64_slice(&words);
+                        let expected = words[..n].iter().sum::<i64>() as u64 as u128;
+                        check_idiom_scalar(
+                            kernel,
+                            baseline.view(),
+                            optimized.view(),
+                            &[SimVal::Ptr { buf, offset: 0 }, SimVal::Scalar(n as u128)],
+                            expected,
+                            &mut mem,
+                            alloc,
+                        )?;
+                    }
+                    "slicecmp" => {
+                        scalar(&[SimVal::Scalar(0); 3], 0, &mut mem)?;
+                        let a = mem.alloc_buf(lhs.len());
+                        let b = mem.alloc_buf(lhs.len());
+                        mem.write_bytes(a, 0, &lhs).expect("initialize left slice");
+                        for (len, diff, expected) in [
+                            (1, Some((0, 1i16)), u32::MAX),
+                            (strided_len, Some((0, -1)), 1),
+                            (strided_len, Some((strided_len - 1, 1)), u32::MAX),
+                            (strided_len, None, 0),
+                        ] {
+                            let mut rhs = lhs;
+                            if let Some((index, delta)) = diff {
+                                rhs[index] = (i16::from(rhs[index]) + delta) as u8;
+                            }
+                            mem.write_bytes(b, 0, &rhs).expect("initialize right slice");
+                            scalar(
+                                &[
+                                    SimVal::Ptr { buf: a, offset: 0 },
+                                    SimVal::Ptr { buf: b, offset: 0 },
+                                    SimVal::Scalar(len as u128),
+                                ],
+                                u128::from(expected),
+                                &mut mem,
+                            )?;
+                        }
+                    }
+                    "integer switch LUT" => {
+                        for key in (0..=arm_count).chain(core::iter::once(u32::MAX as usize)) {
+                            scalar(
+                                &[SimVal::Scalar(key as u128)],
+                                u128::from(ints[key.min(arm_count)]),
+                                &mut mem,
+                            )?;
+                        }
+                    }
+                    _ => {
+                        for key in (0..=4).chain(core::iter::once(u32::MAX as usize)) {
+                            let args = [SimVal::Scalar(key as u128)];
+                            let before =
+                                eval_stage_b(baseline.view(), &args, &mut mem, &NoCallees, 0, alloc)
+                                    .outcome;
+                            let after =
+                                eval_stage_b(optimized.view(), &args, &mut mem, &NoCallees, 0, alloc)
+                                    .outcome;
+                            let expected = Some(DST_SWITCH_STRINGS[key.min(4)]);
+                            if dst_returned_string(&before, &mem) != expected
+                                || dst_returned_string(&after, &mem) != expected
+                            {
+                                return Err(Broken::Oracle(OptMismatch::ValueOrMem {
+                                    kernel,
+                                    before,
+                                    after,
+                                    mem_differs: true,
+                                }));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            mem.free();
+            result?;
+        }
+        Ok(())
+    });
+}
+
+fn build_stackcolor_fixture(slots: usize, overlap: bool, alloc: Alloc<'_>) -> Func<Alloc<'_>> {
+    use blaze_lir::func::SlotKind;
+
+    let mut b = Builder::new_in(64, alloc);
+    let params = [Param::of(Ty::I64), Param::of(Ty::I64)];
+    let sig = b.sig(Conv::C, Variadic::No, &params, &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let lhs = b.param(Ty::I64);
+    let rhs = b.param(Ty::I64);
+    let attrs = MemAttrs::aligned(3);
+    if overlap {
+        let a = b.slot(8, 3, SlotKind::Temp);
+        let c = b.slot(8, 3, SlotKind::Temp);
+        b.slot_live(a);
+        b.slot_live(c);
+        let pa = b.slot_addr(a);
+        let pc = b.slot_addr(c);
+        b.store(Flags::NONE, lhs, pa, 0, attrs);
+        b.store(Flags::NONE, rhs, pc, 0, attrs);
+        let sa = b.load(Ty::I64, Flags::NONE, pa, 0, attrs);
+        let sc = b.load(Ty::I64, Flags::NONE, pc, 0, attrs);
+        b.slot_dead(c);
+        b.slot_dead(a);
+        let diff = b.binary(Op::Sub, Flags::NONE, sa, sc);
+        b.ret(&[diff]);
+    } else {
+        let mut value = lhs;
+        for _ in 0..slots {
+            let slot = b.slot(8, 3, SlotKind::Temp);
+            b.slot_live(slot);
+            let ptr = b.slot_addr(slot);
+            b.store(Flags::NONE, value, ptr, 0, attrs);
+            let loaded = b.load(Ty::I64, Flags::NONE, ptr, 0, attrs);
+            b.slot_dead(slot);
+            value = b.binary(Op::Add, Flags::NONE, loaded, rhs);
+        }
+        b.ret(&[value]);
+    }
+    b.finish_verified().expect("valid stackcolor fixture").into_func()
+}
+
+fn eval_stackcolor_fixture(view: View<'_>, lhs: i64, rhs: i64, alloc: Alloc<'_>) -> EvalOutcome {
+    let args = [SimVal::Scalar(lhs as u64 as u128), SimVal::Scalar(rhs as u64 as u128)];
+    let mut mem = EvalMem::new(alloc);
+    let result = eval_stage_b(view, &args, &mut mem, &NoCallees, 0, alloc);
+    mem.free();
+    result.outcome
+}
+
+/// The invariant: the sequence of loads observes each preceding store.
+/// The refinement: exact stack coloring reuses storage across disjoint lifetimes.
+#[test]
+fn dst_exact_chordal_stackcolor_equivalence() {
+    let alloc = heap().alloc();
+    let config = StageBOptConfig::for_arch(blaze_tier::Arch::Arm64, OptLevel::O3);
+    blaze_sim::check(Config::cases(64), |tape: &Tape| {
+        let slots = tape.int_in(3usize..=6, "stack slots");
+        let input = tape.int_in(-100_000i64..=100_000, "stack input");
+        let step = tape.int_in(1i64..=256, "stack step");
+        let func = build_stackcolor_fixture(slots, false, alloc);
+        let optimized = optimize_stage_b_pipeline(func.view(), &config, alloc).expect("color slots");
+        let stats = optimized.stats;
+        let colored = optimized.drop_helpers_with(alloc);
+        if stats.stackcolor_slots_merged == 0 || stats.stackcolor_bytes_saved == 0 {
+            return Err(Broken::Oracle(OptMismatch::StructuralInvariant {
+                kernel: "disjoint_stackcolor",
+                why: "no slot merge or bytes saved",
+            }));
+        }
+        let before = eval_stackcolor_fixture(func.view(), input, step, alloc);
+        let after = eval_stackcolor_fixture(colored.view(), input, step, alloc);
+        let expected = EvalOutcome::Returned([(input + slots as i64 * step) as u64 as u128, 0], 1);
+        if before != expected || after != before {
+            return Err(Broken::Oracle(OptMismatch::ValueOrMem {
+                kernel: "disjoint_stackcolor",
+                before,
+                after,
+                mem_differs: false,
+            }));
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn stackcolor_preserves_implicit_slot_after_explicit_slot_dies() {
+    use blaze_lir::func::SlotKind;
+    use super::rust_mem_opt::{RustMemOptConfig, optimize_rust_mem};
+
+    let alloc = heap().alloc();
+    let mut b = Builder::new_in(64, alloc);
+    let word = Param::of(Ty::I64);
+    let sig = b.sig(Conv::C, Variadic::No, &[word, word], &[word]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let lhs = b.param(Ty::I64);
+    let rhs = b.param(Ty::I64);
+    let attrs = MemAttrs::aligned(3);
+    let explicit = b.slot(8, 3, SlotKind::Temp);
+    let implicit = b.slot(8, 3, SlotKind::Temp);
+
+    b.slot_live(explicit);
+    let ptr = b.slot_addr(explicit);
+    b.store(Flags::NONE, lhs, ptr, 0, attrs);
+    let lhs = b.load(Ty::I64, Flags::NONE, ptr, 0, attrs);
+    b.slot_dead(explicit);
+
+    let ptr = b.slot_addr(implicit);
+    b.store(Flags::NONE, rhs, ptr, 0, attrs);
+    let rhs = b.load(Ty::I64, Flags::NONE, ptr, 0, attrs);
+    let result = b.binary(Op::Add, Flags::NONE, lhs, rhs);
+    b.ret(&[result]);
+    let baseline = b.finish_verified().expect("valid mixed-lifetime fixture").into_func();
+    let optimized = optimize_rust_mem(
+        baseline.view(), &NoCallees, RustMemOptConfig::default(), alloc,
+    ).expect("color mixed-lifetime slots");
+
+    assert_eq!(optimized.stats.stackcolor_slots_merged, 0);
+    assert_eq!(optimized.func.view().slots.len(), 2);
+    let before = eval_stackcolor_fixture(baseline.view(), -17, 42, alloc);
+    let after = eval_stackcolor_fixture(optimized.func.view(), -17, 42, alloc);
+    assert_eq!(before, EvalOutcome::Returned([25, 0], 1));
+    assert_eq!(after, before);
+}
+
+blaze_sim::plants! {
+    enum StackColorControlPlant breaks OptMismatch {
+        None,
+        Overlap => OptMismatch::ValueOrMem { kernel: "overlap_stackcolor", .. },
+    }
+}
+
+/// The invariant: simultaneously live slots retain independent values through both reads.
+/// The refinement: the overlap plant merges the slots and makes the two reads equal.
+#[test]
+fn the_oracle_catches_overlap_stack_color_slots() {
+    use super::rust_mem_opt::{
+        NoRustMemPlant, OverlapStackColorSlots, RustMemOptConfig, optimize_rust_mem_with_policy,
+    };
+
+    let alloc = heap().alloc();
+    let func = build_stackcolor_fixture(2, true, alloc);
+    let config = RustMemOptConfig::default();
+    blaze_sim::controls(Config::cases(64), |tape: &Tape, plant: StackColorControlPlant| {
+        let lhs = tape.int_in(-100_000i64..=-1, "left slot value");
+        let rhs = tape.int_in(1i64..=100_000, "right slot value");
+        let optimized = if plant.has(StackColorControlPlant::Overlap) {
+            optimize_rust_mem_with_policy::<OverlapStackColorSlots, _>(
+                func.view(), &NoCallees, config, alloc,
+            )
+        } else {
+            optimize_rust_mem_with_policy::<NoRustMemPlant, _>(
+                func.view(), &NoCallees, config, alloc,
+            )
+        }
+        .expect("optimize overlapping slots");
+        let before = eval_stackcolor_fixture(func.view(), lhs, rhs, alloc);
+        let after = eval_stackcolor_fixture(optimized.func.view(), lhs, rhs, alloc);
+        let expected = EvalOutcome::Returned([(lhs - rhs) as u64 as u128, 0], 1);
+        if before != expected {
+            return Err(Broken::Oracle(OptMismatch::StructuralInvariant {
+                kernel: "overlap_stackcolor",
+                why: "the original function did not read back both stored values",
+            }));
+        }
+        let merged = optimized.stats.stackcolor_slots_merged;
+        if merged == 1 && after == EvalOutcome::Returned([0, 0], 1) {
+            return Err(Broken::Oracle(OptMismatch::ValueOrMem {
+                kernel: "overlap_stackcolor",
+                before,
+                after,
+                mem_differs: false,
+            }));
+        }
+        if merged != 0 || after != before {
+            return Err(Broken::Oracle(OptMismatch::StructuralInvariant {
+                kernel: "overlap_stackcolor",
+                why: "unexpected outcome or merge count in stack color control",
+            }));
+        }
+        Ok(())
+    });
+}
+
 /// Proves Treewidth / Statewalk DP exact DAG + effect extraction achieves strictly lower exact DAG
 /// cost than greedy local extraction (`treewidth_dp_extractions > 0`, `treewidth_dp_cost_saved > 0`,
 /// zero fallbacks for `tw <= 6`) with 100% bit-exact return value & observable memory effect order.
@@ -2361,6 +3595,7 @@ fn treewidth_dp_shared_dag_beats_greedy_and_preserves_semantics() {
     let shift_dag = build_shared_dag_shift_add_kernel(alloc);
     let shift_opt =
         optimize_stage_b_pipeline(shift_dag.view(), &cfg, alloc).expect("opt shift shared DAG");
+    drop_outlined_helpers(shift_opt.outlined_helpers, alloc);
     assert!(
         shift_opt.stats.treewidth_dp_extractions > 0,
         "Treewidth DP must extract shift-add shared DAG"
@@ -2378,6 +3613,7 @@ fn treewidth_dp_shared_dag_beats_greedy_and_preserves_semantics() {
     let dist_dag = build_shared_dag_distributivity_kernel(alloc);
     let dist_opt = optimize_stage_b_pipeline(dist_dag.view(), &cfg, alloc)
         .expect("opt distributivity shared DAG");
+    drop_outlined_helpers(dist_opt.outlined_helpers, alloc);
     assert!(
         dist_opt.stats.treewidth_dp_extractions > 0,
         "Treewidth DP must extract distributivity shared DAG"

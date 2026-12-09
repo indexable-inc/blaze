@@ -34,6 +34,7 @@ pub mod eh_out;
 pub mod elf;
 pub mod error;
 pub mod export;
+pub mod icf;
 pub mod input;
 pub mod layout;
 pub mod macho;
@@ -66,6 +67,7 @@ pub use export::{
     export_records_with_slots, materialize_record_bytes, raw_record_digest, read_macho_uuid,
     read_producer, records_delta_inputs_digest, summarize_records_incremental, summarize_records_macho_delta,
 };
+pub use icf::{IcfStats, ParamMergeGroup};
 pub use layout::{
     DeltaPlan, FileStamp, FreeHole, GotSlot, IncrementalLayoutConfig, IncrementalPatchResult,
     PatchBatch, PatchCommitState, PatchOutcome, PatchSkipReason, PatchSpan, PatchedSlot, PlacedSection,

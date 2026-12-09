@@ -18,7 +18,7 @@ use blaze_tier::record::{
 use crate::eh_out::{Outside, eh_room_with_par, eh_sections_with_par};
 use crate::error::ExportError;
 use crate::input::{
-    DEFAULT_PRODUCER, Data, DataPlace, ElfLinkMode, Entry, InitStatic, Panic, Platform, Profile,
+    CExport, DEFAULT_PRODUCER, Data, DataPlace, ElfLinkMode, Entry, InitStatic, Panic, Platform, Profile,
     RecordFunction, RecordsProgramIn, SectionStatic, Tier,
 };
 use crate::layout::{
@@ -53,6 +53,12 @@ pub struct Exported {
     pub functions: u32,
     /// Of them, those whose code an equal record placed earlier holds.
     pub folded: u32,
+    /// Functions that share a placed body after identical code folding.
+    pub icf_merged_fns: u32,
+    /// Additional functions identified as parameterized merge candidates.
+    pub icf_param_merged_fns: u32,
+    /// Duplicate read-only payload bytes omitted from the image.
+    pub rodata_deduped_bytes: u64,
     pub fast: u32,
     pub optimized: u32,
     /// Start records the export made.
@@ -627,6 +633,9 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
         }
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
+    let pinned_exports = LinearGuard::new(
+        sorted_export_symbols(program.exports, &[]), move |v| v.drop_with(alloc),
+    );
     let init_plan = InitPlan {
         tls_init_fn: start.tls_init,
         bootstrap_init_fn: program.bootstrap_init,
@@ -634,6 +643,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
         native_tail_len,
         platform,
         sections,
+        pinned_exports: pinned_exports.as_slice(),
     };
     let t_eh_room = runner.now_ns();
     let room = eh_room_with_par(&members, program.personality, platform, program.natives, runner)?;
@@ -795,7 +805,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     if let Some(slots) = slots.as_mut() {
         slots.set_image_metadata(platform, incremental.enabled, usize_to_u64(image_len), identity, fn_got_rela_at)?;
     }
-    let exported = summarize_exported(program.panic, program.profile, platform, &laid, eh_functions, bound, image_len, identity)?;
+    let exported = summarize_exported(program.panic, program.profile, platform, &laid, text_plan.icf, eh_functions, bound, image_len, identity)?;
     Ok((exported, times, slots))
     })
 }
@@ -941,6 +951,9 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
         }
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
+    let pinned_exports = LinearGuard::new(
+        sorted_export_symbols(program.exports, exported_symbols), move |v| v.drop_with(alloc),
+    );
     let init_plan = InitPlan {
         tls_init_fn: tls_init_sym,
         bootstrap_init_fn: program.bootstrap_init,
@@ -948,6 +961,7 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
         native_tail_len,
         platform,
         sections,
+        pinned_exports: pinned_exports.as_slice(),
     };
     let t_eh_room = runner.now_ns();
     let room = eh_room_with_par(&members, program.personality, platform, program.natives, runner)?;
@@ -1118,9 +1132,25 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
             (eh.functions, identity, bound)
         }
     };
-    let exported = summarize_exported(program.panic, program.profile, platform, &laid, eh_functions, bound, out.len(), identity)?;
+    let exported = summarize_exported(program.panic, program.profile, platform, &laid, text_plan.icf, eh_functions, bound, out.len(), identity)?;
     Ok((exported, times))
     })
+}
+
+fn sorted_export_symbols(
+    exports: &[CExport<'_>],
+    exported_symbols: &[(&str, Symbol)],
+) -> Vec<Symbol> using alloc: Alloc<'_> {
+    let mut symbols = Vec::with_capacity(exports.len().saturating_add(exported_symbols.len()));
+    for export in exports {
+        symbols.push(export.symbol);
+    }
+    for &(_, symbol) in exported_symbols {
+        symbols.push(symbol);
+    }
+    symbols.sort_unstable();
+    dedup_by(&mut symbols, |a, b| a == b);
+    symbols
 }
 
 fn summarize_exported(
@@ -1128,13 +1158,15 @@ fn summarize_exported(
     profile: Option<Profile<'_>>,
     platform: Platform,
     laid: &crate::layout::Laid<'_, '_>,
+    icf: crate::icf::IcfStats,
     eh_functions: u32,
     bound: usize,
     out_len: usize,
     identity: [u8; 16],
 ) -> Result<Exported, ExportError> {
     let panics = panics_of(panic, eh_functions);
-    let (mut functions, mut folded, mut fast, mut optimized, mut made) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    let (mut functions, mut fast, mut optimized, mut made) = (0u32, 0u32, 0u32, 0u32);
+    let mut folded = 0u32;
     for p in laid.placed.iter() {
         match p.tier {
             None => made += 1,
@@ -1154,6 +1186,9 @@ fn summarize_exported(
         platform,
         functions,
         folded,
+        icf_merged_fns: icf.icf_merged_fns,
+        icf_param_merged_fns: icf.icf_param_merged_fns,
+        rodata_deduped_bytes: icf.rodata_deduped_bytes,
         fast,
         optimized,
         made,
@@ -2065,6 +2100,9 @@ fn summarize_incremental(
         platform: slots.platform(),
         functions,
         folded,
+        icf_merged_fns: folded,
+        icf_param_merged_fns: 0,
+        rodata_deduped_bytes: 0,
         fast,
         optimized,
         made,
