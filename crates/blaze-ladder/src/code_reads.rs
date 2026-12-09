@@ -1390,6 +1390,12 @@ impl Adts for Recorded<'_, '_> {
         answer
     }
 
+    fn item_track_caller(&self, item: ItemKey) -> Option<bool> {
+        let answer = self.world.item_track_caller(item);
+        self.log.ask(ReadKind::TrackCaller, item, 1, &[], track_caller_answer(&Ok(answer), item));
+        answer
+    }
+
     fn caller_site(&self, owner: ItemKey, expr: ExprId) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> {
         self.world.caller_site(owner, expr)
     }
@@ -1705,7 +1711,11 @@ pub fn verify_today<'r>(
                 recorded.nounwind(item);
             }
             ReadKind::TrackCaller => {
-                let _ = recorded.track_caller(Instance { item, args: list }, ground);
+                if extra == 1 {
+                    let _ = recorded.item_track_caller(item);
+                } else {
+                    let _ = recorded.track_caller(Instance { item, args: list }, ground);
+                }
             }
             ReadKind::Resolve => {
                 let resolved = beyond.resolve(item, list, ground);

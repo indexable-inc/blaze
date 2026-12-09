@@ -704,9 +704,21 @@ pub(crate) fn visit_extended_temps(
 ) -> Option<bool> {
     let elems = loop {
         match *body.exprs.get(expr.ix())? {
-            Expr::Paren(inner)
-            | Expr::Cast { operand: inner, .. }
-            | Expr::Block { tail: Some(inner), .. } => expr = inner,
+            Expr::Paren(inner) | Expr::Cast { operand: inner, .. } => expr = inner,
+            Expr::Block { stmts, tail: Some(inner), .. } => {
+                // A `super let` inside an extending block extends its lifetime to the enclosing
+                // `let` scope (RFC 3707, e.g. `core::pin::pin!`). Visit the block itself when it
+                // holds a `super let` so both `air_lower` and `mono_outline` preserve its scope.
+                let has_super_let = body
+                    .stmt_lists
+                    .get(stmts.range())?
+                    .iter()
+                    .any(|stmt| body.super_lets.binary_search(stmt).is_ok());
+                if has_super_let && visit(expr) {
+                    return Some(true);
+                }
+                expr = inner;
+            }
             Expr::Ref { operand, .. } => {
                 if visit_extended_place(body, operand, visit)? {
                     return Some(true);

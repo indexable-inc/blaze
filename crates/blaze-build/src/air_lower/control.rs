@@ -84,6 +84,9 @@ using alloc: Alloc<'a> {
             if self.body.super_lets.binary_search(&stmt).is_ok() {
                 // The enclosing expression's temporary scope now owns these entries.
                 let count = self.live.len() - first;
+                for live in &mut self.live[first..] {
+                    live.super_block = Some(expr);
+                }
                 self.live[mark..].rotate_right(count);
                 for live in &mut self.live[mark..] {
                     live.cleanup = None;
@@ -329,6 +332,11 @@ using alloc: Alloc<'a> {
             return Ok(());
         }
         let is_extended = |entry: &super::Live| {
+            // A `super let` binding promoted out of an extending block (e.g. `core::pin::pin!`)
+            // survives with the enclosing `let` scope; one inside a call argument does not.
+            if entry.super_block.is_some_and(|block| extended.contains(&block)) {
+                return true;
+            }
             let local = self.air.0.places[entry.place.index()].local;
             matches!(self.air.0.locals[local.index()].kind,
                 LocalKind::Temp(expr) if extended.contains(&ExprId(expr)))

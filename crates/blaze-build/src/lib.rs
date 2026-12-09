@@ -566,6 +566,15 @@ pub trait Adts {
         })
     }
 
+    /// Whether the item declaration `item` itself carries `#[track_caller]`, without resolving a
+    /// concrete trait impl. Used when lowering erased witness method calls where `Self` is a
+    /// synthetic witness placeholder (`OPAQUE_THIN_FOREIGN_KEY` / `witness_byval_foreign_key`)
+    /// and trait-impl selection is meaningless by construction.
+    fn item_track_caller(&self, item: ItemKey) -> Option<bool> {
+        let _ = item;
+        None
+    }
+
     /// Where expression `expr` of the body of `owner` is, in the form a code record may hold
     /// ([`CallerSite`]: the file's name as the program observes it, the item, and the
     /// expression's byte offset from the item's start), never a line and column: those are
