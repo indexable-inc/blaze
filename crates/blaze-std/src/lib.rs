@@ -316,6 +316,7 @@ pub mod markdown;
 pub mod mem;
 /// Typed names: a key's, a device's, a module's, an application's.
 pub mod name;
+pub mod namespace;
 mod narrow;
 pub mod net;
 /// The whole network, a `main` grant narrowed by the program itself (`Network`, D104 B1).
@@ -394,6 +395,7 @@ pub use blaze_data::pointer;
 pub mod power;
 /// Other processes: `Procs`, from `Host`, narrowed to one.
 pub mod procs;
+pub mod program;
 #[cfg(feature = "net")]
 pub mod quic;
 /// RFC 3986 percent-encoding, WHATWG `application/x-www-form-urlencoded` query strings, and sans-IO
