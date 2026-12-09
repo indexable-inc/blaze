@@ -2654,3 +2654,155 @@ version = "0.1.0"
             if package.as_str() == "app-win" && dep.as_str() == "tool"
     ));
 }
+
+/// Regression + prevent-by-construction test for workspace-member transitive `[dev-dependencies]`
+/// and disabled optional `build.rs` pruning:
+/// - `app` (member, `[[bin]] app`) depends normally on workspace member `dep_a`, and has
+///   `[dev-dependencies] app_dev` (with `build.rs`).
+/// - `dep_a` (member) depends normally on `shared`, has disabled optional `opt_dep` (with
+///   `build.rs`), and has `[dev-dependencies] broken_dev` (with `build.rs`, marked `missing` to
+///   prove it is not even fetched/requested!) plus `[dev-dependencies] shared = { features = ["dev_only"] }`.
+/// - `other` (member) enables `dep_a/opt_dep`.
+///
+/// Proves:
+/// 1. `blaze build -p app --bin app` (`roots = [app]`, `tests = false`): 0 units and 0
+///    `UnitKind::BuildScript` for `broken_dev`, `opt_dep`, `app_dev`, and `other`; `shared` does
+///    not activate `dev_only`; neither `broken_dev` nor `opt_dep` is ever requested via `Pass::Need`.
+/// 2. `blaze test -p app` (`roots = [app]`, `tests = true`): `app`'s own `[dev-dependencies]`
+///    (`app_dev` + its `BuildScript`) ARE included, while `dep_a`'s `[dev-dependencies]`
+///    (`broken_dev` + `shared/dev_only`) and disabled `opt_dep` are STILL strictly excluded!
+/// 3. Negative control (`roots = [dep_a]`, `tests = true`): when `dep_a` itself is selected for
+///    tests, its `[dev-dependencies]` (`broken_dev` + `shared/dev_only`) ARE reached.
+/// 4. Rule 21 keys: `Source` produces distinct keys for `(roots=[app], tests=false)`,
+///    `(roots=[app], tests=true)`, and `(roots=[all], tests=true)`.
+#[test]
+fn scoped_root_prunes_transitive_member_dev_deps_and_disabled_optional_build_scripts() {
+    let world = [
+        pkg("app")
+            .member()
+            .bin("app")
+            .dep(dep("dep_a"))
+            .dep(dep("app_dev").dev()),
+        pkg("dep_a")
+            .member()
+            .dep(dep("shared"))
+            .dep(dep("opt_dep").optional())
+            .dep(dep("broken_dev").dev())
+            .dep(dep("shared").dev().features(&["dev_only"])),
+        pkg("shared").feature("dev_only", &[]),
+        pkg("app_dev").build(),
+        pkg("broken_dev").build().missing(),
+        pkg("opt_dep").build().missing(),
+        pkg("other").member().dep(dep("dep_a").features(&["opt_dep"])),
+    ];
+
+    let text = lock_text(&world);
+    let lock = Lock::read(text.as_bytes(), a()).expect("fixture lock");
+    let id_of = |name: &str| lock.named(name).next().unwrap_or_else(|| panic!("lock missing {name}"));
+    let target = mac();
+    let host = mac();
+
+    let settle_roots = |root_names: &[&str], tests: bool| -> (Pass<'static>, record::Source) {
+        let mut roots = Vec::new_in(a());
+        for &name in root_names {
+            roots.push(id_of(name));
+        }
+        let ask = Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests };
+        let mut src = record::Source::new();
+        src.lock(text.as_bytes()).platform("target", &target).platform("host", &host).ask(&ask);
+        let mut res = Resolution::new(&lock, &target, &host, &ask, Resolver::V2, a());
+        for p in world.iter().filter(|p| p.member) {
+            res.member(id_of(&p.name), p.facts()).expect("member");
+        }
+        for _ in 0..16 {
+            match res.pass().expect("pass") {
+                Pass::Need(needs) => {
+                    for id in needs.iter() {
+                        let locked = lock.package(*id);
+                        let p = world.iter().find(|p| p.name.as_str() == locked.name.as_str()).expect("pkg");
+                        res.package(*id, (!p.missing).then(|| p.facts())).expect("package");
+                    }
+                }
+                settled => return (settled, src),
+            }
+        }
+        panic!("resolution did not settle");
+    };
+
+    // 1. `blaze build -p app --bin app` (`roots = [app]`, `tests = false`):
+    //    0 units and 0 build scripts for `broken_dev`, `opt_dep`, `app_dev`, and `other`.
+    let (build_pass, build_src) = settle_roots(&["app"], false);
+    let build_graph = match build_pass {
+        Pass::Done(g) => g,
+        Pass::Partial(p) => panic!("build -p app must not reach missing dev/opt deps: {:?}", p.missing()),
+        Pass::Need(_) => unreachable!(),
+    };
+    for forbidden in ["broken_dev", "opt_dep", "app_dev", "other"] {
+        assert!(
+            !build_graph.units.iter().any(|u| u.name.as_str() == forbidden),
+            "build -p app must plan 0 units for `{forbidden}`, got: {:#?}",
+            lines(&build_graph),
+        );
+    }
+    assert_eq!(
+        build_graph.units.iter().filter(|u| matches!(u.kind, UnitKind::BuildScript)).count(),
+        0,
+        "build -p app must plan 0 build scripts, got: {:#?}",
+        lines(&build_graph),
+    );
+    let shared_build = build_graph.units.iter().find(|u| u.name.as_str() == "shared").expect("shared unit");
+    assert!(shared_build.features.is_empty(), "dep_a dev feature must not leak into shared: {:?}", shared_build.features);
+
+    // 2. `blaze test -p app` (`roots = [app]`, `tests = true`):
+    //    includes `app`'s own `[dev-dependencies]` (`app_dev` + its build.rs), while STILL
+    //    excluding `dep_a`'s `[dev-dependencies]` (`broken_dev` + `shared/dev_only`) and `opt_dep`.
+    let (test_pass, test_src) = settle_roots(&["app"], true);
+    let test_graph = match test_pass {
+        Pass::Done(g) => g,
+        Pass::Partial(p) => panic!("test -p app must not reach dep_a's missing broken_dev or opt_dep: {:?}", p.missing()),
+        Pass::Need(_) => unreachable!(),
+    };
+    assert!(
+        test_graph.units.iter().any(|u| u.name.as_str() == "app_dev" && u.kind == UnitKind::Lib),
+        "test -p app must include app's own dev-dependency `app_dev`: {:#?}",
+        lines(&test_graph),
+    );
+    assert!(
+        test_graph.units.iter().any(|u| u.name.as_str() == "app_dev" && u.kind == UnitKind::BuildScript),
+        "test -p app must include app_dev's build script: {:#?}",
+        lines(&test_graph),
+    );
+    for forbidden in ["broken_dev", "opt_dep", "other"] {
+        assert!(
+            !test_graph.units.iter().any(|u| u.name.as_str() == forbidden),
+            "test -p app must still plan 0 units for `{forbidden}`, got: {:#?}",
+            lines(&test_graph),
+        );
+    }
+    let shared_test = test_graph.units.iter().find(|u| u.name.as_str() == "shared").expect("shared unit");
+    assert!(
+        shared_test.features.is_empty(),
+        "dep_a's transitive dev-dep feature `dev_only` must NOT leak into `shared` during `test -p app`: {:?}",
+        shared_test.features,
+    );
+
+    // 3. Negative control: selecting `dep_a` itself for tests DOES reach `broken_dev` (missing -> Partial).
+    let (dep_test_pass, _) = settle_roots(&["dep_a"], true);
+    match dep_test_pass {
+        Pass::Partial(p) => assert_eq!(p.missing(), &[id_of("broken_dev")]),
+        Pass::Done(g) => panic!("selecting dep_a with tests=true should reach missing broken_dev, got: {:#?}", lines(&g)),
+        Pass::Need(_) => unreachable!(),
+    }
+
+    // 4. Rule 21 cache-key separation: build -p app != test -p app != whole workspace.
+    let mut all_roots = Vec::new_in(a());
+    for p in world.iter().filter(|p| p.member) {
+        all_roots.push(id_of(&p.name));
+    }
+    let whole_ask = Ask { roots: all_roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: true };
+    let mut whole_src = record::Source::new();
+    whole_src.lock(text.as_bytes()).platform("target", &target).platform("host", &host).ask(&whole_ask);
+    assert_ne!(build_src.finish(), test_src.finish(), "build -p app and test -p app must have distinct UnitGraph keys");
+    assert_ne!(test_src.finish(), whole_src.finish(), "test -p app and whole workspace must have distinct UnitGraph keys");
+    assert_ne!(build_src.finish(), whole_src.finish(), "build -p app and whole workspace must have distinct UnitGraph keys");
+}

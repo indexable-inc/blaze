@@ -142,6 +142,8 @@ pub struct Resolution<'l, 'a> {
     mode: Mode<'l, 'a>,
     resolver: Resolver,
     members: AVec<'a, bool>,
+    /// Selected root packages (`Ask::roots`): ONLY roots may activate `[dev-dependencies]`.
+    roots: AVec<'a, bool>,
     answers: AVec<'a, Answer<'a>>,
     /// Per package, per dependency entry: whether its platform holds on (target, host).
     holds: AVec<'a, AVec<'a, (bool, bool)>>,
@@ -184,6 +186,15 @@ impl<'l, 'a> Resolution<'l, 'a> {
         let n = lock.packages.len();
         let mut members = Vec::with_capacity_in(n, alloc);
         members.resize(n, false);
+        let mut roots = Vec::with_capacity_in(n, alloc);
+        roots.resize(n, false);
+        if let Mode::Workspace(ask) = &mode {
+            for &root in ask.roots.iter() {
+                if let Some(slot) = roots.get_mut(root.index()) {
+                    *slot = true;
+                }
+            }
+        }
         let mut answers = Vec::with_capacity_in(n, alloc);
         let mut holds = Vec::with_capacity_in(n, alloc);
         let mut cached_locked = Vec::with_capacity_in(n, alloc);
@@ -200,6 +211,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             mode,
             resolver,
             members,
+            roots,
             answers,
             holds,
             cached_locked,
@@ -341,6 +353,12 @@ impl<'l, 'a> Resolution<'l, 'a> {
         }
     }
 
+    /// Whether `id` is a selected root package in `Ask::roots` (the only packages whose
+    /// `[dev-dependencies]` may ever enter feature resolution or unit graphs).
+    fn is_root(&self, id: LockId) -> bool {
+        self.roots.get(id.index()).copied().unwrap_or(false)
+    }
+
     /// Whether dependency entry `e` of `id` takes part from a node of `side`.
     fn passes(&self, id: LockId, package: &Package<'_>, side: Side, e: usize) -> bool {
         let dep = &package.deps[e];
@@ -363,10 +381,12 @@ impl<'l, 'a> Resolution<'l, 'a> {
             }
         };
         if dep.kind == DepKind::Dev {
-            // Dev-dependencies are a workspace member's only (a published package's are not
-            // in the lock), and take part when tests are built; resolver 1 always unifies them.
+            // Dev-dependencies belong ONLY to selected root workspace members (never transitive
+            // dependencies, even when those dependencies are also workspace members: Cargo never
+            // compiles or activates `[dev-dependencies]` of a dependency crate). Under resolver 2/3
+            // they take part only when tests are built; resolver 1 always unifies roots' dev-deps.
             let wanted = (ask.tests || self.resolver == Resolver::V1 || self.plant == Plant::DevLeaks) && self.plant != Plant::DevIgnored;
-            if !self.members[id.index()] || !wanted {
+            if !self.members[id.index()] || !self.is_root(id) || !wanted {
                 return false;
             }
         }
@@ -941,7 +961,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
             for (e, dep) in package.deps.iter().enumerate() {
                 let wanted = match key.kind {
                     Kind::BuildScript => dep.kind == DepKind::Build,
-                    Kind::TestLib | Kind::TestBin | Kind::Extra => dep.kind == DepKind::Normal || (dep.kind == DepKind::Dev && self.members[id.index()]),
+                    Kind::TestLib | Kind::TestBin | Kind::Extra => {
+                        dep.kind == DepKind::Normal || (dep.kind == DepKind::Dev && self.members[id.index()] && self.is_root(id))
+                    }
                     Kind::Lib | Kind::ProcMacro | Kind::Bin => dep.kind == DepKind::Normal,
                 };
                 if !wanted {

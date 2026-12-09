@@ -905,6 +905,7 @@ impl<'f> PlannedDepProbes<'f> {
 }
 
 pub(crate) struct ScopedModuleSets<'f> {
+    pub(crate) scripts: Vec<Name, &'f Frame>,
     pub(crate) script_modules: Vec<ContentId, &'f Frame>,
     pub(crate) macro_modules: Vec<ContentId, &'f Frame>,
 }
@@ -927,7 +928,7 @@ fn scoped_module_sets<'f>(
             macro_modules.push(crate::macros::subject_of(list.package(at), list.version(at)));
         }
         if let Some(script) = world.script_of(at)
-            && !allowed_scripts.iter().any(|s| *s == script)
+            && !allowed_scripts.contains(&script)
         {
             allowed_scripts.push(script);
             stack.push(script);
@@ -943,18 +944,20 @@ fn scoped_module_sets<'f>(
         if let Some(run) = world.script_run(script.subject) {
             for producer in run.producers() {
                 let producer = Name::new(Kind::Script, ContentId(producer));
-                if !allowed_scripts.iter().any(|s| *s == producer) {
+                if !allowed_scripts.contains(&producer) {
                     allowed_scripts.push(producer);
                     stack.push(producer);
                 }
             }
         }
     }
+    allowed_scripts.sort_unstable();
+    allowed_scripts.dedup();
     script_modules.sort_unstable();
     script_modules.dedup();
     macro_modules.sort_unstable();
     macro_modules.dedup();
-    ScopedModuleSets { script_modules, macro_modules }
+    ScopedModuleSets { scripts: allowed_scripts, script_modules, macro_modules }
 }
 
 /// Classifies in-scope proc-macro and build-script units in `graph` against `scoped_sets`,
@@ -1516,49 +1519,13 @@ impl<'f> ScriptsStage<'f> {
             reads.extend_from_slice(names);
             reads
         };
-        let scoped_sets = scoped.map(|scoped| {
-            let list = names.list();
-            let mut allowed_scripts: blaze_engine::SSet<'h, Name> = blaze_engine::SSet::new_in(alloc);
-            let mut stack: Vec<Name, &'f Frame> = Vec::new_in(frame);
-            let mut allowed_script_modules: blaze_engine::SSet<'h, ContentId> = blaze_engine::SSet::new_in(alloc);
-            let mut allowed_macro_modules: blaze_engine::SSet<'h, ContentId> = blaze_engine::SSet::new_in(alloc);
-            for at in 0..list.len() {
-                if !scoped.allows(at) {
-                    continue;
-                }
-                if list.proc_macro(at) {
-                    allowed_macro_modules.insert(crate::macros::subject_of(list.package(at), list.version(at)));
-                }
-                if let Some(script) = names.script_of(at)
-                    && allowed_scripts.insert(script)
-                {
-                    stack.push(script);
-                }
-                if let Some(module) = names.script_module_of(at) {
-                    allowed_script_modules.insert(module.subject);
-                }
-            }
-            while let Some(script) = stack.pop() {
-                if let Some(module) = names.script_module_for_run(script) {
-                    allowed_script_modules.insert(module.subject);
-                }
-                if let Some(run) = names.script_run(script.subject) {
-                    for producer in run.producers() {
-                        let producer = Name::new(Kind::Script, ContentId(producer));
-                        if allowed_scripts.insert(producer) {
-                            stack.push(producer);
-                        }
-                    }
-                }
-            }
-            (allowed_scripts, allowed_script_modules, allowed_macro_modules)
-        });
+        let scoped_sets = scoped.map(|scoped| scoped_module_sets(names, scoped, frame));
         // Wave 0: the proc-macro crates' lookups (they read the graph) and the build scripts'
         // (they read nothing: their source holds the module store's listing).
         for part in record.parts.iter() {
             if let (Kind::MacroModule, Locate::Source(source)) = (part.name.kind, part.locate) {
-                if let Some((_, _, allowed_macros)) = &scoped_sets
-                    && !allowed_macros.contains(&part.name.subject)
+                if let Some(sets) = &scoped_sets
+                    && sets.macro_modules.binary_search(&part.name.subject).is_err()
                 {
                     continue;
                 }
@@ -1567,8 +1534,8 @@ impl<'f> ScriptsStage<'f> {
             }
         }
         for (subject, _, _) in names.script_module_packages() {
-            if let Some((_, allowed_modules, _)) = &scoped_sets
-                && !allowed_modules.contains(&subject)
+            if let Some(sets) = &scoped_sets
+                && sets.script_modules.binary_search(&subject).is_err()
             {
                 continue;
             }
@@ -1587,8 +1554,8 @@ impl<'f> ScriptsStage<'f> {
         // `ListFacts` wrote it from the graph): the runs the world's crates read, never every
         // unit of the graph on both sides, and no graph decoded to plan them.
         for (name, source) in crate::scripts::parts(names.script_keys(), crate::scripts::sdk_identity(env)) {
-            if let Some((allowed_scripts, _, _)) = &scoped_sets
-                && !allowed_scripts.contains(&name)
+            if let Some(sets) = &scoped_sets
+                && sets.scripts.binary_search(&name).is_err()
             {
                 continue;
             }
@@ -3258,5 +3225,119 @@ mod readiness_tests {
             !has_unscoped_proc_macros(&list_empty, &[]),
             "workspace with no proc-macros must skip dep-probe planning"
         );
+    }
+
+    #[test]
+    fn classify_dep_probe_tags_skips_pruned_dev_and_opt_build_scripts() {
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(79, bstd::io::Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("sim cx");
+        let env = FetchEnv {
+            clock: io.need_clock().expect("sim clock"),
+            checkout: "",
+            served: crate::engine_script_reads::Served::Simulated,
+            cert_file: None,
+            cert_dir: None,
+            rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
+            home: Some("/h"),
+            cargo_home: None,
+            start: None,
+            toolchain: blaze_toolchain::PINNED,
+            fs: io.need_fs().expect("sim fs"),
+            sdk: crate::sdk::NONE_IN_TESTS,
+            linux_sysroot: Ok(None),
+            exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
+            lan_peer: crate::fetch::LanPeerConfig::DISABLED,
+            shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
+            target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
+            target_given: false,
+            target_sysroot_env: None,
+            heap: blaze_own::testing::heap(),
+        };
+        let frame = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other).expect("frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let a = erased.handle();
+        let make_unit = |pkg: u32, name: &str, kind: blaze_unit_graph::UnitKind<'_>, deps: &[u32], bs: Option<u32>| {
+            let mut dep_vec = Vec::new_in(a);
+            for &d in deps {
+                dep_vec.push(blaze_unit_graph::UnitDep {
+                    name: blaze_own::String::from_str_in("dep_lib", a),
+                    unit: UnitId(d),
+                });
+            }
+            blaze_unit_graph::Unit {
+                package: blaze_manifest::lock::LockId(pkg),
+                name: blaze_own::String::from_str_in(name, a),
+                version: blaze_own::String::from_str_in("0.1.0", a),
+                kind,
+                for_host: true,
+                feature_side: blaze_unit_graph::HostFeatureSide::Target,
+                edition: edition::PackageEdition::of_manifest("2024").expect("edition"),
+                crate_name: blaze_own::String::from_str_in(name, a),
+                root: blaze_own::String::from_str_in("build.rs", a),
+                features: Vec::new_in(a),
+                cfg: Vec::new_in(a),
+                deps: dep_vec,
+                build_script: bs.map(UnitId),
+                links: None,
+            }
+        };
+        let mut units = Vec::new_in(a);
+        units.push(make_unit(0, "dep_lib", blaze_unit_graph::UnitKind::BuildScript, &[], None));
+        units.push(make_unit(0, "dep_lib", blaze_unit_graph::UnitKind::Lib, &[], Some(0)));
+        units.push(make_unit(1, "broken_dev", blaze_unit_graph::UnitKind::BuildScript, &[1], None));
+        units.push(make_unit(2, "opt_dep", blaze_unit_graph::UnitKind::BuildScript, &[1], None));
+        let graph = blaze_unit_graph::UnitGraph {
+            resolver: blaze_unit_graph::Resolver::V2,
+            units,
+            meta: Vec::new_in(a),
+            left_out: Vec::new_in(a),
+        };
+        let broken_subj = ContentId::of("test-script-module", b"broken_dev");
+        let opt_subj = ContentId::of("test-script-module", b"opt_dep");
+        let script_units = [(broken_subj, UnitId(2)), (opt_subj, UnitId(3))];
+
+        // 1. Pruned scope (`ScopedModuleSets` empty): 0 script modules classified and 0 probe init.
+        let holder = crate::scripts::SharedCommandProbes::new();
+        let empty_sets = ScopedModuleSets {
+            scripts: Vec::new_in(&frame),
+            script_modules: Vec::new_in(&frame),
+            macro_modules: Vec::new_in(&frame),
+        };
+        let pruned = classify_dep_probe_tags(
+            &cx,
+            &graph,
+            false,
+            &[],
+            &script_units,
+            Some(&empty_sets),
+            holder.with_env(&env),
+            &frame,
+        );
+        assert!(pruned.script_modules.is_empty(), "pruned dev/opt build scripts must not be classified");
+        assert!(pruned.proc_macros.is_empty());
+        assert!(!holder.c_probes_initialized(), "pruned build scripts must not initialize probes");
+
+        // 2. Negative control: when ONLY `broken_subj` is in `ScopedModuleSets`, only `broken_subj`
+        //    is classified and `opt_subj` stays excluded.
+        let holder_ctrl = crate::scripts::SharedCommandProbes::new();
+        let mut only_broken = Vec::new_in(&frame);
+        only_broken.push(broken_subj);
+        let ctrl_sets = ScopedModuleSets {
+            scripts: Vec::new_in(&frame),
+            script_modules: only_broken,
+            macro_modules: Vec::new_in(&frame),
+        };
+        let ctrl = classify_dep_probe_tags(
+            &cx,
+            &graph,
+            false,
+            &[],
+            &script_units,
+            Some(&ctrl_sets),
+            holder_ctrl.with_env(&env),
+            &frame,
+        );
+        bstd::test::assert_eq!(ctrl.script_modules.len(), 1);
+        bstd::test::assert_eq!(ctrl.script_modules[0].0, broken_subj);
     }
 }

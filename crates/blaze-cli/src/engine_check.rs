@@ -1901,6 +1901,13 @@ impl CheckScope<'_> {
     pub(crate) fn is_whole(self) -> bool {
         matches!(self, CheckScope::Whole)
     }
+
+    /// Whether this scope builds test/example/bench targets and activates the selected roots'
+    /// `[dev-dependencies]` (`CheckScope::Whole` and `CheckScope::Test`), vs building only
+    /// non-test library/binary targets (`CheckScope::Bin` and `CheckScope::Export`).
+    pub(crate) fn includes_tests(self) -> bool {
+        matches!(self, CheckScope::Whole | CheckScope::Test { .. })
+    }
 }
 
 /// Whether this check defers eager `Stage::Bodies` on non-target transitive workspace dependency
@@ -7296,13 +7303,22 @@ fn checking<'f, 's: 'f>(
             // override applies, read back `UnitGraph`/`CrateList`/units rows directly from `stored`
             // without running `crate::units::lay(...)` (`Layout` directory walks + member manifest
             // reads). Falls back to `units::lay` only when `!stood` or any verification misses.
+            //
+            // Non-test scopes (`CheckScope::Bin` / `CheckScope::Export`, where
+            // `!check_scope.includes_tests()`) must NEVER read back a `whole_root` `UnitGraph`
+            // (`own_whole == true`), because `whole_root` was resolved with `Ask { roots: ALL,
+            // tests: true }` (unifying sibling members' optional features and test/dev deps into
+            // shared library units). Once the scoped `Bin`/`Export` root has its own stored
+            // answer (`!own_whole`), it hits standing read-back normally.
+            let can_read_back_standing_graph = base == crate::engine_ready_edit::StoredBase::Own
+                && (!own_whole || check_scope.includes_tests());
             let mut standing_read_back = match (
                 stood.as_ref(),
                 stored.as_ref(),
                 followed_kept.as_ref(),
                 last_root,
                 last_lines.as_ref(),
-                base == crate::engine_ready_edit::StoredBase::Own,
+                can_read_back_standing_graph,
             ) {
                 (Some(_), Some(last_stored), Some(followed), Some(last_r), Some(lines), true) => {
                     try_read_back_units_without_layout(
@@ -7332,6 +7348,25 @@ fn checking<'f, 's: 'f>(
                     (None, Some(hit.lock), Some(hit.members), hit.discovered)
                 }
                 None => {
+                    // Bind the exact active package selection and test/dev-dep policy from
+                    // `check_scope` for both `units::lay` (macro/script sweep pruning) and
+                    // `Graph::of` (`Ask::roots` + `Ask::tests`), even when the command selected
+                    // a target without `-p` (e.g. `blaze build --bin blaze`).
+                    let include_tests = check_scope.includes_tests();
+                    let single_pkg = match check_scope {
+                        CheckScope::Bin { package, .. } | CheckScope::Export { package, .. } => [package],
+                        CheckScope::Whole | CheckScope::Test { .. } => [""],
+                    };
+                    let scope_packages: &[&str] = match check_scope {
+                        CheckScope::Whole => &[],
+                        CheckScope::Test { packages, .. } => packages,
+                        CheckScope::Bin { .. } | CheckScope::Export { .. } => &single_pkg[..],
+                    };
+                    let _scope_guard = crate::units::ActivePackagesGuard::enter_with_tests(
+                        scope_packages,
+                        include_tests,
+                        heap.shared(),
+                    );
                     // PHASE-MEM-DEBT(Units): the layout's manifests on the process heap (units.rs `lay`, `heap:
                     // &'static Heap`): the request's, read by every stage's plan.
                     let mut laid_here = crate::units::lay(cx, root, &stamps, &mut rows, toolchain, heap, frame, erased.handle())?;
@@ -7353,7 +7388,7 @@ fn checking<'f, 's: 'f>(
                     // rows and read back the sealed crate list BEFORE invoking `dev_profile_panic`,
                     // `target_of` (×2), or `Graph::of` (each of which re-opens the
                     // toolchain manifest and hashes the entire lockfile + member package set).
-                    let mut discovered = match (stood.as_ref(), stored.as_ref(), base == crate::engine_ready_edit::StoredBase::Own) {
+                    let mut discovered = match (stood.as_ref(), stored.as_ref(), can_read_back_standing_graph) {
                         (Some(_), Some(last_stored), true) => {
                             try_read_back_units_without_graph(cx, &mut store, &laid_here, units, tools, last_stored, &records, &env, request, frame)?
                         }
@@ -7391,7 +7426,7 @@ fn checking<'f, 's: 'f>(
                                 )?;
                                 // PHASE-MEM-DEBT(Units): the unit graph on the process heap (graph.rs `Graph::of`,
                                 // `heap: &'static Heap`): the request's; the graph is a record (`discover` puts it).
-                                laid_here.graph = Some(crate::graph::Graph::of(parts, lockfile, units, target, host, true, heap, frame));
+                                laid_here.graph = Some(crate::graph::Graph::of(parts, lockfile, units, target, host, include_tests, heap, frame));
                             }
                             phases.mark_cx(cx, "plan (the graph's inputs: the profile's panic, the target's and the host's cfg)", frame);
                             let answer_units = AnswerUnits { stored: stored.as_ref(), records: &records, alloc: request };
@@ -17859,6 +17894,178 @@ fn main() { let _ = dep_lib::used(); }
         let (errs_b_edit, b_edit) = run_check_in(&io, "wt_b", toolchain, CheckScope::Whole, false, None);
         assert_eq!((errs_b_edit, b_edit.failures), (0, 0));
         assert!(b_edit.entered > 0 && b_edit.entered <= 4, "1-file edit in wt_b should enter <= 4 tasks, got {} (vs cold {})", b_edit.entered, cold_a.entered);
+    }
+
+    /// End-to-end prevent-by-construction test for pruning unreachable `[dev-dependencies]` and
+    /// disabled optional `build.rs` scripts across `CheckScope::Bin`, `CheckScope::Export`, and
+    /// `CheckScope::Test`:
+    /// - `app` (`[[bin]] app`) depends on `dep_a` and has `[dev-dependencies] app_dev`.
+    /// - `dep_a` has `[dev-dependencies] broken_dev` (with `build.rs`) and disabled optional
+    ///   `opt_dep` (with `build.rs`).
+    /// - `other` enables `dep_a/opt_dep`.
+    ///
+    /// Proves:
+    /// 1. `CheckScope::Bin` (`blaze build -p app --bin app`) and `CheckScope::Export`
+    ///    (`blaze build --aot-experimental -p app --bin app`) plan 0 `Stage::Scripts` tasks and
+    ///    enter 0 build scripts, succeeding cleanly even when `app_dev` has a type error or
+    ///    `build.rs` and `broken_dev`/`opt_dep` have `build.rs`.
+    /// 2. `CheckScope::Test { packages: &["app"], .. }` (`blaze test -p app`) includes `app`'s
+    ///    own `[dev-dependencies]` (`app_dev`), while STILL planning 0 `Stage::Scripts` tasks for
+    ///    `dep_a`'s `[dev-dependencies]` (`broken_dev`) and disabled `opt_dep`.
+    #[test]
+    fn bin_scope_prunes_dev_and_disabled_opt_build_scripts_and_test_scope_keeps_only_root_dev_deps() {
+        let scripts_planned = |checked: &Checked| -> u32 {
+            checked
+                .phases
+                .iter()
+                .filter(|(p, _, _)| p.stage == blaze_engine::Stage::Scripts)
+                .map(|(_, planned, _)| *planned)
+                .sum()
+        };
+
+        let io = Io::simulated(SimWorld::new(107, Limits::USUAL));
+        let toolchain = install_test_shelf(&io);
+
+        let seed = |dir: &str, app_dev_has_script: bool| {
+            write_file_in(
+                &io,
+                dir,
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"app\", \"dep_a\", \"app_dev\", \"broken_dev\", \"opt_dep\", \"other\"]\nresolver = \"2\"\n",
+            );
+            write_file_in(
+                &io,
+                dir,
+                "Cargo.lock",
+                "\
+version = 4
+
+[[package]]
+name = \"app\"
+version = \"0.1.0\"
+dependencies = [\"app_dev\", \"dep_a\"]
+
+[[package]]
+name = \"app_dev\"
+version = \"0.1.0\"
+
+[[package]]
+name = \"broken_dev\"
+version = \"0.1.0\"
+
+[[package]]
+name = \"dep_a\"
+version = \"0.1.0\"
+dependencies = [\"broken_dev\", \"opt_dep\"]
+
+[[package]]
+name = \"opt_dep\"
+version = \"0.1.0\"
+
+[[package]]
+name = \"other\"
+version = \"0.1.0\"
+dependencies = [\"dep_a\"]
+",
+            );
+            write_file_in(
+                &io,
+                dir,
+                "app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"app\"\npath = \"src/main.rs\"\n\n[dependencies]\ndep_a = { path = \"../dep_a\" }\n\n[dev-dependencies]\napp_dev = { path = \"../app_dev\" }\n",
+            );
+            write_file_in(
+                &io,
+                dir,
+                "app/src/main.rs",
+                "fn main() { let _ = dep_a::val(); }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn uses_own_dev_dep() { let _: u32 = app_dev::helper(); }\n}\n",
+            );
+            write_file_in(
+                &io,
+                dir,
+                "dep_a/Cargo.toml",
+                "[package]\nname = \"dep_a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nopt_dep = { path = \"../opt_dep\", optional = true }\n\n[dev-dependencies]\nbroken_dev = { path = \"../broken_dev\" }\n",
+            );
+            write_file_in(&io, dir, "dep_a/src/lib.rs", "pub fn val() -> u32 { 42 }\n");
+            if app_dev_has_script {
+                write_file_in(
+                    &io,
+                    dir,
+                    "app_dev/Cargo.toml",
+                    "[package]\nname = \"app_dev\"\nversion = \"0.1.0\"\nedition = \"2024\"\nbuild = \"build.rs\"\n",
+                );
+                write_file_in(&io, dir, "app_dev/build.rs", "fn main() {}\n");
+            } else {
+                write_file_in(
+                    &io,
+                    dir,
+                    "app_dev/Cargo.toml",
+                    "[package]\nname = \"app_dev\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+                );
+            }
+            write_file_in(&io, dir, "app_dev/src/lib.rs", "pub fn helper() -> u32 { 7 }\n");
+            write_file_in(
+                &io,
+                dir,
+                "broken_dev/Cargo.toml",
+                "[package]\nname = \"broken_dev\"\nversion = \"0.1.0\"\nedition = \"2024\"\nbuild = \"build.rs\"\n",
+            );
+            write_file_in(&io, dir, "broken_dev/build.rs", "fn main() { panic!(\"must never run\"); }\n");
+            write_file_in(&io, dir, "broken_dev/src/lib.rs", "pub fn broken() {}\n");
+            write_file_in(
+                &io,
+                dir,
+                "opt_dep/Cargo.toml",
+                "[package]\nname = \"opt_dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\nbuild = \"build.rs\"\n",
+            );
+            write_file_in(&io, dir, "opt_dep/build.rs", "fn main() { panic!(\"must never run\"); }\n");
+            write_file_in(&io, dir, "opt_dep/src/lib.rs", "pub fn opt() {}\n");
+            write_file_in(
+                &io,
+                dir,
+                "other/Cargo.toml",
+                "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndep_a = { path = \"../dep_a\", features = [\"opt_dep\"] }\n",
+            );
+            write_file_in(&io, dir, "other/src/lib.rs", "pub fn o() -> u32 { dep_a::val() }\n");
+        };
+
+        // Workspace A: `app_dev` has no build.rs; `broken_dev` and `opt_dep` DO have build.rs.
+        seed("ws_a", false);
+        let bin_scope = CheckScope::Bin { package: "app", root: "app/src/main.rs" };
+        let (bin_errs, bin_checked) = run_check_in(&io, "ws_a", toolchain, bin_scope, true, None);
+        assert_eq!((bin_errs, bin_checked.failures), (0, 0), "build -p app --bin app must succeed cleanly");
+        assert_eq!(scripts_planned(&bin_checked), 0, "build -p app --bin app must plan 0 Stage::Scripts tasks");
+        assert_eq!(bin_checked.stages[blaze_engine::Stage::Scripts.index()].entered, 0);
+
+        let export_scope = CheckScope::Export { package: "app", root: "app/src/main.rs" };
+        let (exp_errs, exp_checked) = run_check_in(&io, "ws_a", toolchain, export_scope, true, None);
+        assert_eq!((exp_errs, exp_checked.failures), (0, 0), "export -p app --bin app must succeed cleanly");
+        assert_eq!(scripts_planned(&exp_checked), 0, "export -p app --bin app must plan 0 Stage::Scripts tasks");
+        assert_eq!(exp_checked.stages[blaze_engine::Stage::Scripts.index()].entered, 0);
+
+        // `blaze test -p app`: includes `app`'s own `[dev-dependencies]` (`app_dev` compiles cleanly
+        // for `#[cfg(test)]`), while STILL planning 0 build scripts for `broken_dev` and `opt_dep`!
+        let test_scope = CheckScope::Test { packages: &["app"], bin: None, bin_roots: &[] };
+        let (test_errs, test_checked) = run_check_in(&io, "ws_a", toolchain, test_scope, false, None);
+        assert_eq!(
+            (test_errs, test_checked.failures),
+            (0, 0),
+            "test -p app must include app's own dev-dep `app_dev` cleanly while excluding broken_dev/opt_dep"
+        );
+        assert_eq!(
+            scripts_planned(&test_checked),
+            0,
+            "test -p app must plan 0 build scripts for dep_a's broken_dev or disabled opt_dep"
+        );
+        assert_eq!(test_checked.stages[blaze_engine::Stage::Scripts.index()].entered, 0);
+
+        // Workspace B: even when `app`'s OWN `[dev-dependencies]` (`app_dev`) has a `build.rs`,
+        // `CheckScope::Bin` (`blaze build -p app --bin app`) still plans 0 build scripts!
+        seed("ws_b", true);
+        let (bin_b_errs, bin_b_checked) = run_check_in(&io, "ws_b", toolchain, bin_scope, true, None);
+        assert_eq!((bin_b_errs, bin_b_checked.failures), (0, 0), "build -p app --bin app must exclude app's own dev-dep build.rs");
+        assert_eq!(scripts_planned(&bin_b_checked), 0, "build -p app --bin app must plan 0 Stage::Scripts tasks even when app_dev has build.rs");
+        assert_eq!(bin_b_checked.stages[blaze_engine::Stage::Scripts.index()].entered, 0);
     }
 }
 

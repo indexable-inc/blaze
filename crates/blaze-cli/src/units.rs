@@ -61,11 +61,12 @@ type ScopeList = blaze_own::Vec<ScopeStr, blaze_own::SharedAlloc<'static>>;
 struct ActiveCliScope {
     manifest_path: Option<ScopeStr>,
     packages: Option<ScopeList>,
+    include_tests: bool,
 }
 
 impl ActiveCliScope {
     const fn new() -> Self {
-        Self { manifest_path: None, packages: None }
+        Self { manifest_path: None, packages: None, include_tests: true }
     }
 }
 
@@ -116,14 +117,20 @@ pub(crate) fn active_lock_path<'f>(frame: &'f Frame) -> &'f str {
     }
 }
 
-/// RAII guard binding explicit `-p` / `--package` selections for the duration of a single CLI
-/// command on the current thread, restoring the previous selection on drop.
+/// RAII guard binding explicit `-p` / `--package` selections (and whether dev-dependencies /
+/// test targets are active) for the duration of a single CLI command or scoped check on the
+/// current thread, restoring the previous selection on drop.
 pub(crate) struct ActivePackagesGuard {
     prev: Option<ScopeList>,
+    prev_include_tests: bool,
 }
 
 impl ActivePackagesGuard {
     pub(crate) fn enter(packages: &[&str], shared: blaze_own::SharedAlloc<'static>) -> Self {
+        Self::enter_with_tests(packages, true, shared)
+    }
+
+    pub(crate) fn enter_with_tests(packages: &[&str], include_tests: bool, shared: blaze_own::SharedAlloc<'static>) -> Self {
         let next = if packages.is_empty() {
             None
         } else {
@@ -133,16 +140,32 @@ impl ActivePackagesGuard {
             }
             Some(list)
         };
-        let prev = ACTIVE_CLI_SCOPE.with(|cell| core::mem::replace(&mut cell.borrow_mut().packages, next));
-        Self { prev }
+        let (prev, prev_include_tests) = ACTIVE_CLI_SCOPE.with(|cell| {
+            let mut borrowed = cell.borrow_mut();
+            let prev = core::mem::replace(&mut borrowed.packages, next);
+            let prev_include_tests = core::mem::replace(&mut borrowed.include_tests, include_tests);
+            (prev, prev_include_tests)
+        });
+        Self { prev, prev_include_tests }
     }
 }
 
 impl Drop for ActivePackagesGuard {
     fn drop(&mut self) {
         let prev = self.prev.take();
-        ACTIVE_CLI_SCOPE.with(|cell| cell.borrow_mut().packages = prev);
+        let prev_include_tests = self.prev_include_tests;
+        ACTIVE_CLI_SCOPE.with(|cell| {
+            let mut borrowed = cell.borrow_mut();
+            borrowed.packages = prev;
+            borrowed.include_tests = prev_include_tests;
+        });
     }
+}
+
+/// Whether the active command includes test targets and selected roots' `[dev-dependencies]`
+/// (`true` for `blaze check` / `blaze test`, `false` for `blaze build` / `blaze run`).
+pub(crate) fn active_include_tests() -> bool {
+    ACTIVE_CLI_SCOPE.with(|cell| cell.borrow().include_tests)
 }
 
 /// Returns the active command's `-p` / `--package` selections copied into `frame`, empty when
@@ -721,11 +744,12 @@ pub fn lay_with_manifest<'f, 'l>(
 }
 
 /// Computes the set of workspace members and checkout path packages reachable from the active
-/// `-p` / `--package` selection (or `None` when the whole workspace is in scope). Selected root
-/// members walk `Normal | Build | Dev` edges (matching `tests = true`); transitive packages walk
-/// `Normal | Build` edges, hopping across non-path `Registry | Git` dependencies through
-/// `Cargo.lock` so `[patch.*]` checkout crates reached through registry deps stay included
-/// (Rule 21).
+/// `-p` / `--package` selection (or `None` when the whole workspace is in scope with tests on).
+/// Selected root members walk `Normal | Build` edges — plus `Dev` edges ONLY when
+/// [`active_include_tests`] is `true` (`blaze test` / `blaze check`); transitive packages ALWAYS
+/// walk `Normal | Build` edges only (never `[dev-dependencies]`), hopping across non-path
+/// `Registry | Git` dependencies through `Cargo.lock` so `[patch.*]` checkout crates reached
+/// through registry deps stay included (Rule 21).
 fn reachable_for_selected_packages<'a, 'f>(
     units: &'a layout::Units<'_>,
     lock: Option<&'a crate::fetch::Lockfile<'_>>,
@@ -733,6 +757,11 @@ fn reachable_for_selected_packages<'a, 'f>(
     frame: &'f Frame,
 ) -> Option<(Vec<bool, &'f Frame>, Vec<bool, &'f Frame>)> {
     let selected = active_packages(frame);
+    let include_root_dev = active_include_tests()
+        || matches!(
+            blaze_unit_graph::Resolver::of(units.resolver.as_ref().map(|(text, _)| text.as_str()), units.root_edition),
+            Ok(blaze_unit_graph::Resolver::V1)
+        );
     if selected.is_empty() || !all_selectors_simple(&selected) {
         return None;
     }
@@ -759,7 +788,7 @@ fn reachable_for_selected_packages<'a, 'f>(
             root_count += 1;
         }
     }
-    if root_count == 0 || root_count == units.members.len() {
+    if root_count == 0 || (include_root_dev && root_count == units.members.len()) {
         return None;
     }
 
@@ -797,7 +826,7 @@ fn reachable_for_selected_packages<'a, 'f>(
                 lf.lock.packages.get(entry.id.index())
             });
             for dep in pkg.dependencies.iter() {
-                if !is_root && dep.kind == blaze_manifest::layout::DepKind::Dev {
+                if dep.kind == blaze_manifest::layout::DepKind::Dev && (!is_root || !include_root_dev) {
                     continue;
                 }
                 match &dep.source {
@@ -4516,5 +4545,209 @@ version = \"0.1.0\"
             Err(e) => panic!("expected PathOutsideAnchor for escaping path dep, got {e}"),
             Ok(_) => panic!("expected PathOutsideAnchor for escaping path dep, got Ok"),
         }
+    }
+
+    /// Rule 23 + prevent-by-construction test for `ActivePackagesGuard::enter_with_tests`:
+    /// - `app` (`[[bin]] app`) depends on `dep_a` and has `[dev-dependencies] app_dev` (with `build.rs`).
+    /// - `dep_a` has `[dev-dependencies] broken_dev` (with `build.rs`) and disabled optional
+    ///   `opt_dep` (with `build.rs`).
+    /// - `other` enables `dep_a/opt_dep`.
+    ///
+    /// Proves:
+    /// 1. Non-test build (`enter_with_tests(&["app"], false)` + `Graph::new(..., false)`):
+    ///    - `units::lay` scans 0 `MacroFile` rows for `app_dev` and `broken_dev`.
+    ///    - Resolved `UnitGraph` plans 0 units and 0 `UnitKind::BuildScript` for `broken_dev`,
+    ///      `opt_dep`, `app_dev`, and `other`.
+    /// 2. Scoped test (`enter_with_tests(&["app"], true)` + `Graph::new(..., true)`):
+    ///    - `units::lay` scans `app_dev/build.rs` while still scanning 0 rows for `broken_dev`.
+    ///    - Resolved `UnitGraph` includes `app_dev` + its `BuildScript`, while STILL planning 0
+    ///      units and 0 `BuildScript` for `broken_dev`, `opt_dep`, and `other`.
+    /// 3. Rule 21 cache-key separation: `build -p app`, `test -p app`, and whole workspace produce
+    ///    distinct `Graph::source` keys.
+    #[test]
+    fn non_test_package_scope_prunes_dev_and_disabled_opt_build_scripts() {
+        const ROOT_TOML: &str = "\
+[workspace]
+members = [
+    \"crates/app\",
+    \"crates/dep_a\",
+    \"crates/app_dev\",
+    \"crates/broken_dev\",
+    \"crates/opt_dep\",
+    \"crates/other\",
+]
+resolver = \"2\"
+";
+        const APP_TOML: &str = "\
+[package]
+name = \"app\"
+version = \"0.1.0\"
+edition = \"2024\"
+
+[[bin]]
+name = \"app\"
+path = \"src/main.rs\"
+
+[dependencies]
+dep_a = { path = \"../dep_a\" }
+
+[dev-dependencies]
+app_dev = { path = \"../app_dev\" }
+";
+        const DEP_A_TOML: &str = "\
+[package]
+name = \"dep_a\"
+version = \"0.1.0\"
+edition = \"2024\"
+
+[dependencies]
+opt_dep = { path = \"../opt_dep\", optional = true }
+
+[dev-dependencies]
+broken_dev = { path = \"../broken_dev\" }
+";
+        const APP_DEV_TOML: &str = "\
+[package]
+name = \"app_dev\"
+version = \"0.1.0\"
+edition = \"2024\"
+build = \"build.rs\"
+";
+        const BROKEN_DEV_TOML: &str = "\
+[package]
+name = \"broken_dev\"
+version = \"0.1.0\"
+edition = \"2024\"
+build = \"build.rs\"
+";
+        const OPT_DEP_TOML: &str = "\
+[package]
+name = \"opt_dep\"
+version = \"0.1.0\"
+edition = \"2024\"
+build = \"build.rs\"
+";
+        const OTHER_TOML: &str = "\
+[package]
+name = \"other\"
+version = \"0.1.0\"
+edition = \"2024\"
+
+[dependencies]
+dep_a = { path = \"../dep_a\", features = [\"opt_dep\"] }
+";
+
+        struct NoRecords;
+        impl<'a> blaze_unit_graph::Records<'a> for NoRecords {
+            fn record(&mut self, _: &blaze_fetch::SourceId<'_>) -> Option<&'a [u8]> {
+                None
+            }
+        }
+        let desc = |heap: &'static blaze_own::Heap| blaze_unit_graph::TargetDesc {
+            triple: blaze_unit_graph::Text::from_str_in("aarch64-apple-darwin", heap.alloc()),
+            cfg: blaze_own::Vec::new_in(heap.alloc()),
+        };
+
+        let run_case = |selected: &[&str], include_tests: bool| {
+            let io = Io::simulated(SimWorld::new(1503, Limits::USUAL));
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+            let frame = cx.frame();
+            let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("ws").expect("ws")).expect("open");
+            let put = |path: &str, text: &str| {
+                root.publish(&cx, &Path::new(path).expect("path"), Content::bytes(text.as_bytes()), Durable::No).expect("write");
+            };
+            put("Cargo.toml", ROOT_TOML);
+            put("crates/app/Cargo.toml", APP_TOML);
+            put("crates/app/src/main.rs", "fn main() { let _ = dep_a::v(); }\n");
+            put("crates/dep_a/Cargo.toml", DEP_A_TOML);
+            put("crates/dep_a/src/lib.rs", "pub fn v() -> u32 { 1 }\n");
+            put("crates/app_dev/Cargo.toml", APP_DEV_TOML);
+            put("crates/app_dev/build.rs", "fn main() {}\n");
+            put("crates/app_dev/src/lib.rs", "pub fn helper() -> u32 { 2 }\n");
+            put("crates/broken_dev/Cargo.toml", BROKEN_DEV_TOML);
+            put("crates/broken_dev/build.rs", "fn main() { panic!(\"must never run\"); }\n");
+            put("crates/broken_dev/src/lib.rs", "pub fn broken() {}\n");
+            put("crates/opt_dep/Cargo.toml", OPT_DEP_TOML);
+            put("crates/opt_dep/build.rs", "fn main() { panic!(\"must never run\"); }\n");
+            put("crates/opt_dep/src/lib.rs", "pub fn opt() {}\n");
+            put("crates/other/Cargo.toml", OTHER_TOML);
+            put("crates/other/src/lib.rs", "pub fn o() -> u32 { dep_a::v() }\n");
+
+            let heap = blaze_own::testing::heap();
+            let erased = blaze_own::Erased::new(frame);
+            let mut rows = Rows::new_in(frame);
+            let _guard = ActivePackagesGuard::enter_with_tests(selected, include_tests, heap.shared());
+            let mut laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), heap, frame, erased.handle()).expect("lay");
+            let mut macro_files = std::vec::Vec::new();
+            for leaf in rows.of(sweep::LeafKind::MacroFile) {
+                macro_files.push(std::string::String::from(rows.path(leaf)));
+            }
+            let source = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
+            let parts = laid.parts.take().expect("parts");
+            let lock = laid.lock.as_ref().expect("lock");
+            let graph = crate::graph::Graph::new(parts, lock, source, desc(heap), desc(heap), include_tests, heap, frame);
+            let unheld = blaze_drive::unit_graph_task::Unheld { failed: &[], refused: &[] };
+            let made = match blaze_drive::unit_graph_task::run(
+                graph.inputs(),
+                lock.lock,
+                NoRecords,
+                blaze_fetch::pack::PackView::open_source_put,
+                unheld,
+                heap.alloc(),
+            ) {
+                Ok(blaze_drive::unit_graph_task::Entry::Made(made)) => made,
+                Err(e) => panic!("expected Made unit graph: {e}"),
+                Ok(_) => panic!("expected Made unit graph"),
+            };
+            let decoded = blaze_unit_graph::record::decode(made.record.as_slice(), heap.alloc()).expect("decode");
+            let mut unit_names = std::vec::Vec::new();
+            let mut script_names = std::vec::Vec::new();
+            for u in decoded.graph.units.iter() {
+                unit_names.push(std::string::String::from(u.name.as_str()));
+                if matches!(u.kind, blaze_unit_graph::UnitKind::BuildScript) {
+                    script_names.push(std::string::String::from(u.name.as_str()));
+                }
+            }
+            (graph.source, macro_files, unit_names, script_names)
+        };
+
+        // 1. `blaze build -p app --bin app` (`include_tests = false`):
+        let (build_key, build_macro_files, build_units, build_scripts) = run_case(&["app"], false);
+        assert!(
+            !build_macro_files.iter().any(|p| p.contains("app_dev") || p.contains("broken_dev")),
+            "non-test -p app must scan 0 MacroFile rows for dev-deps, got: {build_macro_files:?}"
+        );
+        for forbidden in ["app_dev", "broken_dev", "opt_dep", "other"] {
+            assert!(
+                !build_units.iter().any(|u| u == forbidden),
+                "build -p app must plan 0 units for `{forbidden}`, got: {build_units:?}"
+            );
+        }
+        assert!(build_scripts.is_empty(), "build -p app must plan 0 build scripts, got: {build_scripts:?}");
+
+        // 2. `blaze test -p app` (`include_tests = true`):
+        let (test_key, test_macro_files, test_units, test_scripts) = run_case(&["app"], true);
+        assert!(
+            test_macro_files.iter().any(|p| p == "crates/app_dev/build.rs"),
+            "test -p app must track app's own dev-dep build.rs, got: {test_macro_files:?}"
+        );
+        assert!(
+            !test_macro_files.iter().any(|p| p.contains("broken_dev")),
+            "test -p app must NOT scan dep_a's dev-dep build.rs, got: {test_macro_files:?}"
+        );
+        assert!(test_units.iter().any(|u| u == "app_dev"), "test -p app must include app_dev: {test_units:?}");
+        assert_eq!(test_scripts, std::vec!["app_dev"], "test -p app must plan ONLY app_dev's build script");
+        for forbidden in ["broken_dev", "opt_dep", "other"] {
+            assert!(
+                !test_units.iter().any(|u| u == forbidden),
+                "test -p app must still plan 0 units for `{forbidden}`, got: {test_units:?}"
+            );
+        }
+
+        // 3. Whole workspace (`selected = &[]`, `include_tests = true`) has a distinct key (Rule 21).
+        let (whole_key, _, _, _) = run_case(&[], true);
+        bstd::test::assert_ne!(build_key, test_key, "build -p app and test -p app must have distinct UnitGraph keys");
+        bstd::test::assert_ne!(test_key, whole_key, "test -p app and whole workspace must have distinct UnitGraph keys");
+        bstd::test::assert_ne!(build_key, whole_key, "build -p app and whole workspace must have distinct UnitGraph keys");
     }
 }
