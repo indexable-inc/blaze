@@ -1380,10 +1380,12 @@ pub enum LoopSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StructBase {
     None,
-    /// `..base`
+    /// `..base` (single base, stored inline with zero extra list words).
     Expr(ExprId),
     /// `..` alone: the fields' defaults.
     Defaults,
+    /// `.{ ..a, ..b, c: 3 }`: two or more spread base `ExprId`s in `ids`, in left-to-right order.
+    Spreads(List),
 }
 
 /// An expression: blaze-typeck's expression form and what it lacks (the crate's docs).
@@ -1692,12 +1694,13 @@ impl Expr {
             E::Array { elems } => Node { a: elems.start, b: elems.len, ..n(26) },
             E::Repeat { elem, len } => Node { a: elem.0, b: len.0, ..n(27) },
             E::Struct { path, fields, base } => {
-                let (flags, c) = match base {
-                    StructBase::None => (0, NONE),
-                    StructBase::Expr(e) => (1, e.0),
-                    StructBase::Defaults => (2, NONE),
+                let (flags, c, e) = match base {
+                    StructBase::None => (0, NONE, 0),
+                    StructBase::Expr(ex) => (1, ex.0, 0),
+                    StructBase::Defaults => (2, NONE, 0),
+                    StructBase::Spreads(s) => (3, s.start, s.len),
                 };
-                Node { a: path.0, b: fields.start, c, d: fields.len, ..n(28).with(flags) }
+                Node { a: path.0, b: fields.start, c, d: fields.len, e, ..n(28).with(flags) }
             }
             E::Index { base, index } => Node { a: base.0, b: index.0, ..n(29) },
             E::Closure { row } => Node { a: row.0, ..n(30) },
@@ -1708,12 +1711,13 @@ impl Expr {
             E::Underscore => n(35),
             E::Await(e) => Node { a: e.0, ..n(36) },
             E::Record { fields, base } => {
-                let (k, c) = match base {
-                    StructBase::None => (0, NONE),
-                    StructBase::Expr(e) => (1, e.0),
-                    StructBase::Defaults => (2, NONE),
+                let (k, c, d) = match base {
+                    StructBase::None => (0, NONE, 0),
+                    StructBase::Expr(e) => (1, e.0, 0),
+                    StructBase::Defaults => (2, NONE, 0),
+                    StructBase::Spreads(s) => (3, s.start, s.len),
                 };
-                Node { a: fields.start, b: fields.len, c, ..n(37).with(k) }
+                Node { a: fields.start, b: fields.len, c, d, ..n(37).with(k) }
             }
             E::InlineFor { pat, iter, body } => Node { a: pat.0, b: iter.0, c: body.0, ..n(38) },
             E::Do(e) => Node { a: e.0, ..n(39) },
@@ -1721,16 +1725,17 @@ impl Expr {
             E::ReflectedField { base, field } => Node { a: base.0, b: field.0, ..n(41) },
             E::OutRef { operand } => Node { a: operand.0, ..n(42) },
             E::InferredVariant { name, fields, base } => {
-                let (base_flags, c) = match base {
-                    StructBase::None => (0u16, NONE),
-                    StructBase::Expr(e) => (1u16, e.0),
-                    StructBase::Defaults => (2u16, NONE),
+                let (base_flags, c, e) = match base {
+                    StructBase::None => (0u16, NONE, 0),
+                    StructBase::Expr(ex) => (1u16, ex.0, 0),
+                    StructBase::Defaults => (2u16, NONE, 0),
+                    StructBase::Spreads(s) => (3u16, s.start, s.len),
                 };
                 let (has_fields, b, d) = match fields {
                     Some(l) => (4u16, l.start, l.len),
                     None => (0u16, 0, 0),
                 };
-                Node { a: name.0, b, c, d, ..n(43).with(base_flags | has_fields) }
+                Node { a: name.0, b, c, d, e, ..n(43).with(base_flags | has_fields) }
             }
         }
     }
@@ -1827,6 +1832,7 @@ impl Expr {
                     0 => StructBase::None,
                     1 => StructBase::Expr(ExprId(n.c)),
                     2 => StructBase::Defaults,
+                    3 => StructBase::Spreads(list(n.c, n.e)),
                     _ => return Err(err),
                 },
             },
@@ -1844,6 +1850,7 @@ impl Expr {
                     0 => StructBase::None,
                     1 => StructBase::Expr(ExprId(n.c)),
                     2 => StructBase::Defaults,
+                    3 => StructBase::Spreads(list(n.c, n.d)),
                     _ => return Err(err),
                 },
             },
@@ -1861,6 +1868,7 @@ impl Expr {
                     0 => StructBase::None,
                     1 => StructBase::Expr(ExprId(n.c)),
                     2 => StructBase::Defaults,
+                    3 => StructBase::Spreads(list(n.c, n.e)),
                     _ => return Err(err),
                 };
                 E::InferredVariant { name: NameIdx(n.a), fields, base }
@@ -3024,10 +3032,11 @@ impl Vis {
     }
 }
 
-/// A field of a struct, union or variant: named or positional.
+/// A field of a struct, union, variant, or structural record type: named, positional, spread,
+/// or omitted (`-field` inside `{ ..A, -b }`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Field {
-    /// `None` for a tuple field.
+    /// `None` for a tuple field or record type spread (`..Base`).
     pub name: Option<NameIdx>,
     pub vis: Vis,
     pub ty: TypeId,
@@ -3035,11 +3044,14 @@ pub struct Field {
     pub attrs: List,
     /// `x: u8 = 3`'s default, an anonymous constant.
     pub default: Option<ConstIdx>,
+    /// `true` for a record-type field omission (`-b` in `{ ..A, -b }`).
+    pub omitted: bool,
 }
 
 impl Field {
     pub(crate) fn encode(self) -> Node {
         let (vis, path) = self.vis.encode();
+        let flags = vis | (u16::from(self.omitted) << 3);
         Node {
             a: opt(self.name.map(|n| n.0)),
             b: self.ty.0,
@@ -3047,7 +3059,7 @@ impl Field {
             d: self.attrs.len,
             e: path,
             f: opt(self.default.map(|c| c.0)),
-            ..Node::of(ROW_FIELD).with(vis)
+            ..Node::of(ROW_FIELD).with(flags)
         }
     }
 
@@ -3059,6 +3071,7 @@ impl Field {
             ty: TypeId(n.b),
             attrs: list(n.c, n.d),
             default: unopt(n.f).map(ConstIdx),
+            omitted: n.flags & (1 << 3) != 0,
         })
     }
 }

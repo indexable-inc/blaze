@@ -51,6 +51,34 @@ fn check_parse(text: &str, extensions: Extensions, expected_run: &[StepExpect<'_
     assert!(found, "{text}: expected syntax run was not produced");
 }
 
+fn check_parse_subseq(text: &str, extensions: Extensions, expected: &[StepExpect<'_>]) {
+    let edition = Edition::CURRENT;
+    let lexed = LexedStr::new(edition, text);
+    let input = lexed.to_input(edition);
+    let tokens = Tokens::from(&input).with_extensions(extensions);
+    let output = TopEntryPoint::SourceFile.parse(tokens);
+
+    let mut matched = 0usize;
+    lexed.intersperse_trivia(&output, &mut |step| {
+        let cur = match step {
+            StrStep::Token { kind, text } => StepExpect::Token(kind, text),
+            StrStep::Enter { kind } => StepExpect::Enter(kind),
+            StrStep::Exit => return,
+            StrStep::Error { msg, pos } => {
+                panic!("{text}: parse error {pos}: {msg}");
+            }
+        };
+        if expected.get(matched) == Some(&cur) {
+            matched += 1;
+        }
+    });
+    for (token, msg) in lexed.errors() {
+        let pos = lexed.text_start(token);
+        panic!("{text}: lex error {pos}: {msg}");
+    }
+    assert_eq!(matched, expected.len(), "{text}: expected syntax subsequence was not produced");
+}
+
 #[test]
 fn explicit_record_literals_are_enabled_by_blaze_2026_11() {
     let extensions = BlazeEdition::Blaze2026_11.default_extensions();
@@ -249,6 +277,61 @@ fn open_row_record_types_and_lacks_predicates_parse_cleanly() {
     check_records_parse(
         "fn body_after_where<T>() where T: Copy, { let x = 1; }",
         &[StepExpect::Enter(SyntaxKind::BLOCK_EXPR), StepExpect::Enter(SyntaxKind::STMT_LIST)],
+    );
+}
+
+#[test]
+fn record_type_omission_and_value_multi_spread_parse_cleanly() {
+    let extensions = BlazeEdition::Blaze2026_11.default_extensions();
+
+    for text in [
+        "type Narrow = { ..A, -b };",
+        "type Composed = { ..A, ..B, -b, -c, d: i32 };",
+        "type GenericArg = Vec<{ ..A, -b }>;",
+        "type UnionComposed = { ..A, -b } | { ..C, d: i32 };",
+        "fn merge(a: A, b: B) { let _r1 = .{ ..a, ..b }; let _r2 = .{ ..a, ..b, c: 3 }; let _r3 = .{ c: 3, ..a, ..b, }; }",
+        "fn single_fru(base: Foo) -> Foo { Foo { x: 1, ..base } }",
+    ] {
+        check_parse(text, extensions, &[]);
+    }
+
+    // Verify `-b` inside a record type produces a `RECORD_FIELD` carrying `MINUS` + `NAME`.
+    check_parse(
+        "type Narrow = { ..A, -b };",
+        extensions,
+        &[
+            StepExpect::Enter(SyntaxKind::RECORD_FIELD),
+            StepExpect::Token(SyntaxKind::MINUS, "-"),
+            StepExpect::Enter(SyntaxKind::NAME),
+            StepExpect::Token(SyntaxKind::IDENT, "b"),
+        ],
+    );
+
+    // Verify `{ ..A, -b } | { ..C, d: i32 }` builds a `UNION_TYPE` of two `RECORD_TYPE`s.
+    check_parse_subseq(
+        "type U = { ..A, -b } | { ..C, d: i32 };",
+        extensions,
+        &[
+            StepExpect::Enter(SyntaxKind::UNION_TYPE),
+            StepExpect::Enter(SyntaxKind::RECORD_TYPE),
+            StepExpect::Token(SyntaxKind::MINUS, "-"),
+            StepExpect::Token(SyntaxKind::PIPE, "|"),
+            StepExpect::Enter(SyntaxKind::RECORD_TYPE),
+        ],
+    );
+
+    // Verify `.{ ..a, ..b, c: 3 }` emits two `DOT2` tokens and a `RECORD_EXPR_FIELD` inside
+    // one `RECORD_EXPR_FIELD_LIST`.
+    check_parse_subseq(
+        "fn merge(a: A, b: B) { let _r = .{ ..a, ..b, c: 3 }; }",
+        extensions,
+        &[
+            StepExpect::Enter(SyntaxKind::RECORD_EXPR),
+            StepExpect::Enter(SyntaxKind::RECORD_EXPR_FIELD_LIST),
+            StepExpect::Token(SyntaxKind::DOT2, ".."),
+            StepExpect::Token(SyntaxKind::DOT2, ".."),
+            StepExpect::Enter(SyntaxKind::RECORD_EXPR_FIELD),
+        ],
     );
 }
 

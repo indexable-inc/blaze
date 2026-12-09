@@ -532,6 +532,21 @@ impl Machine<'_, '_, '_, '_> {
                                 self.diag(DiagKind::FruInDestructuringAssignment, br);
                                 true
                             }
+                            StructBase::Spreads(s) => {
+                                let br = usize::try_from(s.start)
+                                    .ok()
+                                    .and_then(|i| self.out.buffers.0.ids.get(i).copied())
+                                    .and_then(|id| usize::try_from(id).ok())
+                                    .and_then(|i| self.out.buffers.0.expr_ranges.get(i).copied())
+                                    .or_else(|| {
+                                        usize::try_from(cur.0)
+                                            .ok()
+                                            .and_then(|i| self.out.buffers.0.expr_ranges.get(i).copied())
+                                    })
+                                    .unwrap_or(Range::new(0, 0));
+                                self.diag(DiagKind::FruInDestructuringAssignment, br);
+                                true
+                            }
                         };
                         (shape, src) = (Shape::Struct { path, rest }, fields);
                     }

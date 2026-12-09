@@ -230,6 +230,19 @@ pub trait Types {
         false
     }
 
+    /// Records the written UTF-8 field name text for a hashed structural-record field [`Name`]
+    /// encountered while lowering a `TypeRef::Record`, so subsequent spreads (`{ ..Base, c: C }`)
+    /// can sort fields in canonical UTF-8 order even across item views.
+    fn note_record_field_name(&mut self, name: Name, text: &str) {
+        let _ = (name, text);
+    }
+
+    /// Looks up the written UTF-8 field name text for a hashed structural-record field [`Name`].
+    fn record_field_name(&self, name: Name) -> Option<&str> {
+        let _ = name;
+        None
+    }
+
     /// A value argument `arg` (argument number `position`) of a call whose callee is the
     /// plain path `path`, when the argument is no literal, no `-` of one and no path. If the
     /// path names a fn under `#[rustc_legacy_const_generics]` that lists `position`, the
@@ -885,6 +898,33 @@ fn len(n: usize) -> u32 {
     u32::try_from(n).expect("a body's column under 4G rows")
 }
 
+/// Sentinel [`tc::RecordSchema`] recorded in [`tc::BodyView::record_expr_schemas`] when an
+/// anonymous `Expr::Record` carries two or more spread bases (`.{ ..a, ..b, c: 3 }`). Its `base`
+/// is `StructBase::Expr(synth_tuple)` where `exprs[synth_tuple]` is `Expr::Tuple { elems }`
+/// holding the spread base expressions in left-to-right source order.
+pub const MULTI_SPREAD_RECORD_SCHEMA: tc::RecordSchema = tc::RecordSchema(
+    crate::StableHasher::new("record-multi-spread-marker").finish(),
+);
+
+/// If `expr` is a multi-spread structural record literal (`.{ ..a, ..b, .. }`), returns its
+/// spread base expressions in left-to-right source order. Returns `None` for single-base FRU,
+/// defaults, base-less literals, and a user-written single spread of a tuple (`.{ ..(a, b) }`).
+pub fn multi_spread_bases<'a>(
+    body: &tc::BodyView<'a>,
+    expr: ExprId,
+    base: tc::StructBase,
+) -> Option<&'a [ExprId]> {
+    let tc::StructBase::Expr(base_id) = base else { return None };
+    if body.record_expr_schema(expr) != Some(MULTI_SPREAD_RECORD_SCHEMA) {
+        return None;
+    }
+    let tc::Expr::Tuple { elems } = body.exprs.get(base_id.ix()).copied()? else {
+        return None;
+    };
+    let slice = body.expr_lists.get(elems.range())?;
+    (slice.len() >= 2).then_some(slice)
+}
+
 struct Conv<'v, 't, 'x, 'y, 'a> {
     v: &'v ZirBodyView<'v>,
     tys: &'x mut PortableTys<'y>,
@@ -896,6 +936,9 @@ struct Conv<'v, 't, 'x, 'y, 'a> {
     /// Set when any `Expr::ReflectedField` (`x.[f]`) appeared in the body so post-`wire_inline_fors`
     /// verification can refuse any `x.[f]` left outside a `for const` / `inline for` loop.
     has_reflected_field: bool,
+    /// Synthetic `Expr::Tuple` nodes queued for multi-spread record literals (`.{ ..a, ..b }`),
+    /// appended immediately after `0..view.exprs.len()` so ZIR `ExprId` numbering stays 1-to-1.
+    synth_spread_tuples: Vec<(ExprId, List, tc::Range, tc::Edition), Alloc<'a>>,
 }
 
 impl Conv<'_, '_, '_, '_, '_> {
@@ -1661,6 +1704,9 @@ impl Conv<'_, '_, '_, '_, '_> {
                     StructBase::None => tc::StructBase::None,
                     StructBase::Expr(b) => tc::StructBase::Expr(b),
                     StructBase::Defaults => tc::StructBase::Defaults,
+                    StructBase::Spreads(_) => {
+                        return self.refuse("multiple spread bases are only supported on structural record literals", r);
+                    }
                 };
                 let path = self.path(path, false, PathNs::Type)?;
                 let start = len(self.out.field_inits.len());
@@ -1672,10 +1718,27 @@ impl Conv<'_, '_, '_, '_, '_> {
                 tc::Expr::Struct { path, fields: List { start, len: fields.len }, base }
             }
             Expr::Record { fields, base } => {
+                let mut is_multi_spread = false;
                 let base = match base {
                     StructBase::None => tc::StructBase::None,
                     StructBase::Expr(b) => tc::StructBase::Expr(b),
                     StructBase::Defaults => tc::StructBase::Defaults,
+                    StructBase::Spreads(spreads) => {
+                        let spread_ids = self.v.ids(spreads)?;
+                        if spread_ids.len() < 2 {
+                            return self.refuse("a multi-spread record literal with fewer than two spreads", r);
+                        }
+                        let elems_start = len(self.out.expr_lists.len());
+                        for &id in spread_ids {
+                            self.out.expr_lists.push(ExprId(id));
+                        }
+                        let elems = List { start: elems_start, len: len(spread_ids.len()) };
+                        let synth_id = ExprId(len(self.v.exprs.len() + self.synth_spread_tuples.len()));
+                        let ed = self.v.mark_of_expr(e)?.map_or(self.out.edition, |m| edition(m.edition));
+                        self.synth_spread_tuples.push((synth_id, elems, range(self.v.site(r)?), ed));
+                        is_multi_spread = true;
+                        tc::StructBase::Expr(synth_id)
+                    }
                 };
                 let start = len(self.out.field_inits.len());
                 let rows = self.v.rows(fields)?;
@@ -1692,11 +1755,13 @@ impl Conv<'_, '_, '_, '_, '_> {
                 // its one reader) is knowable from its text only when it writes every field: no
                 // base. `{ a: 9, ..base }` is the base's record type (state 1); `{ a: 1, .. }`
                 // and `{ .. }` are the EXPECTED record type's, whose unwritten fields take its
-                // defaults (state 3; docs/plan/design/records.md, "Values"). Their names here
-                // are a subset, so a schema filed from them would quietly drop the `..`: none is
-                // filed. With no record type expected such a literal is ill-formed (defaults of
-                // which type?), a user's error for the checker to name at the literal.
-                if matches!(base, tc::StructBase::None) {
+                // defaults (state 3; docs/plan/design/records.md, "Values"). Multi-spread
+                // `.{ ..a, ..b, c: 3 }` files `MULTI_SPREAD_RECORD_SCHEMA` so typeck, borrowck,
+                // and AIR lowering distinguish it structurally from a user-written tuple base
+                // `.{ ..(a, b) }`.
+                if is_multi_spread {
+                    self.out.record_expr_schemas.push((e, MULTI_SPREAD_RECORD_SCHEMA));
+                } else if matches!(base, tc::StructBase::None) {
                     named.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
                     let mut sorted_names = Vec::with_capacity_in(named.len(), alloc);
                     for &(_, _, nm) in named.iter() {
@@ -1798,6 +1863,9 @@ impl Conv<'_, '_, '_, '_, '_> {
                     StructBase::None => tc::StructBase::None,
                     StructBase::Expr(b) => tc::StructBase::Expr(b),
                     StructBase::Defaults => tc::StructBase::Defaults,
+                    StructBase::Spreads(_) => {
+                        return self.refuse("multiple spread bases are only supported on structural record literals", r);
+                    }
                 };
                 let path = self.inferred_variant_path(name, PathNs::Type)?;
                 let start = len(self.out.field_inits.len());
@@ -2334,7 +2402,15 @@ pub fn to_typeck<'a>(
             }
         }
     }
-    let mut c = Conv { v: view, tys, types, out, slice_rest, has_reflected_field: false };
+    let mut c = Conv {
+        v: view,
+        tys,
+        types,
+        out,
+        slice_rest,
+        has_reflected_field: false,
+        synth_spread_tuples: Vec::new_in(alloc),
+    };
     // An async fn's body: checked against its written return type, `()` when none is written.
     if view.head[head::FLAGS] & blaze_zir::body::machine::sig::ASYNC != 0 {
         let output = match view.head_opt(head::TY) {
@@ -2368,6 +2444,12 @@ pub fn to_typeck<'a>(
         push_run(&mut c.out.expr_editions, id, ed, body_edition);
         let e = c.expr(id)?;
         c.out.exprs.push(e);
+    }
+    for &(synth_id, elems, synth_range, synth_ed) in c.synth_spread_tuples.iter() {
+        debug_assert_eq!(synth_id.ix(), c.out.exprs.len());
+        push_run(&mut c.out.expr_editions, synth_id, synth_ed, body_edition);
+        c.out.exprs.push(tc::Expr::Tuple { elems });
+        c.out.expr_ranges.push(synth_range);
     }
     // `[x; _]`'s `_` is no expression of the checker's body: its repeat has no count
     // (`Conv::expr`, `Expr::Repeat`), so the walk never reaches the node, and a node never
@@ -3227,9 +3309,10 @@ pub fn extract_lacks_bounds<'a>(
     Ok(out)
 }
 
-/// Lowers a `TypeRef::Record(fields)` (closed `{ a: A, b: B }`, spread `{ ..Base, c: C }`, or
-/// open row-polymorphic `{ a: A, b: B, ..R }`) into `tys` in deterministic canonical UTF-8 field
-/// order, registering its [`tc::RecordSchema`] (closed or open) on `tys`.
+/// Lowers a `TypeRef::Record(fields)` (closed `{ a: A, b: B }`, spread `{ ..Base, c: C }`,
+/// omission `{ ..Base, -b }`, or open row-polymorphic `{ a: A, b: B, ..R }`) into `tys` in
+/// deterministic canonical UTF-8 field order, registering its [`tc::RecordSchema`] (closed or
+/// open) on `tys`.
 ///
 /// Closed records intern `PNode::Record(closed_schema, [f0, .., fn])`; open records intern
 /// `PNode::Record(open_schema, [f0, .., fn, tail_ty])` where `tail_ty` is the row variable `R`.
@@ -3242,20 +3325,42 @@ pub fn lower_record_type_ref(
 ) -> Result<PTy, Refused> {
     let rows = view.rows(fields)?;
     let alloc = tys.alloc();
-    let mut merged: Vec<(&str, Name, PTy), Alloc<'_>> = Vec::with_capacity_in(rows.len(), alloc);
+    let mut merged: Vec<(Option<&str>, Name, PTy), Alloc<'_>> = Vec::with_capacity_in(rows.len(), alloc);
     let mut row_tail: Option<PTy> = None;
 
     for &row in rows {
         let f = Field::decode(row)?;
+        if f.omitted {
+            let Some(nm) = f.name else {
+                return Err(Refused::Form {
+                    what: "record type omission `-field` is missing a field name",
+                    range,
+                });
+            };
+            let raw = view.name_text(nm)?;
+            let text = raw.strip_prefix("r#").unwrap_or(raw);
+            let name = Name::of(text);
+            let before = merged.len();
+            merged.retain(|&(_, existing, _)| existing != name);
+            if merged.len() == before {
+                return Err(Refused::Form {
+                    what: "record type omits a field that is not present in the merged spread",
+                    range: view.site(view.name_range(nm)?)?,
+                });
+            }
+            continue;
+        }
         let kid_ty = types.ty(view, f.ty, tys)?;
         match f.name {
             Some(nm) => {
-                let text = view.name_text(nm)?;
+                let raw = view.name_text(nm)?;
+                let text = raw.strip_prefix("r#").unwrap_or(raw);
                 let name = Name::of(text);
+                types.note_record_field_name(name, text);
                 if let Some(slot) = merged.iter_mut().find(|(_, existing, _)| *existing == name) {
-                    *slot = (text, name, kid_ty);
+                    *slot = (Some(text), name, kid_ty);
                 } else {
-                    merged.push((text, name, kid_ty));
+                    merged.push((Some(text), name, kid_ty));
                 }
             }
             None => {
@@ -3296,7 +3401,7 @@ pub fn lower_record_type_ref(
                         if let Some(slot) = merged.iter_mut().find(|(_, existing, _)| *existing == bnm) {
                             slot.2 = bty;
                         } else {
-                            merged.push(("", bnm, bty));
+                            merged.push((None, bnm, bty));
                         }
                     }
                 } else {
@@ -3312,10 +3417,33 @@ pub fn lower_record_type_ref(
         }
     }
 
-    merged.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
-    let mut sorted_names: Vec<Name, Alloc<'_>> = Vec::with_capacity_in(merged.len(), alloc);
-    let mut sorted_tys: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(merged.len() + usize::from(row_tail.is_some()), alloc);
-    for &(_, nm, fty) in merged.iter() {
+    // Resolve every spread field's real UTF-8 text before sorting so `{ ..A, ..B, c: C }`,
+    // `{ c: C, ..B, ..A }`, and `{ a: ..., b: ..., c: C }` ALWAYS produce the exact same
+    // canonical UTF-8 field layout and `RecordSchema` hash.
+    let mut resolved: Vec<(&str, Name, PTy), Alloc<'_>> = Vec::with_capacity_in(merged.len(), alloc);
+    for &(opt_text, nm, fty) in merged.iter() {
+        let text = match opt_text {
+            Some(t) => t,
+            None => match types.record_field_name(nm) {
+                Some(t) => t,
+                None => match view.name_text_of(nm)? {
+                    Some(t) => t,
+                    None => {
+                        return Err(Refused::Form {
+                            what: "record spread field name is not registered",
+                            range,
+                        });
+                    }
+                },
+            },
+        };
+        resolved.push((text, nm, fty));
+    }
+
+    resolved.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut sorted_names: Vec<Name, Alloc<'_>> = Vec::with_capacity_in(resolved.len(), alloc);
+    let mut sorted_tys: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(resolved.len() + usize::from(row_tail.is_some()), alloc);
+    for &(_, nm, fty) in resolved.iter() {
         sorted_names.push(nm);
         sorted_tys.push(fty);
     }
@@ -3330,4 +3458,195 @@ pub fn lower_record_type_ref(
         .map_err(|_| Refused::Check(tc::CheckError::Limit(tc::Limit::Table)))?;
     let list = tys.intern_list(&sorted_tys)?;
     Ok(tys.intern(tc::PNode::Record(schema, list))?)
+}
+
+#[cfg(test)]
+mod record_ops_tests {
+    use super::*;
+
+    struct TestCfg;
+    impl blaze_zir::body::Cfg for TestCfg {
+        fn atom(&mut self, _: &str, _: Option<&str>) -> blaze_zir::body::CfgAnswer {
+            blaze_zir::body::CfgAnswer::Yes
+        }
+    }
+
+    struct RecordTestTypes<'a> {
+        aliases: Vec<(Name, PTy), Alloc<'a>>,
+        field_names: Vec<(Name, blaze_own::AString<'a>), Alloc<'a>>,
+        alloc: Alloc<'a>,
+    }
+
+    impl<'a> RecordTestTypes<'a> {
+        fn new(alloc: Alloc<'a>) -> Self {
+            Self {
+                aliases: Vec::new_in(alloc),
+                field_names: Vec::new_in(alloc),
+                alloc,
+            }
+        }
+
+        fn define_alias(&mut self, name: &str, ty: PTy) {
+            self.aliases.push((Name::of(name), ty));
+        }
+
+        fn lower_alias_sig(&mut self, src: &str, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
+            let lowered = blaze_zir::body::lower_signature_with_extensions(
+                src,
+                blaze_surface::Edition::E2024,
+                blaze_zir::Extensions::ALL_BLAZE,
+                &mut TestCfg,
+                self.alloc,
+            )
+            .expect("signature lowers");
+            let view = lowered.view();
+            assert!(view.diags.is_empty(), "diags: {:?}", view.diags);
+            let root = TypeId(view.head_opt(head::TY).expect("alias target type"));
+            self.ty(&view, root, tys)
+        }
+    }
+
+    impl Types for RecordTestTypes<'_> {
+        fn ty(&mut self, view: &ZirBodyView<'_>, t: TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
+            let range = view.site(view.type_range(t)?)?;
+            match view.ty(t)? {
+                TypeRef::Record(fields) => lower_record_type_ref(view, fields, range, self, tys),
+                TypeRef::Union(members) => {
+                    let ids = view.ids(members)?;
+                    let mut out = Vec::with_capacity_in(ids.len(), self.alloc);
+                    for &id in ids {
+                        out.push(self.ty(view, TypeId(id), tys)?);
+                    }
+                    let list = tys.intern_list(&out)?;
+                    Ok(tys.intern(tc::PNode::Union(list))?)
+                }
+                TypeRef::Path(p) => {
+                    let raw = view.text_at(view.path_range(p)?)?.trim();
+                    let pty = match raw {
+                        "i32" => tys.intern(tc::PNode::Int(IntTy::I32))?,
+                        "u8" => tys.intern(tc::PNode::Uint(UintTy::U8))?,
+                        "u16" => tys.intern(tc::PNode::Uint(UintTy::U16))?,
+                        "bool" => tys.intern(tc::PNode::Bool)?,
+                        "f32" => tys.intern(tc::PNode::Float(FloatTy::F32))?,
+                        other => {
+                            let key = Name::of(other);
+                            if let Some(&(_, ty)) = self.aliases.iter().find(|&&(nm, _)| nm == key) {
+                                ty
+                            } else {
+                                return Err(Refused::Form { what: "unknown test type path", range });
+                            }
+                        }
+                    };
+                    Ok(pty)
+                }
+                _ => Err(Refused::Form { what: "unsupported test type ref", range }),
+            }
+        }
+
+        fn repeat_len(&mut self, view: &ZirBodyView<'_>, len: ExprId) -> Result<u64, Refused> {
+            Err(Refused::Form { what: "unused repeat_len", range: view.site(view.expr_range(len)?)? })
+        }
+
+        fn const_arg(&mut self, view: &ZirBodyView<'_>, c: ConstIdx, _tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
+            Err(Refused::Form { what: "unused const_arg", range: view.site(view.const_range(c)?)? })
+        }
+
+        fn note_record_field_name(&mut self, name: Name, text: &str) {
+            if !self.field_names.iter().any(|(nm, _)| *nm == name) {
+                let mut owned = blaze_own::AString::new_in(self.alloc);
+                owned.push_str(text);
+                self.field_names.push((name, owned));
+            }
+        }
+
+        fn record_field_name(&self, name: Name) -> Option<&str> {
+            self.field_names.iter().find(|(nm, _)| *nm == name).map(|(_, s)| s.as_str())
+        }
+    }
+
+    #[test]
+    fn record_spread_canonical_utf8_order_matches_explicit_record() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut tys = PortableTys::new_in(alloc);
+        let mut env = RecordTestTypes::new(alloc);
+
+        // Deliberately spread fields whose UTF-8 names span both sides of `c` (`a` < `c` < `z`),
+        // which previously broke when spreads pushed `""` as their sort key (zir.rs:3299).
+        let a_ty = env.lower_alias_sig("type A = { z: u8 };", &mut tys).expect("A");
+        env.define_alias("A", a_ty);
+        let b_ty = env.lower_alias_sig("type B = { a: bool };", &mut tys).expect("B");
+        env.define_alias("B", b_ty);
+
+        let spread_ab_c = env.lower_alias_sig("type R1 = { ..A, ..B, c: i32 };", &mut tys).expect("R1");
+        let spread_c_ba = env.lower_alias_sig("type R2 = { c: i32, ..B, ..A };", &mut tys).expect("R2");
+        let explicit_abc = env.lower_alias_sig("type R3 = { a: bool, c: i32, z: u8 };", &mut tys).expect("R3");
+
+        assert_eq!(spread_ab_c, spread_c_ba, "{{ ..A, ..B, c: i32 }} must equal {{ c: i32, ..B, ..A }}");
+        assert_eq!(spread_ab_c, explicit_abc, "{{ ..A, ..B, c: i32 }} must equal explicit {{ a: bool, c: i32, z: u8 }}");
+
+        let tv = tys.view();
+        let tc::PNode::Record(schema, flist) = tv.node(spread_ab_c).expect("record node") else {
+            panic!("expected PNode::Record");
+        };
+        assert_eq!(
+            tv.record_names(schema),
+            Some(&[Name::of("a"), Name::of("c"), Name::of("z")][..]),
+            "canonical field order must be UTF-8 sorted [a, c, z]"
+        );
+        let bool_ty = tys.intern(tc::PNode::Bool).expect("bool");
+        let i32_ty = tys.intern(tc::PNode::Int(IntTy::I32)).expect("i32");
+        let u8_ty = tys.intern(tc::PNode::Uint(UintTy::U8)).expect("u8");
+        assert_eq!(tys.view().list(flist).expect("field tys"), &[bool_ty, i32_ty, u8_ty]);
+    }
+
+    #[test]
+    fn record_type_omission_removes_fields_and_rejects_missing_field() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut tys = PortableTys::new_in(alloc);
+        let mut env = RecordTestTypes::new(alloc);
+
+        let a_ty = env.lower_alias_sig("type A = { a: i32, b: u8, x: f32 };", &mut tys).expect("A");
+        env.define_alias("A", a_ty);
+        let b_ty = env.lower_alias_sig("type B = { b: u16, z: i32 };", &mut tys).expect("B");
+        env.define_alias("B", b_ty);
+
+        let omit_b = env.lower_alias_sig("type Narrow = { ..A, -b };", &mut tys).expect("Narrow");
+        let expect_narrow = env.lower_alias_sig("type ExpectNarrow = { a: i32, x: f32 };", &mut tys).expect("ExpectNarrow");
+        assert_eq!(omit_b, expect_narrow);
+
+        let composed = env.lower_alias_sig("type Composed = { ..A, ..B, -x, -b, y: bool };", &mut tys).expect("Composed");
+        let expect_composed = env.lower_alias_sig("type ExpectComposed = { a: i32, y: bool, z: i32 };", &mut tys).expect("ExpectComposed");
+        assert_eq!(composed, expect_composed);
+
+        // Omitting a nonexistent field `-nope` must produce a clear refusal, never silently ignore typos.
+        let err = env.lower_alias_sig("type Bad = { ..A, -nope };", &mut tys);
+        assert!(
+            matches!(err, Err(Refused::Form { what, .. }) if what.contains("omits a field that is not present")),
+            "expected omission error on `-nope`, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn record_merge_and_omission_inside_structural_union_type() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut tys = PortableTys::new_in(alloc);
+        let mut env = RecordTestTypes::new(alloc);
+
+        let a_ty = env.lower_alias_sig("type A = { a: i32, b: u8 };", &mut tys).expect("A");
+        env.define_alias("A", a_ty);
+        let c_ty = env.lower_alias_sig("type C = { c: bool };", &mut tys).expect("C");
+        env.define_alias("C", c_ty);
+
+        let union_ty = env
+            .lower_alias_sig("type U = { ..A, -b } | { ..C, d: i32 };", &mut tys)
+            .expect("union of composed records");
+        let expect_lhs = env.lower_alias_sig("type L = { a: i32 };", &mut tys).expect("L");
+        let expect_rhs = env.lower_alias_sig("type R = { c: bool, d: i32 };", &mut tys).expect("R");
+
+        let tv = tys.view();
+        let tc::PNode::Union(members) = tv.node(union_ty).expect("union node") else {
+            panic!("expected PNode::Union");
+        };
+        assert_eq!(tv.list(members).expect("members"), &[expect_lhs, expect_rhs]);
+    }
 }

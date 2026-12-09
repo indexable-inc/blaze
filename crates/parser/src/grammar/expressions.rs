@@ -966,9 +966,14 @@ pub(crate) fn record_expr_field_list<S: Sink>(p: &mut Parser<'_, S>) {
                 // We permit `.. }` on the left-hand side of a destructuring assignment
                 // or defaults values.
                 if !p.at(T!['}']) {
+                    // Under `#![blaze::records]`, record literals permit multiple comma-separated
+                    // `..expr` spreads and explicit fields in any order (`.{ ..a, ..b, c: 3 }`),
+                    // while plain Rust FRU (`S { ..x, }`) and bare `..` followed by `,` keep
+                    // their exact existing diagnostic.
+                    let allow_comma = p.records_gate() && !p.at(T![,]);
                     expr(p);
 
-                    if p.at(T![,]) {
+                    if p.at(T![,]) && !allow_comma {
                         // test_err comma_after_functional_update_syntax
                         // fn foo() {
                         //     S { ..x, };

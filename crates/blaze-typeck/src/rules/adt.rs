@@ -627,19 +627,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(Flow::Done(f.t))
     }
 
-    /// Structural record literal `{ b: 1u8, a: 2i32 }`, record update `{ a: 9, ..base }`, and
-    /// inferred nominal struct literal `.{ host: "ix.dev" }` against an expected braced struct.
+    /// Structural record literal `{ b: 1u8, a: 2i32 }`, record update `{ a: 9, ..base }`,
+    /// multi-spread record composition `.{ ..a, ..b, c: 3 }`, and inferred nominal struct literal
+    /// `.{ host: "ix.dev" }` against an expected braced struct.
     /// States:
-    /// - 0: dispatch expected nominal braced struct (-> states 5/6), `StructBase::Expr` (push
-    ///   base -> state 1), or `StructBase::None`/`Defaults` (expected record -> state 3,
-    ///   inferred anonymous record -> state 4; `Defaults` with no expected record -> a finding
-    ///   at the literal, then state 3 with `f.b == 1`).
+    /// - 0: dispatch multi-spread record (-> state 8), expected nominal braced struct (-> states
+    ///   5/6), single `StructBase::Expr` (push base -> state 1), or `StructBase::None`/`Defaults`
+    ///   (expected record -> state 3, inferred anonymous record -> state 4; `Defaults` with no
+    ///   expected record -> a finding at the literal, then state 3 with `f.b == 1`).
     /// - 1: base finished; resolve base record (state 2) or nominal braced struct (state 7).
     /// - 2: check written fields against base record type, then record `fru_fields` and finish.
     /// - 3: check written fields against expected record type, fill defaults / missing fields.
     /// - 4: check written fields with no expectation, assemble canonical `TyView::Record`.
     /// - 5/6: nominal braced struct from expected type (written fields -> defaults or FRU base).
     /// - 7: nominal braced struct update from inferred base expression.
+    /// - 8: multi-spread base tuple finished; check explicit fields and merge spreads left-to-right.
     pub(crate) fn expr_record(
         &mut self,
         mut f: Frame,
@@ -655,7 +657,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if f.state == 7 {
             return self.finish_nominal_struct_after_base(f, e, inits);
         }
+        if f.state == 8 {
+            if let Some(spreads) = crate::zir::multi_spread_bases(&self.body, e, base) {
+                return self.finish_multi_spread_record(f, e, inits, spreads);
+            }
+            return Err(CheckError::Malformed(Malformed::Expr(e)).into());
+        }
         if f.state == 0 {
+            if let Some(base_expr) = base.expr()
+                && crate::zir::multi_spread_bases(&self.body, e, base).is_some()
+            {
+                f.a = 0;
+                self.resume(f, 8)?;
+                self.push_expr(base_expr, Expectation::None, Then::Nothing)?;
+                return Ok(Flow::Wait);
+            }
             let mut exp_rec = None;
             let mut exp_nominal = None;
             if let Some(t) = f.expect.only_has_type() {
@@ -993,6 +1009,124 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         let list = self.mk_list(&canonical)?;
         Ok(Flow::Done(self.mk(TyView::Record(schema, list))?))
+    }
+
+    /// Multi-spread structural record literal (`.{ ..a, ..b }` / `.{ ..a, ..b, c: 3 }`):
+    /// checks explicit `inits` in source order (forwarding field-type expectations when the
+    /// enclosing expectation is a record), merges spread fields left-to-right (later spread
+    /// overrides earlier spread cleanly), applies explicit `inits` (overriding any spread field
+    /// of the same name), and builds the canonical merged `TyView::Record`.
+    fn finish_multi_spread_record(
+        &mut self,
+        mut f: Frame,
+        e: ExprId,
+        inits: &[crate::body::FieldInit],
+        spreads: &[ExprId],
+    ) -> Result<Flow, Stop> {
+        if let Some(init) = usize::try_from(f.a).ok().and_then(|i| inits.get(i)).copied() {
+            f.a += 1;
+            let hint = if let Some(exp) = f.expect.only_has_type() {
+                let exp_r = self.try_structurally_resolve(exp)?;
+                if let TyView::Record(exp_schema, exp_tys) = self.view(exp_r)
+                    && let Some(idx) = self.record_field_index(exp_schema, init.name)
+                    && idx < self.ty.list_len(exp_tys)
+                {
+                    Expectation::HasType(self.ty.list_get(exp_tys, idx))
+                } else {
+                    Expectation::None
+                }
+            } else {
+                Expectation::None
+            };
+            self.resume(f, 8)?;
+            self.push_expr(init.expr, hint, Then::Nothing)?;
+            return Ok(Flow::Wait);
+        }
+
+        let mut merged: blaze_own::Vec<(Name, Ty), Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
+        let mut row_tail: Option<Ty> = None;
+        let mut open_spread_names: blaze_own::Vec<Name, Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
+        let mut had_error = false;
+
+        for &spread_expr in spreads {
+            let &raw_ty = self
+                .expr_ty
+                .get(spread_expr.ix())
+                .ok_or(CheckError::Malformed(Malformed::Expr(spread_expr)))?;
+            let spread_ty = self.structurally_resolve(raw_ty, At::Expr(spread_expr))?;
+            match self.view(spread_ty) {
+                TyView::Record(schema, field_tys) => {
+                    let Some((explicit_n, tail_opt)) = self.record_arity_and_tail(schema, field_tys) else {
+                        self.diag(DiagCode::Mismatch, At::Expr(spread_expr), About::found(spread_ty));
+                        had_error = true;
+                        continue;
+                    };
+                    if let Some(tail) = tail_opt {
+                        if row_tail.is_some() {
+                            self.diag(DiagCode::Mismatch, At::Expr(spread_expr), About::found(spread_ty));
+                            had_error = true;
+                        } else {
+                            row_tail = Some(tail);
+                            if let Some(names) = self.record_names(schema) {
+                                open_spread_names.extend_from_slice(names);
+                            }
+                        }
+                    }
+                    let mut pairs: blaze_own::Vec<(Name, Ty), Alloc<'a>> =
+                        blaze_own::Vec::with_capacity_in(explicit_n, self.alloc);
+                    if let Some(names) = self.record_names(schema) {
+                        for (i, &nm) in names.iter().enumerate() {
+                            if let Ok(idx) = blaze_own::blaze_int::len32(i)
+                                && idx < self.ty.list_len(field_tys)
+                            {
+                                pairs.push((nm, self.ty.list_get(field_tys, idx)));
+                            }
+                        }
+                    }
+                    for (nm, fty) in pairs {
+                        if let Some(slot) = merged.iter_mut().find(|(existing, _)| *existing == nm) {
+                            slot.1 = fty;
+                        } else {
+                            merged.push((nm, fty));
+                        }
+                    }
+                }
+                TyView::Error => {
+                    had_error = true;
+                }
+                _ => {
+                    self.diag(DiagCode::Mismatch, At::Expr(spread_expr), About::found(spread_ty));
+                    had_error = true;
+                }
+            }
+        }
+
+        for init in inits {
+            let &ety = self
+                .expr_ty
+                .get(init.expr.ix())
+                .ok_or(CheckError::Malformed(Malformed::Expr(init.expr)))?;
+            if let Some(slot) = merged.iter_mut().find(|(existing, _)| *existing == init.name) {
+                slot.1 = ety;
+            } else {
+                merged.push((init.name, ety));
+            }
+        }
+
+        if had_error {
+            return Ok(Flow::Done(self.common.err));
+        }
+
+        if let Some(tail_ty) = row_tail {
+            for &(nm, _) in merged.iter() {
+                if !open_spread_names.contains(&nm) {
+                    self.required_row_lacks.push((tail_ty, nm, Cause::Expr(e)));
+                }
+            }
+        }
+
+        let merged_ty = self.mk_record_from_fields(&merged, row_tail, false)?;
+        Ok(Flow::Done(merged_ty))
     }
 
     /// `fru_field_types`: after the base of `S { a: x, ..base }` unified with `S<args>`, one
@@ -1353,5 +1487,187 @@ mod tests {
         let checked_rust = run_check(&fx, &b_rust, caller, root_rust);
         assert_eq!(checked_rust.diags.len(), 1, "plain Rust 2024 must still require `..` or all fields: {:?}", checked_rust.diags);
         assert_eq!(checked_rust.diags[0].code, DiagCode::MissingFields);
+    }
+
+    #[test]
+    fn value_multi_spread_record_composition_inferred_checked_override_and_union() {
+        use crate::ids::{IntTy, RecordSchema};
+        use crate::portable::PortableTys;
+
+        struct TestCfg;
+        impl blaze_zir::body::Cfg for TestCfg {
+            fn atom(&mut self, _: &str, _: Option<&str>) -> blaze_zir::body::CfgAnswer {
+                blaze_zir::body::CfgAnswer::Yes
+            }
+        }
+
+        struct MiniTypes<'a> {
+            aliases: Vec<(Name, crate::portable::PTy)>,
+            field_names: Vec<(Name, String)>,
+            alloc: Alloc<'a>,
+        }
+
+        impl crate::zir::Types for MiniTypes<'_> {
+            fn ty(
+                &mut self,
+                view: &blaze_zir::body::view::ZirBodyView<'_>,
+                t: blaze_zir::body::form::TypeId,
+                tys: &mut PortableTys<'_>,
+            ) -> Result<crate::portable::PTy, crate::zir::Refused> {
+                let range = view.site(view.type_range(t)?)?;
+                match view.ty(t)? {
+                    blaze_zir::body::form::TypeRef::Record(fields) => {
+                        crate::zir::lower_record_type_ref(view, fields, range, self, tys)
+                    }
+                    blaze_zir::body::form::TypeRef::Union(members) => {
+                        let ids = view.ids(members)?;
+                        let mut out = blaze_own::Vec::with_capacity_in(ids.len(), self.alloc);
+                        for &id in ids {
+                            out.push(self.ty(view, blaze_zir::body::form::TypeId(id), tys)?);
+                        }
+                        let list = tys.intern_list(&out)?;
+                        Ok(tys.intern(PNode::Union(list))?)
+                    }
+                    blaze_zir::body::form::TypeRef::Path(p) => {
+                        let raw = view.text_at(view.path_range(p)?)?.trim();
+                        Ok(match raw {
+                            "i32" => tys.intern(PNode::Int(IntTy::I32))?,
+                            "u8" => tys.intern(PNode::Uint(UintTy::U8))?,
+                            "u16" => tys.intern(PNode::Uint(UintTy::U16))?,
+                            "bool" => tys.intern(PNode::Bool)?,
+                            other => {
+                                let key = Name::of(other);
+                                if let Some(&(_, ty)) = self.aliases.iter().find(|&&(nm, _)| nm == key) {
+                                    ty
+                                } else {
+                                    return Err(crate::zir::Refused::Form { what: "unknown path", range });
+                                }
+                            }
+                        })
+                    }
+                    _ => Err(crate::zir::Refused::Form { what: "unsupported type", range }),
+                }
+            }
+
+            fn repeat_len(
+                &mut self,
+                view: &blaze_zir::body::view::ZirBodyView<'_>,
+                len: ExprId,
+            ) -> Result<u64, crate::zir::Refused> {
+                Err(crate::zir::Refused::Form { what: "unused", range: view.site(view.expr_range(len)?)? })
+            }
+
+            fn const_arg(
+                &mut self,
+                view: &blaze_zir::body::view::ZirBodyView<'_>,
+                c: blaze_zir::body::form::ConstIdx,
+                _tys: &mut PortableTys<'_>,
+            ) -> Result<crate::portable::PTy, crate::zir::Refused> {
+                Err(crate::zir::Refused::Form { what: "unused", range: view.site(view.const_range(c)?)? })
+            }
+
+            fn note_record_field_name(&mut self, name: Name, text: &str) {
+                if !self.field_names.iter().any(|(nm, _)| *nm == name) {
+                    self.field_names.push((name, String::from(text)));
+                }
+            }
+
+            fn record_field_name(&self, name: Name) -> Option<&str> {
+                self.field_names.iter().find(|(nm, _)| *nm == name).map(|(_, s)| s.as_str())
+            }
+        }
+
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // Shared types: A = { a: i32, b: u8 }, B = { b: bool, z: u16 }, Merged = { a: i32, b: bool, c: i32, z: u16 }.
+        let mut fx = Fx::new();
+        let i32_t = fx.ty(PNode::Int(IntTy::I32));
+        let u8_t = fx.ty(PNode::Uint(UintTy::U8));
+        let u16_t = fx.ty(PNode::Uint(UintTy::U16));
+        let bool_t = fx.ty(PNode::Bool);
+
+        let a_ty = fx.record(&[("a", i32_t), ("b", u8_t)]);
+        let b_ty = fx.record(&[("b", bool_t), ("z", u16_t)]);
+        let merged_ty = fx.record(&[("a", i32_t), ("b", bool_t), ("c", i32_t), ("z", u16_t)]);
+        let ab_only_ty = fx.record(&[("a", i32_t), ("b", bool_t), ("z", u16_t)]);
+        let narrow_a_ty = fx.record(&[("a", i32_t)]);
+        let cd_ty = fx.record(&[("c", bool_t), ("d", i32_t)]);
+        let c_only_ty = fx.record(&[("c", bool_t)]);
+        let union_list = fx.t.intern_list(&[narrow_a_ty, cd_ty]).expect("union list");
+        let union_ty = fx.ty(PNode::Union(union_list));
+
+        let fn_checked = fx.func("checked_merge", 0, &[a_ty, b_ty], merged_ty, Vec::new());
+        let fn_inferred = fx.func("inferred_merge", 0, &[a_ty, b_ty], bool_t, Vec::new());
+        let fn_ab_only = fx.func("ab_only", 0, &[a_ty, b_ty], ab_only_ty, Vec::new());
+        let fn_tuple_err = fx.func("tuple_err", 0, &[a_ty, b_ty], ab_only_ty, Vec::new());
+        let fn_union = fx.func("in_union", 0, &[c_only_ty], union_ty, Vec::new());
+        fx.finish();
+
+        let check_src = |src: &str, owner: ItemKey| -> (ExprId, crate::Checked<'static>) {
+            let lowered = blaze_zir::body::lower_body_with_extensions(
+                src,
+                blaze_surface::Edition::E2024,
+                blaze_zir::Extensions::ALL_BLAZE,
+                &mut TestCfg,
+                &mut blaze_zir::body::NoModule,
+                alloc,
+            )
+            .expect("body lowers");
+            let mut body_tys = PortableTys::new_in(alloc);
+            let mut env = MiniTypes { aliases: Vec::new(), field_names: Vec::new(), alloc };
+            let tb = crate::zir::to_typeck(&lowered.view(), owner, &mut body_tys, &mut env, alloc)
+                .expect("to_typeck");
+            let root = tb.root;
+            let mut cx = InferCtx::new_in(alloc);
+            let checked = match crate::check_with(
+                &tb.view(body_tys.view()),
+                &fx,
+                &mut cx,
+                &crate::world::Needs::new_in(alloc),
+                crate::machine::Plant::None,
+                alloc,
+            )
+            .expect("check_with")
+            {
+                crate::Outcome::Done(c) => c,
+                crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
+            };
+            (root, checked)
+        };
+
+        // 1. Checked against expected return type with right-overrides-left (`b.b: bool` overrides `a.b: u8`) + explicit `c: 3`.
+        let (_, c1) = check_src("fn checked_merge(a: A, b: B) { .{ ..a, ..b, c: 3 } }", fn_checked);
+        assert!(c1.diags.is_empty(), "checked multi-spread failed: {:?}", c1.diags);
+
+        // 2. Pure inference `.{ ..a, ..b, c: 3 }`: verify `r.b` has type `bool` (b overrode a!) and `r.c` has type `i32`.
+        let (_, c2) = check_src("fn inferred_merge(a: A, b: B) { let r = .{ ..a, ..b, c: 3 }; let _c: i32 = r.c; r.b }", fn_inferred);
+        assert!(c2.diags.is_empty(), "inferred multi-spread failed: {:?}", c2.diags);
+
+        // 3. Two-spread merge `.{ ..a, ..b }` with no explicit fields; verify exact merged schema & field types.
+        let (root3, c3) = check_src("fn ab_only(a: A, b: B) { .{ ..a, ..b } }", fn_ab_only);
+        assert!(c3.diags.is_empty(), "two-spread merge failed: {:?}", c3.diags);
+        let tv3 = c3.types.view();
+        let PNode::Record(schema3, flist3) = tv3.node(c3.expr_ty[root3.ix()]).expect("root record") else {
+            panic!("expected merged PNode::Record");
+        };
+        assert_eq!(
+            tv3.record_names(schema3),
+            Some(&[Name::of("a"), Name::of("b"), Name::of("z")][..]),
+        );
+        let want_schema = RecordSchema::of_sorted_names(&[Name::of("a"), Name::of("b"), Name::of("z")]);
+        assert_eq!(schema3, want_schema);
+        assert_eq!(tv3.list(flist3).expect("field tys").len(), 3);
+
+        // 4. User-written `.{ ..(a, b) }` (single spread of a tuple) must STILL be rejected with Mismatch!
+        let (_, c4) = check_src("fn tuple_err(a: A, b: B) { .{ ..(a, b) } }", fn_tuple_err);
+        assert!(
+            c4.diags.iter().any(|d| d.code == DiagCode::Mismatch),
+            "single spread of tuple `.{{ ..(a, b) }}` must emit Mismatch, got {:?}",
+            c4.diags,
+        );
+
+        // 5. Multi-spread / extended record inside structural union `{ ..A, -b } | { ..C, d: i32 }`.
+        let (_, c5) = check_src("fn in_union(c: C) { .{ ..c, ..c, d: 7 } }", fn_union);
+        assert!(c5.diags.is_empty(), "multi-spread inside structural union failed: {:?}", c5.diags);
     }
 }

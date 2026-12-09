@@ -209,9 +209,11 @@ fn type_with_bounds_cond_here<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool
 /// and structural spread `type Actor = { ..Transform, hp: u32 = 100 };`.
 ///
 /// A record type: a field list where a type is expected, which is nowhere a type of Rust's
-/// (the arm after this one is its error). The list and its fields are a struct's nodes, but a
-/// record's field is either a spread (`..Type`, a `RECORD_FIELD` with no `NAME`) or a name, a
-/// `:`, a type and then an optional default (`= expr`, as `default_field_values` writes it) and
+/// (the arm after this one is its error). The list and its fields are a struct's nodes, and a
+/// record's field is one of:
+/// - a spread (`..Type`, a `RECORD_FIELD` with `DOT2` and a type, no `NAME`),
+/// - a field omission (`-field`, a `RECORD_FIELD` with `MINUS` and `NAME`, no type), or
+/// - a named field (`name: Type` with optional `= expr` default);
 /// nothing else: a visibility, an attribute or `unsafe` is an error here.
 fn record_type<S: Sink>(p: &mut Parser<'_, S>) {
     assert!(p.at(T!['{']));
@@ -227,6 +229,15 @@ fn record_type<S: Sink>(p: &mut Parser<'_, S>) {
             let field = p.start();
             p.bump(T![..]);
             type_(p);
+            field.complete(p, RECORD_FIELD);
+        } else if p.at(T![-]) {
+            let field = p.start();
+            p.bump(T![-]);
+            if p.at(IDENT) {
+                name(p);
+            } else {
+                p.error("expected a field name after `-` in record type");
+            }
             field.complete(p, RECORD_FIELD);
         } else if p.at(IDENT) {
             let field = p.start();
@@ -259,16 +270,17 @@ pub(super) fn at_record_type<S: Sink>(p: &Parser<'_, S>) -> bool {
 }
 
 /// Whether the parser is at a record type that is a generic argument (`Vec<{ a: u8 }>`,
-/// `Vec<{ ..Base, a: u8 }>`, `#![blaze::records]`): a `{`, then either an identifier, a `:` and
-/// a token that is not a second `:`, or a `..` spread (not `..=`). Any other `{` in a generic
-/// argument list is Rust's const block (`Foo<{ N + 1 }>`, `Foo<{}>`), which never starts so;
-/// the empty record there is written `({})`. Four tokens, jointness unread, the bound of
-/// [`super::expressions::at_record_value`].
+/// `Vec<{ ..Base, -b, a: u8 }>`, `#![blaze::records]`): a `{`, then either an identifier, a `:`
+/// and a token that is not a second `:`, a `..` spread (not `..=`), or `-ident,`. Any other `{`
+/// in a generic argument list is Rust's const block (`Foo<{ N + 1 }>`, `Foo<{ -N }>`, `Foo<{}>`),
+/// which never starts so; the empty record there is written `({})`. Four tokens, jointness
+/// unread, the bound of [`super::expressions::at_record_value`].
 pub(super) fn at_record_type_arg<S: Sink>(p: &Parser<'_, S>) -> bool {
     p.at(T!['{'])
         && p.records_gate()
         && ((p.nth(1) == IDENT && p.nth(2) == T![:] && p.nth(3) != T![:])
-            || (p.nth_at(1, T![..]) && !p.nth_at(1, T![..=])))
+            || (p.nth_at(1, T![..]) && !p.nth_at(1, T![..=]))
+            || (p.nth(1) == T![-] && p.nth(2) == IDENT && p.nth(3) == T![,]))
 }
 
 pub(crate) fn is_dyn_weak<S: Sink>(p: &Parser<'_, S>) -> bool {
