@@ -692,6 +692,8 @@ fn split_snippet_units_and_session_main_helpers() {
 struct RecordingHost<'id> {
     changed: UnmanagedVec<'id, UnmanagedString<'id>>,
     check_calls: u32,
+    last_check_certify: Option<bool>,
+    last_check_matrix: Option<blaze_api::CfgMatrixMode>,
     build_calls: u32,
     test_calls: u32,
     last_build_packages: UnmanagedVec<'id, UnmanagedString<'id>>,
@@ -709,6 +711,8 @@ impl<'id> RecordingHost<'id> {
         Self {
             changed: UnmanagedVec::new(),
             check_calls: 0,
+            last_check_certify: None,
+            last_check_matrix: None,
             build_calls: 0,
             test_calls: 0,
             last_build_packages: UnmanagedVec::new(),
@@ -749,7 +753,8 @@ impl<'id, A: core::alloc::Allocator> crate::PipelineHost<'id, A> for RecordingHo
         alloc: &BrandedAlloc<'id, A>,
     ) -> crate::ActionExecution<'id> {
         self.check_calls += 1;
-        let _ = spec;
+        self.last_check_certify = Some(spec.certify);
+        self.last_check_matrix = Some(spec.matrix);
         crate::ActionExecution::ok_in("checked ok", 5, alloc)
     }
 
@@ -1524,6 +1529,107 @@ fn pipeline_store_usage_options_filter_sort_and_dual_rendering() {
         .expect_err("invalid by mode must fail");
         assert!(bad_by.message.as_str().contains("by"));
         bad_by.free(&alloc);
+
+        host.free(&alloc);
+        env.free(&alloc);
+        catalog.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn pipeline_check_certify_and_cfg_matrix_options_default_zero_overhead() {
+    let counting = CountingAlloc::new();
+    with_brand(&counting, |alloc| {
+        let catalog = sample_workspace(&alloc);
+        let mut env = crate::PipelineEnv::new();
+        let mut host = RecordingHost::new();
+
+        // 1. Default `.check()` leaves `certify == false` and `matrix == Default` (0 ms overhead).
+        let def_out = crate::eval_pipeline(
+            "crates.check()",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("default check");
+        assert!(def_out.ok);
+        assert_eq!(host.check_calls, 1);
+        assert_eq!(host.last_check_certify, Some(false));
+        assert_eq!(host.last_check_matrix, Some(blaze_api::CfgMatrixMode::Default));
+        def_out.free(&alloc);
+
+        // 2. Opt-in certifying compilation: `crates.check(.{ certify: true })`.
+        let cert_out = crate::eval_pipeline(
+            "crates.check(.{ certify: true })",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("certify check");
+        assert!(cert_out.ok);
+        assert_eq!(host.last_check_certify, Some(true));
+        assert_eq!(host.last_check_matrix, Some(blaze_api::CfgMatrixMode::Default));
+        cert_out.free(&alloc);
+
+        // 3. Opt-in cfg matrix mode: `crates.check(.{ matrix: .AllCfgs })`.
+        let matrix_out = crate::eval_pipeline(
+            "crates.check(.{ matrix: .AllCfgs })",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("all_cfgs matrix check");
+        assert!(matrix_out.ok);
+        assert_eq!(host.last_check_certify, Some(false));
+        assert_eq!(host.last_check_matrix, Some(blaze_api::CfgMatrixMode::AllCfgs));
+        matrix_out.free(&alloc);
+
+        // 4. Combined with path-qualified enum: `crates.check(.{ certify: true, matrix: CfgMatrixMode::AllCfgs })`.
+        let both_out = crate::eval_pipeline(
+            "crates.check(.{ certify: true, matrix: CfgMatrixMode::AllCfgs })",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("combined certify + matrix check");
+        assert!(both_out.ok);
+        assert_eq!(host.last_check_certify, Some(true));
+        assert_eq!(host.last_check_matrix, Some(blaze_api::CfgMatrixMode::AllCfgs));
+        both_out.free(&alloc);
+
+        // 5. Invalid `matrix` variant and non-boolean `certify` are strictly refused.
+        let bad_matrix = crate::eval_pipeline(
+            "crates.check(.{ matrix: .Bogus })",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect_err("invalid matrix variant must fail");
+        assert!(bad_matrix.message.as_str().contains("matrix"));
+        bad_matrix.free(&alloc);
+
+        let bad_certify = crate::eval_pipeline(
+            "crates.check(.{ certify: \"yes\" })",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect_err("non-bool certify must fail");
+        assert!(bad_certify.message.as_str().contains("certify"));
+        bad_certify.free(&alloc);
 
         host.free(&alloc);
         env.free(&alloc);

@@ -31,7 +31,7 @@ use core::fmt;
 use core::marker::PhantomData;
 
 use blaze_api::{
-    BuildSpec, CheckSpec, DebugOpts, EmitMode, LinkMode, LtoMode, Profile, TestSpec,
+    BuildSpec, CfgMatrixMode, CheckSpec, EmitMode, LinkMode, LtoMode, Profile, TestSpec,
 };
 use blaze_data::{Cursor, Int, Map, ShapeError, Value};
 use blaze_json::{
@@ -1370,6 +1370,8 @@ fn eval_primary<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
                 | "Full"
                 | "Incremental"
                 | "Thin"
+                | "Default"
+                | "AllCfgs"
         ) {
             return eval_enum_variant(None, variant.text, p, ctx, alloc);
         }
@@ -1490,8 +1492,10 @@ fn eval_primary<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
             "BuildSpec" | "TestSpec" | "CheckSpec" if p.peek().is_some_and(|t| t.text == "{") => {
                 return parse_record_body(Some(tok.text), p, ctx, alloc);
             }
-            // Enum path qualification (`EmitMode::Precompiled`, `Profile::Release`, `LinkMode::Full`, `LtoMode::Thin`, `StoreUsageBy::Kind`).
-            "EmitMode" | "Profile" | "LinkMode" | "LtoMode" | "StoreUsageBy" if p.eat_punct("::") => {
+            // Enum path qualification (`EmitMode::Precompiled`, `Profile::Release`, `LinkMode::Full`, `LtoMode::Thin`, `CfgMatrixMode::AllCfgs`, `StoreUsageBy::Kind`).
+            "EmitMode" | "Profile" | "LinkMode" | "LtoMode" | "CfgMatrixMode" | "StoreUsageBy"
+                if p.eat_punct("::") =>
+            {
                 let Some(variant) = p.bump().filter(|t| t.kind == TokKind::Ident) else {
                     return Err(PipelineError::new_in("expected enum variant after `::`", alloc));
                 };
@@ -1511,7 +1515,7 @@ fn eval_primary<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
             }
             // Unqualified canonical enum variants.
             "Jit" | "Precompiled" | "Bundle" | "Standalone" | "Dev" | "Release" | "Full"
-            | "Incremental" | "Thin" => {
+            | "Incremental" | "Thin" | "Default" | "AllCfgs" => {
                 return eval_enum_variant(None, tok.text, p, ctx, alloc);
             }
             "Hybrid" | "Kind" | "Path" | "Crate" => {
@@ -1569,6 +1573,7 @@ fn eval_enum_variant<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
             "Profile" => matches!(variant, "Dev" | "Release"),
             "LinkMode" => matches!(variant, "Full" | "Incremental"),
             "LtoMode" => matches!(variant, "Thin" | "Full"),
+            "CfgMatrixMode" => matches!(variant, "Default" | "AllCfgs"),
             _ => false,
         };
         if !valid {
@@ -1589,6 +1594,8 @@ fn eval_enum_variant<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
         "Full" => Ok(PipelineValue::Text(UnmanagedString::from_str_in(alloc, "full"))),
         "Incremental" => Ok(PipelineValue::Text(UnmanagedString::from_str_in(alloc, "incremental"))),
         "Thin" => Ok(PipelineValue::Text(UnmanagedString::from_str_in(alloc, "thin"))),
+        "Default" => Ok(PipelineValue::Text(UnmanagedString::from_str_in(alloc, "default"))),
+        "AllCfgs" => Ok(PipelineValue::Text(UnmanagedString::from_str_in(alloc, "all_cfgs"))),
         "Standalone" => {
             if p.peek().is_some_and(|t| t.text == "{") {
                 let rec = parse_record_body(Some("Standalone"), p, ctx, alloc)?;
@@ -1628,7 +1635,7 @@ fn eval_enum_variant<'id, A: Allocator + Clone, H: PipelineHost<'id, A>>(
             msg.push_str(alloc, other);
             msg.push_str(
                 alloc,
-                "` (valid EmitMode: Jit, Precompiled, Bundle, Standalone; Profile: Dev, Release; LinkMode: Full, Incremental; LtoMode: Thin, Full)",
+                "` (valid EmitMode: Jit, Precompiled, Bundle, Standalone; Profile: Dev, Release; LinkMode: Full, Incremental; LtoMode: Thin, Full; CfgMatrixMode: Default, AllCfgs)",
             );
             Err(PipelineError { message: msg })
         }
@@ -3338,14 +3345,7 @@ fn build_check_spec_from_value<'a, 'id, A: Allocator>(
     spec_alloc: Alloc<'a>,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<CheckSpec<Alloc<'a>>, PipelineError<'id>> {
-    let mut spec = CheckSpec {
-        packages: Vec::new_in(spec_alloc),
-        targets: Vec::new_in(spec_alloc),
-        verify: None,
-        allow_unsafe: false,
-        workers: None,
-        debug: DebugOpts::NONE,
-    };
+    let mut spec = CheckSpec::default_in(spec_alloc);
     for &idx in cs.indices() {
         if let Some(krate) = catalog.get(idx) {
             spec.packages.push(String::from_str_in(krate.name.as_str(), spec_alloc));
@@ -3383,6 +3383,26 @@ fn build_check_spec_from_value<'a, 'id, A: Allocator>(
                 PipelineValue::Bool(b) => spec.verify = Some(b),
                 _ => return Err(PipelineError::new_in("`verify` must be a boolean", alloc)),
             },
+            "certify" => match f.value {
+                PipelineValue::Bool(b) => spec.certify = b,
+                _ => return Err(PipelineError::new_in("`certify` must be a boolean", alloc)),
+            },
+            "matrix" => match &f.value {
+                PipelineValue::Text(s) => {
+                    spec.matrix = CfgMatrixMode::parse(s.as_str()).ok_or_else(|| {
+                        PipelineError::new_in(
+                            "invalid `matrix` mode (valid: `Default`/`\"default\"`, `AllCfgs`/`\"all_cfgs\"`)",
+                            alloc,
+                        )
+                    })?;
+                }
+                _ => {
+                    return Err(PipelineError::new_in(
+                        "`matrix` must be `Default` or `AllCfgs`",
+                        alloc,
+                    ));
+                }
+            },
             "allow_unsafe" => match f.value {
                 PipelineValue::Bool(b) => spec.allow_unsafe = b,
                 _ => return Err(PipelineError::new_in("`allow_unsafe` must be a boolean", alloc)),
@@ -3400,7 +3420,10 @@ fn build_check_spec_from_value<'a, 'id, A: Allocator>(
             unknown => {
                 let mut msg = UnmanagedString::from_str_in(alloc, "unknown CheckSpec field `");
                 msg.push_str(alloc, unknown);
-                msg.push_str(alloc, "` (known: targets, verify, allow_unsafe, workers, stats)");
+                msg.push_str(
+                    alloc,
+                    "` (known: targets, verify, certify, matrix, allow_unsafe, workers, stats)",
+                );
                 return Err(PipelineError { message: msg });
             }
         }
