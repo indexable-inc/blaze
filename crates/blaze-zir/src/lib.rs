@@ -20,6 +20,7 @@ pub use body::{ZirBody, ZirBodyView};
 
 pub mod body_paths;
 mod bp_tree;
+pub mod comptime;
 mod expand;
 pub mod file_items;
 pub mod fingerprint;
@@ -39,6 +40,12 @@ use blaze_own::cap::Vec;
 pub use blaze_own::{Alloc, DropWith, LinearGuard};
 pub use blaze_tokens::{Ctx, CtxNode, NodeRow};
 pub use bp_tree::{BpTree, BpTreeBuilder, BpTreeError, BpTreeView};
+pub use comptime::{
+    ComptimeTypeCall, ZirComptimeForBlock, ZirComptimeForTemplateItem, expand_impl_for_to_slab,
+    extract_comptime_for_blocks, extract_comptime_for_template_items, extract_comptime_type_alias,
+    extract_explicit_impl_items, extract_impl_receiver_name, struct_repr_to_zir_metadata,
+    synthesize_struct_slab, synthesized_item_detail_text,
+};
 pub use expand::{ExpansionInput, RenderedItems};
 pub use file_items::{
     Assembled, ByBytes, ByTokens, CHAIN_DOMAIN, Children, Feed, TokenEntry, TokenOutline,

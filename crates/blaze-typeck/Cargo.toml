@@ -28,6 +28,7 @@ blaze-ty.workspace = true
 blaze-solve.workspace = true
 blaze-id.workspace = true
 blaze-ids.workspace = true
+blaze-comptime.workspace = true
 blaze-zir.workspace = true
 blaze-surface.workspace = true
 blaze-format-core.workspace = true

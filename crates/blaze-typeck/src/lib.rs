@@ -88,6 +88,7 @@ pub use infer::{InferCtx, InferCtxIn, InferSnapshot};
 pub use replay::{Replay, replay};
 pub use instance::{ResolveError, Resolved, holds, normalize_projection, resolve_instance, select_impl};
 pub use drop_impl::{adt_drop_impl, drop_with_impls};
+pub use rules::comptime_types;
 pub use rules::contracts;
 pub use rules::drop_with;
 pub use rules::pure_inline;

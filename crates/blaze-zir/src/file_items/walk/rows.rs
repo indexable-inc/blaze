@@ -842,7 +842,7 @@ impl Rows<'_, '_, '_> {
                 && match syntax {
                     FN => c.kind == BLOCK_EXPR,
                     MODULE => c.kind == ITEM_LIST,
-                    TRAIT | IMPL => c.kind == ASSOC_ITEM_LIST,
+                    TRAIT | IMPL | FOR_EXPR => c.kind == ASSOC_ITEM_LIST,
                     EXTERN_BLOCK => c.kind == EXTERN_ITEM_LIST,
                     ENUM => c.kind == VARIANT_LIST,
                     STRUCT | UNION | VARIANT => matches!(c.kind, RECORD_FIELD_LIST | TUPLE_FIELD_LIST),

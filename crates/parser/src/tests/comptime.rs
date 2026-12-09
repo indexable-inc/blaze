@@ -3,7 +3,23 @@
 //! crate; hir-def lowering refuses them without the feature.
 
 use super::{has_run, parse_lines};
-use crate::Edition;
+use crate::{BlazeEdition, Edition, Extensions, LexedStr, StrStep, Tokens, TopEntryPoint};
+
+fn parse_with_extensions(text: &str, edition: Edition, extensions: Extensions) -> (Vec<String>, Vec<String>) {
+    let lexed = LexedStr::new(edition, text);
+    let input = lexed.to_input(edition);
+    let tokens = Tokens::from(&input).with_extensions(extensions);
+    let output = TopEntryPoint::SourceFile.parse(tokens);
+    let mut tree = Vec::new();
+    let mut errors = Vec::new();
+    lexed.intersperse_trivia(&output, &mut |step| match step {
+        StrStep::Enter { kind } => tree.push(format!("{kind:?}")),
+        StrStep::Token { kind, text } => tree.push(format!("{kind:?} {text:?}")),
+        StrStep::Error { msg, .. } => errors.push(msg.to_owned()),
+        StrStep::Exit => {}
+    });
+    (tree, errors)
+}
 
 fn clean(text: &str) -> Vec<String> {
     let (tree, errors) = parse_lines(text, Edition::CURRENT);
@@ -205,4 +221,59 @@ fn for_fields_where_predicate_parses_cleanly() {
         let (_, errors) = parse_lines(bad, Edition::CURRENT);
         assert!(!errors.is_empty(), "expected parse error for `{bad}`");
     }
+}
+
+#[test]
+fn comptime_for_in_impl_blocks_and_interp_idents_are_blaze_edition_gated() {
+    let src = r#"
+        impl User {
+            comptime for f in User::FIELDS {
+                pub fn {f.name}(&self) -> &f.ty { &self.[f] }
+                pub fn set_{f.name}(&mut self, val: f.ty) { self.[f] = val; }
+                pub fn with_{f.name}_opt(mut self, val: Option<f.ty>) -> Self { self }
+            }
+        }
+    "#;
+
+    for blaze_ed in BlazeEdition::ALL {
+        let (tree, errors) =
+            parse_with_extensions(src, blaze_ed.rust(), blaze_ed.default_extensions());
+        assert!(errors.is_empty(), "{blaze_ed:?}: {errors:#?}\n{tree:#?}");
+        assert!(
+            has_run(&tree, &["FOR_EXPR", "COMPTIME_KW \"comptime\"", "WHITESPACE \" \"", "FOR_KW \"for\""]),
+            "{blaze_ed:?}: {tree:#?}"
+        );
+        assert_eq!(tree.iter().filter(|it| *it == "FN").count(), 3, "{tree:#?}");
+        assert_eq!(tree.iter().filter(|it| *it == "ASSOC_ITEM_LIST").count(), 2, "{tree:#?}");
+    }
+
+    // Plain Rust editions (`Extensions::NONE`) never accept `comptime for` inside `impl`, while
+    // keeping ordinary `fn comptime()` methods 100% unaffected.
+    for edition in Edition::iter() {
+        let (_, errors) = parse_with_extensions(src, edition, Extensions::NONE);
+        assert!(!errors.is_empty(), "plain Rust {edition:?} must reject `comptime for` in impl");
+
+        let plain = "impl User { pub fn comptime(&self) -> u32 { 1 } }";
+        let (tree, plain_errors) = parse_with_extensions(plain, edition, Extensions::NONE);
+        assert!(plain_errors.is_empty(), "{edition:?}: {plain_errors:#?}");
+        assert!(!tree.iter().any(|it| it == "COMPTIME_KW \"comptime\""), "{tree:#?}");
+    }
+}
+
+#[test]
+fn comptime_structural_type_aliases_and_struct_from_parse_cleanly() {
+    let src = r#"
+        comptime fn Partial(comptime T: Type) -> Type {
+            Type::struct_from(.{ fields: T::FIELDS, repr: StructRepr::Rust })
+        }
+        type UserPatch = Partial(User);
+        impl<T: Reflect> HasPartial for T {
+            type Patch = Partial(T);
+        }
+    "#;
+    let ext = BlazeEdition::Blaze2026_11.default_extensions();
+    let (tree, errors) = parse_with_extensions(src, Edition::Edition2024, ext);
+    assert!(errors.is_empty(), "{errors:#?}\n{tree:#?}");
+    assert_eq!(tree.iter().filter(|it| *it == "TYPE_ALIAS").count(), 2, "{tree:#?}");
+    assert_eq!(tree.iter().filter(|it| *it == "PARENTHESIZED_ARG_LIST").count(), 2, "{tree:#?}");
 }

@@ -29,6 +29,8 @@ blaze-rng.workspace = true
 # D177's hermetic run (procs/hermetic): its roots, mounts and checked read list. blaze-roots sits
 # on blaze-own and blaze-blake3 alone, neither of which depends on bstd.
 blaze-roots.workspace = true
+# Typed comptime structural type construction (`Type::struct_from`) and `comptime for` impl expansion.
+blaze-comptime.workspace = true
 # The facade (lib.rs, "Batteries"): each re-exported under bstd's names, none depending on bstd.
 blaze-algebra.workspace = true
 blaze-alloc-count.workspace = true

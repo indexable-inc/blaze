@@ -104,10 +104,48 @@ fn assoc_items<S: Sink>(p: &mut Parser<'_, S>, is_in_trait: bool) {
             error_block(p, "expected an item");
             continue;
         }
+        if !is_in_trait
+            && p.blaze_comptime_enabled()
+            && p.at_contextual_kw(T![comptime])
+            && p.nth_at(1, T![for])
+        {
+            comptime_for_assoc_item(p);
+            continue;
+        }
         item_or_macro(p, true, false, is_in_trait);
     }
     p.expect(T!['}']);
     m.complete(p, ASSOC_ITEM_LIST);
+}
+
+/// Parses `comptime for <ident> in <expr> { <assoc-items>* }` inside an `impl` block
+/// (Blaze edition / extensions gated, bounded by parser recursion depth).
+fn comptime_for_assoc_item<S: Sink>(p: &mut Parser<'_, S>) {
+    if p.with_depth(comptime_for_assoc_item_here).is_none() {
+        depth_limit_error(p);
+    }
+}
+
+fn comptime_for_assoc_item_here<S: Sink>(p: &mut Parser<'_, S>) {
+    assert!(p.at_contextual_kw(T![comptime]) && p.nth_at(1, T![for]));
+    let m = p.start();
+    p.bump_remap(T![comptime]);
+    p.bump(T![for]);
+    if p.at(IDENT) {
+        name(p);
+    } else if p.at(T![_]) {
+        p.bump(T![_]);
+    } else {
+        p.error("expected loop binding identifier after `comptime for`");
+    }
+    p.expect(T![in]);
+    p.in_full(expressions::expr_no_struct);
+    if p.at(T!['{']) {
+        p.with_comptime_for(|p| assoc_items(p, false));
+    } else {
+        p.error("expected `{`");
+    }
+    m.complete(p, FOR_EXPR);
 }
 
 // test impl_type_params

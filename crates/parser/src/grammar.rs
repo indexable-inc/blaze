@@ -376,6 +376,37 @@ fn name_r<S: Sink>(p: &mut Parser<'_, S>, recovery: TokenSet) {
     }
 }
 
+/// Parses an item name in associated-item position (`fn`, `const`, `type`), allowing checked
+/// identifier interpolation (`{f.name}`, `set_{f.name}`, `with_{f.name}_opt`) strictly inside
+/// `comptime for` blocks where a valid Rust item name is never followed directly by `{`.
+fn assoc_name_r<S: Sink>(p: &mut Parser<'_, S>, recovery: TokenSet) {
+    if p.in_comptime_for() && (p.at(T!['{']) || (p.at(IDENT) && p.nth_at(1, T!['{']))) {
+        interp_name(p);
+    } else {
+        name_r(p, recovery);
+    }
+}
+
+fn assoc_name<S: Sink>(p: &mut Parser<'_, S>) {
+    assoc_name_r(p, TokenSet::EMPTY);
+}
+
+/// Parses an interpolated item identifier (`{f.name}`, `set_{f.name}`, `with_{f.name}_opt`)
+/// as a single `NAME` node strictly inside a `comptime for` associated-item header.
+fn interp_name<S: Sink>(p: &mut Parser<'_, S>) {
+    let m = p.start();
+    while p.at(T!['{']) || p.at(IDENT) {
+        if p.at(T!['{']) {
+            p.bump(T!['{']);
+            p.in_full(expressions::expr);
+            p.expect(T!['}']);
+        } else {
+            p.bump(IDENT);
+        }
+    }
+    m.complete(p, NAME);
+}
+
 fn name<S: Sink>(p: &mut Parser<'_, S>) {
     name_r(p, TokenSet::EMPTY);
 }

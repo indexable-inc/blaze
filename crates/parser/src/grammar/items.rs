@@ -432,7 +432,7 @@ pub(crate) fn mod_item<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
 fn type_alias<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     p.bump(T![type]);
 
-    name(p);
+    assoc_name(p);
 
     // test type_item_type_params
     // type Result<T> = ();
@@ -525,7 +525,7 @@ fn macro_def<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
 fn fn_<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_in_trait: bool) {
     p.bump(T![fn]);
 
-    name_r(p, ITEM_RECOVERY_SET);
+    assoc_name_r(p, ITEM_RECOVERY_SET);
     // test function_type_params
     // fn foo<T: Clone + Copy>(){}
     generic_params::opt_generic_param_list(p);
@@ -581,7 +581,7 @@ fn fn_<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_in_trait: bool) {
         // either way (`crate::outline`).
         match p.lazy_body() {
             Some(n_tokens) => p.bump_lazy(BLOCK_EXPR, n_tokens),
-            None => p.in_full(expressions::block_expr),
+            None => p.without_comptime_for(|p| p.in_full(expressions::block_expr)),
         }
     }
     m.complete(p, FN);
