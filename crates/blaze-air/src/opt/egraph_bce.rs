@@ -1786,6 +1786,98 @@ enum RewritePlan {
     /// Replace with `op(old_lhs, const_rhs)` (e.g., `x * 2^k -> x << k`, `x % 2^k -> x & (2^k-1)`,
     /// `(x + c1) + c2 -> x + (c1 + c2)`, `(x << k1) << k2 -> x << (k1 + k2)`).
     BinaryWithConst { op: Op, lhs: u32, rhs_const: u128 },
+    /// Replace with a general zero-TCB verified declarative `DataRule` RHS DAG (`rule_data.rs`).
+    DataRule(crate::rule_data::MatchedRhs),
+}
+
+struct EgraphRuleEnv<'v, 'a, P: EgraphBcePlantPolicy> {
+    view: View<'v>,
+    cfg: &'v CfgAnalysis<Alloc<'a>>,
+    facts: &'v Soa<(u128, u128, u128, u128, i128, i128)>,
+    colored: &'v ColoredBranchLayer,
+    plans: &'v [RewritePlan],
+    block: u32,
+    _plant: core::marker::PhantomData<P>,
+}
+
+impl<P: EgraphBcePlantPolicy> crate::rule_data::RuleMatchEnv for EgraphRuleEnv<'_, '_, P> {
+    fn resolve_alias(&self, v: u32) -> u32 {
+        resolve_alias(v, self.plans)
+    }
+
+    fn resolve_const(&self, v: u32) -> (Option<(u128, u32)>, bool) {
+        if let Some(base) = resolve_const(self.view, v, self.plans) {
+            (Some(base), false)
+        } else if let Some(col_c) = self.colored.const_in_color::<P>(self.cfg, self.block, v) {
+            (Some(col_c), true)
+        } else {
+            (None, false)
+        }
+    }
+
+    fn vars_equal(&self, a: u32, b: u32) -> (bool, bool) {
+        if a == b {
+            (true, false)
+        } else if self.colored.vars_equal_in_color::<P>(self.cfg, self.block, a, b) {
+            (true, true)
+        } else {
+            (false, false)
+        }
+    }
+
+    fn is_nonzero(&self, v: u32) -> (bool, bool) {
+        let rv = resolve_alias(v, self.plans) as usize;
+        let (zs, os, umins, umaxs, smins, smaxs) = self.facts.columns();
+        if umins[rv] >= 1 || os[rv] != 0 {
+            return (true, false);
+        }
+        let ty = self.view.ty(Value(rv as u32));
+        if !ty.is_scalar() || !ty.is_int() {
+            return (false, false);
+        }
+        let w = ty.bits(self.view.head.ptr_bits);
+        let base = ValueFacts {
+            zeros: zs[rv],
+            ones: os[rv],
+            umin: umins[rv],
+            umax: umaxs[rv],
+            smin: smins[rv],
+            smax: smaxs[rv],
+        };
+        let (cf, used) = self.colored.facts_in_color::<P>(self.cfg, self.block, rv as u32, base, w);
+        (cf.umin >= 1 || cf.ones != 0, used)
+    }
+
+    fn is_nonnegative(&self, v: u32) -> (bool, bool) {
+        let rv = resolve_alias(v, self.plans) as usize;
+        let (zs, os, umins, umaxs, smins, smaxs) = self.facts.columns();
+        if smins[rv] >= 0 {
+            return (true, false);
+        }
+        let ty = self.view.ty(Value(rv as u32));
+        if !ty.is_scalar() || !ty.is_int() {
+            return (false, false);
+        }
+        let w = ty.bits(self.view.head.ptr_bits);
+        let base = ValueFacts {
+            zeros: zs[rv],
+            ones: os[rv],
+            umin: umins[rv],
+            umax: umaxs[rv],
+            smin: smins[rv],
+            smax: smaxs[rv],
+        };
+        let (cf, used) = self.colored.facts_in_color::<P>(self.cfg, self.block, rv as u32, base, w);
+        (cf.smin >= 0, used)
+    }
+
+    fn inspect_binconst(&self, v: u32) -> Option<(Op, u32, u128)> {
+        let rv = resolve_alias(v, self.plans);
+        match self.plans[rv as usize] {
+            RewritePlan::BinaryWithConst { op, lhs, rhs_const } => Some((op, lhs, rhs_const)),
+            _ => None,
+        }
+    }
 }
 
 /// Deterministic fixed-seed hash for Acyclic E-Graph hashconsing (Rule 25).
@@ -4096,6 +4188,35 @@ pub(crate) fn optimize_egraph_and_bce_with_policy<'a, P: EgraphBcePlantPolicy>(
                     }
                     _ => {}
                 }
+
+                // Declarative zero-TCB verified DataRules (`crates/blaze-air/src/rules.blzrules`).
+                if chosen == RewritePlan::Keep {
+                    let env = EgraphRuleEnv::<P> {
+                        view,
+                        cfg: &cfg,
+                        facts: &facts_soa,
+                        colored: &colored,
+                        plans: &plans,
+                        block: b_u32,
+                        _plant: core::marker::PhantomData,
+                    };
+                    if let Some(hit) = crate::rule_data::match_first_rule(
+                        &crate::rule_data::SHIPPED_RULES,
+                        view,
+                        inst,
+                        &env,
+                    ) {
+                        chosen = match hit.outcome {
+                            crate::rule_data::DataRuleMatch::Alias(v) => RewritePlan::Alias(v),
+                            crate::rule_data::DataRuleMatch::ConstInt(c) => RewritePlan::ConstInt(c),
+                            crate::rule_data::DataRuleMatch::BinaryWithConst { op, lhs, rhs_const } => {
+                                RewritePlan::BinaryWithConst { op, lhs, rhs_const }
+                            }
+                            crate::rule_data::DataRuleMatch::Emit(rhs) => RewritePlan::DataRule(rhs),
+                        };
+                        used_color |= hit.used_color;
+                    }
+                }
             }
 
             if chosen != RewritePlan::Keep {
@@ -4376,6 +4497,22 @@ pub(crate) fn optimize_egraph_and_bce_with_policy<'a, P: EgraphBcePlantPolicy>(
                         }
                     }
                     val_map[inst] = v.0;
+                }
+                RewritePlan::DataRule(rhs) => {
+                    let mut push_fixup = |site: FixupSite, old_v: u32| {
+                        with alloc = alloc {
+                            val_fixups.push((site, old_v));
+                        }
+                    };
+                    val_map[inst] = crate::rule_data::emit_matched_rhs(
+                        rhs,
+                        ty,
+                        loc,
+                        &mut writer,
+                        val_map.as_slice(),
+                        |v| resolve_alias(v, &plans),
+                        &mut push_fixup,
+                    );
                 }
                 RewritePlan::Keep => {
                     let v = writer.copy_inst_remapped(

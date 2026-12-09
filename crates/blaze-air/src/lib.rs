@@ -18,6 +18,7 @@ pub mod lower_stage_b;
 pub mod native;
 pub mod opt;
 pub mod polyhedral;
+pub mod rule_data;
 mod record;
 mod sink;
 pub mod sink_bridge;

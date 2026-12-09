@@ -20,7 +20,12 @@ path = "src/bin/blaze_scripts.rs"
 name = "corpus"
 path = "src/bin/corpus.rs"
 
+[[bin]]
+name = "superopt"
+path = "src/bin/superopt.rs"
+
 [dependencies]
+blaze-blake3.workspace = true
 blaze-cli-spec.workspace = true
 blaze-script.workspace = true
 # `lint_ratchet` & `dups`: unified per-crate ratchets and duplicate/vocab scanning over `blaze-lint`.
