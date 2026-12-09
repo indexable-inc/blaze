@@ -1465,9 +1465,21 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         self.inner.borrow_mut().store.compact(slices).map_err(stopped("compacting"))
     }
 
+    /// Parallel twin of [`Lent::compact`]: runs compaction streaming BLAKE3 hashing and parked
+    /// segment verification through `par` (`Driven::compact_par`).
+    pub fn compact_par<P: Par>(&self, slices: u32, par: &P) -> Result<Vec<Sliced, A>, LentError> {
+        self.inner.borrow_mut().store.compact_par(slices, par).map_err(stopped("compacting"))
+    }
+
     /// Foreground compaction at the calling thread's current priority (`Driven::compact_foreground`).
     pub fn compact_foreground(&self, slices: u32) -> Result<Vec<Sliced, A>, LentError> {
         self.inner.borrow_mut().store.compact_foreground(slices).map_err(stopped("compacting"))
+    }
+
+    /// Parallel twin of [`Lent::compact_foreground`]: runs compaction streaming BLAKE3 hashing and
+    /// parked segment verification through `par` (`Driven::compact_foreground_par`).
+    pub fn compact_foreground_par<P: Par>(&self, slices: u32, par: &P) -> Result<Vec<Sliced, A>, LentError> {
+        self.inner.borrow_mut().store.compact_foreground_par(slices, par).map_err(stopped("compacting"))
     }
 
     /// After the answer, before its commit: one cleanup slice written with no lock, which the
@@ -1627,6 +1639,12 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
     /// Whether [`Lent::seal`] has any unsealed segments of this boot or pending open stamps.
     pub fn needs_seal(&self) -> bool {
         self.inner.borrow().store.core().needs_seal()
+    }
+
+    /// Whether any live local segment is unmapped, parked-unchecked, or unsealed
+    /// (`Plain::has_unmapped_or_unsealed_segments`).
+    pub fn has_unmapped_or_unsealed_segments(&self) -> bool {
+        self.inner.borrow().store.has_unmapped_or_unsealed_segments()
     }
 
     /// Records this process's commits carried forward (`Plain::carried`).

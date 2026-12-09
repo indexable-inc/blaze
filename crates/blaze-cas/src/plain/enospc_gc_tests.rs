@@ -784,7 +784,7 @@ fn run_concurrent_and_cross_version_gc_case(
     // Map commit roots (just like `Driven::commit_records_par` does for lazy stores!).
     let mut map_refused = false;
     if !writer_eager {
-        for _ in 0..4 {
+        for _ in 0..Plain::<&Frame>::COMMIT_ROOT_MAP_ROUNDS {
             let mut effects = Vec::new_in(Global);
             let w = sim.wall_ns();
             match writer_a.map_for_commit_roots(w, &mut effects) {
