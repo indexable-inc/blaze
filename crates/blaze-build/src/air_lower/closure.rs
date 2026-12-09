@@ -59,14 +59,32 @@ using alloc: Alloc<'a> {
             .pat_lists
             .get(params.range())
             .ok_or(malformed("a closure's argument patterns"))?;
-        for (i, &pat) in pats.iter().enumerate() {
-            let ty = self
-                .checked
-                .pat_ty
-                .get(pat.ix())
-                .copied()
-                .ok_or(malformed("a closure argument's checked type"))?;
-            let ty = self.check_type(ty)?;
+        let sig_row = self
+            .checked
+            .closures
+            .column::<0>()
+            .iter()
+            .position(|&e| e == expr)
+            .ok_or(malformed("a closure without a checked signature"))?;
+        let sig = self.check_type(self.checked.closures.column::<2>()[sig_row])?;
+        let PNode::FnPtr(sig_items, _) = self.node(sig)? else {
+            return Err(malformed("a closure's checked signature is not a function pointer"));
+        };
+        let mut param_tys = Vec::with_capacity_in(pats.len(), self.backing);
+        {
+            let list = self
+                .subst
+                .ground
+                .view()
+                .list(sig_items)
+                .map_err(|_| malformed("a closure's signature types outside the ground table"))?;
+            if list.len() != pats.len() + 1 {
+                return Err(malformed("a closure's signature arity does not match its parameters"));
+            }
+            param_tys.extend_from_slice(&list[..pats.len()]);
+        }
+        for (i, &ty) in param_tys.iter().enumerate() {
+            let ty = self.air_type(ty)?;
             self.local(ty, LocalKind::Param(ix(i + 1)?), false)?;
         }
         if which == FnTrait::FnOnce {

@@ -4982,8 +4982,10 @@ const NATIVE_ASSEMBLE_PAR_MIN_ROWS: usize = 64;
 /// Contiguous rows claimed per work-stealing chunk during parallel native module row assembly.
 const NATIVE_ASSEMBLE_CHUNK_SIZE: usize = 32;
 /// Virtual reservation for each parallel native-assemble worker's `Records` frame (untouched pages
-/// cost zero RSS, bounded per worker; Rule 18).
-const NATIVE_ASSEMBLE_WORKER_FRAME: usize = 256 << 20;
+/// cost zero RSS; reset whenever used bytes pass [`NATIVE_ASSEMBLE_WORKER_RESET`]; Rule 18).
+const NATIVE_ASSEMBLE_WORKER_FRAME: usize = 1 << 30;
+const NATIVE_ASSEMBLE_WORKER_RESET: usize = 128 << 20;
+const NATIVE_ASSEMBLE_WORKER_KEEP: usize = 8 << 20;
 /// Virtual reservation for each parallel native-assemble worker's per-row scratch frame (reset per
 /// position-bearing row, trimmed above [`NATIVE_ASSEMBLE_ROW_TRIM`]; Rule 18).
 const NATIVE_ASSEMBLE_ROW_FRAME: usize = 256 << 20;
@@ -5509,7 +5511,7 @@ fn assemble_native_rows<'r, 'a, P: NativePosSource>(
     let worker_count = active.min(num_chunks).max(1);
 
     if worker_count <= 1 || row_count < NATIVE_ASSEMBLE_PAR_MIN_ROWS {
-        let worker_frame = if any_has_positions {
+        let mut worker_frame = if any_has_positions {
             Some(
                 Frame::with_reserve(NATIVE_ASSEMBLE_WORKER_FRAME, Tag::Other)
                     .map_err(|_| static_compile_err("failed to reserve native assemble worker frame"))?,
@@ -5525,59 +5527,73 @@ fn assemble_native_rows<'r, 'a, P: NativePosSource>(
         } else {
             None
         };
-        let mut worker_state: Option<P::Worker<'_>> = None;
         let mut local_pos_cache: Map<(ItemKey, u32), (u32, u32), FixedState, SharedAlloc<'static>> =
             Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: None });
         let mut out: OwnVec<Result<NativeAssembledRow<'r>, SelfCompileError>, SharedAlloc<'static>> =
             OwnVec::with_capacity_in(row_count, shared);
-        for input in inputs {
-            let res = if let Some(rf) = row_frame.as_mut() {
-                if input.has_positions {
-                    rf.reset();
-                    if rf.committed() > NATIVE_ASSEMBLE_ROW_TRIM {
-                        rf.trim(NATIVE_ASSEMBLE_ROW_KEEP);
-                    }
-                }
-                let row_erased = Erased::new(&*rf);
-                let row_alloc = row_erased.handle();
-                let mut resolve_pos =
-                    |item: ItemKey, site: u32| -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
-                        if let Some(&pos) = local_pos_cache.get(&(item, site)) {
-                            return Ok(pos);
+        let mut next_idx = 0usize;
+        while next_idx < inputs.len() {
+            if let Some(wf) = worker_frame.as_mut()
+                && wf.used() > NATIVE_ASSEMBLE_WORKER_RESET
+            {
+                wf.reset();
+                wf.trim(NATIVE_ASSEMBLE_WORKER_KEEP);
+            }
+            let mut worker_state: Option<P::Worker<'_>> = None;
+            while next_idx < inputs.len() {
+                let input = &inputs[next_idx];
+                next_idx += 1;
+                let res = if let Some(rf) = row_frame.as_mut() {
+                    if input.has_positions {
+                        rf.reset();
+                        if rf.committed() > NATIVE_ASSEMBLE_ROW_TRIM {
+                            rf.trim(NATIVE_ASSEMBLE_ROW_KEEP);
                         }
-                        let wf = worker_frame
-                            .as_ref()
-                            .ok_or(blaze_ladder::seam::PositionGap::Unanswered)?;
-                        let worker = worker_state.get_or_insert_with(|| pos_source.open_worker(wf));
-                        let pos = pos_source.resolve_position(worker, item, site, row_alloc)?;
-                        local_pos_cache.insert((item, site), pos);
-                        Ok(pos)
-                    };
-                assemble_one_native_row(
-                    input,
-                    module_name,
-                    tls_getter_sym,
-                    tls_desc_sym,
-                    &mut resolve_pos,
-                    row_alloc,
-                    shared,
-                )
-            } else {
-                let mut resolve_pos =
-                    |_item: ItemKey, _site: u32| -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
-                        Err(blaze_ladder::seam::PositionGap::Unanswered)
-                    };
-                assemble_one_native_row(
-                    input,
-                    module_name,
-                    tls_getter_sym,
-                    tls_desc_sym,
-                    &mut resolve_pos,
-                    shared.local(),
-                    shared,
-                )
-            };
-            out.push(res);
+                    }
+                    let row_erased = Erased::new(&*rf);
+                    let row_alloc = row_erased.handle();
+                    let mut resolve_pos =
+                        |item: ItemKey, site: u32| -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
+                            if let Some(&pos) = local_pos_cache.get(&(item, site)) {
+                                return Ok(pos);
+                            }
+                            let wf = worker_frame
+                                .as_ref()
+                                .ok_or(blaze_ladder::seam::PositionGap::Unanswered)?;
+                            let worker = worker_state.get_or_insert_with(|| pos_source.open_worker(wf));
+                            let pos = pos_source.resolve_position(worker, item, site, row_alloc)?;
+                            local_pos_cache.insert((item, site), pos);
+                            Ok(pos)
+                        };
+                    assemble_one_native_row(
+                        input,
+                        module_name,
+                        tls_getter_sym,
+                        tls_desc_sym,
+                        &mut resolve_pos,
+                        row_alloc,
+                        shared,
+                    )
+                } else {
+                    let mut resolve_pos =
+                        |_item: ItemKey, _site: u32| -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
+                            Err(blaze_ladder::seam::PositionGap::Unanswered)
+                        };
+                    assemble_one_native_row(
+                        input,
+                        module_name,
+                        tls_getter_sym,
+                        tls_desc_sym,
+                        &mut resolve_pos,
+                        shared.local(),
+                        shared,
+                    )
+                };
+                out.push(res);
+                if worker_frame.as_ref().is_some_and(|wf| wf.used() > NATIVE_ASSEMBLE_WORKER_RESET) {
+                    break;
+                }
+            }
         }
         return Ok(out);
     }
@@ -5607,7 +5623,7 @@ fn assemble_native_rows<'r, 'a, P: NativePosSource>(
                 >,
                 core::convert::Infallible,
             > {
-                let worker_frame = if any_has_positions {
+                let mut worker_frame = if any_has_positions {
                     match Frame::with_reserve(NATIVE_ASSEMBLE_WORKER_FRAME, Tag::Other) {
                         Ok(f) => Some(f),
                         Err(err) => {
@@ -5635,7 +5651,6 @@ fn assemble_native_rows<'r, 'a, P: NativePosSource>(
                 } else {
                     None
                 };
-                let mut worker_state: Option<P::Worker<'_>> = None;
                 let mut local_pos_cache: Map<
                     (ItemKey, u32),
                     (u32, u32),
@@ -5647,27 +5662,43 @@ fn assemble_native_rows<'r, 'a, P: NativePosSource>(
                     SharedAlloc<'static>,
                 > = OwnVec::with_capacity_in(est_per_worker, shared);
 
-                while step_native_assemble_chunk(
-                    next_ref,
-                    inputs,
-                    dispatch_slice,
-                    module_name,
-                    tls_getter_sym,
-                    tls_desc_sym,
-                    pos_source,
-                    worker_frame.as_ref(),
-                    &mut worker_state,
-                    row_frame.as_mut(),
-                    &mut local_pos_cache,
-                    shared_pos_ref,
-                    &mut local,
-                    shared,
-                ) {
-                    if wcx.check().is_err() {
-                        return Ok(Err(static_compile_err(
-                            "native assemble worker cancelled or timed out",
-                        )));
+                'chunks: loop {
+                    if let Some(wf) = worker_frame.as_mut()
+                        && wf.used() > NATIVE_ASSEMBLE_WORKER_RESET
+                    {
+                        wf.reset();
+                        wf.trim(NATIVE_ASSEMBLE_WORKER_KEEP);
                     }
+                    let mut worker_state: Option<P::Worker<'_>> = None;
+                    while step_native_assemble_chunk(
+                        next_ref,
+                        inputs,
+                        dispatch_slice,
+                        module_name,
+                        tls_getter_sym,
+                        tls_desc_sym,
+                        pos_source,
+                        worker_frame.as_ref(),
+                        &mut worker_state,
+                        row_frame.as_mut(),
+                        &mut local_pos_cache,
+                        shared_pos_ref,
+                        &mut local,
+                        shared,
+                    ) {
+                        if wcx.check().is_err() {
+                            return Ok(Err(static_compile_err(
+                                "native assemble worker cancelled or timed out",
+                            )));
+                        }
+                        if worker_frame
+                            .as_ref()
+                            .is_some_and(|wf| wf.used() > NATIVE_ASSEMBLE_WORKER_RESET)
+                        {
+                            continue 'chunks;
+                        }
+                    }
+                    break;
                 }
                 Ok(Ok(local))
             },

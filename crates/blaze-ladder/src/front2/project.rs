@@ -2197,6 +2197,11 @@ impl<'n, S: NamesSource<'n>> blaze_build::Adts for EffectLowerFacts<'_, '_, 'n, 
         })
     }
 
+    fn c_variadic(&self, item: Ck) -> Option<u32> {
+        let head = self.records.store.fns.get(&item)?;
+        head.c_variadic.then_some(head.inputs.len() as u32)
+    }
+
     fn legacy_const_generics(&self, item: Ck) -> &[u32] {
         self.records.store.fns.get(&item).map_or(&[], |head| &head.legacy_const_generics)
     }
