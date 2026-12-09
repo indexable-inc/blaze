@@ -44,6 +44,8 @@ pub mod observer;
 #[cfg(not(blaze_stage0_rustc))]
 pub mod pipeline;
 pub mod query;
+#[cfg(not(blaze_stage0_rustc))]
+pub mod query_dsl;
 #[macro_use]
 pub mod query_macro;
 pub mod reactive;
@@ -71,6 +73,15 @@ pub use observer::{DEFAULT_OBSERVER_CAP, Event, EventKind, ObserverCallback, Obs
 #[cfg(not(blaze_stage0_rustc))]
 pub use pipeline::{Batch, Batches, Phase, PhaseSchedule, Pipeline, SystemDesc, SystemFn};
 pub use query::{CachedQuery, QuerySpec, QueryTerm};
+#[cfg(not(blaze_stage0_rustc))]
+pub use query_dsl::{
+    CompiledEcsQuery, CompiledStep, CostTier, DslRow, DslSpan, EcsItemKind, EcsQueryAst,
+    EcsQueryClause, EcsQueryError, EcsQueryPlan, EcsQueryTerm, EcsSchema, PairElem, PlanStep,
+    SynthesizedEcsQueryRow, TermAccess, TermOper, TermPred, TermSubject, TermTraversal,
+    compile_ecs_query, compile_ecs_query_with_row, ecs_entity_type_key, ecs_query_row_fn_key,
+    format_ecs_row_type, parse_ecs_query, plan_ecs_query, synthesize_ecs_query_row,
+    validate_ecs_query,
+};
 pub use reactive::{
     EffectId, IncrementalCount, IncrementalFilter, Memo, NodeId, ReactiveGraph, ReadCx, Signal,
 };
