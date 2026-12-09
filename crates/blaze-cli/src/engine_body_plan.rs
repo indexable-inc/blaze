@@ -427,6 +427,44 @@ pub(crate) fn outline_at_path(outlined: &[Outlined<'_>], path: &[u8], reach: &[N
     first
 }
 
+/// Whether a heads-phase reach walk's `outlined` slice holds every scoped member's complete
+/// module tree (the `Phases` path) or only the edited files plus the members loaded on demand
+/// for entering tasks (the `Ready` path's `ready_pre_heads`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum OutlineReachMode {
+    /// Complete workspace outline slice (`Phases`): every scoped member's root and transitive
+    /// file parts must be in `outlined`, else [`Unoutlined`].
+    Complete,
+    /// Partial outline slice (`Ready` pre-heads): a standing sibling member whose root was
+    /// intentionally deferred is absent from `outlined` and skipped (`Ok(None)`), while any
+    /// loaded member whose root IS present in `outlined` must still have every transitive file
+    /// part outlined (`Err(Unoutlined)` on any gap, preserving rule 3).
+    PartialReady,
+}
+
+/// Walks the module tree rooted at `root` under `mode`:
+/// - [`OutlineReachMode::Complete`]: requires `root` and every transitive file part in `outlined`.
+/// - [`OutlineReachMode::PartialReady`]: returns `Ok(None)` when `root` itself is not in
+///   `outlined` (a deferred standing sibling member on the `Ready` path); when `root` IS in
+///   `outlined`, requires every transitive file part to be outlined (returning `Err(Unoutlined)`
+///   on any missing child).
+pub(crate) fn reached_in_mode(
+    outlined: &[Outlined<'_>],
+    root: Name,
+    mode: OutlineReachMode,
+    g: blaze_own::Alloc<'static>,
+) -> Result<Option<Vec<Name, blaze_own::Alloc<'static>>>, Unoutlined> {
+    match mode {
+        OutlineReachMode::Complete => reached(outlined, root, g).map(Some),
+        OutlineReachMode::PartialReady => {
+            if outlined.binary_search_by(|one| one.name.cmp(&root)).is_err() {
+                return Ok(None);
+            }
+            reached(outlined, root, g).map(Some)
+        }
+    }
+}
+
 /// The files (by name, sorted) a crate's module tree reaches from its root file `root`: the root
 /// and every file a reached outline names as a file part, transitively, as the planner walked
 /// them (engine_check.rs `plan`), cfg-blind: a file two crates reach is in both crates' walks, and
@@ -583,6 +621,9 @@ pub(crate) fn unit_view(list: &CrateList<'_>, at: usize) -> ViewKey {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Reacher {
     pub(crate) unit: Name,
+    /// This unit's crate root file (`root_file(list, at)`), used by `ready_pre_heads` to load
+    /// reaching members' module trees via `read_needed` without scanning `CrateList`.
+    pub(crate) root: Name,
     pub(crate) view: ViewKey,
     pub(crate) test: bool,
     /// What plan time knows of its cfg's `test` (engine_plan_cfg.rs `test_atom`): what a body's
@@ -784,7 +825,7 @@ impl Reach {
             let from = u32::try_from(names.len()).unwrap_or(u32::MAX);
             names.extend_from_slice(CrateGraph::name(list, at).as_bytes());
             let name = (from, u32::try_from(names.len()).unwrap_or(u32::MAX));
-            units.push((at, Reacher { unit: blaze_drive::key::crate_scope_name(&key), view: unit_view(list, at), test: list.test(at), test_atom: crate::engine_plan_cfg::test_atom(list, at), name }));
+            units.push((at, Reacher { unit: blaze_drive::key::crate_scope_name(&key), root: root_file(list, at), view: unit_view(list, at), test: list.test(at), test_atom: crate::engine_plan_cfg::test_atom(list, at), name }));
         }
         units.sort_by_key(|(at, _)| (list.test(*at), *at));
         units
@@ -965,6 +1006,25 @@ impl Reach {
     /// The rank of the unit whose `CrateScope` task is `unit`.
     pub(crate) fn rank_of(&self, unit: Name) -> Option<u32> {
         self.units.iter().position(|one| one.unit == unit).and_then(|at| u32::try_from(at).ok())
+    }
+
+    /// Collects the root files (plus any found files) of every member unit in `self` that reaches
+    /// any file in `files`, sorted and deduplicated: passed as `closed` to `read_needed` in
+    /// `ready_pre_heads` so every member reaching an entering `Signature` task has its complete
+    /// module tree outlined before `HeadsStage::run_phase` runs.
+    pub(crate) fn roots_reaching(&self, files: &[Name], out: &mut Vec<Name, blaze_own::Alloc<'static>>) {
+        for &file in files {
+            for &(_, rank) in self.ranks(file) {
+                if let Some(reacher) = self.unit(rank) {
+                    out.push(reacher.root);
+                    for edge in self.found_of(reacher.unit) {
+                        out.push(edge.file);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
     }
 
     /// THE ROWS OF A BODY (D191, cfg-aware holders): the units that reach `file` and whose `test`
@@ -1797,6 +1857,131 @@ mod tests {
                 .solve_body_scope(&host, absent, &deps, input.into(), 0, &texts, prepares, &blaze_scope::task::Scratch::kept, bump)
                 .expect("absent returns Ok(None)")
                 .is_none()
+        );
+    }
+
+    /// Causal regression test (rule 23) for `Unoutlined` in `ready_pre_heads` on incremental
+    /// reruns after fixing a syntax error / signature edit in a multi-bin package (`scripts`):
+    ///
+    /// - Run #1 fails in `scripts/src/bin/swarm/ui.rs` (or `rules.rs`).
+    /// - Run #2 fixes `ui.rs` and takes the `Ready` driver: `ready_setup` defers every untouched
+    ///   sibling bin root (`scripts/src/bin/docs.rs`) and `read_needed` loads only the reaching
+    ///   member's tree (`scripts/src/bin/swarm/main.rs` -> `ui.rs`).
+    /// - `OutlineReachMode::PartialReady` skips the deferred standing sibling root (`Ok(None)`)
+    ///   and succeeds on the loaded tree, whereas `OutlineReachMode::Complete` (control) still
+    ///   refuses the missing root with `Unoutlined`, and `PartialReady` STILL refuses a loaded
+    ///   root whose child submodule `ui.rs` is missing (preserving rule 3).
+    #[test]
+    fn reached_in_mode_handles_deferred_ready_siblings_and_still_catches_missing_children() {
+        let heap = blaze_own::testing::heap();
+        let g = heap.alloc();
+        let shared = heap.shared();
+        let edition = blaze_surface::Edition::E2021.byte();
+
+        let swarm_root = Name::file(b"scripts/src/bin/swarm/main.rs");
+        let swarm_ui = Name::file(b"scripts/src/bin/swarm/ui.rs");
+        let docs_root = Name::file(b"scripts/src/bin/docs.rs");
+
+        let make_outlined = |name: Name, path: &[u8], parts: &[Name]| -> Outlined<'static> {
+            let mut rec = crate::work::Record::new_in(name, shared);
+            for &child in parts {
+                rec.parts.push(blaze_drive::Part {
+                    name: child,
+                    locate: Locate::File { edition },
+                    place: 0,
+                });
+            }
+            let mut p = blaze_engine::SVec::with_capacity_in(path.len(), shared);
+            p.extend_from_slice(path);
+            Outlined {
+                name,
+                path: p,
+                source: ContentId([1; 32]),
+                outline_source: ContentId([2; 32]),
+                edition,
+                made: Ok(rec),
+            }
+        };
+
+        // 1. Ready partial outline: `swarm/main.rs` + `swarm/ui.rs` are loaded; standing sibling
+        //    `docs.rs` was intentionally deferred and is absent from `outlined`.
+        let mut partial: Vec<Outlined<'static>, blaze_own::Alloc<'static>> = Vec::new_in(g);
+        partial.push(make_outlined(swarm_root, b"scripts/src/bin/swarm/main.rs", &[swarm_ui]));
+        partial.push(make_outlined(swarm_ui, b"scripts/src/bin/swarm/ui.rs", &[]));
+        partial.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+
+        // Control: `Complete` (Phases path) MUST refuse missing `docs.rs` with `Unoutlined`.
+        assert_eq!(
+            reached_in_mode(&partial, docs_root, OutlineReachMode::Complete, g),
+            Err(Unoutlined { file: docs_root, root: docs_root }),
+            "Complete mode control must refuse an absent member root"
+        );
+
+        // Fix: `PartialReady` skips the deferred standing sibling root (`Ok(None)`) while walking
+        // the loaded `swarm` tree completely.
+        assert_eq!(
+            reached_in_mode(&partial, docs_root, OutlineReachMode::PartialReady, g),
+            Ok(None),
+            "PartialReady must skip a deferred standing sibling root instead of failing Unoutlined"
+        );
+        let walked = reached_in_mode(&partial, swarm_root, OutlineReachMode::PartialReady, g)
+            .expect("PartialReady walks loaded swarm root")
+            .expect("swarm root is present in partial outlines");
+        let mut expected_walked = [swarm_root, swarm_ui];
+        expected_walked.sort_unstable();
+        assert_eq!(walked.as_slice(), expected_walked.as_slice());
+
+        // Rule-3 control: if `swarm/main.rs` IS in `outlined` (edited root) but its child `ui.rs`
+        // was NOT loaded, `PartialReady` MUST still fail with `Unoutlined { file: swarm_ui, root: swarm_root }`.
+        let mut incomplete_child: Vec<Outlined<'static>, blaze_own::Alloc<'static>> = Vec::new_in(g);
+        incomplete_child.push(make_outlined(swarm_root, b"scripts/src/bin/swarm/main.rs", &[swarm_ui]));
+        assert_eq!(
+            reached_in_mode(&incomplete_child, swarm_root, OutlineReachMode::PartialReady, g),
+            Err(Unoutlined { file: swarm_ui, root: swarm_root }),
+            "PartialReady must still catch a missing child of an outlined root"
+        );
+
+        // 2. `Reach::roots_reaching` resolves `swarm/ui.rs` directly to `swarm/main.rs` (plus any
+        //    found files of `swarm`) without pulling in unrelated sibling `docs.rs`.
+        let swarm_unit = Name::new(Kind::CrateScope, ContentId([10; 32]));
+        let docs_unit = Name::new(Kind::CrateScope, ContentId([20; 32]));
+        let swarm_found = Name::file(b"scripts/src/bin/swarm/gen.rs");
+        let swarm_reacher = Reacher {
+            unit: swarm_unit,
+            root: swarm_root,
+            view: ViewKey(ContentId([11; 32])),
+            test: false,
+            test_atom: Tri::No,
+            name: (0, 0),
+        };
+        let docs_reacher = Reacher {
+            unit: docs_unit,
+            root: docs_root,
+            view: ViewKey(ContentId([21; 32])),
+            test: false,
+            test_atom: Tri::No,
+            name: (0, 0),
+        };
+        let mut files: AVec<'static, (Name, u32)> = Vec::new_in(g);
+        files.push((swarm_root, 0));
+        files.push((swarm_ui, 0));
+        files.push((docs_root, 1));
+        let reach = Reach::of(
+            &[(0, swarm_reacher), (1, docs_reacher)],
+            files,
+            Vec::new_in(g),
+            &[FoundEdge { unit: swarm_unit, file: swarm_found }],
+            Vec::new_in(g),
+            g,
+        );
+        let mut roots: Vec<Name, blaze_own::Alloc<'static>> = Vec::new_in(g);
+        reach.roots_reaching(&[swarm_ui], &mut roots);
+        let mut expected_roots = [swarm_root, swarm_found];
+        expected_roots.sort_unstable();
+        assert_eq!(
+            roots.as_slice(),
+            expected_roots.as_slice(),
+            "roots_reaching must return only the reaching member's root and found files, never docs.rs"
         );
     }
 }
