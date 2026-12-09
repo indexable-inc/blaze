@@ -4086,3 +4086,320 @@ fn issue_1636_query_data_option_static_gat_fetch_no_false_e0515() {
         rec_bad.subsets
     );
 }
+
+/// Wave 19B (3): `components_loop` normalizes an un-impl'd alias through `try_normalize_non_impl`
+/// (e.g. caller `ExProj` bound `R: SliceIndex<[u8], Output = [u8]>`, as in `ascii`, `widestring`,
+/// `toml`, `clap_builder`, `zerovec`) before demanding `ρ_R: 'a` (`Bad::NoParamOrigin` /
+/// `ParamOutlivesUnread`).
+/// - POSITIVE: `where R: SliceIndex<[u8], Output = [u8]>` in `Option<&'a <R as SliceIndex<[u8]>>::Output>`
+///   normalizes to `[u8]` and succeeds without demanding `ρ_R: 'a` (even when `Owner::param(0)` is `None`).
+/// - NEGATIVE CONTROL 1: `where R: SliceIndex<[T], Output = [T]>` normalizes to `[T]` and MUST
+///   constrain `ρ_T` (`Origin(21)`) to outlive `'a` (`Origin(0)`), while NOT touching `ρ_R`.
+/// - NEGATIVE CONTROL 2: `where R: SliceIndex<[u8]>` (no `Output = ...` bound) cannot normalize and
+///   MUST still demand `ρ_R: 'a` (`Err(Refused::Malformed { why: Bad::NoParamOrigin { param: 0 }, .. })`).
+#[test]
+fn wave19b_slice_index_exproj_alias_wf_normalizes_without_spurious_param_outlives() {
+    use blaze_typeck::region_facts::{ClauseView, ColView};
+    use blaze_typeck::regions::RegionCol;
+
+    const T_SLICE_IDX: ItemKey = ItemKey(0x19b3_01);
+    const F_GET: ItemKey = ItemKey(0x19b3_02);
+    const OUT_NAME: Name = Name::of("Output");
+
+    let mut t = Tys::new();
+    let u8_ = t.u8();
+    let slice_u8 = t.n(PNode::Slice(u8_));
+    let p0 = t.param(0); // R
+    let p1 = t.param(1); // T
+    let slice_p1 = t.n(PNode::Slice(p1));
+
+    let ref_slice_u8 = t.r(slice_u8);
+    let ref_slice_p1 = t.r(slice_p1);
+    let alias_u8 = t.alias(T_SLICE_IDX, OUT_NAME, &[p0, slice_u8]);
+    let ref_alias_u8 = t.r(alias_u8);
+    let opt_ref_alias_u8 = t.adt(K_WRAP, &[ref_alias_u8]);
+    let opt_ref_slice_u8 = t.adt(K_WRAP, &[ref_slice_u8]);
+
+    let alias_p1 = t.alias(T_SLICE_IDX, OUT_NAME, &[p0, slice_p1]);
+    let ref_alias_p1 = t.r(alias_p1);
+    let opt_ref_alias_p1 = t.adt(K_WRAP, &[ref_alias_p1]);
+    let opt_ref_slice_p1 = t.adt(K_WRAP, &[ref_slice_p1]);
+
+    // Caller clauses:
+    let ex_proj_u8 = t.exproj(T_SLICE_IDX, OUT_NAME, &[p0, slice_u8], slice_u8);
+    let ex_proj_p1 = t.exproj(T_SLICE_IDX, OUT_NAME, &[p0, slice_p1], slice_p1);
+    let ex_trait_u8 = t.extrait(T_SLICE_IDX, &[p0, slice_u8]);
+
+    let facts = Facts::default()
+        .adt(K_WRAP, 0, &[Variance::Co])
+        .trait_(T_SLICE_IDX, 0)
+        .alias(T_SLICE_IDX, OUT_NAME, 0);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+
+    let c_proj_u8 = RegionCol::lay(t.t.view(), ex_proj_u8, &facts, NONE, alloc()).expect("lay exproj u8");
+    let c_proj_p1 = RegionCol::lay(t.t.view(), ex_proj_p1, &facts, NONE, alloc()).expect("lay exproj p1");
+    let c_trait_u8 = RegionCol::lay(t.t.view(), ex_trait_u8, &facts, NONE, alloc()).expect("lay extrait u8");
+
+    struct SliceOwn<'s> {
+        clauses: &'s [ClauseView<'s>],
+    }
+    impl Owner for SliceOwn<'_> {
+        fn item(&self) -> ItemKey { OWNER }
+        fn universal(&self, r: Region) -> Option<Origin> {
+            match r {
+                Region::Param(i) => Some(Origin(10 + i)),
+                _ => None,
+            }
+        }
+        // `Param(0)` (`R`) has NO param origin (mirrors `ParamOutlivesUnread`); `Param(1)` (`T`) has `Origin(21)`.
+        fn param(&self, p: u32) -> Option<Origin> {
+            if p == 1 { Some(Origin(21)) } else { None }
+        }
+        fn bound(&self, _: u32, _: ItemKey) -> Option<Typed<'_>> { None }
+        fn clauses(&self) -> &[ClauseView<'_>] { self.clauses }
+        fn body_params(&self, _: PTy) -> Option<&[u32]> { None }
+    }
+
+    let sel = Sel::default();
+    let sig_params = params(1, &[0]);
+
+    // POSITIVE: `fn get<'a, I>(s: &'a [u8], i: I) -> Option<&'a <I as SliceIndex<[u8]>>::Output>`
+    // with caller clause `R: SliceIndex<[u8], Output = [u8]>`.
+    let sig_inputs_u8 = [ty(ref_slice_u8, P0), ty(p0, NONE)];
+    let sig_u8 = Sig {
+        item: F_GET,
+        params: ParamsView::of(&sig_params),
+        inputs: &sig_inputs_u8,
+        output: ty(opt_ref_alias_u8, P0),
+        clauses: &[],
+    };
+    let cv_ok = [ClauseView { nth: 0, binders: 0, col: ColView::of(&c_proj_u8), outlives: None }];
+    let own_ok = SliceOwn { clauses: &cv_ok };
+    let (res_ok, rec_ok) = run(
+        &cols,
+        &sel,
+        &own_ok,
+        2,
+        Callee::Fn(sig_u8),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0, 0, 0)] },
+        &[arg(ref_slice_u8, 0, 1), arg(p0, 0, 0)],
+        arg(opt_ref_slice_u8, 1, 1),
+    );
+    assert!(res_ok.is_ok(), "POSITIVE: R: SliceIndex<[u8], Output = [u8]> must normalize without reading ρ_R: {res_ok:?}");
+    assert!(reach(&rec_ok, 0).contains(&1), "POSITIVE: &'0 [u8] must flow to return &'1 [u8]: {:?}", rec_ok.subsets);
+
+    // NEGATIVE CONTROL 1: `R: SliceIndex<[T], Output = [T]>` normalizes to `[T]` and MUST constrain `ρ_T` (`Origin(21)`) : `'1` (return ref).
+    let sig_inputs_p1 = [ty(ref_slice_p1, P0), ty(p0, NONE)];
+    let sig_p1 = Sig {
+        item: F_GET,
+        params: ParamsView::of(&sig_params),
+        inputs: &sig_inputs_p1,
+        output: ty(opt_ref_alias_p1, P0),
+        clauses: &[],
+    };
+    let cv_t = [ClauseView { nth: 0, binders: 0, col: ColView::of(&c_proj_p1), outlives: None }];
+    let own_t = SliceOwn { clauses: &cv_t };
+    let (res_t, rec_t) = run(
+        &cols,
+        &sel,
+        &own_t,
+        2,
+        Callee::Fn(sig_p1),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0, 0, 0), arg(p1, 0, 0)] },
+        &[arg(ref_slice_p1, 0, 1), arg(p0, 0, 0)],
+        arg(opt_ref_slice_p1, 1, 1),
+    );
+    assert!(res_t.is_ok(), "NEGATIVE CONTROL 1: R: SliceIndex<[T], Output = [T]> must relate with ρ_T present: {res_t:?}");
+    assert!(
+        reach(&rec_t, 21).contains(&1),
+        "NEGATIVE CONTROL 1: normalized `[T]` behind `&'1` MUST emit ρ_T: '1 (21 -> 1): {:?}",
+        rec_t.subsets
+    );
+
+    // NEGATIVE CONTROL 2: without `Output = [u8]` (only `R: SliceIndex<[u8]>`), `<R as SliceIndex<[u8]>>::Output`
+    // stays unnormalized and MUST demand `ρ_R` -> `Err(Refused::Malformed { why: Bad::NoParamOrigin { param: 0 }, .. })`.
+    let cv_no_eq = [ClauseView { nth: 0, binders: 0, col: ColView::of(&c_trait_u8), outlives: None }];
+    let own_no_eq = SliceOwn { clauses: &cv_no_eq };
+    let (res_no_eq, _) = run(
+        &cols,
+        &sel,
+        &own_no_eq,
+        2,
+        Callee::Fn(sig_u8),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0, 0, 0)] },
+        &[arg(ref_slice_u8, 0, 1), arg(p0, 0, 0)],
+        arg(opt_ref_alias_u8, 1, 1),
+    );
+    assert!(
+        matches!(res_no_eq, Err(Refused::Malformed { what: Bad::NoParamOrigin { param: 0 }, .. })),
+        "NEGATIVE CONTROL 2: without Output = [u8], unnormalized alias MUST still demand ρ_R: {res_no_eq:?}"
+    );
+}
+
+struct Wave19bMapSel<'a> {
+    t_iter: ItemKey,
+    item_name: Name,
+    k_op: ItemKey,
+    head: ImplHead<'a>,
+    item: ImplValue<'a>,
+    op_views: &'a [blaze_typeck::region_facts::ClauseView<'a>],
+}
+
+impl Selected for Wave19bMapSel<'_> {
+    fn select(&self, ask: Ask) -> Selection<'_> {
+        if ask.trait_ == self.t_iter && ask.name == Some(self.item_name) {
+            Selection::Impl { head: self.head, value: Some(self.item) }
+        } else {
+            Selection::Not(NotSelected::Unanswered)
+        }
+    }
+    fn impl_where(&self, _: ItemKey) -> Result<ImplWhere<'_>, NotSelected> {
+        Ok(ImplWhere { params: &[], outlives: &[], views: &[] })
+    }
+    fn opaque_clauses(&self, opaque: ItemKey) -> crate::inst::Clauses<'_> {
+        clauses_if(opaque == self.k_op, 0, self.op_views)
+    }
+    absent!(trait_clauses, assoc_clauses, rpitit_target);
+}
+
+struct Wave19bFoldOwn<'s> {
+    clauses: &'s [blaze_typeck::region_facts::ClauseView<'s>],
+}
+
+impl Owner for Wave19bFoldOwn<'_> {
+    fn item(&self) -> ItemKey { OWNER }
+    fn universal(&self, _: Region) -> Option<Origin> { None }
+    fn param(&self, p: u32) -> Option<Origin> { Some(Origin(20 + p)) }
+    fn bound(&self, _: u32, _: ItemKey) -> Option<Typed<'_>> { None }
+    fn clauses(&self) -> &[blaze_typeck::region_facts::ClauseView<'_>] { self.clauses }
+    fn body_params(&self, _: PTy) -> Option<&[u32]> { None }
+}
+
+/// Wave 19B (1d): `erased_norm_depth` (`MAX_ERASED_NORM_DEPTH = 4`) permits 2-level nested
+/// normalization inside `erased_sides_norm` (e.g. `itertools` `impl_tuple_combination!`:
+/// `Map<I, Opaque>::Item` checking `Opaque: FnMut<(I::Item,)>` where `I: Iter<Item = u8>`).
+/// - POSITIVE: `G: FnMut<(u16,)>` matches `G: FnMut<(Map<I, Opaque>::Item,)>` -> `Ok(())`.
+/// - NEGATIVE CONTROL: `G: FnMut<(u8,)>` (mismatched output `u8 != u16`) MUST refuse `Unselected`.
+#[test]
+fn wave19b_nested_two_level_erased_norm_matches_map_opaque_fold_clause() {
+    let t_iter = ItemKey(0x19b4_01);
+    let t_fn_mut = ItemKey(0x19b4_02);
+    let k_map = ItemKey(0x19b4_03);
+    let k_op = ItemKey(0x19b4_04);
+    let imp_map_iter = ItemKey(0x19b4_05);
+    let f_fold = ItemKey(0x19b4_06);
+    let item_name = Name::of("Item");
+    let out_name = Name::of("Output");
+
+    let mut t = Tys::new();
+    let unit = t.unit();
+    let u8_ = t.u8();
+    let u16_ = t.u16();
+    let p0 = t.param(0);
+    let p1 = t.param(1);
+    let op_ty = t.opaque(k_op, &[]);
+
+    let l_u8 = t.list(&[u8_]);
+    let tup_u8 = t.n(PNode::Tuple(l_u8));
+    let l_u16 = t.list(&[u16_]);
+    let tup_u16 = t.n(PNode::Tuple(l_u16));
+    let p0_item = t.alias(t_iter, item_name, &[p0]);
+    let l_p0_item = t.list(&[p0_item]);
+    let tup_p0_item = t.n(PNode::Tuple(l_p0_item));
+
+    // `impl<I, F> Iter for Map<I, F> { type Item = <F as FnMut<(I::Item,)>>::Output; }`
+    let map_p0_p1 = t.adt(k_map, &[p0, p1]);
+    let imp_tr = t.extrait(t_iter, &[map_p0_p1]);
+    let imp_item_val = t.alias(t_fn_mut, out_name, &[p1, tup_p0_item]);
+
+    // `Opaque` has bound `Opaque: FnMut<(u8,), Output = u16>`.
+    let op_ex_proj = t.exproj(t_fn_mut, out_name, &[op_ty, tup_u8], u16_);
+
+    // Callee `fn fold<It, Acc>(it: It, acc: Acc) where Acc: FnMut<(It::Item,)>`
+    let callee_clause = t.extrait(t_fn_mut, &[p1, tup_p0_item]);
+
+    // Caller types: Param(0) = I, Param(1) = G
+    let map_i_op = t.adt(k_map, &[p0, op_ty]);
+    let own_i_item_u8 = t.exproj(t_iter, item_name, &[p0], u8_);
+    let own_g_u16 = t.extrait(t_fn_mut, &[p1, tup_u16]);
+    let own_g_u8 = t.extrait(t_fn_mut, &[p1, tup_u8]);
+
+    let facts = Facts::default()
+        .adt(k_map, 0, &[Variance::Co, Variance::Co])
+        .opaque(k_op, 0)
+        .trait_(t_iter, 0)
+        .trait_(t_fn_mut, 0)
+        .alias(t_iter, item_name, 0)
+        .alias(t_fn_mut, out_name, 0);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+
+    let c_op_proj = regions::RegionCol::lay(t.t.view(), op_ex_proj, &facts, NONE, alloc()).expect("lay op_ex_proj");
+    let op_views = [blaze_typeck::region_facts::ClauseView {
+        nth: 0,
+        binders: 0,
+        col: blaze_typeck::region_facts::ColView::of(&c_op_proj),
+        outlives: None,
+    }];
+    let c_i_item = regions::RegionCol::lay(t.t.view(), own_i_item_u8, &facts, NONE, alloc()).expect("lay own_i_item");
+    let c_g_u16 = regions::RegionCol::lay(t.t.view(), own_g_u16, &facts, NONE, alloc()).expect("lay own_g_u16");
+    let c_g_u8 = regions::RegionCol::lay(t.t.view(), own_g_u8, &facts, NONE, alloc()).expect("lay own_g_u8");
+
+    let sel = Wave19bMapSel {
+        t_iter,
+        item_name,
+        k_op,
+        head: ImplHead { imp: imp_map_iter, lifetimes: 0, types: 2, trait_ref: ty(imp_tr, NONE) },
+        item: ImplValue { value: ty(imp_item_val, NONE), gat_lifetimes: 0 },
+        op_views: &op_views,
+    };
+
+    let sig_params = params(0, &[]);
+    let sig_inputs = [ty(p0, NONE), ty(p1, NONE)];
+    let sig_clauses = [ClauseIn::TraitOf { trait_ref: ty(callee_clause, NONE), binders: 0 }];
+    let sig = Sig {
+        item: f_fold,
+        params: ParamsView::of(&sig_params),
+        inputs: &sig_inputs,
+        output: ty(unit, NONE),
+        clauses: &sig_clauses,
+    };
+
+    // POSITIVE: `I: Iter<Item = u8>, G: FnMut<(u16,)>` matches `G: FnMut<(Map<I, Opaque>::Item,)>` via 2-level norm.
+    let cv_ok = [
+        blaze_typeck::region_facts::ClauseView { nth: 0, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_i_item), outlives: None },
+        blaze_typeck::region_facts::ClauseView { nth: 1, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_g_u16), outlives: None },
+    ];
+    let own_ok = Wave19bFoldOwn { clauses: &cv_ok };
+    let (res_ok, _) = run(
+        &cols,
+        &sel,
+        &own_ok,
+        0,
+        Callee::Fn(sig),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(map_i_op, 0, 0), arg(p1, 0, 0)] },
+        &[arg(map_i_op, 0, 0), arg(p1, 0, 0)],
+        arg(unit, 0, 0),
+    );
+    assert!(res_ok.is_ok(), "POSITIVE: 2-level nested norm Map<I, Opaque>::Item -> Opaque::Output -> u16 must match G: FnMut<(u16,)>: {res_ok:?}");
+
+    // NEGATIVE CONTROL: `G: FnMut<(u8,)>` (wrong output type `u8 != u16`) MUST refuse `Unselected`.
+    let cv_bad = [
+        blaze_typeck::region_facts::ClauseView { nth: 0, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_i_item), outlives: None },
+        blaze_typeck::region_facts::ClauseView { nth: 1, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_g_u8), outlives: None },
+    ];
+    let own_bad = Wave19bFoldOwn { clauses: &cv_bad };
+    let (res_bad, _) = run(
+        &cols,
+        &sel,
+        &own_bad,
+        0,
+        Callee::Fn(sig),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(map_i_op, 0, 0), arg(p1, 0, 0)] },
+        &[arg(map_i_op, 0, 0), arg(p1, 0, 0)],
+        arg(unit, 0, 0),
+    );
+    assert!(
+        matches!(res_bad, Err(Refused::Unselected { trait_, .. }) if trait_ == t_fn_mut),
+        "NEGATIVE CONTROL: mismatched output type G: FnMut<(u8,)> must still refuse Unselected: {res_bad:?}"
+    );
+}
