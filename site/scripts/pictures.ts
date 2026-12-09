@@ -14,7 +14,7 @@
  *                                              inputs, so the two cannot disagree (scripts/hero-state-check.ts)
  *   art    static/brand/world/<name>-<when>.webp   the same, scripts/world-art.ts, its recipe
  *   og     static/og.png                       scripts/world-art.ts, scripts/og-card.ts, the fonts it sets, the night
- *                                              still's bytes, the logo (gen/home.ts flameSvg()'s markup), its recipe
+ *                                              still's bytes, the logo (static/brand/lockup-dark.png), its recipe
  *   video  static/og.mp4                       the bundle's files as a still's, scripts/hero-shot.ts, scripts/og-video.ts,
  *                                              scripts/og-card.ts, the card's fonts and logo, its recipe
  *
@@ -38,6 +38,8 @@ import { exclusive, heavy, treeLock } from './heavy';
 export const SITE = path.join(import.meta.dirname, '..');
 /** Where the record lives, from the site's root (not under static/: it is not served). */
 export const MANIFEST = 'scripts/pictures.json';
+/** The lockup og.png and og.mp4 set (written by `blaze run -q -p scripts --bin brand` from crates/blaze-brand). */
+const LOGO = 'static/brand/lockup-dark.png';
 
 export type Still = { kind: 'still'; file: string; time: number; size: [number, number]; quality: number; phone?: true; weather?: string; fire?: true; mirror?: true };
 export type Art = { kind: 'art'; file: string; time: number; at: [number, number]; zoom: number; frame: [number, number]; strip: [number, number]; quality: number };
@@ -167,14 +169,10 @@ export async function snapshot(root: string, names: string[]): Promise<Record<st
 				: recipe.kind === 'art'
 					? [...hero, 'scripts/hero-shot.ts', 'scripts/world-art.ts']
 					: recipe.kind === 'video'
-						? [...hero, 'scripts/hero-shot.ts', 'scripts/og-video.ts', 'scripts/og-card.ts', ...recipe.fonts]
-						: ['scripts/world-art.ts', 'scripts/og-card.ts', recipe.still, ...recipe.fonts];
+						? [...hero, 'scripts/hero-shot.ts', 'scripts/og-video.ts', 'scripts/og-card.ts', LOGO, ...recipe.fonts]
+						: ['scripts/world-art.ts', 'scripts/og-card.ts', LOGO, recipe.still, ...recipe.fonts];
 		const inputs: Record<string, string> = {};
 		for (const f of [...new Set(files)].sort()) inputs[f] = await fileDigest(f);
-		if (recipe.kind === 'og' || recipe.kind === 'video') {
-			const home = (await import(path.join(root, 'gen/home.ts'))) as typeof import('../gen/home');
-			inputs['gen/home.ts#flameSvg()'] = sha256(home.flameSvg());
-		}
 		out[name] = { recipe, inputs, digest: sha256(JSON.stringify({ recipe, inputs: Object.entries(inputs).sort(([a], [b]) => (a < b ? -1 : 1)) })) };
 	}
 	return out;

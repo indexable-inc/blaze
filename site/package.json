@@ -11,6 +11,8 @@
     "check:wgsl": "bun scripts/film-wgsl-check.ts && bun scripts/hero-wgsl-check.ts",
     "check:hero": "bun scripts/check-hero.ts",
     "og": "bun scripts/update-readme-og.ts",
+    "brand": "bun scripts/brand.ts",
+    "brand:check": "bun scripts/brand.ts --check",
     "dev": "wrangler dev",
     "deploy": "bun gen/build.ts && wrangler deploy"
   },

@@ -11,27 +11,26 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
 - **Rethink protocols & barriers (`Max`, never `Sum`):** Replace legacy protocols, tarballs, probes,
   multi-RTT handshakes & barriers: single-flight streams, Bloom/batch deltas, racing+cancel, BDP
   stealing, Kahn wake DAGs, 0-copy wire. Overlap net/disk/CPU/build/agents.
-- **Subtraction-first (2040 SOTA; 0 backcompat):** Absorb scaffolding
-  (runners/scripts/workflows/dead crates/wrappers/dual pipelines) into `blaze`/`bstd` & delete
-  legacy in 1 port (<0 LOC). Dogfood Blaze (0 Python), break anytime, lock optimal paths in types
-  (`using`/`machine`/`#[blaze::linear]`/`#[repr(wire)]`/`#[repr(soa)]`/proofs) + deny lints;
-  parallel subagents fix ALL gaps & merge.
+- **Subtraction-first (2040 SOTA; 0 backcompat):** Absorb scaffolding/runners/wrappers into
+  `blaze`/`bstd` & delete legacy (<0 LOC; 0 Python). Unify PL: 1 `using` (caller/alloc/witness),
+  exhaustive IR subsets (0 `_ =>`), lossless `ErrA | ErrB`, 1 `LinearObligation`+`machine`,
+  `#[repr(wire/soa)]`; parallel subagents fix ALL gaps.
 - **Author/lints vs optimizer:** (1) **Author+lints** own layout (`#[repr(soa)]`), effects
   (`#[blaze::pure]`, `using`), alloc & algos (check-time/PGO, no heuristics). (2) **Functional**
   (`.iter().map/filter/fold`, `zip_exact`, `reduce`, `machine`, `#[repr(wire)]`) -> 0-cost
   (`defunc`/inline/SROA/`PURE`/`stream_fusion`/`bce_hoist`/TCO). (3) **Optimizer** owns silicon
   (regalloc, `NEON/SVE/SME2/AVX`/GPU, unroll, sched; cheap auto-SoA/heap->stack: crates.io only).
-- **Shortest critical path (`Any% No-Reset RSG`, never arch):** Fastest sound route (local recovery,
-  not slow CI), recover in place (no resets), advance parallel tracks during slow loops (`Max`, not
-  `Sum`). Fast hops ONLY for bootstrap/recovery/release, NEVER arch (`62`); trip-wire (`pin!=X`).
+- **Minimize `E[T_done]`:** Gate `>2m` on `E[T]=T/P`, `forbid` (`P=0`), `at <t>`; run parallel `a`
+  if `p*T_saved>(1-p)*C_contention` (defer only on `(worker,file)`/dep or higher `E[T_done]`); `>5m`
+  bug => `E[bugs_left]>=2` + `<30s` `canary_ladder`; fast hops: bootstrap only (`62`).
 - **Tradeoff order:** incremental + lints (huge crates, post-reboot, tests) > remote/P2P (R2/LAN,
   cross-worktree) > memory > cold > non-blocking GC > disk. NEVER cache/alloc/invalidate per crate.
 - **Architecture ([bottom.md](docs/plan/design/bottom.md)):** content-addressed item records written
   once, read in place (page cache only); stateless + expiry helper; forward wake (no dep graph);
   **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`); opt-in `std`; no migration.
-- **LLM-first (not CLI-only):** Typed `blaze-repl`/`blaze-shell` APIs + ADTs, relational/batch
-  queries, `blaze-tab`/Parquet, `mcp`/`rpc` (0 SDKs); non-terminal+terminal (`cd`/`ls`/pipes/TUIs)
-  front ends (1 core, never nerf LLM); use `blaze query`/`inspect`/`codemod`/`prof`.
+- **LLM-first (REPL primary; minimal CLI):** `blaze repl` / stateful `blaze eval --session` /
+  `blaze_eval` MCP (+ `blaze-shell`/ADTs/`blaze-tab`/RPC, 0 SDKs) is the primary typed interface for
+  agents & power workflows; minimal CLI (`check/build/run/test/repl/eval`) for first-time humans.
 - **Scope, stack & FV:** `reth`/`tempo`/`blaze`; `check/build/run/test`; `#![no_std]` sans-IO
   `bstd`+`using alloc`; not now: `watch`, Buck/Bazel, remote runs. `blaze` builds all (0
   `cargo`/`rustc`); T0 `reflect`/`inline for`/`soa`; T1 Lean4 SFI `x26`/`x23` `pal::ix` (`.do`
@@ -63,7 +62,7 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
 ### Correctness (skill `compiler-correctness`)
 - **1. no-rustc**: blaze never runs rustc, rustdoc or a cargo that runs them; each place that still does is a bug.
 - **4. superset-of-rust**: Programs the pinned nightly accepts build and run correctly; only rustc soundness holes are refused.
-- **55. own-the-language**: Own every layer for HW/wire floor: extend lang/bstd (using/machine/wire/soa) & graduate to bstd.
+- **55. own-the-language**: Own stack: unify 1 using, IR subsets, ErrA|ErrB, LinearObligation+machine, wire/soa; grow bstd.
 - **90. alarm-on-any-compile-failure**: Flag any repo compile failure or unchecked items prominently at the top of your reply.
 - **103. author-lints-vs-optimizer**: Author+lints own layout/effects/algos; functional style -> 0-cost erasure; optimizer owns silicon.
 
@@ -81,7 +80,7 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
 
 ### Speed and tracing (skill `perf-and-tracing`)
 - **16. slow-is-p0-traced**: Slow/large is P0: trace vs speed-of-light/HW floor, replace wrong arch; quote cold/warm/inc+cores.
-- **88. sharpen-your-tools**: Any% No-Reset RSG & fail-fast by cost: shortest sound path, recover in place, never idle on loops.
+- **88. sharpen-your-tools**: argmin E[T_done]: >2m forbid/at <t>; parallel p*T_saved>(1-p)*C; >5m bug => E[bugs_left]>=2 oracle.
 - **100. pipeline-dont-barrier**: Min barriers (Max, not Sum): 0-RTT streams, Bloom deltas, racing, Kahn wake, LPT heaviest-first.
 
 ### Evidence and debugging (skill `debugging`)
@@ -90,7 +89,7 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
 
 ### Design and changing code (skill `changing-code`)
 - **24. whole-ports**: Subtraction-first (0 backcompat): 1-cut migrations (delete old at once, zero dual paths) in 1 port.
-- **30. one-concept-one-home**: DRY: one home/enum/table per concept/vocab/helper; zero aliases; absorb wrappers/glue into core.
+- **30. one-concept-one-home**: DRY: 1 home/vocab/using/LinearObligation+machine; 0 aliases or IR _ => drift; absorb wrappers.
 - **54. guard-the-cause**: On failure, explain why and what code/type/PL/bstd/lint prevents the class; build and sweep it.
 - **62. sota-first**: 2040 HW/SOL floor: rethink arch/infra clean-slate; delete scaffolding; <=10% floor; 2-fix stop.
 - **72. edit-rust-by-syntax**: Use edit tools, `blaze codemod`, astlog or `ast-grep`; never heredocs, `sed` or ad-hoc scripts.
@@ -101,7 +100,7 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
 ### Building, lanes and machines (skill `build-and-test`)
 - **2. blaze-builds-blaze**: blaze builds blaze (0 cargo/rustc): JIT/--bundle+PGO; local blaze/stage0 AOT recovers broken bin.
 - **34. work-on-the-mac**: Run agent work on Mac (no VM/AWS); cross-compile all OS targets on 1 fast CI runner (--target).
-- **48. agents-are-a-cost**: Root delegates. Always one warm merge train for ready lanes. Hold lanes on P0 or upgrades.
+- **48. agents-are-a-cost**: Root delegates; run a if E[T_done|a]<E[T_done|wait] & no (worker,file)/dep witness; 1 merge train.
 - **69. every-command-has-a-timeout**: Timeout every command; skeptical pre-mortem before/during >2m loops; a hang is a bug to report.
 - **105. no-scratch-store-bypass**: Never bypass a broken ~/.blaze/store with scratch /tmp BLAZE_HOME; stop and fix store bugs as P0.
 
@@ -121,8 +120,9 @@ For Codex code review on pull requests. They add to the harnesses and a maintain
   overflow, const eval, traits, MIR, borrowck, linking), unless rustc is wrong (rationale+test).
   Refusing rustc soundness holes by name is right; opt-in extensions leave unused code unchanged.
 - **Fallbacks & scaffolding.** Flag fallbacks, stubs/stub callbacks (always-`NotFound`), unit-tested
-  islands (`blaze::test_only`), dropped decisions/sessions, shims, legacy sidecars/wrappers/OS
-  compile runners, retries, or untripwired stopgaps. Safe path: absorb, delete, or fail loud.
+  islands (`blaze::test_only`), dropped decisions/sessions, lossy `map_err`, IR `_ =>` wildcards,
+  shims, legacy sidecars/wrappers/OS compile runners, retries, or untripwired stopgaps. Safe path:
+  absorb, delete, or fail loud.
 - **Keys.** Flag keys missing any input (text, name resolutions, cfg, features, target, toolchain,
   layout, late `env!`) or holding machine state (path, host, time, address).
 - **Unsafe.** Flag unsafe code (loader, patcher, launcher) whose assumption no comment states.

@@ -4,8 +4,8 @@ site {
   OrderedChildren
   // https://ix.dev/blaze/ (the worker answers there).
   Served: {"https://ix.dev", "/blaze"}
-  // The pixel-fire wordmark (docs/brand/fire/gen.py), copied to static/brand/.
-  Brand: {"/brand/blaze-dark.webp", "/brand/blaze-light.webp", 688, 368, "/brand/blaze-dark-still.webp", "/brand/blaze-light-still.webp"}
+  // The lockup, written by `blaze run -q -p scripts --bin brand` from crates/blaze-brand.
+  Brand: {"/brand/lockup-dark.png", "/brand/lockup-light.png", 56, 16}
 
   // The home page `/` is rendered directly to pure HTML by gen/home.ts.
   // Kept here as a Page entity so the sidebar/crumb/sitemap know `/` exists.

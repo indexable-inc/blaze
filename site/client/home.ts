@@ -6,9 +6,11 @@
  * - The page's small motions: `live` on <html> where motion is allowed, then `in` on each `[data-reveal]` (a plate) the
  *   first time it scrolls into view
  * - The scoreboard: its six projects as a picker, and "Run it", a replay of one rebuild at the measured times
- * - The opening video plays while visible when motion is allowed
+ * - The opening video plays while visible when motion is allowed; on capable desktops it progressively upgrades to
+ *   the live WebGPU scene after load + idle
  */
 import type { FilmOpts, FilmPreview, FilmScript } from './lib/film-player';
+import { modelOff } from './lib/hero/modelstart';
 import { startTracking, track } from './lib/track';
 
 const pop = document.getElementById('tip-pop');
@@ -24,6 +26,7 @@ const resetCmdState = new Map<HTMLElement, () => void>();
 for (const cmd of document.querySelectorAll<HTMLElement>('code.cmd[data-copy]')) {
 	const said = cmd.parentElement?.querySelector<HTMLElement>('[data-cmd-said]') ?? null;
 	const done = cmd.querySelector<HTMLElement>('.cmd-done');
+	const scene = cmd.closest('.hero')?.querySelector<HTMLElement>('figure.print') ?? null;
 	cmd.setAttribute('role', 'button');
 	cmd.tabIndex = 0;
 	cmd.setAttribute('aria-label', `Copy the install command: ${cmd.dataset.copy ?? ''}`);
@@ -66,6 +69,7 @@ for (const cmd of document.querySelectorAll<HTMLElement>('code.cmd[data-copy]'))
 		cmd.removeAttribute('data-lit');
 		void cmd.offsetWidth;
 		cmd.setAttribute('data-lit', '');
+		scene?.dispatchEvent(new CustomEvent('hero-copy'));
 	};
 	cmd.addEventListener('animationend', () => cmd.removeAttribute('data-lit'));
 	cmd.addEventListener('click', () => {
@@ -305,29 +309,99 @@ if (!calm.matches && 'IntersectionObserver' in window) {
 }
 
 const heroFigure = document.querySelector<HTMLElement>('figure.print');
-const heroVideo = heroFigure?.querySelector<HTMLVideoElement>(':scope > video.print-live');
+const heroVideo = heroFigure?.querySelector<HTMLVideoElement>(':scope > video.print-video');
 if (heroFigure && heroVideo) {
 	let onScreen = !('IntersectionObserver' in window);
-	const showFrame = () => {
-		if (!calm.matches && heroVideo.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) heroFigure.dataset.live = '';
+	let canvasLive = false;
+	let heroHandle: { stop(): void } | null = null;
+	let heroStarted = false;
+	let idleReady = false;
+
+	const showVideoFrame = () => {
+		if (!calm.matches && !canvasLive && heroVideo.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+			heroFigure.dataset.video = '';
+		}
 	};
 	const syncPlayback = () => {
-		if (calm.matches) delete heroFigure.dataset.live;
-		else showFrame();
+		if (calm.matches) {
+			delete heroFigure.dataset.video;
+			heroHandle?.stop();
+			heroHandle = null;
+			canvasLive = false;
+		} else {
+			showVideoFrame();
+		}
 
-		if (calm.matches || !onScreen || document.hidden) heroVideo.pause();
+		if (calm.matches || canvasLive || !onScreen || document.hidden) heroVideo.pause();
 		else void heroVideo.play().catch(() => {});
 	};
 
+	// Desktop-only progressive upgrade to the crisp live WebGPU scene after load + idle while intersecting.
+	// Phones (<= 820px), Save-Data, reduced-motion, and non-WebGPU browsers never fetch hero.js.
+	const desktop = matchMedia('(min-width: 821px)');
+	const saveData = () =>
+		(navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData === true;
+	const canUpgrade = () =>
+		!heroStarted &&
+		idleReady &&
+		onScreen &&
+		!document.hidden &&
+		desktop.matches &&
+		!calm.matches &&
+		!saveData() &&
+		'gpu' in navigator &&
+		Boolean(heroFigure.dataset.hero);
+
+	const maybeUpgradeHero = () => {
+		if (!canUpgrade()) return;
+		heroStarted = true;
+		const src = new URL(heroFigure.dataset.hero!, location.href).href;
+		const off = modelOff(src, false);
+		const watchLive = new MutationObserver(() => {
+			if (!heroFigure.hasAttribute('data-live')) return;
+			canvasLive = true;
+			heroVideo.pause();
+			watchLive.disconnect();
+		});
+		watchLive.observe(heroFigure, { attributes: true, attributeFilter: ['data-live'] });
+		(import(src) as Promise<{ default(figure: HTMLElement, off: ReturnType<typeof modelOff>): { stop(): void } }>)
+			.then((m) => {
+				if (calm.matches) {
+					off.stop();
+					watchLive.disconnect();
+					return;
+				}
+				heroHandle = m.default(heroFigure, off);
+			})
+			.catch(() => {
+				off.stop();
+				watchLive.disconnect();
+			});
+	};
+
+	const scheduleIdle = () => {
+		const run = () => {
+			idleReady = true;
+			maybeUpgradeHero();
+		};
+		if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 1500 });
+		else window.setTimeout(run, 150);
+	};
+	if (document.readyState === 'complete') scheduleIdle();
+	else window.addEventListener('load', scheduleIdle, { once: true });
+
 	// Playback is controlled here after the initial HTML load.
 	heroVideo.removeAttribute('autoplay');
-	heroVideo.addEventListener('loadeddata', showFrame);
-	heroVideo.addEventListener('playing', showFrame);
-	heroVideo.addEventListener('error', () => delete heroFigure.dataset.live);
-	document.addEventListener('visibilitychange', syncPlayback);
+	heroVideo.addEventListener('loadeddata', showVideoFrame);
+	heroVideo.addEventListener('playing', showVideoFrame);
+	heroVideo.addEventListener('error', () => delete heroFigure.dataset.video);
+	document.addEventListener('visibilitychange', () => {
+		syncPlayback();
+		maybeUpgradeHero();
+	});
 	calm.addEventListener('change', syncPlayback);
 	matchMedia('(max-width: 700px)').addEventListener('change', () => {
-		delete heroFigure.dataset.live;
+		delete heroFigure.dataset.video;
 		heroVideo.load();
 		syncPlayback();
 	});
@@ -335,6 +409,7 @@ if (heroFigure && heroVideo) {
 		new IntersectionObserver(([entry]) => {
 			onScreen = entry.isIntersecting;
 			syncPlayback();
+			if (onScreen) maybeUpgradeHero();
 		}).observe(heroFigure);
 	}
 	syncPlayback();

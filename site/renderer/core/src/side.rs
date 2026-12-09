@@ -217,59 +217,23 @@ fn svg(name: &str) -> String {
     icons::svg(name).unwrap_or_default()
 }
 
-/// The logo (`Brand {dark, light, width, height}` on `site`): the dark file by default, the light one when the
-/// reader's system is light. `alt` is empty where the words sit beside it.
-pub fn picture(world: &World, site: Id, served: &Served, class: &str, alt: &str) -> String {
-    picture_of(world, site, served, ("dark", "light"), class, alt)
-}
-
-/// The logo where it is small (the sidebar, the phone bar): the still first frame, and the fire only while the
-/// pointer is on it or it has keyboard focus (shell.css swaps `.still` for `.anim`). Without `Brand`'s still files
-/// it is the animated logo.
-pub fn hover_picture(world: &World, site: Id, served: &Served) -> String {
-    if field(world.get(site), "Brand", "still_dark").is_empty() {
-        return picture(world, site, served, "logo", "");
-    }
-    format!(
-        "{}{}",
-        picture_of(world, site, served, ("still_dark", "still_light"), "logo still", ""),
-        picture(world, site, served, "logo anim", "")
-    )
-}
-
-/// The logo's still frame, the word already burning: what the front door shows until client/intro.ts draws it live
-/// (and all it shows without JS). Without `Brand`'s still files it is the animated logo.
-pub fn still_picture(world: &World, site: Id, served: &Served) -> String {
-    if field(world.get(site), "Brand", "still_dark").is_empty() {
-        return picture(world, site, served, "logo", "");
-    }
-    picture_of(world, site, served, ("still_dark", "still_light"), "logo", "")
-}
-
-/// The logo from `Brand`'s two file fields `keys` (dark, light).
-fn picture_of(
-    world: &World,
-    site: Id,
-    served: &Served,
-    keys: (&str, &str),
-    class: &str,
-    alt: &str,
-) -> String {
+/// The logo (`Brand {dark, light, width, height}` on `site`: the lockup, crates/blaze-brand): the dark file by
+/// default, the light one when the reader's system is light, its pixels scaled whole (styles/shell.css). What the
+/// sidebar, mobile bar and front door show; the words sit beside it, so its `alt` is empty.
+pub fn logo(world: &World, site: Id, served: &Served) -> String {
     let e = world.get(site);
-    let (dark, light) = (field(e, "Brand", keys.0), field(e, "Brand", keys.1));
+    let (dark, light) = (field(e, "Brand", "dark"), field(e, "Brand", "light"));
     if dark.is_empty() {
-        return format!("<span class=\"{}\">blaze</span>", esc(class));
+        return "<span class=\"logo\">blaze</span>".to_owned();
     }
     let (w, h) = (
         js::number(js::to_number(e.value("Brand").and_then(|v| v.get("width")))),
         js::number(js::to_number(e.value("Brand").and_then(|v| v.get("height")))),
     );
     format!(
-        "<picture class=\"{}\"><source media=\"(prefers-color-scheme: light)\" srcset=\"{}\" /><img src=\"{}\" width=\"{w}\" height=\"{h}\" alt=\"{}\" /></picture>",
-        esc(class),
+        "<picture class=\"logo\"><source media=\"(prefers-color-scheme: light)\" srcset=\"{}\" /><img src=\"{}\" width=\"{w}\" height=\"{h}\" alt=\"\" /></picture>",
         esc(&served.href(&light)),
         esc(&served.href(&dark)),
-        esc(alt)
     )
 }
 
@@ -354,7 +318,7 @@ pub fn sidebar(groups: &[Group], page: &Page, served: &Served, world: &World, si
 </aside>
 <a class=\"scrim\" href=\"#\" aria-label=\"Close the menu\" tabindex=\"-1\"></a>",
         home = esc(&served.href("/")),
-        logo = hover_picture(world, site, served),
+        logo = logo(world, site, served),
         close = svg("close"),
         search = svg("search"),
     )
@@ -372,7 +336,7 @@ pub fn mobile_bar(served: &Served, world: &World, site: Id) -> String {
         "<div class=\"mbar\"><a class=\"menubtn\" href=\"#menu\" aria-controls=\"menu\">{}<span>Menu</span></a><a class=\"mbrand\" href=\"{}\" aria-label=\"blaze, home\">{}</a><button type=\"button\" class=\"menubtn msearch\" data-search hidden aria-label=\"Search\">{}</button></div>",
         svg("menu"),
         esc(&served.href("/")),
-        hover_picture(world, site, served),
+        logo(world, site, served),
         svg("search")
     )
 }

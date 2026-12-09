@@ -1,6 +1,6 @@
 ---
 name: docs-and-scripts
-description: "Conventions for blaze's documents, scripts, tools and agent-facing interfaces: docs/ front matter (current, plan, record, superseded) and the `docs` script (`scripts/src/bin/docs.rs`), **write EVERYTHING in Blaze (`#![no_std]` Rust/`bstd`), NEVER Python** (`tools/python-allowed.txt` is frozen legacy — zero new `.py` files; if Blaze feels slow or lacking, log in `agents/feature-requests.md` and fix Blaze), and **everything is LLM-first (never CLI-only; Bash is limited)** — LLMs run ~95% of work and express far richer ops than humans, so expose tools/capabilities as typed callable APIs in `blaze-repl` (`blaze repl`) and `blaze-shell`/`blaze-sh` for rich, stateful, typed workflows without Bash text-munging, with maximal high-bandwidth structured interfaces (strict `bstd::data::decode_strict` ADT JSON/TAB input, multi-hypothesis/relational/AST queries, faceted histograms, batch ops, raw structured `blaze-tab`/Parquet outputs, `blaze rpc` over `blaze-api`, thin zero-dep stdio MCP connector `blaze mcp` exposing `blaze_eval` + `blaze_rpc`; zero flag soup/aliases and zero multi-language TS/Py SDKs or MCP tool sprawl), even when alien or out-of-distribution to normal human tools; ship **dual front ends over one typed core** — a **non-terminal front end** (structured REPL, `blaze-tab`/CBOR/RPC, zero PTY/ANSI friction for LLMs/IDEs/apps) paired with a **terminal / `blaze-shell` front end** (keeping familiar `cd`/`ls`/commands/pipes/TUIs while calling the exact same typed Blaze APIs) so human-run/viewed surfaces feel great while never weakening LLM power. Load before writing or editing a doc under docs/, writing or changing a script, or designing any tool, shell, query language, IR, compiler command, REPL, MCP, or interface agents call."
+description: "Conventions for blaze's documents, scripts, tools and agent-facing interfaces: docs/ front matter (current, plan, record, superseded) and the `docs` script (`scripts/src/bin/docs.rs`), **write EVERYTHING in Blaze (`#![no_std]` Rust/`bstd`), NEVER Python** (`tools/python-allowed.txt` is frozen legacy — zero new `.py` files; if Blaze feels slow or lacking, log in `agents/feature-requests.md` and fix Blaze), and **REPL-first primary interface (LLM-first; minimal CLI)** — `blaze repl` / stateful `blaze eval --session` / `blaze_eval` MCP (plus `blaze-shell`/`blaze-sh`) is the primary typed interface for agents and power workflows, with minimal CLI (`check/build/run/test/repl/eval`) for first-time humans. LLMs run ~95% of work and express far richer ops than Bash text-munging, so expose tools/capabilities as typed callable APIs with maximal high-bandwidth structured interfaces (strict `bstd::data::decode_strict` ADT JSON/TAB input, multi-hypothesis/relational/AST queries, faceted histograms, batch ops, raw structured `blaze-tab`/Parquet outputs, `blaze rpc` over `blaze-api`, thin zero-dep stdio MCP connector `blaze mcp` exposing `blaze_eval` + `blaze_rpc`; zero flag soup/aliases and zero multi-language TS/Py SDKs or MCP tool sprawl), even when alien or out-of-distribution to normal human tools; ship **dual front ends over one typed core** — a **non-terminal front end** (structured REPL, `blaze-tab`/CBOR/RPC, zero PTY/ANSI friction for LLMs/IDEs/apps) paired with a **terminal / `blaze-shell` front end** (keeping familiar `cd`/`ls`/commands/pipes/TUIs while calling the exact same typed Blaze APIs) so human-run/viewed surfaces feel great while never weakening LLM power. Load before writing or editing a doc under docs/, writing or changing a script, or designing any tool, shell, query language, IR, compiler command, REPL, MCP, or interface agents call."
 ---
 
 # Docs, scripts and agent interfaces
@@ -13,10 +13,11 @@ High-throughput/binary agent and runtime IPC uses a Unix socket or HTTP with one
 deterministic CBOR (`blaze-cbor` / `blaze-protocol`), and what a command says is a typed `Report`
 (`blaze-report`), the same value an agent reads. For MCP-capable LLM hosts (Claude, Codex, Cursor,
 Antigravity), `blaze mcp` is strictly a tiny, zero-dep `#![no_std]` sans-IO stdio JSON-RPC 2.0
-connector exposing exactly two primitives over the same `blaze-api` core: `blaze_eval` (persistent
-JIT-compiled Rust REPL session via `blaze repl` against `blaze-api`/`bstd`) and `blaze_rpc` (strict
-`blaze-api` ADT requests). Never duplicate logic into bespoke MCP tool sprawl or multi-language
-TypeScript/Python SDKs (`scripts-take-typed-input`, `one-concept-one-home`).
+connector exposing exactly two primitives over the same `blaze-api` core: `blaze_eval` (primary
+persistent JIT-compiled Rust REPL session via `blaze repl` / stateful `blaze eval --session` against
+`blaze-api`/`bstd`) and `blaze_rpc` (strict `blaze-api` ADT requests). Never duplicate logic into
+bespoke MCP tool sprawl or multi-language TypeScript/Python SDKs (`scripts-take-typed-input`,
+`one-concept-one-home`).
 
 See [docs/plan.md#9-one-interface](../../../docs/plan.md#9-one-interface).
 
@@ -33,24 +34,27 @@ See [docs/contributing.md#documents](../../../docs/contributing.md#documents).
 
 ## scripts-take-typed-input (rule 42)
 
-**Everything is LLM-first (never CLI-only; schema-first over one typed core; rule id kept stable):**
-(1) **LLM-first (~95% of work) & never CLI-only (Bash is limited):** LLMs run ~95% of work and
+**REPL-First Primary Interface (LLM-first; minimal CLI; schema-first over one typed core; rule id
+kept stable):** (1) **Primary typed interface (`blaze repl` / stateful `blaze eval --session` /
+`blaze_eval`):** `blaze repl`, stateful `blaze eval --session`, and `blaze_eval` MCP (plus
+`blaze-shell`/`blaze-sh`) are the **primary** typed interface for agents and power workflows; keep
+the CLI minimal (`check/build/run/test/repl/eval`) for first-time humans. LLMs run ~95% of work and
 express far richer operations than humans — Bash text streams and CLI flags are too limited for
 rich, stateful, typed workflows. Always expose tools and capabilities as typed callable APIs in
-**`blaze-repl`** (`blaze repl`, persistent Rust JIT REPL) and **`blaze-shell`/`blaze-sh`**
-(structured shell language + native GUI shell), plus the most powerful, high-bandwidth structured
-interfaces possible (**strict typed ADT schemas**, **multi-hypothesis weighted queries**,
-**relational/AST constraints**, **faceted histograms**, **batch operations**, zero-ambiguity IRs,
-and raw structured columnar data), **even when they look alien or out-of-distribution compared to
-normal human tools**. (2) **Dual front ends over one typed core (human surfaces never nerf LLM
-power):** pair a **non-terminal front end** (structured `blaze-repl`, `blaze-tab`/Parquet,
-deterministic CBOR/RPC, thin `blaze mcp`, zero PTY/ANSI friction for LLMs, IDEs, and apps) with a
-**terminal / `blaze-shell` front end** (`blaze-shell` + `blaze-sh` + `blaze-vt`, so people who
-prefer familiar terminals keep `cd`/`ls`/commands/pipes/TUIs while calling the exact same typed
-Blaze APIs). Whenever a command or view *is* something humans run or see directly, make it genuinely
-clear and great for humans while **ALWAYS** preserving full-power LLM-native access to the exact
-same underlying data and capabilities (never weaken, flatten, or dumb down LLM power for human
-ergonomics; `useful-not-parity`). Being CLI-flag-first is an anti-pattern: it breeds flag soup, Bash
+**`blaze-repl`** and **`blaze-shell`/`blaze-sh`** (structured shell language + native GUI shell),
+plus the most powerful, high-bandwidth structured interfaces possible (**strict typed ADT schemas**,
+**multi-hypothesis weighted queries**, **relational/AST constraints**, **faceted histograms**,
+**batch operations**, zero-ambiguity IRs, and raw structured columnar data), **even when they look
+alien or out-of-distribution compared to normal human tools**. (2) **Dual front ends over one typed
+core (human surfaces never nerf LLM power):** pair a **non-terminal front end** (structured
+`blaze-repl`, stateful `blaze eval --session`, `blaze-tab`/Parquet, deterministic CBOR/RPC, thin
+`blaze mcp`, zero PTY/ANSI friction for LLMs, IDEs, and apps) with a **terminal / `blaze-shell`
+front end** (`blaze-shell` + `blaze-sh` + `blaze-vt`, so people who prefer familiar terminals keep
+`cd`/`ls`/commands/pipes/TUIs while calling the exact same typed Blaze APIs). Whenever a command or
+view *is* something humans run or see directly, make it genuinely clear and great for humans while
+**ALWAYS** preserving full-power LLM-native access to the exact same underlying data and
+capabilities (never weaken, flatten, or dumb down LLM power for human ergonomics;
+`useful-not-parity`). Being CLI-flag-first is an anti-pattern: it breeds flag soup, Bash
 text-munging, quoting/escaping bugs, untyped stringly-typed arguments, hidden env vars, and brittle
 stdout/stderr scraping. Design every tool, query language, IR, compiler command, script, and
 subsystem around **one strict typed Algebraic Data Type (ADT) schema** as its single canonical core
@@ -60,13 +64,13 @@ and ambient env vars; existing scripts using `blaze_script::Input` move onto thi
 decoding when next touched); (b) **Raw high-bandwidth structured outputs** — emit structured
 `blaze-tab` / Parquet (and typed `Report`) data, faceted histograms, and batch results directly
 rather than prose meant to be scraped; (c) **Callable REPL/shell + thin MCP/RPC connector** — expose
-the same typed `blaze-api` ADT directly via **`blaze-repl`** (`blaze repl`),
-**`blaze-shell`/`blaze-sh`**, `blaze rpc`, and the thin zero-dep stdio MCP connector (`blaze mcp`
-exposing `blaze_eval` + `blaze_rpc`), with zero multi-language TS/Py SDKs to drift and zero MCP tool
-sprawl (`whole-ports`, `one-concept-one-home`); (d) **Thin CLI/terminal adapters over the same
-core** — any human CLI/terminal/TUI/GUI surface is a clean, genuinely great adapter over that exact
-underlying core, with zero flag soup, zero aliases (`whole-ports`, `one-concept-one-home`), and
-never stripping capabilities from the LLM-native interface.
+the same typed `blaze-api` ADT directly via **`blaze-repl`** (`blaze repl` / stateful `blaze eval
+--session`), **`blaze-shell`/`blaze-sh`**, `blaze rpc`, and the thin zero-dep stdio MCP connector
+(`blaze mcp` exposing `blaze_eval` + `blaze_rpc`), with zero multi-language TS/Py SDKs to drift and
+zero MCP tool sprawl (`whole-ports`, `one-concept-one-home`); (d) **Minimal CLI/terminal adapters
+over the same core** — keep the human CLI minimal (`check/build/run/test/repl/eval`) and clean over
+that exact underlying core, with zero flag soup, zero aliases (`whole-ports`,
+`one-concept-one-home`), and never stripping capabilities from the LLM-native interface.
 
 ## docs-stay-small (rule 49)
 

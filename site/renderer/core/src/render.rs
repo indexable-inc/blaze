@@ -1153,7 +1153,7 @@ pub fn render(s: &Site, page: &Page) -> Result<String, String> {
         format!(
             "<h1 class=\"wordmark\"><span class=\"sr\">{}</span>{}<canvas aria-hidden=\"true\"></canvas></h1>",
             esc(&title),
-            crate::side::still_picture(s.world, s.site, s.served)
+            crate::side::logo(s.world, s.site, s.served)
         )
     } else {
         // A lesson's glyph above its title, as on its node on the course path (client/learn.ts moves it to the
@@ -1182,11 +1182,11 @@ pub fn render(s: &Site, page: &Page) -> Result<String, String> {
         heads.push(("references".into(), "References".into()));
     }
     let toc = if n.has_tag("Wide") { String::new() } else { crate::side::toc(&heads) };
-    // The square icon (docs/brand/fire/icon.py); the dark one carries its own background, so it reads on any tab bar.
+    // The flame (crates/blaze-brand, written by `scripts --bin brand`): ringed in ink, so it reads on any tab bar.
     // The .ico and the 180px PNG for browsers and home screens that take no SVG.
-    let icon = esc(&s.served.href("/brand/blaze-icon-dark.svg"));
+    let icon = esc(&s.served.href("/brand/icon.svg"));
     let ico = esc(&s.served.href("/brand/favicon.ico"));
-    let touch = esc(&s.served.href("/brand/blaze-icon-dark-180.png"));
+    let touch = esc(&s.served.href("/brand/apple-touch-icon.png"));
     // In <head>, classic and synchronous: the sidebar's shut state and width are set before anything paints. The
     // front door has no sidebar.
     let early = if hero {
@@ -1202,7 +1202,7 @@ pub fn render(s: &Site, page: &Page) -> Result<String, String> {
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
 <meta name=\"color-scheme\" content=\"dark light\" />
 <title>{}</title>
-<link rel=\"icon\" href=\"{ico}\" sizes=\"32x32\" />
+<link rel=\"icon\" href=\"{ico}\" sizes=\"16x16 32x32 48x48\" />
 <link rel=\"icon\" type=\"image/svg+xml\" href=\"{icon}\" />
 <link rel=\"apple-touch-icon\" href=\"{touch}\" />
 {description}
