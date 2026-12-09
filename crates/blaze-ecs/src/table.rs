@@ -1,63 +1,92 @@
-//! Archetype SoA tables and Flecs-style table-graph transition edges.
+//! Archetype SoA tables and Flecs-style table-graph transition edges (`#![forbid(unsafe_code)]`,
+//! zero `<A: Allocator>`, `using alloc: Alloc<'_>`).
 //!
 //! Each [`Table`] stores all entities sharing an identical sorted canonical archetype (`&[Id]`)
-//! along with parallel dense [`AnyColumn`] storage for each data-bearing component and cached
-//! `add_edges` / `remove_edges` for O(1) steady-state archetype transitions.
+//! along with parallel dense [`AnyColumn`] storage for each data-bearing component, per-column
+//! Flecs 4.2 `CanToggle` bitmasks, and cached `add_edges` / `remove_edges` for O(1) steady-state
+//! archetype transitions.
 
-use core::alloc::Allocator;
 use core::borrow::Borrow;
 use core::cmp::Ordering;
 
-use blaze_own::{Box as OwnBox, Vec as OwnVec};
-
 use blaze_data::Value;
+use blaze_own::cap::{FlatMap as CapFlatMap, Vec as CapVec};
+use blaze_own::{ABox, Alloc, Arena, Bump, DropWith};
 
 use super::column::{
     AnyColumn, ComponentMeta, downcast_slice, downcast_slice_mut, downcast_typed,
     downcast_typed_mut,
 };
 use super::error::EcsError;
+use super::guarded::{dismiss, guard};
 use super::id::{ComponentId, Entity, Id, TableId, u32_to_usize};
-use super::map::FlatMap;
 use super::reflect::ReflectError;
 
-/// Canonical sorted archetype key usable for zero-allocation `&[Id]` lookups in [`FlatMap`].
-pub(crate) struct ArchetypeKey<A: Allocator + Copy>(pub(crate) OwnVec<Id, A>);
+/// Canonical sorted archetype key usable for zero-allocation `&[Id]` lookups in [`CapFlatMap`].
+#[blaze::linear]
+pub(crate) struct ArchetypeKey(pub(crate) CapVec<Id>);
 
-impl<A: Allocator + Copy> ArchetypeKey<A> {
-    pub(crate) fn from_slice_in(ids: &[Id], alloc: A) -> Result<Self, EcsError> {
-        let mut v = OwnVec::try_with_capacity_in(ids.len(), alloc)?;
+impl ArchetypeKey {
+    pub(crate) fn from_slice(ids: &[Id]) -> Result<Self, EcsError> using alloc: Alloc<'_> {
+        let mut v = guard(CapVec::try_with_capacity(ids.len())?, alloc);
         for &id in ids {
-            v.try_push(id).map_err(|r| EcsError::Alloc(r.why))?;
+            v.0.try_push(id).map_err(|r| EcsError::Alloc(r.why))?;
         }
-        Ok(Self(v))
+        Ok(Self(dismiss(v)))
     }
 }
 
-impl<A: Allocator + Copy> PartialEq for ArchetypeKey<A> {
+impl<'a> DropWith<Alloc<'a>> for ArchetypeKey {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self(v) = self;
+        v.drop_with(cx);
+    }
+}
+
+impl<'a> DropWith<Bump<'a>> for ArchetypeKey {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Bump<'a>) {
+        let Self(v) = self;
+        v.drop_with(cx);
+    }
+}
+
+impl<'a> DropWith<Arena<'a>> for ArchetypeKey {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Arena<'a>) {
+        let Self(v) = self;
+        v.drop_with(cx);
+    }
+}
+
+impl PartialEq for ArchetypeKey {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.0.as_slice() == other.0.as_slice()
     }
 }
 
-impl<A: Allocator + Copy> Eq for ArchetypeKey<A> {}
+impl Eq for ArchetypeKey {}
 
-impl<A: Allocator + Copy> PartialOrd for ArchetypeKey<A> {
+impl PartialOrd for ArchetypeKey {
     #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl<A: Allocator + Copy> Ord for ArchetypeKey<A> {
+impl Ord for ArchetypeKey {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
         self.0.as_slice().cmp(other.0.as_slice())
     }
 }
 
-impl<A: Allocator + Copy> Borrow<[Id]> for ArchetypeKey<A> {
+impl Borrow<[Id]> for ArchetypeKey {
     #[inline]
     fn borrow(&self) -> &[Id] {
         self.0.as_slice()
@@ -65,50 +94,51 @@ impl<A: Allocator + Copy> Borrow<[Id]> for ArchetypeKey<A> {
 }
 
 /// One column entry inside a [`Table`], paired with its [`ComponentId`].
-pub(crate) struct TableColumn<A: Allocator + Copy> {
+pub(crate) struct TableColumn<'a> {
     pub(crate) id: ComponentId,
-    pub(crate) col: OwnBox<dyn AnyColumn<A>, A>,
+    pub(crate) col: ABox<'a, dyn AnyColumn + 'a>,
 }
 
 /// Dense SoA archetype table holding all entities with a specific sorted set of [`Id`]s.
-pub struct Table<A: Allocator + Copy + 'static> {
+#[blaze::linear]
+pub struct Table<'a> {
     pub(crate) id: TableId,
-    pub(crate) archetype: OwnVec<Id, A>,
-    pub(crate) entities: OwnVec<Entity, A>,
-    pub(crate) columns: OwnVec<TableColumn<A>, A>,
-    pub(crate) add_edges: FlatMap<Id, TableId, A>,
-    pub(crate) remove_edges: FlatMap<Id, TableId, A>,
+    pub(crate) archetype: CapVec<Id>,
+    pub(crate) entities: CapVec<Entity>,
+    pub(crate) columns: CapVec<TableColumn<'a>>,
+    pub(crate) add_edges: CapFlatMap<Id, TableId>,
+    pub(crate) remove_edges: CapFlatMap<Id, TableId>,
 }
 
-impl<A: Allocator + Copy + 'static> Table<A> {
+impl<'a> Table<'a> {
     /// Construct a new empty table for the sorted canonical `archetype`.
-    pub(crate) fn new_in(
+    pub(crate) fn new(
         id: TableId,
-        archetype: OwnVec<Id, A>,
-        components: &[ComponentMeta<A>],
-        alloc: A,
-    ) -> Result<Self, EcsError> {
-        let mut columns = OwnVec::new_in(alloc);
-        for &entry in archetype.as_slice() {
+        #[blaze::consumes] archetype: CapVec<Id>,
+        components: &[ComponentMeta],
+    ) -> Result<Self, EcsError>
+    using alloc: Alloc<'a> {
+        let arch = guard(archetype, alloc);
+        let mut columns = guard(CapVec::<TableColumn<'a>>::new(), alloc);
+        for &entry in arch.0.as_slice() {
             if let Id::Component(cid) = entry {
                 let meta = components
                     .get(u32_to_usize(cid.0))
                     .ok_or(EcsError::UnknownComponent(cid))?;
-                let col = meta.create_column(alloc);
+                let col = meta.create_column()?;
                 columns
+                    .0
                     .try_push(TableColumn { id: cid, col })
                     .map_err(|r| EcsError::Alloc(r.why))?;
             }
         }
-        // `archetype` is sorted by `Id`, and `Id::Component(a) < Id::Component(b)` iff `a < b`,
-        // so `columns` is already strictly sorted by `ComponentId`.
         Ok(Self {
             id,
-            archetype,
-            entities: OwnVec::new_in(alloc),
-            columns,
-            add_edges: FlatMap::new_in(alloc),
-            remove_edges: FlatMap::new_in(alloc),
+            archetype: dismiss(arch),
+            entities: CapVec::new(),
+            columns: dismiss(columns),
+            add_edges: CapFlatMap::new(),
+            remove_edges: CapFlatMap::new(),
         })
     }
 
@@ -167,15 +197,24 @@ impl<A: Allocator + Copy + 'static> Table<A> {
     }
 
     /// Check whether this table's archetype contains any ID matching `pattern` (supporting
-    /// `wildcard` in either position of an [`Id::Pair`]).
+    /// `wildcard` (`*`) and `any` (`_`) in either position of an [`Id::Pair`]).
     #[inline]
-    pub fn matches_id_pattern(&self, pattern: Id, wildcard: Entity) -> bool {
+    pub fn matches_id_pattern_with_any(&self, pattern: Id, wildcard: Entity, any: Entity) -> bool {
         match pattern {
-            Id::Pair(pr, pt) if pr == wildcard || pt == wildcard => {
-                self.archetype.as_slice().iter().any(|&id| id.matches_pattern(pattern, wildcard))
+            Id::Pair(pr, pt) if pr == wildcard || pt == wildcard || pr == any || pt == any => {
+                self.archetype
+                    .as_slice()
+                    .iter()
+                    .any(|&id| id.matches_pattern_with_any(pattern, wildcard, any))
             }
             exact => self.has_id(exact),
         }
+    }
+
+    /// Check whether this table's archetype contains any ID matching `pattern`.
+    #[inline]
+    pub fn matches_id_pattern(&self, pattern: Id, wildcard: Entity) -> bool {
+        self.matches_id_pattern_with_any(pattern, wildcard, wildcard)
     }
 
     /// Binary search for the column slot of `cid`.
@@ -186,26 +225,84 @@ impl<A: Allocator + Copy + 'static> Table<A> {
 
     /// Simultaneously borrow the immutable entity slice and mutable column slice of this table.
     #[inline]
-    pub(crate) fn entities_and_columns_mut(&mut self) -> (&[Entity], &mut [TableColumn<A>]) {
+    pub(crate) fn entities_and_columns_mut(&mut self) -> (&[Entity], &mut [TableColumn<'a>]) {
         (self.entities.as_slice(), self.columns.as_mut_slice())
+    }
+
+    /// Check whether `row` has component `cid` enabled (for Flecs 4.2 `CanToggle`).
+    #[inline]
+    pub fn row_is_enabled(&self, cid: ComponentId, row: usize) -> bool {
+        if let Some(idx) = self.column_index(cid) {
+            if let Some(entry) = self.columns.as_slice().get(idx) {
+                return entry.col.is_row_enabled(row);
+            }
+        }
+        true
+    }
+
+    /// Check whether `row` has every component in `cids` enabled (for Flecs 4.2 `CanToggle`).
+    #[inline]
+    pub fn row_is_enabled_for_all(&self, cids: &[ComponentId], row: usize) -> bool {
+        for &cid in cids {
+            if let Some(idx) = self.column_index(cid) {
+                if let Some(entry) = self.columns.as_slice().get(idx) {
+                    if !entry.col.is_row_enabled(row) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Fast-path check: returns `true` iff any column in `cids` has at least one disabled row.
+    #[inline]
+    pub fn has_any_disabled_in(&self, cids: &[ComponentId]) -> bool {
+        let len = self.entities.len();
+        for &cid in cids {
+            if let Some(idx) = self.column_index(cid) {
+                if let Some(entry) = self.columns.as_slice().get(idx) {
+                    if let Some(bits) = entry.col.enabled_bits() {
+                        if bits.count_ones() < len {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Count rows in this table where all components in `cids` are enabled.
+    #[inline]
+    pub fn enabled_row_count(&self, cids: &[ComponentId]) -> usize {
+        if !self.has_any_disabled_in(cids) {
+            return self.entities.len();
+        }
+        let mut count = 0usize;
+        for row in 0..self.entities.len() {
+            if self.row_is_enabled_for_all(cids, row) {
+                count = count.saturating_add(1);
+            }
+        }
+        count
     }
 
     /// Contiguous read-only slice for component `cid`.
     pub fn column<T: 'static>(&self, cid: ComponentId) -> Result<&[T], EcsError> {
         let idx = self.column_index(cid).ok_or(EcsError::MissingComponent(cid))?;
-        let entry = self.columns.get(idx).ok_or(EcsError::MissingComponent(cid))?;
-        downcast_slice::<T, A>(entry.col.as_ref(), cid)
+        let entry = self.columns.as_slice().get(idx).ok_or(EcsError::MissingComponent(cid))?;
+        downcast_slice::<T>(entry.col.as_ref(), cid)
     }
 
     /// Contiguous mutable slice for component `cid`.
     pub fn column_mut<T: 'static>(&mut self, cid: ComponentId) -> Result<&mut [T], EcsError> {
         let idx = self.column_index(cid).ok_or(EcsError::MissingComponent(cid))?;
-        let entry = self.columns.get_mut(idx).ok_or(EcsError::MissingComponent(cid))?;
-        downcast_slice_mut::<T, A>(entry.col.as_mut(), cid)
+        let entry = self.columns.as_mut_slice().get_mut(idx).ok_or(EcsError::MissingComponent(cid))?;
+        downcast_slice_mut::<T>(entry.col.as_mut(), cid)
     }
 
-    /// Safe disjoint mutable borrows of two distinct component columns (`&mut [T1]`, `&mut [T2]`)
-    /// using `split_at_mut_checked` with zero `unsafe`.
+    /// Safe disjoint mutable borrows of two distinct component columns with zero `unsafe`.
     pub fn columns_2_mut<T1: 'static, T2: 'static>(
         &mut self,
         c1: ComponentId,
@@ -222,22 +319,21 @@ impl<A: Allocator + Copy + 'static> Table<A> {
                 slice.split_at_mut_checked(i2).ok_or(EcsError::MissingComponent(c2))?;
             let e1 = left.get_mut(i1).ok_or(EcsError::MissingComponent(c1))?;
             let e2 = right.get_mut(0).ok_or(EcsError::MissingComponent(c2))?;
-            let s1 = downcast_slice_mut::<T1, A>(e1.col.as_mut(), c1)?;
-            let s2 = downcast_slice_mut::<T2, A>(e2.col.as_mut(), c2)?;
+            let s1 = downcast_slice_mut::<T1>(e1.col.as_mut(), c1)?;
+            let s2 = downcast_slice_mut::<T2>(e2.col.as_mut(), c2)?;
             Ok((s1, s2))
         } else {
             let (left, right) =
                 slice.split_at_mut_checked(i1).ok_or(EcsError::MissingComponent(c1))?;
             let e2 = left.get_mut(i2).ok_or(EcsError::MissingComponent(c2))?;
             let e1 = right.get_mut(0).ok_or(EcsError::MissingComponent(c1))?;
-            let s1 = downcast_slice_mut::<T1, A>(e1.col.as_mut(), c1)?;
-            let s2 = downcast_slice_mut::<T2, A>(e2.col.as_mut(), c2)?;
+            let s1 = downcast_slice_mut::<T1>(e1.col.as_mut(), c1)?;
+            let s2 = downcast_slice_mut::<T2>(e2.col.as_mut(), c2)?;
             Ok((s1, s2))
         }
     }
 
-    /// Safe disjoint borrow of one mutable component column `&mut [W]` and one shared component
-    /// column `&[R]` (e.g., `&mut [Pos]` + `&[Vel]`) with zero `unsafe`.
+    /// Safe disjoint borrow of one mutable component column and one shared component column.
     pub fn columns_1_mut_1_ref<W: 'static, R: 'static>(
         &mut self,
         cw: ComponentId,
@@ -254,21 +350,21 @@ impl<A: Allocator + Copy + 'static> Table<A> {
                 slice.split_at_mut_checked(ir).ok_or(EcsError::MissingComponent(cr))?;
             let ew = left.get_mut(iw).ok_or(EcsError::MissingComponent(cw))?;
             let er = right.get(0).ok_or(EcsError::MissingComponent(cr))?;
-            let sw = downcast_slice_mut::<W, A>(ew.col.as_mut(), cw)?;
-            let sr = downcast_slice::<R, A>(er.col.as_ref(), cr)?;
+            let sw = downcast_slice_mut::<W>(ew.col.as_mut(), cw)?;
+            let sr = downcast_slice::<R>(er.col.as_ref(), cr)?;
             Ok((sw, sr))
         } else {
             let (left, right) =
                 slice.split_at_mut_checked(iw).ok_or(EcsError::MissingComponent(cw))?;
             let er = left.get(ir).ok_or(EcsError::MissingComponent(cr))?;
             let ew = right.get_mut(0).ok_or(EcsError::MissingComponent(cw))?;
-            let sw = downcast_slice_mut::<W, A>(ew.col.as_mut(), cw)?;
-            let sr = downcast_slice::<R, A>(er.col.as_ref(), cr)?;
+            let sw = downcast_slice_mut::<W>(ew.col.as_mut(), cw)?;
+            let sr = downcast_slice::<R>(er.col.as_ref(), cr)?;
             Ok((sw, sr))
         }
     }
 
-    /// Shared borrows of two component columns (`&[T1]`, `&[T2]`).
+    /// Shared borrows of two component columns.
     pub fn columns_2_ref<T1: 'static, T2: 'static>(
         &self,
         c1: ComponentId,
@@ -277,7 +373,7 @@ impl<A: Allocator + Copy + 'static> Table<A> {
         Ok((self.column::<T1>(c1)?, self.column::<T2>(c2)?))
     }
 
-    /// Shared borrows of three component columns (`&[T1]`, `&[T2]`, `&[T3]`).
+    /// Shared borrows of three component columns.
     pub fn columns_3_ref<T1: 'static, T2: 'static, T3: 'static>(
         &self,
         c1: ComponentId,
@@ -287,8 +383,7 @@ impl<A: Allocator + Copy + 'static> Table<A> {
         Ok((self.column::<T1>(c1)?, self.column::<T2>(c2)?, self.column::<T3>(c3)?))
     }
 
-    /// Safe disjoint borrow of one mutable column `&mut [W]` and two shared columns (`&[R1]`,
-    /// `&[R2]`) with zero `unsafe`.
+    /// Safe disjoint borrow of one mutable column and two shared columns.
     pub fn columns_3_1mut_2ref<W: 'static, R1: 'static, R2: 'static>(
         &mut self,
         cw: ComponentId,
@@ -305,14 +400,13 @@ impl<A: Allocator + Copy + 'static> Table<A> {
         let er1 = pick_ref_around_1(before, iw, after, ir1, cr1)?;
         let er2 = pick_ref_around_1(before, iw, after, ir2, cr2)?;
         Ok((
-            downcast_slice_mut::<W, A>(ew.col.as_mut(), cw)?,
-            downcast_slice::<R1, A>(er1.col.as_ref(), cr1)?,
-            downcast_slice::<R2, A>(er2.col.as_ref(), cr2)?,
+            downcast_slice_mut::<W>(ew.col.as_mut(), cw)?,
+            downcast_slice::<R1>(er1.col.as_ref(), cr1)?,
+            downcast_slice::<R2>(er2.col.as_ref(), cr2)?,
         ))
     }
 
-    /// Safe disjoint borrow of two mutable columns (`&mut [W1]`, `&mut [W2]`) and one shared
-    /// column `&[R]` with zero `unsafe`.
+    /// Safe disjoint borrow of two mutable columns and one shared column.
     pub fn columns_3_2mut_1ref<W1: 'static, W2: 'static, R: 'static>(
         &mut self,
         cw1: ComponentId,
@@ -332,13 +426,13 @@ impl<A: Allocator + Copy + 'static> Table<A> {
             split_2mut(self.columns.as_mut_slice(), iw1, cw1, iw2, cw2)?;
         let er = pick_ref_around_2(seg0, lo, seg1, hi, seg2, ir, cr)?;
         Ok((
-            downcast_slice_mut::<W1, A>(ew1.col.as_mut(), cw1)?,
-            downcast_slice_mut::<W2, A>(ew2.col.as_mut(), cw2)?,
-            downcast_slice::<R, A>(er.col.as_ref(), cr)?,
+            downcast_slice_mut::<W1>(ew1.col.as_mut(), cw1)?,
+            downcast_slice_mut::<W2>(ew2.col.as_mut(), cw2)?,
+            downcast_slice::<R>(er.col.as_ref(), cr)?,
         ))
     }
 
-    /// Safe disjoint mutable borrows of three distinct component columns with zero `unsafe`.
+    /// Safe disjoint mutable borrows of three distinct component columns.
     pub fn columns_3_mut<W1: 'static, W2: 'static, W3: 'static>(
         &mut self,
         c1: ComponentId,
@@ -356,13 +450,13 @@ impl<A: Allocator + Copy + 'static> Table<A> {
         let i3 = self.column_index(c3).ok_or(EcsError::MissingComponent(c3))?;
         let (e1, e2, e3) = split_3mut(self.columns.as_mut_slice(), i1, c1, i2, c2, i3, c3)?;
         Ok((
-            downcast_slice_mut::<W1, A>(e1.col.as_mut(), c1)?,
-            downcast_slice_mut::<W2, A>(e2.col.as_mut(), c2)?,
-            downcast_slice_mut::<W3, A>(e3.col.as_mut(), c3)?,
+            downcast_slice_mut::<W1>(e1.col.as_mut(), c1)?,
+            downcast_slice_mut::<W2>(e2.col.as_mut(), c2)?,
+            downcast_slice_mut::<W3>(e3.col.as_mut(), c3)?,
         ))
     }
 
-    /// Shared borrows of four component columns (`&[T1]`, `&[T2]`, `&[T3]`, `&[T4]`).
+    /// Shared borrows of four component columns.
     pub fn columns_4_ref<T1: 'static, T2: 'static, T3: 'static, T4: 'static>(
         &self,
         c1: ComponentId,
@@ -378,8 +472,7 @@ impl<A: Allocator + Copy + 'static> Table<A> {
         ))
     }
 
-    /// Safe disjoint borrow of one mutable column `&mut [W]` and three shared columns
-    /// (`&[R1]`, `&[R2]`, `&[R3]`) with zero `unsafe`.
+    /// Safe disjoint borrow of one mutable column and three shared columns.
     pub fn columns_4_1mut_3ref<W: 'static, R1: 'static, R2: 'static, R3: 'static>(
         &mut self,
         cw: ComponentId,
@@ -399,15 +492,14 @@ impl<A: Allocator + Copy + 'static> Table<A> {
         let er2 = pick_ref_around_1(before, iw, after, ir2, cr2)?;
         let er3 = pick_ref_around_1(before, iw, after, ir3, cr3)?;
         Ok((
-            downcast_slice_mut::<W, A>(ew.col.as_mut(), cw)?,
-            downcast_slice::<R1, A>(er1.col.as_ref(), cr1)?,
-            downcast_slice::<R2, A>(er2.col.as_ref(), cr2)?,
-            downcast_slice::<R3, A>(er3.col.as_ref(), cr3)?,
+            downcast_slice_mut::<W>(ew.col.as_mut(), cw)?,
+            downcast_slice::<R1>(er1.col.as_ref(), cr1)?,
+            downcast_slice::<R2>(er2.col.as_ref(), cr2)?,
+            downcast_slice::<R3>(er3.col.as_ref(), cr3)?,
         ))
     }
 
-    /// Safe disjoint borrow of two mutable columns (`&mut [W1]`, `&mut [W2]`) and two shared
-    /// columns (`&[R1]`, `&[R2]`) with zero `unsafe`.
+    /// Safe disjoint borrow of two mutable columns and two shared columns.
     pub fn columns_4_2mut_2ref<W1: 'static, W2: 'static, R1: 'static, R2: 'static>(
         &mut self,
         cw1: ComponentId,
@@ -430,18 +522,18 @@ impl<A: Allocator + Copy + 'static> Table<A> {
         let er1 = pick_ref_around_2(seg0, lo, seg1, hi, seg2, ir1, cr1)?;
         let er2 = pick_ref_around_2(seg0, lo, seg1, hi, seg2, ir2, cr2)?;
         Ok((
-            downcast_slice_mut::<W1, A>(ew1.col.as_mut(), cw1)?,
-            downcast_slice_mut::<W2, A>(ew2.col.as_mut(), cw2)?,
-            downcast_slice::<R1, A>(er1.col.as_ref(), cr1)?,
-            downcast_slice::<R2, A>(er2.col.as_ref(), cr2)?,
+            downcast_slice_mut::<W1>(ew1.col.as_mut(), cw1)?,
+            downcast_slice_mut::<W2>(ew2.col.as_mut(), cw2)?,
+            downcast_slice::<R1>(er1.col.as_ref(), cr1)?,
+            downcast_slice::<R2>(er2.col.as_ref(), cr2)?,
         ))
     }
 
     /// Read a single entity's component value at `row`.
     pub(crate) fn get_row<T: 'static>(&self, cid: ComponentId, row: usize) -> Result<&T, EcsError> {
         let idx = self.column_index(cid).ok_or(EcsError::MissingComponent(cid))?;
-        let entry = self.columns.get(idx).ok_or(EcsError::MissingComponent(cid))?;
-        let typed = downcast_typed::<T, A>(entry.col.as_ref(), cid)?;
+        let entry = self.columns.as_slice().get(idx).ok_or(EcsError::MissingComponent(cid))?;
+        let typed = downcast_typed::<T>(entry.col.as_ref(), cid)?;
         typed.get(row).ok_or(EcsError::RowOutOfBounds { table: self.id, row, len: self.len() })
     }
 
@@ -454,8 +546,8 @@ impl<A: Allocator + Copy + 'static> Table<A> {
         let tid = self.id;
         let len = self.len();
         let idx = self.column_index(cid).ok_or(EcsError::MissingComponent(cid))?;
-        let entry = self.columns.get_mut(idx).ok_or(EcsError::MissingComponent(cid))?;
-        let typed = downcast_typed_mut::<T, A>(entry.col.as_mut(), cid)?;
+        let entry = self.columns.as_mut_slice().get_mut(idx).ok_or(EcsError::MissingComponent(cid))?;
+        let typed = downcast_typed_mut::<T>(entry.col.as_mut(), cid)?;
         typed.get_mut(row).ok_or(EcsError::RowOutOfBounds { table: tid, row, len })
     }
 
@@ -469,8 +561,8 @@ impl<A: Allocator + Copy + 'static> Table<A> {
     ) -> Result<(), EcsError> {
         let tid = self.id;
         let idx = self.column_index(cid).ok_or(EcsError::MissingComponent(cid))?;
-        let entry = self.columns.get_mut(idx).ok_or(EcsError::MissingComponent(cid))?;
-        let typed = downcast_typed_mut::<T, A>(entry.col.as_mut(), cid)?;
+        let entry = self.columns.as_mut_slice().get_mut(idx).ok_or(EcsError::MissingComponent(cid))?;
+        let typed = downcast_typed_mut::<T>(entry.col.as_mut(), cid)?;
         typed.set_tick(tid, row, value, tick)
     }
 
@@ -480,10 +572,11 @@ impl<A: Allocator + Copy + 'static> Table<A> {
         cid: ComponentId,
         value: T,
         tick: u64,
-    ) -> Result<(), EcsError> {
+    ) -> Result<(), EcsError>
+    using alloc: Alloc<'_> {
         let idx = self.column_index(cid).ok_or(EcsError::MissingComponent(cid))?;
-        let entry = self.columns.get_mut(idx).ok_or(EcsError::MissingComponent(cid))?;
-        let typed = downcast_typed_mut::<T, A>(entry.col.as_mut(), cid)?;
+        let entry = self.columns.as_mut_slice().get_mut(idx).ok_or(EcsError::MissingComponent(cid))?;
+        let typed = downcast_typed_mut::<T>(entry.col.as_mut(), cid)?;
         typed.push_tick(value, tick)
     }
 
@@ -491,21 +584,21 @@ impl<A: Allocator + Copy + 'static> Table<A> {
     #[inline]
     pub fn column_max_tick(&self, cid: ComponentId) -> u64 {
         let Some(idx) = self.column_index(cid) else { return 0 };
-        self.columns.get(idx).map_or(0, |e| e.col.max_tick())
+        self.columns.as_slice().get(idx).map_or(0, |e| e.col.max_tick())
     }
 
     /// Change tick of `(cid, row)` (`0` if absent or untouched).
     #[inline]
     pub fn row_changed_tick(&self, cid: ComponentId, row: usize) -> u64 {
         let Some(idx) = self.column_index(cid) else { return 0 };
-        self.columns.get(idx).map_or(0, |e| e.col.changed_tick(row))
+        self.columns.as_slice().get(idx).map_or(0, |e| e.col.changed_tick(row))
     }
 
     /// Stamp `(cid, row)` with `tick`.
     #[inline]
     pub(crate) fn mark_row_changed(&mut self, cid: ComponentId, row: usize, tick: u64) {
         if let Some(idx) = self.column_index(cid) {
-            if let Some(entry) = self.columns.get_mut(idx) {
+            if let Some(entry) = self.columns.as_mut_slice().get_mut(idx) {
                 entry.col.set_changed_tick(row, tick);
             }
         }
@@ -517,46 +610,48 @@ impl<A: Allocator + Copy + 'static> Table<A> {
         cid: ComponentId,
     ) -> Result<(&[T], &[u64]), EcsError> {
         let idx = self.column_index(cid).ok_or(EcsError::MissingComponent(cid))?;
-        let entry = self.columns.get(idx).ok_or(EcsError::MissingComponent(cid))?;
-        let typed = downcast_typed::<T, A>(entry.col.as_ref(), cid)?;
+        let entry = self.columns.as_slice().get(idx).ok_or(EcsError::MissingComponent(cid))?;
+        let typed = downcast_typed::<T>(entry.col.as_ref(), cid)?;
         Ok((typed.as_slice(), typed.changed_ticks()))
     }
 
     /// Reflect the component value at `(cid, row)` into a [`Value`], returning `Ok(None)` if opaque.
-    pub(crate) fn row_to_value(
+    pub(crate) fn row_to_value<'b>(
         &self,
         cid: ComponentId,
         row: usize,
-        alloc: A,
-    ) -> Result<Option<Value<A>>, ReflectError> {
+        alloc: Alloc<'b>,
+    ) -> Result<Option<Value<Alloc<'b>>>, ReflectError> {
         let idx = self.column_index(cid).ok_or(ReflectError::MissingComponent(cid))?;
-        let entry = self.columns.get(idx).ok_or(ReflectError::MissingComponent(cid))?;
+        let entry = self.columns.as_slice().get(idx).ok_or(ReflectError::MissingComponent(cid))?;
         entry.col.row_to_value(self.id, row, cid, alloc)
     }
 
     /// Patch the component value at `(cid, row)` in-place from `patch`.
-    pub(crate) fn patch_row_from_value(
+    pub(crate) fn patch_row_from_value<'b>(
         &mut self,
         cid: ComponentId,
         row: usize,
-        patch: &Value<A>,
-        alloc: A,
+        patch: &Value<Alloc<'b>>,
+        alloc: Alloc<'b>,
     ) -> Result<(), ReflectError> {
         let tid = self.id;
         let idx = self.column_index(cid).ok_or(ReflectError::MissingComponent(cid))?;
-        let entry = self.columns.get_mut(idx).ok_or(ReflectError::MissingComponent(cid))?;
+        let entry =
+            self.columns.as_mut_slice().get_mut(idx).ok_or(ReflectError::MissingComponent(cid))?;
         entry.col.patch_row_from_value(tid, row, cid, patch, alloc)
     }
 
     /// Decode a reflected value from `val` and push it into component column `cid`.
-    pub(crate) fn push_component_from_value(
+    pub(crate) fn push_component_from_value<'b>(
         &mut self,
         cid: ComponentId,
-        val: &Value<A>,
-        alloc: A,
+        val: &Value<Alloc<'b>>,
+        alloc: Alloc<'b>,
     ) -> Result<(), ReflectError> {
         let idx = self.column_index(cid).ok_or(ReflectError::MissingComponent(cid))?;
-        let entry = self.columns.get_mut(idx).ok_or(ReflectError::MissingComponent(cid))?;
+        let entry =
+            self.columns.as_mut_slice().get_mut(idx).ok_or(ReflectError::MissingComponent(cid))?;
         entry.col.push_from_value(cid, val, alloc)
     }
 
@@ -573,25 +668,62 @@ impl<A: Allocator + Copy + 'static> Table<A> {
         }
         let _ = self.entities.remove_swap(row);
         if row < self.entities.len() {
-            Ok(self.entities.get(row).copied())
+            Ok(self.entities.as_slice().get(row).copied())
         } else {
             Ok(None)
         }
     }
 }
 
+impl<'a> DropWith<Alloc<'a>> for Table<'a> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { archetype, entities, columns, add_edges, remove_edges, .. } = self;
+        columns.drop_with(cx);
+        entities.drop_with(cx);
+        archetype.drop_with(cx);
+        add_edges.drop_with(cx);
+        remove_edges.drop_with(cx);
+    }
+}
+
+impl<'a> DropWith<Bump<'a>> for Table<'a> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Bump<'a>) {
+        let Self { archetype, entities, columns, add_edges, remove_edges, .. } = self;
+        columns.drop_with(cx);
+        entities.drop_with(cx);
+        archetype.drop_with(cx);
+        add_edges.drop_with(cx);
+        remove_edges.drop_with(cx);
+    }
+}
+
+impl<'a> DropWith<Arena<'a>> for Table<'a> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Arena<'a>) {
+        let Self { archetype, entities, columns, add_edges, remove_edges, .. } = self;
+        columns.drop_with(cx);
+        entities.drop_with(cx);
+        archetype.drop_with(cx);
+        add_edges.drop_with(cx);
+        remove_edges.drop_with(cx);
+    }
+}
+
 /// Move all shared columns of `row` from `src` to `dst`, dropping any columns unique to `src`,
 /// and swap-removing the entity from `src` into `dst`.
-///
-/// Returns `(dst_row, moved_in_src)` where `moved_in_src` is `Some(e)` if another entity was
-/// swapped into `src`'s vacated `row`.
-pub(crate) fn move_row_between_tables<A: Allocator + Copy + 'static>(
-    src: &mut Table<A>,
+pub(crate) fn move_row_between_tables<'a>(
+    src: &mut Table<'a>,
     src_row: usize,
-    dst: &mut Table<A>,
-) -> Result<(usize, Option<Entity>), EcsError> {
+    dst: &mut Table<'a>,
+) -> Result<(usize, Option<Entity>), EcsError>
+using alloc: Alloc<'_> {
     let src_len = src.entities.len();
-    let entity = *src.entities.get(src_row).ok_or(EcsError::RowOutOfBounds {
+    let entity = *src.entities.as_slice().get(src_row).ok_or(EcsError::RowOutOfBounds {
         table: src.id,
         row: src_row,
         len: src_len,
@@ -617,13 +749,12 @@ pub(crate) fn move_row_between_tables<A: Allocator + Copy + 'static>(
                 continue;
             }
         }
-        // Component exists in `src` but not in `dst`: drop its value at `src_row`.
         sc.col.swap_remove_drop(src_tid, src_row)?;
         si += 1;
     }
     let _ = src.entities.remove_swap(src_row);
     let moved_in_src = if src_row < src.entities.len() {
-        src.entities.get(src_row).copied()
+        src.entities.as_slice().get(src_row).copied()
     } else {
         None
     };
@@ -634,19 +765,16 @@ pub(crate) fn move_row_between_tables<A: Allocator + Copy + 'static>(
 
 /// Binary search for `cid` inside a sorted [`TableColumn`] slice.
 #[inline]
-pub(crate) fn column_index_in<A: Allocator + Copy>(
-    cols: &[TableColumn<A>],
-    cid: ComponentId,
-) -> Option<usize> {
+pub(crate) fn column_index_in(cols: &[TableColumn<'_>], cid: ComponentId) -> Option<usize> {
     cols.binary_search_by_key(&cid, |entry| entry.id).ok()
 }
 
 /// Split `cols` around a single mutable column at `iw` into `(before, &mut col_w, after)`.
-pub(crate) fn split_1mut<'t, A: Allocator + Copy + 'static>(
-    cols: &'t mut [TableColumn<A>],
+pub(crate) fn split_1mut<'t, 'a>(
+    cols: &'t mut [TableColumn<'a>],
     iw: usize,
     cw: ComponentId,
-) -> Result<(&'t [TableColumn<A>], &'t mut TableColumn<A>, &'t [TableColumn<A>]), EcsError> {
+) -> Result<(&'t [TableColumn<'a>], &'t mut TableColumn<'a>, &'t [TableColumn<'a>]), EcsError> {
     let (before, from_w) = cols.split_at_mut_checked(iw).ok_or(EcsError::MissingComponent(cw))?;
     let (w_slice, after) = from_w.split_at_mut_checked(1).ok_or(EcsError::MissingComponent(cw))?;
     let w_col = w_slice.get_mut(0).ok_or(EcsError::MissingComponent(cw))?;
@@ -654,13 +782,13 @@ pub(crate) fn split_1mut<'t, A: Allocator + Copy + 'static>(
 }
 
 /// Pick an immutable column at `ir` from the `before`/`after` halves produced by [`split_1mut`].
-pub(crate) fn pick_ref_around_1<'t, A: Allocator + Copy + 'static>(
-    before: &'t [TableColumn<A>],
+pub(crate) fn pick_ref_around_1<'t, 'a>(
+    before: &'t [TableColumn<'a>],
     iw: usize,
-    after: &'t [TableColumn<A>],
+    after: &'t [TableColumn<'a>],
     ir: usize,
     cr: ComponentId,
-) -> Result<&'t TableColumn<A>, EcsError> {
+) -> Result<&'t TableColumn<'a>, EcsError> {
     if ir < iw {
         before.get(ir).ok_or(EcsError::MissingComponent(cr))
     } else if ir > iw {
@@ -671,21 +799,20 @@ pub(crate) fn pick_ref_around_1<'t, A: Allocator + Copy + 'static>(
     }
 }
 
-/// Split `cols` around two distinct mutable columns at `i1` and `i2`, returning the three
-/// surrounding immutable segments, the two mutable columns in `(c1, c2)` order, and `(lo, hi)`.
-pub(crate) fn split_2mut<'t, A: Allocator + Copy + 'static>(
-    cols: &'t mut [TableColumn<A>],
+/// Split `cols` around two distinct mutable columns at `i1` and `i2`.
+pub(crate) fn split_2mut<'t, 'a>(
+    cols: &'t mut [TableColumn<'a>],
     i1: usize,
     c1: ComponentId,
     i2: usize,
     c2: ComponentId,
 ) -> Result<
     (
-        &'t [TableColumn<A>],
-        &'t mut TableColumn<A>,
-        &'t [TableColumn<A>],
-        &'t mut TableColumn<A>,
-        &'t [TableColumn<A>],
+        &'t [TableColumn<'a>],
+        &'t mut TableColumn<'a>,
+        &'t [TableColumn<'a>],
+        &'t mut TableColumn<'a>,
+        &'t [TableColumn<'a>],
         usize,
         usize,
     ),
@@ -726,15 +853,15 @@ pub(crate) fn split_2mut<'t, A: Allocator + Copy + 'static>(
 }
 
 /// Pick an immutable column at `ir` from the three segments produced by [`split_2mut`].
-pub(crate) fn pick_ref_around_2<'t, A: Allocator + Copy + 'static>(
-    seg0: &'t [TableColumn<A>],
+pub(crate) fn pick_ref_around_2<'t, 'a>(
+    seg0: &'t [TableColumn<'a>],
     lo: usize,
-    seg1: &'t [TableColumn<A>],
+    seg1: &'t [TableColumn<'a>],
     hi: usize,
-    seg2: &'t [TableColumn<A>],
+    seg2: &'t [TableColumn<'a>],
     ir: usize,
     cr: ComponentId,
-) -> Result<&'t TableColumn<A>, EcsError> {
+) -> Result<&'t TableColumn<'a>, EcsError> {
     if ir < lo {
         seg0.get(ir).ok_or(EcsError::MissingComponent(cr))
     } else if ir == lo || ir == hi {
@@ -749,20 +876,20 @@ pub(crate) fn pick_ref_around_2<'t, A: Allocator + Copy + 'static>(
 }
 
 /// Split `cols` into three distinct mutable columns in `(c0, c1, c2)` order.
-pub(crate) fn split_3mut<'t, A: Allocator + Copy + 'static>(
-    cols: &'t mut [TableColumn<A>],
+pub(crate) fn split_3mut<'t, 'a>(
+    cols: &'t mut [TableColumn<'a>],
     i0: usize,
     c0: ComponentId,
     i1: usize,
     c1: ComponentId,
     i2: usize,
     c2: ComponentId,
-) -> Result<(&'t mut TableColumn<A>, &'t mut TableColumn<A>, &'t mut TableColumn<A>), EcsError> {
+) -> Result<(&'t mut TableColumn<'a>, &'t mut TableColumn<'a>, &'t mut TableColumn<'a>), EcsError> {
     let mut order = [(i0, 0usize, c0), (i1, 1usize, c1), (i2, 2usize, c2)];
     order.sort_unstable_by_key(|&(idx, _, _)| idx);
-    let mut out0: Option<&'t mut TableColumn<A>> = None;
-    let mut out1: Option<&'t mut TableColumn<A>> = None;
-    let mut out2: Option<&'t mut TableColumn<A>> = None;
+    let mut out0: Option<&'t mut TableColumn<'a>> = None;
+    let mut out1: Option<&'t mut TableColumn<'a>> = None;
+    let mut out2: Option<&'t mut TableColumn<'a>> = None;
     let mut rest = cols;
     let mut base = 0usize;
     for (idx, slot, cid) in order {

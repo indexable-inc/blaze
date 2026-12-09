@@ -1,6 +1,6 @@
-//! Generational entities, typed component/table IDs, unified Flecs-style `Id`s, and built-in
-//! relations/traits (`ChildOf`, `IsA`, `Prefab`, `Wildcard`, `Exclusive`, `Transitive`,
-//! `Symmetric`, `OnDeleteCascade`).
+//! Generational entities, typed component/table IDs, unified Flecs 4.2 `Id`s, non-fragmenting
+//! `Parent` / `ParentDepth` hierarchy components, `OnInstantiate` / `OnDeletePolicy` enums, and
+//! deterministic [`Builtins`].
 
 use core::fmt;
 
@@ -81,6 +81,47 @@ impl fmt::Display for Entity {
     }
 }
 
+/// Flecs 4.2 non-fragmenting hierarchy component (`Parent(parent_entity)`).
+///
+/// Unlike `(ChildOf, parent)` pairs which create one archetype table per parent entity, storing
+/// [`Parent`] as a component keeps 1,000+ nested UI/scene entities in a **single shared archetype
+/// table** while [`World::set_parent`] maintains an O(1) parent-children reverse index and
+/// [`ParentDepth`] for topological cascade traversal.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(transparent)]
+pub struct Parent(pub Entity);
+
+/// Automatic hierarchy depth maintained alongside [`Parent`] (`0` for roots, `parent.depth + 1`
+/// for children), enabling deterministic parent-before-child cascade traversal without table
+/// fragmentation.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(transparent)]
+pub struct ParentDepth(pub u32);
+
+/// Flecs 4.2 `OnInstantiate` policy controlling how a prefab component reaches instances.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum OnInstantiate {
+    /// Default Flecs 4.2 policy: copy component value onto each instance (formerly `Override`).
+    Copy,
+    /// Share component value on the prefab via `(IsA, prefab)`; instances read dynamically via
+    /// `get_inherited` without duplicating storage.
+    Inherit,
+    /// Do not copy or inherit this component onto instances.
+    DontInherit,
+}
+
+/// Flecs 4.2 `OnDeleteTarget` cleanup policy when a relation's target entity is despawned.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum OnDeletePolicy {
+    /// Remove the `(rel, target)` pair from all holding entities (default).
+    Remove,
+    /// Cascade despawn to all entities holding `(rel, target)` (equivalent to `OnDeleteCascade`).
+    Delete,
+    /// Refuse despawning `target` with [`crate::EcsError::OnDeleteTargetPanic`] while any entity
+    /// holds `(rel, target)`.
+    Panic,
+}
+
 /// Typed component registry identifier.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
@@ -119,27 +160,27 @@ impl Id {
     /// Wrap a [`ComponentId`] as an [`Id`].
     #[inline]
     pub const fn component(cid: ComponentId) -> Self {
-        Self::Component(cid)
+        .Component(cid)
     }
 
     /// Wrap a tag [`Entity`] as an [`Id`].
     #[inline]
     pub const fn tag(entity: Entity) -> Self {
-        Self::Tag(entity)
+        .Tag(entity)
     }
 
     /// Construct a `(relation, target)` pair [`Id`].
     #[inline]
     pub const fn pair(relation: Entity, target: Entity) -> Self {
-        Self::Pair(relation, target)
+        .Pair(relation, target)
     }
 
     /// Extract the inner [`ComponentId`] if this is a component ID.
     #[inline]
     pub const fn as_component(self) -> Option<ComponentId> {
         match self {
-            Self::Component(cid) => Some(cid),
-            Self::Tag(_) | Self::Pair(_, _) => None,
+            .Component(cid) => Some(cid),
+            .Tag(_) | .Pair(_, _) => None,
         }
     }
 
@@ -147,38 +188,49 @@ impl Id {
     #[inline]
     pub const fn as_pair(self) -> Option<(Entity, Entity)> {
         match self {
-            Self::Pair(r, t) => Some((r, t)),
-            Self::Component(_) | Self::Tag(_) => None,
+            .Pair(r, t) => Some((r, t)),
+            .Component(_) | .Tag(_) => None,
         }
     }
 
-    /// Return whether concrete ID `self` matches `pattern`, treating `wildcard` as matching any
-    /// relation or target position in a [`Id::Pair`].
+    /// Return whether concrete ID `self` matches `pattern`, treating `wildcard` (`*`) or `any`
+    /// (`_`) as matching any relation or target position in an [`Id::Pair`].
     #[inline]
-    pub fn matches_pattern(self, pattern: Self, wildcard: Entity) -> bool {
+    pub fn matches_pattern_with_any(self, pattern: Self, wildcard: Entity, any: Entity) -> bool {
         if self == pattern {
             return true;
         }
         match (self, pattern) {
-            (Self::Pair(r, t), Self::Pair(pr, pt)) => {
-                (pr == wildcard || pr == r) && (pt == wildcard || pt == t)
+            (.Pair(r, t), .Pair(pr, pt)) => {
+                let rel_ok = pr == wildcard || pr == any || pr == r;
+                let tgt_ok = pt == wildcard || pt == any || pt == t;
+                rel_ok && tgt_ok
             }
-            _ => false,
+            (.Component(_), _) | (.Tag(_), _) | (.Pair(_, _), .Component(_) | .Tag(_)) => false,
         }
+    }
+
+    /// Return whether concrete ID `self` matches `pattern`, treating `wildcard` as matching any
+    /// relation or target position in an [`Id::Pair`].
+    #[inline]
+    pub fn matches_pattern(self, pattern: Self, wildcard: Entity) -> bool {
+        self.matches_pattern_with_any(pattern, wildcard, wildcard)
     }
 }
 
-/// Deterministic built-in Flecs 4.2 relation and trait entities created on `World::new_in`.
+/// Deterministic built-in Flecs 4.2 relation and trait entities created on `World::new`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Builtins {
-    /// Exclusive parent-child hierarchy relation (with `Exclusive`, `Traversable`, `Acyclic`, `OnDeleteCascade`).
+    /// Exclusive parent-child hierarchy relation (`Exclusive`, `Traversable`, `Acyclic`, `OnDeleteTarget(Delete)`).
     pub child_of: Entity,
     /// Prefab inheritance relation (`(IsA, prefab)` with `Traversable`, `Acyclic`).
     pub is_a: Entity,
     /// Tag marking an entity as a prefab (excluded from default queries).
     pub prefab: Entity,
-    /// Wildcard sentinel `*` for queries and observers (`(Rel, WILDCARD)`, `(WILDCARD, Target)`).
+    /// Wildcard sentinel `*` for queries and observers (`(Rel, *)`, `(*, Target)`).
     pub wildcard: Entity,
+    /// Flecs 4.2 `Any` (`_`) sentinel matching at most once per entity for queries/observers.
+    pub any: Entity,
     /// Relation trait: an entity may have at most one target for this relation.
     pub exclusive: Entity,
     /// Relation trait: `(a, rel, b)` and `(b, rel, c)` imply `has_transitive(a, rel, c)`.
@@ -195,15 +247,44 @@ pub struct Builtins {
     pub traversable: Entity,
     /// Flecs 4.2 relation trait: rejects cycles on `add_pair`.
     pub acyclic: Entity,
+    /// Flecs 4.2 prefab slot relation `(SlotOf, owner_prefab)`.
+    pub slot_of: Entity,
+    /// Flecs 4.2 out-of-table component storage trait (`Sparse`).
+    pub sparse: Entity,
+    /// Flecs 4.2 per-table `BitCol` enable/disable trait (`CanToggle`).
+    pub can_toggle: Entity,
+    /// Flecs 4.2 relation constraint: targets must be children of the relation (or `(OneOf, scope)`).
+    pub one_of: Entity,
+    /// Flecs 4.2 union relation trait: non-fragmenting exclusive enum-like relation.
+    pub union_rel: Entity,
+    /// Flecs 4.2 `With` trait: adding A automatically attaches B.
+    pub with_trait: Entity,
+    /// Flecs 4.2 `OnDeleteTarget` cleanup relation paired with `Remove`/`Delete`/`Panic`.
+    pub on_delete_target: Entity,
+    /// Policy target `Remove` for `OnDeleteTarget`.
+    pub remove_policy: Entity,
+    /// Policy target `Delete` for `OnDeleteTarget`.
+    pub delete_policy: Entity,
+    /// Policy target `Panic` for `OnDeleteTarget`.
+    pub panic_policy: Entity,
+    /// Flecs 4.2 `OnInstantiate` relation paired with `Copy`/`Inherit`/`DontInherit`.
+    pub on_instantiate: Entity,
+    /// Policy target `Copy` for `OnInstantiate`.
+    pub inst_copy: Entity,
+    /// Policy target `Inherit` for `OnInstantiate`.
+    pub inst_inherit: Entity,
+    /// Policy target `DontInherit` for `OnInstantiate`.
+    pub inst_dont_inherit: Entity,
 }
 
 impl Builtins {
-    /// Canonical names of the built-in relation/trait entities created by `World::new_in`.
+    /// Canonical names of the built-in relation/trait entities created by `World::new`.
     pub const NAMES: &'static [&'static str] = &[
         "ChildOf",
         "IsA",
         "Prefab",
         "Wildcard",
+        "Any",
         "Exclusive",
         "Symmetric",
         "Transitive",
@@ -212,6 +293,20 @@ impl Builtins {
         "OrderedChildren",
         "Traversable",
         "Acyclic",
+        "SlotOf",
+        "Sparse",
+        "CanToggle",
+        "OneOf",
+        "Union",
+        "With",
+        "OnDeleteTarget",
+        "Remove",
+        "Delete",
+        "Panic",
+        "OnInstantiate",
+        "Copy",
+        "Inherit",
+        "DontInherit",
     ];
 
     /// Whether `name` matches one of the built-in ECS entities.

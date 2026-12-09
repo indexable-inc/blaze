@@ -1,16 +1,12 @@
-//! Zero-proc-macro `inline for` ECS component reflection (`cfg(blaze)` only).
-//!
-//! Uses Blaze's single `inline for` comptime unrolling keyword (`inline for (name, field) in v`
-//! and `inline for f in fields_of::<T>()`) so any `#[blaze::reflect]` struct reflects its fields,
-//! offsets, sizes, alignments, type tags, values, patches, and Flecs Explorer schemas with zero
-//! proc macros and zero hand-written per-struct boilerplate (Rule 56).
+//! Zero-proc-macro `inline for` ECS component reflection (`cfg(blaze)` only, zero `<A: Allocator>`).
 
-use core::alloc::Allocator;
 use core::marker::PhantomData;
 
 use blaze_data::{Int, Map, Value};
-use blaze_own::{AllocFailure, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, AllocFailure, String as OwnString, Vec as OwnVec};
 
+use super::guarded::{dismiss, guard};
 use super::reflect::{FieldDesc, ReflectComponent, ReflectError};
 
 /// Zero-sized compile-time field iterable marker for `inline for f in fields_of::<T>()`.
@@ -32,38 +28,36 @@ pub const fn fields_of<T: ?Sized>() -> FieldsOf<T> {
 
 /// Collects deterministic [`FieldDesc`] metadata (`name`, `index`, `offset`, `size`, `align`,
 /// `ty_name`, `type_tag`) for every field of `T` via `inline for f in fields_of::<T>()`.
-pub fn reflect_fields_in<T: 'static, A: Allocator + Copy>(
-    alloc: A,
-) -> Result<OwnVec<FieldDesc, A>, AllocFailure> {
-    let mut out = OwnVec::new_in(alloc);
+pub fn reflect_fields<T: 'static>() -> Result<CapVec<FieldDesc>, AllocFailure>
+using alloc: Alloc<'_> {
+    let mut out = guard(CapVec::<FieldDesc>::new(), alloc);
     inline for f in fields_of::<T>() {
-        out.try_push(FieldDesc::from_raw(
-            f.name,
-            f.index,
-            f.offset,
-            f.size,
-            f.align,
-            f.ty_name,
-            f.type_tag,
-        ))
-        .map_err(|r| r.why)?;
+        out.0
+            .try_push(FieldDesc::from_raw(
+                f.name,
+                f.index,
+                f.offset,
+                f.size,
+                f.align,
+                f.ty_name,
+                f.type_tag,
+            ))
+            .map_err(|r| r.why)?;
     }
-    Ok(out)
+    Ok(dismiss(out))
 }
 
 /// Serializes any struct `T` whose fields implement [`ReflectComponent`] into a format-neutral
 /// [`Value::Map`] via `inline for (name, field) in value` with zero proc macros.
-pub fn reflect_struct_to_value<T, A: Allocator + Copy>(
-    value: &T,
-    alloc: A,
-) -> Result<Value<A>, ReflectError>
+pub fn reflect_struct_to_value<'a, T>(value: &T) -> Result<Value<Alloc<'a>>, ReflectError>
+using alloc: Alloc<'a>
 where
     for<F in fields(T)> F: ReflectComponent,
 {
     let mut map = Map::new_in(alloc);
     inline for (name, field) in value {
         let key = OwnString::try_from_str_in(name, alloc)?;
-        let encoded = field.reflect_to_value(alloc)?;
+        let encoded = field.reflect_to_value()?;
         map.insert(key, encoded);
     }
     Ok(Value::Map(map))
@@ -71,11 +65,8 @@ where
 
 /// Patches any struct `T` in place from a full or partial [`Value::Map`] via
 /// `inline for (name, field) in dst` with zero proc macros.
-pub fn reflect_struct_patch<T, A: Allocator + Copy>(
-    dst: &mut T,
-    patch: &Value<A>,
-    alloc: A,
-) -> Result<(), ReflectError>
+pub fn reflect_struct_patch<'a, T>(dst: &mut T, patch: &Value<Alloc<'a>>) -> Result<(), ReflectError>
+using alloc: Alloc<'a>
 where
     for<F in fields(T)> F: ReflectComponent,
 {
@@ -87,18 +78,16 @@ where
     };
     inline for (name, field) in dst {
         if let Some(sub) = patch_map.get(name) {
-            field.patch_value(sub, alloc)?;
+            field.patch_value(sub)?;
         }
     }
     Ok(())
 }
 
 /// Builds a canonical Flecs Explorer & zero-copy storage schema [`Value`] directly from
-/// `inline for f in fields_of::<T>()` (`name`, `type`, `tag`, `index`, `offset`, `size`, `align`).
-pub fn reflect_struct_schema<T: 'static, A: Allocator + Copy>(
-    name: &str,
-    alloc: A,
-) -> Result<Value<A>, AllocFailure> {
+/// `inline for f in fields_of::<T>()`.
+pub fn reflect_struct_schema<'a, T: 'static>(name: &str) -> Result<Value<Alloc<'a>>, AllocFailure>
+using alloc: Alloc<'a> {
     let mut root = Map::new_in(alloc);
     root.insert(
         OwnString::try_from_str_in("kind", alloc)?,

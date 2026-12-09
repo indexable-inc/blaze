@@ -6,12 +6,13 @@
 //! `Transform`/`Velocity` coordinates) and writes tightly packed `f32` WebGPU instance buffers
 //! directly for zero-copy upload from WASM linear memory.
 
-use core::alloc::Allocator;
 use core::fmt::Write as _;
 
 use blaze_int::Int as _;
-use blaze_own::{String as OwnString, Vec as OwnVec};
+use blaze_own::cap::{String as CapString, Vec as CapVec};
+use blaze_own::{Alloc, Arena, Bump, DropWith};
 
+use crate::guarded::{CapStringWriter, f64_to_f32_no_cast, guard};
 use crate::{Entity, World};
 
 /// Client-side ECS component linking a UI entity to its server entity slot.
@@ -67,22 +68,58 @@ pub struct NodeEntry {
 }
 
 /// Packed GPU buffers and label JSON emitted by [`step_and_pack`].
-pub struct GraphBuffers<A: Allocator + Copy> {
+#[blaze::linear]
+pub struct GraphBuffers {
     /// 8 floats per node: `[x, y, radius, flags, r, g, b, a]` (16-byte aligned for WGSL `vec4`).
-    pub nodes: OwnVec<f32, A>,
+    pub nodes: CapVec<f32>,
     /// 8 floats per edge: `[x0, y0, x1, y1, r, g, b, a]`.
-    pub edges: OwnVec<f32, A>,
+    pub edges: CapVec<f32>,
     /// Compact JSON array `[[slot, x, y, "Name", flags], ...]` for crisp 2D canvas labels.
-    pub labels: OwnString<A>,
+    pub labels: CapString,
 }
 
-impl<A: Allocator + Copy> GraphBuffers<A> {
-    pub fn new_in(alloc: A) -> Self {
-        Self {
-            nodes: OwnVec::new_in(alloc),
-            edges: OwnVec::new_in(alloc),
-            labels: OwnString::new_in(alloc),
-        }
+impl GraphBuffers {
+    #[inline]
+    pub const fn new() -> Self {
+        Self { nodes: CapVec::new(), edges: CapVec::new(), labels: CapString::new() }
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.nodes.free();
+        self.edges.free();
+        self.labels.free();
+    }
+}
+
+impl DropWith<Alloc<'_>> for GraphBuffers {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.nodes.drop_with(alloc);
+        self.edges.drop_with(alloc);
+        self.labels.drop_with(alloc);
+    }
+}
+
+impl DropWith<Bump<'_>> for GraphBuffers {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, bump: Bump<'_>) {
+        self.nodes.drop_with(bump);
+        self.edges.drop_with(bump);
+        self.labels.drop_with(bump);
+    }
+}
+
+impl DropWith<Arena<'_>> for GraphBuffers {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, arena: Arena<'_>) {
+        self.nodes.drop_with(arena);
+        self.edges.drop_with(arena);
+        self.labels.drop_with(arena);
     }
 }
 
@@ -118,15 +155,14 @@ pub fn initial_spiral_pos(index: usize) -> (f32, f32) {
 
 #[inline]
 pub fn f64_to_f32(v: f64) -> f32 {
-    #[allow(clippy::cast_possible_truncation)]
-    let out = v as f32;
-    out
+    f64_to_f32_no_cast(v).unwrap_or(0.0)
 }
 
 /// Advance the `World`-backed force-directed layout (or project live `SpatialBody` coordinates)
 /// and pack WebGPU instance buffers directly in WASM memory (zero unchecked indexing).
-pub fn step_and_pack<A: Allocator + Copy + 'static>(
-    world: &mut World<A>,
+#[expect(clippy::too_many_arguments, reason = "flat WASM viewport state avoids wrapper allocation")]
+pub fn step_and_pack(
+    world: &mut World<'_>,
     entries: &[NodeEntry],
     entry_names: &str,
     mode: GraphMode,
@@ -136,9 +172,8 @@ pub fn step_and_pack<A: Allocator + Copy + 'static>(
     find_hits: &[u32],
     find_cur_slot: Option<u32>,
     light_theme: bool,
-    out: &mut GraphBuffers<A>,
-    alloc: A,
-) {
+    out: &mut GraphBuffers,
+) using alloc: Alloc<'_> {
     let dt = if dt_raw > 0.05 {
         0.05
     } else if dt_raw < 0.001 {
@@ -147,7 +182,7 @@ pub fn step_and_pack<A: Allocator + Copy + 'static>(
         dt_raw
     };
 
-    let mut sim: OwnVec<SimNode, A> = OwnVec::new_in(alloc);
+    let mut sim = guard(CapVec::<SimNode>::new(), alloc);
     for e in entries {
         let gb = world.get::<GraphNode>(e.entity).ok().flatten().copied().unwrap_or(GraphNode {
             x: 0.0,
@@ -159,7 +194,7 @@ pub fn step_and_pack<A: Allocator + Copy + 'static>(
             is_prefab: false,
             comp_count: 0,
         });
-        let _ = sim.try_push(SimNode {
+        let _ = sim.0.try_push(SimNode {
             entity: e.entity,
             slot: e.slot,
             x: gb.x,
@@ -181,26 +216,26 @@ pub fn step_and_pack<A: Allocator + Copy + 'static>(
     // Collect relational edges straight from `World` via real `ChildOf` and `IsA` pairs.
     let child_of = world.builtins().child_of;
     let is_a = world.builtins().is_a;
-    let mut rel_edges: OwnVec<(usize, usize, bool), A> = OwnVec::new_in(alloc);
+    let mut rel_edges = guard(CapVec::<(usize, usize, bool)>::new(), alloc);
     for (i, a) in entries.iter().enumerate() {
         for (j, b) in entries.iter().enumerate() {
             if i == j {
                 continue;
             }
             if world.has_pair(a.entity, child_of, b.entity).unwrap_or(false) {
-                let _ = rel_edges.try_push((i, j, false));
+                let _ = rel_edges.0.try_push((i, j, false));
             }
             if world.has_pair(a.entity, is_a, b.entity).unwrap_or(false) {
-                let _ = rel_edges.try_push((i, j, true));
+                let _ = rel_edges.0.try_push((i, j, true));
             }
         }
     }
 
-    if mode == GraphMode::Relational && !sim.is_empty() {
+    if mode == GraphMode::Relational && !sim.0.is_empty() {
         let repel = 22_000.0f32;
-        let len = sim.len();
+        let len = sim.0.len();
         for i in 0..len {
-            let (left, right) = sim.as_mut_slice().split_at_mut(i + 1);
+            let (left, right) = sim.0.as_mut_slice().split_at_mut(i + 1);
             let Some(ni) = left.last_mut() else { continue };
             ni.fx -= ni.x * 0.35;
             ni.fy -= ni.y * 0.35;
@@ -222,8 +257,10 @@ pub fn step_and_pack<A: Allocator + Copy + 'static>(
         }
 
         // Hooke springs along relational ECS edges (`ChildOf` tighter, `IsA` looser)
-        for &(a, b, is_isa) in rel_edges.as_slice() {
-            let (Some(na), Some(nb)) = (sim.get(a).copied(), sim.get(b).copied()) else {
+        for &(a, b, is_isa) in rel_edges.0.as_slice() {
+            let (Some(na), Some(nb)) =
+                (sim.0.as_slice().get(a).copied(), sim.0.as_slice().get(b).copied())
+            else {
                 continue;
             };
             let dx = nb.x - na.x;
@@ -234,11 +271,11 @@ pub fn step_and_pack<A: Allocator + Copy + 'static>(
             let force = (dist - rest) * k;
             let ux = dx / dist;
             let uy = dy / dist;
-            if let Some(sa) = sim.get_mut(a) {
+            if let Some(sa) = sim.0.as_mut_slice().get_mut(a) {
                 sa.fx += ux * force;
                 sa.fy += uy * force;
             }
-            if let Some(sb) = sim.get_mut(b) {
+            if let Some(sb) = sim.0.as_mut_slice().get_mut(b) {
                 sb.fx -= ux * force;
                 sb.fy -= uy * force;
             }
@@ -246,7 +283,7 @@ pub fn step_and_pack<A: Allocator + Copy + 'static>(
 
         // Semi-implicit Euler integration with smooth damping
         let damp = 0.84f32;
-        for s in sim.as_mut_slice() {
+        for s in sim.0.as_mut_slice() {
             if s.pinned {
                 s.vx = 0.0;
                 s.vy = 0.0;
@@ -272,7 +309,7 @@ pub fn step_and_pack<A: Allocator + Copy + 'static>(
     }
 
     // Compute displayed (px, py) positions based on mode
-    for s in sim.as_mut_slice() {
+    for s in sim.0.as_mut_slice() {
         if mode == GraphMode::Spatial {
             if let Ok(Some(sb)) = world.get::<SpatialBody>(s.entity) {
                 if sb.has_transform {
@@ -291,18 +328,18 @@ pub fn step_and_pack<A: Allocator + Copy + 'static>(
     }
 
     // Highlight hovered node & relational neighbors
-    let hover_idx = hovered_slot.and_then(|hs| sim.iter().position(|s| s.slot == hs));
+    let hover_idx = hovered_slot.and_then(|hs| sim.0.as_slice().iter().position(|s| s.slot == hs));
     if let Some(hi) = hover_idx {
-        if let Some(sh) = sim.get_mut(hi) {
+        if let Some(sh) = sim.0.as_mut_slice().get_mut(hi) {
             sh.neighbor = true;
         }
-        for &(a, b, _) in rel_edges.as_slice() {
+        for &(a, b, _) in rel_edges.0.as_slice() {
             if a == hi {
-                if let Some(sb) = sim.get_mut(b) {
+                if let Some(sb) = sim.0.as_mut_slice().get_mut(b) {
                     sb.neighbor = true;
                 }
             } else if b == hi {
-                if let Some(sa) = sim.get_mut(a) {
+                if let Some(sa) = sim.0.as_mut_slice().get_mut(a) {
                     sa.neighbor = true;
                 }
             }
@@ -315,8 +352,10 @@ pub fn step_and_pack<A: Allocator + Copy + 'static>(
 
     // Pack WebGPU edge instances
     if mode == GraphMode::Relational {
-        for &(a, b, is_isa) in rel_edges.as_slice() {
-            let (Some(na), Some(nb)) = (sim.get(a), sim.get(b)) else { continue };
+        for &(a, b, is_isa) in rel_edges.0.as_slice() {
+            let (Some(na), Some(nb)) = (sim.0.as_slice().get(a), sim.0.as_slice().get(b)) else {
+                continue;
+            };
             let lit = hover_idx.is_none() || hover_idx == Some(a) || hover_idx == Some(b);
             let sel_touch = selected_slot == Some(na.slot) || selected_slot == Some(nb.slot);
             let (r, g, bl, al) = if is_isa {
@@ -343,8 +382,10 @@ pub fn step_and_pack<A: Allocator + Copy + 'static>(
             push_edge(&mut out.edges, na.px, na.py, nb.px, nb.py, r, g, bl, al);
         }
     } else {
-        for &(a, b, is_isa) in rel_edges.as_slice() {
-            let (Some(na), Some(nb)) = (sim.get(a), sim.get(b)) else { continue };
+        for &(a, b, is_isa) in rel_edges.0.as_slice() {
+            let (Some(na), Some(nb)) = (sim.0.as_slice().get(a), sim.0.as_slice().get(b)) else {
+                continue;
+            };
             if !is_isa && na.visible && nb.visible {
                 let (r, g, bl, al) = if light_theme {
                     (0.20, 0.20, 0.22, 0.16)
@@ -354,7 +395,7 @@ pub fn step_and_pack<A: Allocator + Copy + 'static>(
                 push_edge(&mut out.edges, na.px, na.py, nb.px, nb.py, r, g, bl, al);
             }
         }
-        for s in sim.as_slice() {
+        for s in sim.0.as_slice() {
             if !s.visible {
                 continue;
             }
@@ -371,7 +412,7 @@ pub fn step_and_pack<A: Allocator + Copy + 'static>(
     // Pack WebGPU node instances + JSON labels
     let _ = out.labels.try_push_str("[");
     let mut first_label = true;
-    for (s, entry) in sim.iter().zip(entries.iter()) {
+    for (s, entry) in sim.0.as_slice().iter().zip(entries.iter()) {
         if !s.visible {
             continue;
         }
@@ -441,16 +482,18 @@ pub fn step_and_pack<A: Allocator + Copy + 'static>(
         } else {
             0
         };
-        let _ = write!(out.labels, "[{},{:.2},{:.2},\"", s.slot, s.px, s.py);
+        let mut lw = CapStringWriter::new(&mut out.labels, alloc);
+        let _ = write!(lw, "[{},{:.2},{:.2},\"", s.slot, s.px, s.py);
         let label = entry_names.get(entry.name_start..entry.name_end).unwrap_or("");
-        write_json_escaped(&mut out.labels, label);
-        let _ = write!(out.labels, "\",{}]", label_flags);
+        write_json_escaped(&mut lw, label);
+        let _ = write!(lw, "\",{}]", label_flags);
     }
     let _ = out.labels.try_push_str("]");
 }
 
-fn push_edge<A: Allocator + Copy>(
-    edges: &mut OwnVec<f32, A>,
+#[expect(clippy::too_many_arguments, reason = "flat 8-float WebGPU edge record")]
+fn push_edge(
+    edges: &mut CapVec<f32>,
     x0: f32,
     y0: f32,
     x1: f32,
@@ -459,7 +502,7 @@ fn push_edge<A: Allocator + Copy>(
     g: f32,
     b: f32,
     a: f32,
-) {
+) using alloc: Alloc<'_> {
     let _ = edges.try_push(x0);
     let _ = edges.try_push(y0);
     let _ = edges.try_push(x1);
@@ -471,8 +514,8 @@ fn push_edge<A: Allocator + Copy>(
 }
 
 /// Hit-test graph nodes in world coordinates, returning the matching server entity slot.
-pub fn pick_node<A: Allocator + Copy + 'static>(
-    world: &World<A>,
+pub fn pick_node(
+    world: &World<'_>,
     entries: &[NodeEntry],
     mode: GraphMode,
     wx: f32,
@@ -503,8 +546,8 @@ pub fn pick_node<A: Allocator + Copy + 'static>(
 }
 
 /// Compute `[center_x, center_y, span_w, span_h]` bounding box of active nodes for auto-fit.
-pub fn fit_bounds<A: Allocator + Copy + 'static>(
-    world: &World<A>,
+pub fn fit_bounds(
+    world: &World<'_>,
     entries: &[NodeEntry],
     mode: GraphMode,
 ) -> (f32, f32, f32, f32) {
@@ -525,10 +568,18 @@ pub fn fit_bounds<A: Allocator + Copy + 'static>(
             (gb.x, gb.y)
         };
         any = true;
-        if x < min_x { min_x = x; }
-        if x > max_x { max_x = x; }
-        if y < min_y { min_y = y; }
-        if y > max_y { max_y = y; }
+        if x < min_x {
+            min_x = x;
+        }
+        if x > max_x {
+            max_x = x;
+        }
+        if y < min_y {
+            min_y = y;
+        }
+        if y > max_y {
+            max_y = y;
+        }
     }
     if !any {
         return (0.0, 0.0, 320.0, 240.0);
@@ -543,12 +594,24 @@ pub fn fit_bounds<A: Allocator + Copy + 'static>(
 fn write_json_escaped<W: core::fmt::Write>(out: &mut W, s: &str) {
     for ch in s.chars() {
         match ch {
-            '"' => { let _ = out.write_str("\\\""); }
-            '\\' => { let _ = out.write_str("\\\\"); }
-            '\n' => { let _ = out.write_str("\\n"); }
-            '\r' => { let _ = out.write_str("\\r"); }
-            '\t' => { let _ = out.write_str("\\t"); }
-            c if c >= ' ' => { let _ = out.write_char(c); }
+            '"' => {
+                let _ = out.write_str("\\\"");
+            }
+            '\\' => {
+                let _ = out.write_str("\\\\");
+            }
+            '\n' => {
+                let _ = out.write_str("\\n");
+            }
+            '\r' => {
+                let _ = out.write_str("\\r");
+            }
+            '\t' => {
+                let _ = out.write_str("\\t");
+            }
+            c if c >= ' ' => {
+                let _ = out.write_char(c);
+            }
             _ => {}
         }
     }
