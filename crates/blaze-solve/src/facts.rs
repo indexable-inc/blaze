@@ -154,6 +154,9 @@ impl TraitFlags {
     /// whose answer depends on it stops with [`crate::error::Unsupported::DynUndecided`], never
     /// answers No (rule 3). Never set together with [`TraitFlags::DYN_COMPATIBLE`].
     pub const DYN_UNDECIDED: u16 = 1 << 10;
+    /// Globally coherent soundness trait (`#[blaze::coherent]`, plus intrinsic soundness traits
+    /// such as `DropWith` / `Freeze`): never overridable via `with` or `#[blaze::scoped_impl]`.
+    pub const COHERENT: u16 = 1 << 11;
 
     pub const fn has(self, bits: u16) -> bool {
         self.0 & bits != 0
@@ -212,6 +215,9 @@ impl ImplFlags {
     pub const DEFAULT: u16 = 1 << 0;
     /// A `const impl`.
     pub const CONST: u16 = 1 << 1;
+    /// `#[blaze::scoped_impl]`: scoped behavioral trait impl that bypasses global orphan rules
+    /// (for non-intrinsic, non-coherent traits) and never enters ambient global trait selection.
+    pub const SCOPED: u16 = 1 << 2;
 
     pub const fn has(self, bits: u16) -> bool {
         self.0 & bits != 0

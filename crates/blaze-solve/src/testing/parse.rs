@@ -189,6 +189,10 @@ pub struct Attrs {
     pub dyn_undecided: bool,
     /// `auto_copy_pub struct S`: Blaze-edition transparent all-`pub` struct (`AdtFlags::AUTO_COPY_PUB`).
     pub auto_copy_pub: bool,
+    /// `coherent trait T`: `#[blaze::coherent]` globally coherent trait (`TraitFlags::COHERENT`).
+    pub coherent: bool,
+    /// `scoped_impl impl Tr for Ty`: `#[blaze::scoped_impl]` scoped behavioral impl (`ImplFlags::SCOPED`).
+    pub scoped_impl: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -240,6 +244,7 @@ pub enum Expect {
     Ok,
     NotLocal,
     Uncovered(u32),
+    CoherentNotScopable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -473,6 +478,7 @@ impl P<'_> {
             "may_overlap" => Expect::MayOverlap,
             "ok" => Expect::Ok,
             "not_local" => Expect::NotLocal,
+            "coherent_not_scopable" => Expect::CoherentNotScopable,
             "uncovered" => {
                 self.expect("(")?;
                 let n = self.num()?;
@@ -515,6 +521,8 @@ impl P<'_> {
                     "reservation" => a.reservation = true,
                     "dyn_undecided" => a.dyn_undecided = true,
                     "auto_copy_pub" => a.auto_copy_pub = true,
+                    "coherent" => a.coherent = true,
+                    "scoped_impl" => a.scoped_impl = true,
                     "lang" => {
                         self.i += 1;
                         self.expect("(")?;

@@ -250,6 +250,14 @@ pub enum DiagCode {
     /// Multiple active lexical bindings in the innermost matching scope frame satisfy the
     /// required `using` capability ambiguously; `expected` names the ambiguous capability type.
     AmbiguousCapability,
+    /// Attempted to scope or override an intrinsic soundness trait (`Copy`, `Drop`, `DropWith`,
+    /// `Send`, `Sync`, `Sized`, `Unpin`, `Freeze`) or a `#[blaze::coherent]` marker trait via
+    /// `with` or a scoped behavioral trait `using` clause (Rule 1).
+    IntrinsicTraitNotScopable,
+    /// Two or more active `with` bindings in the same lexical scope frame ambiguously satisfy the
+    /// same scoped behavioral trait `using` requirement; `because` is [`Because::AmbiguousScoped`]
+    /// naming both conflicting `with` spans (Rule 4).
+    AmbiguousScopedInstance,
     /// A value tagged with a local lexical `region` escapes its defining scope (return, block
     /// tail, outer store, or escaping closure).
     RegionEscape,
@@ -409,6 +417,8 @@ impl DiagCode {
             | DiagCode::OutRefInit
             | DiagCode::MissingCapability
             | DiagCode::AmbiguousCapability
+            | DiagCode::IntrinsicTraitNotScopable
+            | DiagCode::AmbiguousScopedInstance
             | DiagCode::RegionEscape
             | DiagCode::UnknownRegion
             | DiagCode::ImmovableMove
@@ -485,6 +495,10 @@ pub enum Because {
     DivergentBranch { branch_range: Range, actual: u8, required: u8 },
     /// E0015 or unstable const fn: a call refused inside a constant context (`rules/const_check.rs`).
     ConstCall(ConstCallOp),
+    /// Two active `with` bindings in the same scope frame ambiguously satisfy the same scoped
+    /// behavioral trait `using` requirement (`DiagCode::AmbiguousScopedInstance`); carries both
+    /// conflicting `with` binding names and item-relative spans.
+    AmbiguousScoped { first_name: Name, first_range: Range, second_name: Name, second_range: Range },
 }
 
 /// What a call inside a constant context violated (`rules/const_check.rs`).

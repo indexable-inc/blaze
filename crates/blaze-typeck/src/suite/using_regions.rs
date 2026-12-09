@@ -684,3 +684,479 @@ fn using_alloc_resolves_across_call_chain_and_rejects_missing_capability() {
         assert_eq!(ambig.name, Some(Name::of("alloc")));
     }
 }
+
+/// Track U16: Unified scoped behavioral trait instances via `using` / `with`:
+/// 1. Rule 3 (Canonical default fallback): `sort(&mut names)` with no `with` block resolves
+///    automatically to `UsingPassMode::CanonicalDefault { witness_adt: NaturalOrd, .. }` (both
+///    by-ref `&O` and zero-byte by-value `O`) and round-trips through `CheckedRecord`.
+/// 2. Rule 2 + Rule 5 (Explicit `with` on foreign `str`): `with ord = CaseInsensitive { sort(&mut names); }`
+///    overrides ordering via the same `using` ABI slot, plus `&dyn OrdStrategy<&str>` via `Unsize`.
+/// 3. Stateful runtime comparator: `with ord = WeightedOrd { weights } { sort(&mut items); }`
+///    passes `&WeightedOrd` by reference through the unified `using` slot.
+/// 4. Rule 1 (Intrinsic & `#[blaze::coherent]` traits refused): `with drop = ...`,
+///    `with copy = ...`, and `using c: &C` where `C: CoherentMarker` emit
+///    `DiagCode::IntrinsicTraitNotScopable`.
+/// 5. Rule 4 (Zero ambiguity): two matching `with` bindings in the same scope frame emit
+///    `DiagCode::AmbiguousScopedInstance` carrying `Because::AmbiguousScoped` with both `with`
+///    binding names and spans; nested inner `with` cleanly shadows outer `with`.
+/// 6. Rule 2 (No spooky local pickup): plain `let x = CaseInsensitive;` is NEVER silently picked up.
+#[test]
+fn u16_scoped_using_behavioral_trait_instances_and_guardrails() {
+    use crate::diag::Because;
+    use crate::ids::UintTy;
+    use crate::portable::PNode;
+
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, [].into(), &[]);
+    let copy = fx.tr("Copy", 1, [].into(), &[]);
+    let drop_tr = fx.tr("Drop", 1, [].into(), &[]);
+    fx.lang(LangItem::Sized, sized);
+    fx.lang(LangItem::Copy, copy);
+    fx.lang(LangItem::Drop, drop_tr);
+
+    let coherent_tr = fx.tr("CoherentMarker", 1, [].into(), &[]);
+    fx.coherent(coherent_tr);
+    let self_p0 = fx.param(0);
+    let sup_coh = fx.bound(coherent_tr, &[self_p0]);
+    let sub_of_coherent = fx.tr("SubOfCoherent", 1, std::vec![sup_coh], &[]);
+
+    let unit = fx.unit();
+    let u32_ty = fx.u32();
+    let str_ty = fx.ty(PNode::Str);
+    let r_str = fx.r(Mutbl::Not, str_ty);
+    let slice_r_str = fx.ty(PNode::Slice(r_str));
+    let rm_slice_r_str = fx.r(Mutbl::Mut, slice_r_str);
+
+    let slice_u32 = fx.ty(PNode::Slice(u32_ty));
+    let rm_slice_u32 = fx.r(Mutbl::Mut, slice_u32);
+
+    // Zero-sized strategy witnesses (`size == 0`):
+    let natural_ord = fx.strukt("NaturalOrd", 0, &[]);
+    let natural_ty = fx.adt(natural_ord, &[]);
+    let case_insensitive = fx.strukt("CaseInsensitive", 0, &[]);
+    let ci_ty = fx.adt(case_insensitive, &[]);
+    let reverse_ord = fx.strukt("ReverseOrd", 0, &[]);
+    let rev_ty = fx.adt(reverse_ord, &[]);
+    fx.imp("impl Copy for NaturalOrd", 0, natural_ty, Some((copy, &[])), &[], [].into());
+    fx.imp("impl Copy for CaseInsensitive", 0, ci_ty, Some((copy, &[])), &[], [].into());
+    fx.imp("impl Copy for ReverseOrd", 0, rev_ty, Some((copy, &[])), &[], [].into());
+
+    // Stateful runtime comparator (`WeightedOrd { weights: &u32 }`, non-ZST):
+    let r_u32 = fx.r(Mutbl::Not, u32_ty);
+    let weighted_ord = fx.strukt("WeightedOrd", 0, &[("weights", r_u32)]);
+    let weighted_ty = fx.adt(weighted_ord, &[]);
+
+    // Type without a canonical `Ord` impl (`Unordered`):
+    let unordered = fx.strukt("Unordered", 0, &[]);
+    let unordered_ty = fx.adt(unordered, &[]);
+    let slice_unord = fx.ty(PNode::Slice(unordered_ty));
+    let rm_slice_unord = fx.r(Mutbl::Mut, slice_unord);
+
+    // Behavioral trait `OrdStrategy<T, Canonical = NaturalOrd>` (3 generics: Self, T, Canonical):
+    let ord_strategy = fx.tr("OrdStrategy", 3, [].into(), &[]);
+    fx.trait_defaults(ord_strategy, &[None, Some(natural_ty)]);
+
+    // Strategy impls on foreign `&str`, `u32`, and custom `Unordered`:
+    fx.imp(
+        "impl OrdStrategy<&str> for NaturalOrd",
+        0,
+        natural_ty,
+        Some((ord_strategy, &[r_str, natural_ty])),
+        &[],
+        [].into(),
+    );
+    fx.imp(
+        "impl OrdStrategy<&str> for CaseInsensitive",
+        0,
+        ci_ty,
+        Some((ord_strategy, &[r_str, natural_ty])),
+        &[],
+        [].into(),
+    );
+    fx.imp(
+        "impl OrdStrategy<&str> for ReverseOrd",
+        0,
+        rev_ty,
+        Some((ord_strategy, &[r_str, natural_ty])),
+        &[],
+        [].into(),
+    );
+    fx.imp(
+        "impl OrdStrategy<u32> for WeightedOrd",
+        0,
+        weighted_ty,
+        Some((ord_strategy, &[u32_ty, natural_ty])),
+        &[],
+        [].into(),
+    );
+    fx.imp(
+        "impl OrdStrategy<Unordered> for CaseInsensitive",
+        0,
+        ci_ty,
+        Some((ord_strategy, &[unordered_ty, natural_ty])),
+        &[],
+        [].into(),
+    );
+
+    // Constructors:
+    let _mk_names = fx.func("mk_names", 0, &[], rm_slice_r_str, [].into());
+    let _mk_items = fx.func("mk_items", 0, &[], rm_slice_u32, [].into());
+    let _mk_unord = fx.func("mk_unord", 0, &[], rm_slice_unord, [].into());
+    let _mk_ci = fx.func("mk_ci", 0, &[], ci_ty, [].into());
+    let _mk_rev = fx.func("mk_rev", 0, &[], rev_ty, [].into());
+    let _mk_weighted = fx.func("mk_weighted", 0, &[], weighted_ty, [].into());
+
+    // Callee 1: `fn sort<T, O: OrdStrategy<T>>(slice: &mut [T]) using ord: &O`
+    let p0 = fx.param(0);
+    let p1 = fx.param(1);
+    let slice_p0 = fx.ty(PNode::Slice(p0));
+    let rm_slice_p0 = fx.r(Mutbl::Mut, slice_p0);
+    let r_p1 = fx.r(Mutbl::Not, p1);
+    let b_ord = fx.bound(ord_strategy, &[p1, p0, natural_ty]);
+    let sort_fn = fx.func("sort", 2, &[rm_slice_p0, r_p1], unit, std::vec![b_ord]);
+    fx.set_using_params(sort_fn, &[using_p("ord", 1, Mutbl::Not)]);
+
+    // Callee 2: by-value 0-byte ZST `fn sort_val<T, O: OrdStrategy<T>>(slice: &mut [T]) using ord: O`
+    let b_ord_val = fx.bound(ord_strategy, &[p1, p0, natural_ty]);
+    let sort_val_fn = fx.func("sort_val", 2, &[rm_slice_p0, p1], unit, std::vec![b_ord_val]);
+    fx.set_using_params(sort_val_fn, &[using_p("ord", 1, Mutbl::Not)]);
+
+    // Callee 3: dynamic trait-object `fn sort_dyn(slice: &mut [&str]) using ord: &dyn OrdStrategy<&str>`
+    let ex_args = fx.list(&[r_str, natural_ty]);
+    let ex_tr = fx.ty(PNode::ExTrait(ord_strategy, ex_args));
+    let ex_preds = fx.list(&[ex_tr]);
+    let dyn_ord = fx.ty(PNode::Dynamic(ex_preds));
+    let r_dyn_ord = fx.r(Mutbl::Not, dyn_ord);
+    let sort_dyn_fn = fx.func("sort_dyn", 0, &[rm_slice_r_str, r_dyn_ord], unit, [].into());
+    fx.set_using_params(sort_dyn_fn, &[using_p("ord", 1, Mutbl::Not)]);
+
+    // Callee 4: forbidden `#[blaze::coherent]` trait (and subtrait) in `using` clause:
+    let b_coh = fx.bound(coherent_tr, &[p0]);
+    let r_p0 = fx.r(Mutbl::Not, p0);
+    let bad_coherent_fn = fx.func("bad_coherent", 1, &[r_p0], unit, std::vec![b_coh]);
+    fx.set_using_params(bad_coherent_fn, &[using_p("coh", 0, Mutbl::Not)]);
+
+    let b_sub_coh = fx.bound(sub_of_coherent, &[p0]);
+    let bad_sub_coherent_fn = fx.func("bad_sub_coherent", 1, &[r_p0], unit, std::vec![b_sub_coh]);
+    fx.set_using_params(bad_sub_coherent_fn, &[using_p("sub_coh", 0, Mutbl::Not)]);
+
+    // Plain Rust 2024 helper (no `using`):
+    let _plain_id = fx.func("plain_id", 0, &[u32_ty], u32_ty, [].into());
+
+    // Test owner functions:
+    let f_default = fx.func("test_default_fallback", 0, &[], unit, [].into());
+    let f_default_val = fx.func("test_default_val_zst", 0, &[], unit, [].into());
+    let f_with_ci = fx.func("test_with_ci", 0, &[], unit, [].into());
+    let f_with_dyn = fx.func("test_with_dyn", 0, &[], unit, [].into());
+    let f_stateful = fx.func("test_stateful_weighted", 0, &[], unit, [].into());
+    let f_bad_drop = fx.func("test_bad_with_drop", 0, &[], unit, [].into());
+    let f_bad_copy = fx.func("test_bad_with_copy", 0, &[], unit, [].into());
+    let f_bad_coh = fx.func("test_bad_coherent_using", 0, &[], unit, [].into());
+    let f_bad_sub_coh = fx.func("test_bad_sub_coherent_using", 0, &[], unit, [].into());
+    let f_ambig = fx.func("test_ambiguous_with", 0, &[], unit, [].into());
+    let f_shadow = fx.func("test_nested_shadowing", 0, &[], unit, [].into());
+    let f_no_spooky = fx.func("test_no_spooky_local", 0, &[], unit, [].into());
+    let f_plain_2024 = fx.func("test_plain_2024", 0, &[], u32_ty, [].into());
+    fx.finish();
+
+    // 1a. Canonical default fallback (`sort(&mut names)` with no `with` block -> NaturalOrd by-ref).
+    {
+        let mut bb = Bb::new();
+        let mn = bb.path(&["mk_names"]);
+        let names = bb.call(mn, &[]);
+        let sf = bb.path(&["sort"]);
+        let call = bb.call(sf, &[names]);
+        let root = bb.block(&[], Some(call));
+
+        let c = check_body(&fx, &bb, f_default, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "canonical default fallback must check clean: {:?}", c.diags);
+        let args = c.call_using_args_of(call);
+        assert_eq!(args.len(), 1);
+        assert_eq!(
+            args[0].pass,
+            UsingPassMode::CanonicalDefault { witness_adt: natural_ord, by_ref: true }
+        );
+
+        let h = blaze_own::testing::heap();
+        let bytes = encode(&c, h.alloc()).expect("encode Checked with CanonicalDefault(by_ref=true)");
+        let decoded = decode(&bytes, h.alloc()).expect("decode Checked with CanonicalDefault(by_ref=true)");
+        assert_eq!(decoded.call_using_args.as_slice(), c.call_using_args.as_slice());
+        assert_eq!(encode(&decoded, h.alloc()).expect("re-encode"), bytes);
+    }
+
+    // 1b. Canonical default fallback by value (`sort_val(&mut names)` -> 0-byte ZST by value).
+    {
+        let mut bb = Bb::new();
+        let mn = bb.path(&["mk_names"]);
+        let names = bb.call(mn, &[]);
+        let sf = bb.path(&["sort_val"]);
+        let call = bb.call(sf, &[names]);
+        let root = bb.block(&[], Some(call));
+
+        let c = check_body(&fx, &bb, f_default_val, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "by-value canonical default must check clean: {:?}", c.diags);
+        let args = c.call_using_args_of(call);
+        assert_eq!(args.len(), 1);
+        assert_eq!(
+            args[0].pass,
+            UsingPassMode::CanonicalDefault { witness_adt: natural_ord, by_ref: false }
+        );
+    }
+
+    // 2a. Explicit `with ord = CaseInsensitive { sort(&mut names); }` overriding ordering on `&str`.
+    {
+        let mut bb = Bb::new();
+        let ord = bb.bind("ord");
+        let mc = bb.path(&["mk_ci"]);
+        let ic = bb.call(mc, &[]);
+        let s_with = bb.let_(ord, None, ic);
+        bb.mark_with(s_with);
+
+        let mn = bb.path(&["mk_names"]);
+        let names = bb.call(mn, &[]);
+        let sf = bb.path(&["sort"]);
+        let call = bb.call(sf, &[names]);
+        let root = bb.block(&[s_with], Some(call));
+
+        let c = check_body(&fx, &bb, f_with_ci, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "explicit `with ord = CaseInsensitive` must check clean: {:?}", c.diags);
+        let args = c.call_using_args_of(call);
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0].binding, ord);
+        assert_eq!(args[0].pass, UsingPassMode::Borrow { mutbl: Mutbl::Not });
+    }
+
+    // 2b. Explicit `with ord = CaseInsensitive { sort_dyn(&mut names); }` -> `UsingPassMode::Unsize`.
+    {
+        let mut bb = Bb::new();
+        let ord = bb.bind("ord");
+        let mc = bb.path(&["mk_ci"]);
+        let ic = bb.call(mc, &[]);
+        let s_with = bb.let_(ord, None, ic);
+        bb.mark_with(s_with);
+
+        let mn = bb.path(&["mk_names"]);
+        let names = bb.call(mn, &[]);
+        let sf = bb.path(&["sort_dyn"]);
+        let call = bb.call(sf, &[names]);
+        let root = bb.block(&[s_with], Some(call));
+
+        let c = check_body(&fx, &bb, f_with_dyn, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "dynamic `&dyn OrdStrategy` unsize must check clean: {:?}", c.diags);
+        let args = c.call_using_args_of(call);
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0].binding, ord);
+        assert_eq!(args[0].pass, UsingPassMode::Unsize { reborrow: false });
+
+        let h = blaze_own::testing::heap();
+        let bytes = encode(&c, h.alloc()).expect("encode Checked with Unsize");
+        let decoded = decode(&bytes, h.alloc()).expect("decode Checked with Unsize");
+        assert_eq!(decoded.call_using_args.as_slice(), c.call_using_args.as_slice());
+        assert_eq!(encode(&decoded, h.alloc()).expect("re-encode"), bytes);
+    }
+
+    // 3. Stateful runtime comparator `with ord = WeightedOrd { weights } { sort(&mut items); }`.
+    {
+        let mut bb = Bb::new();
+        let ord = bb.bind("ord");
+        let mw = bb.path(&["mk_weighted"]);
+        let iw = bb.call(mw, &[]);
+        let s_with = bb.let_(ord, None, iw);
+        bb.mark_with(s_with);
+
+        let mi = bb.path(&["mk_items"]);
+        let items = bb.call(mi, &[]);
+        let sf = bb.path(&["sort"]);
+        let call = bb.call(sf, &[items]);
+        let root = bb.block(&[s_with], Some(call));
+
+        let c = check_body(&fx, &bb, f_stateful, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "stateful `WeightedOrd` comparator must check clean: {:?}", c.diags);
+        let args = c.call_using_args_of(call);
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0].binding, ord);
+        assert_eq!(args[0].pass, UsingPassMode::Borrow { mutbl: Mutbl::Not });
+    }
+
+    // 4a. Rule 1: `with drop = ...` MUST be refused with `DiagCode::IntrinsicTraitNotScopable`.
+    {
+        let mut bb = Bb::new();
+        let d = bb.bind("drop");
+        let mc = bb.path(&["mk_ci"]);
+        let ic = bb.call(mc, &[]);
+        let s_with = bb.let_(d, None, ic);
+        bb.mark_with(s_with);
+        let root = bb.block(&[s_with], None);
+
+        let c = check_body(&fx, &bb, f_bad_drop, root, Plant::None, InferPlant::None);
+        assert!(
+            c.diags.iter().any(|diag| diag.code == DiagCode::IntrinsicTraitNotScopable),
+            "`with drop = ...` MUST emit IntrinsicTraitNotScopable, got {:?}",
+            c.diags
+        );
+    }
+
+    // 4b. Rule 1: `with copy = ...` MUST be refused with `DiagCode::IntrinsicTraitNotScopable`.
+    {
+        let mut bb = Bb::new();
+        let cp = bb.bind("copy");
+        let mc = bb.path(&["mk_ci"]);
+        let ic = bb.call(mc, &[]);
+        let s_with = bb.let_(cp, None, ic);
+        bb.mark_with(s_with);
+        let root = bb.block(&[s_with], None);
+
+        let c = check_body(&fx, &bb, f_bad_copy, root, Plant::None, InferPlant::None);
+        assert!(
+            c.diags.iter().any(|diag| diag.code == DiagCode::IntrinsicTraitNotScopable),
+            "`with copy = ...` MUST emit IntrinsicTraitNotScopable, got {:?}",
+            c.diags
+        );
+    }
+
+    // 4c. Rule 1: callee requiring `#[blaze::coherent]` trait via `using` MUST be refused.
+    {
+        let mut bb = Bb::new();
+        let bc = bb.path(&["bad_coherent"]);
+        let call = bb.call(bc, &[]);
+        let root = bb.block(&[], Some(call));
+
+        let c = check_body(&fx, &bb, f_bad_coh, root, Plant::None, InferPlant::None);
+        assert!(
+            c.diags.iter().any(|diag| diag.code == DiagCode::IntrinsicTraitNotScopable),
+            "`#[blaze::coherent]` trait in `using` MUST emit IntrinsicTraitNotScopable, got {:?}",
+            c.diags
+        );
+    }
+
+    // 4d. Rule 1: behavioral trait inheriting from `#[blaze::coherent]` supertrait MUST also be refused.
+    {
+        let mut bb = Bb::new();
+        let bc = bb.path(&["bad_sub_coherent"]);
+        let call = bb.call(bc, &[]);
+        let root = bb.block(&[], Some(call));
+
+        let c = check_body(&fx, &bb, f_bad_sub_coh, root, Plant::None, InferPlant::None);
+        assert!(
+            c.diags.iter().any(|diag| diag.code == DiagCode::IntrinsicTraitNotScopable),
+            "subtrait of `#[blaze::coherent]` in `using` MUST emit IntrinsicTraitNotScopable, got {:?}",
+            c.diags
+        );
+    }
+
+    // 5a. Rule 4: two active `with` bindings matching in the same scope MUST emit
+    //     `DiagCode::AmbiguousScopedInstance` naming BOTH conflicting `with` bindings & spans.
+    {
+        let mut bb = Bb::new();
+        let ord1 = bb.bind("ord1");
+        let mc = bb.path(&["mk_ci"]);
+        let ic = bb.call(mc, &[]);
+        let s1 = bb.let_(ord1, None, ic);
+        bb.mark_with(s1);
+
+        let ord2 = bb.bind("ord2");
+        let mr = bb.path(&["mk_rev"]);
+        let ir = bb.call(mr, &[]);
+        let s2 = bb.let_(ord2, None, ir);
+        bb.mark_with(s2);
+
+        let mn = bb.path(&["mk_names"]);
+        let names = bb.call(mn, &[]);
+        let sf = bb.path(&["sort"]);
+        let call = bb.call(sf, &[names]);
+        let root = bb.block(&[s1, s2], Some(call));
+
+        let c = check_body(&fx, &bb, f_ambig, root, Plant::None, InferPlant::None);
+        let ambig = c
+            .diags
+            .iter()
+            .find(|d| d.code == DiagCode::AmbiguousScopedInstance)
+            .unwrap_or_else(|| {
+                panic!(
+                    "two matching `with` bindings in one scope MUST emit AmbiguousScopedInstance, got {:?}",
+                    c.diags
+                )
+            });
+        assert!(
+            matches!(
+                ambig.because,
+                Some(Because::AmbiguousScoped { first_name, second_name, .. })
+                    if first_name == Name::of("ord1") && second_name == Name::of("ord2")
+            ),
+            "AmbiguousScopedInstance must name both conflicting `with` bindings, got {:?}",
+            ambig.because
+        );
+    }
+
+    // 5b. Lexical shadowing: nested inner `with ord = CaseInsensitive` cleanly shadows outer
+    //     `with ord = ReverseOrd` with 0 ambiguity.
+    {
+        let mut bb = Bb::new();
+        let outer = bb.bind("outer_ord");
+        let mr = bb.path(&["mk_rev"]);
+        let ir = bb.call(mr, &[]);
+        let s_outer = bb.let_(outer, None, ir);
+        bb.mark_with(s_outer);
+
+        let inner = bb.bind("inner_ord");
+        let mc = bb.path(&["mk_ci"]);
+        let ic = bb.call(mc, &[]);
+        let s_inner = bb.let_(inner, None, ic);
+        bb.mark_with(s_inner);
+
+        let mn = bb.path(&["mk_names"]);
+        let names = bb.call(mn, &[]);
+        let sf = bb.path(&["sort"]);
+        let call = bb.call(sf, &[names]);
+        let inner_blk = bb.block(&[s_inner], Some(call));
+        let root = bb.block(&[s_outer], Some(inner_blk));
+
+        let c = check_body(&fx, &bb, f_shadow, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "nested `with` shadowing must check clean: {:?}", c.diags);
+        let args = c.call_using_args_of(call);
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0].binding, inner, "inner `with` MUST shadow outer `with`");
+    }
+
+    // 6. Rule 2: random local variable `let x = CaseInsensitive;` is NEVER silently picked up!
+    //    `Unordered` has no canonical default `NaturalOrd` impl, only `CaseInsensitive`, so
+    //    without `with` this MUST fail with `MissingCapability` instead of picking up `x`.
+    {
+        let mut bb = Bb::new();
+        let x = bb.bind("x");
+        let mc = bb.path(&["mk_ci"]);
+        let ic = bb.call(mc, &[]);
+        let s_local = bb.let_(x, None, ic);
+        // Deliberately NOT marked with `bb.mark_with(s_local)`!
+
+        let mu = bb.path(&["mk_unord"]);
+        let unord = bb.call(mu, &[]);
+        let sf = bb.path(&["sort"]);
+        let call = bb.call(sf, &[unord]);
+        let root = bb.block(&[s_local], Some(call));
+
+        let c = check_body(&fx, &bb, f_no_spooky, root, Plant::None, InferPlant::None);
+        assert!(
+            c.diags.iter().any(|d| d.code == DiagCode::MissingCapability),
+            "random local `let x = CaseInsensitive;` must NOT be silently picked up without `with`: {:?}",
+            c.diags
+        );
+        assert!(
+            c.call_using_args_of(call).is_empty(),
+            "random local must not be bound as a using arg"
+        );
+    }
+
+    // 7. Plain Rust 2024 function with no `using` / `with` stays 100% untouched (O(1) fast path).
+    {
+        let mut bb = Bb::new();
+        let pf = bb.path(&["plain_id"]);
+        let n = bb.int(Some(crate::body::IntSuffix::Uint(UintTy::U32)));
+        let call = bb.call(pf, &[n]);
+        let root = bb.block(&[], Some(call));
+
+        let c = check_body(&fx, &bb, f_plain_2024, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "plain Rust 2024 body must check clean: {:?}", c.diags);
+        assert!(c.call_using_args.is_empty());
+    }
+}

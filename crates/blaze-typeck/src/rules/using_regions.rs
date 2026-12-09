@@ -26,11 +26,11 @@ use crate::columns::{AdjustKind, UsingPassMode};
 use crate::diag::{About, At, DiagCode};
 use crate::error::Stop;
 use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, Name, PatId, StmtId};
-use crate::machine::Machine;
+use crate::machine::{Lower, Machine};
 use crate::portable::PNode;
 use crate::rules::region_escape::RegionEnv;
-use crate::ty::{Goal, Ty, TyList, TyView, TypeCtx};
-use crate::world::{Adt, Def, TypeAttrs, World};
+use crate::ty::{Cause, Goal, Ty, TyList, TyView, TypeCtx};
+use crate::world::{Adt, AdtKind, Def, FnSig, PClause, TraitDefaults, TraitFlags, TypeAttrs, World};
 
 /// Maximum iterative work-stack steps in one body pass (Rule 18).
 const MAX_STEPS: usize = 1 << 16;
@@ -61,13 +61,62 @@ pub(crate) fn check_container_rcaps(
     Ok(lifted)
 }
 
+/// Reserved capability names corresponding to intrinsic soundness traits that MUST remain
+/// globally coherent and can never be scoped or overridden via `with` (Rule 1).
+const INTRINSIC_CAP_NAMES: [Name; 8] = [
+    Name::of("drop"),
+    Name::of("copy"),
+    Name::of("drop_with"),
+    Name::of("send"),
+    Name::of("sync"),
+    Name::of("sized"),
+    Name::of("unpin"),
+    Name::of("freeze"),
+];
+
+fn is_intrinsic_cap_name(name: Name) -> bool {
+    INTRINSIC_CAP_NAMES.contains(&name)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapOrigin {
+    /// Incoming `using` parameter on the enclosing function signature.
+    UsingParam,
+    /// Explicit lexical `with cap = expr { ... }` scope binding.
+    With,
+    /// Local `region tmp = ...;` allocator binding.
+    Region,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ActiveCap {
     pat: PatId,
     name: Name,
     ty: Ty,
     is_mut: bool,
-    is_with: bool,
+    origin: CapOrigin,
+}
+
+/// Classification of a callee `using` parameter for unified capability + scoped behavioral trait
+/// instance resolution.
+enum ScopedParamKind<'a> {
+    /// Ordinary concrete capability (`using alloc: Alloc<'_>`, `using cx: &Cx`, etc.).
+    Concrete,
+    /// Attempted to scope an intrinsic soundness trait (`Copy`, `Drop`, `DropWith`, `Send`,
+    /// `Sync`, `Sized`, `Unpin`, `Freeze`) or `#[blaze::coherent]` trait (Rule 1).
+    ForbiddenIntrinsic,
+    /// Monomorphized zero-cost generic scoped behavioral trait parameter
+    /// (`using ord: O` / `using ord: &O` where `O: OrdStrategy<T>`).
+    Generic {
+        req_ref_mutbl: Option<Mutbl>,
+        req_inner: Ty,
+        bounds: Vec<(ItemKey, TyList), Alloc<'a>>,
+    },
+    /// Dynamic trait-object scoped behavioral trait parameter (`using ord: &dyn OrdStrategy<T>`).
+    Dynamic {
+        req_ref_mutbl: Option<Mutbl>,
+        bounds: Vec<(ItemKey, TyList), Alloc<'a>>,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -393,7 +442,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         name: u.name,
                         ty,
                         is_mut: matches!(u.mutbl, Mutbl::Mut),
-                        is_with: false,
+                        origin: CapOrigin::UsingParam,
                     });
                 }
             }
@@ -566,58 +615,71 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 name,
                                 ty,
                                 is_mut,
-                                is_with: false,
+                                origin: CapOrigin::Region,
                             });
                         }
                     } else if is_with {
                         if let Some((name, is_mut)) = bind_info(&self.body, pat) {
                             let ty = self.ty.shallow_resolve(self.local_ty[pat.ix()]);
-                            ctx_bindings.push(ActiveCap {
-                                pat,
-                                name,
-                                ty,
-                                is_mut,
-                                is_with: true,
-                            });
-                            // Preserve the underlying local region when `with alloc = &tmp` binds
-                            // a local `region tmp`, so outlives/escape checks see `tmp`'s true
-                            // lifetime depth instead of treating it as a caller-lived region.
-                            let local_backing = init
-                                .and_then(|ini| self.peel_local_expr(ini).ok().flatten())
-                                .and_then(|p| {
-                                    active_regions
-                                        .iter()
-                                        .rev()
-                                        .find(|r| r.pat == p && !r.is_caller)
-                                        .copied()
-                                })
-                                .or_else(|| {
-                                    init_owner.and_then(|p| {
+                            // Rule 1: intrinsic soundness traits (`Copy`, `Drop`, `DropWith`,
+                            // `Send`, `Sync`, `Sized`, `Unpin`, `Freeze`) and `#[blaze::coherent]`
+                            // traits stay globally coherent and can NEVER be scoped via `with`.
+                            if is_intrinsic_cap_name(name)
+                                || self.dyn_has_intrinsic_or_coherent_trait(ty)?
+                            {
+                                self.diag(
+                                    DiagCode::IntrinsicTraitNotScopable,
+                                    At::Pat(pat),
+                                    About::found_named(ty, name),
+                                );
+                            } else {
+                                ctx_bindings.push(ActiveCap {
+                                    pat,
+                                    name,
+                                    ty,
+                                    is_mut,
+                                    origin: CapOrigin::With,
+                                });
+                                // Preserve the underlying local region when `with alloc = &tmp` binds
+                                // a local `region tmp`, so outlives/escape checks see `tmp`'s true
+                                // lifetime depth instead of treating it as a caller-lived region.
+                                let local_backing = init
+                                    .and_then(|ini| self.peel_local_expr(ini).ok().flatten())
+                                    .and_then(|p| {
                                         active_regions
                                             .iter()
                                             .rev()
                                             .find(|r| r.pat == p && !r.is_caller)
                                             .copied()
                                     })
-                                });
-                            if let Some(backed) = local_backing {
-                                active_regions.push(ActiveRegion {
-                                    name,
-                                    id: backed.id,
-                                    pat,
-                                    is_caller: false,
-                                });
-                            } else {
-                                // Allow `T in name` to refer to a caller-lived `with name = expr` capability.
-                                let rid = LexicalRegionId::new(next_region_id);
-                                next_region_id = next_region_id.saturating_add(1);
-                                let _ = region_env.analysis.push_scope(RegionScope::new(rid, None, None));
-                                active_regions.push(ActiveRegion {
-                                    name,
-                                    id: rid,
-                                    pat,
-                                    is_caller: true,
-                                });
+                                    .or_else(|| {
+                                        init_owner.and_then(|p| {
+                                            active_regions
+                                                .iter()
+                                                .rev()
+                                                .find(|r| r.pat == p && !r.is_caller)
+                                                .copied()
+                                        })
+                                    });
+                                if let Some(backed) = local_backing {
+                                    active_regions.push(ActiveRegion {
+                                        name,
+                                        id: backed.id,
+                                        pat,
+                                        is_caller: false,
+                                    });
+                                } else {
+                                    // Allow `T in name` to refer to a caller-lived `with name = expr` capability.
+                                    let rid = LexicalRegionId::new(next_region_id);
+                                    next_region_id = next_region_id.saturating_add(1);
+                                    let _ = region_env.analysis.push_scope(RegionScope::new(rid, None, None));
+                                    active_regions.push(ActiveRegion {
+                                        name,
+                                        id: rid,
+                                        pat,
+                                        is_caller: true,
+                                    });
+                                }
                             }
                         }
                     }
@@ -1660,6 +1722,542 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         ))
     }
 
+    /// Returns `true` iff `trait_key` (or any transitive supertrait) is an intrinsic soundness
+    /// trait (`Copy`, `Drop`, `DropWith`, `Send`, `Sync`, `Sized`, `Unpin`, `Freeze`) or
+    /// explicitly marked `#[blaze::coherent]` (Rule 1).
+    ///
+    /// Note: `Sized` is checked on `trait_key` directly (not on supertraits) so ordinary
+    /// behavioral traits declaring `trait MyOrd: Sized` remain scopable.
+    fn is_intrinsic_or_coherent_trait(&mut self, trait_key: ItemKey) -> Result<bool, Stop> {
+        const NON_SIZED_INTRINSICS: [LangItem; 7] = [
+            LangItem::Copy,
+            LangItem::Drop,
+            LangItem::DropWith,
+            LangItem::Send,
+            LangItem::Sync,
+            LangItem::Unpin,
+            LangItem::Freeze,
+        ];
+        const MAX_SUPERTRAITS: usize = 64;
+        if self.lang(LangItem::Sized)? == Some(trait_key) {
+            return Ok(true);
+        }
+        let mut stack = [ItemKey(0); MAX_SUPERTRAITS];
+        let mut seen = [ItemKey(0); MAX_SUPERTRAITS];
+        stack[0] = trait_key;
+        seen[0] = trait_key;
+        let mut sp = 1usize;
+        let mut seen_len = 1usize;
+        let mut is_root = true;
+
+        while sp > 0 {
+            sp -= 1;
+            let cur = stack[sp];
+            let root_now = is_root;
+            is_root = false;
+            for li in NON_SIZED_INTRINSICS {
+                if self.lang(li)? == Some(cur) {
+                    return Ok(true);
+                }
+            }
+            if let Some(def) = self.reads.trait_def(cur)? {
+                if def.flags.has(TraitFlags::COHERENT | TraitFlags::DROP_WITH) {
+                    return Ok(true);
+                }
+                if let Some(l) = def.lang {
+                    if NON_SIZED_INTRINSICS.contains(&l)
+                        || (root_now && l == LangItem::Sized)
+                    {
+                        return Ok(true);
+                    }
+                }
+                for &clause in def.supertraits {
+                    if let PClause::Trait { trait_: sup_tr, .. } = clause
+                        && !seen[..seen_len].contains(&sup_tr)
+                        && seen_len < MAX_SUPERTRAITS
+                        && sp < MAX_SUPERTRAITS
+                    {
+                        seen[seen_len] = sup_tr;
+                        seen_len += 1;
+                        stack[sp] = sup_tr;
+                        sp += 1;
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Returns `true` iff `ty` (after peeling `&`/`&mut`) is a trait object whose principal or
+    /// auto trait is an intrinsic soundness trait or marked `#[blaze::coherent]` (Rule 1).
+    fn dyn_has_intrinsic_or_coherent_trait(&mut self, ty: Ty) -> Result<bool, Stop> {
+        let inner = peel_ref_ty(self.ty, ty);
+        if let TyView::Dynamic(preds) = self.ty.view(inner) {
+            let n = self.ty.list_len(preds);
+            for i in 0..n {
+                match self.ty.view(self.ty.list_get(preds, i)) {
+                    TyView::ExTrait(tr, _) | TyView::ExAuto(tr) => {
+                        if self.is_intrinsic_or_coherent_trait(tr)? {
+                            return Ok(true);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Classifies whether `callee`'s `using` parameter at `param_index` is an ordinary concrete
+    /// capability, a forbidden intrinsic/coherent trait, a monomorphized generic scoped behavioral
+    /// trait parameter (`O: OrdStrategy<T>`), or a dynamic scoped trait object (`&dyn OrdStrategy<T>`).
+    fn classify_scoped_using_param(
+        &mut self,
+        call: ExprId,
+        callee: ItemKey,
+        sig: &FnSig<'_>,
+        param_index: u32,
+        param_name: Name,
+        req_ty: Ty,
+        alloc: Alloc<'a>,
+    ) -> Result<ScopedParamKind<'a>, Stop> {
+        let req_ty = self.ty.shallow_resolve(req_ty);
+        let (req_ref_mutbl, req_inner) = match self.ty.view(req_ty) {
+            TyView::Ref(m, inner) => (Some(m), self.ty.shallow_resolve(inner)),
+            _ => (None, req_ty),
+        };
+
+        // Form B: Trait-object scoped trait parameter (`using ord: &dyn OrdStrategy<T>`).
+        if let TyView::Dynamic(ex_preds) = self.ty.view(req_inner) {
+            let mut bounds: Vec<(ItemKey, TyList), Alloc<'a>> = Vec::new_in(alloc);
+            let n = self.ty.list_len(ex_preds);
+            for i in 0..n {
+                match self.ty.view(self.ty.list_get(ex_preds, i)) {
+                    TyView::ExTrait(tr, tail_args) => {
+                        if self.is_intrinsic_or_coherent_trait(tr)? {
+                            return Ok(ScopedParamKind::ForbiddenIntrinsic);
+                        }
+                        bounds.push((tr, tail_args));
+                    }
+                    TyView::ExAuto(tr) => {
+                        if self.is_intrinsic_or_coherent_trait(tr)? {
+                            return Ok(ScopedParamKind::ForbiddenIntrinsic);
+                        }
+                        bounds.push((tr, TyList::EMPTY));
+                    }
+                    _ => {}
+                }
+            }
+            if !bounds.is_empty() {
+                return Ok(ScopedParamKind::Dynamic { req_ref_mutbl, bounds });
+            }
+        }
+
+        // Form A: Generic scoped trait parameter (`using ord: O` / `using ord: &O` where
+        // `O: OrdStrategy<T>` — including `impl Trait` anonymous type parameters).
+        // Inspect the callee's uninstantiated signature so we classify accurately even if an
+        // earlier `select()` already unified a sole-impl type variable.
+        let Some(&sig_input) = sig.inputs.get(param_index as usize) else {
+            return Ok(ScopedParamKind::Concrete);
+        };
+        let sig_inner = match sig.types.node(sig_input) {
+            Ok(PNode::Ref(_, inner)) => inner,
+            _ => sig_input,
+        };
+        let Ok(PNode::Param(gen_idx)) = sig.types.node(sig_inner) else {
+            return Ok(ScopedParamKind::Concrete);
+        };
+        let Some(&(_, _, fargs)) = self.callees.iter().rev().find(|&&(e, _, _)| e == call) else {
+            return Ok(ScopedParamKind::Concrete);
+        };
+        let preds = self.reads.predicates(callee)?;
+        let sized_lang = self.lang(LangItem::Sized)?;
+        let mut bounds: Vec<(ItemKey, TyList), Alloc<'a>> = Vec::new_in(alloc);
+        let mut saw_sized = false;
+        for &clause in preds.clauses {
+            let PClause::Trait { trait_, args } = clause else { continue };
+            let Ok(list) = preds.types.list(args) else { continue };
+            let Some(&first) = list.first() else { continue };
+            if preds.types.node(first) != Ok(PNode::Param(gen_idx)) {
+                continue;
+            }
+            if sized_lang == Some(trait_) {
+                saw_sized = true;
+                continue;
+            }
+            if self.is_intrinsic_or_coherent_trait(trait_)? {
+                return Ok(ScopedParamKind::ForbiddenIntrinsic);
+            }
+            let full = self.lower_list(preds.types, args, fargs, Cause::Expr(call))?;
+            let full_len = self.ty.list_len(full);
+            let mut tail: Vec<Ty, Alloc<'a>> =
+                Vec::with_capacity_in(full_len.saturating_sub(1) as usize, alloc);
+            for i in 1..full_len {
+                tail.push(self.ty.shallow_resolve(self.ty.list_get(full, i)));
+            }
+            let tail_list = self.mk_list(tail.as_slice())?;
+            bounds.push((trait_, tail_list));
+        }
+        if bounds.is_empty() && saw_sized && param_name == Name::of("sized") {
+            return Ok(ScopedParamKind::ForbiddenIntrinsic);
+        }
+        if !bounds.is_empty() {
+            return Ok(ScopedParamKind::Generic { req_ref_mutbl, req_inner, bounds });
+        }
+        Ok(ScopedParamKind::Concrete)
+    }
+
+    /// Checks whether `cand_self` satisfies every behavioral trait bound in `bounds`.
+    fn satisfies_all_scoped_bounds(
+        &mut self,
+        cand_self: Ty,
+        bounds: &[(ItemKey, TyList)],
+        alloc: Alloc<'a>,
+    ) -> Result<bool, Stop> {
+        let cand_self = self.ty.shallow_resolve(cand_self);
+        for &(tr, tail) in bounds {
+            let tail_len = self.ty.list_len(tail);
+            let mut full: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(1 + tail_len as usize, alloc);
+            full.push(cand_self);
+            for i in 0..tail_len {
+                full.push(self.ty.shallow_resolve(self.ty.list_get(tail, i)));
+            }
+            let args = self.mk_list(full.as_slice())?;
+            if !self.goal_holds_certain(Goal::Trait { trait_: tr, args })? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Checks whether `ty` is an unrestricted zero-sized witness type constructible with zero
+    /// runtime state (`()` -> `ItemKey(0)`, or a non-generic fieldless single-variant `struct`
+    /// with no capability/handle/immovable/non-exhaustive restrictions -> `adt_key`).
+    fn zero_sized_witness_adt(&mut self, ty: Ty) -> Result<Option<ItemKey>, Stop> {
+        let ty = self.ty.shallow_resolve(ty);
+        match self.ty.view(ty) {
+            TyView::Tuple(l) if self.ty.list_len(l) == 0 => Ok(Some(ItemKey(0))),
+            TyView::Adt(adt_key, _) => {
+                let Some(adt) = self.reads.adt(adt_key)? else {
+                    return Ok(None);
+                };
+                if adt.kind == AdtKind::Struct
+                    && adt.generics == 0
+                    && adt.variants.len() == 1
+                    && adt.fields.is_empty()
+                {
+                    let attrs = self.reads.attrs(adt_key)?;
+                    let restricted = TypeAttrs::CAPABILITY
+                        | TypeAttrs::HANDLE
+                        | TypeAttrs::IMMOVABLE
+                        | TypeAttrs::NON_EXHAUSTIVE;
+                    if (attrs.0 & restricted) == 0 {
+                        return Ok(Some(adt_key));
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Rule 3 (Canonical Default Fallback): when no explicit `with` or enclosing `using` binding
+    /// supplies a scoped behavioral trait instance, resolves the trait's zero-sized canonical
+    /// default witness from:
+    /// 1. An associated type default named `Canonical` or `Default` (`type Canonical = NaturalOrd;`),
+    /// 2. A trailing trait generic parameter default (`trait OrdStrategy<T, Canonical = NaturalOrd>`),
+    /// 3. The zero-sized unit witness `()` (`impl<T: Ord> Ord<T> for ()`).
+    fn find_canonical_default_witness(
+        &mut self,
+        call: ExprId,
+        bounds: &[(ItemKey, TyList)],
+        alloc: Alloc<'a>,
+    ) -> Result<Option<(Ty, ItemKey)>, Stop> {
+        let Some(&(primary_tr, primary_tail)) = bounds.first() else {
+            return Ok(None);
+        };
+        let Some(tdef) = self.reads.trait_def(primary_tr)? else {
+            return Ok(None);
+        };
+        let tail_len = self.ty.list_len(primary_tail);
+        let mut lower_buf: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(1 + tail_len as usize, alloc);
+        lower_buf.push(self.common.unit);
+        for i in 0..tail_len {
+            lower_buf.push(self.ty.shallow_resolve(self.ty.list_get(primary_tail, i)));
+        }
+        let lower_args = self.mk_list(lower_buf.as_slice())?;
+
+        // 1. Associated type `Canonical` or `Default` with a default type.
+        for a in tdef.assoc_types {
+            if (a.name == Name::of("Canonical") || a.name == Name::of("Default"))
+                && let Some(default_pty) = a.default
+            {
+                let witness_ty =
+                    self.lower(tdef.types, default_pty, Lower::Args(lower_args), Cause::Expr(call))?;
+                let witness_ty = self.ty.shallow_resolve(witness_ty);
+                if let Some(adt_key) = self.zero_sized_witness_adt(witness_ty)?
+                    && self.satisfies_all_scoped_bounds(witness_ty, bounds, alloc)?
+                {
+                    return Ok(Some((witness_ty, adt_key)));
+                }
+            }
+        }
+
+        // 2. Trailing trait generic parameter default (e.g. `OrdStrategy<T, Canonical = NaturalOrd>`).
+        if let TraitDefaults::Known(defs) = tdef.defaults {
+            for &default_pty in defs.iter().rev().flatten() {
+                let witness_ty =
+                    self.lower(tdef.types, default_pty, Lower::Args(lower_args), Cause::Expr(call))?;
+                let witness_ty = self.ty.shallow_resolve(witness_ty);
+                if let Some(adt_key) = self.zero_sized_witness_adt(witness_ty)?
+                    && self.satisfies_all_scoped_bounds(witness_ty, bounds, alloc)?
+                {
+                    return Ok(Some((witness_ty, adt_key)));
+                }
+            }
+        }
+
+        // 3. Zero-sized unit witness `()` (e.g. `impl<T: Ord> Ord<T> for ()`).
+        let unit = self.common.unit;
+        if self.satisfies_all_scoped_bounds(unit, bounds, alloc)? {
+            return Ok(Some((unit, ItemKey(0))));
+        }
+
+        Ok(None)
+    }
+
+    /// Resolves one scoped behavioral trait `using` parameter (`Generic` or `Dynamic`) enforcing:
+    /// - Rule 2: explicit `with` (or enclosing `using`) bindings ONLY — never random locals or regions.
+    /// - Rule 3: canonical zero-sized default fallback when no `with` binding is active.
+    /// - Rule 4: zero ambiguity — two active `with` bindings in the same scope frame produce
+    ///   `DiagCode::AmbiguousScopedInstance` naming both conflicting `with` spans.
+    fn resolve_scoped_trait_param(
+        &mut self,
+        call: ExprId,
+        ord_u32: u32,
+        param_name: Name,
+        req_ty: Ty,
+        kind: ScopedParamKind<'a>,
+        ctx_frames: &[usize],
+        ctx_bindings: &[ActiveCap],
+        resolved_here: &mut Vec<(PatId, bool), Alloc<'a>>,
+        pat_closure_depth: &[u16],
+        closure_rcaps: &mut [RcapSet],
+        alloc: Alloc<'a>,
+    ) -> Result<(), Stop> {
+        let (is_dynamic, req_ref_mutbl, req_inner_opt, bounds) = match kind {
+            ScopedParamKind::Generic { req_ref_mutbl, req_inner, bounds } => {
+                (false, req_ref_mutbl, Some(req_inner), bounds)
+            }
+            ScopedParamKind::Dynamic { req_ref_mutbl, bounds } => (true, req_ref_mutbl, None, bounds),
+            ScopedParamKind::ForbiddenIntrinsic => {
+                self.diag(
+                    DiagCode::IntrinsicTraitNotScopable,
+                    At::Expr(call),
+                    About::expected_named(req_ty, param_name),
+                );
+                return Ok(());
+            }
+            ScopedParamKind::Concrete => return Ok(()),
+        };
+        let req_is_mut = matches!(req_ref_mutbl, Some(Mutbl::Mut));
+
+        // Search lexical frames from innermost outward; ONLY explicit `with` or forwarded `using`
+        // bindings participate (Rule 2: random `let` locals and `region` bindings are ignored).
+        let mut chosen: Option<(ActiveCap, UsingPassMode, Option<Ty>)> = None;
+        let mut ambiguous_pair: Option<(ActiveCap, ActiveCap)> = None;
+
+        let mut fi = ctx_frames.len();
+        while fi > 0 {
+            fi -= 1;
+            let start = ctx_frames[fi];
+            let end = ctx_frames.get(fi + 1).copied().unwrap_or(ctx_bindings.len());
+            let frame = &ctx_bindings[start..end];
+
+            let mut first: Option<(ActiveCap, UsingPassMode, Option<Ty>)> = None;
+            let mut second: Option<ActiveCap> = None;
+
+            for &cap in frame {
+                if !matches!(cap.origin, CapOrigin::With | CapOrigin::UsingParam) {
+                    continue;
+                }
+                let cap_ty = self.ty.shallow_resolve(cap.ty);
+                let matched_here = if is_dynamic {
+                    if let Some(direct) = match_capability(self.ty, cap, req_ty) {
+                        Some((direct, None))
+                    } else {
+                        // Concrete scoped witness coerced to `&dyn Trait` via `UsingPassMode::Unsize`.
+                        match req_ref_mutbl {
+                            Some(Mutbl::Not) => {
+                                let (cand_self, reborrow) = match self.ty.view(cap_ty) {
+                                    TyView::Ref(_, inner) => (self.ty.shallow_resolve(inner), true),
+                                    _ => (cap_ty, false),
+                                };
+                                let dyn_inner = peel_ref_ty(self.ty, req_ty);
+                                let unsize_ok = if let Some(unsize_tr) = self.lang(LangItem::Unsize)? {
+                                    let u_args = self.mk_list(&[cand_self, dyn_inner])?;
+                                    self.goal_holds_certain(Goal::Trait {
+                                        trait_: unsize_tr,
+                                        args: u_args,
+                                    })?
+                                } else {
+                                    true
+                                };
+                                if unsize_ok
+                                    && self.satisfies_all_scoped_bounds(cand_self, &bounds, alloc)?
+                                {
+                                    Some((UsingPassMode::Unsize { reborrow }, None))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        }
+                    }
+                } else {
+                    let req_inner = req_inner_opt.unwrap_or(req_ty);
+                    let candidate = match req_ref_mutbl {
+                        None => Some((cap_ty, UsingPassMode::CopyLocal)),
+                        Some(Mutbl::Not) => match self.ty.view(cap_ty) {
+                            TyView::Ref(Mutbl::Not, inner) => {
+                                Some((self.ty.shallow_resolve(inner), UsingPassMode::CopyLocal))
+                            }
+                            TyView::Ref(Mutbl::Mut, inner) => Some((
+                                self.ty.shallow_resolve(inner),
+                                UsingPassMode::Reborrow { mutbl: Mutbl::Not },
+                            )),
+                            _ => Some((cap_ty, UsingPassMode::Borrow { mutbl: Mutbl::Not })),
+                        },
+                        Some(Mutbl::Mut) => match self.ty.view(cap_ty) {
+                            TyView::Ref(Mutbl::Mut, inner) => Some((
+                                self.ty.shallow_resolve(inner),
+                                UsingPassMode::Reborrow { mutbl: Mutbl::Mut },
+                            )),
+                            _ if cap.is_mut => {
+                                Some((cap_ty, UsingPassMode::Borrow { mutbl: Mutbl::Mut }))
+                            }
+                            _ => None,
+                        },
+                    };
+                    if let Some((cand_self, pass)) = candidate {
+                        let ty_compatible = self.is_ty_var(req_inner)
+                            || ty_eq(self.ty, cand_self, req_inner, 0);
+                        if ty_compatible
+                            && self.satisfies_all_scoped_bounds(cand_self, &bounds, alloc)?
+                        {
+                            Some((pass, Some(cand_self)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some((pass, unify_ty)) = matched_here {
+                    if first.is_none() {
+                        first = Some((cap, pass, unify_ty));
+                    } else if second.is_none() {
+                        second = Some(cap);
+                    }
+                }
+            }
+
+            if let Some((first_cap, pass, unify_ty)) = first {
+                if let Some(second_cap) = second {
+                    ambiguous_pair = Some((first_cap, second_cap));
+                } else {
+                    chosen = Some((first_cap, pass, unify_ty));
+                }
+                break;
+            }
+        }
+
+        // Rule 4: never silently guess priority between two matching `with` bindings in one frame.
+        if let Some((first_cap, second_cap)) = ambiguous_pair {
+            let first_range = self.body.pat_range(first_cap.pat);
+            let second_range = self.body.pat_range(second_cap.pat);
+            self.diag(
+                DiagCode::AmbiguousScopedInstance,
+                At::Expr(call),
+                About::ambiguous_scoped(
+                    req_ty,
+                    param_name,
+                    first_cap.name,
+                    first_range,
+                    second_cap.name,
+                    second_range,
+                ),
+            );
+            return Ok(());
+        }
+
+        if let Some((cap, pass, unify_ty)) = chosen {
+            if let (Some(req_inner), Some(cand_self)) = (req_inner_opt, unify_ty)
+                && self.is_ty_var(req_inner)
+            {
+                let _ = self.unify(req_inner, cand_self)?;
+            }
+            let final_req_ty = self.ty.shallow_resolve(req_ty);
+            if resolved_here
+                .iter()
+                .any(|&(prev_pat, prev_mut)| prev_pat == cap.pat && (prev_mut || req_is_mut))
+            {
+                self.diag(
+                    DiagCode::AmbiguousCapability,
+                    At::Expr(call),
+                    About::expected_named(final_req_ty, param_name),
+                );
+                return Ok(());
+            }
+            resolved_here.push((cap.pat, req_is_mut));
+            if !closure_rcaps.is_empty() {
+                let p_depth = pat_closure_depth.get(cap.pat.ix()).copied().unwrap_or(0) as usize;
+                let cap_class = self.classify_using_cap_class(cap.ty, false)?;
+                for (k, rc_frame) in closure_rcaps.iter_mut().enumerate() {
+                    if k + 1 > p_depth {
+                        let _ = rc_frame.insert(ReachCap::direct(cap_class)).is_ok();
+                    }
+                }
+            }
+            self.call_using_args.push((call, ord_u32, cap.pat, pass, final_req_ty));
+            return Ok(());
+        }
+
+        // Rule 3: Canonical Default Fallback when no active `with` binding is in scope.
+        if !req_is_mut
+            && let Some((witness_ty, witness_adt)) =
+                self.find_canonical_default_witness(call, &bounds, alloc)?
+        {
+            let compatible = match req_inner_opt {
+                Some(req_inner) => {
+                    if self.is_ty_var(req_inner) {
+                        self.unify(req_inner, witness_ty)?
+                    } else {
+                        ty_eq(self.ty, req_inner, witness_ty, 0)
+                    }
+                }
+                None => true,
+            };
+            if compatible {
+                let final_req_ty = self.ty.shallow_resolve(req_ty);
+                let pass = UsingPassMode::CanonicalDefault {
+                    witness_adt,
+                    by_ref: req_ref_mutbl.is_some(),
+                };
+                self.call_using_args.push((call, ord_u32, PatId(u32::MAX), pass, final_req_ty));
+                return Ok(());
+            }
+        }
+
+        self.diag(
+            DiagCode::MissingCapability,
+            At::Expr(call),
+            About::expected_named(req_ty, param_name),
+        );
+        Ok(())
+    }
+
     /// Checks whether active capability binding `cap` can satisfy `req_ty` either directly
     /// (exact match, borrow, reborrow) or via `#[blaze::provide]` (`Provide<C>::provide(&self)`).
     fn match_capability_for_call(
@@ -1801,6 +2399,35 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let req_ty = self.ty.shallow_resolve(self.ty.list_get(using_tys, ord_u32));
             let req_is_mut = matches!(self.ty.view(req_ty), TyView::Ref(Mutbl::Mut, _));
 
+            // Unified scoped behavioral trait instance resolution (Rules 1–4):
+            // handles `using ord: O` / `using ord: &O` (where `O: OrdStrategy<T>`) and
+            // `using ord: &dyn OrdStrategy<T>` before falling through to concrete capability lookup.
+            let scoped_kind = self.classify_scoped_using_param(
+                call,
+                callee,
+                &sig,
+                u.param_index,
+                u.name,
+                req_ty,
+                alloc,
+            )?;
+            if !matches!(scoped_kind, ScopedParamKind::Concrete) {
+                self.resolve_scoped_trait_param(
+                    call,
+                    ord_u32,
+                    u.name,
+                    req_ty,
+                    scoped_kind,
+                    ctx_frames,
+                    ctx_bindings,
+                    &mut resolved_here,
+                    pat_closure_depth,
+                    closure_rcaps,
+                    alloc,
+                )?;
+                continue;
+            }
+
             let mut chosen: Option<(ActiveCap, UsingPassMode, Option<(ItemKey, TyList)>)> = None;
             let mut ambiguous = false;
 
@@ -1824,7 +2451,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 name: r.name,
                                 ty: self.ty.shallow_resolve(self.local_ty[owner_pat.ix()]),
                                 is_mut: bind_info(&self.body, owner_pat).is_some_and(|(_, m)| m),
-                                is_with: false,
+                                origin: CapOrigin::Region,
                             })
                     });
                 if let Some(cap) = owner_cap

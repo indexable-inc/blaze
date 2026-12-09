@@ -185,6 +185,15 @@ pub enum UsingPassMode {
     /// Coerce via `#[blaze::provide]` (`Provide<C>::provide(&local)` when `reborrow == false`,
     /// or `Provide<C>::provide(&*local)` when `reborrow == true` for a `&T`/`&mut T` binding).
     Convert { fn_key: ItemKey, reborrow: bool },
+    /// Synthesize a canonical zero-sized behavioral trait witness at the call site when no
+    /// lexical `with` scope overrides a scoped trait `using` parameter (Rule 3).
+    /// `witness_adt` is the zero-sized ADT key (or `ItemKey(0)` for unit `()`); when `by_ref`
+    /// is `false` the ZST passes by value (0 bytes in ABI), and when `by_ref` is `true` a shared
+    /// reference to a temporary ZST witness is passed.
+    CanonicalDefault { witness_adt: ItemKey, by_ref: bool },
+    /// Borrow (or reborrow when `reborrow == true`) a concrete scoped trait-instance binding and
+    /// unsize it to `&dyn Trait<...>` at the call site.
+    Unsize { reborrow: bool },
 }
 
 /// One resolved implicit `using` capability argument threaded at a call or method call site.

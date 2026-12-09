@@ -239,7 +239,8 @@ fn run_case<T: Tys>(case: &CaseA, decls: &[(u32, &DeclA)], tys: &mut T) -> Parse
                     Expect::Ok => Orphan::Ok,
                     Expect::NotLocal => Orphan::NotLocal,
                     Expect::Uncovered(i) => Orphan::UncoveredParam(i),
-                    _ => return Err(CaseError { line, what: "orphan expects ok, not_local or uncovered(i)".to_string() }),
+                    Expect::CoherentNotScopable => Orphan::CoherentTraitNotScopable,
+                    _ => return Err(CaseError { line, what: "orphan expects ok, not_local, uncovered(i) or coherent_not_scopable".to_string() }),
                 };
                 match r {
                     Ok(o) => out.push((line, o == want, format!("{want:?}"), format!("{o:?}"))),

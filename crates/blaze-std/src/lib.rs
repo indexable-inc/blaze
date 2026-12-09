@@ -312,6 +312,9 @@ pub mod net;
 pub mod network;
 /// Handing a URL to the user's default application: `Opener`, narrowed to a scheme.
 pub mod opener;
+/// Scoped behavioral ordering & hashing strategies (`OrdStrategy`, `EqStrategy`, `HashStrategy`,
+/// `NaturalOrd`, `ReverseOrd`, `AsciiCaseInsensitiveOrd`, `WeightedOrd`, `StrategyMap`, `StrategySet`).
+pub mod order;
 /// RFC 4226 HOTP, RFC 6238 TOTP (`otpauth://`), RFC 4648 & Crockford Base32, and RFC 7468 PEM armor.
 pub mod otp;
 pub use crate::otp::{base32, pem};
@@ -744,6 +747,9 @@ pub mod hash {
     pub use blaze_hash::{
         Blake3Hasher, BuildKeyHasher, FixedHasher, FixedState, KeyHasher, SipHasher, SipKey,
     };
+    pub use crate::order::{
+        AsciiCaseInsensitiveHash, DefaultHash, HashStrategy, StrategyMap, StrategySet,
+    };
 }
 
 /// Identity: a [`id::ContentId`] is the BLAKE3 of what a thing is under its domain, an
@@ -796,6 +802,10 @@ pub mod sort {
         LSD_FROM, RadixKey, TINY, binary_search, cmp, contains, dedup, eq, is_sorted, kernels,
         lower_bound, lsd_from, max, min, position, sort, sort_by_key_in, sort_in,
         sort_stable_by_in, sort_stable_in, sort_unstable, sort_unstable_by,
+    };
+    pub use crate::order::{
+        AsciiCaseInsensitiveOrd, ByKeyOrd, EqStrategy, NaturalOrd, OrdStrategy, ReverseOrd,
+        WeightedOrd, binary_search_with, is_sorted_with, sort_with,
     };
 }
 

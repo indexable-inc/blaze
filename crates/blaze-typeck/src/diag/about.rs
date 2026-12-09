@@ -39,6 +39,16 @@ pub(crate) enum About {
     Unsafe(UnsafeOp),
     /// A call refused inside a constant context ([`Because::ConstCall`], E0015 or unstable const fn).
     ConstCall(ConstCallOp),
+    /// Two active `with` bindings in the same scope frame ambiguously satisfy a scoped behavioral
+    /// trait `using` parameter ([`Because::AmbiguousScoped`]).
+    AmbiguousScoped {
+        expected: Ty,
+        name: Name,
+        first_name: Name,
+        first_range: Range,
+        second_name: Name,
+        second_range: Range,
+    },
 }
 
 impl About {
@@ -81,6 +91,18 @@ impl About {
     pub(crate) const fn path(last: Option<Name>) -> About {
         About::Path { last }
     }
+
+    /// Two conflicting `with` bindings in the same scope frame for a scoped behavioral trait `using` param.
+    pub(crate) const fn ambiguous_scoped(
+        expected: Ty,
+        name: Name,
+        first_name: Name,
+        first_range: Range,
+        second_name: Name,
+        second_range: Range,
+    ) -> About {
+        About::AmbiguousScoped { expected, name, first_name, first_range, second_name, second_range }
+    }
 }
 
 impl PendingDiag {
@@ -97,6 +119,24 @@ impl PendingDiag {
             About::Rule { rule, says } => (None, None, None, Some(Because::Reference { rule, says })),
             About::Unsafe(op) => (None, None, None, Some(Because::Unsafe(op))),
             About::ConstCall(op) => (None, None, None, Some(Because::ConstCall(op))),
+            About::AmbiguousScoped {
+                expected,
+                name,
+                first_name,
+                first_range,
+                second_name,
+                second_range,
+            } => (
+                Some(expected),
+                None,
+                Some(name),
+                Some(Because::AmbiguousScoped {
+                    first_name,
+                    first_range,
+                    second_name,
+                    second_range,
+                }),
+            ),
         };
         PendingDiag { code, at, expected, found, name, because, unmet: None, why: None, undecided: None, said: Said(()) }
     }

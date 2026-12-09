@@ -59,6 +59,8 @@ struct TraitRow {
     lang: Option<LangItem>,
     /// `auto trait`: implemented structurally where no impl could apply.
     auto: bool,
+    /// Additional trait flags (`TraitFlags::COHERENT`, `TraitFlags::DROP_WITH`, etc.).
+    flags: TraitFlags,
     supers: Vec<PClause>,
     assoc: Vec<AssocTyDef>,
     /// Its members' dyn-compatibility facts, known: each associated type and fn as made,
@@ -764,7 +766,7 @@ impl Fx {
             .collect();
         let assoc = assoc.iter().map(|&n| AssocTyDef { name: Name::of(n), item: ItemKey(crate::infer::assoc_def(key, Name::of(n))), default: None }).collect();
         let defaults = std::vec![None; generics.saturating_sub(1) as usize];
-        self.traits.push(TraitRow { key, generics, lang: None, auto: false, supers, assoc, dyn_members, defaults });
+        self.traits.push(TraitRow { key, generics, lang: None, auto: false, flags: TraitFlags::default(), supers, assoc, dyn_members, defaults });
         self.paths.push((std::vec![Name::of(name)], Def::Trait(key)));
         key
     }
@@ -789,6 +791,23 @@ impl Fx {
     pub fn auto(&mut self, k: ItemKey) {
         if let Some(t) = self.traits.iter_mut().find(|t| t.key == k) {
             t.auto = true;
+        }
+    }
+
+    /// Marks `trait_` as `#[blaze::coherent]` (`TraitFlags::COHERENT`).
+    pub fn coherent(&mut self, k: ItemKey) {
+        if let Some(t) = self.traits.iter_mut().find(|t| t.key == k) {
+            t.flags.0 |= TraitFlags::COHERENT;
+        }
+    }
+
+    /// Sets a default type on associated type `assoc_name` of `trait_`.
+    pub fn set_assoc_default(&mut self, trait_: ItemKey, assoc_name: &str, default: PTy) {
+        let name = Name::of(assoc_name);
+        if let Some(t) = self.traits.iter_mut().find(|t| t.key == trait_)
+            && let Some(a) = t.assoc.iter_mut().find(|a| a.name == name)
+        {
+            a.default = Some(default);
         }
     }
 
@@ -1379,7 +1398,7 @@ impl World for Fx {
     fn trait_def(&self, _: Seal, trait_: ItemKey) -> Fetch<Option<TraitDef<'_>>> {
         Ok(self.trait_row(trait_).map(|t| TraitDef {
             generics: t.generics,
-            flags: TraitFlags(if t.auto { TraitFlags::AUTO } else { 0 }),
+            flags: TraitFlags(t.flags.0 | if t.auto { TraitFlags::AUTO } else { 0 }),
             lang: t.lang,
             supertraits: &t.supers,
             assoc_types: &t.assoc,

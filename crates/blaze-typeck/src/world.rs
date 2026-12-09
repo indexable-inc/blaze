@@ -243,6 +243,9 @@ impl TraitFlags {
     pub const SELF_STATIC: u32 = 1 << 7;
     /// `#[blaze::drop_with]`: contextual teardown trait (`DropWith<C>`) for `#[blaze::linear]` types.
     pub const DROP_WITH: u32 = 1 << 8;
+    /// `#[blaze::coherent]`: globally coherent soundness trait that can never be scoped via `with`
+    /// or `#[blaze::scoped_impl]`.
+    pub const COHERENT: u32 = 1 << 9;
 
     pub const fn has(self, bits: u32) -> bool {
         self.0 & bits != 0

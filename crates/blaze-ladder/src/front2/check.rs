@@ -1917,6 +1917,39 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
                 _ => "ambiguous `using` capability: multiple bindings in scope satisfy the required capability; disambiguate with `with (...)` or `T in r`".into(),
             }
         }
+        None if d.code == tc::DiagCode::IntrinsicTraitNotScopable => {
+            let cap_name = spell_name(d.name);
+            let cap_ty = ty(d.expected).or_else(|| ty(d.found));
+            match (cap_name, cap_ty.as_deref()) {
+                (Some(n), Some(t)) => concat(&[
+                    "intrinsic or `#[blaze::coherent]` trait capability `",
+                    n,
+                    ": ",
+                    t,
+                    "` cannot be scoped or overridden via `with`; soundness traits (`Copy`, `Drop`, `DropWith`, `Send`, `Sync`, `Sized`, `Unpin`, `Freeze`) stay globally coherent",
+                ]),
+                (Some(n), None) => concat(&[
+                    "intrinsic or `#[blaze::coherent]` trait capability `",
+                    n,
+                    "` cannot be scoped or overridden via `with`; soundness traits (`Copy`, `Drop`, `DropWith`, `Send`, `Sync`, `Sized`, `Unpin`, `Freeze`) stay globally coherent",
+                ]),
+                _ => "intrinsic or `#[blaze::coherent]` trait cannot be scoped or overridden via `with`; soundness traits stay globally coherent".into(),
+            }
+        }
+        None if d.code == tc::DiagCode::AmbiguousScopedInstance => {
+            let cap_name = spell_name(d.name);
+            let cap_ty = ty(d.expected);
+            match (cap_name, cap_ty.as_deref()) {
+                (Some(n), Some(t)) => concat(&[
+                    "ambiguous scoped trait instance for `using ",
+                    n,
+                    ": ",
+                    t,
+                    "`: multiple active `with` bindings in the same scope match",
+                ]),
+                _ => "ambiguous scoped trait instance: multiple active `with` bindings in the same scope match".into(),
+            }
+        }
         None if d.code == tc::DiagCode::RegionEscape => match ty(d.found) {
             Some(t) => concat(&[
                 "region-owned value of type `",
@@ -2092,6 +2125,14 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
                     format!(
                         "convergent GPU operation requires `{req_s}` control flow, but branch at {}..{} is `{actual_s}`",
                         branch_range.start, branch_range.end
+                    )
+                }
+                tc::Because::AmbiguousScoped { first_name, first_range, second_name, second_range } => {
+                    let first_s = spell_name(Some(first_name)).unwrap_or("first");
+                    let second_s = spell_name(Some(second_name)).unwrap_or("second");
+                    format!(
+                        "ambiguous scoped trait instance: both `with {first_s} = ...` (at {}..{}) and `with {second_s} = ...` (at {}..{}) satisfy this `using` requirement in the same scope",
+                        first_range.start, first_range.end, second_range.start, second_range.end
                     )
                 }
                 tc::Because::Unmet { .. }

@@ -14,7 +14,7 @@ use blaze_own::{Alloc, Vec};
 use crate::assembly::{AStep, BuiltinSource, Cand, Cx, Done, MergeInfo, Merger, Source, Step, Via};
 use crate::canon::RespId;
 use crate::error::{SolveError, Stop};
-use crate::facts::{Facts, ImplHeader, ImplPolarity, TraitFlags};
+use crate::facts::{Facts, ImplFlags, ImplHeader, ImplPolarity, TraitFlags};
 use crate::term::{Certainty, Def, Flags, GoalSource, Lang, List, Polarity, Pred, Ty, TyKind, TypingMode, VarKind};
 use crate::tys::Tys;
 
@@ -408,6 +408,11 @@ fn step_env<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, i: u32
 fn step_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, impl_: Def) -> Result<Step, Stop> {
     let (_, gargs, polarity) = parts(cx.goal.pred)?;
     let h = cx.impl_header(impl_)?;
+    // `#[blaze::scoped_impl]` impls never enter ambient global trait selection; they are
+    // injected strictly through explicit lexical `with` scopes.
+    if h.flags.has(ImplFlags::SCOPED) {
+        return Ok(Step::No);
+    }
     let max = match (h.polarity, polarity) {
         (ImplPolarity::Reservation, _) => match cx.mode {
             TypingMode::Coherence => Certainty::Ambiguous,

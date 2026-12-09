@@ -904,6 +904,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             if c != call {
                 continue;
             }
+            if matches!(pass, crate::columns::UsingPassMode::CanonicalDefault { .. }) {
+                continue;
+            }
             if cp.bound.get(binding.ix()).copied().unwrap_or(true) {
                 continue;
             }
@@ -919,9 +922,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 }
                 crate::columns::UsingPassMode::Borrow { mutbl: Mutbl::Not }
                 | crate::columns::UsingPassMode::Reborrow { mutbl: Mutbl::Not }
-                | crate::columns::UsingPassMode::Convert { .. } => {
+                | crate::columns::UsingPassMode::Convert { .. }
+                | crate::columns::UsingPassMode::Unsize { .. } => {
                     self.borrow(cp, place, PlaceMode::ImmBorrow);
                 }
+                crate::columns::UsingPassMode::CanonicalDefault { .. } => {}
             }
         }
         Ok(())
