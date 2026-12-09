@@ -389,7 +389,7 @@ fn is_local_path_or_url(tok: &str) -> bool {
 
 /// Walk completed arguments after a subcommand, returning the number of positional arguments seen
 /// so far, or `None` if the active token is being consumed as the value of a preceding flag.
-fn count_positionals(args: &[Token<'_>], takes_value: fn(&str) -> bool) -> Option<usize> {
+fn count_positionals(args: &[Token<'_>], takes_value: impl Fn(&str) -> bool) -> Option<usize> {
     let mut pos = 0usize;
     let mut after_double_dash = false;
     let mut expecting_value = false;
@@ -614,33 +614,25 @@ fn detect_brew(rest: &[Token<'_>]) -> Option<RemoteProvider> {
     Some(RemoteProvider::Homebrew)
 }
 
-fn is_blaze_value_flag(flag: &str) -> bool {
-    matches!(
-        flag,
-        "-p" | "--package"
-            | "--bin"
-            | "-o"
-            | "--output"
-            | "--target"
-            | "--grants"
-            | "--grant"
-            | "--workers"
-            | "--status-every"
-            | "--color"
-            | "--view"
-            | "--origin"
-            | "--origin-key"
-            | "--driver"
-            | "--block-scopes"
-    )
-}
-
 fn detect_blaze<'s>(rest: &[Token<'_>], active_text: &'s str) -> Option<(RemoteProvider, &'s str, usize)> {
     let sub = rest.first()?.raw;
     if !matches!(sub, "run" | "check" | "build" | "test") {
         return None;
     }
-    let pos = count_positionals(&rest[1..], is_blaze_value_flag)?;
+    let spec = crate::blaze_app::find_subcommand(sub)?.spec;
+    // Keep ordinary value-taking options in sync with the parser's command spec.
+    let pos = count_positionals(&rest[1..], |flag| {
+        spec.opts.iter().any(|opt| {
+            if opt.default_missing_value.is_some() || opt.rest_until_flag {
+                return false;
+            }
+            if let Some(long) = flag.strip_prefix("--") {
+                long == opt.long
+            } else {
+                flag.strip_prefix('-').is_some_and(|tail| tail.chars().eq(opt.short))
+            }
+        })
+    })?;
     if pos != 0 {
         return None;
     }
@@ -2251,7 +2243,7 @@ mod tests {
             }
 
             // Options with values before `github:` are skipped cleanly.
-            let with_opts = "blaze run -p app --grant net github:tokio-rs/tok";
+            let with_opts = "blaze run -p app --grant net --stack-protector none github:tokio-rs/tok";
             let ctx = detect_remote_context(with_opts, alloc).expect("opts before github:");
             assert_eq!(ctx.query.as_str(), "tokio-rs/tok");
             assert_eq!(&with_opts[ctx.replace_start..], "tokio-rs/tok");

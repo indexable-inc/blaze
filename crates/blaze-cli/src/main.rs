@@ -159,6 +159,8 @@ mod work;
 mod check_command;
 mod ci_command;
 mod inspect_command;
+mod doctor_command;
+mod size_command;
 mod prove_command;
 mod engine_answer;
 mod engine_answer_rows;
@@ -1058,6 +1060,9 @@ pub(crate) fn parse_flags_in<'a>(
     };
     let mut flags = Flags::empty();
     flags.subcommand = parsed.active_command().name;
+    if matches!(parsed.opt("stack-protector"), Some("strong" | "all")) {
+        return Err(CliError::Usage("--stack-protector=strong and --stack-protector=all require code-generation support that this command does not yet have"));
+    }
     let positionals = parsed.pre_passthrough_positionals();
     if positionals.len() > 1 {
         return Err(CliError::Usage("one checkout directory at most"));
@@ -1784,6 +1789,8 @@ fn command(
         "check" => check_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "ci" => ci_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "inspect" => inspect_command::run(cx, args, fs, out, err, heap),
+        "size" => size_command::run(cx, args, fs, env, out, heap),
+        "doctor" => doctor_command::run(cx, args, fs, env, &clock, out),
         "prove" => prove_command::run(cx, args, fs, out, err, heap),
         "why" => engine_check::why(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         // Hidden: the edit path's forward wake over the stored answer, dry (D187; engine_dry.rs).

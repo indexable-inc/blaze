@@ -13,6 +13,7 @@
 //! | [`native_so`] | the same record as an ELF shared object for arm64 Linux: RELA (RELATIVE, GLOB_DAT/ABS64, TLSDESC, TLS_TPREL64), `.gnu.hash`, one `DT_NEEDED` per soname, `PT_TLS`, `PT_GNU_RELRO` over the Got (NATIVE.md W5) |
 //! | [`sign`] | the ad-hoc code signature (one code directory of SHA-256 page hashes) |
 //! | [`elf`] | the ELF writer: PIE, `PT_INTERP`, the dynamic section, RELA, `PT_GNU_RELRO`, `PT_GNU_STACK`, a build id of the content |
+//! | [`dwarf`] | DWARF 4 source line tables resolved against final function placement |
 //! | [`check`] | readers that check a written file against the formats' structures (bounds, alignment, fixups, page hashes) |
 //! | [`linker_diff`] | structural inspection and comparison of Mach-O and ELF binaries |
 //! | [`export`] | the one entry ([`export::export`]) and the command's report ([`export::Exported::report`]) |
@@ -31,6 +32,7 @@ mod bytes;
 pub mod bundle;
 pub mod check;
 mod commands;
+pub mod dwarf;
 pub mod eh_out;
 pub mod elf;
 pub mod error;
@@ -57,6 +59,7 @@ pub use blaze_tier::record::{
     read as read_record, seal as seal_record, seal_x86_64 as seal_x86_64_record,
 };
 pub use error::ExportError;
+pub use dwarf::{DebugFunctionLines, DebugLineFile, DebugLineInfo, DebugLineRow};
 pub use export::{
     DeltaRefusal, DeltaResult, Exported, MaterializeRecordError, MaterializedRecord, Panics,
     export_records, export_records_dylib, export_records_dylib_par,
@@ -65,6 +68,7 @@ pub use export::{
     export_records_par_into_sink_with_slots_and_link_mode, export_records_par_into_slices_with_slots,
     export_records_par_into_slices_with_slots_and_link_mode, export_records_par_macho_delta,
     export_records_par_with_link_mode, export_records_par_with_sections,
+    export_records_par_with_debug_lines, export_records_with_debug_lines,
     export_records_par_with_slots, export_records_with_link_mode, export_records_with_sections,
     export_records_with_slots, materialize_record_bytes, raw_record_digest, read_macho_uuid,
     read_producer, records_delta_inputs_digest, summarize_records_incremental, summarize_records_macho_delta,

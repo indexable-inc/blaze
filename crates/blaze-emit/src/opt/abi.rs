@@ -667,12 +667,22 @@ fn compound_members<'a>(view: View<'a>, ty: Ty) -> &'a [u16] {
 /// Returns `true` if `ty` lives in the AArch64 FP/NEON register bank (`v0..v31`).
 #[inline]
 const fn is_fp_or_vec(ty: Ty) -> bool {
-    ty.is_float() || ty.is_vector()
+    match super::soft_fp_abi::scalar_soft_width(ty) {
+        Some(_) => true,
+        None => ty.is_float() || ty.is_vector(),
+    }
 }
 
 /// Returns the byte size and alignment step (8 or 16) for a spilled argument of type `ty`.
 #[inline]
 const fn stack_arg_step(ty: Ty) -> u32 {
+    use super::soft_fp_abi::{FpAbiTarget, RegWidth, scalar_soft_width};
+    let standard = FpAbiTarget::Aapcs64 { apple: false };
+    match scalar_soft_width(ty) {
+        Some(RegWidth::Bits16) => return standard.stack_slot(2),
+        Some(RegWidth::Bits128) => return standard.stack_slot(16),
+        _ => {}
+    }
     if ty.is_vector() || ty.bits(64) > 64 {
         16
     } else {

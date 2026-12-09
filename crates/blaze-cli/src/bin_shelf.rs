@@ -270,6 +270,10 @@ impl GenerationRecord {
 fn read_generations(root: &ShelfRoot, alloc: Alloc<'_>) -> Result<Option<Vec<GenerationRecord>>, BinShelfError> {
     let path = root.generations_path();
     let Some(bytes) = read_optional(&path)? else { return Ok(None) };
+    decode_generations(&path, &bytes, alloc).map(Some)
+}
+
+fn decode_generations(path: &Path, bytes: &[u8], alloc: Alloc<'_>) -> Result<Vec<GenerationRecord>, BinShelfError> {
     let mut gens = Vec::new();
     for (index, line) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
         let invalid = |detail| BinShelfError::InvalidHistory {
@@ -285,7 +289,22 @@ fn read_generations(root: &ShelfRoot, alloc: Alloc<'_>) -> Result<Option<Vec<Gen
         }
         gens.push(generation);
     }
-    Ok(Some(gens))
+    Ok(gens)
+}
+
+/// Interpret the shelf's history for the doctor without opening or repairing the shelf.
+pub(crate) fn doctor_history<'a>(
+    bytes: &[u8],
+    current: Option<&str>,
+    snapshot_exists: impl Fn(&str) -> bool,
+    snapshots: impl Iterator<Item = &'a str>,
+    alloc: Alloc<'_>,
+) -> Result<(usize, usize, usize), BinShelfError> {
+    let generations = decode_generations(Path::new(BINS_GENERATIONS), bytes, alloc)?;
+    let broken = generations.iter().filter(|generation| !snapshot_exists(generation.hash())).count();
+    let plan = plan_gc_retention(&generations, current, DEFAULT_KEEP_RECENT);
+    let evictable = snapshots.filter(|hash| plan.retained_hashes.binary_search_by(|name| name.as_str().cmp(hash)).is_err()).count();
+    Ok((generations.len(), broken, evictable))
 }
 
 fn list_generations(root: &ShelfRoot, alloc: Alloc<'_>) -> Result<(Vec<GenerationRecord>, Option<ShortHash>), BinShelfError> {

@@ -345,7 +345,21 @@ const BUILD_FLAGS: &[FlagSpec<'static>] = &[
     },
 ];
 
+const STACK_PROTECTOR: OptSpec<'static> = OptSpec {
+    long: "stack-protector",
+    value_name: "MODE",
+    default: Some("none"),
+    help: "Stack protection mode (only none is currently available for this command)",
+    possible_values: &[
+        PossibleValue { name: "none", .. },
+        PossibleValue { name: "strong", .. },
+        PossibleValue { name: "all", .. },
+    ],
+    ..
+};
+
 const BUILD_OPTS: &[OptSpec<'static>] = &[
+    STACK_PROTECTOR,
     OptSpec {
         long: "manifest-path",
         value_name: "PATH",
@@ -545,6 +559,7 @@ const RUN_FLAGS: &[FlagSpec<'static>] = &[
 ];
 
 const RUN_OPTS: &[OptSpec<'static>] = &[
+    STACK_PROTECTOR,
     OptSpec {
         long: "manifest-path",
         value_name: "PATH",
@@ -750,6 +765,7 @@ const TEST_FLAGS: &[FlagSpec<'static>] = &[
 ];
 
 const TEST_OPTS: &[OptSpec<'static>] = &[
+    STACK_PROTECTOR,
     OptSpec {
         long: "manifest-path",
         value_name: "PATH",
@@ -976,6 +992,31 @@ const INSPECT_CMD: CommandSpec<'static> = CommandSpec {
     flags: INSPECT_FLAGS,
     opts: INSPECT_OPTS,
     positionals: INSPECT_POSITIONALS,
+    accepts_passthrough: false,
+    ..
+};
+
+const SIZE_CMD: CommandSpec<'static> = CommandSpec {
+    name: "size",
+    about: "Report binary section and symbol sizes",
+    usage_args: "<bin> [--save-baseline <path>] [--diff <baseline>] [--json]",
+    flags: &[FlagSpec { long: "json", help: "Emit JSON", .. }],
+    opts: &[
+        OptSpec { long: "save-baseline", value_name: "PATH", value_hint: ValueHint::FilePath, help: "Save the current report as JSON", .. },
+        OptSpec { long: "diff", value_name: "BASELINE", value_hint: ValueHint::FilePath, help: "Compare against a saved report", .. },
+    ],
+    positionals: &[PositionalSpec { name: "BIN", required: true, value_hint: ValueHint::FilePath, help: "Binary to analyze", .. }],
+    ..
+};
+
+const DOCTOR_CMD: CommandSpec<'static> = CommandSpec {
+    name: "doctor",
+    about: "Check store, installation, and filesystem health",
+    usage_args: "[--verify-store] [--json]",
+    flags: &[
+        FlagSpec { long: "verify-store", help: "Verify store segment and record contents", .. },
+        FlagSpec { long: "json", help: "Emit JSON", .. },
+    ],
     accepts_passthrough: false,
     ..
 };
@@ -2126,6 +2167,8 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
     SubcommandSpec { name: "test", about: TEST_CMD.about, spec: &TEST_CMD, .. },
     SubcommandSpec { name: "ci", about: CI_CMD.about, spec: &CI_CMD, .. },
     SubcommandSpec { name: "inspect", about: INSPECT_CMD.about, spec: &INSPECT_CMD, .. },
+    SubcommandSpec { name: "size", about: SIZE_CMD.about, spec: &SIZE_CMD, .. },
+    SubcommandSpec { name: "doctor", about: DOCTOR_CMD.about, spec: &DOCTOR_CMD, .. },
     SubcommandSpec { name: "prove", about: PROVE_CMD.about, spec: &PROVE_CMD, .. },
     SubcommandSpec { name: "why", about: WHY_CMD.about, spec: &WHY_CMD, .. },
     SubcommandSpec { name: "explain", about: EXPLAIN_CMD.about, spec: &EXPLAIN_CMD, .. },
@@ -2363,6 +2406,44 @@ mod tests {
     };
 
     use super::{BLAZE_APP, find_subcommand, render_usage, to_cli_spec_in};
+
+    #[test]
+    fn size_and_doctor_accept_their_documented_options() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ParseOutcome::Matched(size) = parse_in(
+            &BLAZE_APP, &["size", "a.out", "--save-baseline", "new.json", "--diff", "old.json", "--json"], alloc,
+        ).expect("size command") else { panic!("expected size matches") };
+        bstd::test::assert_eq!(size.positional(0), Some("a.out"));
+        bstd::test::assert_eq!(size.opt("save-baseline"), Some("new.json"));
+        bstd::test::assert_eq!(size.opt("diff"), Some("old.json"));
+        assert!(size.flag("json"));
+        assert!(parse_in(&BLAZE_APP, &["size", "--json"], alloc).is_err());
+        let ParseOutcome::Matched(doctor) = parse_in(
+            &BLAZE_APP, &["doctor", "--verify-store", "--json"], alloc,
+        ).expect("doctor command") else { panic!("expected doctor matches") };
+        assert!(doctor.flag("verify-store"));
+        assert!(doctor.flag("json"));
+        assert!(parse_in(&BLAZE_APP, &["doctor", "--", "extra"], alloc).is_err());
+    }
+
+    #[test]
+    fn stack_protector_modes_are_validated_for_build_run_and_test() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for command in ["build", "run", "test"] {
+            let ParseOutcome::Matched(defaults) = parse_in(&BLAZE_APP, &[command], alloc)
+                .expect("command defaults") else { panic!("expected command matches") };
+            bstd::test::assert_eq!(defaults.opt("stack-protector"), Some("none"));
+            for mode in ["none", "strong", "all"] {
+                let ParseOutcome::Matched(parsed) = parse_in(&BLAZE_APP, &[command, "--stack-protector", mode], alloc)
+                    .expect("stack protector mode") else { panic!("expected command matches") };
+                bstd::test::assert_eq!(parsed.opt("stack-protector"), Some(mode));
+            }
+            let ParseOutcome::Matched(inline) = parse_in(&BLAZE_APP, &[command, "--stack-protector=strong"], alloc)
+                .expect("inline stack protector mode") else { panic!("expected command matches") };
+            bstd::test::assert_eq!(inline.opt("stack-protector"), Some("strong"));
+            assert!(parse_in(&BLAZE_APP, &[command, "--stack-protector", "invalid"], alloc).is_err());
+        }
+    }
 
     #[test]
     fn affected_selection_flags_are_test_only() {
@@ -2878,9 +2959,10 @@ mod tests {
             "  │  Did you mean   blaze run -- seize       │\n",
             "  ╰──────────────────────────────────────────╯\n",
             "\n",
-            "  commands: check, build, run, test, ci, inspect, prove, why, explain, clean, gc,\n",
-            "            peer, toolchain, warm-toolchain, store, completions, man, prof, top,\n",
-            "            query, codemod, rpc, mcp, deploy, update, env, home, os, self, version\n",
+            "  commands: check, build, run, test, ci, inspect, size, doctor, prove, why,\n",
+            "            explain, clean, gc, peer, toolchain, warm-toolchain, store,\n",
+            "            completions, man, prof, top, query, codemod, rpc, mcp, deploy, login,\n",
+            "            logout, update, env, home, os, self, version\n",
             "  run blaze --help for full usage\n",
         );
         assert_eq!(rp, expected_tty_plain);
@@ -2901,7 +2983,7 @@ mod tests {
         let expected_plain = concat!(
             "error: unknown command `tun`\n",
             "  fix: Did you mean `blaze run -- seize`\n",
-            "  commands: check, build, run, test, ci, inspect, prove, why, explain, clean, gc, peer, toolchain, warm-toolchain, store, completions, man, prof, top, query, codemod, rpc, mcp, deploy, update, env, home, os, self, version\n",
+            "  commands: check, build, run, test, ci, inspect, size, doctor, prove, why, explain, clean, gc, peer, toolchain, warm-toolchain, store, completions, man, prof, top, query, codemod, rpc, mcp, deploy, login, logout, update, env, home, os, self, version\n",
             "  run `blaze --help` for full usage\n",
         );
         assert_eq!(p, expected_plain);
