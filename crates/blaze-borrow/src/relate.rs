@@ -369,7 +369,16 @@ impl<A: Allocator + Copy> AskArgs for Keyer<'_, '_, '_, A> {
         match self.walk.node(s) {
             Ok(PNode::Adt(k, _)) => Some(crate::inst::SelfShape::Adt(k)),
             Ok(PNode::Ref(m, _)) => Some(crate::inst::SelfShape::Ref(m)),
+            Ok(PNode::Ptr(m, _)) => Some(crate::inst::SelfShape::Ptr(m)),
             Ok(PNode::Tuple(_)) => self.walk.kids_of(s).ok().map(|k| crate::inst::SelfShape::Tuple(k.len())),
+            Ok(PNode::Bool) => Some(crate::inst::SelfShape::Bool),
+            Ok(PNode::Char) => Some(crate::inst::SelfShape::Char),
+            Ok(PNode::Int(i)) => Some(crate::inst::SelfShape::Int(i)),
+            Ok(PNode::Uint(u)) => Some(crate::inst::SelfShape::Uint(u)),
+            Ok(PNode::Float(f)) => Some(crate::inst::SelfShape::Float(f)),
+            Ok(PNode::Str) => Some(crate::inst::SelfShape::Str),
+            Ok(PNode::Slice(_)) => Some(crate::inst::SelfShape::Slice),
+            Ok(PNode::Array(..)) => Some(crate::inst::SelfShape::Array),
             _ => None,
         }
     }

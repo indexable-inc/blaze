@@ -732,7 +732,11 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
         let env = self.meta(e)?;
         let types = self.types.get(range_of(env.types_start, env.types_len)).ok_or(Bad::StepBound)?;
         Ok(match env.mode {
-            Mode::Owner { .. } => TypeAt::Rigid,
+            Mode::Owner { .. } if env.types_len == 0 => TypeAt::Rigid,
+            Mode::Owner { .. } => match usize::try_from(t).ok().and_then(|i| types.get(i)) {
+                Some(Some(side)) => TypeAt::Bound(*side),
+                _ => return Err(Bad::TypeArg { index: t }),
+            },
             Mode::Item { bindable, .. } => match types.get(t as usize) {
                 Some(Some(side)) => TypeAt::Bound(*side),
                 Some(None) if bindable => TypeAt::Unbound { env: e, param: t },
@@ -914,6 +918,11 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
             let regs_start = u32::try_from(envs.regs.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
             let late_start = u32::try_from(envs.late.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
             let types_start = u32::try_from(envs.types.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
+            let types_len = u32::try_from(generics.types.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
+            envs.types.reserve(generics.types.len());
+            for a in generics.types {
+                envs.types.push(Some(Side::caller(*a)));
+            }
             // The binder's variables, fresh once each, in column order (inputs, then output).
             for t in inputs.iter().chain(core::iter::once(&output)) {
                 for r in t.col {
@@ -934,7 +943,7 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
                 late_start,
                 late_len,
                 types_start,
-                types_len: 0,
+                types_len,
             });
             id
         }

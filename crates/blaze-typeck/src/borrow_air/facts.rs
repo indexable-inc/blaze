@@ -10,7 +10,7 @@ use crate::region_facts::{
     ClauseView, ColView, Outlives, ParamsView, RegionFacts, RegionsUnread, SigRegions, UnreadWhy,
 };
 use crate::regions::{Arity, MOST_REGION_STEPS, NotKnown, Region, Unknown, region_arity};
-use crate::{Checked, ExprId, ItemKey, List, Mutbl, Name, PNode, PTy, PTys};
+use crate::{Checked, ExprId, FloatTy, IntTy, ItemKey, List, Mutbl, Name, PNode, PTy, PTys, UintTy};
 
 /// What the lowering needs to know about an ADT (flow.md section 7, question (e)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,7 +84,16 @@ pub enum FieldRegion {
 pub enum SelfShape {
     Adt(ItemKey),
     Ref(Mutbl),
+    Ptr(Mutbl),
     Tuple(u32),
+    Bool,
+    Char,
+    Int(IntTy),
+    Uint(UintTy),
+    Float(FloatTy),
+    Str,
+    Slice,
+    Array,
 }
 
 /// The enclosing trait impl of the body owner, when the body is a method of a trait impl

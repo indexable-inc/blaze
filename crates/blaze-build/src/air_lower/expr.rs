@@ -155,7 +155,7 @@ using alloc: Alloc<'a> {
             }
         }
         let promoted = adjusted.first().copied().filter(|(kind, _)| {
-            matches!(kind, AdjustKind::Borrow { mutbl: Mutbl::Not, raw: false, .. })
+            matches!(kind, AdjustKind::Borrow { raw: false, .. })
                 && self.checked.promoted.binary_search(&expr).is_ok()
         });
         let (current, adjusted) = if let Some((_, ty)) = promoted
@@ -418,7 +418,9 @@ using alloc: Alloc<'a> {
                     // This record contains the original base. The index is evaluated at runtime.
                     let raw = self.check_type(self.raw_ty(base_expr)?)?;
                     let pointee = self.ground_types[raw.index()];
-                    let reference = self.new_type(PNode::Ref(Mutbl::Not, pointee))?;
+                    let mutbl =
+                        if self.checked.index_is_mut(expr) { Mutbl::Mut } else { Mutbl::Not };
+                    let reference = self.new_type(PNode::Ref(mutbl, pointee))?;
                     let address = self.constant(reference, ConstKind::Promoted(expr.0))?;
                     let address = self.to_place(address, base_expr)?;
                     let base = self.project(address, Proj::Deref, raw)?;
