@@ -178,6 +178,74 @@ fn the_bit_set_and_the_sparse_set() {
     assert!(chunked.contains(3000) && !chunked.contains(2999) && sparse.contains(5));
 }
 
+#[test]
+fn canonical_containers_round_trip_with_an_allocator_capability() {
+    use crate::cap::{
+        BitCol, Buckets, FlatMap, FlatSet, Lists, Map, OrderMap, OrderSet, Set, SmallTagCol, Soa,
+        String, Vec,
+    };
+
+    let (_io, cx) = task();
+    let erased = Erased::new(cx.frame());
+    with alloc = erased.handle() {
+        let buckets = Buckets::<u32, 2>::from_tagged_slice(&[(1, 7), (0, 3)]);
+        assert_eq!(buckets.bucket(0), &[3]);
+        assert_eq!(buckets.bucket(1), &[7]);
+        buckets.free();
+
+        let mut lists = Lists::new();
+        assert_eq!(lists.push_slice(&[3u32, 7]), 0);
+        assert_eq!(lists.row(0), &[3, 7]);
+        lists.free();
+
+        let mut bits = BitCol::new();
+        let mut tags = SmallTagCol::<2>::new();
+        bits.push(true);
+        tags.push(3);
+        assert_eq!((bits.count_ones(), tags.get(0)), (1, Some(3)));
+        bits.free();
+        tags.free();
+
+        let mut flat_map = FlatMap::new();
+        let mut flat_set = FlatSet::new();
+        assert_eq!(flat_map.insert(7u32, "seven"), None);
+        assert!(flat_set.insert(3u32));
+        assert_eq!(flat_map.get(&7), Some(&"seven"));
+        assert!(flat_set.contains(&3));
+        flat_map.free();
+        flat_set.free();
+
+        let mut soa = Soa::<(u32, u8)>::new();
+        let mut vec = Vec::new();
+        let string = String::from_str("seven");
+        soa.push((7, 3));
+        vec.push(7u32);
+        assert_eq!(soa.columns(), (&[7][..], &[3][..]));
+        assert_eq!(vec.as_slice(), &[7]);
+        assert_eq!(string.as_str(), "seven");
+        soa.free();
+        vec.free();
+        string.free();
+
+        let mut map = Map::new();
+        let mut set = Set::new();
+        let mut order_map = OrderMap::new();
+        let mut order_set = OrderSet::new();
+        assert_eq!(map.insert(7u32, "seven"), None);
+        assert!(set.insert(3u32));
+        assert_eq!(order_map.insert(7u32, "seven"), None);
+        assert!(order_set.insert(3u32));
+        assert_eq!(map.get(&7), Some(&"seven"));
+        assert!(set.contains(&3));
+        assert_eq!(order_map.get_index(0), Some((&7, &"seven")));
+        assert_eq!(order_set.get_index(0), Some(&3));
+        map.free();
+        set.free();
+        order_map.free();
+        order_set.free();
+    };
+}
+
 /// An error whose words are 30 pieces of seven three-byte characters: 630 bytes.
 #[derive(Debug)]
 struct Long;

@@ -93,8 +93,9 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     // the 6 functional-style lints (`blaze::manual_any_all_find` ..
     // `blaze::manual_option_result_combinator`), plus `blaze::prefer_expect_over_allow`,
     // `blaze::wildcard_in_ir_match`, `blaze::swallowed_error_cause`, and the six Blaze
-    // edition source gates.
-    assert_eq!(blaze_lints().len(), 318);
+    // edition source gates, plus `blaze::duplicate_container`.
+    assert_eq!(blaze_lints().len(), 319);
+    assert_eq!(crate::lint("blaze::duplicate_container").expect("blaze::duplicate_container").default_level, Level::Allow);
     assert_eq!(crate::lint("blaze::unused_dependency").expect("blaze::unused_dependency").default_level, Level::Deny);
     assert!(!lint.is_externally_loaded);
     // The compiler's own and the release build's; blaze-lints loads every other.

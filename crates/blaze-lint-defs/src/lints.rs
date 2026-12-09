@@ -710,4 +710,6 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::blaze_edition_as_cast", Allow, "forbids silent numeric and raw-pointer `as` casts in Blaze editions")
         .externally_loaded(),
+    l("blaze::duplicate_container", Allow, "detects legacy duplicate container types and transitional `Cap*` aliases (`AVec`, `BVec`, `AString`, `FrameVec`, `UnmanagedVec`, `CapVec`, ...) superseded by the single canonical `using alloc: Alloc<'_>` containers (`Vec`, `String`, `Soa`, `Map`, `Set`, `Box`, `Buckets`, `Lists`, `BitCol`, `SmallTagCol`, `FlatMap`, `FlatSet`)")
+        .externally_loaded(),
 ];

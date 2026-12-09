@@ -40,6 +40,7 @@ mod blaze_edition_forget;
 mod blaze_edition_macro_rules;
 mod blaze_edition_manual_future;
 mod blaze_edition_proc_macro;
+pub(crate) mod duplicate_container;
 pub(crate) mod branch_divergent_inner_loop;
 pub(crate) mod capability_shadowed;
 pub(crate) mod clone_in_loop;
@@ -138,6 +139,7 @@ pub(crate) const MODULES: &[&Module] = &[
     &blaze_edition_deref_impl::RULE,
     &blaze_edition_manual_future::RULE,
     &blaze_edition_as_cast::RULE,
+    &duplicate_container::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
@@ -559,7 +561,7 @@ fn path_end(view: &View<'_, '_>, mut at: usize) -> Option<(usize, usize)> {
     }
 }
 
-const STREAM_TEMPLATES: [Template; 21] = [
+const STREAM_TEMPLATES: [Template; 22] = [
     Template::QueryOption,
     Template::RawKeyBytes,
     Template::FreestandingBound,
@@ -581,6 +583,7 @@ const STREAM_TEMPLATES: [Template; 21] = [
     Template::ImpureCombinatorCapture,
     Template::ManualOptionResultCombinator,
     Template::PreferExpectOverAllow,
+    Template::DuplicateContainer,
 ];
 
 const STREAM_MASK: u128 = {
@@ -700,6 +703,9 @@ impl<'u> Stream<'u> {
         }
         if rules.runs(Rule::VerifiedByConstruction) {
             self.verification.token(view, &mut self.findings.sink(Template::VerifiedByConstruction, alloc), i);
+        }
+        if matches!(tok.k, K::Ident | K::Raw) && rules.runs(Rule::DuplicateContainer) {
+            duplicate_container::check_at(view, &mut self.findings.sink(Template::DuplicateContainer, alloc), i);
         }
         if tok.k == K::Ident {
             if rules.runs(Rule::ManualWireCodec) && view.colons(i + 1) {

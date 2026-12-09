@@ -149,7 +149,6 @@ pub mod brand;
 pub mod btree;
 pub mod buckets;
 pub mod byte_cursor;
-#[cfg(not(blaze_stage0_rustc))]
 pub mod cap;
 pub mod cow;
 pub mod deque;
