@@ -37,6 +37,8 @@ pub(crate) fn literal<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker>
     if p.at_regex_string() {
         p.error("regex pattern literals (`re\"...\"`) are only valid in pattern position under a Blaze edition");
         p.bump_remap(REGEX_STRING);
+    } else if p.at_f_string() {
+        p.bump_remap(F_STRING);
     } else {
         p.bump_any();
     }
@@ -90,6 +92,9 @@ pub(super) fn atom_expr<S: Sink>(
     }
     if !r.forbid_structs && p.at_contextual_kw(T![defer]) && p.nth(1) == T!['{'] {
         return Some((defer_expr(p), BlockLike::Block));
+    }
+    if at_errdefer_expr(p, r) {
+        return Some(errdefer_expr(p));
     }
     if at_with_numeric_expr(p) {
         return Some((with_numeric_expr(p), BlockLike::Block));
@@ -851,6 +856,40 @@ fn defer_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     p.bump_remap(T![defer]);
     block_expr(p);
     m.complete(p, DEFER_EXPR)
+}
+
+/// Whether `p` is positioned at a contextual Zig-style error-only cleanup expression:
+/// `errdefer { ... }` or `errdefer <expr>`.
+///
+/// Leaves ordinary identifiers (`let errdefer = 1;`, `errdefer(x)`, `errdefer.foo`, `errdefer + 1`)
+/// 100% untouched.
+fn at_errdefer_expr<S: Sink>(p: &Parser<'_, S>, r: Restrictions) -> bool {
+    if !p.at_contextual_kw(T![errdefer]) {
+        return false;
+    }
+    let next = p.nth(1);
+    if next == T!['{'] {
+        return !r.forbid_structs;
+    }
+    EXPR_FIRST.contains(next)
+        && !matches!(
+            next,
+            T!['('] | T!['['] | T![.] | T![&] | T![*] | T![-] | T![:] | T![<] | T![|] | T![!]
+        )
+}
+
+fn errdefer_expr<S: Sink>(p: &mut Parser<'_, S>) -> (CompletedMarker, BlockLike) {
+    assert!(p.at_contextual_kw(T![errdefer]));
+    let m = p.start();
+    p.bump_remap(T![errdefer]);
+    let blocklike = if p.at(T!['{']) {
+        block_expr(p);
+        BlockLike::Block
+    } else {
+        expr(p);
+        BlockLike::NotBlock
+    };
+    (m.complete(p, ERRDEFER_EXPR), blocklike)
 }
 
 fn at_with_numeric_expr<S: Sink>(p: &Parser<'_, S>) -> bool {

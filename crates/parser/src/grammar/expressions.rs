@@ -311,37 +311,39 @@ fn current_op<S: Sink>(p: &Parser<'_, S>) -> (u8, SyntaxKind, Associativity) {
     match p.current() {
         T![|] if p.at(T![||])  => (3,  T![||],  Left),
         T![|] if p.at(T![|=])  => (1,  T![|=],  Right),
-        T![|]                  => (6,  T![|],   Left),
+        T![|] if p.at(T![|>])  => (7,  T![|>],  Left),
+        T![|]                  => (8,  T![|],   Left),
+        T![?] if p.at(T![?:])  => (6,  T![?:],  Right),
         T![>] if p.at(T![>>=]) => (1,  T![>>=], Right),
-        T![>] if p.at(T![>>])  => (9,  T![>>],  Left),
+        T![>] if p.at(T![>>])  => (11, T![>>],  Left),
         T![>] if p.at(T![>=])  => (5,  T![>=],  Left),
         T![>]                  => (5,  T![>],   Left),
         T![=] if p.at(T![==])  => (5,  T![==],  Left),
         T![=] if !p.at(T![=>]) => (1,  T![=],   Right),
         T![<] if p.at(T![<=])  => (5,  T![<=],  Left),
         T![<] if p.at(T![<<=]) => (1,  T![<<=], Right),
-        T![<] if p.at(T![<<])  => (9,  T![<<],  Left),
+        T![<] if p.at(T![<<])  => (11, T![<<],  Left),
         T![<]                  => (5,  T![<],   Left),
         T![+] if p.at(T![+=])  => (1,  T![+=],  Right),
-        T![+]                  => (10, T![+],   Left),
+        T![+]                  => (12, T![+],   Left),
         T![^] if p.at(T![^=])  => (1,  T![^=],  Right),
-        T![^]                  => (7,  T![^],   Left),
+        T![^]                  => (9,  T![^],   Left),
         T![%] if p.at(T![%=])  => (1,  T![%=],  Right),
-        T![%]                  => (11, T![%],   Left),
+        T![%]                  => (13, T![%],   Left),
         T![&] if p.at(T![&=])  => (1,  T![&=],  Right),
         // If you update this, remember to update `expr_let()` too.
         T![&] if p.at(T![&&])  => (4,  T![&&],  Left),
-        T![&]                  => (8,  T![&],   Left),
+        T![&]                  => (10, T![&],   Left),
         T![/] if p.at(T![/=])  => (1,  T![/=],  Right),
-        T![/]                  => (11, T![/],   Left),
+        T![/]                  => (13, T![/],   Left),
         T![*] if p.at(T![*=])  => (1,  T![*=],  Right),
-        T![*]                  => (11, T![*],   Left),
+        T![*]                  => (13, T![*],   Left),
         T![.] if p.at(T![..=]) => (2,  T![..=], Left),
         T![.] if p.at(T![..])  => (2,  T![..],  Left),
         T![!] if p.at(T![!=])  => (5,  T![!=],  Left),
         T![-] if p.at(T![-=])  => (1,  T![-=],  Right),
-        T![-]                  => (10, T![-],   Left),
-        T![as]                 => (12, T![as],  Left),
+        T![-]                  => (12, T![-],   Left),
+        T![as]                 => (14, T![as],  Left),
 
         _                      => NOT_AN_OP
     }
@@ -387,7 +389,10 @@ fn expr_bp_here<S: Sink>(
     let (mut lhs, mut blocklike) = match lhs(p, r) {
         Some((lhs, blocklike)) => {
             let lhs = lhs.extend_to(p, m);
-            if r.ends_stmt(lhs.kind(), blocklike) {
+            // `?:` (Elvis) and `|>` (pipe) can never start a statement, so allow block-like
+            // expressions such as `try { user?.profile?.email } ?: default` to continue cleanly
+            // into them even in statement/tail position.
+            if r.ends_stmt(lhs.kind(), blocklike) && !p.at(T![?:]) && !p.at(T![|>]) {
                 // test stmt_bin_expr_ambiguity
                 // fn f() {
                 //     let _ = {1} & 2;
@@ -592,7 +597,9 @@ fn postfix_expr<S: Sink>(
                     break;
                 }
             },
-            T![?] => try_expr(p, lhs),
+            // Keep `x?`, `x?.field`, and `x??` 100% standard Rust `TRY_EXPR`; only break out
+            // of postfix parsing when `?` starts the joint Elvis operator `?:`.
+            T![?] if !p.at(T![?:]) => try_expr(p, lhs),
             _ => break,
         };
         allow_calls = true;

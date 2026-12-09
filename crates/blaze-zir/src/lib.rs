@@ -61,7 +61,8 @@ pub use fingerprint::{
     ItemFingerprint, ItemIdentityKey, ItemSigHash, SpanMap, SpanMapView,
 };
 pub use header::{
-    GenericsError, HeaderError, ImplHeader, declared_lifetimes, impl_header, impl_may_dangle_params,
+    GenericsError, HeaderError, ImplHeader, declared_lifetimes, impl_delegate_expr, impl_header,
+    impl_may_dangle_params,
 };
 pub use outline::{
     Bodies, ITEM_DOMAIN, NAMES_DOMAIN, Outline, OutlineErrors, OutlineItem, OutlineScratch, SIGNATURE_DOMAIN,

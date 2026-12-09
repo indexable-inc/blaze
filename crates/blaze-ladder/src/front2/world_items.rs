@@ -1060,7 +1060,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 // resolution asks every trait in scope, and a trait that declares no such item
                 // is no candidate, so its head (refused or not) is never read for this name
                 // (member_names.rs; the made head answers from the same member list).
-                Some(ItemDetail::Trait | ItemDetail::Impl) if !super::member_names::may_declare(self.names, lib, name) => Ok(None),
+                Some(ItemDetail::Trait | ItemDetail::Impl) if !super::member_names::may_declare_assoc(self.names, lib, name) => Ok(None),
                 Some(ItemDetail::Trait | ItemDetail::Impl) => self.want(container),
                 _ => Ok(None),
             };

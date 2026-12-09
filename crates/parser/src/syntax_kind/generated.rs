@@ -407,6 +407,16 @@ pub enum SyntaxKind {
     // others so every earlier kind keeps its discriminant.
     REGEX_STRING,
     REGEX_PAT,
+    // Track U55 ergonomics: Kotlin Elvis (`?:`), pipe (`|>`), contextual trait delegation (`by`),
+    // error-only cleanup (`errdefer`), and expression string interpolation (`f"..."`), appended
+    // after the others so every earlier kind keeps its discriminant.
+    QUESTION_COLON,
+    PIPE_GT,
+    BY_KW,
+    ERRDEFER_KW,
+    ERRDEFER_EXPR,
+    IMPL_DELEGATE,
+    F_STRING,
     #[doc(hidden)]
     __LAST,
 }
@@ -544,6 +554,9 @@ impl SyntaxKind {
             | MACHINE_TRANSITION
             | REGEX_STRING
             | REGEX_PAT
+            | ERRDEFER_EXPR
+            | IMPL_DELEGATE
+            | F_STRING
             | OR_PAT
             | PARAM
             | PARAM_LIST
@@ -681,6 +694,8 @@ impl SyntaxKind {
             SHR => Some(">>"),
             SHLEQ => Some("<<="),
             SHREQ => Some(">>="),
+            QUESTION_COLON => Some("?:"),
+            PIPE_GT => Some("|>"),
             SELF_TYPE_KW => Some("Self"),
             ABSTRACT_KW => Some("abstract"),
             AS_KW => Some("as"),
@@ -783,6 +798,8 @@ impl SyntaxKind {
             MACHINE_KW => Some("machine"),
             STATE_KW => Some("state"),
             ON_KW => Some("on"),
+            BY_KW => Some("by"),
+            ERRDEFER_KW => Some("errdefer"),
             YEET_KW => Some("yeet"),
             ASYNC_KW => Some("async"),
             AWAIT_KW => Some("await"),
@@ -911,6 +928,8 @@ impl SyntaxKind {
             MACHINE_KW => true,
             STATE_KW => true,
             ON_KW => true,
+            BY_KW => true,
+            ERRDEFER_KW => true,
             YEET_KW => true,
             _ => false,
         }
@@ -1027,6 +1046,8 @@ impl SyntaxKind {
             MACHINE_KW => true,
             STATE_KW => true,
             ON_KW => true,
+            BY_KW => true,
+            ERRDEFER_KW => true,
             YEET_KW => true,
             _ => false,
         }
@@ -1086,6 +1107,8 @@ impl SyntaxKind {
                 | SHR
                 | SHLEQ
                 | SHREQ
+                | QUESTION_COLON
+                | PIPE_GT
         )
     }
     pub fn is_literal(self) -> bool {
@@ -1202,6 +1225,8 @@ macro_rules ! T_ {
     [>>] => { $ crate :: SyntaxKind :: SHR };
     [<<=] => { $ crate :: SyntaxKind :: SHLEQ };
     [>>=] => { $ crate :: SyntaxKind :: SHREQ };
+    [?:] => { $ crate :: SyntaxKind :: QUESTION_COLON };
+    [|>] => { $ crate :: SyntaxKind :: PIPE_GT };
     [Self] => { $ crate :: SyntaxKind :: SELF_TYPE_KW };
     [abstract] => { $ crate :: SyntaxKind :: ABSTRACT_KW };
     [as] => { $ crate :: SyntaxKind :: AS_KW };
@@ -1304,6 +1329,8 @@ macro_rules ! T_ {
     [machine] => { $ crate :: SyntaxKind :: MACHINE_KW };
     [state] => { $ crate :: SyntaxKind :: STATE_KW };
     [on] => { $ crate :: SyntaxKind :: ON_KW };
+    [by] => { $ crate :: SyntaxKind :: BY_KW };
+    [errdefer] => { $ crate :: SyntaxKind :: ERRDEFER_KW };
     [yeet] => { $ crate :: SyntaxKind :: YEET_KW };
     [async] => { $ crate :: SyntaxKind :: ASYNC_KW };
     [await] => { $ crate :: SyntaxKind :: AWAIT_KW };

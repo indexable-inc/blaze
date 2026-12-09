@@ -1,6 +1,7 @@
 mod comptime;
 mod compute;
 mod do_expr;
+mod kotlin_ergonomics;
 mod lang_2040;
 mod lex_once;
 mod nightly_items;

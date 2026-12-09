@@ -379,6 +379,9 @@ fn literal_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     assert!(is_literal_pat_start(p));
     let m = p.start();
     p.eat(T![-]);
+    if p.at_f_string() {
+        p.error("interpolated string literals (`f\"...\"`) are not valid in pattern position");
+    }
     expressions::literal(p);
     m.complete(p, LITERAL_PAT)
 }

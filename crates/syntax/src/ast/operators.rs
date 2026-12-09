@@ -28,6 +28,10 @@ pub enum BinaryOp {
     ArithOp(ArithOp),
     CmpOp(CmpOp),
     Assignment { op: Option<ArithOp> },
+    /// Kotlin Elvis null-coalescing operator `?:`.
+    Coalesce,
+    /// Function pipe operator `|>`.
+    Pipe,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -85,11 +89,11 @@ impl ArithOp {
 
 impl BinaryOp {
     /// How many [`BinaryOp::code`]s there are.
-    pub const CODES: u32 = 29;
+    pub const CODES: u32 = 31;
 
     /// `&&` and `||` at 0 and 1, the ten arithmetic operators from 2 in [`ArithOp::ALL`]'s
-    /// order, `==` and `!=` at 12, `<=`, `<`, `>=`, `>` from 14, `=` at 18 and the compound
-    /// assignments from 19: persisted codes, which never change.
+    /// order, `==` and `!=` at 12, `<=`, `<`, `>=`, `>` from 14, `=` at 18, the compound
+    /// assignments from 19, `?:` at 29, and `|>` at 30: persisted codes, which never change.
     pub const fn code(self) -> u32 {
         match self {
             BinaryOp::LogicOp(LogicOp::And) => 0,
@@ -101,6 +105,8 @@ impl BinaryOp {
             }
             BinaryOp::Assignment { op: None } => 18,
             BinaryOp::Assignment { op: Some(op) } => 19 + op.code(),
+            BinaryOp::Coalesce => 29,
+            BinaryOp::Pipe => 30,
         }
     }
 
@@ -117,6 +123,8 @@ impl BinaryOp {
             }),
             18 => BinaryOp::Assignment { op: None },
             19..29 => BinaryOp::Assignment { op: Some(ArithOp::ALL[code as usize - 19]) },
+            29 => BinaryOp::Coalesce,
+            30 => BinaryOp::Pipe,
             _ => return None,
         })
     }
@@ -177,6 +185,8 @@ impl fmt::Display for BinaryOp {
                 f.write_str("=")?;
                 Ok(())
             }
+            BinaryOp::Coalesce => f.write_str("?:"),
+            BinaryOp::Pipe => f.write_str("|>"),
         }
     }
 }
@@ -198,6 +208,8 @@ mod tests {
             }
             BinaryOp::Assignment { op: None } => 18,
             BinaryOp::Assignment { op: Some(op) } => 19 + arith(op),
+            BinaryOp::Coalesce => 29,
+            BinaryOp::Pipe => 30,
         }
     }
 
@@ -214,6 +226,8 @@ mod tests {
             }
             Some(BinaryOp::Assignment { op: None }) => 19,
             Some(BinaryOp::Assignment { op: Some(op) }) => 20 + op as u32,
+            Some(BinaryOp::Coalesce) => 30,
+            Some(BinaryOp::Pipe) => 31,
         }
     }
 

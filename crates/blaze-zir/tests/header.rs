@@ -300,3 +300,27 @@ fn cores_nightly_items_outline_without_errors() {
         outline.errors().iter().map(|it| outline.message(it).to_string()).collect();
     assert_eq!(errors, Vec::<String>::new());
 }
+
+#[test]
+fn trait_delegation_impl_header_and_delegate_expr() {
+    use blaze_zir::impl_delegate_expr;
+
+    let cases = [
+        ("impl Greeter for Wrapper by self.inner;", Some("Greeter"), "Wrapper", Some("self.inner")),
+        ("impl Greeter for Wrapper by self.inner { fn bye(&self) {} }", Some("Greeter"), "Wrapper", Some("self.inner")),
+        ("impl<T: Greeter> Greeter for Wrapper<T> where T: Clone by self.0;", Some("Greeter"), "Wrapper<T>", Some("self.0")),
+        ("impl<T: Greeter> Greeter for Wrapper<T> where T: Clone, by self.0;", Some("Greeter"), "Wrapper<T>", Some("self.0")),
+        ("impl<T> Greeter for (T,) by self.get_inner() where T: Clone {}", Some("Greeter"), "(T,)", Some("self.get_inner()")),
+        // Negative control: `by` as the self-type name itself is NOT a delegation clause.
+        ("impl Greeter for by {}", Some("Greeter"), "by", None),
+        ("impl Wrapper {}", None, "Wrapper", None),
+    ];
+    let alloc = blaze_own::testing::heap().alloc();
+    for (src, exp_trait, exp_self, exp_del) in cases {
+        let h = impl_header(src, Edition::E2024, alloc).unwrap_or_else(|e| panic!("`{src}`: {e}"));
+        assert_eq!(h.trait_, exp_trait, "{src}");
+        assert_eq!(h.self_ty, exp_self, "{src}");
+        assert_eq!(h.delegate_expr, exp_del, "{src}");
+        assert_eq!(impl_delegate_expr(src, Edition::E2024), exp_del, "{src}");
+    }
+}
