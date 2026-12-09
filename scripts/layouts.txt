@@ -155,6 +155,8 @@ crates/blaze-format-core/src/verified.rs	SCHEMA	none
 crates/blaze-format-core/src/writer.rs	SCHEMA	none
 crates/blaze-format/src/lib.rs	SCHEMA	none
 crates/blaze-format/src/lib.rs	SPANS_SCHEMA	none
+crates/blaze-format/src/wire_codec.rs	MAGIC	test previous_magic_and_version_are_refused
+crates/blaze-format/src/wire_codec.rs	VERSION	test previous_magic_and_version_are_refused
 crates/blaze-http/src/h3/config.rs	VERSION	none
 crates/blaze-keyed/src/kind.rs	LAYOUT	none
 crates/blaze-keyed/src/kind.rs	VERSION	none
@@ -223,6 +225,8 @@ crates/blaze-remote/src/read/form.rs	FORMAT	test previous_format_is_refused
 crates/blaze-remote/src/read/form.rs	HEAD_MAGIC	none
 crates/blaze-remote/src/read/form.rs	MANIFEST_MAGIC	none
 crates/blaze-remote/src/read/form.rs	SUMMARY_MAGIC	none
+crates/blaze-remote/src/store_bundle.rs	BUNDLE_MAGIC	test previous_bundle_magic_and_version_are_refused
+crates/blaze-remote/src/store_bundle.rs	BUNDLE_VERSION	test previous_bundle_magic_and_version_are_refused
 crates/blaze-remote/src/wire_segment.rs	MAGIC	test previous_magic_and_version_are_refused
 crates/blaze-remote/src/wire_segment.rs	VERSION	test previous_magic_and_version_are_refused
 crates/blaze-run/src/head.rs	MAGIC	none

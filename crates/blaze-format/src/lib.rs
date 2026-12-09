@@ -28,6 +28,7 @@
 extern crate std;
 
 pub mod cursor;
+pub mod wire_codec;
 
 use core::alloc::Allocator;
 use core::mem::offset_of;
