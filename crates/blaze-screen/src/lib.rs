@@ -28,6 +28,19 @@ mod test_tui;
 pub mod theme;
 pub mod top_view;
 
+const fn u16_to_usize(value: u16) -> usize {
+    let [lo, hi] = value.to_le_bytes();
+    let mut bytes = [0; core::mem::size_of::<usize>()];
+    bytes[0] = lo;
+    bytes[1] = hi;
+    usize::from_le_bytes(bytes)
+}
+
+const fn u16_to_u32(value: u16) -> u32 {
+    let [lo, hi] = value.to_le_bytes();
+    u32::from_le_bytes([lo, hi, 0, 0])
+}
+
 #[cfg(test)]
 mod dashboard_tests;
 

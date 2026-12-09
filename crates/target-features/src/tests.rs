@@ -58,7 +58,7 @@ fn rustc_expand(
 #[test]
 fn archs_are_the_tables_in_order() {
     for (at, arch) in ARCH_LIST.iter().enumerate() {
-        assert_eq!(*arch as usize, at, "{arch:?}");
+        assert_eq!(arch.index(), at, "{arch:?}");
     }
     let cases = [
         ("arm", TargetArch::Arm),

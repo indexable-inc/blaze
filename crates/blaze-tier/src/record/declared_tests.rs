@@ -60,7 +60,7 @@ fn record(order: &[usize], alloc: Alloc<'static>) -> Emitted<'static> {
     for (k, &i) in order.iter().enumerate() {
         e.targets.push(all[i]);
         if !order[..k].contains(&i) {
-            e.words.push(Word { at: (8 * i) as u32, target: k as u32, addend: 0 });
+            e.words.push(Word { at: u32::try_from(8 * i).unwrap(), target: u32::try_from(k).unwrap(), addend: 0 });
         }
     }
     e.text.extend_from_slice(b"puts");
@@ -127,7 +127,7 @@ fn truncations_and_bit_flips_are_refused() {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        let bit = (state % (bytes.len() as u64 * 8)) as usize;
+        let bit = usize::try_from(state % (u64::try_from(bytes.len()).unwrap() * 8)).unwrap();
         flipped[bit / 8] ^= 1 << (bit % 8);
         assert!(read(&flipped).is_err(), "the record with bit {bit} flipped is refused");
         flipped[bit / 8] ^= 1 << (bit % 8);

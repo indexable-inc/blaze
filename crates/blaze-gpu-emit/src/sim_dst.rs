@@ -109,7 +109,7 @@ fn add_kernel<'id, A: Allocator>(
         alloc,
         NodeKind::Tile {
             input,
-            tile_m: case.width as u16,
+            tile_m: u16::try_from(case.width).expect("workgroup width fits in u16"),
             tile_n: 2,
             tile_k: 1,
             body_region: tile_body,
@@ -252,9 +252,9 @@ fn dst_gpu_air_kernels_verify_spirv_and_cpu_oracle() {
         let case = KernelCase {
             width: tape.int_in(1..=8_u32, "workgroup width"),
             iters: tape.int_in(1..=8_u32, "loop trips"),
-            bias: tape.int_in(-8..=8_i32, "bias") as f32 * 0.125,
+            bias: crate::numeric::i32_to_f32(tape.int_in(-8..=8_i32, "bias")) * 0.125,
             add: tape.coin("add bias in the branch"),
-            input: tape.int_in(-16..=16_i32, "loaded value") as f32 * 0.25,
+            input: crate::numeric::i32_to_f32(tape.int_in(-16..=16_i32, "loaded value")) * 0.25,
         };
         with_brand(|brand| {
             let alloc = BrandedAlloc::new(&counting, brand);
@@ -482,9 +482,10 @@ fn check_mil_abi(graph: &ComputeGraph<'_>, storage: blaze_own::Alloc<'_>) {
     }
     write!(returns, "}} -> (").unwrap();
     for (slot, &id) in graph.outputs().iter().enumerate() {
+        let slot = u16::try_from(slot).expect("output slot fits in u16");
         let shape = graph.node(id).unwrap().shape;
-        let abi = ane_output_abi(graph, &proof, slot as u16).unwrap();
-        assert_eq!(abi, ane_tensor_abi_for(shape).with_slot(slot as u16));
+        let abi = ane_output_abi(graph, &proof, slot).unwrap();
+        assert_eq!(abi, ane_tensor_abi_for(shape).with_slot(slot));
         name.clear();
         write!(name, "v{}", id.0).unwrap();
         assert_tensor(shape, abi, name.as_str(), " =");
@@ -538,7 +539,7 @@ fn check_mil_abi(graph: &ComputeGraph<'_>, storage: blaze_own::Alloc<'_>) {
     let mut unrepresentable = ComputeGraph::new(storage);
     let input = unrepresentable.input(
         0,
-        Shape::d2(i32::MAX as u32 + 1, 1),
+        Shape::d2(i32::MAX.cast_unsigned() + 1, 1),
         ScalarTy::F32,
         NumericPolicy::STRICT,
     );
@@ -592,14 +593,14 @@ fn dst_compute_graph_egraph_ane_abi_and_oracle() {
             let mut values = [[0.0; 64]; 3];
             let mut inputs: [&[f32]; 3] = [&[]; 3];
             for (slot, (data, input)) in values.iter_mut().zip(&mut inputs).enumerate() {
-                let len = match (slot, workload) {
+                let len = crate::numeric::u32_to_usize(match (slot, workload) {
                     (0, _) | (_, Workload::Attention { .. }) => m * k,
                     (1, Workload::MatMul) => k * n,
                     _ => 0,
-                } as usize;
+                });
                 let data = &mut data[..len];
                 for value in &mut *data {
-                    *value = tape.int_in(-4..=4_i32, "tensor element") as f32 * 0.125;
+                    *value = crate::numeric::i32_to_f32(tape.int_in(-4..=4_i32, "tensor element")) * 0.125;
                 }
                 *input = data;
             }
@@ -625,8 +626,9 @@ fn dst_compute_graph_egraph_ane_abi_and_oracle() {
                 assert!((actual - expected).abs() <= 2e-6, "{actual} differs from {expected}");
             }
             if let Workload::Softmax { axis: 0 } = workload {
-                for col in 0..k as usize {
-                    let sum: f32 = actual.iter().skip(col).step_by(k as usize).sum();
+                let columns = crate::numeric::u32_to_usize(k);
+                for col in 0..columns {
+                    let sum: f32 = actual.iter().skip(col).step_by(columns).sum();
                     assert!((sum - 1.0).abs() <= 2e-6, "column {col} sums to {sum}");
                 }
             }

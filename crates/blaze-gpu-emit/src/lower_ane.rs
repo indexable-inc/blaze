@@ -212,7 +212,8 @@ pub fn check_npu_eligible(
     }
 
     let mut required_sram: u64 = 0;
-    const SLOT_WORDS: usize = (u16::MAX as usize + 1) / u64::BITS as usize;
+    const SLOT_WORD_BITS: usize = core::mem::size_of::<u64>() * 8;
+    const SLOT_WORDS: usize = (1_usize << u16::BITS) / SLOT_WORD_BITS;
     let mut input_slots = [0u64; SLOT_WORDS];
     for (idx, node) in graph.nodes().iter().enumerate() {
         let id = ComputeNodeId(u32::try_from(idx).unwrap_or(u32::MAX));
@@ -225,8 +226,8 @@ pub fn check_npu_eligible(
         match node.op {
             ComputeOp::Input { slot, .. } => {
                 let slot_index = usize::from(slot);
-                let word = &mut input_slots[slot_index / u64::BITS as usize];
-                let bit = 1u64 << (slot_index % u64::BITS as usize);
+                let word = &mut input_slots[slot_index / SLOT_WORD_BITS];
+                let bit = 1u64 << (slot_index % SLOT_WORD_BITS);
                 if *word & bit != 0 {
                     return Err(NpuIneligibleReason::DuplicateInputSlot { slot });
                 }
@@ -337,7 +338,7 @@ fn inv_sqrt_u32(n: u32) -> f32 {
     if n == 0 {
         return 0.0;
     }
-    let x = n as f32;
+    let x = crate::numeric::u32_to_f32(n);
     let mut y = f32::from_bits(0x5f37_59df_u32.wrapping_sub(x.to_bits() >> 1));
     let half_x = 0.5 * x;
     let mut i = 0u8;
@@ -687,7 +688,7 @@ fn emit_mil_reduce<W: Write, X: fmt::Display>(
 ) -> Result<(), AneEmitError> {
     let in_dims = ane_tensor_abi_for(in_shape).dims();
     let mil_axis = mil_axis_4d(in_shape, axis);
-    let dim_idx = if mil_axis < 0 { 3usize } else { mil_axis as usize };
+    let dim_idx = if mil_axis < 0 { 3usize } else { usize::try_from(mil_axis).expect("MIL axis is nonnegative") };
     let mut red_dims = in_dims;
     red_dims[dim_idx] = 1;
     let reduce_fn = mil_reduce_op(op);

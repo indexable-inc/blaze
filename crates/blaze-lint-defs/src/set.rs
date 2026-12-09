@@ -35,7 +35,7 @@ impl LintSet {
         let mut set = BitArray::<WORDS, LintId>::EMPTY;
         let mut at = 0;
         while at < ids.len() {
-            set = set.with_bit(ids[at].0 as usize);
+            set = set.with_bit(ids[at].index());
             at += 1;
         }
         LintSet(set)

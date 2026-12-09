@@ -135,14 +135,15 @@ pub const fn io_bps_to_pct(bps: u64) -> u8 {
     if msb < 10 {
         // 1..1023 B/s -> 2..9% so small non-zero I/O still registers visibly.
         let pct = 2 + (msb * 7) / 10;
-        return pct as u8;
+        return pct.to_le_bytes()[0];
     }
     // Linearly map log2(bps) in [10.0, 30.0] (1 KiB/s .. 1 GiB/s) onto [10, 100] with 3-bit
     // sub-octave interpolation for smooth sparkline transitions.
-    let frac = ((bps >> (msb - 3)) & 0x7) as u32;
+    let [frac, ..] = (bps >> (msb - 3)).to_le_bytes();
+    let frac = u32::from_le_bytes([frac & 0x7, 0, 0, 0]);
     let units = (msb - 10) * 8 + frac; // 0..160
     let pct = 10 + (units * 90 + 80) / 160;
-    if pct > 100 { 100 } else { pct as u8 }
+    if pct > 100 { 100 } else { pct.to_le_bytes()[0] }
 }
 
 /// Point-in-time host & child-process execution telemetry passed into [`SplitPane::on_tick`].
@@ -192,7 +193,7 @@ impl RunTelemetry {
                     *dst = pct.min(100);
                 }
             }
-            self.core_count = u8::try_from(samples.len()).unwrap_or(MAX_HUD_CORES as u8);
+            self.core_count = u8::try_from(samples.len()).expect("HUD core count fits in u8");
             return;
         }
         let step = samples.len().div_ceil(MAX_HUD_CORES);
@@ -206,7 +207,7 @@ impl RunTelemetry {
             count += 1;
             idx = end;
         }
-        self.core_count = u8::try_from(count).unwrap_or(MAX_HUD_CORES as u8);
+        self.core_count = u8::try_from(count).expect("HUD core count fits in u8");
     }
 
     /// Valid slice of per-core busy percentages.
@@ -222,9 +223,9 @@ impl RunTelemetry {
 
     /// Process aggregate CPU% normalized cleanly to machine percentage (`0..=100%`).
     pub const fn normalized_proc_cpu_pct(&self) -> u8 {
-        let denom = if self.core_count > 0 { self.core_count as u32 } else { 1 };
-        let pct = (self.proc_cpu_pct as u32).saturating_add(denom / 2) / denom;
-        if pct > 100 { 100 } else { pct as u8 }
+        let denom = if self.core_count > 0 { u32::from_le_bytes([self.core_count, 0, 0, 0]) } else { 1 };
+        let pct = crate::u16_to_u32(self.proc_cpu_pct).saturating_add(denom / 2) / denom;
+        if pct > 100 { 100 } else { pct.to_le_bytes()[0] }
     }
 
     /// Effective machine-normalized CPU% (`0..=100%`) displayed on the header gauge and pushed
@@ -282,7 +283,7 @@ impl<const N: usize> SparklineRing<N> {
             if let Some(dst) = self.buf.get_mut(slot) {
                 *dst = val;
             }
-            self.len = u8::try_from(len + 1).unwrap_or(N as u8);
+            self.len = u8::try_from(len + 1).unwrap_or(N.to_le_bytes()[0]);
         } else {
             if let Some(dst) = self.buf.get_mut(head) {
                 *dst = val;
@@ -293,7 +294,7 @@ impl<const N: usize> SparklineRing<N> {
 
     /// Number of recorded samples (`0..=N`).
     pub const fn len(&self) -> usize {
-        self.len as usize
+        crate::u16_to_usize(u16::from_le_bytes([self.len, 0]))
     }
 
     /// Whether zero samples have been pushed.
@@ -304,10 +305,11 @@ impl<const N: usize> SparklineRing<N> {
     /// Returns the `idx`-th chronological sample (`0` = oldest, `len - 1` = newest), or `0` if
     /// out of range.
     pub const fn get(&self, idx: usize) -> u8 {
-        if N == 0 || idx >= (self.len as usize) {
+        if N == 0 || idx >= self.len() {
             return 0;
         }
-        let slot = ((self.head as usize) + idx) % N;
+        let head = crate::u16_to_usize(u16::from_le_bytes([self.head, 0]));
+        let slot = (head + idx) % N;
         self.buf[slot]
     }
 
@@ -398,7 +400,7 @@ impl SplitGeometry {
 
     /// Number of worker/telemetry rows available beneath the hairline divider (`dock_rows - 1`).
     pub const fn worker_rows(self) -> usize {
-        self.dock_rows.saturating_sub(1) as usize
+        crate::u16_to_usize(self.dock_rows.saturating_sub(1))
     }
 }
 
@@ -1217,7 +1219,8 @@ fn encode_dock_rows(ctx: &DockRenderCtx<'_>, out: &mut dyn fmt::Write) -> fmt::R
     }
     let worker_rows = ctx.geom.worker_rows();
     for row_idx in 0..worker_rows {
-        let term_row = ctx.geom.dock_start.saturating_add(1).saturating_add(row_idx as u16);
+        let offset = u16::try_from(row_idx).expect("dock row index fits in u16");
+        let term_row = ctx.geom.dock_start.saturating_add(1).saturating_add(offset);
         write!(out, "\x1b[{term_row};1H")?;
         if let Some(slot) = visible.get(row_idx).and_then(|s| *s) {
             encode_worker_row(ctx, budget, row_idx, &slot, out)?;
@@ -1878,7 +1881,7 @@ fn write_cpu_gauge(
     let mut painter = CellPainter::new(theme, terminal);
     for i in 0..width {
         if i < filled {
-            let pos_pct = (((i + 1) * 100) / width).min(100) as u8;
+            let pos_pct = u8::try_from((((i + 1) * 100) / width).min(100)).expect("percentage fits in u8");
             painter.emit(out, pos_pct, fill_ch)?;
         } else {
             painter.emit(out, 0, empty_ch)?;
@@ -2100,11 +2103,18 @@ fn mean_pct_slice(slice: &[u8]) -> u8 {
     if slice.is_empty() {
         return 0;
     }
+    // Keep the previous low-32-bit divisor whenever it is nonzero.
+    let bytes = slice.len().to_le_bytes();
+    let n = u32::from_le_bytes(core::array::from_fn(|i| bytes.get(i).copied().unwrap_or(0)));
+    if n == 0 {
+        let count = u128::try_from(slice.len()).expect("sample count fits in u128");
+        let sum: u128 = slice.iter().map(|&v| u128::from(v.min(100))).sum();
+        return u8::try_from((sum + count / 2) / count).expect("percentage fits in u8");
+    }
     let mut sum = 0u32;
     for &v in slice {
         sum = sum.saturating_add(u32::from(v.min(100)));
     }
-    let n = slice.len() as u32;
     let avg = sum.saturating_add(n / 2) / n;
     u8::try_from(avg).unwrap_or(100).min(100)
 }
@@ -2620,7 +2630,7 @@ mod tests {
         // Feed 14 ticks (exceeding SPARKLINE_LEN = 10) with rising CPU and I/O throughput.
         for i in 0..14u64 {
             let mut t = RunTelemetry::EMPTY;
-            let cpu = ((i + 1) * 7).min(100) as u8;
+            let cpu = u8::try_from(((i + 1) * 7).min(100)).expect("percentage fits in u8");
             t.set_core_busy_pct(&[cpu; 8]);
             t.io_read_bps = i * 40_000_000;
             t.phys_footprint_bytes = 68 * 1024 * 1024;

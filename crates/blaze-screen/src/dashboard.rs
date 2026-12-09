@@ -529,10 +529,11 @@ impl ThroughputRing {
         let delta = done.saturating_sub(self.last_done);
         if bucket > self.last_bucket {
             let steps = bucket - self.last_bucket;
-            if steps >= THROUGHPUT_BUCKETS as u64 {
+            let capacity = u8::try_from(THROUGHPUT_BUCKETS).expect("throughput bucket count fits in u8");
+            if steps >= u64::from(capacity) {
                 self.buckets = [0; THROUGHPUT_BUCKETS];
                 self.head = 0;
-                self.filled = THROUGHPUT_BUCKETS as u8;
+                self.filled = capacity;
             } else {
                 for _ in 0..steps {
                     let next = (usize::from(self.head) + 1) % THROUGHPUT_BUCKETS;
@@ -540,7 +541,7 @@ impl ThroughputRing {
                     if let Some(slot) = self.buckets.get_mut(next) {
                         *slot = 0;
                     }
-                    self.filled = self.filled.saturating_add(1).min(THROUGHPUT_BUCKETS as u8);
+                    self.filled = self.filled.saturating_add(1).min(capacity);
                 }
             }
             self.last_bucket = bucket;
@@ -587,7 +588,7 @@ impl ThroughputRing {
         for &count in &ordered[start..] {
             sum = sum.saturating_add(u64::from(count));
         }
-        let window_ms = (window as u64).saturating_mul(THROUGHPUT_BUCKET_MS);
+        let window_ms = u64::try_from(window).expect("throughput window fits in u64").saturating_mul(THROUGHPUT_BUCKET_MS);
         u32::try_from(sum.saturating_mul(10_000) / window_ms).unwrap_or(u32::MAX)
     }
 
@@ -640,7 +641,7 @@ fn write_spark_levels(
         } else {
             // Map `1..=max_val` monotonically across `1..=last` so non-zero buckets stay
             // visually distinct from idle zero buckets.
-            let span = (last - 1) as u64;
+            let span = u64::try_from(last - 1).expect("sparkline level count fits in u64");
             let scaled = u64::from(v).saturating_mul(span) / u64::from(max_val);
             let idx = 1usize.saturating_add(usize::try_from(scaled).unwrap_or(0)).min(last);
             *levels.get(idx).unwrap_or(&zero_ch)
@@ -748,7 +749,7 @@ pub fn bar_eighths(done: u32, total: u32, cap_pct: u8, active: bool, bar_cells: 
         return 0;
     }
     let clamped = done.min(total);
-    let total_eighths = (bar_cells as u64).saturating_mul(8);
+    let total_eighths = u64::try_from(bar_cells).expect("bar width fits in u64").saturating_mul(8);
     let raw = u64::from(clamped).saturating_mul(total_eighths) / u64::from(total);
     let cap_eighths = u64::from(cap_pct.min(100)).saturating_mul(total_eighths) / 100;
     let mut out = raw.min(cap_eighths);

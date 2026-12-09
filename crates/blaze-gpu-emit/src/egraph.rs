@@ -58,9 +58,9 @@ impl<'a> EGraph<'a> {
         let mut best_cost = AVec::with_capacity_in(n, alloc);
 
         for (idx, &node) in graph.nodes().iter().enumerate() {
-            parent.push(idx as u32);
+            parent.push(crate::numeric::usize_low_u32(idx));
             best_node.push(node);
-            let cost = if graph.is_dead(ComputeNodeId(idx as u32)) {
+            let cost = if graph.is_dead(ComputeNodeId(crate::numeric::usize_low_u32(idx))) {
                 0
             } else {
                 graph.node_hbm_bytes(&node)
@@ -74,12 +74,12 @@ impl<'a> EGraph<'a> {
     /// Finds the canonical [`EClassId`] representative with path compression.
     pub fn find(&mut self, mut id: EClassId) -> EClassId {
         let mut root = id.0;
-        while self.parent[root as usize] != root {
-            root = self.parent[root as usize];
+        while self.parent[crate::numeric::u32_to_usize(root)] != root {
+            root = self.parent[crate::numeric::u32_to_usize(root)];
         }
-        while self.parent[id.0 as usize] != root {
-            let next = self.parent[id.0 as usize];
-            self.parent[id.0 as usize] = root;
+        while self.parent[crate::numeric::u32_to_usize(id.0)] != root {
+            let next = self.parent[crate::numeric::u32_to_usize(id.0)];
+            self.parent[crate::numeric::u32_to_usize(id.0)] = root;
             id = EClassId(next);
         }
         EClassId(root)
@@ -92,11 +92,11 @@ impl<'a> EGraph<'a> {
         if ra == rb {
             return ra;
         }
-        if self.best_cost[rb.0 as usize] < self.best_cost[ra.0 as usize] {
-            self.best_node[ra.0 as usize] = self.best_node[rb.0 as usize];
-            self.best_cost[ra.0 as usize] = self.best_cost[rb.0 as usize];
+        if self.best_cost[crate::numeric::u32_to_usize(rb.0)] < self.best_cost[crate::numeric::u32_to_usize(ra.0)] {
+            self.best_node[crate::numeric::u32_to_usize(ra.0)] = self.best_node[crate::numeric::u32_to_usize(rb.0)];
+            self.best_cost[crate::numeric::u32_to_usize(ra.0)] = self.best_cost[crate::numeric::u32_to_usize(rb.0)];
         }
-        self.parent[rb.0 as usize] = ra.0;
+        self.parent[crate::numeric::u32_to_usize(rb.0)] = ra.0;
         ra
     }
 
@@ -109,7 +109,7 @@ impl<'a> EGraph<'a> {
         candidate_cost: u64,
     ) -> bool {
         let root = self.find(class);
-        let idx = root.0 as usize;
+        let idx = crate::numeric::u32_to_usize(root.0);
         if candidate_cost < self.best_cost[idx] {
             self.best_node[idx] = candidate;
             self.best_cost[idx] = candidate_cost;
@@ -122,7 +122,7 @@ impl<'a> EGraph<'a> {
     /// Returns the lowest-cost extracted [`ComputeNode`] for `class`.
     pub fn best_for(&mut self, class: EClassId) -> ComputeNode {
         let root = self.find(class);
-        self.best_node[root.0 as usize]
+        self.best_node[crate::numeric::u32_to_usize(root.0)]
     }
 }
 
@@ -147,7 +147,7 @@ pub fn optimize_graph(graph: &mut ComputeGraph<'_>) -> RewriteStats {
         // Rule 2: Online-Softmax FlashAttention Fusion (checked before map-reduce so optional
         // attention scale/mask maps stay part of the attention chain).
         for idx in 0..n {
-            let id = ComputeNodeId(idx as u32);
+            let id = ComputeNodeId(crate::numeric::usize_low_u32(idx));
             if graph.is_dead(id) {
                 continue;
             }
@@ -180,8 +180,8 @@ pub fn optimize_graph(graph: &mut ComputeGraph<'_>) -> RewriteStats {
                     // Record the chain's full unfused HBM cost in the class so extraction compares
                     // the fused kernel against the full materialized attention chain.
                     let root = egraph.find(class);
-                    if unfused_chain_hbm > egraph.best_cost[root.0 as usize] {
-                        egraph.best_cost[root.0 as usize] = unfused_chain_hbm;
+                    if unfused_chain_hbm > egraph.best_cost[crate::numeric::u32_to_usize(root.0)] {
+                        egraph.best_cost[crate::numeric::u32_to_usize(root.0)] = unfused_chain_hbm;
                     }
                     if egraph.offer_equivalent(class, fused, fused_hbm) {
                         let best = egraph.best_for(class);
@@ -195,15 +195,15 @@ pub fn optimize_graph(graph: &mut ComputeGraph<'_>) -> RewriteStats {
 
         // Rule 1: Map-Reduce Fusion.
         for idx in 0..n {
-            let id = ComputeNodeId(idx as u32);
+            let id = ComputeNodeId(crate::numeric::usize_low_u32(idx));
             if graph.is_dead(id) {
                 continue;
             }
             if let Some((fused, unfused_hbm, fused_hbm)) = match_map_reduce(graph, id) {
                 let class = EClassId(id.0);
                 let root = egraph.find(class);
-                if unfused_hbm > egraph.best_cost[root.0 as usize] {
-                    egraph.best_cost[root.0 as usize] = unfused_hbm;
+                if unfused_hbm > egraph.best_cost[crate::numeric::u32_to_usize(root.0)] {
+                    egraph.best_cost[crate::numeric::u32_to_usize(root.0)] = unfused_hbm;
                 }
                 if egraph.offer_equivalent(class, fused, fused_hbm) {
                     let best = egraph.best_for(class);
@@ -216,15 +216,15 @@ pub fn optimize_graph(graph: &mut ComputeGraph<'_>) -> RewriteStats {
 
         // Rule 1b: Map-Stencil Fusion (`Stencil2d(Map(x, op)) -> FusedMapStencil(x, op, ...)`).
         for idx in 0..n {
-            let id = ComputeNodeId(idx as u32);
+            let id = ComputeNodeId(crate::numeric::usize_low_u32(idx));
             if graph.is_dead(id) {
                 continue;
             }
             if let Some((fused, unfused_hbm, fused_hbm)) = match_map_stencil(graph, id) {
                 let class = EClassId(id.0);
                 let root = egraph.find(class);
-                if unfused_hbm > egraph.best_cost[root.0 as usize] {
-                    egraph.best_cost[root.0 as usize] = unfused_hbm;
+                if unfused_hbm > egraph.best_cost[crate::numeric::u32_to_usize(root.0)] {
+                    egraph.best_cost[crate::numeric::u32_to_usize(root.0)] = unfused_hbm;
                 }
                 if egraph.offer_equivalent(class, fused, fused_hbm) {
                     let best = egraph.best_for(class);
@@ -492,7 +492,7 @@ fn eliminate_dead_intermediates(graph: &mut ComputeGraph<'_>) {
     }
 
     for (idx, &is_live) in reachable.iter().enumerate() {
-        graph.set_dead(ComputeNodeId(idx as u32), !is_live);
+        graph.set_dead(ComputeNodeId(crate::numeric::usize_low_u32(idx)), !is_live);
     }
 }
 

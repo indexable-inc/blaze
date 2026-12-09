@@ -86,7 +86,7 @@ impl From<TextSize> for usize {
     #[inline]
     fn from(value: TextSize) -> Self {
         // A `u32` fits every `usize` blaze runs on (64-bit hosts only).
-        value.raw as usize
+        usize::try_from(value.raw).expect("text size fits in usize")
     }
 }
 
@@ -207,7 +207,7 @@ impl TextLen for char {
     #[inline]
     fn text_len(self) -> TextSize {
         // `len_utf8` is at most 4.
-        TextSize::new(self.len_utf8() as u32)
+        TextSize::new(u32::try_from(self.len_utf8()).expect("UTF-8 character length fits in u32"))
     }
 }
 

@@ -34,7 +34,7 @@ pub struct SegmentRef {
 impl SegmentRef {
     /// The reference a root holds for `bytes` of `kind`.
     pub fn of(kind: SegmentKind, bytes: &[u8]) -> SegmentRef {
-        SegmentRef { kind, len: bytes.len() as u64, id: ContentId::of(SEGMENT_DOMAIN, bytes) }
+        SegmentRef { kind, len: u64::try_from(bytes.len()).expect("segment length fits in u64"), id: ContentId::of(SEGMENT_DOMAIN, bytes) }
     }
 }
 
@@ -64,17 +64,17 @@ impl<'a> RootView<'a> {
         if format != FORMAT {
             return Err(AnswerError::Format { segment: ROOT, found: format });
         }
-        let summary_len = u32_at(bytes, ROOT_HEAD - 4) as usize;
+        let summary_len = usize::try_from(u32_at(bytes, ROOT_HEAD - 4)).expect("u32 fits in usize");
         if summary_len > MAX_SUMMARY {
-            return Err(AnswerError::Cap { what: "summary bytes", cap: MAX_SUMMARY as u64 });
+            return Err(AnswerError::Cap { what: "summary bytes", cap: u64::try_from(MAX_SUMMARY).expect("summary cap fits in u64") });
         }
         let at = ROOT_HEAD + summary_len;
         if bytes.len() < at + 4 {
             return Err(AnswerError::RootShort { at: bytes.len() });
         }
-        let count = u32_at(bytes, at) as usize;
+        let count = usize::try_from(u32_at(bytes, at)).expect("u32 fits in usize");
         if count > MAX_SEGMENTS {
-            return Err(AnswerError::Cap { what: "segments a root", cap: MAX_SEGMENTS as u64 });
+            return Err(AnswerError::Cap { what: "segments a root", cap: u64::try_from(MAX_SEGMENTS).expect("segment cap fits in u64") });
         }
         let end = at + 4 + count * ROOT_ENTRY;
         if bytes.len() < end {
@@ -87,12 +87,12 @@ impl<'a> RootView<'a> {
         let mut runs = 0;
         let mut whole = 0u16;
         for (i, entry) in entries.chunks_exact(ROOT_ENTRY).enumerate() {
-            let segment = i as u32;
+            let segment = u32::try_from(i).expect("root segment index is capped");
             let kind = SegmentKind::from_u8(entry[0]).ok_or(AnswerError::SegmentKind { segment, found: entry[0] })?;
             if kind.is_run() {
                 runs += 1;
                 if runs > MAX_RUNS {
-                    return Err(AnswerError::Cap { what: "runs a root", cap: MAX_RUNS as u64 });
+                    return Err(AnswerError::Cap { what: "runs a root", cap: u64::try_from(MAX_RUNS).expect("run cap fits in u64") });
                 }
             }
             if kind.is_whole() {
@@ -161,14 +161,14 @@ fn root_limits_are_checked_before_following_children() {
     bytes[..4].copy_from_slice(&ROOT_MAGIC);
     bytes[4..8].copy_from_slice(&FORMAT.to_le_bytes());
     bytes[ROOT_HEAD - 4..ROOT_HEAD].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert_eq!(refusal(&bytes), Some(AnswerError::Cap { what: "summary bytes", cap: MAX_SUMMARY as u64 }));
+    assert_eq!(refusal(&bytes), Some(AnswerError::Cap { what: "summary bytes", cap: u64::try_from(MAX_SUMMARY).expect("summary cap fits in u64") }));
     bytes[ROOT_HEAD - 4..ROOT_HEAD].fill(0);
     bytes[ROOT_HEAD..ROOT_HEAD + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert_eq!(refusal(&bytes), Some(AnswerError::Cap { what: "segments a root", cap: MAX_SEGMENTS as u64 }));
+    assert_eq!(refusal(&bytes), Some(AnswerError::Cap { what: "segments a root", cap: u64::try_from(MAX_SEGMENTS).expect("segment cap fits in u64") }));
 
     bytes[ROOT_HEAD..ROOT_HEAD + 4].copy_from_slice(&2u32.to_le_bytes());
-    bytes[ROOT_HEAD + 4] = SegmentKind::Owed as u8;
-    bytes[ROOT_HEAD + 4 + ROOT_ENTRY] = SegmentKind::Owed as u8;
+    bytes[ROOT_HEAD + 4] = SegmentKind::Owed.as_u8();
+    bytes[ROOT_HEAD + 4 + ROOT_ENTRY] = SegmentKind::Owed.as_u8();
     assert_eq!(refusal(&bytes), Some(AnswerError::TwoWhole { kind: SegmentKind::Owed, segment: 1 }));
 }
 
@@ -180,11 +180,11 @@ pub(crate) fn encode_root<'m>(serial: Serial, tree: &TreeDigest, lines: &LinesKe
     put_u64(&mut out, serial.0);
     out.extend_from_slice(&tree.0);
     out.extend_from_slice(&lines.0);
-    put_u32(&mut out, summary.len() as u32);
+    put_u32(&mut out, u32::try_from(summary.len()).expect("root summary length is capped"));
     out.extend_from_slice(summary);
-    put_u32(&mut out, segments.len() as u32);
+    put_u32(&mut out, u32::try_from(segments.len()).expect("root segment count is capped"));
     for one in segments.iter() {
-        out.push(one.kind as u8);
+        out.push(one.kind.as_u8());
         put_u64(&mut out, one.len);
         out.extend_from_slice(&one.id.0);
     }
@@ -287,10 +287,11 @@ impl<'a> AnswerView<'a> {
         view.lines = parsed.lines;
         view.summary = parsed.summary;
         for (i, one) in parsed.segments().enumerate() {
-            let segment = i as u32;
+            let segment = u32::try_from(i).expect("root segment index is capped");
             let Some(bytes) = fetch(&one) else { return Err(AnswerError::MissingSegment { segment, id: one.id }) };
-            if bytes.len() as u64 != one.len {
-                return Err(AnswerError::SegmentLength { segment, expected: one.len, found: bytes.len() as u64 });
+            let found = u64::try_from(bytes.len()).expect("segment length fits in u64");
+            if found != one.len {
+                return Err(AnswerError::SegmentLength { segment, expected: one.len, found });
             }
             check(segment, &one, bytes)?;
             match one.kind {
@@ -430,7 +431,7 @@ impl<'a> AnswerView<'a> {
 
     /// The name of `task`.
     pub fn name(&self, task: TaskId) -> Option<Name> {
-        self.dict_of_task(task).map(|dict| dict.name((task.0 - dict.first_task) as usize))
+        self.dict_of_task(task).map(|dict| dict.name(usize::try_from(task.0 - dict.first_task).expect("local task index fits in usize")))
     }
 
     /// The number of the cell `cell` of the task `definer`.
@@ -445,7 +446,7 @@ impl<'a> AnswerView<'a> {
 
     /// The definer and the cell of `cell`.
     pub fn cell_key(&self, cell: CellNo) -> Option<(TaskId, Cell)> {
-        self.dict_of_cell(cell).map(|dict| dict.cell((cell.0 - dict.first_cell) as usize))
+        self.dict_of_cell(cell).map(|dict| dict.cell(usize::try_from(cell.0 - dict.first_cell).expect("local cell index fits in usize")))
     }
 
     /// The task that defines `cell`.

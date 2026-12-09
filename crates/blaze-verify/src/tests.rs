@@ -716,24 +716,24 @@ fn draw_diff_atom<'id>(
     let ops = [CmpOp::Lt, CmpOp::Le, CmpOp::Eq, CmpOp::Ne, CmpOp::Gt, CmpOp::Ge];
     let op = *tape.pick(&ops, "cmp op").unwrap();
     let kind = tape.below(3, "atom kind");
-    let v0 = vars[tape.below(vars.len() as u64, "lhs var") as usize];
+    let v0 = vars[tape.index(vars.len(), "lhs var")];
     let e0 = ir.var(v0, alloc).unwrap();
     let rhs: ExprId = match kind {
         0 => {
             // `v0 op c`
-            let c = tape.int_in(-3..=3, "const") as i128;
+            let c = i128::from(tape.int_in(-3..=3i32, "const"));
             ir.const_int(c, alloc).unwrap()
         }
         1 => {
             // `v0 op v1`
-            let v1 = vars[tape.below(vars.len() as u64, "rhs var") as usize];
+            let v1 = vars[tape.index(vars.len(), "rhs var")];
             ir.var(v1, alloc).unwrap()
         }
         _ => {
             // `v0 op (v1 + c)`
-            let v1 = vars[tape.below(vars.len() as u64, "rhs var") as usize];
+            let v1 = vars[tape.index(vars.len(), "rhs var")];
             let e1 = ir.var(v1, alloc).unwrap();
-            let c = tape.int_in(-2..=2, "offset") as i128;
+            let c = i128::from(tape.int_in(-2..=2i32, "offset"));
             let ce = ir.const_int(c, alloc).unwrap();
             ir.add(e1, ce, alloc).unwrap()
         }
@@ -749,7 +749,8 @@ fn draw_diff_formula<'id>(
 ) -> PredId {
     // Draw a premise conjunction of 1..=4 difference atoms implying a 1..=2 atom conclusion,
     // or a disjunction/implication tree so both valid and invalid formulas occur frequently!
-    let prem_count = tape.int_in(1..=4, "premise count") as usize;
+    let prem_count = usize::try_from(tape.int_in(1..=4i32, "premise count"))
+        .expect("premise count is in 1..=4");
     let mut prem = draw_diff_atom(tape, ir, vars, alloc);
     let mut i = 1;
     while i < prem_count {
@@ -762,7 +763,8 @@ fn draw_diff_formula<'id>(
         i += 1;
     }
 
-    let concl_count = tape.int_in(1..=2, "concl count") as usize;
+    let concl_count = usize::try_from(tape.int_in(1..=2i32, "concl count"))
+        .expect("conclusion count is in 1..=2");
     let mut concl = draw_diff_atom(tape, ir, vars, alloc);
     if concl_count == 2 {
         let next = draw_diff_atom(tape, ir, vars, alloc);
@@ -904,7 +906,7 @@ fn sim_unbounded_soundness_oracle_256_cases() {
                         let mut b = UnmanagedVec::new();
                         let mut vi = 0;
                         while vi < vars.len() {
-                            let val = tape.int_in(-100..=100, "sample val") as i128;
+                            let val = i128::from(tape.int_in(-100..=100i32, "sample val"));
                             b.try_push(alloc, ModelBinding { key: ModelKey::Var(vars[vi]), value: val })
                                 .unwrap();
                             vi += 1;

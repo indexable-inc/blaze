@@ -189,25 +189,26 @@ impl HostSnapshot {
             return;
         }
         let sum_all: u64 = samples.iter().map(|&p| u64::from(p.min(100))).sum();
-        let count_all = samples.len() as u64;
-        self.cpu_total_pct = ((sum_all + count_all / 2) / count_all).min(100) as u8;
+        let count_all = u64::try_from(samples.len()).expect("sample count fits in u64");
+        self.cpu_total_pct = u8::try_from(((sum_all + count_all / 2) / count_all).min(100))
+            .expect("percentage fits in u8");
 
         if samples.len() <= MAX_HUD_CORES {
             for (dst, &src) in self.core_busy_pct.iter_mut().zip(samples.iter()) {
                 *dst = src.min(100);
             }
-            self.core_count = u8::try_from(samples.len()).unwrap_or(MAX_HUD_CORES as u8);
+            self.core_count = u8::try_from(samples.len()).expect("HUD core count fits in u8");
             return;
         }
         let step = samples.len().div_ceil(MAX_HUD_CORES);
         let mut count = 0usize;
         for (dst, chunk) in self.core_busy_pct.iter_mut().zip(samples.chunks(step)) {
             let s: u64 = chunk.iter().map(|&p| u64::from(p.min(100))).sum();
-            let c = chunk.len().max(1) as u64;
-            *dst = ((s + c / 2) / c).min(100) as u8;
+            let c = u64::try_from(chunk.len().max(1)).expect("sample count fits in u64");
+            *dst = u8::try_from(((s + c / 2) / c).min(100)).expect("percentage fits in u8");
             count += 1;
         }
-        self.core_count = u8::try_from(count).unwrap_or(MAX_HUD_CORES as u8);
+        self.core_count = u8::try_from(count).expect("HUD core count fits in u8");
     }
 
     /// Valid slice of per-core busy percentages.
@@ -221,15 +222,21 @@ impl HostSnapshot {
         if self.mem_total_bytes == 0 {
             return 0;
         }
-        let num = (self.mem_used_bytes as u128)
+        let total = u64_to_u128(self.mem_total_bytes);
+        let num = u64_to_u128(self.mem_used_bytes)
             .saturating_mul(100)
-            .saturating_add((self.mem_total_bytes as u128) >> 1);
-        let pct = match num.checked_div(self.mem_total_bytes as u128) {
+            .saturating_add(total >> 1);
+        let pct = match num.checked_div(total) {
             Some(v) => v,
             None => 0,
         };
-        if pct > 100 { 100 } else { pct as u8 }
+        if pct > 100 { 100 } else { pct.to_le_bytes()[0] }
     }
+}
+
+const fn u64_to_u128(value: u64) -> u128 {
+    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+    u128::from_le_bytes([a, b, c, d, e, f, g, h, 0, 0, 0, 0, 0, 0, 0, 0])
 }
 
 impl Default for HostSnapshot {
@@ -772,7 +779,8 @@ impl TopView {
             let empty_ch = if uni { "░" } else { "." };
             for i in 0..gauge_cells {
                 if i < filled {
-                    let stop_pct = (((i + 1) * 100) / gauge_cells).min(100) as u8;
+                    let stop_pct = u8::try_from((((i + 1) * 100) / gauge_cells).min(100))
+                        .expect("percentage fits in u8");
                     theme.write_styled(out, terminal, theme.thermal_color(stop_pct), Theme::thermal_token(stop_pct), false, fill_ch)?;
                 } else {
                     theme.write_styled(out, terminal, theme.track, Token::Dim, false, empty_ch)?;
@@ -906,7 +914,9 @@ impl TopView {
                 break;
             }
             let sum: u64 = chunk.iter().map(|&p| u64::from(p)).sum();
-            let pct = ((sum + (chunk.len() as u64) / 2) / (chunk.len().max(1) as u64)).min(100) as u8;
+            let count = u64::try_from(chunk.len()).expect("sample count fits in u64");
+            let pct = u8::try_from(((sum + count / 2) / count.max(1)).min(100))
+                .expect("percentage fits in u8");
             let glyph = hud_block_glyph(pct, uni);
             let mut gbuf = [0u8; 4];
             let gstr = glyph.encode_utf8(&mut gbuf);
@@ -948,7 +958,8 @@ impl TopView {
             let empty_ch = if uni { "░" } else { "." };
             for i in 0..bar_cells {
                 if i < filled {
-                    let stop_pct = (((i + 1) * 100) / bar_cells).min(100) as u8;
+                    let stop_pct = u8::try_from((((i + 1) * 100) / bar_cells).min(100))
+                        .expect("percentage fits in u8");
                     theme.write_styled(out, terminal, theme.thermal_color(stop_pct), Theme::thermal_token(stop_pct), false, fill_ch)?;
                 } else {
                     theme.write_styled(out, terminal, theme.track, Token::Dim, false, empty_ch)?;
@@ -1122,7 +1133,7 @@ impl TopView {
 
         let mut cpu_s = LineBuf::<16>::new();
         let _ = write!(cpu_s, "{}.{}%", row.slot.cpu_pct_x10 / 10, row.slot.cpu_pct_x10 % 10);
-        let cpu_heat = ((row.slot.cpu_pct_x10 / 10).min(100)) as u8;
+        let cpu_heat = u8::try_from((row.slot.cpu_pct_x10 / 10).min(100)).expect("percentage fits in u8");
         used += write_styled_cell(
             out,
             inner,

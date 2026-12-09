@@ -1440,7 +1440,7 @@ fn eval_const_scalar<F: EffectFacts>(
                         return Ok(None);
                     };
                     if let Some((true, src_bits)) = facts.int_width(operand_ty(body, operand)) {
-                        v = sign_extend(v, src_bits) as u128;
+                        v = sign_extend(v, src_bits).cast_unsigned();
                     }
                     let Some((_, dst_bits)) = facts.int_width(ty) else {
                         return Ok(None);
@@ -1501,7 +1501,7 @@ fn eval_const_scalar<F: EffectFacts>(
                                 } else {
                                     sa.checked_rem(sb)?
                                 };
-                                Some((out as u128) & mask)
+                                Some(out.cast_unsigned() & mask)
                             } else {
                                 let ua = a & mask;
                                 let ub = b & mask;
@@ -1523,10 +1523,10 @@ fn eval_const_scalar<F: EffectFacts>(
 
 fn sign_extend(bits_val: u128, width: u32) -> i128 {
     if width >= 128 {
-        bits_val as i128
+        bits_val.cast_signed()
     } else {
         let shift = 128 - width;
-        ((bits_val << shift) as i128) >> shift
+        (bits_val << shift).cast_signed() >> shift
     }
 }
 

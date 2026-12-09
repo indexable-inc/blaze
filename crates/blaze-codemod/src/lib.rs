@@ -862,7 +862,7 @@ pub fn tokenize_significant<A: Allocator + Copy>(
     let mut offset = 0usize;
 
     for tok in tokenize(src, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let len = tok.len as usize;
+        let len = usize::try_from(tok.len).expect("token length fits in usize");
         let start = offset;
         let end = offset.saturating_add(len);
         offset = end;
@@ -1545,7 +1545,7 @@ fn find_string_literal_edits<A: Allocator + Copy>(
             continue;
         };
         let raw = tok_str(src, tok);
-        if (suffix_start as usize) != raw.len() {
+        if usize::try_from(suffix_start).expect("literal suffix offset fits in usize") != raw.len() {
             continue;
         }
         decoded.clear();
@@ -1589,7 +1589,7 @@ fn decode_rust_string_literal<A: Allocator>(
 ) -> Result<bool, CodemodError> {
     match kind {
         LiteralKind::RawStr { n_hashes: Some(n) } => {
-            let hashes = n as usize;
+            let hashes = usize::from(n);
             let prefix_len = 2usize.saturating_add(hashes);
             let suffix_len = 1usize.saturating_add(hashes);
             if raw.len() < prefix_len.saturating_add(suffix_len) {
@@ -1930,7 +1930,8 @@ fn find_use_insertion(src: &str) -> UseInsertion {
     let next_raw = |iter: &mut blaze_lex::Tokens<'_>, offset: &mut usize| -> Option<(TokenKind, usize, usize)> {
         let tok = iter.next()?;
         let start = *offset;
-        let end = start.saturating_add(tok.len as usize);
+        let len = usize::try_from(tok.len).expect("token length fits in usize");
+        let end = start.saturating_add(len);
         *offset = end;
         Some((tok.kind, start, end))
     };
@@ -2761,7 +2762,7 @@ fn write_json_str(out: &mut impl fmt::Write, s: &str) -> fmt::Result {
             '\t' => out.write_str("\\t")?,
             '\u{08}' => out.write_str("\\b")?,
             '\u{0C}' => out.write_str("\\f")?,
-            c if (c as u32) < 0x20 => write!(out, "\\u{:04x}", c as u32)?,
+            c if c < '\u{20}' => write!(out, "\\u{:04x}", u32::from(c))?,
             other => out.write_char(other)?,
         }
     }

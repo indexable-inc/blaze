@@ -48,6 +48,15 @@ pub enum Endian {
     Big = 1,
 }
 
+impl Endian {
+    const fn byte(self) -> u8 {
+        match self {
+            Self::Little => 0,
+            Self::Big => 1,
+        }
+    }
+}
+
 /// The target's C ABI facts the key holds: what changes a layout or a type the front end gives.
 /// They are the toolchain's for the triple (the toolchain's digest covers how they were derived);
 /// held in the key too so a request key says what it was computed for without the toolchain.
@@ -86,7 +95,7 @@ impl CAbi {
             s(self.float),
             s(self.double),
             s(self.long_double),
-            [self.endian as u8, u8::from(self.char_signed)],
+            [self.endian.byte(), u8::from(self.char_signed)],
             [self.max_align, u8::from(self.int128.is_some())],
         ];
         for (k, pair) in parts.iter().enumerate() {
@@ -119,6 +128,17 @@ pub enum CDialect {
 
 impl CDialect {
     pub const ALL: [Self; 6] = [Self::C11, Self::C17, Self::C23, Self::Gnu11, Self::Gnu17, Self::Gnu23];
+
+    const fn byte(self) -> u8 {
+        match self {
+            Self::Gnu11 => 0,
+            Self::Gnu17 => 1,
+            Self::Gnu23 => 2,
+            Self::C11 => 3,
+            Self::C17 => 4,
+            Self::C23 => 5,
+        }
+    }
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -165,7 +185,11 @@ impl CSafetyMode {
     }
 
     pub const fn tag_byte(self) -> u8 {
-        self as u8
+        match self {
+            Self::CheckedPointers => 0,
+            Self::RawC => 1,
+            Self::LeanSfi => 2,
+        }
     }
 }
 
@@ -223,7 +247,7 @@ impl RequestKey {
         h.part(b"target");
         h.part(inputs.target.triple.as_bytes());
         h.part(&inputs.target.abi.bytes());
-        h.part(&[inputs.dialect as u8]);
+        h.part(&[inputs.dialect.byte()]);
         h.id(&inputs.toolchain);
         RequestKey(h.finish())
     }
@@ -246,7 +270,7 @@ impl RenderKey {
         h.id(&import.0);
         h.part(request.module.as_bytes());
         h.opt_part(request.link.map(str::as_bytes));
-        for (label, list) in [(b"allow" as &[u8], &request.allow), (b"block", &request.block)] {
+        for (label, list) in [(b"allow".as_slice(), &request.allow), (b"block".as_slice(), &request.block)] {
             h.part(label);
             h.part(&u64::try_from(list.len()).expect("a count fits u64").to_le_bytes());
             for pattern in list.iter() {

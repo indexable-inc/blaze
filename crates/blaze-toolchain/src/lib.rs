@@ -98,7 +98,7 @@ pub fn sysroot(view: &ToolchainView<'_>, triple: &str, for_host: bool) -> Option
             Role::Bstd => 4,
             Role::Library | Role::Blaze | Role::Registry => continue,
         };
-        found[slot].get_or_insert(ToolchainUnit(at as u32));
+        found[slot].get_or_insert(ToolchainUnit(u32::try_from(at).expect("unit index is below a u32 count")));
     }
     Some(blaze_unit_graph::Sysroot { core: found[0]?, alloc: found[1]?, std: found[2]?, proc_macro: found[3]?, bstd: found[4]? })
 }
@@ -112,7 +112,7 @@ pub fn test_unit(view: &ToolchainView<'_>, triple: &str, for_host: bool) -> Opti
         }
         let krate = view.krate(unit.krate);
         if krate.role == Role::Library && krate.lib == "test" {
-            return Some(blaze_unit_graph::ToolchainUnit(at as u32));
+            return Some(blaze_unit_graph::ToolchainUnit(u32::try_from(at).expect("unit index is below a u32 count")));
         }
     }
     None

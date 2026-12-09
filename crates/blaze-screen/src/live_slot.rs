@@ -57,7 +57,14 @@ impl LiveKind {
 
     /// Wire `u8` tag for this command kind.
     pub const fn as_u8(self) -> u8 {
-        self as u8
+        match self {
+            LiveKind::Unknown => 0,
+            LiveKind::Check => 1,
+            LiveKind::Build => 2,
+            LiveKind::Run => 3,
+            LiveKind::Test => 4,
+            LiveKind::Top => 5,
+        }
     }
 
     /// Short canonical display label for tables and structured output.
@@ -129,7 +136,7 @@ impl<const N: usize> SlotStr<N> {
 
     /// Stored byte length (`<= N`).
     pub const fn len(&self) -> usize {
-        self.len as usize
+        crate::u16_to_usize(self.len)
     }
 
     /// Whether zero bytes are stored.

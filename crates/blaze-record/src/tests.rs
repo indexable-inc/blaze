@@ -89,18 +89,18 @@ struct Ran {
 fn run(base: u8, world: &World) -> Ran {
     let mut reads: Vec<(u8, Option<u8>)> = Vec::new();
     let mut answer = vec![base];
-    let mut at = base as usize % READS;
+    let mut at = usize::from(base) % READS;
     for _ in 0..3 {
-        if reads.iter().any(|&(read, _)| read as usize == at) {
+        if reads.iter().any(|&(read, _)| usize::from(read) == at) {
             break;
         }
         let value = world[at];
-        reads.push((at as u8, value));
-        answer.push(at as u8);
+        reads.push((u8::try_from(at).expect("at most six reads"), value));
+        answer.push(u8::try_from(at).expect("at most six reads"));
         answer.push(value.map_or(0xff, |value| value));
         at = match value {
             None => (at + 1) % READS,
-            Some(value) => value as usize % READS,
+            Some(value) => usize::from(value) % READS,
         };
     }
     reads.sort_unstable();
@@ -124,7 +124,7 @@ fn digest(value: Option<u8>) -> Digest {
 }
 
 fn digest_now(world: &World, name: &[u8]) -> Option<Digest> {
-    Some(digest(world[name[1] as usize]))
+    Some(digest(world[usize::from(name[1])]))
 }
 
 /// A bug planted in the filer, for a control.
@@ -213,10 +213,10 @@ fn change(rng: &mut SplitMix64, world: &mut World) {
         return;
     }
     let at = rng.index(READS);
-    world[at] = match rng.below(READS as u64 + 2) {
+    world[at] = match rng.below(u64::try_from(READS).expect("six reads fit u64") + 2) {
         // Absent as often as two of the values: negatives turn positive and back.
         0 | 1 => None,
-        value => Some((value - 2) as u8),
+        value => Some(u8::try_from(value - 2).expect("at most six values")),
     };
 }
 
@@ -234,7 +234,7 @@ fn drive(
     let mut stats = Stats::default();
     for step in 0..STEPS {
         change(&mut rng, &mut world);
-        let base = rng.below(BASES) as u8;
+        let base = u8::try_from(rng.below(BASES)).expect("at most three bases");
         let want = run(base, &world);
         if !always_file {
             let found = lookup(&store, bounds, &base_key(base), |name| digest_now(&world, name));
@@ -642,7 +642,7 @@ fn a_read_list_round_trips_and_refuses_what_is_not_one() {
     );
     assert_eq!(in_place, bytes, "a note written in place gives the same list");
     let mut none = OwnVec::new_in(heap());
-    write_list(&mut none, &base, b"", [] as [&[u8]; 0]);
+    write_list(&mut none, &base, b"", core::iter::empty::<&[u8]>());
     assert_eq!(empty_list(&base)[..], none[..], "the list of no reads, without a buffer");
     assert!(ListRef::open(&empty_list(&base), &base).unwrap().is_empty());
 

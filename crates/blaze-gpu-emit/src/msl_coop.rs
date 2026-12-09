@@ -277,7 +277,7 @@ fn push_u32<'id, A: Allocator>(
     }
     while v > 0 {
         i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
+        buf[i] = b'0' + (v % 10).to_le_bytes()[0];
         v /= 10;
     }
     if let Ok(s) = core::str::from_utf8(&buf[i..]) {

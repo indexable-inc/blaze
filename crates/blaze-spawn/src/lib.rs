@@ -207,7 +207,8 @@ impl<'b> Take<'b> {
 
     pub(crate) fn bytes(&mut self) -> Result<&'b [u8], Malformed> {
         let len = self.u32()?;
-        self.slice(len as usize)
+        let len = usize::try_from(len).map_err(|_| Malformed::EndsAt(self.at))?;
+        self.slice(len)
     }
 
     pub(crate) fn str(&mut self, field: &'static str) -> Result<&'b str, Malformed> {

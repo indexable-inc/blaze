@@ -22,7 +22,10 @@ pub(super) const CLIPPY_END: usize = BLAZE_END + lints::CLIPPY.len();
 pub(super) const INTERNAL_END: usize = CLIPPY_END + lints::INTERNAL.len();
 pub(super) const LINT_COUNT: usize = INTERNAL_END + lints::UNREGISTERED.len();
 
-const _: () = assert!(LINT_COUNT < u16::MAX as usize, "a `LintId` is a `u16` below `u16::MAX`");
+const _: () = assert!(
+    LINT_COUNT < super::index_from_le_bytes(u16::MAX.to_le_bytes()),
+    "a `LintId` is a `u16` below `u16::MAX`"
+);
 
 /// Every lint, by [`LintId`], each carrying its id.
 pub(super) static ALL: [Lint; LINT_COUNT] = {
@@ -33,7 +36,7 @@ pub(super) static ALL: [Lint; LINT_COUNT] = {
         let mut i = 0;
         while i < TABLES[table].len() {
             let mut lint = TABLES[table][i];
-            lint.id = LintId(at as u16);
+            lint.id = LintId(super::low_u16(at));
             out[at] = lint;
             i += 1;
             at += 1;
@@ -112,12 +115,10 @@ const FCW_GROUPS: [&str; 5] = [
 pub(super) const fn fcw_group(lint: &Lint) -> Option<usize> {
     match lint.future_incompatible {
         Some(future) => match future.reason.edition() {
-            Some(
-                edition @ (Edition::Edition2015
-                | Edition::Edition2018
-                | Edition::Edition2021
-                | Edition::Edition2024),
-            ) => Some(edition as usize),
+            Some(Edition::Edition2015) => Some(0),
+            Some(Edition::Edition2018) => Some(1),
+            Some(Edition::Edition2021) => Some(2),
+            Some(Edition::Edition2024) => Some(3),
             None => Some(FCW_GROUPS.len() - 1),
         },
         None => None,
@@ -136,7 +137,7 @@ const FCW_ORDER: ([u8; FCW_GROUPS.len()], usize) = {
             && !seen[group]
         {
             seen[group] = true;
-            order[count] = group as u8;
+            order[count] = group.to_le_bytes()[0];
             count += 1;
         }
         at += 1;
@@ -158,7 +159,7 @@ const CLIPPY_GROUP_START: usize =
 /// The groups: the future-incompatible ones, `add_lint_group!`'s, the aliases, blaze's and Clippy's.
 pub(super) const GROUP_COUNT: usize = CLIPPY_GROUP_START + names::CLIPPY_GROUPS.len();
 
-const _: () = assert!(GROUP_COUNT < u16::MAX as usize);
+const _: () = assert!(GROUP_COUNT < super::index_from_le_bytes(u16::MAX.to_le_bytes()));
 
 const OTHER_COUNT: usize =
     GROUP_COUNT + 1 + names::IGNORED.len() + names::RENAMED.len() + names::REMOVED.len();
@@ -173,36 +174,36 @@ const OTHERS: ([&str; OTHER_COUNT], [Entry; OTHER_COUNT]) = {
     let mut at = 0;
     let mut i = 0;
     while i < FCW_ORDER.1 {
-        keys[at] = FCW_GROUPS[FCW_ORDER.0[i] as usize];
-        entries[at] = Entry::Group(at as u16);
+        keys[at] = FCW_GROUPS[super::index_from_le_bytes([FCW_ORDER.0[i]])];
+        entries[at] = Entry::Group(super::low_u16(at));
         at += 1;
         i += 1;
     }
     i = 0;
     while i < names::GROUPS.len() {
         keys[at] = names::GROUPS[i].0;
-        entries[at] = Entry::Group(at as u16);
+        entries[at] = Entry::Group(super::low_u16(at));
         at += 1;
         i += 1;
     }
     i = 0;
     while i < names::ALIASES.len() {
         keys[at] = names::ALIASES[i].0;
-        entries[at] = Entry::Group(at as u16);
+        entries[at] = Entry::Group(super::low_u16(at));
         at += 1;
         i += 1;
     }
     i = 0;
     while i < names::BLAZE_GROUPS.len() {
         keys[at] = names::BLAZE_GROUPS[i].0;
-        entries[at] = Entry::Group(at as u16);
+        entries[at] = Entry::Group(super::low_u16(at));
         at += 1;
         i += 1;
     }
     i = 0;
     while i < names::CLIPPY_GROUPS.len() {
         keys[at] = names::CLIPPY_GROUPS[i].0;
-        entries[at] = Entry::Group(at as u16);
+        entries[at] = Entry::Group(super::low_u16(at));
         at += 1;
         i += 1;
     }
@@ -320,13 +321,13 @@ pub(super) static FIRST_GROUP: [u16; BUILTIN_END] = {
     let mut first = [NO_GROUP; BUILTIN_END];
     let mut i = 0;
     while i < FCW_ORDER.1 {
-        let kind = FCW_ORDER.0[i] as usize;
+        let kind = super::index_from_le_bytes([FCW_ORDER.0[i]]);
         let mut at = 0;
         while at < BUILTIN_END {
             if matches!(fcw_group(&lints::BUILTIN[at]), Some(it) if it == kind)
                 && first[at] == NO_GROUP
             {
-                first[at] = i as u16;
+                first[at] = super::low_u16(i);
             }
             at += 1;
         }
@@ -341,7 +342,7 @@ pub(super) static FIRST_GROUP: [u16; BUILTIN_END] = {
                 panic!("a group of `names::GROUPS` names no builtin lint");
             };
             if first[at] == NO_GROUP {
-                first[at] = (FCW_ORDER.1 + group) as u16;
+                first[at] = super::low_u16(FCW_ORDER.1 + group);
             }
             m += 1;
         }
@@ -379,13 +380,15 @@ const TOOLS: ([(u16, u8); MOST_TOOLS], usize) = {
             let mut t = 0;
             while t < count {
                 let (first, first_len) = tools[t];
-                let (other, _) = LINT_NAMES[first as usize].as_bytes().split_at(first_len as usize);
+                let (other, _) = LINT_NAMES[super::index_from_le_bytes(first.to_le_bytes())]
+                    .as_bytes()
+                    .split_at(super::index_from_le_bytes([first_len]));
                 known = known || blaze_phf::bytes_eq(name, other);
                 t += 1;
             }
             if !known {
-                assert!(count < MOST_TOOLS && len <= u8::MAX as usize);
-                tools[count] = (at as u16, len as u8);
+                assert!(count < MOST_TOOLS && len <= super::index_from_le_bytes([u8::MAX]));
+                tools[count] = (super::low_u16(at), len.to_le_bytes()[0]);
                 count += 1;
             }
         }

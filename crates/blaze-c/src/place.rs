@@ -18,7 +18,10 @@ pub enum Root {
 
 impl Root {
     pub const fn byte(self) -> u8 {
-        self as u8
+        match self {
+            Self::Package => 0,
+            Self::Shelf => 1,
+        }
     }
 
     pub const fn from_byte(byte: u8) -> Option<Root> {

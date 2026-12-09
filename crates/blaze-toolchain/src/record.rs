@@ -67,10 +67,23 @@ pub enum Role {
 }
 
 impl Role {
+    const fn byte(self) -> u8 {
+        match self {
+            Role::Core => 1,
+            Role::Alloc => 2,
+            Role::Std => 3,
+            Role::ProcMacro => 4,
+            Role::Bstd => 5,
+            Role::Library => 6,
+            Role::Blaze => 7,
+            Role::Registry => 8,
+        }
+    }
+
     fn of(byte: u8) -> Option<Role> {
         [Role::Core, Role::Alloc, Role::Std, Role::ProcMacro, Role::Bstd, Role::Library, Role::Blaze, Role::Registry]
             .into_iter()
-            .find(|role| *role as u8 == byte)
+            .find(|role| role.byte() == byte)
     }
 }
 
@@ -84,8 +97,16 @@ pub enum UnitKind {
 }
 
 impl UnitKind {
+    const fn byte(self) -> u8 {
+        match self {
+            UnitKind::Lib => 1,
+            UnitKind::ProcMacro => 2,
+            UnitKind::BuildScript => 3,
+        }
+    }
+
     fn of(byte: u8) -> Option<UnitKind> {
-        [UnitKind::Lib, UnitKind::ProcMacro, UnitKind::BuildScript].into_iter().find(|kind| *kind as u8 == byte)
+        [UnitKind::Lib, UnitKind::ProcMacro, UnitKind::BuildScript].into_iter().find(|kind| kind.byte() == byte)
     }
 }
 
@@ -210,7 +231,7 @@ pub fn write<'a>(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<
         for s in [c.name, c.version, c.edition, c.lib, c.root, c.dir] {
             body.extend_from_slice(&strings.text(s)?);
         }
-        body.extend_from_slice(&[c.role as u8, c.pack_kind, 0, 0, 0, 0, 0, 0]);
+        body.extend_from_slice(&[c.role.byte(), c.pack_kind, 0, 0, 0, 0, 0, 0]);
         body.extend_from_slice(&c.pack_len.to_le_bytes());
         body.extend_from_slice(&c.pack);
     }
@@ -225,11 +246,11 @@ pub fn write<'a>(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<
     }
     let (mut first_dep, mut first_feature) = (0usize, 0usize);
     for u in all_units() {
-        if u.krate as usize >= crates.len() {
+        if usize::try_from(u.krate).expect("crate index fits usize") >= crates.len() {
             return Err(RecordRefused::Form { why: "a unit of no crate" });
         }
         body.extend_from_slice(&u.krate.to_le_bytes());
-        body.extend_from_slice(&[u.kind as u8, u8::from(u.for_host), u.sysroot as u8, 0]);
+        body.extend_from_slice(&[u.kind.byte(), u8::from(u.for_host), u.sysroot.byte(), 0]);
         body.extend_from_slice(&strings.text(u.root)?);
         for n in [first_feature, u.features.len(), first_dep, u.deps.len()] {
             body.extend_from_slice(&u32_of(n)?.to_le_bytes());
@@ -239,7 +260,7 @@ pub fn write<'a>(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<
     }
     for t in targets {
         for (name, unit) in t.units.iter().flat_map(|u| u.deps.iter()) {
-            if *unit as usize >= t.units.len() {
+            if usize::try_from(*unit).expect("unit index fits usize") >= t.units.len() {
                 return Err(RecordRefused::Form { why: "a dependency on no unit of its target" });
             }
             body.extend_from_slice(&strings.text(name)?);
@@ -315,7 +336,7 @@ const CFGS: usize = 5;
 const STRINGS: usize = 6;
 
 fn le32(bytes: &[u8], at: usize) -> usize {
-    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes")) as usize
+    usize::try_from(u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))).expect("u32 field fits usize")
 }
 
 impl<'b> ToolchainView<'b> {
@@ -352,12 +373,12 @@ impl<'b> ToolchainView<'b> {
         }
         let sizes = [CRATE, TARGET, UNIT, DEP, FEATURE, CFG, 1];
         let mut at = [0usize; 7];
-        let mut next = HEADER as u64;
+        let mut next = u64::try_from(HEADER).expect("header size fits u64");
         for k in 0..7 {
-            at[k] = next as usize;
-            next += counts[k] as u64 * sizes[k] as u64;
+            at[k] = usize::from_le_bytes(core::array::from_fn(|i| next.to_le_bytes()[i]));
+            next += u64::try_from(counts[k]).expect("u32 count fits u64") * u64::try_from(sizes[k]).expect("row size fits u64");
         }
-        if next != body as u64 {
+        if next != u64::try_from(body).expect("body size fits u64") {
             return Err(form("counts that do not add up to its size"));
         }
         let view = ToolchainView { bytes, counts, at };
@@ -430,7 +451,7 @@ impl<'b> ToolchainView<'b> {
     /// missing value is not written as exactly `(u32::MAX, 0)`.
     fn cfg_row(&self, row: usize) -> Option<(&'b str, Option<&'b str>)> {
         let name = self.text(row)?;
-        if le32(self.bytes, row + 8) == NO_VALUE as usize {
+        if le32(self.bytes, row + 8) == usize::try_from(NO_VALUE).expect("u32 sentinel fits usize") {
             return (le32(self.bytes, row + 12) == 0).then_some((name, None));
         }
         Some((name, Some(self.text(row + 8)?)))
@@ -461,16 +482,16 @@ impl<'b> ToolchainView<'b> {
     }
 
     pub fn crate_count(&self) -> u32 {
-        self.counts[CRATES] as u32
+        u32::try_from(self.counts[CRATES]).expect("crate count is a u32 field")
     }
 
     pub fn crates(&self) -> impl Iterator<Item = CrateRow<'b>> + '_ {
-        (0..self.counts[CRATES]).map(|c| self.krate(c as u32))
+        (0..self.counts[CRATES]).map(|c| self.krate(u32::try_from(c).expect("crate index is below a u32 count")))
     }
 
     /// The crate at `index`, which must be below [`ToolchainView::crate_count`].
     pub fn krate(&self, index: u32) -> CrateRow<'b> {
-        let row = self.at[CRATES] + index as usize * CRATE;
+        let row = self.at[CRATES] + usize::try_from(index).expect("crate index fits usize") * CRATE;
         let b = self.bytes;
         CrateRow {
             index,
@@ -509,7 +530,7 @@ impl<'b> ToolchainView<'b> {
             let b = view.bytes;
             UnitRow {
                 view,
-                krate: le32(b, unit) as u32,
+                krate: u32::try_from(le32(b, unit)).expect("crate index is a u32 field"),
                 kind: UnitKind::of(b[unit + 4]).expect("checked at open"),
                 for_host: b[unit + 5] == 1,
                 sysroot: ImplicitSysroot::of(b[unit + 6]).expect("checked at open"),
@@ -534,7 +555,7 @@ impl<'b> UnitRow<'b> {
         let view = self.view;
         (first..first + n).map(move |d| {
             let row = view.at[DEPS] + d * DEP;
-            (view.text_checked(row), le32(view.bytes, row + 8) as u32)
+            (view.text_checked(row), u32::try_from(le32(view.bytes, row + 8)).expect("dependency index is a u32 field"))
         })
     }
 }

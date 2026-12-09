@@ -135,7 +135,7 @@ pub fn parse_and_lower_compute<'a>(
 
 /// Converts a probed [`HardwareProfile`] into a [`DeviceCostModel`] for CPU/GPU placement.
 pub fn cost_model_from_profile(name: &'static str, profile: &HardwareProfile) -> DeviceCostModel {
-    let peak_gflops = profile.peak_compute_gflops().min(u64::from(u32::MAX)) as u32;
+    let peak_gflops = u32::try_from(profile.peak_compute_gflops()).unwrap_or(u32::MAX);
     let mem_bw_gb_s = profile.main_mem().map_or(0, |m| m.bandwidth_gb_s);
     let transfer_bw_gb_s = if profile.unified_memory { 0 } else { 32 };
     DeviceCostModel {
@@ -158,7 +158,7 @@ pub fn problem_spec_for_graph(graph: &ComputeGraph<'_>) -> Option<ProblemSpec> {
     }
     let nodes = graph.nodes();
     for idx in (0..nodes.len()).rev() {
-        let id = ComputeNodeId(idx as u32);
+        let id = ComputeNodeId(crate::numeric::usize_low_u32(idx));
         if graph.is_dead(id) {
             continue;
         }
@@ -171,7 +171,7 @@ pub fn problem_spec_for_graph(graph: &ComputeGraph<'_>) -> Option<ProblemSpec> {
 
 fn problem_spec_for_node(graph: &ComputeGraph<'_>, id: ComputeNodeId) -> Option<ProblemSpec> {
     let node = graph.node(id)?;
-    let elem_bytes = (node.ty.byte_width() as u8).clamp(1, 16);
+    let elem_bytes = u8::try_from(node.ty.byte_width().clamp(1, 16)).expect("clamped byte width fits in u8");
     match node.op {
         ComputeOp::FusedFlashAttention { seq_len, head_dim, .. } => {
             let goal = if seq_len <= 64 { SynthGoal::MinLatency } else { SynthGoal::MaxThroughput };
@@ -190,7 +190,7 @@ fn problem_spec_for_node(graph: &ComputeGraph<'_>, id: ComputeNodeId) -> Option<
         ComputeOp::FusedMapReduce { input, axis, .. } | ComputeOp::Reduce { input, axis, .. } => {
             let in_shape = graph.node(input)?.shape;
             let k = in_shape.dim(axis).unwrap_or(1).max(1);
-            let outer = (in_shape.elem_count() / u64::from(k)).max(1) as u32;
+            let outer = crate::numeric::u64_low_u32((in_shape.elem_count() / u64::from(k)).max(1));
             Some(ProblemSpec { m: outer, n: 1, k, elem_bytes, goal: SynthGoal::MaxThroughput })
         }
         ComputeOp::Softmax { rows, cols, .. } => Some(ProblemSpec {
@@ -359,7 +359,7 @@ impl<'g, 'a, 'src> LowerCtx<'g, 'a, 'src> {
             if *k == name {
                 match *v {
                     ConstVal::Float(f) => Some(f),
-                    ConstVal::Int(n) => Some(n as f32),
+                    ConstVal::Int(n) => Some(crate::numeric::u32_to_f32(n)),
                 }
             } else {
                 None
@@ -718,7 +718,7 @@ fn parse_with_numeric(p: &mut Parser<'_>) -> Result<NumericPolicy, FrontendError
                 } else {
                     p.parse_u32()?
                 };
-                fast_exp_ulp = ulp_val.min(u32::from(u8::MAX)) as u8;
+                fast_exp_ulp = u8::try_from(ulp_val).unwrap_or(u8::MAX);
             }
             _ => return Err(FrontendError::UnknownNumericOption { line }),
         }
@@ -783,7 +783,7 @@ fn parse_input_decl<'src>(
             }
         }
         p.expect_byte(b']', "`]`")?;
-        Shape { dims, rank: rank as u8 }
+        Shape { dims, rank: u8::try_from(rank).expect("rank fits in u8") }
     } else {
         Shape::scalar()
     };
@@ -892,7 +892,7 @@ fn parse_builtin_call<'src>(
                 if p.eat_kw("axis") {
                     p.expect_byte(b'=', "`=`")?;
                 }
-                p.parse_u32()? as u8
+                p.parse_u32()?.to_le_bytes()[0]
             } else {
                 default_axis
             };
@@ -915,7 +915,7 @@ fn parse_builtin_call<'src>(
                 if p.eat_kw("axis") {
                     p.expect_byte(b'=', "`=`")?;
                 }
-                p.parse_u32()? as u8
+                p.parse_u32()?.to_le_bytes()[0]
             } else {
                 default_axis
             };
@@ -940,13 +940,13 @@ fn parse_builtin_call<'src>(
                 if p.eat_kw("radius") {
                     p.expect_byte(b'=', "`=`")?;
                     let r = p.parse_u32()?;
-                    radius = r.min(u32::from(u8::MAX)) as u8;
+                    radius = u8::try_from(r).unwrap_or(u8::MAX);
                 } else if p.eat_kw("boundary") {
                     p.expect_byte(b'=', "`=`")?;
                     boundary = parse_boundary_mode(p)?;
                 } else if pos_idx == 0 && p.peek_number_start() {
                     let r = p.parse_u32()?;
-                    radius = r.min(u32::from(u8::MAX)) as u8;
+                    radius = u8::try_from(r).unwrap_or(u8::MAX);
                 } else {
                     boundary = parse_boundary_mode(p)?;
                 }
@@ -1052,7 +1052,7 @@ fn lower_grad_builtin<'a>(
         if let ComputeOp::Input { slot, .. } = node.op {
             let s = usize::from(slot);
             if s < slot_to_existing.len() {
-                slot_to_existing[s] = Some(ComputeNodeId(idx as u32));
+                slot_to_existing[s] = Some(ComputeNodeId(crate::numeric::usize_low_u32(idx)));
             }
         }
     }
@@ -1061,7 +1061,7 @@ fn lower_grad_builtin<'a>(
     let mut remap: AVec<'a, ComputeNodeId> =
         AVec::from_elem_in(ComputeNodeId(0), rev_nodes.len(), alloc);
     for (idx, node) in rev_nodes.iter().enumerate() {
-        let rev_id = ComputeNodeId(idx as u32);
+        let rev_id = ComputeNodeId(crate::numeric::usize_low_u32(idx));
         if rev.graph.is_dead(rev_id) {
             continue;
         }

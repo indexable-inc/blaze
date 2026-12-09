@@ -103,8 +103,8 @@ impl IntSort {
         match self {
             IntSort::Int => (None, None),
             IntSort::Nat => (Some(0), None),
-            IntSort::I64 => (Some(i64::MIN as i128), Some(i64::MAX as i128)),
-            IntSort::U64 => (Some(0), Some(u64::MAX as i128)),
+            IntSort::I64 => (Some(-9_223_372_036_854_775_808i128), Some(9_223_372_036_854_775_807i128)),
+            IntSort::U64 => (Some(0), Some(18_446_744_073_709_551_615i128)),
             IntSort::Range { min, max } => (Some(min), Some(max)),
         }
     }
@@ -313,7 +313,7 @@ impl VerifyLimits {
 /// Typed error returned by IR construction or VC generation (`errors-name-the-thing`, Rule 19).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VerifyError {
-    /// Backing allocator refused a grow/reserve request.
+    /// Arena storage could not grow within its allocation or index limits.
     AllocFailure,
     /// Exceeded `VerifyLimits::max_vars`.
     TooManyVars { count: u32, limit: u32 },
@@ -321,7 +321,7 @@ pub enum VerifyError {
     TooManyNodes { count: u32, limit: u32 },
     /// Exceeded `VerifyLimits::max_depth`.
     DepthExceeded { depth: u32, limit: u32 },
-    /// Exceeded `VerifyLimits::max_vcs`.
+    /// Exceeded `VerifyLimits::max_vcs`. Reports the low 32 bits of the attempted count.
     TooManyVcs { count: u32, limit: u32 },
     /// Exceeded `VerifyLimits::max_steps` during VC generation.
     StepBudgetExhausted { used: u32, limit: u32 },
@@ -526,35 +526,36 @@ impl<'id> VerifyIr<'id> {
     /// Number of declared variables.
     #[inline]
     pub fn var_count(&self) -> u32 {
-        self.vars.len() as u32
+        u32::try_from(self.vars.len()).expect("variable count is bounded by max_vars")
     }
 
     /// Number of declared uninterpreted functions.
     #[inline]
     pub fn func_count(&self) -> u32 {
-        self.funcs.len() as u32
+        u32::try_from(self.funcs.len()).expect("function count fits u32 handles")
     }
 
     /// Number of expression nodes.
     #[inline]
     pub fn expr_count(&self) -> u32 {
-        self.exprs.len() as u32
+        u32::try_from(self.exprs.len()).expect("expression count is bounded by max_nodes")
     }
 
     /// Number of predicate nodes.
     #[inline]
     pub fn pred_count(&self) -> u32 {
-        self.preds.len() as u32
+        u32::try_from(self.preds.len()).expect("predicate count is bounded by max_nodes")
     }
 
     /// Number of statement nodes.
     #[inline]
     pub fn stmt_count(&self) -> u32 {
-        self.stmts.len() as u32
+        u32::try_from(self.stmts.len()).expect("statement count is bounded by max_nodes")
     }
 
     fn total_nodes(&self) -> u32 {
-        (self.exprs.len() + self.preds.len() + self.stmts.len()) as u32
+        u32::try_from(self.exprs.len() + self.preds.len() + self.stmts.len())
+            .expect("total node count is bounded by max_nodes")
     }
 
     fn check_node_cap(&self) -> Result<(), VerifyError> {
@@ -571,19 +572,18 @@ impl<'id> VerifyIr<'id> {
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<(u32, u16), VerifyError> {
         let bytes = name.as_bytes();
-        if bytes.len() > u16::MAX as usize {
-            return Err(VerifyError::NameTooLong { len: bytes.len() });
-        }
-        let offset = self.names.len() as u32;
+        let len = u16::try_from(bytes.len())
+            .map_err(|_| VerifyError::NameTooLong { len: bytes.len() })?;
+        let offset = u32::try_from(self.names.len()).map_err(|_| VerifyError::AllocFailure)?;
         self.names.try_extend_from_slice(alloc, bytes).map_err(|_| VerifyError::AllocFailure)?;
-        Ok((offset, bytes.len() as u16))
+        Ok((offset, len))
     }
 
     /// Resolves a stored name slice by `(offset, len)`.
     #[inline]
     pub fn name_str(&self, offset: u32, len: u16) -> &str {
-        let start = offset as usize;
-        let end = start.saturating_add(len as usize);
+        let start = usize::try_from(offset).expect("name offset fits usize");
+        let end = start.saturating_add(usize::from(len));
         let bytes = self.names.as_slice();
         if end <= bytes.len() {
             match core::str::from_utf8(&bytes[start..end]) {
@@ -613,21 +613,20 @@ impl<'id> VerifyIr<'id> {
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<VarId, VerifyError> {
         let info = self.var_info(base)?;
-        let count = self.vars.len() as u32;
+        let count = self.var_count();
         if count >= self.limits.max_vars {
             return Err(VerifyError::TooManyVars { count, limit: self.limits.max_vars });
         }
-        let offset = self.names.len() as u32;
-        let base_start = info.name_offset as usize;
-        let base_len = info.name_len as usize;
+        let offset = u32::try_from(self.names.len()).map_err(|_| VerifyError::AllocFailure)?;
+        let base_start = usize::try_from(info.name_offset).expect("name offset fits usize");
+        let base_len = usize::from(info.name_len);
         // Copy base name bytes safely without overlapping slices.
         let suffix_bytes = suffix.as_bytes();
         let mut idx_buf = [0u8; 12];
         let idx_len = format_u32_decimal(count, &mut idx_buf);
         let total_len = base_len + suffix_bytes.len() + idx_len;
-        if total_len > u16::MAX as usize {
-            return Err(VerifyError::NameTooLong { len: total_len });
-        }
+        let name_len = u16::try_from(total_len)
+            .map_err(|_| VerifyError::NameTooLong { len: total_len })?;
         self.names.try_reserve(alloc, total_len).map_err(|_| VerifyError::AllocFailure)?;
         let mut i = 0;
         while i < base_len {
@@ -648,7 +647,7 @@ impl<'id> VerifyIr<'id> {
                 alloc,
                 VarInfo {
                     name_offset: offset,
-                    name_len: total_len as u16,
+                    name_len,
                     sort: info.sort,
                     synthetic: true,
                 },
@@ -664,7 +663,7 @@ impl<'id> VerifyIr<'id> {
         synthetic: bool,
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<VarId, VerifyError> {
-        let count = self.vars.len() as u32;
+        let count = self.var_count();
         if count >= self.limits.max_vars {
             return Err(VerifyError::TooManyVars { count, limit: self.limits.max_vars });
         }
@@ -683,7 +682,7 @@ impl<'id> VerifyIr<'id> {
         arity: FuncArity,
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<FuncSymId, VerifyError> {
-        let count = self.funcs.len() as u32;
+        let count = self.func_count();
         let (name_offset, name_len) = self.intern_name(name, alloc)?;
         let id = FuncSymId(count);
         self.funcs
@@ -713,7 +712,7 @@ impl<'id> VerifyIr<'id> {
     pub fn var_info(&self, var: VarId) -> Result<VarInfo, VerifyError> {
         self.vars
             .as_slice()
-            .get(var.0 as usize)
+            .get(usize::try_from(var.0).expect("variable ID fits usize"))
             .copied()
             .ok_or(VerifyError::InvalidVar { var, count: self.var_count() })
     }
@@ -721,7 +720,7 @@ impl<'id> VerifyIr<'id> {
     /// Returns the name of `var`.
     #[inline]
     pub fn var_name(&self, var: VarId) -> &str {
-        match self.vars.as_slice().get(var.0 as usize) {
+        match self.vars.as_slice().get(usize::try_from(var.0).expect("variable ID fits usize")) {
             Some(info) => self.name_str(info.name_offset, info.name_len),
             None => "",
         }
@@ -732,7 +731,7 @@ impl<'id> VerifyIr<'id> {
     pub fn func_info(&self, func: FuncSymId) -> Result<FuncSymInfo, VerifyError> {
         self.funcs
             .as_slice()
-            .get(func.0 as usize)
+            .get(usize::try_from(func.0).expect("function ID fits usize"))
             .copied()
             .ok_or(VerifyError::InvalidFunc { func, count: self.func_count() })
     }
@@ -740,7 +739,7 @@ impl<'id> VerifyIr<'id> {
     /// Returns the name of `func`.
     #[inline]
     pub fn func_name(&self, func: FuncSymId) -> &str {
-        match self.funcs.as_slice().get(func.0 as usize) {
+        match self.funcs.as_slice().get(usize::try_from(func.0).expect("function ID fits usize")) {
             Some(info) => self.name_str(info.name_offset, info.name_len),
             None => "",
         }
@@ -751,7 +750,7 @@ impl<'id> VerifyIr<'id> {
     pub fn expr(&self, id: ExprId) -> Result<Expr, VerifyError> {
         self.exprs
             .as_slice()
-            .get(id.0 as usize)
+            .get(usize::try_from(id.0).expect("expression ID fits usize"))
             .copied()
             .ok_or(VerifyError::InvalidExpr { expr: id, count: self.expr_count() })
     }
@@ -761,7 +760,7 @@ impl<'id> VerifyIr<'id> {
     pub fn pred(&self, id: PredId) -> Result<Pred, VerifyError> {
         self.preds
             .as_slice()
-            .get(id.0 as usize)
+            .get(usize::try_from(id.0).expect("predicate ID fits usize"))
             .copied()
             .ok_or(VerifyError::InvalidPred { pred: id, count: self.pred_count() })
     }
@@ -771,7 +770,7 @@ impl<'id> VerifyIr<'id> {
     pub fn stmt(&self, id: StmtId) -> Result<Stmt, VerifyError> {
         self.stmts
             .as_slice()
-            .get(id.0 as usize)
+            .get(usize::try_from(id.0).expect("statement ID fits usize"))
             .copied()
             .ok_or(VerifyError::InvalidStmt { stmt: id, count: self.stmt_count() })
     }
@@ -779,8 +778,8 @@ impl<'id> VerifyIr<'id> {
     /// Returns the child statement slice for a [`Stmt::Seq`].
     #[inline]
     pub fn seq_items(&self, start: u32, len: u32) -> &[StmtId] {
-        let s = start as usize;
-        let e = s.saturating_add(len as usize);
+        let s = usize::try_from(start).expect("sequence offset fits usize");
+        let e = s.saturating_add(usize::try_from(len).expect("sequence length fits usize"));
         let items = self.stmt_items.as_slice();
         if e <= items.len() { &items[s..e] } else { &[] }
     }
@@ -793,7 +792,7 @@ impl<'id> VerifyIr<'id> {
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<ExprId, VerifyError> {
         self.check_node_cap()?;
-        let id = ExprId(self.exprs.len() as u32);
+        let id = ExprId(self.expr_count());
         self.exprs.try_push(alloc, node).map_err(|_| VerifyError::AllocFailure)?;
         Ok(id)
     }
@@ -912,7 +911,7 @@ impl<'id> VerifyIr<'id> {
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<PredId, VerifyError> {
         self.check_node_cap()?;
-        let id = PredId(self.preds.len() as u32);
+        let id = PredId(self.pred_count());
         self.preds.try_push(alloc, node).map_err(|_| VerifyError::AllocFailure)?;
         Ok(id)
     }
@@ -1071,7 +1070,7 @@ impl<'id> VerifyIr<'id> {
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<StmtId, VerifyError> {
         self.check_node_cap()?;
-        let id = StmtId(self.stmts.len() as u32);
+        let id = StmtId(self.stmt_count());
         self.stmts.try_push(alloc, node).map_err(|_| VerifyError::AllocFailure)?;
         Ok(id)
     }
@@ -1088,11 +1087,12 @@ impl<'id> VerifyIr<'id> {
         for &s in stmts {
             self.stmt(s)?;
         }
-        let start = self.stmt_items.len() as u32;
+        let start = u32::try_from(self.stmt_items.len()).map_err(|_| VerifyError::AllocFailure)?;
+        let len = u32::try_from(stmts.len()).map_err(|_| VerifyError::AllocFailure)?;
         self.stmt_items
             .try_extend_from_slice(alloc, stmts)
             .map_err(|_| VerifyError::AllocFailure)?;
-        self.push_stmt(Stmt::Seq { start, len: stmts.len() as u32 }, alloc)
+        self.push_stmt(Stmt::Seq { start, len }, alloc)
     }
 
     pub fn assign(
@@ -1416,7 +1416,7 @@ pub(crate) fn format_u32_decimal(mut n: u32, buf: &mut [u8; 12]) -> usize {
     let mut tmp = [0u8; 12];
     let mut len = 0;
     while n > 0 {
-        tmp[len] = b'0' + (n % 10) as u8;
+        tmp[len] = b'0' + u8::try_from(n % 10).expect("decimal digit is below 10");
         n /= 10;
         len += 1;
     }

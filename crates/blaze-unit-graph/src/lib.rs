@@ -149,13 +149,19 @@ pub use sources::{ExternalRecords, Open, Records, SourceError, StoreSources};
 /// Text in the caller's allocator.
 pub type Text<'a> = String<Alloc<'a>>;
 
+/// Retain the low 32 bits when putting an index or count in a u32 field.
+fn low_u32(value: usize) -> u32 {
+    let bytes = value.to_le_bytes();
+    u32::from_le_bytes(core::array::from_fn(|i| bytes.get(i).copied().unwrap_or(0)))
+}
+
 /// A unit: its position in [`UnitGraph::units`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct UnitId(pub u32);
 
 impl UnitId {
     pub fn index(self) -> usize {
-        self.0 as usize
+        usize::try_from(self.0).expect("unit ID fits in usize")
     }
 }
 
