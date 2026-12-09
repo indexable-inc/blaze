@@ -611,6 +611,28 @@ pub const WORDINGS: &[Wording] = &[
         args: 1,
         kind: Kind::Error,
     },
+    // A Blaze-edition workspace member declaring an external (non-workspace) normal dependency
+    // (`blaze::external_crate_dep`; blaze-cli units.rs `BLAZE_EDITION_EXTERNAL_DEP_WARN`).
+    Wording {
+        area: Area::Cli,
+        number: 54,
+        name: "external-crate-dep",
+        headline: "Blaze-edition package {code:0} depends on external crate {code:1}",
+        label: "prefer `bstd`, `blaze-sys`, or a workspace crate instead of {code:1}",
+        args: 2,
+        kind: Kind::Warning,
+    },
+    // Escalated form of `external-crate-dep` when `[workspace.metadata.blaze] warnings-as-errors = true`
+    // (blaze-cli units.rs `BLAZE_EDITION_EXTERNAL_DEP_ERROR`).
+    Wording {
+        area: Area::Cli,
+        number: 55,
+        name: "external-crate-dep",
+        headline: "Blaze-edition package {code:0} depends on external crate {code:1}",
+        label: "prefer `bstd`, `blaze-sys`, or a workspace crate instead of {code:1}",
+        args: 2,
+        kind: Kind::Error,
+    },
     Wording {
         area: Area::Drive,
         number: 0xC0F6,

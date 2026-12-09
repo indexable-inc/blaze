@@ -1021,6 +1021,10 @@ fn edition_gate_remedies_render_in_every_view() {
                 "build = false",
             ],
         ),
+        (
+            "external-crate-dep",
+            &["use bstd::json;", "use bstd::mem::Frame;", "my-crate.workspace = true"],
+        ),
     ];
     for &(rule, fragments) in cases {
         let spot = mark(src, "probe", 0, "replace `this` construct");

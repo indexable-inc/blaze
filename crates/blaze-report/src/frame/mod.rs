@@ -1025,6 +1025,20 @@ const fn edition_fix_box(rule: &str) -> Option<FixBox<'static>> {
             ],
         },
     ];
+    const EXTERNAL_CRATE_DEP: &[FixOption<'static>] = &[
+        FixOption {
+            label: "Use built-in `bstd` batteries or `blaze-sys` instead of an external crate",
+            file_hint: "src/lib.rs",
+            command: "",
+            code_lines: &["use bstd::json;", "use bstd::mem::Frame;"],
+        },
+        FixOption {
+            label: "Or depend on a workspace crate",
+            file_hint: "Cargo.toml",
+            command: "",
+            code_lines: &["[dependencies]", "my-crate.workspace = true"],
+        },
+    ];
     let options = match rule.as_bytes() {
         b"blaze-edition-forget" => FORGET,
         b"blaze-edition-proc-macro" => PROC_MACRO,
@@ -1033,6 +1047,7 @@ const fn edition_fix_box(rule: &str) -> Option<FixBox<'static>> {
         b"blaze-edition-manual-future" => MANUAL_FUTURE,
         b"blaze-edition-build-script" => BUILD_SCRIPT,
         b"blaze-edition-as-cast" => AS_CAST,
+        b"external-crate-dep" => EXTERNAL_CRATE_DEP,
         _ => return None,
     };
     Some(FixBox { title: "fix", options })

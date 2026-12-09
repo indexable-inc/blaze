@@ -45,6 +45,12 @@ pub const STD_NOT_BSTD: u16 = 49;
 pub const BLAZE_EDITION_BUILD_SCRIPT: u16 = 52;
 /// A proc-macro target in a Blaze-edition package. Its argument is the package name.
 pub const BLAZE_EDITION_PROC_MACRO: u16 = 53;
+/// An external (non-workspace) normal dependency in a Blaze-edition package (`blaze::external_crate_dep`),
+/// warning by default (`Kind::Warning`). Its arguments are the package name and the external crate name.
+pub const BLAZE_EDITION_EXTERNAL_DEP_WARN: u16 = 54;
+/// Escalated form of [`BLAZE_EDITION_EXTERNAL_DEP_WARN`] when `[workspace.metadata.blaze]
+/// warnings-as-errors = true` (`Kind::Error`). Its arguments are the package name and external crate name.
+pub const BLAZE_EDITION_EXTERNAL_DEP_ERROR: u16 = 55;
 /// The workspace's manifest and lock, at its root.
 const MANIFEST: &str = "Cargo.toml";
 const LOCK: &str = "Cargo.lock";
@@ -262,6 +268,9 @@ fn manifest_parent(path: &str) -> &str {
     }
 }
 
+/// 9: hashes whether `[workspace.metadata.blaze] warnings-as-errors` escalated a Blaze-edition
+/// external dependency finding on this member so toggling escalation moves affected members'
+/// units output (rule 21) without invalidating clean or Rust-edition members;
 /// 8: a member named in `std-vendored-upstream` meets the gate as [`StdMet::VendoredUpstream`];
 /// 7: any Rust-edition library is decided by its root marks ([`StdMet::CoreOnly`] beside
 /// [`StdMet::BelowBstd`]), and a shipped `blaze::std_use` hatch in the root refuses it;
@@ -269,7 +278,7 @@ fn manifest_parent(path: &str) -> &str {
 /// it does not) in place of the bare policy flag, a crate below bstd its own answer (rule 21);
 /// 5: includes the workspace `std` policy flag for the member; 4: a member's units list the
 /// units of each workspace member it depends on (`member_units`).
-const UNITS_OUT_DOMAIN: &str = "blaze-cli units out 8";
+const UNITS_OUT_DOMAIN: &str = "blaze-cli units out 9";
 /// The package name of bstd: a workspace member of this name is the crate whose own dependency
 /// closure is "below bstd" ([`below_bstd`]). The spelling graph.rs `toolchain_line` knows bstd's
 /// package by.
@@ -560,7 +569,7 @@ pub fn lay_with_manifest<'f, 'l>(
         Ok(units) => {
             let root_text = usize::try_from(units.root.0).ok().filter(|&id| id < texts.len()).map_or("", |id| texts.text(id));
             member_deps = crate::unused_deps::extract_from_layout(&units, &paths, &texts, root_text, frame);
-            let std_policy = parse_root_std_policy(root_text, &mut root_made, frame);
+            let workspace_policy = parse_root_workspace_policy(root_text, &mut root_made, frame);
             // With no dependency outside the workspace and the toolchain there is no graph:
             // the lock is not read (nothing in it can change the answer), so a stale one costs
             // nothing and a lock edit moves no key.
@@ -583,7 +592,7 @@ pub fn lay_with_manifest<'f, 'l>(
             for k in deps_first(&units.members, frame).iter().copied() {
                 let member = &units.members[k];
                 let id = member.manifest.0 as usize;
-                let gate = match std_look(&std_policy, member, below[k]) {
+                let gate = match std_look(&workspace_policy, member, below[k]) {
                     StdLook::Decided(gate) => gate,
                     // A Rust-edition library off the list: its root's inner attributes decide.
                     // The root is one of the layout's reads (a row), so an edit to it moves the
@@ -601,7 +610,8 @@ pub fn lay_with_manifest<'f, 'l>(
                         }
                     }
                 };
-                let made = member_units(Name::manifest(paths.text(id).as_bytes()), member, texts.text(id), toolchain, gate, (&units.members[..], &listed[..]), frame);
+                let member_policy = MemberPolicy { gate, warnings_as_errors: workspace_policy.warnings_as_errors };
+                let made = member_units(Name::manifest(paths.text(id).as_bytes()), member, texts.text(id), toolchain, member_policy, (&units.members[..], &listed[..]), frame);
                 listed[k] = Some((made.name, member_source(&made)));
                 made_of[k] = Some(made);
             }
@@ -1540,22 +1550,29 @@ fn deps_first<'f>(members: &[layout::Member<'_>], frame: &'f Frame) -> Vec<usize
     order
 }
 
-/// Workspace-level standard library policy read from `[workspace.metadata.blaze]` in the root
-/// `Cargo.toml`:
+/// Workspace-level policy read from `[workspace.metadata.blaze]` in the root `Cargo.toml`:
 /// - `std = "bstd"` requires every internal workspace member to have bstd as its `std`, or a
 ///   reason it need not ([`StdMet`]: a pure proc-macro crate, a library whose root marks say it
 ///   is core-only (below bstd or not), a member named in `std-vendored-upstream`, or one named in
 ///   `std-allow-rust`).
 /// - `std = "rust"` (or absent) preserves ordinary Rust workspaces.
-struct StdPolicy<'f> {
+/// - `warnings-as-errors = true` opts into escalating `blaze::external_crate_dep` warnings on
+///   Blaze-edition packages to errors in units layout (`false` by default keeps them as warnings).
+struct WorkspacePolicy<'f> {
     require_bstd: bool,
     allow_rust: Vec<&'f str, &'f Frame>,
     vendored_upstream: Vec<&'f str, &'f Frame>,
+    warnings_as_errors: bool,
 }
 
-impl<'f> StdPolicy<'f> {
-    fn rust(frame: &'f Frame) -> StdPolicy<'f> {
-        StdPolicy { require_bstd: false, allow_rust: Vec::new_in(frame), vendored_upstream: Vec::new_in(frame) }
+impl<'f> WorkspacePolicy<'f> {
+    fn default_rust(frame: &'f Frame) -> WorkspacePolicy<'f> {
+        WorkspacePolicy {
+            require_bstd: false,
+            allow_rust: Vec::new_in(frame),
+            vendored_upstream: Vec::new_in(frame),
+            warnings_as_errors: false,
+        }
     }
 
     fn allows_rust(&self, member_name: &str) -> bool {
@@ -1565,6 +1582,13 @@ impl<'f> StdPolicy<'f> {
     fn vendored_upstream(&self, member_name: &str) -> bool {
         self.vendored_upstream.iter().any(|vendored| *vendored == member_name)
     }
+}
+
+/// Per-member policy inputs passed into [`member_units`] and hashed into its output digest (rule 21).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MemberPolicy {
+    gate: StdGate,
+    warnings_as_errors: bool,
 }
 
 /// Why a member meets `[workspace.metadata.blaze] std = "bstd"`.
@@ -1647,7 +1671,7 @@ enum StdLook<'m> {
 /// itself too: [`below_bstd`] does not mark it), is decided by its root's marks; it must be a
 /// library and nothing else shipped (no binary: a binary of a Rust edition has Rust's `std`);
 /// its integration tests, examples and benches are its test side, as the lint's test code is.
-fn std_look<'m>(policy: &StdPolicy<'_>, member: &'m layout::Member<'_>, below: bool) -> StdLook<'m> {
+fn std_look<'m>(policy: &WorkspacePolicy<'_>, member: &'m layout::Member<'_>, below: bool) -> StdLook<'m> {
     if !policy.require_bstd {
         return StdLook::Decided(StdGate::Met(StdMet::NotAsked));
     }
@@ -1769,21 +1793,21 @@ fn span_u32(span: core::ops::Range<usize>) -> (u32, u32) {
     (u32::try_from(span.start).unwrap_or(u32::MAX), u32::try_from(span.end).unwrap_or(u32::MAX))
 }
 
-/// Parse `[workspace.metadata.blaze]` `std`, `std-allow-rust`, and `std-vendored-upstream`
-/// from the root `Cargo.toml` text in one pass. Any malformed value emits a hard [`UNREAD`]
-/// finding on `root_made` at the TOML item's byte span (rules 3 and 19).
-fn parse_root_std_policy<'f>(
+/// Parse `[workspace.metadata.blaze]` `std`, `std-allow-rust`, `std-vendored-upstream`, and
+/// `warnings-as-errors` from the root `Cargo.toml` text in one pass. Any malformed value emits a
+/// hard [`UNREAD`] finding on `root_made` at the TOML item's byte span (rules 3 and 19).
+fn parse_root_workspace_policy<'f>(
     manifest: &str,
     root_made: &mut Made<'f>,
     frame: &'f Frame,
-) -> StdPolicy<'f> {
+) -> WorkspacePolicy<'f> {
     match blaze_toml::Document::with_parsed(manifest, blaze_toml::Limits::CARGO, frame, |doc| {
         let Some(blaze) = doc.root().get("workspace").and_then(|it| it.get("metadata")).and_then(|it| it.get("blaze")) else {
-            return StdPolicy::rust(frame);
+            return WorkspacePolicy::default_rust(frame);
         };
         if !blaze.is_table() {
             root_made.find(UNREAD, span_u32(blaze.span()), &["`[workspace.metadata.blaze]` is not a table"]);
-            return StdPolicy::rust(frame);
+            return WorkspacePolicy::default_rust(frame);
         }
         let mut require_bstd = false;
         if let Some(item) = blaze.get("std") {
@@ -1802,14 +1826,25 @@ fn parse_root_std_policy<'f>(
         }
         let allow_rust = member_names(&blaze, "std-allow-rust", root_made, frame);
         let vendored_upstream = member_names(&blaze, "std-vendored-upstream", root_made, frame);
-        StdPolicy { require_bstd, allow_rust, vendored_upstream }
+        let warnings_as_errors = match layout::warnings_as_errors_from_table(&blaze) {
+            Ok(on) => on,
+            Err(err) => {
+                root_made.find(
+                    UNREAD,
+                    span_u32(err.start..err.end),
+                    &["`[workspace.metadata.blaze] warnings-as-errors` is not a boolean: write `true` or `false`"],
+                );
+                false
+            }
+        };
+        WorkspacePolicy { require_bstd, allow_rust, vendored_upstream, warnings_as_errors }
     }) {
         Ok(result) => result,
         Err(error) => {
             let words = bstd::mem::format_in!(frame, "the root `Cargo.toml` could not be read for `[workspace.metadata.blaze]`: {error}");
             let at = u32::try_from(error.at).unwrap_or(u32::MAX);
             root_made.find(UNREAD, (at, at), &[words.as_str()]);
-            StdPolicy::rust(frame)
+            WorkspacePolicy::default_rust(frame)
         }
     }
 }
@@ -1872,8 +1907,8 @@ fn member_units<'f>(
     member: &layout::Member<'_>,
     text: &str,
     toolchain: blaze_toolchain::ToolchainId,
-    // What `[workspace.metadata.blaze] std` says of the member ([`std_look`]).
-    gate: StdGate,
+    // What `[workspace.metadata.blaze]` (`std`, `warnings-as-errors`) says of the member.
+    policy: MemberPolicy,
     (members, listed): (&[layout::Member<'_>], &[Option<(Name, ContentId)>]),
     frame: &'f Frame,
 ) -> Made<'f> {
@@ -1927,17 +1962,27 @@ fn member_units<'f>(
             &[refused.kind.table(), "\x1f", refused.target.as_str(), "\x1f", member.name.as_str(), "\x1f", why.as_str()],
         );
     }
+    let external_dep_rule = match policy.warnings_as_errors {
+        true => BLAZE_EDITION_EXTERNAL_DEP_ERROR,
+        false => BLAZE_EDITION_EXTERNAL_DEP_WARN,
+    };
+    let mut has_blaze_external_dep = false;
     for dep in member.dependencies.iter() {
-        if let Source::Member(_) = dep.source {
+        if !dep.source.is_external() {
             continue;
         }
-        if crate::graph::toolchain_line(member.edition.blaze.is_some(), dep.name.as_str(), dep.package.as_str()) {
+        if crate::graph::toolchain_line(member.edition.is_blaze(), dep.name.as_str(), dep.package.as_str()) {
             made.find(TOOLCHAIN_NAMED, whole_line(text, dep.span), &[dep.name.as_str()]);
+            continue;
+        }
+        if member.edition.is_blaze() && dep.is_external_normal() {
+            has_blaze_external_dep = true;
+            made.find(external_dep_rule, (dep.span.start, dep.span.end), &[member.name.as_str(), "\x1f", dep.package.as_str()]);
         }
     }
     // Workspace-level `[workspace.metadata.blaze] std = "bstd"` gate ([`StdGate`]): a member
     // whose `std` is Rust's with no reason of [`StdMet`] is refused on its `[package]` line.
-    match gate {
+    match policy.gate {
         StdGate::Met(_) => {}
         StdGate::NotMet => made.find(
             STD_NOT_BSTD,
@@ -1961,10 +2006,14 @@ fn member_units<'f>(
     // What reads the units sees what each crate is given with nothing in the manifest, by the
     // one rule (blaze-unit-graph `implicit`), and from which toolchain: the toolchain's id is in
     // this record's output and in no other key (toolchain.md, section 1). The member's `std`
-    // gate is hashed too, so toggling `std = "bstd"` or `std-allow-rust`, or an edit to a
-    // below-bstd root's marks, moves the output (rule 21).
+    // gate and whether `warnings-as-errors` escalated an external-dep warning on this member are
+    // hashed too, so toggling escalation moves affected members' outputs without invalidating
+    // clean or Rust-edition members (rule 21).
+    let escalated_external_dep = has_blaze_external_dep && policy.warnings_as_errors;
     let mut out = blaze_ids::Hasher::new(UNITS_OUT_DOMAIN);
-    out.update(&parts_out(&made.parts).0).update(&toolchain.0).update(&[gate.key()]);
+    out.update(&parts_out(&made.parts).0)
+        .update(&toolchain.0)
+        .update(&[policy.gate.key(), u8::from(escalated_external_dep)]);
     // A binary, an integration test, an example and a bench are given what a library is.
     let like_lib = member.bins.len() + member.extras.len();
     let kinds = member.lib.iter().map(|lib| if lib.proc_macro { UnitKind::ProcMacro } else { UnitKind::Lib }).chain((0..like_lib).map(|_| UnitKind::Lib));
@@ -2875,6 +2924,16 @@ version = \"0.1.0\"
                 "7",
                 "[workspace.metadata.blaze] std-vendored-upstream",
             ),
+            (
+                "[workspace]\nmembers = [\"app\"]\n\n[workspace.metadata.blaze]\nwarnings-as-errors = \"yes\"\n",
+                "\"yes\"",
+                "[workspace.metadata.blaze] warnings-as-errors",
+            ),
+            (
+                "[workspace]\nmembers = [\"app\"]\n\n[workspace.metadata.blaze]\nwarnings-as-errors = 1\n",
+                "1",
+                "[workspace.metadata.blaze] warnings-as-errors",
+            ),
         ];
 
         for (root_toml, expected_slice, expected_key) in cases {
@@ -2911,6 +2970,162 @@ version = \"0.1.0\"
         assert!(headline.as_str().contains("bstd"), "headline: {}", headline.as_str());
         assert!(label.as_str().contains("blaze-2026.11"), "label: {}", label.as_str());
         assert!(label.as_str().contains("[workspace.package]"), "label: {}", label.as_str());
+    }
+
+    #[test]
+    fn blaze_edition_external_dep_warns_by_default_and_escalates_with_warnings_as_errors() {
+        use blaze_report::Severity;
+        use blaze_report::frame::words::{Area, Kind, Policy, wording};
+
+        const ROOT_DEFAULT: &str = "[workspace]\nmembers = [\"app\", \"sibling\"]\n\n[workspace.dependencies]\ntokio = \"1\"\n";
+        const ROOT_WARN_FALSE: &str = "[workspace]\nmembers = [\"app\", \"sibling\"]\n\n[workspace.dependencies]\ntokio = \"1\"\n\n[workspace.metadata.blaze]\nwarnings-as-errors = false\n";
+        const ROOT_WARN_TRUE: &str = "[workspace]\nmembers = [\"app\", \"sibling\"]\n\n[workspace.dependencies]\ntokio = \"1\"\n\n[workspace.metadata.blaze]\nwarnings-as-errors = true\n";
+        const SIBLING: &str = "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\nedition = \"blaze-2026.11\"\n";
+
+        let app_for = |edition: &str| {
+            format!(
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n\n\
+                 [dependencies]\nsibling = {{ path = \"../sibling\" }}\n\
+                 my_serde = {{ package = \"serde\", version = \"1\" }}\n\
+                 tokio.workspace = true\n\
+                 ext_git = {{ git = \"https://example.com/ext_git.git\" }}\n\n\
+                 [target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n\n\
+                 [dev-dependencies]\nrand = \"0.8\"\n"
+            )
+        };
+
+        let policy = Policy { borrows_are_errors: true };
+        let app_blaze = app_for("blaze-2026.11");
+        let expected_lines = [
+            ("my_serde = { package = \"serde\", version = \"1\" }", "app\x1fserde"),
+            ("tokio.workspace = true", "app\x1ftokio"),
+            ("ext_git = { git = \"https://example.com/ext_git.git\" }", "app\x1fext_git"),
+            ("libc = \"0.2\"", "app\x1flibc"),
+        ];
+
+        // 1. Default and explicit `warnings-as-errors = false`: Blaze-edition external normal deps
+        //    emit `BLAZE_EDITION_EXTERNAL_DEP_WARN` (`Kind::Warning` -> `Severity::Warning`), NOT error.
+        let mut warn_out = ContentId([0; 32]);
+        let mut sibling_warn_out = ContentId([0; 32]);
+        for (idx, root_toml) in [ROOT_DEFAULT, ROOT_WARN_FALSE].into_iter().enumerate() {
+            laid_of(
+                &[
+                    ("Cargo.toml", root_toml),
+                    ("app/Cargo.toml", app_blaze.as_str()),
+                    ("app/src/lib.rs", ""),
+                    ("sibling/Cargo.toml", SIBLING),
+                    ("sibling/src/lib.rs", ""),
+                ],
+                |laid| {
+                    assert!(laid.root.findings.is_empty(), "{:?}", core::str::from_utf8(&laid.root.messages));
+                    let (_, app) = laid.members.iter().find(|(n, _)| *n == Name::manifest(b"app/Cargo.toml")).expect("app member");
+                    let (_, sibling) = laid.members.iter().find(|(n, _)| *n == Name::manifest(b"sibling/Cargo.toml")).expect("sibling member");
+                    assert!(sibling.findings.is_empty(), "workspace-only sibling must have 0 findings");
+                    assert_eq!(app.findings.len(), expected_lines.len(), "expected only external normal deps: {:?}", app.findings);
+                    for ((rule, start, end, at, to), (line, msg)) in app.findings.iter().zip(expected_lines.iter()) {
+                        assert_eq!(*rule, BLAZE_EDITION_EXTERNAL_DEP_WARN);
+                        let row = wording(Area::Cli, *rule).expect("warn wording");
+                        assert_eq!(row.kind, Kind::Warning);
+                        assert_eq!(row.kind.severity(policy), Severity::Warning);
+                        assert_eq!(&app_blaze[*start as usize..*end as usize], *line);
+                        assert_eq!(&app.messages[*at..*to], msg.as_bytes());
+                    }
+                    if idx == 0 {
+                        warn_out = app.out;
+                        sibling_warn_out = sibling.out;
+                    }
+                },
+            );
+        }
+
+        // 2. With `[workspace.metadata.blaze] warnings-as-errors = true`, the exact same warnings
+        //    escalate cleanly to `BLAZE_EDITION_EXTERNAL_DEP_ERROR` (`Kind::Error` -> `Severity::Error`)
+        //    and move `app.out` without invalidating clean `sibling.out` (rule 21).
+        laid_of(
+            &[
+                ("Cargo.toml", ROOT_WARN_TRUE),
+                ("app/Cargo.toml", app_blaze.as_str()),
+                ("app/src/lib.rs", ""),
+                ("sibling/Cargo.toml", SIBLING),
+                ("sibling/src/lib.rs", ""),
+            ],
+            |laid| {
+                assert!(laid.root.findings.is_empty(), "{:?}", core::str::from_utf8(&laid.root.messages));
+                let (_, app) = laid.members.iter().find(|(n, _)| *n == Name::manifest(b"app/Cargo.toml")).expect("app member");
+                let (_, sibling) = laid.members.iter().find(|(n, _)| *n == Name::manifest(b"sibling/Cargo.toml")).expect("sibling member");
+                assert_ne!(app.out, warn_out, "toggling warnings-as-errors must move affected member units out (rule 21)");
+                assert_eq!(sibling.out, sibling_warn_out, "toggling warnings-as-errors must not invalidate clean members");
+                assert_eq!(app.findings.len(), expected_lines.len(), "expected escalated external dep errors: {:?}", app.findings);
+                for ((rule, start, end, at, to), (line, msg)) in app.findings.iter().zip(expected_lines.iter()) {
+                    assert_eq!(*rule, BLAZE_EDITION_EXTERNAL_DEP_ERROR);
+                    let row = wording(Area::Cli, *rule).expect("error wording");
+                    assert_eq!(row.kind, Kind::Error);
+                    assert_eq!(row.kind.severity(policy), Severity::Error);
+                    assert_eq!(&app_blaze[*start as usize..*end as usize], *line);
+                    assert_eq!(&app.messages[*at..*to], msg.as_bytes());
+                }
+            },
+        );
+
+        // 3. Zero impact on standard Rust editions (`2015`..=`2024`), even when `warnings-as-errors = true`
+        //    (neither findings nor `member.out` change).
+        for rust_edition in ["2015", "2018", "2021", "2024"] {
+            let app_rust = app_for(rust_edition);
+            let mut rust_default_out = ContentId([0; 32]);
+            for (idx, root_toml) in [ROOT_DEFAULT, ROOT_WARN_TRUE].into_iter().enumerate() {
+                laid_of(
+                    &[
+                        ("Cargo.toml", root_toml),
+                        ("app/Cargo.toml", app_rust.as_str()),
+                        ("app/src/lib.rs", ""),
+                        ("sibling/Cargo.toml", SIBLING),
+                        ("sibling/src/lib.rs", ""),
+                    ],
+                    |laid| {
+                        assert!(laid.root.findings.is_empty(), "{:?}", core::str::from_utf8(&laid.root.messages));
+                        let (_, app) = laid.members.iter().find(|(n, _)| *n == Name::manifest(b"app/Cargo.toml")).expect("app member");
+                        assert!(app.findings.is_empty(), "Rust edition {rust_edition} must emit 0 external-dep findings: {:?}", app.findings);
+                        if idx == 0 {
+                            rust_default_out = app.out;
+                        } else {
+                            assert_eq!(app.out, rust_default_out, "Rust edition {rust_edition} units out must stay unchanged");
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blaze_edition_external_dep_wording_exists_and_renders_cleanly() {
+        use blaze_report::Severity;
+        use blaze_report::frame::words::{Area, Kind, Policy, say, wording};
+
+        let policy = Policy { borrows_are_errors: true };
+        for (rule, expected_kind, expected_sev) in [
+            (BLAZE_EDITION_EXTERNAL_DEP_WARN, Kind::Warning, Severity::Warning),
+            (BLAZE_EDITION_EXTERNAL_DEP_ERROR, Kind::Error, Severity::Error),
+        ] {
+            let row = wording(Area::Cli, rule).expect("external-crate-dep wording registered in WORDINGS");
+            assert_eq!(row.name, "external-crate-dep");
+            assert_eq!(row.kind, expected_kind);
+            assert_eq!(row.kind.severity(policy), expected_sev);
+            assert_eq!(row.args, 2);
+
+            let alloc = blaze_own::testing::heap().alloc();
+            let mut headline = blaze_own::AString::new_in(alloc);
+            let mut label = blaze_own::AString::new_in(alloc);
+            let name = say(Area::Cli, rule, &["app", "serde"], &mut headline, &mut label).expect("wording renders with 2 args");
+            assert_eq!(name, "external-crate-dep");
+            assert!(headline.as_str().contains("`app`"), "headline: {}", headline.as_str());
+            assert!(headline.as_str().contains("`serde`"), "headline: {}", headline.as_str());
+            assert!(label.as_str().contains("bstd"), "label: {}", label.as_str());
+            assert!(label.as_str().contains("blaze-sys"), "label: {}", label.as_str());
+            assert!(label.as_str().contains("workspace crate"), "label: {}", label.as_str());
+        }
+
+        let fix = blaze_report::frame::lint_fix_box("external-crate-dep").expect("external-crate-dep FixBox");
+        assert!(!fix.options.is_empty());
     }
 
     /// Registry proc-macro crates (`sqlx-macros`, `rasn-derive`) reaching disjoint

@@ -171,6 +171,14 @@ pub enum Source<'a> {
     Outside(Text<'a>),
 }
 
+impl Source<'_> {
+    /// Whether this dependency resolves outside the workspace's members (a registry, git,
+    /// excluded path, or outside-anchor dependency).
+    pub const fn is_external(&self) -> bool {
+        !matches!(self, Source::Member(_))
+    }
+}
+
 /// A dependency of a member.
 #[derive(Clone)]
 pub struct Dependency<'a> {
@@ -189,6 +197,37 @@ pub struct Dependency<'a> {
     pub artifact: Option<ArtifactSpec<'a>>,
     /// The member's own line, also for an inherited one.
     pub span: Span,
+}
+
+impl Dependency<'_> {
+    /// Whether this is a normal `[dependencies]` (or `[target.<cfg>.dependencies]`) entry
+    /// resolving outside the workspace's members.
+    pub const fn is_external_normal(&self) -> bool {
+        matches!(self.kind, DepKind::Normal) && self.source.is_external()
+    }
+}
+
+/// Error reading `[workspace.metadata.blaze] warnings-as-errors` from a TOML table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WarningsAsErrorsNotBool {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Reads the optional boolean `[workspace.metadata.blaze] warnings-as-errors` from the
+/// `[workspace.metadata.blaze]` table item (defaults to `false` when absent; returns the
+/// value's byte span when present with a non-boolean type).
+pub fn warnings_as_errors_from_table(blaze: &blaze_toml::Item<'_, '_, '_>) -> Result<bool, WarningsAsErrorsNotBool> {
+    let Some(item) = blaze.get("warnings-as-errors") else {
+        return Ok(false);
+    };
+    match item.as_bool() {
+        Some(on) => Ok(on),
+        None => {
+            let span = item.span();
+            Err(WarningsAsErrorsNotBool { start: span.start, end: span.end })
+        }
+    }
 }
 
 /// A feature: its name, what it turns on as written, and its line.
