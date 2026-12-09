@@ -246,6 +246,11 @@ impl Verified {
         &self.file
     }
 
+    /// The mapping still holds the same inode after the private name is installed.
+    pub(super) fn renamed(&mut self, file: FileName) {
+        self.file = file;
+    }
+
     pub(crate) fn boot(&self) -> Boot {
         self.boot
     }

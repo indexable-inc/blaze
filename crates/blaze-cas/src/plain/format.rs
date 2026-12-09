@@ -697,6 +697,84 @@ impl BufferedSubtreeHasher {
     }
 }
 
+/// Hashes the encoded pieces in place, seeking to the first piece in each stripe by offset.
+/// The pieces are contiguous and already include alignment padding, as in [`seal_parts`].
+pub(crate) fn seal_parts_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
+    namespace: Namespace,
+    temperature: Temperature,
+    run: &[u8],
+    index_at: u64,
+    pieces: &'p [(u64, Vec<u8>)],
+    par: &P,
+    alloc: A,
+) -> Sealed {
+    let foot_at = index_at + run.len().widen_to::<u64>();
+    let digest_len = foot_at + 16;
+    if par.workers() <= 1 || digest_len < PAR_HASH_THRESHOLD {
+        return seal_parts(namespace, temperature, run, index_at, pieces.iter().map(|(_, bytes)| bytes.as_slice()));
+    }
+
+    let count = (run.len() / ENTRY) as u32;
+    let header = header(namespace);
+    let foot = footer_head(temperature, count, index_at);
+    let digest = hash_segment_stripes(digest_len, par, alloc, |key, start_chunk, lo, hi| {
+        let mut hasher = BufferedSubtreeHasher::new_from_context_key(key, start_chunk);
+        let mut feed = |at: u64, bytes: &[u8]| {
+            let from = lo.max(at);
+            let to = hi.min(at + bytes.len().widen_to::<u64>());
+            if from < to {
+                // fits: both offsets are within this byte slice.
+                let start = (from - at).narrow_or_stop::<usize>();
+                let end = (to - at).narrow_or_stop::<usize>();
+                hasher.update(&bytes[start..end]);
+            }
+        };
+        feed(0, &header);
+        if lo < index_at && hi > HEADER.widen_to::<u64>() {
+            let first = pieces.partition_point(|(at, _)| *at <= lo).saturating_sub(1);
+            for (at, bytes) in pieces[first..].iter().take_while(|(at, _)| *at < hi) {
+                feed(*at, bytes);
+            }
+        }
+        feed(index_at, run);
+        feed(foot_at, &foot);
+        hasher.finish_non_root()
+    });
+    let footer = footer(foot, digest);
+    let len = foot_at + FOOTER.widen_to::<u64>();
+    Sealed { header, footer, described: Described { namespace, count, index_at, digest }, temperature, len }
+}
+
+/// Computes ordered chaining values for aligned stripes and folds them into the segment digest.
+fn hash_segment_stripes<P: Par, A: core::alloc::Allocator + Copy>(
+    digest_len: u64,
+    par: &P,
+    alloc: A,
+    hash: impl Fn(&blaze_ids::b3::ContextKey, u64, u64, u64) -> [u32; 8] + Sync,
+) -> ContentId {
+    let chunk_u64 = blaze_ids::b3::CHUNK_LEN.widen_to::<u64>();
+    let stripe_chunks = choose_stripe_chunks(digest_len, par.workers());
+    let stripe_bytes = stripe_chunks * chunk_u64;
+    // fits: one stripe per 64 KiB or more of the segment's bytes.
+    let stripe_count = digest_len.div_ceil(stripe_bytes).narrow_or_stop::<usize>();
+    let key = blaze_ids::b3::context_key(SEGMENT_DIGEST);
+    let cvs = par.map_range(stripe_count, 1, alloc, |stripe, _hi| {
+        let stripe = stripe.widen_to::<u64>();
+        let lo = stripe * stripe_bytes;
+        let hi = lo.saturating_add(stripe_bytes).min(digest_len);
+        hash(&key, stripe * stripe_chunks, lo, hi)
+    });
+    let (full, tail) = if digest_len.is_multiple_of(stripe_bytes) {
+        (cvs.as_slice(), None)
+    } else {
+        match cvs.as_slice().split_last() {
+            Some((&tail, full)) => (full, Some(tail)),
+            None => (&[][..], None),
+        }
+    };
+    ContentId(blaze_ids::b3::finalize_subtrees_from_context_key(&key, stripe_chunks, full, tail))
+}
+
 /// Parallel twin of [`seal_entries`] using [`Par`] and aligned BLAKE3 Merkle subtrees.
 ///
 /// Below `128 KiB` or when `par.workers() <= 1`, delegates directly to serial [`seal_entries`]
@@ -730,18 +808,8 @@ pub(crate) fn seal_entries_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
 
     let header = header(namespace);
     let foot = footer_head(temperature, count, index_at);
-    let chunk_u64 = blaze_ids::b3::CHUNK_LEN.widen_to::<u64>();
-    let stripe_chunks = choose_stripe_chunks(digest_len, par.workers());
-    let stripe_bytes_u64 = stripe_chunks.saturating_mul(chunk_u64);
-    // fits: one stripe per 64 KiB or more of the segment's bytes, payloads held in memory.
-    let stripe_count = digest_len.div_ceil(stripe_bytes_u64).narrow_or_stop::<usize>();
-    let ctx_key = blaze_ids::b3::context_key(SEGMENT_DIGEST);
-
-    let cvs = par.map_range(stripe_count, 1, alloc, |stripe_idx, _hi| {
-        let idx_u64 = stripe_idx.widen_to::<u64>();
-        let lo = idx_u64.saturating_mul(stripe_bytes_u64);
-        let hi = lo.saturating_add(stripe_bytes_u64).min(digest_len);
-        let mut hasher = BufferedSubtreeHasher::new_from_context_key(&ctx_key, idx_u64.saturating_mul(stripe_chunks));
+    let digest = hash_segment_stripes(digest_len, par, alloc, |key, start_chunk, lo, hi| {
+        let mut hasher = BufferedSubtreeHasher::new_from_context_key(key, start_chunk);
         let mut pos = lo;
 
         // 1. Header [0 .. HEADER)
@@ -824,27 +892,7 @@ pub(crate) fn seal_entries_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
         hasher.finish_non_root()
     });
 
-    let (full_cvs, tail_cv) = if digest_len.is_multiple_of(stripe_bytes_u64) {
-        (cvs.as_slice(), None)
-    } else {
-        match cvs.as_slice().split_last() {
-            Some((&tail, full)) => (full, Some(tail)),
-            None => (&[][..], None),
-        }
-    };
-    let digest = ContentId(blaze_ids::b3::finalize_subtrees_from_context_key(
-        &ctx_key,
-        stripe_chunks,
-        full_cvs,
-        tail_cv,
-    ));
-    let mut footer = [0u8; FOOTER];
-    if let Some(dst) = footer.get_mut(..16) {
-        dst.copy_from_slice(&foot);
-    }
-    if let Some(dst) = footer.get_mut(16..) {
-        dst.copy_from_slice(&digest.0);
-    }
+    let footer = footer(foot, digest);
     let len = foot_at.saturating_add(footer_u64);
     Sealed { header, footer, described: Described { namespace, count, index_at, digest }, temperature, len }
 }
@@ -2122,6 +2170,48 @@ mod par_tests {
         bytes.extend_from_slice(&sealed.footer);
         assert_eq!(bytes.len(), total);
         bytes
+    }
+
+    #[test]
+    fn seal_parts_par_matches_serial_bit_for_bit() {
+        let root = test_root();
+        let par = ShuffledPar::from_seed(8, 0x1a1d);
+        assert!(par.workers() > 1);
+        // Two complete 64 KiB stripes, with the 13-byte payload rounded up to 16 bytes.
+        let exact = [13, (128 << 10) - HEADER - 2 * ENTRY - 16 - 16];
+        let index_spanning_stripes = [4; 2200];
+        let cases: [&[usize]; 5] = [
+            &[],
+            &[0, 13, 333],
+            &exact,
+            &[70_001, 10_231, 0, 100_000, 160_033],
+            &index_spanning_stripes,
+        ];
+        for (case, lens) in cases.into_iter().enumerate() {
+            let (entries, payloads, pads, index_at) = build_test_segment(lens, case.widen_to::<u64>(), &root);
+            let mut pieces = OwnedVec::with_capacity_in(entries.len(), &root);
+            let mut run = Vec::with_capacity_in(entries.len() * ENTRY, Global);
+            for ((entry, payload), &pad) in entries.iter().zip(payloads.iter()).zip(pads.iter()) {
+                let len = payload.len() + usize::from(pad);
+                let mut piece = Vec::with_capacity_in(len, Global);
+                piece.extend_from_slice(payload.as_slice());
+                piece.resize(len, 0);
+                pieces.push((entry.at, piece));
+                run.extend_from_slice(&entry.encode_array());
+            }
+            let digest_len = index_at + run.len().widen_to::<u64>() + 16;
+            assert_eq!(digest_len >= PAR_HASH_THRESHOLD, case >= 2);
+            if case == 2 {
+                assert_eq!(digest_len, PAR_HASH_THRESHOLD);
+            }
+            let want = seal_parts(Namespace::LOCAL, Temperature::Warm, &run, index_at, pieces.iter().map(|(_, bytes)| bytes.as_slice()));
+            let got = seal_parts_par(Namespace::LOCAL, Temperature::Warm, &run, index_at, pieces.as_slice(), &par, &root);
+            assert_eq!(got.header, want.header, "case {case}");
+            assert_eq!(got.footer, want.footer, "case {case}");
+            assert_eq!(got.described, want.described, "case {case}");
+            assert_eq!(got.temperature, want.temperature, "case {case}");
+            assert_eq!(got.len, want.len, "case {case}");
+        }
     }
 
     #[test]

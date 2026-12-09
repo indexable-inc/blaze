@@ -1238,6 +1238,22 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         self.commit_scoped_par(CommitScope::PayloadsOnly, par)
     }
 
+    /// Moves pending arena payloads into command-private mapped segments. A later commit
+    /// publishes them, while this command can already read them from their mappings.
+    pub fn stage_payloads_par<P: Par>(&self, par: &P) -> Result<Committed<A>, LentError> {
+        self.commit_scoped_par(CommitScope::StagePayloads, par)
+    }
+
+    /// Number of this command's mapped segments awaiting publication.
+    pub fn staged_segments_len(&self) -> usize {
+        self.inner.borrow().store.core().staged_segments_len()
+    }
+
+    /// Total bytes of this command's mapped segments awaiting publication.
+    pub fn staged_bytes(&self) -> u64 {
+        self.inner.borrow().store.core().staged_bytes()
+    }
+
     fn commit_scoped_par<P: Par>(&self, scope: CommitScope, par: &P) -> Result<Committed<A>, LentError> {
         let mut inner = self.inner.borrow_mut();
         let inner = &mut *inner;
@@ -1579,14 +1595,19 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         self.inner.borrow_mut().store.set_pid(pid);
     }
 
+    /// Supplies the PID probe used by GC for other processes' private staged files.
+    pub fn set_staged_owner_check(&self, check: &'static (dyn PidCheck + Sync)) {
+        self.inner.borrow_mut().store.set_staged_owner_check(check);
+    }
+
     /// Probes same-boot leases via `check` and marks provably dead-PID leases for immediate GC
     /// reclamation ([`super::core::Plain::reclaim_dead_leases`]).
     pub fn reclaim_dead_leases(&self, check: &dyn PidCheck) -> u32 {
         self.inner.borrow_mut().store.reclaim_dead_leases(check)
     }
 
-    /// Whether [`Lent::commit`] has any uncommitted puts, pending roots, open stamps, or a
-    /// folded slice to write/flip.
+    /// Whether [`Lent::commit`] has any arena puts, staged segments, pending roots, open stamps,
+    /// or a folded slice to publish.
     pub fn needs_commit(&self) -> bool {
         let inner = self.inner.borrow();
         inner.committed < inner.order.len() || inner.store.core().needs_commit()

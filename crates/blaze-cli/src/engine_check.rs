@@ -8318,7 +8318,7 @@ fn checking<'f, 's: 'f>(
         }
         // Re-verify carried `CrateScope` records and their owned children right before printing
         // (`*printed_out = true`), catching any mid-run concurrent compaction that swept a base
-        // segment after a phase `flush_puts()` adopted a newer manifest so `StoredRecovery` can
+        // segment after a phase `flush_puts_par(cx)` adopted a newer manifest so `StoredRecovery` can
         // still retry cleanly before any output is emitted.
         if !restored_scopes.is_empty() {
             let mut scope_check_buf: Vec<blaze_cas::Key, _> = Vec::new_in(heap.alloc());
@@ -10698,11 +10698,10 @@ where
     {
         serve_found(rq, engine, store, read, records)?;
         *pipelined_dag = None;
-        // Flush only large uncommitted Names/Outlines arenas (>= `STAGE_FLUSH_BYTES`, 16 MiB)
-        // before Heads/Bodies begin; small edits remain in the shared `InArena` (visible to all
-        // downstream readers and snapshots) and commit once durably in `after_answer`.
+        // Stage due Names/Outlines puts in parallel into command-private mapped segments
+        // before Heads/Bodies begin (32 MiB watermark or checkpoint age); publish in `after_answer`.
         let _flush = board.enter_coordinator(CoordinatorOp::FlushStore, board.now(clock));
-        store.flush_puts()?;
+        store.flush_puts_par(cx)?;
     }
     if prior.is_none() && mixed.is_none() && !*upstream_sealed {
         seal_upstream(rq, engine, pipeline, store, heads_once, heads_lazy, upstream_sealed)?;
@@ -12822,7 +12821,7 @@ fn ready_pre_heads<'f, 'r, 'm>(
         let put_now = crate::engine_store::put_all(cx, &mut *store, &mut put, Stage::Outlines, ledger, mem.alloc())?;
         drop(put);
         if put_now > 0 {
-            store.commit_puts()?;
+            store.commit_puts_par(cx)?;
         }
         puts += put_now;
     }
@@ -13016,7 +13015,7 @@ fn ready_pre_heads<'f, 'r, 'm>(
         put_now += heads.put_listings(cx, &mut *store, ledger, Stage::Heads)?;
         put_now += heads_once.put_dependencies(cx, &mut *store, ledger)?;
         if put_now > 0 {
-            store.commit_puts()?;
+            store.commit_puts_par(cx)?;
             heads_once.committed(store.snapshot_in(heap.shared())?);
         }
         puts += put_now;
@@ -13434,7 +13433,7 @@ fn ready_put<'m>(
     put_now += rq.heads.put_listings(cx, &mut *store, &mut *rq.ledger, stage)?;
     if put_now > 0 {
         let _cx = cx.span("store: a phase's commit on the command thread (batch copy, layout copy, segment digest, flip, map)");
-        store.commit_puts()?;
+        store.commit_puts_par(cx)?;
     }
     rq.ledger.merged(stage, crate::store::Store::kept(&*store));
     rq.board.merged(stage, rq.ledger.memory.stages[stage.index()]);
@@ -13649,11 +13648,9 @@ fn put_phase<'m>(
         put_now += once.put_dependencies(cx, &mut *store, &mut *rq.ledger)?;
     }
     rq.puts += put_now;
-    // Checkpoint/flush at stage boundaries: `store.flush_puts()` delegates to
-    // `PlainPlace::flush_puts_if_large()` (16 MiB threshold), freeing large cold-stage `Names` /
-    // `Heads` arenas before the next stage allocates while letting small incremental edits stay in
-    // the shared `InArena` (visible to snapshots and in-process readers across stages) until one
-    // durable commit in `after_answer`.
+    // Parallel checkpoints and stage-boundary `store.flush_puts_par(cx)` stage due puts into
+    // command-private mapped segments (32 MiB watermark or checkpoint age), freeing large
+    // cold-stage `Names` / `Heads` arenas before the next stage allocates; publish in `after_answer`.
     let flush_stage_end = matches!(phase.stage, Stage::Names | Stage::Heads) && !engine.has_pending_stage(phase.stage);
     if put_now > 0 || flush_stage_end {
         {
@@ -13661,9 +13658,9 @@ fn put_phase<'m>(
             let _flush = board.enter_coordinator(CoordinatorOp::FlushStore, board.now(&rq.env.clock));
             let _cx = cx.span("store: a phase's commit on the command thread (batch copy, layout copy, segment digest, flip, map)");
             if flush_stage_end {
-                store.flush_puts()?;
+                store.flush_puts_par(cx)?;
             } else {
-                store.commit_puts()?;
+                store.commit_puts_par(cx)?;
             }
         }
         if phase.stage == Stage::Heads
