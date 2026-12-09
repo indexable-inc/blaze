@@ -319,6 +319,11 @@ const BUILD_FLAGS: &[FlagSpec<'static>] = &[
         ..
     },
     FlagSpec {
+        long: "incremental-link",
+        help: "Enable padded-slot + GOT incremental AOT linking even with `--release` (on by default for non-release AOT builds; `--release` alone emits compact zero-overhead direct-call binaries)",
+        ..
+    },
+    FlagSpec {
         long: "opt-all",
         help: "Optimize all functions with the optimizing backend in `--aot-experimental` (default optimizes hot/PGO paths only)",
         ..
@@ -326,7 +331,7 @@ const BUILD_FLAGS: &[FlagSpec<'static>] = &[
     FlagSpec {
         long: "release",
         short: Some('r'),
-        help: "Deprecated: default `blaze build` / `--jit` uses slot-based JIT + persisted PGO; pass `--aot-experimental` for experimental standalone AOT export",
+        help: "With `--aot-experimental`, emit a compact zero-overhead direct-call release binary (no padding/GOT indirection unless `--incremental-link` is also passed)",
         ..
     },
     FlagSpec { long: "allow-unsafe", help: "Allow `unsafe` code in the built program", .. },
@@ -504,6 +509,120 @@ const BUILD_CMD: CommandSpec<'static> = CommandSpec {
     opts: BUILD_OPTS,
     positionals: TARGET_DIR_POSITIONAL,
     accepts_passthrough: false,
+    ..
+};
+
+const PATCH_FLAGS: &[FlagSpec<'static>] = &[
+    NO_REFLECT_PATCHES,
+    FlagSpec {
+        long: "quiet",
+        short: Some('q'),
+        help: "Do not print patch summary lines",
+        ..
+    },
+    FlagSpec {
+        long: "emit-only",
+        help: "Write the `BZOV01` overlay file without executing `<TARGET_BIN>`",
+        ..
+    },
+    FlagSpec {
+        long: "no-activate-got",
+        help: "Do not activate GOT trampoline stubs in `<TARGET_BIN>` for functions still in-slot",
+        ..
+    },
+    FlagSpec {
+        long: "opt-all",
+        help: "Optimize dirty functions with the optimizing backend before emitting the overlay",
+        ..
+    },
+    FlagSpec { long: "allow-unsafe", help: "Allow `unsafe` code in the workspace", .. },
+    FlagSpec { long: "stats", help: "Print telemetry summary at exit", .. },
+    FlagSpec { long: "offline", help: "Run without accessing the network", .. },
+];
+
+const PATCH_OPTS: &[OptSpec<'static>] = &[
+    OptSpec {
+        long: "manifest-path",
+        value_name: "PATH",
+        help: "Path to Cargo.toml relative to repository root",
+        value_hint: ValueHint::FilePath,
+        ..
+    },
+    OptSpec {
+        long: "package",
+        short: Some('p'),
+        value_name: "SPEC",
+        multiple: true,
+        help: "Package to compile dirty functions from",
+        completers: WORKSPACE_PACKAGE_COMPLETERS,
+        ..
+    },
+    OptSpec {
+        long: "bin",
+        value_name: "NAME",
+        help: "Binary target matching `<TARGET_BIN>`",
+        ..
+    },
+    OptSpec {
+        long: "slots",
+        value_name: "PATH",
+        help: "Explicit baseline `.blaze-slots` sidecar path (defaults to `<TARGET_BIN>.blaze-slots`)",
+        value_hint: ValueHint::FilePath,
+        ..
+    },
+    OptSpec {
+        long: "overlay-out",
+        value_name: "PATH",
+        help: "Output `.bzov` overlay path (defaults to `<TARGET_BIN>.bzov`)",
+        value_hint: ValueHint::FilePath,
+        ..
+    },
+    OptSpec {
+        long: "color",
+        value_name: "WHEN",
+        help: "Colorize diagnostics",
+        possible_values: COLOR_VALUES,
+        ..
+    },
+    OptSpec {
+        long: "view",
+        value_name: "MODE",
+        help: "Diagnostic output format",
+        possible_values: VIEW_VALUES,
+        ..
+    },
+    OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
+    OptSpec {
+        long: "origin",
+        value_name: "ORIGIN",
+        help: "Shared remote or folder record origin",
+        value_hint: ValueHint::Url,
+        ..
+    },
+    OptSpec {
+        long: "origin-key",
+        value_name: "HEX",
+        help: "Trusted Ed25519 public key for origin",
+        ..
+    },
+];
+
+const PATCH_POSITIONALS: &[PositionalSpec<'static>] = &[PositionalSpec {
+    name: "TARGET_BIN",
+    help: "Baseline incremental AOT executable to patch and launch with `BLAZE_OVERLAY`",
+    value_hint: ValueHint::FilePath,
+    required: true,
+    ..
+}];
+
+const PATCH_CMD: CommandSpec<'static> = CommandSpec {
+    name: "patch",
+    about: "Compile dirty workspace functions into a `BZOV01` GOT-overlay against an existing AOT binary and launch it",
+    usage_args: "<target-bin> [options] [-- <args>...]",
+    flags: PATCH_FLAGS,
+    opts: PATCH_OPTS,
+    positionals: PATCH_POSITIONALS,
+    accepts_passthrough: true,
     ..
 };
 
@@ -2174,6 +2293,7 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
         ..
     },
     SubcommandSpec { name: "build", about: BUILD_CMD.about, spec: &BUILD_CMD, .. },
+    SubcommandSpec { name: "patch", about: PATCH_CMD.about, spec: &PATCH_CMD, .. },
     SubcommandSpec { name: "run", about: RUN_CMD.about, spec: &RUN_CMD, .. },
     SubcommandSpec { name: "test", about: TEST_CMD.about, spec: &TEST_CMD, .. },
     SubcommandSpec { name: "ci", about: CI_CMD.about, spec: &CI_CMD, .. },
@@ -2508,6 +2628,29 @@ mod tests {
         };
         assert!(aot.flag("aot-experimental"));
         assert!(aot.flag("release"));
+
+        let Ok(ParseOutcome::Matched(inc)) = parse_in(
+            &BLAZE_APP,
+            &["build", "--aot-experimental", "--release", "--incremental-link", "-o", "./app"],
+            alloc,
+        ) else {
+            panic!("expected Matched for build --aot-experimental --release --incremental-link");
+        };
+        assert!(inc.flag("aot-experimental"));
+        assert!(inc.flag("release"));
+        assert!(inc.flag("incremental-link"));
+
+        let Ok(ParseOutcome::Matched(patch)) = parse_in(
+            &BLAZE_APP,
+            &["patch", "./my-blaze", "--emit-only", "--no-activate-got", "--", "check"],
+            alloc,
+        ) else {
+            panic!("expected Matched for patch ./my-blaze");
+        };
+        assert_eq!(patch.positional(0), Some("./my-blaze"));
+        assert!(patch.flag("emit-only"));
+        assert!(patch.flag("no-activate-got"));
+        assert_eq!(patch.passthrough(), &["check"]);
 
         assert!(matches!(
             parse_in(&BLAZE_APP, &["build", "--aot", "-o", "./app"], alloc),

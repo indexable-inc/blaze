@@ -1,0 +1,778 @@
+//! Process-startup `CodeRecord` GOT-Overlay (`BZOV01`) applier.
+//!
+//! When `BLAZE_OVERLAY=/path/to/overlay.bzov` is set at startup (or launched via `blaze patch`),
+//! this module:
+//! 1. Reads and checksum-verifies the `BZOV01` overlay and the running executable's `BLZSLT01`
+//!    `.blaze-slots` sidecar (or `BLAZE_OVERLAY_SLOTS` override).
+//! 2. Resolves the executable's ASLR slide (`_dyld_get_image_vmaddr_slide(0)` on macOS,
+//!    `dl_iterate_phdr` main-image `dlpi_addr` on Linux).
+//! 3. Maps a `W^X`-safe executable code slab (`MAP_JIT` + `pthread_jit_write_protect_np` on
+//!    Apple Silicon; `mmap(RW)` -> copy/relocate -> `mprotect(RX)` on Linux) and flushes the
+//!    instruction cache.
+//! 4. Verifies EVERY `expected_abi_hash` against the baseline `SlotTable` and verifies EVERY
+//!    baseline 8-byte GOT word BEFORE mutating any memory (all-or-nothing refusal).
+//! 5. Temporarily unprotects the read-only GOT page(s) (`__DATA_CONST` / `PT_GNU_RELRO`),
+//!    atomically swaps each 8-byte GOT pointer (`AtomicU64::store(..., Ordering::Release)`),
+//!    and restores `PROT_READ` immediately via an RAII guard.
+
+use core::fmt;
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+
+use blaze_code::record::Symbol;
+use blaze_export::{
+    GotSwap, OverlayApplyError, OverlayCodecError, OverlayManifest, SlotTable, SlotTableCodecError,
+    executable_matches_slots_identity, measure_overlay_slab, plan_overlay_application,
+};
+use blaze_sys::posix::io::{MapFlags, Prot, mmap, mprotect, munmap};
+
+use crate::sys::{self, SysError};
+
+/// Environment variable pointing to a `BZOV01` overlay file to apply before `main`.
+pub const ENV_BLAZE_OVERLAY: &str = "BLAZE_OVERLAY";
+/// Optional environment variable overriding the baseline `.blaze-slots` sidecar path.
+pub const ENV_BLAZE_OVERLAY_SLOTS: &str = "BLAZE_OVERLAY_SLOTS";
+/// Canonical sidecar suffix appended to the running executable path when `BLAZE_OVERLAY_SLOTS`
+/// is not set.
+pub const SLOTS_SIDECAR_SUFFIX: &str = ".blaze-slots";
+
+/// Summary returned after successfully installing a startup `BZOV01` GOT overlay.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AppliedOverlay {
+    pub applied_fns: usize,
+    pub live_got_stubs: usize,
+    pub in_slot_without_stub: usize,
+    pub slab_base: usize,
+    pub slab_len: usize,
+}
+
+/// Typed startup failure when applying a `BZOV01` overlay (Rule 3: never silently run unpatched
+/// or mismatched code).
+#[derive(Debug)]
+pub enum StartupOverlayError {
+    CurrentExe(std::io::Error),
+    ReadOverlay { path: PathBuf, error: std::io::Error },
+    ReadSlots { path: PathBuf, error: std::io::Error },
+    ReadCurrentExe { path: PathBuf, error: std::io::Error },
+    ExecutableIdentityMismatch { exe: PathBuf, slots: PathBuf },
+    DecodeOverlay(OverlayCodecError),
+    DecodeSlots(SlotTableCodecError),
+    Plan(OverlayApplyError),
+    SlideUnavailable,
+    Sys(SysError),
+    MmapFailed { call: &'static str, errno: i32 },
+    MprotectFailed { addr: usize, len: usize, errno: i32 },
+    UnalignedGotAddr { symbol: Symbol, got_vm_addr: u64 },
+    GotValueMismatch { symbol: Symbol, got_vm_addr: u64, expected: u64, found: u64 },
+}
+
+impl fmt::Display for StartupOverlayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StartupOverlayError::CurrentExe(err) => {
+                write!(f, "failed to locate running executable for BLAZE_OVERLAY: {err}")
+            }
+            StartupOverlayError::ReadOverlay { path, error } => {
+                write!(f, "failed to read BLAZE_OVERLAY `{}`: {error}", path.display())
+            }
+            StartupOverlayError::ReadSlots { path, error } => {
+                write!(f, "failed to read baseline slot sidecar `{}`: {error}", path.display())
+            }
+            StartupOverlayError::ReadCurrentExe { path, error } => {
+                write!(f, "failed to read running executable header `{}`: {error}", path.display())
+            }
+            StartupOverlayError::ExecutableIdentityMismatch { exe, slots } => {
+                write!(
+                    f,
+                    "running executable `{}` UUID/build-id does not match slot sidecar `{}`",
+                    exe.display(),
+                    slots.display()
+                )
+            }
+            StartupOverlayError::DecodeOverlay(err) => write!(f, "{err}"),
+            StartupOverlayError::DecodeSlots(err) => write!(f, "{err}"),
+            StartupOverlayError::Plan(err) => write!(f, "{err}"),
+            StartupOverlayError::SlideUnavailable => {
+                write!(f, "failed to query main executable ASLR slide from dynamic loader")
+            }
+            StartupOverlayError::Sys(err) => write!(f, "{err}"),
+            StartupOverlayError::MmapFailed { call, errno } => {
+                write!(f, "{call} failed with errno {errno}")
+            }
+            StartupOverlayError::MprotectFailed { addr, len, errno } => {
+                write!(f, "mprotect({addr:#x}, {len}) failed with errno {errno}")
+            }
+            StartupOverlayError::UnalignedGotAddr { symbol, got_vm_addr } => {
+                write!(f, "GOT slot address {got_vm_addr:#x} for symbol {symbol} is null or unaligned")
+            }
+            StartupOverlayError::GotValueMismatch { symbol, got_vm_addr, expected, found } => {
+                write!(
+                    f,
+                    "GOT slot {got_vm_addr:#x} for symbol {symbol} holds {found:#x}, expected baseline {expected:#x}"
+                )
+            }
+        }
+    }
+}
+
+impl core::error::Error for StartupOverlayError {}
+
+/// Fast-path startup hook invoked at the very beginning of `main`:
+/// - When `BLAZE_OVERLAY` is unset or empty, returns `Ok(None)` immediately with zero I/O.
+/// - When set, verifies and applies the `BZOV01` overlay atomically before returning.
+pub fn maybe_apply_env_overlay() -> Result<Option<AppliedOverlay>, StartupOverlayError> {
+    let Some(overlay_os) = std::env::var_os(ENV_BLAZE_OVERLAY) else {
+        return Ok(None);
+    };
+    if overlay_os.is_empty() {
+        return Ok(None);
+    }
+    let overlay_path = PathBuf::from(overlay_os);
+    let slots_path = match std::env::var_os(ENV_BLAZE_OVERLAY_SLOTS) {
+        Some(custom) if !custom.is_empty() => PathBuf::from(custom),
+        _ => {
+            let exe = std::env::current_exe().map_err(StartupOverlayError::CurrentExe)?;
+            let mut raw = exe.into_os_string();
+            raw.push(SLOTS_SIDECAR_SUFFIX);
+            PathBuf::from(raw)
+        }
+    };
+    apply_overlay_from_paths(&overlay_path, &slots_path).map(Some)
+}
+
+/// Reads `overlay_path` (`BZOV01`) and `slots_path` (`BLZSLT01`), cryptographically binds the
+/// running executable's on-disk Mach-O `LC_UUID` / ELF GNU build-id to `slots.binary_uuid()`,
+/// queries the process ASLR slide, and applies the overlay atomically to the running GOT.
+pub fn apply_overlay_from_paths(
+    overlay_path: &Path,
+    slots_path: &Path,
+) -> Result<AppliedOverlay, StartupOverlayError> {
+    use std::io::Read as _;
+
+    let exe_path = std::env::current_exe().map_err(StartupOverlayError::CurrentExe)?;
+    let mut exe_file = std::fs::File::open(&exe_path).map_err(|error| {
+        StartupOverlayError::ReadCurrentExe { path: exe_path.clone(), error }
+    })?;
+    let mut exe_head = std::vec![0u8; 64 * 1024];
+    let mut head_read = 0usize;
+    while head_read < exe_head.len() {
+        match exe_file.read(&mut exe_head[head_read..]) {
+            Ok(0) => break,
+            Ok(n) => head_read += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(StartupOverlayError::ReadCurrentExe { path: exe_path, error });
+            }
+        }
+    }
+    exe_head.truncate(head_read);
+
+    let overlay_bytes = std::fs::read(overlay_path).map_err(|error| {
+        StartupOverlayError::ReadOverlay { path: overlay_path.to_path_buf(), error }
+    })?;
+    let slots_bytes = std::fs::read(slots_path).map_err(|error| {
+        StartupOverlayError::ReadSlots { path: slots_path.to_path_buf(), error }
+    })?;
+    let alloc = blaze_own::SharedAlloc::global().local();
+    let manifest = OverlayManifest::decode(&overlay_bytes, alloc)
+        .map_err(StartupOverlayError::DecodeOverlay)?;
+    let slots = SlotTable::decode(&slots_bytes, alloc).map_err(StartupOverlayError::DecodeSlots)?;
+    if !executable_matches_slots_identity(&exe_head, &slots) {
+        return Err(StartupOverlayError::ExecutableIdentityMismatch {
+            exe: exe_path,
+            slots: slots_path.to_path_buf(),
+        });
+    }
+    let slide = current_image_slide()?;
+    let image_base_addr = slots.image_base_vaddr().wrapping_add(slide);
+    // SAFETY: `slots` was verified by BLAKE3 checksum AND its `binary_uuid()` matches this
+    // running executable's Mach-O `LC_UUID` / ELF GNU build-id; `slide` is this process's live
+    // ASLR slide, so every `image_base_addr + slot.got_at` is a mapped 8-byte GOT slot in this
+    // process, and `apply_overlay_manifest` verifies every baseline GOT pointer before mutating.
+    unsafe { apply_overlay_manifest(&manifest, &slots, image_base_addr, true, true) }
+}
+
+/// Applies raw `BZOV01` + `BLZSLT01` bytes against a target image base (`image_base_vaddr + slide`).
+///
+/// # Safety
+/// The caller must guarantee that `slots_bytes` describes the live executable (or test GOT
+/// mapping) loaded at `slots.image_base_vaddr().wrapping_add(slide)` so every referenced
+/// `image_base_addr + slot.got_at` is a mapped, 8-byte-aligned GOT cell owned by this process.
+pub unsafe fn apply_overlay_bytes(
+    overlay_bytes: &[u8],
+    slots_bytes: &[u8],
+    slide: u64,
+    got_memory_is_readonly: bool,
+    verify_expected_got: bool,
+) -> Result<AppliedOverlay, StartupOverlayError> {
+    let alloc = blaze_own::SharedAlloc::global().local();
+    let manifest = OverlayManifest::decode(overlay_bytes, alloc)
+        .map_err(StartupOverlayError::DecodeOverlay)?;
+    let slots = SlotTable::decode(slots_bytes, alloc).map_err(StartupOverlayError::DecodeSlots)?;
+    let image_base_addr = slots.image_base_vaddr().wrapping_add(slide);
+    // SAFETY: caller upholds the contract that `image_base_addr + slot.got_at` points to live
+    // mapped 8-byte GOT cells in this process.
+    unsafe {
+        apply_overlay_manifest(&manifest, &slots, image_base_addr, got_memory_is_readonly, verify_expected_got)
+    }
+}
+
+/// Core runtime driver over a decoded [`OverlayManifest`] and [`SlotTable`].
+///
+/// # Safety
+/// The caller must guarantee that every `image_base_addr.wrapping_add(slot.got_at)` for entries
+/// in `manifest` is a mapped, 8-byte-aligned GOT cell in this process (and that no concurrent
+/// non-atomic writer accesses those cells during startup patching).
+pub unsafe fn apply_overlay_manifest(
+    manifest: &OverlayManifest<'_, '_>,
+    slots: &SlotTable<'_>,
+    image_base_addr: u64,
+    got_memory_is_readonly: bool,
+    verify_expected_got: bool,
+) -> Result<AppliedOverlay, StartupOverlayError> {
+    let alloc = blaze_own::SharedAlloc::global().local();
+    // Phase 1: fail-fast ABI + UUID + target verification BEFORE mapping any executable memory.
+    let measure = measure_overlay_slab(manifest, slots).map_err(StartupOverlayError::Plan)?;
+    if measure.entry_count == 0 {
+        return Ok(AppliedOverlay {
+            applied_fns: 0,
+            live_got_stubs: 0,
+            in_slot_without_stub: 0,
+            slab_base: 0,
+            slab_len: 0,
+        });
+    }
+
+    let page_size = sys::page().map_err(StartupOverlayError::Sys)?;
+    let mapped_len = align_up(measure.slab_len.max(1), page_size);
+    let mut slab = MappedOverlaySlab::allocate(mapped_len)?;
+
+    // Phase 2: relocate replacement CodeRecords against the real mapped W^X address.
+    let slab_base_u64 = u64::try_from(slab.base.addr().get()).map_err(|_| {
+        StartupOverlayError::Plan(OverlayApplyError::AddressOverflow { what: "overlay slab base" })
+    })?;
+    let plan = plan_overlay_application(manifest, slots, image_base_addr, slab_base_u64, alloc)
+        .map_err(StartupOverlayError::Plan)?;
+
+    // Phase 3: write relocated bytes under strict W^X discipline and flush instruction cache.
+    slab.write_and_make_executable(plan.code_bytes())?;
+
+    // Phase 4: verify every baseline GOT cell and atomically swap all 8-byte GOT pointers.
+    let swaps = plan.got_swaps();
+    apply_got_swaps(swaps, page_size, got_memory_is_readonly, verify_expected_got)?;
+
+    let live_got_stubs = swaps.iter().filter(|s| s.has_live_got_stub).count();
+    let in_slot_without_stub = swaps.len().saturating_sub(live_got_stubs);
+    let (slab_base, slab_len) = slab.leak_for_process_lifetime();
+
+    Ok(AppliedOverlay {
+        applied_fns: swaps.len(),
+        live_got_stubs,
+        in_slot_without_stub,
+        slab_base,
+        slab_len,
+    })
+}
+
+fn align_up(n: usize, align: usize) -> usize {
+    let mask = align.saturating_sub(1);
+    n.saturating_add(mask) & !mask
+}
+
+/// Queries the running executable's ASLR slide (`_dyld_get_image_vmaddr_slide(0)` on macOS,
+/// `dl_iterate_phdr` main-executable `dlpi_addr` on Linux).
+pub fn current_image_slide() -> Result<u64, StartupOverlayError> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(blaze_sys::macos_sample::main_image_slide())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use core::ffi::{c_int, c_void};
+        use blaze_sys::posix::thread::{dl_iterate_phdr, dl_phdr_info};
+
+        struct State {
+            found: bool,
+            base: u64,
+        }
+
+        unsafe extern "C" fn on_phdr(
+            info: *mut dl_phdr_info,
+            _size: usize,
+            data: *mut c_void,
+        ) -> c_int {
+            if info.is_null() || data.is_null() {
+                return 0;
+            }
+            // SAFETY: glibc passes a valid `dl_phdr_info` pointer and our `State` pointer for
+            // the duration of the synchronous `dl_iterate_phdr` walk.
+            let info_ref = unsafe { &*info };
+            let state = unsafe { &mut *data.cast::<State>() };
+            // The main executable always has an empty `dlpi_name` (or null).
+            let is_main = info_ref.dlpi_name.is_null()
+                // SAFETY: non-null `dlpi_name` points to a NUL-terminated C string owned by ld.so.
+                || unsafe { *info_ref.dlpi_name == 0 };
+            if is_main {
+                state.base = info_ref.dlpi_addr;
+                state.found = true;
+                return 1;
+            }
+            0
+        }
+
+        let mut state = State { found: false, base: 0 };
+        // SAFETY: `on_phdr` only touches `info` (read-only) and `&mut state` synchronously on
+        // this thread during `dl_iterate_phdr`.
+        let _ = unsafe { dl_iterate_phdr(Some(on_phdr), (&mut state as *mut State).cast::<c_void>()) };
+        if state.found {
+            Ok(state.base)
+        } else {
+            Err(StartupOverlayError::SlideUnavailable)
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe extern "C" {
+    /// `<pthread.h>` Apple Silicon W^X per-thread toggle for `MAP_JIT` regions.
+    fn pthread_jit_write_protect_np(enabled: core::ffi::c_int);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+struct JitWriteGuard;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl JitWriteGuard {
+    fn enter() -> Self {
+        // SAFETY: switching the calling thread's `MAP_JIT` write-protection bit to writable
+        // before copying code bytes; `Drop` unconditionally restores execute-only protection.
+        unsafe { pthread_jit_write_protect_np(0) };
+        Self
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl Drop for JitWriteGuard {
+    fn drop(&mut self) {
+        // SAFETY: restores `MAP_JIT` execute-only protection on the calling thread.
+        unsafe { pthread_jit_write_protect_np(1) };
+    }
+}
+
+/// RAII handle over an allocated W^X overlay code slab; automatically `munmap`s on error paths
+/// until [`MappedOverlaySlab::leak_for_process_lifetime`] is called after GOT swaps commit.
+struct MappedOverlaySlab {
+    base: NonNull<u8>,
+    len: usize,
+    leaked: bool,
+}
+
+impl MappedOverlaySlab {
+    fn allocate(len: usize) -> Result<Self, StartupOverlayError> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let base = {
+            let prot = Prot::READ | Prot::WRITE | Prot::EXEC;
+            let flags = MapFlags::PRIVATE | MapFlags::ANONYMOUS | MapFlags::JIT;
+            // SAFETY: anonymous `MAP_JIT` mapping without `MAP_FIXED`; affects no existing memory.
+            unsafe { mmap(None, len, prot, flags, None, 0) }.map_err(|errno| {
+                StartupOverlayError::MmapFailed { call: "mmap(MAP_JIT)", errno: i32::from(errno.raw()) }
+            })?
+        };
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let base = {
+            let prot = Prot::READ | Prot::WRITE;
+            let flags = MapFlags::PRIVATE | MapFlags::ANONYMOUS;
+            // SAFETY: anonymous private RW mapping without `MAP_FIXED`; affects no existing memory.
+            unsafe { mmap(None, len, prot, flags, None, 0) }.map_err(|errno| {
+                StartupOverlayError::MmapFailed { call: "mmap(RW)", errno: i32::from(errno.raw()) }
+            })?
+        };
+        Ok(Self { base, len, leaked: false })
+    }
+
+    fn write_and_make_executable(&mut self, bytes: &[u8]) -> Result<(), StartupOverlayError> {
+        if bytes.len() > self.len {
+            return Err(StartupOverlayError::Plan(OverlayApplyError::AddressOverflow {
+                what: "overlay code exceeds mapped slab",
+            }));
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let _guard = JitWriteGuard::enter();
+            // SAFETY: `self.base` points to `self.len >= bytes.len()` uniquely owned bytes of a
+            // newly allocated `MAP_JIT` slab with write protection disabled by `JitWriteGuard`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.as_ptr(), bytes.len());
+            }
+            drop(_guard);
+            sys::flush_exec_icache(self.base, bytes.len()).map_err(StartupOverlayError::Sys)?;
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            // SAFETY: `self.base` points to `self.len >= bytes.len()` uniquely owned RW bytes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.as_ptr(), bytes.len());
+            }
+            // SAFETY: no live mutable Rust references exist to `self.base..self.base + self.len`;
+            // transitioning strictly from RW to RX enforces W^X before any call can target it.
+            unsafe { mprotect(self.base, self.len, Prot::READ | Prot::EXEC) }.map_err(|errno| {
+                StartupOverlayError::MprotectFailed {
+                    addr: self.base.addr().get(),
+                    len: self.len,
+                    errno: i32::from(errno.raw()),
+                }
+            })?;
+            sys::flush_exec_icache(self.base, bytes.len()).map_err(StartupOverlayError::Sys)?;
+        }
+        Ok(())
+    }
+
+    fn leak_for_process_lifetime(mut self) -> (usize, usize) {
+        self.leaked = true;
+        (self.base.addr().get(), self.len)
+    }
+}
+
+impl Drop for MappedOverlaySlab {
+    fn drop(&mut self) {
+        if !self.leaked {
+            // SAFETY: slab was never published to any GOT slot, so no thread can execute or load
+            // from `self.base..self.base + self.len`.
+            let _ = unsafe { munmap(self.base, self.len) };
+        }
+    }
+}
+
+/// RAII guard restoring read-only protection on temporarily writable GOT pages (`__DATA_CONST` /
+/// `PT_GNU_RELRO`) even if an error or unwind occurs mid-batch.
+struct GotPageRwGuard {
+    pages: std::vec::Vec<NonNull<u8>>,
+    page_size: usize,
+}
+
+impl GotPageRwGuard {
+    fn unlock_pages(
+        swaps: &[GotSwap],
+        page_size: usize,
+    ) -> Result<Self, StartupOverlayError> {
+        let mask = !(page_size - 1);
+        let mut addrs: std::vec::Vec<usize> = std::vec::Vec::with_capacity(swaps.len());
+        for swap in swaps {
+            let addr = usize::try_from(swap.got_vm_addr).map_err(|_| {
+                StartupOverlayError::UnalignedGotAddr {
+                    symbol: swap.symbol,
+                    got_vm_addr: swap.got_vm_addr,
+                }
+            })?;
+            let page = addr & mask;
+            if !addrs.contains(&page) {
+                addrs.push(page);
+            }
+        }
+        let mut guard = Self { pages: std::vec::Vec::with_capacity(addrs.len()), page_size };
+        for page_addr in addrs {
+            let ptr = NonNull::new(page_addr as *mut u8).ok_or(
+                StartupOverlayError::MprotectFailed { addr: page_addr, len: page_size, errno: 14 },
+            )?;
+            // SAFETY: `page_addr` is a page-aligned address inside the running process's own
+            // GOT segment (`__DATA_CONST` / `PT_GNU_RELRO`), called single-threaded at process
+            // startup before worker threads spawn; `Drop` unconditionally restores `Prot::READ`.
+            unsafe { mprotect(ptr, page_size, Prot::READ | Prot::WRITE) }.map_err(|errno| {
+                StartupOverlayError::MprotectFailed {
+                    addr: page_addr,
+                    len: page_size,
+                    errno: i32::from(errno.raw()),
+                }
+            })?;
+            guard.pages.push(ptr);
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for GotPageRwGuard {
+    fn drop(&mut self) {
+        for &ptr in &self.pages {
+            // SAFETY: restores `Prot::READ` on the exact GOT pages unlocked in `unlock_pages`.
+            let _ = unsafe { mprotect(ptr, self.page_size, Prot::READ) };
+        }
+    }
+}
+
+fn apply_got_swaps(
+    swaps: &[GotSwap],
+    page_size: usize,
+    got_memory_is_readonly: bool,
+    verify_expected_got: bool,
+) -> Result<(), StartupOverlayError> {
+    // Pass 1: validate alignment and expected baseline pointers BEFORE unprotecting or mutating.
+    for swap in swaps {
+        if swap.got_vm_addr == 0 || swap.got_vm_addr % 8 != 0 {
+            return Err(StartupOverlayError::UnalignedGotAddr {
+                symbol: swap.symbol,
+                got_vm_addr: swap.got_vm_addr,
+            });
+        }
+        let addr = usize::try_from(swap.got_vm_addr).map_err(|_| {
+            StartupOverlayError::UnalignedGotAddr {
+                symbol: swap.symbol,
+                got_vm_addr: swap.got_vm_addr,
+            }
+        })?;
+        if verify_expected_got {
+            // SAFETY: `addr` is non-null, 8-byte aligned, and points to a mapped 8-byte GOT word
+            // inside the baseline executable verified by UUID + `SlotTable` checksum.
+            let cell = unsafe { &*(addr as *const AtomicU64) };
+            let found = cell.load(Ordering::Acquire);
+            if found != swap.expected_old_addr {
+                return Err(StartupOverlayError::GotValueMismatch {
+                    symbol: swap.symbol,
+                    got_vm_addr: swap.got_vm_addr,
+                    expected: swap.expected_old_addr,
+                    found,
+                });
+            }
+        }
+    }
+
+    // Pass 2: temporarily unlock GOT pages if read-only, then atomically publish every new entry.
+    let _rw_guard = if got_memory_is_readonly {
+        Some(GotPageRwGuard::unlock_pages(swaps, page_size)?)
+    } else {
+        None
+    };
+    for swap in swaps {
+        let addr = swap.got_vm_addr as usize;
+        // SAFETY: `addr` was verified non-null and 8-byte aligned in Pass 1, its page is writable
+        // (either unlocked by `GotPageRwGuard` or caller-provided writable memory), and the new
+        // executable slab bytes were already written and icache-invalidated.
+        let cell = unsafe { &*(addr as *const AtomicU64) };
+        cell.store(swap.new_exec_addr, Ordering::Release);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_code::record::Symbol;
+    use blaze_export::{
+        Entry, ExportError, ImageSink, IncrementalLayoutConfig, OverlayEntryIn, Panic, Platform,
+        RecordFunction, RecordsProgramIn, SequentialExportRunner, Tier, encode_overlay,
+        export_records_par_into_sink_with_slots,
+    };
+    use blaze_tier::record::{BasicDeclares, Emitted, declare, encode, read, seal, seal_x86_64};
+
+    #[derive(Default)]
+    struct VecSink(std::vec::Vec<u8>);
+
+    impl ImageSink for VecSink {
+        type Error = core::convert::Infallible;
+        fn write_image<R>(
+            &mut self,
+            len: usize,
+            write: impl FnOnce(&mut [u8]) -> Result<R, ExportError>,
+        ) -> Result<Result<R, ExportError>, Self::Error> {
+            self.0.clear();
+            self.0.resize(len, 0);
+            Ok(write(&mut self.0))
+        }
+    }
+
+    fn host_platform() -> Platform {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        { Platform::MacosArm64 }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { Platform::LinuxArm64 }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        { Platform::LinuxX86_64 }
+    }
+
+    fn make_const_fn(platform: Platform, val: u16) -> blaze_own::AVec<'static, u8> {
+        let alloc = blaze_own::SharedAlloc::global().local();
+        let mut rec = Emitted::new_in(alloc);
+        if platform.is_x86_64() {
+            rec.code.push(0xB8); // mov eax, imm32
+            rec.code.extend_from_slice(&u32::from(val).to_le_bytes());
+            rec.code.push(0xC3); // ret
+        } else {
+            let mov = 0x5280_0000u32 | (u32::from(val) << 5); // mov w0, #imm16
+            rec.code.extend_from_slice(&mov.to_le_bytes());
+            rec.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
+        }
+        declare(&mut rec, &BasicDeclares).expect("declare");
+        let sealed = if platform.is_x86_64() { seal_x86_64(rec) } else { seal(rec) }.expect("seal");
+        let mut out = blaze_own::AVec::new_in(alloc);
+        encode(&sealed, &mut out);
+        out
+    }
+
+    #[test]
+    fn runtime_wx_overlay_executes_patched_code_and_swaps_readonly_got_page() {
+        let platform = host_platform();
+        let alloc = blaze_own::SharedAlloc::global().local();
+        let main_sym = Symbol::of_name("overlay_rt_main");
+        let base_rec = make_const_fn(platform, 11);
+        let new_rec = make_const_fn(platform, 77);
+        let fns = [RecordFunction {
+            symbol: main_sym,
+            record: read(&base_rec).expect("read base"),
+            tier: Tier::Optimized,
+        }];
+        let prog = RecordsProgramIn {
+            name: "overlay-rt-test",
+            functions: &fns,
+            data: &[],
+            entry: Entry::CMain { main: main_sym },
+            panic: Panic::Abort,
+            personality: None,
+            tls: None,
+            profile: None,
+            natives: None,
+            exports: &[],
+            inits: &[],
+            bootstrap_init: None,
+            symbol_names: &[],
+            producer: None,
+        };
+        let mut sink = VecSink::default();
+        let (_, _, slots) = export_records_par_into_sink_with_slots(
+            &prog,
+            &[],
+            platform,
+            IncrementalLayoutConfig::PADDED,
+            &mut sink,
+            alloc,
+            &SequentialExportRunner,
+        )
+        .expect("sink")
+        .expect("export");
+        let slots = slots.expect("slot table");
+        let slot = *slots.slot_of(main_sym).expect("main slot");
+
+        // Allocate a real read-only mapped page standing in for `__DATA_CONST` / `PT_GNU_RELRO`
+        // at synthetic `image_base_addr` so `image_base_addr + slot.got_at` lands inside our page.
+        let page = sys::page().expect("page size");
+        // SAFETY: anonymous private RW mapping solely owned by this test.
+        let got_page = unsafe {
+            mmap(None, page, Prot::READ | Prot::WRITE, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0)
+        }
+        .expect("mmap got page");
+        let page_off = usize::try_from(slot.got_at % u64::try_from(page).unwrap()).unwrap();
+        let got_cell_addr = got_page.addr().get() + page_off;
+        let image_base_addr = u64::try_from(got_cell_addr).unwrap().wrapping_sub(slot.got_at);
+        let expected_old = image_base_addr.wrapping_add(slot.at);
+        // SAFETY: `got_cell_addr` is 8-byte aligned inside our freshly mapped RW page.
+        unsafe { (*(got_cell_addr as *const AtomicU64)).store(expected_old, Ordering::Release) };
+        // Lock the GOT page read-only, mirroring dyld `__DATA_CONST` / ld.so `PT_GNU_RELRO`.
+        // SAFETY: `got_page` is uniquely owned by this test and no mutable refs exist.
+        unsafe { mprotect(got_page, page, Prot::READ) }.expect("mprotect RO");
+
+        // Build BZOV01 overlay with matching ABI hash.
+        let entry = OverlayEntryIn {
+            symbol: main_sym,
+            expected_abi_hash: slot.abi_hash,
+            record: read(&new_rec).expect("read new"),
+        };
+        let ov_bytes = encode_overlay(
+            platform,
+            slots.binary_uuid(),
+            slots.generation(),
+            &[entry],
+            alloc,
+        )
+        .expect("encode BZOV01");
+        let manifest = OverlayManifest::decode(&ov_bytes, alloc).expect("decode BZOV01");
+
+        // Apply overlay: must unlock RO GOT page, swap atomically, re-lock RO, and map W^X code!
+        // SAFETY: `image_base_addr + slot.got_at` lands on the 8-byte aligned `got_cell_addr`
+        // inside `got_page` owned exclusively by this test.
+        let applied = unsafe { apply_overlay_manifest(&manifest, &slots, image_base_addr, true, true) }
+            .expect("apply startup overlay");
+        assert_eq!(applied.applied_fns, 1);
+
+        // Read back the swapped function pointer and execute it directly!
+        // SAFETY: `got_cell_addr` is readable (`Prot::READ`) and now holds the W^X entry point
+        // of `extern "C" fn() -> u32` returning 77.
+        let fn_ptr_u64 = unsafe { (*(got_cell_addr as *const AtomicU64)).load(Ordering::Acquire) };
+        assert_ne!(fn_ptr_u64, expected_old);
+        // SAFETY: `fn_ptr_u64` points to valid, icache-flushed executable code with C ABI `() -> u32`.
+        let patched_fn: extern "C" fn() -> u32 = unsafe { core::mem::transmute(fn_ptr_u64 as usize) };
+        assert_eq!(patched_fn(), 77);
+
+        // Clean up the test's synthetic GOT page.
+        // SAFETY: `got_page` is no longer referenced after assertions complete.
+        unsafe { munmap(got_page, page) }.expect("munmap got page");
+    }
+
+    #[test]
+    fn runtime_overlay_refuses_abi_hash_mismatch_without_touching_got() {
+        let platform = host_platform();
+        let alloc = blaze_own::SharedAlloc::global().local();
+        let main_sym = Symbol::of_name("overlay_abi_mismatch");
+        let base_rec = make_const_fn(platform, 5);
+        let new_rec = make_const_fn(platform, 9);
+        let fns = [RecordFunction {
+            symbol: main_sym,
+            record: read(&base_rec).expect("read base"),
+            tier: Tier::Optimized,
+        }];
+        let prog = RecordsProgramIn {
+            name: "overlay-abi-test",
+            functions: &fns,
+            data: &[],
+            entry: Entry::CMain { main: main_sym },
+            panic: Panic::Abort,
+            personality: None,
+            tls: None,
+            profile: None,
+            natives: None,
+            exports: &[],
+            inits: &[],
+            bootstrap_init: None,
+            symbol_names: &[],
+            producer: None,
+        };
+        let mut sink = VecSink::default();
+        let (_, _, slots) = export_records_par_into_sink_with_slots(
+            &prog,
+            &[],
+            platform,
+            IncrementalLayoutConfig::PADDED,
+            &mut sink,
+            alloc,
+            &SequentialExportRunner,
+        )
+        .expect("sink")
+        .expect("export");
+        let slots = slots.expect("slot table");
+        let slot = *slots.slot_of(main_sym).expect("main slot");
+
+        let mut bad_abi = slot.abi_hash;
+        bad_abi[0] ^= 0xFF;
+        let entry = OverlayEntryIn {
+            symbol: main_sym,
+            expected_abi_hash: bad_abi,
+            record: read(&new_rec).expect("read new"),
+        };
+        let ov_bytes = encode_overlay(
+            platform,
+            slots.binary_uuid(),
+            slots.generation(),
+            &[entry],
+            alloc,
+        )
+        .expect("encode BZOV01");
+        let manifest = OverlayManifest::decode(&ov_bytes, alloc).expect("decode BZOV01");
+
+        // SAFETY: ABI hash mismatch fails in `measure_overlay_slab` before any memory dereference.
+        let err = unsafe { apply_overlay_manifest(&manifest, &slots, 0x1_0000_0000, false, false) }
+            .expect_err("must refuse ABI mismatch");
+        assert!(matches!(
+            err,
+            StartupOverlayError::Plan(OverlayApplyError::AbiHashMismatch { symbol, .. })
+                if symbol == main_sym
+        ));
+    }
+}

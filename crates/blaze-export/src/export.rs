@@ -1746,6 +1746,8 @@ pub enum DeltaRefusal {
     /// A changed function has invalid ARM64 instruction alignment, malformed site/relocation, or
     /// duplicate symbols in the changed slice.
     RelocLayoutChanged { symbol: Symbol },
+    /// A changed function's ABI signature digest does not match the baseline slot's `abi_hash`.
+    AbiMismatch { symbol: Symbol, expected: [u8; 32], actual: [u8; 32] },
     /// The existing Mach-O binary failed header, `LC_UUID`, `__TEXT,__text`, or
     /// `LC_CODE_SIGNATURE` validation.
     MachoPatchRefused(PatchSkipReason),
@@ -1785,6 +1787,21 @@ impl fmt::Display for DeltaRefusal {
             }
             DeltaRefusal::RelocLayoutChanged { symbol } => {
                 write!(f, "changed function {symbol} has invalid instruction alignment, relocation, or duplicate entry")
+            }
+            DeltaRefusal::AbiMismatch { symbol, expected, actual } => {
+                let mut exp_hex = [0u8; 16];
+                let mut act_hex = [0u8; 16];
+                let exp_short = [
+                    expected[0], expected[1], expected[2], expected[3],
+                    expected[4], expected[5], expected[6], expected[7],
+                ];
+                let act_short = [
+                    actual[0], actual[1], actual[2], actual[3],
+                    actual[4], actual[5], actual[6], actual[7],
+                ];
+                let exp_s = blaze_hex::encode_array_str::<8, 16>(&exp_short, &mut exp_hex);
+                let act_s = blaze_hex::encode_array_str::<8, 16>(&act_short, &mut act_hex);
+                write!(f, "function {symbol} ABI hash mismatch (baseline {exp_s}.., new {act_s}..)")
             }
             DeltaRefusal::MachoPatchRefused(reason) => write!(f, "Mach-O in-place patch refused: {reason}"),
         }
@@ -1929,6 +1946,14 @@ fn export_records_par_macho_delta_inner<'a, R: ExportRunner>(
         let Some(&prev_slot) = prev_slots.slots().get(slot_idx) else {
             return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::FunctionNotInSlots { symbol }));
         };
+        let actual_abi = crate::layout::compute_record_abi_hash(symbol, record, None);
+        if actual_abi != prev_slot.abi_hash {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::AbiMismatch {
+                symbol,
+                expected: prev_slot.abi_hash,
+                actual: actual_abi,
+            }));
+        }
         if prev_slot.shared_slot {
             return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::FoldedSlotShared { symbol }));
         }

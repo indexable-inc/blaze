@@ -73,7 +73,12 @@ use crate::{CliError, run_names, run_package};
 use assemble::{assemble_export_rows, emit_tls_specials_if_row_present};
 use error::{Ignore, box_err, owned_fmt};
 use jit::{build_jit_program, print_jit_summary};
-use link::{DeltaLinkReport, OutputIoWorkerError, link_export_program, write_export_outputs, write_export_outputs_slices_send};
+use link::{
+    DeltaLinkReport, EmittedOverlay, OutputIoWorkerError, emit_bzov01_overlay_for_program,
+    link_export_program, select_incremental_layout, write_export_outputs,
+    write_export_outputs_slices_send,
+};
+pub(crate) use link::SLOTS_SIDECAR_SUFFIX;
 use lto::run_export_lto_phase;
 use walk::{
     ExportWalkCounts, WalkInputs, WalkState, entry_of_roots, report_unbuilt_stubs,
@@ -237,10 +242,10 @@ pub(crate) fn command(
                 cx,
                 "note: `--aot-experimental` compiles an experimental standalone binary ahead-of-time; use `--jit` (primary slot-based JIT + persisted PGO) for normal builds and iteration",
             )?;
-            if flags.release {
+            if flags.release && !flags.incremental_link {
                 err.line(
                     cx,
-                    "warning: `--release` is redundant with `--aot-experimental` (`--aot-experimental` already emits PGO/opt-optimized standalone binaries)",
+                    "note: `--release` selects compact zero-overhead direct-call AOT layout (pass `--incremental-link` to retain padded-slot incremental patching)",
                 )?;
             }
         }
@@ -387,10 +392,12 @@ fn build_target(
                     Ok(Status::OK)
                 }
                 BuildMode::StandaloneAot => {
+                    let incremental_layout = select_incremental_layout(flags.release, flags.incremental_link);
                     let replay = replay.map(|replay| replay.with_workers(standing.workers));
                     let Some(summary) = export_program(
                         cx, standing, &picked, fs, output_flag, target, flags.opt_all,
-                        flags.pgo_profile, started_ns, phases, bg, replay.as_ref(),
+                        incremental_layout, flags.pgo_profile, started_ns, phases, bg,
+                        replay.as_ref(),
                     )? else {
                         write_start_profile(cx, root, phases, frame)?;
                         watch.see(blaze_screen::Step::Says);
@@ -684,6 +691,147 @@ fn run_walk_and_completeness<'r, 'f, 'p, 'n, 's, 'a, 'm, D: blaze_core::Driver>(
 #[expect(clippy::too_many_arguments, reason = "build pipeline entry: each argument one handle or selected option")]
 fn export_program<'f>(
     cx: &Cx,
+    standing: Standing<'f, '_>,
+    picked: &run_package::Program<'f>,
+    fs: &Fs,
+    output_flag: Option<&str>,
+    target: TargetTriple,
+    opt_all: bool,
+    incremental_layout: blaze_export::IncrementalLayoutConfig,
+    pgo_profile: Option<&str>,
+    started_at: bstd::clock::Instant,
+    phases: &mut Phases,
+    watch: &(dyn blaze_screen::Watch + Sync),
+    replay: Option<&CommandReplay>,
+) -> Result<Option<ExportSummary<'f>>, CliError> {
+    match export_program_core(
+        cx,
+        standing,
+        picked,
+        fs,
+        output_flag,
+        target,
+        opt_all,
+        pgo_profile,
+        started_at,
+        phases,
+        watch,
+        replay,
+        ExportOutputMode::Link { incremental_layout },
+    )? {
+        ExportOutcome::Linked(summary) => Ok(Some(summary)),
+        ExportOutcome::Replayed => Ok(None),
+        ExportOutcome::Overlay(_) => Err(CliError::Text { what: "unexpected overlay outcome in link mode" }),
+    }
+}
+
+/// Overlay emission parameters for `blaze patch`.
+pub(crate) struct OverlayEmitRequest<'a> {
+    pub(crate) target_bin: &'a str,
+    pub(crate) slots_path: &'a str,
+    pub(crate) overlay_out: &'a str,
+    pub(crate) activate_got: bool,
+}
+
+/// Checks the workspace, compiles only dirty functions against the warm store, and emits a
+/// `BZOV01` GOT-overlay for `req.target_bin`. Returns `Ok(None)` if workspace typecheck failed
+/// with reported diagnostics.
+#[expect(clippy::too_many_arguments, reason = "top-level overlay command bridge over explicit capabilities")]
+pub(crate) fn emit_overlay_for_workspace(
+    cx: &Cx,
+    args: &bstd::args::Args,
+    fs: &Fs,
+    env: Option<&bstd::env::Env>,
+    net: Option<&bstd::net::Net>,
+    host: &bstd::host::Host,
+    rng: &mut bstd::rng::Rng,
+    err: &Out,
+    phases: &mut Phases,
+    heap: &'static blaze_own::Heap,
+    flags: &crate::Flags<'_>,
+    select: run_package::Select<'_>,
+    req: OverlayEmitRequest<'_>,
+) -> Result<Result<EmittedOverlay, Status>, CliError> {
+    let target = flags.target_triple()?;
+    let started_ns = phases.now();
+    let scope = crate::engine_check::StartScope::Export(select);
+    check_for_start(
+        cx,
+        Some(args),
+        fs,
+        env,
+        net,
+        host,
+        rng,
+        err,
+        err,
+        phases,
+        heap,
+        flags,
+        true,
+        scope,
+        None,
+        None,
+        |standing, phases, _rng| {
+            let (root, frame) = (standing.checkout, standing.frame);
+            if let Some(status) = crate::engine_check::check_blocks_start(
+                standing.errors,
+                standing.failures,
+                standing.status,
+                true,
+            ) {
+                write_start_profile(cx, root, phases, frame)?;
+                return Ok(Err(status));
+            }
+            let select = run_package::Select { member: standing.member, ..select };
+            let picked = match standing.picked {
+                Some(picked) => picked,
+                None => run_package::pick(cx, root, select, frame)?,
+            };
+            crate::check_cancelled()?;
+            match export_program_core(
+                cx,
+                standing,
+                &picked,
+                fs,
+                Some(req.target_bin),
+                target,
+                flags.opt_all,
+                flags.pgo_profile,
+                started_ns,
+                phases,
+                &blaze_screen::Unwatched,
+                None,
+                ExportOutputMode::Overlay {
+                    target_bin: req.target_bin,
+                    slots_path: req.slots_path,
+                    overlay_out: req.overlay_out,
+                    activate_got: req.activate_got,
+                },
+            )? {
+                ExportOutcome::Overlay(report) => Ok(Ok(report)),
+                ExportOutcome::Linked(_) | ExportOutcome::Replayed => {
+                    Err(CliError::Text { what: "unexpected link outcome in overlay mode" })
+                }
+            }
+        },
+    )
+}
+
+enum ExportOutputMode<'a> {
+    Link { incremental_layout: blaze_export::IncrementalLayoutConfig },
+    Overlay { target_bin: &'a str, slots_path: &'a str, overlay_out: &'a str, activate_got: bool },
+}
+
+enum ExportOutcome<'f> {
+    Linked(ExportSummary<'f>),
+    Replayed,
+    Overlay(EmittedOverlay),
+}
+
+#[expect(clippy::too_many_arguments, reason = "build pipeline core: each argument one handle or selected option")]
+fn export_program_core<'f>(
+    cx: &Cx,
     mut standing: Standing<'f, '_>,
     picked: &run_package::Program<'f>,
     fs: &Fs,
@@ -695,7 +843,8 @@ fn export_program<'f>(
     phases: &mut Phases,
     watch: &(dyn blaze_screen::Watch + Sync),
     replay: Option<&CommandReplay>,
-) -> Result<Option<ExportSummary<'f>>, CliError> {
+    output_mode: ExportOutputMode<'_>,
+) -> Result<ExportOutcome<'f>, CliError> {
     let (frame, heap) = (standing.frame, standing.heap);
     let link_platform = crate::native_image::link_platform(target);
     let Some(platform) = link_platform.export_platform() else {
@@ -911,6 +1060,7 @@ fn export_program<'f>(
     drop(prefetched_ext_pgo);
     let closed_crates_digest = crate::test_cache::closed_crates_digest_of_list(&builder, list, &ids, &standing.tools, heap.alloc());
     let pending_replay = if let Some(replay) = replay
+        && let ExportOutputMode::Link { incremental_layout } = output_mode
         && native_export.image.is_none()
         && native_export.exports.is_empty()
         && native_export.items.is_empty()
@@ -923,6 +1073,9 @@ fn export_program<'f>(
             .update(today.certificate.bytes())
             .update(&closed_crates_digest)
             .update(&build_shape.0)
+            .update(&[u8::from(incremental_layout.enabled)])
+            .update(&incremental_layout.min_slot_cap.to_le_bytes())
+            .update(&incremental_layout.overflow_pool_bytes.to_le_bytes())
             .opt_part(persisted_pgo.as_deref());
         let frozen = frozen.finish().0;
         match replay.probe(&frozen) {
@@ -931,7 +1084,7 @@ fn export_program<'f>(
                 if link::with_output_lock(cx, fs, output_path, heap, || {
                     replay.materialize(&receipt, output)
                 }) {
-                    return Ok(None);
+                    return Ok(ExportOutcome::Replayed);
                 }
                 Some((replay, key, output, frozen))
             }
@@ -1266,6 +1419,43 @@ fn export_program<'f>(
 
     let assemble_ns = phases.since(assemble_began);
     phases.mark_cx(cx, "export_assemble", frame);
+    let incremental_layout = match output_mode {
+        ExportOutputMode::Link { incremental_layout } => incremental_layout,
+        ExportOutputMode::Overlay { target_bin, slots_path, overlay_out, activate_got } => {
+            let emitted = emit_bzov01_overlay_for_program(
+                cx,
+                fs,
+                standing.workers,
+                platform,
+                target_bin,
+                slots_path,
+                overlay_out,
+                activate_got,
+                &program_in,
+                link_began,
+                phases,
+                frame,
+                heap,
+            )?;
+            drop(assembled);
+            drop(outcomes);
+            if lent.needs_commit() || has_late_tls {
+                checkpoint_export_roots(
+                    lent,
+                    &today,
+                    builder.toolchain,
+                    &mut codes,
+                    &maker.typing().kept,
+                    dep_typed_program.as_slice(),
+                    dep_typed_toolchain.as_slice(),
+                    lto_phase.lto_touched_keys.as_slice(),
+                    heap,
+                )?;
+            }
+            drop(codes);
+            return Ok(ExportOutcome::Overlay(emitted));
+        }
+    };
     let linked = link_export_program(
         cx,
         fs,
@@ -1274,6 +1464,7 @@ fn export_program<'f>(
         platform,
         output_path,
         &program_in,
+        incremental_layout,
         export_workers,
         link_began,
         phases,
@@ -1390,7 +1581,7 @@ fn export_program<'f>(
     if let Some((replay, key, output, frozen)) = pending_replay {
         replay.store_build(key, output, &frozen);
     }
-    Ok(Some(ExportSummary {
+    Ok(ExportOutcome::Linked(ExportSummary {
         output: output_path,
         exported: linked.exported,
         data_count,
