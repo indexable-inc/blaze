@@ -413,6 +413,8 @@ pub mod query;
 pub use blaze_regex as regex;
 /// Sans-IO explicit-clock rate limiters (`Gcra`, `TokenBucket`), `CircuitBreaker`, and jittered `Backoff`.
 pub mod rate;
+/// Deterministic `using`-capability recording and time-travel replay (`BZTR01\0\0`).
+pub mod replay_trace;
 /// Making requests: `Http`, one type over a `Net`, the host or a handler. Behind `requests`.
 #[cfg(feature = "requests")]
 pub mod requests;
