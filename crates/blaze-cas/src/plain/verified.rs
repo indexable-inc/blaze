@@ -269,6 +269,10 @@ impl Verified {
         sidecar::probe_segment(accel, self.run(), key)
     }
 
+    pub(crate) fn find_checked(&self, key: &Key, accel: Option<SealedAccel<'_>>) -> IndexProbe {
+        sidecar::probe_segment_checked(accel, self.run(), key)
+    }
+
     /// The payload `entry` (of this segment's index) places: no check, the segment is proved.
     pub(crate) fn payload(&self, entry: &Entry) -> &[u8] {
         &self.map.bytes()[entry.at as usize..(entry.at + u64::from(entry.len)) as usize]

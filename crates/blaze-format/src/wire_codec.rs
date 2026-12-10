@@ -434,17 +434,18 @@ pub fn encode_payload<A: Allocator + Copy>(
         most: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
     })?;
 
+    let mut hdr = [0u8; HEADER_LEN];
+    hdr[0..6].copy_from_slice(&MAGIC);
+    hdr[6..8].copy_from_slice(&VERSION.to_le_bytes());
+    hdr[8] = kind.to_byte();
+    hdr[9] = best_method.to_byte();
+    hdr[10] = best_flags;
+    hdr[16..24].copy_from_slice(&raw_len_u64.to_le_bytes());
+    hdr[24..56].copy_from_slice(&digest.0);
+
     out.clear();
     out.try_reserve(wire_len)?;
-    out.try_extend_from_slice(&MAGIC)?;
-    out.try_extend_from_slice(&VERSION.to_le_bytes())?;
-    out.try_push(kind.to_byte()).map_err(|r| r.why)?;
-    out.try_push(best_method.to_byte()).map_err(|r| r.why)?;
-    out.try_push(best_flags).map_err(|r| r.why)?;
-    out.try_push(0u8).map_err(|r| r.why)?;
-    out.try_extend_from_slice(&0u32.to_le_bytes())?;
-    out.try_extend_from_slice(&raw_len_u64.to_le_bytes())?;
-    out.try_extend_from_slice(&digest.0)?;
+    out.try_extend_from_slice(&hdr)?;
     out.try_extend_from_slice(body_slice)?;
 
     Ok(EncodedMeta {
@@ -1457,6 +1458,12 @@ pub fn rans4_encode_into<A: Allocator>(input: &[u8], out: &mut Vec<u8, A>) -> Re
     let frequencies = rans_frequencies(input);
     let present = frequencies.iter().filter(|&&f| f != 0).count();
     let header_bytes = if present == 1 { 3 } else { 2 + present * 3 + RANS_LANES * 4 };
+    let est_bytes = if present == 1 {
+        header_bytes
+    } else {
+        header_bytes.saturating_add(input.len() / 2).saturating_add(16)
+    };
+    let _ = out.try_reserve(est_bytes);
     out.try_reserve(header_bytes)?;
     out.try_extend_from_slice(&(present as u16).to_le_bytes())?;
     for (symbol, &freq) in frequencies.iter().enumerate() {
@@ -1669,11 +1676,31 @@ fn lz_rans4_encode<A: Allocator + Copy>(
         return Ok(());
     }
 
-    let mut tokens: Vec<u8, A> = Vec::new_in(alloc);
-    let mut literals: Vec<u8, A> = Vec::new_in(alloc);
-    let mut offsets_lo: Vec<u8, A> = Vec::new_in(alloc);
-    let mut offsets_hi: Vec<u8, A> = Vec::new_in(alloc);
-    let mut extra_lens: Vec<u8, A> = Vec::new_in(alloc);
+    // Pre-size all 5 sub-streams up front so bump-arena allocators never suffer interleaved
+    // geometric reallocations inside the LZ77 scan loop (`interleaved-bump-vec-push`). Fall back
+    // to a smaller cap if a tight bounded allocator cannot reserve worst-case input size upfront.
+    let tok_cap = input.len() / LZ_MIN_MATCH + 1;
+    let extra_cap = (input.len() / 16).saturating_add(16);
+    let mut tokens: Vec<u8, A> = match Vec::try_with_capacity_in(tok_cap, alloc) {
+        Ok(v) => v,
+        Err(_) => Vec::try_with_capacity_in(tok_cap.min(4096), alloc)?,
+    };
+    let mut literals: Vec<u8, A> = match Vec::try_with_capacity_in(input.len(), alloc) {
+        Ok(v) => v,
+        Err(_) => Vec::try_with_capacity_in(input.len().min(4096), alloc)?,
+    };
+    let mut offsets_lo: Vec<u8, A> = match Vec::try_with_capacity_in(tok_cap, alloc) {
+        Ok(v) => v,
+        Err(_) => Vec::try_with_capacity_in(tok_cap.min(4096), alloc)?,
+    };
+    let mut offsets_hi: Vec<u8, A> = match Vec::try_with_capacity_in(tok_cap, alloc) {
+        Ok(v) => v,
+        Err(_) => Vec::try_with_capacity_in(tok_cap.min(4096), alloc)?,
+    };
+    let mut extra_lens: Vec<u8, A> = match Vec::try_with_capacity_in(extra_cap, alloc) {
+        Ok(v) => v,
+        Err(_) => Vec::try_with_capacity_in(extra_cap.min(1024), alloc)?,
+    };
 
     let mut anchor = 0usize;
     if input.len() >= LZ_MIN_MATCH {
@@ -1697,6 +1724,35 @@ fn lz_rans4_encode<A: Allocator + Copy>(
                 if dist >= 1 && dist <= LZ_MAX_OFFSET && input[cand..cand + 4] == input[pos..pos + 4] {
                     let mut mlen = 4usize;
                     let max_mlen = input.len() - pos;
+                    // Compare 8 bytes per step using little-endian XOR + `trailing_zeros` (SWAR).
+                    while mlen + 8 <= max_mlen {
+                        let a = u64::from_le_bytes([
+                            input[cand + mlen],
+                            input[cand + mlen + 1],
+                            input[cand + mlen + 2],
+                            input[cand + mlen + 3],
+                            input[cand + mlen + 4],
+                            input[cand + mlen + 5],
+                            input[cand + mlen + 6],
+                            input[cand + mlen + 7],
+                        ]);
+                        let b = u64::from_le_bytes([
+                            input[pos + mlen],
+                            input[pos + mlen + 1],
+                            input[pos + mlen + 2],
+                            input[pos + mlen + 3],
+                            input[pos + mlen + 4],
+                            input[pos + mlen + 5],
+                            input[pos + mlen + 6],
+                            input[pos + mlen + 7],
+                        ]);
+                        let diff = a ^ b;
+                        if diff != 0 {
+                            mlen += (diff.trailing_zeros() / 8) as usize;
+                            break;
+                        }
+                        mlen += 8;
+                    }
                     while mlen < max_mlen && input[cand + mlen] == input[pos + mlen] {
                         mlen += 1;
                     }
@@ -1760,7 +1816,8 @@ fn lz_rans4_encode<A: Allocator + Copy>(
         literals.try_extend_from_slice(&input[anchor..])?;
     }
 
-    // Encode each of the 5 sub-streams with rANS (or raw if smaller).
+    // Encode each of the 5 sub-streams with rANS (or raw if smaller), streaming directly into
+    // `out` after a reserved header slot to eliminate an intermediate `payloads` buffer copy.
     let streams: [&[u8]; LZ_SUBSTREAM_COUNT] = [
         tokens.as_slice(),
         literals.as_slice(),
@@ -1769,8 +1826,13 @@ fn lz_rans4_encode<A: Allocator + Copy>(
         extra_lens.as_slice(),
     ];
     let mut header_buf = [0u8; LZ_SUBSTREAM_COUNT * LZ_SUBSTREAM_HDR_BYTES];
-    let mut payloads: Vec<u8, A> = Vec::new_in(alloc);
+    let sum_sub: usize = streams.iter().map(|s| s.len()).sum();
+    let max_sub: usize = streams.iter().map(|s| s.len()).max().unwrap_or(0);
     let mut scratch: Vec<u8, A> = Vec::new_in(alloc);
+    let _ = scratch.try_reserve(max_sub.saturating_add(1024));
+
+    let _ = out.try_reserve(header_buf.len().saturating_add(sum_sub));
+    out.try_extend_from_slice(&header_buf)?;
 
     for (idx, &raw_sub) in streams.iter().enumerate() {
         let (is_rans, blob): (u8, &[u8]) = if !raw_sub.is_empty() {
@@ -1797,40 +1859,35 @@ fn lz_rans4_encode<A: Allocator + Copy>(
         header_buf[h_off..h_off + 4].copy_from_slice(&raw_len_u32.to_le_bytes());
         header_buf[h_off + 4..h_off + 8].copy_from_slice(&wire_len_u32.to_le_bytes());
         header_buf[h_off + 8] = is_rans;
-        payloads.try_extend_from_slice(blob)?;
+        out.try_extend_from_slice(blob)?;
     }
 
-    out.try_reserve(header_buf.len() + payloads.len())?;
-    out.try_extend_from_slice(&header_buf)?;
-    out.try_extend_from_slice(payloads.as_slice())?;
+    out.as_mut_slice()[..header_buf.len()].copy_from_slice(&header_buf);
     Ok(())
 }
 
-fn decode_substream<A: Allocator>(
-    wire: &[u8],
+fn decode_substream_or_borrow<'a, A: Allocator>(
+    wire: &'a [u8],
     raw_len: usize,
     is_rans: u8,
-    out: &mut Vec<u8, A>,
-) -> Result<(), WireCodecError> {
-    out.clear();
+    buf: &'a mut Vec<u8, A>,
+) -> Result<&'a [u8], WireCodecError> {
     match is_rans {
         0 => {
             if wire.len() != raw_len {
                 return Err(WireCodecError::Malformed { what: "raw LZ77 sub-stream length mismatch", at: 0 });
             }
-            out.try_reserve(raw_len)?;
-            out.try_extend_from_slice(wire)?;
+            Ok(wire)
         }
         1 => {
-            out.try_reserve(raw_len)?;
-            out.resize(raw_len, 0);
-            rans4_decode(wire, out.as_mut_slice())?;
+            buf.clear();
+            buf.try_reserve(raw_len)?;
+            buf.resize(raw_len, 0);
+            rans4_decode(wire, buf.as_mut_slice())?;
+            Ok(buf.as_slice())
         }
-        _ => {
-            return Err(WireCodecError::Malformed { what: "unknown LZ77 sub-stream mode", at: 0 });
-        }
+        _ => Err(WireCodecError::Malformed { what: "unknown LZ77 sub-stream mode", at: 0 }),
     }
-    Ok(())
 }
 
 fn lz_rans4_decode<A: Allocator + Copy>(
@@ -1908,20 +1965,40 @@ fn lz_rans4_decode<A: Allocator + Copy>(
     let mut offsets_hi: Vec<u8, A> = Vec::new_in(alloc);
     let mut extra_lens: Vec<u8, A> = Vec::new_in(alloc);
 
-    decode_substream(&body[wire_starts[0]..wire_starts[0] + wire_lens[0]], raw_lens[0], modes[0], &mut tokens)?;
-    decode_substream(&body[wire_starts[1]..wire_starts[1] + wire_lens[1]], raw_lens[1], modes[1], &mut literals)?;
-    decode_substream(&body[wire_starts[2]..wire_starts[2] + wire_lens[2]], raw_lens[2], modes[2], &mut offsets_lo)?;
-    decode_substream(&body[wire_starts[3]..wire_starts[3] + wire_lens[3]], raw_lens[3], modes[3], &mut offsets_hi)?;
-    decode_substream(&body[wire_starts[4]..wire_starts[4] + wire_lens[4]], raw_lens[4], modes[4], &mut extra_lens)?;
+    let tok_slice = decode_substream_or_borrow(
+        &body[wire_starts[0]..wire_starts[0] + wire_lens[0]],
+        raw_lens[0],
+        modes[0],
+        &mut tokens,
+    )?;
+    let lit_slice = decode_substream_or_borrow(
+        &body[wire_starts[1]..wire_starts[1] + wire_lens[1]],
+        raw_lens[1],
+        modes[1],
+        &mut literals,
+    )?;
+    let lo_slice = decode_substream_or_borrow(
+        &body[wire_starts[2]..wire_starts[2] + wire_lens[2]],
+        raw_lens[2],
+        modes[2],
+        &mut offsets_lo,
+    )?;
+    let hi_slice = decode_substream_or_borrow(
+        &body[wire_starts[3]..wire_starts[3] + wire_lens[3]],
+        raw_lens[3],
+        modes[3],
+        &mut offsets_hi,
+    )?;
+    let extra_slice = decode_substream_or_borrow(
+        &body[wire_starts[4]..wire_starts[4] + wire_lens[4]],
+        raw_lens[4],
+        modes[4],
+        &mut extra_lens,
+    )?;
 
     let mut lit_pos = 0usize;
     let mut off_pos = 0usize;
     let mut extra_pos = 0usize;
-    let tok_slice = tokens.as_slice();
-    let lit_slice = literals.as_slice();
-    let lo_slice = offsets_lo.as_slice();
-    let hi_slice = offsets_hi.as_slice();
-    let extra_slice = extra_lens.as_slice();
 
     for (tok_idx, &tok) in tok_slice.iter().enumerate() {
         let lit_code = usize::from(tok >> 4);
@@ -1990,10 +2067,26 @@ fn lz_rans4_decode<A: Allocator + Copy>(
             if new_len > expected_len {
                 return Err(WireCodecError::Malformed { what: "LZ77 match exceeds declared output length", at: 0 });
             }
-            let src = out.len() - offset;
-            for k in 0..match_len {
-                let b = out.as_slice()[src + k];
-                out.try_push(b).map_err(|r| r.why)?;
+            let dst = out.len();
+            let src = dst - offset;
+            out.try_reserve(match_len)?;
+            out.resize(new_len, 0);
+            let buf = out.as_mut_slice();
+            if offset >= match_len {
+                buf.copy_within(src..src + match_len, dst);
+            } else if offset == 1 {
+                let b = buf[src];
+                buf[dst..new_len].fill(b);
+            } else {
+                // Overlapping RLE/periodic match: seed the first `offset` bytes, then double
+                // via bulk `copy_within` in `O(log match_len)` copies instead of byte-by-byte.
+                buf.copy_within(src..src + offset, dst);
+                let mut copied = offset;
+                while copied < match_len {
+                    let step = copied.min(match_len - copied);
+                    buf.copy_within(dst..dst + step, dst + copied);
+                    copied += step;
+                }
             }
         }
     }

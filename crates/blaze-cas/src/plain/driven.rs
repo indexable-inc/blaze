@@ -179,10 +179,26 @@ impl Source for LocalDir {
         for (digest, len) in digests {
             let segment = SegmentId(digest);
             SegmentLen::new(len).map_err(|why| StoreError::Wire { what: "a local source's segment length", why })?;
+            let seg_id = format::segment_id(&digest);
+            let seg_path = self.path(&digest, "seg");
+            // Open the segment descriptor once per segment instead of re-opening on header, footer,
+            // and every `find_ranged` bisection `pread`.
+            let file = std::fs::File::open(&seg_path).map_err(|e| StoreError::Io {
+                doing: "opening a local source's segment",
+                file: StoreFile::Segment { id: seg_id },
+                error: format!("{}: {e}", seg_path.display()),
+            })?;
+            let read_file = |at: u64, out: &mut [u8]| -> Result<(), StoreError> {
+                file_read_exact_at(&file, out, at).map_err(|e| StoreError::Io {
+                    doing: "reading a local source's segment",
+                    file: StoreFile::Segment { id: seg_id },
+                    error: format!("{} at byte {at} ({} bytes): {e}", seg_path.display(), out.len()),
+                })
+            };
             let mut head = [0u8; HEADER];
             let mut foot = [0u8; FOOTER];
-            self.read_at(&digest, 0, &mut head)?;
-            self.read_at(&digest, len - FOOTER as u64, &mut foot)?;
+            read_file(0, &mut head)?;
+            read_file(len - FOOTER as u64, &mut foot)?;
             let Some(described) = format::describe(&head, &foot, len) else {
                 return Err(StoreError::Layout { segment, what: "a local source's file is not a plain segment of this format", at: 0 });
             };
@@ -195,7 +211,7 @@ impl Source for LocalDir {
                     continue;
                 }
                 let index_at = described.index_at;
-                let hit = format::find_ranged(segment, described.count, &key.key, |at, out| self.read_at(&digest, index_at + at, out))?;
+                let hit = format::find_ranged(segment, described.count, &key.key, |at, out| read_file(index_at + at, out))?;
                 if let Some((_, entry)) = hit {
                     if entry.tag != key.tag {
                         // A read of kind `key.tag` met another kind's record (rule 21).
