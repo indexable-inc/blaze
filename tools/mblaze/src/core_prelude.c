@@ -1,0 +1,2434 @@
+#include "core_prelude.h"
+
+#include <string.h>
+
+/* -------------------------------------------------------------------------
+ * Internal ASCII & slice comparison helpers (strict ISO C99, zero UB)
+ * ------------------------------------------------------------------------- */
+
+static bool mb_is_space(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+static bool mb_is_ident_start(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static bool mb_is_ident_cont(char c) {
+    return mb_is_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+static bool mb_slice_eq_cstr(const char *ptr, size_t len, const char *cstr) {
+    size_t clen;
+    if (cstr == NULL) {
+        return false;
+    }
+    clen = strlen(cstr);
+    if (len != clen) {
+        return false;
+    }
+    if (len == 0u) {
+        return true;
+    }
+    return memcmp(ptr, cstr, len) == 0;
+}
+
+static bool mb_slice_starts_with(const char *ptr, size_t len, const char *prefix) {
+    size_t plen = strlen(prefix);
+    if (len < plen) {
+        return false;
+    }
+    if (plen == 0u) {
+        return true;
+    }
+    return memcmp(ptr, prefix, plen) == 0;
+}
+
+static bool mb_validate_ident_segment(const char *ptr, size_t len) {
+    size_t i;
+    if (ptr == NULL || len == 0u) {
+        return false;
+    }
+    if (!mb_is_ident_start(ptr[0])) {
+        return false;
+    }
+    for (i = 1u; i < len; ++i) {
+        if (!mb_is_ident_cont(ptr[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* -------------------------------------------------------------------------
+ * Path normalization
+ * ------------------------------------------------------------------------- */
+
+bool mb_core_parse_path(const char *path, MbCorePathParts *out) {
+    const char *start;
+    const char *end;
+    const char *gen_open = NULL;
+    const char *p;
+    size_t len;
+    const char *last_sep = NULL;
+    const char *seg_start;
+
+    if (path == NULL || out == NULL) {
+        return false;
+    }
+
+    memset(out, 0, sizeof(*out));
+
+    start = path;
+    while (*start != '\0' && mb_is_space(*start)) {
+        ++start;
+    }
+    end = start + strlen(start);
+    while (end > start && mb_is_space(*(end - 1))) {
+        --end;
+    }
+    if (start == end) {
+        return false;
+    }
+
+    /* Strip optional leading "::" */
+    if ((size_t)(end - start) >= 2u && start[0] == ':' && start[1] == ':') {
+        start += 2;
+        if (start == end) {
+            return false;
+        }
+    }
+
+    /* Strip optional trailing generic arguments "<...>" or turbofish "::<...>" */
+    for (p = start; p < end; ++p) {
+        if (*p == '<') {
+            gen_open = p;
+            break;
+        }
+    }
+    if (gen_open != NULL) {
+        size_t depth = 0u;
+        const char *q;
+        bool closed = false;
+        for (q = gen_open; q < end; ++q) {
+            if (*q == '<') {
+                ++depth;
+            } else if (*q == '>') {
+                if (depth == 0u) {
+                    return false;
+                }
+                --depth;
+                if (depth == 0u) {
+                    const char *after = q + 1;
+                    while (after < end && mb_is_space(*after)) {
+                        ++after;
+                    }
+                    if (after != end) {
+                        return false;
+                    }
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        if (!closed || depth != 0u) {
+            return false;
+        }
+        out->has_generics = true;
+        end = gen_open;
+        while (end > start && mb_is_space(*(end - 1))) {
+            --end;
+        }
+        /* Strip optional turbofish "::" before "<...>" */
+        if ((size_t)(end - start) >= 2u && *(end - 2) == ':' && *(end - 1) == ':') {
+            end -= 2;
+        }
+        if (start == end) {
+            return false;
+        }
+    }
+
+    len = (size_t)(end - start);
+
+    /* Validate all "::"-separated path segments and find the last separator */
+    seg_start = start;
+    for (p = start; p < end; ++p) {
+        if (*p == ':') {
+            if ((size_t)(end - p) < 2u || p[1] != ':') {
+                return false;
+            }
+            if (!mb_validate_ident_segment(seg_start, (size_t)(p - seg_start))) {
+                return false;
+            }
+            last_sep = p;
+            p += 1; /* loop ++p advances past second ':' */
+            seg_start = p + 1;
+        }
+    }
+    if (!mb_validate_ident_segment(seg_start, (size_t)(end - seg_start))) {
+        return false;
+    }
+
+    /* Identify optional leading crate prefix: core::, alloc::, std:: */
+    if (mb_slice_starts_with(start, len, "core::")) {
+        out->crate_kind = MB_CRATE_CORE;
+        start += 6;
+    } else if (mb_slice_starts_with(start, len, "alloc::")) {
+        out->crate_kind = MB_CRATE_ALLOC;
+        start += 7;
+    } else if (mb_slice_starts_with(start, len, "std::")) {
+        out->crate_kind = MB_CRATE_STD;
+        start += 5;
+    } else {
+        out->crate_kind = MB_CRATE_NONE;
+    }
+
+    /* Recompute last separator inside remaining slice after crate prefix */
+    last_sep = NULL;
+    for (p = start; p + 1 < end; ++p) {
+        if (p[0] == ':' && p[1] == ':') {
+            last_sep = p;
+            ++p;
+        }
+    }
+
+    if (last_sep != NULL) {
+        out->module_ptr = start;
+        out->module_len = (size_t)(last_sep - start);
+        out->item_ptr = last_sep + 2;
+        out->item_len = (size_t)(end - out->item_ptr);
+    } else {
+        out->module_ptr = NULL;
+        out->module_len = 0u;
+        out->item_ptr = start;
+        out->item_len = (size_t)(end - start);
+    }
+
+    if (out->module_len > 0u &&
+        (mb_slice_eq_cstr(out->module_ptr, out->module_len, "prelude") ||
+         mb_slice_starts_with(out->module_ptr, out->module_len, "prelude::"))) {
+        out->is_prelude_path = true;
+    }
+
+    return true;
+}
+
+static bool mb_crate_mask_allows(uint32_t crate_mask, MbCoreCrateKind crate_kind) {
+    switch (crate_kind) {
+        case MB_CRATE_NONE:  return true;
+        case MB_CRATE_CORE:  return (crate_mask & MB_CRATE_MASK_CORE) != 0u;
+        case MB_CRATE_ALLOC: return (crate_mask & MB_CRATE_MASK_ALLOC) != 0u;
+        case MB_CRATE_STD:   return (crate_mask & MB_CRATE_MASK_STD) != 0u;
+    }
+    return false;
+}
+
+static bool mb_path_matches_entry(const MbCorePathParts *parts,
+                                  const char *name,
+                                  const char *module_path,
+                                  const char *alt_module_path,
+                                  uint32_t crate_mask,
+                                  bool in_prelude) {
+    if (!mb_slice_eq_cstr(parts->item_ptr, parts->item_len, name)) {
+        return false;
+    }
+
+    /* Bare item name (e.g. "Option", "Ordering", "Copy", "Iterator") */
+    if (parts->crate_kind == MB_CRATE_NONE && parts->module_len == 0u) {
+        return true;
+    }
+
+    /* Prelude path (e.g. "core::prelude::v1::Option", "std::prelude::rust_2021::Vec") */
+    if (parts->is_prelude_path) {
+        return in_prelude && mb_crate_mask_allows(crate_mask, parts->crate_kind);
+    }
+
+    /* Relative module path without crate prefix (e.g. "fmt::Error", "cmp::Ordering") */
+    if (parts->crate_kind == MB_CRATE_NONE) {
+        return mb_slice_eq_cstr(parts->module_ptr, parts->module_len, module_path) ||
+               (alt_module_path != NULL &&
+                mb_slice_eq_cstr(parts->module_ptr, parts->module_len, alt_module_path));
+    }
+
+    /*
+     * Special case: "alloc::<Item>" can refer to relative module `alloc::*`
+     * (e.g. `use core::alloc; alloc::Layout`) even though `alloc` is also a
+     * crate name. Accept it only when the item's module_path is literally
+     * "alloc"; reject items from other modules like "alloc::Option".
+     */
+    if (parts->crate_kind == MB_CRATE_ALLOC && parts->module_len == 0u) {
+        return strcmp(module_path, "alloc") == 0;
+    }
+
+    /* Crate-qualified path requires a non-empty matching module */
+    if (parts->module_len == 0u) {
+        return false;
+    }
+    if (!mb_crate_mask_allows(crate_mask, parts->crate_kind)) {
+        return false;
+    }
+    return mb_slice_eq_cstr(parts->module_ptr, parts->module_len, module_path) ||
+           (alt_module_path != NULL &&
+            mb_slice_eq_cstr(parts->module_ptr, parts->module_len, alt_module_path));
+}
+
+/* -------------------------------------------------------------------------
+ * Enum string helpers
+ * ------------------------------------------------------------------------- */
+
+const char *mb_core_recv_kind_name(MbCoreRecvKind recv) {
+    switch (recv) {
+        case MB_RECV_NONE:          return "None";
+        case MB_RECV_SLICE:         return "Slice";
+        case MB_RECV_MUT_SLICE:     return "MutSlice";
+        case MB_RECV_STR:           return "Str";
+        case MB_RECV_ITER:          return "Iter";
+        case MB_RECV_OPTION:        return "Option";
+        case MB_RECV_RESULT:        return "Result";
+        case MB_RECV_INT:           return "Int";
+        case MB_RECV_FLOAT:         return "Float";
+        case MB_RECV_CHAR:          return "Char";
+        case MB_RECV_PTR:           return "Ptr";
+        case MB_RECV_NON_NULL:      return "NonNull";
+        case MB_RECV_NON_ZERO:      return "NonZero";
+        case MB_RECV_ATOMIC:        return "Atomic";
+        case MB_RECV_CELL:          return "Cell";
+        case MB_RECV_MANUALLY_DROP: return "ManuallyDrop";
+        case MB_RECV_MAYBE_UNINIT:  return "MaybeUninit";
+        case MB_RECV_LAYOUT:        return "Layout";
+        case MB_RECV_COUNT:         break;
+    }
+    return "Unknown";
+}
+
+const char *mb_core_abi_kind_name(MbCoreAbiKind abi) {
+    switch (abi) {
+        case MB_ABI_TAGGED_UNION:        return "TaggedUnion";
+        case MB_ABI_TRANSPARENT_WRAPPER: return "TransparentWrapper";
+        case MB_ABI_ZST:                 return "Zst";
+        case MB_ABI_ENUM_I32:            return "EnumI32";
+        case MB_ABI_STRUCT:              return "Struct";
+        case MB_ABI_PTR:                 return "Ptr";
+        case MB_ABI_FAT_PTR:             return "FatPtr";
+        case MB_ABI_ATOMIC:              return "Atomic";
+        case MB_ABI_SIMD:                return "Simd";
+        case MB_ABI_NEVER:               return "Never";
+        case MB_ABI_TRAIT_OBJ:           return "TraitObj";
+    }
+    return "Unknown";
+}
+
+const char *mb_core_lower_kind_name(MbCoreLowerKind kind) {
+    switch (kind) {
+        case MB_LOWER_FIELD:            return "Field";
+        case MB_LOWER_UNARY_EXPR:       return "UnaryExpr";
+        case MB_LOWER_BINARY_EXPR:      return "BinaryExpr";
+        case MB_LOWER_CALL_DIRECT:      return "CallDirect";
+        case MB_LOWER_CALL_TYPED_PFX:   return "CallTypedPfx";
+        case MB_LOWER_CALL_SLICE_SIZE:  return "CallSliceSize";
+        case MB_LOWER_CAST:             return "Cast";
+        case MB_LOWER_COMPILER_BUILTIN: return "CompilerBuiltin";
+    }
+    return "Unknown";
+}
+
+const char *mb_core_header_name(MbCoreRuntimeHeader hdr) {
+    switch (hdr) {
+        case MB_HDR_NONE:       return "none";
+        case MB_HDR_CORE:       return "mblaze_core.h";
+        case MB_HDR_INTRINSICS: return "mblaze_intrinsics.h";
+        case MB_HDR_ATOMICS:    return "mblaze_atomics.h";
+        case MB_HDR_MATH:       return "<math.h>";
+    }
+    return "unknown";
+}
+
+/* -------------------------------------------------------------------------
+ * Rank #6: Canonical core::* / alloc::* Built-in Type Table
+ * ------------------------------------------------------------------------- */
+
+#define CORE_STD   (MB_CRATE_MASK_CORE | MB_CRATE_MASK_STD)
+#define ALLOC_STD  (MB_CRATE_MASK_ALLOC | MB_CRATE_MASK_STD)
+#define ALL_CRATES (MB_CRATE_MASK_CORE | MB_CRATE_MASK_ALLOC | MB_CRATE_MASK_STD)
+
+static const MbCoreTypeInfo k_core_types[MB_CORE_TY_COUNT] = {
+    /* Core & alloc fundamental types */
+    {
+        MB_CORE_TY_OPTION, "Option", "core::option::Option", "option", NULL,
+        CORE_STD, true, 1u, 0u, 0u, MB_ABI_TAGGED_UNION, "Option",
+        0u, 0u, false, false, false, false, MB_RECV_OPTION
+    },
+    {
+        MB_CORE_TY_RESULT, "Result", "core::result::Result", "result", NULL,
+        CORE_STD, true, 2u, 0u, 0u, MB_ABI_TAGGED_UNION, "Result",
+        0u, 0u, false, false, false, false, MB_RECV_RESULT
+    },
+    {
+        MB_CORE_TY_NON_NULL, "NonNull", "core::ptr::NonNull", "ptr", NULL,
+        CORE_STD, false, 1u, 0u, 0u, MB_ABI_PTR, "void *",
+        8u, 8u, false, true, true, true, MB_RECV_NON_NULL
+    },
+    {
+        MB_CORE_TY_PHANTOM_DATA, "PhantomData", "core::marker::PhantomData", "marker", NULL,
+        CORE_STD, false, 1u, 0u, 0u, MB_ABI_ZST, "MbPhantomData",
+        0u, 1u, true, false, false, true, MB_RECV_NONE
+    },
+    {
+        MB_CORE_TY_MANUALLY_DROP, "ManuallyDrop", "core::mem::ManuallyDrop", "mem", NULL,
+        CORE_STD, false, 1u, 0u, 0u, MB_ABI_TRANSPARENT_WRAPPER, "T",
+        0u, 0u, false, true, false, false, MB_RECV_MANUALLY_DROP
+    },
+    {
+        MB_CORE_TY_MAYBE_UNINIT, "MaybeUninit", "core::mem::MaybeUninit", "mem", NULL,
+        CORE_STD, false, 1u, 0u, 0u, MB_ABI_TRANSPARENT_WRAPPER, "T",
+        0u, 0u, false, true, false, false, MB_RECV_MAYBE_UNINIT
+    },
+    {
+        MB_CORE_TY_UNSAFE_CELL, "UnsafeCell", "core::cell::UnsafeCell", "cell", NULL,
+        CORE_STD, false, 1u, 0u, 0u, MB_ABI_TRANSPARENT_WRAPPER, "T",
+        0u, 0u, false, true, false, false, MB_RECV_CELL
+    },
+    {
+        MB_CORE_TY_CELL, "Cell", "core::cell::Cell", "cell", NULL,
+        CORE_STD, false, 1u, 0u, 0u, MB_ABI_TRANSPARENT_WRAPPER, "T",
+        0u, 0u, false, true, false, false, MB_RECV_CELL
+    },
+    {
+        MB_CORE_TY_REF_CELL, "RefCell", "core::cell::RefCell", "cell", NULL,
+        CORE_STD, false, 1u, 0u, 0u, MB_ABI_STRUCT, "MbRefCell",
+        0u, 0u, false, false, false, false, MB_RECV_CELL
+    },
+    {
+        MB_CORE_TY_PIN, "Pin", "core::pin::Pin", "pin", NULL,
+        CORE_STD, false, 1u, 0u, 0u, MB_ABI_TRANSPARENT_WRAPPER, "P",
+        0u, 0u, false, true, false, false, MB_RECV_NONE
+    },
+    {
+        MB_CORE_TY_ORDERING, "Ordering", "core::cmp::Ordering", "cmp", "sync::atomic",
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_ENUM_I32, "MbOrdering",
+        4u, 4u, false, false, false, true, MB_RECV_NONE
+    },
+    {
+        MB_CORE_TY_LAYOUT, "Layout", "core::alloc::Layout", "alloc", NULL,
+        ALL_CRATES, false, 0u, 0u, 0u, MB_ABI_STRUCT, "MbLayout",
+        16u, 8u, false, false, false, true, MB_RECV_LAYOUT
+    },
+    {
+        MB_CORE_TY_ALLOC_ERROR, "AllocError", "core::alloc::AllocError", "alloc", NULL,
+        ALL_CRATES, false, 0u, 0u, 0u, MB_ABI_ZST, "MbPhantomData",
+        0u, 1u, true, false, false, true, MB_RECV_NONE
+    },
+    {
+        MB_CORE_TY_ALLOCATOR, "Allocator", "core::alloc::Allocator", "alloc", NULL,
+        ALL_CRATES, false, 0u, 0u, 0u, MB_ABI_TRAIT_OBJ, "MbAllocator",
+        16u, 8u, false, false, false, false, MB_RECV_NONE
+    },
+    {
+        MB_CORE_TY_GLOBAL, "Global", "alloc::alloc::Global", "alloc", NULL,
+        ALLOC_STD, false, 0u, 0u, 0u, MB_ABI_ZST, "MbPhantomData",
+        0u, 1u, true, false, false, true, MB_RECV_NONE
+    },
+    {
+        MB_CORE_TY_FORMATTER, "Formatter", "core::fmt::Formatter", "fmt", NULL,
+        CORE_STD, false, 0u, 0u, 1u, MB_ABI_STRUCT, "MbFmtFormatter",
+        24u, 8u, false, false, false, false, MB_RECV_NONE
+    },
+    {
+        MB_CORE_TY_ARGUMENTS, "Arguments", "core::fmt::Arguments", "fmt", NULL,
+        CORE_STD, false, 0u, 0u, 1u, MB_ABI_STRUCT, "MbFmtArguments",
+        48u, 8u, false, false, false, true, MB_RECV_NONE
+    },
+    {
+        MB_CORE_TY_FMT_ERROR, "Error", "core::fmt::Error", "fmt", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_ZST, "MbPhantomData",
+        0u, 1u, true, false, false, true, MB_RECV_NONE
+    },
+    {
+        MB_CORE_TY_COW, "Cow", "alloc::borrow::Cow", "borrow", NULL,
+        ALLOC_STD, false, 1u, 0u, 1u, MB_ABI_TAGGED_UNION, "Cow",
+        0u, 0u, false, false, false, false, MB_RECV_NONE
+    },
+    {
+        MB_CORE_TY_ARC, "Arc", "alloc::sync::Arc", "sync", NULL,
+        ALLOC_STD, false, 1u, 0u, 0u, MB_ABI_PTR, "void *",
+        8u, 8u, false, false, true, false, MB_RECV_NONE
+    },
+    {
+        MB_CORE_TY_BOX, "Box", "alloc::boxed::Box", "boxed", NULL,
+        ALLOC_STD, true, 1u, 0u, 0u, MB_ABI_PTR, "void *",
+        8u, 8u, false, false, true, false, MB_RECV_NONE
+    },
+    {
+        MB_CORE_TY_VEC, "Vec", "alloc::vec::Vec", "vec", NULL,
+        ALLOC_STD, true, 1u, 0u, 0u, MB_ABI_STRUCT, "MbVec",
+        24u, 8u, false, false, false, false, MB_RECV_MUT_SLICE
+    },
+    {
+        MB_CORE_TY_STRING, "String", "alloc::string::String", "string", NULL,
+        ALLOC_STD, true, 0u, 0u, 0u, MB_ABI_STRUCT, "MbString",
+        24u, 8u, false, false, false, false, MB_RECV_STR
+    },
+    {
+        MB_CORE_TY_RANGE, "Range", "core::ops::Range", "ops", NULL,
+        CORE_STD, false, 1u, 0u, 0u, MB_ABI_STRUCT, "MbRange",
+        0u, 0u, false, false, false, false, MB_RECV_ITER
+    },
+    {
+        MB_CORE_TY_RANGE_INCLUSIVE, "RangeInclusive", "core::ops::RangeInclusive", "ops", NULL,
+        CORE_STD, false, 1u, 0u, 0u, MB_ABI_STRUCT, "MbRangeInclusive",
+        0u, 0u, false, false, false, false, MB_RECV_ITER
+    },
+    {
+        MB_CORE_TY_RANGE_FROM, "RangeFrom", "core::ops::RangeFrom", "ops", NULL,
+        CORE_STD, false, 1u, 0u, 0u, MB_ABI_STRUCT, "MbRangeFrom",
+        0u, 0u, false, false, false, false, MB_RECV_ITER
+    },
+    {
+        MB_CORE_TY_RANGE_TO, "RangeTo", "core::ops::RangeTo", "ops", NULL,
+        CORE_STD, false, 1u, 0u, 0u, MB_ABI_STRUCT, "MbRangeTo",
+        0u, 0u, false, false, false, true, MB_RECV_NONE
+    },
+    {
+        MB_CORE_TY_RANGE_TO_INCLUSIVE, "RangeToInclusive", "core::ops::RangeToInclusive", "ops", NULL,
+        CORE_STD, false, 1u, 0u, 0u, MB_ABI_STRUCT, "MbRangeToInclusive",
+        0u, 0u, false, false, false, true, MB_RECV_NONE
+    },
+    {
+        MB_CORE_TY_RANGE_FULL, "RangeFull", "core::ops::RangeFull", "ops", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_ZST, "MbPhantomData",
+        0u, 1u, true, false, false, true, MB_RECV_NONE
+    },
+    {
+        MB_CORE_TY_SIMD, "Simd", "core::simd::Simd", "simd", NULL,
+        CORE_STD, false, 1u, 1u, 0u, MB_ABI_SIMD, "MbSimd",
+        0u, 0u, false, false, false, true, MB_RECV_NONE
+    },
+    {
+        MB_CORE_TY_CONTROL_FLOW, "ControlFlow", "core::ops::ControlFlow", "ops", NULL,
+        CORE_STD, false, 2u, 0u, 0u, MB_ABI_TAGGED_UNION, "ControlFlow",
+        0u, 0u, false, false, false, false, MB_RECV_NONE
+    },
+    {
+        MB_CORE_TY_DURATION, "Duration", "core::time::Duration", "time", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_STRUCT, "MbDuration",
+        16u, 8u, false, false, false, true, MB_RECV_NONE
+    },
+    {
+        MB_CORE_TY_INFALLIBLE, "Infallible", "core::convert::Infallible", "convert", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_NEVER, "MbPhantomData",
+        0u, 1u, true, false, false, true, MB_RECV_NONE
+    },
+
+    /* NonZero* types (core::num::*) */
+    {
+        MB_CORE_TY_NON_ZERO_U8, "NonZeroU8", "core::num::NonZeroU8", "num", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_TRANSPARENT_WRAPPER, "uint8_t",
+        1u, 1u, false, true, true, true, MB_RECV_NON_ZERO
+    },
+    {
+        MB_CORE_TY_NON_ZERO_U16, "NonZeroU16", "core::num::NonZeroU16", "num", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_TRANSPARENT_WRAPPER, "uint16_t",
+        2u, 2u, false, true, true, true, MB_RECV_NON_ZERO
+    },
+    {
+        MB_CORE_TY_NON_ZERO_U32, "NonZeroU32", "core::num::NonZeroU32", "num", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_TRANSPARENT_WRAPPER, "uint32_t",
+        4u, 4u, false, true, true, true, MB_RECV_NON_ZERO
+    },
+    {
+        MB_CORE_TY_NON_ZERO_U64, "NonZeroU64", "core::num::NonZeroU64", "num", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_TRANSPARENT_WRAPPER, "uint64_t",
+        8u, 8u, false, true, true, true, MB_RECV_NON_ZERO
+    },
+    {
+        MB_CORE_TY_NON_ZERO_U128, "NonZeroU128", "core::num::NonZeroU128", "num", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_TRANSPARENT_WRAPPER, "MbU128",
+        16u, 8u, false, true, true, true, MB_RECV_NON_ZERO
+    },
+    {
+        MB_CORE_TY_NON_ZERO_USIZE, "NonZeroUsize", "core::num::NonZeroUsize", "num", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_TRANSPARENT_WRAPPER, "size_t",
+        8u, 8u, false, true, true, true, MB_RECV_NON_ZERO
+    },
+    {
+        MB_CORE_TY_NON_ZERO_I8, "NonZeroI8", "core::num::NonZeroI8", "num", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_TRANSPARENT_WRAPPER, "int8_t",
+        1u, 1u, false, true, true, true, MB_RECV_NON_ZERO
+    },
+    {
+        MB_CORE_TY_NON_ZERO_I16, "NonZeroI16", "core::num::NonZeroI16", "num", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_TRANSPARENT_WRAPPER, "int16_t",
+        2u, 2u, false, true, true, true, MB_RECV_NON_ZERO
+    },
+    {
+        MB_CORE_TY_NON_ZERO_I32, "NonZeroI32", "core::num::NonZeroI32", "num", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_TRANSPARENT_WRAPPER, "int32_t",
+        4u, 4u, false, true, true, true, MB_RECV_NON_ZERO
+    },
+    {
+        MB_CORE_TY_NON_ZERO_I64, "NonZeroI64", "core::num::NonZeroI64", "num", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_TRANSPARENT_WRAPPER, "int64_t",
+        8u, 8u, false, true, true, true, MB_RECV_NON_ZERO
+    },
+    {
+        MB_CORE_TY_NON_ZERO_I128, "NonZeroI128", "core::num::NonZeroI128", "num", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_TRANSPARENT_WRAPPER, "MbI128",
+        16u, 8u, false, true, true, true, MB_RECV_NON_ZERO
+    },
+    {
+        MB_CORE_TY_NON_ZERO_ISIZE, "NonZeroIsize", "core::num::NonZeroIsize", "num", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_TRANSPARENT_WRAPPER, "ptrdiff_t",
+        8u, 8u, false, true, true, true, MB_RECV_NON_ZERO
+    },
+    {
+        MB_CORE_TY_NON_ZERO, "NonZero", "core::num::NonZero", "num", NULL,
+        CORE_STD, false, 1u, 0u, 0u, MB_ABI_TRANSPARENT_WRAPPER, "T",
+        0u, 0u, false, true, true, true, MB_RECV_NON_ZERO
+    },
+
+    /* Atomic* types (core::sync::atomic::*) */
+    {
+        MB_CORE_TY_ATOMIC_BOOL, "AtomicBool", "core::sync::atomic::AtomicBool", "sync::atomic", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_ATOMIC, "MbAtomicBool",
+        1u, 1u, false, false, false, false, MB_RECV_ATOMIC
+    },
+    {
+        MB_CORE_TY_ATOMIC_U8, "AtomicU8", "core::sync::atomic::AtomicU8", "sync::atomic", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_ATOMIC, "MbAtomicU8",
+        1u, 1u, false, false, false, false, MB_RECV_ATOMIC
+    },
+    {
+        MB_CORE_TY_ATOMIC_U16, "AtomicU16", "core::sync::atomic::AtomicU16", "sync::atomic", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_ATOMIC, "MbAtomicU16",
+        2u, 2u, false, false, false, false, MB_RECV_ATOMIC
+    },
+    {
+        MB_CORE_TY_ATOMIC_U32, "AtomicU32", "core::sync::atomic::AtomicU32", "sync::atomic", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_ATOMIC, "MbAtomicU32",
+        4u, 4u, false, false, false, false, MB_RECV_ATOMIC
+    },
+    {
+        MB_CORE_TY_ATOMIC_U64, "AtomicU64", "core::sync::atomic::AtomicU64", "sync::atomic", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_ATOMIC, "MbAtomicU64",
+        8u, 8u, false, false, false, false, MB_RECV_ATOMIC
+    },
+    {
+        MB_CORE_TY_ATOMIC_USIZE, "AtomicUsize", "core::sync::atomic::AtomicUsize", "sync::atomic", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_ATOMIC, "MbAtomicUsize",
+        8u, 8u, false, false, false, false, MB_RECV_ATOMIC
+    },
+    {
+        MB_CORE_TY_ATOMIC_I8, "AtomicI8", "core::sync::atomic::AtomicI8", "sync::atomic", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_ATOMIC, "MbAtomicI8",
+        1u, 1u, false, false, false, false, MB_RECV_ATOMIC
+    },
+    {
+        MB_CORE_TY_ATOMIC_I16, "AtomicI16", "core::sync::atomic::AtomicI16", "sync::atomic", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_ATOMIC, "MbAtomicI16",
+        2u, 2u, false, false, false, false, MB_RECV_ATOMIC
+    },
+    {
+        MB_CORE_TY_ATOMIC_I32, "AtomicI32", "core::sync::atomic::AtomicI32", "sync::atomic", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_ATOMIC, "MbAtomicI32",
+        4u, 4u, false, false, false, false, MB_RECV_ATOMIC
+    },
+    {
+        MB_CORE_TY_ATOMIC_I64, "AtomicI64", "core::sync::atomic::AtomicI64", "sync::atomic", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_ATOMIC, "MbAtomicI64",
+        8u, 8u, false, false, false, false, MB_RECV_ATOMIC
+    },
+    {
+        MB_CORE_TY_ATOMIC_ISIZE, "AtomicIsize", "core::sync::atomic::AtomicIsize", "sync::atomic", NULL,
+        CORE_STD, false, 0u, 0u, 0u, MB_ABI_ATOMIC, "MbAtomicIsize",
+        8u, 8u, false, false, false, false, MB_RECV_ATOMIC
+    },
+    {
+        MB_CORE_TY_ATOMIC_PTR, "AtomicPtr", "core::sync::atomic::AtomicPtr", "sync::atomic", NULL,
+        CORE_STD, false, 1u, 0u, 0u, MB_ABI_ATOMIC, "MbAtomicPtr",
+        8u, 8u, false, false, false, false, MB_RECV_ATOMIC
+    }
+};
+
+const MbCoreTypeInfo *mb_core_lookup_type(const char *path) {
+    MbCorePathParts parts;
+    size_t i;
+
+    if (!mb_core_parse_path(path, &parts)) {
+        return NULL;
+    }
+
+    for (i = 0u; i < (size_t)MB_CORE_TY_COUNT; ++i) {
+        const MbCoreTypeInfo *info = &k_core_types[i];
+        if (mb_path_matches_entry(&parts,
+                                  info->name,
+                                  info->module_path,
+                                  info->alt_module_path,
+                                  info->crate_mask,
+                                  info->in_prelude)) {
+            return info;
+        }
+    }
+    return NULL;
+}
+
+const MbCoreTypeInfo *mb_core_type_by_id(MbCoreTypeId id) {
+    if ((unsigned int)id >= (unsigned int)MB_CORE_TY_COUNT) {
+        return NULL;
+    }
+    return &k_core_types[id];
+}
+
+size_t mb_core_type_count(void) {
+    return (size_t)MB_CORE_TY_COUNT;
+}
+
+const MbCoreTypeInfo *mb_core_type_at(size_t index) {
+    if (index >= (size_t)MB_CORE_TY_COUNT) {
+        return NULL;
+    }
+    return &k_core_types[index];
+}
+
+/* -------------------------------------------------------------------------
+ * Rank #7: Canonical core::* Built-in Trait Table
+ * ------------------------------------------------------------------------- */
+
+static const MbCoreTraitInfo k_core_traits[MB_CORE_TR_COUNT] = {
+    {
+        MB_CORE_TR_COPY, "Copy", "core::marker::Copy", "marker", NULL,
+        CORE_STD, true, true, false, false, 0u,
+        1u, { "Clone", NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_CLONE, "Clone", "core::clone::Clone", "clone", NULL,
+        CORE_STD, true, false, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        2u, { "clone", "clone_from", NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_DEBUG, "Debug", "core::fmt::Debug", "fmt", NULL,
+        CORE_STD, false, false, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "fmt", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_DISPLAY, "Display", "core::fmt::Display", "fmt", NULL,
+        CORE_STD, false, false, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "fmt", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_LOWER_HEX, "LowerHex", "core::fmt::LowerHex", "fmt", NULL,
+        CORE_STD, false, false, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "fmt", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_UPPER_HEX, "UpperHex", "core::fmt::UpperHex", "fmt", NULL,
+        CORE_STD, false, false, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "fmt", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_BINARY, "Binary", "core::fmt::Binary", "fmt", NULL,
+        CORE_STD, false, false, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "fmt", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_OCTAL, "Octal", "core::fmt::Octal", "fmt", NULL,
+        CORE_STD, false, false, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "fmt", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_POINTER, "Pointer", "core::fmt::Pointer", "fmt", NULL,
+        CORE_STD, false, false, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "fmt", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_DEFAULT, "Default", "core::default::Default", "default", NULL,
+        CORE_STD, true, false, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "default", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_DROP, "Drop", "core::ops::Drop", "ops", NULL,
+        CORE_STD, true, false, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "drop", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_SIZED, "Sized", "core::marker::Sized", "marker", NULL,
+        CORE_STD, true, true, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_SEND, "Send", "core::marker::Send", "marker", NULL,
+        CORE_STD, true, true, true, true, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_SYNC, "Sync", "core::marker::Sync", "marker", NULL,
+        CORE_STD, true, true, true, true, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_UNPIN, "Unpin", "core::marker::Unpin", "marker", NULL,
+        CORE_STD, true, true, true, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_PARTIAL_EQ, "PartialEq", "core::cmp::PartialEq", "cmp", NULL,
+        CORE_STD, true, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        2u, { "eq", "ne", NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_EQ, "Eq", "core::cmp::Eq", "cmp", NULL,
+        CORE_STD, true, true, false, false, 0u,
+        1u, { "PartialEq", NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_PARTIAL_ORD, "PartialOrd", "core::cmp::PartialOrd", "cmp", NULL,
+        CORE_STD, true, false, false, false, 1u,
+        1u, { "PartialEq", NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        5u, { "partial_cmp", "lt", "le", "gt", "ge", NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_ORD, "Ord", "core::cmp::Ord", "cmp", NULL,
+        CORE_STD, true, false, false, false, 0u,
+        2u, { "Eq", "PartialOrd", NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        4u, { "cmp", "max", "min", "clamp", NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_HASH, "Hash", "core::hash::Hash", "hash", NULL,
+        CORE_STD, false, false, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        2u, { "hash", "hash_slice", NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_HASHER, "Hasher", "core::hash::Hasher", "hash", NULL,
+        CORE_STD, false, false, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        4u, { "finish", "write", "write_u64", "write_usize", NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_FROM, "From", "core::convert::From", "convert", NULL,
+        CORE_STD, true, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "from", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_INTO, "Into", "core::convert::Into", "convert", NULL,
+        CORE_STD, true, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "into", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_TRY_FROM, "TryFrom", "core::convert::TryFrom", "convert", NULL,
+        CORE_STD, true, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Error", NULL, NULL, NULL },
+        1u, { "try_from", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_TRY_INTO, "TryInto", "core::convert::TryInto", "convert", NULL,
+        CORE_STD, true, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Error", NULL, NULL, NULL },
+        1u, { "try_into", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_AS_REF, "AsRef", "core::convert::AsRef", "convert", NULL,
+        CORE_STD, true, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "as_ref", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_AS_MUT, "AsMut", "core::convert::AsMut", "convert", NULL,
+        CORE_STD, true, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "as_mut", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_BORROW, "Borrow", "core::borrow::Borrow", "borrow", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "borrow", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_BORROW_MUT, "BorrowMut", "core::borrow::BorrowMut", "borrow", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        1u, { "Borrow", NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "borrow_mut", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_DEREF, "Deref", "core::ops::Deref", "ops", NULL,
+        CORE_STD, false, false, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Target", NULL, NULL, NULL },
+        1u, { "deref", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_DEREF_MUT, "DerefMut", "core::ops::DerefMut", "ops", NULL,
+        CORE_STD, false, false, false, false, 0u,
+        1u, { "Deref", NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "deref_mut", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_INDEX, "Index", "core::ops::Index", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Output", NULL, NULL, NULL },
+        1u, { "index", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_INDEX_MUT, "IndexMut", "core::ops::IndexMut", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        1u, { "Index", NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "index_mut", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_ITERATOR, "Iterator", "core::iter::Iterator", "iter", NULL,
+        CORE_STD, true, false, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Item", NULL, NULL, NULL },
+        5u, { "next", "size_hint", "fold", "count", "nth", NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_INTO_ITERATOR, "IntoIterator", "core::iter::IntoIterator", "iter", NULL,
+        CORE_STD, true, false, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        2u, { "Item", "IntoIter", NULL, NULL },
+        1u, { "into_iter", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_DOUBLE_ENDED_ITERATOR, "DoubleEndedIterator", "core::iter::DoubleEndedIterator", "iter", NULL,
+        CORE_STD, true, false, false, false, 0u,
+        1u, { "Iterator", NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        2u, { "next_back", "nth_back", NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_EXACT_SIZE_ITERATOR, "ExactSizeIterator", "core::iter::ExactSizeIterator", "iter", NULL,
+        CORE_STD, true, false, false, false, 0u,
+        1u, { "Iterator", NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "len", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_FROM_ITERATOR, "FromIterator", "core::iter::FromIterator", "iter", NULL,
+        CORE_STD, true, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "from_iter", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_EXTEND, "Extend", "core::iter::Extend", "iter", NULL,
+        CORE_STD, true, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "extend", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_TRY, "Try", "core::ops::Try", "ops", NULL,
+        CORE_STD, false, false, false, false, 0u,
+        1u, { "FromResidual", NULL, NULL, NULL },
+        2u, { "Output", "Residual", NULL, NULL },
+        2u, { "from_output", "branch", NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_FROM_RESIDUAL, "FromResidual", "core::ops::FromResidual", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "from_residual", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_ERROR, "Error", "core::error::Error", "error", NULL,
+        CORE_STD, false, false, false, false, 0u,
+        2u, { "Debug", "Display", NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "source", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_FN, "Fn", "core::ops::Fn", "ops", NULL,
+        CORE_STD, true, false, false, false, 1u,
+        1u, { "FnMut", NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "call", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_FN_MUT, "FnMut", "core::ops::FnMut", "ops", NULL,
+        CORE_STD, true, false, false, false, 1u,
+        1u, { "FnOnce", NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "call_mut", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_FN_ONCE, "FnOnce", "core::ops::FnOnce", "ops", NULL,
+        CORE_STD, true, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Output", NULL, NULL, NULL },
+        1u, { "call_once", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_ADD, "Add", "core::ops::Add", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Output", NULL, NULL, NULL },
+        1u, { "add", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_SUB, "Sub", "core::ops::Sub", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Output", NULL, NULL, NULL },
+        1u, { "sub", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_MUL, "Mul", "core::ops::Mul", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Output", NULL, NULL, NULL },
+        1u, { "mul", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_DIV, "Div", "core::ops::Div", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Output", NULL, NULL, NULL },
+        1u, { "div", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_REM, "Rem", "core::ops::Rem", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Output", NULL, NULL, NULL },
+        1u, { "rem", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_NEG, "Neg", "core::ops::Neg", "ops", NULL,
+        CORE_STD, false, false, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Output", NULL, NULL, NULL },
+        1u, { "neg", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_NOT, "Not", "core::ops::Not", "ops", NULL,
+        CORE_STD, false, false, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Output", NULL, NULL, NULL },
+        1u, { "not", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_BIT_AND, "BitAnd", "core::ops::BitAnd", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Output", NULL, NULL, NULL },
+        1u, { "bitand", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_BIT_OR, "BitOr", "core::ops::BitOr", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Output", NULL, NULL, NULL },
+        1u, { "bitor", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_BIT_XOR, "BitXor", "core::ops::BitXor", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Output", NULL, NULL, NULL },
+        1u, { "bitxor", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_SHL, "Shl", "core::ops::Shl", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Output", NULL, NULL, NULL },
+        1u, { "shl", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_SHR, "Shr", "core::ops::Shr", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Output", NULL, NULL, NULL },
+        1u, { "shr", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_ADD_ASSIGN, "AddAssign", "core::ops::AddAssign", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "add_assign", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_SUB_ASSIGN, "SubAssign", "core::ops::SubAssign", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "sub_assign", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_MUL_ASSIGN, "MulAssign", "core::ops::MulAssign", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "mul_assign", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_DIV_ASSIGN, "DivAssign", "core::ops::DivAssign", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "div_assign", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_REM_ASSIGN, "RemAssign", "core::ops::RemAssign", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "rem_assign", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_BIT_AND_ASSIGN, "BitAndAssign", "core::ops::BitAndAssign", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "bitand_assign", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_BIT_OR_ASSIGN, "BitOrAssign", "core::ops::BitOrAssign", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "bitor_assign", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_BIT_XOR_ASSIGN, "BitXorAssign", "core::ops::BitXorAssign", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "bitxor_assign", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_SHL_ASSIGN, "ShlAssign", "core::ops::ShlAssign", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "shl_assign", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_SHR_ASSIGN, "ShrAssign", "core::ops::ShrAssign", "ops", NULL,
+        CORE_STD, false, false, false, false, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "shr_assign", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_WRITE, "Write", "core::fmt::Write", "fmt", NULL,
+        CORE_STD, false, false, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        3u, { "write_str", "write_char", "write_fmt", NULL, NULL, NULL, NULL, NULL }
+    },
+    {
+        MB_CORE_TR_ALLOCATOR, "Allocator", "core::alloc::Allocator", "alloc", NULL,
+        ALL_CRATES, false, false, false, true, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        0u, { NULL, NULL, NULL, NULL },
+        6u, { "allocate", "allocate_zeroed", "deallocate", "grow", "grow_zeroed", "shrink", NULL, NULL }
+    }
+};
+
+const MbCoreTraitInfo *mb_core_lookup_trait(const char *path) {
+    MbCorePathParts parts;
+    size_t i;
+
+    if (!mb_core_parse_path(path, &parts)) {
+        return NULL;
+    }
+
+    for (i = 0u; i < (size_t)MB_CORE_TR_COUNT; ++i) {
+        const MbCoreTraitInfo *info = &k_core_traits[i];
+        if (mb_path_matches_entry(&parts,
+                                  info->name,
+                                  info->module_path,
+                                  info->alt_module_path,
+                                  info->crate_mask,
+                                  info->in_prelude)) {
+            return info;
+        }
+    }
+    return NULL;
+}
+
+const MbCoreTraitInfo *mb_core_trait_by_id(MbCoreTraitId id) {
+    if ((unsigned int)id >= (unsigned int)MB_CORE_TR_COUNT) {
+        return NULL;
+    }
+    return &k_core_traits[id];
+}
+
+size_t mb_core_trait_count(void) {
+    return (size_t)MB_CORE_TR_COUNT;
+}
+
+const MbCoreTraitInfo *mb_core_trait_at(size_t index) {
+    if (index >= (size_t)MB_CORE_TR_COUNT) {
+        return NULL;
+    }
+    return &k_core_traits[index];
+}
+
+bool mb_core_trait_has_assoc_type(const MbCoreTraitInfo *trait_info,
+                                  const char *assoc_name) {
+    size_t i;
+    if (trait_info == NULL || assoc_name == NULL || assoc_name[0] == '\0') {
+        return false;
+    }
+    for (i = 0u; i < (size_t)trait_info->assoc_type_count; ++i) {
+        if (trait_info->assoc_types[i] != NULL &&
+            strcmp(trait_info->assoc_types[i], assoc_name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool mb_core_trait_has_primary_method(const MbCoreTraitInfo *trait_info,
+                                      const char *method_name) {
+    size_t i;
+    if (trait_info == NULL || method_name == NULL || method_name[0] == '\0') {
+        return false;
+    }
+    for (i = 0u; i < (size_t)trait_info->primary_method_count; ++i) {
+        if (trait_info->primary_methods[i] != NULL &&
+            strcmp(trait_info->primary_methods[i], method_name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool mb_core_lookup_trait_assoc(const char *trait_path,
+                                const char *assoc_name,
+                                const MbCoreTraitInfo **out_trait) {
+    const MbCoreTraitInfo *tr = mb_core_lookup_trait(trait_path);
+    if (tr == NULL || !mb_core_trait_has_assoc_type(tr, assoc_name)) {
+        if (out_trait != NULL) {
+            *out_trait = NULL;
+        }
+        return false;
+    }
+    if (out_trait != NULL) {
+        *out_trait = tr;
+    }
+    return true;
+}
+
+/* -------------------------------------------------------------------------
+ * Rank #5: Canonical core::* Built-in Method Registry & C99 Lowering Table
+ * ------------------------------------------------------------------------- */
+
+static const MbCoreMethodInfo k_core_methods[] = {
+    /* ======================== Slice (&[T]) ======================== */
+    { MB_RECV_SLICE, "len", MB_CORE_SELF_REF, 0u, 0u, false, true, "usize",
+      MB_LOWER_FIELD, MB_HDR_NONE, NULL, "({r}).len", NULL },
+    { MB_RECV_SLICE, "is_empty", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(({r}).len == 0u)", NULL },
+    { MB_RECV_SLICE, "as_ptr", MB_CORE_SELF_REF, 0u, 0u, false, true, "*const T",
+      MB_LOWER_FIELD, MB_HDR_NONE, NULL, "({r}).ptr", NULL },
+    { MB_RECV_SLICE, "get", MB_CORE_SELF_REF, 1u, 1u, false, true, "Option<&T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "get_unchecked", MB_CORE_SELF_REF, 1u, 1u, true, true, "&T",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL, "(&({r}).ptr[({0})])", NULL },
+    { MB_RECV_SLICE, "first", MB_CORE_SELF_REF, 0u, 0u, false, true, "Option<&T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "last", MB_CORE_SELF_REF, 0u, 0u, false, true, "Option<&T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "split_first", MB_CORE_SELF_REF, 0u, 0u, false, true, "Option<(&T, &[T])>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "split_last", MB_CORE_SELF_REF, 0u, 0u, false, true, "Option<(&T, &[T])>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "split_at", MB_CORE_SELF_REF, 1u, 1u, false, true, "(&[T], &[T])",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "first_chunk", MB_CORE_SELF_REF, 0u, 0u, false, true, "Option<&[T; N]>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "last_chunk", MB_CORE_SELF_REF, 0u, 0u, false, true, "Option<&[T; N]>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "split_first_chunk", MB_CORE_SELF_REF, 0u, 0u, false, true, "Option<(&[T; N], &[T])>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "chunks", MB_CORE_SELF_REF, 1u, 1u, false, false, "Chunks<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "chunks_exact", MB_CORE_SELF_REF, 1u, 1u, false, false, "ChunksExact<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "rchunks", MB_CORE_SELF_REF, 1u, 1u, false, false, "RChunks<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "rchunks_exact", MB_CORE_SELF_REF, 1u, 1u, false, false, "RChunksExact<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "windows", MB_CORE_SELF_REF, 1u, 1u, false, false, "Windows<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "iter", MB_CORE_SELF_REF, 0u, 0u, false, false, "Iter<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "starts_with", MB_CORE_SELF_REF, 1u, 1u, false, false, "bool",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "ends_with", MB_CORE_SELF_REF, 1u, 1u, false, false, "bool",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "contains", MB_CORE_SELF_REF, 1u, 1u, false, false, "bool",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "binary_search", MB_CORE_SELF_REF, 1u, 1u, false, false, "Result<usize, usize>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_slice_binary_search", NULL, NULL },
+    { MB_RECV_SLICE, "binary_search_by", MB_CORE_SELF_REF, 2u, 2u, false, false, "Result<usize, usize>",
+      MB_LOWER_CALL_SLICE_SIZE, MB_HDR_CORE, "mb_slice_binary_search",
+      "mb_slice_binary_search(({r}).ptr, ({r}).len, sizeof(*({r}).ptr), ({0}), ({1}), NULL)", NULL },
+    { MB_RECV_SLICE, "binary_search_by_key", MB_CORE_SELF_REF, 2u, 2u, false, false, "Result<usize, usize>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_slice_binary_search", NULL, NULL },
+    { MB_RECV_SLICE, "partition_point", MB_CORE_SELF_REF, 1u, 1u, false, false, "usize",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "as_chunks", MB_CORE_SELF_REF, 0u, 0u, false, true, "(&[[T; N]], &[T])",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+
+    /* ====================== MutSlice (&mut [T]) ====================== */
+    { MB_RECV_MUT_SLICE, "as_mut_ptr", MB_CORE_SELF_MUT_REF, 0u, 0u, false, true, "*mut T",
+      MB_LOWER_FIELD, MB_HDR_NONE, NULL, "({r}).ptr", NULL },
+    { MB_RECV_MUT_SLICE, "get_mut", MB_CORE_SELF_MUT_REF, 1u, 1u, false, true, "Option<&mut T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_MUT_SLICE, "get_unchecked_mut", MB_CORE_SELF_MUT_REF, 1u, 1u, true, true, "&mut T",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL, "(&({r}).ptr[({0})])", NULL },
+    { MB_RECV_MUT_SLICE, "first_mut", MB_CORE_SELF_MUT_REF, 0u, 0u, false, true, "Option<&mut T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_MUT_SLICE, "last_mut", MB_CORE_SELF_MUT_REF, 0u, 0u, false, true, "Option<&mut T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_MUT_SLICE, "split_first_mut", MB_CORE_SELF_MUT_REF, 0u, 0u, false, true, "Option<(&mut T, &mut [T])>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_MUT_SLICE, "split_last_mut", MB_CORE_SELF_MUT_REF, 0u, 0u, false, true, "Option<(&mut T, &mut [T])>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_MUT_SLICE, "split_at_mut", MB_CORE_SELF_MUT_REF, 1u, 1u, false, true, "(&mut [T], &mut [T])",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_MUT_SLICE, "chunks_mut", MB_CORE_SELF_MUT_REF, 1u, 1u, false, false, "ChunksMut<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_MUT_SLICE, "chunks_exact_mut", MB_CORE_SELF_MUT_REF, 1u, 1u, false, false, "ChunksExactMut<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_MUT_SLICE, "iter_mut", MB_CORE_SELF_MUT_REF, 0u, 0u, false, false, "IterMut<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_MUT_SLICE, "copy_from_slice", MB_CORE_SELF_MUT_REF, 1u, 1u, false, false, "()",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_slice_copy", "mb_slice_copy(({r}), ({0}))", NULL },
+    { MB_RECV_MUT_SLICE, "copy_within", MB_CORE_SELF_MUT_REF, 3u, 3u, false, false, "()",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_slice_copy_within",
+      "mb_slice_copy_within(({r}), ({0}), ({1}), ({2}))", NULL },
+    { MB_RECV_MUT_SLICE, "fill", MB_CORE_SELF_MUT_REF, 1u, 1u, false, false, "()",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_MUT_SLICE, "fill_with", MB_CORE_SELF_MUT_REF, 1u, 1u, false, false, "()",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_MUT_SLICE, "sort_unstable", MB_CORE_SELF_MUT_REF, 0u, 0u, false, false, "()",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_slice_sort_unstable", NULL, NULL },
+    { MB_RECV_MUT_SLICE, "sort_unstable_by", MB_CORE_SELF_MUT_REF, 1u, 1u, false, false, "()",
+      MB_LOWER_CALL_SLICE_SIZE, MB_HDR_CORE, "mb_slice_sort_unstable",
+      "mb_slice_sort_unstable(({r}).ptr, ({r}).len, sizeof(*({r}).ptr), ({0}), NULL)", NULL },
+    { MB_RECV_MUT_SLICE, "sort_unstable_by_key", MB_CORE_SELF_MUT_REF, 1u, 1u, false, false, "()",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_slice_sort_unstable", NULL, NULL },
+    { MB_RECV_MUT_SLICE, "reverse", MB_CORE_SELF_MUT_REF, 0u, 0u, false, true, "()",
+      MB_LOWER_CALL_SLICE_SIZE, MB_HDR_CORE, "mb_slice_reverse",
+      "mb_slice_reverse(({r}).ptr, ({r}).len, sizeof(*({r}).ptr))", NULL },
+    { MB_RECV_MUT_SLICE, "swap", MB_CORE_SELF_MUT_REF, 2u, 2u, false, true, "()",
+      MB_LOWER_CALL_SLICE_SIZE, MB_HDR_CORE, "mb_mem_swap",
+      "mb_mem_swap(&({r}).ptr[({0})], &({r}).ptr[({1})], sizeof(*({r}).ptr))", NULL },
+
+    /* =========================== Str (&str) =========================== */
+    { MB_RECV_STR, "len", MB_CORE_SELF_REF, 0u, 0u, false, true, "usize",
+      MB_LOWER_FIELD, MB_HDR_NONE, NULL, "({r}).len", NULL },
+    { MB_RECV_STR, "is_empty", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_str_is_empty", "mb_str_is_empty({r})", NULL },
+    { MB_RECV_STR, "as_bytes", MB_CORE_SELF_REF, 0u, 0u, false, true, "&[u8]",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_str_as_bytes", "mb_str_as_bytes({r})", NULL },
+    { MB_RECV_STR, "as_ptr", MB_CORE_SELF_REF, 0u, 0u, false, true, "*const u8",
+      MB_LOWER_FIELD, MB_HDR_NONE, NULL, "({r}).ptr", NULL },
+    { MB_RECV_STR, "chars", MB_CORE_SELF_REF, 0u, 0u, false, false, "Chars",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_chars_next", NULL, NULL },
+    { MB_RECV_STR, "bytes", MB_CORE_SELF_REF, 0u, 0u, false, false, "Bytes",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_STR, "char_indices", MB_CORE_SELF_REF, 0u, 0u, false, false, "CharIndices",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_char_indices_next", NULL, NULL },
+    { MB_RECV_STR, "lines", MB_CORE_SELF_REF, 0u, 0u, false, false, "Lines",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_str_lines",
+      "mb_str_lines((const char *)({r}).ptr, ({r}).len)", NULL },
+    { MB_RECV_STR, "split", MB_CORE_SELF_REF, 1u, 1u, false, false, "Split",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
+    { MB_RECV_STR, "split_once", MB_CORE_SELF_REF, 1u, 1u, false, false, "Option<(&str, &str)>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
+    { MB_RECV_STR, "rsplit_once", MB_CORE_SELF_REF, 1u, 1u, false, false, "Option<(&str, &str)>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
+    { MB_RECV_STR, "trim", MB_CORE_SELF_REF, 0u, 0u, false, false, "&str",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_str_trim_ascii", "mb_str_trim_ascii({r})", NULL },
+    { MB_RECV_STR, "trim_start", MB_CORE_SELF_REF, 0u, 0u, false, false, "&str",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
+    { MB_RECV_STR, "trim_end", MB_CORE_SELF_REF, 0u, 0u, false, false, "&str",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
+    { MB_RECV_STR, "starts_with", MB_CORE_SELF_REF, 1u, 1u, false, false, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_str_starts_with",
+      "mb_str_starts_with(({r}), ({0}))", NULL },
+    { MB_RECV_STR, "ends_with", MB_CORE_SELF_REF, 1u, 1u, false, false, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_str_ends_with",
+      "mb_str_ends_with(({r}), ({0}))", NULL },
+    { MB_RECV_STR, "strip_prefix", MB_CORE_SELF_REF, 1u, 1u, false, false, "Option<&str>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_str_starts_with", NULL, NULL },
+    { MB_RECV_STR, "strip_suffix", MB_CORE_SELF_REF, 1u, 1u, false, false, "Option<&str>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_str_ends_with", NULL, NULL },
+    { MB_RECV_STR, "find", MB_CORE_SELF_REF, 1u, 1u, false, false, "Option<usize>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_str_find_substr", NULL, NULL },
+    { MB_RECV_STR, "rfind", MB_CORE_SELF_REF, 1u, 1u, false, false, "Option<usize>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
+    { MB_RECV_STR, "contains", MB_CORE_SELF_REF, 1u, 1u, false, false, "bool",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_str_find_substr", NULL, NULL },
+    { MB_RECV_STR, "split_at", MB_CORE_SELF_REF, 1u, 1u, false, true, "(&str, &str)",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_str_split_at",
+      "mb_str_split_at(({r}), ({0}))", NULL },
+    { MB_RECV_STR, "is_char_boundary", MB_CORE_SELF_REF, 1u, 1u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_str_is_char_boundary",
+      "mb_str_is_char_boundary(({r}), ({0}))", NULL },
+    { MB_RECV_STR, "get", MB_CORE_SELF_REF, 1u, 1u, false, false, "Option<&str>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
+    { MB_RECV_STR, "parse", MB_CORE_SELF_REF, 0u, 0u, false, false, "Result<F, F::Err>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_parse_u64_radix", NULL, NULL },
+    { MB_RECV_STR, "eq_ignore_ascii_case", MB_CORE_SELF_REF, 1u, 1u, false, true, "bool",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
+    { MB_RECV_STR, "is_ascii", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_str_is_ascii",
+      "mb_str_is_ascii((const char *)({r}).ptr, ({r}).len)", NULL },
+
+    /* =========================== Iter =========================== */
+    { MB_RECV_ITER, "next", MB_CORE_SELF_MUT_REF, 0u, 0u, false, false, "Option<Self::Item>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "next_back", MB_CORE_SELF_MUT_REF, 0u, 0u, false, false, "Option<Self::Item>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "map", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Map<Self, F>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "filter", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Filter<Self, P>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "filter_map", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "FilterMap<Self, F>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "flat_map", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "FlatMap<Self, U, F>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "take", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Take<Self>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "take_while", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "TakeWhile<Self, P>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "skip", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Skip<Self>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "skip_while", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "SkipWhile<Self, P>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "enumerate", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Enumerate<Self>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "zip", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Zip<Self, U::IntoIter>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "rev", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Rev<Self>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "chain", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Chain<Self, U::IntoIter>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "copied", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Copied<Self>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "cloned", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Cloned<Self>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "fold", MB_CORE_SELF_VALUE, 2u, 2u, false, false, "B",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "try_fold", MB_CORE_SELF_MUT_REF, 2u, 2u, false, false, "R",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "for_each", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "()",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "find", MB_CORE_SELF_MUT_REF, 1u, 1u, false, false, "Option<Self::Item>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "position", MB_CORE_SELF_MUT_REF, 1u, 1u, false, false, "Option<usize>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "any", MB_CORE_SELF_MUT_REF, 1u, 1u, false, false, "bool",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "all", MB_CORE_SELF_MUT_REF, 1u, 1u, false, false, "bool",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "count", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "usize",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "sum", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "S",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "min", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Option<Self::Item>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "max", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Option<Self::Item>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "collect", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "B",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "nth", MB_CORE_SELF_MUT_REF, 1u, 1u, false, false, "Option<Self::Item>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "peekable", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Peekable<Self>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "fuse", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Fuse<Self>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+
+    /* =========================== Option =========================== */
+    { MB_RECV_OPTION, "is_some", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(({r}).tag == (uint32_t){ty}__TAG_Some)", "Option" },
+    { MB_RECV_OPTION, "is_none", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(({r}).tag == (uint32_t){ty}__TAG_None)", "Option" },
+    { MB_RECV_OPTION, "unwrap", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "T",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_panic_cstr", NULL, NULL },
+    { MB_RECV_OPTION, "expect", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "T",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_panic_cstr", NULL, NULL },
+    { MB_RECV_OPTION, "unwrap_or", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "T",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_OPTION, "unwrap_or_else", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "T",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_OPTION, "unwrap_or_default", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "T",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_OPTION, "unwrap_unchecked", MB_CORE_SELF_VALUE, 0u, 0u, true, true, "T",
+      MB_LOWER_FIELD, MB_HDR_NONE, NULL, "({r}).data.Some._0", NULL },
+    { MB_RECV_OPTION, "map", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Option<U>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_OPTION, "map_or", MB_CORE_SELF_VALUE, 2u, 2u, false, false, "U",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_OPTION, "map_or_else", MB_CORE_SELF_VALUE, 2u, 2u, false, false, "U",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_OPTION, "and_then", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Option<U>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_OPTION, "or_else", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Option<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_OPTION, "ok_or", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Result<T, E>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_OPTION, "ok_or_else", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Result<T, E>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_OPTION, "as_ref", MB_CORE_SELF_REF, 0u, 0u, false, true, "Option<&T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_OPTION, "as_mut", MB_CORE_SELF_MUT_REF, 0u, 0u, false, true, "Option<&mut T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_OPTION, "take", MB_CORE_SELF_MUT_REF, 0u, 0u, false, true, "Option<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_OPTION, "replace", MB_CORE_SELF_MUT_REF, 1u, 1u, false, true, "Option<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_OPTION, "copied", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Option<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_OPTION, "cloned", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Option<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_OPTION, "transpose", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Result<Option<T>, E>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_OPTION, "flatten", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Option<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_OPTION, "filter", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Option<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+
+    /* =========================== Result =========================== */
+    { MB_RECV_RESULT, "is_ok", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(({r}).tag == (uint32_t){ty}__TAG_Ok)", "Result" },
+    { MB_RECV_RESULT, "is_err", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(({r}).tag == (uint32_t){ty}__TAG_Err)", "Result" },
+    { MB_RECV_RESULT, "unwrap", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "T",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_panic_cstr", NULL, NULL },
+    { MB_RECV_RESULT, "expect", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "T",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_panic_cstr", NULL, NULL },
+    { MB_RECV_RESULT, "unwrap_err", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "E",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_panic_cstr", NULL, NULL },
+    { MB_RECV_RESULT, "expect_err", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "E",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_panic_cstr", NULL, NULL },
+    { MB_RECV_RESULT, "unwrap_or", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "T",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_RESULT, "unwrap_or_else", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "T",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_RESULT, "unwrap_or_default", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "T",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_RESULT, "unwrap_unchecked", MB_CORE_SELF_VALUE, 0u, 0u, true, true, "T",
+      MB_LOWER_FIELD, MB_HDR_NONE, NULL, "({r}).data.Ok._0", NULL },
+    { MB_RECV_RESULT, "map", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Result<U, E>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_RESULT, "map_or", MB_CORE_SELF_VALUE, 2u, 2u, false, false, "U",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_RESULT, "map_or_else", MB_CORE_SELF_VALUE, 2u, 2u, false, false, "U",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_RESULT, "map_err", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Result<T, F>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_RESULT, "and_then", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Result<U, E>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_RESULT, "or_else", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Result<T, F>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_RESULT, "ok", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Option<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_RESULT, "err", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Option<E>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_RESULT, "as_ref", MB_CORE_SELF_REF, 0u, 0u, false, true, "Result<&T, &E>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_RESULT, "as_mut", MB_CORE_SELF_MUT_REF, 0u, 0u, false, true, "Result<&mut T, &mut E>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_RESULT, "copied", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Result<T, E>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_RESULT, "cloned", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Result<T, E>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_RESULT, "transpose", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Option<Result<T, E>>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_RESULT, "flatten", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Result<T, E>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+
+    /* =========================== Int =========================== */
+    /* wrapping_* */
+    { MB_RECV_INT, "wrapping_add", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_wrapping_add_{ty}",
+      "mb_wrapping_add_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_INT, "wrapping_sub", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_wrapping_sub_{ty}",
+      "mb_wrapping_sub_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_INT, "wrapping_mul", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_wrapping_mul_{ty}",
+      "mb_wrapping_mul_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_INT, "wrapping_div", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "wrapping_rem", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "wrapping_neg", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_wrapping_neg_{ty}",
+      "mb_wrapping_neg_{ty}({r})", "u64" },
+    { MB_RECV_INT, "wrapping_shl", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "wrapping_shr", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "wrapping_abs", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "i64" },
+    { MB_RECV_INT, "wrapping_pow", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "wrapping_add_signed", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "wrapping_add_unsigned", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "i64" },
+    { MB_RECV_INT, "wrapping_sub_unsigned", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "i64" },
+
+    /* saturating_* */
+    { MB_RECV_INT, "saturating_add", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_saturating_add_{ty}",
+      "mb_saturating_add_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_INT, "saturating_sub", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_saturating_sub_{ty}",
+      "mb_saturating_sub_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_INT, "saturating_mul", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_saturating_mul_{ty}",
+      "mb_saturating_mul_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_INT, "saturating_div", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "saturating_neg", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "i64" },
+    { MB_RECV_INT, "saturating_abs", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "i64" },
+    { MB_RECV_INT, "saturating_pow", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "saturating_add_signed", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "saturating_add_unsigned", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "i64" },
+    { MB_RECV_INT, "saturating_sub_unsigned", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "i64" },
+
+    /* checked_* */
+    { MB_RECV_INT, "checked_add", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Option<Self>",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_checked_add_{ty}",
+      "mb_checked_add_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_INT, "checked_sub", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Option<Self>",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_checked_sub_{ty}",
+      "mb_checked_sub_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_INT, "checked_mul", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Option<Self>",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_checked_mul_{ty}",
+      "mb_checked_mul_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_INT, "checked_div", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Option<Self>",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_checked_div_{ty}",
+      "mb_checked_div_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_INT, "checked_rem", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Option<Self>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "checked_neg", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Option<Self>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "i64" },
+    { MB_RECV_INT, "checked_shl", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Option<Self>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "checked_shr", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Option<Self>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "checked_abs", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Option<Self>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "i64" },
+    { MB_RECV_INT, "checked_pow", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Option<Self>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "checked_next_power_of_two", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Option<Self>",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_checked_next_power_of_two_{ty}",
+      "mb_checked_next_power_of_two_{ty}({r})", "u64" },
+    { MB_RECV_INT, "checked_div_ceil", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Option<Self>",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_checked_div_ceil_{ty}",
+      "mb_checked_div_ceil_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_INT, "checked_ilog2", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Option<u32>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "checked_add_signed", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Option<Self>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "checked_add_unsigned", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Option<Self>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "i64" },
+    { MB_RECV_INT, "checked_sub_unsigned", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Option<Self>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "i64" },
+
+    /* overflowing_* */
+    { MB_RECV_INT, "overflowing_add", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "(Self, bool)",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_overflowing_add_{ty}",
+      "mb_overflowing_add_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_INT, "overflowing_sub", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "(Self, bool)",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_overflowing_sub_{ty}",
+      "mb_overflowing_sub_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_INT, "overflowing_mul", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "(Self, bool)",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_overflowing_mul_{ty}",
+      "mb_overflowing_mul_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_INT, "overflowing_div", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "(Self, bool)",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "overflowing_rem", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "(Self, bool)",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "overflowing_neg", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "(Self, bool)",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "i64" },
+    { MB_RECV_INT, "overflowing_shl", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "(Self, bool)",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "overflowing_shr", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "(Self, bool)",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "overflowing_abs", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "(Self, bool)",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "i64" },
+    { MB_RECV_INT, "overflowing_pow", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "(Self, bool)",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+
+    /* Multi-precision, bit-ops, endianness, math, parsing */
+    { MB_RECV_INT, "carrying_add", MB_CORE_SELF_VALUE, 2u, 2u, false, true, "(Self, bool)",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "borrowing_sub", MB_CORE_SELF_VALUE, 2u, 2u, false, true, "(Self, bool)",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "widening_mul", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "(Self, Self)",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_u128_mul_u64", NULL, "u64" },
+    { MB_RECV_INT, "leading_zeros", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "u32",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_leading_zeros_{ty}",
+      "mb_leading_zeros_{ty}({r})", "u64" },
+    { MB_RECV_INT, "trailing_zeros", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "u32",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_trailing_zeros_{ty}",
+      "mb_trailing_zeros_{ty}({r})", "u64" },
+    { MB_RECV_INT, "leading_ones", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "u32",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_leading_zeros_{ty}",
+      "mb_leading_zeros_{ty}(~({r}))", "u64" },
+    { MB_RECV_INT, "trailing_ones", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "u32",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_trailing_zeros_{ty}",
+      "mb_trailing_zeros_{ty}(~({r}))", "u64" },
+    { MB_RECV_INT, "count_ones", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "u32",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_count_ones_{ty}",
+      "mb_count_ones_{ty}({r})", "u64" },
+    { MB_RECV_INT, "count_zeros", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "u32",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_count_ones_{ty}",
+      "mb_count_ones_{ty}(~({r}))", "u64" },
+    { MB_RECV_INT, "swap_bytes", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_swap_bytes_{ty}",
+      "mb_swap_bytes_{ty}({r})", "u64" },
+    { MB_RECV_INT, "reverse_bits", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "rotate_left", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_rotate_left_{ty}",
+      "mb_rotate_left_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_INT, "rotate_right", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_rotate_right_{ty}",
+      "mb_rotate_right_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_INT, "to_le_bytes", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "[u8; N]",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, "u64" },
+    { MB_RECV_INT, "from_le_bytes", MB_CORE_SELF_ASSOC, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, "u64" },
+    { MB_RECV_INT, "to_be_bytes", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "[u8; N]",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, "u64" },
+    { MB_RECV_INT, "from_be_bytes", MB_CORE_SELF_ASSOC, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, "u64" },
+    { MB_RECV_INT, "to_ne_bytes", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "[u8; N]",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, "u64" },
+    { MB_RECV_INT, "from_ne_bytes", MB_CORE_SELF_ASSOC, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, "u64" },
+    { MB_RECV_INT, "to_le", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Self",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "({r})", "u64" },
+    { MB_RECV_INT, "from_le", MB_CORE_SELF_ASSOC, 1u, 1u, false, true, "Self",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "({0})", "u64" },
+    { MB_RECV_INT, "to_be", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_swap_bytes_{ty}",
+      "mb_swap_bytes_{ty}({r})", "u64" },
+    { MB_RECV_INT, "from_be", MB_CORE_SELF_ASSOC, 1u, 1u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_swap_bytes_{ty}",
+      "mb_swap_bytes_{ty}({0})", "u64" },
+    { MB_RECV_INT, "next_power_of_two", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_next_power_of_two_{ty}",
+      "mb_next_power_of_two_{ty}({r})", "u64" },
+    { MB_RECV_INT, "is_power_of_two", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_is_power_of_two_{ty}",
+      "mb_is_power_of_two_{ty}({r})", "u64" },
+    { MB_RECV_INT, "div_ceil", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_div_ceil_{ty}",
+      "mb_div_ceil_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_INT, "ilog2", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "u32",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, "mb_leading_zeros_{ty}", NULL, "u64" },
+    { MB_RECV_INT, "min", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Self",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL, "(({r}) < ({0}) ? ({r}) : ({0}))", "u64" },
+    { MB_RECV_INT, "max", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Self",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL, "(({r}) > ({0}) ? ({r}) : ({0}))", "u64" },
+    { MB_RECV_INT, "clamp", MB_CORE_SELF_VALUE, 2u, 2u, false, false, "Self",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL,
+      "(({r}) < ({0}) ? ({0}) : (({r}) > ({1}) ? ({1}) : ({r})))", "u64" },
+    { MB_RECV_INT, "abs", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Self",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(({r}) < 0 ? -({r}) : ({r}))", "i64" },
+    { MB_RECV_INT, "abs_diff", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "UnsignedSelf",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL,
+      "(({r}) >= ({0}) ? (({r}) - ({0})) : (({0}) - ({r})))", "u64" },
+    { MB_RECV_INT, "signum", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Self",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL,
+      "(({r}) > 0 ? 1 : (({r}) < 0 ? -1 : 0))", "i64" },
+    { MB_RECV_INT, "from_str_radix", MB_CORE_SELF_ASSOC, 2u, 2u, false, true, "Result<Self, ParseIntError>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_parse_{ty}_radix", NULL, "u64" },
+
+    /* u8 ASCII helpers on Int receiver */
+    { MB_RECV_INT, "is_ascii", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii",
+      "mb_char_is_ascii((uint32_t)({r}))", "u8" },
+    { MB_RECV_INT, "is_ascii_digit", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_digit",
+      "mb_char_is_ascii_digit((uint32_t)({r}))", "u8" },
+    { MB_RECV_INT, "is_ascii_hexdigit", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_hexdigit",
+      "mb_char_is_ascii_hexdigit((uint32_t)({r}))", "u8" },
+    { MB_RECV_INT, "is_ascii_alphabetic", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_alphabetic",
+      "mb_char_is_ascii_alphabetic((uint32_t)({r}))", "u8" },
+    { MB_RECV_INT, "is_ascii_alphanumeric", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_alphanumeric",
+      "mb_char_is_ascii_alphanumeric((uint32_t)({r}))", "u8" },
+    { MB_RECV_INT, "is_ascii_whitespace", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_whitespace",
+      "mb_char_is_ascii_whitespace((uint32_t)({r}))", "u8" },
+    { MB_RECV_INT, "is_ascii_graphic", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_graphic",
+      "mb_char_is_ascii_graphic((uint32_t)({r}))", "u8" },
+    { MB_RECV_INT, "is_ascii_control", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_control",
+      "mb_char_is_ascii_control((uint32_t)({r}))", "u8" },
+    { MB_RECV_INT, "is_ascii_punctuation", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_punctuation",
+      "mb_char_is_ascii_punctuation((uint32_t)({r}))", "u8" },
+    { MB_RECV_INT, "is_ascii_lowercase", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_lowercase",
+      "mb_char_is_ascii_lowercase((uint32_t)({r}))", "u8" },
+    { MB_RECV_INT, "is_ascii_uppercase", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_uppercase",
+      "mb_char_is_ascii_uppercase((uint32_t)({r}))", "u8" },
+    { MB_RECV_INT, "to_ascii_lowercase", MB_CORE_SELF_REF, 0u, 0u, false, true, "u8",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_to_ascii_lowercase",
+      "((uint8_t)mb_char_to_ascii_lowercase((uint32_t)({r})))", "u8" },
+    { MB_RECV_INT, "to_ascii_uppercase", MB_CORE_SELF_REF, 0u, 0u, false, true, "u8",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_to_ascii_uppercase",
+      "((uint8_t)mb_char_to_ascii_uppercase((uint32_t)({r})))", "u8" },
+
+    /* =========================== Float =========================== */
+    { MB_RECV_FLOAT, "to_bits", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "u64",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_CORE, "mb_{ty}_to_bits",
+      "mb_{ty}_to_bits({r})", "f64" },
+    { MB_RECV_FLOAT, "from_bits", MB_CORE_SELF_ASSOC, 1u, 1u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_CORE, "mb_{ty}_from_bits",
+      "mb_{ty}_from_bits({0})", "f64" },
+    { MB_RECV_FLOAT, "is_nan", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "bool",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(({r}) != ({r}))", "f64" },
+    { MB_RECV_FLOAT, "is_infinite", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_MATH, "isinf", "(isinf({r}) != 0)", "f64" },
+    { MB_RECV_FLOAT, "is_finite", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_MATH, "isfinite", "(isfinite({r}) != 0)", "f64" },
+    { MB_RECV_FLOAT, "abs", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_CORE, "mb_{ty}_abs",
+      "mb_{ty}_abs({r})", "f64" },
+    { MB_RECV_FLOAT, "floor", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_CORE, "mb_{ty}_floor",
+      "mb_{ty}_floor({r})", "f64" },
+    { MB_RECV_FLOAT, "ceil", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Self",
+      MB_LOWER_CALL_DIRECT, MB_HDR_MATH, "ceil", "ceil({r})", "f64" },
+    { MB_RECV_FLOAT, "round", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_CORE, "mb_{ty}_round",
+      "mb_{ty}_round({r})", "f64" },
+    { MB_RECV_FLOAT, "sqrt", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Self",
+      MB_LOWER_CALL_DIRECT, MB_HDR_MATH, "sqrt", "sqrt({r})", "f64" },
+    { MB_RECV_FLOAT, "ln", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Self",
+      MB_LOWER_CALL_DIRECT, MB_HDR_MATH, "log", "log({r})", "f64" },
+    { MB_RECV_FLOAT, "exp", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Self",
+      MB_LOWER_CALL_DIRECT, MB_HDR_MATH, "exp", "exp({r})", "f64" },
+    { MB_RECV_FLOAT, "min", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_CORE, "mb_{ty}_min",
+      "mb_{ty}_min(({r}), ({0}))", "f64" },
+    { MB_RECV_FLOAT, "max", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_CORE, "mb_{ty}_max",
+      "mb_{ty}_max(({r}), ({0}))", "f64" },
+    { MB_RECV_FLOAT, "clamp", MB_CORE_SELF_VALUE, 2u, 2u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_CORE, "mb_{ty}_min",
+      "mb_{ty}_min(mb_{ty}_max(({r}), ({0})), ({1}))", "f64" },
+    { MB_RECV_FLOAT, "to_le_bytes", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "[u8; N]",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_{ty}_to_bits", NULL, "f64" },
+    { MB_RECV_FLOAT, "from_le_bytes", MB_CORE_SELF_ASSOC, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_{ty}_from_bits", NULL, "f64" },
+    { MB_RECV_FLOAT, "to_be_bytes", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "[u8; N]",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_{ty}_to_bits", NULL, "f64" },
+    { MB_RECV_FLOAT, "from_be_bytes", MB_CORE_SELF_ASSOC, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_{ty}_from_bits", NULL, "f64" },
+
+    /* =========================== Char =========================== */
+    { MB_RECV_CHAR, "is_ascii", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii",
+      "mb_char_is_ascii({r})", NULL },
+    { MB_RECV_CHAR, "is_ascii_digit", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_digit",
+      "mb_char_is_ascii_digit({r})", NULL },
+    { MB_RECV_CHAR, "is_ascii_hexdigit", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_hexdigit",
+      "mb_char_is_ascii_hexdigit({r})", NULL },
+    { MB_RECV_CHAR, "is_ascii_alphabetic", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_alphabetic",
+      "mb_char_is_ascii_alphabetic({r})", NULL },
+    { MB_RECV_CHAR, "is_ascii_alphanumeric", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_alphanumeric",
+      "mb_char_is_ascii_alphanumeric({r})", NULL },
+    { MB_RECV_CHAR, "is_ascii_whitespace", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_whitespace",
+      "mb_char_is_ascii_whitespace({r})", NULL },
+    { MB_RECV_CHAR, "is_ascii_graphic", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_graphic",
+      "mb_char_is_ascii_graphic({r})", NULL },
+    { MB_RECV_CHAR, "is_ascii_control", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_control",
+      "mb_char_is_ascii_control({r})", NULL },
+    { MB_RECV_CHAR, "is_ascii_punctuation", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_punctuation",
+      "mb_char_is_ascii_punctuation({r})", NULL },
+    { MB_RECV_CHAR, "is_ascii_lowercase", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_lowercase",
+      "mb_char_is_ascii_lowercase({r})", NULL },
+    { MB_RECV_CHAR, "is_ascii_uppercase", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_uppercase",
+      "mb_char_is_ascii_uppercase({r})", NULL },
+    { MB_RECV_CHAR, "to_ascii_lowercase", MB_CORE_SELF_REF, 0u, 0u, false, true, "char",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_to_ascii_lowercase",
+      "mb_char_to_ascii_lowercase({r})", NULL },
+    { MB_RECV_CHAR, "to_ascii_uppercase", MB_CORE_SELF_REF, 0u, 0u, false, true, "char",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_to_ascii_uppercase",
+      "mb_char_to_ascii_uppercase({r})", NULL },
+    { MB_RECV_CHAR, "len_utf8", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "usize",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_len_utf8",
+      "mb_char_len_utf8({r})", NULL },
+    { MB_RECV_CHAR, "encode_utf8", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "&mut str",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_encode_utf8",
+      "mb_char_encode_utf8(({r}), ({0}))", NULL },
+    { MB_RECV_CHAR, "from_u32", MB_CORE_SELF_ASSOC, 1u, 1u, false, true, "Option<char>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_char_is_valid", NULL, NULL },
+    { MB_RECV_CHAR, "from_u32_unchecked", MB_CORE_SELF_ASSOC, 1u, 1u, true, true, "char",
+      MB_LOWER_CAST, MB_HDR_NONE, NULL, "((uint32_t)({0}))", NULL },
+
+    /* =========================== Ptr (*const T / *mut T) =========================== */
+    { MB_RECV_PTR, "is_null", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "bool",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(({r}) == NULL)", NULL },
+    { MB_RECV_PTR, "add", MB_CORE_SELF_VALUE, 1u, 1u, true, true, "Self",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL, "(({r}) + (size_t)({0}))", NULL },
+    { MB_RECV_PTR, "sub", MB_CORE_SELF_VALUE, 1u, 1u, true, true, "Self",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL, "(({r}) - (size_t)({0}))", NULL },
+    { MB_RECV_PTR, "offset", MB_CORE_SELF_VALUE, 1u, 1u, true, true, "Self",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL, "(({r}) + (ptrdiff_t)({0}))", NULL },
+    { MB_RECV_PTR, "byte_add", MB_CORE_SELF_VALUE, 1u, 1u, true, true, "Self",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL,
+      "((void *)((uint8_t *)({r}) + (size_t)({0})))", NULL },
+    { MB_RECV_PTR, "byte_sub", MB_CORE_SELF_VALUE, 1u, 1u, true, true, "Self",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL,
+      "((void *)((uint8_t *)({r}) - (size_t)({0})))", NULL },
+    { MB_RECV_PTR, "wrapping_add", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL, "(({r}) + (size_t)({0}))", NULL },
+    { MB_RECV_PTR, "wrapping_sub", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL, "(({r}) - (size_t)({0}))", NULL },
+    { MB_RECV_PTR, "cast", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "*const U",
+      MB_LOWER_CAST, MB_HDR_NONE, NULL, "(({cty} *)({r}))", NULL },
+    { MB_RECV_PTR, "cast_const", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "*const T",
+      MB_LOWER_CAST, MB_HDR_NONE, NULL, "((const {cty} *)({r}))", NULL },
+    { MB_RECV_PTR, "cast_mut", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "*mut T",
+      MB_LOWER_CAST, MB_HDR_NONE, NULL, "(({cty} *)({r}))", NULL },
+    { MB_RECV_PTR, "read", MB_CORE_SELF_VALUE, 0u, 0u, true, true, "T",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(*({r}))", NULL },
+    { MB_RECV_PTR, "write", MB_CORE_SELF_VALUE, 1u, 1u, true, false, "()",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL, "(*({r}) = ({0}))", NULL },
+    { MB_RECV_PTR, "read_unaligned", MB_CORE_SELF_VALUE, 0u, 0u, true, true, "T",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_read_unaligned_{ty}",
+      "mb_read_unaligned_{ty}({r})", "u64" },
+    { MB_RECV_PTR, "write_unaligned", MB_CORE_SELF_VALUE, 1u, 1u, true, false, "()",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_write_unaligned_{ty}",
+      "mb_write_unaligned_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_PTR, "copy_to", MB_CORE_SELF_VALUE, 2u, 2u, true, false, "()",
+      MB_LOWER_CALL_DIRECT, MB_HDR_INTRINSICS, "mb_memmove",
+      "mb_memmove(({0}), ({r}), (size_t)({1}) * sizeof(*({r})))", NULL },
+    { MB_RECV_PTR, "copy_to_nonoverlapping", MB_CORE_SELF_VALUE, 2u, 2u, true, false, "()",
+      MB_LOWER_CALL_DIRECT, MB_HDR_INTRINSICS, "mb_memcpy_nonoverlapping",
+      "mb_memcpy_nonoverlapping(({0}), ({r}), (size_t)({1}) * sizeof(*({r})))", NULL },
+    { MB_RECV_PTR, "copy_from", MB_CORE_SELF_VALUE, 2u, 2u, true, false, "()",
+      MB_LOWER_CALL_DIRECT, MB_HDR_INTRINSICS, "mb_memmove",
+      "mb_memmove(({r}), ({0}), (size_t)({1}) * sizeof(*({r})))", NULL },
+    { MB_RECV_PTR, "copy_from_nonoverlapping", MB_CORE_SELF_VALUE, 2u, 2u, true, false, "()",
+      MB_LOWER_CALL_DIRECT, MB_HDR_INTRINSICS, "mb_memcpy_nonoverlapping",
+      "mb_memcpy_nonoverlapping(({r}), ({0}), (size_t)({1}) * sizeof(*({r})))", NULL },
+    { MB_RECV_PTR, "write_bytes", MB_CORE_SELF_VALUE, 2u, 2u, true, false, "()",
+      MB_LOWER_CALL_DIRECT, MB_HDR_INTRINSICS, "mb_memset",
+      "mb_memset(({r}), ({0}), (size_t)({1}) * sizeof(*({r})))", NULL },
+    { MB_RECV_PTR, "align_offset", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "usize",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_align_offset",
+      "mb_align_offset(({r}), ({0}))", NULL },
+    { MB_RECV_PTR, "read_volatile", MB_CORE_SELF_VALUE, 0u, 0u, true, false, "T",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_volatile_read_{ty}",
+      "mb_volatile_read_{ty}({r})", "u64" },
+    { MB_RECV_PTR, "write_volatile", MB_CORE_SELF_VALUE, 1u, 1u, true, false, "()",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_volatile_write_{ty}",
+      "mb_volatile_write_{ty}(({r}), ({0}))", "u64" },
+
+    /* =========================== NonNull<T> =========================== */
+    { MB_RECV_NON_NULL, "dangling", MB_CORE_SELF_ASSOC, 0u, 0u, false, true, "NonNull<T>",
+      MB_LOWER_CAST, MB_HDR_NONE, NULL, "(({cty} *)(uintptr_t)sizeof({cty}))", NULL },
+    { MB_RECV_NON_NULL, "new", MB_CORE_SELF_ASSOC, 1u, 1u, false, true, "Option<NonNull<T>>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_NON_NULL, "new_unchecked", MB_CORE_SELF_ASSOC, 1u, 1u, true, true, "NonNull<T>",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "({0})", NULL },
+    { MB_RECV_NON_NULL, "as_ptr", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "*mut T",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "({r})", NULL },
+    { MB_RECV_NON_NULL, "as_ref", MB_CORE_SELF_VALUE, 0u, 0u, true, true, "&T",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "({r})", NULL },
+    { MB_RECV_NON_NULL, "as_mut", MB_CORE_SELF_MUT_REF, 0u, 0u, true, true, "&mut T",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "({r})", NULL },
+    { MB_RECV_NON_NULL, "cast", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "NonNull<U>",
+      MB_LOWER_CAST, MB_HDR_NONE, NULL, "(({cty} *)({r}))", NULL },
+    { MB_RECV_NON_NULL, "add", MB_CORE_SELF_VALUE, 1u, 1u, true, true, "NonNull<T>",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL, "(({r}) + (size_t)({0}))", NULL },
+    { MB_RECV_NON_NULL, "sub", MB_CORE_SELF_VALUE, 1u, 1u, true, true, "NonNull<T>",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL, "(({r}) - (size_t)({0}))", NULL },
+    { MB_RECV_NON_NULL, "offset", MB_CORE_SELF_VALUE, 1u, 1u, true, true, "NonNull<T>",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL, "(({r}) + (ptrdiff_t)({0}))", NULL },
+    { MB_RECV_NON_NULL, "byte_add", MB_CORE_SELF_VALUE, 1u, 1u, true, true, "NonNull<T>",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL,
+      "((void *)((uint8_t *)({r}) + (size_t)({0})))", NULL },
+    { MB_RECV_NON_NULL, "byte_sub", MB_CORE_SELF_VALUE, 1u, 1u, true, true, "NonNull<T>",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL,
+      "((void *)((uint8_t *)({r}) - (size_t)({0})))", NULL },
+    { MB_RECV_NON_NULL, "read", MB_CORE_SELF_VALUE, 0u, 0u, true, true, "T",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(*({r}))", NULL },
+    { MB_RECV_NON_NULL, "write", MB_CORE_SELF_VALUE, 1u, 1u, true, false, "()",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL, "(*({r}) = ({0}))", NULL },
+    { MB_RECV_NON_NULL, "read_unaligned", MB_CORE_SELF_VALUE, 0u, 0u, true, true, "T",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_read_unaligned_{ty}",
+      "mb_read_unaligned_{ty}({r})", "u64" },
+    { MB_RECV_NON_NULL, "write_unaligned", MB_CORE_SELF_VALUE, 1u, 1u, true, false, "()",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_write_unaligned_{ty}",
+      "mb_write_unaligned_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_NON_NULL, "copy_to", MB_CORE_SELF_VALUE, 2u, 2u, true, false, "()",
+      MB_LOWER_CALL_DIRECT, MB_HDR_INTRINSICS, "mb_memmove",
+      "mb_memmove(({0}), ({r}), (size_t)({1}) * sizeof(*({r})))", NULL },
+    { MB_RECV_NON_NULL, "copy_to_nonoverlapping", MB_CORE_SELF_VALUE, 2u, 2u, true, false, "()",
+      MB_LOWER_CALL_DIRECT, MB_HDR_INTRINSICS, "mb_memcpy_nonoverlapping",
+      "mb_memcpy_nonoverlapping(({0}), ({r}), (size_t)({1}) * sizeof(*({r})))", NULL },
+    { MB_RECV_NON_NULL, "slice_from_raw_parts", MB_CORE_SELF_ASSOC, 2u, 2u, false, true, "NonNull<[T]>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+
+    /* =========================== NonZero* =========================== */
+    { MB_RECV_NON_ZERO, "new", MB_CORE_SELF_ASSOC, 1u, 1u, false, true, "Option<Self>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_NON_ZERO, "new_unchecked", MB_CORE_SELF_ASSOC, 1u, 1u, true, true, "Self",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "({0})", NULL },
+    { MB_RECV_NON_ZERO, "get", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "T",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "({r})", NULL },
+    { MB_RECV_NON_ZERO, "leading_zeros", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "u32",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_leading_zeros_{ty}",
+      "mb_leading_zeros_{ty}({r})", "u64" },
+    { MB_RECV_NON_ZERO, "trailing_zeros", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "u32",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_trailing_zeros_{ty}",
+      "mb_trailing_zeros_{ty}({r})", "u64" },
+    { MB_RECV_NON_ZERO, "count_ones", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "u32",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_count_ones_{ty}",
+      "mb_count_ones_{ty}({r})", "u64" },
+    { MB_RECV_NON_ZERO, "is_power_of_two", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_is_power_of_two_{ty}",
+      "mb_is_power_of_two_{ty}({r})", "u64" },
+    { MB_RECV_NON_ZERO, "checked_add", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Option<Self>",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_checked_add_{ty}",
+      "mb_checked_add_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_NON_ZERO, "saturating_add", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_saturating_add_{ty}",
+      "mb_saturating_add_{ty}(({r}), ({0}))", "u64" },
+
+    /* =========================== Atomic* =========================== */
+    { MB_RECV_ATOMIC, "new", MB_CORE_SELF_ASSOC, 1u, 1u, false, true, "Self",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_ATOMICS, "mb_atomic_{ty}_new",
+      "mb_atomic_{ty}_new({0})", "u32" },
+    { MB_RECV_ATOMIC, "into_inner", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "T",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_ATOMICS, "mb_atomic_{ty}_into_inner",
+      "mb_atomic_{ty}_into_inner({r})", "u32" },
+    { MB_RECV_ATOMIC, "get_mut", MB_CORE_SELF_MUT_REF, 0u, 0u, false, false, "&mut T",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_ATOMICS, "mb_atomic_{ty}_get_mut",
+      "mb_atomic_{ty}_get_mut(&({r}))", "u32" },
+    { MB_RECV_ATOMIC, "load", MB_CORE_SELF_REF, 1u, 1u, false, false, "T",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_ATOMICS, "mb_atomic_{ty}_load",
+      "mb_atomic_{ty}_load(&({r}), ({0}))", "u32" },
+    { MB_RECV_ATOMIC, "store", MB_CORE_SELF_REF, 2u, 2u, false, false, "()",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_ATOMICS, "mb_atomic_{ty}_store",
+      "mb_atomic_{ty}_store(&({r}), ({0}), ({1}))", "u32" },
+    { MB_RECV_ATOMIC, "swap", MB_CORE_SELF_REF, 2u, 2u, false, false, "T",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_ATOMICS, "mb_atomic_{ty}_swap",
+      "mb_atomic_{ty}_swap(&({r}), ({0}), ({1}))", "u32" },
+    { MB_RECV_ATOMIC, "compare_exchange", MB_CORE_SELF_REF, 4u, 4u, false, false, "Result<T, T>",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_ATOMICS, "mb_atomic_{ty}_compare_exchange",
+      "mb_atomic_{ty}_compare_exchange(&({r}), ({0}), ({1}), ({2}), ({3}))", "u32" },
+    { MB_RECV_ATOMIC, "compare_exchange_weak", MB_CORE_SELF_REF, 4u, 4u, false, false, "Result<T, T>",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_ATOMICS, "mb_atomic_{ty}_compare_exchange_weak",
+      "mb_atomic_{ty}_compare_exchange_weak(&({r}), ({0}), ({1}), ({2}), ({3}))", "u32" },
+    { MB_RECV_ATOMIC, "fetch_add", MB_CORE_SELF_REF, 2u, 2u, false, false, "T",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_ATOMICS, "mb_atomic_{ty}_fetch_add",
+      "mb_atomic_{ty}_fetch_add(&({r}), ({0}), ({1}))", "u32" },
+    { MB_RECV_ATOMIC, "fetch_sub", MB_CORE_SELF_REF, 2u, 2u, false, false, "T",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_ATOMICS, "mb_atomic_{ty}_fetch_sub",
+      "mb_atomic_{ty}_fetch_sub(&({r}), ({0}), ({1}))", "u32" },
+    { MB_RECV_ATOMIC, "fetch_and", MB_CORE_SELF_REF, 2u, 2u, false, false, "T",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_ATOMICS, "mb_atomic_{ty}_fetch_and",
+      "mb_atomic_{ty}_fetch_and(&({r}), ({0}), ({1}))", "u32" },
+    { MB_RECV_ATOMIC, "fetch_or", MB_CORE_SELF_REF, 2u, 2u, false, false, "T",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_ATOMICS, "mb_atomic_{ty}_fetch_or",
+      "mb_atomic_{ty}_fetch_or(&({r}), ({0}), ({1}))", "u32" },
+    { MB_RECV_ATOMIC, "fetch_xor", MB_CORE_SELF_REF, 2u, 2u, false, false, "T",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_ATOMICS, "mb_atomic_{ty}_fetch_xor",
+      "mb_atomic_{ty}_fetch_xor(&({r}), ({0}), ({1}))", "u32" },
+    { MB_RECV_ATOMIC, "fetch_max", MB_CORE_SELF_REF, 2u, 2u, false, false, "T",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_ATOMICS, "mb_atomic_{ty}_fetch_max",
+      "mb_atomic_{ty}_fetch_max(&({r}), ({0}), ({1}))", "u32" },
+    { MB_RECV_ATOMIC, "fetch_min", MB_CORE_SELF_REF, 2u, 2u, false, false, "T",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_ATOMICS, "mb_atomic_{ty}_fetch_min",
+      "mb_atomic_{ty}_fetch_min(&({r}), ({0}), ({1}))", "u32" },
+    { MB_RECV_ATOMIC, "fetch_nand", MB_CORE_SELF_REF, 2u, 2u, false, false, "T",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_ATOMICS, "mb_atomic_{ty}_fetch_nand",
+      "mb_atomic_{ty}_fetch_nand(&({r}), ({0}), ({1}))", "u32" },
+    { MB_RECV_ATOMIC, "fetch_update", MB_CORE_SELF_REF, 3u, 3u, false, false, "Result<T, T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_ATOMICS, NULL, NULL, "u32" },
+
+    /* =========================== Cell / UnsafeCell / RefCell =========================== */
+    { MB_RECV_CELL, "new", MB_CORE_SELF_ASSOC, 1u, 1u, false, true, "Self",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "({0})", NULL },
+    { MB_RECV_CELL, "get", MB_CORE_SELF_REF, 0u, 0u, false, false, "T",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "({r})", NULL },
+    { MB_RECV_CELL, "set", MB_CORE_SELF_REF, 1u, 1u, false, false, "()",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL, "(({r}) = ({0}))", NULL },
+    { MB_RECV_CELL, "replace", MB_CORE_SELF_REF, 1u, 1u, false, false, "T",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_CELL, "swap", MB_CORE_SELF_REF, 1u, 1u, false, false, "()",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_mem_swap",
+      "mb_mem_swap(&({r}), &({0}), sizeof({r}))", NULL },
+    { MB_RECV_CELL, "take", MB_CORE_SELF_REF, 0u, 0u, false, false, "T",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_CELL, "into_inner", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "T",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "({r})", NULL },
+    { MB_RECV_CELL, "as_ptr", MB_CORE_SELF_REF, 0u, 0u, false, true, "*mut T",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(&({r}))", NULL },
+    { MB_RECV_CELL, "get_mut", MB_CORE_SELF_MUT_REF, 0u, 0u, false, true, "&mut T",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(&({r}))", NULL },
+    { MB_RECV_CELL, "borrow", MB_CORE_SELF_REF, 0u, 0u, false, false, "Ref<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_CELL, "borrow_mut", MB_CORE_SELF_REF, 0u, 0u, false, false, "RefMut<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_CELL, "try_borrow", MB_CORE_SELF_REF, 0u, 0u, false, false, "Result<Ref<T>, BorrowError>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_CELL, "try_borrow_mut", MB_CORE_SELF_REF, 0u, 0u, false, false, "Result<RefMut<T>, BorrowMutError>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+
+    /* =========================== ManuallyDrop<T> =========================== */
+    { MB_RECV_MANUALLY_DROP, "new", MB_CORE_SELF_ASSOC, 1u, 1u, false, true, "ManuallyDrop<T>",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "({0})", NULL },
+    { MB_RECV_MANUALLY_DROP, "into_inner", MB_CORE_SELF_ASSOC, 1u, 1u, false, true, "T",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "({0})", NULL },
+    { MB_RECV_MANUALLY_DROP, "drop", MB_CORE_SELF_ASSOC, 1u, 1u, true, false, "()",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "((void)({0}))", NULL },
+    { MB_RECV_MANUALLY_DROP, "take", MB_CORE_SELF_ASSOC, 1u, 1u, true, false, "T",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(*({0}))", NULL },
+
+    /* =========================== MaybeUninit<T> =========================== */
+    { MB_RECV_MAYBE_UNINIT, "new", MB_CORE_SELF_ASSOC, 1u, 1u, false, true, "MaybeUninit<T>",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "({0})", NULL },
+    { MB_RECV_MAYBE_UNINIT, "uninit", MB_CORE_SELF_ASSOC, 0u, 0u, false, true, "MaybeUninit<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_MAYBE_UNINIT, "zeroed", MB_CORE_SELF_ASSOC, 0u, 0u, false, true, "MaybeUninit<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_MAYBE_UNINIT, "write", MB_CORE_SELF_MUT_REF, 1u, 1u, false, true, "&mut T",
+      MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL, "((*(&({r})) = ({0})), &({r}))", NULL },
+    { MB_RECV_MAYBE_UNINIT, "assume_init", MB_CORE_SELF_VALUE, 0u, 0u, true, true, "T",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "({r})", NULL },
+    { MB_RECV_MAYBE_UNINIT, "assume_init_read", MB_CORE_SELF_REF, 0u, 0u, true, true, "T",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "({r})", NULL },
+    { MB_RECV_MAYBE_UNINIT, "assume_init_drop", MB_CORE_SELF_MUT_REF, 0u, 0u, true, false, "()",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "((void)({r}))", NULL },
+    { MB_RECV_MAYBE_UNINIT, "assume_init_ref", MB_CORE_SELF_REF, 0u, 0u, true, true, "&T",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(&({r}))", NULL },
+    { MB_RECV_MAYBE_UNINIT, "assume_init_mut", MB_CORE_SELF_MUT_REF, 0u, 0u, true, true, "&mut T",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(&({r}))", NULL },
+    { MB_RECV_MAYBE_UNINIT, "as_ptr", MB_CORE_SELF_REF, 0u, 0u, false, true, "*const T",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(&({r}))", NULL },
+    { MB_RECV_MAYBE_UNINIT, "as_mut_ptr", MB_CORE_SELF_MUT_REF, 0u, 0u, false, true, "*mut T",
+      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(&({r}))", NULL },
+
+    /* =========================== Layout =========================== */
+    { MB_RECV_LAYOUT, "from_size_align", MB_CORE_SELF_ASSOC, 2u, 2u, false, true, "Result<Layout, LayoutError>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "MbLayout__from_size_align_unchecked", NULL, NULL },
+    { MB_RECV_LAYOUT, "from_size_align_unchecked", MB_CORE_SELF_ASSOC, 2u, 2u, true, true, "Layout",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "MbLayout__from_size_align_unchecked",
+      "MbLayout__from_size_align_unchecked(({0}), ({1}))", NULL },
+    { MB_RECV_LAYOUT, "array", MB_CORE_SELF_ASSOC, 1u, 1u, false, true, "Result<Layout, LayoutError>",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "MbLayout__from_size_align_unchecked",
+      "MbLayout__from_size_align_unchecked((size_t)({0}) * sizeof({cty}), sizeof({cty}))", NULL },
+    { MB_RECV_LAYOUT, "new", MB_CORE_SELF_ASSOC, 0u, 0u, false, true, "Layout",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "MbLayout__from_size_align_unchecked",
+      "MbLayout__from_size_align_unchecked(sizeof({cty}), sizeof({cty}))", NULL },
+    { MB_RECV_LAYOUT, "for_value", MB_CORE_SELF_ASSOC, 1u, 1u, false, true, "Layout",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "MbLayout__from_size_align_unchecked",
+      "MbLayout__from_size_align_unchecked(sizeof({0}), sizeof({0}))", NULL },
+    { MB_RECV_LAYOUT, "size", MB_CORE_SELF_REF, 0u, 0u, false, true, "usize",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "MbLayout__size", "MbLayout__size({r})", NULL },
+    { MB_RECV_LAYOUT, "align", MB_CORE_SELF_REF, 0u, 0u, false, true, "usize",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "MbLayout__align", "MbLayout__align({r})", NULL },
+    { MB_RECV_LAYOUT, "pad_to_align", MB_CORE_SELF_REF, 0u, 0u, false, true, "Layout",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "MbLayout__pad_to_align",
+      "MbLayout__pad_to_align({r})", NULL },
+    { MB_RECV_LAYOUT, "align_to", MB_CORE_SELF_REF, 1u, 1u, false, true, "Result<Layout, LayoutError>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
+    { MB_RECV_LAYOUT, "extend", MB_CORE_SELF_REF, 1u, 1u, false, true, "Result<(Layout, usize), LayoutError>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
+    { MB_RECV_LAYOUT, "repeat", MB_CORE_SELF_REF, 1u, 1u, false, true, "Result<(Layout, usize), LayoutError>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
+    { MB_RECV_LAYOUT, "dangling", MB_CORE_SELF_REF, 0u, 0u, false, true, "NonNull<u8>",
+      MB_LOWER_CAST, MB_HDR_CORE, "MbLayout__align",
+      "((uint8_t *)(uintptr_t)MbLayout__align({r}))", NULL }
+};
+
+#define MB_CORE_METHOD_TABLE_LEN (sizeof(k_core_methods) / sizeof(k_core_methods[0]))
+
+const MbCoreMethodInfo *mb_core_lookup_method_exact(MbCoreRecvKind recv,
+                                                    const char *method_name) {
+    size_t i;
+    if (recv == MB_RECV_NONE || (unsigned int)recv >= (unsigned int)MB_RECV_COUNT ||
+        method_name == NULL || method_name[0] == '\0') {
+        return NULL;
+    }
+    for (i = 0u; i < MB_CORE_METHOD_TABLE_LEN; ++i) {
+        if (k_core_methods[i].recv == recv &&
+            strcmp(k_core_methods[i].name, method_name) == 0) {
+            return &k_core_methods[i];
+        }
+    }
+    return NULL;
+}
+
+const MbCoreMethodInfo *mb_core_lookup_method(MbCoreRecvKind recv,
+                                              const char *method_name) {
+    const MbCoreMethodInfo *found = mb_core_lookup_method_exact(recv, method_name);
+    if (found != NULL) {
+        return found;
+    }
+    /* Rust &mut [T] inherits all immutable &[T] slice methods */
+    if (recv == MB_RECV_MUT_SLICE) {
+        return mb_core_lookup_method_exact(MB_RECV_SLICE, method_name);
+    }
+    return NULL;
+}
+
+size_t mb_core_method_count(void) {
+    return MB_CORE_METHOD_TABLE_LEN;
+}
+
+const MbCoreMethodInfo *mb_core_method_at(size_t index) {
+    if (index >= MB_CORE_METHOD_TABLE_LEN) {
+        return NULL;
+    }
+    return &k_core_methods[index];
+}
+
+size_t mb_core_method_count_for_recv(MbCoreRecvKind recv) {
+    size_t i;
+    size_t count = 0u;
+    if (recv == MB_RECV_NONE || (unsigned int)recv >= (unsigned int)MB_RECV_COUNT) {
+        return 0u;
+    }
+    for (i = 0u; i < MB_CORE_METHOD_TABLE_LEN; ++i) {
+        if (k_core_methods[i].recv == recv) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+/* -------------------------------------------------------------------------
+ * C99 Method Call Emitter (template expansion with strict bounds checking)
+ * ------------------------------------------------------------------------- */
+
+static bool mb_emit_append_bytes(char *out_buf,
+                                 size_t out_cap,
+                                 size_t *pos,
+                                 const char *src,
+                                 size_t src_len) {
+    if (*pos >= out_cap || src_len >= out_cap - *pos) {
+        return false;
+    }
+    if (src_len > 0u) {
+        memcpy(out_buf + *pos, src, src_len);
+        *pos += src_len;
+    }
+    out_buf[*pos] = '\0';
+    return true;
+}
+
+static bool mb_emit_append_cstr(char *out_buf,
+                                size_t out_cap,
+                                size_t *pos,
+                                const char *s) {
+    if (s == NULL) {
+        return false;
+    }
+    return mb_emit_append_bytes(out_buf, out_cap, pos, s, strlen(s));
+}
+
+size_t mb_core_emit_method_call(const MbCoreMethodInfo *method,
+                                const MbCoreEmitCtx *ctx,
+                                char *out_buf,
+                                size_t out_cap) {
+    size_t pos = 0u;
+    size_t i;
+    const char *tpl;
+    const char *p;
+
+    if (out_buf == NULL || out_cap == 0u) {
+        return 0u;
+    }
+    out_buf[0] = '\0';
+
+    if (method == NULL || ctx == NULL || method->c99_template == NULL) {
+        return 0u;
+    }
+
+    if (method->self_mode != MB_CORE_SELF_ASSOC) {
+        if (ctx->recv_expr == NULL || ctx->recv_expr[0] == '\0') {
+            return 0u;
+        }
+    }
+
+    if (ctx->arg_count < (size_t)method->min_args ||
+        ctx->arg_count > (size_t)method->max_args) {
+        return 0u;
+    }
+
+    if (ctx->arg_count > 0u) {
+        if (ctx->args == NULL) {
+            return 0u;
+        }
+        for (i = 0u; i < ctx->arg_count; ++i) {
+            if (ctx->args[i] == NULL || ctx->args[i][0] == '\0') {
+                return 0u;
+            }
+        }
+    }
+
+    tpl = method->c99_template;
+    p = tpl;
+    while (*p != '\0') {
+        if (*p == '{') {
+            const char *close = strchr(p + 1, '}');
+            size_t tok_len;
+            const char *tok;
+            if (close == NULL) {
+                out_buf[0] = '\0';
+                return 0u;
+            }
+            tok = p + 1;
+            tok_len = (size_t)(close - tok);
+
+            if (mb_slice_eq_cstr(tok, tok_len, "r")) {
+                if (ctx->recv_expr == NULL ||
+                    !mb_emit_append_cstr(out_buf, out_cap, &pos, ctx->recv_expr)) {
+                    out_buf[0] = '\0';
+                    return 0u;
+                }
+            } else if (mb_slice_eq_cstr(tok, tok_len, "ty")) {
+                const char *ty = (ctx->type_suffix != NULL && ctx->type_suffix[0] != '\0')
+                                     ? ctx->type_suffix
+                                     : (method->default_type_suffix != NULL
+                                            ? method->default_type_suffix
+                                            : "u64");
+                if (!mb_emit_append_cstr(out_buf, out_cap, &pos, ty)) {
+                    out_buf[0] = '\0';
+                    return 0u;
+                }
+            } else if (mb_slice_eq_cstr(tok, tok_len, "cty")) {
+                const char *cty = (ctx->elem_c_type != NULL && ctx->elem_c_type[0] != '\0')
+                                      ? ctx->elem_c_type
+                                      : "uint8_t";
+                if (!mb_emit_append_cstr(out_buf, out_cap, &pos, cty)) {
+                    out_buf[0] = '\0';
+                    return 0u;
+                }
+            } else if (tok_len == 1u && tok[0] >= '0' && tok[0] <= '9') {
+                size_t arg_idx = (size_t)(tok[0] - '0');
+                if (arg_idx >= ctx->arg_count ||
+                    !mb_emit_append_cstr(out_buf, out_cap, &pos, ctx->args[arg_idx])) {
+                    out_buf[0] = '\0';
+                    return 0u;
+                }
+            } else if (mb_slice_eq_cstr(tok, tok_len, "args") ||
+                       mb_slice_eq_cstr(tok, tok_len, ",args")) {
+                bool leading_comma = (tok[0] == ',');
+                for (i = 0u; i < ctx->arg_count; ++i) {
+                    if (i > 0u || leading_comma) {
+                        if (!mb_emit_append_cstr(out_buf, out_cap, &pos, ", ")) {
+                            out_buf[0] = '\0';
+                            return 0u;
+                        }
+                    }
+                    if (!mb_emit_append_cstr(out_buf, out_cap, &pos, ctx->args[i])) {
+                        out_buf[0] = '\0';
+                        return 0u;
+                    }
+                }
+            } else {
+                out_buf[0] = '\0';
+                return 0u;
+            }
+
+            p = close + 1;
+        } else {
+            if (!mb_emit_append_bytes(out_buf, out_cap, &pos, p, 1u)) {
+                out_buf[0] = '\0';
+                return 0u;
+            }
+            ++p;
+        }
+    }
+
+    return pos;
+}
