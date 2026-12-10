@@ -281,8 +281,8 @@ pub(crate) struct RunMetrics {
 }
 
 pub(crate) fn read_profile(project: &Path) -> ProfileMetrics {
-    let profile = std::fs::read_to_string(project.join(".blaze/profile.txt")).unwrap_or_default();
-    let start = std::fs::read_to_string(project.join(".blaze/start.txt")).unwrap_or_default();
+    let profile = std::fs::read_to_string(project.join(blaze_paths::checkout::PROFILE)).unwrap_or_default();
+    let start = std::fs::read_to_string(project.join(blaze_paths::checkout::START)).unwrap_or_default();
     ledger::parse_profile_metrics(&format!("{profile}\n{start}"))
 }
 

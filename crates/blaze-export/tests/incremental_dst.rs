@@ -515,6 +515,7 @@ fn exercise(tape: &Tape, plant: impl Planted<PatchPlant>) -> Result<(), Violatio
     Ok(())
 }
 
+/// The invariant: incremental patch reuse preserves exact output and survives storage faults.
 #[test]
 fn incremental_patches_survive_storage_faults() {
     check(CONFIG, |tape| exercise(tape, NoPlant).map_err(Broken::Oracle));

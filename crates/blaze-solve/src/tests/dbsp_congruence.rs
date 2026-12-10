@@ -478,7 +478,7 @@ fn dbsp_revisions_match_cold() {
 }
 
 #[test]
-fn control_forgetting_negative_retractions() {
+fn the_oracle_catches_forgetting_negative_retractions() {
     controls(Config::cases(1), parity);
 }
 
@@ -750,6 +750,6 @@ fn projection_congruence_reuses_the_answer_and_retracts_its_proof() {
 }
 
 #[test]
-fn control_skipping_congruence_propagation() {
+fn the_oracle_catches_skipping_congruence_propagation() {
     controls(Config::cases(1), projection);
 }
