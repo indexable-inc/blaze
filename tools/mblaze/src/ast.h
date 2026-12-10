@@ -391,6 +391,11 @@ typedef enum MbRtMethodKind {
     MB_RT_ATOMIC_FETCH_ADD,
     MB_RT_ATOMIC_FETCH_SUB,
     MB_RT_ATOMIC_SWAP,
+    MB_RT_ATOMIC_FETCH_AND,
+    MB_RT_ATOMIC_FETCH_OR,
+    MB_RT_ATOMIC_FETCH_XOR,
+    MB_RT_ATOMIC_CAS,
+    MB_RT_ATOMIC_CAS_WEAK,
     MB_RT_TL_WITH,
     MB_RT_STR_LINES,
     MB_RT_LINES_NEXT,
@@ -414,7 +419,38 @@ typedef enum MbRtMethodKind {
     MB_RT_CHARS_ALL,
     MB_RT_OPT_OR_ELSE,
     MB_RT_OPT_MAP_OR,
-    MB_RT_STR_RFIND
+    MB_RT_STR_RFIND,
+    MB_RT_SLICE_GET_MUT,
+    MB_RT_SLICE_FIRST_CHUNK,
+    MB_RT_SLICE_SWAP,
+    MB_RT_SLICE_CHUNKS_EXACT,
+    MB_RT_SLICE_CHUNKS_EXACT_MUT,
+    MB_RT_CHUNKS_REMAINDER,
+    MB_RT_OPT_FILTER,
+    MB_RT_OPT_OK_OR,
+    MB_RT_RANGE_REV,
+    MB_RT_RANGE_FIND,
+    MB_RT_ITER_TAKE,
+    MB_RT_ITER_TAKE_WHILE,
+    MB_RT_ITER_FILTER,
+    MB_RT_ITER_COUNT,
+    MB_RT_ITER_NTH,
+    MB_RT_ITER_REV,
+    MB_RT_ITER_ZIP,
+    MB_RT_ITER_ALL_ASCII,
+    MB_RT_ARRAY_AS_SLICE,
+    MB_RT_SLICE_CHUNKS,
+    MB_RT_OPT_AND_THEN,
+    MB_RT_BOOL_THEN,
+    MB_RT_ARRAY_MAP,
+    MB_RT_ITER_FOLD,
+    MB_RT_OPT_ZIP,
+    MB_RT_CHAR_IS_ASCII_GRAPHIC,
+    MB_RT_CHAR_IS_ASCII_LOWER,
+    MB_RT_CHAR_IS_ASCII_UPPER,
+    MB_RT_CHAR_IS_ASCII_PUNCT,
+    MB_RT_INT_FROM_BE_BYTES,
+    MB_RT_INT_TO_BE_BYTES
 } MbRtMethodKind;
 
 typedef enum MbExprKind {
@@ -528,6 +564,8 @@ struct MbExpr {
     int32_t resolved_dyn_trait_idx;
     int32_t resolved_dyn_method_idx;
     int32_t resolved_const_item_idx;
+    void *resolved_const_cval; /* MbConstVal* evaluated via const_eval.c for const init subexprs */
+    uint32_t auto_deref_fn_idx_plus1; /* 0=none; fi+1 when trait_solver resolved via Deref::deref */
     bool is_prim_const;
     uint64_t prim_const_u64;
     int64_t prim_const_i64;
@@ -539,6 +577,14 @@ struct MbExpr {
     bool is_array_index;
     bool is_slice_range_index;
     bool for_is_range;
+    bool for_is_rev_range;
+    bool for_is_chunks;
+    bool for_is_enum_chunks;
+    bool for_is_zip_chunks;
+    bool for_is_zip_mut_chunks;
+    bool for_is_zip_imm_chunks_mut;
+    bool for_is_zip_mut_arr;
+    bool for_is_zip_mut_mut_arr;
     bool for_is_array;
     bool for_is_enumerate;
     bool for_is_char_indices;
@@ -551,6 +597,7 @@ struct MbExpr {
     MbUsingArg *resolved_using_args;
     size_t resolved_using_arg_count;
     MbStr *closure_cap_names;
+    bool *closure_cap_by_mut_ptr;
     size_t closure_cap_count;
 };
 
@@ -634,6 +681,8 @@ struct MbItem {
     /* Generics */
     MbGenericParam *generics;
     size_t generic_count;
+    MbType **inst_type_args;
+    size_t inst_type_arg_count;
 
     /* Struct / Union */
     MbFieldDecl *fields;
@@ -654,6 +703,7 @@ struct MbItem {
     int64_t resolved_const_i64;
     uint64_t resolved_const_u64;
     bool has_resolved_const_int;
+    void *resolved_const_cval; /* optional MbConstVal* from const_eval.c for array/struct consts */
     bool is_anon_const;
 
     /* Type alias */

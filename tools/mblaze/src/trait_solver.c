@@ -3241,6 +3241,9 @@ MbTyId mb_ts_from_ast_type(
         case MB_TY_PRIM:
             return mb_ts_ty_prim(s, ast_ty->prim);
 
+        case MB_TY_CONST_VAL:
+            return mb_ts_ty_const_val(s, ast_ty->const_is_bool ? MB_PRIM_BOOL : ast_ty->prim, ast_ty->array_len);
+
         case MB_TY_TYPE_PARAM:
             for (i = 0u; i < scope_param_count; i += 1u) {
                 if (mb_str_eq(scope_params[i].name, ast_ty->name)) {

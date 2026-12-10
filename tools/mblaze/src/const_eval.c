@@ -1859,12 +1859,26 @@ static bool resolve_array_len_ident(MbConstEnv *env, MbStr ident, MbSpan span, u
     return false;
 }
 
+static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbTypeLayout *out_layout);
+
 bool mb_const_layout_of_type(MbConstEnv *env, const MbType *ty, MbTypeLayout *out_layout) {
-    MbSpan zero_span;
-    memset(&zero_span, 0, sizeof(zero_span));
+    bool ok;
     if (env == NULL || ty == NULL || out_layout == NULL) {
         return false;
     }
+    if (env->layout_depth >= 32u) {
+        ce_set_err(env, MB_CERR_CYCLE, ty->span, "cyclic or deeply nested type layout");
+        return false;
+    }
+    env->layout_depth += 1u;
+    ok = mb_const_layout_of_type_inner(env, ty, out_layout);
+    env->layout_depth -= 1u;
+    return ok;
+}
+
+static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbTypeLayout *out_layout) {
+    MbSpan zero_span;
+    memset(&zero_span, 0, sizeof(zero_span));
     memset(out_layout, 0, sizeof(*out_layout));
     switch (ty->kind) {
         case MB_TY_PRIM:
@@ -1888,12 +1902,14 @@ bool mb_const_layout_of_type(MbConstEnv *env, const MbType *ty, MbTypeLayout *ou
                     return true;
                 case MB_PRIM_U32:
                 case MB_PRIM_I32:
+                case MB_PRIM_F32:
                 case MB_PRIM_CHAR:
                     out_layout->size = 4u;
                     out_layout->align = 4u;
                     return true;
                 case MB_PRIM_U64:
                 case MB_PRIM_I64:
+                case MB_PRIM_F64:
                     out_layout->size = 8u;
                     out_layout->align = 8u;
                     return true;
@@ -3329,7 +3345,8 @@ static bool eval_const_fn_item(
         ce_set_err(env, MB_CERR_RECURSION_LIMIT, call_span, "const fn recursion depth limit exceeded");
         return false;
     }
-    if (arg_count != fn_item->param_count) {
+    size_t has_self = (fn_item->self_kind != MB_SELF_NONE) ? 1u : 0u;
+    if (arg_count != fn_item->param_count + has_self) {
         ce_set_err(env, MB_CERR_ARITY_MISMATCH, call_span, "const fn argument count mismatch");
         return false;
     }
@@ -3346,8 +3363,12 @@ static bool eval_const_fn_item(
     env->scope_depth += 1u;
     env->cur_call_depth += 1u;
 
-    for (i = 0u; i < arg_count; i += 1u) {
-        MbConstVal arg_v = args[i];
+    if (has_self != 0u) {
+        push_local(env, mb_str_from_cstr("self"), args[0], fn_item->self_kind != MB_SELF_REF, true);
+    }
+
+    for (i = 0u; i < fn_item->param_count; i += 1u) {
+        MbConstVal arg_v = args[i + has_self];
         if (fn_item->params[i].ty != NULL && fn_item->params[i].ty->kind == MB_TY_PRIM) {
             if (!coerce_val_to_prim(env, &arg_v, fn_item->params[i].ty->prim, call_span, &arg_v)) {
                 env->cur_call_depth -= 1u;
@@ -4746,7 +4767,8 @@ static bool eval_expr_flow(
 
         case MB_EXPR_MATCH: {
             MbConstVal scrut;
-            if (!eval_expr_flow(env, expr->lhs, MB_PRIM_NONE, &scrut, flow)) {
+            const MbExpr *scrut_e = (expr->cond != NULL) ? expr->cond : expr->lhs;
+            if (!eval_expr_flow(env, scrut_e, MB_PRIM_NONE, &scrut, flow)) {
                 return false;
             }
             if (flow->kind != MB_FLOW_NONE) {
@@ -5083,6 +5105,8 @@ static const char *ce_prim_mangle_name(MbPrimKind p) {
         case MB_PRIM_I64:   return "i64";
         case MB_PRIM_I128:  return "i128";
         case MB_PRIM_ISIZE: return "isize";
+        case MB_PRIM_F32:   return "f32";
+        case MB_PRIM_F64:   return "f64";
         case MB_PRIM_CHAR:  return "char";
         case MB_PRIM_STR:   return "str";
         case MB_PRIM_NEVER: return "never";
@@ -5221,6 +5245,14 @@ void mb_const_mangle_type_into(MbConstEnv *env, MbStrBuf *sb, const MbType *ty) 
     switch (ty->kind) {
         case MB_TY_PRIM:
             mb_strbuf_push_cstr(sb, ce_prim_mangle_name(ty->prim));
+            return;
+        case MB_TY_CONST_VAL:
+            if (ty->const_is_bool) {
+                mb_strbuf_push_cstr(sb, ty->array_len != 0u ? "ctrue" : "cfalse");
+            } else {
+                mb_strbuf_push_char(sb, 'c');
+                mb_strbuf_push_u64(sb, ty->array_len);
+            }
             return;
         case MB_TY_TYPE_PARAM: {
             const MbType *bound = (env != NULL) ? lookup_type_param(env, ty->name) : NULL;

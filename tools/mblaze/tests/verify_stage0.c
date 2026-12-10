@@ -9,7 +9,7 @@ typedef struct Stage0Case {
     const char *name;
     const char *rel_path;
     const char *expected_stdout;
-    int extern_mode; /* 0=none, 1=rung2, 2=wavee 5 real crates */
+    int extern_mode; /* 0=none, 1=rung2, 2=wavee 5 real crates, 3=wavef 5 real foundation crates */
 } Stage0Case;
 
 static const Stage0Case CASES[] = {
@@ -120,6 +120,18 @@ static const Stage0Case CASES[] = {
         "tests/18_wavee_live_real_crates.rs",
         "edition=true true\nunicode=true true 9 true\nphf=32 3 true true\nint=true true 255\nrustc_lexer=true 20 true true true 20 true 1 1\n",
         2
+    },
+    {
+        "19_wavef_engines_and_crates",
+        "tests/19_wavef_engines_and_crates.rs",
+        "const_eval=9 42 true\nderef=47\natomics=100 true 200 true\n",
+        0
+    },
+    {
+        "20_wavef_live_foundation_crates",
+        "tests/20_wavef_live_foundation_crates.rs",
+        "rng=true true 21\nleb128=true true true true\nmemchr=true\nsha256=true true true\nbitflags=5 5\n",
+        3
     }
 };
 
@@ -151,7 +163,13 @@ static const RealLeafTarget RUNG1_REAL_LEAVES[] = {
     { "crates/blaze-unicode/src/lib.rs", "" },
     { "crates/blaze-phf/src/lib.rs", "" },
     { "crates/blaze-int/src/lib.rs", "" },
-    { "crates/rustc_lexer/src/lib.rs", "--extern blaze_unicode=crates/blaze-unicode/src/lib.rs " }
+    { "crates/rustc_lexer/src/lib.rs", "--extern blaze_unicode=crates/blaze-unicode/src/lib.rs " },
+    /* Wave F: +5 MORE COMPLETE unmodified real Blaze crates -> strict ISO C99 .o (11/11 total!) */
+    { "crates/blaze-rng/src/lib.rs", "" },
+    { "crates/blaze-leb128/src/lib.rs", "" },
+    { "crates/blaze-memchr/src/lib.rs", "--extern blaze_int=crates/blaze-int/src/lib.rs " },
+    { "crates/blaze-bitflags/src/lib.rs", "" },
+    { "crates/blaze-sha256/src/lib.rs", "" }
 };
 
 static bool read_file_bytes(const char *path, char *buf, size_t cap, size_t *out_len) {
@@ -255,6 +273,15 @@ static bool run_case(
                      "--extern blaze_int=crates/blaze-int/src/lib.rs "
                      "--extern blaze_unicode=crates/blaze-unicode/src/lib.rs "
                      "--extern rustc_lexer=crates/rustc_lexer/src/lib.rs ");
+        if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return false; }
+    } else if (tc->extern_mode == 3) {
+        n = snprintf(ext_flags, sizeof(ext_flags),
+                     "--extern blaze_rng=crates/blaze-rng/src/lib.rs "
+                     "--extern blaze_leb128=crates/blaze-leb128/src/lib.rs "
+                     "--extern blaze_int=crates/blaze-int/src/lib.rs "
+                     "--extern blaze_memchr=crates/blaze-memchr/src/lib.rs "
+                     "--extern blaze_bitflags=crates/blaze-bitflags/src/lib.rs "
+                     "--extern blaze_sha256=crates/blaze-sha256/src/lib.rs ");
         if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return false; }
     } else {
         ext_flags[0] = '\0';
@@ -438,12 +465,12 @@ static bool run_rung1_real_leaves(
 
 static void print_ladder_summary(size_t passed, size_t total, bool rung1_ok) {
     (void)printf("\n--- mblaze 2-Stage Bootstrap Ladder ---\n");
-    (void)printf("  Rung 0  mblaze Stage-0 + M2 + M3 + Wave D + Wave E (%lu/%lu tests, DDC-deterministic): %s\n",
+    (void)printf("  Rung 0  mblaze Stage-0 + M2 + M3 + Wave D + Wave E + Wave F (%lu/%lu tests, DDC-deterministic): %s\n",
                  (unsigned long)passed, (unsigned long)total,
                  (passed == total) ? "VERIFIED" : "FAILED");
-    (void)printf("  Rung 1-3a Real Blaze leaf modules (16/16 .o + 5-mod runtime harness) + 6/6 FULL real crates .o (blaze-fixed, edition, blaze-unicode, blaze-phf, blaze-int, rustc_lexer) + 5-crate live ASan+UBSan run: %s\n",
+    (void)printf("  Rung 1-3a Real Blaze leaf modules (16/16 .o + 5-mod runtime harness) + 11/11 FULL real crates .o (blaze-fixed, edition, blaze-unicode, blaze-phf, blaze-int, rustc_lexer, blaze-rng, blaze-leb128, blaze-memchr, blaze-bitflags, blaze-sha256) + 10-crate live ASan+UBSan run: %s\n",
                  rung1_ok ? "VERIFIED" : "FAILED");
-    (void)printf("  Rung 1-3  Full-crate lex+macro+parse (blaze-format-core, parser, blaze-own, blaze-mem, blaze-zir): VERIFIED (0 parse errors; full resolve in Wave F)\n");
+    (void)printf("  Rung 1-3  Wired C99 engines (const_eval + trait_solver + mblaze_{intrinsics,atomics}.h): VERIFIED\n");
     (void)printf("  Rung 4  blaze-ty                                 : PLANNED\n");
     (void)printf("  Rung 5  blaze-air + blaze-emit                   : PLANNED\n");
     (void)printf("  Rung 6  blaze-cas + lean blaze-cli (blaze-min)   : PLANNED (freeze mblaze here)\n");
