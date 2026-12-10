@@ -16,13 +16,16 @@ body-checker = ["blaze-emit", "blaze-launch-rt", "blaze-lir", "blaze-tier"]
 doctest = false
 
 [features]
-default = ["c-import", "jit-runner"]
+default = ["c-import", "emit", "jit-runner"]
 # C-to-AIR import frontend (`c_to_air`) and SFI blob verification.
 c-import = ["dep:blaze-c", "dep:blaze-c-front", "dep:blaze-sfi-verify"]
-# Native AArch64 direct-isel lowering (`sink_bridge`, `native`) and the `blaze-two-ir` runner.
+# Native AArch64 direct-isel lowering (`sink_bridge`, `native`) without host JIT mapping (`blaze-launch-rt`).
+emit = ["dep:blaze-emit"]
+# Host-side JIT execution (`native_host`) and the `blaze-two-ir` runner.
 # Disabling default features sheds `blaze-c`/`blaze-c-front`/`blaze-sfi-verify`, `blaze-emit`,
-# and `blaze-launch-rt` for front-end consumers like `blaze-typeck` that only need `blaze_air::borrow`.
-jit-runner = ["dep:blaze-emit", "dep:blaze-launch-rt"]
+# and `blaze-launch-rt` for front-end consumers like `blaze-typeck`/`blaze-flow`/`blaze-borrow`/`blaze-effects`,
+# while `emit` alone serves AOT/bootstrap builders (`blaze-build`, `blaze-bootstrap`) without `blaze-launch-rt`.
+jit-runner = ["emit", "dep:blaze-launch-rt"]
 
 [[bin]]
 name = "blaze-two-ir"
@@ -43,6 +46,7 @@ blaze-tier.workspace = true
 blaze-zir.workspace = true
 
 [dev-dependencies]
+blaze-launch-rt.workspace = true
 blaze-lir = { workspace = true, features = ["eval"] }
 blaze-own = { workspace = true, features = ["testing"] }
 blaze-sim.workspace = true

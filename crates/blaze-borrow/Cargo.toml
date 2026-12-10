@@ -15,7 +15,9 @@ doctest = false
 
 # core and blaze-own only beside the crates it joins; the allocator is a value the caller passes.
 [dependencies]
-blaze-air.workspace = true
+# Path dep with `default-features = false` so `blaze-borrow` only pulls `blaze_air::borrow`
+# and sheds `blaze-c`, `blaze-emit`, and `blaze-launch-rt`.
+blaze-air = { path = "../blaze-air", default-features = false }
 blaze-flow.workspace = true
 blaze-typeck.workspace = true
 blaze-own.workspace = true

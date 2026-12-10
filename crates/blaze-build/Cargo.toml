@@ -16,8 +16,8 @@ doctest = false
 [dependencies]
 # The input: the body form (`BodyView`), the check's record (`Checked`), portable types.
 blaze-typeck.workspace = true
-# Portable AIR, verified target lowering, and the sink bridge.
-blaze-air.workspace = true
+# Portable AIR, verified target lowering, and the sink bridge (no `c-import` or `jit-runner`).
+blaze-air = { path = "../blaze-air", default-features = false, features = ["emit"] }
 blaze-flow.workspace = true
 # The output: one function's columns, made with `Builder` and checked with `verify`.
 blaze-lir.workspace = true

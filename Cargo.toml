@@ -89,6 +89,8 @@ std-allow-rust = [
     "blaze-air",
     "blaze-alloc-count",
     "blaze-audit",
+    # Stage-1 bootstrap compiler binary: thin std OS CLI over #![no_std] core (must not depend on bstd/blaze-std).
+    "blaze-bootstrap",
     "blaze-build",
     "blaze-build-script",
     "blaze-bytes",
@@ -359,6 +361,7 @@ blaze-base-tools = { path = "crates/blaze-base-tools" }
 blaze-base64 = { path = "crates/blaze-base64" }
 blaze-bitflags = { path = "crates/blaze-bitflags" }
 blaze-blake3 = { path = "crates/blaze-blake3" }
+blaze-bootstrap = { path = "crates/blaze-bootstrap" }
 blaze-borrow = { path = "crates/blaze-borrow" }
 blaze-build = { path = "crates/blaze-build" }
 blaze-build-script = { path = "crates/blaze-build-script" }
