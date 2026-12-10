@@ -758,7 +758,7 @@ pub(crate) enum PendingGoal {
 }
 
 /// Where a diagnostic points, before ranges are looked up.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum At {
     Expr(ExprId),
     Pat(PatId),

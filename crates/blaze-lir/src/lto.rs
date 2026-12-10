@@ -3986,7 +3986,12 @@ impl<A: Allocator> OptimizedBodies<'_, A> {
             let Some(ob) = self.bodies.get(idx) else {
                 break;
             };
-            let Some(imp) = ob.imported_refs.iter().find(|r| r.caller_ref == reference) else {
+            let Some(imp) = ob
+                .imported_refs
+                .binary_search_by_key(&reference, |r| r.caller_ref)
+                .ok()
+                .and_then(|pos| ob.imported_refs.get(pos))
+            else {
                 break;
             };
             from = imp.source_body;
@@ -5208,12 +5213,22 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
         if !imps.is_empty()
             && let Some(ob) = lto.bodies.get_mut(idx)
         {
+            let existing_len = ob.imported_refs.len();
+            ob.imported_refs.reserve(imps.len());
             for &imp in imps.iter() {
-                if !ob.imported_refs.iter().any(|r| r.caller_ref == imp.caller_ref) {
+                if ob.imported_refs
+                    .get(..existing_len)
+                    .unwrap_or(&[])
+                    .binary_search_by_key(&imp.caller_ref.0, |r| r.caller_ref.0)
+                    .is_err()
+                {
                     ob.imported_refs.push(imp);
                 }
             }
-            ob.imported_refs.sort_unstable_by_key(|r| r.caller_ref.0);
+            if ob.imported_refs.len() > existing_len {
+                ob.imported_refs.sort_unstable_by_key(|r| r.caller_ref.0);
+                ob.imported_refs.dedup_by_key(|r| r.caller_ref.0);
+            }
         }
     }
 
@@ -5285,18 +5300,28 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
                     } else {
                         inlined.func
                     };
+                    ob.read.reserve(inlined.read.len());
                     for r in inlined.read {
-                        if !ob.read.contains(&r) {
-                            ob.read.push(r);
-                        }
+                        ob.read.push(r);
                     }
                     ob.read.sort_unstable();
+                    ob.read.dedup();
+                    let existing_len = ob.imported_refs.len();
+                    ob.imported_refs.reserve(inlined.imported_refs.len());
                     for imp in inlined.imported_refs {
-                        if !ob.imported_refs.iter().any(|r| r.caller_ref == imp.caller_ref) {
+                        if ob.imported_refs
+                            .get(..existing_len)
+                            .unwrap_or(&[])
+                            .binary_search_by_key(&imp.caller_ref.0, |r| r.caller_ref.0)
+                            .is_err()
+                        {
                             ob.imported_refs.push(imp);
                         }
                     }
-                    ob.imported_refs.sort_unstable_by_key(|r| r.caller_ref.0);
+                    if ob.imported_refs.len() > existing_len {
+                        ob.imported_refs.sort_unstable_by_key(|r| r.caller_ref.0);
+                        ob.imported_refs.dedup_by_key(|r| r.caller_ref.0);
+                    }
                     ob.summary = FnSummary::compute(ob.func.view(), &alloc);
                     post_summaries.insert(body_id, ob.summary);
                 }

@@ -3293,10 +3293,16 @@ fn apply_round<A: Allocator + Copy>(
     func.locs.clear();
     func.block_starts.clear();
     func.block_kinds.clear();
+    func.ops.reserve(total_virtual);
+    func.flags.reserve(total_virtual);
+    func.tys.reserve(total_virtual);
+    func.data.reserve(total_virtual);
+    func.attrs.reserve(total_virtual);
+    func.locs.reserve(total_virtual);
 
     // Virtual value map: `[0..len]` for original instructions, `[len..len + promotions.len()]` for promoted params.
     let mut full_map = filled(total_virtual, NONE, &alloc);
-    let mut fixups: Vec<Fixup, A> = Vec::new_in(alloc);
+    let mut fixups: Vec<Fixup, A> = Vec::with_capacity_in(len, alloc);
 
     let resolve_virtual = |old_v: u32, cur_block: usize| -> u32 {
         if promotions.is_empty() {
@@ -3349,20 +3355,26 @@ fn apply_round<A: Allocator + Copy>(
             set_at(&mut full_map, inst, new_idx);
         }
 
-        // 2. Newly promoted parameters for block `b`.
-        for (promo_idx, promo) in promotions.iter().enumerate() {
-            if promo.succ != b_u32 {
-                continue;
+        // 2. Newly promoted parameters for block `b` (`promotions` is sorted by `succ`).
+        if !promotions.is_empty() {
+            let promo_start = promotions.partition_point(|pr| pr.succ < b_u32);
+            let promo_end = promo_start
+                + promotions
+                    .get(promo_start..)
+                    .unwrap_or(&[])
+                    .partition_point(|pr| pr.succ == b_u32);
+            for promo_idx in promo_start..promo_end {
+                let promo = promotions[promo_idx];
+                let new_idx = to_u32(func.ops.len());
+                let src_ty = at(view.tys, to_idx(promo.m_param_inst), 0);
+                func.ops.push(Op::Param.to_byte());
+                func.flags.push(0);
+                func.tys.push(src_ty);
+                func.data.push(0);
+                func.attrs.push(0);
+                func.locs.push(0);
+                set_at(&mut full_map, len.saturating_add(promo_idx), new_idx);
             }
-            let new_idx = to_u32(func.ops.len());
-            let src_ty = at(view.tys, to_idx(promo.m_param_inst), 0);
-            func.ops.push(Op::Param.to_byte());
-            func.flags.push(0);
-            func.tys.push(src_ty);
-            func.data.push(0);
-            func.attrs.push(0);
-            func.locs.push(0);
-            set_at(&mut full_map, len.saturating_add(promo_idx), new_idx);
         }
 
         // 2b. Zero-operand constants hoisted from `M` into entry block `0`.
@@ -3579,13 +3591,25 @@ fn emit_target<A: Allocator>(
     func: &mut Func<A>,
     fixups: &mut Vec<Fixup, A>,
 ) {
-    let found = threaded.iter().find(|e| e.pred == b_u32 && e.ordinal == ordinal);
+    let found = threaded
+        .binary_search_by_key(&(b_u32, ordinal), |e| (e.pred, e.ordinal))
+        .ok()
+        .and_then(|pos| threaded.get(pos));
+    let promos_for = |succ: u32| -> &[Promotion] {
+        if promotions.is_empty() {
+            return &[];
+        }
+        let start = promotions.partition_point(|pr| pr.succ < succ);
+        let tail = promotions.get(start..).unwrap_or(&[]);
+        let len = tail.partition_point(|pr| pr.succ == succ);
+        tail.get(..len).unwrap_or(&[])
+    };
     if let Some(te) = found {
         let dest = te.target.block;
         let m_params = view.params(Block(te.m_block));
-        let promo_count = promotions.iter().filter(|pr| pr.succ == dest).count();
+        let dest_promos = promos_for(dest);
         func.extra.push(dest);
-        func.extra.push(to_u32(te.target.args_len.saturating_add(promo_count)));
+        func.extra.push(to_u32(te.target.args_len.saturating_add(dest_promos.len())));
         for k in 0..te.target.args_len {
             let sv = at(view.extra, te.target.args_start + k, 0);
             let sv_idx = to_idx(sv);
@@ -3597,27 +3621,23 @@ fn emit_target<A: Allocator>(
             fixups.push(Fixup { place: func.extra.len(), in_data: false });
             func.extra.push(resolve_virtual(substituted, b_idx));
         }
-        for promo in promotions {
-            if promo.succ == dest {
-                let arg = at(view.extra, orig_args_start + to_idx(promo.m_param_idx), 0);
-                fixups.push(Fixup { place: func.extra.len(), in_data: false });
-                func.extra.push(resolve_virtual(arg, b_idx));
-            }
+        for promo in dest_promos {
+            let arg = at(view.extra, orig_args_start + to_idx(promo.m_param_idx), 0);
+            fixups.push(Fixup { place: func.extra.len(), in_data: false });
+            func.extra.push(resolve_virtual(arg, b_idx));
         }
     } else {
-        let promo_count = promotions.iter().filter(|pr| pr.succ == orig_target).count();
+        let dest_promos = promos_for(orig_target);
         func.extra.push(orig_target);
-        func.extra.push(to_u32(orig_n.saturating_add(promo_count)));
+        func.extra.push(to_u32(orig_n.saturating_add(dest_promos.len())));
         for k in 0..orig_n {
             let ov = at(view.extra, orig_args_start + k, 0);
             fixups.push(Fixup { place: func.extra.len(), in_data: false });
             func.extra.push(resolve_virtual(ov, b_idx));
         }
-        for promo in promotions {
-            if promo.succ == orig_target {
-                fixups.push(Fixup { place: func.extra.len(), in_data: false });
-                func.extra.push(resolve_virtual(promo.m_param_inst, b_idx));
-            }
+        for promo in dest_promos {
+            fixups.push(Fixup { place: func.extra.len(), in_data: false });
+            func.extra.push(resolve_virtual(promo.m_param_inst, b_idx));
         }
     }
 }
@@ -3783,6 +3803,7 @@ pub fn thread_jumps<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
             break;
         }
 
+        round_edges.sort_unstable_by_key(|e| (e.pred, e.ordinal));
         let threaded_func = apply_round(
             &v,
             &round_edges,

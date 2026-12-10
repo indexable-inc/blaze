@@ -37,6 +37,7 @@
 //! - `try_assemble_bounds_via_registered_opaques`: no opaque storage; a self type that is a
 //!   variable gives the forced ambiguity that function falls back to.
 
+use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::{Alloc, Vec};
 
 use crate::assembly::{AStep, BuiltinSource, Cand, Cx, Done, Merger, Rule as CandRule, Source, Step, Via};
@@ -804,9 +805,10 @@ const MOST_REVEALING_PAIRS: u32 = 1 << 16;
 ///
 /// `false`: not equal; the caller's probe rolls back what bound.
 fn eq_revealing<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, term: Ty, alias: Ty, value: Ty) -> Result<bool, Stop> {
-    let mut work: Vec<(Ty, Ty), Alloc<'_>> = Vec::new_in(cx.alloc);
-    let mut assumed: Vec<(Ty, Ty), Alloc<'_>> = Vec::new_in(cx.alloc);
-    assumed.push((cx.resolve(term), cx.resolve(alias)));
+    let mut work: Vec<(Ty, Ty), Alloc<'_>> = Vec::with_capacity_in(16, cx.alloc);
+    let mut assumed: Set<(Ty, Ty), FixedState, Alloc<'_>> =
+        Set::new(SetOpts { hasher: FixedState, alloc: cx.alloc, capacity: Some(8) });
+    assumed.insert((cx.resolve(term), cx.resolve(alias)));
     work.push((term, value));
     let mut pairs = 0u32;
     while let Some((a, b)) = work.pop() {
@@ -834,10 +836,9 @@ fn eq_revealing<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, term: Ty, alias: Ty
         }
         let opaque = |k: TyKind| matches!(k, TyKind::Alias(Rigid::No, AliasKind::Opaque, ..));
         if opaque(ka) || opaque(kb) {
-            if assumed.contains(&(a, b)) {
+            if !assumed.insert((a, b)) {
                 continue;
             }
-            assumed.push((a, b));
             if opaque(ka) {
                 let h = reveal_one(cx, a)?;
                 work.push((h, b));
