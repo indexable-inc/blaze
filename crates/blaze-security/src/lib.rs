@@ -13,6 +13,13 @@
 //!    `unsafe` block invalidates its `def_hash` and fails CI immediately.
 //! 4. [`signing`]: Constant-time RFC 8032 Ed25519 signing paired with strict `blaze-ed25519`
 //!    verification.
+//! 5. [`tlog`]: Threshold M-of-N Ed25519 release verification (`ThresholdPolicy`,
+//!    `SignerSignature`, `verify_threshold`, `verify_release_threshold`) and RFC 6962 / Go-sumdb
+//!    style append-only BLAKE3 Merkle Transparency Log (`LogEntry`, `SignedTreeHead`,
+//!    `InclusionProof`, `ConsistencyProof`, `verify_inclusion`, `verify_consistency`).
+//! 6. [`cap_lock`]: Capability-pinned `Blaze.lock` anti-escalation verifier (`CapLockEntry`,
+//!    `CapLockDiff`, `CapEscalationError`, `verify_lock_transition`, `encode_cap_lock`,
+//!    `decode_cap_lock`) rejecting silent capability or `unsafe_digest` escalations.
 
 #![no_std]
 #![feature(register_tool, custom_inner_attributes)]
@@ -21,14 +28,22 @@
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![forbid(unsafe_code)]
 
+pub mod cap_lock;
 pub mod pkg_caps;
 pub mod sbom;
 pub mod signing;
+pub mod tlog;
 pub mod unsafe_audit;
 
 #[cfg(test)]
 mod tests;
 
+pub use cap_lock::{
+    CAP_LOCK_MAGIC, CAP_LOCK_PROOF_DOMAIN, CAP_LOCK_VERSION, CapEscalationApproval,
+    CapEscalationError, CapLockAdded, CapLockCodecError, CapLockDiff, CapLockEntry, CapLockRemoved,
+    CapLockUpdate, MAX_CAP_LOCK_BYTES, MAX_CAP_LOCK_ENTRIES, decode_cap_lock, encode_cap_lock,
+    verify_lock_transition, verify_lock_transition_with_approvals,
+};
 pub use pkg_caps::{
     CAP_SANDBOX_PROOF_DOMAIN, CapKind, CapMask, CapSandboxProof, CapUseSite, CapViolation,
     ObservedPackageCaps, PackageCapPolicy, PolicyParseError, ViolationKind,
@@ -41,6 +56,16 @@ pub use sbom::{
     sign_sbom, verify_attestation,
 };
 pub use signing::{Ed25519SigningKey, Encoding, Refused, VerifyingKey, verify, verify_parts};
+pub use tlog::{
+    ConsistencyProof, InclusionProof, LogEntry, MAX_CONSISTENCY_PROOF_HASHES,
+    MAX_MERKLE_PROOF_HASHES, RELEASE_SIGN_DOMAIN, SignedTreeHead, SignerSignature,
+    TLOG_ENTRY_DOMAIN, TLOG_LEAF_PREFIX, TLOG_NODE_PREFIX, TLOG_STH_SIGN_DOMAIN, ThresholdError,
+    ThresholdPolicy, ThresholdProof, TlogError, build_consistency_proof, build_inclusion_proof,
+    compute_merkle_root, hash_children, hash_empty_tree, hash_leaf, sign_release_payload,
+    sign_tree_head, verify_consistency, verify_inclusion, verify_release_in_log,
+    verify_release_in_log_after, verify_release_threshold, verify_signed_tree_head,
+    verify_threshold, verify_threshold_parts,
+};
 pub use unsafe_audit::{
     SignedUnsafeApproval, TrustedAuditor, UNSAFE_AUDIT_DOMAIN, UNSAFE_DEF_HASH_DOMAIN,
     UNSAFE_PROOF_DOMAIN, UnsafeAuditFailure, UnsafeAuditFailureKind, UnsafeAuditProof,
