@@ -2,8 +2,9 @@
 #
 # Runs inside a digest-pinned minimal Debian bookworm-slim container with zero cargo, zero rustc,
 # zero Python, minimal PATH, and SOURCE_DATE_EPOCH=0. Builds `tools/mblaze` with two independent
-# ISO C99 compilers (clang and gcc) under `-fsanitize=undefined` and proves byte-for-byte SHA-256
-# identity of emitted C99 across both compilers.
+# ISO C99 compilers (clang and gcc) under `-fsanitize=undefined`, runs `verify_stage0 --ladder`
+# under both compilers, and runs `verify_chain --cc1 clang --cc2 gcc` to prove byte-for-byte
+# SHA-256 identity of emitted C99 across all Rung 0 / Rung 1 / Rung 1a targets.
 name: mblaze-bootstrap
 
 on:
@@ -75,8 +76,8 @@ jobs:
           export PATH="/usr/bin:/bin"
           export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
 
-          if [ ! -d tools/mblaze/src ] || [ ! -d tools/mblaze/runtime ] || [ ! -f tools/mblaze/tests/verify_stage0.c ]; then
-            echo "::error::tools/mblaze/{src,runtime,tests/verify_stage0.c} not found" >&2
+          if [ ! -d tools/mblaze/src ] || [ ! -d tools/mblaze/runtime ] || [ ! -f tools/mblaze/tests/verify_stage0.c ] || [ ! -f tools/mblaze/src/verify_chain.c ]; then
+            echo "::error::tools/mblaze/{src,runtime,src/verify_chain.c,tests/verify_stage0.c} not found" >&2
             exit 1
           fi
 
@@ -94,15 +95,14 @@ jobs:
 
           work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/mblaze-ddc.XXXXXXXX")
           trap 'rm -rf -- "$work"' EXIT
-          mkdir -p "$work/ddc/clang" "$work/ddc/gcc"
 
-          # Collect sources in deterministic LC_ALL=C sorted order.
+          # Collect mblaze compiler sources in deterministic LC_ALL=C sorted order (excluding standalone verify_chain.c).
           src_files=()
           while IFS= read -r f; do
             [ -n "$f" ] && src_files+=("$f")
-          done < <(find tools/mblaze/src -maxdepth 1 -type f -name '*.c' | sort)
+          done < <(find tools/mblaze/src -maxdepth 1 -type f -name '*.c' ! -name 'verify_chain.c' | sort)
           if [ "${#src_files[@]}" -eq 0 ]; then
-            echo "::error::no C sources found in tools/mblaze/src" >&2
+            echo "::error::no mblaze C sources found in tools/mblaze/src" >&2
             exit 1
           fi
 
@@ -110,48 +110,36 @@ jobs:
           ubsan_flags=(-fsanitize=undefined -fno-sanitize-recover=all)
           ubsan_str="-fsanitize=undefined -fno-sanitize-recover=all"
 
-          echo "::group::Build mblaze with clang (ISO C99 + UBSan)"
+          echo "::group::Build mblaze, verify_stage0, and verify_chain with clang (ISO C99 + UBSan)"
           timeout -k 10 60 clang "${c99_flags[@]}" "${ubsan_flags[@]}" "${src_files[@]}" -o "$work/mblaze-clang"
           timeout -k 10 60 clang "${c99_flags[@]}" tools/mblaze/tests/verify_stage0.c -o "$work/verify_stage0-clang"
+          timeout -k 10 60 clang "${c99_flags[@]}" "${ubsan_flags[@]}" tools/mblaze/src/verify_chain.c -o "$work/verify_chain"
           echo "::endgroup::"
 
-          echo "::group::Build mblaze with gcc (ISO C99 + UBSan)"
+          echo "::group::Build mblaze and verify_stage0 with gcc (ISO C99 + UBSan)"
           timeout -k 10 60 gcc "${c99_flags[@]}" "${ubsan_flags[@]}" "${src_files[@]}" -o "$work/mblaze-gcc"
           timeout -k 10 60 gcc "${c99_flags[@]}" tools/mblaze/tests/verify_stage0.c -o "$work/verify_stage0-gcc"
           echo "::endgroup::"
 
-          echo "::group::Stage-0 verification (clang + UBSan)"
-          timeout -k 10 60 "$work/verify_stage0-clang" --ladder "$work/mblaze-clang" tools/mblaze clang "$ubsan_str"
+          echo "::group::Stage-0 + Rung-1a ladder verification (clang + UBSan)"
+          timeout -k 10 120 "$work/verify_stage0-clang" --ladder "$work/mblaze-clang" tools/mblaze clang "$ubsan_str"
           echo "::endgroup::"
 
-          echo "::group::Stage-0 verification (gcc + UBSan)"
-          timeout -k 10 60 "$work/verify_stage0-gcc" --ladder "$work/mblaze-gcc" tools/mblaze gcc "$ubsan_str"
+          echo "::group::Stage-0 + Rung-1a ladder verification (gcc + UBSan)"
+          timeout -k 10 120 "$work/verify_stage0-gcc" --ladder "$work/mblaze-gcc" tools/mblaze gcc "$ubsan_str"
           echo "::endgroup::"
 
-          echo "::group::Diverse Double-Compiling (clang vs gcc emitted C99 SHA-256 identity)"
-          test_cases=()
-          while IFS= read -r t; do
-            [ -n "$t" ] && test_cases+=("$t")
-          done < <(find tools/mblaze/tests -maxdepth 1 -type f -name '[0-9][0-9]_*.rs' | sort)
-          if [ "${#test_cases[@]}" -eq 0 ]; then
-            echo "::error::no Stage-0 .rs test cases found in tools/mblaze/tests" >&2
+          echo "::group::2-Family Diverse Double-Compiling (verify_chain --cc1 clang --cc2 gcc)"
+          chain_log="$work/verify_chain.log"
+          timeout -k 10 120 "$work/verify_chain" --mblaze-dir tools/mblaze --cc1 clang --cc2 gcc | tee "$chain_log"
+          if ! grep -Fq 'DDC MODE: INDEPENDENT COMPILER FAMILIES' "$chain_log"; then
+            echo "::error::verify_chain did not execute 2-family independent DDC (clang vs gcc)" >&2
             exit 1
           fi
-
-          for rs in "${test_cases[@]}"; do
-            base=$(basename "$rs" .rs)
-            out_clang="$work/ddc/clang/${base}.c"
-            out_gcc="$work/ddc/gcc/${base}.c"
-            timeout -k 5 30 "$work/mblaze-clang" "$rs" -o "$out_clang"
-            timeout -k 5 30 "$work/mblaze-gcc" "$rs" -o "$out_gcc"
-            sha_clang=$(sha256sum "$out_clang" | awk '{print $1}')
-            sha_gcc=$(sha256sum "$out_gcc" | awk '{print $1}')
-            if [ "$sha_clang" != "$sha_gcc" ] || ! cmp -s "$out_clang" "$out_gcc"; then
-              echo "::error::DDC mismatch for $rs (clang=$sha_clang gcc=$sha_gcc)" >&2
-              exit 1
-            fi
-            printf 'DDC OK  %s  %s.c\n' "$sha_clang" "$base"
-          done
+          if ! grep -Fq 'VERIFIED (SHA-256 match)' "$chain_log"; then
+            echo "::error::verify_chain did not report VERIFIED (SHA-256 match)" >&2
+            exit 1
+          fi
           echo "::endgroup::"
 
           sums="${RUNNER_TEMP:-/tmp}/SHA256SUMS.mblaze"
@@ -160,7 +148,14 @@ jobs:
             find tools/mblaze/src -maxdepth 1 -type f \( -name '*.c' -o -name '*.h' \)
             find tools/mblaze/runtime -maxdepth 1 -type f -name '*.h'
           } | sort | xargs -r sha256sum >> "$sums"
-          (cd "$work/ddc/clang" && find . -maxdepth 1 -type f -name '*.c' | sed 's|^\./||' | sort | xargs -r sha256sum | sed 's|  |  ddc/|') >> "$sums"
+          awk '/^  \[Rung / { hash = $3; path = $4; print hash "  ddc:" path }' "$chain_log" >> "$sums"
+          manifest_line=$(grep -E '^[[:space:]]*MANIFEST SHA-256' "$chain_log" | sed 's/^[[:space:]]*//')
+          ddc_count=$(awk '/^  \[Rung / { c++ } END { print c + 0 }' "$chain_log")
+          if [ "$ddc_count" -eq 0 ] || [ -z "$manifest_line" ]; then
+            echo "::error::failed to extract DDC target hashes or manifest digest from verify_chain output" >&2
+            exit 1
+          fi
+          printf '# %s\n' "$manifest_line" >> "$sums"
 
           # Verify every source hash entry in the generated attestation manifest.
           grep -E '  tools/mblaze/' "$sums" | sha256sum -c - >/dev/null
@@ -170,7 +165,7 @@ jobs:
             printf -- '- **Container:** `debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e`\n'
             printf -- '- **Environment:** `SOURCE_DATE_EPOCH=0`, `TZ=UTC`, `LC_ALL=C`, `PATH=/usr/bin:/bin`, `-fsanitize=undefined -fno-sanitize-recover=all`\n'
             printf -- '- **Compilers:** `%s` vs `%s`\n' "$(clang --version | head -n 1)" "$(gcc --version | head -n 1)"
-            printf -- '- **DDC-identical C99 test outputs:** `%d/%d`\n\n' "${#test_cases[@]}" "${#test_cases[@]}"
+            printf -- '- **2-Family DDC (`verify_chain --cc1 clang --cc2 gcc`):** `%d/%d` targets byte-identical (`%s`)\n\n' "$ddc_count" "$ddc_count" "$manifest_line"
             printf '<details><summary><code>SHA256SUMS.mblaze</code></summary>\n\n```text\n'
             cat "$sums"
             printf '```\n</details>\n'
