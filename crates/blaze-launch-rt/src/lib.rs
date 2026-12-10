@@ -85,6 +85,7 @@ pub mod retired;
 pub mod run_mode;
 #[cfg(unix)]
 pub mod sample;
+pub mod shm_jit_ring;
 #[cfg(unix)]
 pub mod signals;
 pub mod stub_wait;
@@ -95,6 +96,7 @@ pub mod table;
 pub mod telemetry;
 #[cfg(unix)]
 pub mod threads;
+pub mod tier0_dispatch;
 #[cfg(unix)]
 pub mod tls;
 pub mod jit_debug;
@@ -118,5 +120,16 @@ pub use control::{ControlError, Ready, Start, ready, run};
 pub use drive::{Config, Driver, EditError, Error, Place, REACH, Records};
 #[cfg(unix)]
 pub use records::Loaded;
+pub use shm_jit_ring::{
+    DonePushStatus, DrainReport, EnqueueStatus, PromoteDone, PromoteKind, PromoteReq,
+    ShmPromoteRing, ShmPromoteRingHeader, ShmRingConfig, ShmRingError, ShmRingStats,
+};
 pub use stub_wait::{Answer, Waiters};
 pub use table::{Birth, Event, Mutator, Shared, Told};
+pub use tier0_dispatch::{
+    BackgroundPromoteService, BackgroundPromoteStats, CallOutcome, CompiledCodeRecord,
+    DispatchError, DispatchInitError, DispatchMetricsSnapshot, ExecutedTier, HOT_PROMOTE_THRESHOLD,
+    NativePromoteCompiler, NativeSlotInvoker, OSR_BACKEDGE_THRESHOLD, OsrPollOutcome,
+    PersistentCodeStore, PollPromoteOutcome, PromoteBatchReport, PromoteSource, SlotRuntimeState,
+    SlotStateKind, Tier0DispatchConfig, Tier0DispatchRuntime, Tier0Interpreter,
+};
