@@ -219,14 +219,14 @@ theorem regionOutlives_trans {a b c : RegionDepth}
 theorem local_frame_cannot_escape_to_caller (ownerDepth : RegionDepth) (hLocal : ownerDepth ≥ 1) :
     ¬ RegionOutlives ownerDepth 0 := by
   intro h
-  unfold RegionOutlives at h
+  dsimp [RegionOutlives, RegionDepth] at h hLocal
   omega
 
 /-- No reference to an inner lexical `region` can escape into a strictly outer `region`. -/
 theorem inner_region_cannot_escape_to_outer (inner outer : RegionDepth) (hStrict : outer < inner) :
     ¬ RegionOutlives inner outer := by
   intro h
-  unfold RegionOutlives at h
+  dsimp [RegionOutlives, RegionDepth] at h hStrict
   omega
 
 /-! ### 4. Alive2-Style `AIR` Translation Validation Refinement (`AirRefines`) -/

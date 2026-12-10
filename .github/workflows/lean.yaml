@@ -1,4 +1,4 @@
-# Lean formal verification proofs (pure Rust `lean_gate` runner, built by blaze).
+# Lean formal verification proofs (pinned Lean 4 / Lake, zero external bootstrap deps).
 # Standalone path-gated workflow so Lean never spawns on normal PRs.
 name: lean
 on:
@@ -34,9 +34,6 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/script
-        with:
-          job: lean
       # On self-hosted runners (ix-cpu-32), ~/.elan persists on local NVMe natively; seed
       # workspace-local .lake dirs from $HOME/.blaze/lean-cache so actions/checkout clean never
       # wipes Mathlib or core .oleans, with zero Actions cache tarball traffic.
@@ -78,7 +75,12 @@ jobs:
       - name: elan 4.2.4 and the pinned Lean
         run: |
           set -euo pipefail
-          pin=$(cat lean/lean-toolchain)
+          pin=$(tr -d '[:space:]' < lean/lean-toolchain)
+          analysis_pin=$(tr -d '[:space:]' < lean/analysis/lean-toolchain)
+          if [ "$pin" != "$analysis_pin" ]; then
+            echo "::error::lean-toolchain mismatch: lean/ ($pin) vs lean/analysis/ ($analysis_pin)"
+            exit 1
+          fi
           lake="$HOME/.elan/toolchains/$(echo "$pin" | sed 's|/|--|g; s|:|---|g')/bin/lake"
           if [ ! -x "$lake" ]; then
             case "$RUNNER_ARCH" in
@@ -93,8 +95,109 @@ jobs:
             "$HOME/.elan/bin/elan" toolchain install "$pin"
           fi
           "$lake" --version
+          echo "PINNED_LAKE=$lake" >> "$GITHUB_ENV"
       - name: verify Lean proofs
-        run: '"$BLAZE_SCRIPTS/lean_gate" ''{"command": "check"}'''
+        run: |
+          set -euo pipefail
+          lake="$PINNED_LAKE"
+
+          check_axioms_output() {
+            local label="$1"
+            local log_file="$2"
+            local expected_count="$3"
+            awk -v label="$label" -v expected="$expected_count" '
+              BEGIN {
+                allowed["propext"] = 1
+                allowed["Classical.choice"] = 1
+                allowed["Quot.sound"] = 1
+                count = 0
+                cur = ""
+              }
+              function flush_cur(    rest, n, i, a, parts) {
+                if (cur == "") return
+                if (match(cur, /^\047[^\047]+\047 does not depend on any axioms/)) {
+                  count++
+                } else if (match(cur, /^\047[^\047]+\047 depends on axioms: \[[^\]]*\]/)) {
+                  count++
+                  rest = cur
+                  sub(/^[^\[]*\[/, "", rest)
+                  sub(/\].*$/, "", rest)
+                  n = split(rest, parts, ",")
+                  for (i = 1; i <= n; i++) {
+                    a = parts[i]
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", a)
+                    if (a != "" && !(a in allowed)) {
+                      printf "::error::%s: disallowed axiom `%s` in line: %s\n", label, a, cur > "/dev/stderr"
+                      bad = 1
+                    }
+                  }
+                }
+                cur = ""
+              }
+              /^\047/ { flush_cur(); cur = $0; next }
+              /^[[:space:]]/ && cur != "" { cur = cur " " $0; next }
+              { flush_cur() }
+              END {
+                flush_cur()
+                if (bad) exit 1
+                if (count < expected) {
+                  printf "::error::%s: expected at least %d checked theorems, saw %d\n", label, expected, count > "/dev/stderr"
+                  exit 1
+                }
+                printf "%s: ok (%d theorems checked; only propext/Classical.choice/Quot.sound)\n", label, count
+              }
+            ' "$log_file"
+          }
+
+          run_theorems_json_axioms() {
+            local pkg="$1"
+            local dir="$2"
+            local tmp_lean="$RUNNER_TEMP/Axioms_${pkg}.lean"
+            local tmp_log="$RUNNER_TEMP/axioms_${pkg}.log"
+            {
+              jq -r --arg pkg "$pkg" '.theorems[] | select(.package == $pkg) | "import " + .module' lean/theorems.json | sort -u
+              echo ""
+              jq -r --arg pkg "$pkg" '.theorems[] | select(.package == $pkg) | "#print axioms " + .name' lean/theorems.json
+            } > "$tmp_lean"
+            local expected
+            expected=$(jq -r --arg pkg "$pkg" '[.theorems[] | select(.package == $pkg)] | length' lean/theorems.json)
+            if [ "$expected" -gt 0 ]; then
+              (cd "$dir" && "$lake" env lean "$tmp_lean") > "$tmp_log" 2>&1 || { cat "$tmp_log"; exit 1; }
+              check_axioms_output "theorems.json ($pkg)" "$tmp_log" "$expected"
+            fi
+          }
+
+          echo "=== 1. Build lean/ (all defaultTargets including BlazeSemantics) ==="
+          core_log="$RUNNER_TEMP/lake-core.log"
+          (cd lean && "$lake" build) 2>&1 | tee "$core_log"
+          if grep -Eq "declaration uses ['\`]sorry['\`]" "$core_log"; then
+            echo "::error::lean/ build contains sorry declarations!"
+            exit 1
+          fi
+
+          echo "=== 2. Audit BlazeSemantics kernel axioms ==="
+          sem_axioms_log="$RUNNER_TEMP/blazesemantics-axioms.log"
+          (cd lean && "$lake" env lean BlazeSemantics/Axioms.lean) 2>&1 | tee "$sem_axioms_log"
+          sem_expected=$(grep -c '^#print axioms ' lean/BlazeSemantics/Axioms.lean)
+          check_axioms_output "BlazeSemantics" "$sem_axioms_log" "$sem_expected"
+
+          echo "=== 3. Audit lean/theorems.json (core) ==="
+          run_theorems_json_axioms core lean
+
+          echo "=== 4. Build lean/analysis (Mathlib) & audit theorems ==="
+          if ! find lean/analysis/.lake/packages/mathlib/.lake/build -maxdepth 5 -name '*.olean' -print -quit 2>/dev/null | grep -q .; then
+            (cd lean/analysis && "$lake" exe cache get)
+          else
+            echo "Mathlib .olean cache already populated in lean/analysis; skipping lake exe cache get"
+          fi
+          analysis_log="$RUNNER_TEMP/lake-analysis.log"
+          (cd lean/analysis && "$lake" build) 2>&1 | tee "$analysis_log"
+          if grep -Eq "declaration uses ['\`]sorry['\`]" "$analysis_log"; then
+            echo "::error::lean/analysis build contains sorry declarations!"
+            exit 1
+          fi
+          run_theorems_json_axioms analysis lean/analysis
+          echo "ALL LEAN PROOFS VERIFIED WITH ZERO SORRYS AND STANDARD KERNEL AXIOMS ONLY."
       - name: save .lake caches to local NVMe
         if: always() && runner.environment == 'self-hosted'
         env:

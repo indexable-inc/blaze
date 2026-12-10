@@ -68,7 +68,9 @@ private theorem natOrdInt_ne_gt_iff (a b : Int) : natOrdInt a b ≠ .gt ↔ a �
   · simp only [hlt, ↓reduceIte]
     exact ⟨fun _ => by omega, fun _ => by decide⟩
   · by_cases heq : a = b
-    · simp only [hlt, heq, ↓reduceIte]
+    · subst heq
+      have hself : ¬ (a < a) := by omega
+      simp only [hself, ↓reduceIte]
       exact ⟨fun _ => by omega, fun _ => by decide⟩
     · simp only [hlt, heq, ↓reduceIte]
       exact ⟨fun h => absurd rfl h, fun hle => by omega⟩
@@ -76,13 +78,12 @@ private theorem natOrdInt_ne_gt_iff (a b : Int) : natOrdInt a b ≠ .gt ↔ a �
 private theorem natOrdInt_eq_lt_iff (a b : Int) : natOrdInt a b = .lt ↔ a < b := by
   unfold natOrdInt
   by_cases hlt : a < b
-  · simp only [hlt, ↓reduceIte]
-    exact ⟨fun _ => hlt, fun _ => rfl⟩
+  · simp [hlt]
   · by_cases heq : a = b
-    · simp only [hlt, heq, ↓reduceIte]
-      exact ⟨fun h => absurd h (by decide), fun h => absurd h hlt⟩
-    · simp only [hlt, heq, ↓reduceIte]
-      exact ⟨fun h => absurd h (by decide), fun h => absurd h hlt⟩
+    · subst heq
+      have hself : ¬ (a < a) := by omega
+      simp [hself]
+    · simp [hlt, heq]
 
 theorem nat_ord_trans_le (a b c : Int)
     (hab : natOrdInt a b ≠ .gt) (hbc : natOrdInt b c ≠ .gt) : natOrdInt a c ≠ .gt := by
@@ -106,7 +107,7 @@ theorem rev_ord_lawful_generic {α : Type} {cmp : α → α → Ordering} (h : L
     LawfulOrd (fun a b => (cmp a b).swap) where
   reflexive := by
     intro a
-    simpa only [h.reflexive, Ordering.swap]
+    simp only [h.reflexive, Ordering.swap]
   antisymmetric := by
     intro a b
     rw [h.antisymmetric a b, swap_swap]
@@ -146,7 +147,7 @@ theorem rev_ord_lawful_generic {α : Type} {cmp : α → α → Ordering} (h : L
       | eq =>
         -- If `cmp c a` were `.gt`, then `cmp a c = .lt`, contradicting `cmp b a = .lt` & `cmp b c = .eq`.
         have hbc_eq : cmp b c = .eq := by
-          simpa only [h.antisymmetric b c, hcb_val, Ordering.swap]
+          simp only [h.antisymmetric b c, hcb_val, Ordering.swap]
         have hca_le : cmp c a ≠ .gt := by
           have hba_le : cmp b a ≠ .gt := by rw [hba]; decide
           exact h.transitive_le c b a hcb hba_le
@@ -155,7 +156,7 @@ theorem rev_ord_lawful_generic {α : Type} {cmp : α → α → Ordering} (h : L
         | gt => exact absurd hca_val hca_le
         | eq =>
           have hac_eq : cmp a c = .eq := by
-            simpa only [h.antisymmetric a c, hca_val, Ordering.swap]
+            simp only [h.antisymmetric a c, hca_val, Ordering.swap]
           have hbc_le : cmp a c ≠ .gt := by rw [hac_eq]; decide
           have hbc_lt : cmp b c = .lt := h.transitive_lt b a c hba hbc_le
           rw [hbc_eq] at hbc_lt
@@ -198,7 +199,9 @@ private theorem natOrdNat_ne_gt_iff (a b : Nat) : natOrdNat a b ≠ .gt ↔ a �
   · simp only [hlt, ↓reduceIte]
     exact ⟨fun _ => by omega, fun _ => by decide⟩
   · by_cases heq : a = b
-    · simp only [hlt, heq, ↓reduceIte]
+    · subst heq
+      have hself : ¬ (a < a) := by omega
+      simp only [hself, ↓reduceIte]
       exact ⟨fun _ => by omega, fun _ => by decide⟩
     · simp only [hlt, heq, ↓reduceIte]
       exact ⟨fun h => absurd rfl h, fun hle => by omega⟩
@@ -206,13 +209,12 @@ private theorem natOrdNat_ne_gt_iff (a b : Nat) : natOrdNat a b ≠ .gt ↔ a �
 private theorem natOrdNat_eq_lt_iff (a b : Nat) : natOrdNat a b = .lt ↔ a < b := by
   unfold natOrdNat
   by_cases hlt : a < b
-  · simp only [hlt, ↓reduceIte]
-    exact ⟨fun _ => hlt, fun _ => rfl⟩
+  · simp [hlt]
   · by_cases heq : a = b
-    · simp only [hlt, heq, ↓reduceIte]
-      exact ⟨fun h => absurd h (by decide), fun h => absurd h hlt⟩
-    · simp only [hlt, heq, ↓reduceIte]
-      exact ⟨fun h => absurd h (by decide), fun h => absurd h hlt⟩
+    · subst heq
+      have hself : ¬ (a < a) := by omega
+      simp [hself]
+    · simp [hlt, heq]
 
 theorem nat_ord_nat_lawful : LawfulOrd natOrdNat where
   reflexive := nat_ord_nat_refl
@@ -297,12 +299,12 @@ private theorem mem_subInterval_of_not_covered (u c : IntInterval) (x : Int)
     · have hlt : u.lo < c.lo := by omega
       refine ⟨{ lo := u.lo, hi := c.lo - 1 }, ?_, ?_⟩
       · simp [hlt]
-      · unfold IntInterval.matches; omega
+      · unfold IntInterval.matches; dsimp; omega
     · have hright : c.hi < x := by omega
       have hgt : c.hi < u.hi := by omega
       refine ⟨{ lo := c.hi + 1, hi := u.hi }, ?_, ?_⟩
       · simp [hgt]
-      · unfold IntInterval.matches; omega
+      · unfold IntInterval.matches; dsimp; omega
 
 private theorem mem_intSubAll_of_not_covered (rem : List IntInterval) (c : IntInterval) (x : Int)
     (hrem : ∃ u ∈ rem, u.matches x) (hc : ¬ c.matches x) :
@@ -315,7 +317,7 @@ private theorem mem_intSubAll_of_not_covered (rem : List IntInterval) (c : IntIn
     rcases hrem with ⟨w, hmem, hw⟩
     simp only [List.mem_cons] at hmem
     rcases hmem with rfl | htail
-    · rcases mem_subInterval_of_not_covered u c x hw hc with ⟨r, hr, hrx⟩
+    · rcases mem_subInterval_of_not_covered w c x hw hc with ⟨r, hr, hrx⟩
       exact ⟨r, by simp [intSubAll, hr], hrx⟩
     · rcases ih ⟨w, htail, hw⟩ with ⟨r, hr, hrx⟩
       exact ⟨r, by simp [intSubAll, hr], hrx⟩
@@ -377,15 +379,17 @@ private theorem subInterval_subset_and_disjoint (u c r : IntInterval)
       · by_cases hlt : u.lo < c.lo
         · simp only [hlt, ↓reduceIte, List.mem_singleton] at hl
           subst hl
-          refine ⟨by omega, fun x hx => ?_⟩
+          refine ⟨by dsimp; omega, fun x hx => ?_⟩
           unfold IntInterval.matches at hx ⊢
+          dsimp at hx ⊢
           omega
         · simp [hlt] at hl
       · by_cases hgt : c.hi < u.hi
         · simp only [hgt, ↓reduceIte, List.mem_singleton] at hrr
           subst hrr
-          refine ⟨by omega, fun x hx => ?_⟩
+          refine ⟨by dsimp; omega, fun x hx => ?_⟩
           unfold IntInterval.matches at hx ⊢
+          dsimp at hx ⊢
           omega
         · simp [hgt] at hrr
 
@@ -505,21 +509,21 @@ theorem Semver.le_trans {a b c : Semver} (hab : a.le b) (hbc : b.le c) : a.le c 
     rcases hbc with g1 | ⟨g1, g2 | ⟨g2, g3⟩⟩ <;> omega
 
 theorem Semver.lt_of_le_of_lt {a b c : Semver} (hab : a.le b) (hbc : b.lt c) : a.lt c := by
-  unfold Semver.le Semver.lt at hab hbc ⊢
+  simp only [Semver.le, Semver.lt] at hab hbc ⊢
   rcases hab with h1 | ⟨h1, h2 | ⟨h2, h3⟩⟩ <;>
     rcases hbc with g1 | ⟨g1, g2 | ⟨g2, g3⟩⟩ <;> omega
 
 theorem Semver.lt_of_lt_of_le {a b c : Semver} (hab : a.lt b) (hbc : b.le c) : a.lt c := by
-  unfold Semver.le Semver.lt at hab hbc ⊢
+  simp only [Semver.le, Semver.lt] at hab hbc ⊢
   rcases hab with h1 | ⟨h1, h2 | ⟨h2, h3⟩⟩ <;>
     rcases hbc with g1 | ⟨g1, g2 | ⟨g2, g3⟩⟩ <;> omega
 
 theorem Semver.le_of_lt {a b : Semver} (h : a.lt b) : a.le b := by
-  unfold Semver.lt Semver.le at h ⊢
+  simp only [Semver.lt, Semver.le] at h ⊢
   rcases h with h1 | ⟨h1, h2 | ⟨h2, h3⟩⟩ <;> omega
 
 theorem Semver.not_lt_of_le {a b : Semver} (h : a.le b) : ¬ b.lt a := by
-  unfold Semver.le Semver.lt at h ⊢
+  simp only [Semver.le, Semver.lt] at h ⊢
   intro hlt
   rcases h with h1 | ⟨h1, h2 | ⟨h2, h3⟩⟩ <;>
     rcases hlt with g1 | ⟨g1, g2 | ⟨g2, g3⟩⟩ <;> omega
@@ -673,7 +677,7 @@ private theorem mem_subRange_of_not_covered (u c : SemverRange) (v : Semver)
          (match u.hi with | some uh => uh.ble c.lo | none => false)) = true
     · simp only [hdisj, ↓reduceIte]
       exact ⟨u, by simp, hu⟩
-    · simp only [hdisj, ↓reduceIte]
+    · simp only [hdisj]
       rcases Semver.lt_or_ge v c.lo with hv_lt_clo | hclo_le_v
       · have hulo_lt_clo : u.lo.blt c.lo = true := by
           rw [Semver.blt_iff]
@@ -695,7 +699,7 @@ private theorem mem_subRange_of_not_covered (u c : SemverRange) (v : Semver)
           cases huh : u.hi with
           | none =>
             refine ⟨{ lo := ch, hi := none }, ?_, ⟨hch_le_v, trivial⟩⟩
-            simp [hch, huh]
+            simp
           | some uh =>
             have hv_lt_uh : v.lt uh := by
               have := hu.2
@@ -705,7 +709,7 @@ private theorem mem_subRange_of_not_covered (u c : SemverRange) (v : Semver)
               rw [Semver.blt_iff]
               exact Semver.lt_of_le_of_lt hch_le_v hv_lt_uh
             refine ⟨{ lo := ch, hi := some uh }, ?_, ⟨hch_le_v, hv_lt_uh⟩⟩
-            simp [hch, huh, hch_lt_uh]
+            simp [hch_lt_uh]
 
 private theorem mem_semverSubAll_of_not_covered (rem : List SemverRange) (c : SemverRange) (v : Semver)
     (hrem : ∃ u ∈ rem, u.matches v) (hc : ¬ c.matches v) :
@@ -718,7 +722,7 @@ private theorem mem_semverSubAll_of_not_covered (rem : List SemverRange) (c : Se
     rcases hrem with ⟨w, hmem, hw⟩
     simp only [List.mem_cons] at hmem
     rcases hmem with rfl | htail
-    · rcases mem_subRange_of_not_covered u c v hw hc with ⟨r, hr, hrv⟩
+    · rcases mem_subRange_of_not_covered w c v hw hc with ⟨r, hr, hrv⟩
       exact ⟨r, by simp [semverSubAll, hr], hrv⟩
     · rcases ih ⟨w, htail, hw⟩ with ⟨r, hr, hrv⟩
       exact ⟨r, by simp [semverSubAll, hr], hrv⟩

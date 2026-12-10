@@ -105,7 +105,8 @@ private theorem nat_or_add_and_eq_add :
           have ho : ((a' + 1) ||| (b' + 1)) % 2 = 0 ∨ ((a' + 1) ||| (b' + 1)) % 2 = 1 := by omega
           have ha : ((a' + 1) &&& (b' + 1)) % 2 = 0 ∨ ((a' + 1) &&& (b' + 1)) % 2 = 1 := by omega
           rcases hx with hx | hx <;> rcases hy with hy | hy <;>
-            rcases ho with ho | ho <;> rcases ha with ha | ha <;> simp_all
+            rcases ho with ho | ho <;> rcases ha with ha | ha <;>
+            simp [hx, hy, ho, ha] at h0_or h0_and ⊢
         have hrec_o : ((a' + 1) ||| (b' + 1)) =
             2 * (((a' + 1) ||| (b' + 1)) / 2) + ((a' + 1) ||| (b' + 1)) % 2 :=
           (Nat.div_add_mod _ 2).symm
@@ -139,7 +140,7 @@ private theorem neg_one_eq_not_zero (w : Nat) :
       omega
     have hmod1 : 1 % 2 ^ (k + 1) = 1 := Nat.mod_eq_of_lt hpow
     rw [hmod1, Nat.mod_eq_of_lt (by omega)]
-    omega
+    simp
 
 /-! ### Certified Rules (`crates/blaze-air/src/rules.blzrules`) -/
 
@@ -326,7 +327,9 @@ theorem sub_and_to_and_not {w : Nat} (x y : BitVec w) :
     cases x.getLsbD i <;> cases y.getLsbD i <;> rfl
   have hsum : (x &&& ~~~y) + (x &&& y) = x := by
     rw [bv_add_eq_or_of_and_zero _ _ hdisj, hor]
-  rw [← hsum, add_sub_cancel_eq]
+  have hcancel := add_sub_cancel_eq (x &&& ~~~y) (x &&& y)
+  rw [hsum] at hcancel
+  exact hcancel
 
 /-- `x | (~x) = -1` for all bit widths `w`. -/
 theorem or_not_self_allones {w : Nat} (x : BitVec w) :
@@ -356,7 +359,7 @@ theorem add_not_one_to_neg {w : Nat} (x : BitVec w) :
   simp only [BitVec.toNat_add, BitVec.toNat_not, BitVec.toNat_ofNat, BitVec.toNat_neg]
   have hx := x.isLt
   cases w with
-  | zero => simp
+  | zero => simp; omega
   | succ k =>
     have hpow : 1 < 2 ^ (k + 1) := by
       have : 1 ≤ 2 ^ k := Nat.one_le_pow k 2 (by omega)
@@ -409,6 +412,6 @@ theorem sub_zero_to_neg {w : Nat} (x : BitVec w) :
     Refines (Outcome.ok (0#w - x)) (Outcome.ok (-x)) := by
   apply refines_ok_of_eq
   apply BitVec.eq_of_toNat_eq
-  simp [BitVec.toNat_sub, BitVec.toNat_neg]
+  simp [BitVec.toNat_neg]
 
 end BlazeLir.BlazeAirRules

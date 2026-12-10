@@ -2,7 +2,7 @@
 # written against, the checked-in models the golden tests hold to the translator's output, and
 # the proofs that live beside each crate's `src/`. No dependency: core Lean only.
 name = "blaze"
-defaultTargets = ["Blaze", "BlazeModel", "BlazeMir", "BlazeValidated", "BlazeGraph", "BlazeCore", "BlazeStd", "BlazeSafety", "BlazeLir", "BlazeAarch64"]
+defaultTargets = ["Blaze", "BlazeModel", "BlazeMir", "BlazeValidated", "BlazeGraph", "BlazeCore", "BlazeStd", "BlazeSafety", "BlazeLir", "BlazeAarch64", "BlazeSemantics"]
 
 # The library (`Blaze.Result`, `Blaze.Scalar`, `Blaze.Slice`, `Blaze.Std`), the semantics of MIR
 # (`Blaze.Mir.*`: syntax, values, `step`, `run`, the proved passes) and their tests.
@@ -64,6 +64,12 @@ globs = ["BlazeLir.+"]
 [[lean_lib]]
 name = "BlazeAarch64"
 globs = ["BlazeAarch64.*"]
+
+# End-to-end formal semantics, declarative verified rewrite table, and certified translation validation
+# (unified over BlazeAarch64 ISA semantics & BlazeLir Alive2 refinement).
+[[lean_lib]]
+name = "BlazeSemantics"
+globs = ["BlazeSemantics.*"]
 
 # The compiled model of `blaze_graph::ledger::fnv1a_from`, for harness/lean_differential.py.
 [[lean_exe]]
