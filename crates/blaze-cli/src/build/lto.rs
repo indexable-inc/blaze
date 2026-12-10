@@ -1695,6 +1695,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     isa: blaze_emit::Isa,
     opt_all: bool,
     fast_dev: bool,
+    failure_policy: crate::code_pool::FailurePolicy,
     lto_mode: blaze_api::LtoMode,
     maker_entry: Option<ItemKey>,
     maker_start: blaze_ladder::run::special::MakerStart,
@@ -1725,6 +1726,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     counts: &mut ExportWalkCounts,
     top_stats: Option<&mut CompileTopStats>,
     phases: &Phases,
+    err: &bstd::out::Out,
     watch: &(dyn blaze_screen::Watch + Sync),
     bin_label: &str,
     frame: &'f Frame,
@@ -1783,7 +1785,8 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
                 RowOutcome::LtoCached(_)
                 | RowOutcome::UnbuiltStub(_)
                 | RowOutcome::DeadStripped
-                | RowOutcome::SkippedColdLazy => None,
+                | RowOutcome::SkippedColdLazy
+                | RowOutcome::Failed => None,
             }
         } else {
             None
@@ -2069,6 +2072,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
         };
         let mut extra_row_lir_keys = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
         let mut extra_row_depths = Vec::new_in(heap.shared());
+        let extra_failures = crate::code_pool::WalkFailureCollector::new_in(heap.shared());
         walk_remaining_parallel(
             cx,
             clock,
@@ -2104,6 +2108,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
             &mut counts.cached,
             &mut counts.unkeyed,
             &mut counts.stubs,
+            &mut counts.failed,
             &mut counts.verify_ns,
             &mut counts.hot_selected,
             &mut counts.cold_skipped,
@@ -2112,6 +2117,8 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
             &mut counts.balanced_bodies,
             None,
             &mut extra_row_depths,
+            failure_policy,
+            &extra_failures,
             top_stats,
             None,
             watch,
@@ -2120,6 +2127,24 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
             frame,
             heap,
         )?;
+        if !extra_failures.is_empty() {
+            let mut report = blaze_own::String::new_in(heap.shared());
+            let (total, unique_signatures) = extra_failures
+                .format_dedup_report(failure_policy, &mut report)
+                .unwrap_or((extra_failures.len(), 0));
+            watch.see(blaze_screen::Step::Says);
+            for line in report.as_str().lines() {
+                err.line(cx, line)?;
+            }
+            return Err(box_err(
+                ExportCliError::WalkFailures {
+                    total,
+                    unique_signatures,
+                    policy: failure_policy,
+                },
+                heap,
+            ));
+        }
         flush_worker_typed_batches(
             lent,
             &mut pending_typed_batches,

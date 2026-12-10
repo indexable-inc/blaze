@@ -378,9 +378,13 @@ pub(super) enum RowOutcome {
     /// Non-root, non-address-taken helper completely inlined into every caller during ThinLTO and
     /// dead-stripped before machine-code emission; skipped cleanly at assemble time.
     DeadStripped,
-    /// Cold symbol skipped during `--bundle-hot` parallel hot compilation; lazily compiled through
+    /// Cold symbol skipped during `--bundle=hot` parallel hot compilation; lazily compiled through
     /// `CodePool` / Tier-0 on first call at runtime.
     SkippedColdLazy,
+    /// Walk row that failed or panicked under `FailurePolicy::KeepGoing`; recorded in
+    /// `WalkFailureCollector` and surfaced in the deduplicated post-walk crash report before
+    /// exiting non-zero.
+    Failed,
 }
 
 /// Domain separator for `BLZLRS01` LIR-only walk stub pointers in `HomeCodeStore` (`Namespace::LOCAL`).

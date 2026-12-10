@@ -93,6 +93,13 @@ pub enum ExportCliError {
     },
     /// Stepping an instance/static/TLS row in the reachability walk failed.
     Walk { symbol: [u8; 32], shown: ErrorText },
+    /// One or more reached symbols failed or panicked during a `FailurePolicy::KeepGoing` sweep
+    /// (full deduplicated crash report already emitted on `stderr`).
+    WalkFailures {
+        total: usize,
+        unique_signatures: usize,
+        policy: crate::code_pool::FailurePolicy,
+    },
     /// One or more reached functions emitted unbuilt stubs (stubs are always refused).
     UnbuiltStubs { count: usize },
     /// Parallel code worker `worker` could not make its names records (run_names.rs `names_in`),
@@ -231,6 +238,11 @@ impl fmt::Display for ExportCliError {
                 Hex(symbol)
             ),
             ExportCliError::Walk { symbol, shown } => write!(f, "blaze build: compiling symbol {}: {} (engine_export.rs)", Hex(symbol), shown.as_str()),
+            ExportCliError::WalkFailures { total, unique_signatures, policy } => write!(
+                f,
+                "blaze build: {total} symbol(s) failed/panicked across {unique_signatures} unique signature(s) (on-failure={})",
+                policy.as_str()
+            ),
             ExportCliError::UnbuiltStubs { count } => write!(f, "blaze build: refused {count} unbuilt stub(s)"),
             ExportCliError::WorkerNames { worker, why } => write!(f, "blaze build: code worker {worker} made no names records, so it compiles nothing: {why} (engine_export.rs `run_export_worker_epoch`)"),
             ExportCliError::WorkerFrame { worker, why } => write!(f, "blaze build: code worker {worker} could not reserve its frame, so it compiles nothing: {why} (engine_export.rs `run_export_code_worker`)"),

@@ -821,10 +821,10 @@ fn self_upgrade_build_argv<'a>(
     words.push("--bin");
     words.push("blaze");
     if hot {
-        words.push("--bundle-hot");
+        words.push("--bundle=hot");
         words.push("--fast-dev");
     } else {
-        words.push("--bundle");
+        words.push("--bundle=all");
         if fast_dev {
             words.push("--fast-dev");
         }
@@ -1517,13 +1517,13 @@ mod tests {
             hot.as_slice(),
             &[
                 "blaze", "build", "/repo", "-p", "blaze-cli", "--bin", "blaze",
-                "--bundle-hot", "--fast-dev", "--pgo-profile", "pgo.blzpgo", "-o", "/tmp/out",
+                "--bundle=hot", "--fast-dev", "--pgo-profile", "pgo.blzpgo", "-o", "/tmp/out",
             ]
         );
         let full = self_upgrade_build_argv(None, false, false, None, "/tmp/out2", alloc);
         assert_eq!(
             full.as_slice(),
-            &["blaze", "build", "-p", "blaze-cli", "--bin", "blaze", "--bundle", "-o", "/tmp/out2"]
+            &["blaze", "build", "-p", "blaze-cli", "--bin", "blaze", "--bundle=all", "-o", "/tmp/out2"]
         );
     }
 }

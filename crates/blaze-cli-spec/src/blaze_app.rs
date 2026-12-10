@@ -144,6 +144,40 @@ const LTO_VALUES: &[PossibleValue<'static>] = &[
     },
 ];
 
+const BUNDLE_SCOPE_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue {
+        name: "hot",
+        help: "Compile ONLY PGO-hot/entry symbols in parallel and leave cold symbols lazy (CodePool/Tier-0; default when `--bundle` has no value)",
+        ..
+    },
+    PossibleValue {
+        name: "all",
+        help: "Embed all reachable JIT code in a self-contained portable executable",
+        ..
+    },
+];
+
+const ON_FAILURE_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue {
+        name: "keep-going",
+        help: "Keep scanning all remaining reachable symbols/tests after a failure or panic and emit a deduplicated crash report (default)",
+        ..
+    },
+    PossibleValue {
+        name: "fail-fast",
+        help: "Abort immediately on the first failing or panicking symbol/test",
+        ..
+    },
+];
+
+const ON_FAILURE_OPT: OptSpec<'static> = OptSpec {
+    long: "on-failure",
+    value_name: "POLICY",
+    help: "Explicit abort policy on failure/panic (`keep-going` default, `fail-fast`)",
+    possible_values: ON_FAILURE_VALUES,
+    ..
+};
+
 const REPL_EDITION_VALUES: &[PossibleValue<'static>] = &[
     PossibleValue { name: "blaze-2026.11", help: "Blaze 2026.11 edition (implicit bstd prelude)", .. },
     PossibleValue { name: "2024", help: "Standard Rust 2024 edition", .. },
@@ -348,16 +382,6 @@ const BUILD_FLAGS: &[FlagSpec<'static>] = &[
     NO_REFLECT_PATCHES,
     NO_PATCHES,
     FlagSpec {
-        long: "bundle",
-        help: "Embed all reachable JIT code in a self-contained executable",
-        ..
-    },
-    FlagSpec {
-        long: "bundle-hot",
-        help: "Compile ONLY PGO-hot/entry symbols in parallel and leave cold symbols lazy (CodePool/Tier-0)",
-        ..
-    },
-    FlagSpec {
         long: "fast-dev",
         help: "Fast dev codegen (-O0): skip expensive multi-pass optimization on cold/dev functions",
         ..
@@ -433,6 +457,15 @@ const BUILD_OPTS: &[OptSpec<'static>] = &[
         possible_values: EMIT_VALUES,
         ..
     },
+    OptSpec {
+        long: "bundle",
+        value_name: "SCOPE",
+        default_missing_value: Some("hot"),
+        help: "Bundle JIT code into an executable (`hot` default: PGO-hot/entry symbols with lazy cold Tier-0; `all`: full standalone closure)",
+        possible_values: BUNDLE_SCOPE_VALUES,
+        ..
+    },
+    ON_FAILURE_OPT,
     OptSpec {
         long: "lto",
         value_name: "MODE",
@@ -973,6 +1006,7 @@ const TEST_FLAGS: &[FlagSpec<'static>] = &[
 
 const TEST_OPTS: &[OptSpec<'static>] = &[
     STACK_PROTECTOR,
+    ON_FAILURE_OPT,
     OptSpec {
         long: "manifest-path",
         value_name: "PATH",
@@ -2402,7 +2436,7 @@ const SELF_UPGRADE_CMD: CommandSpec<'static> = CommandSpec {
     flags: &[
         FlagSpec {
             long: "hot",
-            help: "Fast self-iteration: build with `--bundle-hot --fast-dev` (compiles only hot/entry symbols, leaves cold symbols lazy)",
+            help: "Fast self-iteration: build with `--bundle=hot --fast-dev` (compiles only hot/entry symbols, leaves cold symbols lazy)",
             ..
         },
         FlagSpec {
@@ -3863,13 +3897,37 @@ mod tests {
             let help = format_help_with_path_in(command, path.as_slice(), false, alloc).expect("nested help");
             assert!(help.as_str().contains("--json"));
         }
-        let Ok(ParseOutcome::Matched(hot_build)) =
-            parse_in(&BLAZE_APP, &["build", "--bundle-hot", "--fast-dev", "-p", "blaze-cli"], alloc)
-        else {
-            panic!("expected Matched for `blaze build --bundle-hot --fast-dev`");
+        let Ok(ParseOutcome::Matched(hot_build)) = parse_in(
+            &BLAZE_APP,
+            &["build", "--bundle=hot", "--fast-dev", "--on-failure=keep-going", "-p", "blaze-cli"],
+            alloc,
+        ) else {
+            panic!("expected Matched for `blaze build --bundle=hot --fast-dev --on-failure=keep-going`");
         };
-        assert!(hot_build.flag("bundle-hot"));
+        assert_eq!(hot_build.opt("bundle"), Some("hot"));
         assert!(hot_build.flag("fast-dev"));
+        assert_eq!(hot_build.opt("on-failure"), Some("keep-going"));
+        let Ok(ParseOutcome::Matched(bare_bundle)) =
+            parse_in(&BLAZE_APP, &["build", "--bundle", "-p", "blaze-cli"], alloc)
+        else {
+            panic!("expected Matched for bare `blaze build --bundle`");
+        };
+        assert_eq!(bare_bundle.opt("bundle"), Some("hot"));
+        let Ok(ParseOutcome::Matched(all_bundle)) = parse_in(
+            &BLAZE_APP,
+            &["build", "--bundle=all", "--on-failure=fail-fast", "-p", "blaze-cli"],
+            alloc,
+        ) else {
+            panic!("expected Matched for `blaze build --bundle=all --on-failure=fail-fast`");
+        };
+        assert_eq!(all_bundle.opt("bundle"), Some("all"));
+        assert_eq!(all_bundle.opt("on-failure"), Some("fail-fast"));
+        let Ok(ParseOutcome::Matched(test_policy)) =
+            parse_in(&BLAZE_APP, &["test", "--on-failure=fail-fast", "-p", "blaze-cli"], alloc)
+        else {
+            panic!("expected Matched for `blaze test --on-failure=fail-fast`");
+        };
+        assert_eq!(test_policy.opt("on-failure"), Some("fail-fast"));
         let Ok(ParseOutcome::Matched(self_up)) =
             parse_in(&BLAZE_APP, &["self", "upgrade", "--hot", "--fast-dev"], alloc)
         else {

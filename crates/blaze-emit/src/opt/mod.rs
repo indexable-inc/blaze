@@ -218,7 +218,7 @@ pub enum EmitProfile {
 }
 
 /// High-level optimization tier mapping CLI build modes (`--fast-dev`, cold `--bundle` /
-/// `--bundle-hot`, PGO-hot functions, and `--release`) cleanly onto [`EmitProfile`]:
+/// `--bundle=hot`, PGO-hot functions, and `--release`) cleanly onto [`EmitProfile`]:
 ///
 /// - [`OptTier::FastDev`]: `-O0`-equivalent fast dev codegen (`EmitProfile::Fast`). Skips all
 ///   expensive multi-pass optimizations (SROA, `aegraph` GVN, LICM, BCE, inlining, peephole
@@ -271,8 +271,8 @@ impl OptTier {
 
     /// Selects the canonical [`OptTier`] for one function given build flags and PGO heat:
     /// - `--release` (without `--fast-dev`): [`OptTier::Release`]
-    /// - PGO-hot functions in dev / `--bundle` / `--bundle-hot` / `--fast-dev`: [`OptTier::Balanced`]
-    /// - Cold / non-hot functions in dev / `--bundle` / `--bundle-hot` / `--fast-dev`: [`OptTier::FastDev`]
+    /// - PGO-hot functions in dev / `--bundle=all` / `--bundle=hot` / `--fast-dev`: [`OptTier::Balanced`]
+    /// - Cold / non-hot functions in dev / `--bundle=all` / `--bundle=hot` / `--fast-dev`: [`OptTier::FastDev`]
     #[inline]
     pub const fn for_function(fast_dev: bool, is_release: bool, is_pgo_hot: bool) -> Self {
         if is_release && !fast_dev {

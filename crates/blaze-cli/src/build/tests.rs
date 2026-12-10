@@ -3775,6 +3775,8 @@ fn export_completeness_fixture(
                     Some("export-app"),
                     TargetTriple::host().expect("supported host"),
                     false,
+                    false,
+                    crate::code_pool::FailurePolicy::KeepGoing,
                     select_incremental_layout(false, true),
                     blaze_api::LinkMode::Incremental,
                     blaze_api::LtoMode::Thin,

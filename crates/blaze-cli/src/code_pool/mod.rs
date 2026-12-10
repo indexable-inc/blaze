@@ -16,6 +16,7 @@
 //! (`crates/blaze-cli/src/code_pool/worker.rs`).
 
 pub(crate) mod body_cache;
+pub(crate) mod failure;
 pub(crate) mod permit;
 pub(crate) mod procs;
 pub(crate) mod progress;
@@ -29,6 +30,7 @@ pub(crate) use body_cache::{
 };
 #[cfg(test)]
 pub(crate) use body_cache::{compile_blzlir_to_opt_in, encode_built_lir_in};
+pub(crate) use failure::{FailurePolicy, WalkFailureCollector};
 pub(crate) use permit::PoolGrant;
 pub(crate) use procs::{
     PROCS_HAND_WAIT, PROCS_WAIT, PoolClock, ProcsAnswer, ProcsRelayError, ProcsSide,

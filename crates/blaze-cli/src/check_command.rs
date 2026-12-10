@@ -179,9 +179,14 @@ pub(crate) fn refuse_not_taken(flags: &crate::Flags<'_>) -> Result<(), CliError>
             "--compile-all is `blaze build`'s (eagerly compiles all reachable functions in parallel without AOT linking)",
         ));
     }
-    if flags.bundle || flags.bundle_hot || flags.fast_dev {
+    if flags.bundle.is_some() || flags.fast_dev {
         return Err(CliError::Usage(
-            "--bundle, --bundle-hot, and --fast-dev are `blaze build`'s",
+            "--bundle and --fast-dev are `blaze build`'s",
+        ));
+    }
+    if flags.failure_policy.is_some() {
+        return Err(CliError::Usage(
+            "--on-failure is `blaze build` / `blaze test`'s",
         ));
     }
     if flags.open == blaze_run::viewer::OpenExplore::Open {

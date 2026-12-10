@@ -1369,7 +1369,17 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
                     ExportCliError::Decode {
                         symbol: symbol.0,
                         what: "skipped cold lazy row",
-                        shown: owned_str("bundle-hot skipped cold row reached standalone AOT assemble (Rule 3)", heap.alloc()),
+                        shown: owned_str("bundle=hot skipped cold row reached standalone AOT assemble (Rule 3)", heap.alloc()),
+                    },
+                    heap,
+                ));
+            }
+            RowOutcome::Failed => {
+                return Err(box_err(
+                    ExportCliError::Decode {
+                        symbol: symbol.0,
+                        what: "failed walk row",
+                        shown: owned_str("failed walk row reached assemble phase (Rule 3)", heap.alloc()),
                     },
                     heap,
                 ));

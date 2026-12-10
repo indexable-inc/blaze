@@ -1059,7 +1059,18 @@ pub(crate) fn run(
                 };
                 let silent = blaze_screen::Unwatched;
                 let test_res = crate::engine_start::run_tests_status(
-                    cx, standing, &packages, None, &launch, clock, rng, phases, &silent, false, None, None,
+                    cx,
+                    standing,
+                    &packages,
+                    None,
+                    &launch,
+                    clock,
+                    rng,
+                    phases,
+                    &silent,
+                    false,
+                    crate::code_pool::FailurePolicy::KeepGoing,
+                    None,
                 );
                 // The group is closed after `test_res` is taken apart, so a refused write never
                 // returns with the test result (and the error it may hold) still unhandled.

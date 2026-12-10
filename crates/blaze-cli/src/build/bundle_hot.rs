@@ -1,4 +1,4 @@
-//! Sans-IO PGO `--bundle-hot` symbol filter and call-graph hot-set planner (Rules 3, 14, 18, 23).
+//! Sans-IO PGO `--bundle=hot` symbol filter and call-graph hot-set planner (Rules 3, 14, 18, 23).
 //!
 //! Compiles ONLY the ~3k–5k hot/entry symbols in parallel across all workers and leaves cold
 //! symbols to lazy on-demand `CodePool` / Tier-0 dispatch when invoked at runtime:
@@ -16,7 +16,39 @@ use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_ladder::body_ids::RowKind;
 use blaze_own::{AVec, Alloc, Vec};
 
-/// Default cap on pre-compiled hot symbols in `--bundle-hot` mode (~3k–5k hot/entry symbols).
+/// Explicit bundle closure scope for `blaze build --bundle=<hot|all>` (Rule 3, Rule 30).
+///
+/// Intentionally does NOT implement `Default` so internal entry points must specify the exact
+/// bundle closure scope explicitly rather than silently compiling 200k+ cold symbols.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum BundleScope {
+    /// Compile ONLY PGO-hot/entry symbols in parallel and leave cold symbols lazy (`CodePool`/Tier-0).
+    Hot = 0,
+    /// Embed all reachable JIT code in a self-contained portable executable.
+    All = 1,
+}
+
+impl BundleScope {
+    /// Parses CLI `--bundle=<SCOPE>` strictly (refuses unknown values loudly, Rule 3).
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "hot" => Some(Self::Hot),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hot => "hot",
+            Self::All => "all",
+        }
+    }
+}
+
+/// Default cap on pre-compiled hot symbols in `--bundle=hot` mode (~3k–5k hot/entry symbols).
 pub(crate) const DEFAULT_HOT_MAX_SYMBOLS: usize = 5_000;
 
 /// Default call-graph depth bound when no `BPG1` PGO profile exists yet.
@@ -35,10 +67,10 @@ pub(crate) const DEFAULT_FALLBACK_HOT_CRATES: &[&str] = &[
 /// argument parsing, and top-level dispatch start with zero cold traps.
 pub(crate) const FALLBACK_ENTRY_SPINE_DEPTH: u32 = 2;
 
-/// Loud, explicit diagnostic emitted when `--bundle-hot` runs before any `BPG1` profile exists.
-pub(crate) const FALLBACK_NO_BPG1_NOTICE: &str = "note: bundle-hot: no BPG1 PGO profile found; falling back to entry-bounded call-graph (max_depth=6) + hot crates (blaze-cli, blaze-ladder, blaze-air, blaze-emit, blaze-cas)";
+/// Loud, explicit diagnostic emitted when `--bundle=hot` runs before any `BPG1` profile exists.
+pub(crate) const FALLBACK_NO_BPG1_NOTICE: &str = "note: bundle=hot: no BPG1 PGO profile found; falling back to entry-bounded call-graph (max_depth=6) + hot crates (blaze-cli, blaze-ladder, blaze-air, blaze-emit, blaze-cas)";
 
-/// Tuning parameters for `--bundle-hot`.
+/// Tuning parameters for `--bundle=hot`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct HotBundleConfig {
     pub(crate) max_hot_symbols: usize,
@@ -81,7 +113,7 @@ pub(crate) enum HotRowDecision {
     SkipColdLazy,
 }
 
-/// Summary telemetry emitted by `--bundle-hot` and reported in `--stats`.
+/// Summary telemetry emitted by `--bundle=hot` and reported in `--stats`.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct HotBundleSummary {
     pub(crate) total_reachable: usize,
@@ -98,7 +130,7 @@ pub(crate) struct HotBundleSummary {
     pub(crate) verify_ns: u64,
 }
 
-/// Sans-IO hot-symbol classifier for `--bundle-hot`.
+/// Sans-IO hot-symbol classifier for `--bundle=hot`.
 pub(crate) struct HotBundlePolicy {
     config: HotBundleConfig,
     pgo_hot_symbols: Option<Set<[u8; 32], FixedState, Alloc<'static>>>,
@@ -343,7 +375,7 @@ mod tests {
         out
     }
 
-    /// Rule 23 causal proof for `--bundle-hot` with `BPG1` PGO:
+    /// Rule 23 causal proof for `--bundle=hot` with `BPG1` PGO:
     /// - Filters out cold symbols (`compiled_count < total_reachable`, `cold_skipped > 0`)
     /// - Keeps EVERY PGO-hot symbol and entry root present (`pgo_hot_hits == hot_count > 0`)
     /// - Routes hot symbols to `OptTier::Balanced` and cold/fallback to `OptTier::FastDev`.
@@ -436,7 +468,7 @@ mod tests {
         );
     }
 
-    /// Rule 23 causal proof for `--bundle-hot` fallback when no `BPG1` exists yet:
+    /// Rule 23 causal proof for `--bundle=hot` fallback when no `BPG1` exists yet:
     /// - Emits a loud informative fallback notice
     /// - Compiles depth <= 6 in hot crates (`blaze-cli`, `blaze-ladder`, `blaze-air`, `blaze-emit`, `blaze-cas`)
     /// - Skips cold crates past depth 2 and any symbol past depth 6!
@@ -474,5 +506,15 @@ mod tests {
             policy.classify_row(sym(5), Some("blaze_ladder"), 3, false, RowKind::Instance, 0),
             HotRowDecision::CompileHot { reason: HotReason::FallbackHotCrateDepth, opt_tier: OptTier::FastDev }
         );
+    }
+
+    #[test]
+    fn bundle_scope_parse_is_strict_and_explicit() {
+        assert_eq!(BundleScope::parse("hot"), Some(BundleScope::Hot));
+        assert_eq!(BundleScope::parse("all"), Some(BundleScope::All));
+        assert_eq!(BundleScope::parse(""), None);
+        assert_eq!(BundleScope::parse("full"), None);
+        assert_eq!(BundleScope::Hot.as_str(), "hot");
+        assert_eq!(BundleScope::All.as_str(), "all");
     }
 }

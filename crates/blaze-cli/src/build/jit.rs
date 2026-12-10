@@ -178,6 +178,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
     budget: JitRootBudget<'_>,
     image: Option<&mut AVec<'_, u8>>,
     hot_filter: Option<&super::bundle_hot::HotBundlePolicy>,
+    failure_policy: crate::code_pool::FailurePolicy,
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
 ) -> Result<(StubCheckWalkSummary, JitRootsCommitted), CliError> {
@@ -342,7 +343,9 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
             lto_producer_digest: dev_producer_digest,
             walk_lto_capture: None,
             hot_filter,
+            failure_policy,
             phases,
+            err: standing.err,
             watch,
             bin_label: picked.bin,
             frame,
@@ -891,7 +894,7 @@ pub(super) struct JitBuildSummary<'f> {
 
 /// Default `blaze build` (JIT-on-call + persisted PGO): checks the workspace, resolves minimal
 /// `RunIds` + cached `NativeImage` + PGO key, optionally runs a parallel dev-profile compilation
-/// walk (`--compile-all`, `--bundle`, or PGO-filtered `--bundle-hot`, ZERO ThinLTO / ZERO AOT
+/// walk (`--compile-all`, `--bundle=all`, or PGO-filtered `--bundle=hot`, ZERO ThinLTO / ZERO AOT
 /// link) or bounded `BPG1` PGO pre-warm, and emits a directly-executable `blaze-launcher` binary.
 #[expect(clippy::too_many_arguments, reason = "JIT build entry: each argument one capability or selected option")]
 pub(super) fn build_jit_program<'f>(
@@ -902,9 +905,9 @@ pub(super) fn build_jit_program<'f>(
     host: &bstd::host::Host,
     output_flag: Option<&str>,
     compile_all: bool,
-    bundle: bool,
-    bundle_hot: bool,
+    bundle_scope: Option<super::BundleScope>,
     fast_dev: bool,
+    failure_policy: crate::code_pool::FailurePolicy,
     pgo_profile: Option<&str>,
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
@@ -915,8 +918,10 @@ pub(super) fn build_jit_program<'f>(
     let erased = Erased::new(frame);
     let bump = erased.bump();
     let alloc = bump.alloc();
-    let parallel_walk = compile_all || bundle || bundle_hot;
-    let mut image = (bundle && !bundle_hot).then(|| Vec::new_in(heap.alloc()));
+    let bundle_all = bundle_scope == Some(super::BundleScope::All);
+    let bundle_hot = bundle_scope == Some(super::BundleScope::Hot);
+    let parallel_walk = compile_all || bundle_scope.is_some();
+    let mut image = bundle_all.then(|| Vec::new_in(heap.alloc()));
     let output_path: &'f str = match output_flag {
         Some(path) => frame.alloc_str(path),
         None => picked.bin,
@@ -1191,6 +1196,7 @@ pub(super) fn build_jit_program<'f>(
                 root_budget,
                 image.as_mut(),
                 hot_policy.as_ref(),
+                failure_policy,
                 phases,
                 watch,
             )?;
@@ -1212,7 +1218,7 @@ pub(super) fn build_jit_program<'f>(
                 standing.err.line(
                     cx,
                     format_args!(
-                        "bundle-hot: compiling {} hot symbols ({} compiled, {} cached, skipping {} cold symbols -> lazy/tier0)",
+                        "bundle: scope=hot (compiling {} hot symbols [{} compiled, {} cached], skipping {} cold symbols -> lazy/tier0; pass --bundle=all for full standalone release)",
                         hb.hot_selected, hb.hot_compiled, hb.hot_cached, hb.cold_skipped
                     ),
                 )?;
@@ -1264,7 +1270,7 @@ pub(super) fn build_jit_program<'f>(
     // Overlap `blaze-launcher` binary discovery + geometry sidecar (or cold ~25 MB read + BLAKE3
     // hash + Mach-O code-signature inspect) concurrently across the entire front + native +
     // body_ids + walk/roots pipeline (`Max`, never `Sum`, Rule 100).
-    let (front_res, prefetched_launcher) = if !(bundle && !bundle_hot) && !cx.is_simulated()
+    let (front_res, prefetched_launcher) = if !bundle_all && !cx.is_simulated()
         && cx.workers() > 1
         && let Some(home_for_launcher) = prefetch_store_home
     {
@@ -1507,7 +1513,7 @@ pub(super) fn build_jit_program<'f>(
         output: output_path,
         bytes: bytes_written,
         unchanged,
-        bundled: bundle && !bundle_hot,
+        bundled: bundle_all,
         hot_bundle,
         has_pgo,
         body_ids_ns: ids_ns,
