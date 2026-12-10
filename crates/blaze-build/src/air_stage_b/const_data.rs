@@ -111,11 +111,16 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
     fn static_reference<B: Allocator + Clone, S: Sink<B>>(
         &mut self, builder: &mut Builder<B, S>, item: ItemKey,
     ) -> Result<RefId, BuildError> {
-        let existing = self.statics.iter().position(|&key| key == item);
+        let hash = crate::instance::hash_item_key(item);
+        let existing = self.static_slots.find_by(&self.statics, hash, |&key| key == item);
         let place = u32::try_from(existing.unwrap_or(self.statics.len()))
             .map_err(|_| malformed("an AIR function with more than 2^32 static references"))?;
         if existing.is_none() {
+            let new_idx = self.statics.len();
             self.statics.push(item);
+            self.static_slots.record_push(&self.statics, new_idx, hash, |&key| {
+                crate::instance::hash_item_key(key)
+            });
         }
         Ok(builder.reference(RefKind::Static, place))
     }

@@ -348,6 +348,8 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
     }
 
     /// Whether it held nothing at one moment.
+    #[inline]
+    #[blaze::max_complexity(O(1))]
     pub fn is_empty(&self) -> bool {
         let head = self.head.index.load(Ordering::SeqCst);
         let tail = self.tail.index.load(Ordering::SeqCst);
@@ -394,9 +396,24 @@ impl<T, const CAP: usize> Default for SegQueue<T, Global, CAP> {
 
 impl<T, A: Allocator, const CAP: usize> Drop for SegQueue<T, A, CAP> {
     fn drop(&mut self) {
+        let mut block = self.head.block.load(Ordering::Relaxed);
+        // Under `&mut self`, when `T` needs no drop (outside the model checker), walk and free
+        // only the linked blocks (O(N / CAP)) instead of stepping every slot individually.
+        #[cfg(not(blaze_check))]
+        if !core::mem::needs_drop::<T>() {
+            while !block.is_null() {
+                // SAFETY: `&mut self`: no push or pop is under way, so every block from `head`
+                // through `next` is owned exclusively by this queue and allocated through
+                // `&self.alloc`.
+                let next = unsafe { (*block).next.load(Ordering::Relaxed) };
+                // SAFETY: as above.
+                drop(unsafe { Box::from_raw_in(block, &self.alloc) });
+                block = next;
+            }
+            return;
+        }
         let mut head = self.head.index.load(Ordering::Relaxed) & !((1 << SHIFT) - 1);
         let tail = self.tail.index.load(Ordering::Relaxed) & !((1 << SHIFT) - 1);
-        let mut block = self.head.block.load(Ordering::Relaxed);
         // `&mut self`: no push or pop is under way, so every slot from the head to the tail
         // holds a written value, and every block from the head's on is this queue's alone.
         while head != tail {

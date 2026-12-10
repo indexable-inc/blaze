@@ -2068,14 +2068,8 @@ using alloc: Alloc<'a> {
             receiver
         };
         let project = |parent, projection| -> Result<PlaceId, BuildError> {
-            let index = self
-                .air
-                .0
-                .places
-                .iter()
-                .position(|row| row.parent == Some(parent) && row.projection == Some(projection))
-                .ok_or(malformed("an enclosing closure capture without an AIR place"))?;
-            Ok(PlaceId(ix(index)?))
+            self.find_projection_any_ty(parent, projection)
+                .ok_or(malformed("an enclosing closure capture without an AIR place"))
         };
         let storage = project(closure, Proj::Field(0))?;
         let captured = project(storage, Proj::Field(ix(index)?))?;

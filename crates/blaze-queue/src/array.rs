@@ -269,16 +269,22 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
         }
     }
 
+    #[inline]
+    #[blaze::max_complexity(O(1))]
     pub fn capacity(&self) -> usize {
         self.cap
     }
 
+    #[inline]
+    #[blaze::max_complexity(O(1))]
     pub fn is_empty(&self) -> bool {
         let head = self.head.load(Ordering::SeqCst);
         let tail = self.tail.load(Ordering::SeqCst);
         tail == head
     }
 
+    #[inline]
+    #[blaze::max_complexity(O(1))]
     pub fn is_full(&self) -> bool {
         let tail = self.tail.load(Ordering::SeqCst);
         let head = self.head.load(Ordering::SeqCst);
@@ -312,6 +318,12 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
 
 impl<T, A: Allocator> Drop for ArrayQueue<T, A> {
     fn drop(&mut self) {
+        // Under `&mut self`, if `T` needs no drop (and not under the model checker which tracks
+        // slot reads), skip the O(N) drop loop and 3 `SeqCst` loads in `self.len()` completely.
+        #[cfg(not(blaze_check))]
+        if !core::mem::needs_drop::<T>() {
+            return;
+        }
         let head = self.head.load(Ordering::Relaxed);
         let first = head & (self.one_lap - 1);
         for at in 0..self.len() {

@@ -1555,6 +1555,8 @@ impl<A: Allocator + Clone> Layouts<A> {
 
     /// The offset of field `field` (by declaration index) of a struct, tuple, union, wide
     /// pointer or variant row.
+    #[inline]
+    #[blaze::max_complexity(O(1))]
     pub fn field_offset(&self, id: LayoutId, field: u32) -> Option<u64> {
         match self.rows.get(id.0 as usize)?.fields {
             Fields::Struct { first, len } if field < len => self.offsets.get((first + field) as usize).copied(),
@@ -1564,9 +1566,14 @@ impl<A: Allocator + Clone> Layouts<A> {
         }
     }
 
-    /// Exact bit placement of field `field` inside a bit-packed struct (`None` for ordinary
-    /// byte-addressed structs).
+    /// Exact bit placement of field `field` inside a bit-packed struct (`None` in O(1) when no
+    /// bit-packed fields exist in this table; O(log B) binary search over bit-packed field slots
+    /// otherwise).
+    #[inline]
     pub fn field_bit_layout(&self, id: LayoutId, field: u32) -> Option<BitFieldSpan> {
+        if self.bit_fields.is_empty() {
+            return None;
+        }
         let Fields::Struct { first, len } = self.rows.get(id.0 as usize)?.fields else {
             return None;
         };
@@ -1574,7 +1581,11 @@ impl<A: Allocator + Clone> Layouts<A> {
             return None;
         }
         let slot = first + field;
-        self.bit_fields.iter().find(|&&(k, _)| k == slot).map(|&(_, span)| span)
+        // `bit_fields` is appended in strictly increasing `slot` order (`bit_packed_struct`).
+        self.bit_fields
+            .binary_search_by_key(&slot, |&(k, _)| k)
+            .ok()
+            .map(|idx| self.bit_fields[idx].1)
     }
 
     /// Variant `v` of an enum with a tag: its fields at their offsets in the enum. An enum of

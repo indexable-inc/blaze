@@ -278,11 +278,15 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
     }
 
     fn witness_table(&mut self, table: VtableRef) -> Result<Value, BuildError> {
-        let place = if let Some(place) = self.vtables.iter().position(|&old| old == table) {
+        let hash = crate::instance::hash_vtable_ref(table);
+        let place = if let Some(place) = self.vtable_slots.find_by(&self.vtables, hash, |&old| old == table) {
             place
         } else {
             let place = self.vtables.len();
             self.vtables.push(table);
+            self.vtable_slots.record_push(&self.vtables, place, hash, |&old| {
+                crate::instance::hash_vtable_ref(old)
+            });
             place
         };
         let place = u32::try_from(place)

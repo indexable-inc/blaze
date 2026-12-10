@@ -292,6 +292,7 @@ impl ChaseLevDeque {
     }
 
     /// Owner-only LIFO push onto the `bottom` end. Returns `Err(action)` if the ring is full.
+    #[blaze::max_complexity(O(1))]
     pub fn push(&self, action: ActionId) -> Result<(), ActionId> {
         // MEMORY ORDERING (Lê et al. 2013, Fig. 4 / push):
         // - `bottom` is written exclusively by the owner, so `Relaxed` load sees our latest write.
@@ -312,6 +313,7 @@ impl ChaseLevDeque {
     }
 
     /// Owner-only LIFO pop from the `bottom` end.
+    #[blaze::max_complexity(O(1))]
     pub fn pop(&self) -> Option<ActionId> {
         // MEMORY ORDERING (Lê et al. 2013, Fig. 4 / pop):
         // 1. Decrement `bottom` with `Relaxed` store (owner-exclusive writer).
@@ -351,6 +353,7 @@ impl ChaseLevDeque {
     }
 
     /// Multi-thief FIFO steal from the `top` end.
+    #[blaze::max_complexity(O(1))]
     pub fn steal(&self) -> Steal {
         // MEMORY ORDERING (Lê et al. 2013, Fig. 4 / steal):
         // 1. `top.load(Acquire)` orders with previous successful CAS increments of `top`.
@@ -389,6 +392,7 @@ impl ChaseLevDeque {
 
     /// Best-effort lock-free peek at the FIFO top item's LPT weight for heaviest-first stealing.
     #[inline]
+    #[blaze::max_complexity(O(1))]
     pub fn peek_top_weight(&self, nodes: &[ActionNode]) -> Option<u32> {
         let t = self.top.value.load(Ordering::Acquire);
         let b = self.bottom.value.load(Ordering::Acquire);
@@ -404,6 +408,7 @@ impl ChaseLevDeque {
 
     /// Best-effort emptiness check used only by bounded stall detection.
     #[inline]
+    #[blaze::max_complexity(O(1))]
     pub fn is_approx_empty(&self) -> bool {
         let t = self.top.value.load(Ordering::Acquire);
         let b = self.bottom.value.load(Ordering::Acquire);
@@ -781,6 +786,7 @@ impl DropWith<Alloc<'_>> for ActionGraphBuilder {
     }
 }
 
+#[blaze::max_complexity(O(N))]
 fn dedup_edges_in_place(edges: &mut Vec<(ActionId, ActionId)>) -> usize {
     let slice = edges.as_mut_slice();
     if slice.is_empty() {
@@ -957,6 +963,14 @@ impl WorkerDeltaSlab {
         Self { worker_id, entries: Vec::new(), payload_bytes: Vec::new() }
     }
 
+    /// Creates a slab for `worker_id` with pre-sized `entries` capacity to avoid repeated
+    /// geometric growth during execution.
+    fn try_with_entries_capacity(worker_id: u32, entries_cap: usize) -> Result<Self, SchedError>
+    using alloc: Alloc<'_> {
+        let entries = Vec::try_with_capacity(entries_cap).map_err(|_| SchedError::AllocFailed)?;
+        Ok(Self { worker_id, entries, payload_bytes: Vec::new() })
+    }
+
     /// Borrows the raw payload bytes for `slice` in O(1).
     #[inline]
     pub fn payload_slice(&self, slice: PayloadSlice) -> Option<&[u8]> {
@@ -985,6 +999,7 @@ pub struct FinalizedDeltas {
 
 impl FinalizedDeltas {
     /// Concatenates `slabs` in **O(p)** by computing only prefix-sum offsets (zero entry copying).
+    #[blaze::max_complexity(O(N))]
     pub fn finalize(slabs: Vec<WorkerDeltaSlab>) -> Result<Self, SchedError>
     using alloc: Alloc<'_> {
         let p = slabs.len();
@@ -1331,7 +1346,9 @@ impl DropWith<Alloc<'_>> for BridgePlan {
 }
 
 /// Per-worker private mutable execution slot (exclusively owned by worker `w` inside
-/// [`ParallelScope::run_workers`]: zero locks, zero cross-worker contention).
+/// [`ParallelScope::run_workers`]: zero locks, zero cross-worker contention, 128-byte aligned to
+/// eliminate false sharing across Apple Silicon cache lines).
+#[repr(align(128))]
 struct WorkerSlot {
     worker_id: u32,
     slab: WorkerDeltaSlab,
@@ -1358,7 +1375,11 @@ struct SharedState {
     global: GlobalInjector,
     in_degree: Vec<AtomicU32>,
     remaining: CachePadded<AtomicU32>,
-    active_workers: CachePadded<AtomicU32>,
+    /// Packed `(active_epoch: u32 << 32) | active_workers: u32` (with `workers < u32::MAX` so
+    /// low-32 count never carries into the high-32 epoch). Every inactive -> active transition
+    /// adds `(1 << 32) | 1` with `SeqCst`, so an idle observer checking `s1 == s2 && active == 0`
+    /// across `all_queues_approx_empty()` detects any intervening activation within the epoch window.
+    active_state: CachePadded<AtomicU64>,
     aborted: AtomicBool,
     planted_once: AtomicBool,
 }
@@ -1444,14 +1465,65 @@ impl ActionScheduler {
                         .wrapping_mul(0x9E37_79B9_7F4A_7C15),
             );
             let mut idle_stall_rounds: u64 = 0;
+            let mut probe_cursor: usize = (worker_id + 1) % p;
+            // Edge-triggered active tracking: stay registered in `active_state` across
+            // consecutive claimed actions (zero global atomic RMWs per productive action), and
+            // while idle only probe O(1) queues read-only without writing `active_state` until
+            // work appears.
+            const ACTIVATE_DELTA: u64 = (1u64 << 32) | 1;
+            const ACTIVE_COUNT_MASK: u64 = 0xFFFF_FFFF;
+            let mut is_active = true;
+            state.active_state.value.fetch_add(ACTIVATE_DELTA, Ordering::SeqCst);
 
             while !state.aborted.load(Ordering::Acquire)
                 && state.remaining.value.load(Ordering::Acquire) > 0
             {
-                // Increment `active_workers` BEFORE claiming so there is zero gap between
-                // popping/stealing an action and marking a worker active (eliminates transient
-                // false-stall windows even under tiny `max_idle_rounds`).
-                state.active_workers.value.fetch_add(1, Ordering::AcqRel);
+                if !is_active {
+                    let s1 = state.active_state.value.load(Ordering::SeqCst);
+                    let active_now = s1 & ACTIVE_COUNT_MASK;
+                    let saw_work = if active_now == 0 {
+                        !all_queues_approx_empty(&state)
+                    } else {
+                        has_work_o1_probe(worker_id, p, &mut probe_cursor, &mut rng, &state)
+                    };
+                    if !saw_work {
+                        let rem = state.remaining.value.load(Ordering::Acquire);
+                        if rem == 0 {
+                            break;
+                        }
+                        if active_now == 0 {
+                            // Quiescence check: `s1` observed `active == 0` at epoch E,
+                            // `all_queues_approx_empty` observed all queues empty, and `s2 == s1`
+                            // under `SeqCst` confirms no worker transitioned inactive -> active
+                            // across the empty-queue observation.
+                            atomic::fence(Ordering::SeqCst);
+                            let s2 = state.active_state.value.load(Ordering::SeqCst);
+                            if s2 == s1 && state.remaining.value.load(Ordering::Acquire) > 0 {
+                                idle_stall_rounds = idle_stall_rounds.saturating_add(1);
+                                if idle_stall_rounds >= max_idle_rounds {
+                                    slot.error = Some(SchedError::Stalled {
+                                        remaining: rem,
+                                        executed: slot.actions_executed,
+                                    });
+                                    state.aborted.store(true, Ordering::Release);
+                                    break;
+                                }
+                            } else {
+                                idle_stall_rounds = 0;
+                            }
+                        } else {
+                            idle_stall_rounds = 0;
+                        }
+                        yielder.yield_now();
+                        continue;
+                    }
+                    // Work appeared: register active (and bump epoch) with `SeqCst` BEFORE
+                    // claiming so no observer can see an unchanged `active == 0` epoch across our
+                    // pop/steal.
+                    state.active_state.value.fetch_add(ACTIVATE_DELTA, Ordering::SeqCst);
+                    is_active = true;
+                }
+
                 let claimed = claim_next_action(
                     worker_id,
                     p,
@@ -1471,7 +1543,6 @@ impl ActionScheduler {
                             slot,
                             worker_alloc,
                         );
-                        state.active_workers.value.fetch_sub(1, Ordering::AcqRel);
                         if let Err(err) = res {
                             slot.error = Some(err);
                             state.aborted.store(true, Ordering::Release);
@@ -1479,22 +1550,29 @@ impl ActionScheduler {
                         }
                     }
                     None => {
-                        state.active_workers.value.fetch_sub(1, Ordering::AcqRel);
+                        // Transition active -> idle once (preserving high-32 epoch bits).
+                        let prev = state.active_state.value.fetch_sub(1, Ordering::SeqCst);
+                        is_active = false;
                         let rem = state.remaining.value.load(Ordering::Acquire);
                         if rem == 0 {
                             break;
                         }
-                        if state.active_workers.value.load(Ordering::Acquire) == 0
-                            && all_queues_approx_empty(&state)
-                        {
-                            idle_stall_rounds = idle_stall_rounds.saturating_add(1);
-                            if idle_stall_rounds >= max_idle_rounds {
-                                slot.error = Some(SchedError::Stalled {
-                                    remaining: rem,
-                                    executed: slot.actions_executed,
-                                });
-                                state.aborted.store(true, Ordering::Release);
-                                break;
+                        let s1 = prev - 1;
+                        if (s1 & ACTIVE_COUNT_MASK) == 0 && all_queues_approx_empty(&state) {
+                            atomic::fence(Ordering::SeqCst);
+                            let s2 = state.active_state.value.load(Ordering::SeqCst);
+                            if s2 == s1 && state.remaining.value.load(Ordering::Acquire) > 0 {
+                                idle_stall_rounds = idle_stall_rounds.saturating_add(1);
+                                if idle_stall_rounds >= max_idle_rounds {
+                                    slot.error = Some(SchedError::Stalled {
+                                        remaining: rem,
+                                        executed: slot.actions_executed,
+                                    });
+                                    state.aborted.store(true, Ordering::Release);
+                                    break;
+                                }
+                            } else {
+                                idle_stall_rounds = 0;
                             }
                         } else {
                             idle_stall_rounds = 0;
@@ -1502,6 +1580,9 @@ impl ActionScheduler {
                         yielder.yield_now();
                     }
                 }
+            }
+            if is_active {
+                state.active_state.value.fetch_sub(1, Ordering::SeqCst);
             }
         });
 
@@ -1663,6 +1744,9 @@ fn init_run_state(
 ) -> Result<(SharedState, Vec<WorkerSlot>), SchedError>
 using alloc: Alloc<'_> {
     let p = cfg.workers;
+    if u32::try_from(p).is_err() || p == u32::MAX as usize {
+        return Err(SchedError::TooManyNodes);
+    }
     let n = graph.len();
     let Ok(n_u32) = u32::try_from(n) else {
         return Err(SchedError::TooManyNodes);
@@ -1800,6 +1884,7 @@ using alloc: Alloc<'_> {
             return Err(SchedError::AllocFailed);
         }
     };
+    let entries_hint = (n / p).saturating_add(16).min(n.max(1));
     for w in 0..p {
         let Ok(w_u32) = u32::try_from(w) else {
             slots.drop_with_alloc_elems(alloc);
@@ -1808,9 +1893,19 @@ using alloc: Alloc<'_> {
             in_degree.drop_with(alloc);
             return Err(SchedError::TooManyNodes);
         };
+        let slab = match WorkerDeltaSlab::try_with_entries_capacity(w_u32, entries_hint) {
+            Ok(slab) => slab,
+            Err(err) => {
+                slots.drop_with_alloc_elems(alloc);
+                deques.drop_with_alloc_elems(alloc);
+                global.drop_with(alloc);
+                in_degree.drop_with(alloc);
+                return Err(err);
+            }
+        };
         let slot = WorkerSlot {
             worker_id: w_u32,
-            slab: WorkerDeltaSlab::new(w_u32),
+            slab,
             actions_executed: 0,
             local_lifo_hits: 0,
             steals: 0,
@@ -1835,7 +1930,7 @@ using alloc: Alloc<'_> {
         global,
         in_degree,
         remaining: CachePadded::new(AtomicU32::new(n_u32)),
-        active_workers: CachePadded::new(AtomicU32::new(0)),
+        active_state: CachePadded::new(AtomicU64::new(0)),
         aborted: AtomicBool::new(false),
         planted_once: AtomicBool::new(false),
     };
@@ -2028,15 +2123,53 @@ where
         }
     }
 
-    // Saturating decrement prevents underflow to `u32::MAX` even under planted `DuplicateClaim`.
-    let _ = ctx
-        .state
-        .remaining
-        .value
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |rem| Some(rem.saturating_sub(1)));
+    if ctx.plant.has(SchedPlant::DuplicateClaim) {
+        // Saturating decrement prevents underflow to `u32::MAX` under planted `DuplicateClaim`.
+        let _ = ctx
+            .state
+            .remaining
+            .value
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |rem| Some(rem.saturating_sub(1)));
+    } else {
+        // Direct atomic decrement instead of a `fetch_update` CAS loop on the shipped path
+        // (single `ldaddal` instruction on AArch64 LSE / Apple Silicon).
+        ctx.state.remaining.value.fetch_sub(1, Ordering::AcqRel);
+    }
     Ok(())
 }
 
+/// O(1) read-only work probe used by idle workers while peers are active, avoiding O(P^2)
+/// full-deque polling storms across P idle workers.
+#[inline]
+#[blaze::max_complexity(O(1))]
+fn has_work_o1_probe(
+    worker_id: usize,
+    p: usize,
+    probe_cursor: &mut usize,
+    rng: &mut u64,
+    state: &SharedState,
+) -> bool {
+    if !state.deques[worker_id].is_approx_empty() || !state.global.is_approx_empty() {
+        return true;
+    }
+    if p > 1 {
+        let mut peer = *probe_cursor;
+        if peer == worker_id {
+            peer = (peer + 1) % p;
+        }
+        *probe_cursor = (peer + 1) % p;
+        if !state.deques[peer].is_approx_empty() {
+            return true;
+        }
+        let rand_peer = pick_other_worker(worker_id, p, rng);
+        if rand_peer != peer && !state.deques[rand_peer].is_approx_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+#[blaze::max_complexity(O(N))]
 fn all_queues_approx_empty(state: &SharedState) -> bool {
     if !state.global.is_approx_empty() {
         return false;

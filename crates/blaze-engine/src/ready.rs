@@ -160,7 +160,7 @@ use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::{BTreeMap, BTreeSet, SharedAlloc, Vec};
 
 use crate::code_pool::{Time, Worker};
-use crate::engine::{Answer, Buffer, Cause, CellId, Decision, Engine, EngineError, Finished, Planned, SMap, SSet, SVec, Scope, Stage, Standing, Task};
+use crate::engine::{Answer, Buffer, Cause, CellId, Decision, Engine, EngineError, Finished, Planned, SMap, SSet, STAGES, SVec, Scope, Stage, Standing, Task};
 use crate::kinds::{KindTable, Needs, Out, Ran, Recorded, Refusal, Source};
 use crate::last::LastAnswer;
 use crate::overlay::{Fold, RowFacts};
@@ -594,6 +594,19 @@ pub struct Ready<'a, S: Scope, L = Answer<'a>, R = Paired<'a>, P = NoPlant> {
     state: State,
     /// Every task entered this request, by name: the one map of their states (R2).
     tasks: SMap<'a, Name, Entry<'a>>,
+    /// State-partitioned live indices over `tasks` (kept strictly in sync with `Entry::state`),
+    /// eliminating per-tick O(N) scans over already-merged tasks.
+    ready_set: SSet<'a, Name>,
+    running_set: SSet<'a, Name>,
+    waiting_set: SSet<'a, Name>,
+    answered_set: SSet<'a, Name>,
+    /// Exact counts of live (`!Merged`), `held`, `dormant`, and owed-growth target tasks per
+    /// stage (`STAGES = 7`), enabling O(1) `unsettled_masks` and `gated` checks.
+    live_by_stage: [usize; STAGES],
+    held_by_stage: [usize; STAGES],
+    held_unknown: usize,
+    dormant_by_stage: [usize; STAGES],
+    to_grow_into: [usize; STAGES],
     /// Candidates taken from the engine and not yet decided: their stage is gated (R4).
     held: SSet<'a, Name>,
     /// Made rows a moved read made candidates (invariant 10): entered on demand (R1), or once
@@ -601,11 +614,6 @@ pub struct Ready<'a, S: Scope, L = Answer<'a>, R = Paired<'a>, P = NoPlant> {
     dormant: SSet<'a, Name>,
     /// Rows proved final (R1), for the rest of the request.
     finals: SSet<'a, Name>,
-    /// Bitmasks `(live_or_held, all_unsettled)` of stages with unsettled tasks (`1u8 << s.index()`),
-    /// cached for `epoch`.
-    unsettled: Cell<Option<(u64, u8, u8)>>,
-    /// Counts every change of what the unsettled stage bitmasks are computed from.
-    epoch: u64,
     /// The open tick's tasks in name order; those from `next` on have no worker yet.
     queue: SVec<'a, Name>,
     next: usize,
@@ -652,11 +660,18 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             kinds: options.kinds,
             state: State::Start,
             tasks: BTreeMap::new_in(alloc),
+            ready_set: BTreeSet::new_in(alloc),
+            running_set: BTreeSet::new_in(alloc),
+            waiting_set: BTreeSet::new_in(alloc),
+            answered_set: BTreeSet::new_in(alloc),
+            live_by_stage: [0; STAGES],
+            held_by_stage: [0; STAGES],
+            held_unknown: 0,
+            dormant_by_stage: [0; STAGES],
+            to_grow_into: [0; STAGES],
             held: BTreeSet::new_in(alloc),
             dormant: BTreeSet::new_in(alloc),
             finals: BTreeSet::new_in(alloc),
-            unsettled: Cell::new(None),
-            epoch: 0,
             queue: Vec::new_in(alloc),
             next: 0,
             free,
@@ -680,9 +695,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             kinds: self.kinds,
             tasks: &self.tasks,
             held: &self.held,
-            to_grow: &self.to_grow,
             finals: &self.finals,
             unsettled: self.unsettled_masks().1,
+            grow_into: self.grow_into_mask(),
             reads_early: self.reads_early(),
         }
     }
@@ -698,10 +713,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         let waiting = match self.state {
             State::Start => Wait::Start,
             State::Growing { by } => Wait::Grown { by },
-            State::Ticking { .. } => self.tasks.iter().find_map(|(name, entry)| match entry.state {
-                TaskState::Running(worker) => Some(Wait::Worker { worker, name: *name }),
-                _ => None,
-            })?,
+            State::Ticking { .. } => {
+                let name = *self.running_set.first()?;
+                match self.tasks.get(&name)?.state {
+                    TaskState::Running(worker) => Some(Wait::Worker { worker, name }),
+                    _ => None,
+                }?
+            }
         };
         Some((waiting, self.deadline))
     }
@@ -723,8 +741,11 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             (State::Ticking { left }, Event::Ran(returned)) => self.ran(left, returned, out),
             (State::Growing { by }, Event::Grown { by: grown, planned }) if grown == by => {
                 self.engine.grow(by, planned)?;
-                self.to_grow.remove(&by);
-                self.changed();
+                if self.to_grow.remove(&by)
+                    && let Some(into) = self.kinds.of(by.kind).and_then(|facts| facts.grows_into)
+                {
+                    self.to_grow_into[into.index()] -= 1;
+                }
                 self.open(out)
             }
             (_, Event::Tick) => Ok(Stepped::Going(self)),
@@ -745,7 +766,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             self.take_candidates();
             self.decide_held()?;
             self.demand()?;
-            if self.tasks.values().any(|entry| matches!(entry.state, TaskState::Ready)) {
+            if !self.ready_set.is_empty() {
                 settled = Some(round);
                 break;
             }
@@ -763,10 +784,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         // The tick: the first `tick` ready tasks by name; the rest wait for the next one.
         self.queue.clear();
         let mut cut = false;
-        for (name, entry) in self.tasks.iter() {
-            if !matches!(entry.state, TaskState::Ready) {
-                continue;
-            }
+        for name in self.ready_set.iter() {
             if self.queue.len() == self.limits.tick {
                 cut = true;
                 break;
@@ -802,6 +820,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         let name = self.queue[self.next];
         self.next += 1;
         let entry = self.tasks.get_mut(&name).ok_or(Error::NotRunning { name, worker })?;
+        self.ready_set.remove(&name);
+        self.running_set.insert(name);
         entry.state = TaskState::Running(worker);
         out.push(Action::Run { worker, task: entry.task });
         Ok(())
@@ -838,6 +858,19 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             Ran::Failed(refusal) => return Err(Error::Refused { name, refusal }),
         };
         if let Some(entry) = self.tasks.get_mut(&name) {
+            self.running_set.remove(&name);
+            match &next {
+                TaskState::Answered(_) => {
+                    self.answered_set.insert(name);
+                }
+                TaskState::Waiting(_) => {
+                    self.waiting_set.insert(name);
+                }
+                TaskState::Ready => {
+                    self.ready_set.insert(name);
+                }
+                TaskState::Running(_) | TaskState::Merged => {}
+            }
             entry.state = next;
         }
         // The worker serves the tick's next task, or is free.
@@ -891,18 +924,51 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         }
     }
 
-    /// Something the lowest stage is computed from changed: it is asked again.
-    fn changed(&mut self) {
-        self.epoch += 1;
+    /// Removes `name` from `held`, maintaining per-stage held counters in O(1).
+    #[inline]
+    fn remove_held(&mut self, name: &Name) {
+        if self.held.remove(name) {
+            match self.kinds.of(name.kind) {
+                Some(facts) => self.held_by_stage[facts.stage.index()] -= 1,
+                None => self.held_unknown -= 1,
+            }
+        }
+    }
+
+    /// Inserts `name` into `dormant`, maintaining per-stage dormant counters in O(1).
+    #[inline]
+    fn insert_dormant(&mut self, name: Name) {
+        if self.dormant.insert(name)
+            && let Some(facts) = self.kinds.of(name.kind)
+        {
+            self.dormant_by_stage[facts.stage.index()] += 1;
+        }
+    }
+
+    /// Removes `name` from `dormant`, maintaining per-stage dormant counters in O(1).
+    #[inline]
+    fn remove_dormant(&mut self, name: &Name) {
+        if self.dormant.remove(name)
+            && let Some(facts) = self.kinds.of(name.kind)
+        {
+            self.dormant_by_stage[facts.stage.index()] -= 1;
+        }
     }
 
     /// The engine's candidates, by name, into `held`.
     fn take_candidates(&mut self) {
-        let before = self.held.len();
-        self.engine.take_candidates(&mut self.held);
-        if self.held.len() != before {
-            self.changed();
-        }
+        let kinds = self.kinds;
+        let held = &mut self.held;
+        let held_by_stage = &mut self.held_by_stage;
+        let held_unknown = &mut self.held_unknown;
+        self.engine.take_candidates(|name| {
+            if held.insert(name) {
+                match kinds.of(name.kind) {
+                    Some(facts) => held_by_stage[facts.stage.index()] += 1,
+                    None => *held_unknown += 1,
+                }
+            }
+        });
     }
 
     /// Decides every held candidate of a stage no growth gates, lowest stage first (R4): entered
@@ -913,10 +979,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             if self.held.is_empty() {
                 break;
             }
+            if self.held_by_stage[stage.index()] == 0 && self.held_unknown == 0 {
+                continue;
+            }
             if self.gated(stage) {
                 continue;
             }
-            let mut names: SVec<'a, Name> = Vec::new_in(self.alloc);
+            let mut names: SVec<'a, Name> = Vec::with_capacity_in(self.held_by_stage[stage.index()], self.alloc);
             for name in self.held.iter() {
                 match self.kinds.of(name.kind) {
                     None => return Err(Error::NoKind { name: *name }),
@@ -925,15 +994,14 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
                 }
             }
             for name in names.iter() {
-                self.held.remove(name);
-                self.changed();
+                self.remove_held(name);
                 match self.tasks.get(name).map(Entry::live) {
                     Some(true) => continue,
                     Some(false) => return Err(Error::EnteredTwice { name: *name }),
                     None => {}
                 }
                 if self.engine.made_row(*name)? {
-                    self.dormant.insert(*name);
+                    self.insert_dormant(*name);
                     continue;
                 }
                 self.enter_one(*name, stage)?;
@@ -947,14 +1015,18 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
     /// growth gates) is entered now. Each look charges the wait since the last one to what the
     /// task waited on, and names what it waits on now (rule 15).
     fn demand(&mut self) -> Result<(), Error<'a>> {
+        if self.waiting_set.is_empty() {
+            return Ok(());
+        }
         let alloc = self.alloc;
         let mut found: SVec<'a, Name> = Vec::new_in(alloc);
         // Each waiting task and the first of its needs not final now (`None`: woken).
-        let mut looked: SVec<'a, (Name, Option<CellId>)> = Vec::new_in(alloc);
+        let mut looked: SVec<'a, (Name, Option<CellId>)> = Vec::with_capacity_in(self.waiting_set.len(), alloc);
         let mut memo: SMap<'a, Name, Memo> = BTreeMap::new_in(alloc);
         {
             let facts = self.facts();
-            for (name, entry) in self.tasks.iter() {
+            for name in self.waiting_set.iter() {
+                let Some(entry) = self.tasks.get(name) else { continue };
                 let TaskState::Waiting(needs) = &entry.state else { continue };
                 let mut waits_on = None;
                 for read in needs.cells().iter() {
@@ -973,6 +1045,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             let Some(entry) = self.tasks.get_mut(name) else { continue };
             match waits_on {
                 None if !lost => {
+                    self.waiting_set.remove(name);
+                    self.ready_set.insert(*name);
                     entry.state = TaskState::Ready;
                     entry.mark = None;
                 }
@@ -1004,11 +1078,12 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             return Ok(false);
         }
         let dormant = core::mem::replace(&mut self.dormant, BTreeSet::new_in(self.alloc));
+        self.dormant_by_stage = [0; STAGES];
         let mut changed = false;
         for name in dormant.iter() {
             let Some(facts) = self.kinds.of(name.kind) else { return Err(Error::NoKind { name: *name }) };
             if self.gated(facts.stage) {
-                self.dormant.insert(*name);
+                self.insert_dormant(*name);
                 continue;
             }
             changed = true;
@@ -1017,62 +1092,69 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
                 self.enter_one(*name, facts.stage)?;
             }
         }
-        if changed {
-            self.changed();
-        }
         Ok(changed)
     }
 
     /// Decides `name` and enters it when the engine says so (R2's one `admit`).
     fn enter_one(&mut self, name: Name, stage: Stage) -> Result<(), Error<'a>> {
-        self.dormant.remove(&name);
-        self.changed();
+        self.remove_dormant(&name);
         match self.engine.decide(name)? {
-            Decision::Enter { task, cause } => admit(&mut self.tasks, task, cause, stage),
+            Decision::Enter { task, cause } => {
+                admit(&mut self.tasks, task, cause, stage)?;
+                self.ready_set.insert(task.planned.name);
+                self.live_by_stage[stage.index()] += 1;
+                Ok(())
+            }
             Decision::Stands | Decision::OutOfScope => Ok(()),
         }
+    }
+
+    /// Bitmask of stages that an owed grower in `to_grow` grows into (`1u8 << into.index()`).
+    #[inline]
+    #[blaze::max_complexity(O(1))]
+    fn grow_into_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        // complexity-proof: fixed 7-stage array (`STAGES = 7`).
+        for stage in Stage::ALL {
+            if self.to_grow_into[stage.index()] != 0 {
+                mask |= 1u8 << stage.index();
+            }
+        }
+        mask
     }
 
     /// Whether a grower may still grow a task at `stage` or a stage preceding it (R4): one owes
     /// its growth, or anything is live or held in or before the growers' stage (a task there may
     /// merge a grower or make one a candidate). Deciding a task of `stage` would pass the phase
     /// the growth lands in (engine.rs invariant 11, `GrownLate`).
+    #[inline]
+    #[blaze::max_complexity(O(1))]
     fn gated(&self, stage: Stage) -> bool {
         let Some(upto) = self.kinds.grower_stage(stage) else { return false };
-        let kinds = self.kinds;
         let (live_or_held, _) = self.unsettled_masks();
+        let grow_mask = crate::kinds::preceding_stages_mask(stage) | (1u8 << stage.index());
         let upto_mask = crate::kinds::preceding_stages_mask(upto) | (1u8 << upto.index());
-        self.to_grow.iter().any(|name| kinds.grows_by(name.kind, stage)) || (live_or_held & upto_mask) != 0
+        (self.grow_into_mask() & grow_mask) != 0 || (live_or_held & upto_mask) != 0
     }
 
     /// Bitmasks `(live_or_held, all_unsettled)` of stages holding live/held and live/held/dormant
-    /// tasks, recomputed at most once per `epoch` change.
+    /// tasks, computed in O(1) from incremental per-stage counters.
+    #[inline]
+    #[blaze::max_complexity(O(1))]
     fn unsettled_masks(&self) -> (u8, u8) {
-        if let Some((epoch, live_or_held, all)) = self.unsettled.get()
-            && epoch == self.epoch
-        {
-            return (live_or_held, all);
-        }
-        let kinds = self.kinds;
-        let stage_bit = |stage: Stage| 1u8 << stage.index();
         let mut live_or_held = 0u8;
-        for entry in self.tasks.values() {
-            if entry.live() {
-                live_or_held |= stage_bit(entry.stage);
+        let mut all = 0u8;
+        // complexity-proof: fixed 7-stage array (`STAGES = 7`).
+        for stage in Stage::ALL {
+            let idx = stage.index();
+            let bit = 1u8 << idx;
+            if self.live_by_stage[idx] != 0 || self.held_by_stage[idx] != 0 {
+                live_or_held |= bit;
+                all |= bit;
+            } else if self.dormant_by_stage[idx] != 0 {
+                all |= bit;
             }
         }
-        for name in self.held.iter() {
-            if let Some(facts) = kinds.of(name.kind) {
-                live_or_held |= stage_bit(facts.stage);
-            }
-        }
-        let mut all = live_or_held;
-        for name in self.dormant.iter() {
-            if let Some(facts) = kinds.of(name.kind) {
-                all |= stage_bit(facts.stage);
-            }
-        }
-        self.unsettled.set(Some((self.epoch, live_or_held, all)));
         (live_or_held, all)
     }
 
@@ -1092,15 +1174,19 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             return Ok(());
         }
         self.completed.clear();
+        if self.answered_set.is_empty() {
+            return Ok(());
+        }
         let alloc = self.alloc;
-        let mut entered: SVec<'a, (Task, Cause)> = Vec::new_in(alloc);
-        let mut buffers: SVec<'a, Buffer<'a>> = Vec::new_in(alloc);
-        let mut merged: SVec<'a, Name> = Vec::new_in(alloc);
-        for (name, entry) in self.tasks.iter_mut() {
-            if !matches!(entry.state, TaskState::Answered(_)) {
-                continue;
-            }
+        let answered = core::mem::replace(&mut self.answered_set, BTreeSet::new_in(alloc));
+        let count = answered.len();
+        let mut entered: SVec<'a, (Task, Cause)> = Vec::with_capacity_in(count, alloc);
+        let mut buffers: SVec<'a, Buffer<'a>> = Vec::with_capacity_in(count, alloc);
+        let mut merged: SVec<'a, Name> = Vec::with_capacity_in(count, alloc);
+        for name in answered.iter() {
+            let Some(entry) = self.tasks.get_mut(name) else { continue };
             if let TaskState::Answered(buffer) = core::mem::replace(&mut entry.state, TaskState::Merged) {
+                self.live_by_stage[entry.stage.index()] -= 1;
                 entered.push((entry.task, entry.cause));
                 buffers.push(buffer);
                 merged.push(*name);
@@ -1112,7 +1198,6 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         }
         self.engine.merge_results(&entered, &mut buffers)?;
         self.owe_growth(&merged);
-        self.changed();
         Ok(())
     }
 
@@ -1126,11 +1211,12 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         for name in completed.iter() {
             let Some(entry) = self.tasks.get_mut(name) else { continue };
             if let TaskState::Answered(buffer) = core::mem::replace(&mut entry.state, TaskState::Merged) {
+                self.answered_set.remove(name);
+                self.live_by_stage[entry.stage.index()] -= 1;
                 let one = [(entry.task, entry.cause)];
                 let mut buffers = [buffer];
                 self.engine.merge_results(&one, &mut buffers)?;
                 self.owe_growth(core::slice::from_ref(name));
-                self.changed();
             }
         }
         Ok(true)
@@ -1139,24 +1225,28 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
     /// Each merged task whose kind grows owes one growth (R4).
     fn owe_growth(&mut self, merged: &[Name]) {
         for name in merged.iter() {
-            if self.kinds.of(name.kind).is_some_and(|facts| facts.grows_into.is_some()) {
-                self.to_grow.insert(*name);
+            if let Some(into) = self.kinds.of(name.kind).and_then(|facts| facts.grows_into)
+                && self.to_grow.insert(*name)
+            {
+                self.to_grow_into[into.index()] += 1;
             }
         }
     }
 
     /// The first parked task, by name, and its first need.
     fn first_waiting(&self) -> Option<(Name, CellId)> {
-        self.tasks.iter().find_map(|(name, entry)| match &entry.state {
-            TaskState::Waiting(needs) => Some((*name, needs.first())),
+        let name = *self.waiting_set.first()?;
+        match &self.tasks.get(&name)?.state {
+            TaskState::Waiting(needs) => Some((name, needs.first())),
             _ => None,
-        })
+        }
     }
 
     /// The task parked longest, by name on a tie, with what it waits on now (R5).
     fn longest_parked(&self) -> Option<Parked> {
         let mut longest: Option<Parked> = None;
-        for (name, entry) in self.tasks.iter() {
+        for name in self.waiting_set.iter() {
+            let Some(entry) = self.tasks.get(name) else { continue };
             let (TaskState::Waiting(_), Some(mark)) = (&entry.state, entry.mark) else { continue };
             if longest.is_none_or(|held| mark.parked.0 < held.since.0) {
                 longest = Some(Parked { name: *name, need: mark.need, since: mark.parked });
@@ -1233,10 +1323,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
 
     /// R5: why nothing can run while tasks wait: a cycle among them, named, else the first wait.
     fn stall(&self, name: Name, read: CellId) -> Error<'a> {
-        for (start, entry) in self.tasks.iter() {
-            if !matches!(entry.state, TaskState::Waiting(_)) {
-                continue;
-            }
+        for start in self.waiting_set.iter() {
             // Follow each task's first need whose producer waits too; a name met twice closes a
             // cycle. Each step adds a distinct waiting task, so the walk ends.
             let mut path: SVec<'a, Name> = Vec::new_in(self.alloc);
@@ -1287,10 +1374,11 @@ pub struct Facts<'r, 'a, S: Scope, L = Answer<'a>, R = Paired<'a>> {
     kinds: KindTable,
     tasks: &'r SMap<'a, Name, Entry<'a>>,
     held: &'r SSet<'a, Name>,
-    to_grow: &'r SSet<'a, Name>,
     finals: &'r SSet<'a, Name>,
     /// Bitmask of stages holding a live, held or dormant task (`1u8 << stage.index()`).
     unsettled: u8,
+    /// Bitmask of stages that an owed grower in `to_grow` grows into (`1u8 << into.index()`).
+    grow_into: u8,
     reads_early: bool,
 }
 
@@ -1315,7 +1403,8 @@ impl<'r, 'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Facts<'r, 'a, S, L, R>
             return Ok(false);
         }
         let kinds = self.kinds;
-        if self.to_grow.iter().any(|grower| kinds.grows_by(grower.kind, stage)) {
+        let grow_mask = crate::kinds::preceding_stages_mask(stage) | (1u8 << stage.index());
+        if (self.grow_into & grow_mask) != 0 {
             return Ok(false);
         }
         let gather = found.is_some();

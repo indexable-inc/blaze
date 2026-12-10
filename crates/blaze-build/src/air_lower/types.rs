@@ -181,11 +181,16 @@ using alloc: Alloc<'a> {
 
     pub(super) fn item(&mut self, key: ItemKey, kind: u16) -> Result<ItemId, BuildError>
 using alloc: Alloc<'a> {
-        if let Some(i) = self.refs.iter().position(|&item| item == key) {
+        let hash = crate::instance::hash_item_key(key);
+        if let Some(i) = self.ref_slots.find_by(&self.refs, hash, |&item| item == key) {
             return Ok(ItemId(ix(i)?));
         }
-        let id = ItemId(ix(self.refs.len())?);
+        let idx = self.refs.len();
+        let id = ItemId(ix(idx)?);
         self.refs.push(key);
+        self.ref_slots.record_push(&self.refs, idx, hash, |&item| {
+            crate::instance::hash_item_key(item)
+        });
         self.air.0.refs.push(RefEntry::new(
             blaze_ids::Fingerprint(key.0),
             Range::EMPTY,
@@ -211,6 +216,7 @@ using alloc: Alloc<'a> {
             self.air.0.refs[now] = row;
             self.refs[now] = ItemKey(row.fingerprint().0);
         }
+        self.ref_slots.clear();
         let item = |id: ItemId| remap[id.index()];
         let mut tys = guard(PortableTys::new(), alloc);
         let old = self.air.0.tys.view();

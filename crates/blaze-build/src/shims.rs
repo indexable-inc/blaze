@@ -165,8 +165,10 @@ struct ShimCx<'a, 'g, 't, A: Allocator + Copy> {
     layouts: Layouts<A>,
     panic: Panic,
     refs: Vec<Instance, A>,
+    ref_slots: crate::instance::IndexSlots<A>,
     traps: Vec<TrapSource, A>,
     vtables: Vec<VtableRef, A>,
+    vtable_slots: crate::instance::IndexSlots<A>,
 }
 
 impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
@@ -179,8 +181,10 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             layouts: Layouts::new_in(alloc),
             panic: adts.panic(),
             refs: Vec::new_in(alloc),
+            ref_slots: crate::instance::IndexSlots::new_in(alloc),
             traps: Vec::new_in(alloc),
             vtables: Vec::new_in(alloc),
+            vtable_slots: crate::instance::IndexSlots::new_in(alloc),
         }
     }
 
@@ -261,11 +265,15 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
     }
 
     fn func_ref(&mut self, instance: Instance) -> Result<RefId, BuildError> {
-        let place = if let Some(place) = self.refs.iter().position(|&old| old == instance) {
+        let hash = crate::instance::hash_instance(instance);
+        let place = if let Some(place) = self.ref_slots.find_by(&self.refs, hash, |&old| old == instance) {
             place
         } else {
             let place = self.refs.len();
             self.refs.push(instance);
+            self.ref_slots.record_push(&self.refs, place, hash, |&old| {
+                crate::instance::hash_instance(old)
+            });
             place
         };
         let place = u32::try_from(place)
