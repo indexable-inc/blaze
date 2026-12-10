@@ -1063,3 +1063,64 @@ fn adversarial_region_escapes_through_aggregates_closures_destructuring_and_g1_r
         assert!(diags.is_empty(), "returning primitive field u32 from region must pass, got {diags:?}");
     }
 }
+
+#[test]
+fn record_match_exhaustiveness_and_uninhabited_record_fields() {
+    let mut fx = Fx::new();
+    let bool_t = fx.ty(PNode::Bool);
+    let u32_t = fx.ty(PNode::Uint(UintTy::U32));
+    let never_t = fx.never();
+
+    let rec_ty = fx.record(&[("ok", bool_t), ("x", u32_t)]);
+    let uninhab_rec_ty = fx.record(&[("boom", never_t), ("x", u32_t)]);
+
+    let f_non_exh = fx.func("rec_non_exh", 0, &[rec_ty], u32_t, Vec::new());
+    let f_exh = fx.func("rec_exh", 0, &[rec_ty], u32_t, Vec::new());
+    let f_uninhab = fx.func("rec_uninhab", 0, &[uninhab_rec_ty], u32_t, Vec::new());
+    fx.finish();
+
+    // 1. `match r { { ok: true, .. } => 1 }` misses `{ ok: false, .. }` -> E0004!
+    {
+        let mut b = Bb::new();
+        let r = b.param("r");
+        let scr = b.local(r);
+        let p_true = b.lit_pat(Lit::Bool(true));
+        let p_rec = b.record_pat(&[("ok", p_true)], true);
+        let e1 = b.int(Some(IntSuffix::Uint(UintTy::U32)));
+        let m = b.match_(scr, &[(p_rec, e1)]);
+        let diags = run_diags(&fx, &b, f_non_exh, m);
+        assert!(
+            has_code(&diags, DiagCode::NonExhaustiveMatch),
+            "record match missing `ok: false` must fail with NonExhaustiveMatch, got {diags:?}"
+        );
+    }
+
+    // 2. `match r { { ok: true, .. } => 1, { ok: false, .. } => 2 }` -> CLEAN!
+    {
+        let mut b = Bb::new();
+        let r = b.param("r");
+        let scr = b.local(r);
+        let p_true = b.lit_pat(Lit::Bool(true));
+        let p_false = b.lit_pat(Lit::Bool(false));
+        let r_true = b.record_pat(&[("ok", p_true)], true);
+        let r_false = b.record_pat(&[("ok", p_false)], true);
+        let e1 = b.int(Some(IntSuffix::Uint(UintTy::U32)));
+        let e2 = b.int(Some(IntSuffix::Uint(UintTy::U32)));
+        let m = b.match_(scr, &[(r_true, e1), (r_false, e2)]);
+        let diags = run_diags(&fx, &b, f_exh, m);
+        assert!(diags.is_empty(), "exhaustive record match must pass, got {diags:?}");
+    }
+
+    // 3. Empty match on uninhabited `{ boom: !, x: u32 }` -> CLEAN!
+    {
+        let mut b = Bb::new();
+        let r = b.param("r");
+        let scr = b.local(r);
+        let m = b.match_(scr, &[]);
+        let diags = run_diags(&fx, &b, f_uninhab, m);
+        assert!(
+            diags.is_empty(),
+            "empty match on record with uninhabited `!` field must pass, got {diags:?}"
+        );
+    }
+}

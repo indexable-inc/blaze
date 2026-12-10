@@ -114,7 +114,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Returns `true` iff any arm pattern in `arms` contains a `Pat::Regex` leaf.
     fn arms_contain_regex(&self, arms: &[Arm]) -> Result<bool, Stop> {
         let limit = self.body.pats.len().saturating_add(1);
-        let mut stack: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut stack: Vec<PatId, Alloc<'a>> = Vec::with_capacity_in(16, self.alloc);
         for arm in arms {
             stack.clear();
             stack.push(arm.pat);
@@ -128,7 +128,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     Pat::Regex { .. } => return Ok(true),
                     Pat::Bind { sub: Some(s), .. } | Pat::Ref { inner: s, .. } => stack.push(s),
                     Pat::Or { alts } => stack.extend_from_slice(self.body.pat_list(alts)?),
-                    _ => {}
+                    Pat::Missing
+                    | Pat::Wild
+                    | Pat::Bind { sub: None, .. }
+                    | Pat::Tuple { .. }
+                    | Pat::Lit(_)
+                    | Pat::NegLit(_)
+                    | Pat::Path(_)
+                    | Pat::TupleStruct { .. }
+                    | Pat::Struct { .. }
+                    | Pat::Record { .. }
+                    | Pat::Slice { .. }
+                    | Pat::Range { .. } => {}
                 }
             }
         }
@@ -146,10 +157,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         arms: &[Arm],
     ) -> Result<(), Stop> {
         let limit = self.body.pats.len().saturating_add(1);
-        let mut regex_arms: Vec<RegexArm<'_>, Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut regex_pats: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut regex_arms: Vec<RegexArm<'_>, Alloc<'a>> =
+            Vec::with_capacity_in(arms.len(), self.alloc);
+        let mut regex_pats: Vec<PatId, Alloc<'a>> = Vec::with_capacity_in(arms.len(), self.alloc);
         let mut has_wildcard = false;
-        let mut work: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut work: Vec<PatId, Alloc<'a>> = Vec::with_capacity_in(16, self.alloc);
 
         for arm in arms {
             if has_wildcard {
@@ -184,7 +196,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         regex_arms.push(RegexArm { pattern });
                         regex_pats.push(pid);
                     }
-                    _ => {}
+                    Pat::Missing
+                    | Pat::Bind { ty: Some(_), .. }
+                    | Pat::Tuple { .. }
+                    | Pat::Lit(_)
+                    | Pat::NegLit(_)
+                    | Pat::Path(_)
+                    | Pat::TupleStruct { .. }
+                    | Pat::Struct { .. }
+                    | Pat::Record { .. }
+                    | Pat::Slice { .. }
+                    | Pat::Range { .. } => {}
                 }
             }
         }
@@ -318,19 +340,26 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                     }
                 }
-                _ => {}
+                Pat::Wild
+                | Pat::Bind { sub: None, .. }
+                | Pat::Lit(_)
+                | Pat::NegLit(_)
+                | Pat::Path(_)
+                | Pat::Range { .. }
+                | Pat::Regex { .. } => {}
             }
         }
         false
     }
 
     /// Conservatively checks whether `ty` is proven uninhabited (`!`, 0-variant enum, or a
-    /// tuple/struct with an uninhabited field — e.g. `Result<T, Infallible>`'s `Err` payload).
+    /// tuple/record/struct/non-empty array with an uninhabited field — e.g. `Result<T, Infallible>`'s
+    /// `Err` payload).
     /// Uses an explicit iterative worklist with cycle detection, memoization, and a hard step
     /// budget (zero direct recursion, bounded time & memory per Rule 18).
     fn is_uninhabited(&mut self, root_ty: Ty, root_depth: usize) -> Result<bool, Stop> {
         enum UninhabStep<'a> {
-            /// True iff ANY remaining type is uninhabited. When `owner` is `Some(t)` (Tuple/Struct),
+            /// True iff ANY remaining type is uninhabited. When `owner` is `Some(t)` (Tuple/Record/Struct),
             /// `t` is popped from `active` and memoized when this frame completes; when `None` (one
             /// variant's field list inside an `Enum`), the enclosing `And { owner }` manages `active`/`memo`.
             Or { owner: Option<Ty>, rest: Vec<Ty, Alloc<'a>>, depth: usize },
@@ -342,9 +371,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Done(bool),
         }
 
-        let mut steps: Vec<UninhabStep<'a>, Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut active: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut memo: Vec<(Ty, bool), Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut steps: Vec<UninhabStep<'a>, Alloc<'a>> =
+            Vec::with_capacity_in(MAX_UNINHAB_DEPTH * 2, self.alloc);
+        let mut active: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(MAX_UNINHAB_DEPTH, self.alloc);
+        let mut memo: Vec<(Ty, bool), Alloc<'a>> =
+            Vec::with_capacity_in(MAX_UNINHAB_STEPS.min(32), self.alloc);
         let mut state = UninhabState::Eval(root_ty, root_depth);
         let mut eval_steps = 0usize;
         let mut depth_truncated = false;
@@ -403,9 +434,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 }
                             }
                         }
-                        TyView::Tuple(elems) => {
+                        TyView::Tuple(elems) | TyView::Record(_, elems) => {
                             let n = self.ty.list_len(elems);
-                            let mut rest: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
+                            let mut rest: Vec<Ty, Alloc<'a>> =
+                                Vec::with_capacity_in(usize::try_from(n).unwrap_or(0), self.alloc);
                             for i in (0..n).rev() {
                                 rest.push(self.ty.list_get(elems, i));
                             }
@@ -413,6 +445,29 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 active.push(t);
                                 steps.push(UninhabStep::Or { owner: Some(t), rest, depth: depth + 1 });
                                 state = UninhabState::Eval(first, depth + 1);
+                            } else {
+                                memo.push((t, false));
+                                state = UninhabState::Done(false);
+                            }
+                        }
+                        TyView::Pat(base, _) => {
+                            active.push(t);
+                            steps.push(UninhabStep::Or {
+                                owner: Some(t),
+                                rest: Vec::new_in(self.alloc),
+                                depth: depth + 1,
+                            });
+                            state = UninhabState::Eval(base, depth + 1);
+                        }
+                        TyView::Array(elem, len) => {
+                            if self.len_of(len).is_some_and(|n| n > 0) {
+                                active.push(t);
+                                steps.push(UninhabStep::Or {
+                                    owner: Some(t),
+                                    rest: Vec::new_in(self.alloc),
+                                    depth: depth + 1,
+                                });
+                                state = UninhabState::Eval(elem, depth + 1);
                             } else {
                                 memo.push((t, false));
                                 state = UninhabState::Done(false);
@@ -519,7 +574,35 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 }
                             }
                         }
-                        _ => state = UninhabState::Done(false),
+                        TyView::Bool
+                        | TyView::Char
+                        | TyView::Int(_)
+                        | TyView::Uint(_)
+                        | TyView::Float(_)
+                        | TyView::Str
+                        | TyView::Ref(_, _)
+                        | TyView::OutRef(_)
+                        | TyView::Ptr(_, _)
+                        | TyView::Slice(_)
+                        | TyView::FnDef(_, _)
+                        | TyView::FnPtr(_, _)
+                        | TyView::Closure(_, _)
+                        | TyView::ClosureOf { .. }
+                        | TyView::CoroutineOf { .. }
+                        | TyView::Future(_, _, _)
+                        | TyView::Param(_)
+                        | TyView::Alias { .. }
+                        | TyView::Opaque(_, _)
+                        | TyView::Infer(_)
+                        | TyView::Error
+                        | TyView::ConstValue { .. }
+                        | TyView::ConstParam(_)
+                        | TyView::ConstInfer(_)
+                        | TyView::Dynamic(_)
+                        | TyView::ExTrait(_, _)
+                        | TyView::ExProj { .. }
+                        | TyView::ExAuto(_)
+                        | TyView::Foreign(_) => state = UninhabState::Done(false),
                     }
                 }
                 UninhabState::Done(val) => match steps.pop() {
@@ -600,7 +683,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     ) -> Result<Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>>, Stop> {
         let mut out: Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>> =
             Vec::with_capacity_in(rows.len(), self.alloc);
-        let mut work: Vec<Cell, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut work: Vec<Cell, Alloc<'a>> = Vec::with_capacity_in(16, self.alloc);
         for row in rows {
             let Some(&c0) = row.first() else { continue };
             let rest = row.get(1..).unwrap_or(&[]);
@@ -651,7 +734,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 work.push(Cell::Pat(a));
                             }
                         }
-                        _ => {
+                        Pat::Missing
+                        | Pat::Bind { .. }
+                        | Pat::Tuple { .. }
+                        | Pat::Lit(_)
+                        | Pat::NegLit(_)
+                        | Pat::Path(_)
+                        | Pat::TupleStruct { .. }
+                        | Pat::Struct { .. }
+                        | Pat::Record { .. }
+                        | Pat::Slice { .. }
+                        | Pat::Range { .. }
+                        | Pat::Regex { .. } => {
                             let mut r: Vec<Cell, Alloc<'a>> =
                                 Vec::with_capacity_in(1 + rest.len(), self.alloc);
                             r.push(Cell::Pat(pid));
@@ -679,7 +773,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     ) -> Result<Option<Ty>, Stop> {
         type MatrixTask<'a> = (Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>>, Vec<Ty, Alloc<'a>>, usize, Option<Ty>);
         let root_ty = init_col_tys.first().copied().unwrap_or(self.common.never);
-        let mut work: Vec<MatrixTask<'a>, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut work: Vec<MatrixTask<'a>, Alloc<'a>> = Vec::with_capacity_in(16, self.alloc);
         let mut start_rows: Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>> =
             Vec::with_capacity_in(init_rows.len(), self.alloc);
         for r in init_rows {
@@ -756,7 +850,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         continue;
                     }
                     for want in [true, false] {
-                        let mut sub_bool = Vec::new_in(self.alloc);
+                        let mut sub_bool = Vec::with_capacity_in(norm.len(), self.alloc);
                         for r in &norm {
                             let matched = match r.first().copied() {
                                 Some(Cell::Wild) => true,
@@ -805,7 +899,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                         nr_tup.push(Cell::Wild);
                                     }
                                 }
-                                _ => continue,
+                                Pat::Missing
+                                | Pat::Wild
+                                | Pat::Bind { .. }
+                                | Pat::Ref { .. }
+                                | Pat::Lit(_)
+                                | Pat::NegLit(_)
+                                | Pat::TupleStruct { .. }
+                                | Pat::Struct { .. }
+                                | Pat::Record { .. }
+                                | Pat::Or { .. }
+                                | Pat::Slice { .. }
+                                | Pat::Range { .. }
+                                | Pat::Regex { .. } => continue,
                             },
                             None => continue,
                         }
@@ -819,21 +925,83 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     self.push_adt_col0(&norm, adt_key, adt_args, rest_tys, depth, witness, &mut work)?;
                 }
 
-                TyView::Record(_, elems) => {
-                    let arity = usize::try_from(self.ty.list_len(elems)).unwrap_or(0);
-                    let mut sub_rec = Vec::new_in(self.alloc);
-                    for r in &norm {
-                        if matches!(r.first(), Some(Cell::Wild))
-                            || matches!(r.first(), Some(&Cell::Pat(p)) if matches!(self.body.pat(p)?, Pat::Record { .. }))
-                        {
-                            let mut nr_rec = Vec::with_capacity_in(rest_tys.len(), self.alloc);
-                            nr_rec.extend_from_slice(r.get(1..).unwrap_or(&[]));
-                            sub_rec.push(nr_rec);
-                        }
+                TyView::Record(_, _) => {
+                    let mut fields: Vec<(Name, Ty), Alloc<'a>> = Vec::with_capacity_in(8, self.alloc);
+                    let Some(flat) = self.flatten_record(ty0, &mut fields) else {
+                        self.push_wildcards_only_col0(&norm, rest_tys, depth, witness, &mut work);
+                        continue;
+                    };
+                    if let Some(tail_ty) = flat.tail
+                        && self.is_uninhabited(tail_ty, 0)?
+                    {
+                        continue;
                     }
-                    let _ = arity;
-                    let mut next_tys_rec = Vec::with_capacity_in(rest_tys.len(), self.alloc);
+                    let arity = fields.len();
+                    let mut next_tys_rec = Vec::with_capacity_in(arity + rest_tys.len(), self.alloc);
+                    for &(_, fty) in &fields {
+                        next_tys_rec.push(fty);
+                    }
                     next_tys_rec.extend_from_slice(rest_tys);
+
+                    let mut sub_rec = Vec::with_capacity_in(norm.len(), self.alloc);
+                    for r in &norm {
+                        let mut nr_rec = Vec::with_capacity_in(arity + rest_tys.len(), self.alloc);
+                        match r.first().copied() {
+                            Some(Cell::Wild) => {
+                                for _ in 0..arity {
+                                    nr_rec.push(Cell::Wild);
+                                }
+                            }
+                            Some(Cell::Pat(p)) => match self.body.pat(p)? {
+                                Pat::Record { fields: pat_fields, .. } => {
+                                    for _ in 0..arity {
+                                        nr_rec.push(Cell::Wild);
+                                    }
+                                    let fps = self.body.field_pat_list(pat_fields)?;
+                                    let mut unknown_field = false;
+                                    for fp in fps {
+                                        if let Some(pos) =
+                                            fields.iter().position(|&(nm, _)| nm == fp.name)
+                                            && let Some(slot) = nr_rec.get_mut(pos)
+                                        {
+                                            *slot = Cell::Pat(fp.pat);
+                                        } else {
+                                            unknown_field = true;
+                                            break;
+                                        }
+                                    }
+                                    if unknown_field {
+                                        // Pattern constrains a field outside the known flattened row
+                                        // (unresolved tail or error): do not treat it as covering all
+                                        // values of that unknown field.
+                                        continue;
+                                    }
+                                }
+                                // Unknown/const path on record: conservatively treat as matching.
+                                Pat::Path(_) => {
+                                    for _ in 0..arity {
+                                        nr_rec.push(Cell::Wild);
+                                    }
+                                }
+                                Pat::Missing
+                                | Pat::Wild
+                                | Pat::Bind { .. }
+                                | Pat::Tuple { .. }
+                                | Pat::Ref { .. }
+                                | Pat::Lit(_)
+                                | Pat::NegLit(_)
+                                | Pat::TupleStruct { .. }
+                                | Pat::Struct { .. }
+                                | Pat::Or { .. }
+                                | Pat::Slice { .. }
+                                | Pat::Range { .. }
+                                | Pat::Regex { .. } => continue,
+                            },
+                            None => continue,
+                        }
+                        nr_rec.extend_from_slice(r.get(1..).unwrap_or(&[]));
+                        sub_rec.push(nr_rec);
+                    }
                     work.push((sub_rec, next_tys_rec, depth + 1, witness));
                 }
 
@@ -851,7 +1019,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // is the final column and the column-0 regex union proves Σ* coverage, the
                     // sub-matrix is exhaustively covered; otherwise specialize on wildcards plus
                     // any individually universal regex rows (e.g. `(re".*", true)` + `(re".*", false)`).
-                    let mut col0_regex: Vec<RegexArm<'_>, Alloc<'a>> = Vec::new_in(self.alloc);
+                    let mut col0_regex: Vec<RegexArm<'_>, Alloc<'a>> =
+                        Vec::with_capacity_in(norm.len(), self.alloc);
                     let mut has_wild = false;
                     for r in &norm {
                         match r.first().copied() {
@@ -877,7 +1046,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                     }
                     if !col0_regex.is_empty() && !rest_tys.is_empty() {
-                        let mut sub: Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>> = Vec::new_in(self.alloc);
+                        let mut sub: Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>> = Vec::with_capacity_in(norm.len(), self.alloc);
                         for r in &norm {
                             let is_universal = match r.first().copied() {
                                 Some(Cell::Wild) => true,
@@ -959,7 +1128,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                         sub_tys.extend_from_slice(rest_tys);
 
-                        let mut sub: Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>> = Vec::new_in(self.alloc);
+                        let mut sub: Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>> = Vec::with_capacity_in(norm.len(), self.alloc);
                         for r in &norm {
                             let tail = r.get(1..).unwrap_or(&[]);
                             match r.first().copied() {
@@ -1035,9 +1204,32 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 }
 
-                // All other inhabited types (pointers, fn pointers, generic params, opaques, aliases,
-                // trait objects, closures, etc.): only wildcard/binding patterns cover the domain.
-                _ => self.push_wildcards_only_col0(&norm, rest_tys, depth, witness, &mut work),
+                // All other inhabited types (references, pointers, pattern-refined types, fn items/ptrs,
+                // generic params, opaques, aliases, trait objects, closures, futures, extern types, consts):
+                // only wildcard/binding patterns cover the domain.
+                TyView::Ref(_, _)
+                | TyView::OutRef(_)
+                | TyView::Ptr(_, _)
+                | TyView::Pat(_, _)
+                | TyView::FnDef(_, _)
+                | TyView::FnPtr(_, _)
+                | TyView::Closure(_, _)
+                | TyView::ClosureOf { .. }
+                | TyView::CoroutineOf { .. }
+                | TyView::Future(_, _, _)
+                | TyView::Param(_)
+                | TyView::Alias { .. }
+                | TyView::Opaque(_, _)
+                | TyView::ConstValue { .. }
+                | TyView::ConstParam(_)
+                | TyView::ConstInfer(_)
+                | TyView::Dynamic(_)
+                | TyView::ExTrait(_, _)
+                | TyView::ExProj { .. }
+                | TyView::ExAuto(_)
+                | TyView::Foreign(_) => {
+                    self.push_wildcards_only_col0(&norm, rest_tys, depth, witness, &mut work);
+                }
             }
         }
         Ok(None)
@@ -1063,7 +1255,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             next_tys.push(member_ty);
             next_tys.extend_from_slice(rest_tys);
 
-            let mut sub: Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>> = Vec::new_in(self.alloc);
+            let mut sub: Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>> = Vec::with_capacity_in(norm.len(), self.alloc);
             for r in norm {
                 let payload_cell = match r.first().copied() {
                     Some(Cell::Wild) => Cell::Wild,
@@ -1109,7 +1301,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // and exact integer literal values are not carried in `BodyView`, so conservatively accept.
                     Pat::Range { .. } => return Ok(()),
                     Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) => lit_count += 1,
-                    _ => {}
+                    Pat::Missing
+                    | Pat::Wild
+                    | Pat::Bind { .. }
+                    | Pat::Tuple { .. }
+                    | Pat::Ref { .. }
+                    | Pat::TupleStruct { .. }
+                    | Pat::Struct { .. }
+                    | Pat::Record { .. }
+                    | Pat::Or { .. }
+                    | Pat::Slice { .. }
+                    | Pat::Regex { .. } => {}
                 }
             }
         }
@@ -1128,7 +1330,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         witness: Option<Ty>,
         work: &mut Vec<(Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>>, Vec<Ty, Alloc<'a>>, usize, Option<Ty>), Alloc<'a>>,
     ) {
-        let mut sub: Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut sub: Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>> = Vec::with_capacity_in(norm.len(), self.alloc);
         for r in norm {
             if matches!(r.first(), Some(Cell::Wild)) {
                 let mut nr: Vec<Cell, Alloc<'a>> = Vec::with_capacity_in(rest_tys.len(), self.alloc);
@@ -1197,7 +1399,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         match kind {
             AdtKind::Union => {
                 // Rust `union` types have no discriminant; wildcard or any struct-field pattern matches.
-                let mut sub: Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>> = Vec::new_in(self.alloc);
+                let mut sub: Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>> = Vec::with_capacity_in(norm.len(), self.alloc);
                 for r in norm {
                     let ok = match r.first().copied() {
                         Some(Cell::Wild) => true,
@@ -1310,7 +1512,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     next_tys.extend_from_slice(&field_tys);
                     next_tys.extend_from_slice(rest_tys);
 
-                    let mut sub: Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>> = Vec::new_in(self.alloc);
+                    let mut sub: Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>> = Vec::with_capacity_in(norm.len(), self.alloc);
                     for r in norm {
                         let mut nr: Vec<Cell, Alloc<'a>> =
                             Vec::with_capacity_in(next_tys.len(), self.alloc);
@@ -1386,7 +1588,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 Ok(true)
             }
-            _ => Ok(false),
+            Pat::Missing
+            | Pat::Wild
+            | Pat::Bind { .. }
+            | Pat::Tuple { .. }
+            | Pat::Ref { .. }
+            | Pat::Lit(_)
+            | Pat::NegLit(_)
+            | Pat::Record { .. }
+            | Pat::Or { .. }
+            | Pat::Slice { .. }
+            | Pat::Range { .. }
+            | Pat::Regex { .. } => Ok(false),
         }
     }
 }

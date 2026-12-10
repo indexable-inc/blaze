@@ -35,7 +35,7 @@ use blaze_ty::lit_union::{LiteralAtom, LiteralUnionSet};
 
 use crate::body::{BinOp, Expr, Pat, UnOp};
 use crate::error::Stop;
-use crate::ids::{ExprId, ItemKey, Mutbl, Name, PatId};
+use crate::ids::{ExprId, Mutbl, Name, PatId};
 use crate::machine::{Lower, Machine};
 use crate::ty::{Cause, Ty, TyView, TypeCtx};
 use crate::world::{AdtKind, Def, World};
@@ -481,22 +481,21 @@ impl<'a, 's> NarrowMap<'a, 's> {
 
     #[inline]
     fn get(&self, place: PlaceKey) -> Option<&NarrowFact<'a, 's>> {
-        self.entries
-            .iter()
-            .find(|e| e.place == place)
-            .map(|e| &e.fact)
+        let idx = self.entries.binary_search_by_key(&place, |e| e.place).ok()?;
+        self.entries.get(idx).map(|e| &e.fact)
     }
 
     fn set(&mut self, place: PlaceKey, fact: NarrowFact<'a, 's>) {
-        if let Some(slot) = self.entries.iter_mut().find(|e| e.place == place) {
-            slot.fact = fact;
-        } else {
-            self.entries.push(NarrowEntry { place, fact });
+        match self.entries.binary_search_by_key(&place, |e| e.place) {
+            Ok(idx) => self.entries[idx].fact = fact,
+            Err(idx) => self.entries.insert_shift(idx, NarrowEntry { place, fact }),
         }
     }
 
     fn remove(&mut self, place: PlaceKey) {
-        self.entries.retain(|e| e.place != place);
+        if let Ok(idx) = self.entries.binary_search_by_key(&place, |e| e.place) {
+            self.entries.remove_shift(idx);
+        }
     }
 
     fn kill_root(&mut self, root: LocalId) {
@@ -505,14 +504,20 @@ impl<'a, 's> NarrowMap<'a, 's> {
 
     fn refine_with(&mut self, delta: &NarrowMap<'_, 's>) {
         for entry in delta.entries.iter() {
-            if let Some(existing) = self.entries.iter_mut().find(|e| e.place == entry.place) {
-                let merged = meet_facts(&existing.fact, &entry.fact, self.alloc);
-                existing.fact = merged;
-            } else {
-                self.entries.push(NarrowEntry {
-                    place: entry.place,
-                    fact: entry.fact.clone_in(self.alloc),
-                });
+            match self.entries.binary_search_by_key(&entry.place, |e| e.place) {
+                Ok(idx) => {
+                    let merged = meet_facts(&self.entries[idx].fact, &entry.fact, self.alloc);
+                    self.entries[idx].fact = merged;
+                }
+                Err(idx) => {
+                    self.entries.insert_shift(
+                        idx,
+                        NarrowEntry {
+                            place: entry.place,
+                            fact: entry.fact.clone_in(self.alloc),
+                        },
+                    );
+                }
             }
         }
     }
@@ -575,6 +580,11 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         }
     }
 
+    #[inline]
+    fn place_index(&self, place: PlaceKey) -> Option<usize> {
+        self.places.binary_search_by_key(&place, |m| m.place).ok()
+    }
+
     /// Registers (or updates) a place's borrowck eligibility and declared type domain.
     pub fn register_place(
         &mut self,
@@ -582,18 +592,21 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         eligibility: PlaceEligibility,
         domain: PlaceDomain<'a, 's>,
     ) {
-        if let Some(meta) = self.places.iter_mut().find(|m| m.place == place) {
-            meta.eligibility = eligibility;
-            meta.domain = domain;
-        } else {
-            self.places.push(PlaceMeta { place, eligibility, domain });
+        match self.places.binary_search_by_key(&place, |m| m.place) {
+            Ok(idx) => {
+                self.places[idx].eligibility = eligibility;
+                self.places[idx].domain = domain;
+            }
+            Err(idx) => {
+                self.places.insert_shift(idx, PlaceMeta { place, eligibility, domain });
+            }
         }
     }
 
     /// Returns `true` iff `place` has already been registered with its original declared domain.
     #[inline]
     pub fn is_registered(&self, place: PlaceKey) -> bool {
-        self.places.iter().any(|m| m.place == place)
+        self.place_index(place).is_some()
     }
 
     /// Looks up the active narrowed fact for `place`, if any.
@@ -629,15 +642,15 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         place: PlaceKey,
         fact: NarrowFact<'a, 's>,
     ) -> Result<(), NarrowRefusal> {
-        let Some(meta) = self.places.iter().find(|m| m.place == place) else {
+        let Some(idx) = self.place_index(place) else {
             self.refusals.push((place, NarrowRefusal::UnknownPlace));
             return Err(NarrowRefusal::UnknownPlace);
         };
-        if let Err(refusal) = meta.eligibility.check() {
+        if let Err(refusal) = self.places[idx].eligibility.check() {
             self.refusals.push((place, refusal));
             return Err(refusal);
         }
-        if meta.domain.covers_whole_domain(&fact) {
+        if self.places[idx].domain.covers_whole_domain(&fact) {
             self.active.remove(place);
             return Ok(());
         }
@@ -694,22 +707,23 @@ impl<'a, 's> NarrowEnv<'a, 's> {
     /// a later iteration) while soundly preserving immutable-local and freeze-`&T` narrowings,
     /// and saves a loop-exit frame for `break` joining.
     pub fn enter_loop(&mut self) {
-        let mut to_kill: Vec<LocalId, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut to_kill: Vec<LocalId, Alloc<'a>> =
+            Vec::with_capacity_in(self.active.entries.len(), self.alloc);
         for entry in self.active.entries.iter() {
             let survives = self
-                .places
-                .iter()
-                .find(|m| m.place == entry.place)
-                .is_some_and(|m| m.eligibility.survives_loop_backedge());
+                .place_index(entry.place)
+                .is_some_and(|i| self.places[i].eligibility.survives_loop_backedge());
             if !survives {
-                let root = entry.place.root_local();
-                if !to_kill.contains(&root) {
-                    to_kill.push(root);
-                }
+                to_kill.push(entry.place.root_local());
             }
         }
-        for local in to_kill {
-            self.kill_local(local, KillReason::LoopBackedge);
+        if !to_kill.is_empty() {
+            to_kill.sort_unstable();
+            to_kill.dedup();
+            self.active.entries.retain(|e| to_kill.binary_search(&e.place.root_local()).is_err());
+            for &local in to_kill.iter() {
+                self.kills.push((local, KillReason::LoopBackedge));
+            }
         }
         let pre_block = self.active.clone_in(self.alloc);
         let kills_mark = self.kills.len();
@@ -750,8 +764,8 @@ impl<'a, 's> NarrowEnv<'a, 's> {
             self.strip_cond_kills(mark, &mut else_delta);
         }
         let mut else_entry = base;
-        self.apply_delta(&mut else_entry, &else_delta);
-        self.apply_delta(&mut self.active, &then_delta);
+        Self::apply_delta_with(&self.places, &mut else_entry, &else_delta);
+        Self::apply_delta_with(&self.places, &mut self.active, &then_delta);
         self.if_stack.push(IfBranchFrame {
             else_entry,
             then_exit: None,
@@ -831,8 +845,8 @@ impl<'a, 's> NarrowEnv<'a, 's> {
             self.strip_cond_kills(mark, &mut when_false);
         }
         match op {
-            BinOp::And => self.apply_delta(&mut self.active, &when_true),
-            BinOp::Or => self.apply_delta(&mut self.active, &when_false),
+            BinOp::And => Self::apply_delta_with(&self.places, &mut self.active, &when_true),
+            BinOp::Or => Self::apply_delta_with(&self.places, &mut self.active, &when_false),
             BinOp::Add
             | BinOp::Sub
             | BinOp::Mul
@@ -919,7 +933,7 @@ impl<'a, 's> NarrowEnv<'a, 's> {
                 let (lt, lf) = self.eval_cond_in(base, arena, lhs, depth + 1);
                 // Short-circuit: `rhs` runs only when `lhs` is true!
                 let mut rhs_base = base.clone_in(self.alloc);
-                self.apply_delta(&mut rhs_base, &lt);
+                Self::apply_delta_with(&self.places, &mut rhs_base, &lt);
                 let (rt, rf) = self.eval_cond_in(&rhs_base, arena, rhs, depth + 1);
 
                 // `when_true(a && b) = meet(lt, rt)`
@@ -934,7 +948,7 @@ impl<'a, 's> NarrowEnv<'a, 's> {
                 let (lt, lf) = self.eval_cond_in(base, arena, lhs, depth + 1);
                 // Short-circuit: `rhs` runs only when `lhs` is false!
                 let mut rhs_base = base.clone_in(self.alloc);
-                self.apply_delta(&mut rhs_base, &lf);
+                Self::apply_delta_with(&self.places, &mut rhs_base, &lf);
                 let (rt, rf) = self.eval_cond_in(&rhs_base, arena, rhs, depth + 1);
 
                 // `when_true(a || b) = join(lt, rt)`
@@ -958,7 +972,7 @@ impl<'a, 's> NarrowEnv<'a, 's> {
     }
 
     fn check_eligible_place(&mut self, place: PlaceKey) -> Option<usize> {
-        let Some(idx) = self.places.iter().position(|m| m.place == place) else {
+        let Some(idx) = self.place_index(place) else {
             self.refusals.push((place, NarrowRefusal::UnknownPlace));
             return None;
         };
@@ -1017,7 +1031,7 @@ impl<'a, 's> NarrowEnv<'a, 's> {
             return (when_true, when_false);
         }
 
-        let contains_target = current.contains(&target_ty);
+        let contains_target = current.binary_search(&target_ty).is_ok();
         if contains_target {
             when_true.set(place, NarrowFact::Exact(target_ty));
         } else {
@@ -1161,46 +1175,49 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         (when_true, when_false)
     }
 
-    fn apply_delta(&self, target: &mut NarrowMap<'a, 's>, delta: &NarrowMap<'a, 's>) {
+    fn apply_delta_with(
+        places: &[PlaceMeta<'a, 's>],
+        target: &mut NarrowMap<'a, 's>,
+        delta: &NarrowMap<'a, 's>,
+    ) {
         target.refine_with(delta);
-        // Normalize away any fact that widened back to the place's entire declared domain.
-        let mut to_remove: Vec<PlaceKey, Alloc<'a>> = Vec::new_in(self.alloc);
-        for entry in target.entries.iter() {
-            if let Some(meta) = self.places.iter().find(|m| m.place == entry.place)
-                && meta.domain.covers_whole_domain(&entry.fact)
-            {
-                to_remove.push(entry.place);
-            }
-        }
-        for place in to_remove {
-            target.remove(place);
-        }
+        // Normalize away any fact that widened back to the place's entire declared domain in one O(E log P) pass.
+        target.entries.retain(|entry| {
+            !places
+                .binary_search_by_key(&entry.place, |m| m.place)
+                .ok()
+                .is_some_and(|idx| places[idx].domain.covers_whole_domain(&entry.fact))
+        });
     }
 
     /// Exact CFG join-point lattice intersection of two branch environments.
     ///
     /// A place survives in the joined environment ONLY if it is narrowed in BOTH `lhs` and `rhs`,
     /// and the lattice join `fact_lhs ∨ fact_rhs` stays strictly narrower than the place's
-    /// declared domain.
+    /// declared domain. Runs in O(|lhs| + |rhs|) sorted merge.
     fn join_maps(&self, lhs: &NarrowMap<'a, 's>, rhs: &NarrowMap<'a, 's>) -> NarrowMap<'a, 's> {
-        let mut joined = NarrowMap::new_in(self.alloc);
-        for entry in lhs.entries.iter() {
-            let Some(other_fact) = rhs.get(entry.place) else {
-                continue;
-            };
-            let Some(merged) = join_facts(&entry.fact, other_fact, self.alloc) else {
-                continue;
-            };
-            let covers_all = self
-                .places
-                .iter()
-                .find(|m| m.place == entry.place)
-                .is_some_and(|m| m.domain.covers_whole_domain(&merged));
-            if !covers_all {
-                joined.set(entry.place, merged);
+        let mut entries =
+            Vec::with_capacity_in(lhs.entries.len().min(rhs.entries.len()), self.alloc);
+        let (mut i, mut j) = (0usize, 0usize);
+        while let (Some(le), Some(re)) = (lhs.entries.get(i), rhs.entries.get(j)) {
+            match le.place.cmp(&re.place) {
+                core::cmp::Ordering::Less => i += 1,
+                core::cmp::Ordering::Greater => j += 1,
+                core::cmp::Ordering::Equal => {
+                    if let Some(merged) = join_facts(&le.fact, &re.fact, self.alloc) {
+                        let covers_all = self
+                            .place_index(le.place)
+                            .is_some_and(|idx| self.places[idx].domain.covers_whole_domain(&merged));
+                        if !covers_all {
+                            entries.push(NarrowEntry { place: le.place, fact: merged });
+                        }
+                    }
+                    i += 1;
+                    j += 1;
+                }
             }
         }
-        joined
+        NarrowMap { entries, alloc: self.alloc }
     }
 }
 
@@ -1237,13 +1254,20 @@ fn meet_facts<'a, 'b, 's>(
         }
         (NarrowFact::Exact(t), NarrowFact::UnionResidual(rem))
         | (NarrowFact::UnionResidual(rem), NarrowFact::Exact(t)) => {
-            if rem.contains(t) { NarrowFact::Exact(*t) } else { NarrowFact::Never }
+            if rem.binary_search(t).is_ok() { NarrowFact::Exact(*t) } else { NarrowFact::Never }
         }
         (NarrowFact::UnionResidual(m1), NarrowFact::UnionResidual(m2)) => {
             let mut inter = Vec::with_capacity_in(m1.len().min(m2.len()), alloc);
-            for &t in m1.iter() {
-                if m2.contains(&t) {
-                    inter.push(t);
+            let (mut i, mut j) = (0usize, 0usize);
+            while let (Some(&t1), Some(&t2)) = (m1.get(i), m2.get(j)) {
+                match t1.cmp(&t2) {
+                    core::cmp::Ordering::Less => i += 1,
+                    core::cmp::Ordering::Greater => j += 1,
+                    core::cmp::Ordering::Equal => {
+                        inter.push(t1);
+                        i += 1;
+                        j += 1;
+                    }
                 }
             }
             match inter.len() {
@@ -1339,20 +1363,51 @@ fn join_facts<'a, 'b, 's>(
         }
         (NarrowFact::Exact(t), NarrowFact::UnionResidual(rem))
         | (NarrowFact::UnionResidual(rem), NarrowFact::Exact(t)) => {
-            let mut merged = Vec::with_capacity_in(rem.len() + 1, alloc);
-            merged.extend_from_slice(rem.as_slice());
-            if !merged.contains(t) {
-                merged.push(*t);
-                merged.sort_unstable();
+            match rem.binary_search(t) {
+                Ok(_) => {
+                    let mut merged = Vec::with_capacity_in(rem.len(), alloc);
+                    merged.extend_from_slice(rem.as_slice());
+                    Some(NarrowFact::UnionResidual(merged))
+                }
+                Err(pos) => {
+                    let mut merged = Vec::with_capacity_in(rem.len() + 1, alloc);
+                    if let Some(head) = rem.get(..pos) {
+                        merged.extend_from_slice(head);
+                    }
+                    merged.push(*t);
+                    if let Some(tail) = rem.get(pos..) {
+                        merged.extend_from_slice(tail);
+                    }
+                    Some(NarrowFact::UnionResidual(merged))
+                }
             }
-            Some(NarrowFact::UnionResidual(merged))
         }
         (NarrowFact::UnionResidual(m1), NarrowFact::UnionResidual(m2)) => {
             let mut merged = Vec::with_capacity_in(m1.len() + m2.len(), alloc);
-            merged.extend_from_slice(m1.as_slice());
-            merged.extend_from_slice(m2.as_slice());
-            merged.sort_unstable();
-            merged.dedup();
+            let (mut i, mut j) = (0usize, 0usize);
+            while let (Some(&t1), Some(&t2)) = (m1.get(i), m2.get(j)) {
+                match t1.cmp(&t2) {
+                    core::cmp::Ordering::Less => {
+                        merged.push(t1);
+                        i += 1;
+                    }
+                    core::cmp::Ordering::Greater => {
+                        merged.push(t2);
+                        j += 1;
+                    }
+                    core::cmp::Ordering::Equal => {
+                        merged.push(t1);
+                        i += 1;
+                        j += 1;
+                    }
+                }
+            }
+            if let Some(rest) = m1.get(i..) {
+                merged.extend_from_slice(rest);
+            }
+            if let Some(rest) = m2.get(j..) {
+                merged.extend_from_slice(rest);
+            }
             Some(NarrowFact::UnionResidual(merged))
         }
         (
@@ -1917,8 +1972,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// (`TypeAttrs::is_interior_mut()`), failing CLOSED on unconstrained generics, opaques,
     /// trait objects, closures, foreign types, or missing ADT definitions (Rule 18).
     fn ty_has_interior_mut(&mut self, root_ty: Ty) -> Result<Option<InteriorMutKind>, Stop> {
-        let mut work: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut seen_adts: Vec<ItemKey, Alloc<'a>> = Vec::new_in(self.alloc);
+        let cap = MAX_INTERIOR_MUT_STEPS as usize;
+        let mut work: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(cap, self.alloc);
+        // Key cycle/DAG deduplication by full instantiated `Ty` (including generic args), never
+        // bare `ItemKey`, so `(Wrapper<u32>, Wrapper<Cell<u32>>)` never skips `Wrapper<Cell<u32>>`!
+        let mut seen_tys: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(cap, self.alloc);
         work.push(root_ty);
         let mut steps = 0u32;
         while let Some(cur) = work.pop() {
@@ -1932,10 +1990,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     if self.reads.attrs(k)?.is_interior_mut() {
                         return Ok(Some(InteriorMutKind::UnsafeCell));
                     }
-                    if seen_adts.contains(&k) {
+                    if seen_tys.contains(&r) {
                         continue;
                     }
-                    seen_adts.push(k);
+                    seen_tys.push(r);
                     let Some(adt) = self.reads.adt(k)? else {
                         // Fail closed when ADT definition is unavailable.
                         return Ok(Some(InteriorMutKind::UnsafeCell));
@@ -2675,5 +2733,52 @@ mod tests {
         env.exit_loop(true);
         assert_eq!(env.lookup(mut_x), None);
         assert_eq!(env.active_narrowed_ty(imm_y, OPT_USER), USER);
+    }
+
+    #[test]
+    fn sorted_union_residual_meet_join_and_multi_place_merge() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let a = Ty(10);
+        let b = Ty(20);
+        let c = Ty(30);
+        let d = Ty(40);
+
+        let mut env = NarrowEnv::new_in(alloc);
+        let p2 = PlaceKey::Local(PatId(52));
+        let p1 = PlaceKey::Local(PatId(51));
+        env.register_place(p2, PlaceEligibility::ImmutableLocal, PlaceDomain::union(&[d, b, c, a], alloc));
+        env.register_place(p1, PlaceEligibility::ImmutableLocal, PlaceDomain::union(&[c, a, b], alloc));
+
+        let mut arena = CondArena::new_in(alloc);
+        let c_p1_a = arena.push(CondNode::IsType { place: p1, target_ty: a });
+        let c_p2_b = arena.push(CondNode::IsType { place: p2, target_ty: b });
+        let c_p2_c = arena.push(CondNode::IsType { place: p2, target_ty: c });
+        let c_not_a = arena.push(CondNode::Not(c_p1_a));
+
+        // Out-of-order narrowing and branch join on sorted `NarrowMap` & `UnionResidual`.
+        env.enter_if_then(&arena, c_not_a);
+        assert!(matches!(
+            env.lookup(p1),
+            Some(NarrowFact::UnionResidual(ms)) if ms.as_slice() == [b, c]
+        ));
+        env.finish_if_no_else(false);
+        // Joining `{b, c}` with `{a}` widens back to full domain `{a, b, c}` -> cleared!
+        assert_eq!(env.lookup(p1), None);
+
+        // `if p2 is b || p2 is c { ... }`: join produces sorted `[b, c]`, complement produces `[a, d]`.
+        let c_b_or_c = arena.push(CondNode::Or(c_p2_b, c_p2_c));
+        env.enter_if_then(&arena, c_b_or_c);
+        assert!(matches!(
+            env.lookup(p2),
+            Some(NarrowFact::UnionResidual(ms)) if ms.as_slice() == [b, c]
+        ));
+        env.switch_to_else(false);
+        assert!(matches!(
+            env.lookup(p2),
+            Some(NarrowFact::UnionResidual(ms)) if ms.as_slice() == [a, d]
+        ));
+        env.finish_if_with_else(false);
+        // Full join `[b, c] ∪ [a, d] == [a, b, c, d]` covers whole domain -> cleared!
+        assert_eq!(env.lookup(p2), None);
     }
 }

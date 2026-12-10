@@ -659,10 +659,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let heads = crate::Columns::new(facts.region_tys().unwrap_or(self.tys), &arity, &arity);
         let selected = self.ck.selected_at(e);
 
-        let mut self_params: Vec<(u32, u32, u32), A> = Vec::new_in(self.alloc);
-        let mut self_regs: Vec<(Region, u32), A> = Vec::new_in(self.alloc);
-        let mut idx_params: Vec<(u32, u32, u32), A> = Vec::new_in(self.alloc);
-        let mut idx_regs: Vec<(Region, u32), A> = Vec::new_in(self.alloc);
+        let mut self_params: Vec<(u32, u32, u32), A> = Vec::with_capacity_in(4, self.alloc);
+        let mut self_regs: Vec<(Region, u32), A> = Vec::with_capacity_in(8, self.alloc);
+        let mut idx_params: Vec<(u32, u32, u32), A> = Vec::with_capacity_in(4, self.alloc);
+        let mut idx_regs: Vec<(Region, u32), A> = Vec::with_capacity_in(8, self.alloc);
         let mut matched = false;
 
         for row in selected.iter() {
@@ -745,7 +745,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
 
         // 2. Relate every impl lifetime parameter `Region::Param(ir)` appearing in `Self` and/or
         //    `Idx` (whenever it appears >= 2 times across the two).
-        let mut seen_params: Vec<u32, A> = Vec::new_in(self.alloc);
+        let mut seen_params: Vec<u32, A> =
+            Vec::with_capacity_in((self_regs.len() + idx_regs.len()).min(16), self.alloc);
         for &(r, _) in self_regs.iter().chain(idx_regs.iter()) {
             let Region::Param(ir) = r else { continue };
             if seen_params.contains(&ir) {
@@ -826,7 +827,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         reg_occs: &mut Vec<(Region, u32), A>,
         e: ExprId,
     ) -> Result<bool, Refusal> {
-        let mut work: Vec<(PTy, &[Region], PTy, u32), A> = Vec::new_in(self.alloc);
+        let mut work: Vec<(PTy, &[Region], PTy, u32), A> = Vec::with_capacity_in(16, self.alloc);
         work.push((decl_root, decl_slots, act_root, 0));
         let mut steps = 0u32;
         while let Some((decl, dslots, act, pos_off)) = work.pop() {
@@ -842,7 +843,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     let len = self.npos(act, e)?;
                     param_spans.push((ip, pos_off, len));
                 }
-                (PNode::Ref(_, di), PNode::Ref(_, ai)) => {
+                (PNode::Ref(_, di), PNode::Ref(_, ai))
+                | (PNode::OutRef(di), PNode::OutRef(ai)) => {
                     let Some(&r0) = dslots.first() else { return Ok(false) };
                     if matches!(r0, Region::Param(_) | Region::Static) {
                         reg_occs.push((r0, pos_off));
@@ -855,7 +857,32 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 | (PNode::Pat(di, _), PNode::Pat(ai, _)) => {
                     work.push((di, dslots, ai, pos_off));
                 }
-                (PNode::Tuple(_), PNode::Tuple(al)) => {
+                (PNode::Tuple(_), PNode::Tuple(al))
+                | (PNode::Union(_), PNode::Union(al)) => {
+                    let Ok(dkids) = crate::RegionTypes::kids(heads, decl) else { return Ok(false) };
+                    let alist = self.list(al, e)?;
+                    let Ok(dkids_len) = usize::try_from(dkids.len()) else { return Ok(false) };
+                    if dkids_len != alist.len() {
+                        return Ok(false);
+                    }
+                    let mut doff = 0usize;
+                    let mut poff = pos_off;
+                    for (i, &ak) in alist.iter().enumerate() {
+                        let Ok(i_u32) = u32::try_from(i) else { return Ok(false) };
+                        let Some(dk) = dkids.get(i_u32) else { return Ok(false) };
+                        let Ok(dc) = crate::RegionTypes::count(heads, dk) else { return Ok(false) };
+                        let Ok(dn) = usize::try_from(dc.get()) else { return Ok(false) };
+                        let Some(ds) = dslots.get(doff..doff + dn) else { return Ok(false) };
+                        doff += dn;
+                        let pn = self.npos(ak, e)?;
+                        work.push((dk, ds, ak, poff));
+                        poff += pn;
+                    }
+                    if doff != dslots.len() {
+                        return Ok(false);
+                    }
+                }
+                (PNode::Record(ds, _), PNode::Record(as_, al)) if ds == as_ => {
                     let Ok(dkids) = crate::RegionTypes::kids(heads, decl) else { return Ok(false) };
                     let alist = self.list(al, e)?;
                     let Ok(dkids_len) = usize::try_from(dkids.len()) else { return Ok(false) };
@@ -935,7 +962,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         reg_pos: &mut Vec<(u32, u32), A>,
         e: ExprId,
     ) -> Result<bool, Refusal> {
-        let mut work: Vec<(PTy, &[Region], PTy, u32), A> = Vec::new_in(self.alloc);
+        let mut work: Vec<(PTy, &[Region], PTy, u32), A> = Vec::with_capacity_in(16, self.alloc);
         work.push((decl_root, decl_slots, act_root, 0));
         let mut steps = 0u32;
         while let Some((decl, dslots, act, pos_off)) = work.pop() {
@@ -957,7 +984,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         param_span.push((ip, pos_off, len));
                     }
                 }
-                (PNode::Ref(_, di), PNode::Ref(_, ai)) => {
+                (PNode::Ref(_, di), PNode::Ref(_, ai))
+                | (PNode::OutRef(di), PNode::OutRef(ai)) => {
                     let Some(&r0) = dslots.first() else { return Ok(false) };
                     if let Region::Param(ir) = r0
                         && !reg_pos.iter().any(|&(q, _)| q == ir)
@@ -972,7 +1000,32 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 | (PNode::Pat(di, _), PNode::Pat(ai, _)) => {
                     work.push((di, dslots, ai, pos_off));
                 }
-                (PNode::Tuple(_), PNode::Tuple(al)) => {
+                (PNode::Tuple(_), PNode::Tuple(al))
+                | (PNode::Union(_), PNode::Union(al)) => {
+                    let Ok(dkids) = crate::RegionTypes::kids(heads, decl) else { return Ok(false) };
+                    let alist = self.list(al, e)?;
+                    let Ok(dkids_len) = usize::try_from(dkids.len()) else { return Ok(false) };
+                    if dkids_len != alist.len() {
+                        return Ok(false);
+                    }
+                    let mut doff = 0usize;
+                    let mut poff = pos_off;
+                    for (i, &ak) in alist.iter().enumerate() {
+                        let Ok(i32_idx) = u32::try_from(i) else { return Ok(false) };
+                        let Some(dk) = dkids.get(i32_idx) else { return Ok(false) };
+                        let Ok(dc) = crate::RegionTypes::count(heads, dk) else { return Ok(false) };
+                        let Ok(dn) = usize::try_from(dc.get()) else { return Ok(false) };
+                        let Some(ds) = dslots.get(doff..doff + dn) else { return Ok(false) };
+                        doff += dn;
+                        let pn = self.npos(ak, e)?;
+                        work.push((dk, ds, ak, poff));
+                        poff += pn;
+                    }
+                    if doff != dslots.len() {
+                        return Ok(false);
+                    }
+                }
+                (PNode::Record(ds, _), PNode::Record(as_, al)) if ds == as_ => {
                     let Ok(dkids) = crate::RegionTypes::kids(heads, decl) else { return Ok(false) };
                     let alist = self.list(al, e)?;
                     let Ok(dkids_len) = usize::try_from(dkids.len()) else { return Ok(false) };
@@ -1055,7 +1108,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         outer_params: &[(u32, u32, u32)],
         inner_params: &mut Vec<(u32, u32, u32), A>,
     ) -> bool {
-        let mut work: Vec<(PTy, PTy), A> = Vec::new_in(self.alloc);
+        let mut work: Vec<(PTy, PTy), A> = Vec::with_capacity_in(16, self.alloc);
         work.push((pat_root, arg_root));
         let mut steps = 0u32;
         while let Some((pat, arg)) = work.pop() {
@@ -1102,7 +1155,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     if len != 0 || crate::RegionTypes::count(heads, pat).ok().map(|c| c.get()) != Some(0) {
                         return false;
                     }
-                    let mut pwork: Vec<PTy, A> = Vec::new_in(self.alloc);
+                    let mut pwork: Vec<PTy, A> = Vec::with_capacity_in(16, self.alloc);
                     pwork.push(pat);
                     let mut psteps = 0u32;
                     while let Some(sub) = pwork.pop() {

@@ -170,8 +170,16 @@ pub fn plan_row_unify<'a, K: Ord + Copy, T: Copy>(
     alloc: Alloc<'a>,
 ) -> Result<RowUnifyPlan<'a, K, T>, RowPlanError<K>> {
     let mut matched = AVec::with_capacity_in(lhs.slots.len().min(rhs.slots.len()), alloc);
-    let mut lhs_only = AVec::new_in(alloc);
-    let mut rhs_only = AVec::new_in(alloc);
+    let mut lhs_only = if rhs.open {
+        AVec::with_capacity_in(lhs.slots.len(), alloc)
+    } else {
+        AVec::new_in(alloc)
+    };
+    let mut rhs_only = if lhs.open {
+        AVec::with_capacity_in(rhs.slots.len(), alloc)
+    } else {
+        AVec::new_in(alloc)
+    };
 
     let (mut i, mut j) = (0usize, 0usize);
     while i < lhs.slots.len() && j < rhs.slots.len() {
