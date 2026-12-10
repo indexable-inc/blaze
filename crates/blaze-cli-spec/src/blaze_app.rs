@@ -2184,6 +2184,61 @@ const TOP_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
+const REPLAY_FLAGS: &[FlagSpec<'static>] = &[FlagSpec {
+    long: "inspect",
+    help: "Emit the verified boundary-event timeline table in blaze-tab format",
+    ..
+}];
+
+const REPLAY_OPTS: &[OptSpec<'static>] = &[
+    OptSpec {
+        long: "from",
+        value_name: "SEQ",
+        help: "Starting EventSeq (0-based, inclusive) when inspecting events",
+        ..
+    },
+    OptSpec {
+        long: "to",
+        value_name: "SEQ",
+        help: "Ending EventSeq (0-based, inclusive) when inspecting events",
+        ..
+    },
+    OptSpec {
+        long: "limit",
+        value_name: "N",
+        help: "Maximum event rows emitted by `--inspect` (default 64)",
+        ..
+    },
+    OptSpec {
+        long: "pubkey",
+        value_name: "HEX",
+        help: "Require a valid Ed25519 signature from this 64-hex-char public key",
+        ..
+    },
+];
+
+const REPLAY_CMD: CommandSpec<'static> = CommandSpec {
+    name: "replay",
+    about: "Verify and inspect deterministic BZRL01 time-travel replay traces and signed crash bundles",
+    usage_args: "<trace.bzrl> [--inspect] [--from <seq>] [--to <seq>] [--limit <n>] [--pubkey <hex>]",
+    flags: REPLAY_FLAGS,
+    opts: REPLAY_OPTS,
+    positionals: &[PositionalSpec {
+        name: "TRACE",
+        required: true,
+        value_hint: ValueHint::FilePath,
+        help: "Path to a BZRL01 replay trace or sealed crash bundle",
+        ..
+    }],
+    examples: &[
+        "blaze replay crash.bzrl",
+        "blaze replay crash.bzrl --pubkey <64-hex>",
+        "blaze replay crash.bzrl --inspect --from 70 --to 80",
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
 const ENV_ACTION_VALUES: &[PossibleValue<'static>] = &[
     PossibleValue { name: "init", help: "Create a starter pure `blaze.rs` environment file", .. },
     PossibleValue { name: "lock", help: "Evaluate `blaze.rs` and write a verified `BLZENV01` `blaze.lock`", .. },
@@ -2726,6 +2781,7 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
     SubcommandSpec { name: "completions", about: COMPLETIONS_CMD.about, spec: &COMPLETIONS_CMD, .. },
     SubcommandSpec { name: "man", about: MAN_CMD.about, spec: &MAN_CMD, .. },
     SubcommandSpec { name: "prof", about: PROF_CMD.about, spec: &PROF_CMD, .. },
+    SubcommandSpec { name: "replay", about: REPLAY_CMD.about, spec: &REPLAY_CMD, .. },
     SubcommandSpec { name: "top", about: TOP_CMD.about, spec: &TOP_CMD, .. },
     SubcommandSpec { name: "query", about: QUERY_CMD.about, spec: &QUERY_CMD, .. },
     SubcommandSpec { name: "codemod", about: CODEMOD_CMD.about, spec: &CODEMOD_CMD, .. },

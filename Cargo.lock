@@ -531,6 +531,7 @@ dependencies = [
  "blaze-paths",
  "blaze-proc-macro",
  "blaze-remote",
+ "blaze-replay",
  "blaze-report",
  "blaze-run",
  "blaze-scope",
@@ -1655,6 +1656,16 @@ dependencies = [
  "blaze-json",
  "blaze-own",
  "blaze-tab",
+]
+
+[[package]]
+name = "blaze-replay"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-ed25519",
+ "blaze-hex",
+ "blaze-rng",
 ]
 
 [[package]]

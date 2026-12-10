@@ -89,6 +89,7 @@ mod program;
 mod pkg_picker;
 mod pkg_selector;
 mod query_command;
+mod replay_command;
 mod single_flight;
 // Remote GitHub repository checkout cache (`github:owner/repo[@rev]`, `https://github.com/...`).
 mod remote_checkout;
@@ -1984,6 +1985,7 @@ fn command(
         "completions" => shell_assets::completions(cx, args, fs, env, out, heap),
         "man" => shell_assets::man(cx, args, fs, env, out, heap),
         "prof" => prof::command(cx, args, fs, env, &clock, out, err),
+        "replay" => replay_command::run(cx, args, fs, out, heap),
         "top" => top_command::command(cx, args, fs, env, out),
         "query" => query_command::command(cx, args, fs, env, out, heap),
         "codemod" => tool_dispatch::dispatch_sibling_tool(
