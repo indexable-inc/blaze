@@ -6943,21 +6943,9 @@ fn bare_unit_test() {}
         assert_eq!(cache, tmp.path().join("top-1000.txt"));
 
         let specs = vec![
-            CrateSpec {
-                name: "serde".to_owned(),
-                version: "1.0.228".to_owned(),
-                tarball: None,
-            },
-            CrateSpec {
-                name: "indexmap".to_owned(),
-                version: "2.14.2".to_owned(),
-                tarball: None,
-            },
-            CrateSpec {
-                name: "base64".to_owned(),
-                version: "0.23.1".to_owned(),
-                tarball: None,
-            },
+            CrateSpec::registry("serde".to_owned(), "1.0.228".to_owned(), None),
+            CrateSpec::registry("indexmap".to_owned(), "2.14.2".to_owned(), None),
+            CrateSpec::registry("base64".to_owned(), "0.23.1".to_owned(), None),
         ];
         write_top_cache(&cache, &specs).expect("write top-1000.txt");
         let raw = std::fs::read_to_string(&cache).expect("read top-1000.txt");
