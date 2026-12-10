@@ -9,7 +9,7 @@ date: 2026-11-26
 
 All four V3 architectural pillars are built, wired end-to-end, and verified on Apple Silicon (`aarch64-apple-darwin`) and `blaze-zstd`, replacing legacy u32-disassembling `mach_a64.rs` (`-9,523` lines deleted) and duplicated memory optimization passes (`-2,314` lines deleted):
 
-1. **Guaranteed RVO Destination-Passing Lowering (`crates/blaze-build/src/walk.rs`)**:
+1. **Guaranteed RVO Destination-Passing Lowering (`crates/blaze-build/src/air_stage_b.rs`)**:
    - Fresh uninitialized `Stmt::Let` bindings (`Pat::Bind { by_ref: false }`, `!let_owns_parts`, `Repr::Agg` with `size > 0`, exact `expr_repr == local_repr`) pass the local's slot directly into `[c; N]` (`Repeat`) and `Copy`/no-drop aggregate constructors, eliminating `temp -> local` `Op::Memcpy` and stack-frame bloat at the source.
    - Soundness invariant: never passes an existing local for `Assign` (`x = [x[0]; 64]`) or for drop-bearing partial aggregate initializers that could panic mid-construction.
 

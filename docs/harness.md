@@ -72,7 +72,7 @@ Start from the script's last lines; the stepwise ones take `--only TEXT`, `--fro
 
 For wrong generated code:
 
-1. Reproduce against a unit test in `crates/blaze-body`, `crates/blaze-build`, or `crates/blaze-emit` to inspect the lowered body or LIR.
+1. Reproduce against a unit test in `crates/blaze-air`, `crates/blaze-build`, or `crates/blaze-emit` to inspect the lowered body or LIR.
 2. Reduce it to a test ([Adding a test](#adding-a-test)), and fix it there.
 
 For a CI failure, the last line of the harness step lists which scripts failed.

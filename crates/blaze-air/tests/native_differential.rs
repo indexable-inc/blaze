@@ -2,7 +2,7 @@
 #![cfg(all(target_arch = "aarch64", target_os = "macos"))]
 
 use core::fmt;
-use blaze_air::native::{NativeError, NativeFunction};
+use blaze_air::native_host::{NativeError, NativeFunction};
 use blaze_air::{compile, AirFunc, StageB};
 use blaze_sim::{Broken, Config, Planted, Tape};
 use blaze_own::{DropWith, Heap, LinearGuard};

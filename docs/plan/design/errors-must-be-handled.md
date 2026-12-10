@@ -66,7 +66,7 @@ Nothing else drops one.
 not to be built (it would be deleted when phase 2 lands, rule 24, and phase 2 landed with the
 linear check it reuses). `#[blaze::must_handle]` is `Checked(Ownership)` in
 `crates/blaze-surface/src/tool_attrs.rs`, read from the head record's `AdtRow::linear` byte;
-the pass is `crates/blaze-flow-lower/src/linear.rs`, its facts
+the pass is `crates/blaze-typeck/src/borrow_air`, its facts
 `crates/blaze-ladder/src/front2/borrow_linear.rs`, its findings code `must_handle`. Built as
 specified: a variant pattern of the marked enum (unguarded, no field still holding one)
 consumes it, a binding moves it, `?` consumes it (the `Try::branch` call takes it), a move into a

@@ -66,7 +66,7 @@ without backtraces, never a default.
 
 ## The erasure principle
 
-Proposed AGENTS.md rule (to add in `scripts/src/bin/rules.rs`, not edited here):
+Proposed AGENTS.md rule (to add in `AGENTS.md`, not edited here):
 
 > **spend-what-is-proved**: Whatever blaze has proved about code is spent everywhere it is sound:
 > a check the proof makes redundant is removed, an edge that cannot be taken is not emitted, an

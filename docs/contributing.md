@@ -54,7 +54,7 @@ The crates to know first:
     crates/rustc_abi/         rustc's layout crate at the pinned nightly's commit
     vendor/source.rev         the commit of the old development branch this tree last took from
 
-`crates/blaze-emit` and `crates/blaze-build` form the code generator over `crates/blaze-body`
+`crates/blaze-emit` and `crates/blaze-build` form the code generator over `crates/blaze-air`
 and `crates/blaze-lir`. The front end's crates depend on none of blaze's machinery
 (the code generator, the store).
 

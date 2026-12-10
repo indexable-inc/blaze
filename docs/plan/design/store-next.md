@@ -35,8 +35,8 @@ slot file. Stats read no store page. Pages are 16 KiB on macOS, 4 KiB on Linux.
 The floor is head + manifest + one index page + the payload + the leaf table + the slot: 6 pages
 for hello-world, about 45 for reth (the leaf table is about 40 pages there). A sealed segment is
 proved by its row, so no byte is read to prove it; the open touches no index page; a probed
-segment costs 1 or 2 index pages, and the per-segment Bloom sidecar bound to the segment's digest
-(`crates/blaze-cas/src/plain/bloom.rs`) skips a segment that cannot hold the key. These are counts
+segment costs 1 or 2 index pages, and the per-segment Ribbon/Bloom sidecar bound to the segment's digest
+(`crates/blaze-cas/src/plain/sidecar.rs`) skips a segment that cannot hold the key. These are counts
 from the code paths, not a measurement. Not built: a test that counts the pages a repeat check
 touches after a restart, on hello-world and reth.
 

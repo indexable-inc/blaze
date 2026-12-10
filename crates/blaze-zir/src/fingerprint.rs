@@ -74,38 +74,48 @@ fn cfg_attr_contains_inline<'a, I: Iterator<Item = &'a str>>(
     if tokens.next() != Some("(") {
         return false;
     }
-    // Only top-level arguments after the cfg predicate are attributes. Recurse on nested
-    // `cfg_attr(...)` arguments so `#[cfg_attr(a, cfg_attr(b, inline))]` is recognized.
-    let mut depth = 0usize;
-    let mut at_attribute = false;
-    while let Some(token) = tokens.next() {
-        if at_attribute {
+    let max_frames = nest_limit.min(MAX_CFG_ATTR_DEPTH);
+    // Only top-level arguments after the cfg predicate are attributes. Use an explicit stack for
+    // nested `cfg_attr(...)` arguments so `#[cfg_attr(a, cfg_attr(b, inline))]` is recognized
+    // without unbounded recursion.
+    let mut frames = [(0usize, false); MAX_CFG_ATTR_DEPTH];
+    let mut top = 1usize;
+    while top > 0 {
+        let Some(token) = tokens.next() else {
+            return false;
+        };
+        let (depth, at_attribute) = &mut frames[top - 1];
+        if *at_attribute {
             if token == "inline" {
                 match tokens.next() {
                     Some("," | ")") => return true,
                     Some("(") => match tokens.next() {
                         Some("always") => return true,
                         Some(")") => {}
-                        _ => depth += 1,
+                        _ => *depth += 1,
                     },
                     _ => {}
                 }
-                at_attribute = false;
+                *at_attribute = false;
                 continue;
             }
             if token == "cfg_attr" {
-                if cfg_attr_contains_inline(tokens, nest_limit - 1) {
+                *at_attribute = false;
+                if top >= max_frames {
                     return true;
                 }
-                at_attribute = false;
+                if tokens.next() == Some("(") {
+                    frames[top] = (0, false);
+                    top += 1;
+                }
                 continue;
             }
         }
-        at_attribute = depth == 0 && token == ",";
+        *at_attribute = *depth == 0 && token == ",";
         match token {
-            "(" | "[" | "{" => depth += 1,
-            ")" | "]" | "}" if depth == 0 => break,
-            ")" | "]" | "}" => depth -= 1,
+            "(" | "[" | "{" => *depth += 1,
+            ")" | "]" | "}" if *depth == 0 => top -= 1,
+            ")" | "]" | "}" => *depth -= 1,
             _ => {}
         }
     }

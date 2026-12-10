@@ -34,7 +34,7 @@ error type, and the type keeps the name error union in the code.
 
 | part | what | where | built |
 |---|---|---|---|
-| the type | `A \| B` is core's `ErrorUnion<(A, B)>`, its members flattened, deduplicated and in one canonical order, so `A \| B`, `B \| A` and `A \| (B \| A)` are one type in every crate | `crates/blaze-lower/src/form.rs` (`TypeRef::Union`), `library/core/src/error_union.rs` | E3 part 1 (92ea33709b) |
+| the type | `A \| B` is core's `ErrorUnion<(A, B)>`, its members flattened, deduplicated and in one canonical order, so `A \| B`, `B \| A` and `A \| (B \| A)` are one type in every crate | `crates/blaze-zir/src/body/form.rs` (`TypeRef::Union`), `library/core/src/error_union.rs` | E3 part 1 (92ea33709b) |
 | widening | `U: UnionFrom<S>` holds when `S` is a member of `U` or a set of some of its members; only the solver answers it, with the path each value takes; core's `Inject` impls over those paths are the conversion, a blanket `From<S> for U` over both makes `?` widen, and a coercion (`Err(e)`, a return, an argument, a typed `let`) calls `widen` | `vendor/rustc_next_trait_solver/src/solve/error_union.rs`, `crates/blaze-typeck/src/machine.rs` | E3 part 2 (eb4c66b4c3) |
 | `Result<T, A \| B>` parses | a set whose first member starts with a name was a syntax error as a generic argument | `crates/parser/src/grammar/generic_args.rs` | built |
 | matching | a constructor pattern of a member matches the set by member | `UnionPat`, `crates/blaze-typeck/src/columns.rs` | built |
@@ -197,7 +197,7 @@ handles every area's cancellation.
 - `crates/blaze-typeck/src/tests.rs`: `union_injection_coercion_and_rejection`,
   `union_widening_coercion_and_rejection`, `typed_union_pattern_and_residual_narrowing`,
   `union_match_exhaustiveness_and_redundant_arms`, `inferred_return_type_holes_and_result_error_union`.
-- `crates/blaze-lower/src/tests.rs`: `error_unions_and_typed_binding_patterns_lower_cleanly`.
+- `crates/blaze-zir/src/tests.rs`: error-union and typed binding pattern lowering.
 
 Not proven here: a blaze-built program (these run blaze's front end and evaluator under cargo;
 no code was generated), and bstd itself, which the port will be the proof of.

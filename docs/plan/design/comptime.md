@@ -41,7 +41,7 @@ deterministic-output (fields in declaration order, never layout or hash order).
 
 Where each piece stands on the item layer is extensions.md's ledger (the `inline for`,
 `where const` and `#[blaze::reflect]` rows): the syntax is parsed by `crates/parser`,
-`fields_of` is lowered in `crates/blaze-flow-lower` and built in `crates/blaze-build`, and the
+`fields_of` is lowered in `crates/blaze-typeck` and built in `crates/blaze-build`, and the
 probes are `crates/blaze-real/extensions/b_comptime_*.rs` and `b_reflect.rs`.
 
 ## Phase 1: `core::mem::type_info`

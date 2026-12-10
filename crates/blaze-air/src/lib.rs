@@ -18,6 +18,7 @@ pub mod gpu;
 pub mod interp;
 pub mod lower_stage_b;
 pub mod native;
+pub mod native_host;
 pub mod no_panic;
 pub mod opt;
 pub mod osr_queue;

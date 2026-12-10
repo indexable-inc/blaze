@@ -24,28 +24,30 @@ This spec defines Blaze's end-state compiler core: **exactly two immutable, zero
 
 ---
 
-## 1. Current Seam Inventory & Duplication Audit
+## 1. Pre-migration Seam Inventory & Duplication Audit
 
-Measured non-test physical source lines under each crate's `src/` (2026-12-07):
+The table records pre-migration crate names and source line counts from the December 7 audit.
+The live syntax and typed-body crates are `crates/blaze-zir` and `crates/blaze-air`.
+Structured GPU AIR lives in `crates/blaze-air` and its backends in `crates/blaze-gpu-emit`.
 
 | Crate / Seam | Non-test LOC | Primary IR / Record | Structural Overlap Replaced |
 |---|---:|---|---|
 | `crates/parser` | 18,637 | `Tokens<'t>` (`&[u32]`), `Output` event words | **Kept** — feeds `ZIR` directly in one pass |
 | `crates/syntax` | 35,074 | `Parse<T>`, lossless green `Tree`, `TextRange` | Compiler hot-path tree replaced by `ZIR` |
-| `crates/blaze-file-items` | 11,534 | `Outline`, file-relative `Item` rows | Subsumed into `ZIR` per-item directory |
+| `blaze-file-items` | 11,534 | `Outline`, file-relative `Item` rows | Subsumed into `ZIR` per-item directory |
 | `crates/blaze-surface` | 12,153 | `FileItemsRoot` v4, `ModuleDeclsRoot`, `ImplRow` | `FileItemsRoot` replaced by `ZIR` header |
 | `crates/blaze-expand` | 21,731 | `TokenStream`, `Expansion`, `CtxNode` hygiene | **Kept** — emits identical-format `ZirSlab` |
-| `crates/blaze-lower` | 21,223 | `LoweredRoot` v7 (`Node { a..f: u32, tag, flags }`) | Deleted — replaced by `ZIR` |
+| `blaze-lower` | 21,223 | `LoweredRoot` v7 (`Node { a..f: u32, tag, flags }`) | Deleted — replaced by `ZIR` |
 | `crates/blaze-typeck` | 86,738 | `BodyView` + `Checked<'a>` (`bzchkd13`, 20+ sparse SoA tables) | Emits Stage-A `AirFunc` directly; drops sparse side-tables |
-| `crates/blaze-flow-lower` | 34,745 | Lowers `BodyView`+`Checked` → `Flow<A>` | Deleted — Stage-A `AirFunc` *is* the borrowck IR |
+| `blaze-flow-lower` | 34,745 | Lowers `BodyView`+`Checked` → `Flow<A>` | Deleted — Stage-A `AirFunc` *is* the borrowck IR |
 | `crates/blaze-flow` | 15,783 | `Flow<A>` (`PlaceRow`, `StmtRow`, `LoanRow`), Tier-1/2 borrowck | Analysis kept; duplicate `Flow<A>` builder deleted |
 | `crates/blaze-borrow` | 7,771 | `relate::Cx`, `FlowConstraints` | **Kept** — emits constraints onto Stage-A `AirFunc` |
-| `crates/blaze-body-lower` | 9,857 | Lowers `BodyView`+`Checked` → `blaze_body::Body` | Deleted — second AST re-walk eliminated |
-| `crates/blaze-body` | 11,975 | `Body` / `BodyRoot` v1 / `BZIR01` (duplicate CFG+places+loans) | Deleted — subsumed by `AirFunc` |
-| `crates/blaze-body-flow` | 3,630 | Projects `blaze_body::Body` *back* into `Flow<A>` | Deleted — zero round-trip projection |
-| `crates/blaze-body-drops` | 2,769 | Drop elaboration copy over `blaze_body::Body` | Deleted — in-place over Stage-A `AirFunc` |
-| `crates/blaze-body-build` | 9,433 | Lowers elaborated `Body` → `blaze_lir::Func` | Deleted — replaced by Stage-A→B in-place pass |
-| `crates/blaze-hlir` | 14,371 | `HlirModule` RVSDG (`ValColumns`, `NodeColumns`, `RegionColumns`) | Structured GPU/combinator ops fold into Stage-A `AirFunc` |
+| `blaze-body-lower` | 9,857 | Lowers `BodyView`+`Checked` → `blaze_body::Body` | Deleted — second AST re-walk eliminated |
+| `blaze-body` | 11,975 | `Body` / `BodyRoot` v1 / `BZIR01` (duplicate CFG+places+loans) | Deleted — subsumed by `AirFunc` |
+| `blaze-body-flow` | 3,630 | Projects `blaze_body::Body` *back* into `Flow<A>` | Deleted — zero round-trip projection |
+| `blaze-body-drops` | 2,769 | Drop elaboration copy over `blaze_body::Body` | Deleted — in-place over Stage-A `AirFunc` |
+| `blaze-body-build` | 9,433 | Lowers elaborated `Body` → `blaze_lir::Func` | Deleted — replaced by Stage-A→B in-place pass |
+| `blaze-hlir` | 14,371 | `HlirModule` RVSDG (`ValColumns`, `NodeColumns`, `RegionColumns`) | Structured GPU/combinator ops fold into Stage-A `AirFunc` |
 | `crates/blaze-build` | 54,924 | `LayoutCx`, `Instance`, `WitnessBodyTarget`, `VtableRef`, AST→LIR | Keeps layout/vtable/witness engine; drops legacy AST→LIR |
 | `crates/blaze-ladder` | 237,597 | `crates/blaze-ladder/src/front2` (179,708 LOC) orchestration glue | Collapses as `ZIR` + `AIR` remove 5 inter-stage adapters |
 | `crates/blaze-lir` | 164,963 | `Func<A>` / `View<'a>` + `LirTables` + `aegraph` | **Kept & unified** as Stage-B plane of `AirFunc` |
@@ -171,7 +173,7 @@ AirFunc<'a, S: AirStage>  (single frame-arena SoA buffer; S = StageA | StageB)
   - `DropPlace(place)` and `DropWith(place, ctx_val)` (for `#[blaze::linear]` and unified `using alloc: Alloc<'_>` containers; see [using-alloc-unification.md](using-alloc-unification.md))
   - `StorageLive(local)` / `StorageDead(local)`
   - `CallPoly { callee, witness_args, using_args, args } -> R`
-  - `MakeClosure` / `Suspend` (async coroutine yield points) / `Assume` / `RefineCheck` / `RegionMap` / `RegionReduce` (structured GPU/combinator ops absorbing `crates/blaze-hlir`)
+  - `MakeClosure` / `Suspend` (async coroutine yield points) / `Assume` / `RefineCheck` / `RegionMap` / `RegionReduce` (structured GPU/combinator ops)
 - **In-Place Verification Directly on Stage A (Zero IR Copies):**
   1. **Move & Initialization Analysis (`moves::inits`):** Operates directly on Stage-A basic blocks and `places` using the exact `Point::start(i) = 2*i`, `Point::mid(i) = 2*i+1` lattice from `crates/blaze-flow` (accesses/kills at `Start`, loans/base subsets at `Mid`).
   2. **Tiered Borrow Check (`try_certify_linear_flow` → Tier 1 → Tier 2 Polonius):** Consumes Stage-A `BorrowPlace`, `LoadPlace`, `StorePlace`, `DropPlace`, `TwoPhaseActivate`, `loans`, and `subsets` directly in place, emitting `FlowSafetyProof` without constructing `Flow<A>`.
@@ -247,18 +249,18 @@ Each phase follows Rule 24 (**whole-ports**: once parity reaches 100%, delete th
   - 100% pass parity on all rustc moveck/borrowck fixtures and `crates/blaze-flow` planted-bug DSTs.
   - `moves::drop_kind` drives both borrowck and drop elaboration from one single function over Stage-A `AirFunc`.
   - Sealed `Reads` completeness oracle (`crates/blaze-typeck`) catches every planted unrecorded read.
-- **Deletion targets:** Delete `crates/blaze-flow-lower` (-34.7k LOC), `crates/blaze-body-flow` (-3.6k LOC), `crates/blaze-flow`'s standalone `Flow<A>` builder (~-6k LOC), and `crates/blaze-ladder/src/front2/borrows.rs` re-lowering glue (~-5k LOC).
+- **Deletion targets:** Delete `blaze-flow-lower` (-34.7k LOC), `blaze-body-flow` (-3.6k LOC), `crates/blaze-flow`'s standalone `Flow<A>` builder (~-6k LOC), and `crates/blaze-ladder/src/front2/borrows.rs` re-lowering glue (~-5k LOC).
 - **Phase 1 net LOC delta:** **`~-40k to -45k LOC`**.
 
 ### Phase 2 — Unify `Checked` + `blaze-body` + `blaze-lir` into One Flat Typed SSA Buffer
 
-- **Scope:** Merge Stage-A `AirFunc` and `crates/blaze-lir::Func` into the single-buffer two-stage `AirFunc` (`BZAIR01`). Implement the single-pass Stage-A→B in-place lowering (in-place drop elaboration + `BumpAlloc` `DropWith` 0-inst elision, non-escaping SSA local promotion, coroutine poll/drop split, closure/enum/aggregate lowering, witness-table polymorphic lowering + PGO `WitnessSpecializationPlanner` monomorphic specialization). Route Stage B directly to `DirectFastIselSink` (cold Tier-0) and `aegraph` (hot Tier-1 / `--release`). Absorb `crates/blaze-hlir` structured GPU/combinator ops into Stage-A `AirFunc`.
+- **Scope:** Merge Stage-A `AirFunc` and `crates/blaze-lir::Func` into the single-buffer two-stage `AirFunc` (`BZAIR01`). Implement the single-pass Stage-A→B in-place lowering (in-place drop elaboration + `BumpAlloc` `DropWith` 0-inst elision, non-escaping SSA local promotion, coroutine poll/drop split, closure/enum/aggregate lowering, witness-table polymorphic lowering + PGO `WitnessSpecializationPlanner` monomorphic specialization). Route Stage B directly to `DirectFastIselSink` (cold Tier-0) and `aegraph` (hot Tier-1 / `--release`). Absorb `blaze-hlir` structured GPU/combinator ops into Stage-A `AirFunc`.
 - **Invariant checks:**
   - `VerifiedAir<'a, StageB>` SIMD invariant (`all op < 0x80`) enforced at every backend entry point.
   - `DirectFastIselSink` `lir_op_allocs == 0` scaling assertion on cold/loop-free functions.
   - Witness-table vs monomorphic differential equivalence + `crates/blaze-formal/src/tv.rs` translation validation.
   - Full `blaze build --aot-experimental` + `blaze-fact-shim` smoke pass.
-- **Deletion targets:** Delete `crates/blaze-body` (-12.0k LOC), `crates/blaze-body-lower` (-9.9k LOC), `crates/blaze-body-drops` (-2.8k LOC), `crates/blaze-body-build` (-9.4k LOC), `crates/blaze-typeck` legacy sparse `Checked` tables & `bzchkd13` codecs (~-18k LOC), `crates/blaze-build` duplicate AST→LIR lowering (~-35k LOC), and duplicate `crates/blaze-hlir` lowering glue (~-8k LOC).
+- **Deletion targets:** Delete `blaze-body` (-12.0k LOC), `blaze-body-lower` (-9.9k LOC), `blaze-body-drops` (-2.8k LOC), `blaze-body-build` (-9.4k LOC), `crates/blaze-typeck` legacy sparse `Checked` tables & `bzchkd13` codecs (~-18k LOC), `crates/blaze-build` duplicate AST→LIR lowering (~-35k LOC), and duplicate `blaze-hlir` lowering glue (~-8k LOC).
 - **Phase 2 net LOC delta:** **`~-80k to -95k LOC`**.
 
 ### Phase 3 — Collapse `syntax` / `blaze-file-items` / `blaze-lower` / `blaze-surface` / `front2` into `ZIR` + Wire In-RAM Overlay
@@ -269,7 +271,7 @@ Each phase follows Rule 24 (**whole-ports**: once parity reaches 100%, delete th
   - 100% pass rate on all R1–R11 randomized completion-order name-resolution DSTs.
   - The source overlay checksum matches a cold source-tree rebuild across `crates/blaze-sim` edit/crash/fault DSTs with typed `plants!` negative controls.
   - Measured `< 1 ms` P99 single-body edit latency in daemon/REPL span profiles.
-- **Deletion targets:** Delete `crates/blaze-file-items` (-11.5k LOC), `crates/blaze-lower` (-21.2k LOC), `crates/blaze-surface` file/item wrappers (~-9k LOC), `crates/syntax` compiler-path tree/glue (~-25k LOC), and `crates/blaze-ladder/src/front2` orchestration glue (~-110k to -140k LOC).
+- **Deletion targets:** Delete `blaze-file-items` (-11.5k LOC), `blaze-lower` (-21.2k LOC), `crates/blaze-surface` file/item wrappers (~-9k LOC), `crates/syntax` compiler-path tree/glue (~-25k LOC), and `crates/blaze-ladder/src/front2` orchestration glue (~-110k to -140k LOC).
 - **Phase 3 net LOC delta:** **`~-150k to -185k LOC`**.
 
 **Cumulative Net Impact:** **`~-270k to -325k net LOC` deleted** across all three phases while collapsing 7 overlapping IRs into 2 flat SoA IRs and achieving sub-millisecond live edits.

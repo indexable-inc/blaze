@@ -15,7 +15,7 @@ One Rust-superset language compiles pure, index-typed compute functions to hardw
 - **Parser (`crates/parser/src/parser.rs`, `crates/parser/src/grammar/expressions/atom.rs`, `crates/parser/src/input.rs`, `crates/parser/src/tests/compute.rs`)**:
   - 7-bit extension mask in parser token words.
   - Strictly opt-in syntax gated on `Extensions::{COMPUTE, NUMERIC, SCHEDULE, BLAZE_2027}`: pure parallel comprehensions `for [i: M, j: N] { ... }`, algebraic reductions `sum[k: K] (expr)` / `max` / `min` / `prod`, multi-index tensor access `q[h, i, d]`, and lexical numeric contracts `with numeric(acc = f32, reassociate, fast_exp = ulp(2)) { ... }` (plain Rust remains tree-identical).
-- **Edition & File Outlines (`crates/edition/src/lib.rs`, `crates/blaze-file-items/src/lib.rs`)**:
+- **Edition & File Outlines (`crates/edition/src/lib.rs`, `crates/blaze-zir/src/file_items.rs`)**:
   - `BlazeEdition::Blaze2027` (`closed_effects_by_default() == true`, `default_extensions() == Extensions::BLAZE_2027`), auto-detected in `detect_blaze_extensions` and keyed into `Outline::surface()`.
 - **Type System, Contracts & LIR Bridge (`crates/blaze-ty/src/numeric_contract.rs`, `crates/blaze-ty/src/effect_ty.rs`, `crates/blaze-typeck/src/rules/compute_contracts.rs`, `crates/blaze-lir/src/numeric.rs`)**:
   - `NumericContract` (`AccumTy`, `MonoidKind`, `NumericFlags`, lattice `refines`/`meet`/`join`, `lir_fast_math_bits()`, ZST `NumericProof`) and effect-row device eligibility (`DeviceMode`, `DeviceProof`, `check_device_eligible`).
@@ -23,13 +23,13 @@ One Rust-superset language compiles pure, index-typed compute functions to hardw
   - `blaze_lir::numeric` lowering `NumericContractMask` → `blaze_lir::Flags`, `apply_numeric_contract`, `strip_fast_math_promises`, and `verify_float_contract`.
 
 ### 2. Structured Compute IR, Hardware Prober & Layout-Polymorphic Storage
-- **`crates/blaze-cir`** (end-to-end `#![no_std]` sans-IO compiler sitting *above* flat LIR):
+- **Structured compute** uses `crates/blaze-air/src/gpu_compute.rs` for compute graphs and looplets. `crates/blaze-gpu-emit` implements the sans-IO compiler and backends.
   - `frontend.rs`: parses & lowers compute surface syntax directly into `ComputeGraph` (`compile_end_to_end`).
-  - `ir.rs` & `egraph.rs`: bounded e-graph algebraic fusion automatically deriving online-softmax `FusedFlashAttention` *only* when `NumericPolicy::allows_online_fusion()` holds (refusing under strict IEEE) and eliminating $O(N^2)$ intermediate HBM traffic.
+  - `egraph.rs`: bounded e-graph algebraic fusion automatically deriving online-softmax `FusedFlashAttention` *only* when `NumericPolicy::allows_online_fusion()` holds (refusing under strict IEEE) and eliminating $O(N^2)$ intermediate HBM traffic.
   - `placement.rs`: 2-way (`choose_placement`) and 3-way energy/latency/throughput placement (`choose_placement_3way` across `Placement::{Cpu, Gpu, Npu}`, `NpuCostModel::APPLE_M4_ANE`).
-  - `lower_lir.rs`: compiles `ComputeGraph` + `SynthesizedSchedule` into verified `blaze_lir::Func` (`verify_in` + `verify_float_contract`).
-  - `lower_gpu.rs`: emits Aaltonen single-root-pointer MSL 2.4 (`threadgroup` XOR-swizzled tiles + online-softmax FlashAttention) and WGSL.
-  - `lower_ane.rs`: static `check_npu_eligible -> NpuProof` (refusing dynamic `Worklist`), 64-byte aligned 4D `NCHW` `IOSurface` geometry (`iosurface_nchw64_for`), and direct Apple CoreML MIL 1.3 emission (`emit_cir_mil` using ANE’s `conv` 1×1 NCHW lowering for `MatMul` and `scaled_dot_product_attention` for `FusedFlashAttention`).
+  - `compute_lir.rs`: compiles `ComputeGraph` + `SynthesizedSchedule` into verified `blaze_lir::Func` (`verify_in` + `verify_float_contract`).
+  - `compute_gpu.rs`: emits Aaltonen single-root-pointer MSL 2.4 (`threadgroup` XOR-swizzled tiles + online-softmax FlashAttention) and WGSL.
+  - `lower_ane.rs`: static `check_npu_eligible -> NpuProof` (refusing dynamic `Worklist`), 64-byte aligned 4D `NCHW` `IOSurface` geometry (`iosurface_nchw64_for`), and direct Apple CoreML MIL 1.3 emission (`emit_ane_mil` using ANE’s `conv` 1×1 NCHW lowering for `MatMul` and `scaled_dot_product_attention` for `FusedFlashAttention`).
   - `eval.rs`: deterministic `#![no_std]` reference evaluator.
 - **`crates/blaze-hw-probe`**: General N-level memory-hierarchy microbenchmark prober (`standard_probe_plan` + `calibrate_profile`, validated on synthetic NVIDIA/AMD/Apple traces and live Apple Silicon host CPU measurements) and constraint-driven schedule + 1-way bank-conflict-free XOR-swizzle synthesizer (`synthesize_schedule` → `SynthProof`).
 

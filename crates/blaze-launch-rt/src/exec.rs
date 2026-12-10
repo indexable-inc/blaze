@@ -311,7 +311,7 @@ mod host_unit {
             });
         };
         extern "C-unwind" fn refused_hostcall() {
-            std::process::abort()
+            crate::observe::abort_process()
         }
         let hostcalls = [refused_hostcall as extern "C-unwind" fn(); TABLE_LEN];
 
