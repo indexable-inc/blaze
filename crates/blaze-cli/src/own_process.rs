@@ -4723,7 +4723,7 @@ where
                 whole: true,
             }),
             Err(CompileError::Refused(refusal)) => Err(refusal),
-            Err(CompileError::Fatal(msg)) => Err(run_parent::CodeRefusal {
+            Err(CompileError::Fatal(msg)) | Err(CompileError::Panicked(msg)) => Err(run_parent::CodeRefusal {
                 at: None,
                 cause: None,
                 walk: msg,

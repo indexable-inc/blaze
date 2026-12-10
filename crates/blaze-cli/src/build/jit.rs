@@ -134,6 +134,12 @@ pub(super) struct StubCheckWalkSummary {
     cached: usize,
     edge_hits: usize,
     unkeyed: usize,
+    total_reachable: usize,
+    hot_selected: usize,
+    cold_skipped: usize,
+    pgo_hot_hits: usize,
+    fast_dev_bodies: usize,
+    balanced_bodies: usize,
 }
 
 /// Telemetry produced by [`run_bounded_pgo_prewarm`] when `blaze build` pre-warms hot `BPG1`
@@ -171,6 +177,8 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
     jit_boot_shape: blaze_ids::ContentId,
     budget: JitRootBudget<'_>,
     image: Option<&mut AVec<'_, u8>>,
+    hot_filter: Option<&super::bundle_hot::HotBundlePolicy>,
+    failure_policy: crate::code_pool::FailurePolicy,
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
 ) -> Result<(StubCheckWalkSummary, JitRootsCommitted), CliError> {
@@ -334,7 +342,10 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
             export_verified_id,
             lto_producer_digest: dev_producer_digest,
             walk_lto_capture: None,
+            hot_filter,
+            failure_policy,
             phases,
+            err: standing.err,
             watch,
             bin_label: picked.bin,
             frame,
@@ -400,6 +411,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
         phases.top_compile = Some(top_stats);
     }
     let edge_hits = walk_state.walk.edge_cache_hits();
+    let total_reachable = walk_state.walk.len();
     let summary = StubCheckWalkSummary {
         walk_ns,
         verify_ns: walk_state.counts.verify_ns,
@@ -407,6 +419,12 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
         cached: walk_state.counts.cached,
         edge_hits,
         unkeyed: walk_state.counts.unkeyed,
+        total_reachable,
+        hot_selected: walk_state.counts.hot_selected,
+        cold_skipped: walk_state.counts.cold_skipped,
+        pgo_hot_hits: walk_state.counts.pgo_hot_hits,
+        fast_dev_bodies: walk_state.counts.fast_dev_bodies,
+        balanced_bodies: walk_state.counts.balanced_bodies,
     };
     Ok((summary, budget.committed_via_checkpoint()))
 }
@@ -863,6 +881,7 @@ pub(super) struct JitBuildSummary<'f> {
     bytes: u64,
     unchanged: bool,
     bundled: bool,
+    hot_bundle: Option<super::bundle_hot::HotBundleSummary>,
     has_pgo: bool,
     body_ids_ns: u64,
     emit_ns: u64,
@@ -870,12 +889,13 @@ pub(super) struct JitBuildSummary<'f> {
     bodies_skipped_unreachable: u32,
     stub_walk: Option<StubCheckWalkSummary>,
     pgo_prewarm: Option<PgoPrewarmSummary>,
+    phase_telemetry: Option<crate::code_pool::PhaseSnapshot>,
 }
 
 /// Default `blaze build` (JIT-on-call + persisted PGO): checks the workspace, resolves minimal
 /// `RunIds` + cached `NativeImage` + PGO key, optionally runs a parallel dev-profile compilation
-/// walk (`--compile-all`, ZERO ThinLTO / ZERO AOT link) or bounded `BPG1` PGO pre-warm, and emits
-/// a tiny directly-executable self-describing `blaze-launcher` binary pinned to `standing.root`.
+/// walk (`--compile-all`, `--bundle=all`, or PGO-filtered `--bundle=hot`, ZERO ThinLTO / ZERO AOT
+/// link) or bounded `BPG1` PGO pre-warm, and emits a directly-executable `blaze-launcher` binary.
 #[expect(clippy::too_many_arguments, reason = "JIT build entry: each argument one capability or selected option")]
 pub(super) fn build_jit_program<'f>(
     cx: &Cx,
@@ -885,7 +905,9 @@ pub(super) fn build_jit_program<'f>(
     host: &bstd::host::Host,
     output_flag: Option<&str>,
     compile_all: bool,
-    bundle: bool,
+    bundle_scope: Option<super::BundleScope>,
+    fast_dev: bool,
+    failure_policy: crate::code_pool::FailurePolicy,
     pgo_profile: Option<&str>,
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
@@ -896,8 +918,10 @@ pub(super) fn build_jit_program<'f>(
     let erased = Erased::new(frame);
     let bump = erased.bump();
     let alloc = bump.alloc();
-    let compile_all = compile_all || bundle;
-    let mut image = bundle.then(|| Vec::new_in(heap.alloc()));
+    let bundle_all = bundle_scope == Some(super::BundleScope::All);
+    let bundle_hot = bundle_scope == Some(super::BundleScope::Hot);
+    let parallel_walk = compile_all || bundle_scope.is_some();
+    let mut image = bundle_all.then(|| Vec::new_in(heap.alloc()));
     let output_path: &'f str = match output_flag {
         Some(path) => frame.alloc_str(path),
         None => picked.bin,
@@ -915,7 +939,7 @@ pub(super) fn build_jit_program<'f>(
     let prefetch_store_home = standing.place.home;
 
     let mut run_front_and_roots = || -> Result<_, CliError> {
-        if compile_all {
+        if parallel_walk {
             // Ensure the store is mapped before reading records: on a warm certificate hit,
             // `engine_check` skipped pool tasks and never triggered `Store::map_all`.
             let _mapped: StoreMapped = standing.map_all(cx)?;
@@ -1020,20 +1044,34 @@ pub(super) fn build_jit_program<'f>(
         };
         let pgo_bytes = merged_ext_pgo.as_deref().or(pgo_bytes_cas);
         let has_pgo = pgo_bytes.is_some();
-        let pgo_candidates: AVec<'_, blaze_run::pgo_warmup::WarmupCandidate> = if !compile_all
+        let hot_policy = if bundle_hot {
+            let policy = super::bundle_hot::HotBundlePolicy::from_pgo_bytes(
+                pgo_bytes,
+                super::bundle_hot::HotBundleConfig::DEFAULT.with_fast_dev(fast_dev),
+                heap.alloc(),
+            )
+            .map_err(|why| box_err(ExportCliError::Pgo(why), heap))?;
+            if let Some(notice) = policy.fallback_notice() {
+                standing.err.line(cx, notice)?;
+            }
+            Some(policy)
+        } else {
+            None
+        };
+        let pgo_candidates: AVec<'_, blaze_run::pgo_warmup::WarmupCandidate> = if !parallel_walk
             && let Some(bytes) = pgo_bytes
         {
             plan_jit_build_pgo_warmup(bytes, alloc).map_err(|why| box_err(ExportCliError::Pgo(why), heap))?
         } else {
             Vec::new_in(alloc)
         };
-        if !compile_all && !pgo_candidates.is_empty() {
+        if !parallel_walk && !pgo_candidates.is_empty() {
             let _mapped: StoreMapped = standing.map_all(cx)?;
             found = run_names::found_answered(cx, &answered, owner, &mut *standing.store, &mut facts.bodies, &mut read, heap, frame)
                 .map_err(CliError::RunNames)?;
         }
         let list = found.list().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
-        let need_walk_ids = compile_all || !pgo_candidates.is_empty();
+        let need_walk_ids = parallel_walk || !pgo_candidates.is_empty();
 
         watch.see(blaze_screen::Step::Began(blaze_screen::Stage::BodyIds));
         let asked = crate::run_ids::Asked::default();
@@ -1137,8 +1175,9 @@ pub(super) fn build_jit_program<'f>(
         let root_budget = JitRootBudget::new(jit_today, extra_keys);
 
         let mut stub_walk: Option<StubCheckWalkSummary> = None;
+        let mut hot_bundle: Option<super::bundle_hot::HotBundleSummary> = None;
         let mut pgo_prewarm: Option<PgoPrewarmSummary> = None;
-        let _roots_committed: JitRootsCommitted = if compile_all
+        let _roots_committed: JitRootsCommitted = if parallel_walk
             && let Some(ids) = walk_ids
         {
             let (summary, committed) = run_parallel_stub_check_walk(
@@ -1156,9 +1195,35 @@ pub(super) fn build_jit_program<'f>(
                 jit_boot_shape,
                 root_budget,
                 image.as_mut(),
+                hot_policy.as_ref(),
+                failure_policy,
                 phases,
                 watch,
             )?;
+            if let Some(policy) = &hot_policy {
+                let hb = super::bundle_hot::HotBundleSummary {
+                    total_reachable: summary.total_reachable,
+                    hot_selected: summary.hot_selected,
+                    hot_compiled: summary.compiled,
+                    hot_cached: summary.cached,
+                    cold_skipped: summary.cold_skipped,
+                    pgo_hot_hits: summary.pgo_hot_hits,
+                    fast_dev_bodies: summary.fast_dev_bodies,
+                    balanced_bodies: summary.balanced_bodies,
+                    used_pgo: policy.uses_pgo(),
+                    fast_dev,
+                    walk_ns: summary.walk_ns,
+                    verify_ns: summary.verify_ns,
+                };
+                standing.err.line(
+                    cx,
+                    format_args!(
+                        "bundle: scope=hot (compiling {} hot symbols [{} compiled, {} cached], skipping {} cold symbols -> lazy/tier0; pass --bundle=all for full standalone release)",
+                        hb.hot_selected, hb.hot_compiled, hb.hot_cached, hb.cold_skipped
+                    ),
+                )?;
+                hot_bundle = Some(hb);
+            }
             stub_walk = Some(summary);
             committed
         } else if !pgo_candidates.is_empty()
@@ -1199,13 +1264,13 @@ pub(super) fn build_jit_program<'f>(
         let front_ns = phases.since(front_began);
         phases.mark_cx(cx, "build_jit_roots", frame);
         let ids_line = crate::run_ids::IdsLine { read: asked.bodies(), folded: asked.reads(), ..ids_line };
-        Ok((pgo_key, has_pgo, ids_ns, ids_line, front_ns, stub_walk, pgo_prewarm))
+        Ok((pgo_key, has_pgo, ids_ns, ids_line, front_ns, stub_walk, hot_bundle, pgo_prewarm))
     };
 
     // Overlap `blaze-launcher` binary discovery + geometry sidecar (or cold ~25 MB read + BLAKE3
     // hash + Mach-O code-signature inspect) concurrently across the entire front + native +
     // body_ids + walk/roots pipeline (`Max`, never `Sum`, Rule 100).
-    let (front_res, prefetched_launcher) = if !bundle && !cx.is_simulated()
+    let (front_res, prefetched_launcher) = if !bundle_all && !cx.is_simulated()
         && cx.workers() > 1
         && let Some(home_for_launcher) = prefetch_store_home
     {
@@ -1227,7 +1292,7 @@ pub(super) fn build_jit_program<'f>(
     } else {
         (run_front_and_roots(), None)
     };
-    let (pgo_key, has_pgo, ids_ns, ids_line, front_ns, stub_walk, pgo_prewarm) = front_res?;
+    let (pgo_key, has_pgo, ids_ns, ids_line, front_ns, stub_walk, hot_bundle, pgo_prewarm) = front_res?;
 
     let emit_began = phases.now();
     if let Some(why) = seen.refused() {
@@ -1429,6 +1494,7 @@ pub(super) fn build_jit_program<'f>(
         (None, Some(w)) => (0, w.walk_ns, w.compiled, w.cached, 0, 0),
         (None, None) => (0, 0, 0, 0, 0, 0),
     };
+    let phase_telemetry = crate::code_pool::active_telemetry_snapshot();
     phases.export = Some(crate::phases::ExportProfile {
         is_jit: true,
         front_ns,
@@ -1439,6 +1505,7 @@ pub(super) fn build_jit_program<'f>(
         cached,
         edge_hits,
         unkeyed,
+        phase_telemetry,
         ..crate::phases::ExportProfile::default()
     });
     phases.run_names = Some(run_names::NamesRead::of(read.counts(), &seen).with_ids(ids_line));
@@ -1446,7 +1513,8 @@ pub(super) fn build_jit_program<'f>(
         output: output_path,
         bytes: bytes_written,
         unchanged,
-        bundled: bundle,
+        bundled: bundle_all,
+        hot_bundle,
         has_pgo,
         body_ids_ns: ids_ns,
         emit_ns,
@@ -1454,6 +1522,7 @@ pub(super) fn build_jit_program<'f>(
         bodies_skipped_unreachable,
         stub_walk,
         pgo_prewarm,
+        phase_telemetry,
     })
 }
 
@@ -1467,7 +1536,15 @@ pub(super) fn print_jit_summary(
     err: &Out,
 ) -> Result<(), CliError> {
     let wall_ms = wall_ns / 1_000_000;
-    if summary.bundled {
+    if let Some(hb) = summary.hot_bundle {
+        out.line(
+            cx,
+            format_args!(
+                "built {} (hot-tiered JIT bundle, {} hot / {} cold lazy, {} bytes, {} ms)",
+                summary.output, hb.hot_selected, hb.cold_skipped, summary.bytes, wall_ms
+            ),
+        )?;
+    } else if summary.bundled {
         out.line_with(cx, |line| {
             use blaze_text::Writes as _;
             line.str("built ").str(summary.output).str(" (JIT bundle, ").int(summary.bytes).str(" bytes, ").int(wall_ms).str(" ms)")
@@ -1478,7 +1555,32 @@ pub(super) fn print_jit_summary(
         out.line(cx, format_args!("built {} (jit-on-call, {} bytes, {} ms)", summary.output, summary.bytes, wall_ms))?;
     }
     if stats {
-        if let Some(walk) = summary.stub_walk {
+        if let Some(hb) = summary.hot_bundle {
+            err.line(
+                cx,
+                format_args!(
+                    "build stats: mode=bundle-hot pgo={} fast_dev={} total_reachable={} hot_selected={} compiled={} cached={} cold_skipped={} pgo_hot_hits={} fast_dev_bodies={} balanced_bodies={} bodies_checked={} bodies_skipped_unreachable={} bytes={} body_ids={}ms verify={}ms walk={}ms emit={}ms wall={}ms",
+                    hb.used_pgo,
+                    hb.fast_dev,
+                    hb.total_reachable,
+                    hb.hot_selected,
+                    hb.hot_compiled,
+                    hb.hot_cached,
+                    hb.cold_skipped,
+                    hb.pgo_hot_hits,
+                    hb.fast_dev_bodies,
+                    hb.balanced_bodies,
+                    summary.bodies_checked,
+                    summary.bodies_skipped_unreachable,
+                    summary.bytes,
+                    summary.body_ids_ns / 1_000_000,
+                    hb.verify_ns / 1_000_000,
+                    hb.walk_ns / 1_000_000,
+                    summary.emit_ns / 1_000_000,
+                    wall_ms,
+                ),
+            )?;
+        } else if let Some(walk) = summary.stub_walk {
             err.line(
                 cx,
                 format_args!(
@@ -1533,6 +1635,14 @@ pub(super) fn print_jit_summary(
                     wall_ms,
                 ),
             )?;
+        }
+        if let Some(snap) = summary.phase_telemetry
+            && snap.has_activity()
+        {
+            let mut line = blaze_screen::LineBuf::<512>::new();
+            if crate::code_pool::format_profile_phase_line(&snap, "phase ticks: ", &mut line).is_ok() {
+                err.line(cx, line.as_str())?;
+            }
         }
     }
     Ok(())

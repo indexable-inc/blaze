@@ -47,7 +47,7 @@ impl BuildMode {
     fn flags(&self) -> &'static [&'static str] {
         match self {
             Self::Aot => &["--aot-experimental"],
-            Self::Bundle => &["--bundle"],
+            Self::Bundle => &["--bundle=all"],
             // The CLI rejects --release on its own.
             Self::Release => &["--aot-experimental", "--release"],
         }

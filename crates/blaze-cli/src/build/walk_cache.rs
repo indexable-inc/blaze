@@ -316,6 +316,11 @@ pub(super) fn checkpoint_export_roots<D: blaze_core::Driver>(
     let sentinel = CodeKey(blaze_ids::ContentId([0; 32]));
     let gen_before_commit = lent.generation();
     if lent.needs_commit() {
+        let _commit_phase = crate::code_pool::enter_active_phase(
+            crate::code_pool::BuildPhase::Commit,
+            1,
+            "checkpoint_export_roots",
+        );
         codes
             .commit_and_pin(sentinel)
             .map_err(|why| box_err(ExportCliError::KeepCode(why), heap))?;
@@ -373,6 +378,13 @@ pub(super) enum RowOutcome {
     /// Non-root, non-address-taken helper completely inlined into every caller during ThinLTO and
     /// dead-stripped before machine-code emission; skipped cleanly at assemble time.
     DeadStripped,
+    /// Cold symbol skipped during `--bundle=hot` parallel hot compilation; lazily compiled through
+    /// `CodePool` / Tier-0 on first call at runtime.
+    SkippedColdLazy,
+    /// Walk row that failed or panicked under `FailurePolicy::KeepGoing`; recorded in
+    /// `WalkFailureCollector` and surfaced in the deduplicated post-walk crash report before
+    /// exiting non-zero.
+    Failed,
 }
 
 /// Domain separator for `BLZLRS01` LIR-only walk stub pointers in `HomeCodeStore` (`Namespace::LOCAL`).

@@ -122,6 +122,17 @@ impl AotTierPolicy {
         }
     }
 
+    /// `--fast-dev` policy: keeps every cold / unprofiled function on `OptTier::FastDev`
+    /// (`EmitProfile::Fast`, skipping expensive GVN/LICM/inlining/peephole/coalescing passes)
+    /// while still optimizing PGO-hot functions when a `BPG1` profile is present.
+    pub const fn fast_dev() -> Self {
+        Self::PgoGated {
+            min_pgo_weight: 100,
+            promote_unprofiled_loops: false,
+            without_pgo: NoPgoBehavior::FastOnly,
+        }
+    }
+
     /// Resolves the effective tiering policy given whether a persisted `BPG1` PGO profile is
     /// loaded.
     ///

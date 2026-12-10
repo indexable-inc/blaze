@@ -1,0 +1,796 @@
+//! Lock-free per-phase build telemetry and live 2-second `🚨 1c-stall` heartbeat formatting
+//! for `blaze build` (`code_pool`, `engine_check`, `store::commit`, `lto`, `link`, `bundle`)
+//! (Rules 11, 14, 16, 17, 18, 30).
+
+use core::fmt::{self, Write as _};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::time::Duration;
+use std::sync::{Arc, Weak};
+
+use blaze_core::lock::Lock;
+use bstd::clock::{Clock, Instant};
+use bstd::sync::CachePadded;
+
+/// Single-core stall duration threshold (1.0 second).
+pub(crate) const SINGLE_CORE_STALL_NS: u64 = 1_000_000_000;
+/// Single-core stall share denominator: `stall_ns * 4 > elapsed_ns` (`> 25%` of total elapsed).
+pub(crate) const SINGLE_CORE_STALL_SHARE_DEN: u64 = 4;
+
+/// Maximum UTF-8 bytes kept in a fixed stack [`SpanLabel`].
+const SPAN_LABEL_BYTES: usize = 64;
+
+/// Zero-allocation stack string for active span / top-offender names in live heartbeats,
+/// `.blaze/profile.txt`, and `--stats`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SpanLabel {
+    bytes: [u8; SPAN_LABEL_BYTES],
+    len: u8,
+}
+
+impl SpanLabel {
+    pub(crate) const EMPTY: Self = Self { bytes: [0u8; SPAN_LABEL_BYTES], len: 0 };
+
+    pub(crate) fn of(text: &str) -> Self {
+        let mut out = Self::EMPTY;
+        let _ = out.write_str(text);
+        out
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Default for SpanLabel {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl fmt::Debug for SpanLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Write for SpanLabel {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let start = usize::from(self.len);
+        let room = SPAN_LABEL_BYTES.saturating_sub(start);
+        if room == 0 {
+            return Ok(());
+        }
+        let mut take = s.len().min(room);
+        while take > 0 && !s.is_char_boundary(take) {
+            take -= 1;
+        }
+        if let Some(dst) = self.bytes.get_mut(start..start + take)
+            && let Some(src) = s.as_bytes().get(..take)
+        {
+            dst.copy_from_slice(src);
+            self.len = u8::try_from(start + take).unwrap_or(SPAN_LABEL_BYTES as u8);
+        }
+        Ok(())
+    }
+}
+
+/// Top-level `blaze build` phase buckets reported in the 2-second heartbeat, `.blaze/profile.txt`,
+/// and `--stats`.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+#[repr(u8)]
+pub(crate) enum BuildPhase {
+    #[default]
+    Idle = 0,
+    Check = 1,
+    Opt = 2,
+    Codegen = 3,
+    Commit = 4,
+    Link = 5,
+}
+
+impl BuildPhase {
+    pub(crate) const COUNT: usize = 6;
+
+    #[inline]
+    pub(crate) const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Check,
+            2 => Self::Opt,
+            3 => Self::Codegen,
+            4 => Self::Commit,
+            5 => Self::Link,
+            _ => Self::Idle,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Check => "check",
+            Self::Opt => "opt",
+            Self::Codegen => "codegen",
+            Self::Commit => "commit",
+            Self::Link => "link",
+        }
+    }
+
+    /// Classifies a `blaze_screen` stage/verb string into its canonical [`BuildPhase`].
+    pub(crate) fn from_stage_word(word: &str) -> Self {
+        match word {
+            "checking" | "check" | "crates" | "roots" | "body_ids" | "loading" => Self::Check,
+            "optimizing" | "lto" | "opt" => Self::Opt,
+            "compiling" | "codegen" | "lowering" | "warming" | "building" => Self::Codegen,
+            "committing" | "commit" | "checkpoint" => Self::Commit,
+            "linking" | "link" | "bundling" | "signing" => Self::Link,
+            _ => Self::Codegen,
+        }
+    }
+}
+
+/// Immutable point-in-time snapshot of [`BuildTelemetry`] for formatting heartbeats,
+/// `.blaze/profile.txt`, and `--stats`.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct PhaseSnapshot {
+    pub done: u64,
+    pub total: u64,
+    pub check_ns: u64,
+    pub opt_ns: u64,
+    pub codegen_ns: u64,
+    pub commit_ns: u64,
+    pub link_ns: u64,
+    pub check_workers: u32,
+    pub opt_workers: u32,
+    pub codegen_workers: u32,
+    pub commit_workers: u32,
+    pub link_workers: u32,
+    pub active_phase: BuildPhase,
+    pub active_workers: u32,
+    pub active_phase_elapsed_ns: u64,
+    pub active_span: SpanLabel,
+    pub stall_phase: BuildPhase,
+    pub stall_span: SpanLabel,
+    pub stall_ns: u64,
+    pub rss_bytes: u64,
+    pub elapsed_ns: u64,
+}
+
+impl PhaseSnapshot {
+    /// Returns `Some((phase, span, stall_ns))` when a single-core stall is detected:
+    /// - Either the currently active phase has `active_workers <= 1` and its continuous duration
+    ///   exceeds `1.0s` OR `> 25%` of total elapsed time;
+    /// - Or the worst recorded single-core phase exceeded `1.0s` AND `> 25%` of total elapsed time.
+    pub(crate) fn active_1c_stall(&self) -> Option<(BuildPhase, SpanLabel, u64)> {
+        if self.active_phase != BuildPhase::Idle && self.active_workers <= 1 {
+            let live_ns = self.active_phase_elapsed_ns;
+            let over_sec = live_ns > SINGLE_CORE_STALL_NS;
+            let over_share = self.elapsed_ns > 0
+                && live_ns > 0
+                && live_ns.saturating_mul(SINGLE_CORE_STALL_SHARE_DEN) > self.elapsed_ns;
+            if over_sec || over_share {
+                let span = if self.active_span.is_empty() {
+                    SpanLabel::of(self.active_phase.as_str())
+                } else {
+                    self.active_span
+                };
+                return Some((self.active_phase, span, live_ns));
+            }
+        }
+        if self.stall_phase != BuildPhase::Idle && self.stall_ns > 0 {
+            let over_sec = self.stall_ns > SINGLE_CORE_STALL_NS;
+            let over_share = self.elapsed_ns > 0
+                && self.stall_ns.saturating_mul(SINGLE_CORE_STALL_SHARE_DEN) > self.elapsed_ns;
+            if over_sec || over_share {
+                let span = if self.stall_span.is_empty() {
+                    SpanLabel::of(self.stall_phase.as_str())
+                } else {
+                    self.stall_span
+                };
+                return Some((self.stall_phase, span, self.stall_ns));
+            }
+        }
+        None
+    }
+
+    /// Returns `true` iff any phase counter recorded non-zero time or progress.
+    pub(crate) fn has_activity(&self) -> bool {
+        (self.check_ns | self.opt_ns | self.codegen_ns | self.commit_ns | self.link_ns | self.total) != 0
+    }
+}
+
+/// Lock-free atomic per-phase telemetry shared across `PlainBuildSink`, `code_pool`,
+/// `engine_check`, `store::commit`, `lto`, and `link`.
+pub(crate) struct BuildTelemetry {
+    clock: Clock,
+    began: Instant,
+    done: CachePadded<AtomicU64>,
+    total: CachePadded<AtomicU64>,
+    phase_ns: [CachePadded<AtomicU64>; BuildPhase::COUNT],
+    phase_workers: [AtomicU32; BuildPhase::COUNT],
+    active_phase: AtomicU8,
+    active_workers: AtomicU32,
+    active_since_ns: AtomicU64,
+    active_span: Lock<SpanLabel>,
+    stall_best_ns: AtomicU64,
+    stall_best_phase: AtomicU8,
+    stall_best_span: Lock<SpanLabel>,
+}
+
+impl BuildTelemetry {
+    pub(crate) fn new(clock: Clock) -> Self {
+        let began = clock.now();
+        Self {
+            clock,
+            began,
+            done: CachePadded::new(AtomicU64::new(0)),
+            total: CachePadded::new(AtomicU64::new(0)),
+            phase_ns: [
+                CachePadded::new(AtomicU64::new(0)),
+                CachePadded::new(AtomicU64::new(0)),
+                CachePadded::new(AtomicU64::new(0)),
+                CachePadded::new(AtomicU64::new(0)),
+                CachePadded::new(AtomicU64::new(0)),
+                CachePadded::new(AtomicU64::new(0)),
+            ],
+            phase_workers: [
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+            ],
+            active_phase: AtomicU8::new(BuildPhase::Idle as u8),
+            active_workers: AtomicU32::new(0),
+            active_since_ns: AtomicU64::new(0),
+            active_span: Lock::new("build.telemetry.active_span", SpanLabel::EMPTY),
+            stall_best_ns: AtomicU64::new(0),
+            stall_best_phase: AtomicU8::new(BuildPhase::Idle as u8),
+            stall_best_span: Lock::new("build.telemetry.stall_span", SpanLabel::EMPTY),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn now_ns(&self) -> u64 {
+        let dur = self.clock.now().since(self.began).unwrap_or(Duration::ZERO);
+        u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    #[inline]
+    pub(crate) fn set_progress(&self, done: u64, total: u64) {
+        self.done.store(done, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_phase_workers(&self, phase: BuildPhase, workers: u32) {
+        if workers == 0 {
+            return;
+        }
+        let slot = &self.phase_workers[phase.index()];
+        let _ = slot.fetch_max(workers, Ordering::Relaxed);
+    }
+
+    /// Updates the currently active phase, worker count, and top-offender span name, folding any
+    /// prior active phase's elapsed wall time into its cumulative bucket.
+    pub(crate) fn set_active(&self, phase: BuildPhase, workers: u32, span: &str) {
+        let now = self.now_ns();
+        self.set_active_at(phase, workers, span, now);
+    }
+
+    pub(crate) fn set_active_at(&self, phase: BuildPhase, workers: u32, span: &str, now_ns: u64) {
+        let prev_phase = BuildPhase::from_u8(self.active_phase.load(Ordering::Acquire));
+        let prev_workers = self.active_workers.load(Ordering::Relaxed);
+        let prev_since = self.active_since_ns.load(Ordering::Relaxed);
+        if prev_phase == phase {
+            self.active_workers.store(workers, Ordering::Relaxed);
+            self.record_phase_workers(phase, workers);
+            if !span.is_empty() {
+                *self.active_span.lock() = SpanLabel::of(span);
+            }
+            return;
+        }
+        if prev_phase != BuildPhase::Idle {
+            let delta = now_ns.saturating_sub(prev_since);
+            self.phase_ns[prev_phase.index()].fetch_add(delta, Ordering::Relaxed);
+            if prev_workers <= 1 {
+                let prev_span = *self.active_span.lock();
+                self.maybe_record_1c_stall(prev_phase, prev_span, delta);
+            }
+        }
+        self.active_since_ns.store(now_ns, Ordering::Relaxed);
+        self.active_workers.store(workers, Ordering::Relaxed);
+        self.record_phase_workers(phase, workers);
+        *self.active_span.lock() = SpanLabel::of(span);
+        self.active_phase.store(phase as u8, Ordering::Release);
+    }
+
+    fn maybe_record_1c_stall(&self, phase: BuildPhase, span: SpanLabel, duration_ns: u64) {
+        if phase == BuildPhase::Idle || duration_ns == 0 {
+            return;
+        }
+        let mut cur = self.stall_best_ns.load(Ordering::Relaxed);
+        while duration_ns > cur {
+            match self.stall_best_ns.compare_exchange_weak(
+                cur,
+                duration_ns,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.stall_best_phase.store(phase as u8, Ordering::Relaxed);
+                    *self.stall_best_span.lock() = span;
+                    return;
+                }
+                Err(seen) => cur = seen,
+            }
+        }
+    }
+
+    /// Captures a consistent snapshot at `now_ns` with live resident memory bytes.
+    pub(crate) fn snapshot_at(&self, now_ns: u64, rss_bytes: u64) -> PhaseSnapshot {
+        let active_phase = BuildPhase::from_u8(self.active_phase.load(Ordering::Acquire));
+        let active_workers = self.active_workers.load(Ordering::Relaxed);
+        let active_since = self.active_since_ns.load(Ordering::Relaxed);
+        let active_elapsed = if active_phase == BuildPhase::Idle {
+            0
+        } else {
+            now_ns.saturating_sub(active_since)
+        };
+        let active_span = *self.active_span.lock();
+
+        let mut ns = [0u64; BuildPhase::COUNT];
+        for idx in 1..BuildPhase::COUNT {
+            ns[idx] = self.phase_ns[idx].load(Ordering::Relaxed);
+        }
+        if active_phase != BuildPhase::Idle {
+            ns[active_phase.index()] = ns[active_phase.index()].saturating_add(active_elapsed);
+        }
+
+        let mut workers = [0u32; BuildPhase::COUNT];
+        for idx in 1..BuildPhase::COUNT {
+            workers[idx] = self.phase_workers[idx].load(Ordering::Relaxed);
+        }
+        if active_phase != BuildPhase::Idle && active_workers > workers[active_phase.index()] {
+            workers[active_phase.index()] = active_workers;
+        }
+
+        let stall_ns = self.stall_best_ns.load(Ordering::Relaxed);
+        let stall_phase = BuildPhase::from_u8(self.stall_best_phase.load(Ordering::Relaxed));
+        let stall_span = *self.stall_best_span.lock();
+
+        PhaseSnapshot {
+            done: self.done.load(Ordering::Relaxed),
+            total: self.total.load(Ordering::Relaxed),
+            check_ns: ns[BuildPhase::Check.index()],
+            opt_ns: ns[BuildPhase::Opt.index()],
+            codegen_ns: ns[BuildPhase::Codegen.index()],
+            commit_ns: ns[BuildPhase::Commit.index()],
+            link_ns: ns[BuildPhase::Link.index()],
+            check_workers: workers[BuildPhase::Check.index()],
+            opt_workers: workers[BuildPhase::Opt.index()],
+            codegen_workers: workers[BuildPhase::Codegen.index()],
+            commit_workers: workers[BuildPhase::Commit.index()],
+            link_workers: workers[BuildPhase::Link.index()],
+            active_phase,
+            active_workers,
+            active_phase_elapsed_ns: active_elapsed,
+            active_span,
+            stall_phase,
+            stall_span,
+            stall_ns,
+            rss_bytes,
+            elapsed_ns: now_ns,
+        }
+    }
+
+    /// Captures a live snapshot using `self.clock` and the process resident memory meter.
+    pub(crate) fn snapshot_live(&self) -> PhaseSnapshot {
+        self.snapshot_at(self.now_ns(), live_rss_bytes())
+    }
+
+    /// Finalizes the active phase (folding its tail into cumulative counters) and returns the
+    /// closing [`PhaseSnapshot`] for `.blaze/profile.txt` and `--stats`.
+    pub(crate) fn finish_snapshot(&self) -> PhaseSnapshot {
+        let now = self.now_ns();
+        self.set_active_at(BuildPhase::Idle, 0, "", now);
+        self.snapshot_at(now, live_rss_bytes())
+    }
+}
+
+/// Reads current process footprint / resident bytes from `blaze_meter` (falling back to
+/// `blaze_mem`'s region counter when OS rusage is unavailable).
+pub(crate) fn live_rss_bytes() -> u64 {
+    match blaze_meter::Process::now().most_resident {
+        blaze_meter::Reading::Got(bytes) if bytes > 0 => bytes,
+        _ => blaze_mem::tag::snapshot().resident_committed(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scoped active build telemetry registration (0-cost when inactive)
+// ---------------------------------------------------------------------------
+
+static ACTIVE_TELEMETRY_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_BUILD_TELEMETRY: Lock<Option<Weak<BuildTelemetry>>> =
+    Lock::new("code_pool.active_build_telemetry", None);
+
+std::thread_local! {
+    static THREAD_BUILD_TELEMETRY: core::cell::RefCell<Option<Weak<BuildTelemetry>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// Command-scoped RAII registration keeping `telemetry` visible to `store::commit`,
+/// `engine_check`, `build/walk`, `build/lto`, `build/link`, and `build/bundle`.
+///
+/// Registers on both the calling thread (isolating parallel unit tests) and the process-wide
+/// slot (so worker pool threads spawned during a real build report into the same telemetry).
+pub(crate) struct ActiveTelemetryGuard {
+    _telemetry: Arc<BuildTelemetry>,
+    prev_thread: Option<Weak<BuildTelemetry>>,
+    prev_global: Option<Weak<BuildTelemetry>>,
+}
+
+impl ActiveTelemetryGuard {
+    pub(crate) fn install(telemetry: Arc<BuildTelemetry>) -> Self {
+        let prev_thread = THREAD_BUILD_TELEMETRY.with(|slot| slot.borrow_mut().replace(Arc::downgrade(&telemetry)));
+        let mut guard = ACTIVE_BUILD_TELEMETRY.lock();
+        let prev_global = guard.replace(Arc::downgrade(&telemetry));
+        ACTIVE_TELEMETRY_COUNT.fetch_add(1, Ordering::Release);
+        Self { _telemetry: telemetry, prev_thread, prev_global }
+    }
+}
+
+impl Drop for ActiveTelemetryGuard {
+    fn drop(&mut self) {
+        THREAD_BUILD_TELEMETRY.with(|slot| {
+            *slot.borrow_mut() = self.prev_thread.take();
+        });
+        let mut guard = ACTIVE_BUILD_TELEMETRY.lock();
+        *guard = self.prev_global.take();
+        ACTIVE_TELEMETRY_COUNT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn current_telemetry() -> Option<Arc<BuildTelemetry>> {
+    if ACTIVE_TELEMETRY_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    if let Some(local) = THREAD_BUILD_TELEMETRY.with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade)) {
+        return Some(local);
+    }
+    ACTIVE_BUILD_TELEMETRY.lock().as_ref().and_then(Weak::upgrade)
+}
+
+/// Captures a snapshot of the currently active build telemetry session, if any.
+pub(crate) fn active_telemetry_snapshot() -> Option<PhaseSnapshot> {
+    current_telemetry().map(|t| t.snapshot_live())
+}
+
+/// RAII phase scope guard that attributes wall-clock duration and active single-core stall
+/// detection to `phase`, then restores the previous active phase on drop.
+pub(crate) struct ActivePhaseGuard {
+    inner: Option<ActivePhaseInner>,
+}
+
+struct ActivePhaseInner {
+    telemetry: Arc<BuildTelemetry>,
+    phase: BuildPhase,
+    workers: u32,
+    span: SpanLabel,
+    entered_ns: u64,
+    prev_phase: BuildPhase,
+    prev_workers: u32,
+    prev_span: SpanLabel,
+}
+
+impl ActivePhaseGuard {
+    pub(crate) const NONE: Self = Self { inner: None };
+}
+
+/// Enters `phase` on the active [`BuildTelemetry`] (zero-overhead no-op when no build telemetry
+/// session is active).
+pub(crate) fn enter_active_phase(phase: BuildPhase, workers: u32, span: &str) -> ActivePhaseGuard {
+    let Some(telemetry) = current_telemetry() else {
+        return ActivePhaseGuard::NONE;
+    };
+    let now = telemetry.now_ns();
+    let prev_phase = BuildPhase::from_u8(telemetry.active_phase.load(Ordering::Acquire));
+    let prev_workers = telemetry.active_workers.load(Ordering::Relaxed);
+    let prev_span = *telemetry.active_span.lock();
+    telemetry.set_active_at(phase, workers, span, now);
+    ActivePhaseGuard {
+        inner: Some(ActivePhaseInner {
+            telemetry,
+            phase,
+            workers,
+            span: SpanLabel::of(span),
+            entered_ns: now,
+            prev_phase,
+            prev_workers,
+            prev_span,
+        }),
+    }
+}
+
+impl Drop for ActivePhaseGuard {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.take() else {
+            return;
+        };
+        let now = inner.telemetry.now_ns();
+        let delta = now.saturating_sub(inner.entered_ns);
+        if inner.workers <= 1 {
+            inner.telemetry.maybe_record_1c_stall(inner.phase, inner.span, delta);
+        }
+        inner.telemetry.set_active_at(
+            inner.prev_phase,
+            inner.prev_workers,
+            inner.prev_span.as_str(),
+            now,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Crisp 2s heartbeat & profile formatting
+// ---------------------------------------------------------------------------
+
+/// Formats a nanosecond duration compactly:
+/// - `< 100ms` (`> 0`): two decimal places (`0.02s`)
+/// - otherwise: one decimal place (`0.0s`, `0.4s`, `1.2s`, `12.8s`).
+fn write_compact_secs(out: &mut impl fmt::Write, ns: u64) -> fmt::Result {
+    if ns > 0 && ns < 100_000_000 {
+        let hundredths = ns.saturating_add(5_000_000) / 10_000_000;
+        let whole = hundredths / 100;
+        let frac = hundredths % 100;
+        return write!(out, "{whole}.{frac:02}s");
+    }
+    let tenths = ns.saturating_add(50_000_000) / 100_000_000;
+    write!(out, "{}.{}s", tenths / 10, tenths % 10)
+}
+
+/// Formats bytes as compact GiB (`1.8G`) when `>= 1024 MiB`, else MiB (`512M`).
+fn write_compact_rss(out: &mut impl fmt::Write, bytes: u64) -> fmt::Result {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= GIB {
+        let tenths = bytes.saturating_mul(10).saturating_add(GIB / 2) / GIB;
+        write!(out, "{}.{}G", tenths / 10, tenths % 10)
+    } else {
+        let mib = bytes.saturating_add(MIB / 2) / MIB;
+        write!(out, "{mib}M")
+    }
+}
+
+fn write_phase_bucket(
+    out: &mut impl fmt::Write,
+    name: &str,
+    ns: u64,
+    workers: u32,
+) -> fmt::Result {
+    write!(out, "{name} ")?;
+    write_compact_secs(out, ns)?;
+    if workers > 0 && ns > 0 {
+        write!(out, " ({workers}c)")?;
+    }
+    Ok(())
+}
+
+/// Formats the crisp single-line 2-second live heartbeat:
+/// `blaze build: 1234/4000 | check 0.4s | opt 1.2s (16c) | codegen 2.8s (16c) | commit 0.02s (1c) | link 0.0s | 1.8G`
+/// plus ` 🚨 1c-stall: <phase>/<span_name> (<secs>s)` whenever a single-core phase runs `> 1.0s`
+/// or accounts for `> 25%` of total elapsed time.
+pub(crate) fn format_heartbeat_line(snap: &PhaseSnapshot, out: &mut impl fmt::Write) -> fmt::Result {
+    out.write_str("blaze build: ")?;
+    if snap.total > 0 {
+        write!(out, "{}/{}", snap.done, snap.total)?;
+    } else {
+        out.write_str(snap.active_phase.as_str())?;
+    }
+    out.write_str(" | ")?;
+    write_phase_bucket(out, "check", snap.check_ns, snap.check_workers)?;
+    out.write_str(" | ")?;
+    write_phase_bucket(out, "opt", snap.opt_ns, snap.opt_workers)?;
+    out.write_str(" | ")?;
+    write_phase_bucket(out, "codegen", snap.codegen_ns, snap.codegen_workers)?;
+    out.write_str(" | ")?;
+    write_phase_bucket(out, "commit", snap.commit_ns, snap.commit_workers)?;
+    out.write_str(" | ")?;
+    write_phase_bucket(out, "link", snap.link_ns, snap.link_workers)?;
+    out.write_str(" | ")?;
+    write_compact_rss(out, snap.rss_bytes)?;
+    if let Some((phase, span, stall_ns)) = snap.active_1c_stall() {
+        write!(out, " \u{1f6a8} 1c-stall: {}/{} (", phase.as_str(), span.as_str())?;
+        write_compact_secs(out, stall_ns)?;
+        out.write_str(")")?;
+    }
+    Ok(())
+}
+
+/// Formats the structured phase counter summary line for `.blaze/profile.txt` and `--stats`.
+pub(crate) fn format_profile_phase_line(
+    snap: &PhaseSnapshot,
+    prefix: &str,
+    out: &mut impl fmt::Write,
+) -> fmt::Result {
+    out.write_str(prefix)?;
+    out.write_str("check=")?;
+    write_compact_secs(out, snap.check_ns)?;
+    if snap.check_workers > 0 {
+        write!(out, "({}c)", snap.check_workers)?;
+    }
+    out.write_str(" opt=")?;
+    write_compact_secs(out, snap.opt_ns)?;
+    if snap.opt_workers > 0 {
+        write!(out, "({}c)", snap.opt_workers)?;
+    }
+    out.write_str(" codegen=")?;
+    write_compact_secs(out, snap.codegen_ns)?;
+    if snap.codegen_workers > 0 {
+        write!(out, "({}c)", snap.codegen_workers)?;
+    }
+    out.write_str(" commit=")?;
+    write_compact_secs(out, snap.commit_ns)?;
+    if snap.commit_workers > 0 {
+        write!(out, "({}c)", snap.commit_workers)?;
+    }
+    out.write_str(" link=")?;
+    write_compact_secs(out, snap.link_ns)?;
+    if snap.link_workers > 0 {
+        write!(out, "({}c)", snap.link_workers)?;
+    }
+    let rss_mb_tenths = snap
+        .rss_bytes
+        .saturating_mul(10)
+        .saturating_add(512 * 1024)
+        / (1024 * 1024);
+    write!(out, " rss_mb={}.{}", rss_mb_tenths / 10, rss_mb_tenths % 10)?;
+    if let Some((phase, span, stall_ns)) = snap.active_1c_stall() {
+        write!(out, " 1c_stall={}/{}(", phase.as_str(), span.as_str())?;
+        write_compact_secs(out, stall_ns)?;
+        out.write_str(")")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bstd::io::{Io, Limits, SimWorld};
+
+    #[test]
+    fn heartbeat_formats_per_phase_buckets_and_omits_stall_for_parallel_phases() {
+        let snap = PhaseSnapshot {
+            done: 1234,
+            total: 4000,
+            check_ns: 400_000_000,
+            opt_ns: 1_200_000_000,
+            codegen_ns: 2_800_000_000,
+            commit_ns: 20_000_000,
+            link_ns: 0,
+            check_workers: 0,
+            opt_workers: 16,
+            codegen_workers: 16,
+            commit_workers: 1,
+            link_workers: 0,
+            active_phase: BuildPhase::Codegen,
+            active_workers: 16,
+            active_phase_elapsed_ns: 2_800_000_000,
+            active_span: SpanLabel::of("compile_body"),
+            stall_phase: BuildPhase::Idle,
+            stall_span: SpanLabel::EMPTY,
+            stall_ns: 0,
+            rss_bytes: (18u64 * 1024 * 1024 * 1024) / 10,
+            elapsed_ns: 4_420_000_000,
+        };
+        let mut line = std::string::String::new();
+        format_heartbeat_line(&snap, &mut line).expect("format heartbeat");
+        assert_eq!(
+            line,
+            "blaze build: 1234/4000 | check 0.4s | opt 1.2s (16c) | codegen 2.8s (16c) | commit 0.02s (1c) | link 0.0s | 1.8G"
+        );
+        assert!(snap.active_1c_stall().is_none(), "16-core parallel phase must never trigger 1c-stall");
+    }
+
+    #[test]
+    fn heartbeat_flags_single_core_stall_over_1s_or_25_percent_share() {
+        // Case 1: Active 1c commit running for 2.4s -> must append `🚨 1c-stall: commit/store::commit(2.4s)`.
+        let stalled = PhaseSnapshot {
+            done: 1234,
+            total: 4000,
+            check_ns: 400_000_000,
+            opt_ns: 1_200_000_000,
+            codegen_ns: 2_800_000_000,
+            commit_ns: 2_400_000_000,
+            link_ns: 0,
+            check_workers: 1,
+            opt_workers: 16,
+            codegen_workers: 16,
+            commit_workers: 1,
+            link_workers: 0,
+            active_phase: BuildPhase::Commit,
+            active_workers: 1,
+            active_phase_elapsed_ns: 2_400_000_000,
+            active_span: SpanLabel::of("store::commit"),
+            stall_phase: BuildPhase::Idle,
+            stall_span: SpanLabel::EMPTY,
+            stall_ns: 0,
+            rss_bytes: 512 * 1024 * 1024,
+            elapsed_ns: 6_800_000_000,
+        };
+        let mut line = std::string::String::new();
+        format_heartbeat_line(&stalled, &mut line).expect("format stalled heartbeat");
+        assert!(
+            line.contains("\u{1f6a8} 1c-stall: commit/store::commit (2.4s)"),
+            "expected 1c-stall tag, got: {line}"
+        );
+
+        // Case 2: 1c phase under 1.0s (0.6s) but > 25% of 2.0s elapsed -> still flags 1c-stall.
+        let share_stalled = PhaseSnapshot {
+            done: 10,
+            total: 100,
+            commit_ns: 600_000_000,
+            commit_workers: 1,
+            active_phase: BuildPhase::Commit,
+            active_workers: 1,
+            active_phase_elapsed_ns: 600_000_000,
+            active_span: SpanLabel::of("checkpoint"),
+            elapsed_ns: 2_000_000_000,
+            ..PhaseSnapshot::default()
+        };
+        let mut line2 = std::string::String::new();
+        format_heartbeat_line(&share_stalled, &mut line2).expect("format share stalled");
+        assert!(
+            line2.contains("\u{1f6a8} 1c-stall: commit/checkpoint (0.6s)"),
+            "expected >25% share 1c-stall tag, got: {line2}"
+        );
+    }
+
+    #[test]
+    fn active_telemetry_accumulates_nested_phase_scopes_and_restores_outer_phase() {
+        let io = Io::simulated(SimWorld::new(71, Limits::USUAL));
+        let cx = io.cx(Duration::from_secs(30), 1 << 20).expect("cx");
+        let clock = io.need_clock().expect("clock");
+        let telemetry = Arc::new(BuildTelemetry::new(clock.clone()));
+        let _active = ActiveTelemetryGuard::install(Arc::clone(&telemetry));
+
+        {
+            let _codegen = enter_active_phase(BuildPhase::Codegen, 16, "walk");
+            telemetry.set_progress(100, 500);
+            clock.sleep(&cx, Duration::from_millis(500)).expect("sleep codegen");
+            {
+                let _commit = enter_active_phase(BuildPhase::Commit, 1, "store::commit");
+                clock.sleep(&cx, Duration::from_millis(1_500)).expect("sleep commit");
+            }
+            clock.sleep(&cx, Duration::from_millis(500)).expect("sleep codegen tail");
+        }
+        let snap = telemetry.finish_snapshot();
+        assert_eq!(snap.done, 100);
+        assert_eq!(snap.total, 500);
+        assert!(snap.codegen_ns >= 1_000_000_000, "codegen_ns={}", snap.codegen_ns);
+        assert!(snap.commit_ns >= 1_500_000_000, "commit_ns={}", snap.commit_ns);
+        assert_eq!(snap.codegen_workers, 16);
+        assert_eq!(snap.commit_workers, 1);
+        assert_eq!(snap.stall_phase, BuildPhase::Commit);
+        assert_eq!(snap.stall_span.as_str(), "store::commit");
+        assert!(snap.stall_ns >= 1_500_000_000);
+
+        let mut prof = std::string::String::new();
+        format_profile_phase_line(&snap, "phase ticks  ", &mut prof).expect("format profile");
+        assert!(prof.contains("codegen="), "{prof}");
+        assert!(prof.contains("commit="), "{prof}");
+        assert!(prof.contains("1c_stall=commit/store::commit("), "{prof}");
+    }
+}

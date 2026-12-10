@@ -583,7 +583,7 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
 
     let executable = base.join("dist/hello");
     let mut build = blaze_cmd(&dir, &base.join("home"));
-    build.args(["build", "--bundle", "--stats", "-o"]).arg(&executable);
+    build.args(["build", "--bundle=all", "--stats", "-o"]).arg(&executable);
     let built = run_with_deadline(build, "blaze build --bundle", secs(120));
     let stderr = utf8(&built.stderr);
     assert!(built.status.code() == Some(0), "expected exit code 0, got {:?}; stderr: {stderr}", built.status.code());

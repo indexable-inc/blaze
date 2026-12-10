@@ -66,12 +66,12 @@ const LAUNCH_PKG_BYTES: usize = 128;
 const LAUNCH_CMD_BYTES: usize = 1024;
 /// Stack buffer for a persistent Cargo-style status line batch (`Checking`, or `Finished` + `Running`).
 const STATUS_BYTES: usize = 2048;
-/// Default interval between periodic plain-text `blaze build` progress lines off-TTY.
-const DEFAULT_PLAIN_BUILD_EVERY: Duration = Duration::from_secs(5);
+/// Default interval between periodic plain-text `blaze build` per-phase heartbeat lines off-TTY.
+const DEFAULT_PLAIN_BUILD_EVERY: Duration = Duration::from_secs(2);
 /// Minimum stage duration (ms) before emitting a plain-text `blaze build: finished <stage>` line.
 const SLOW_STAGE_MS: u64 = 2_000;
-/// Stack buffer for one zero-ANSI plain-text `blaze build` progress line.
-const PLAIN_BUILD_LINE_BYTES: usize = 256;
+/// Stack buffer for one zero-ANSI plain-text `blaze build` heartbeat line (including `🚨 1c-stall`).
+const PLAIN_BUILD_LINE_BYTES: usize = 512;
 
 /// Why the live line failed: said when the command ends (the run itself went on).
 #[derive(Debug)]
@@ -804,20 +804,24 @@ struct PlainBuildState {
     stage: Option<&'static str>,
     stage_started_ms: u64,
     last_emit_ms: Option<u64>,
+    stopped: bool,
     failed: Option<RunLineError>,
 }
 
-/// Zero-ANSI, thread-safe periodic and slow-stage progress sink for non-TTY `blaze build`
-/// (piped/CI/agent stderr or explicit `--status-every`). Emits clean `blaze build:` lines every
-/// `every_ms` during active stages and `blaze build: finished <stage> in <X.Xs>` whenever a stage
-/// exceeds [`SLOW_STAGE_MS`], staying completely silent on fast builds.
+/// Zero-ANSI, thread-safe 2-second per-phase heartbeat and slow-stage progress sink for non-TTY
+/// `blaze build` (piped/CI/agent stderr or explicit `--status-every`). Emits crisp
+/// `blaze build: N/M | check ... | opt ... | codegen ... | commit ... | link ... | RSS [🚨 1c-stall: ...]`
+/// heartbeats every `every_ms` (default 2s) and `blaze build: finished <stage> in <X.Xs>` whenever
+/// a stage exceeds [`SLOW_STAGE_MS`], staying completely silent on fast builds.
 pub(crate) struct PlainBuildSink<'l, 'a> {
     spawner: &'l CxSpawn,
     err: &'a Out,
     clock: &'a Clock,
     began: Instant,
     every_ms: u64,
+    telemetry: std::sync::Arc<crate::code_pool::BuildTelemetry>,
     state: Lock<PlainBuildState>,
+    stop_signal: Signal,
 }
 
 const _: () = {
@@ -826,17 +830,31 @@ const _: () = {
 };
 
 impl<'l, 'a> PlainBuildSink<'l, 'a> {
-    fn new(spawner: &'l CxSpawn, err: &'a Out, clock: &'a Clock, every_ms: u64) -> Self {
+    fn new(
+        spawner: &'l CxSpawn,
+        err: &'a Out,
+        clock: &'a Clock,
+        every_ms: u64,
+        telemetry: std::sync::Arc<crate::code_pool::BuildTelemetry>,
+    ) -> Self {
         Self {
             spawner,
             err,
             clock,
             began: clock.now(),
             every_ms: every_ms.max(1),
+            telemetry,
             state: Lock::new(
                 "run.line.plain_build",
-                PlainBuildState { stage: None, stage_started_ms: 0, last_emit_ms: None, failed: None },
+                PlainBuildState {
+                    stage: None,
+                    stage_started_ms: 0,
+                    last_emit_ms: None,
+                    stopped: false,
+                    failed: None,
+                },
             ),
+            stop_signal: Signal::new("run.line.plain_build.stop"),
         }
     }
 
@@ -866,6 +884,53 @@ impl<'l, 'a> PlainBuildSink<'l, 'a> {
         }
     }
 
+    fn emit_heartbeat(&self, failed: &mut Option<RunLineError>) {
+        if failed.is_some() {
+            return;
+        }
+        let snap = self.telemetry.snapshot_live();
+        let mut buf = LineBuf::<PLAIN_BUILD_LINE_BYTES>::new();
+        if crate::code_pool::format_heartbeat_line(&snap, &mut buf).is_err() || buf.write_str("\n").is_err() {
+            *failed = Some(RunLineError::Encode);
+            return;
+        }
+        let wcx = match self.spawner.cx(Duration::MAX, TICKER_SCRATCH) {
+            Ok(cx) => cx,
+            Err(why) => {
+                *failed = Some(RunLineError::Context(why));
+                return;
+            }
+        };
+        if let Err(why) = self.err.write_all(&wcx, buf.as_bytes()).and_then(|()| self.err.flush(&wcx)) {
+            *failed = Some(RunLineError::Out(why));
+        }
+    }
+
+    fn maybe_emit_due(&self, state: &mut PlainBuildState, now_ms: u64) {
+        let since_emit = now_ms.saturating_sub(state.last_emit_ms.unwrap_or(state.stage_started_ms));
+        if since_emit >= self.every_ms {
+            state.last_emit_ms = Some(now_ms);
+            self.emit_heartbeat(&mut state.failed);
+        }
+    }
+
+    /// Background 2-second heartbeat ticker for non-simulated runs: catches silent 1-core stalls
+    /// (such as long `store::commit`, `link`, or `engine_check` phases that emit no `Step::Activity`).
+    fn tick_heartbeat(&self) {
+        let wait = Duration::from_millis(self.every_ms);
+        let mut state = self.state.lock();
+        while !state.stopped && state.failed.is_none() {
+            self.stop_signal.wait_for(&mut state, wait);
+            if state.stopped || state.failed.is_some() {
+                break;
+            }
+            if state.stage.is_some() {
+                let now_ms = self.now_ms();
+                self.maybe_emit_due(&mut state, now_ms);
+            }
+        }
+    }
+
     fn maybe_finish_stage(&self, state: &mut PlainBuildState, now_ms: u64) {
         let Some(prev) = state.stage else {
             return;
@@ -890,12 +955,30 @@ impl<'l, 'a> PlainBuildSink<'l, 'a> {
         state.last_emit_ms = Some(now_ms);
     }
 
+    fn stop_ticker(&self) {
+        let mut state = self.state.lock();
+        state.stopped = true;
+        self.stop_signal.notify_all();
+    }
+
     fn finish(&self) -> Result<(), RunLineError> {
         let now_ms = self.now_ms();
         let mut state = self.state.lock();
+        state.stopped = true;
+        self.stop_signal.notify_all();
         self.maybe_finish_stage(&mut state, now_ms);
         state.stage = None;
+        let _ = self.telemetry.finish_snapshot();
         state.failed.take().map_or(Ok(()), Err)
+    }
+}
+
+/// Ensures [`PlainBuildSink`]'s scoped heartbeat ticker always wakes and exits even if `work` unwinds.
+struct PlainBuildOver<'s, 'l, 'a>(&'s PlainBuildSink<'l, 'a>);
+
+impl Drop for PlainBuildOver<'_, '_, '_> {
+    fn drop(&mut self) {
+        self.0.stop_ticker();
     }
 }
 
@@ -905,65 +988,53 @@ impl Watch for PlainBuildSink<'_, '_> {
         let mut state = self.state.lock();
         match step {
             Step::Began(stage) => {
-                self.transition_stage(&mut state, stage.word(), now_ms);
+                let word = stage.word();
+                self.transition_stage(&mut state, word, now_ms);
+                self.telemetry.set_active(
+                    crate::code_pool::BuildPhase::from_stage_word(word),
+                    1,
+                    word,
+                );
             }
             Step::Activity(act) => {
                 self.transition_stage(&mut state, act.verb, now_ms);
-                let since_emit = now_ms.saturating_sub(state.last_emit_ms.unwrap_or(state.stage_started_ms));
-                if since_emit >= self.every_ms {
-                    state.last_emit_ms = Some(now_ms);
-                    let elapsed_s = now_ms / 1_000;
-                    let workers = act.active.max(1);
-                    match act.progress {
-                        Some((done, total)) => self.write_line(
-                            &mut state.failed,
-                            format_args!("blaze build: {} {done}/{total} ({elapsed_s}s, {workers} workers)", act.verb),
-                        ),
-                        None => self.write_line(
-                            &mut state.failed,
-                            format_args!("blaze build: {} ({elapsed_s}s, {workers} workers)", act.verb),
-                        ),
-                    }
+                let workers = act.active.max(1);
+                if let Some((done, total)) = act.progress {
+                    self.telemetry.set_progress(u64::from(done), u64::from(total));
                 }
+                let top_span = act
+                    .groups
+                    .first()
+                    .and_then(|g| g.items.first())
+                    .map(|it| it.label)
+                    .filter(|s| !s.is_empty())
+                    .or(act.hint)
+                    .unwrap_or(act.verb);
+                let phase = crate::code_pool::BuildPhase::from_stage_word(act.verb);
+                self.telemetry.set_active(phase, workers, top_span);
+                self.maybe_emit_due(&mut state, now_ms);
             }
             Step::Dashboard(snap) => {
                 self.transition_stage(&mut state, snap.verb, now_ms);
-                let since_emit = now_ms.saturating_sub(state.last_emit_ms.unwrap_or(state.stage_started_ms));
-                if since_emit >= self.every_ms {
-                    state.last_emit_ms = Some(now_ms);
-                    let elapsed_s = now_ms / 1_000;
-                    let workers = u32::from(snap.active_workers).max(1);
-                    if snap.total > 0 {
-                        self.write_line(
-                            &mut state.failed,
-                            format_args!(
-                                "blaze build: {} {}/{} ({elapsed_s}s, {workers} workers)",
-                                snap.verb, snap.done, snap.total
-                            ),
-                        );
-                    } else {
-                        self.write_line(
-                            &mut state.failed,
-                            format_args!("blaze build: {} ({elapsed_s}s, {workers} workers)", snap.verb),
-                        );
-                    }
+                let workers = u32::from(snap.active_workers).max(1);
+                if snap.total > 0 {
+                    self.telemetry.set_progress(u64::from(snap.done), u64::from(snap.total));
                 }
+                let phase = crate::code_pool::BuildPhase::from_stage_word(snap.verb);
+                self.telemetry.set_active(phase, workers, snap.verb);
+                self.maybe_emit_due(&mut state, now_ms);
             }
             Step::Progress { stage, done, total, .. } => {
                 self.transition_stage(&mut state, stage, now_ms);
-                let since_emit = now_ms.saturating_sub(state.last_emit_ms.unwrap_or(state.stage_started_ms));
-                if since_emit >= self.every_ms {
-                    state.last_emit_ms = Some(now_ms);
-                    let elapsed_s = now_ms / 1_000;
-                    self.write_line(
-                        &mut state.failed,
-                        format_args!("blaze build: {stage} {done}/{total} ({elapsed_s}s, 1 workers)"),
-                    );
-                }
+                self.telemetry.set_progress(u64::from(done), u64::from(total));
+                let phase = crate::code_pool::BuildPhase::from_stage_word(stage);
+                self.telemetry.set_active(phase, 1, stage);
+                self.maybe_emit_due(&mut state, now_ms);
             }
             Step::Says => {
                 self.maybe_finish_stage(&mut state, now_ms);
                 state.stage = None;
+                self.telemetry.set_active(crate::code_pool::BuildPhase::Idle, 0, "");
             }
             Step::Target(_)
             | Step::Placed { .. }
@@ -983,9 +1054,11 @@ impl Watch for PlainBuildSink<'_, '_> {
     }
 }
 
-/// `blaze build` progress wrapper: uses the live inline TUI on interactive TTYs (`opts.live`),
-/// [`PlainBuildSink`] when `!opts.live && !quiet && matches!(opts.view, View::Person)` (so piped,
-/// CI, agent, and `--status-every` builds never go silent), and [`Unwatched`] otherwise.
+/// `blaze build` progress wrapper: installs command-scoped [`crate::code_pool::BuildTelemetry`]
+/// for live per-phase counters, `.blaze/profile.txt`, and `--stats`; uses the live inline TUI on
+/// interactive TTYs (`opts.live`), [`PlainBuildSink`] with 2-second heartbeats + `🚨 1c-stall`
+/// detection when `!opts.live && !quiet && matches!(opts.view, View::Person)`, and [`Unwatched`]
+/// otherwise.
 pub(crate) fn watched_build<R>(
     cx: &Cx,
     err: &Out,
@@ -995,6 +1068,8 @@ pub(crate) fn watched_build<R>(
     quiet: bool,
     work: impl FnOnce(&dyn Watch, &(dyn Watch + Sync)) -> R,
 ) -> Result<R, RunLineError> {
+    let telemetry = std::sync::Arc::new(crate::code_pool::BuildTelemetry::new(clock.clone()));
+    let _telemetry_guard = crate::code_pool::ActiveTelemetryGuard::install(std::sync::Arc::clone(&telemetry));
     if opts.live {
         return watched(cx, err, clock, opts, work);
     }
@@ -1003,9 +1078,22 @@ pub(crate) fn watched_build<R>(
         let every_ms = u64::try_from(every.unwrap_or(DEFAULT_PLAIN_BUILD_EVERY).as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
-        let sink = PlainBuildSink::new(&spawner, err, clock, every_ms);
-        let got = work(&sink, &sink);
-        return sink.finish().map(|()| got);
+        let sink = PlainBuildSink::new(&spawner, err, clock, every_ms, telemetry);
+        if cx.is_simulated() {
+            let got = work(&sink, &sink);
+            return sink.finish().map(|()| got);
+        }
+        return std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name(std::string::String::from("blaze build heartbeat"))
+                .spawn_scoped(scope, || sink.tick_heartbeat())
+                .map_err(|why| RunLineError::Ticker { kind: why.kind() })?;
+            let over = PlainBuildOver(&sink);
+            let got = work(&sink, &sink);
+            let done = sink.finish();
+            drop(over);
+            done.map(|()| got)
+        });
     }
     Ok(work(&Unwatched, &ProgressSink::NONE))
 }
@@ -1358,8 +1446,12 @@ mod tests {
         assert!(!stderr.contains('\x1b'), "PlainBuildSink must emit zero ANSI escapes: {stderr:?}");
         assert!(stderr.contains("blaze build: finished checking in 3.0s\n"), "missing checking finish: {stderr:?}");
         assert!(
-            stderr.contains("blaze build: compiling 40/100 (8s, 4 workers)\n"),
-            "missing periodic compiling line: {stderr:?}"
+            stderr.contains("blaze build: 40/100 | check 3.0s (1c) | opt 0.0s | codegen 5.0s (4c) | commit 0.0s | link 0.0s |"),
+            "missing periodic per-phase heartbeat line: {stderr:?}"
+        );
+        assert!(
+            stderr.contains("\u{1f6a8} 1c-stall: check/checking (3.0s)"),
+            "expected 1c-stall tag for 3s single-core checking phase: {stderr:?}"
         );
         assert!(stderr.contains("blaze build: finished compiling in 8.0s\n"), "missing compiling finish: {stderr:?}");
 
@@ -1542,8 +1634,12 @@ mod tests {
             .expect("sim host");
         assert!(!stderr.contains('\x1b'), "PlainBuildSink must emit zero ANSI escapes: {stderr:?}");
         assert!(
-            stderr.contains("blaze build: checking 60/100 (5s, 18 workers)\n"),
-            "missing periodic Dashboard progress line: {stderr:?}"
+            stderr.contains("blaze build: 60/100 | check 5.0s (18c) | opt 0.0s | codegen 0.0s | commit 0.0s | link 0.0s |"),
+            "missing periodic Dashboard per-phase heartbeat line: {stderr:?}"
+        );
+        assert!(
+            !stderr.contains("1c-stall"),
+            "18-core parallel checking must not trigger 1c-stall: {stderr:?}"
         );
         assert!(
             stderr.contains("blaze build: finished checking in 5.0s\n"),

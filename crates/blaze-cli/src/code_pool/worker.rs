@@ -635,6 +635,8 @@ pub(crate) enum CompileSuccess {
 pub(crate) enum CompileError {
     /// Item-scoped refusal (`Scope::One`), crossed safely with optional formatted instance/site.
     Refused(CodeRefusal),
+    /// Per-item worker panic caught via `catch_unwind`, carrying the exact panic signature.
+    Panicked(String<SharedAlloc<'static>>),
     /// Fatal / suite-scoped failure (`Scope::Suite`), naming what and where.
     Fatal(String<SharedAlloc<'static>>),
 }
@@ -1159,7 +1161,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
         let mut lir_bytes: Option<Vec<u8, SharedAlloc<'static>>> = None;
         let made = {
             let _span = wcx.span("blaze code_pool: worker compiles one entry");
-            crate::work::unwinding(|| -> Result<ExecOk, WalkError<RunError>> {
+            crate::work::unwinding_msg(|| -> Result<ExecOk, WalkError<RunError>> {
                 let mut prepared = false;
                 if let Some(cand) = job.verify_candidate.as_ref() {
                     if let Some(prog) = maker.program() {
@@ -1252,7 +1254,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                     job.order.make(&mut maker, &sealed, job.name.as_slice(), &mut scratch)?;
                 }
                 Ok(ExecOk::Made)
-            })
+            }, shared)
         };
 
         if let Some(slots) = active_slots {
@@ -1319,18 +1321,11 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                     Err(CompileError::Fatal(shared_fmt(format_args!("{why}"), shared)))
                 }
             }
-            Err(_panicked) => {
+            Err(panic_msg) => {
                 if was_warm {
                     return EpochEnd::Reset(Some(job));
                 }
-                let msg = shared_fmt(
-                    format_args!(
-                        "code_pool worker panicked while compiling item {:?} (Rule 20)",
-                        job.order.tabled
-                    ),
-                    shared,
-                );
-                Err(CompileError::Fatal(msg))
+                Err(CompileError::Panicked(panic_msg))
             }
         };
 
@@ -1354,6 +1349,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
             Ok(CompileSuccess::VerifiedHit { .. }) | Err(_) => (None, None),
         };
 
+        let was_panicked = matches!(&result, Err(CompileError::Panicked(_)));
         let by = wcx.until(clock.deadline_after(hand_wait));
         let sending = by.span("blaze code_pool: send compiled entry");
         if done
@@ -1384,6 +1380,11 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
         }
         if let Some(w) = wake {
             w.notify();
+        }
+        // Reset the worker epoch after any caught panic so subsequent KeepGoing jobs never
+        // observe half-mutated maker/frame state left behind by unwinding (Rule 3, Rule 20).
+        if was_panicked {
+            return EpochEnd::Reset(None);
         }
 
         let (live_bodies, store_tys) = maker.program().map_or((0, 0), |p| p.worker_epoch_load());

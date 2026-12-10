@@ -360,6 +360,12 @@ pub(crate) fn command(
     if flags.jit || flags.aot_experimental || flags.release {
         return Err(CliError::Usage("--jit, --aot-experimental and --release are `blaze build`'s"));
     }
+    if flags.bundle.is_some() || flags.fast_dev {
+        return Err(CliError::Usage("--bundle and --fast-dev are `blaze build`'s"));
+    }
+    if command != Command::Test && flags.failure_policy.is_some() {
+        return Err(CliError::Usage("--on-failure is `blaze build` / `blaze test`'s"));
+    }
     if command != Command::Test && (flags.test_lib || flags.test_doc || !flags.test_targets.is_empty()) {
         return Err(CliError::Usage("--lib, --doc and --test are `blaze test`'s"));
     }
@@ -370,10 +376,38 @@ pub(crate) fn command(
     {
         flags.dir = Some(resolved);
     }
+    let test_failure_policy = if command == Command::Test {
+        let post_ff = flags.program.iter().any(|&w| w == "--fail-fast");
+        let post_no_ff = flags.program.iter().any(|&w| w == "--no-fail-fast");
+        if post_ff && post_no_ff {
+            return Err(CliError::Usage("`blaze test` takes `--fail-fast` or `--no-fail-fast`, not both"));
+        }
+        let pre_policy = flags
+            .failure_policy
+            .or_else(|| flags.test_fail_fast.map(crate::code_pool::FailurePolicy::from_test_fail_fast));
+        let post_policy = if post_ff {
+            Some(crate::code_pool::FailurePolicy::FailFast)
+        } else if post_no_ff {
+            Some(crate::code_pool::FailurePolicy::KeepGoing)
+        } else {
+            None
+        };
+        match (pre_policy, post_policy) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(CliError::Usage(
+                    "conflicting `--on-failure` and `--fail-fast`/`--no-fail-fast` flags",
+                ));
+            }
+            (Some(p), _) | (None, Some(p)) => p,
+            (None, None) => crate::code_pool::FailurePolicy::KeepGoing,
+        }
+    } else {
+        crate::code_pool::FailurePolicy::KeepGoing
+    };
     if !flags.quiet {
         match command {
             Command::Run => crate::print_blaze_version(cx, err)?,
-            Command::Test => crate::print_blaze_version(cx, out)?,
+            Command::Test => crate::print_blaze_version_with_policy(cx, out, test_failure_policy)?,
             Command::Check => {}
         }
     }
@@ -685,7 +719,7 @@ pub(crate) fn command(
                             if doc_only {
                                 Ok(if standing.errors == 0 { Status::OK } else { Status::FAILED })
                             } else {
-                                run_tests(cx, standing, &pkgs, select.bin, &launch, clock, rng, phases, watch, flags.verbose, flags.test_fail_fast, test_selection)
+                                run_tests(cx, standing, &pkgs, select.bin, &launch, clock, rng, phases, watch, flags.verbose, test_failure_policy, test_selection)
                             }
                         }
                         Err(e) => Err(e),
@@ -3088,10 +3122,10 @@ pub(crate) fn run_tests(
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
     verbose: bool,
-    cli_fail_fast: Option<blaze_run::plan::FailFast>,
+    failure_policy: crate::code_pool::FailurePolicy,
     test_selection: Option<crate::test_args::TestSelectionMode>,
 ) -> Result<Status, CliError> {
-    let status = run_tests_status(cx, standing, packages, bin, launch, clock, rng, phases, watch, verbose, cli_fail_fast, test_selection)?;
+    let status = run_tests_status(cx, standing, packages, bin, launch, clock, rng, phases, watch, verbose, failure_policy, test_selection)?;
     Ok(if status.passed() { Status::OK } else { Status::FAILED })
 }
 
@@ -3136,7 +3170,7 @@ pub(crate) fn run_tests_status(
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
     verbose: bool,
-    cli_fail_fast: Option<blaze_run::plan::FailFast>,
+    failure_policy: crate::code_pool::FailurePolicy,
     test_selection: Option<crate::test_args::TestSelectionMode>,
 ) -> Result<crate::test_loop::Status, CliError> {
     let (frame, heap) = (standing.frame, standing.heap);
@@ -3252,7 +3286,7 @@ pub(crate) fn run_tests_status(
     args.apply_selection(test_selection)?;
     let processes_env = crate::env_var(launch.env, "BLAZE_TEST_PROCESSES")?;
     let timeout_env = crate::env_var(launch.env, "BLAZE_TEST_TIMEOUT")?;
-    let _process_mode = match crate::test_args::apply_env(&mut args, processes_env, timeout_env, cli_fail_fast) {
+    let _process_mode = match crate::test_args::apply_env(&mut args, processes_env, timeout_env, Some(failure_policy.to_test_fail_fast())) {
         Ok(mode) => mode,
         Err(error) => {
             err.line(cx, format_args!("blaze test: {error}")).map_err(CliError::Out)?;

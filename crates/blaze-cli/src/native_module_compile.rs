@@ -6485,7 +6485,8 @@ impl crate::code_pool::BatchWalkHost<SelfCompileGrant, ()> for NativeSelfWalkHos
                 let _ = self.walk.abandon::<RunError>(pend);
                 Err(SelfCompileError::Failed(std::string::String::from(refusal.walk.as_str())))
             }
-            Err(crate::code_pool::CompileError::Fatal(msg)) => {
+            Err(crate::code_pool::CompileError::Fatal(msg))
+            | Err(crate::code_pool::CompileError::Panicked(msg)) => {
                 let _ = self.walk.abandon::<RunError>(pend);
                 Err(SelfCompileError::Failed(std::string::String::from(msg.as_str())))
             }

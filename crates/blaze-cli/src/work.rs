@@ -770,6 +770,21 @@ pub(crate) fn unwinding<T>(work: impl FnOnce() -> T) -> Result<T, Panicked> {
     std::panic::catch_unwind(core::panic::AssertUnwindSafe(work)).map_err(|_| Panicked)
 }
 
+/// Like [`unwinding`], preserving the exact panic message payload in `alloc` for deduplicated
+/// crash reporting under `FailurePolicy::KeepGoing` (Rule 20).
+pub(crate) fn unwinding_msg<T>(
+    work: impl FnOnce() -> T,
+    alloc: blaze_own::SharedAlloc<'static>,
+) -> Result<T, blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+    unwind_refusals();
+    std::panic::catch_unwind(core::panic::AssertUnwindSafe(work)).map_err(|payload| {
+        let text = crate::code_pool::failure::panic_payload_message(payload.as_ref());
+        let mut owned = blaze_own::String::with_capacity_in(text.len(), alloc);
+        owned.push_str(text);
+        owned
+    })
+}
+
 /// Whether this worker builds tasks of `kind`: the one place that says so, read by
 /// [`CHECK_STAGES`].
 pub const fn builds(kind: Kind) -> bool {

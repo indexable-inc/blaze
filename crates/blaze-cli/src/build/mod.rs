@@ -24,6 +24,7 @@
 
 mod assemble;
 mod bundle;
+mod bundle_hot;
 mod completeness;
 mod error;
 mod jit;
@@ -35,6 +36,7 @@ mod walk_cache;
 mod tests;
 
 pub use error::{ExportCliError, OutputPathIssue};
+pub(crate) use bundle_hot::BundleScope;
 pub(crate) use error::owned_fmt_err;
 pub(crate) use walk_cache::build_program_shape;
 
@@ -136,6 +138,14 @@ fn check_export_flags(flags: &crate::Flags<'_>) -> Result<(), CliError> {
             "pass either --compile-all or --aot-experimental, not both (`--compile-all` eagerly compiles JIT code records without AOT linking)",
         ));
     }
+    if flags.bundle.is_some() && flags.aot_experimental {
+        return Err(CliError::Usage(
+            "pass either --bundle=<hot|all> or --aot-experimental, not both",
+        ));
+    }
+    if flags.opt_all && flags.fast_dev {
+        return Err(CliError::Usage("pass either --opt-all or --fast-dev, not both"));
+    }
     if flags.opt_all && !flags.aot_experimental {
         return Err(CliError::Usage("--opt-all requires --aot-experimental"));
     }
@@ -228,8 +238,12 @@ pub(crate) fn command(
     let mut flags = crate::parse_flags(args, |name| packages.push(name))?;
     check_export_flags(&flags)?;
     let target = flags.target_triple()?;
-    if flags.bundle && (flags.aot_experimental || !target.is_host() || flags.multi_target_count() > 1 || !cfg!(unix)) {
-        return Err(CliError::Usage("--bundle requires the Unix host launcher and cannot be combined with --aot-experimental"));
+    if flags.bundle.is_some()
+        && (flags.aot_experimental || !target.is_host() || flags.multi_target_count() > 1 || !cfg!(unix))
+    {
+        return Err(CliError::Usage(
+            "--bundle=<hot|all> requires the Unix host launcher and cannot be combined with --aot-experimental",
+        ));
     }
     let mode = select_build_mode(target, flags.jit, flags.aot_experimental, flags.release)?;
     if mode == BuildMode::JitOnCall && flags.lto_mode.is_some() {
@@ -245,9 +259,16 @@ pub(crate) fn command(
             ));
         }
     }
+    let failure_policy = flags
+        .failure_policy
+        .unwrap_or(crate::code_pool::FailurePolicy::KeepGoing);
     if !flags.quiet {
-        crate::print_blaze_version(cx, out)?;
-        if flags.emit.is_none() && (flags.aot_experimental || flags.compile_all || flags.bundle) {
+        crate::print_blaze_version_with_policy(cx, out, failure_policy)?;
+        if flags.emit.is_none()
+            && (flags.aot_experimental
+                || flags.compile_all
+                || flags.bundle == Some(BundleScope::All))
+        {
             let preferred = if flags.aot_experimental {
                 "--emit=standalone"
             } else if flags.compile_all {
@@ -281,7 +302,7 @@ pub(crate) fn command(
     }
     let select = run_package::Select { test_packages: packages.as_slice(), ..flags.select };
     if flags.multi_target_count() == 1 {
-        return build_target(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, &flags, select, target, mode, None);
+        return build_target(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, &flags, select, target, mode, failure_policy, None);
     }
 
     let mut session = crate::multi_target::Session::new(flags.multi_target_count(), heap, clock);
@@ -294,7 +315,7 @@ pub(crate) fn command(
             flags.active_target = Some(target);
             let mode = select_build_mode(target, flags.jit, flags.aot_experimental, flags.release)?;
             let _target = session.enter_target(index);
-            let status = build_target(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, &flags, select, target, mode, Some(&mut session.store))?;
+            let status = build_target(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, &flags, select, target, mode, failure_policy, Some(&mut session.store))?;
             if status != Status::OK {
                 return Ok(status);
             }
@@ -343,6 +364,7 @@ fn build_target(
     select: run_package::Select<'_>,
     target: TargetTriple,
     mode: BuildMode,
+    failure_policy: crate::code_pool::FailurePolicy,
     shared_store: Option<&mut Option<crate::store::Opened>>,
 ) -> Result<Status, CliError> {
     let started_ns = phases.now();
@@ -380,7 +402,13 @@ fn build_target(
             BuildMode::JitOnCall => crate::engine_check::StartScope::Bin(select),
             BuildMode::StandaloneAot => crate::engine_check::StartScope::Export(select),
         };
+        let check_phase = crate::code_pool::enter_active_phase(
+            crate::code_pool::BuildPhase::Check,
+            1,
+            "engine_check",
+        );
         check_for_start(cx, Some(args), fs, env, net, host, rng, err, err, phases, heap, flags, true, scope, bg_live, shared_store, |standing, phases, _rng| {
+            drop(check_phase);
             let (root, frame) = (standing.checkout, standing.frame);
             if let Some(status) = crate::engine_check::check_blocks_start(standing.errors, standing.failures, standing.status, true) {
                 write_start_profile(cx, root, phases, frame)?;
@@ -409,7 +437,21 @@ fn build_target(
             });
             match mode {
                 BuildMode::JitOnCall => {
-                    let summary = build_jit_program(cx, standing, &picked, fs, host, output_flag, flags.compile_all, flags.bundle, flags.pgo_profile, phases, watch)?;
+                    let summary = build_jit_program(
+                        cx,
+                        standing,
+                        &picked,
+                        fs,
+                        host,
+                        output_flag,
+                        flags.compile_all,
+                        flags.bundle,
+                        flags.fast_dev,
+                        failure_policy,
+                        flags.pgo_profile,
+                        phases,
+                        watch,
+                    )?;
                     if let Some(bundle_dir) = bundle_dir {
                         emit_built_stream_bundle(cx, fs, bundle_dir, &picked, target, summary.output, flags.quiet, out, frame, heap)?;
                     }
@@ -439,9 +481,9 @@ fn build_target(
                     let lto_mode = flags.lto_mode.unwrap_or(blaze_api::LtoMode::Thin);
                     let replay = replay.map(|replay| replay.with_workers(standing.workers));
                     let Some(summary) = export_program(
-                        cx, standing, &picked, fs, output_flag, target, flags.opt_all,
-                        incremental_layout, link_mode, lto_mode, flags.pgo_profile, started_ns,
-                        phases, bg, replay.as_ref(),
+                        cx, standing, &picked, fs, output_flag, target, flags.opt_all, flags.fast_dev,
+                        failure_policy, incremental_layout, link_mode, lto_mode, flags.pgo_profile,
+                        started_ns, phases, bg, replay.as_ref(),
                     )? else {
                         write_start_profile(cx, root, phases, frame)?;
                         watch.see(blaze_screen::Step::Says);
@@ -561,6 +603,7 @@ struct ExportSummary<'f> {
     eager_target_bodies_skipped: usize,
     bodies_checked: usize,
     bodies_skipped_unreachable: usize,
+    phase_telemetry: Option<crate::code_pool::PhaseSnapshot>,
 }
 
 /// Independent front-phase disk I/O prefetched concurrently with `map_all` / `export_native_for` /
@@ -749,6 +792,8 @@ fn export_program<'f>(
     output_flag: Option<&str>,
     target: TargetTriple,
     opt_all: bool,
+    fast_dev: bool,
+    failure_policy: crate::code_pool::FailurePolicy,
     incremental_layout: blaze_export::IncrementalLayoutConfig,
     link_mode: blaze_api::LinkMode,
     lto_mode: blaze_api::LtoMode,
@@ -766,6 +811,8 @@ fn export_program<'f>(
         output_flag,
         target,
         opt_all,
+        fast_dev,
+        failure_policy,
         lto_mode,
         pgo_profile,
         started_at,
@@ -852,6 +899,8 @@ pub(crate) fn emit_overlay_for_workspace(
                 Some(req.target_bin),
                 target,
                 flags.opt_all,
+                flags.fast_dev,
+                flags.failure_policy.unwrap_or(crate::code_pool::FailurePolicy::KeepGoing),
                 flags.lto_mode.unwrap_or(blaze_api::LtoMode::Thin),
                 flags.pgo_profile,
                 started_ns,
@@ -894,6 +943,8 @@ fn export_program_core<'f>(
     output_flag: Option<&str>,
     target: TargetTriple,
     opt_all: bool,
+    fast_dev: bool,
+    failure_policy: crate::code_pool::FailurePolicy,
     lto_mode: blaze_api::LtoMode,
     pgo_profile: Option<&str>,
     started_at: bstd::clock::Instant,
@@ -1236,7 +1287,10 @@ fn export_program_core<'f>(
             export_verified_id,
             lto_producer_digest,
             walk_lto_capture,
+            hot_filter: None,
+            failure_policy,
             phases,
+            err: standing.err,
             watch,
             bin_label: picked.bin,
             frame,
@@ -1315,6 +1369,8 @@ fn export_program_core<'f>(
         &builder,
         isa,
         opt_all,
+        fast_dev,
+        failure_policy,
         lto_mode,
         maker_entry,
         roots.maker_start,
@@ -1345,6 +1401,7 @@ fn export_program_core<'f>(
         &mut counts,
         top_stats.as_mut(),
         phases,
+        standing.err,
         watch,
         picked.bin,
         frame,
@@ -1538,23 +1595,30 @@ fn export_program_core<'f>(
             return Ok(ExportOutcome::Overlay(emitted));
         }
     };
-    let linked = link_export_program(
-        cx,
-        fs,
-        standing.workers,
-        &env.clock,
-        platform,
-        output_path,
-        &program_in,
-        incremental_layout,
-        export_workers,
-        link_began,
-        link_mode,
-        phases,
-        watch,
-        frame,
-        heap,
-    )?;
+    let linked = {
+        let _link_phase = crate::code_pool::enter_active_phase(
+            crate::code_pool::BuildPhase::Link,
+            1,
+            "link_export_program",
+        );
+        link_export_program(
+            cx,
+            fs,
+            standing.workers,
+            &env.clock,
+            platform,
+            output_path,
+            &program_in,
+            incremental_layout,
+            export_workers,
+            link_began,
+            link_mode,
+            phases,
+            watch,
+            frame,
+            heap,
+        )?
+    };
     phases.mark_cx(cx, "export_link", frame);
 
     // Release immutable borrows of `codes` and `outcomes`, reclaiming heap buffers before I/O,
@@ -1640,6 +1704,7 @@ fn export_program_core<'f>(
         link_times: linked.link_times,
         io_ns,
     };
+    let phase_telemetry = crate::code_pool::active_telemetry_snapshot();
     phases.export = Some(crate::phases::ExportProfile {
         is_jit: false,
         front_ns: phase_times.front_ns,
@@ -1657,6 +1722,7 @@ fn export_program_core<'f>(
         stubs: counts.stubs,
         lto_times: phase_times.lto_times,
         link_times: phase_times.link_times,
+        phase_telemetry,
     });
     phases.top_compile = top_stats.filter(|t| !t.is_empty());
     // LinkedExport retains the same output lock used by normal publishing and replay, so the
@@ -1701,6 +1767,7 @@ fn export_program_core<'f>(
         eager_target_bodies_skipped: standing.eager_target_bodies_skipped as usize,
         bodies_checked,
         bodies_skipped_unreachable,
+        phase_telemetry,
     }))
 }
 
@@ -1871,6 +1938,14 @@ fn print_summary(
             summary.phase_times.io_ns,
         );
         err.line(cx, format_args!("{}", link_line.as_str()))?;
+        if let Some(snap) = summary.phase_telemetry
+            && snap.has_activity()
+        {
+            let mut tick_line = String::new_in(erased.handle());
+            if crate::code_pool::format_profile_phase_line(&snap, "phase ticks: ", &mut tick_line).is_ok() {
+                err.line(cx, format_args!("{}", tick_line.as_str()))?;
+            }
+        }
         match summary.delta_report {
             DeltaLinkReport::Patched { patched_fns, total_fns, touched_pages, relocated_fns } => {
                 err.line(
