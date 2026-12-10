@@ -1475,6 +1475,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-p2p"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-ed25519",
+ "blaze-pqc",
+]
+
+[[package]]
 name = "blaze-pack"
 version = "0.0.0"
 dependencies = [

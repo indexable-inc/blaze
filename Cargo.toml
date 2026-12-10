@@ -455,6 +455,7 @@ blaze-meter = { path = "crates/blaze-meter" }
 blaze-native = { path = "crates/blaze-native" }
 blaze-new = { path = "crates/blaze-new" }
 blaze-own = { path = "crates/blaze-own" }
+blaze-p2p = { path = "crates/blaze-p2p" }
 blaze-pack = { path = "crates/blaze-pack" }
 blaze-parquet = { path = "crates/blaze-parquet" }
 blaze-paths = { path = "crates/blaze-paths" }
