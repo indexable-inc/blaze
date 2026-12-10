@@ -1,0 +1,24 @@
+[package]
+name = "blaze-p2p"
+description = "P2P LAN/Team IXTP01 content-addressed artifact cache: 0-RTT UDP BZP2P1/IXTP01 framing (<1200B MTU), pure no_std GF(256) 2-parity Reed-Solomon FEC, split-block BLAKE3 Bloom-filter 1-RTT delta sync, strict Ed25519+BLAKE3 cryptographic trust boundary, and speculative multi-peer racing with proactive cancel and BDP pacing (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero third-party deps)"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-blake3.workspace = true
+blaze-ed25519.workspace = true
+
+[dev-dependencies]
+blaze-pqc.workspace = true
+
+[lints]
+workspace = true
