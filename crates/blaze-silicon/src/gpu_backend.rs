@@ -3,7 +3,7 @@
 use bstd::gpu::{
     AccelStructId, BindingAccess, GpuBackend, GpuBufId, GpuDispatchKind, GpuDispatchNeed,
     GpuDispatchOutcome, GpuDispatchStatus, GpuError, GpuLimits, MAX_SAFE_BINDINGS, MAX_UNIFORM_BYTES,
-    SafeKernelRef, SubmissionId,
+    SafeKernelRef, SubmissionId, UnifiedBytes, UnifiedBytesMut,
 };
 use bstd::int::Int;
 use bstd::machine::{Handler, Perform};
@@ -14,9 +14,9 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::error::{ErrorMsg, SiliconError};
 use crate::metal::{
-    MetalBuffer, MetalDevice, MetalDispatchTiming, MetalInFlightCmd, MetalKernel,
-    MetalLanguageVersion, MetalPipelineCache, MetalPipelineCacheStats, MetalSlotBinding,
-    MetalUniformBinding,
+    MetalDevice, MetalDispatchTiming, MetalInFlightCmd, MetalKernel, MetalLanguageVersion,
+    MetalPipelineCache, MetalPipelineCacheStats, MetalSlotBinding, MetalUniformBinding,
+    SharedMetalBuf,
 };
 use crate::rt::MetalAccelStruct;
 
@@ -71,7 +71,7 @@ struct KernelSlot {
 struct BufferSlot {
     id: GpuBufId,
     len: usize,
-    buffer: MetalBuffer,
+    buffer: SharedMetalBuf,
     in_flight_refs: u32,
 }
 
@@ -169,6 +169,7 @@ pub struct MetalGpuBackend {
     state: Lock<MetalBackendState>,
     device: MetalDevice,
     config: MetalBackendConfig,
+    has_unified_memory: bool,
 }
 
 impl MetalGpuBackend {
@@ -186,6 +187,7 @@ impl MetalGpuBackend {
             return Err(invalid("Metal fuel per workgroup must be nonzero"));
         }
         config.limits.supports_hw_ray_tracing &= device.supports_raytracing();
+        let has_unified_memory = device.info().has_unified_memory;
         // Zero marks exhaustion so a backend prefix is never reissued.
         let backend_id = NEXT_BACKEND_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
@@ -200,11 +202,16 @@ impl MetalGpuBackend {
             state: Lock::new("blaze_silicon.metal_backend", MetalBackendState::new(backend_id)),
             device,
             config,
+            has_unified_memory,
         })
     }
 
     pub const fn device(&self) -> &MetalDevice {
         &self.device
+    }
+
+    pub const fn has_unified_memory(&self) -> bool {
+        self.has_unified_memory
     }
 
     pub const fn limits(&self) -> GpuLimits {
@@ -355,7 +362,12 @@ impl GpuBackend for MetalGpuBackend {
         let id = GpuBufId::from_raw(state.next_id()?);
         match self.device.new_buffer_shared(len) {
             Ok(buffer) => {
-                state.buffers[index] = Some(BufferSlot { id, len, buffer, in_flight_refs: 0 });
+                state.buffers[index] = Some(BufferSlot {
+                    id,
+                    len,
+                    buffer: SharedMetalBuf::new(buffer),
+                    in_flight_refs: 0,
+                });
                 state.vram_bytes = vram_bytes;
                 state.live_buffers += 1;
                 Ok(id)
@@ -371,6 +383,9 @@ impl GpuBackend for MetalGpuBackend {
         let mut state = self.state.lock();
         let index = state.buffer_index(id)?;
         let slot = state.buffers[index].as_ref().expect("live Metal buffer");
+        if slot.buffer.is_host_borrowed() {
+            return Err(GpuError::BufferHostBorrowed { buf_id: id });
+        }
         if slot.in_flight_refs != 0 {
             return Err(state.unavailable_buffer(id));
         }
@@ -388,11 +403,14 @@ impl GpuBackend for MetalGpuBackend {
         let Some(slot) = &mut state.buffers[index] else {
             return Err(GpuError::UnknownBuffer { buf_id: id });
         };
+        if slot.buffer.is_host_borrowed() {
+            return Err(GpuError::BufferHostBorrowed { buf_id: id });
+        }
         if slot.in_flight_refs != 0 {
             return Err(state.unavailable_buffer(id));
         }
         check_length(slot.len, bytes.len())?;
-        slot.buffer.as_mut_slice::<u8>().copy_from_slice(bytes);
+        slot.buffer.inner_mut().as_mut_slice::<u8>().copy_from_slice(bytes);
         Ok(())
     }
 
@@ -402,11 +420,14 @@ impl GpuBackend for MetalGpuBackend {
         let Some(slot) = &state.buffers[index] else {
             return Err(GpuError::UnknownBuffer { buf_id: id });
         };
+        if slot.buffer.is_host_mut_borrowed() {
+            return Err(GpuError::BufferHostBorrowed { buf_id: id });
+        }
         if slot.in_flight_refs != 0 {
             return Err(state.unavailable_buffer(id));
         }
         check_length(slot.len, dst.len())?;
-        dst.copy_from_slice(slot.buffer.as_slice::<u8>());
+        dst.copy_from_slice(slot.buffer.inner().as_slice::<u8>());
         Ok(())
     }
 
@@ -430,6 +451,9 @@ impl GpuBackend for MetalGpuBackend {
         if geometry.len.widen_to::<u64>() < u64::from(primitive_count) * 36 {
             return Err(GpuError::EmptyGeometry);
         }
+        if geometry.buffer.is_host_borrowed() {
+            return Err(GpuError::BufferHostBorrowed { buf_id: geometry_id });
+        }
         if geometry.in_flight_refs != 0 {
             return Err(state.unavailable_buffer(geometry_id));
         }
@@ -447,7 +471,7 @@ impl GpuBackend for MetalGpuBackend {
             .map_err(|_| GpuError::OutOfMemory { asked: index_bytes })?;
         let accel_index = vacant(&state.accels, "Metal acceleration structures")?;
         let id = AccelStructId::from_raw(state.next_id()?);
-        let geometry = &state.buffers[geometry_index].as_ref().expect("live Metal geometry").buffer;
+        let geometry = state.buffers[geometry_index].as_ref().expect("live Metal geometry").buffer.inner();
         let built = self.device.new_buffer_shared(index_len).and_then(|mut indices| {
             for (dst, index) in indices.as_mut_slice::<u32>().iter_mut().zip(0..vertices) {
                 *dst = index;
@@ -506,6 +530,64 @@ impl GpuBackend for MetalGpuBackend {
 
     fn in_flight_dma(&self) -> u32 {
         self.state.lock().in_flight_dma
+    }
+
+    fn unified_slice(&self, id: GpuBufId, byte_len: u64) -> Result<UnifiedBytes<'_>, GpuError> {
+        if !self.has_unified_memory {
+            return Err(GpuError::NotUnifiedMemory);
+        }
+        let mut state = self.state.lock();
+        let index = state.buffer_index(id)?;
+        let Some(slot) = &mut state.buffers[index] else {
+            return Err(GpuError::UnknownBuffer { buf_id: id });
+        };
+        if slot.in_flight_refs != 0 {
+            return Err(state.unavailable_buffer(id));
+        }
+        let expected = usize::try_from(byte_len)
+            .map_err(|_| GpuError::LengthMismatch { expected: slot.len, actual: usize::MAX })?;
+        check_length(slot.len, expected)?;
+        slot.buffer.acquire_unified_slice(id, &self.device)
+    }
+
+    fn unified_slice_mut(
+        &self,
+        id: GpuBufId,
+        byte_len: u64,
+    ) -> Result<UnifiedBytesMut<'_>, GpuError> {
+        if !self.has_unified_memory {
+            return Err(GpuError::NotUnifiedMemory);
+        }
+        let mut state = self.state.lock();
+        let index = state.buffer_index(id)?;
+        let Some(slot) = &mut state.buffers[index] else {
+            return Err(GpuError::UnknownBuffer { buf_id: id });
+        };
+        if slot.in_flight_refs != 0 {
+            return Err(state.unavailable_buffer(id));
+        }
+        let expected = usize::try_from(byte_len)
+            .map_err(|_| GpuError::LengthMismatch { expected: slot.len, actual: usize::MAX })?;
+        check_length(slot.len, expected)?;
+        slot.buffer.acquire_unified_slice_mut(id, &self.device)
+    }
+
+    fn release_unified_slice(&self, id: GpuBufId) {
+        let mut state = self.state.lock();
+        if let Ok(index) = state.buffer_index(id)
+            && let Some(slot) = &mut state.buffers[index]
+        {
+            slot.buffer.release_unified_slice();
+        }
+    }
+
+    fn release_unified_slice_mut(&self, id: GpuBufId) {
+        let mut state = self.state.lock();
+        if let Ok(index) = state.buffer_index(id)
+            && let Some(slot) = &mut state.buffers[index]
+        {
+            slot.buffer.release_unified_slice_mut();
+        }
     }
 }
 
@@ -576,8 +658,11 @@ impl MetalGpuBackend {
             }
             let buffer_index = state.buffer_index(binding.buf_id)?;
             let slot = state.buffers[buffer_index].as_ref().expect("live Metal buffer");
+            if slot.buffer.is_host_borrowed() {
+                return Err(GpuError::BufferHostBorrowed { buf_id: binding.buf_id });
+            }
             check_length(slot.len, binding.byte_len.saturate())?;
-            bindings.push(MetalSlotBinding { slot: usize::from(binding.slot), buffer: &slot.buffer })
+            bindings.push(MetalSlotBinding { slot: usize::from(binding.slot), buffer: slot.buffer.inner() })
                 .map_err(|_| table_full)?;
             if !refs.as_slice().contains(&buffer_index) {
                 refs.push(buffer_index).map_err(|_| table_full)?;

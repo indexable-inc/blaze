@@ -467,7 +467,11 @@ impl IndexSpace {
                 *i = idx_slot;
                 *v = val_slot;
             }
-            _ => {}
+            LoopletKind::Run { .. }
+            | LoopletKind::Spike { .. }
+            | LoopletKind::Switch { .. }
+            | LoopletKind::Thunk { .. }
+            | LoopletKind::Sequence { .. } => {}
         }
         let root = prog.push(node, alloc);
         prog.set_root(root);
@@ -931,7 +935,15 @@ impl AirGpuTy {
     pub const fn scalar(self) -> Option<ScalarTy> {
         match self {
             Self::Scalar(s) => Some(s),
-            _ => None,
+            Self::Unit
+            | Self::VecN { .. }
+            | Self::Tensor { .. }
+            | Self::State
+            | Self::Ptr { .. }
+            | Self::Tuple { .. }
+            | Self::Stream { .. }
+            | Self::ZippedStream { .. }
+            | Self::Tile { .. } => None,
         }
     }
 
@@ -944,7 +956,15 @@ impl AirGpuTy {
     pub const fn stream_elem_and_len(self) -> Option<(ScalarTy, u32)> {
         match self {
             Self::Stream { elem, len } => Some((elem, len)),
-            _ => None,
+            Self::Unit
+            | Self::Scalar(_)
+            | Self::VecN { .. }
+            | Self::Tensor { .. }
+            | Self::State
+            | Self::Ptr { .. }
+            | Self::Tuple { .. }
+            | Self::ZippedStream { .. }
+            | Self::Tile { .. } => None,
         }
     }
 }
@@ -1306,6 +1326,21 @@ pub enum NodeKind {
     Load { buf: ValId, idx: ValId, state: ValId },
     /// Indexed buffer store threading explicit RVSDG state token: `(buf, idx, val, state) -> state`.
     Store { buf: ValId, idx: ValId, val: ValId, state: ValId },
+    /// Atomic unsigned 32-bit fetch-add on `buf[idx]` threading RVSDG state:
+    /// `(buf, idx, val, state) -> (old_u32, state)`.
+    AtomicAddU32 { buf: ValId, idx: ValId, val: ValId, state: ValId },
+    /// Atomic unsigned 32-bit fetch-min on `buf[idx]` threading RVSDG state:
+    /// `(buf, idx, val, state) -> (old_u32, state)`.
+    AtomicMinU32 { buf: ValId, idx: ValId, val: ValId, state: ValId },
+    /// Atomic unsigned 64-bit fetch-add on `buf[idx]` threading RVSDG state:
+    /// `(buf, idx, val, state) -> (old_u64, state)`.
+    AtomicAddU64 { buf: ValId, idx: ValId, val: ValId, state: ValId },
+    /// Atomic unsigned 64-bit fetch-min on `buf[idx]` threading RVSDG state:
+    /// `(buf, idx, val, state) -> (old_u64, state)`.
+    AtomicMinU64 { buf: ValId, idx: ValId, val: ValId, state: ValId },
+    /// Atomic 32-bit compare-and-swap on `buf[idx]` threading RVSDG state:
+    /// `(buf, idx, expected, desired, state) -> (old_u32, state)`.
+    AtomicCasU32 { buf: ValId, idx: ValId, expected: ValId, desired: ValId, state: ValId },
     /// Struct-of-Arrays column field load `(base_col_ptr, field_index, idx, state) -> (elem, state)`.
     SoaField { base: ValId, field_index: u16, idx: ValId, state: ValId },
     /// GPU global invocation ID along axis `0 = x`, `1 = y`, `2 = z` (`Uniformity::Divergent`).
@@ -1865,10 +1900,21 @@ impl<'id> AirGpuModule<'id> {
                 f(idx);
                 f(state);
             }
-            NodeKind::Store { buf, idx, val, state } => {
+            NodeKind::Store { buf, idx, val, state }
+            | NodeKind::AtomicAddU32 { buf, idx, val, state }
+            | NodeKind::AtomicMinU32 { buf, idx, val, state }
+            | NodeKind::AtomicAddU64 { buf, idx, val, state }
+            | NodeKind::AtomicMinU64 { buf, idx, val, state } => {
                 f(buf);
                 f(idx);
                 f(val);
+                f(state);
+            }
+            NodeKind::AtomicCasU32 { buf, idx, expected, desired, state } => {
+                f(buf);
+                f(idx);
+                f(expected);
+                f(desired);
                 f(state);
             }
             NodeKind::Barrier { state, .. } => f(state),

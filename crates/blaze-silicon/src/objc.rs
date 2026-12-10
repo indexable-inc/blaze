@@ -190,6 +190,9 @@ pub(crate) fn cls(name: &CStr) -> Id {
 }
 
 /// Retains a non-null Objective-C object (`objc_retain`).
+///
+/// # Safety
+/// If non-null, `obj` must point to a live Objective-C object.
 #[inline]
 pub(crate) unsafe fn retain(obj: Id) -> Id {
     if obj.is_null() {
@@ -200,6 +203,9 @@ pub(crate) unsafe fn retain(obj: Id) -> Id {
 }
 
 /// Releases a non-null Objective-C object (`objc_release`).
+///
+/// # Safety
+/// If non-null, `obj` must point to an owned (+1) Objective-C object not used after release.
 #[inline]
 pub(crate) unsafe fn release(obj: Id) {
     if obj.is_null() {
@@ -210,6 +216,9 @@ pub(crate) unsafe fn release(obj: Id) {
 }
 
 /// Sends a 0-argument Objective-C message with exact arm64 AAPCS64 signature.
+///
+/// # Safety
+/// `obj` and `selector` must be valid for an Objective-C method with ABI signature `(Id, Sel) -> R`.
 #[inline]
 pub(crate) unsafe fn msg0<R>(obj: Id, selector: Sel) -> R {
     // SAFETY: Transmuting `objc_msgSend` to the exact non-variadic `extern "C" fn` signature
@@ -221,6 +230,9 @@ pub(crate) unsafe fn msg0<R>(obj: Id, selector: Sel) -> R {
 }
 
 /// Sends a 1-argument Objective-C message with exact arm64 AAPCS64 signature.
+///
+/// # Safety
+/// `obj`, `selector`, and `a1` must match an Objective-C method with ABI `(Id, Sel, A1) -> R`.
 #[inline]
 pub(crate) unsafe fn msg1<A1, R>(obj: Id, selector: Sel, a1: A1) -> R {
     // SAFETY: Exact non-variadic `objc_msgSend` signature for arm64 AAPCS64.
@@ -231,6 +243,9 @@ pub(crate) unsafe fn msg1<A1, R>(obj: Id, selector: Sel, a1: A1) -> R {
 }
 
 /// Sends a 2-argument Objective-C message with exact arm64 AAPCS64 signature.
+///
+/// # Safety
+/// `obj`, `selector`, and `(a1, a2)` must match an Objective-C method with ABI `(Id, Sel, A1, A2) -> R`.
 #[inline]
 pub(crate) unsafe fn msg2<A1, A2, R>(obj: Id, selector: Sel, a1: A1, a2: A2) -> R {
     // SAFETY: Exact non-variadic `objc_msgSend` signature for arm64 AAPCS64.
@@ -241,6 +256,9 @@ pub(crate) unsafe fn msg2<A1, A2, R>(obj: Id, selector: Sel, a1: A1, a2: A2) -> 
 }
 
 /// Sends a 3-argument Objective-C message with exact arm64 AAPCS64 signature.
+///
+/// # Safety
+/// `obj`, `selector`, and `(a1, a2, a3)` must match an Objective-C method with ABI `(Id, Sel, A1, A2, A3) -> R`.
 #[inline]
 pub(crate) unsafe fn msg3<A1, A2, A3, R>(obj: Id, selector: Sel, a1: A1, a2: A2, a3: A3) -> R {
     // SAFETY: Exact non-variadic `objc_msgSend` signature for arm64 AAPCS64.
@@ -251,6 +269,9 @@ pub(crate) unsafe fn msg3<A1, A2, A3, R>(obj: Id, selector: Sel, a1: A1, a2: A2,
 }
 
 /// Sends a 4-argument Objective-C message with exact arm64 AAPCS64 signature.
+///
+/// # Safety
+/// `obj`, `selector`, and `(a1..=a4)` must match an Objective-C method with ABI `(Id, Sel, A1, A2, A3, A4) -> R`.
 #[inline]
 pub(crate) unsafe fn msg4<A1, A2, A3, A4, R>(
     obj: Id,
@@ -269,6 +290,9 @@ pub(crate) unsafe fn msg4<A1, A2, A3, A4, R>(
 
 /// Sends a 7-argument Objective-C message with exact arm64 AAPCS64 signature (used for
 /// `_ANERequest::requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:`).
+///
+/// # Safety
+/// `obj`, `selector`, and `(a1..=a7)` must match an Objective-C method with the exact 7-arg ABI.
 #[inline]
 pub(crate) unsafe fn msg7<A1, A2, A3, A4, A5, A6, A7, R>(
     obj: Id,
@@ -383,6 +407,9 @@ pub(crate) fn ns_mutable_array() -> Id {
 }
 
 /// Inserts `(key, val)` into an `NSMutableDictionary`.
+///
+/// # Safety
+/// If non-null, `dict` must be a valid `NSMutableDictionary*` and `key`/`val` valid ObjC objects.
 pub(crate) unsafe fn dict_set_object(dict: Id, key: Id, val: Id) {
     if dict.is_null() || key.is_null() || val.is_null() {
         return;
@@ -392,6 +419,9 @@ pub(crate) unsafe fn dict_set_object(dict: Id, key: Id, val: Id) {
 }
 
 /// Appends `obj` to an `NSMutableArray`.
+///
+/// # Safety
+/// If non-null, `arr` must be a valid `NSMutableArray*` and `obj` a valid Objective-C object.
 pub(crate) unsafe fn array_add_object(arr: Id, obj: Id) {
     if arr.is_null() || obj.is_null() {
         return;
@@ -403,6 +433,9 @@ pub(crate) unsafe fn array_add_object(arr: Id, obj: Id) {
 /// Creates an autoreleased `NSURL` for a local file path `NSString`.
 ///
 /// Must be called within an active [`AutoreleasePool`].
+///
+/// # Safety
+/// If non-null, `ns_path` must be a valid `NSString*`.
 pub(crate) unsafe fn ns_file_url_from_path(ns_path: Id) -> Id {
     if ns_path.is_null() {
         return core::ptr::null_mut();
@@ -419,6 +452,9 @@ pub(crate) unsafe fn ns_file_url_from_path(ns_path: Id) -> Id {
 /// Creates an autoreleased single-element `NSArray` containing `obj`.
 ///
 /// Must be called within an active [`AutoreleasePool`].
+///
+/// # Safety
+/// If non-null, `obj` must be a valid Objective-C object.
 pub(crate) unsafe fn ns_array_of_one(obj: Id) -> Id {
     if obj.is_null() {
         return core::ptr::null_mut();
@@ -433,6 +469,9 @@ pub(crate) unsafe fn ns_array_of_one(obj: Id) -> Id {
 }
 
 /// Copies the UTF-8 contents of an `NSString` into a fixed-capacity [`FixedMsg`].
+///
+/// # Safety
+/// If non-null, `ns` must be a valid `NSString*` called inside an active [`AutoreleasePool`].
 pub(crate) unsafe fn copy_ns_string(ns: Id, dst: &mut FixedMsg) {
     if ns.is_null() {
         return;
@@ -449,6 +488,9 @@ pub(crate) unsafe fn copy_ns_string(ns: Id, dst: &mut FixedMsg) {
 }
 
 /// Extracts `NSError::localizedDescription` (falling back to `-description`) into [`ErrorMsg`].
+///
+/// # Safety
+/// If non-null, `err` must be a valid `NSError*` called inside an active [`AutoreleasePool`].
 pub(crate) unsafe fn error_description(err: Id, fallback_context: &str) -> ErrorMsg {
     let mut msg = ErrorMsg::new();
     if !err.is_null() {
@@ -471,6 +513,9 @@ pub(crate) unsafe fn error_description(err: Id, fallback_context: &str) -> Error
 
 /// Opens a file with `O_WRONLY | O_CREAT | O_TRUNC` and mode `0o644` (explicit `c_uint` for
 /// arm64 variadic C ABI promotion).
+///
+/// # Safety
+/// `path_nul` must point to a valid NUL-terminated C path string.
 pub(crate) unsafe fn posix_open_create_trunc(path_nul: *const c_char) -> c_int {
     let flags = O_WRONLY | O_CREAT | O_TRUNC;
     let mode: c_uint = 0o644;

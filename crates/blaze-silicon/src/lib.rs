@@ -82,6 +82,6 @@ pub use objc::{AutoreleasePool, monotonic_ns};
 pub use probe_live::{LiveMetalProbeReport, probe_metal_gpu, probe_metal4_neural_accel};
 pub use rt::{MTL_INSTANCE_OPTION_OPAQUE, MetalAccelStruct, MtlInstanceDescriptor};
 pub use window::{
-    FRAME_RING_LEN, FramePresentTiming, LiveMetalWindow, RtComputePass, WindowColorMode,
-    WindowInputState,
+    FRAME_RING_LEN, FramePresentTiming, LiveMetalWindow, RtComputePass, RtFrameDesc,
+    WindowColorMode, WindowInputState,
 };

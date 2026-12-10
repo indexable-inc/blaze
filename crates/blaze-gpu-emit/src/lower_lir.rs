@@ -562,7 +562,27 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                     return Err(LowerLirError::UnfusedStreamNode { node: nid });
                 }
 
-                _ => {
+                NodeKind::ConstI32(_)
+                | NodeKind::ConstU32(_)
+                | NodeKind::ConstI64(_)
+                | NodeKind::ConstF32(_)
+                | NodeKind::ConstBool(_)
+                | NodeKind::Unary { .. }
+                | NodeKind::Binary { .. }
+                | NodeKind::Select { .. }
+                | NodeKind::Load { .. }
+                | NodeKind::Store { .. }
+                | NodeKind::AtomicAddU32 { .. }
+                | NodeKind::AtomicMinU32 { .. }
+                | NodeKind::AtomicAddU64 { .. }
+                | NodeKind::AtomicMinU64 { .. }
+                | NodeKind::AtomicCasU32 { .. }
+                | NodeKind::SoaField { .. }
+                | NodeKind::GpuThreadId { .. }
+                | NodeKind::GpuBuiltin { .. }
+                | NodeKind::Barrier { .. }
+                | NodeKind::MatMulTile { .. }
+                | NodeKind::AttentionTile { .. } => {
                     lower_simple_node(
                         module,
                         &mut b,
@@ -926,7 +946,15 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
             .and_then(|v| module.val_ty(v))
             .and_then(|t| match t {
                 AirGpuTy::Ptr { elem: re, .. } => Some(re),
-                _ => None,
+                AirGpuTy::Unit
+                | AirGpuTy::Scalar(_)
+                | AirGpuTy::VecN { .. }
+                | AirGpuTy::Tensor { .. }
+                | AirGpuTy::State
+                | AirGpuTy::Tuple { .. }
+                | AirGpuTy::Stream { .. }
+                | AirGpuTy::ZippedStream { .. }
+                | AirGpuTy::Tile { .. } => None,
             })
             .unwrap_or(elem);
         let r_stride = b.iconst(Ty::I64, u128::from(rp_elem.byte_width()));
@@ -1260,7 +1288,22 @@ fn lower_simple_node<A: Allocator + Copy>(
             let iv = lookup_val(val_map, idx)?;
             let elem = match module.val_ty(buf) {
                 Some(AirGpuTy::Ptr { elem, .. }) => elem,
-                _ => ScalarTy::F32,
+                Some(
+                    AirGpuTy::Unit
+                    | AirGpuTy::Scalar(_)
+                    | AirGpuTy::VecN { .. }
+                    | AirGpuTy::Tensor { .. }
+                    | AirGpuTy::State
+                    | AirGpuTy::Tuple { .. }
+                    | AirGpuTy::Stream { .. }
+                    | AirGpuTy::ZippedStream { .. }
+                    | AirGpuTy::Tile { .. },
+                )
+                | None => {
+                    return Err(LowerLirError::UnsupportedFeature {
+                        what: "GPU AIR->LIR: load base operand must be a typed pointer",
+                    });
+                }
             };
             let idx_s = module.val_ty(idx).and_then(AirGpuTy::scalar).unwrap_or(ScalarTy::U32);
             let idx64 = widen_idx_to_i64(b, idx_s, iv);
@@ -1282,7 +1325,22 @@ fn lower_simple_node<A: Allocator + Copy>(
             let vv = lookup_val(val_map, val)?;
             let elem = match module.val_ty(buf) {
                 Some(AirGpuTy::Ptr { elem, .. }) => elem,
-                _ => ScalarTy::F32,
+                Some(
+                    AirGpuTy::Unit
+                    | AirGpuTy::Scalar(_)
+                    | AirGpuTy::VecN { .. }
+                    | AirGpuTy::Tensor { .. }
+                    | AirGpuTy::State
+                    | AirGpuTy::Tuple { .. }
+                    | AirGpuTy::Stream { .. }
+                    | AirGpuTy::ZippedStream { .. }
+                    | AirGpuTy::Tile { .. },
+                )
+                | None => {
+                    return Err(LowerLirError::UnsupportedFeature {
+                        what: "GPU AIR->LIR: store base operand must be a typed pointer",
+                    });
+                }
             };
             let idx_s = module.val_ty(idx).and_then(AirGpuTy::scalar).unwrap_or(ScalarTy::U32);
             let idx64 = widen_idx_to_i64(b, idx_s, iv);
@@ -1293,7 +1351,32 @@ fn lower_simple_node<A: Allocator + Copy>(
             None
         }
 
-        _ => None,
+        NodeKind::AtomicAddU32 { .. }
+        | NodeKind::AtomicMinU32 { .. }
+        | NodeKind::AtomicAddU64 { .. }
+        | NodeKind::AtomicMinU64 { .. }
+        | NodeKind::AtomicCasU32 { .. } => {
+            return Err(LowerLirError::UnsupportedFeature {
+                what: "GPU AIR->LIR: device atomic operations require a GPU target (MSL, PTX, or SPIR-V)",
+            });
+        }
+
+        NodeKind::If { .. }
+        | NodeKind::Switch { .. }
+        | NodeKind::For { .. }
+        | NodeKind::While { .. }
+        | NodeKind::Source { .. }
+        | NodeKind::Map { .. }
+        | NodeKind::Filter { .. }
+        | NodeKind::Zip { .. }
+        | NodeKind::Reduce { .. }
+        | NodeKind::Scan { .. }
+        | NodeKind::Tile { .. }
+        | NodeKind::FusedPipeline { .. } => {
+            return Err(LowerLirError::UnsupportedFeature {
+                what: "GPU AIR->LIR: structured or stream node reached simple node emitter",
+            });
+        }
     };
 
     if let (Some(lv), Some(&ov)) = (out_v, outputs.first()) {

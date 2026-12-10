@@ -614,7 +614,14 @@ fn verify_type(module: &AirGpuModule<'_>, ty: AirGpuTy) -> Result<(), GpuAirVeri
             checked_range(fields, module.type_pool.len())?;
         }
         AirGpuTy::Tile { rows: 0, .. } | AirGpuTy::Tile { cols: 0, .. } => return Err(bad()),
-        _ => {}
+        AirGpuTy::Unit
+        | AirGpuTy::Scalar(_)
+        | AirGpuTy::VecN { .. }
+        | AirGpuTy::State
+        | AirGpuTy::Ptr { .. }
+        | AirGpuTy::Stream { .. }
+        | AirGpuTy::ZippedStream { .. }
+        | AirGpuTy::Tile { .. } => {}
     }
     Ok(())
 }
@@ -663,22 +670,47 @@ fn verify_tables<'id, A: Allocator>(
     for (&kind, &outputs, ..) in module.nodes.iter() {
         checked_range(outputs, module.val_pool.len())?;
         match kind {
-            NodeKind::If { inputs, .. } | NodeKind::Switch { inputs, .. } => {
+            NodeKind::If { inputs, .. } => {
                 checked_range(inputs, module.val_pool.len())?;
+            }
+            NodeKind::Switch { inputs, arms, .. } => {
+                checked_range(inputs, module.val_pool.len())?;
+                checked_range(arms, module.switch_arms.len())?;
             }
             NodeKind::For { init_vals, .. } | NodeKind::While { init_vals, .. } => {
                 checked_range(init_vals, module.val_pool.len())?;
             }
-            _ => {}
-        }
-        match kind {
-            NodeKind::Switch { arms, .. } => {
-                checked_range(arms, module.switch_arms.len())?;
-            }
             NodeKind::FusedPipeline { stages, .. } => {
                 checked_range(stages, module.fused_stages.len())?;
             }
-            _ => {}
+            NodeKind::ConstI32(_)
+            | NodeKind::ConstU32(_)
+            | NodeKind::ConstI64(_)
+            | NodeKind::ConstF32(_)
+            | NodeKind::ConstBool(_)
+            | NodeKind::Unary { .. }
+            | NodeKind::Binary { .. }
+            | NodeKind::Select { .. }
+            | NodeKind::Load { .. }
+            | NodeKind::Store { .. }
+            | NodeKind::AtomicAddU32 { .. }
+            | NodeKind::AtomicMinU32 { .. }
+            | NodeKind::AtomicAddU64 { .. }
+            | NodeKind::AtomicMinU64 { .. }
+            | NodeKind::AtomicCasU32 { .. }
+            | NodeKind::SoaField { .. }
+            | NodeKind::GpuThreadId { .. }
+            | NodeKind::GpuBuiltin { .. }
+            | NodeKind::Barrier { .. }
+            | NodeKind::Source { .. }
+            | NodeKind::Map { .. }
+            | NodeKind::Filter { .. }
+            | NodeKind::Zip { .. }
+            | NodeKind::Reduce { .. }
+            | NodeKind::Scan { .. }
+            | NodeKind::Tile { .. }
+            | NodeKind::MatMulTile { .. }
+            | NodeKind::AttentionTile { .. } => {}
         }
     }
     for &ty in module.val_tys().iter().chain(module.type_pool.as_slice()) {
@@ -841,9 +873,32 @@ fn verify_node(
         | NodeKind::Tile { .. } => None,
         NodeKind::Load { .. }
         | NodeKind::SoaField { .. }
+        | NodeKind::AtomicAddU32 { .. }
+        | NodeKind::AtomicMinU32 { .. }
+        | NodeKind::AtomicAddU64 { .. }
+        | NodeKind::AtomicMinU64 { .. }
+        | NodeKind::AtomicCasU32 { .. }
         | NodeKind::Source { .. }
         | NodeKind::FusedPipeline { .. } => Some(2),
-        _ => Some(1),
+        NodeKind::ConstI32(_)
+        | NodeKind::ConstU32(_)
+        | NodeKind::ConstI64(_)
+        | NodeKind::ConstF32(_)
+        | NodeKind::ConstBool(_)
+        | NodeKind::Unary { .. }
+        | NodeKind::Binary { .. }
+        | NodeKind::Select { .. }
+        | NodeKind::Store { .. }
+        | NodeKind::GpuThreadId { .. }
+        | NodeKind::GpuBuiltin { .. }
+        | NodeKind::Barrier { .. }
+        | NodeKind::Map { .. }
+        | NodeKind::Filter { .. }
+        | NodeKind::Zip { .. }
+        | NodeKind::Reduce { .. }
+        | NodeKind::Scan { .. }
+        | NodeKind::MatMulTile { .. }
+        | NodeKind::AttentionTile { .. } => Some(1),
     };
     if expected_arity.is_some_and(|arity| outputs.len() != arity) {
         return Err(GpuAirVerifyError::ArityMismatch {
@@ -924,7 +979,17 @@ fn verify_node(
                 }
                 BinaryOp::Shl | BinaryOp::Shr => scalar.is_int(),
                 BinaryOp::Pow | BinaryOp::Atan2 => scalar.is_float(),
-                _ => scalar.is_int() || scalar.is_float(),
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Rem
+                | BinaryOp::Min
+                | BinaryOp::Max
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge => scalar.is_int() || scalar.is_float(),
             });
             if lt != rt || !supported {
                 return Err(GpuAirVerifyError::TypeMismatch {
@@ -1009,6 +1074,106 @@ fn verify_node(
             }
             consume_state(module, region, node, in_scope, state_consumed, state)?;
             expect_out(0, AirGpuTy::State, "Store output must be State")?;
+        }
+
+        NodeKind::AtomicAddU32 { buf, idx, val, state }
+        | NodeKind::AtomicMinU32 { buf, idx, val, state } => {
+            let AirGpuTy::Ptr {
+                elem: ScalarTy::U32,
+                space: AddrSpace::Global | AddrSpace::Shared,
+            } = require_val(module, region, in_scope, buf)?
+            else {
+                return Err(GpuAirVerifyError::TypeMismatch {
+                    region,
+                    node: Some(node),
+                    what: "Atomic*U32 base must be Global/Shared Ptr<u32>",
+                });
+            };
+            let idx_ty = require_val(module, region, in_scope, idx)?;
+            if !idx_ty.scalar().is_some_and(ScalarTy::is_int) {
+                return Err(GpuAirVerifyError::TypeMismatch {
+                    region,
+                    node: Some(node),
+                    what: "Atomic*U32 index must be integer",
+                });
+            }
+            if require_val(module, region, in_scope, val)? != AirGpuTy::U32 {
+                return Err(GpuAirVerifyError::TypeMismatch {
+                    region,
+                    node: Some(node),
+                    what: "Atomic*U32 operand must be u32",
+                });
+            }
+            consume_state(module, region, node, in_scope, state_consumed, state)?;
+            expect_out(0, AirGpuTy::U32, "Atomic*U32 old-value output must be u32")?;
+            expect_out(1, AirGpuTy::State, "Atomic*U32 state output must be State")?;
+        }
+
+        NodeKind::AtomicAddU64 { buf, idx, val, state }
+        | NodeKind::AtomicMinU64 { buf, idx, val, state } => {
+            let AirGpuTy::Ptr {
+                elem: ScalarTy::U64,
+                space: AddrSpace::Global | AddrSpace::Shared,
+            } = require_val(module, region, in_scope, buf)?
+            else {
+                return Err(GpuAirVerifyError::TypeMismatch {
+                    region,
+                    node: Some(node),
+                    what: "Atomic*U64 base must be Global/Shared Ptr<u64>",
+                });
+            };
+            let idx_ty = require_val(module, region, in_scope, idx)?;
+            if !idx_ty.scalar().is_some_and(ScalarTy::is_int) {
+                return Err(GpuAirVerifyError::TypeMismatch {
+                    region,
+                    node: Some(node),
+                    what: "Atomic*U64 index must be integer",
+                });
+            }
+            if require_val(module, region, in_scope, val)? != AirGpuTy::U64 {
+                return Err(GpuAirVerifyError::TypeMismatch {
+                    region,
+                    node: Some(node),
+                    what: "Atomic*U64 operand must be u64",
+                });
+            }
+            consume_state(module, region, node, in_scope, state_consumed, state)?;
+            expect_out(0, AirGpuTy::U64, "Atomic*U64 old-value output must be u64")?;
+            expect_out(1, AirGpuTy::State, "Atomic*U64 state output must be State")?;
+        }
+
+        NodeKind::AtomicCasU32 { buf, idx, expected, desired, state } => {
+            let AirGpuTy::Ptr {
+                elem: ScalarTy::U32,
+                space: AddrSpace::Global | AddrSpace::Shared,
+            } = require_val(module, region, in_scope, buf)?
+            else {
+                return Err(GpuAirVerifyError::TypeMismatch {
+                    region,
+                    node: Some(node),
+                    what: "AtomicCasU32 base must be Global/Shared Ptr<u32>",
+                });
+            };
+            let idx_ty = require_val(module, region, in_scope, idx)?;
+            if !idx_ty.scalar().is_some_and(ScalarTy::is_int) {
+                return Err(GpuAirVerifyError::TypeMismatch {
+                    region,
+                    node: Some(node),
+                    what: "AtomicCasU32 index must be integer",
+                });
+            }
+            if require_val(module, region, in_scope, expected)? != AirGpuTy::U32
+                || require_val(module, region, in_scope, desired)? != AirGpuTy::U32
+            {
+                return Err(GpuAirVerifyError::TypeMismatch {
+                    region,
+                    node: Some(node),
+                    what: "AtomicCasU32 expected and desired operands must be u32",
+                });
+            }
+            consume_state(module, region, node, in_scope, state_consumed, state)?;
+            expect_out(0, AirGpuTy::U32, "AtomicCasU32 old-value output must be u32")?;
+            expect_out(1, AirGpuTy::State, "AtomicCasU32 state output must be State")?;
         }
 
         NodeKind::GpuThreadId { axis } => {
@@ -1248,7 +1413,14 @@ fn verify_node(
                     }
                     len
                 }
-                _ => {
+                AirGpuTy::Unit
+                | AirGpuTy::Scalar(_)
+                | AirGpuTy::VecN { .. }
+                | AirGpuTy::Tensor { .. }
+                | AirGpuTy::State
+                | AirGpuTy::Ptr { .. }
+                | AirGpuTy::Tuple { .. }
+                | AirGpuTy::Tile { .. } => {
                     return Err(GpuAirVerifyError::TypeMismatch {
                         region,
                         node: Some(node),
@@ -2236,6 +2408,42 @@ fn hash_node_kind(h: &mut Hasher, kind: NodeKind) {
             h.update(&val.0.to_le_bytes());
             h.update(&state.0.to_le_bytes());
         }
+        NodeKind::AtomicAddU32 { buf, idx, val, state } => {
+            h.update(&[28]);
+            h.update(&buf.0.to_le_bytes());
+            h.update(&idx.0.to_le_bytes());
+            h.update(&val.0.to_le_bytes());
+            h.update(&state.0.to_le_bytes());
+        }
+        NodeKind::AtomicMinU32 { buf, idx, val, state } => {
+            h.update(&[29]);
+            h.update(&buf.0.to_le_bytes());
+            h.update(&idx.0.to_le_bytes());
+            h.update(&val.0.to_le_bytes());
+            h.update(&state.0.to_le_bytes());
+        }
+        NodeKind::AtomicAddU64 { buf, idx, val, state } => {
+            h.update(&[30]);
+            h.update(&buf.0.to_le_bytes());
+            h.update(&idx.0.to_le_bytes());
+            h.update(&val.0.to_le_bytes());
+            h.update(&state.0.to_le_bytes());
+        }
+        NodeKind::AtomicMinU64 { buf, idx, val, state } => {
+            h.update(&[31]);
+            h.update(&buf.0.to_le_bytes());
+            h.update(&idx.0.to_le_bytes());
+            h.update(&val.0.to_le_bytes());
+            h.update(&state.0.to_le_bytes());
+        }
+        NodeKind::AtomicCasU32 { buf, idx, expected, desired, state } => {
+            h.update(&[32]);
+            h.update(&buf.0.to_le_bytes());
+            h.update(&idx.0.to_le_bytes());
+            h.update(&expected.0.to_le_bytes());
+            h.update(&desired.0.to_le_bytes());
+            h.update(&state.0.to_le_bytes());
+        }
         NodeKind::SoaField { base, field_index, idx, state } => {
             h.update(&[10]);
             h.update(&base.0.to_le_bytes());
@@ -2566,7 +2774,14 @@ pub fn verify_safe_gpu_air<'id, A: Allocator>(
                     uniform_barriers = uniform_barriers.saturating_add(1);
                 }
 
-                NodeKind::Load { .. } | NodeKind::Store { .. } | NodeKind::SoaField { .. } => {
+                NodeKind::Load { .. }
+                | NodeKind::Store { .. }
+                | NodeKind::AtomicAddU32 { .. }
+                | NodeKind::AtomicMinU32 { .. }
+                | NodeKind::AtomicAddU64 { .. }
+                | NodeKind::AtomicMinU64 { .. }
+                | NodeKind::AtomicCasU32 { .. }
+                | NodeKind::SoaField { .. } => {
                     checked_memory_ops = checked_memory_ops.saturating_add(1);
                 }
 
@@ -2734,7 +2949,19 @@ pub fn verify_safe_gpu_air<'id, A: Allocator>(
                     push_safe_frame(&mut stack, pred_region, ctrl_u, module, policy, alloc)?;
                 }
 
-                _ => {}
+                NodeKind::ConstI32(_)
+                | NodeKind::ConstU32(_)
+                | NodeKind::ConstI64(_)
+                | NodeKind::ConstF32(_)
+                | NodeKind::ConstBool(_)
+                | NodeKind::Unary { .. }
+                | NodeKind::Binary { .. }
+                | NodeKind::Select { .. }
+                | NodeKind::GpuThreadId { .. }
+                | NodeKind::GpuBuiltin { .. }
+                | NodeKind::Zip { .. }
+                | NodeKind::Reduce { .. }
+                | NodeKind::Scan { .. } => {}
             }
         } else {
             stack.pop();
@@ -2820,7 +3047,19 @@ fn output_tile_bytes(module: &AirGpuModule<'_>, node: NodeId) -> u64 {
         .iter()
         .filter_map(|&val| match module.val_ty(val) {
             Some(AirGpuTy::Tensor { tile: Some(tile), .. }) => Some(u64::from(tile.shared_bytes)),
-            _ => None,
+            Some(
+                AirGpuTy::Unit
+                | AirGpuTy::Scalar(_)
+                | AirGpuTy::VecN { .. }
+                | AirGpuTy::Tensor { tile: None, .. }
+                | AirGpuTy::State
+                | AirGpuTy::Ptr { .. }
+                | AirGpuTy::Tuple { .. }
+                | AirGpuTy::Stream { .. }
+                | AirGpuTy::ZippedStream { .. }
+                | AirGpuTy::Tile { .. },
+            )
+            | None => None,
         })
         .max()
         .unwrap_or(0)
@@ -2925,7 +3164,36 @@ fn const_int_val(module: &AirGpuModule<'_>, v: ValId) -> Option<i128> {
         NodeKind::ConstU32(x) => Some(i128::from(x)),
         NodeKind::ConstI32(x) => Some(i128::from(x)),
         NodeKind::ConstI64(x) => Some(i128::from(x)),
-        _ => None,
+        NodeKind::ConstF32(_)
+        | NodeKind::ConstBool(_)
+        | NodeKind::Unary { .. }
+        | NodeKind::Binary { .. }
+        | NodeKind::Select { .. }
+        | NodeKind::Load { .. }
+        | NodeKind::Store { .. }
+        | NodeKind::AtomicAddU32 { .. }
+        | NodeKind::AtomicMinU32 { .. }
+        | NodeKind::AtomicAddU64 { .. }
+        | NodeKind::AtomicMinU64 { .. }
+        | NodeKind::AtomicCasU32 { .. }
+        | NodeKind::SoaField { .. }
+        | NodeKind::GpuThreadId { .. }
+        | NodeKind::GpuBuiltin { .. }
+        | NodeKind::Barrier { .. }
+        | NodeKind::If { .. }
+        | NodeKind::Switch { .. }
+        | NodeKind::For { .. }
+        | NodeKind::While { .. }
+        | NodeKind::Source { .. }
+        | NodeKind::Map { .. }
+        | NodeKind::Filter { .. }
+        | NodeKind::Zip { .. }
+        | NodeKind::Reduce { .. }
+        | NodeKind::Scan { .. }
+        | NodeKind::Tile { .. }
+        | NodeKind::MatMulTile { .. }
+        | NodeKind::AttentionTile { .. }
+        | NodeKind::FusedPipeline { .. } => None,
     }
 }
 
@@ -2950,7 +3218,17 @@ fn static_for_trip_count(
         ScalarTy::I32 => i128::from(i32::MAX),
         ScalarTy::U32 => i128::from(u32::MAX),
         ScalarTy::I64 => i128::from(i64::MAX),
-        _ => return None,
+        ScalarTy::Bool
+        | ScalarTy::I8
+        | ScalarTy::I16
+        | ScalarTy::U8
+        | ScalarTy::U16
+        | ScalarTy::U64
+        | ScalarTy::Fp8
+        | ScalarTy::F16
+        | ScalarTy::Bf16
+        | ScalarTy::F32
+        | ScalarTy::F64 => return None,
     };
     // Every lowering increments once more before rechecking the loop condition.
     if s + iters * st > max {

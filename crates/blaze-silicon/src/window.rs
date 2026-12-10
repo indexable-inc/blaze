@@ -75,6 +75,20 @@ pub struct RtComputePass<'a> {
     pub threads_per_tg: [usize; 3],
 }
 
+/// Single-pass ray-tracing presentation descriptor passed to [`LiveMetalWindow::present_rt_frame`].
+#[derive(Clone, Copy)]
+pub struct RtFrameDesc<'a> {
+    pub kernel: &'a MetalKernel,
+    pub buffers: &'a [(usize, &'a MetalBuffer)],
+    pub tlas_slot: usize,
+    pub tlas: &'a MetalAccelStruct,
+    pub blases: &'a [&'a MetalAccelStruct],
+    pub out_tex_slot: usize,
+    pub tlas_rebuild: Option<(&'a MetalBuffer, usize, &'a MetalBuffer)>,
+    pub threadgroups: [usize; 3],
+    pub threads_per_tg: [usize; 3],
+}
+
 /// `MTLResourceUsageRead` (`1`).
 #[cfg(target_os = "macos")]
 const MTL_RESOURCE_USAGE_READ: usize = 1;
@@ -211,6 +225,10 @@ const fn held_key_bit(kc: u16) -> u32 {
 ///
 /// On Apple Silicon arm64, passing a 4-`f64` `CGRect` HFA uses `d0..d3` and the remaining integer
 /// arguments use `x2..x4` — identical at the register level to passing `(f64, f64, f64, f64, usize, usize, u8)`.
+///
+/// # Safety
+/// `obj` must be a valid freshly allocated `NSWindow` receiver and `s` must be the
+/// `initWithContentRect:styleMask:backing:defer:` selector matching arm64 AAPCS64 register layout.
 #[cfg(target_os = "macos")]
 #[inline]
 unsafe fn msg_init_window_rect(
@@ -233,6 +251,9 @@ unsafe fn msg_init_window_rect(
 }
 
 /// AAPCS64 scalar-flattened `objc_msgSend` for `setDrawableSize:` (`CGSize` = 2 `f64`s in `d0..d1`).
+///
+/// # Safety
+/// `obj` must be a valid Objective-C receiver responding to `s` with a `CGSize` parameter.
 #[cfg(target_os = "macos")]
 #[inline]
 unsafe fn msg_set_cgsize(obj: Id, s: Sel, w: f64, h: f64) {
@@ -1109,36 +1130,28 @@ impl LiveMetalWindow {
 
     /// Single-pass convenience wrapper around [`Self::present_rt_passes`]: acquires the next
     /// 120 Hz `CAMetalDrawable`, optionally rebuilds the hardware TLAS in the same command buffer,
-    /// binds `buffers`, `tlas` at `tlas_slot`, and `drawable.texture` at `out_tex_slot`, dispatches
-    /// `kernel`, presents, and commits via the triple-buffered frame ring.
-    #[allow(clippy::too_many_arguments)]
+    /// binds `frame.buffers`, `frame.tlas` at `frame.tlas_slot`, and `drawable.texture` at
+    /// `frame.out_tex_slot`, dispatches `frame.kernel`, presents, and commits via the triple-buffered
+    /// frame ring.
     pub fn present_rt_frame(
         &mut self,
         metal: &MetalDevice,
-        kernel: &MetalKernel,
-        buffers: &[(usize, &MetalBuffer)],
-        tlas_slot: usize,
-        tlas: &MetalAccelStruct,
-        blases: &[&MetalAccelStruct],
-        out_tex_slot: usize,
-        tlas_rebuild: Option<(&MetalBuffer, usize, &MetalBuffer)>,
-        threadgroups: [usize; 3],
-        threads_per_tg: [usize; 3],
+        frame: &RtFrameDesc<'_>,
     ) -> Result<FramePresentTiming, SiliconError> {
         let pass = RtComputePass {
-            kernel,
-            buffers,
+            kernel: frame.kernel,
+            buffers: frame.buffers,
             read_textures: &[],
             write_textures: &[],
-            bind_drawable_slot: Some(out_tex_slot),
-            tlas: Some((tlas_slot, tlas)),
-            threadgroups,
-            threads_per_tg,
+            bind_drawable_slot: Some(frame.out_tex_slot),
+            tlas: Some((frame.tlas_slot, frame.tlas)),
+            threadgroups: frame.threadgroups,
+            threads_per_tg: frame.threads_per_tg,
         };
-        let rebuild = tlas_rebuild.map(|(instance_buf, instance_count, scratch_buf)| {
-            (tlas, instance_buf, instance_count, scratch_buf)
+        let rebuild = frame.tlas_rebuild.map(|(instance_buf, instance_count, scratch_buf)| {
+            (frame.tlas, instance_buf, instance_count, scratch_buf)
         });
-        self.present_rt_passes(metal, &[pass], blases, rebuild)
+        self.present_rt_passes(metal, &[pass], frame.blases, rebuild)
     }
 }
 

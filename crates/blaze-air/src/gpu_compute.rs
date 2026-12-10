@@ -1151,7 +1151,13 @@ impl LoopletKind {
     pub const fn run_value(self) -> Option<f32> {
         match self {
             Self::Run { value_bits } => Some(f32::from_bits(value_bits)),
-            _ => None,
+            Self::Lookup { .. }
+            | Self::Spike { .. }
+            | Self::Switch { .. }
+            | Self::Thunk { .. }
+            | Self::Sequence { .. }
+            | Self::Stepper { .. }
+            | Self::Jumper { .. } => None,
         }
     }
 
@@ -1160,7 +1166,13 @@ impl LoopletKind {
     pub const fn is_zero_run(self) -> bool {
         match self {
             Self::Run { value_bits } => (value_bits & 0x7fff_ffff) == 0,
-            _ => false,
+            Self::Lookup { .. }
+            | Self::Spike { .. }
+            | Self::Switch { .. }
+            | Self::Thunk { .. }
+            | Self::Sequence { .. }
+            | Self::Stepper { .. }
+            | Self::Jumper { .. } => false,
         }
     }
 
@@ -1169,7 +1181,13 @@ impl LoopletKind {
     pub const fn is_one_run(self) -> bool {
         match self {
             Self::Run { value_bits } => value_bits == 0x3f80_0000,
-            _ => false,
+            Self::Lookup { .. }
+            | Self::Spike { .. }
+            | Self::Switch { .. }
+            | Self::Thunk { .. }
+            | Self::Sequence { .. }
+            | Self::Stepper { .. }
+            | Self::Jumper { .. } => false,
         }
     }
 
@@ -2011,7 +2029,9 @@ impl<'id> LoopletProgram<'id> {
                             ElemOp::Add => Some(ca + cb),
                             ElemOp::Sub => Some(ca - cb),
                             ElemOp::Mul => Some(ca * cb),
-                            _ => None,
+                            ElemOp::Scale(_) | ElemOp::Exp | ElemOp::NegInfMask | ElemOp::Cast => {
+                                None
+                            }
                         };
                         if let Some(val) = folded {
                             self.stats.run_folds += 1;

@@ -130,6 +130,12 @@ const OP_BITWISE_XOR: u16 = 198;
 const OP_BITWISE_AND: u16 = 199;
 const OP_NOT: u16 = 200;
 const OP_CONTROL_BARRIER: u16 = 224;
+/// SPIR-V `OpAtomicCompareExchange` (230).
+pub const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
+/// SPIR-V `OpAtomicIAdd` (234).
+pub const OP_ATOMIC_I_ADD: u16 = 234;
+/// SPIR-V `OpAtomicUMin` (237).
+pub const OP_ATOMIC_U_MIN: u16 = 237;
 const OP_LOOP_MERGE: u16 = 246;
 const OP_SELECTION_MERGE: u16 = 247;
 const OP_LABEL: u16 = 248;
@@ -145,6 +151,7 @@ const OP_UNREACHABLE: u16 = 255;
 const CAP_SHADER: u32 = 1;
 const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
+const CAP_INT64_ATOMICS: u32 = 12;
 
 const EXEC_MODEL_GL_COMPUTE: u32 = 5;
 const EXEC_MODE_LOCAL_SIZE: u32 = 17;
@@ -167,9 +174,11 @@ const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 
-// Workgroup scope (2) & AcquireRelease (0x8) | WorkgroupMemory (0x100) semantics.
+// Device (1), Workgroup (2), Subgroup (3) scopes & memory semantics.
+const SCOPE_DEVICE: u32 = 1;
 const SCOPE_WORKGROUP: u32 = 2;
 const SCOPE_SUBGROUP: u32 = 3;
+const SEMANTICS_NONE: u32 = 0;
 const SEMANTICS_WORKGROUP_ACQ_REL: u32 = 0x108;
 
 fn check_spirv_type(ty: AirGpuTy) -> Result<(), LowerGpuError> {
@@ -181,7 +190,13 @@ fn check_spirv_type(ty: AirGpuTy) -> Result<(), LowerGpuError> {
         | ScalarTy::U64
         | ScalarTy::F32
         | ScalarTy::F64 => Ok(()),
-        _ => Err(LowerGpuError::UnsupportedType { ty: elem, target: "SPIR-V" }),
+        ScalarTy::I8
+        | ScalarTy::I16
+        | ScalarTy::U8
+        | ScalarTy::U16
+        | ScalarTy::Fp8
+        | ScalarTy::F16
+        | ScalarTy::Bf16 => Err(LowerGpuError::UnsupportedType { ty: elem, target: "SPIR-V" }),
     };
     match ty {
         AirGpuTy::Unit | AirGpuTy::State => Ok(()),
@@ -216,6 +231,28 @@ fn check_spirv_store(module: &AirGpuModule<'_>, buf: ValId) -> Result<(), LowerG
         });
     }
     Ok(())
+}
+
+fn check_spirv_atomic_scope(module: &AirGpuModule<'_>, buf: ValId) -> Result<u32, LowerGpuError> {
+    match module.val_ty(buf) {
+        Some(AirGpuTy::Ptr { space: AddrSpace::Global, .. }) => Ok(SCOPE_DEVICE),
+        Some(AirGpuTy::Ptr { space: AddrSpace::Shared, .. }) => Ok(SCOPE_WORKGROUP),
+        Some(
+            AirGpuTy::Ptr { space: AddrSpace::Private | AddrSpace::Constant | AddrSpace::Uniform, .. }
+            | AirGpuTy::Unit
+            | AirGpuTy::Scalar(_)
+            | AirGpuTy::VecN { .. }
+            | AirGpuTy::Tensor { .. }
+            | AirGpuTy::State
+            | AirGpuTy::Tuple { .. }
+            | AirGpuTy::Stream { .. }
+            | AirGpuTy::ZippedStream { .. }
+            | AirGpuTy::Tile { .. },
+        )
+        | None => Err(LowerGpuError::UnsupportedOperation {
+            what: "SPIR-V: atomic operations require global or shared address space",
+        }),
+    }
 }
 
 // ---- GLSL.std.450 Extended Instruction Opcodes ----
@@ -870,7 +907,74 @@ impl<'a, 'id> SpvCtx<'a, 'id> {
                 let (_, gep) = self.emit_buf_gep(buf, idx_ssa, alloc)?;
                 emit_inst(self.sec_body, alloc, OP_STORE, &[gep, v_ssa]);
             }
-            _ => {}
+            NodeKind::AtomicAddU32 { buf, idx, val, .. }
+            | NodeKind::AtomicAddU64 { buf, idx, val, .. } => {
+                let scope_val = check_spirv_atomic_scope(self.module, buf)?;
+                let idx_ssa = self.load_val(idx, alloc)?;
+                let v_ssa = self.load_val(val, alloc)?;
+                let (elem_ty, gep) = self.emit_buf_gep(buf, idx_ssa, alloc)?;
+                let scope_id = self.intern_const(SpvConstKey::U32(scope_val), alloc);
+                let sem_id = self.intern_const(SpvConstKey::U32(SEMANTICS_NONE), alloc);
+                let res = self.fresh_id();
+                emit_inst(
+                    self.sec_body,
+                    alloc,
+                    OP_ATOMIC_I_ADD,
+                    &[elem_ty, res, gep, scope_id, sem_id, v_ssa],
+                );
+                self.store_val(outs[0], res, alloc);
+            }
+            NodeKind::AtomicMinU32 { buf, idx, val, .. }
+            | NodeKind::AtomicMinU64 { buf, idx, val, .. } => {
+                let scope_val = check_spirv_atomic_scope(self.module, buf)?;
+                let idx_ssa = self.load_val(idx, alloc)?;
+                let v_ssa = self.load_val(val, alloc)?;
+                let (elem_ty, gep) = self.emit_buf_gep(buf, idx_ssa, alloc)?;
+                let scope_id = self.intern_const(SpvConstKey::U32(scope_val), alloc);
+                let sem_id = self.intern_const(SpvConstKey::U32(SEMANTICS_NONE), alloc);
+                let res = self.fresh_id();
+                emit_inst(
+                    self.sec_body,
+                    alloc,
+                    OP_ATOMIC_U_MIN,
+                    &[elem_ty, res, gep, scope_id, sem_id, v_ssa],
+                );
+                self.store_val(outs[0], res, alloc);
+            }
+            NodeKind::AtomicCasU32 { buf, idx, expected, desired, .. } => {
+                let scope_val = check_spirv_atomic_scope(self.module, buf)?;
+                let idx_ssa = self.load_val(idx, alloc)?;
+                let exp_ssa = self.load_val(expected, alloc)?;
+                let des_ssa = self.load_val(desired, alloc)?;
+                let (elem_ty, gep) = self.emit_buf_gep(buf, idx_ssa, alloc)?;
+                let scope_id = self.intern_const(SpvConstKey::U32(scope_val), alloc);
+                let sem_id = self.intern_const(SpvConstKey::U32(SEMANTICS_NONE), alloc);
+                let res = self.fresh_id();
+                // SPIR-V OpAtomicCompareExchange order: Pointer, Memory, Equal, Unequal, Value (desired), Comparator (expected).
+                emit_inst(
+                    self.sec_body,
+                    alloc,
+                    OP_ATOMIC_COMPARE_EXCHANGE,
+                    &[elem_ty, res, gep, scope_id, sem_id, sem_id, des_ssa, exp_ssa],
+                );
+                self.store_val(outs[0], res, alloc);
+            }
+            NodeKind::If { .. }
+            | NodeKind::Switch { .. }
+            | NodeKind::For { .. }
+            | NodeKind::While { .. }
+            | NodeKind::Source { .. }
+            | NodeKind::Map { .. }
+            | NodeKind::Filter { .. }
+            | NodeKind::Zip { .. }
+            | NodeKind::Reduce { .. }
+            | NodeKind::Scan { .. }
+            | NodeKind::Tile { .. }
+            | NodeKind::FusedPipeline { .. } => {
+                return Err(LowerGpuError::UnsupportedOperation {
+                    what: "SPIR-V: structured or stream node reached simple node emitter",
+                });
+            }
         }
         Ok(())
     }
@@ -1467,9 +1571,10 @@ pub fn emit_spirv<'id, A: Allocator>(
     let root = func.root_region;
     let wg = if func.is_gpu_kernel { func.workgroup_size } else { opts.workgroup_size };
 
-    // Scan function regions for capabilities (Int64 / Float64) and used GPU builtins.
+    // Scan function regions for capabilities (Int64 / Int64Atomics / Float64) and used GPU builtins.
     let mut used_builtins = [false; 4];
     let mut uses_i64 = false;
+    let mut uses_i64_atomics = false;
     let mut uses_f64 = false;
     {
         let mut scan_stack =
@@ -1546,7 +1651,25 @@ pub fn emit_spirv<'id, A: Allocator>(
                     | NodeKind::Scan { .. } => {
                         return Err(LowerGpuError::UnfusedStreamNode { node: nid });
                     }
-                    _ => {}
+                    NodeKind::AtomicAddU64 { .. } | NodeKind::AtomicMinU64 { .. } => {
+                        uses_i64 = true;
+                        uses_i64_atomics = true;
+                    }
+                    NodeKind::ConstI32(_)
+                    | NodeKind::ConstU32(_)
+                    | NodeKind::ConstI64(_)
+                    | NodeKind::ConstF32(_)
+                    | NodeKind::ConstBool(_)
+                    | NodeKind::Unary { .. }
+                    | NodeKind::Binary { .. }
+                    | NodeKind::Select { .. }
+                    | NodeKind::Load { .. }
+                    | NodeKind::Store { .. }
+                    | NodeKind::AtomicAddU32 { .. }
+                    | NodeKind::AtomicMinU32 { .. }
+                    | NodeKind::AtomicCasU32 { .. }
+                    | NodeKind::SoaField { .. }
+                    | NodeKind::Barrier { .. } => {}
                 }
             }
         }
@@ -1598,6 +1721,9 @@ pub fn emit_spirv<'id, A: Allocator>(
     emit_inst(&mut sec_caps, alloc, OP_CAPABILITY, &[CAP_SHADER]);
     if uses_i64 {
         emit_inst(&mut sec_caps, alloc, OP_CAPABILITY, &[CAP_INT64]);
+    }
+    if uses_i64_atomics {
+        emit_inst(&mut sec_caps, alloc, OP_CAPABILITY, &[CAP_INT64_ATOMICS]);
     }
     if uses_f64 {
         emit_inst(&mut sec_caps, alloc, OP_CAPABILITY, &[CAP_FLOAT64]);
@@ -1687,7 +1813,17 @@ pub fn emit_spirv<'id, A: Allocator>(
                 emit_inst(ctx.sec_body, alloc, OP_LOAD, &[s_ty, loaded, gep]);
                 emit_inst(ctx.sec_body, alloc, OP_STORE, &[fn_var, loaded]);
             }
-            _ => {}
+            Some(
+                AirGpuTy::Unit
+                | AirGpuTy::VecN { .. }
+                | AirGpuTy::Tensor { .. }
+                | AirGpuTy::State
+                | AirGpuTy::Tuple { .. }
+                | AirGpuTy::Stream { .. }
+                | AirGpuTy::ZippedStream { .. }
+                | AirGpuTy::Tile { .. },
+            )
+            | None => {}
         }
     }
 
@@ -2021,7 +2157,27 @@ pub fn emit_spirv<'id, A: Allocator>(
                     return Err(LowerGpuError::UnfusedStreamNode { node: nid });
                 }
 
-                _ => {
+                NodeKind::ConstI32(_)
+                | NodeKind::ConstU32(_)
+                | NodeKind::ConstI64(_)
+                | NodeKind::ConstF32(_)
+                | NodeKind::ConstBool(_)
+                | NodeKind::Unary { .. }
+                | NodeKind::Binary { .. }
+                | NodeKind::Select { .. }
+                | NodeKind::Load { .. }
+                | NodeKind::Store { .. }
+                | NodeKind::AtomicAddU32 { .. }
+                | NodeKind::AtomicMinU32 { .. }
+                | NodeKind::AtomicAddU64 { .. }
+                | NodeKind::AtomicMinU64 { .. }
+                | NodeKind::AtomicCasU32 { .. }
+                | NodeKind::SoaField { .. }
+                | NodeKind::GpuThreadId { .. }
+                | NodeKind::GpuBuiltin { .. }
+                | NodeKind::Barrier { .. }
+                | NodeKind::MatMulTile { .. }
+                | NodeKind::AttentionTile { .. } => {
                     ctx.emit_simple_node(kind, outs, alloc)?;
                 }
             }
@@ -2219,7 +2375,17 @@ fn note_scalar_caps(ty: Option<AirGpuTy>, uses_i64: &mut bool, uses_f64: &mut bo
     let check = |s: ScalarTy, i64_f: &mut bool, f64_f: &mut bool| match s {
         ScalarTy::I64 | ScalarTy::U64 => *i64_f = true,
         ScalarTy::F64 => *f64_f = true,
-        _ => {}
+        ScalarTy::Bool
+        | ScalarTy::I8
+        | ScalarTy::I16
+        | ScalarTy::I32
+        | ScalarTy::U8
+        | ScalarTy::U16
+        | ScalarTy::U32
+        | ScalarTy::Fp8
+        | ScalarTy::F16
+        | ScalarTy::Bf16
+        | ScalarTy::F32 => {}
     };
     match ty {
         Some(
@@ -2234,7 +2400,14 @@ fn note_scalar_caps(ty: Option<AirGpuTy>, uses_i64: &mut bool, uses_f64: &mut bo
             check(lhs, uses_i64, uses_f64);
             check(rhs, uses_i64, uses_f64);
         }
-        _ => {}
+        Some(
+            AirGpuTy::Unit
+            | AirGpuTy::VecN { .. }
+            | AirGpuTy::Tensor { .. }
+            | AirGpuTy::State
+            | AirGpuTy::Tuple { .. },
+        )
+        | None => {}
     }
 }
 
@@ -2377,7 +2550,10 @@ fn result_id_slot(opcode: u16) -> Option<usize> {
         | OP_BITWISE_OR
         | OP_BITWISE_XOR
         | OP_BITWISE_AND
-        | OP_NOT => Some(2),
+        | OP_NOT
+        | OP_ATOMIC_COMPARE_EXCHANGE
+        | OP_ATOMIC_I_ADD
+        | OP_ATOMIC_U_MIN => Some(2),
         _ => None,
     }
 }
@@ -2855,6 +3031,24 @@ pub fn validate_spirv<'id, A: Allocator>(
                                 fn_uses.push(alloc, (at, opcode, inst[1], cur_block, inst_ord));
                                 fn_uses.push(alloc, (at, opcode, inst[2], cur_block, inst_ord));
                                 fn_uses.push(alloc, (at, opcode, inst[3], cur_block, inst_ord));
+                            }
+                        }
+                        OP_ATOMIC_I_ADD | OP_ATOMIC_U_MIN => {
+                            if wc >= 7 {
+                                fn_uses.push(alloc, (at, opcode, inst[3], cur_block, inst_ord));
+                                fn_uses.push(alloc, (at, opcode, inst[4], cur_block, inst_ord));
+                                fn_uses.push(alloc, (at, opcode, inst[5], cur_block, inst_ord));
+                                fn_uses.push(alloc, (at, opcode, inst[6], cur_block, inst_ord));
+                            }
+                        }
+                        OP_ATOMIC_COMPARE_EXCHANGE => {
+                            if wc >= 9 {
+                                fn_uses.push(alloc, (at, opcode, inst[3], cur_block, inst_ord));
+                                fn_uses.push(alloc, (at, opcode, inst[4], cur_block, inst_ord));
+                                fn_uses.push(alloc, (at, opcode, inst[5], cur_block, inst_ord));
+                                fn_uses.push(alloc, (at, opcode, inst[6], cur_block, inst_ord));
+                                fn_uses.push(alloc, (at, opcode, inst[7], cur_block, inst_ord));
+                                fn_uses.push(alloc, (at, opcode, inst[8], cur_block, inst_ord));
                             }
                         }
                         OP_I_ADD
