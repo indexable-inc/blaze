@@ -2253,10 +2253,141 @@ enum Leg {
     Sealed,
 }
 
+/// Fixed power-of-two BLAKE3 Merkle stripe width for streamed compaction segments (`64 KiB`).
+/// Each `2 MiB` payload chunk or `1 MiB` index chunk splits into 32 / 16 aligned subtrees hashed
+/// in parallel across [`Par`], yielding the exact bit-for-bit same BLAKE3 digest as serial hashing.
+const STREAM_STRIPE_CHUNKS: u64 = 64;
+const STREAM_STRIPE_BYTES: usize = 64 * blaze_ids::b3::CHUNK_LEN;
+
+/// Streaming parallel BLAKE3 hasher for [`Stream`] using aligned power-of-two subtrees
+/// ([`blaze_ids::b3::SubtreeHasher`] + [`blaze_ids::b3::finalize_subtrees_from_context_key`]).
+///
+/// Invariant: once at least one byte has been fed, `active` is `Some(h)` with
+/// `1 <= active_bytes <= STREAM_STRIPE_BYTES`. A full stripe in `active` is flushed to `full_cvs`
+/// only when at least one subsequent byte arrives, so inputs `<= 64 KiB` finalize via
+/// `SubtreeHasher::finalize_root` and inputs `> 64 KiB` always have `full_cvs.len() >= 1` plus a
+/// non-empty `tail_cv` (`>= 2` subtrees), satisfying `finalize_subtrees_from_context_key` for every
+/// byte length.
+struct StreamHasher<A: Allocator + Clone> {
+    key: blaze_ids::b3::ContextKey,
+    full_cvs: Vec<[u32; 8], A>,
+    active: Option<blaze_ids::b3::SubtreeHasher>,
+    active_bytes: usize,
+}
+
+impl<A: Allocator + Clone> StreamHasher<A> {
+    fn new_in(domain: &'static str, alloc: A) -> StreamHasher<A> {
+        StreamHasher {
+            key: blaze_ids::b3::context_key(domain),
+            full_cvs: Vec::new_in(alloc),
+            active: None,
+            active_bytes: 0,
+        }
+    }
+
+    fn update_par<P: Par>(&mut self, mut bytes: &[u8], par: &P, alloc: &A) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(active) = self.active.as_mut() {
+            if self.active_bytes < STREAM_STRIPE_BYTES {
+                let space = STREAM_STRIPE_BYTES - self.active_bytes;
+                let take = bytes.len().min(space);
+                if let Some(head) = bytes.get(..take) {
+                    active.update(head);
+                }
+                self.active_bytes = self.active_bytes.saturating_add(take);
+                bytes = bytes.get(take..).unwrap_or(&[]);
+            }
+            if bytes.is_empty() {
+                return;
+            }
+            debug_assert_eq!(self.active_bytes, STREAM_STRIPE_BYTES);
+            if let Some(done) = self.active.take() {
+                self.full_cvs.push(done.finalize_non_root());
+            }
+            self.active_bytes = 0;
+        }
+        let full_stripes = (bytes.len() - 1) / STREAM_STRIPE_BYTES;
+        if full_stripes > 0 {
+            let base_chunk = self.full_cvs.len().widen_to::<u64>().saturating_mul(STREAM_STRIPE_CHUNKS);
+            let key = self.key;
+            if par.workers() > 1 && full_stripes >= 2 {
+                let cvs = par.map_range(full_stripes, 1, alloc, |stripe, _hi| {
+                    let off = stripe.saturating_mul(STREAM_STRIPE_BYTES);
+                    let start_chunk = base_chunk.saturating_add(stripe.widen_to::<u64>().saturating_mul(STREAM_STRIPE_CHUNKS));
+                    let mut hasher = blaze_ids::b3::SubtreeHasher::new_from_context_key(&key, start_chunk);
+                    if let Some(slice) = bytes.get(off..off.saturating_add(STREAM_STRIPE_BYTES)) {
+                        hasher.update(slice);
+                    }
+                    hasher.finalize_non_root()
+                });
+                self.full_cvs.extend_from_slice(cvs.as_slice());
+            } else {
+                self.full_cvs.reserve(full_stripes);
+                for stripe in 0..full_stripes {
+                    let off = stripe.saturating_mul(STREAM_STRIPE_BYTES);
+                    let start_chunk = base_chunk.saturating_add(stripe.widen_to::<u64>().saturating_mul(STREAM_STRIPE_CHUNKS));
+                    let mut hasher = blaze_ids::b3::SubtreeHasher::new_from_context_key(&key, start_chunk);
+                    if let Some(slice) = bytes.get(off..off.saturating_add(STREAM_STRIPE_BYTES)) {
+                        hasher.update(slice);
+                    }
+                    self.full_cvs.push(hasher.finalize_non_root());
+                }
+            }
+            bytes = bytes.get(full_stripes.saturating_mul(STREAM_STRIPE_BYTES)..).unwrap_or(&[]);
+        }
+        debug_assert!(!bytes.is_empty() && bytes.len() <= STREAM_STRIPE_BYTES);
+        let start_chunk = self.full_cvs.len().widen_to::<u64>().saturating_mul(STREAM_STRIPE_CHUNKS);
+        let mut hasher = blaze_ids::b3::SubtreeHasher::new_from_context_key(&self.key, start_chunk);
+        hasher.update(bytes);
+        self.active_bytes = bytes.len();
+        self.active = Some(hasher);
+    }
+
+    fn finish(&mut self) -> ContentId {
+        let out = match (self.full_cvs.is_empty(), self.active.take()) {
+            (true, None) => ContentId(blaze_ids::b3::finalize_subtrees_from_context_key(
+                &self.key,
+                STREAM_STRIPE_CHUNKS,
+                &[],
+                None,
+            )),
+            (true, Some(active)) => ContentId(active.finalize_root()),
+            (false, active) => {
+                let tail = active.map(|h| h.finalize_non_root());
+                ContentId(blaze_ids::b3::finalize_subtrees_from_context_key(
+                    &self.key,
+                    STREAM_STRIPE_CHUNKS,
+                    self.full_cvs.as_slice(),
+                    tail,
+                ))
+            }
+        };
+        self.full_cvs.clear();
+        self.active_bytes = 0;
+        out
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn stream_hasher_digest_par<P: Par, A: Allocator + Clone>(
+    domain: &'static str,
+    chunks: &[&[u8]],
+    par: &P,
+    alloc: A,
+) -> ContentId {
+    let mut hasher = StreamHasher::new_in(domain, alloc.clone());
+    for chunk in chunks {
+        hasher.update_par(chunk, par, &alloc);
+    }
+    hasher.finish()
+}
+
 /// A compaction's copy being streamed into its temporary file ([`Plain::stream_segment`]).
 /// What it holds at once is one eight-byte input location per survivor and the chunks in flight, at most
 /// [`MERGE_BUFFER`] of records and one [`INDEX_CHUNK`] of index: [`merge_holds_most`]; and its
-/// fixed state, the digest's hasher among it (under 2 KiB).
+/// fixed state, the parallel subtree digest hasher among it.
 struct Stream<A: Allocator + Clone> {
     locations: Vec<Location, A>,
     namespace: Namespace,
@@ -2264,8 +2395,8 @@ struct Stream<A: Allocator + Clone> {
     /// Locations whose payloads have been started.
     picked: usize,
     /// The digest of every byte asked so far, in the file's order ([`format::seal_parts`]'s:
-    /// the header, the payloads, the index, the footer's head).
-    hasher: blaze_ids::Hasher,
+    /// the header, the payloads, the index, the footer's head), hashed in parallel stripes.
+    hasher: StreamHasher<A>,
     leg: Leg,
     /// The record the next payload chunk goes on with, and how far into its padded span.
     current: Option<(Pick, u64)>,
@@ -2297,14 +2428,15 @@ struct Stream<A: Allocator + Clone> {
 impl<A: Allocator + Clone> Stream<A> {
     /// The next payload chunk: its offset and its bytes (the process heap: the effect owns
     /// them), copied in place from the proved mappings of `store` as the merge meets each
-    /// record, each padded to [`ALIGN`], and hashed; `None` once every payload byte was asked.
-    fn next_chunk(&mut self, store: &Plain<A>) -> Option<(u64, Vec<u8>)> {
+    /// record, each padded to [`ALIGN`], and hashed across `par`; `None` once every payload byte
+    /// was asked.
+    fn next_chunk<P: Par>(&mut self, store: &Plain<A>, par: &P) -> Option<(u64, Vec<u8>)> {
         if self.at == self.index_at {
             return None;
         }
         let take = (self.index_at - self.at).min(self.chunk);
-        let mut bytes = Vec::with_capacity_in(take as usize, Global);
-        while (bytes.len() as u64) < take {
+        let mut bytes = Vec::with_capacity_in(take.narrow_or_stop::<usize>(), Global);
+        while bytes.len().widen_to::<u64>() < take {
             let (pick, within) = match self.current.take() {
                 Some(it) => it,
                 None => {
@@ -2315,18 +2447,19 @@ impl<A: Allocator + Clone> Stream<A> {
                 }
             };
             let span = aligned(u64::from(pick.len));
-            let step = (span - within).min(take - bytes.len() as u64);
+            let step = (span - within).min(take - bytes.len().widen_to::<u64>());
             let real = u64::from(pick.len).min(within + step).saturating_sub(within);
             if real > 0 {
-                let from = (pick.from + within) as usize;
-                bytes.extend_from_slice(&store.maps[pick.map as usize].bytes()[from..from + real as usize]);
+                let from = (pick.from + within).narrow_or_stop::<usize>();
+                let real_len = real.narrow_or_stop::<usize>();
+                bytes.extend_from_slice(&store.maps[pick.map.widen_to::<usize>()].bytes()[from..from + real_len]);
             }
-            bytes.resize(bytes.len() + (step - real) as usize, 0);
+            bytes.resize(bytes.len() + (step - real).narrow_or_stop::<usize>(), 0);
             if within + step < span {
                 self.current = Some((pick, within + step));
             }
         }
-        self.hasher.update(&bytes);
+        self.hasher.update_par(&bytes, par, &store.alloc);
         let at = self.at;
         self.at += take;
         self.asked += 1;
@@ -2335,36 +2468,36 @@ impl<A: Allocator + Clone> Stream<A> {
 
     /// The next index chunk: its offset and at most `index_entries` entries (every one left,
     /// `whole`, under [`Plant::MergeWholeIndex`]), each placing its payload where the payload
-    /// leg laid it, its CRC as recorded (nothing is checked or computed again), hashed; `None`
-    /// once every entry was asked.
-    fn next_index(&mut self, store: &Plain<A>, whole: bool) -> Option<(u64, Vec<u8>)> {
+    /// leg laid it, its CRC as recorded (nothing is checked or computed again), hashed across
+    /// `par`; `None` once every entry was asked.
+    fn next_index<P: Par>(&mut self, store: &Plain<A>, whole: bool, par: &P) -> Option<(u64, Vec<u8>)> {
         let left = self.count - self.indexed;
         if left == 0 {
             return None;
         }
         let fit = if whole { left } else { left.min(self.index_entries) };
-        let mut bytes = Vec::with_capacity_in(fit as usize * ENTRY, Global);
+        let mut bytes = Vec::with_capacity_in(fit.widen_to::<usize>() * ENTRY, Global);
         for row in self.indexed..self.indexed + fit {
-            let entry = self.locations[row as usize].entry(&store.maps);
+            let entry = self.locations[row.widen_to::<usize>()].entry(&store.maps);
             if let Some(sidecar) = &mut self.sidecar {
                 sidecar.insert(&entry.key.0);
             }
             Entry { at: self.placed, ..entry }.encode_into(&mut bytes);
             self.placed = aligned(self.placed + u64::from(entry.len));
         }
-        self.hasher.update(&bytes);
+        self.hasher.update_par(&bytes, par, &store.alloc);
         let at = self.at;
-        self.at += bytes.len() as u64;
+        self.at += bytes.len().widen_to::<u64>();
         self.indexed += fit;
         self.index_asked += 1;
         Some((at, bytes))
     }
 
     /// The footer, its digest of every byte before it: the copy sealed, its row known.
-    fn seal(&mut self) -> (u64, Vec<u8>) {
-        debug_assert!(self.at == self.index_at + u64::from(self.count) * ENTRY as u64 && self.placed == self.index_at, "the index follows the payloads it places");
+    fn seal(&mut self, alloc: &A) -> (u64, Vec<u8>) {
+        debug_assert!(self.at == self.index_at + u64::from(self.count) * ENTRY.widen_to::<u64>() && self.placed == self.index_at, "the index follows the payloads it places");
         let foot = format::footer_head(self.temperature, self.count, self.index_at);
-        self.hasher.update(&foot);
+        self.hasher.update_par(&foot, &Serial, alloc);
         let digest: ContentId = self.hasher.finish();
         let mut footer = Vec::with_capacity_in(FOOTER, Global);
         footer.extend_from_slice(&format::footer(foot, digest));
@@ -5121,9 +5254,23 @@ impl<A: Allocator + Clone> Plain<A> {
         self.manifest.segments.iter().any(|it| it.local && !it.sealed)
     }
 
+    /// Whether any live local segment is unmapped, parked-unchecked, or unsealed (so a foreground
+    /// commit that maps or verifies prior-boot segments must run through [`Par`] rather than
+    /// degenerating to single-threaded [`Serial`]).
+    pub fn has_unmapped_or_unsealed_segments(&self) -> bool {
+        !self.unchecked.is_empty()
+            || self.manifest.segments.iter().any(|seg| {
+                seg.local
+                    && seg.count > 0
+                    && !self.dropped.contains(&seg.id)
+                    && (!self.by_id.contains_key(&seg.id) || !seg.sealed)
+            })
+    }
+
     /// Urgent housekeeping triggers that always require immediate attention regardless of
-    /// unsealed-segment batching: over budget, expired roots, unlinkable retired files, or any
-    /// tier exceeding `K` open mergeable segments.
+    /// unsealed-segment batching: over budget, expired roots, unlinkable retired files, open
+    /// mergeable segments at or above [`Plain::AUTO_TIER_MERGE_BG`], or any tier exceeding `K`
+    /// open mergeable segments.
     fn needs_urgent_housekeeping(&self, now_ns: u64) -> bool {
         if self.over_budget() {
             return true;
@@ -5132,6 +5279,9 @@ impl<A: Allocator + Clone> Plain<A> {
             return true;
         }
         if self.has_unlinkable_retired(now_ns) {
+            return true;
+        }
+        if self.needs_auto_tier_merge_bg() {
             return true;
         }
         let tiers = self.tiers();
@@ -5183,13 +5333,13 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     /// Background housekeeping threshold (`K * open_tiers + K` = 24 for [`Tiers::STORE`]):
-    /// handled asynchronously by detached `blaze gc --background` via [`Plain::needs_housekeeping`].
+    /// handled asynchronously by detached `blaze gc --background` via [`Plain::needs_bg_gc`].
     pub const AUTO_TIER_MERGE_BG: usize = 24;
 
-    /// Emergency foreground safety ceiling for `Driven::commit_records`: normal foreground
-    /// commits never stall on multi-hundred-MB synchronous tier merges while detached GC keeps
-    /// segment count low; only if a namespace accumulates `>= 128` open mergeable segments (still
-    /// well below [`SEGMENTS_MOST`] = 276) does a foreground commit fold one lossless merge slice.
+    /// High-water diagnostic open-segment count (`128`, well below [`SEGMENTS_MOST`] = 276).
+    /// Foreground commits NEVER run synchronous tier merges even past this threshold — they write
+    /// strictly their own delta segment + manifest flip (`O(new bytes)`), leaving all tier
+    /// compaction to detached `blaze gc --background` or explicit `compact*` / `fold_tiered_slice`.
     pub const AUTO_TIER_MERGE_FG: usize = 128;
 
     /// Background open-segment merge threshold (`K * open_tiers + K`, 24 for [`Tiers::STORE`]).
@@ -5199,15 +5349,19 @@ impl<A: Allocator + Clone> Plain<A> {
         tiers.most().saturating_mul(open_tiers).saturating_add(tiers.most())
     }
 
-    /// Emergency foreground open-segment merge ceiling (`>= AUTO_TIER_MERGE_FG` = 128) past which
-    /// `Driven::commit_records` synchronously folds one lossless tiered-merge slice so even
-    /// hundreds of consecutive multi-phase commits without background GC stay well below
-    /// [`Plain::named_most`].
+    /// High-water open-segment threshold (`>= AUTO_TIER_MERGE_FG` = 128).
     pub(crate) fn auto_merge_open_threshold(&self) -> usize {
         if self.plant() == Plant::ForegroundFoldsAtBgThreshold {
             return self.auto_merge_bg_threshold().max(Self::AUTO_TIER_MERGE_BG);
         }
         self.auto_merge_bg_threshold().max(Self::AUTO_TIER_MERGE_FG)
+    }
+
+    /// Test-only planted control (`Plant::ForegroundFoldsAtBgThreshold`): reproduces premature
+    /// synchronous foreground tier folding inside `Driven::commit_scoped_par`.
+    #[cfg(test)]
+    pub(crate) fn planted_foreground_tier_merge(&self) -> bool {
+        self.plant() == Plant::ForegroundFoldsAtBgThreshold && self.needs_auto_tier_merge_bg()
     }
 
     fn has_open_mergeable_at_least(&self, threshold: usize) -> bool {
@@ -5230,9 +5384,9 @@ impl<A: Allocator + Clone> Plain<A> {
         false
     }
 
-    /// Whether any namespace has reached the emergency foreground auto-merge safety ceiling
-    /// ([`Plain::AUTO_TIER_MERGE_FG`] = 128) and must fold one lossless tiered-merge slice on
-    /// commit to stay well below [`Plain::named_most`].
+    /// Whether any namespace has reached the high-water open-segment count
+    /// ([`Plain::AUTO_TIER_MERGE_FG`] = 128). Foreground commits never stall on this; detached
+    /// `blaze gc --background` compacts tiers asynchronously.
     pub fn needs_auto_tier_merge(&self) -> bool {
         self.has_open_mergeable_at_least(self.auto_merge_open_threshold())
     }
@@ -5470,15 +5624,32 @@ impl<A: Allocator + Clone> Plain<A> {
     /// `map_for_commit_roots` to avoid scanning untouched segments on incremental edits.
     const PRIOR_DIFF_MAX_INDEXES: usize = 64;
 
+    /// Maximum targeted rounds needed by [`Plain::map_for_commit_roots_par`] to settle
+    /// (r1 roots+prior+hints -> r2 changed+replaced indexes -> r3 reused leaf keys -> r4
+    /// Ribbon-matching `other_roots` -> r5 bounded matching `other_roots` indexes -> final `Ready`).
+    pub(crate) const COMMIT_ROOT_MAP_ROUNDS: u32 = 6;
+
+    /// Upper bound on unfiltered `other_roots` mapped during targeted commit-root resolution so
+    /// large stores with many small unfiltered roots stay `O(1)` rather than mapping every segment.
+    const MAX_UNFILTERED_OTHER_ROOTS: usize = 32;
+
+    /// Upper bound on Ribbon-matching `other_roots` mapped in Round 4 so pathological multi-root
+    /// collisions stay bounded; any remaining unresolved keys are conservatively kept in `touches`.
+    const MAX_MATCHING_OTHER_ROOTS: usize = 64;
+
     /// Targeted Sidecar-filtered segment mapping for pending `Liveness::Reached` root edits so
     /// normal incremental edits NEVER run `map_all()` over unrelated segments in the store:
     /// - Round 1: edited root keys, unexpired prior roots of the same name, and index hints.
     /// - Round 2: changed index keys not already followed by prior roots, plus replaced prior
-    ///   indexes (up to [`Plain::PRIOR_DIFF_MAX_INDEXES`]).
+    ///   indexes (up to [`Plain::PRIOR_DIFF_MAX_INDEXES`]). Never maps untouched unchanged indexes
+    ///   just to build optional root sidecars on the foreground commit path.
     /// - Round 3: changed leaf keys not already live in replaced prior indexes / prior roots.
-    /// - Final check: if no candidate key hits a committed segment outside `prior_roots` (the
-    ///   common edit case), returns [`CommitRootMap::Ready`]; only if committed keys still need
-    ///   probing against unfiltered `other_roots` does it return [`CommitRootMap::NeedAll`].
+    /// - Round 4 & 5: if `still_pending` is non-empty, probes `other_roots` via their Ribbon
+    ///   sidecars (`root_filter_digest`) and maps ONLY the bounded matching `other_roots` (and
+    ///   their small index sets) via `map_matching_keys_par`, never bailing unconditionally to
+    ///   [`CommitRootMap::NeedAll`] on `TagReach::Indexes` roots. Any still-unresolved pending key
+    ///   already has its own segment mapped from Rounds 1–3 and is conservatively marked touched by
+    ///   [`Plain::reused_par`], preserving 100% GC reachability safety in `O(matching segments)`.
     pub fn map_for_commit_roots<E: Allocator>(
         &mut self,
         now_ns: u64,
@@ -5499,32 +5670,10 @@ impl<A: Allocator + Clone> Plain<A> {
             return Ok(CommitRootMap::Ready);
         }
         if self.cfg.liveness == Liveness::Everything {
-            // These maps serve only the optional root accelerator. Once the open's
-            // grace period ends, a concurrent compactor may have unlinked the old names.
-            if now_ns.saturating_sub(self.opened_ns) > GRACE_NS {
-                return Ok(CommitRootMap::Ready);
-            }
-            let mut keys = self.own_vec();
-            for edit in &self.roots_pending {
-                let RootEdit::Set { key, renew_only: false, .. } = edit else { continue };
-                let Some(got) = self.get_mapped_in(&[Namespace::LOCAL], key) else { continue };
-                if reach_of(got.tag) == TagReach::Indexes
-                    && got.bytes.len() >= Self::ROOT_SIDECAR_MIN_INDEXES * 32
-                    && !self.sidecar.has_digest(&root_filter_digest(&key.0))
-                {
-                    for chunk in got.bytes.chunks_exact(32) {
-                        if let Some(&raw) = chunk.first_chunk::<32>()
-                            && self.get_mapped_in(&[Namespace::LOCAL], &Key(ContentId(raw))).is_none()
-                        {
-                            keys.push((Namespace::LOCAL, raw));
-                        }
-                    }
-                }
-            }
-            keys.sort_unstable();
-            keys.dedup();
-            return self.map_matching_keys_par(keys.as_slice(), now_ns, par, effects)
-                .map(|mapped| if mapped { CommitRootMap::Mapped } else { CommitRootMap::Ready });
+            // Never map untouched prior segments on the foreground commit path just to build an
+            // optional root Ribbon accelerator; `stage_commit_root_sidecars` still builds the
+            // filter automatically whenever all indexes are already in-hand or mapped.
+            return Ok(CommitRootMap::Ready);
         }
         self.root_map_now_ns = Some(self.root_map_now_ns.map_or(now_ns, |prev| prev.min(now_ns)));
         let has_non_renew_set = self
@@ -5585,7 +5734,6 @@ impl<A: Allocator + Clone> Plain<A> {
 
         let mut r2: blaze_own::Vec<(Namespace, [u8; 32]), A> = self.own_vec();
         let mut changed_indexes: blaze_own::Vec<[u8; 32], A> = self.own_vec();
-        let mut prior_has_indexes = false;
         let mut replaced_count = 0usize;
         {
             let mut prior_followed: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
@@ -5604,21 +5752,16 @@ impl<A: Allocator + Clone> Plain<A> {
                     }
                 }
             }
-            prior_has_indexes = !prior_followed.is_empty();
             let mut sets_indexes: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
             for root in &sets {
                 let Some(got) = self.get_mapped_in(&[Namespace::LOCAL], root) else { continue };
                 if reach_of(got.tag) == TagReach::Indexes && follow_indexes {
-                    let needs_filter = got.bytes.len() >= Self::ROOT_SIDECAR_MIN_INDEXES * 32
-                        && !self.sidecar.has_digest(&root_filter_digest(&root.0));
                     for chunk in got.bytes.chunks_exact(32) {
                         if let Some(&raw) = chunk.first_chunk::<32>() {
                             sets_indexes.insert(raw, ());
                             if !prior_followed.contains_key(&raw) {
                                 r2.push((Namespace::LOCAL, raw));
                                 changed_indexes.push(raw);
-                            } else if needs_filter && self.get_mapped_in(&[Namespace::LOCAL], &Key(ContentId(raw))).is_none() {
-                                r2.push((Namespace::LOCAL, raw));
                             }
                         }
                     }
@@ -5744,48 +5887,172 @@ impl<A: Allocator + Clone> Plain<A> {
         // Verify whether any candidate key actually exists in a committed LOCAL segment outside
         // `prior_roots`: if none does (the common incremental edit case), `reused()` finishes with
         // an empty `pending` set without ever probing `other_roots` or unmapped segments.
-        let mut still_pending: blaze_own::Vec<[u8; 32], &A> = blaze_own::Vec::new_in(&self.alloc);
-        let mut prior_keys: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
-        for &i in &prior_roots {
-            if let Some(root) = self.manifest.roots.get(i) {
-                prior_keys.insert(root.key.0, ());
+        let mut still_pending: blaze_own::Vec<[u8; 32], A> = self.own_vec();
+        {
+            let mut prior_keys: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
+            for &i in &prior_roots {
+                if let Some(root) = self.manifest.roots.get(i) {
+                    prior_keys.insert(root.key.0, ());
+                }
+            }
+            for root in &sets {
+                if !prior_keys.contains_key(&root.0.0) && self.find_in(&[Namespace::LOCAL], root).is_some() {
+                    still_pending.push(root.0.0);
+                }
+            }
+            for &raw in &changed_indexes {
+                if self.find_in(&[Namespace::LOCAL], &Key(ContentId(raw))).is_some() {
+                    still_pending.push(raw);
+                }
+            }
+            for &(_, raw) in &r3 {
+                if self.find_in(&[Namespace::LOCAL], &Key(ContentId(raw))).is_some() {
+                    still_pending.push(raw);
+                }
             }
         }
-        for root in &sets {
-            if !prior_keys.contains_key(&root.0.0) && self.find_in(&[Namespace::LOCAL], root).is_some() {
-                still_pending.push(root.0.0);
-            }
-        }
-        let mut committed_changed_indexes = 0usize;
-        for &raw in &changed_indexes {
-            if self.find_in(&[Namespace::LOCAL], &Key(ContentId(raw))).is_some() {
-                committed_changed_indexes = committed_changed_indexes.saturating_add(1);
-                still_pending.push(raw);
-            }
-        }
-        for &(_, raw) in &r3 {
-            if self.find_in(&[Namespace::LOCAL], &Key(ContentId(raw))).is_some() {
-                still_pending.push(raw);
-            }
-        }
+        still_pending.sort_unstable();
+        still_pending.dedup();
         if still_pending.is_empty() {
             return Ok(CommitRootMap::Ready);
         }
-        if prior_has_indexes || replaced_count > Self::PRIOR_DIFF_MAX_INDEXES {
+        if self.plant() == Plant::PoisonOnDanglingRoot {
             return Ok(CommitRootMap::NeedAll);
         }
         if other_roots.is_empty() {
+            // Every key in `still_pending` already has its committed segment mapped from Rounds
+            // 1–3; `reused_par` probes mapped `prior_roots` indexes and conservatively marks any
+            // still-unresolved segment touched without mapping untouched segments.
             return Ok(CommitRootMap::Ready);
         }
-        if committed_changed_indexes > 32 || !self.replaced_index_hints.is_empty() {
-            return Ok(CommitRootMap::NeedAll);
-        }
-        for &idx in &other_roots {
-            let Some(root) = self.manifest.roots.get(idx) else { continue };
-            let sidecar_id = root_filter_digest(&root.key);
-            if self.sidecar.may_contain_any_digest(&sidecar_id, still_pending.iter(), trust_corrupt) != Some(false) {
-                return Ok(CommitRootMap::NeedAll);
+
+        // Round 4: filter `other_roots` via their per-root Ribbon sidecar (`root_filter_digest`),
+        // skipping disjoint roots in O(1) and mapping ONLY the bounded matching root records.
+        let mut matching_other_roots: blaze_own::Vec<usize, A> = self.own_vec();
+        let mut unfiltered_other_roots: blaze_own::Vec<usize, A> = self.own_vec();
+        let mut r4: blaze_own::Vec<(Namespace, [u8; 32]), A> = self.own_vec();
+        {
+            let mut hint_keys: blaze_own::Vec<[u8; 32], &A> = blaze_own::Vec::with_capacity_in(self.replaced_index_hints.len(), &self.alloc);
+            for hint in &self.replaced_index_hints {
+                hint_keys.push(hint.0.0);
             }
+            for &idx in &other_roots {
+                let Some(root) = self.manifest.roots.get(idx) else { continue };
+                let sidecar_id = root_filter_digest(&root.key);
+                match self.sidecar.may_contain_any_digest(
+                    &sidecar_id,
+                    still_pending.iter().chain(hint_keys.iter()),
+                    trust_corrupt,
+                ) {
+                    Some(false) => continue,
+                    Some(true) => {
+                        if matching_other_roots.len() < Self::MAX_MATCHING_OTHER_ROOTS {
+                            matching_other_roots.push(idx);
+                            if self.find_in(&[Namespace::LOCAL], &Key(root.key)).is_none() {
+                                r4.push((Namespace::LOCAL, root.key.0));
+                            }
+                        }
+                    }
+                    None => unfiltered_other_roots.push(idx),
+                }
+            }
+            if unfiltered_other_roots.len() <= Self::MAX_UNFILTERED_OTHER_ROOTS {
+                for &idx in &unfiltered_other_roots {
+                    let Some(root) = self.manifest.roots.get(idx) else { continue };
+                    if self.find_in(&[Namespace::LOCAL], &Key(root.key)).is_none() {
+                        r4.push((Namespace::LOCAL, root.key.0));
+                    }
+                }
+            }
+        }
+        r4.sort_unstable();
+        r4.dedup();
+        if self.map_matching_keys_par(r4.as_slice(), now_ns, par, effects)? {
+            return Ok(CommitRootMap::Mapped);
+        }
+
+        // Round 5: subtract keys already covered by mapped, verified `replaced_index_hints` or
+        // direct payloads of matching `other_roots`; if any remain uncovered, map only the
+        // bounded index sets of small matching `other_roots` via `map_matching_keys_par`.
+        let mut r5: blaze_own::Vec<(Namespace, [u8; 32]), A> = self.own_vec();
+        {
+            let mut uncovered: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts {
+                hasher: BuildKeyHasher::default(),
+                alloc: &self.alloc,
+                capacity: Some(still_pending.len()),
+            });
+            for &raw in &still_pending {
+                uncovered.insert(raw, ());
+            }
+            let use_unfiltered = unfiltered_other_roots.len() <= Self::MAX_UNFILTERED_OTHER_ROOTS;
+            if follow_indexes && !self.replaced_index_hints.is_empty() {
+                for hint in &self.replaced_index_hints {
+                    let raw = hint.0.0;
+                    let live = self.index_in_live_roots(&raw, &prior_roots, trust_corrupt)?
+                        || self.index_in_live_roots(&raw, &matching_other_roots, trust_corrupt)?
+                        || (use_unfiltered && self.index_in_live_roots(&raw, &unfiltered_other_roots, trust_corrupt)?);
+                    if !live {
+                        continue;
+                    }
+                    uncovered.remove(&raw);
+                    if let Some((idx_at, idx_entry)) = self.find_in(&[Namespace::LOCAL], hint)
+                        && reach_of(idx_entry.tag) == TagReach::IndexKeys
+                        && let Some(idx_map) = self.maps.get(idx_at)
+                    {
+                        for key_chunk in idx_map.payload(&idx_entry).chunks_exact(32) {
+                            if let Some(&key_raw) = key_chunk.first_chunk::<32>() {
+                                uncovered.remove(&key_raw);
+                            }
+                        }
+                    }
+                }
+            }
+            if !uncovered.is_empty() {
+                let extra = if use_unfiltered { unfiltered_other_roots.as_slice() } else { &[] };
+                for &idx in matching_other_roots.iter().chain(extra.iter()) {
+                    let Some(root) = self.manifest.roots.get(idx) else { continue };
+                    uncovered.remove(&root.key.0);
+                    let Some((at, entry)) = self.find_in(&[Namespace::LOCAL], &Key(root.key)) else { continue };
+                    let Some(map) = self.maps.get(at) else { continue };
+                    let payload = map.payload(&entry);
+                    for chunk in payload.chunks_exact(32) {
+                        if let Some(&raw) = chunk.first_chunk::<32>() {
+                            uncovered.remove(&raw);
+                        }
+                    }
+                }
+            }
+            if !uncovered.is_empty() && follow_indexes {
+                let extra = if use_unfiltered { unfiltered_other_roots.as_slice() } else { &[] };
+                'collect_r5: for &idx in matching_other_roots.iter().chain(extra.iter()) {
+                    let Some(root) = self.manifest.roots.get(idx) else { continue };
+                    let Some((at, entry)) = self.find_in(&[Namespace::LOCAL], &Key(root.key)) else { continue };
+                    if reach_of(entry.tag) != TagReach::Indexes {
+                        continue;
+                    }
+                    let Some(map) = self.maps.get(at) else { continue };
+                    let payload = map.payload(&entry);
+                    let index_count = payload.len() / 32;
+                    if index_count > Self::PRIOR_DIFF_MAX_INDEXES {
+                        continue;
+                    }
+                    for chunk in payload.chunks_exact(32) {
+                        if let Some(&raw) = chunk.first_chunk::<32>()
+                            && self.find_in(&[Namespace::LOCAL], &Key(ContentId(raw))).is_none()
+                        {
+                            if r5.len() >= Self::PRIOR_DIFF_MAX_INDEXES {
+                                break 'collect_r5;
+                            }
+                            r5.push((Namespace::LOCAL, raw));
+                        }
+                    }
+                }
+            }
+        }
+        r5.sort_unstable();
+        r5.dedup();
+        if self.map_matching_keys_par(r5.as_slice(), now_ns, par, effects)? {
+            return Ok(CommitRootMap::Mapped);
         }
         Ok(CommitRootMap::Ready)
     }
@@ -6913,7 +7180,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// each built only once the one before completed (one [`INDEX_CHUNK`] alive); once the last
     /// is asked, the footer. Nothing for a commit's segment. The effects' tag indices:
     /// [`INDEX_PIECE`] and [`FOOTER_PIECE`].
-    fn stream_on(&mut self, effects: &mut Vec<Effect>) {
+    fn stream_on_par<P: Par>(&mut self, par: &P, effects: &mut Vec<Effect>) {
         let tags = self.cfg.tags;
         let whole_index = self.plant() == Plant::MergeWholeIndex;
         let Phase::Writing(writing, _) = &mut self.phase else { return };
@@ -6922,7 +7189,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let (mut asked, mut built) = (0u32, 0u64);
         loop {
             match stream.leg {
-                Leg::Payloads if stream.flying < MERGE_CHUNKS_IN_FLIGHT => match stream.next_chunk(self) {
+                Leg::Payloads if stream.flying < MERGE_CHUNKS_IN_FLIGHT => match stream.next_chunk(self, par) {
                     Some((at, bytes)) => {
                         effects.push(Effect::WriteAt { file: file.share(), at, bytes, tag: tag_of(tags, SEG_PIECE, stream.asked) });
                         stream.flying += 1;
@@ -6930,20 +7197,20 @@ impl<A: Allocator + Clone> Plain<A> {
                     }
                     None => stream.leg = Leg::Index,
                 },
-                Leg::Index if !stream.index_flying => match stream.next_index(self, whole_index) {
+                Leg::Index if !stream.index_flying => match stream.next_index(self, whole_index, par) {
                     Some((at, bytes)) => {
-                        built = built.max(bytes.len() as u64);
+                        built = built.max(bytes.len().widen_to::<u64>());
                         effects.push(Effect::WriteAt { file: file.share(), at, bytes, tag: tag_of(tags, SEG_PIECE, INDEX_PIECE + stream.index_asked) });
                         stream.index_flying = true;
                         asked += 1;
                     }
                     None => {
-                        let (at, bytes) = stream.seal();
+                        let (at, bytes) = stream.seal(&self.alloc);
                         effects.push(Effect::WriteAt { file: file.share(), at, bytes, tag: tag_of(tags, SEG_PIECE, FOOTER_PIECE) });
                         asked += 1;
                     }
                 },
-                _ => break,
+                Leg::Payloads | Leg::Index | Leg::Sealed => break,
             }
         }
         #[cfg(test)]
@@ -6987,10 +7254,10 @@ impl<A: Allocator + Clone> Plain<A> {
             Ok(file) => file,
             Err(why_err) => return self.stop(why_err),
         };
-        let mut hasher = blaze_ids::Hasher::new(format::SEGMENT_DIGEST);
-        hasher.update(&header);
+        let mut hasher = StreamHasher::new_in(format::SEGMENT_DIGEST, self.alloc.clone());
+        hasher.update_par(&header, &Serial, &self.alloc);
         let chunk = if self.plant() == Plant::MergeWholeBatch { index_at } else { self.merge_buffer() / u64::from(MERGE_CHUNKS_IN_FLIGHT) };
-        let index_entries = (self.index_chunk() / ENTRY as u64).max(1) as u32;
+        let index_entries = (self.index_chunk() / ENTRY.widen_to::<u64>()).max(1).saturate::<u32>();
         let stream = Stream {
             locations,
             namespace,
@@ -12079,7 +12346,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     });
                 }
                 // A streamed copy's, streamed commit's, or map-copy's first chunks, behind its header.
-                self.stream_on(effects);
+                self.stream_on_par(par, effects);
                 self.commit_stream_on_par(batches, records, par, effects);
                 self.map_copy_on(effects);
                 Ok(())
@@ -12111,7 +12378,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     copy.flying = copy.flying.saturating_sub(1);
                 }
                 // A streamed copy's, streamed commit's, or map-copy's next chunk, as one completes.
-                self.stream_on(effects);
+                self.stream_on_par(par, effects);
                 self.commit_stream_on_par(batches, records, par, effects);
                 self.map_copy_on(effects);
                 let Phase::Writing(writing, _) = &self.phase else {

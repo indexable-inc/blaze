@@ -113,10 +113,11 @@ pub(crate) const ANSWER_BATCH_COMMIT_BYTES: u64 = 512 << 20;
 /// incremental edits stay in the shared `InArena` and commit once in `after_answer`.
 pub(crate) const STAGE_FLUSH_BYTES: u64 = COMMIT_BYTES;
 
-/// Uncommitted byte ceiling below which a zero-slice foreground `after_answer` commit runs
-/// directly on the calling thread (`Serial`) instead of fanning out onto the worker pool, avoiding
-/// thread-pool wake/join latency on 1-line incremental edits (~3-8 records, `< 256 KiB`) while
-/// preserving full parallel hashing/Bloom/TwoValues for larger cold commits.
+/// Uncommitted byte ceiling below which a zero-slice foreground `after_answer` commit with zero
+/// unmapped or unsealed prior segments runs directly on the calling thread (`Serial`) instead of
+/// passing `CxPar`, avoiding pool dispatch on tiny warm incremental edits (`< 256 KiB`) while
+/// never degenerating to single-threaded `check_parked_par` / `Verified::check_par` when any
+/// unmapped or unsealed segment exists.
 pub(crate) const SMALL_COMMIT_BYTES: u64 = 256 << 10;
 
 /// THE PUT PATH'S SEAM (blaze-cas plain/arena.rs, rule 78): where a reader finds a record this
@@ -931,10 +932,14 @@ fn after_answer_steps<D: Driver>(cx: &Cx, lent: &Lent<D, StoreAlloc>, slices: u3
     lent.release_lease();
     let committed = {
         let commit_cx = cx.span("store after answer: commit (batch copy, layout copy, segment digest, flip)");
-        if slices == 0 && lent.staged_segments_len() == 0 && lent.uncommitted_bytes() <= SMALL_COMMIT_BYTES {
-            // Fast foreground incremental commit: write only the small incremental segment + root
-            // delta manifest directly on the calling thread without waking worker threads, leaving
-            // index/tier compaction and exit-tail sealing to detached `blaze gc --background`.
+        if slices == 0
+            && lent.staged_segments_len() == 0
+            && lent.uncommitted_bytes() <= SMALL_COMMIT_BYTES
+            && !lent.has_unmapped_or_unsealed_segments()
+        {
+            // Fast foreground incremental commit: all existing segments are already mapped and
+            // sealed, so write only the small incremental segment + root delta manifest directly
+            // on the calling thread without waking worker threads.
             lent.commit_par(&Serial)?
         } else {
             let par = super::CxPar::new(&commit_cx);
@@ -1130,10 +1135,26 @@ mod qos_tests {
 
         let cfg2 = config(FileName::new("store").expect("a name"), &Settings::default(), Facts { boot: Some(2), nonce: 7778 }, alloc);
         let reopened = open(sim, cfg2, alloc).expect("reopen after small commit");
+        // Lazy reopen of an unsealed prior-boot segment MUST report unmapped/unsealed segments so
+        // `after_answer` passes `CxPar` rather than `&Serial` if verification is triggered.
+        assert!(
+            reopened.has_unmapped_or_unsealed_segments(),
+            "lazy reopen with unsealed prior-boot segment must not qualify for &Serial commit"
+        );
         for (k, expected) in items {
             let held = reopened.get(&blaze_cas::Key(k.0)).expect("get").expect("durable record");
             assert_eq!(held.bytes, expected);
         }
+        reopened.map_all().expect("map_all");
+        for _ in 0..2u8 {
+            if !reopened.seal_foreground().expect("seal_foreground") || !reopened.needs_seal() {
+                break;
+            }
+        }
+        assert!(
+            !reopened.has_unmapped_or_unsealed_segments(),
+            "once all segments are mapped and sealed, small commit may take &Serial fast path"
+        );
     }
 
     #[test]

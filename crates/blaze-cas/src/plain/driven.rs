@@ -207,7 +207,7 @@ pub struct Driven<D: Driver, A: Allocator + Clone> {
     own: Vec<Completion>,
     /// Each mapped segment opened once more for `pread` ([`Driven::get_into`]), native only.
     files: BTreeMap<FileName, std::fs::File>,
-    /// Commits whose targeted commit-root mapping did not settle in its four rounds and so
+    /// Commits whose targeted commit-root mapping did not settle within its bounded rounds and so
     /// mapped every segment ([`Driven::unsettled_root_maps`]).
     unsettled_root_maps: u32,
     /// The test's power cut ([`Driven::cut`]).
@@ -774,15 +774,17 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     }
 
     /// Maps ONLY the segments whose Ribbon filter matches pending `Liveness::Reached` root
-    /// edits in [`Plain::reused_par`], falling back to [`Driven::map_all_par`] only when committed
-    /// keys still require probing unfiltered `other_roots` (dead-key resurrection / cross-checkout).
+    /// edits in [`Plain::reused_par`], resolving `other_roots` via per-root Ribbon filters in
+    /// `O(matching segments)`.
     fn map_for_commit_roots_par<P: Par>(&mut self, par: &P) -> Result<(), StoreError> {
         if self.core.whole() && self.core.broken().is_none() && self.core.ready() {
             return Ok(());
         }
-        // Bounded to 4 targeted rounds (edited+prior roots -> changed+replaced indexes -> leaf
-        // keys -> final check); falls back to `map_all_par` if still not settled.
-        for _ in 0..4 {
+        // Bounded to `COMMIT_ROOT_MAP_ROUNDS` (6) targeted rounds (edited+prior roots ->
+        // changed+replaced indexes -> leaf keys -> Ribbon-matching other_roots -> bounded
+        // matching other_roots indexes -> final Ready check).
+        let rounds = Plain::<A>::COMMIT_ROOT_MAP_ROUNDS;
+        for _ in 0..rounds {
             let lost = self.core.report().lost.len();
             let now = self.driver.wall_ns();
             match self.core.map_for_commit_roots_par(now, par, &mut self.effects)? {
@@ -803,14 +805,13 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
                 }
             }
         }
-        // Not settled in four rounds: the whole map is the slower route, taken as before, and
-        // said by a span of its own and a count (`--stats` can print it), never silently.
+        // Not settled within bounded targeted rounds: fall back to whole map, counted and traced.
         self.unsettled_root_maps = self.unsettled_root_maps.saturating_add(1);
-        let _span = blaze_trace::info_span!("plain.commit_roots_unsettled", rounds = 4u32).entered();
+        let _span = blaze_trace::info_span!("plain.commit_roots_unsettled", rounds = rounds).entered();
         self.map_all_par(par)
     }
 
-    /// How many commits' targeted commit-root mapping did not settle in its four rounds, so
+    /// How many commits' targeted commit-root mapping did not settle within its bounded rounds, so
     /// that the commit mapped every segment (slower; the result is the same).
     pub fn unsettled_root_maps(&self) -> u32 {
         self.unsettled_root_maps
@@ -834,24 +835,20 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     }
 
     pub(super) fn commit_scoped_par<P: Par>(&mut self, scope: CommitScope, batches: &[&Batch], records: &[LentRecord<'_>], par: &P) -> Result<Committed<A>, StoreError> {
-        // After the answer: only map/verify segments that can conflict with the batch or pending
-        // roots being committed (Ribbon-filtered), unless `Plant::CommitMapsAll` or emergency
-        // auto-tier-merge requires a whole store.
+        // Strict foreground vs background boundary: foreground commits uphold an O(new bytes)
+        // complexity invariant — writing ONLY this run's delta segment + manifest flip with zero
+        // synchronous tier merging (`merged_bytes == 0`) and Ribbon-filtered segment mapping only.
+        // All tier compaction runs exclusively in detached `blaze gc --background` or explicit
+        // `compact*` / `fold_tiered_slice*` calls.
         let writing = self.core.holds_uncommitted() || batches.iter().any(|it| !it.is_empty()) || !records.is_empty();
+        #[cfg(test)]
         let mut auto_folded = false;
         if self.core.needs_whole_for_commit() {
             self.map_all_par(par)?;
         }
         if writing {
             #[cfg(test)]
-            let allow_auto = self.auto_merge;
-            #[cfg(not(test))]
-            let allow_auto = true;
-            // Routine tiered merging (`Plain::AUTO_TIER_MERGE_BG` = 24) runs asynchronously in
-            // detached `blaze gc --background`. Foreground commits only fold a synchronous slice
-            // at the emergency safety ceiling (`Plain::AUTO_TIER_MERGE_FG` = 128) so interactive
-            // `blaze check`/`test` commits never stall on multi-hundred-MB tier merges.
-            if scope == CommitScope::All && allow_auto && !self.core.slice_parked() && self.core.needs_auto_tier_merge() {
+            if scope == CommitScope::All && self.auto_merge && !self.core.slice_parked() && self.core.planted_foreground_tier_merge() {
                 self.map_all_par(par)?;
                 let now = self.driver.wall_ns();
                 if self.core.fold_tiered_slice(now, &mut self.effects)? {
@@ -861,6 +858,8 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             } else {
                 self.map_for_commit_par(batches, records, par)?;
             }
+            #[cfg(not(test))]
+            self.map_for_commit_par(batches, records, par)?;
         }
         if scope == CommitScope::All && !self.core.whole() {
             self.map_for_commit_roots_par(par)?;
@@ -871,6 +870,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         // right before submitting the first segment file effects to the driver.
         self.core.stamp_commit_write_start(self.driver.wall_ns());
         self.run_with_par("committing", batches, records, par)?;
+        #[cfg(test)]
         if auto_folded {
             drop(self.core.take_sliced());
         }
@@ -884,20 +884,32 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     /// slice bounded by [`super::SLICE_BYTES`], a tiered merge by the amortisation (module doc). Lowers the calling thread first ([`lower_this_thread`]): call it after
     /// the command has answered, or from a background helper, never before a build's first read.
     pub fn compact(&mut self, slices: u32) -> Result<Vec<Sliced, A>, StoreError> {
+        self.compact_par(slices, &Serial)
+    }
+
+    /// Parallel twin of [`Driven::compact`]: hashes streamed merged segments and verifies parked
+    /// segments through `par` at lowered thread priority.
+    pub fn compact_par<P: Par>(&mut self, slices: u32, par: &P) -> Result<Vec<Sliced, A>, StoreError> {
         lower_this_thread()?;
-        self.compact_foreground(slices)
+        self.compact_foreground_par(slices, par)
     }
 
     /// [`Driven::compact`] at the calling thread's current priority (no [`lower_this_thread`]):
     /// for foreground `blaze gc` or a caller that already manages thread QoS itself.
     pub fn compact_foreground(&mut self, slices: u32) -> Result<Vec<Sliced, A>, StoreError> {
+        self.compact_foreground_par(slices, &Serial)
+    }
+
+    /// Parallel twin of [`Driven::compact_foreground`]: runs compaction streaming BLAKE3 hashing
+    /// and parked-segment verification through `par`.
+    pub fn compact_foreground_par<P: Par>(&mut self, slices: u32, par: &P) -> Result<Vec<Sliced, A>, StoreError> {
         let mut out = Vec::new_in(self.core.alloc().clone());
         for _ in 0..slices {
             let lost = self.core.report().lost.len();
             if !self.core.compact(&mut self.effects) {
                 return Err(StoreError::Busy { phase: self.core.what() });
             }
-            self.run("compacting")?;
+            self.run_par("compacting", par)?;
             self.hand_losses(lost);
             let sliced = self.core.take_sliced().ok_or(StoreError::Unfinished { what: "a compaction slice" })?;
             out.push(sliced);
@@ -906,6 +918,25 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             }
         }
         Ok(out)
+    }
+
+    /// Explicitly runs one lossless tiered-merge slice ([`Plain::fold_tiered_slice`]) through
+    /// `par` and parks it for the next commit's flip. Foreground commits never invoke this
+    /// synchronously; it runs strictly via explicit maintenance or background GC.
+    pub fn fold_tiered_slice_par<P: Par>(&mut self, par: &P) -> Result<bool, StoreError> {
+        self.map_all_par(par)?;
+        let now = self.driver.wall_ns();
+        let lost = self.core.report().lost.len();
+        if self.core.fold_tiered_slice(now, &mut self.effects)? {
+            self.run_par("folding tiered slice", par)?;
+        }
+        self.hand_losses(lost);
+        Ok(self.core.slice_parked())
+    }
+
+    /// Serial twin of [`Driven::fold_tiered_slice_par`].
+    pub fn fold_tiered_slice(&mut self) -> Result<bool, StoreError> {
+        self.fold_tiered_slice_par(&Serial)
     }
 
     /// Read-only inspection of what a GC pass would reclaim now ([`Plain::plan_gc`]).
@@ -1014,6 +1045,12 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     /// unsealed-segment sealing past [`Plain::BG_GC_UNSEALED_SEGMENTS`] / [`Plain::BG_GC_UNSEALED_BYTES`].
     pub fn needs_bg_gc(&self, now_ns: u64) -> bool {
         self.core.needs_bg_gc(now_ns)
+    }
+
+    /// Whether any live local segment is unmapped, parked-unchecked, or unsealed
+    /// ([`Plain::has_unmapped_or_unsealed_segments`]).
+    pub fn has_unmapped_or_unsealed_segments(&self) -> bool {
+        self.core.has_unmapped_or_unsealed_segments()
     }
 
     /// [`Plain::index_beside`].

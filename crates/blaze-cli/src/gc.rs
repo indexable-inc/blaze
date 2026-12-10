@@ -709,10 +709,11 @@ pub(crate) fn run_with_probe(
             let cur_now_ns = clock.wall().as_ns();
             let active_sessions = scan_session_leases(cx, home.dir(), cur_now_ns, self_pid, probe, false);
             lent.set_external_reader_since(active_sessions.pin_cutoff_ns(cur_now_ns));
+            let par = crate::store::CxPar::new(cx);
             let ran = if opts.background {
-                lent.compact(remaining_slices)
+                lent.compact_par(remaining_slices, &par)
             } else {
-                lent.compact_foreground(remaining_slices)
+                lent.compact_foreground_par(remaining_slices, &par)
             }
             .map_err(|error| CliError::Store(StoreFailure::Place(PlaceError::Lent(error))))?;
             let mut aborted = false;
@@ -748,10 +749,11 @@ pub(crate) fn run_with_probe(
             .retired_ready
             > 0
         {
+            let par = crate::store::CxPar::new(cx);
             let cleanup = if opts.background {
-                lent.compact(1)
+                lent.compact_par(1, &par)
             } else {
-                lent.compact_foreground(1)
+                lent.compact_foreground_par(1, &par)
             }
             .map_err(|error| CliError::Store(StoreFailure::Place(PlaceError::Lent(error))))?;
             for slice in &cleanup {
