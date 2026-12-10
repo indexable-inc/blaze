@@ -2041,6 +2041,9 @@ fn export_par_bit_identical_across_worker_counts_macho_and_elf() {
                 Platform::LinuxArm64 | Platform::LinuxX86_64 => {
                     check::elf(&seq_out).expect("sequential ELF must validate");
                 }
+                Platform::WindowsX86_64 | Platform::WindowsArm64 => {
+                    crate::pe::verify_pe32plus(&seq_out).expect("sequential PE32+ must validate");
+                }
             }
             for workers in [2usize, 4, 8] {
                 let runner = ThreadExportRunner::new(workers);
@@ -2354,6 +2357,7 @@ fn assert_padded_sink_determinism(program: &RecordsProgramIn<'_>, platform: Plat
             Platform::MacosArm64 => { check::macho(&image).unwrap(); }
             Platform::LinuxArm64 => { check::elf(&image).unwrap(); }
             Platform::LinuxX86_64 => { check::elf_x86_64(&image).unwrap(); }
+            Platform::WindowsX86_64 | Platform::WindowsArm64 => { crate::pe::verify_pe32plus(&image).unwrap(); }
         }
         if let Some((base_image, base_slots)) = &baseline {
             assert_eq!(&image, base_image, "{platform:?}, {workers} workers, shuffled={shuffled}");
@@ -2459,6 +2463,7 @@ fn mold_parallel_linker_bit_identical_macho_arm64_elf_arm64_and_elf_x86_64() {
             match platform {
                 Platform::MacosArm64 => { check::macho(&out_4).expect("Mach-O ARM64 validates"); }
                 Platform::LinuxArm64 | Platform::LinuxX86_64 => { check::elf(&out_4).expect("ELF ARM64 validates"); }
+                Platform::WindowsX86_64 | Platform::WindowsArm64 => { crate::pe::verify_pe32plus(&out_4).expect("PE32+ validates"); }
             }
         }
 
@@ -3252,6 +3257,10 @@ fn producer_stamp_roundtrips_for_macho_and_elf_executables() {
             Platform::LinuxArm64 | Platform::LinuxX86_64 => {
                 check::elf(&def1).expect("ELF default producer passes check::elf");
                 check::elf(&cust1).expect("ELF custom producer passes check::elf");
+            }
+            Platform::WindowsX86_64 | Platform::WindowsArm64 => {
+                crate::pe::verify_pe32plus(&def1).expect("PE32+ default producer passes verify_pe32plus");
+                crate::pe::verify_pe32plus(&cust1).expect("PE32+ custom producer passes verify_pe32plus");
             }
         }
     }

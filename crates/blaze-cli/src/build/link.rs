@@ -125,6 +125,7 @@ impl<'c> LinkProgress<'c> {
         let platform_hint = match platform {
             Platform::MacosArm64 => "mach-o",
             Platform::LinuxArm64 | Platform::LinuxX86_64 => "elf",
+            Platform::WindowsX86_64 | Platform::WindowsArm64 => "pe32+",
         };
         Self {
             watch,

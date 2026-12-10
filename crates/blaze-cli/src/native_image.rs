@@ -65,14 +65,14 @@ impl LinkPlatform {
         }
     }
 
-    /// `blaze-export` standalone executable platform, or `None` for targets using PE32+ until
-    /// standalone PE export wiring lands in `blaze-export::export_par`.
+    /// `blaze-export` standalone executable platform for all five supported targets.
     pub(crate) const fn export_platform(self) -> Option<blaze_export::Platform> {
         match self {
             LinkPlatform::MachOArm64 => Some(blaze_export::Platform::MacosArm64),
             LinkPlatform::Elf64Arm64 => Some(blaze_export::Platform::LinuxArm64),
             LinkPlatform::Elf64X86_64 => Some(blaze_export::Platform::LinuxX86_64),
-            LinkPlatform::Pe32PlusArm64 | LinkPlatform::Pe32PlusX86_64 => None,
+            LinkPlatform::Pe32PlusArm64 => Some(blaze_export::Platform::WindowsArm64),
+            LinkPlatform::Pe32PlusX86_64 => Some(blaze_export::Platform::WindowsX86_64),
         }
     }
 
@@ -253,7 +253,7 @@ mod tests {
                 LinkPlatform::Pe32PlusArm64,
                 ObjectFormat::CoffPe32Plus,
                 None,
-                None,
+                Some(blaze_export::Platform::WindowsArm64),
                 Some(PeArch::Aarch64),
             ),
             (
@@ -261,7 +261,7 @@ mod tests {
                 LinkPlatform::Pe32PlusX86_64,
                 ObjectFormat::CoffPe32Plus,
                 None,
-                None,
+                Some(blaze_export::Platform::WindowsX86_64),
                 Some(PeArch::X86_64),
             ),
         ];

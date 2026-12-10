@@ -3,7 +3,7 @@
 set -euo pipefail
 die() { echo "::error::$*" >&2; exit 1; }
 
-targets=(aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin)
+targets=(aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc)
 if [[ "$ARM64_ONLY" == true ]]; then targets=(aarch64-unknown-linux-gnu); fi
 pinned_toolchain="${PINNED_TOOLCHAIN:-$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)}"
 [[ "$pinned_toolchain" =~ ^[0-9a-f]{64}$ ]] || die "invalid pinned toolchain digest: '$pinned_toolchain'"
@@ -31,13 +31,15 @@ verify_gz_stream_sidecar() {
 all_present=true
 verified=0
 for target in "${targets[@]}"; do
-  base="blaze-$TAG-$target"
+  ext=""
+  if [[ "$target" == *-pc-windows-msvc ]]; then ext=".exe"; fi
+  base="blaze-$TAG-$target$ext"
   if [[ ! -s "out/$base.gz" ]]; then
     all_present=false
     continue
   fi
   verify_gz_stream_sidecar "$base"
-  for companion in "blaze-launcher-$TAG-$target" "blaze-fact-shim-$TAG-$target"; do
+  for companion in "blaze-launcher-$TAG-$target$ext" "blaze-fact-shim-$TAG-$target$ext"; do
     [[ -s "out/$companion.gz" ]] || die "missing companion binary stream $companion.gz"
     verify_gz_stream_sidecar "$companion"
   done

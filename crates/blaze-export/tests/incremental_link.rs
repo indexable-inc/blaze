@@ -228,6 +228,7 @@ fn verify_image(platform: Platform, image: &[u8]) {
         Platform::MacosArm64 => { blaze_export::check::macho(image).unwrap(); }
         Platform::LinuxArm64 => { blaze_export::check::elf(image).unwrap(); }
         Platform::LinuxX86_64 => { blaze_export::check::elf_x86_64(image).unwrap(); }
+        Platform::WindowsX86_64 | Platform::WindowsArm64 => { blaze_export::pe::verify_pe32plus(image).unwrap(); }
     }
 }
 

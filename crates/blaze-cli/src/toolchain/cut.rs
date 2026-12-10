@@ -34,6 +34,7 @@ const CANONICAL_RELEASE_TARGETS: &[&str] = &[
     "aarch64-apple-darwin",
     "aarch64-unknown-linux-gnu",
     "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
     "wasm64-blaze-wasip1",
 ];
 

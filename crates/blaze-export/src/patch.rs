@@ -128,6 +128,9 @@ fn plan<'a, R: ExportRunner>(
         return Err(Refusal::ImageMismatch);
     }
     let platform = previous.platform();
+    if platform.is_windows() {
+        return Err(Refusal::ImageMismatch);
+    }
     let x86 = platform.is_x86_64();
     let signature = if platform == Platform::MacosArm64 {
         let parsed = macho::inspect_macho_for_patch(image, previous.text_at, previous.text_len)

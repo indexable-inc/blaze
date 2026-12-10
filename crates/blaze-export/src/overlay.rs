@@ -316,6 +316,8 @@ impl<'a, 'b> OverlayManifest<'a, 'b> {
             0 => Platform::MacosArm64,
             1 => Platform::LinuxArm64,
             2 => Platform::LinuxX86_64,
+            3 => Platform::WindowsX86_64,
+            4 => Platform::WindowsArm64,
             value => return Err(OverlayCodecError::InvalidPlatform { value }),
         };
         let flags = r.u32()?;
@@ -433,6 +435,8 @@ pub fn encode_overlay<'a>(
         Platform::MacosArm64 => 0,
         Platform::LinuxArm64 => 1,
         Platform::LinuxX86_64 => 2,
+        Platform::WindowsX86_64 => 3,
+        Platform::WindowsArm64 => 4,
     };
     out.extend_from_slice(OVERLAY_MAGIC);
     out.extend_from_slice(&OVERLAY_VERSION.to_le_bytes());
@@ -557,6 +561,7 @@ pub fn executable_matches_slots_identity(exe_bytes: &[u8], slots: &SlotTable<'_>
                 expected,
             )
         }
+        Platform::WindowsX86_64 | Platform::WindowsArm64 => false,
     }
 }
 

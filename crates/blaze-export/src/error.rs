@@ -123,6 +123,11 @@ pub enum ExportError {
     StaticPieDynamicLibrary { name: [u8; 64], name_len: u8 },
     /// A `StaticPie` ELF cannot carry non-`RELATIVE` dynamic relocations (e.g. `TLSDESC` / `TPREL`).
     StaticPieUnsupportedReloc { at: u64 },
+    /// Windows PE32+ image emission failed with a typed [`crate::pe::PeEmitError`].
+    PeEmit(crate::pe::PeEmitError),
+    /// Rust `TlsRuntime` startup synthesis is not yet supported on Windows PE32+ (uses FLS/TLS
+    /// directories rather than `pthread_key_create`).
+    WindowsTlsUnsupported { platform: Platform },
 }
 
 fn copy_inline_utf8(raw: &[u8]) -> ([u8; 64], u8) {
@@ -224,6 +229,8 @@ fn platform_label(platform: Platform) -> &'static str {
         Platform::MacosArm64 => "MacosArm64",
         Platform::LinuxArm64 => "LinuxArm64",
         Platform::LinuxX86_64 => "LinuxX86_64",
+        Platform::WindowsX86_64 => "WindowsX86_64",
+        Platform::WindowsArm64 => "WindowsArm64",
     }
 }
 
@@ -402,6 +409,13 @@ impl fmt::Display for ExportError {
                 f.write_str("export: static-PIE ELF refuses non-RELATIVE dynamic relocation at 0x")?;
                 f.write_str(hex_u64_str(at, &mut hex_buf))?;
                 f.write_str(": only R_*_RELATIVE self-relocations are supported without ld.so")
+            }
+            ExportError::PeEmit(err) => {
+                write!(f, "export: PE32+ image emission failed: {err:?}")
+            }
+            ExportError::WindowsTlsUnsupported { platform } => {
+                f.write_str("export: Rust TlsRuntime startup initialization is not supported yet on ")?;
+                f.write_str(platform_label(platform))
             }
         }
     }
