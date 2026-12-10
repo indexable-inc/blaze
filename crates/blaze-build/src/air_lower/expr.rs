@@ -309,7 +309,10 @@ using alloc: Alloc<'a> {
             Expr::Lit(lit) => self.literal(expr, lit),
             Expr::Paren(inner) => self.operand(inner),
             _ => {
-                if matches!(self.expr_def(expr), Some(Def::Static(..))) {
+                if matches!(
+                    self.expr_def(expr),
+                    Some(Def::Static(item, _)) if !self.is_extern_weak_static(item)
+                ) {
                     return Err(malformed(
                         "a static lowered as a temporary value instead of a place",
                     ));
@@ -325,6 +328,10 @@ using alloc: Alloc<'a> {
         }
     }
 
+    fn is_extern_weak_static(&self, item: ItemKey) -> bool {
+        self.adts.static_item(item).is_some_and(|facts| facts.extern_weak)
+    }
+
     fn classify_place_expr(&self, expr: ExprId) -> Result<Option<PlaceKind>, BuildError> {
         Ok(match self.expr(expr)? {
             Expr::Local(pat) => Some(PlaceKind::Local(pat)),
@@ -333,7 +340,9 @@ using alloc: Alloc<'a> {
             Expr::Index { base, index } => Some(PlaceKind::Index { base, index }),
             Expr::Unary { op: RustUn::Deref, operand } => Some(PlaceKind::Deref { operand }),
             Expr::Path(_) => match self.expr_def(expr) {
-                Some(Def::Static(item, mutbl)) => Some(PlaceKind::Static { item, mutbl }),
+                Some(Def::Static(item, mutbl)) if !self.is_extern_weak_static(item) => {
+                    Some(PlaceKind::Static { item, mutbl })
+                }
                 _ => None,
             },
             _ => None,
@@ -510,6 +519,9 @@ using alloc: Alloc<'a> {
             PlaceKind::Static { item, mutbl } => {
                 let facts =
                     self.adts.static_item(item).ok_or(BuildError::NoStatic { expr, item })?;
+                if facts.extern_weak {
+                    return Err(malformed("an extern_weak static lowered as a memory place"));
+                }
                 let ground = self.ground_types[ty.index()];
                 let ptr = self.new_type(PNode::Ptr(mutbl, ground))?;
                 let item = self.item(item, ref_kind::STATIC)?;
@@ -1799,9 +1811,18 @@ using alloc: Alloc<'a> {
                     return self.aggregate(expr, dest, &[], AggregateKind::Adt(variant));
                 }
                 Some(Def::Const(_) | Def::TyParam(_)) => self.const_path_kind(expr)?,
-                Some(Def::Static(..)) => {
-                    let place = self.place(expr)?;
-                    return self.assign(dest, Value::Use(self.consume(place)?), span);
+                Some(Def::Static(item, _)) => {
+                    let facts =
+                        self.adts.static_item(item).ok_or(BuildError::NoStatic { expr, item })?;
+                    if facts.extern_weak {
+                        if facts.thread_local {
+                            return Err(self.unsupported(expr, "a thread-local extern_weak static"));
+                        }
+                        ConstKind::StaticAddr(self.item(item, ref_kind::STATIC)?)
+                    } else {
+                        let place = self.place(expr)?;
+                        return self.assign(dest, Value::Use(self.consume(place)?), span);
+                    }
                 }
                 _ => return Err(self.unsupported(expr, "an unresolved AIR value path")),
             }

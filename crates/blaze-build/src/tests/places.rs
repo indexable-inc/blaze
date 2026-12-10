@@ -370,3 +370,117 @@ fn a_static_method_call_borrows_the_static_place_without_stack_copy() {
     );
     assert_eq!(built.statics.as_slice(), &[counter_static]);
 }
+
+/// Foreign `#[linkage = "extern_weak"]` statics (e.g. Linux `std`'s `__cxa_thread_atexit_impl:
+/// Option<extern "C" fn(...)>` and `__dso_handle: *mut u8`) evaluate directly to the symbol's
+/// address (or null when undefined) and MUST NEVER emit a `load` dereferencing the symbol's
+/// `data_addr` (which would read machine-code prologue bytes as a function pointer and jump to
+/// an unaligned PC -> SIGBUS, or dereference null -> SIGSEGV).
+#[test]
+fn extern_weak_static_evaluates_to_symbol_address_without_deref() {
+    let mut w = TestWorld::new();
+    let weak_ptr_static = ItemKey(60);
+    let weak_fn_static = ItemKey(61);
+    let normal_ptr_static = ItemKey(62);
+    let u8_ptr = PNode::Ptr(Mutbl::Mut, w.ty(U8));
+    let u32_ty = w.ty(U32);
+    let fn_sig = w.types.intern_list(&[u32_ty]).expect("fn sig list");
+    let c_fn_ptr = PNode::FnPtr(
+        fn_sig,
+        blaze_typeck::FnPtrHeader { abi: blaze_typeck::Abi::C, safety: blaze_typeck::Safety::Unsafe, c_variadic: false },
+    );
+    w.enum_(70, &[("None", CtorKind::Unit, &[]), ("Some", CtorKind::Tuple, &[("0", c_fn_ptr)])]);
+    let opt_fn = PNode::Adt(ItemKey(70), List::EMPTY);
+
+    w.func(1, "main", &[], u8_ptr);
+    w.func(60, "WEAK_PTR", &[], u8_ptr);
+    w.func(61, "WEAK_FN", &[], opt_fn);
+    w.func(62, "NORMAL_PTR", &[], u8_ptr);
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.statics.0.push((
+            weak_ptr_static,
+            StaticItem { thread_local: false, mutable: false, extern_weak: true },
+        ));
+        w.statics.0.push((
+            weak_fn_static,
+            StaticItem { thread_local: false, mutable: false, extern_weak: true },
+        ));
+        w.statics.0.push((
+            normal_ptr_static,
+            StaticItem { thread_local: false, mutable: false, extern_weak: false },
+        ));
+    }
+
+    // 1. Pointer-typed `extern_weak` static (`__dso_handle: *mut u8`): returns `data_addr` directly,
+    //    with zero loads from the static address.
+    let mut b_ptr = BodyBuf::new();
+    let p_path = b_ptr.path("WEAK_PTR");
+    let p_expr = b_ptr.e(Expr::Path(p_path));
+    let p_root = b_ptr.block(&[], Some(p_expr));
+    let built_ptr = build(&w, &b_ptr, p_root).unwrap_or_else(|e| panic!("{e}"));
+    let text_ptr = blaze_lir::print(built_ptr.func.view());
+    assert!(text_ptr.contains("data_addr"), "expected data_addr for WEAK_PTR:\n{text_ptr}");
+    assert!(
+        !text_ptr.contains("load"),
+        "extern_weak pointer static must not dereference its symbol address:\n{text_ptr}"
+    );
+    assert_eq!(built_ptr.statics.as_slice(), &[weak_ptr_static]);
+
+    // 2. Niche-enum `extern_weak` static (`Option<unsafe extern "C" fn() -> u32>`): stores
+    //    `data_addr` into a temp slot rather than loading/copying bytes from `data_addr`.
+    let mut w_opt = TestWorld::new();
+    let u32_ty2 = w_opt.ty(U32);
+    let fn_sig2 = w_opt.types.intern_list(&[u32_ty2]).expect("fn sig list");
+    let c_fn_ptr2 = PNode::FnPtr(
+        fn_sig2,
+        blaze_typeck::FnPtrHeader { abi: blaze_typeck::Abi::C, safety: blaze_typeck::Safety::Unsafe, c_variadic: false },
+    );
+    w_opt.enum_(70, &[("None", CtorKind::Unit, &[]), ("Some", CtorKind::Tuple, &[("0", c_fn_ptr2)])]);
+    let opt_fn2 = PNode::Adt(ItemKey(70), List::EMPTY);
+    w_opt.func(1, "main", &[], opt_fn2);
+    w_opt.func(61, "WEAK_FN", &[], opt_fn2);
+    with alloc = blaze_own::testing::heap().alloc() {
+        w_opt.statics.0.push((
+            weak_fn_static,
+            StaticItem { thread_local: false, mutable: false, extern_weak: true },
+        ));
+    }
+    let mut b_opt = BodyBuf::new();
+    let f_path = b_opt.path("WEAK_FN");
+    let f_expr = b_opt.e(Expr::Path(f_path));
+    let f_root = b_opt.block(&[], Some(f_expr));
+    let built_opt = build(&w_opt, &b_opt, f_root).unwrap_or_else(|e| panic!("{e}"));
+    let text_opt = blaze_lir::print(built_opt.func.view());
+    assert!(text_opt.contains("data_addr"), "expected data_addr for WEAK_FN:\n{text_opt}");
+    let addr_val = text_opt
+        .lines()
+        .find_map(|line| {
+            line.contains("data_addr")
+                .then(|| line.trim().split_whitespace().next())
+                .flatten()
+        })
+        .expect("data_addr result SSA name");
+    let derefs_sym = text_opt.lines().any(|line| {
+        (line.contains("load") || line.contains("memcpy") || line.contains("memmove"))
+            && line.contains(addr_val)
+    });
+    assert!(
+        !derefs_sym,
+        "extern_weak Option<fn> static must never dereference `{addr_val}`:\n{text_opt}"
+    );
+    assert_eq!(built_opt.statics.as_slice(), &[weak_fn_static]);
+
+    // 3. Control: ordinary (non-extern_weak) pointer static MUST still load from `data_addr`.
+    let mut b_norm = BodyBuf::new();
+    let n_path = b_norm.path("NORMAL_PTR");
+    let n_expr = b_norm.e(Expr::Path(n_path));
+    let n_root = b_norm.block(&[], Some(n_expr));
+    let built_norm = build(&w, &b_norm, n_root).unwrap_or_else(|e| panic!("{e}"));
+    let text_norm = blaze_lir::print(built_norm.func.view());
+    assert!(text_norm.contains("data_addr"), "expected data_addr for NORMAL_PTR:\n{text_norm}");
+    assert!(
+        text_norm.contains("load"),
+        "control non-extern_weak static must load from its memory address:\n{text_norm}"
+    );
+    assert_eq!(built_norm.statics.as_slice(), &[normal_ptr_static]);
+}
