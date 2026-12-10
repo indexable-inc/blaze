@@ -38,7 +38,6 @@
 extern crate alloc;
 pub mod attested;
 pub mod auth;
-mod casefold;
 pub mod correct;
 pub mod digest;
 pub mod drive;
@@ -49,11 +48,11 @@ pub mod local;
 // A pinned native input's archive verified, unpacked and checked against its tree pin.
 pub mod native;
 pub mod machine;
-pub mod pack;
+pub use blaze_pack::pack;
 pub mod p2p_swarm;
 pub mod peer;
 pub mod pkg_index;
-pub mod plan;
+pub use blaze_pack::plan;
 pub mod delta_sync;
 pub mod remote_cas;
 pub mod remote_spec;

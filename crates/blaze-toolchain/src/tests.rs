@@ -1,7 +1,7 @@
 //! The record round-trips and refuses what is not its own; the shelf names what is wrong.
 
-use blaze_fetch::pack::{Builder, Kind, Limits};
-use blaze_fetch::{Mode, PackView};
+use blaze_pack::pack::{Builder, Kind, Limits};
+use blaze_pack::{Mode, PackView};
 use blaze_own::{AString, AVec, Alloc, BTreeMap, CollectIn};
 
 use crate::record::{self, CrateIn, RecordRefused, Role, TargetIn, UnitIn, UnitKind};

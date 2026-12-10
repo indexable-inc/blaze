@@ -17,7 +17,8 @@ doctest = false
 # The allocator as a value and the owning types the record is made in.
 blaze-own.workspace = true
 # The pack form each crate's files are in, read in place; BLAKE3; a `.crate`'s record.
-blaze-fetch.workspace = true
+# Directly on `blaze-pack`, severing the 36K LOC `blaze-fetch` + HTTP/git/tar/bzip2 choke edge.
+blaze-pack.workspace = true
 # A pack's refusal in words (`Show`).
 blaze-text.workspace = true
 # A shelf file's 64-digit name (`Hex`, `parse_hex`, `PINNED` at compile time).

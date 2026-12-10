@@ -218,32 +218,7 @@ fn hex_inline<const N: usize>(bytes: &[u8]) -> FixedString<N> {
     out
 }
 
-/// Plain BLAKE3 of some bytes, as `b3sum` prints it: what the store files an object by.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
-pub struct Blake3(pub [u8; 32]);
-
-impl Blake3 {
-    pub fn of(bytes: &[u8]) -> Blake3 {
-        Blake3(blaze_ids::b3::hash(bytes))
-    }
-
-    /// As a store key's input. A plain BLAKE3, not a derive-key one: only a key built in this
-    /// crate's own schema reads it.
-    pub fn id(&self) -> blaze_ids::ContentId {
-        blaze_ids::ContentId(self.0)
-    }
-
-    /// The 64 hex digits, lower case, inline.
-    pub fn hex(&self) -> FixedString<64> {
-        hex_inline(&self.0)
-    }
-}
-
-impl fmt::Display for Blake3 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "blake3:{}", blaze_hex::Hex(&self.0))
-    }
-}
+pub use blaze_pack::Blake3;
 
 /// The pinned algorithm's hasher and BLAKE3's, fed together: bytes are read once, whatever
 /// the pin is in. A blake3 pin is one hasher, the store's.

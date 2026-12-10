@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::{path::{Path, PathBuf}, process::ExitCode};
 use std::time::Instant;
 
-use blaze_fetch::{PackView, SourceId};
+use blaze_pack::{PackView, SourceId};
 use blaze_manifest::layout::{Entry, Layout, Need, Pass as LayoutPass};
 use blaze_manifest::lock::{Lock, LockId, LockSource};
 use blaze_own::{AVec, Alloc};
@@ -265,8 +265,8 @@ impl<'a> SourceTexts<'a> for Texts {
                 full.push_str(rest);
                 let file = view.read(full.as_str(), self.alloc).ok()??;
                 match file.bytes {
-                    blaze_fetch::FileBytes::Borrowed(b) => core::str::from_utf8(b).ok(),
-                    blaze_fetch::FileBytes::Owned(v) => core::str::from_utf8(v.leak_static()).ok(),
+                    blaze_pack::FileBytes::Borrowed(b) => core::str::from_utf8(b).ok(),
+                    blaze_pack::FileBytes::Owned(v) => core::str::from_utf8(v.leak_static()).ok(),
                 }
             }
         }

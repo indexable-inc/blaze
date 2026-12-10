@@ -17,6 +17,8 @@ doctest = false
 blaze-hash.workspace = true
 # A boot id's UUID digits read (`boot`).
 blaze-hex.workspace = true
+# blaze's one `#![no_std]` lock home (`Lock`, `ReadLock`, `Signal`, wait-for graph, stall analysis).
+blaze-lock.workspace = true
 blaze-machine.workspace = true
 blaze-mem.workspace = true
 # D169's meter: an effect's kind (`Effect::metered`), opens (descriptors.rs), lock waits

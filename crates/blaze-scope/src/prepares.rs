@@ -5,7 +5,7 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use blaze_core::lock::ReadLock;
+use blaze_lock::ReadLock;
 use blaze_expand::{Call, ExpandCx, ExpandError, Expanded, MacroDefinition, Prepared, expand, expand_prepared, prepare};
 use blaze_zir::nested::TextualEffect;
 use blaze_hash::HashMap;

@@ -440,6 +440,7 @@ blaze-lex = { path = "crates/blaze-lex" }
 blaze-lint = { path = "crates/blaze-lint" }
 blaze-lint-defs = { path = "crates/blaze-lint-defs", version = "0.0.0" }
 blaze-lir = { path = "crates/blaze-lir" }
+blaze-lock = { path = "crates/blaze-lock" }
 blaze-machine = { path = "crates/blaze-machine" }
 blaze-manifest = { path = "crates/blaze-manifest" }
 blaze-math = { path = "crates/blaze-math" }
@@ -450,6 +451,7 @@ blaze-meter = { path = "crates/blaze-meter" }
 blaze-native = { path = "crates/blaze-native" }
 blaze-new = { path = "crates/blaze-new" }
 blaze-own = { path = "crates/blaze-own" }
+blaze-pack = { path = "crates/blaze-pack" }
 blaze-parquet = { path = "crates/blaze-parquet" }
 blaze-paths = { path = "crates/blaze-paths" }
 blaze-pbr = { path = "crates/blaze-pbr" }

@@ -57,10 +57,10 @@ blaze-manifest = { workspace = true, default-features = false }
 blaze-toolchain.workspace = true
 # units.rs: `PackageEdition`, a unit's edition, for `implicit`.
 edition.workspace = true
-# resolve.rs, crate_scope.rs, prepares.rs, expansions.rs: `lock::{Lock, ReadLock, Signal}`, the
-# tree's one lock home, between the solver's threads and the ready queue's workers. Below bstd,
-# and it names no crate of the item layer: no cycle.
-blaze-core.workspace = true
+# resolve.rs, crate_scope.rs, prepares.rs, expansions.rs: `blaze_lock::{Lock, ReadLock, Signal}`,
+# the tree's one `#![no_std]` lock home, between the solver's threads and the ready queue's
+# workers. Severs the 108K LOC choke edge to `blaze-core`.
+blaze-lock.workspace = true
 
 [dev-dependencies]
 blaze-sim.workspace = true
@@ -76,7 +76,7 @@ blaze-surface = { workspace = true, features = ["testing"] }
 # examples/crates.rs: the workspaces' manifests read through `layout::Layout` (sans-IO).
 blaze-manifest = { workspace = true, default-features = false }
 # examples/workspace.rs: `PackView`, a registry package's and a toolchain crate's files, read in place.
-blaze-fetch.workspace = true
+blaze-pack.workspace = true
 # examples/crates.rs: `PackageEdition`, `BlazeEdition::prelude`: what a blaze edition puts in scope.
 edition.workspace = true
 # examples/workspace.rs and crates.rs: a record's file name and a digest's short digits.

@@ -14,6 +14,8 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
+# Content-addressed source packs (`PackView`, `Builder`, `SourceId`, `Plan`, `Blake3`, `Cut`).
+blaze-pack.workspace = true
 # The allocator as a value and the owning types every table here is kept in.
 blaze-own.workspace = true
 # Explicit typestate sans-IO machine ABI, state-graph verifier, and Script test handler.

@@ -17,7 +17,7 @@
 
 use core::time::Duration;
 
-use blaze_core::lock::{Lock, LockGuard, Signal};
+use blaze_lock::{Lock, LockGuard, Signal};
 use blaze_format::FormatError;
 use blaze_hash::HashMap;
 use blaze_hash::cap::{Map, Set};

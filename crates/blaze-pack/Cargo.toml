@@ -1,0 +1,38 @@
+[package]
+name = "blaze-pack"
+description = "Content-addressed source pack records (`BLZFPK04`), zero-copy `PackView` reader, `Builder`, tree listing rules, BLAKE3 digest, and lock-to-source `SourceId`/`Plan` (extracted from `blaze-fetch` so `blaze-toolchain`, `blaze-unit-graph`, and `blaze-scope` pull zero HTTP/git/tar/bzip2 crates)"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+# Git commit object id (`Oid`) for `SourceId::Git` and `plan::Unit::Git`.
+blaze-git-fetch.workspace = true
+# Hex encoding/decoding for BLAKE3 digests and tree listings.
+blaze-hex.workspace = true
+# Record keys (`Hasher`, `ContentId`) and BLAKE3 hashing.
+blaze-ids.workspace = true
+# Lock file reader (`Lock`, `LockId`, `LockSource`, `Checksum`) for `plan`.
+blaze-manifest = { workspace = true, default-features = false }
+# Explicit allocator handles and owning containers (`Alloc`, `Bump`, `Vec`, `String`, `FixedString`).
+blaze-own.workspace = true
+# Text formatting without `core::fmt` (`Show`, `Put`, `Writes`).
+blaze-text.workspace = true
+# Unicode NFD decomposition for case- and normalization-insensitive path collision checks.
+blaze-unicode.workspace = true
+# RFC 8878 Zstandard + Rust dictionary for per-file payload compression in `BLZFPK04` packs.
+blaze-zstd.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

@@ -254,7 +254,7 @@ fn version_text(version: &str) -> bool {
 
 /// An `https://` URL made only of unreserved characters, `/` and `:`, with no `..`, no
 /// credentials (`@`), no query and no fragment: one that names a repository and nothing else.
-pub(crate) fn repo_url(url: &str) -> bool {
+pub fn repo_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else { return false };
     (1..=512).contains(&rest.len())
         && !rest.starts_with('/')
@@ -271,7 +271,7 @@ fn commit_id(hex: &str) -> Option<Oid> {
 }
 
 /// 64 lowercase hex digits as 32 bytes.
-pub(crate) fn hex32(hex: &[u8]) -> Option<[u8; 32]> {
+pub fn hex32(hex: &[u8]) -> Option<[u8; 32]> {
     if hex.len() != 64 {
         return None;
     }

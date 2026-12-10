@@ -34,30 +34,7 @@ use crate::digest::Blake3;
 /// second value under the old one's key.
 pub(crate) const HEADER: &str = "blaze tree 3\n";
 
-/// What a listed path is.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Kind {
-    File,
-    Exec,
-    Link,
-    /// A git submodule (gitlink, mode `0o160000`): its bytes are its 20-byte pinned commit SHA-1.
-    Submodule,
-}
-
-impl Kind {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Kind::File => "file",
-            Kind::Exec => "exec",
-            Kind::Link => "link",
-            Kind::Submodule => "submodule",
-        }
-    }
-
-    fn named(name: &str) -> Option<Kind> {
-        [Kind::File, Kind::Exec, Kind::Link, Kind::Submodule].into_iter().find(|it| it.name() == name)
-    }
-}
+pub use blaze_pack::tree::Kind;
 
 /// One line of a listing.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -158,9 +135,9 @@ pub(crate) fn fold(path: &str) -> String {
     blaze_unicode::nfd(path, &mut decomposed);
     let mut folded = String::with_capacity(decomposed.len()); // alloc: as above
     for it in decomposed.chars() {
-        match crate::casefold::FOLD.binary_search_by_key(&it, |row| row.0) {
-            Ok(at) => folded.push_str(crate::casefold::FOLD[at].1),
-            Err(_) => folded.push(it),
+        match blaze_pack::tree::casefold_char(it) {
+            Some(folded_str) => folded.push_str(folded_str),
+            None => folded.push(it),
         }
     }
     decomposed.clear();

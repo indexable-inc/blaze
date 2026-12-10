@@ -627,6 +627,7 @@ dependencies = [
  "blaze-hash",
  "blaze-hex",
  "blaze-ids",
+ "blaze-lock",
  "blaze-machine",
  "blaze-mem",
  "blaze-meter",
@@ -838,6 +839,7 @@ dependencies = [
  "blaze-manifest",
  "blaze-mem",
  "blaze-own",
+ "blaze-pack",
  "blaze-pqc",
  "blaze-semver",
  "blaze-sha1",
@@ -1309,6 +1311,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-lock"
+version = "0.0.0"
+dependencies = [
+ "blaze-check",
+ "blaze-hash",
+ "blaze-meter",
+ "blaze-own",
+ "blaze-sim",
+ "blaze-spin",
+ "blaze-sys",
+]
+
+[[package]]
 name = "blaze-machine"
 version = "0.0.0"
 dependencies = [
@@ -1413,6 +1428,20 @@ dependencies = [
  "blaze-fixed",
  "blaze-memchr",
  "blaze-sim",
+]
+
+[[package]]
+name = "blaze-pack"
+version = "0.0.0"
+dependencies = [
+ "blaze-git-fetch",
+ "blaze-hex",
+ "blaze-ids",
+ "blaze-manifest",
+ "blaze-own",
+ "blaze-text",
+ "blaze-unicode",
+ "blaze-zstd",
 ]
 
 [[package]]
@@ -1640,19 +1669,19 @@ version = "0.0.0"
 dependencies = [
  "blaze-build-script",
  "blaze-columns",
- "blaze-core",
  "blaze-expand",
- "blaze-fetch",
  "blaze-format",
  "blaze-hash",
  "blaze-hex",
  "blaze-id",
  "blaze-ids",
  "blaze-leb128",
+ "blaze-lock",
  "blaze-manifest",
  "blaze-mem",
  "blaze-memchr",
  "blaze-own",
+ "blaze-pack",
  "blaze-paths",
  "blaze-sim",
  "blaze-surface",
@@ -2106,9 +2135,9 @@ dependencies = [
 name = "blaze-toolchain"
 version = "0.0.0"
 dependencies = [
- "blaze-fetch",
  "blaze-hex",
  "blaze-own",
+ "blaze-pack",
  "blaze-paths",
  "blaze-text",
  "blaze-unit-graph",
@@ -2179,12 +2208,12 @@ name = "blaze-unit-graph"
 version = "0.0.0"
 dependencies = [
  "blaze-cond",
- "blaze-fetch",
  "blaze-git-fetch",
  "blaze-hex",
  "blaze-ids",
  "blaze-manifest",
  "blaze-own",
+ "blaze-pack",
  "blaze-semver",
  "blaze-sim",
  "blaze-text",

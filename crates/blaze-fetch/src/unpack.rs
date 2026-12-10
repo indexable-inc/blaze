@@ -68,38 +68,7 @@ impl Limits {
     };
 }
 
-/// A name cut to 96 bytes, for an error.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Cut {
-    bytes: [u8; 96],
-    len: u8,
-}
-
-impl Cut {
-    pub fn of(raw: &[u8]) -> Cut {
-        let len = raw.len().min(96);
-        let mut bytes = [0; 96];
-        bytes[..len].copy_from_slice(&raw[..len]);
-        Cut { bytes, len: len as u8 }
-    }
-
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes[..usize::from(self.len)]
-    }
-}
-
-impl Show for Cut {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.byte(b'`');
-        for chunk in self.bytes().utf8_chunks() {
-            out.str(chunk.valid());
-            if !chunk.invalid().is_empty() {
-                out.str("\u{fffd}");
-            }
-        }
-        out.byte(b'`');
-    }
-}
+pub use blaze_pack::Cut;
 
 /// Why an archive made no record.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -297,7 +266,8 @@ pub fn crate_record_in<'a, S: Sink>(
         crate_room(archive, limits).stated
     };
     let mut builder =
-        Builder::with_sink(pack::Kind::Crate, sha256, limits.pack, room, out, alloc).map_err(UnpackError::Pack)?;
+        Builder::with_sink_planted(pack::Kind::Crate, sha256, limits.pack, room, out, alloc, planted_size)
+            .map_err(UnpackError::Pack)?;
     let mut reader = Reader::new_in(tar_limits, alloc);
     // The folder every entry is under: `name-version/`.
     let mut top: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);

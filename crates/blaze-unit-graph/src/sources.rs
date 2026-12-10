@@ -32,7 +32,7 @@
 
 use core::fmt;
 
-use blaze_fetch::{PackRefused, PackView, Skip, SourceId, plan};
+use blaze_pack::{Cut, Mode, PackRefused, PackView, Skip, SourceId, plan};
 use blaze_git_fetch::Oid;
 use blaze_manifest::layout::{Entry, Layout, LayoutError, Need, Pass as LayoutPass, Units};
 use blaze_manifest::lock::{Lock, LockId, LockSource};
@@ -427,7 +427,7 @@ fn member_version<'m>(m: &'m blaze_manifest::layout::Member<'_>) -> &'m str {
 fn scan<'a>(view: &PackView<'_>, package: &str, version: &Text<'a>, alloc: Alloc<'a>) -> Result<AVec<'a, (Text<'a>, Text<'a>)>, SourceError<'a>> {
     let mut out = Vec::new_in(alloc);
     for entry in view.entries() {
-        if entry.mode == blaze_fetch::Mode::Submodule {
+        if entry.mode == Mode::Submodule {
             continue;
         }
         let dir = match entry.path {
@@ -491,13 +491,13 @@ fn lay_out<'a>(view: &PackView<'_>, start: &str, package: &str, version: &Text<'
 /// The entries of directory `dir` of a record (`""` is its root): the first path segment after
 /// `dir/` of each file under it. Files are sorted by path, so the files under one entry are
 /// together; `None` when no file is under `dir`.
-fn listing<'v, 'a>(view: &PackView<'v>, dir: &str, alloc: Alloc<'a>) -> Result<Option<AVec<'a, Entry<'v>>>, blaze_fetch::PackRefused> {
+fn listing<'v, 'a>(view: &PackView<'v>, dir: &str, alloc: Alloc<'a>) -> Result<Option<AVec<'a, Entry<'v>>>, PackRefused> {
     if !dir.is_empty()
         && let Some(sub) = view.submodule_covering(dir)
     {
-        return Err(blaze_fetch::PackRefused::Submodule {
-            path: blaze_fetch::unpack::Cut::of(dir.as_bytes()),
-            submodule: blaze_fetch::unpack::Cut::of(sub.path.as_bytes()),
+        return Err(PackRefused::Submodule {
+            path: Cut::of(dir.as_bytes()),
+            submodule: Cut::of(sub.path.as_bytes()),
             commit: sub.submodule_commit().unwrap_or([0; 20]),
         });
     }
@@ -521,7 +521,7 @@ fn listing<'v, 'a>(view: &PackView<'v>, dir: &str, alloc: Alloc<'a>) -> Result<O
         let Some(rest) = entry.path.strip_prefix(prefix.as_str()) else { break };
         let (name, is_dir) = match rest.find('/') {
             Some(cut) => (&rest[..cut], true),
-            None => (rest, entry.mode == blaze_fetch::Mode::Submodule),
+            None => (rest, entry.mode == Mode::Submodule),
         };
         if entries.last().is_some_and(|e| e.name == name) {
             continue;

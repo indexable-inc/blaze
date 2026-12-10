@@ -1,0 +1,39 @@
+[package]
+name = "blaze-lock"
+description = "blaze's one `#![no_std]` lock home (docs/plan/design/named-locks.md): named `Lock`, `ReadLock`, `Signal`, wait-for graph and stall analysis over `blaze-sys` futex/os_sync waits"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+# `Map`/`MapOpts`/`FixedState` in `stall.rs`, and `ShardLock`/`SharedMap`/`SharedSet` for `MapLock`.
+blaze-hash.workspace = true
+# D171/D179 lock-wait metering (`doing`, `lock_waited`, `Behind`, `LockHolder`).
+blaze-meter.workspace = true
+# `Vec`, `AllocFailure`, `planted::Plants`.
+blaze-own.workspace = true
+# Short busy-spin before kernel park (`SpinWait`).
+blaze-spin.workspace = true
+
+# Direct kernel futex/address waits, monotonic clock, and anonymous page slabs.
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+blaze-sys.workspace = true
+
+# Under `--cfg blaze_check`, atomics and word waits switch to the model checker.
+[target.'cfg(blaze_check)'.dependencies]
+blaze-check.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+blaze-sim.workspace = true
+
+[lints]
+workspace = true

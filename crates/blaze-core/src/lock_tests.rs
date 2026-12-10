@@ -39,7 +39,7 @@ use core::{
 
 use blaze_sim::{Broke, Broken, Config, Tape};
 
-use super::{
+use crate::lock::{
     Awaits, Lock, LockGuard, LockPlant, LockWait, Mode, Probe, Queued, graph, set_thread_mark,
     stall::{self, Blocked, Stall, WaitRow},
 };

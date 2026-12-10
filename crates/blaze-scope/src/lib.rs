@@ -12,7 +12,7 @@
 // `#![blaze::sans_io]` in each sans-IO module; inert under rustc.
 #![register_tool(blaze)]
 // Shipped code names no `std::` or `alloc::` path (the locks between the solver's threads are
-// blaze_core::lock's); the tests still do until their collections move (phase 2 of the bstd wave).
+// blaze_lock's); the tests still do until their collections move (phase 2 of the bstd wave).
 #![deny(blaze::std_use)]
 
 // The tests' `std` (their collections, threads, `thread_local!` plants); shipped code has none.

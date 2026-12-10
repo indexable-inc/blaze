@@ -16,7 +16,7 @@
 //!
 //! Threads: macro expansions can run in batches through the caller's [`Par`]. The declarations,
 //! modules, macros, calls, enums and files added by expansions are held behind
-//! blaze's named locks (`blaze_core::lock`, the tree's one lock home), each held for a lookup
+//! blaze's named locks (`blaze_lock`, the tree's one lock home), each held for a lookup
 //! or an insert, never across an expansion. Crates of one wave are resolved one after another,
 //! each with the whole `Par`.
 //!
@@ -28,7 +28,7 @@ use core::convert::Infallible;
 use core::fmt::{self, Write as _};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use blaze_core::lock::{Lock, ReadLock};
+use blaze_lock::{Lock, ReadLock};
 
 use blaze_expand::{
     BuiltinAttr, BuiltinDerive, Call, CallSite, Ctx, DefAt, ItemAttrs, ItemAttrsError, NextAttr, DefSite, Delim, Diagnostic, ExpandCx, ExpandError, Expanded,
