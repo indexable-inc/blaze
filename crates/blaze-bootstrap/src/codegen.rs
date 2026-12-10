@@ -6,16 +6,16 @@ use blaze_code::record::{Space, Symbol, Target};
 use blaze_emit::opt::emit_opt_record_with_profile;
 use blaze_emit::{EmitProfile, RoutinePlaces};
 use blaze_export::{
-    CExport, Entry, Exported, Panic, RecordFunction, RecordsProgramIn, Tier, export_records,
+    CExport, Data, DataPlace, Entry, Exported, Panic, RecordFunction, RecordsProgramIn, Tier,
+    export_records,
 };
-use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AVec, Alloc};
 use blaze_tier::record::{Declare, DeclaredKind, Declares, declare, encode, read};
 use blaze_tier::{Named, Names, Outside};
-use blaze_typeck::ItemKey;
 
 use crate::error::{BootstrapError, fmt_msg};
 use crate::front::{CompiledProgram, EntryKind};
+use crate::lower::code_id_of;
 use crate::target::TargetSpec;
 
 /// Linked native executable bytes and summary metadata.
@@ -27,6 +27,7 @@ pub struct LinkedBinary<'a> {
 
 struct BootstrapNames<'a> {
     callee_names: &'a [CalleeTarget<'a>],
+    static_symbols: &'a [Symbol],
 }
 
 enum CalleeTarget<'a> {
@@ -41,8 +42,10 @@ impl Names for BootstrapNames<'_> {
                 CalleeTarget::Internal(sym) => Some(Named::Symbol(*sym)),
                 CalleeTarget::ExternalC(name) => Some(Named::C(name)),
             },
-            Outside::Static(_)
-            | Outside::Vtable(_)
+            Outside::Static(place) => {
+                self.static_symbols.get(place as usize).copied().map(Named::Symbol)
+            }
+            Outside::Vtable(_)
             | Outside::Tls(_)
             | Outside::TlsDesc
             | Outside::TlsGetter => None,
@@ -66,12 +69,6 @@ impl Declares for BootstrapDeclares {
             Space::Outside | Space::WeakOutside => None,
         }
     }
-}
-
-fn code_id_of(item: ItemKey) -> ContentId {
-    let mut h = Hasher::new("blaze-bootstrap item code 1");
-    h.update(&item.0.to_le_bytes());
-    h.finish()
 }
 
 /// Emits every compiled LIR function to a sealed `bzcode10` record, links a standalone native
@@ -118,7 +115,21 @@ pub fn emit_and_link<'a>(
             callee_targets.push(CalleeTarget::Internal(sym));
         }
 
-        let names = BootstrapNames { callee_names: &callee_targets };
+        let mut static_syms: AVec<'a, Symbol> =
+            AVec::with_capacity_in(compiled.built.statics.len(), alloc);
+        for &st_item in compiled.built.statics.iter() {
+            let sym = program
+                .static_symbols
+                .get(&st_item)
+                .copied()
+                .unwrap_or_else(|| Symbol(code_id_of(st_item).0));
+            static_syms.push(sym);
+        }
+
+        let names = BootstrapNames {
+            callee_names: &callee_targets,
+            static_symbols: &static_syms,
+        };
         let (mut emitted, _insts, _called) = emit_opt_record_with_profile(
             compiled.built.func.verified(),
             &names,
@@ -172,6 +183,19 @@ pub fn emit_and_link<'a>(
         });
     }
 
+    let mut data_entries: AVec<'_, Data<'_>> = AVec::with_capacity_in(program.statics.len(), alloc);
+    for st in program.statics.iter() {
+        let place = if st.mutable { DataPlace::Writable } else { DataPlace::ReadOnly };
+        data_entries.push(Data {
+            target: Target { space: Space::Static, symbol: st.symbol },
+            bytes: st.bytes.as_slice(),
+            align: st.align,
+            words: st.words.as_slice(),
+            outside: &[],
+            place,
+        });
+    }
+
     let entry = match program.entry_kind {
         EntryKind::RustMain => Entry::RustMain { main: program.entry_symbol },
         EntryKind::CMain => Entry::CMain { main: program.entry_symbol },
@@ -180,7 +204,7 @@ pub fn emit_and_link<'a>(
     let program_in = RecordsProgramIn {
         name: bin_name,
         functions: &record_fns,
-        data: &[],
+        data: &data_entries,
         entry,
         panic: Panic::Abort,
         personality: None,

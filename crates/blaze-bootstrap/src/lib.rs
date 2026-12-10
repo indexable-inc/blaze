@@ -8,10 +8,13 @@
 //! 3. [`graph`]: sans-IO `blaze-manifest` + `blaze-unit-graph` + deterministic Kahn topological
 //!    order and `--print-closure` formatting.
 //! 4. [`scope`]: offline `blaze-scope::resolve::resolve_crates` (`Serial`) + scope verification.
-//! 5. [`front`]: offline `BootstrapWorld` over `Names` -> `blaze-zir` -> `blaze-typeck` ->
-//!    `blaze-build` reachability compilation from the binary root `main`.
+//! 5. [`lower`], [`buckets`], [`consteval`], [`front`]: offline `BootstrapWorld` over `Names`
+//!    with full trait impl buckets (`blaze-impls`), trait definitions, inherent impls, generic
+//!    bounds & associated-type normalization (`blaze-solve`/`blaze-typeck`), compile-time
+//!    constant evaluation (`blaze-consteval`), effect/purity marks (`blaze-effects`), closures,
+//!    and monomorphization reachability lowering (`blaze-zir` -> `blaze-typeck` -> `blaze-build`).
 //! 6. [`codegen`]: `blaze-emit` -> `blaze-tier` `bzcode10` sealing -> `blaze-export` standalone
-//!    Mach-O/ELF linking + `blaze-export::check` structural verification.
+//!    Mach-O/ELF linking (functions + static data) + `blaze-export::check` structural verification.
 
 #![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
@@ -19,10 +22,13 @@
 #![forbid(unsafe_code)]
 #![deny(blaze::std_use)]
 
+pub mod buckets;
 pub mod cli;
 pub mod codegen;
+pub mod consteval;
 pub mod error;
 pub mod front;
 pub mod graph;
+pub mod lower;
 pub mod scope;
 pub mod target;

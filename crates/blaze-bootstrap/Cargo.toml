@@ -24,6 +24,10 @@ blaze-air = { path = "../blaze-air", default-features = false, features = ["emit
 blaze-build.workspace = true
 # Code records, symbols, targets, and trap rows.
 blaze-code.workspace = true
+# Compile-time constant evaluator (`value_of`, `eval_len`, `eval_discriminant`, `Settle`).
+blaze-consteval.workspace = true
+# Effect-row and purity attribute reader (`MarksReader`, `ItemRow`, `EffectSet`).
+blaze-effects.workspace = true
 # Native AArch64 and x86-64 machine-code emission (`emit_opt_record_with_profile`).
 blaze-emit.workspace = true
 # Sans-IO standalone Mach-O arm64 / ELF64 arm64 & x86-64 linker and structural checker.
@@ -36,6 +40,8 @@ blaze-hex.workspace = true
 blaze-id.workspace = true
 # Domain-separated BLAKE3 `Hasher` and `ContentId`.
 blaze-ids.workspace = true
+# Impl bucket shapes and trait marks (`SelfShape`, `trait_mark`).
+blaze-impls.workspace = true
 # Verified LIR function views and errors.
 blaze-lir.workspace = true
 # `#![no_std]` lock primitives shared with `blaze-scope`.
@@ -52,6 +58,8 @@ blaze-pack.workspace = true
 blaze-paths.workspace = true
 # Item-layer crate name resolution and macro expansion (`unit_crates`, `resolve_crates`).
 blaze-scope.workspace = true
+# Next-gen trait solver types (`ImplPolarity`, `ConstHolds`, solver facts).
+blaze-solve.workspace = true
 # Shared item-layer definitions (`ItemDetail`, `Range`, `DefKind`, `Namespace`, `ScopeError`).
 blaze-surface.workspace = true
 # Target `Machine`/`Arch`/`Os`, `Names`, and `bzcode10` record sealing/encoding.
