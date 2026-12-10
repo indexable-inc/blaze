@@ -65,6 +65,7 @@ static bool run_case(
     const char *mblaze_bin,
     const char *mblaze_dir,
     const char *cc_bin,
+    const char *extra_cflags,
     size_t idx,
     const Stage0Case *tc
 ) {
@@ -104,8 +105,9 @@ static bool run_case(
     n = snprintf(
         cmd,
         sizeof(cmd),
-        "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -I%s/runtime %s -o %s",
+        "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion %s -I%s/runtime %s -o %s",
         cc_bin,
+        extra_cflags,
         mblaze_dir,
         c_path,
         bin_path
@@ -153,12 +155,13 @@ int main(int argc, char **argv) {
     const char *mblaze_bin = (argc > 1) ? argv[1] : "/tmp/mblaze";
     const char *mblaze_dir = (argc > 2) ? argv[2] : "tools/mblaze";
     const char *cc_bin = (argc > 3) ? argv[3] : "cc";
+    const char *extra_cflags = (argc > 4) ? argv[4] : "";
     size_t count = sizeof(CASES) / sizeof(CASES[0]);
     size_t i;
     size_t passed = 0u;
 
     for (i = 0u; i < count; i += 1u) {
-        if (run_case(mblaze_bin, mblaze_dir, cc_bin, i, &CASES[i])) {
+        if (run_case(mblaze_bin, mblaze_dir, cc_bin, extra_cflags, i, &CASES[i])) {
             passed += 1u;
         }
     }
