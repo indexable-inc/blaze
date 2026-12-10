@@ -1011,6 +1011,8 @@ dependencies = [
  "blaze-pqc",
  "blaze-sha256",
  "blaze-sim",
+ "blaze-sys",
+ "blaze-tls",
  "blaze-url",
  "bytes",
  "quinn-proto",
@@ -1981,6 +1983,15 @@ dependencies = [
  "blaze-lir",
  "blaze-own",
  "blaze-run",
+]
+
+[[package]]
+name = "blaze-tls"
+version = "0.0.0"
+dependencies = [
+ "blaze-ed25519",
+ "blaze-pqc",
+ "blaze-sha256",
 ]
 
 [[package]]

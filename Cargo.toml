@@ -491,6 +491,7 @@ blaze-tar = { path = "crates/blaze-tar" }
 blaze-text = { path = "crates/blaze-text" }
 blaze-text-size = { path = "crates/blaze-text-size" }
 blaze-tier = { path = "crates/blaze-tier" }
+blaze-tls = { path = "crates/blaze-tls" }
 blaze-tokens = { path = "crates/blaze-tokens" }
 blaze-toml = { path = "crates/blaze-toml" }
 blaze-toolchain = { path = "crates/blaze-toolchain" }
