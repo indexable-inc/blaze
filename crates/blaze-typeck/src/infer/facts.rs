@@ -627,12 +627,12 @@ pub fn fingerprint_portable_impl(types: PTys<'_>, self_ty: PTy, trait_args: crat
         }
     };
     fill_arg(0, self_ty);
-    prefilter::write_deep_bytes(&mut fp, portable_deep_hash(types, self_ty));
     for (idx, slot) in trait_args.range().take(3).enumerate() {
         if let Some(p) = types.list_slot(slot) {
             fill_arg(1 + idx, p);
         }
     }
+    prefilter::write_deep_bytes(&mut fp, portable_deep_hash(types, self_ty));
     fp
 }
 

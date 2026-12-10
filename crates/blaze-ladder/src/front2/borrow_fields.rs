@@ -2771,7 +2771,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
         }
         let memo_key = self.tys.intern_list(&norm_args).ok().map(|l| (self.strict_outlives, trait_, name, l));
         if let Some(key) = memo_key
-            && let Some(&cached) = self.alias_memo.get(&key)
+            && let Some(&cached) = Map::get(&self.alias_memo, &key)
         {
             return Some(cached);
         }
@@ -2854,7 +2854,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
     /// since none of those can make a non-matching header match; matched candidates upgrade to the
     /// full digest in [`Self::record_impl_read`].
     fn record_impl_header_read<'n, S: NamesSource<'n>>(&mut self, r: &Records<'_, 'n, S>, imp: tc::ItemKey) {
-        if self.read_impls.get(&imp.0).is_some() {
+        if Map::get(&self.read_impls, &imp.0).is_some() {
             return;
         }
         let store = &*r.store;
@@ -2891,7 +2891,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
     }
 
     fn record_impl_read<'n, S: NamesSource<'n>>(&mut self, r: &Records<'_, 'n, S>, imp: tc::ItemKey) {
-        if self.read_impls.get(&imp.0).is_some_and(|&(full, _)| full) {
+        if Map::get(&self.read_impls, &imp.0).is_some_and(|&(full, _)| full) {
             return;
         }
         let no_default = self.impl_has_no_default_cached(r, imp);
@@ -3853,7 +3853,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
     }
 
     fn impl_has_no_default_cached<'n, S: NamesSource<'n>>(&mut self, r: &Records<'_, 'n, S>, imp: tc::ItemKey) -> bool {
-        if let Some(&cached) = self.impl_no_default.get(&imp) {
+        if let Some(&cached) = Map::get(&self.impl_no_default, &imp) {
             return cached;
         }
         let v = Self::compute_impl_has_no_default(r, imp);
@@ -3864,7 +3864,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
     }
 
     fn impl_has_no_default<'n, S: NamesSource<'n>>(&self, r: &Records<'_, 'n, S>, imp: tc::ItemKey) -> bool {
-        if let Some(&cached) = self.impl_no_default.get(&imp) {
+        if let Some(&cached) = Map::get(&self.impl_no_default, &imp) {
             return cached;
         }
         Self::compute_impl_has_no_default(r, imp)
