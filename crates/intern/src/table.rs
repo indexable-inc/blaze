@@ -52,30 +52,44 @@ fn overlay_key() -> SipKey {
 /// The alignment of every value's bytes (a [`Records`] header's).
 pub(crate) const MAX_ALIGN: usize = 16;
 
+/// Cache-line-isolated ID counter so `fetch_add(1)` on new symbol inserts never invalidates
+/// read-mostly fields (`overlay` SipKey, `first`, `shape`, `records`) across worker cores.
+#[repr(align(128))]
+struct PaddedAtomicU32(AtomicU32);
+
 pub(crate) struct Table {
     shape: Shape,
     /// The first ID not compiled in.
     first: u32,
-    /// The next ID no value has had.
-    next: AtomicU32,
     /// The values this process made, and their ID column.
     records: Records,
     /// What `records` places values by: [`overlay_key`], drawn for each table.
     overlay: SipKey,
+    /// The next ID no value has had, isolated on its own 128-byte cache line.
+    next: PaddedAtomicU32,
 }
 
 impl Table {
-    /// An empty table, its compiled-in values in the index.
-    pub(crate) fn new(shape: Shape) -> Table {
+    /// An empty overlay table without pre-inserting compiled-in statics into `records`: used when
+    /// the caller resolves compiled-in IDs `1..first` through a compile-time PHF (`symbols::COMPILED`)
+    /// before touching the overlay, avoiding startup SipHash/insert churn and dead table entries.
+    pub(crate) fn new_overlay_only(shape: Shape) -> Table {
         let first = shape.statics + 1;
-        let table = Table {
+        Table {
             first,
-            next: AtomicU32::new(first),
             records: Records::new(first),
             overlay: overlay_key(),
+            next: PaddedAtomicU32(AtomicU32::new(first)),
             shape,
-        };
-        for id in 1..first {
+        }
+    }
+
+    /// An empty table, its compiled-in values in the index (for unit/model tests calling `Table`
+    /// directly without `symbols::COMPILED`).
+    #[cfg(test)]
+    pub(crate) fn new(shape: Shape) -> Table {
+        let table = Table::new_overlay_only(shape);
+        for id in 1..table.first {
             let bytes = (table.shape.static_bytes)(id);
             // A value compiled in twice is the first.
             table
@@ -97,7 +111,7 @@ impl Table {
     }
 
     fn take_id(&self) -> u32 {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let id = self.next.0.fetch_add(1, Ordering::Relaxed);
         assert!(id < u32::MAX, "more than 2^32 - 2 values interned in one table");
         id
     }
@@ -125,7 +139,7 @@ impl Table {
     fn lost(&self, id: u32) -> ! {
         panic!(
             "interned ID {id} names no value: it was never made (IDs below {} were)",
-            self.next.load(Ordering::Relaxed)
+            self.next.0.load(Ordering::Relaxed)
         )
     }
 
@@ -140,7 +154,7 @@ impl Table {
     /// One past the highest ID made so far.
     #[cfg(test)]
     pub(crate) fn end(&self) -> u32 {
-        self.next.load(Ordering::Acquire)
+        self.next.0.load(Ordering::Acquire)
     }
 }
 

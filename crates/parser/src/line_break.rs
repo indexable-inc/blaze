@@ -48,18 +48,46 @@ pub fn is_bare_cr(rest: &[u8]) -> bool {
     rest.first() == Some(&b'\r') && rest.get(1) != Some(&b'\n')
 }
 
+/// Zero-unsafe 8-byte SWAR scan returning the first index of `needle` in `haystack`.
+#[inline]
+pub(crate) fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let splat = u64::from_ne_bytes([needle; 8]);
+    let mut chunks = haystack.chunks_exact(8);
+    let mut base = 0usize;
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let x = word ^ splat;
+        let hit = x.wrapping_sub(LO) & !x & HI;
+        if hit != 0 {
+            return Some(base + (hit.trailing_zeros() >> 3) as usize);
+        }
+        base += 8;
+    }
+    for (i, &b) in chunks.remainder().iter().enumerate() {
+        if b == needle {
+            return Some(base + i);
+        }
+    }
+    None
+}
+
 /// Whether `text[range]` holds a bare CR, a CR at its end judged by the byte after it in `text`
 /// (a line comment's last CR is its break's when `text` has LF next).
 ///
 /// A caller that asks per token asks [`has_cr`] of the whole text once first: a text with no CR
-/// (nearly every file) then never asks this again. Here the range is searched CR to CR, never
-/// byte by byte through a closure (328 self samples in a 2026-11-18 `engine-check` stack sample).
+/// (nearly every file) then never asks this again. Here the range is searched CR to CR via
+/// 8-byte SWAR, never byte by byte through a closure (328 self samples in a 2026-11-18
+/// `engine-check` stack sample).
 #[inline]
 pub fn has_bare_cr(text: &[u8], range: core::ops::Range<usize>) -> bool {
     #[cfg(test)]
     counts::BARE_CR_ASKS.with(|n| n.set(n.get() + 1));
     let (mut at, end) = (range.start, range.end);
-    while let Some(i) = text[at..end].iter().position(|&b| b == b'\r') {
+    while let Some(i) = find_byte(&text[at..end], b'\r') {
         if is_bare_cr(&text[at + i..]) {
             return true;
         }
@@ -71,10 +99,11 @@ pub fn has_bare_cr(text: &[u8], range: core::ops::Range<usize>) -> bool {
 /// Whether `text` holds a CR at all: the one scan a lexer makes of a text for its bare-CR
 /// questions ([`has_bare_cr`]), so a text with none asks no token's range.
 #[inline]
+#[blaze::max_complexity(O(N))]
 pub fn has_cr(text: &[u8]) -> bool {
     #[cfg(test)]
     counts::CR_SCANS.with(|n| n.set(n.get() + 1));
-    text.contains(&b'\r')
+    find_byte(text, b'\r').is_some()
 }
 
 /// How often each question was asked on this thread: the tests' measure of the floor (one

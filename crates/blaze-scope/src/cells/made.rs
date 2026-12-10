@@ -169,7 +169,12 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 anon[it.module as usize].push(j as ItemId);
             }
         }
+        let mut ordered: AVec<'o, (ItemKey, ModId)> = AVec::with_capacity_in(self.by_key.len(), alloc);
         for (&key, &m) in self.by_key.iter() {
+            ordered.push((key, m));
+        }
+        ordered.sort_unstable_by_key(|&(key, _)| key);
+        for &(key, m) in ordered.iter() {
             let md = &self.modules[m as usize];
             if md.foreign || md.unread || md.text == FragId::MAX {
                 continue;

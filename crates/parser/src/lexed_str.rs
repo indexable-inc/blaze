@@ -448,24 +448,23 @@ impl<'a> Converter<'a> {
         }
         let n_hashes = p - (start + 2);
         let mut scan = p + 1;
-        while scan < bytes.len() {
-            if bytes[scan] == b'"' {
-                let close_end = scan + 1 + n_hashes;
-                if close_end <= bytes.len()
-                    && bytes[scan + 1..close_end].iter().all(|&b| b == b'#')
-                {
-                    let len = close_end - start;
-                    if n_hashes > 255 {
-                        self.error("Invalid raw string literal");
-                    } else if self.bare_cr(len) {
-                        self.error(err_to_msg(
-                            &EscapeError::BareCarriageReturnInRawString,
-                            Mode::RawStr,
-                        ));
-                    }
-                    self.push(REGEX_STRING, len);
-                    return true;
+        while let Some(rel) = crate::line_break::find_byte(&bytes[scan..], b'"') {
+            scan += rel;
+            let close_end = scan + 1 + n_hashes;
+            if close_end <= bytes.len()
+                && bytes[scan + 1..close_end].iter().all(|&b| b == b'#')
+            {
+                let len = close_end - start;
+                if n_hashes > 255 {
+                    self.error("Invalid raw string literal");
+                } else if self.bare_cr(len) {
+                    self.error(err_to_msg(
+                        &EscapeError::BareCarriageReturnInRawString,
+                        Mode::RawStr,
+                    ));
                 }
+                self.push(REGEX_STRING, len);
+                return true;
             }
             scan += 1;
         }

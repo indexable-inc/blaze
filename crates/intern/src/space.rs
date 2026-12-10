@@ -43,13 +43,18 @@ const RESERVED: usize = 64 << 30;
 #[cfg(not(target_pointer_width = "64"))]
 const RESERVED: usize = 512 << 20;
 
-/// Every claim starts and ends on a cache line, so two claims never share one.
-pub(crate) const LINE: usize = 64;
+/// Every claim starts and ends on a 128-byte cache-line pair (Apple Silicon L1 line and x86
+/// spatial prefetcher pair), so two shards' chunks or tables never false-share a cache line.
+pub(crate) const LINE: usize = 128;
+
+/// Cache-line-isolated bump cursor so writer `fetch_add`s never invalidate `Space::region`.
+#[repr(align(128))]
+struct PaddedCursor(AtomicUsize);
 
 struct Space {
     region: Region,
     /// Bytes from the region's base claimed so far.
-    cursor: AtomicUsize,
+    cursor: PaddedCursor,
 }
 
 fn space() -> &'static Space {
@@ -57,7 +62,7 @@ fn space() -> &'static Space {
     SPACE.get_or_init(|| Space {
         region: Region::reserve_huge(RESERVED, Tag::Intern)
             .unwrap_or_else(|error| panic!("intern: {error}")),
-        cursor: AtomicUsize::new(0),
+        cursor: PaddedCursor(AtomicUsize::new(0)),
     })
 }
 
@@ -71,7 +76,7 @@ pub(crate) fn claim_offset(layout: Layout) -> usize {
     let align = layout.align().max(LINE);
     // The base is page-aligned and the cursor moves by whole lines, so `align - LINE` bytes of
     // padding reach any alignment.
-    let start = space.cursor.fetch_add(size + (align - LINE), Ordering::Relaxed);
+    let start = space.cursor.0.fetch_add(size + (align - LINE), Ordering::Relaxed);
     let base = space.region.base().as_ptr().addr();
     let at = (base + start).next_multiple_of(align) - base;
     if let Err(error) = space.region.ensure(at + size) {

@@ -79,6 +79,11 @@ pub(crate) fn parse_entry_in<C: Compress, F: Feed>(
 }
 
 pub(crate) fn append_lexed_tokens(file: &mut ZirFile, lexed: &LexedStr<'_>) using alloc: Alloc<'_> {
+    // Upper bound on non-trivia tokens (+ 4 EOF pad words for parsing): avoids interleaved
+    // bump-arena doubling reallocations on `raw_tokens` and `token_ranges`.
+    let est = lexed.len();
+    file.raw_tokens.reserve(est.saturating_add(Tokens::PAD));
+    file.token_ranges.reserve(est);
     lexed.each_input_token(file.edition, &mut parser::Joiner::new(), |word, range, joint| {
         if joint {
             if let Some(last) = file.raw_tokens.last_mut() { *last |= parser::JOINT; }
@@ -103,6 +108,7 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
     scratch: &mut OutlineScratch<'_>,
 ) -> Result<ZirFile, ParseError> using alloc: Alloc<'_> {
     let line_starts = &mut file.line_starts;
+    line_starts.reserve((file.source_len as usize / 32).max(16));
     line_starts.push(0);
     for_each_newline(&file.strings[..file.source_len as usize], |newline| {
         line_starts.push((newline + 1) as u32);
@@ -128,6 +134,32 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
     stack.clear();
     spans.clear();
     opaque_events.clear();
+    // Preallocate parallel instruction & item SoA columns once up front to eliminate interleaved
+    // bump-arena doubling reallocations across `push_inst` (6 Vecs) and `add_item` (11 Vecs).
+    let est_insts = if outline {
+        token_count.saturating_add(token_count / 2).saturating_add(16)
+    } else {
+        token_count.saturating_mul(2).saturating_add(16)
+    };
+    file.tags.reserve(est_insts);
+    file.flags.reserve(est_insts);
+    file.data.reserve(est_insts);
+    file.inst_tokens.reserve(est_insts);
+    file.inst_item.reserve(est_insts);
+    spans.reserve(est_insts);
+    let est_items = surface.as_ref().map_or_else(|| (token_count / 32).max(8), |s| s.len());
+    file.item_kind.reserve(est_items);
+    file.item_flags.reserve(est_items);
+    file.item_parent.reserve(est_items);
+    file.item_metadata.reserve(est_items);
+    file.item_name.reserve(est_items);
+    file.item_disambig.reserve(est_items);
+    file.item_sig_range.reserve(est_items);
+    file.item_body_range.reserve(est_items);
+    file.item_tokens.reserve(est_items);
+    file.item_sig_tokens.reserve(est_items);
+    file.item_file_starts.reserve(est_items);
+    file.extra.reserve(est_items.saturating_mul(2));
     let mut at = 0u32;
     let mut current_item = NONE;
     let mut record_opaque = false;
@@ -349,6 +381,7 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
             }
         };
         file.surface_digest = surface.surface().0;
+        file.surface_names.reserve(surface.len());
         file.surface_names.extend_from_iter((0..surface.len()).map(|index| {
             surface.names_digest(blaze_surface::ItemIndex(index as u32)).0
         }));
@@ -381,6 +414,7 @@ fn token_text(file: &ZirFile, token: u32) -> &str {
     core::str::from_utf8(&file.strings[range.as_range()]).expect("lexer UTF-8 boundary")
 }
 
+#[blaze::max_complexity(O(1))]
 fn push_inst(file: &mut ZirFile, spans: &mut AVec<'_, ItemSpan>, tag: ZirTag, flag: u8,
     data: u64, tokens: RangeU32, item: u32) -> u32 using alloc: Alloc<'_> {
     let inst = file.tags.len() as u32;
@@ -391,6 +425,7 @@ fn push_inst(file: &mut ZirFile, spans: &mut AVec<'_, ItemSpan>, tag: ZirTag, fl
     inst
 }
 
+#[blaze::max_complexity(O(1))]
 fn add_item(file: &mut ZirFile, kind: ItemKind, parent: u32, token: u32) -> u32 using alloc: Alloc<'_> {
     let item = file.item_kind.len() as u32;
     let start = file.tags.len() as u32;
@@ -497,7 +532,9 @@ fn finish_node(file: &mut ZirFile, spans: &mut [ItemSpan], frame: &Frame,
     }
 }
 
+#[blaze::max_complexity(O(N))]
 fn finish_spans(file: &mut ZirFile, spans: &[ItemSpan]) using alloc: Alloc<'_> {
+    file.inst_span_delta.reserve(spans.len().saturating_mul(2));
     for (i, span) in spans.iter().enumerate() {
         let item = file.inst_item[i];
         let base = if item == NONE { 0 } else { file.item_file_starts[item as usize] };
@@ -598,16 +635,19 @@ fn attribute(file: &ZirFile, at: u32) -> (ZirTag, u16) {
     }
 }
 
+#[blaze::max_complexity(O(1))]
 fn qualified_attribute(file: &ZirFile, name: u32) -> bool {
-    file.raw_tokens.get(name as usize + 2).is_some()
-        && token_text(file, name + 1) == ":" && token_text(file, name + 2) == ":"
+    let idx = name as usize;
+    idx + 2 < file.raw_tokens.len()
+        && parser::word_kind(file.raw_tokens[idx + 1]) == K::COLON
+        && parser::word_kind(file.raw_tokens[idx + 2]) == K::COLON
 }
 
 /// Interpret only the attribute's own path and top-level repr arguments. Tokens
 /// inside cfg_attr, other argument lists, fields and bodies never supply hints.
 fn attribute_metadata(file: &ZirFile, start: u32, end: u32, mut metadata: ItemMetadata) -> ItemMetadata {
     let mut name = start + 1; // '#'
-    if name < end && token_text(file, name) == "!" { name += 1; }
+    if name < end && parser::word_kind(file.raw_tokens[name as usize]) == K::BANG { name += 1; }
     name += 1; // '['
     if name >= end { return metadata; }
     if qualified_attribute(file, name) {
@@ -632,7 +672,10 @@ fn attribute_metadata(file: &ZirFile, start: u32, end: u32, mut metadata: ItemMe
         return metadata;
     }
     if token_text(file, name) != "repr" { return metadata; }
-    if name + 3 >= end || token_text(file, name + 1) != "(" || token_text(file, end - 2) != ")" {
+    if name + 3 >= end
+        || parser::word_kind(file.raw_tokens[(name + 1) as usize]) != K::L_PAREN
+        || parser::word_kind(file.raw_tokens[(end - 2) as usize]) != K::R_PAREN
+    {
         metadata.repr.flags |= repr_flags::OTHER;
         return metadata;
     }

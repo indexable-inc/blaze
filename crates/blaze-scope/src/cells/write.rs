@@ -132,7 +132,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 continue;
             };
             // An enum's edge names the enum (its variants are the names it brings).
-            let kind = if self.enum_mods.contains(&source) { DefKind::Enum } else { DefKind::Module };
+            let kind = if self.modules[source as usize].is_enum { DefKind::Enum } else { DefKind::Module };
             let source = self.modules[source as usize].key;
             let expansion = self.depth_u16(it.at);
             match globs.iter_mut().find(|e| e.source.key == source) {

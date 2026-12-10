@@ -225,11 +225,9 @@ pub(crate) struct EventMirror<S> {
 
 impl<S> EventMirror<S> {
     pub(crate) fn new(tokens: usize, sink: S) -> Self {
-        Self {
-            events: EventSink::for_tokens(tokens),
-            starts: blaze_mem::scratch::lend(),
-            sink,
-        }
+        let mut starts: blaze_mem::scratch::Lent<MirroredStarts> = blaze_mem::scratch::lend();
+        starts.reserve((tokens * 13).div_ceil(4));
+        Self { events: EventSink::for_tokens(tokens), starts, sink }
     }
 
     pub(crate) fn finish(self) -> (crate::Output, S) {

@@ -44,8 +44,6 @@ use super::*;
 /// One local hygiene's definition: what a template of that hygiene sees.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct TemplateSite {
-    /// The local hygiene of an expansion's words (never 0).
-    pub(super) hygiene: u64,
     /// The local hygiene of the text that wrote the `macro_rules!`: 0 when the item's own
     /// text did, else that expansion's.
     pub(super) outer: u64,
@@ -140,17 +138,19 @@ impl Machine<'_, '_, '_, '_> {
                 continue;
             };
             last = w.hygiene;
-            if self.template_site(w.hygiene).is_some() {
+            if self.buffers.0.template_sites.contains_key(&w.hygiene) {
                 continue;
             }
             with alloc = self.scratch {
-                self.buffers.0.template_sites.push(TemplateSite { hygiene: w.hygiene, outer, locals, entries });
+                self.buffers.0.template_sites.insert(w.hygiene, TemplateSite { outer, locals, entries });
             }
         }
     }
 
+    #[inline]
+    #[blaze::max_complexity(O(1))]
     fn template_site(&self, hygiene: u64) -> Option<TemplateSite> {
-        self.buffers.0.template_sites.iter().find(|s| s.hygiene == hygiene).copied()
+        self.buffers.0.template_sites.get(&hygiene).copied()
     }
 
     /// The name `name`'s hash and its local hygiene.

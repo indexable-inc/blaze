@@ -69,7 +69,10 @@ mod text {
 
     #[inline]
     fn table() -> &'static Table {
-        TABLE.get_or_init(|| Table::new(shape()))
+        // Every compiled-in symbol `1..=STATIC` is resolved via `symbols::COMPILED` before
+        // `text::intern`/`text::find` is ever called, and `get`/`bytes`/`key` short-circuit on
+        // `id < first`, so we never need to pre-populate the overlay with static symbols.
+        TABLE.get_or_init(|| Table::new_overlay_only(shape()))
     }
 
     pub(super) fn intern(s: &str) -> u32 {

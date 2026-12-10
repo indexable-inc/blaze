@@ -465,17 +465,34 @@ impl<S: TreeSink> EventDrive for TriviaDrive<'_, '_, S> {
             return;
         }
 
-        let n_trivias =
-            (self.pos..self.lexed.len()).take_while(|&it| self.lexed.kind(it).is_trivia()).count();
+        let lexed = self.lexed;
+        let total = lexed.len();
+        let mut n_trivias = 0usize;
+        let mut trivia_bytes = 0usize;
+        let mut has_comment = false;
+        while self.pos + n_trivias < total {
+            let it = self.pos + n_trivias;
+            let k = lexed.kind(it);
+            if !k.is_trivia() {
+                break;
+            }
+            has_comment |= k == COMMENT;
+            trivia_bytes += lexed.token_len(it);
+            n_trivias += 1;
+        }
         if n_trivias == 0 {
             self.sink.start_node(kind);
             return;
         }
+        // Fast path: `n_attached_trivias` only ever attaches runs ending at a `COMMENT` token;
+        // pure-whitespace trivia never attaches, avoiding reverse iteration and `&str` slicing.
+        if !has_comment {
+            self.eat_n_trivias(n_trivias);
+            self.sink.start_node(kind);
+            return;
+        }
         let leading_trivias = self.pos..self.pos + n_trivias;
-        let lexed = self.lexed;
-        // clone: a range of token indices, no heap.
-        let end =
-            self.offset + leading_trivias.clone().map(|it| lexed.token_len(it)).sum::<usize>();
+        let end = self.offset + trivia_bytes;
         let n_attached_trivias = n_attached_trivias(
             kind,
             leading_trivias.rev().scan(end, |end, it| {

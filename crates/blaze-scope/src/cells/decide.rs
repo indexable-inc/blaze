@@ -642,7 +642,7 @@ fn freeze<N: crate::Name>(core: &mut Cells<'_, N>) {
         m.edges.clear();
         m.globs_pending = m.glob_items.len() as u32;
     }
-    core.cell_queue.clear();
+    core.clear_cell_queue();
     core.item_queue.clear();
     core.extra.clear();
     core.scratch.quiet.reset_cursors();
