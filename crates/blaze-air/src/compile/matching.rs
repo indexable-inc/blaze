@@ -415,8 +415,8 @@ impl<'a> Compiler<'a, '_> {
             let last_arm = self.last_arm();
             let pattern = self.match_pattern(ty, &variants)?;
             let guarded = self.cursor.eat("if");
-            let mut failed_tests = guard(Vec::new(), alloc);
-            let mut arm_bindings = guard(Vec::new(), alloc);
+            let mut failed_tests = guard(Vec::with_capacity(8), alloc);
+            let mut arm_bindings = guard(Vec::with_capacity(8), alloc);
             match pattern {
                 Pattern::Variant { tag, fields } => {
                     let fields = guard(fields, alloc);
@@ -426,7 +426,8 @@ impl<'a> Compiler<'a, '_> {
                     }
                     if !exhaustive {
                         let tag = self.constant(tag as i64, Ty::I64);
-                        let condition = self.emit(Op::Eq, Ty::Bool, &[discriminant.expect("enum pattern"), tag]);
+                        let disc = discriminant.ok_or_else(|| self.cursor.unsupported())?;
+                        let condition = self.emit(Op::Eq, Ty::Bool, &[disc, tag]);
                         failed_tests.push(self.match_filter(condition));
                     }
                     for (field, &pattern) in fields.iter().enumerate() {

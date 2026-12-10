@@ -196,7 +196,33 @@ impl Op {
             | Self::Payload
             | Self::Index => 2,
             Self::Branch | Self::SetIndex | Self::Slice | Self::CallArg => 3,
-            _ => 1,
+            Self::Param
+            | Self::Neg
+            | Self::Not
+            | Self::Load
+            | Self::Address
+            | Self::Read
+            | Self::Jump
+            | Self::Return
+            | Self::Drop
+            | Self::Live
+            | Self::Dead
+            | Self::Take
+            | Self::Len
+            | Self::RawAddress
+            | Self::RefToRaw
+            | Self::RawRead
+            | Self::EnumStart
+            | Self::Discriminant
+            | Self::CapabilityValue
+            | Self::NewtypePack
+            | Self::NewtypeField
+            | Self::LoadPlace
+            | Self::BorrowPlace
+            | Self::DropPlace
+            | Self::StorageLive
+            | Self::StorageDead
+            | Self::MovePlace => 1,
         }
     }
 
@@ -541,7 +567,7 @@ impl Value {
     fn scalar(&self, inst: usize) -> Result<i64, Error> {
         match self {
             Self::Scalar(value) => Ok(*value),
-            _ => Err(Error::Type { inst }),
+            Self::Array(_) | Self::Enum { .. } | Self::Local { .. } => Err(Error::Type { inst }),
         }
     }
 
@@ -552,7 +578,9 @@ impl Value {
             Self::Local { place, generation, range }
                 if generations.get(*place) == Some(generation)
                     && slots.get(*place).is_some_and(Option::is_some) => Ok((*place, *range)),
-            _ => Err(Error::Operand { inst }),
+            Self::Local { .. } | Self::Scalar(_) | Self::Array(_) | Self::Enum { .. } => {
+                Err(Error::Operand { inst })
+            }
         }
     }
 }
@@ -562,7 +590,7 @@ impl DropWith<Alloc<'_>> for Value {
         match self {
             Self::Array(array) => array.drop_with(alloc),
             Self::Enum { fields, .. } => fields.drop_with(alloc),
-            _ => {}
+            Self::Scalar(_) | Self::Local { .. } => {}
         }
     }
 }
@@ -591,10 +619,12 @@ fn indexed_place(slots: &[Option<Value>], generations: &[u64], place: usize, ind
             match slots[base].as_ref() {
                 Some(Value::Array(values)) if start <= end && end <= values.len() =>
                     (base, start, end - start),
-                _ => return Err(Error::Operand { inst }),
+                Some(Value::Array(_) | Value::Scalar(_) | Value::Enum { .. } | Value::Local { .. }) | None => {
+                    return Err(Error::Operand { inst });
+                }
             }
         }
-        _ => return Err(Error::Type { inst }),
+        Value::Scalar(_) | Value::Enum { .. } => return Err(Error::Type { inst }),
     };
     if index >= len {
         return Err(Error::Bounds { inst });
@@ -678,7 +708,22 @@ impl VerifiedAir<'_, StageB> {
                 Op::CallArg => Some(values[a[2] as usize].clone_in()),
                 Op::CapabilityValue | Op::NewtypePack | Op::NewtypeField =>
                     Some(Value::Scalar(values[a[0] as usize].scalar(pc)?)),
-                op if op.binary() => {
+                Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::Rem
+                | Op::Eq
+                | Op::Ne
+                | Op::Lt
+                | Op::Le
+                | Op::Gt
+                | Op::Ge
+                | Op::BitAnd
+                | Op::BitOr
+                | Op::BitXor
+                | Op::Shl
+                | Op::Shr => {
                     let lhs = values[a[0] as usize].scalar(pc)?;
                     let rhs = values[a[1] as usize].scalar(pc)?;
                     let value = if f.tys[a[0] as usize] == Ty::U64 {
@@ -777,7 +822,7 @@ impl VerifiedAir<'_, StageB> {
                             let (start, end) = range.ok_or_else(|| Error::Type { inst: pc })?;
                             end - start
                         }
-                        _ => return Err(Error::Type { inst: pc }),
+                        Value::Scalar(_) | Value::Enum { .. } => return Err(Error::Type { inst: pc }),
                     };
                     Some(Value::Scalar(len as i64))
                 }
@@ -816,7 +861,13 @@ impl VerifiedAir<'_, StageB> {
                     return Ok((Outcome { value, drops: LinearGuard::dismiss(drops) }, tag));
                 }
                 Op::Nop => None,
-                _ => return Err(Error::Stage { inst: pc }),
+                Op::LoadPlace
+                | Op::StorePlace
+                | Op::BorrowPlace
+                | Op::DropPlace
+                | Op::StorageLive
+                | Op::StorageDead
+                | Op::MovePlace => return Err(Error::Stage { inst: pc }),
             };
             if let Some(value) = value {
                 blaze_own::replace_linear(&mut values[pc], value).drop_with(alloc);

@@ -135,8 +135,8 @@ impl<'a> Compiler<'a, '_> {
         params: &[ClosureParam<'a>],
         captures: &mut [Option<(&'a str, u32, bool)>],
     ) -> Result<(), Error> using alloc: Alloc<'_> {
-        let mut shadows = guard(Vec::new(), alloc);
-        let mut declarations = guard(Vec::new(), alloc);
+        let mut shadows = guard(Vec::with_capacity(8), alloc);
+        let mut declarations = guard(Vec::with_capacity(8), alloc);
         let mut count = 0;
         let children = (inst + 1..self.file.inst_count()).take_while(|&child| {
             self.file.inst_tokens[child].start < end
@@ -315,8 +315,11 @@ impl<'a> Compiler<'a, '_> {
                 self.emit(Op::UnsafeExit, Ty::Unit, &[]);
             }
         }
-        self.active_closures.pop().expect("active closure");
-        let frame = guard(self.frames.pop().expect("closure frame"), alloc);
+        if self.active_closures.pop().is_none() {
+            return Err(self.cursor.unsupported());
+        }
+        let popped = self.frames.pop().ok_or_else(|| self.cursor.unsupported())?;
+        let frame = guard(popped, alloc);
         self.bindings.truncate(bindings);
         blaze_own::replace_linear(&mut self.cursor, LinearGuard::dismiss(old_cursor)).drop_with(alloc);
         self.literal_hint = old_hint;

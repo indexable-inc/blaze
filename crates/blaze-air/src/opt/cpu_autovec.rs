@@ -1099,14 +1099,14 @@ fn apply_loop_vectorization<'a>(
         with alloc = alloc { Vec::from_elem(NONE_U32, n_insts) },
         alloc,
     );
-    let mut val_fixups = guard_vec(with alloc = alloc { Vec::new() }, alloc);
-    let mut blk_fixups = guard_vec(with alloc = alloc { Vec::new() }, alloc);
+    let mut val_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(n_insts / 4 + 8) }, alloc);
+    let mut blk_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(n_blocks + 8) }, alloc);
 
     // Track fixup locations for newly synthesized vector blocks.
-    let mut patch_to_scalar_header = guard_vec(with alloc = alloc { Vec::new() }, alloc);
-    let mut patch_to_vec_header = guard_vec(with alloc = alloc { Vec::new() }, alloc);
-    let mut patch_to_vec_body = guard_vec(with alloc = alloc { Vec::new() }, alloc);
-    let mut patch_to_vec_exit = guard_vec(with alloc = alloc { Vec::new() }, alloc);
+    let mut patch_to_scalar_header = guard_vec(with alloc = alloc { Vec::with_capacity(4) }, alloc);
+    let mut patch_to_vec_header = guard_vec(with alloc = alloc { Vec::with_capacity(4) }, alloc);
+    let mut patch_to_vec_body = guard_vec(with alloc = alloc { Vec::with_capacity(4) }, alloc);
+    let mut patch_to_vec_exit = guard_vec(with alloc = alloc { Vec::with_capacity(4) }, alloc);
 
     // Emit reachable original blocks in RPO dominator order so every dominator of `preheader`
     // is already mapped in `val_map` before splicing in the vector preheader guard.
@@ -1903,8 +1903,8 @@ fn slp_vectorize_func<'a>(
         with alloc = alloc { Vec::from_elem(NONE_U32, n_insts) },
         alloc,
     );
-    let mut val_fixups = guard_vec(with alloc = alloc { Vec::new() }, alloc);
-    let mut blk_fixups = guard_vec(with alloc = alloc { Vec::new() }, alloc);
+    let mut val_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(n_insts / 4 + 8) }, alloc);
+    let mut blk_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(n_blocks + 8) }, alloc);
 
     for b in 0..n_blocks {
         let new_b = writer.begin_block(view.block_kind(Block(b as u32)));

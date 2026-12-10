@@ -1428,7 +1428,8 @@ impl Columns<'_> {
                         LocalKind::DropFlag(id) => local(id)
                             && id.index() != index
                             && self.tys.get(row.ty) == Some(PortableTy::Bool),
-                        _ => true,
+                        LocalKind::Var(_) | LocalKind::Temp(_) => true,
+                        LocalKind::Return | LocalKind::Param(_) => false,
                     }
                 }
             }
@@ -1449,10 +1450,14 @@ impl Columns<'_> {
                                 if from_end { offset != 0 && offset <= min_length } else { offset < min_length }
                             }
                             Proj::Subslice { from, to, from_end } => from_end || from <= to,
-                            _ => true,
+                            Proj::Field(_)
+                            | Proj::Fields(_)
+                            | Proj::Deref
+                            | Proj::DerefBox
+                            | Proj::Downcast(_) => true,
                         }
                 }
-                _ => false,
+                (None, Some(_)) | (Some(_), None) => false,
             }
         })?;
         verify_rows(self.consts, BodyColumn::Constants, |_, row| {
@@ -1466,7 +1471,10 @@ impl Columns<'_> {
                 }
                 ConstKind::StaticAddr(id) => self.refs.get(id.index())
                     .is_some_and(|entry| entry.kind == ref_kind::STATIC),
-                _ => true,
+                ConstKind::Scalar { .. }
+                | ConstKind::Promoted(_)
+                | ConstKind::Anon(_)
+                | ConstKind::Param(_) => true,
             }
         })?;
         verify_rows(self.callees, BodyColumn::Callees, |_, callee| {
@@ -1540,7 +1548,7 @@ impl Columns<'_> {
         match unwind {
             Unwind::Cleanup(block) => self.blocks.get(block.index())
                 .is_some_and(|row| row.kind != BlockKind::Normal),
-            _ => true,
+            Unwind::Continue | Unwind::Unreachable | Unwind::Terminate => true,
         }
     }
 
@@ -1666,7 +1674,7 @@ impl Columns<'_> {
                                 Some(RefKind::Static) => self.refs.get(reference.place as usize)
                                     .is_some_and(|item| item.kind == ref_kind::STATIC
                                         && item.flags & ref_flags::IS_THREAD_LOCAL == 0),
-                                _ => false,
+                                Some(RefKind::Tls | RefKind::Data | RefKind::Vtable) | None => false,
                             }
                         })
                     {

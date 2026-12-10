@@ -93,7 +93,8 @@ impl<'a> Compiler<'a, '_> {
         if !self.cursor.peek().is_empty() {
             return Err(self.cursor.unsupported());
         }
-        let frame = guard(self.frames.pop().expect("callee frame"), alloc);
+        let popped = self.frames.pop().ok_or_else(|| self.cursor.unsupported())?;
+        let frame = guard(popped, alloc);
         self.bindings.truncate(bindings);
         self.unsafe_depth = caller_unsafe;
         self.literal_hint = caller_hint;
