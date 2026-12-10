@@ -1,39 +1,22 @@
-//! blaze's launcher: the process a program runs in under `blaze run` and `blaze test`
-//! (docs/plan/design/launcher.md, section 2).
+//! blaze's launcher: the standalone bundle runner (`MmapBundleSlice` + `run_mode::run_bundle`),
+//! `mode=jit-exec` entry stub, `blaze test` subprocess/sandbox launcher (`BLAZE_LAUNCH_FD=3` /
+//! `mode=run`), and `--viewer` telemetry UI host.
 //!
-//! The file a program runs from is a clone of this binary; beside it, the sidecar
-//! `<exe>.blaze-program` names the program and the socket of the process that serves its code
-//! records. Started, with the program's own arguments and environment, the launcher:
-//!
-//! 1. reads the sidecar and connects to the socket it names; with nothing listening there it
-//!    stops and says so;
-//! 2. maps its code area and starts its control thread, which says `Hello` and from then on
-//!    is the one thread that writes code (`blaze_launch_rt::control`);
-//! 3. waits for the word to start, runs the program's initializers as the system's loader
-//!    would (`argc`, `argv`, `envp`), and calls its `main(argc, argv)` on this, the process's
-//!    first thread;
-//! 4. ends with what `main` returned, through `exit`, as a linked program's start code does.
-//!
-//! The program is this process: its arguments, environment, descriptors, signals and exit
-//! status are the process's own, and nothing of it runs anywhere else. No function of it has
-//! code here until it is first called.
-//!
-//! Told to start again (an edit that cannot be applied to a running program), the control
-//! thread `execv`s this file with the same arguments: the same process id and terminal.
+//! Default `blaze run` / `blaze jit-exec` executes directly in 1 process via
+//! `blaze_launch_rt::run_mode::run_in_process` with zero Unix-socket IPC; standalone `--bundle`
+//! binaries boot directly in 1 process here via `read_bundle` -> `start_bundle` (`MmapBundleSlice`).
 
 // The launcher's own messages go to its stderr, as a loader's do: it has no other channel.
 use crate::comptime;
 
 use std::env;
-use std::ffi::{CString, OsStr, OsString, c_char, c_int};
+use std::ffi::{CString, OsStr, OsString, c_char};
 use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
-use blaze_launch::wire::ProgramId;
-use blaze_launch_rt::{Config, Driver, Loaded};
 use blaze_sys::posix::io::{ClockId, clock_gettime, close_on_exec, nanosleep, set_close_on_exec, write};
 use blaze_sys::posix::signal::exit_now;
 use blaze_sys::{Errno, Fd, Timespec};
@@ -63,9 +46,6 @@ const LAUNCH_VARS: &[&str] = &[
     "BLAZE_LAUNCH_EXPLORE",
     "BLAZE_ALLOC_SAMPLE_BYTES",
 ];
-
-/// Code given back and made inaccessible, read by the process's fault handler.
-static RETIRED: blaze_launch_rt::retired::Table<{ 1 << 14 }> = blaze_launch_rt::retired::Table::new();
 
 /// Writes `parts`, in order, to standard error, each whole. Only the launcher's last words
 /// go through it: every caller ends the process next, so a write the system refuses (other
@@ -106,12 +86,6 @@ fn stop_now(status: i32, why: &str) -> ! {
 
 /// What a sidecar says.
 enum Sidecar {
-    /// Legacy daemon sidecar: `socket` + `program` (64 hex digits).
-    Daemon {
-        /// The socket of the process that serves the program's code records.
-        socket: PathBuf,
-        program: ProgramId,
-    },
     /// `mode=run` stub sidecar (e.g. `blaze test` `CARGO_BIN_EXE_*` launcher stubs): connects to
     /// `socket`, writes the 16-byte little-endian `[bin, owner_suite, owner_row, image_gen]`
     /// handshake, optionally maps a content-addressed `BZBI01` warm-boot image via
@@ -375,19 +349,10 @@ fn sidecar(exe: &Path) -> Result<Sidecar, String> {
         }
         return Ok(Sidecar::Run { socket, bin, owner, store, entry, native, image, image_digest, image_gen });
     }
-    let hex = field("program")?;
-    let Ok(id) = blaze_hex::decode_array::<32>(hex.as_bytes()) else {
-        return Err(format!(
-            "the sidecar {label} names program `{hex}`, which is no 64 hex digits: run the program with `blaze run`"
-        ));
-    };
-    Ok(Sidecar::Daemon { socket, program: ProgramId(id) })
+    Err(format!(
+        "the sidecar {label} has unsupported mode (legacy daemon sidecars were removed in favor of zero-socket 1-process JIT execution): rebuild with `blaze build` or run with `blaze run`"
+    ))
 }
-
-/// The path this process was started from, read once at its start: a new file may be placed
-/// at the path while the program runs, and the file this process maps is then one the system
-/// no longer names.
-static STARTED_FROM: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Boots a self-describing JIT-on-call executable produced by default `blaze build`: replaces this
 /// process image with `blaze jit-exec --exe <self> --arg0 <argv[0]> --manifest <hex> -- <args...>`,
@@ -460,32 +425,7 @@ unsafe fn execv_inherit_env(path: *const c_char, argv: *const *const c_char) -> 
     }
 }
 
-/// Starts the program again in place: the file at the path this process was started from,
-/// with this process's arguments and environment. It does not return: where the program
-/// cannot be started again the process ends, saying why, since what it would run on is code
-/// that was replaced (rule `no-fallback`).
-fn restart(why: &str) -> String {
-    say(&[b"blaze: restart needed: ", why.as_bytes(), b"\n"]);
-    let Some(exe) = STARTED_FROM.get() else {
-        stop(101, "the program must start again, and the path it was started from was never read");
-    };
-    let c = |text: OsString| CString::new(text.into_vec()).ok();
-    let Some(path) = c(exe.clone().into_os_string()) else {
-        stop(101, &format!("the program must start again, and {} has a NUL in its path", exe.display()));
-    };
-    // alloc: the arguments of the one `execv`
-    let args: Option<Vec<CString>> = std::env::args_os().map(c).collect();
-    let Some(args) = args else {
-        stop(101, "the program must start again, and an argument of this process has a NUL in it");
-    };
-    let mut argv: Vec<*const c_char> = args.iter().map(|it| it.as_ptr()).collect(); // alloc: as above
-    argv.push(core::ptr::null());
-    // SAFETY: `path` and every element of `argv` are C strings that live across the call,
-    // and `argv` ends in a null. The environment is the process's own.
-    let failed = unsafe { execv_inherit_env(path.as_ptr(), argv.as_ptr()) };
-    stop(101, &format!("the program must start again, and starting {} failed: {failed}", exe.display()))
-}
-
+#[cfg(target_os = "linux")]
 unsafe extern "C" {
     /// The process's environment, as the C library keeps it.
     static environ: *const *const c_char;
@@ -1377,14 +1317,11 @@ pub(crate) fn main() {
             ensure_viewer_and_open_explore();
         }
     }
-    // Kept for a restart in place; set once, here.
-    let _ = STARTED_FROM.set(exe.clone()); // clone: the path, once a process
     let side = match sidecar(&exe) {
         Ok(found) => found,
         Err(why) => stop(CANNOT_RUN, &why),
     };
-    let (socket_path, program) = match side {
-        Sidecar::Daemon { socket, program } => (socket, program),
+    match side {
         Sidecar::JitExec { blaze, raw_manifest } => {
             exec_jit_built(&blaze, &exe, &raw_manifest);
         }
@@ -1468,121 +1405,5 @@ pub(crate) fn main() {
                 Err(why) => stop(STOPPED, &why.to_string()),
             }
         }
-    };
-    let socket = match UnixStream::connect(&socket_path) {
-        Ok(socket) => socket,
-        Err(why) => stop(
-            CANNOT_RUN,
-            &format!(
-                "{} runs under blaze's launcher, and nothing serves its code at {}: {why}. Run it with \
-                 `blaze run`",
-                exe.display(),
-                socket_path.display()
-            ),
-        ),
-    };
-    let driver = match Driver::new(Config::PROGRAM) {
-        Ok(driver) => driver,
-        Err(why) => stop(CANNOT_RUN, &format!("the launcher could not map its code area: {why}")),
-    };
-    let area = match usize::try_from(Config::PROGRAM.area) {
-        Ok(len) => driver.base()..driver.base() + len,
-        Err(_) => stop(CANNOT_RUN, "the launcher's code area does not fit this machine's addresses"),
-    };
-    // SAFETY: the launcher's main thread, before the control thread starts and before any
-    // program code runs; nothing else installs a SIGSEGV or SIGBUS action.
-    if let Err(why) = unsafe { blaze_launch_rt::signals::install(&RETIRED, area) } {
-        stop(CANNOT_RUN, &format!("the launcher could not install its fault handler: {why}"));
-    }
-    let shared = driver.shared();
-    blaze_launch_rt::table::register_exit_quiesce();
-    let force_main = env::var_os("BLAZE_JIT_MAIN_THREAD").is_some_and(|v| v == "1");
-    let (ready, start) = blaze_launch_rt::ready();
-    // The control thread: the one writer of code, for the life of the process. It is never
-    // joined: the process ends through the program's `main` or an `exit` of its own.
-    let control = std::thread::Builder::new().name("blaze-launch".to_owned()).spawn(move || {
-        // A fault here with no program action runs the launcher's own std handler, which
-        // names this thread (blaze-launch-rt signals.rs, step 3).
-        if let Err(why) = blaze_launch_rt::signals::launcher_thread() {
-            stop(CANNOT_RUN, &format!("the launcher's control thread could not be marked: {why}"));
-        }
-        let mut records = match Loaded::new() {
-            Ok(records) => records,
-            Err(why) => stop(CANNOT_RUN, &format!("the launcher could not map the program's data: {why}")),
-        };
-        let (_driver, served) = blaze_launch_rt::run(driver, socket, None, program, &mut records, ready, restart);
-        if let Err(why) = served {
-            stop(101, &format!("the launcher stopped serving code: {why}"));
-        }
-    });
-    if let Err(why) = control {
-        stop(CANNOT_RUN, &format!("the launcher's control thread did not start: {why}"));
-    }
-    // The wait: for the word to start the program (its statics are defined), or for why it
-    // cannot; it ends when the other side answers or its socket closes.
-    let start = match start.recv() {
-        Ok(Ok(start)) => start,
-        Ok(Err(why)) => stop(CANNOT_RUN, &format!("{} cannot start: {why}", exe.display())),
-        Err(_) => stop(CANNOT_RUN, "the launcher's control thread ended before the program could start"),
-    };
-
-    // The program's arguments, as `main` takes them: this process's, leaked for its life.
-    // alloc: the program's `argv`, once
-    let args: Vec<*const c_char> = std::env::args_os()
-        .map(|it| match CString::new(it.into_vec()) {
-            Ok(it) => it.into_raw().cast_const(),
-            // The kernel hands a process its arguments as C strings: none holds a NUL.
-            Err(_) => stop(CANNOT_RUN, "an argument of this process has a NUL in it"),
-        })
-        .chain([core::ptr::null()])
-        .collect();
-    let argc = (args.len() - 1) as c_int;
-    let argv = args.leak().as_ptr();
-    // SAFETY: reads the C library's pointer to the environment, as a program's start does.
-    let envp = unsafe { environ };
-
-    struct SendEnv(*const *const c_char, *const *const c_char);
-    // SAFETY: `argv` (leaked process argv) and `envp` (process environ) live for the entire
-    // process while the caller waits in `run_with_jit_stack`.
-    unsafe impl Send for SendEnv {}
-
-    let _exit_quiesce = shared.arm_exit_quiesce();
-    let shared_ref = &shared;
-    let start_ref = &start;
-    let send_env = SendEnv(argv, envp);
-    let status = match blaze_launch_rt::run_mode::run_with_jit_stack(!force_main, move || {
-        let SendEnv(argv_ptr, envp_ptr) = send_env;
-        let me = match blaze_launch_rt::threads::adopt(shared_ref) {
-            Ok(me) => me,
-            Err(errno) => stop(CANNOT_RUN, &format!("pthread_key_create failed with errno {errno}")),
-        };
-        for init in &start_ref.inits {
-            // SAFETY: `init` is the address of a static of the program's initializer section,
-            // which the launcher placed and never unmaps: one word, the address of a function
-            // (its entry thunk) that takes what the system's loader passes an initializer.
-            let function: extern "C" fn(c_int, *const *const c_char, *const *const c_char) =
-                unsafe { core::mem::transmute((*init as *const usize).read()) };
-            function(argc, argv_ptr, envp_ptr);
-        }
-        // SAFETY: `start_ref.entry` is the entry slot's thunk, in a mapping that is never unmapped:
-        // the program's C `main`, compiled when this first call fires its stub.
-        let entry: extern "C" fn(c_int, *const *const c_char) -> c_int =
-            unsafe { core::mem::transmute(start_ref.entry) };
-        let status = entry(argc, argv_ptr);
-        // Keep the entry thread registered as a mutator to the end: `exit` runs the program's
-        // `atexit` functions, which are its code.
-        core::mem::forget(me);
-        status
-    }) {
-        Ok(status) => status,
-        Err(why) => stop(CANNOT_RUN, &format!("the launcher could not start the 64 MiB JIT entry thread: {why}")),
-    };
-    #[cfg(target_os = "macos")]
-    {
-        blaze_sys::posix::signal::exit(status)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        std::process::exit(status)
     }
 }

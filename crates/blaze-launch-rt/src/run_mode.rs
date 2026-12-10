@@ -2031,6 +2031,132 @@ impl<'a> RunMode<'a> {
         Ok(queued)
     }
 
+    /// Zero-socket counterpart of [`Self::poll_hot_counters`]: drains hot-function call counters
+    /// from `memory` and pushes non-blocking [`crate::PromoteReq`] entries directly into
+    /// [`crate::ShmPromoteRing`] (`ring`), avoiding Unix-socket `TierUpUp::Request` serialization.
+    ///
+    /// Invokes `before_enqueue(wire_slot, symbol)` strictly BEFORE `ring.try_enqueue_nonblocking`
+    /// so any consumer observing the `Release`-published `PromoteReq` via `Acquire` is guaranteed
+    /// to see the full 32-byte symbol mapping.
+    pub fn poll_hot_counters_into_ring(
+        &mut self,
+        memory: &mut impl Memory,
+        ring: &crate::ShmPromoteRing,
+        mut before_enqueue: impl FnMut(Slot, CodeSymbol),
+    ) -> Result<usize, RunModeError> {
+        if !self.tier_up.enabled || self.closed || self.stopped {
+            return Ok(0);
+        }
+        if self.tier_up.config_dirty {
+            self.tier_up.config_dirty = false;
+            memory.set_count_threshold(self.tier_up.threshold);
+            let bound_slots = self.observe.len().min(u32::try_from(MAX_PREARM_COUNT_STUBS).unwrap_or(u32::MAX));
+            let room = MAX_COUNTED_SLOTS.saturating_sub(self.tier_up.counted);
+            let mut batch_slots = guard(cap::Vec::new(), self.alloc);
+            for idx in 0..bound_slots {
+                if batch_slots.get().0.len() >= room {
+                    break;
+                }
+                let slot = SlotId(idx);
+                if self.tier_up.state(slot) == TierState::Cold
+                    && let Slotword::Body(body) = self.observe.word(Slot(idx))
+                {
+                    with alloc = self.alloc { batch_slots.get_mut().0.push((slot, body)); }
+                }
+            }
+            if !batch_slots.get().0.is_empty() {
+                let mut stub_addrs: AVec<'_, u64> = Vec::with_capacity_in(batch_slots.get().0.len(), self.alloc);
+                memory.prearm_count_stubs(batch_slots.get().0.as_slice(), &mut stub_addrs)?;
+                let mut writes = empty_obs_writes(self.alloc);
+                for (&(slot, _), &stub_addr) in batch_slots.get().0.iter().zip(stub_addrs.iter()) {
+                    self.observe.observe(&[Slot(slot.0)], ObserveKind::Count, |_| stub_addr, &mut writes);
+                }
+                apply_observe_writes(memory, &writes)?;
+                self.tier_up.counted += batch_slots.get().0.len();
+            }
+        }
+        let mut queued = 0usize;
+        while self.tier_up.inflight < self.tier_up.max_inflight {
+            let Some(slot) = self.tier_up.pending.get_mut().0.pop_front() else {
+                break;
+            };
+            if self.enqueue_hot_into_ring(slot, memory, ring, &mut before_enqueue)? {
+                queued += 1;
+            }
+        }
+        let mut hot: AVec<'_, SlotId> = Vec::new_in(self.alloc);
+        memory.drain_hot_counters(&mut hot);
+        for &slot in hot.iter() {
+            if self.enqueue_hot_into_ring(slot, memory, ring, &mut before_enqueue)? {
+                queued += 1;
+            }
+        }
+        Ok(queued)
+    }
+
+    fn enqueue_hot_into_ring(
+        &mut self,
+        slot: SlotId,
+        memory: &mut impl Memory,
+        ring: &crate::ShmPromoteRing,
+        before_enqueue: &mut impl FnMut(Slot, CodeSymbol),
+    ) -> Result<bool, RunModeError> {
+        if !self.tier_up.enabled || self.closed || self.stopped {
+            return Ok(false);
+        }
+        if self.tier_up.state(slot) != TierState::Cold {
+            return Ok(false);
+        }
+        let Some(wire_slot) = self.slots.wire(slot) else {
+            return Ok(false);
+        };
+        if self.tier_up.inflight >= self.tier_up.max_inflight {
+            self.tier_up.defer_hot(slot);
+            return Ok(false);
+        }
+        let symbol = self.slots.symbol(slot);
+        let mut item_key = [0u8; 16];
+        item_key.copy_from_slice(&symbol.0[..16]);
+        // Publish wire_slot -> symbol mapping BEFORE `ShmPromoteRing::try_enqueue_nonblocking`
+        // so the consumer's `Acquire` pop is guaranteed to observe the full 32-byte symbol.
+        before_enqueue(wire_slot, symbol);
+        let req = crate::PromoteReq {
+            slot_idx: wire_slot.0,
+            item_key,
+            priority_hits: self.tier_up.threshold,
+            kind: crate::PromoteKind::HotCall,
+        };
+        match ring.try_enqueue_nonblocking(req) {
+            crate::EnqueueStatus::Queued => {
+                let _ = self.tier_up.try_queue(slot);
+                if slot.0 < self.observe.len()
+                    && matches!(self.observe.word(Slot(slot.0)), Slotword::Stub { kind: ObserveKind::Count, .. })
+                {
+                    self.hook(slot, HookKind::Plain, memory)?;
+                }
+                Ok(true)
+            }
+            crate::EnqueueStatus::AlreadyPending => {
+                let _ = self.tier_up.try_queue(slot);
+                if slot.0 < self.observe.len()
+                    && matches!(self.observe.word(Slot(slot.0)), Slotword::Stub { kind: ObserveKind::Count, .. })
+                {
+                    self.hook(slot, HookKind::Plain, memory)?;
+                }
+                Ok(false)
+            }
+            crate::EnqueueStatus::RingFullDropped => {
+                self.tier_up.defer_hot(slot);
+                Ok(false)
+            }
+            crate::EnqueueStatus::SlotOutOfRange { .. } => {
+                // Out-of-range slot beyond ring bitset capacity: keep explicit outbox path
+                // so hot slots are never silently dropped (Rule 3).
+                self.notify_hot(slot, memory)
+            }
+        }
+    }
+
     /// Synchronously flushes any remaining hot counters (`TierUpUp::Request`) and observed
     /// real per-slot call counts (`threshold - counter.left > 0`, encoded as `TierUpUp::Heat`)
     /// onto `self.outbox` right before the child process exits.
@@ -5003,12 +5129,17 @@ impl fmt::Display for WhyText {
 pub mod bin_remap;
 pub mod bind;
 pub mod fault_report;
+pub mod in_process;
 mod native;
 mod personality;
 mod received;
 mod thread_locals;
 #[cfg(all(test, target_arch = "aarch64"))]
 mod hot_patch_tests;
+
+pub use in_process::{
+    InProcessBridge, InProcessExit, InProcessHanded, InProcessRecv, run_in_process,
+};
 
 /// Carries `Act::Native`: the library `mode` was told opened from `source`'s folder and its words
 /// and pointer cells filled ([`RunMode::load_native`] through [`crate::native_lib::DlNatives`]),
