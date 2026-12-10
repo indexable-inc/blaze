@@ -485,6 +485,161 @@ impl Code {
         let _exec = guard.flush_to_exec()?;
         Ok(())
     }
+
+    /// Opens a linear [`CodePatchBatch`] guard that stages executable writes via `copy_raw` and
+    /// performs coalesced `sys_icache_invalidate` + ONE `settle_cores` on [`CodePatchBatch::finish`].
+    pub fn begin_patch_batch(&mut self) -> CodePatchBatch<'_> {
+        CodePatchBatch {
+            code: self,
+            spans: [(0, 0); PATCH_BATCH_CAP],
+            len: 0,
+            flushes: 0,
+            finished: false,
+        }
+    }
+}
+
+/// Fixed stack capacity of disjoint executable spans tracked by [`CodePatchBatch`] (Rule 18).
+pub(crate) const PATCH_BATCH_CAP: usize = 16;
+
+/// Maximum byte gap across which two executable writes are coalesced into one contiguous
+/// `sys_icache_invalidate` range (4 KiB — prevents faulting untouched zero pages between distant
+/// regions like `stubs` and `thunks` while coalescing adjacent code + count-stub writes into 1).
+pub(crate) const PATCH_COALESCE_GAP: usize = 4096;
+
+/// Pure span coalescer shared by [`CodePatchBatch`] and `NativeMemory`'s `BatchedCode` (Rule 30).
+///
+/// Maintains `spans[..*len]` sorted by start offset with inter-span gaps strictly greater than
+/// [`PATCH_COALESCE_GAP`]. If inserting `[start, end)` exceeds `PATCH_BATCH_CAP`, evicts and
+/// returns the earliest span so the caller flushes it before continuing.
+pub(crate) fn coalesce_exec_span(
+    spans: &mut [(usize, usize); PATCH_BATCH_CAP],
+    len: &mut usize,
+    start: usize,
+    end: usize,
+) -> Option<(usize, usize)> {
+    if start >= end {
+        return None;
+    }
+    let mut lo = start;
+    let mut hi = end;
+    let mut write_idx = 0usize;
+    for read_idx in 0..*len {
+        let (s_lo, s_hi) = spans[read_idx];
+        if s_lo <= hi.saturating_add(PATCH_COALESCE_GAP) && lo <= s_hi.saturating_add(PATCH_COALESCE_GAP) {
+            lo = lo.min(s_lo);
+            hi = hi.max(s_hi);
+        } else {
+            spans[write_idx] = (s_lo, s_hi);
+            write_idx += 1;
+        }
+    }
+    *len = write_idx;
+    let evicted = if *len == PATCH_BATCH_CAP {
+        let first = spans[0];
+        for i in 1..PATCH_BATCH_CAP {
+            spans[i - 1] = spans[i];
+        }
+        *len -= 1;
+        Some(first)
+    } else {
+        None
+    };
+    let mut pos = *len;
+    while pos > 0 && spans[pos - 1].0 > lo {
+        spans[pos] = spans[pos - 1];
+        pos -= 1;
+    }
+    spans[pos] = (lo, hi);
+    *len += 1;
+    evicted
+}
+
+/// Linear / must-use guard for batched executable code-page writes on [`Code`] (Rule 16, Rule 54).
+///
+/// All executable writes staged through [`CodePatchBatch::write_exec`] (or already copied via
+/// `copy_raw` and recorded via [`CodePatchBatch::record_exec_range`]) are coalesced within
+/// [`PATCH_COALESCE_GAP`] bytes and flushed together in [`CodePatchBatch::finish`] with at most
+/// 1 `sys_icache_invalidate` per coalesced region and 1 `settle_cores()` total.
+#[must_use = "CodePatchBatch must be explicitly finalized via finish() to invalidate instruction caches"]
+pub struct CodePatchBatch<'a> {
+    code: &'a mut Code,
+    spans: [(usize, usize); PATCH_BATCH_CAP],
+    len: usize,
+    flushes: usize,
+    finished: bool,
+}
+
+impl<'a> CodePatchBatch<'a> {
+    /// Copies executable `bytes` at `at` without issuing an immediate icache flush, staging
+    /// `[at, at + bytes.len())` into this batch's coalesced flush set.
+    pub fn write_exec(&mut self, at: usize, bytes: &[u8]) -> Result<(), SysError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.code.copy_raw(at, bytes)?;
+        self.record_span(at, at + bytes.len())
+    }
+
+    /// Copies non-executable read-only data (`relro`, `.eh_frame`, datums) at `at` with zero
+    /// instruction-cache invalidation.
+    pub fn write_data(&mut self, at: usize, bytes: &[u8]) -> Result<(), SysError> {
+        self.code.copy_raw(at, bytes)
+    }
+
+    /// Records an already-`copy_raw`'d executable byte range `[start, start + len)` into this batch.
+    pub fn record_exec_range(&mut self, start: usize, len: usize) -> Result<(), SysError> {
+        if len == 0 {
+            return Ok(());
+        }
+        self.code.within("patch_batch", start, len)?;
+        self.record_span(start, start + len)
+    }
+
+    fn record_span(&mut self, start: usize, end: usize) -> Result<(), SysError> {
+        if let Some((ev_lo, ev_hi)) = coalesce_exec_span(&mut self.spans, &mut self.len, start, end) {
+            let guard = self.code.open_write_window("patch_batch_evict", ev_lo, ev_hi - ev_lo)?;
+            let _exec = guard.flush_icache_only()?;
+            self.flushes += 1;
+        }
+        Ok(())
+    }
+
+    /// Flushes every coalesced executable span in this batch (`sys_icache_invalidate` once per
+    /// coalesced span) followed by ONE `settle_cores()`, returning the exact number of
+    /// `sys_icache_invalidate` calls performed (causal counter, Rule 23).
+    pub fn finish(mut self) -> Result<usize, SysError> {
+        self.finished = true;
+        for i in 0..self.len {
+            let (lo, hi) = self.spans[i];
+            if hi > lo {
+                let guard = self.code.open_write_window("patch_batch", lo, hi - lo)?;
+                let _exec = guard.flush_icache_only()?;
+                self.flushes += 1;
+            }
+        }
+        self.len = 0;
+        if self.flushes > 0 {
+            settle_cores()?;
+        }
+        Ok(self.flushes)
+    }
+}
+
+impl Drop for CodePatchBatch<'_> {
+    fn drop(&mut self) {
+        if !self.finished && self.len > 0 {
+            debug_assert!(false, "CodePatchBatch dropped with {} unflushed executable span(s); call finish()", self.len);
+            for i in 0..self.len {
+                let (lo, hi) = self.spans[i];
+                if hi > lo && let Ok(guard) = self.code.open_write_window("patch_batch_drop", lo, hi - lo) {
+                    let _ = guard.flush_icache_only();
+                }
+            }
+            let _ = settle_cores();
+            self.len = 0;
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]

@@ -20,6 +20,7 @@ pub use body::{ZirBody, ZirBodyView};
 
 pub mod body_paths;
 mod bp_tree;
+pub mod chunk_split;
 pub mod comptime;
 pub mod comptime_item_for;
 pub mod laws;

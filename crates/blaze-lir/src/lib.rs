@@ -136,13 +136,17 @@ pub use op::{
 };
 pub use parse::{ParseError, parse, parse_in};
 pub use print::print;
+#[cfg(any(test, feature = "cert"))]
 pub use simplify::{
-    BvTranslationCert, BvTranslationVerdict, CertifiedParamProof, ParamProof, RewriteRuleReport,
-    SemProofOutput, SemProofStats, aegraph, amac, apply_semantic_proofs, apply_semantic_proofs_auto,
-    bce, bce_hoist, cert_validate, certified_opt, coldsplit, coro_opt, devirt, escape, gemm,
+    BvTranslationCert, BvTranslationVerdict, CertifiedParamProof, RewriteRuleReport,
+    cert_validate, certified_opt, validate_pass_bv_lrat, verify_optimizer_rewrite_suite,
+};
+pub use simplify::{
+    ParamProof, SemProofOutput, SemProofStats, aegraph, amac, apply_semantic_proofs,
+    apply_semantic_proofs_auto, bce, bce_hoist, coldsplit, coro_opt, devirt, escape, gemm,
     ifconv, jump_thread, licm, loopnest, mach_egraph, modulo_sched, prefetch, reg_budget,
     rvsdg, sched, semproof, simd_idioms, slp, soa, stream_fusion, superopt, taildup, thread_jumps,
-    unroll, unswitch, validate_pass_bv_lrat, vectorize, verify_optimizer_rewrite_suite,
+    unroll, unswitch, vectorize,
 };
 #[cfg(any(test, feature = "eval"))]
 pub use simplify::validate;

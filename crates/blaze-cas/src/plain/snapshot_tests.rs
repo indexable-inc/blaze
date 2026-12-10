@@ -477,3 +477,45 @@ fn a_snapshot_is_read_from_eight_threads_at_once() {
     });
     println!("snapshot: 8 threads read {} keys 64 times each through one snapshot of {} segments: every committed key's bytes, every later key absent", KEYS + 1, snapshot.segments());
 }
+
+/// Causal proof (Rule 23): on a real filesystem driver (`Threads::direct_mmap_root().is_some()`),
+/// `Lent::open_lazy_snapshot_in` maps **0 segments** upfront and maps ONLY the segment(s) whose
+/// Ribbon sidecar matches a queried key — never scanning the whole store on boot.
+#[test]
+fn open_lazy_snapshot_maps_only_hit_segments_not_whole_store() {
+    let dir = blaze_core::temp::TempDir::new("blaze-cas-lazy-snap").expect("temp dir");
+    std::fs::create_dir_all(dir.path().join("plain")).expect("plain dir");
+    let root = test_root();
+    {
+        let driver = blaze_core::threads::Threads::new(dir.path(), 1);
+        let store = Driven::with(driver, dir.path(), cfg(1, 7, &root), &root).expect("writer open");
+        let lent = Lent::new(store, &root);
+        // Commit 8 distinct segments so Ribbon sidecars can reject 7/8 segments on single-key lookup.
+        for seg in 0..8u32 {
+            for k in 0..4u32 {
+                let id = seg * 4 + k;
+                lent.put(&key(id), Namespace::LOCAL, TAG, &value(id)).expect("put");
+            }
+            lent.commit().expect("commit segment");
+        }
+    }
+    // Reopen fresh (lazy open: 0 segments mapped).
+    let driver = blaze_core::threads::Threads::new(dir.path(), 1);
+    let store = Driven::with(driver, dir.path(), cfg(2, 7, &root), &root).expect("reader open");
+    let lent = Lent::new(store, &root);
+    let snap = lent
+        .open_lazy_snapshot_in(blaze_mem::Kept(blaze_mem::Tag::Store))
+        .expect("lazy snapshot");
+    assert!(snap.segments() >= 8, "expected >= 8 segments, got {}", snap.segments());
+    assert_eq!(snap.mapped_segments(), 0, "open_lazy_snapshot_in must map 0 segments upfront");
+
+    // Reading one key maps only the segment(s) passing Ribbon filtering (strictly fewer than all 8).
+    let got = snap.get(&key(0)).expect("lazy snapshot get");
+    assert_eq!(got, Some(value(0).as_slice()));
+    let mapped_after_one = snap.mapped_segments();
+    assert!(
+        mapped_after_one >= 1 && mapped_after_one < snap.segments(),
+        "expected lazy snapshot to map only hit segment(s), got {mapped_after_one} of {}",
+        snap.segments()
+    );
+}

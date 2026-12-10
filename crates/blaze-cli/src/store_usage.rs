@@ -19,10 +19,7 @@ use blaze_cas::plain::{self, Entry, PlaceName, ENTRY, FOOTER, HEADER};
 use blaze_cli_spec::blaze_app::BLAZE_APP;
 use blaze_drive::Kind as DriveKind;
 use blaze_keyed::kind::{self as keyed_kind, Kind as _, ReservedTag, Tag as KeyedTag};
-use blaze_own::{
-    Alloc, BrandedAlloc, Erased, Heap, String, UnmanagedString, UnmanagedVec, Vec,
-};
-use blaze_repl::{CellValue, OutputFormat, StoreUsageBy, StoreUsageQuery, TableValue};
+use blaze_own::{Alloc, Erased, Heap, String, Vec};
 use blaze_report::frame::{Background, Caps, Choice, Colour};
 use blaze_report::palette::{Depth, Ground, Token, sgr};
 use bstd::Cx;
@@ -64,6 +61,36 @@ const MANIFEST_COMPRESSED_HEADER: usize = 20;
 const MANIFEST_COMPRESS_MIN: usize = 4096;
 const MANIFEST_COMPRESS_MAX: usize = 1 << 20;
 
+/// Grouping mode for `blaze store --by <hybrid|kind|path|crate>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoreUsageBy {
+    Hybrid,
+    Kind,
+    Path,
+    Crate,
+}
+
+impl StoreUsageBy {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "hybrid" => Some(Self::Hybrid),
+            "kind" => Some(Self::Kind),
+            "path" => Some(Self::Path),
+            "crate" => Some(Self::Crate),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hybrid => "hybrid",
+            Self::Kind => "kind",
+            Self::Path => "path",
+            Self::Crate => "crate",
+        }
+    }
+}
+
 /// Options controlling tree aggregation, depth collapsing, and top-N folding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UsageOptions {
@@ -75,12 +102,6 @@ pub(crate) struct UsageOptions {
 impl Default for UsageOptions {
     fn default() -> Self {
         Self { depth: DEFAULT_DEPTH, top: DEFAULT_TOP, by: StoreUsageBy::Hybrid }
-    }
-}
-
-impl From<StoreUsageQuery> for UsageOptions {
-    fn from(q: StoreUsageQuery) -> Self {
-        Self { depth: q.depth, top: q.top.max(1), by: q.by }
     }
 }
 
@@ -1006,44 +1027,6 @@ pub(crate) fn render_json<'a>(
     );
     bstd::json::to_string_in(&Value::Map(root_map), bstd::json::WriteOptions::COMPACT, alloc)
         .map_err(|_| CliError::Text { what: "blaze store: could not encode JSON output" })
-}
-
-/// Convert `tree` into a first-class [`blaze_repl::TableValue`] with columns
-/// `path`, `kind`, `bytes`, `human`, `pct`, `records`, `reclaimable_bytes`, attaching the
-/// rendered `dust`-style shaded bar tree in `tty_view` when `tty_caps` is `Some`.
-pub(crate) fn to_repl_table<'id, A: core::alloc::Allocator>(
-    tree: &UsageTree<'_>,
-    tty_caps: Option<Caps>,
-    scratch_alloc: Alloc<'_>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> TableValue<'id> {
-    let rows_flat = flatten_rows(tree, scratch_alloc);
-    let col_names = ["path", "kind", "bytes", "human", "pct", "records", "reclaimable_bytes"];
-    let mut columns = UnmanagedVec::with_capacity_in(alloc, col_names.len());
-    for c in col_names {
-        columns.push(alloc, UnmanagedString::from_str_in(alloc, c));
-    }
-
-    let mut rows = UnmanagedVec::with_capacity_in(alloc, rows_flat.len());
-    for r in rows_flat.iter() {
-        let mut row = UnmanagedVec::with_capacity_in(alloc, col_names.len());
-        row.push(alloc, CellValue::Text(UnmanagedString::from_str_in(alloc, r.path.as_str())));
-        row.push(alloc, CellValue::Text(UnmanagedString::from_str_in(alloc, r.kind.as_str())));
-        row.push(alloc, CellValue::Int(r.bytes.min(i64::MAX as u64) as i64));
-        row.push(alloc, CellValue::Text(UnmanagedString::from_str_in(alloc, r.human.as_str())));
-        row.push(alloc, CellValue::Int(r.pct.min(100) as i64));
-        row.push(alloc, CellValue::Int(r.records.min(i64::MAX as u64) as i64));
-        row.push(alloc, CellValue::Int(r.reclaimable_bytes.min(i64::MAX as u64) as i64));
-        rows.push(alloc, row);
-    }
-
-    let tty_view = tty_caps.map(|caps| {
-        let rendered = render_dust_tree(tree, caps, scratch_alloc);
-        let trimmed = rendered.as_str().trim_end_matches('\n');
-        UnmanagedString::from_str_in(alloc, trimmed)
-    });
-
-    TableValue::with_tty_view(columns, rows, tty_view)
 }
 
 // ---------------------------------------------------------------------------
@@ -2267,96 +2250,6 @@ fn open_home_ro<'a>(
     Ok((opened, label))
 }
 
-/// Why `store_usage.rs` drops an error on purpose ([`bstd::error::ignored`]).
-#[derive(Clone, Copy)]
-enum Ignore {
-    ReplTtyEnv,
-    ReplErrorFormatted,
-}
-
-impl bstd::error::Why for Ignore {
-    fn id(self) -> &'static str {
-        match self {
-            Ignore::ReplTtyEnv => {
-                "repl-tty-env: optional terminal capability env var could not be read; falling back to defaults"
-            }
-            Ignore::ReplErrorFormatted => {
-                "repl-error-formatted: CLI error was formatted into the REPL error string returned to the caller"
-            }
-        }
-    }
-}
-
-fn detect_repl_tty_caps(env: Option<&Env>) -> Caps {
-    const NAMES: [&str; 15] = [
-        "TERM", "TERM_PROGRAM", "CLICOLOR_FORCE", "CI", "NO_COLOR", "COLORTERM", "TMUX", "STY",
-        "KITTY_WINDOW_ID", "LC_ALL", "LC_CTYPE", "LANG", "WT_SESSION", "COLORFGBG", "COLUMNS",
-    ];
-    let mut values: [Option<&str>; 15] = [None; 15];
-    for (slot, name) in values.iter_mut().zip(NAMES) {
-        *slot = match crate::env_var(env, name) {
-            Ok(value) => value,
-            Err(err) => {
-                bstd::error::ignored(err, Ignore::ReplTtyEnv);
-                None
-            }
-        };
-    }
-    let var = |name: &str| NAMES.iter().position(|&n| n == name).and_then(|at| values[at]);
-    let cols = var("COLUMNS")
-        .and_then(|s| s.parse::<u16>().ok())
-        .filter(|&w| w >= MIN_WIDTH as u16)
-        .or(Some(DEFAULT_WIDTH as u16));
-    blaze_report::frame::detect(&var, true, cols, Choice::Auto)
-}
-
-/// REPL / MCP bridge called by `CliPipelineHost::store_usage`.
-pub(crate) fn collect_for_repl<'id>(
-    cx: &Cx,
-    fs: &Fs,
-    env: Option<&Env>,
-    query: &StoreUsageQuery,
-    format: OutputFormat,
-    heap: &'static Heap,
-    alloc: &BrandedAlloc<'id, Alloc<'static>>,
-) -> Result<TableValue<'id>, UnmanagedString<'id>> {
-    let raw_alloc = heap.alloc();
-    let opts = UsageOptions::from(*query);
-    let (home_opt, label) = match open_home_ro(cx, fs, env, raw_alloc) {
-        Ok(pair) => pair,
-        Err(err) => {
-            let msg = bstd::mem::format_in!(cx.frame(), "{err}");
-            bstd::error::ignored(err, Ignore::ReplErrorFormatted);
-            return Err(UnmanagedString::from_str_in(alloc, msg.as_str()));
-        }
-    };
-    let tree = match home_opt {
-        Some(dir) => scan_blaze_home(cx, &dir, label.as_str(), opts, raw_alloc),
-        None => {
-            let mut empty = UsageTree {
-                root: UsageNode::new(
-                    label.as_str(),
-                    label.as_str(),
-                    "home",
-                    NodeKind::Root,
-                    0,
-                    0,
-                    0,
-                    raw_alloc,
-                ),
-                active_store_format: None,
-                active_segments: 0,
-                retired_segments: 0,
-                other_form_bytes: 0,
-            };
-            empty.finalize(opts, raw_alloc);
-            empty
-        }
-    };
-    let tty_caps = (format == OutputFormat::Tty).then(|| detect_repl_tty_caps(env));
-    Ok(to_repl_table(&tree, tty_caps, raw_alloc, alloc))
-}
-
 /// CLI entrypoint for `blaze store [-d <N>] [--top <N>] [--by hybrid|kind|path|crate] [--json] [--tab]`.
 pub(crate) fn run(
     cx: &Cx,
@@ -2463,7 +2356,6 @@ mod tests {
     use blaze_cas::plain::{Namespace, seal_segment};
     use blaze_ids::ContentId;
     use blaze_keyed::exec::RecordRef;
-    use blaze_own::with_brand;
     use bstd::fs::{Content, Durable};
     use bstd::io::{Io, Limits, SimWorld};
     use bstd::mem::{Frame, TASK_FRAME, Tag};
@@ -2704,21 +2596,6 @@ mod tests {
         assert_eq!(find_row("bin").map(|r| r.bytes), Some(8192));
         assert_eq!(find_row("cache").map(|r| r.bytes), Some(1024));
         assert_eq!(find_row("repl").map(|r| r.bytes), Some(512));
-
-        // Verify `to_repl_table` emits the exact 7-column schema and clean TTY + Tab rendering.
-        with_brand(|brand| {
-            let b_alloc = BrandedAlloc::new(alloc, brand);
-            let tbl = to_repl_table(&tree, Some(Caps::FRAMES), alloc, &b_alloc);
-            assert_eq!(tbl.columns.len(), 7);
-            let tab_s = tbl.render_in(OutputFormat::Tab, &b_alloc);
-            assert!(!tab_s.as_str().contains('\x1b'));
-            assert!(tab_s.as_str().contains("store/CodeRecord"));
-            let tty_s = tbl.render_in(OutputFormat::Tty, &b_alloc);
-            assert!(tty_s.as_str().contains("└── ~/.blaze"));
-            tab_s.free(&b_alloc);
-            tty_s.free(&b_alloc);
-            tbl.free(&b_alloc);
-        });
 
         // Graceful handling of an empty/missing `$BLAZE_HOME`.
         let empty_home = fs

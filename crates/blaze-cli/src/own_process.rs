@@ -459,8 +459,6 @@ pub enum OwnError {
     Grants(GrantsError),
     /// The start list could not be read from the store (the store's own refusal).
     StartList(crate::start_list::ListError),
-    /// Pinning the store's open-generation segments via `map_all` failed before JIT execution.
-    StoreMap(blaze_cas::plain::LentError),
     /// The persisted `BPG1` PGO profile could not be read or failed integrity verification (Rule 3).
     Pgo(crate::pgo_store::PgoStoreError),
     FleetJumpStart(&'static str),
@@ -504,7 +502,6 @@ impl fmt::Display for OwnError {
             OwnError::HostGrant(error) => write!(f, "{rule}: {error}"),
             OwnError::Grants(error) => write!(f, "{rule}: {error}"),
             OwnError::StartList(error) => write!(f, "`blaze run` did not start the program (run.md stage 7): {error}"),
-            OwnError::StoreMap(error) => write!(f, "{rule}: mapping store segments before JIT launch: {error}"),
             OwnError::Pgo(error) => write!(f, "{rule}: {error}"),
             OwnError::OpenWithoutTelemetry { why } => write!(f, "{rule}: `--open` needs live telemetry, and {why}"),
             OwnError::Out(error) => write!(f, "`blaze run`: the error stream: {error}"),
@@ -944,16 +941,54 @@ pub(crate) fn decide_today_warm_launch<'id, D: Driver, A: Allocator>(
     }
 }
 
+/// Pure post-exit persistence decision for `run_own` (Rule 14, Rule 16, Rule 23).
+///
+/// On a trivial warm exit where an existing `Held::Today` `BZBI01` slab was reused verbatim and
+/// zero new functions were compiled or promoted, skips synchronous `BZBI01` (2x), `BZTV`, and
+/// `BPG3`/`BLZPGO01` writes and renews existing GC roots in O(1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PostExitPersistPlan {
+    skip_boot_image_and_list: bool,
+    skip_verified_cache: bool,
+    skip_pgo_write: bool,
+}
+
+impl PostExitPersistPlan {
+    #[expect(clippy::too_many_arguments, reason = "pure decision over run-exit facts for causal testing")]
+    const fn decide(
+        warm_boot_unchanged: bool,
+        made: usize,
+        observed_new_hot: bool,
+        call_contexts_empty: bool,
+        has_external_blzpgo: bool,
+        hot_opt_symbols_empty: bool,
+    ) -> Self {
+        let zero_new_code = warm_boot_unchanged && made == 0;
+        let skip_pgo_write = zero_new_code
+            && !observed_new_hot
+            && call_contexts_empty
+            && !has_external_blzpgo
+            && hot_opt_symbols_empty;
+        Self {
+            skip_boot_image_and_list: warm_boot_unchanged,
+            skip_verified_cache: zero_new_code,
+            skip_pgo_write,
+        }
+    }
+}
+
 /// Fast pre-`body_ids` probe used by `engine_start.rs` to check whether `Held::Today` + a valid
 /// cached `BZBI01` + matching [`WarmImageIdentity`] qualifies for
 /// [`blaze_run::warm_reuse::WarmLaunchAction::DirectMmap`] with `skip_body_ids: true`.
 ///
+/// Requires `&PgoKeyBundle` (Rule 30, Rule 54) so start-list lookup can never drift from `run_own`.
 /// Returns `Some(closed_crates_digest)` when `body_ids(...)` can be skipped eagerly.
 #[expect(clippy::too_many_arguments, reason = "explicit capabilities and identity inputs for pre-body-ids warm probe")]
 pub(crate) fn probe_direct_mmap_for_start<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     today: &start_list::Today,
     builder: &Builder,
+    pgo_keys: &crate::pgo_store::PgoKeyBundle,
     native_library: Option<[u8; 32]>,
     pgo_key: Option<&CasKey>,
     pgo_shape: Option<blaze_ids::ContentId>,
@@ -968,7 +1003,7 @@ pub(crate) fn probe_direct_mmap_for_start<D: Driver>(
             return None;
         }
     };
-    let held_bytes = match start_list::held(lent, &today.name) {
+    let held_bytes = match start_list::held(lent, pgo_keys.start_list()) {
         Ok(Some(b)) => b,
         Ok(None) => return None,
         Err(why) => {
@@ -1072,6 +1107,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     native: Option<crate::engine_native::NativeSend<'_>>,
     lent: &crate::store::CommandLent,
     mut today: start_list::Today,
+    pgo_keys: &crate::pgo_store::PgoKeyBundle,
     overrides: OwnOverrides<'_>,
     grants_wire: Option<&str>,
     run_verified_id: blaze_ids::ContentId,
@@ -1098,11 +1134,13 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     };
     let records = Path::new(RECORDS).map_err(|why| OwnError::Parent(ParentError::Path(why)))?;
     let folder = fs.home(cx, home, &records).map_err(|why| OwnError::Parent(ParentError::Home(why)))?;
-    // Pin every segment in this command's open store generation via `mmap` before entering the
-    // long-lived JIT demand loop (fulfilling `blaze-cas` `probe.rs`'s long-lived holder invariant):
-    // POSIX keeps mapped inodes readable even if a concurrent GC compacts later, and prevents
-    // `StoreError::Lost` (`LATE_MAP`) during multi-minute JIT warmups.
-    lent.map_all_par(&crate::store::CxPar::new(cx)).map_err(OwnError::StoreMap)?;
+    // `open_for_command` already pinned this command's store generation via an on-disk session
+    // lease (`lent.set_session_pinned(true)`), so lazy per-segment mapping safely reads ONLY the
+    // 1-2 segments holding this run's records without O(store_size) `map_all` upfront (Rule 16).
+    let base_producer = builder.producer;
+    let base_start_list = today.name;
+    let mut active_pgo_keys = *pgo_keys;
+    active_pgo_keys.apply_to(&mut builder, &mut today);
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
     with_brand(move |brand| {
@@ -1120,6 +1158,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         };
         let mut fleet_stats = FleetJumpStartStats::default();
         let mut fleet_warmed = Vec::new_in(alloc);
+        let mut fleet_hydrated = false;
         if let Some(program) = overrides.pgo_key
             && crate::pgo_store::load_pgo(lent, &program).map_err(OwnError::Pgo)?.is_none()
         {
@@ -1142,34 +1181,33 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 }
                 Ok(exact)
             });
-            if let Err(why) = pulled {
-                fleet_stats.rejected_untrusted = fleet_stats.rejected_untrusted.max(1);
-                err.line(cx, format_args!("blaze run fleet PGO: {why} ({fleet_stats})")).map_err(OwnError::Out)?;
-                return Err(OwnError::FleetJumpStart(why));
+            match pulled {
+                Ok(true) => fleet_hydrated = true,
+                Ok(false) => {}
+                Err(why) => {
+                    fleet_stats.rejected_untrusted = fleet_stats.rejected_untrusted.max(1);
+                    err.line(cx, format_args!("blaze run fleet PGO: {why} ({fleet_stats})")).map_err(OwnError::Out)?;
+                    return Err(OwnError::FleetJumpStart(why));
+                }
             }
         }
-        if let Some(key) = overrides.pgo_key {
-            let record = crate::pgo_store::load_pgo_record(lent, &key).map_err(OwnError::Pgo)?;
-            let plan = crate::pgo_store::WitnessSpecializationPlanner::new(
-                record.as_ref().map(|(_, record)| record), crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD, 64, alloc,
-            );
-            {
-                let mut digest = blaze_ids::Hasher::new("blaze witness profiling plan 3");
-                digest.id(builder.producer.id());
-                for context in plan.selected() {
-                    digest.id(&context.caller_body_digest);
-                    digest.id(&context.callee_body_digest);
-                    digest.id(&context.type_arg_shape_digest);
-                }
-                let digest = digest.finish();
-                builder.producer = blaze_ids::producer::Producers::of_code(
-                    &[],
-                    &[(blaze_ids::producer::Row::CodeBuilder, digest.0)],
-                ).get();
-                let mut start = blaze_ids::Hasher::new("blaze witness specialization start list 1");
-                start.id(&today.name.id());
-                start.id(&digest);
-                today.name = start_list::ListName::of(&start.finish());
+        // Only derive/apply witness specialization keys via `PgoKeyBundle` when fleet jump-start
+        // hydrated a fresh PGO record or the pre-derived `PgoKeyBundle` has active specializations.
+        // Empty plans keep `(builder.producer, today.name)` 100% unmutated by construction.
+        if (fleet_hydrated || active_pgo_keys.has_specializations())
+            && let Some(key) = overrides.pgo_key
+        {
+            let (derived, plan) = crate::pgo_store::PgoKeyBundle::derive_for_store(
+                lent,
+                base_producer,
+                base_start_list,
+                Some(&key),
+                alloc,
+            )
+            .map_err(OwnError::Pgo)?;
+            active_pgo_keys = derived;
+            active_pgo_keys.apply_to(&mut builder, &mut today);
+            if active_pgo_keys.has_specializations() {
                 front.set_witness_specializations(builder, plan.selected());
             }
         }
@@ -2671,6 +2709,12 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         walked.push(key);
     }
     let mut toolchain_made = codes.toolchain_made();
+    let had_new_aux = !opt_cas_keys.is_empty()
+        || !blzlir_cas_keys.is_empty()
+        || !hit_program_air.is_empty()
+        || !pending_typed_batches.is_empty()
+        || !pending_dep_air.is_empty()
+        || !toolchain_made.is_empty();
     // Flush worker-persisted dependency/toolchain `Typed` and `BZAIR01` records from `RunCratesSource`
     // (`reader_persisting` + `DepBodyIrPool`) into CAS and root them under program/toolchain roots.
     if !pending_typed_batches.is_empty() {
@@ -2743,7 +2787,19 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             }
         }
     }
-    if let Some(verified) = verified
+    let observed_new_hot =
+        tier_table.any_new_hot(TIER_UP_CALL_THRESHOLD, crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD);
+    let has_external_blzpgo = overrides.external_blzpgo.is_some();
+    let persist_plan = PostExitPersistPlan::decide(
+        warm_boot_unchanged,
+        tally.made,
+        observed_new_hot,
+        call_contexts.is_empty(),
+        has_external_blzpgo,
+        hot_opt_symbols.is_empty(),
+    );
+    if !persist_plan.skip_verified_cache
+        && let Some(verified) = verified
         && let Err(why) = verified.save_split(lent, run_verified_id, *today.certificate.bytes(), closed_crates_digest, alloc)
     {
         let told = err.line(cx, format_args!("blaze run: verified cache was not kept: {why:?}"));
@@ -2788,17 +2844,11 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let mut final_pgo_rec = existing_pgo_rec;
     let mut final_home_blzpgo_digest = home_blzpgo_digest;
     if let Some(pgo_key) = overrides.pgo_key {
-        let observed_new_hot =
-            tier_table.any_new_hot(TIER_UP_CALL_THRESHOLD, crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD);
-        let has_external_blzpgo = overrides.external_blzpgo.is_some();
-        if warm_boot_unchanged
-            && !observed_new_hot
-            && call_contexts.is_empty()
-            && !has_external_blzpgo
-            && let Some(rec_key) = existing_pgo_rec
-        {
-            walked.push(pgo_key);
-            walked.push(rec_key);
+        if persist_plan.skip_pgo_write {
+            if let Some(rec_key) = existing_pgo_rec {
+                walked.push(pgo_key);
+                walked.push(rec_key);
+            }
         } else {
             let mut call_counts = with alloc = alloc { Scratch::new() };
             tier_table.for_each_heat(|sym, calls| {
@@ -2953,40 +3003,61 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         publish_fleet_pgo(cx, &output, &signer, lent, fleet_snapshot_key(program, builder.isa, machine.features), profile, &pairs, alloc)
             .map_err(OwnError::FleetJumpStart)?;
     }
-    match crate::store::roots::keep_program(lent, &today, list, &walked) {
-        Ok((_rooted, kept)) if kept.stale_rows > 0 => {
-            err.line(cx, format_args!("blaze run: {} start-list rows name code the store no longer holds; the next run builds them again", kept.stale_rows)).map_err(OwnError::Out)?;
-        }
-        Ok(_) => {}
-        Err(why) => {
-            let told = err.line(cx, format_args!("blaze run: the program ended with {}, and its code was not kept for the next run: {why}", ran.status));
-            bstd::error::ignored(why, Ignore::KeptAfterRun);
-            told.map_err(OwnError::Out)?;
-        }
-    }
-    // Root each warm boot image under its own `WarmBootImage` GC root (`boot.<id>`), grouping
-    // every `(ptr, rec)` pair sharing a `root_id` (both the `BZBI01` slab and its `WarmLaunchMeta`
-    // so the meta entry never overwrites the slab root) and pinning all placed-row verified code
-    // keys alongside the image so disk-cap GC cannot evict them while `boot.<id>` stays live.
-    if !boot_image_keys.is_empty() {
-        boot_image_keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let mut img_keys: std::vec::Vec<CasKey, _> = std::vec::Vec::new_in(*lent.alloc());
-        for group in boot_image_keys.chunk_by(|a, b| a.0 == b.0) {
-            let Some(&(root_id, _, _)) = group.first() else {
-                continue;
-            };
-            img_keys.clear();
-            for &(_, ptr, rec) in group {
-                img_keys.push(ptr);
-                img_keys.push(rec);
+    let trivial_warm_renew_only = persist_plan.skip_boot_image_and_list
+        && persist_plan.skip_verified_cache
+        && persist_plan.skip_pgo_write
+        && !had_new_aux
+        && toolchain_made.is_empty();
+    if trivial_warm_renew_only {
+        // Zero new code, PGO, or verified records: renew existing program and warm-boot roots in
+        // O(1) without writing new CAS index records on trivial warm exits (e.g. `--version`).
+        crate::store::roots::renew_program(lent, &active_pgo_keys);
+        if !boot_image_keys.is_empty() {
+            boot_image_keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            for group in boot_image_keys.chunk_by(|a, b| a.0 == b.0) {
+                if let Some(&(root_id, _, _)) = group.first() {
+                    crate::store::roots::renew_warm_boot_image(lent, &root_id);
+                }
             }
-            if let Err(why) = crate::store::roots::keep_warm_boot_image_with_placed(
-                lent,
-                &root_id,
-                img_keys.as_slice(),
-                placed_cas_keys.as_slice(),
-            ) {
+        } else if let Some(full_key) = today_warm_key {
+            crate::store::roots::renew_warm_boot_image(lent, &full_key.root_id());
+        }
+    } else {
+        match crate::store::roots::keep_program(lent, &today, list, &walked) {
+            Ok((_rooted, kept)) if kept.stale_rows > 0 => {
+                err.line(cx, format_args!("blaze run: {} start-list rows name code the store no longer holds; the next run builds them again", kept.stale_rows)).map_err(OwnError::Out)?;
+            }
+            Ok(_) => {}
+            Err(why) => {
+                let told = err.line(cx, format_args!("blaze run: the program ended with {}, and its code was not kept for the next run: {why}", ran.status));
                 bstd::error::ignored(why, Ignore::KeptAfterRun);
+                told.map_err(OwnError::Out)?;
+            }
+        }
+        // Root each warm boot image under its own `WarmBootImage` GC root (`boot.<id>`), grouping
+        // every `(ptr, rec)` pair sharing a `root_id` (both the `BZBI01` slab and its `WarmLaunchMeta`
+        // so the meta entry never overwrites the slab root) and pinning all placed-row verified code
+        // keys alongside the image so disk-cap GC cannot evict them while `boot.<id>` stays live.
+        if !boot_image_keys.is_empty() {
+            boot_image_keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let mut img_keys: std::vec::Vec<CasKey, _> = std::vec::Vec::new_in(*lent.alloc());
+            for group in boot_image_keys.chunk_by(|a, b| a.0 == b.0) {
+                let Some(&(root_id, _, _)) = group.first() else {
+                    continue;
+                };
+                img_keys.clear();
+                for &(_, ptr, rec) in group {
+                    img_keys.push(ptr);
+                    img_keys.push(rec);
+                }
+                if let Err(why) = crate::store::roots::keep_warm_boot_image_with_placed(
+                    lent,
+                    &root_id,
+                    img_keys.as_slice(),
+                    placed_cas_keys.as_slice(),
+                ) {
+                    bstd::error::ignored(why, Ignore::KeptAfterRun);
+                }
             }
         }
     }
@@ -3377,6 +3448,26 @@ impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
         // Tier-1 opt workers lower LIR on demand ONLY for hot functions promoted past
         // `TIER_UP_CALL_THRESHOLD` (or proactive PGO), persisting `BLZLIR02` once there.
         self.inner.record_made(maker, ids, symbol, tabled, name, entry, under, builder);
+    }
+
+    fn record_verified(
+        &self,
+        maker: &mut Self::Maker,
+        ids: &Self::Ids,
+        key: CodeKey,
+        under: CodeKey,
+        tabled: ItemKey,
+        name: &[u8],
+        entry: &[u8],
+    ) {
+        self.inner.record_verified(maker, ids, key, under, tabled, name, entry);
+    }
+
+    fn deferred_verify_parts<'m>(
+        &self,
+        maker: &'m mut Self::Maker,
+    ) -> Option<(&'m mut crate::test_cache::VerifiedCache, &'m blaze_ladder::front2::program::lazy::SharedLazyFront)> {
+        self.inner.deferred_verify_parts(maker)
     }
 
     fn verified_closed_contents<'v>(&self, alloc: Alloc<'v>) -> crate::test_cache::VerifiedClosedContents<'v> {
@@ -4366,10 +4457,18 @@ struct CompileMade {
     sizes: Option<blaze_ladder::run::make_one::MakeSizes>,
 }
 
+enum CompileResult {
+    Made(CompileMade),
+    VerifiedHit {
+        key: blaze_ladder::code_records::CodeKey,
+        under: blaze_ladder::code_records::CodeKey,
+    },
+}
+
 struct CompileDone {
     worker: JitWorkerId,
     symbol: [u8; 32],
-    result: Result<CompileMade, run_parent::CodeRefusal>,
+    result: Result<CompileResult, run_parent::CodeRefusal>,
 }
 
 enum TierUpDispatch<'t> {
@@ -4679,7 +4778,7 @@ where
             name: job.name,
             enclosers: job.enclosers,
             lir_key_spec: None,
-            verify_candidate: None,
+            verify: job.verify,
             code_flight: None,
         };
         let Some(pool) = self.pool.as_ref() else {
@@ -4704,26 +4803,16 @@ where
         }
         let shared = self.heap.shared();
         let result = match outcome.result {
-            Ok(CompileSuccess::Made(entry)) => Ok(CompileMade {
+            Ok(CompileSuccess::Made(entry)) => Ok(CompileResult::Made(CompileMade {
                 entry,
                 lir: outcome.lir_bytes,
                 poly_artifact: outcome.poly_artifact,
                 make_ns: outcome.make_ns,
                 sizes: outcome.sizes,
-            }),
-            Ok(CompileSuccess::VerifiedHit { .. }) => Err(run_parent::CodeRefusal {
-                at: None,
-                cause: None,
-                walk: run_err_string(
-                    format_args!("unexpected VerifiedHit on unverified Tier-0 JIT compile (own_process.rs)"),
-                    shared,
-                ),
-                instance: None,
-                site: None,
-                whole: true,
-            }),
+            })),
+            Ok(CompileSuccess::VerifiedHit { key, under }) => Ok(CompileResult::VerifiedHit { key, under }),
             Err(CompileError::Refused(refusal)) => Err(refusal),
-            Err(CompileError::Fatal(msg)) => Err(run_parent::CodeRefusal {
+            Err(CompileError::Fatal(msg)) | Err(CompileError::Panicked(msg)) => Err(run_parent::CodeRefusal {
                 at: None,
                 cause: None,
                 walk: msg,
@@ -6514,7 +6603,7 @@ where
         while let Some(done) = pool.try_recv_compile()? {
             let mut fatal_demand: Option<ParentError> = None;
             let ok = match done.result {
-                Ok(made) => {
+                Ok(CompileResult::Made(made)) => {
                     lazy.note_worker_make(made.make_ns, made.sizes.as_ref());
                     let finished = lazy
                         .finish_pooled_symbol(
@@ -6531,6 +6620,22 @@ where
                         .map_err(LoopError::Parent)?;
                     let _ = finished;
                     tier_table.record_fast_compiled(brand_alloc, done.symbol);
+                    true
+                }
+                Ok(CompileResult::VerifiedHit { key, under }) => {
+                    let finished = lazy
+                        .finish_pooled_verified_hit(
+                            done.symbol,
+                            key,
+                            under,
+                            tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
+                            jit_config.max_speculative_queued,
+                            shared,
+                            &mut new_spec_jobs,
+                            &mut new_cached_ready,
+                        )
+                        .map_err(LoopError::Parent)?;
+                    let _ = finished;
                     true
                 }
                 Err(refusal) => {
@@ -8086,7 +8191,7 @@ mod tests {
                         return Ok(Some(CompileDone {
                             worker,
                             symbol: job.symbol,
-                            result: Ok(CompileMade { entry, lir, poly_artifact: None, make_ns: 100, sizes: None }),
+                            result: Ok(CompileResult::Made(CompileMade { entry, lir, poly_artifact: None, make_ns: 100, sizes: None })),
                         }));
                     }
                 }
@@ -9053,7 +9158,7 @@ mod tests {
                         return Ok(Some(CompileDone {
                             worker,
                             symbol: job.symbol,
-                            result: Ok(CompileMade { entry, lir, poly_artifact: None, make_ns: 50, sizes: None }),
+                            result: Ok(CompileResult::Made(CompileMade { entry, lir, poly_artifact: None, make_ns: 50, sizes: None })),
                         }));
                     }
                 }
@@ -9464,7 +9569,7 @@ mod tests {
                         return Ok(Some(CompileDone {
                             worker,
                             symbol: job.symbol,
-                            result: Ok(CompileMade { entry, lir: None, poly_artifact: None, make_ns: 50, sizes: None }),
+                            result: Ok(CompileResult::Made(CompileMade { entry, lir: None, poly_artifact: None, make_ns: 50, sizes: None })),
                         }));
                     }
                 }
@@ -9565,11 +9670,11 @@ mod tests {
                 grace: Duration::from_secs(2),
             };
 
-            // Child demands ONLY C_MAIN and waits for the full cold 2-hop wavefront
-            // (12 published code records: MAIN + C_CACHED + 6 D1 + 2 BEHIND + 2 D2, plus Declare frames).
+            // Child demands ONLY C_MAIN and waits for the full cold wavefront including depth-3 C_D3
+            // (13 published code records: MAIN + C_CACHED + 6 D1 + 2 BEHIND + 2 D2 + C_D3, plus Declare frames).
             let acts = [
                 Act::Send { after: ms(1), message: &m_main },
-                Act::Await { answers: 15 },
+                Act::Await { answers: 16 },
                 Act::Exit { after: ms(5), status: 0 },
             ];
             let mut child = SimChild::new(&acts, seed, ProcId(300));
@@ -9621,8 +9726,14 @@ mod tests {
                     "seed {seed}: expected singleflight compile for {id:#x}"
                 );
             }
-            // Giant depth-1 (>32 KiB), >4 KiB depth-2, and depth-3 C_D3 must NOT compile!
-            for skipped in [C_GIANT, C_D2_BIG, C_D3] {
+            // C_D3 is at depth 3 (<= COLD_SPEC_MAX_DEPTH = 4), so cold multi-hop prefetch compiles it!
+            assert_eq!(
+                pool.compile_counts.get(&sym_of(C_D3)).copied().unwrap_or(0),
+                1,
+                "seed {seed}: depth-3 C_D3 must compile under COLD_SPEC_MAX_DEPTH = 4"
+            );
+            // Giant depth-1 (>32 KiB) and oversized depth-2 (>32 KiB) must NOT compile!
+            for skipped in [C_GIANT, C_D2_BIG] {
                 assert_eq!(
                     pool.compile_counts.get(&sym_of(skipped)).copied().unwrap_or(0),
                     0,
@@ -10835,5 +10946,31 @@ mod tests {
         // Regression for 18-core host: upfront split reserves 3 Tier-1 + 14 Tier-0 (+ 1 coordinator = 18).
         let base18 = JitConfig::for_cores(18, crate::code_pool::MAX_WORKERS, DEMAND_BOUND);
         assert_eq!(super::partition_tiered_workers(18, base18), (14, 3));
+    }
+
+    #[test]
+    fn post_exit_persist_plan_skips_heavy_writes_on_trivial_warm_exit() {
+        // Causal fast path: warm BZBI01 reused verbatim, 0 newly compiled symbols, 0 hot PGO
+        // observations -> skips BZBI01 (2x), BZTV verified cache, and BPG3/BLZPGO01 writes.
+        let trivial = super::PostExitPersistPlan::decide(true, 0, false, true, false, true);
+        assert!(trivial.skip_boot_image_and_list);
+        assert!(trivial.skip_verified_cache);
+        assert!(trivial.skip_pgo_write);
+
+        // Causal negative controls: compiling even 1 new symbol or observing new hot PGO weights
+        // MUST trigger the respective post-exit persistence.
+        let compiled_one = super::PostExitPersistPlan::decide(true, 1, false, true, false, true);
+        assert!(!compiled_one.skip_verified_cache);
+        assert!(!compiled_one.skip_pgo_write);
+
+        let hot_observed = super::PostExitPersistPlan::decide(true, 0, true, true, false, true);
+        assert!(hot_observed.skip_boot_image_and_list);
+        assert!(hot_observed.skip_verified_cache);
+        assert!(!hot_observed.skip_pgo_write);
+
+        let cold = super::PostExitPersistPlan::decide(false, 0, false, true, false, true);
+        assert!(!cold.skip_boot_image_and_list);
+        assert!(!cold.skip_verified_cache);
+        assert!(!cold.skip_pgo_write);
     }
 }

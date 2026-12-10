@@ -489,15 +489,15 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     /// Every row of this generation mapped and every parked row checked, then whole for good:
-    /// asked once, when the request's first pool task is about to start (the handle cannot
-    /// map), and before a scrub. `false`: whole already, nothing
-    /// asked. Within the grace of the open (see the module's docs).
-    pub fn map_all(&mut self, now_ns: u64, effects: &mut Vec<Effect>) -> Result<bool, StoreError> {
-        self.map_all_par(now_ns, &Serial, effects)
+    /// restricted to explicit maintenance, scrub, GC, and whole-store audit paths so no CLI or
+    /// JIT startup path can accidentally scan a 33 GiB store on boot (Rule 16, Rule 54).
+    /// `false`: whole already, nothing asked. Within the grace of the open (see the module's docs).
+    pub fn map_all_for_maintenance(&mut self, now_ns: u64, effects: &mut Vec<Effect>) -> Result<bool, StoreError> {
+        self.map_all_par_for_maintenance(now_ns, &Serial, effects)
     }
 
-    /// Parallel twin of [`Plain::map_all`]: checks parked earlier-boot segments through `par`.
-    pub fn map_all_par<P: Par>(&mut self, now_ns: u64, par: &P, effects: &mut super::EffectList) -> Result<bool, StoreError> {
+    /// Parallel twin of [`Plain::map_all_for_maintenance`]: checks parked earlier-boot segments through `par`.
+    pub fn map_all_par_for_maintenance<P: Par>(&mut self, now_ns: u64, par: &P, effects: &mut super::EffectList) -> Result<bool, StoreError> {
         if let Some(why) = &self.broken {
             return Err(why.clone());
         }

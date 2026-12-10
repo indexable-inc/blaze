@@ -316,6 +316,11 @@ pub(super) fn checkpoint_export_roots<D: blaze_core::Driver>(
     let sentinel = CodeKey(blaze_ids::ContentId([0; 32]));
     let gen_before_commit = lent.generation();
     if lent.needs_commit() {
+        let _commit_phase = crate::code_pool::enter_active_phase(
+            crate::code_pool::BuildPhase::Commit,
+            1,
+            "checkpoint_export_roots",
+        );
         codes
             .commit_and_pin(sentinel)
             .map_err(|why| box_err(ExportCliError::KeepCode(why), heap))?;
@@ -373,6 +378,13 @@ pub(super) enum RowOutcome {
     /// Non-root, non-address-taken helper completely inlined into every caller during ThinLTO and
     /// dead-stripped before machine-code emission; skipped cleanly at assemble time.
     DeadStripped,
+    /// Cold symbol skipped during `--bundle=hot` parallel hot compilation; lazily compiled through
+    /// `CodePool` / Tier-0 on first call at runtime.
+    SkippedColdLazy,
+    /// Walk row that failed or panicked under `FailurePolicy::KeepGoing`; recorded in
+    /// `WalkFailureCollector` and surfaced in the deduplicated post-walk crash report before
+    /// exiting non-zero.
+    Failed,
 }
 
 /// Domain separator for `BLZLRS01` LIR-only walk stub pointers in `HomeCodeStore` (`Namespace::LOCAL`).
@@ -1164,11 +1176,11 @@ impl blaze_ladder::body_ids::Make for LazyVerifyMaker<'_, '_, '_, '_, '_, '_, '_
 /// before deferring unanswered rows to the parallel worker pool via [`VerifyCandidate`].
 /// Holds no `&mut Maker`, statically preventing synchronous `Maker::verify` / `SharedTyping::check_one`
 /// stalls on the coordinator thread (Rule 16).
-pub(super) struct DeferredVerifyMaker<'v> {
-    pub(super) verified: &'v mut crate::test_cache::VerifiedCache,
-    pub(super) shared: &'v SharedLazyFront,
-    pub(super) alloc: SharedAlloc<'static>,
-    pub(super) deferred: Option<VerifyCandidate>,
+pub(crate) struct DeferredVerifyMaker<'v> {
+    pub(crate) verified: &'v mut crate::test_cache::VerifiedCache,
+    pub(crate) shared: &'v SharedLazyFront,
+    pub(crate) alloc: SharedAlloc<'static>,
+    pub(crate) deferred: Option<VerifyCandidate>,
 }
 
 impl blaze_ladder::body_ids::Make for DeferredVerifyMaker<'_> {
@@ -1238,7 +1250,7 @@ impl blaze_ladder::body_ids::Make for DeferredVerifyMaker<'_> {
 /// already persisted and rooted in `HomeCodeStore` from `begin_row`, so `Walk::finish` advances
 /// `Walk` directly from `How::Making` to `How::Done` without a second `CodeStore::get` or a
 /// redundant `Walk::abandon` + `Walk::begin` re-key/re-walk (Rule 16).
-pub(super) struct VerifiedHitNoopStore;
+pub(crate) struct VerifiedHitNoopStore;
 
 impl blaze_ladder::code_records::CodeStore for VerifiedHitNoopStore {
     fn get(&self, key: CodeKey) -> Result<Option<&[u8]>, blaze_ladder::code_records::StoreError> {

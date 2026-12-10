@@ -61,9 +61,9 @@ pub(crate) fn parse_uuid(source: &'static str, text: &[u8]) -> Result<Boot, NoBo
     Ok(Boot(bytes))
 }
 
-/// The running machine's boot, read once by a native driver as it is made.
+/// The running machine's boot, read once by a native driver or bundle launcher.
 #[cfg(target_os = "macos")]
-pub(crate) fn system() -> Result<Boot, NoBoot> {
+pub fn system() -> Result<Boot, NoBoot> {
     use blaze_sys::{Errno, posix::thread::sysctl_bytes};
     const SOURCE: &str = "sysctl kern.bootsessionuuid";
     let refused = |errno: Errno| NoBoot {
@@ -80,9 +80,9 @@ pub(crate) fn system() -> Result<Boot, NoBoot> {
     parse_uuid(SOURCE, &buf[..len.min(buf.len())])
 }
 
-/// The running machine's boot, read once by a native driver as it is made.
+/// The running machine's boot, read once by a native driver or bundle launcher.
 #[cfg(target_os = "linux")]
-pub(crate) fn system() -> Result<Boot, NoBoot> {
+pub fn system() -> Result<Boot, NoBoot> {
     const SOURCE: &str = "/proc/sys/kernel/random/boot_id";
     match std::fs::read(SOURCE) {
         Ok(text) => parse_uuid(SOURCE, &text),
@@ -92,7 +92,7 @@ pub(crate) fn system() -> Result<Boot, NoBoot> {
 
 /// No boot fact on this host: the drivers here say so.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn system() -> Result<Boot, NoBoot> {
+pub fn system() -> Result<Boot, NoBoot> {
     Err(NoBoot { source: "this target", why: "it has no boot id the drivers read".to_owned() })
 }
 

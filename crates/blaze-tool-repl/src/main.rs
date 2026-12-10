@@ -1,0 +1,64 @@
+//! `blaze-repl`: standalone sibling binary for `blaze repl` and `blaze eval`, transparently
+//! dispatched by lean core `blaze` via `tool_dispatch.rs`.
+
+#![feature(allocator_api, register_tool)]
+#![register_tool(blaze)]
+#![deny(unsafe_code)]
+
+use blaze_tool_repl::{CliError, Phases, repl_command};
+use blaze_tool_rt::sibling::normalize_tool_argv;
+use bstd::args::{ArgList, Args};
+use bstd::entry::{Error, Exit, Os, Status};
+use bstd::{Cx, Io};
+
+#[global_allocator]
+static HEAP: blaze_mem::counted::Counted = blaze_mem::counted::Counted;
+
+fn telemetry_level(_args: &Args) -> bstd::telemetry::Level {
+    bstd::telemetry::Level::Totals
+}
+
+fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
+    let _command_interrupt = bstd::procs::CommandInterrupt::install().map_err(CliError::Signals)?;
+    let heap = heap.root();
+    let clock = io.need_clock()?;
+    let mut phases = Phases::new(clock.clone());
+    let out = io.need_out()?;
+    let err = io.need_err()?;
+    let args = io.need_args()?;
+    let fs = io.need_fs()?;
+    let env = io.env();
+    let net = io.net();
+    let host = io.need_host()?;
+    let mut rng = io.need_rng()?;
+    drop(io);
+
+    let frame = cx.frame();
+    let mut raw: blaze_own::Vec<&str, &bstd::mem::Frame> =
+        blaze_own::Vec::with_capacity_in(args.len(), frame);
+    raw.extend(args.each());
+    let erased = blaze_own::Erased::new(frame);
+    let norm = normalize_tool_argv("repl", &["repl", "eval"], raw.as_slice(), erased.handle());
+    let arg_list = ArgList::from_slices_in(norm.as_slice(), heap.shared());
+    let norm_args = Args::from_list(arg_list);
+
+    repl_command::run(
+        cx,
+        &norm_args,
+        &fs,
+        env.as_ref(),
+        net.as_ref(),
+        &host,
+        &clock,
+        &mut rng,
+        &out,
+        &err,
+        &mut phases,
+        heap,
+    )
+    .map_err(Error::from)
+}
+
+fn main() -> Exit {
+    bstd::entry::run_with_heap_at(Os::process(), telemetry_level, run)
+}

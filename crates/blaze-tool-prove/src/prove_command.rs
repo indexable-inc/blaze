@@ -9784,6 +9784,7 @@ fn remove_clean_verify_receipt(cx: &Cx, root: &Dir<ReadWrite>) {
 /// Invalidates the clean-verify receipt for the checkout targeted by `dir` and
 /// `manifest_path` (called when `blaze check --no-verify` runs so a subsequent default
 /// `blaze check` will never trust a pre-edit clean receipt).
+#[cfg(test)]
 pub(crate) fn invalidate_check_verify_cache(
     cx: &Cx,
     fs: &Fs,

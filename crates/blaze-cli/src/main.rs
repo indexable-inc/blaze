@@ -17,7 +17,7 @@
 //! `CLICOLOR_FORCE`, lines otherwise; blaze_report::frame::detect), `--stats` (the profile's
 //! summary line on stderr), `--origin <folder> --origin-key <hex>` (the shared cache).
 
-#![feature(macro_attr, allocator_api, alloc_error_hook, register_tool)]
+#![feature(macro_attr, allocator_api, alloc_error_hook, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 // Names owns borrowed world columns across a scoped pool join. Its lifetime
 // extensions are checked at the construction and dispatch boundaries.
@@ -32,30 +32,29 @@ mod code_pool;
 mod code_store;
 mod compile_stats;
 mod item_name;
-mod checkout;
+pub(crate) use blaze_tool_rt::checkout;
 mod clean;
 mod data_include;
-mod deploy;
 mod auth_command;
 mod env_cmd;
+mod fast_run;
 mod fetch;
 mod fix;
 mod front_load;
 mod gc;
 mod git_replay;
 mod grant_spec;
-mod guarded;
+pub(crate) use blaze_tool_rt::guarded;
 mod home;
 mod jit_exec;
 mod job_texts;
 mod launcher_stub;
+mod lazy_demand;
 mod lints;
 mod live_slot;
 mod macro_files;
 mod macros;
 mod multi_target;
-mod mcp_command;
-mod repl_command;
 mod probe_checker;
 mod proc_callers;
 mod proc_env;
@@ -90,7 +89,6 @@ mod program;
 mod pkg_picker;
 mod pkg_selector;
 mod query_command;
-mod codemod_command;
 mod single_flight;
 // Remote GitHub repository checkout cache (`github:owner/repo[@rev]`, `https://github.com/...`).
 mod remote_checkout;
@@ -165,7 +163,7 @@ mod ci_command;
 mod inspect_command;
 mod doctor_command;
 mod size_command;
-mod prove_command;
+mod tool_dispatch;
 mod engine_answer;
 mod engine_answer_rows;
 mod engine_check;
@@ -405,8 +403,6 @@ pub enum CliError {
     RunLine(run_line::RunLineError),
     /// `blaze peer` failed (peer.rs).
     Peer(peer::PeerError),
-    /// `blaze deploy` failed (deploy.rs). Boxed in the process heap (`CliError`'s size cap).
-    Deploy(blaze_own::Box<deploy::DeployError, blaze_own::Alloc<'static>>),
     /// `blaze update` / `blaze env` / `blaze home` / `blaze os` failed (env_cmd.rs). Boxed in the process heap (`CliError`'s size cap).
     Env(blaze_own::Box<env_cmd::EnvCliError, blaze_own::Alloc<'static>>),
     /// `blaze self` failed (bin_shelf.rs). Boxed in the process heap (`CliError`'s size cap).
@@ -537,7 +533,6 @@ impl fmt::Display for CliError {
             CliError::ClangShelf(error) => write!(f, "{error}"),
             CliError::RunLine(error) => write!(f, "{error}"),
             CliError::Peer(error) => write!(f, "{error}"),
-            CliError::Deploy(error) => write!(f, "{error}"),
             CliError::Env(error) => write!(f, "{error}"),
             CliError::SelfShelf(error) => write!(f, "{error}"),
             CliError::Sysroot(error) => write!(f, "{error}"),
@@ -706,8 +701,12 @@ pub(crate) struct Flags<'a> {
     pub(crate) patch_no_activate_got: bool,
     /// `--compile-all`: eagerly compile all reachable functions to CodeRecords in parallel (JIT, no AOT linking).
     pub(crate) compile_all: bool,
-    /// `--bundle`: build a self-contained JIT executable.
-    pub(crate) bundle: bool,
+    /// `--bundle=<hot|all>`: bundle JIT code (`hot`: PGO-hot/entry symbols with lazy cold Tier-0; `all`: full standalone closure).
+    pub(crate) bundle: Option<crate::build::BundleScope>,
+    /// `--fast-dev`: skip expensive multi-pass optimization on cold/dev functions (`OptTier::FastDev`).
+    pub(crate) fast_dev: bool,
+    /// `--on-failure=<keep-going|fail-fast>`: explicit abort policy for `blaze build` and `blaze test`.
+    pub(crate) failure_policy: Option<crate::code_pool::FailurePolicy>,
     /// `--emit=jit|precompiled|bundle|standalone`: canonical build output mode ADT.
     pub(crate) emit: Option<blaze_api::EmitMode>,
     /// Link mode for `EmitMode::Standalone` (`Full` default on `--release`, `Incremental` on dev).
@@ -809,7 +808,9 @@ impl<'a> Flags<'a> {
             patch_emit_only: false,
             patch_no_activate_got: false,
             compile_all: false,
-            bundle: false,
+            bundle: None,
+            fast_dev: false,
+            failure_policy: None,
             emit: None,
             link_mode: None,
             lto_mode: None,
@@ -870,7 +871,8 @@ impl<'a> Flags<'a> {
             || self.lto_mode.is_some()
             || self.opt_all
             || self.compile_all
-            || self.bundle
+            || self.bundle.is_some()
+            || self.failure_policy.is_some()
             || self.live
             || self.no_reflect_patches
             || !self.program.is_empty();
@@ -954,9 +956,14 @@ impl<'a> Flags<'a> {
             if self.compile_all {
                 out.push_str(" --compile-all");
             }
-            if self.bundle {
-                out.push_str(" --bundle");
+            if let Some(scope) = self.bundle {
+                out.push_str(" --bundle=");
+                out.push_str(scope.as_str());
             }
+        }
+        if let Some(policy) = self.failure_policy {
+            out.push_str(" --on-failure=");
+            out.push_str(policy.as_str());
         }
         if let Some(lto) = self.lto_mode {
             out.push_str(" --lto=");
@@ -1009,45 +1016,7 @@ fn push_shell_arg(out: &mut blaze_own::String<&Frame>, word: &str) {
     push_shell_word(out, word);
 }
 
-pub(crate) fn format_usage_text(display: &dyn fmt::Display) -> blaze_own::fixed::FixedString<160> {
-    struct Capped {
-        buf: blaze_own::fixed::FixedString<160>,
-        truncated: bool,
-    }
-    impl fmt::Write for Capped {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            if self.truncated {
-                return Ok(());
-            }
-            let room = self.buf.capacity().saturating_sub(self.buf.len());
-            if s.len() <= room {
-                if self.buf.try_push_str(s).is_err() {
-                    self.truncated = true;
-                }
-                return Ok(());
-            }
-            self.truncated = true;
-            if room >= 3 {
-                let mut take = room - 3;
-                while take > 0 && !s.is_char_boundary(take) {
-                    take -= 1;
-                }
-                if let Some(prefix) = s.get(..take)
-                    && self.buf.try_push_str(prefix).is_ok()
-                    && self.buf.try_push_str("...").is_err()
-                {
-                    return Ok(());
-                }
-            }
-            Ok(())
-        }
-    }
-    let mut out = Capped { buf: blaze_own::fixed::FixedString::new(), truncated: false };
-    if fmt::write(&mut out, format_args!("{display}")).is_err() {
-        out.truncated = true;
-    }
-    out.buf
-}
+pub(crate) use blaze_tool_rt::cli_util::format_usage_text;
 
 pub(crate) fn parse_error_to_cli(error: bstd::cli::CliError<'_>) -> CliError {
     match error {
@@ -1134,6 +1103,19 @@ pub(crate) fn parse_flags_in<'a>(
         (true, false) => flags.test_fail_fast = Some(blaze_run::plan::FailFast::On),
         (false, true) => flags.test_fail_fast = Some(blaze_run::plan::FailFast::Off),
         (false, false) => {}
+    }
+    if let Some(raw_policy) = parsed.opt("on-failure") {
+        let Some(policy) = crate::code_pool::FailurePolicy::parse(raw_policy) else {
+            return Err(CliError::Usage("invalid `--on-failure` policy (valid: `keep-going`, `fail-fast`)"));
+        };
+        if let Some(ff) = flags.test_fail_fast
+            && crate::code_pool::FailurePolicy::from_test_fail_fast(ff) != policy
+        {
+            return Err(CliError::Usage(
+                "conflicting `--on-failure` and `--fail-fast`/`--no-fail-fast` flags",
+            ));
+        }
+        flags.failure_policy = Some(policy);
     }
     for name in parsed.opt_all("test", frame).map_err(|_| CliError::Text { what: "cannot allocate test target list" })? {
         flags.test_targets.push(name);
@@ -1241,8 +1223,14 @@ pub(crate) fn parse_flags_in<'a>(
     if parsed.flag("compile-all") {
         flags.compile_all = true;
     }
-    if parsed.flag("bundle") {
-        flags.bundle = true;
+    if let Some(bundle_raw) = parsed.opt("bundle") {
+        let Some(scope) = crate::build::BundleScope::parse(bundle_raw) else {
+            return Err(CliError::Usage("invalid `--bundle` scope (valid: `hot`, `all`)"));
+        };
+        flags.bundle = Some(scope);
+    }
+    if parsed.flag("fast-dev") {
+        flags.fast_dev = true;
     }
     if let Some(lto_raw) = parsed.opt("lto") {
         let Some(lto) = blaze_api::LtoMode::parse(lto_raw) else {
@@ -1254,9 +1242,9 @@ pub(crate) fn parse_flags_in<'a>(
         let profile = if flags.release { blaze_api::Profile::Release } else { blaze_api::Profile::Dev };
         let emit_mode = blaze_api::EmitMode::parse_cli_shorthand(emit_raw, profile)
             .map_err(CliError::Usage)?;
-        if flags.jit || flags.compile_all || flags.bundle || flags.aot_experimental {
+        if flags.jit || flags.compile_all || flags.bundle.is_some() || flags.aot_experimental {
             return Err(CliError::Usage(
-                "pass either `--emit=<mode>` or legacy `--jit`/`--compile-all`/`--bundle`/`--aot-experimental`, not both",
+                "pass either `--emit=<mode>` or `--jit`/`--compile-all`/`--bundle=<hot|all>`/`--aot-experimental`, not both",
             ));
         }
         let emit_mode = match emit_mode {
@@ -1278,7 +1266,7 @@ pub(crate) fn parse_flags_in<'a>(
             }
             blaze_api::EmitMode::Bundle => {
                 flags.jit = true;
-                flags.bundle = true;
+                flags.bundle = Some(crate::build::BundleScope::All);
                 blaze_api::EmitMode::Bundle
             }
         };
@@ -1769,22 +1757,52 @@ fn words<'o>(command: Command, out: &'o Out, err: &'o Out) -> &'o Out {
 
 /// Prints the single-line `blaze <MAJOR.MINOR> (<date>, <rev>, <toolchain>)` banner to `out`.
 pub(crate) fn print_blaze_version(cx: &Cx, out: &Out) -> Result<(), CliError> {
+    print_blaze_version_inner(cx, out, None)
+}
+
+/// Prints the single-line `blaze <MAJOR.MINOR> (..., on-failure=<keep-going|fail-fast>)` banner
+/// for `blaze build` and `blaze test` so the active failure-abort policy is always explicit.
+pub(crate) fn print_blaze_version_with_policy(
+    cx: &Cx,
+    out: &Out,
+    policy: crate::code_pool::FailurePolicy,
+) -> Result<(), CliError> {
+    print_blaze_version_inner(cx, out, Some(policy))
+}
+
+fn print_blaze_version_inner(
+    cx: &Cx,
+    out: &Out,
+    policy: Option<crate::code_pool::FailurePolicy>,
+) -> Result<(), CliError> {
     let ver = BLAZE_VERSION.trim();
     let tc = include_str!("../../../pins/toolchain").trim();
     let [b0, b1, b2, b3] = crate::producers::compiler_source_tag();
     let date = option_env!("BLAZE_BUILD_DATE").filter(|s| !s.is_empty());
     let sha = option_env!("BLAZE_GIT_SHA").filter(|s| !s.is_empty());
-    match (date, sha) {
-        (Some(d), Some(s)) => {
+    match (date, sha, policy) {
+        (Some(d), Some(s), Some(p)) => {
+            out.line(cx, format_args!("blaze {ver} ({d}, {s}, src-{b0:02x}{b1:02x}{b2:02x}{b3:02x}, {tc}, on-failure={})", p.as_str()))?;
+        }
+        (Some(d), None, Some(p)) => {
+            out.line(cx, format_args!("blaze {ver} ({d}, src-{b0:02x}{b1:02x}{b2:02x}{b3:02x}, {tc}, on-failure={})", p.as_str()))?;
+        }
+        (None, Some(s), Some(p)) => {
+            out.line(cx, format_args!("blaze {ver} ({s}, src-{b0:02x}{b1:02x}{b2:02x}{b3:02x}, {tc}, on-failure={})", p.as_str()))?;
+        }
+        (None, None, Some(p)) => {
+            out.line(cx, format_args!("blaze {ver} (src-{b0:02x}{b1:02x}{b2:02x}{b3:02x}, {tc}, on-failure={})", p.as_str()))?;
+        }
+        (Some(d), Some(s), None) => {
             out.line(cx, format_args!("blaze {ver} ({d}, {s}, src-{b0:02x}{b1:02x}{b2:02x}{b3:02x}, {tc})"))?;
         }
-        (Some(d), None) => {
+        (Some(d), None, None) => {
             out.line(cx, format_args!("blaze {ver} ({d}, src-{b0:02x}{b1:02x}{b2:02x}{b3:02x}, {tc})"))?;
         }
-        (None, Some(s)) => {
+        (None, Some(s), None) => {
             out.line(cx, format_args!("blaze {ver} ({s}, src-{b0:02x}{b1:02x}{b2:02x}{b3:02x}, {tc})"))?;
         }
-        (None, None) => {
+        (None, None, None) => {
             out.line(cx, format_args!("blaze {ver} (src-{b0:02x}{b1:02x}{b2:02x}{b3:02x}, {tc})"))?;
         }
     }
@@ -1907,7 +1925,14 @@ fn command(
         "inspect" => inspect_command::run(cx, args, fs, out, err, heap),
         "size" => size_command::run(cx, args, fs, env, out, heap),
         "doctor" => doctor_command::run(cx, args, fs, env, &clock, out),
-        "prove" => prove_command::run(cx, args, fs, out, err, heap),
+        "prove" => tool_dispatch::dispatch_sibling_tool(
+            cx,
+            tool_dispatch::SiblingTool::Prove,
+            args,
+            env,
+            err,
+            heap,
+        ),
         "why" => engine_check::why(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         // Hidden: the edit path's forward wake over the stored answer, dry (D187; engine_dry.rs).
         "engine-dry" => engine_dry::run(cx, args, fs, env, host, rng, out, err, phases, heap, engine_dry::Mode::Dry),
@@ -1923,7 +1948,14 @@ fn command(
         "build" => build::command(cx, effective_args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "patch" => patch_command::command(cx, args, fs, env, net, host, rng, out, err, phases, heap),
         // Primary typed relational & stateful REPL interface (`blaze repl` and `blaze eval`).
-        "repl" | "eval" => repl_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
+        "repl" | "eval" => tool_dispatch::dispatch_sibling_tool(
+            cx,
+            tool_dispatch::SiblingTool::Repl,
+            args,
+            env,
+            err,
+            heap,
+        ),
         "explain" => explain(cx, args.get(2), out),
         // The checkout's state, and with `--store` the home's store, removed (clean.rs).
         "clean" => clean::run(cx, fs, env, args, host, rng, out, heap),
@@ -1954,13 +1986,34 @@ fn command(
         "prof" => prof::command(cx, args, fs, env, &clock, out, err),
         "top" => top_command::command(cx, args, fs, env, out),
         "query" => query_command::command(cx, args, fs, env, out, heap),
-        "codemod" => codemod_command::command(cx, args, fs, out, heap),
+        "codemod" => tool_dispatch::dispatch_sibling_tool(
+            cx,
+            tool_dispatch::SiblingTool::Codemod,
+            args,
+            env,
+            err,
+            heap,
+        ),
         "rpc" => rpc_command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
-        "mcp" => mcp_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
-        "deploy" => deploy::command(cx, args, fs, env, net, &clock, out, heap),
+        "mcp" => tool_dispatch::dispatch_sibling_tool(
+            cx,
+            tool_dispatch::SiblingTool::Mcp,
+            args,
+            env,
+            err,
+            heap,
+        ),
+        "deploy" => tool_dispatch::dispatch_sibling_tool(
+            cx,
+            tool_dispatch::SiblingTool::Deploy,
+            args,
+            env,
+            err,
+            heap,
+        ),
         "login" => auth_command::run_login(cx, args, fs, env, rng, out, heap),
         "logout" => auth_command::run_logout(cx, args, fs, env, out, heap),
-        "self" => bin_shelf::run_self_command(cx, args, env, &clock, out, heap),
+        "self" => bin_shelf::run_self_command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "update" => env_cmd::run_update(cx, args, fs, env, &clock, out, err, heap),
         "env" => env_cmd::run_env(cx, args, fs, env, &clock, out, err, heap),
         "home" => env_cmd::run_home(cx, args, fs, env, out, heap),
@@ -2615,7 +2668,6 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::Draw(_)
         | CliError::Lints(_)
         | CliError::Peer(_)
-        | CliError::Deploy(_)
         | CliError::Env(_)
         | CliError::Inspect(_)
         | CliError::ShellAssets(_)
@@ -4558,7 +4610,7 @@ mod tests {
         let pre_args = make_args(&["blaze", "build", "--emit=precompiled", "-p", "blaze-api"]);
         let pre = flags(&pre_args).expect("--emit=precompiled");
         assert_eq!(pre.emit, Some(blaze_api::EmitMode::Precompiled));
-        assert!(pre.jit && pre.compile_all && !pre.aot_experimental && !pre.bundle);
+        assert!(pre.jit && pre.compile_all && !pre.aot_experimental && pre.bundle.is_none());
         let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("frame");
         let pre_rerun = pre.rerun_command_in(&frame);
         assert!(pre_rerun.contains("--emit=precompiled"), "{pre_rerun}");
@@ -4567,7 +4619,18 @@ mod tests {
         let bdl_args = make_args(&["blaze", "build", "--emit=bundle", "-p", "blaze-cli"]);
         let bdl = flags(&bdl_args).expect("--emit=bundle");
         assert_eq!(bdl.emit, Some(blaze_api::EmitMode::Bundle));
-        assert!(bdl.jit && bdl.bundle && !bdl.aot_experimental);
+        assert!(bdl.jit && bdl.bundle == Some(crate::build::BundleScope::All) && !bdl.aot_experimental);
+
+        let hot_args = make_args(&["blaze", "build", "--bundle", "--on-failure=keep-going", "-p", "blaze-cli"]);
+        let hot = flags(&hot_args).expect("bare --bundle defaults to hot");
+        assert_eq!(hot.bundle, Some(crate::build::BundleScope::Hot));
+        assert_eq!(hot.failure_policy, Some(crate::code_pool::FailurePolicy::KeepGoing));
+        let hot_rerun = hot.rerun_command_in(&frame);
+        assert!(hot_rerun.contains("--bundle=hot"), "{hot_rerun}");
+        assert!(hot_rerun.contains("--on-failure=keep-going"), "{hot_rerun}");
+
+        let conflict_args = make_args(&["blaze", "test", "--on-failure=keep-going", "--fail-fast"]);
+        assert!(flags(&conflict_args).is_err(), "conflicting --on-failure and --fail-fast must fail loudly");
 
         let sa_dev_args = make_args(&["blaze", "build", "--emit=standalone"]);
         let sa_dev = flags(&sa_dev_args).expect("--emit=standalone dev");

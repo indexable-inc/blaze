@@ -3613,6 +3613,25 @@ impl<A: Allocator + Clone> Plain<A> {
         self.prefixed_hex_file("/seg-", id)
     }
 
+    pub(crate) fn segment_file_for_snapshot(&self, id: u64) -> FileName {
+        self.segment_file(id)
+    }
+
+    #[inline]
+    pub(crate) fn row_segment(&self, row: usize) -> Option<Segment> {
+        self.manifest.segments.get(row).copied()
+    }
+
+    #[inline]
+    pub(crate) fn is_row_dropped(&self, id: u64) -> bool {
+        self.dropped.contains(&id)
+    }
+
+    #[inline]
+    pub(crate) fn current_boot(&self) -> Boot {
+        self.boot
+    }
+
     fn log_file(&self, id: u64) -> FileName {
         self.prefixed_hex_file("/manifests-", id)
     }

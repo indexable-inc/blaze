@@ -360,6 +360,12 @@ pub(crate) fn command(
     if flags.jit || flags.aot_experimental || flags.release {
         return Err(CliError::Usage("--jit, --aot-experimental and --release are `blaze build`'s"));
     }
+    if flags.bundle.is_some() || flags.fast_dev {
+        return Err(CliError::Usage("--bundle and --fast-dev are `blaze build`'s"));
+    }
+    if command != Command::Test && flags.failure_policy.is_some() {
+        return Err(CliError::Usage("--on-failure is `blaze build` / `blaze test`'s"));
+    }
     if command != Command::Test && (flags.test_lib || flags.test_doc || !flags.test_targets.is_empty()) {
         return Err(CliError::Usage("--lib, --doc and --test are `blaze test`'s"));
     }
@@ -370,10 +376,38 @@ pub(crate) fn command(
     {
         flags.dir = Some(resolved);
     }
+    let test_failure_policy = if command == Command::Test {
+        let post_ff = flags.program.iter().any(|&w| w == "--fail-fast");
+        let post_no_ff = flags.program.iter().any(|&w| w == "--no-fail-fast");
+        if post_ff && post_no_ff {
+            return Err(CliError::Usage("`blaze test` takes `--fail-fast` or `--no-fail-fast`, not both"));
+        }
+        let pre_policy = flags
+            .failure_policy
+            .or_else(|| flags.test_fail_fast.map(crate::code_pool::FailurePolicy::from_test_fail_fast));
+        let post_policy = if post_ff {
+            Some(crate::code_pool::FailurePolicy::FailFast)
+        } else if post_no_ff {
+            Some(crate::code_pool::FailurePolicy::KeepGoing)
+        } else {
+            None
+        };
+        match (pre_policy, post_policy) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(CliError::Usage(
+                    "conflicting `--on-failure` and `--fail-fast`/`--no-fail-fast` flags",
+                ));
+            }
+            (Some(p), _) | (None, Some(p)) => p,
+            (None, None) => crate::code_pool::FailurePolicy::KeepGoing,
+        }
+    } else {
+        crate::code_pool::FailurePolicy::KeepGoing
+    };
     if !flags.quiet {
         match command {
             Command::Run => crate::print_blaze_version(cx, err)?,
-            Command::Test => crate::print_blaze_version(cx, out)?,
+            Command::Test => crate::print_blaze_version_with_policy(cx, out, test_failure_policy)?,
             Command::Check => {}
         }
     }
@@ -685,7 +719,7 @@ pub(crate) fn command(
                             if doc_only {
                                 Ok(if standing.errors == 0 { Status::OK } else { Status::FAILED })
                             } else {
-                                run_tests(cx, standing, &pkgs, select.bin, &launch, clock, rng, phases, watch, flags.verbose, flags.test_fail_fast, test_selection)
+                                run_tests(cx, standing, &pkgs, select.bin, &launch, clock, rng, phases, watch, flags.verbose, test_failure_policy, test_selection)
                             }
                         }
                         Err(e) => Err(e),
@@ -1754,7 +1788,7 @@ fn suite_item_delta<'a, 'r: 'a, 'm: 'a>(
     let (oracle, _) = build_page_reuse_oracle(cx, &mut *standing.store, prior, standing.root, shared, alloc)?;
     let Some(oracle) = oracle else { return Ok(None) };
     let Some(prior_root) = decode_root_from_store(cx, &mut *standing.store, Key(prior), shared)? else { return Ok(None) };
-    let prior_snapshot = standing.lent.snapshot_in(shared).map_err(|why| CliError::Store(
+    let prior_snapshot = standing.lent.open_lazy_snapshot_in(shared).map_err(|why| CliError::Store(
         crate::store::StoreFailure::SnapshotRead { reading: "the prior test suite", of: "RunIds", key: scoped, why },
     ))?;
     let headers = blaze_engine::pages::Headers::Absent { since: prior_root.serial };
@@ -2576,6 +2610,7 @@ fn probe_warm_direct_mmap<'r>(
     tools: &[Tool; KINDS],
     today: &crate::start_list::Today,
     builder: &blaze_ladder::code_records::Builder,
+    pgo_keys: &crate::pgo_store::PgoKeyBundle,
     native_library: Option<[u8; 32]>,
     pgo_key: Option<&blaze_cas::Key>,
     overrides_pgo_shape: Option<ContentId>,
@@ -2587,6 +2622,7 @@ fn probe_warm_direct_mmap<'r>(
         lent,
         today,
         builder,
+        pgo_keys,
         native_library,
         pgo_key,
         overrides_pgo_shape,
@@ -2762,6 +2798,14 @@ fn run_program_with(
         overrides.external_blzpgo = Some(ext_slice);
         overrides.external_blzpgo_digest = Some(ext_digest);
     }
+    let (pgo_keys, _) = crate::pgo_store::PgoKeyBundle::derive_for_store(
+        standing.lent,
+        producer,
+        today.name,
+        overrides.pgo_key.as_ref(),
+        alloc,
+    )
+    .map_err(|why| CliError::OwnProcess(blaze_own::Box::new_in(crate::own_process::OwnError::Pgo(why), heap.alloc())))?;
     let native_library = native.send.map(|s| s.library.0);
     let scope_is_whole = matches!(standing.scope, crate::engine_check::CheckScope::Whole);
     let direct_mmap_hit = probe_warm_direct_mmap(
@@ -2773,6 +2817,7 @@ fn run_program_with(
         &standing.tools,
         &today,
         &builder,
+        &pgo_keys,
         native_library,
         overrides.pgo_key.as_ref(),
         overrides.pgo_shape,
@@ -2784,7 +2829,7 @@ fn run_program_with(
     let ids_snap = if direct_mmap_hit.is_some() {
         None
     } else {
-        standing.store.snapshot()?
+        standing.store.lazy_snapshot()?
     };
     let (mut made, ids_line, closed_crates_digest, mut lazy_bytes_opt) =
         if let Some((cached_closed, table_bytes)) = direct_mmap_hit {
@@ -2858,7 +2903,83 @@ fn run_program_with(
     if let Some(status_out) = status_out {
         status_out.set_launch(picked.package, picked.bin, launch.args);
     }
-    let ran = program::run(cx, root, launch, picked, units, native.send, builder, closed_crates_digest, lent, today, overrides, &mut names, &mut ids, typed, procs, backing_heads, impl_shelf, &mut phases.code_records, &mut phases.top_compile, watch, heap, frame);
+    let fast_mode = crate::fast_run::FastRunMode::from_env_and_flag(
+        crate::fast_run::read_opt_inproc_env(launch.env)?,
+        false,
+    )
+    .map_err(|err| CliError::Usage(err.summary()))?;
+    let fast_facts = crate::fast_run::FastRunProgramFacts {
+        has_native_ffi: native.send.is_some(),
+        has_link_native_libs: native.send.is_some(),
+        has_custom_global_allocator: false,
+        stage_b_air_complete: false,
+        live_hot_reload: launch.live,
+        has_unhandled_host_io: !launch.raw_grants.is_empty(),
+        estimated_hot_loop_iters: 0,
+    };
+    let mut fast_gate = crate::fast_run::FastRunGate::new(crate::fast_run::FastRunPolicy::with_mode(fast_mode));
+    match fast_gate
+        .run_or_handoff::<blaze_air::opt::NoCallees>(&fast_facts, None, alloc)
+        .map_err(|err| CliError::Usage(err.summary()))?
+    {
+        crate::fast_run::FastRunExecution::CompletedInproc {
+            exit_code,
+            return_values,
+            return_count,
+            report,
+        } => {
+            let _ = (return_values, return_count, report.steps_executed);
+            phases.mark_cx(cx, "fast_run_inproc", frame);
+            return Ok(Status(exit_code));
+        }
+        crate::fast_run::FastRunExecution::TrappedInproc { trap_code, report } => {
+            let _ = report.steps_executed;
+            phases.mark_cx(cx, "fast_run_inproc_trap", frame);
+            return Ok(Status(u8::try_from(trap_code).unwrap_or(1).max(1)));
+        }
+        crate::fast_run::FastRunExecution::HandoffToNative { reason, had_side_effects } => {
+            let _ = (reason, had_side_effects);
+            let patch_status = crate::fast_run::try_patch_dirty_code_records(
+                None,
+                fast_gate.metrics_mut(),
+                alloc,
+            )
+            .map_err(|err| CliError::Usage(err.summary()))?;
+            match patch_status {
+                crate::fast_run::DirtySlotPatchStatus::NoBaselineSlots
+                | crate::fast_run::DirtySlotPatchStatus::Outcome(
+                    crate::fast_run::DirtySlotPatchOutcome::AlreadyUpToDate,
+                ) => {}
+                crate::fast_run::DirtySlotPatchStatus::Outcome(
+                    crate::fast_run::DirtySlotPatchOutcome::PatchedInPlace {
+                        patched_slots,
+                        bytes_written,
+                        skipped_clonefile,
+                        updated_slots,
+                    },
+                ) => {
+                    let _ = (patched_slots, bytes_written, skipped_clonefile);
+                    drop(updated_slots);
+                }
+                crate::fast_run::DirtySlotPatchStatus::Outcome(
+                    crate::fast_run::DirtySlotPatchOutcome::RequiresFullLink { reason },
+                ) => {
+                    let _ = reason;
+                }
+            }
+            let fast_metrics = fast_gate.metrics();
+            let _ = (
+                fast_metrics.inproc_hits,
+                fast_metrics.native_handoffs,
+                fast_metrics.clonefile_skipped,
+                fast_metrics.execve_skipped,
+                fast_metrics.dirty_slots_patched,
+                fast_metrics.interp_steps,
+                fast_metrics.last_handoff_reason,
+            );
+        }
+    }
+    let ran = program::run(cx, root, launch, picked, units, native.send, builder, closed_crates_digest, lent, today, &pgo_keys, overrides, &mut names, &mut ids, typed, procs, backing_heads, impl_shelf, &mut phases.code_records, &mut phases.top_compile, watch, heap, frame);
     drop(names);
     drop(ids);
     read.add_by_need(scope_records.counts());
@@ -3088,10 +3209,10 @@ pub(crate) fn run_tests(
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
     verbose: bool,
-    cli_fail_fast: Option<blaze_run::plan::FailFast>,
+    failure_policy: crate::code_pool::FailurePolicy,
     test_selection: Option<crate::test_args::TestSelectionMode>,
 ) -> Result<Status, CliError> {
-    let status = run_tests_status(cx, standing, packages, bin, launch, clock, rng, phases, watch, verbose, cli_fail_fast, test_selection)?;
+    let status = run_tests_status(cx, standing, packages, bin, launch, clock, rng, phases, watch, verbose, failure_policy, test_selection)?;
     Ok(if status.passed() { Status::OK } else { Status::FAILED })
 }
 
@@ -3136,7 +3257,7 @@ pub(crate) fn run_tests_status(
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
     verbose: bool,
-    cli_fail_fast: Option<blaze_run::plan::FailFast>,
+    failure_policy: crate::code_pool::FailurePolicy,
     test_selection: Option<crate::test_args::TestSelectionMode>,
 ) -> Result<crate::test_loop::Status, CliError> {
     let (frame, heap) = (standing.frame, standing.heap);
@@ -3252,7 +3373,7 @@ pub(crate) fn run_tests_status(
     args.apply_selection(test_selection)?;
     let processes_env = crate::env_var(launch.env, "BLAZE_TEST_PROCESSES")?;
     let timeout_env = crate::env_var(launch.env, "BLAZE_TEST_TIMEOUT")?;
-    let _process_mode = match crate::test_args::apply_env(&mut args, processes_env, timeout_env, cli_fail_fast) {
+    let _process_mode = match crate::test_args::apply_env(&mut args, processes_env, timeout_env, Some(failure_policy.to_test_fail_fast())) {
         Ok(mode) => mode,
         Err(error) => {
             err.line(cx, format_args!("blaze test: {error}")).map_err(CliError::Out)?;
@@ -3294,7 +3415,7 @@ pub(crate) fn run_tests_status(
             return Err(CliError::Start(StartError::AbortTests { test: shown(test), dependency: shown(dependency) }));
         }
         phases.mark_cx(cx, "test_inventory", frame);
-        let ids_snap = standing.store.snapshot()?;
+        let ids_snap = standing.store.lazy_snapshot()?;
         let ids_erased = blaze_own::Erased::new(frame);
         let ids_bump = ids_erased.bump();
         let began = phases.now();
@@ -4592,7 +4713,7 @@ mod tests {
                         let mut facts = super::start_facts(&standing, &fs, phases, crate::lints::Lints::NONE);
                         let answered = crate::run_names::FromEngine { graph: standing.graph, names: standing.names };
                         let mut read = crate::engine_records::EngineRecords::new(heap.alloc());
-                        let _mapped = standing.map_all(&cx)?;
+                        let _mapped = standing.map_all_for_maintenance(&cx)?;
                         let at = crate::run_names::program_row(&cx, standing.checkout, &answered, &mut *standing.store, &mut facts, "app/src/main.rs", heap, frame)
                             .map_err(crate::CliError::RunNames)?;
                         let found = crate::run_names::found_answered(&cx, &answered, crate::run_names::Owner::At(at), &mut *standing.store, &mut facts.bodies, &mut read, heap, frame)

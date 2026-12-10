@@ -23,8 +23,9 @@ use bstd::out::Out;
 
 use crate::code_pool::{
     BatchWalkBegin, BatchWalkConfig, BatchWalkHost, CodePool, CompileError, CompileOutcome,
-    CompileRequest, CompileSuccess, DepBodyIrPool, DepBodyIrRecord, DepBodyIrWriteback, LirKeySpec,
-    RunCratesSource, SerialMaker, WalkProgress, format_item_short_label,
+    CompileRequest, CompileSuccess, DepBodyIrPool, DepBodyIrRecord, DepBodyIrWriteback,
+    FailurePolicy, LirKeySpec, RunCratesSource, SerialMaker, WalkFailureCollector, WalkProgress,
+    format_item_short_label,
 };
 use crate::code_store::HomeCodeStore;
 use crate::compile_stats::CompileTopStats;
@@ -180,7 +181,18 @@ struct ExportWalkHost<'h, 'a, 'f, 'n, 'c, 'i, 'l, D: blaze_core::Driver> {
     cached: &'h mut usize,
     unkeyed: &'h mut usize,
     stubs: &'h mut usize,
+    failed: &'h mut usize,
     verify_ns: &'h mut u64,
+    hot_selected: &'h mut usize,
+    cold_skipped: &'h mut usize,
+    pgo_hot_hits: &'h mut usize,
+    fast_dev_bodies: &'h mut usize,
+    balanced_bodies: &'h mut usize,
+    hot_filter: Option<&'h super::bundle_hot::HotBundlePolicy>,
+    hot_crate_names: Option<Map<[u8; 8], &'h str, FixedState, Alloc<'static>>>,
+    row_depths: &'h mut Vec<u32, SharedAlloc<'static>>,
+    failure_policy: FailurePolicy,
+    failures: &'h WalkFailureCollector,
     top_stats: Option<&'h mut CompileTopStats>,
     lto_lir_capture: Option<(ExportLtoMachine, LtoProducerId, EmitMode)>,
     put_flusher: ExportPutFlusher,
@@ -188,6 +200,64 @@ struct ExportWalkHost<'h, 'a, 'f, 'n, 'c, 'i, 'l, D: blaze_core::Driver> {
     row_scratch: &'h mut Frame,
     frame: &'f Frame,
     heap: &'static blaze_own::Heap,
+}
+
+#[inline]
+fn propagate_row_depths(
+    row_depths: &mut Vec<u32, SharedAlloc<'static>>,
+    parent_row: usize,
+    new_walk_len: usize,
+) {
+    let parent_depth = row_depths.get(parent_row).copied().unwrap_or(0);
+    let child_depth = parent_depth.saturating_add(1);
+    while row_depths.len() < new_walk_len {
+        row_depths.push(child_depth);
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "hot-bundle classifier takes policy, crate map, depth table, row metadata, and counters")]
+fn admit_hot_row(
+    policy: &super::bundle_hot::HotBundlePolicy,
+    crate_names: Option<&Map<[u8; 8], &str, FixedState, Alloc<'static>>>,
+    row_depths: &[u32],
+    row: usize,
+    root_count: usize,
+    symbol: CodeSymbol,
+    tabled: ItemKey,
+    kind: RowKind,
+    hot_selected: &mut usize,
+    cold_skipped: &mut usize,
+    pgo_hot_hits: &mut usize,
+    fast_dev_bodies: &mut usize,
+    balanced_bodies: &mut usize,
+) -> bool {
+    let depth = row_depths.get(row).copied().unwrap_or(0);
+    let krate = crate_names.and_then(|map| {
+        let b = tabled.0.to_be_bytes();
+        let prefix = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
+        map.get(&prefix).copied()
+    });
+    match policy.classify_row(symbol.0, krate, depth, row < root_count, kind, *hot_selected) {
+        super::bundle_hot::HotRowDecision::CompileHot { reason, opt_tier } => {
+            *hot_selected = hot_selected.saturating_add(1);
+            if reason == super::bundle_hot::HotReason::PgoHot {
+                *pgo_hot_hits = pgo_hot_hits.saturating_add(1);
+            }
+            match opt_tier {
+                blaze_emit::OptTier::FastDev => {
+                    *fast_dev_bodies = fast_dev_bodies.saturating_add(1);
+                }
+                blaze_emit::OptTier::Balanced | blaze_emit::OptTier::Release => {
+                    *balanced_bodies = balanced_bodies.saturating_add(1);
+                }
+            }
+            true
+        }
+        super::bundle_hot::HotRowDecision::SkipColdLazy => {
+            *cold_skipped = cold_skipped.saturating_add(1);
+            false
+        }
+    }
 }
 
 impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
@@ -226,28 +296,65 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
             .saturating_add(*self.cached)
             .saturating_add(*self.unkeyed)
             .saturating_add(*self.stubs)
+            .saturating_add(*self.failed)
+            .saturating_add(*self.cold_skipped)
     }
 
     fn run_serial_row(&mut self, row: usize) -> Result<(), CliError> {
         let tabled = self.walk.tabled(row);
         let symbol = self.walk.symbol(row);
         let kind = self.walk.kind(row);
-        let proof = self.ids.runnable(tabled).map_err(|why| {
-            let krate = crate_of_item(self.list, tabled, self.heap.alloc());
-            box_err(
-                ExportCliError::NotChecked {
-                    krate,
-                    function: tabled,
-                    symbol: symbol.0,
-                    row,
-                    reached: self.walk.len(),
-                    compiled: *self.compiled,
-                    cached: *self.cached,
-                    why,
-                },
-                self.heap,
+        if let Some(policy) = self.hot_filter
+            && !admit_hot_row(
+                policy,
+                self.hot_crate_names.as_ref(),
+                self.row_depths.as_slice(),
+                row,
+                self.root_count,
+                symbol,
+                tabled,
+                kind,
+                self.hot_selected,
+                self.cold_skipped,
+                self.pgo_hot_hits,
+                self.fast_dev_bodies,
+                self.balanced_bodies,
             )
-        })?;
+        {
+            with alloc = self.heap.alloc() { self.outcomes.push(RowOutcome::SkippedColdLazy); }
+            return Ok(());
+        }
+        let proof = match self.ids.runnable(tabled) {
+            Ok(proof) => proof,
+            Err(why) => match self.failure_policy {
+                FailurePolicy::KeepGoing => {
+                    let mut label = crate::engine_status::Label::EMPTY;
+                    format_item_short_label(self.maker.records(), tabled, 64, &mut label);
+                    reset_row_scratch(self.row_scratch);
+                    let msg = bstd::mem::format_in!(&*self.row_scratch, "not runnable: {why}");
+                    self.failures.record(tabled, symbol.0, label.as_str(), msg.as_str(), false);
+                    *self.failed += 1;
+                    with alloc = self.heap.alloc() { self.outcomes.push(RowOutcome::Failed); }
+                    return Ok(());
+                }
+                FailurePolicy::FailFast => {
+                    let krate = crate_of_item(self.list, tabled, self.heap.alloc());
+                    return Err(box_err(
+                        ExportCliError::NotChecked {
+                            krate,
+                            function: tabled,
+                            symbol: symbol.0,
+                            row,
+                            reached: self.walk.len(),
+                            compiled: *self.compiled,
+                            cached: *self.cached,
+                            why,
+                        },
+                        self.heap,
+                    ));
+                }
+            },
+        };
         let enclosers = crate::test_drive::suite_cache::local_enclosers_of(self.walk, row, tabled);
         let mut verify_maker = LazyVerifyMaker {
             maker: self.maker,
@@ -264,25 +371,60 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
         let lir_only_instance =
             kind == RowKind::Instance && matches!(self.lto_lir_capture, Some((_, _, EmitMode::LirOnly)));
         let lir_key_ctx = lir_key_ctx_for(self.walk, row, self.ids, self.lto_lir_capture);
-        let step = step_row_serial_with_edges(
-            self.walk,
-            row,
-            self.ids,
-            self.codes,
-            lir_only_instance,
-            lir_key_ctx,
-            self.builder,
-            &mut verify_maker,
-            &proof,
-            &self.edge_recorder.prev,
-            MOST_WALKED,
-            self.scratch,
-            &mut self.made_buf,
-            self.heap.shared(),
+        let shared = self.heap.shared();
+        let step_unwound = crate::work::unwinding_msg(
+            || {
+                step_row_serial_with_edges(
+                    self.walk,
+                    row,
+                    self.ids,
+                    self.codes,
+                    lir_only_instance,
+                    lir_key_ctx,
+                    self.builder,
+                    &mut verify_maker,
+                    &proof,
+                    &self.edge_recorder.prev,
+                    MOST_WALKED,
+                    self.scratch,
+                    &mut self.made_buf,
+                    shared,
+                )
+            },
+            shared,
         );
         *self.verify_ns = self.verify_ns.saturating_add(verify_maker.verify_ns);
+        if self.hot_filter.is_some() {
+            propagate_row_depths(self.row_depths, row, self.walk.len());
+        }
         let verified_closed = verify_maker.last_verified_closed;
         drop(verify_maker);
+        let step = match step_unwound {
+            Ok(step) => step,
+            Err(panic_msg) => match self.failure_policy {
+                FailurePolicy::KeepGoing => {
+                    let mut label = crate::engine_status::Label::EMPTY;
+                    format_item_short_label(self.maker.records(), tabled, 64, &mut label);
+                    self.failures.record(tabled, symbol.0, label.as_str(), panic_msg.as_str(), true);
+                    *self.failed += 1;
+                    with alloc = self.heap.alloc() { self.outcomes.push(RowOutcome::Failed); }
+                    return Ok(());
+                }
+                FailurePolicy::FailFast => {
+                    return Err(box_err(
+                        ExportCliError::Walk {
+                            symbol: symbol.0,
+                            shown: owned_fmt(
+                                format_args!("panicked: {}", panic_msg.as_str()),
+                                self.frame,
+                                self.heap.alloc(),
+                            ),
+                        },
+                        self.heap,
+                    ));
+                }
+            },
+        };
         match step {
             Ok((Stepped::Found(key), was_edge_hit, resolved_lir_key, _, _)) => {
                 *self.cached += 1;
@@ -424,14 +566,34 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
             Err(why) => {
                 if matches!(why, blaze_ladder::body_ids::WalkError::Store(_)) {
                     self.store_failed = true;
+                    return Err(box_err(
+                        ExportCliError::Walk {
+                            symbol: symbol.0,
+                            shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
+                        },
+                        self.heap,
+                    ));
                 }
-                return Err(box_err(
-                    ExportCliError::Walk {
-                        symbol: symbol.0,
-                        shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
-                    },
-                    self.heap,
-                ));
+                match self.failure_policy {
+                    FailurePolicy::KeepGoing => {
+                        let mut label = crate::engine_status::Label::EMPTY;
+                        format_item_short_label(self.maker.records(), tabled, 64, &mut label);
+                        reset_row_scratch(self.row_scratch);
+                        let msg = bstd::mem::format_in!(&*self.row_scratch, "{why}");
+                        self.failures.record(tabled, symbol.0, label.as_str(), msg.as_str(), false);
+                        *self.failed += 1;
+                        with alloc = self.heap.alloc() { self.outcomes.push(RowOutcome::Failed); }
+                    }
+                    FailurePolicy::FailFast => {
+                        return Err(box_err(
+                            ExportCliError::Walk {
+                                symbol: symbol.0,
+                                shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
+                            },
+                            self.heap,
+                        ));
+                    }
+                }
             }
         }
         Ok(())
@@ -450,22 +612,61 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
         let tabled = self.walk.tabled(row);
         let symbol = self.walk.symbol(row);
         let kind = self.walk.kind(row);
-        let proof = self.ids.runnable(tabled).map_err(|why| {
-            let krate = crate_of_item(self.list, tabled, self.heap.alloc());
-            box_err(
-                ExportCliError::NotChecked {
-                    krate,
-                    function: tabled,
-                    symbol: symbol.0,
-                    row,
-                    reached: self.walk.len(),
-                    compiled: *self.compiled,
-                    cached: *self.cached,
-                    why,
-                },
-                self.heap,
+        if let Some(policy) = self.hot_filter
+            && !admit_hot_row(
+                policy,
+                self.hot_crate_names.as_ref(),
+                self.row_depths.as_slice(),
+                row,
+                self.root_count,
+                symbol,
+                tabled,
+                kind,
+                self.hot_selected,
+                self.cold_skipped,
+                self.pgo_hot_hits,
+                self.fast_dev_bodies,
+                self.balanced_bodies,
             )
-        })?;
+        {
+            if let Some(slot) = self.par_outcomes.get_mut(rel) {
+                *slot = Some(RowOutcome::SkippedColdLazy);
+            }
+            return Ok(BatchWalkBegin::Done);
+        }
+        let proof = match self.ids.runnable(tabled) {
+            Ok(proof) => proof,
+            Err(why) => match self.failure_policy {
+                FailurePolicy::KeepGoing => {
+                    let mut label = crate::engine_status::Label::EMPTY;
+                    format_item_short_label(self.maker.records(), tabled, 64, &mut label);
+                    reset_row_scratch(self.row_scratch);
+                    let msg = bstd::mem::format_in!(&*self.row_scratch, "not runnable: {why}");
+                    self.failures.record(tabled, symbol.0, label.as_str(), msg.as_str(), false);
+                    *self.failed += 1;
+                    if let Some(slot) = self.par_outcomes.get_mut(rel) {
+                        *slot = Some(RowOutcome::Failed);
+                    }
+                    return Ok(BatchWalkBegin::Done);
+                }
+                FailurePolicy::FailFast => {
+                    let krate = crate_of_item(self.list, tabled, self.heap.alloc());
+                    return Err(box_err(
+                        ExportCliError::NotChecked {
+                            krate,
+                            function: tabled,
+                            symbol: symbol.0,
+                            row,
+                            reached: self.walk.len(),
+                            compiled: *self.compiled,
+                            cached: *self.cached,
+                            why,
+                        },
+                        self.heap,
+                    ));
+                }
+            },
+        };
         let enclosers = crate::test_drive::suite_cache::local_enclosers_of(self.walk, row, tabled);
         let mut verify_maker = DeferredVerifyMaker {
             verified: self.verified,
@@ -498,6 +699,9 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
             });
         let resolved_lir_key = store.resolved_lir_key();
         drop(store);
+        if self.hot_filter.is_some() {
+            propagate_row_depths(self.row_depths, row, self.walk.len());
+        }
         if let Some(lk) = resolved_lir_key {
             with alloc = self.heap.alloc() { set_row_lir_key(self.row_lir_keys, row, lk); }
         }
@@ -584,7 +788,10 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                 Ok(BatchWalkBegin::Done)
             }
             Ok(Err(pend)) => {
-                let verify_candidate = verify_maker.deferred.take();
+                let verify = match verify_maker.deferred.take() {
+                    Some(cand) => crate::code_pool::WorkerVerify::Deferred(cand),
+                    None => crate::code_pool::WorkerVerify::CacheMiss,
+                };
                 let name_slice = self.walk.name(row);
                 let mut name = Vec::with_capacity_in(name_slice.len(), self.heap.shared());
                 name.extend_from_slice(name_slice);
@@ -611,7 +818,7 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                     name,
                     enclosers,
                     lir_key_spec,
-                    verify_candidate,
+                    verify,
                     code_flight: self
                         .codes
                         .flight_root()
@@ -643,14 +850,35 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
             Err(why) => {
                 if matches!(why, blaze_ladder::body_ids::WalkError::Store(_)) {
                     self.store_failed = true;
+                    return Err(box_err(
+                        ExportCliError::Walk {
+                            symbol: symbol.0,
+                            shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
+                        },
+                        self.heap,
+                    ));
                 }
-                Err(box_err(
-                    ExportCliError::Walk {
-                        symbol: symbol.0,
-                        shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
-                    },
-                    self.heap,
-                ))
+                match self.failure_policy {
+                    FailurePolicy::KeepGoing => {
+                        let mut label = crate::engine_status::Label::EMPTY;
+                        format_item_short_label(self.maker.records(), tabled, 64, &mut label);
+                        reset_row_scratch(self.row_scratch);
+                        let msg = bstd::mem::format_in!(&*self.row_scratch, "{why}");
+                        self.failures.record(tabled, symbol.0, label.as_str(), msg.as_str(), false);
+                        *self.failed += 1;
+                        if let Some(slot) = self.par_outcomes.get_mut(rel) {
+                            *slot = Some(RowOutcome::Failed);
+                        }
+                        Ok(BatchWalkBegin::Done)
+                    }
+                    FailurePolicy::FailFast => Err(box_err(
+                        ExportCliError::Walk {
+                            symbol: symbol.0,
+                            shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
+                        },
+                        self.heap,
+                    )),
+                }
             }
         }
     }
@@ -736,6 +964,9 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                             self.heap,
                         )
                     })?;
+                if self.hot_filter.is_some() {
+                    propagate_row_depths(self.row_depths, row, self.walk.len());
+                }
                 let found_key = match finished.stepped.key() {
                     Some(content) if content == under => under,
                     other => {
@@ -827,6 +1058,9 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                         ));
                     }
                 };
+                if self.hot_filter.is_some() {
+                    propagate_row_depths(self.row_depths, row, self.walk.len());
+                }
                 let outcome = match stepped {
                     Stepped::Found(key) => {
                         *self.cached += 1;
@@ -931,23 +1165,79 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
             }
             Err(CompileError::Refused(refusal)) => {
                 let _ = self.walk.abandon::<RunError>(pend);
-                return Err(box_err(
-                    ExportCliError::Walk {
-                        symbol: symbol.0,
-                        shown: owned_fmt(format_args!("{}", refusal.walk.as_str()), self.frame, self.heap.alloc()),
-                    },
-                    self.heap,
-                ));
+                match self.failure_policy {
+                    FailurePolicy::KeepGoing => {
+                        let tabled = self.walk.tabled(row);
+                        let mut label = crate::engine_status::Label::EMPTY;
+                        format_item_short_label(self.maker.records(), tabled, 64, &mut label);
+                        self.failures.record(tabled, symbol.0, label.as_str(), refusal.walk.as_str(), false);
+                        *self.failed += 1;
+                        if let Some(slot) = self.par_outcomes.get_mut(rel) {
+                            *slot = Some(RowOutcome::Failed);
+                        }
+                    }
+                    FailurePolicy::FailFast => {
+                        return Err(box_err(
+                            ExportCliError::Walk {
+                                symbol: symbol.0,
+                                shown: owned_fmt(format_args!("{}", refusal.walk.as_str()), self.frame, self.heap.alloc()),
+                            },
+                            self.heap,
+                        ));
+                    }
+                }
             }
             Err(CompileError::Fatal(why_str)) => {
                 let _ = self.walk.abandon::<RunError>(pend);
-                return Err(box_err(
-                    ExportCliError::Walk {
-                        symbol: symbol.0,
-                        shown: owned_fmt(format_args!("{}", why_str.as_str()), self.frame, self.heap.alloc()),
-                    },
-                    self.heap,
-                ));
+                match self.failure_policy {
+                    FailurePolicy::KeepGoing => {
+                        let tabled = self.walk.tabled(row);
+                        let mut label = crate::engine_status::Label::EMPTY;
+                        format_item_short_label(self.maker.records(), tabled, 64, &mut label);
+                        self.failures.record(tabled, symbol.0, label.as_str(), why_str.as_str(), false);
+                        *self.failed += 1;
+                        if let Some(slot) = self.par_outcomes.get_mut(rel) {
+                            *slot = Some(RowOutcome::Failed);
+                        }
+                    }
+                    FailurePolicy::FailFast => {
+                        return Err(box_err(
+                            ExportCliError::Walk {
+                                symbol: symbol.0,
+                                shown: owned_fmt(format_args!("{}", why_str.as_str()), self.frame, self.heap.alloc()),
+                            },
+                            self.heap,
+                        ));
+                    }
+                }
+            }
+            Err(CompileError::Panicked(panic_msg)) => {
+                let _ = self.walk.abandon::<RunError>(pend);
+                match self.failure_policy {
+                    FailurePolicy::KeepGoing => {
+                        let tabled = self.walk.tabled(row);
+                        let mut label = crate::engine_status::Label::EMPTY;
+                        format_item_short_label(self.maker.records(), tabled, 64, &mut label);
+                        self.failures.record(tabled, symbol.0, label.as_str(), panic_msg.as_str(), true);
+                        *self.failed += 1;
+                        if let Some(slot) = self.par_outcomes.get_mut(rel) {
+                            *slot = Some(RowOutcome::Failed);
+                        }
+                    }
+                    FailurePolicy::FailFast => {
+                        return Err(box_err(
+                            ExportCliError::Walk {
+                                symbol: symbol.0,
+                                shown: owned_fmt(
+                                    format_args!("panicked: {}", panic_msg.as_str()),
+                                    self.frame,
+                                    self.heap.alloc(),
+                                ),
+                            },
+                            self.heap,
+                        ));
+                    }
+                }
             }
         }
         Ok(())
@@ -1025,7 +1315,17 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     cached: &mut usize,
     unkeyed: &mut usize,
     stubs: &mut usize,
+    failed: &mut usize,
     verify_ns: &mut u64,
+    hot_selected: &mut usize,
+    cold_skipped: &mut usize,
+    pgo_hot_hits: &mut usize,
+    fast_dev_bodies: &mut usize,
+    balanced_bodies: &mut usize,
+    hot_filter: Option<&super::bundle_hot::HotBundlePolicy>,
+    row_depths: &mut Vec<u32, SharedAlloc<'static>>,
+    failure_policy: FailurePolicy,
+    failures: &WalkFailureCollector,
     top_stats: Option<&mut CompileTopStats>,
     lto_lir_capture: Option<(ExportLtoMachine, LtoProducerId, EmitMode)>,
     watch: &dyn blaze_screen::Watch,
@@ -1051,6 +1351,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
         heap,
     );
 
+    let hot_crate_names = hot_filter.map(|_| build_crate_name_map(list, heap.alloc()));
     let mut host = ExportWalkHost {
         start_row,
         root_count,
@@ -1083,7 +1384,18 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
         cached,
         unkeyed,
         stubs,
+        failed,
         verify_ns,
+        hot_selected,
+        cold_skipped,
+        pgo_hot_hits,
+        fast_dev_bodies,
+        balanced_bodies,
+        hot_filter,
+        hot_crate_names,
+        row_depths,
+        failure_policy,
+        failures,
         top_stats,
         lto_lir_capture,
         put_flusher: ExportPutFlusher::new(EXPORT_PUT_FLUSH_BATCH),
@@ -1180,7 +1492,13 @@ pub(super) struct ExportWalkCounts {
     pub(super) cached: usize,
     pub(super) unkeyed: usize,
     pub(super) stubs: usize,
+    pub(super) failed: usize,
     pub(super) verify_ns: u64,
+    pub(super) hot_selected: usize,
+    pub(super) cold_skipped: usize,
+    pub(super) pgo_hot_hits: usize,
+    pub(super) fast_dev_bodies: usize,
+    pub(super) balanced_bodies: usize,
 }
 
 /// Read-only command and walk inputs for [`run_export_walk_phase`], statically requiring
@@ -1208,7 +1526,10 @@ pub(super) struct WalkInputs<'r, 'f, 'p, 'n, 's> {
     pub(super) export_verified_id: blaze_ids::ContentId,
     pub(super) lto_producer_digest: [u8; 32],
     pub(super) walk_lto_capture: Option<(ExportLtoMachine, LtoProducerId, EmitMode)>,
+    pub(super) hot_filter: Option<&'r super::bundle_hot::HotBundlePolicy>,
+    pub(super) failure_policy: FailurePolicy,
     pub(super) phases: &'r Phases,
+    pub(super) err: &'r Out,
     pub(super) watch: &'r dyn blaze_screen::Watch,
     pub(super) bin_label: &'r str,
     pub(super) frame: &'f Frame,
@@ -1246,8 +1567,20 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
 ) -> Result<u64, CliError> {
     let ids: &crate::run_ids::RunIds<'_> = &**inputs.ids;
     let mut serial_made_buf: AVec<'_, u8> = Vec::new_in(inputs.heap.alloc());
+    let mut row_depths: Vec<u32, SharedAlloc<'static>> = Vec::new_in(inputs.heap.shared());
+    if inputs.hot_filter.is_some() {
+        row_depths.resize(state.walk.len(), 0);
+    }
+    let hot_crate_names = inputs.hot_filter.map(|_| build_crate_name_map(inputs.list, inputs.heap.alloc()));
+    let failures = WalkFailureCollector::new_in(inputs.heap.shared());
     let walk_began = inputs.phases.now();
     let mut uncached_verifies = 0usize;
+    let codegen_workers = u32::try_from(inputs.export_workers.max(1)).unwrap_or(u32::MAX);
+    let _codegen_phase = crate::code_pool::enter_active_phase(
+        crate::code_pool::BuildPhase::Codegen,
+        codegen_workers,
+        "export_walk",
+    );
     report_build_activity(inputs.watch, "compiling", inputs.bin_label, Some((0, state.walk.len())), 1, "lowering", 0);
     {
         let _walk_span = inputs.cx.span("export: walk reachable functions");
@@ -1288,7 +1621,17 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
                     &mut state.counts.cached,
                     &mut state.counts.unkeyed,
                     &mut state.counts.stubs,
+                    &mut state.counts.failed,
                     &mut state.counts.verify_ns,
+                    &mut state.counts.hot_selected,
+                    &mut state.counts.cold_skipped,
+                    &mut state.counts.pgo_hot_hits,
+                    &mut state.counts.fast_dev_bodies,
+                    &mut state.counts.balanced_bodies,
+                    inputs.hot_filter,
+                    &mut row_depths,
+                    inputs.failure_policy,
+                    &failures,
                     state.top_stats.as_mut(),
                     inputs.walk_lto_capture,
                     inputs.watch,
@@ -1316,22 +1659,57 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
             let tabled = state.walk.tabled(row);
             let symbol = state.walk.symbol(row);
             let kind = state.walk.kind(row);
-            let proof = ids.runnable(tabled).map_err(|why| {
-                let krate = crate_of_item(inputs.list, tabled, inputs.heap.alloc());
-                box_err(
-                    ExportCliError::NotChecked {
-                        krate,
-                        function: tabled,
-                        symbol: symbol.0,
-                        row,
-                        reached: state.walk.len(),
-                        compiled: state.counts.compiled,
-                        cached: state.counts.cached,
-                        why,
-                    },
-                    inputs.heap,
+            if let Some(policy) = inputs.hot_filter
+                && !admit_hot_row(
+                    policy,
+                    hot_crate_names.as_ref(),
+                    row_depths.as_slice(),
+                    row,
+                    inputs.root_count,
+                    symbol,
+                    tabled,
+                    kind,
+                    &mut state.counts.hot_selected,
+                    &mut state.counts.cold_skipped,
+                    &mut state.counts.pgo_hot_hits,
+                    &mut state.counts.fast_dev_bodies,
+                    &mut state.counts.balanced_bodies,
                 )
-            })?;
+            {
+                with alloc = inputs.heap.alloc() { state.outcomes.push(RowOutcome::SkippedColdLazy); }
+                continue;
+            }
+            let proof = match ids.runnable(tabled) {
+                Ok(proof) => proof,
+                Err(why) => match inputs.failure_policy {
+                    FailurePolicy::KeepGoing => {
+                        let mut label = crate::engine_status::Label::EMPTY;
+                        format_item_short_label(state.maker.records(), tabled, 64, &mut label);
+                        reset_row_scratch(&mut state.row_scratch);
+                        let msg = bstd::mem::format_in!(&state.row_scratch, "not runnable: {why}");
+                        failures.record(tabled, symbol.0, label.as_str(), msg.as_str(), false);
+                        state.counts.failed += 1;
+                        with alloc = inputs.heap.alloc() { state.outcomes.push(RowOutcome::Failed); }
+                        continue;
+                    }
+                    FailurePolicy::FailFast => {
+                        let krate = crate_of_item(inputs.list, tabled, inputs.heap.alloc());
+                        return Err(box_err(
+                            ExportCliError::NotChecked {
+                                krate,
+                                function: tabled,
+                                symbol: symbol.0,
+                                row,
+                                reached: state.walk.len(),
+                                compiled: state.counts.compiled,
+                                cached: state.counts.cached,
+                                why,
+                            },
+                            inputs.heap,
+                        ));
+                    }
+                },
+            };
             let enclosers = crate::test_drive::suite_cache::local_enclosers_of(&state.walk, row, tabled);
             let mut verify_maker = LazyVerifyMaker {
                 maker: &mut state.maker,
@@ -1348,26 +1726,61 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
             let lir_only_instance =
                 kind == RowKind::Instance && matches!(inputs.walk_lto_capture, Some((_, _, EmitMode::LirOnly)));
             let lir_key_ctx = lir_key_ctx_for(&state.walk, row, ids, inputs.walk_lto_capture);
-            let step = step_row_serial_with_edges(
-                &mut state.walk,
-                row,
-                ids,
-                &mut state.codes,
-                lir_only_instance,
-                lir_key_ctx,
-                inputs.builder,
-                &mut verify_maker,
-                &proof,
-                &state.edge_recorder.prev,
-                MOST_WALKED,
-                &mut state.scratch,
-                &mut serial_made_buf,
-                inputs.heap.shared(),
+            let shared = inputs.heap.shared();
+            let step_unwound = crate::work::unwinding_msg(
+                || {
+                    step_row_serial_with_edges(
+                        &mut state.walk,
+                        row,
+                        ids,
+                        &mut state.codes,
+                        lir_only_instance,
+                        lir_key_ctx,
+                        inputs.builder,
+                        &mut verify_maker,
+                        &proof,
+                        &state.edge_recorder.prev,
+                        MOST_WALKED,
+                        &mut state.scratch,
+                        &mut serial_made_buf,
+                        shared,
+                    )
+                },
+                shared,
             );
             uncached_verifies = uncached_verifies.saturating_add(verify_maker.uncached_verifies);
             state.counts.verify_ns = state.counts.verify_ns.saturating_add(verify_maker.verify_ns);
+            if inputs.hot_filter.is_some() {
+                propagate_row_depths(&mut row_depths, row, state.walk.len());
+            }
             let verified_closed = verify_maker.last_verified_closed;
             drop(verify_maker);
+            let step = match step_unwound {
+                Ok(step) => step,
+                Err(panic_msg) => match inputs.failure_policy {
+                    FailurePolicy::KeepGoing => {
+                        let mut label = crate::engine_status::Label::EMPTY;
+                        format_item_short_label(state.maker.records(), tabled, 64, &mut label);
+                        failures.record(tabled, symbol.0, label.as_str(), panic_msg.as_str(), true);
+                        state.counts.failed += 1;
+                        with alloc = inputs.heap.alloc() { state.outcomes.push(RowOutcome::Failed); }
+                        continue;
+                    }
+                    FailurePolicy::FailFast => {
+                        return Err(box_err(
+                            ExportCliError::Walk {
+                                symbol: symbol.0,
+                                shown: owned_fmt(
+                                    format_args!("panicked: {}", panic_msg.as_str()),
+                                    inputs.frame,
+                                    inputs.heap.alloc(),
+                                ),
+                            },
+                            inputs.heap,
+                        ));
+                    }
+                },
+            };
             match step {
                 Ok((Stepped::Found(key), was_edge_hit, resolved_lir_key, _, _)) => {
                     state.counts.cached += 1;
@@ -1495,13 +1908,35 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
                     with alloc = inputs.heap.alloc() { state.outcomes.push(RowOutcome::UnbuiltStub(stub_bytes)); }
                 }
                 Err(why) => {
-                    return Err(box_err(
-                        ExportCliError::Walk {
-                            symbol: symbol.0,
-                            shown: owned_fmt(format_args!("{why}"), inputs.frame, inputs.heap.alloc()),
-                        },
-                        inputs.heap,
-                    ));
+                    if matches!(why, blaze_ladder::body_ids::WalkError::Store(_)) {
+                        return Err(box_err(
+                            ExportCliError::Walk {
+                                symbol: symbol.0,
+                                shown: owned_fmt(format_args!("{why}"), inputs.frame, inputs.heap.alloc()),
+                            },
+                            inputs.heap,
+                        ));
+                    }
+                    match inputs.failure_policy {
+                        FailurePolicy::KeepGoing => {
+                            let mut label = crate::engine_status::Label::EMPTY;
+                            format_item_short_label(state.maker.records(), tabled, 64, &mut label);
+                            reset_row_scratch(&mut state.row_scratch);
+                            let msg = bstd::mem::format_in!(&state.row_scratch, "{why}");
+                            failures.record(tabled, symbol.0, label.as_str(), msg.as_str(), false);
+                            state.counts.failed += 1;
+                            with alloc = inputs.heap.alloc() { state.outcomes.push(RowOutcome::Failed); }
+                        }
+                        FailurePolicy::FailFast => {
+                            return Err(box_err(
+                                ExportCliError::Walk {
+                                    symbol: symbol.0,
+                                    shown: owned_fmt(format_args!("{why}"), inputs.frame, inputs.heap.alloc()),
+                                },
+                                inputs.heap,
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1563,6 +1998,24 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
         &[],
         inputs.heap,
     )?;
+    if !failures.is_empty() {
+        let mut report = String::new_in(inputs.heap.shared());
+        let (total, unique_signatures) = failures
+            .format_dedup_report(inputs.failure_policy, &mut report)
+            .unwrap_or((failures.len(), 0));
+        inputs.watch.see(blaze_screen::Step::Says);
+        for line in report.as_str().lines() {
+            inputs.err.line(inputs.cx, line)?;
+        }
+        return Err(box_err(
+            ExportCliError::WalkFailures {
+                total,
+                unique_signatures,
+                policy: inputs.failure_policy,
+            },
+            inputs.heap,
+        ));
+    }
     Ok(walk_ns)
 }
 

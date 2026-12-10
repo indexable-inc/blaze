@@ -115,36 +115,23 @@ pub(crate) fn command(
                 &mut candidate_paths,
             )?;
 
-            let mut loader = crate::source_io::WorkspaceSourceLoader::open(cx, &dir);
-            let max_bytes = usize::try_from(MAX_FILE_BYTES).unwrap_or(usize::MAX);
-            loader.read_batch_utf8_strict(
-                cx,
-                candidate_paths.as_slice(),
-                max_bytes,
-                &mut raw_buf,
-                |idx, src| {
-                    let rel = &candidate_paths.as_slice()[idx];
-                    let display_owned =
-                        make_display_path(display_prefix.as_ref(), rel.as_str(), frame);
-                    match apply_rule_to_file_in(
-                        display_owned.as_str(),
-                        src,
-                        &rule,
-                        add_use,
-                        heap_alloc,
-                    ) {
-                        Ok(Some(plan)) => {
-                            plans.push(plan);
-                            plan_paths.push(rel.clone());
-                            Ok(())
-                        }
-                        Ok(None) => Ok(()),
-                        Err(err) => Err(CliError::UsageText(crate::format_usage_text(
-                            &format_args!("`blaze codemod`: {err}"),
-                        ))),
-                    }
-                },
-            )?;
+            for rel in candidate_paths.as_slice() {
+                crate::check_cancelled()?;
+                let display_owned =
+                    make_display_path(display_prefix.as_ref(), rel.as_str(), frame);
+                process_one_file(
+                    cx,
+                    &dir,
+                    rel,
+                    display_owned.as_str(),
+                    &rule,
+                    add_use,
+                    &mut raw_buf,
+                    &mut plans,
+                    &mut plan_paths,
+                    heap_alloc,
+                )?;
+            }
             dir
         }
     };

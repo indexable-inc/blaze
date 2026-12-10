@@ -4201,7 +4201,7 @@ fn daemon_rearm_lease_reacquires_after_idle_zero_leases() {
     c.liveness = super::core::Liveness::Reached;
     let store = super::driven::Driven::with(Sim::new(71, Faults::default()), Path::new("/sim"), c, &root).unwrap();
     let lent = Lent::new(store, &root);
-    lent.map_all().unwrap();
+    lent.map_all_for_maintenance().unwrap();
 
     // Request 1: multi-phase write acquires a lease on its first segment commit.
     lent.put(&key(1), Namespace::LOCAL, TAG, &value(1)).unwrap();
@@ -4250,7 +4250,7 @@ fn daemon_reclaim_between_requests_drops_kept_arenas_and_preserves_mapped_segmen
     let root = test_root();
     let store = super::driven::Driven::with(Sim::new(72, Faults::default()), Path::new("/sim"), cfg(0, 1, false, &root), &root).unwrap();
     let mut lent = Lent::with_visibility(store, &root, Visibility::InArena { shared: blaze_mem::Kept(blaze_mem::Tag::Store) });
-    lent.map_all().unwrap();
+    lent.map_all_for_maintenance().unwrap();
 
     // Two commits where own puts are borrowed via `get` before commit -> 2 kept_arenas.
     lent.put(&key(10), Namespace::LOCAL, TAG, &value(10)).unwrap();
@@ -4293,7 +4293,7 @@ fn daemon_reclaim_between_requests_drops_kept_arenas_and_preserves_mapped_segmen
     // 2. Visibility::AfterCommit (private lent chunks).
     let store2 = super::driven::Driven::with(Sim::new(73, Faults::default()), Path::new("/sim"), cfg(1, 1, false, &root), &root).unwrap();
     let mut lent2 = Lent::new(store2, &root);
-    lent2.map_all().unwrap();
+    lent2.map_all_for_maintenance().unwrap();
     lent2.put(&key(20), Namespace::LOCAL, TAG, &value(20)).unwrap();
     {
         let lend = lent2.get(&key(20)).unwrap().expect("own private put readable");
@@ -4322,7 +4322,7 @@ fn daemon_head_generation_on_disk_catches_external_commits() {
 
     let store1 = super::driven::Driven::open(&dir, &settings, &root).unwrap();
     let lent = Lent::new(store1, &root);
-    lent.map_all().unwrap();
+    lent.map_all_for_maintenance().unwrap();
     assert_eq!(lent.generation(), 0);
     assert_eq!(lent.head_generation_on_disk().unwrap(), 0);
 
@@ -4415,7 +4415,7 @@ fn run_commit_meter_case(seed: u64, plant: Plant) -> Result<(), String> {
     settle(&mut sim, &mut actors);
     actors[0].store.set_stream_commits(true);
     actors[0].store.set_commit_piece_bytes(piece_bytes);
-    actors[0].store.map_all(sim.wall_ns(), &mut actors[0].effects).map_err(|_| "map_all")?;
+    actors[0].store.map_all_for_maintenance(sim.wall_ns(), &mut actors[0].effects).map_err(|_| "map_all")?;
     settle(&mut sim, &mut actors);
     let mut meter = Meter::default();
     let mut done = Default::default();

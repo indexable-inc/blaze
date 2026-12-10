@@ -1,0 +1,1036 @@
+//! Zero-fork in-process `blaze run` fast-path (`FastRunGate`) and in-place dirty-slot
+//! `CodeRecord` patching (`patch_dirty_code_records` over `BLZSLT01` [`SlotTable`]).
+//!
+//! # Two latency taxes eliminated
+//!
+//! 1. **Zero-fork in-process Stage-B execution (`FastRunGate`):**
+//!    Pure or sandboxed 1-shot dev scripts and small binaries (no C FFI, no `#[link]` native
+//!    libraries, no custom `#[global_allocator]`, verified Stage-B AIR complete, and loop
+//!    iterations below `hot_loop_threshold`) execute directly in-process via
+//!    [`blaze_air::interp::eval_stage_b_with_config`], skipping native codegen, `clonefile`,
+//!    `execve`, and child JIT warmup.
+//!    If `OutOfFuel` or an unsupported Stage-B operation is encountered, execution hands off
+//!    deterministically to the native launcher with **zero committed host side effects** and
+//!    **zero swallowed errors or traps**.
+//!
+//! 2. **In-place dirty-slot `CodeRecord` patching (`patch_dirty_code_records`):**
+//!    When running via native launcher/binary mode after a small edit, reuses the baseline
+//!    `BLZSLT01` [`SlotTable`] from `blaze-export` to verify per-symbol `abi_hash` invariants,
+//!    filter unchanged records via `SlotMeta::record_digest`, plan minimal disjoint patch spans
+//!    via [`blaze_export::plan_records_par_incremental_patch_checked`], and apply ONLY the dirty
+//!    slot bytes in place via [`blaze_export::apply_patch_batch_to_slice`] — skipping `clonefile`
+//!    and full relinking.
+
+use core::fmt;
+
+use blaze_air::interp::{
+    EvalMem, EvalOutcome, EvalReport, InterpConfig, SimVal, UbKind, eval_stage_b_with_config,
+};
+use blaze_air::opt::CalleeProvider;
+use blaze_code::record::Symbol;
+use blaze_export::{
+    DeltaRefusal, ExportError, IncrementalPatchResult, PatchCommitState, PatchEdit,
+    SequentialExportRunner, SlotTable, apply_patch_batch_to_slice, compute_record_abi_hash,
+    plan_records_par_incremental_patch_checked, raw_record_digest,
+};
+use blaze_lir::View;
+use blaze_own::{AVec, Alloc, Box as OwnBox, DropWith, LinearGuard};
+use blaze_tier::record::RecordView;
+use bstd::env::Env;
+
+/// Environment override controlling in-process fast-run execution (`auto` | `1`/`inproc` | `0`/`native`).
+pub(crate) const BLAZE_INPROC_ENV: &str = "BLAZE_INPROC";
+
+#[derive(Clone, Copy)]
+enum Ignore {
+    EnvReadOptional,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::EnvReadOptional => {
+                "fast-run-env-optional: BLAZE_INPROC is an optional tuning override and defaults to Auto when an Env grant narrows it out"
+            }
+        }
+    }
+}
+
+/// Reads `BLAZE_INPROC` without aborting capability-narrowed runs that omit that env grant.
+pub(crate) fn read_opt_inproc_env<'e>(env: Option<&'e Env>) -> Result<Option<&'e str>, crate::CliError> {
+    match crate::env_var(env, BLAZE_INPROC_ENV) {
+        Ok(val) => Ok(val),
+        Err(err @ crate::CliError::EnvNotAllowed(_)) => {
+            bstd::error::ignored(err, Ignore::EnvReadOptional);
+            Ok(None)
+        }
+        Err(other) => Err(other),
+    }
+}
+/// Default Stage-B interpreter step budget before seamlessly handing off hot runs to native code.
+pub(crate) const DEFAULT_INPROC_MAX_STEPS: u64 = 250_000;
+/// Default hot-loop iteration threshold above which `FastRunGate` routes directly to native code.
+pub(crate) const DEFAULT_HOT_LOOP_THRESHOLD: u64 = 10_000;
+/// Default call-stack depth bound for in-process Stage-B execution.
+pub(crate) const DEFAULT_MAX_CALL_DEPTH: u32 = 32;
+
+/// Requested execution routing mode for `blaze run`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FastRunMode {
+    /// Automatically execute eligible small/1-shot Stage-B programs in-process and hand off
+    /// ineligible or `OutOfFuel` runs to the native launcher.
+    Auto,
+    /// Require in-process Stage-B execution (`--inproc` / `BLAZE_INPROC=1`); refuse loudly if
+    /// ineligible or if execution runs out of fuel.
+    ForceInproc,
+    /// Bypass in-process execution and route straight to the native launcher (`BLAZE_INPROC=0`).
+    NativeOnly,
+}
+
+impl FastRunMode {
+    /// Parses `FastRunMode` from an optional environment variable and explicit `--inproc` flag.
+    pub(crate) fn from_env_and_flag(
+        env_val: Option<&str>,
+        inproc_flag: bool,
+    ) -> Result<Self, FastRunError> {
+        if inproc_flag {
+            return Ok(Self::ForceInproc);
+        }
+        let Some(raw) = env_val else {
+            return Ok(Self::Auto);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            Ok(Self::Auto)
+        } else if trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("inproc")
+            || trimmed.eq_ignore_ascii_case("force")
+        {
+            Ok(Self::ForceInproc)
+        } else if trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("false")
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("native")
+        {
+            Ok(Self::NativeOnly)
+        } else {
+            Err(FastRunError::InvalidModeEnv)
+        }
+    }
+}
+
+/// Policy tuning the in-process fast-run classifier and interpreter fuel bounds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct FastRunPolicy {
+    pub(crate) mode: FastRunMode,
+    pub(crate) max_steps: u64,
+    pub(crate) max_call_depth: u32,
+    pub(crate) hot_loop_threshold: u64,
+}
+
+impl FastRunPolicy {
+    /// Default automatic fast-run policy.
+    pub(crate) const fn auto_default() -> Self {
+        Self {
+            mode: FastRunMode::Auto,
+            max_steps: DEFAULT_INPROC_MAX_STEPS,
+            max_call_depth: DEFAULT_MAX_CALL_DEPTH,
+            hot_loop_threshold: DEFAULT_HOT_LOOP_THRESHOLD,
+        }
+    }
+
+    /// Builds a policy with `mode` and the default fuel/loop thresholds.
+    pub(crate) const fn with_mode(mode: FastRunMode) -> Self {
+        Self { mode, ..Self::auto_default() }
+    }
+}
+
+/// Static + PGO program properties inspected by [`is_pure_or_sandboxed_inproc_eligible`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct FastRunProgramFacts {
+    /// True if the program links or calls any C FFI symbol (`native.send.is_some()` or extern C).
+    pub(crate) has_native_ffi: bool,
+    /// True if any crate in the closure declares `#[link(...)]` native libraries.
+    pub(crate) has_link_native_libs: bool,
+    /// True if the program defines a custom `#[global_allocator]`.
+    pub(crate) has_custom_global_allocator: bool,
+    /// True iff entry + reachable callees are verified Stage-B AIR functions ready for `blaze_air::interp`.
+    pub(crate) stage_b_air_complete: bool,
+    /// True if `--live` / `--hot` long-lived hot-reload mode is active.
+    pub(crate) live_hot_reload: bool,
+    /// True if the program requires ambient host I/O outside deterministic in-proc capture.
+    pub(crate) has_unhandled_host_io: bool,
+    /// Estimated hot-loop trip count (from persisted PGO or static loop bound analysis).
+    pub(crate) estimated_hot_loop_iters: u64,
+}
+
+/// Explicit reason a program is ineligible for in-process Stage-B fast execution.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum InprocIneligibleReason {
+    NativeOnlyRequested,
+    LiveHotReloadMode,
+    HasNativeFfi,
+    HasLinkedNativeLibs,
+    HasCustomGlobalAllocator,
+    StageBAirIncomplete,
+    UnhandledHostIo,
+    HotLoopAboveThreshold { estimated_iters: u64, threshold: u64 },
+}
+
+impl fmt::Display for InprocIneligibleReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            InprocIneligibleReason::NativeOnlyRequested => {
+                write!(f, "native-only execution requested via BLAZE_INPROC=0")
+            }
+            InprocIneligibleReason::LiveHotReloadMode => {
+                write!(f, "--live / --hot mode requires a resident native launcher process")
+            }
+            InprocIneligibleReason::HasNativeFfi => {
+                write!(f, "program invokes C/native FFI symbols")
+            }
+            InprocIneligibleReason::HasLinkedNativeLibs => {
+                write!(f, "program links external #[link] native libraries")
+            }
+            InprocIneligibleReason::HasCustomGlobalAllocator => {
+                write!(f, "program installs a custom #[global_allocator]")
+            }
+            InprocIneligibleReason::StageBAirIncomplete => {
+                write!(f, "program does not have a complete verified Stage-B AIR entry closure")
+            }
+            InprocIneligibleReason::UnhandledHostIo => {
+                write!(f, "program requests host I/O grants outside deterministic in-proc sandbox")
+            }
+            InprocIneligibleReason::HotLoopAboveThreshold { estimated_iters, threshold } => {
+                write!(
+                    f,
+                    "estimated hot-loop trip count {estimated_iters} meets or exceeds in-proc threshold {threshold}"
+                )
+            }
+        }
+    }
+}
+
+/// Sound eligibility verdict returned by [`is_pure_or_sandboxed_inproc_eligible`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FastRunEligibility {
+    Eligible,
+    Ineligible(InprocIneligibleReason),
+}
+
+/// Sound classifier determining whether a 1-shot run may execute directly in-process on
+/// `blaze_air::interp` without native codegen, `clonefile`, or `execve`.
+pub(crate) fn is_pure_or_sandboxed_inproc_eligible(
+    facts: &FastRunProgramFacts,
+    policy: &FastRunPolicy,
+) -> FastRunEligibility {
+    if policy.mode == FastRunMode::NativeOnly {
+        return FastRunEligibility::Ineligible(InprocIneligibleReason::NativeOnlyRequested);
+    }
+    if facts.live_hot_reload {
+        return FastRunEligibility::Ineligible(InprocIneligibleReason::LiveHotReloadMode);
+    }
+    if facts.has_native_ffi {
+        return FastRunEligibility::Ineligible(InprocIneligibleReason::HasNativeFfi);
+    }
+    if facts.has_link_native_libs {
+        return FastRunEligibility::Ineligible(InprocIneligibleReason::HasLinkedNativeLibs);
+    }
+    if facts.has_custom_global_allocator {
+        return FastRunEligibility::Ineligible(InprocIneligibleReason::HasCustomGlobalAllocator);
+    }
+    if !facts.stage_b_air_complete {
+        return FastRunEligibility::Ineligible(InprocIneligibleReason::StageBAirIncomplete);
+    }
+    if facts.has_unhandled_host_io {
+        return FastRunEligibility::Ineligible(InprocIneligibleReason::UnhandledHostIo);
+    }
+    if facts.estimated_hot_loop_iters >= policy.hot_loop_threshold {
+        return FastRunEligibility::Ineligible(InprocIneligibleReason::HotLoopAboveThreshold {
+            estimated_iters: facts.estimated_hot_loop_iters,
+            threshold: policy.hot_loop_threshold,
+        });
+    }
+    FastRunEligibility::Eligible
+}
+
+/// Exact reason an execution was routed to the native launcher instead of completing in-process.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum NativeHandoffReason {
+    Ineligible(InprocIneligibleReason),
+    OutOfFuel { steps_executed: u64, max_steps: u64 },
+    UnsupportedStageBOp { detail: &'static str },
+}
+
+impl fmt::Display for NativeHandoffReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            NativeHandoffReason::Ineligible(reason) => write!(f, "ineligible for in-proc fast-run: {reason}"),
+            NativeHandoffReason::OutOfFuel { steps_executed, max_steps } => {
+                write!(
+                    f,
+                    "in-proc Stage-B interpreter exhausted fuel ({steps_executed}/{max_steps} steps); handing off to native launcher"
+                )
+            }
+            NativeHandoffReason::UnsupportedStageBOp { detail } => {
+                write!(f, "in-proc Stage-B interpreter met unsupported op ({detail}); handing off to native launcher")
+            }
+        }
+    }
+}
+
+/// Hard error that must never be swallowed or silently downgraded to a fallback (Rule 3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FastRunError {
+    InvalidModeEnv,
+    ForceInprocRejected(NativeHandoffReason),
+    UndefinedBehavior(UbKind),
+    OutOfBounds,
+    DirtySlotPatch(DirtySlotPatchError),
+}
+
+impl FastRunError {
+    /// Static message describing this failure for `CliError::Usage` / `CliError::Text`.
+    pub(crate) const fn summary(self) -> &'static str {
+        match self {
+            FastRunError::InvalidModeEnv => {
+                "invalid BLAZE_INPROC value (expected `auto`, `1`/`inproc`, or `0`/`native`)"
+            }
+            FastRunError::ForceInprocRejected(NativeHandoffReason::Ineligible(_)) => {
+                "forced `--inproc` / `BLAZE_INPROC=1` rejected: program is not eligible for in-process Stage-B execution"
+            }
+            FastRunError::ForceInprocRejected(NativeHandoffReason::OutOfFuel { .. }) => {
+                "forced `--inproc` / `BLAZE_INPROC=1` exhausted interpreter fuel limit"
+            }
+            FastRunError::ForceInprocRejected(NativeHandoffReason::UnsupportedStageBOp { .. }) => {
+                "forced `--inproc` / `BLAZE_INPROC=1` encountered an unsupported Stage-B operation"
+            }
+            FastRunError::UndefinedBehavior(_) => {
+                "in-process Stage-B execution detected undefined behavior"
+            }
+            FastRunError::OutOfBounds => {
+                "in-process Stage-B execution detected out-of-bounds memory access"
+            }
+            FastRunError::DirtySlotPatch(_) => {
+                "in-place BLZSLT01 dirty-slot CodeRecord patch failed"
+            }
+        }
+    }
+}
+
+impl fmt::Display for FastRunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            FastRunError::InvalidModeEnv => f.write_str(self.summary()),
+            FastRunError::ForceInprocRejected(reason) => {
+                write!(f, "forced in-process fast-run refused: {reason}")
+            }
+            FastRunError::UndefinedBehavior(ub) => {
+                write!(f, "in-process Stage-B execution detected undefined behavior: {ub:?}")
+            }
+            FastRunError::OutOfBounds => {
+                write!(f, "in-process Stage-B execution detected out-of-bounds memory access")
+            }
+            FastRunError::DirtySlotPatch(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+/// Explicit causal counters recorded by [`FastRunGate`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct FastRunMetrics {
+    /// Runs completed directly in-process via `blaze_air::interp` (`clonefile` & `execve` skipped).
+    pub(crate) inproc_hits: u64,
+    /// Runs deterministically routed to the native launcher (ineligible, `OutOfFuel`, or unsupported op).
+    pub(crate) native_handoffs: u64,
+    /// Number of `clonefile` operations bypassed (either in-proc execution or in-place slot patch).
+    pub(crate) clonefile_skipped: u64,
+    /// Number of `execve` child spawns bypassed via in-process execution.
+    pub(crate) execve_skipped: u64,
+    /// Number of dirty function slots patched in place via `BLZSLT01` `SlotTable`.
+    pub(crate) dirty_slots_patched: u64,
+    /// Total Stage-B interpreter steps executed across in-proc attempts.
+    pub(crate) interp_steps: u64,
+    /// Last recorded handoff reason when `native_handoffs > 0`.
+    pub(crate) last_handoff_reason: Option<NativeHandoffReason>,
+}
+
+/// Verified Stage-B AIR entry closure ready for zero-fork in-process execution.
+pub(crate) struct StageBEntry<'a, C: CalleeProvider> {
+    pub(crate) view: View<'a>,
+    pub(crate) args: &'a [SimVal],
+    pub(crate) callees: &'a C,
+}
+
+/// Outcome of attempting to execute a program through [`FastRunGate`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FastRunExecution {
+    /// Program completed cleanly inside the current process with zero `clonefile` and zero `execve`.
+    CompletedInproc {
+        exit_code: u8,
+        return_values: [u128; 2],
+        return_count: usize,
+        report: EvalReport,
+    },
+    /// Program hit an explicit runtime trap inside the in-process interpreter; error is propagated,
+    /// never silently re-executed or swallowed.
+    TrappedInproc {
+        trap_code: u32,
+        report: EvalReport,
+    },
+    /// Deterministic handoff to native launcher; `had_side_effects` is always `false` because
+    /// `EvalMem` is isolated and commits zero host mutations before returning.
+    HandoffToNative {
+        reason: NativeHandoffReason,
+        had_side_effects: bool,
+    },
+}
+
+/// Decision gate + in-process Stage-B runner with causal telemetry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct FastRunGate {
+    policy: FastRunPolicy,
+    metrics: FastRunMetrics,
+}
+
+impl FastRunGate {
+    /// Creates a new fast-run gate with `policy`.
+    pub(crate) const fn new(policy: FastRunPolicy) -> Self {
+        Self { policy, metrics: FastRunMetrics {
+            inproc_hits: 0,
+            native_handoffs: 0,
+            clonefile_skipped: 0,
+            execve_skipped: 0,
+            dirty_slots_patched: 0,
+            interp_steps: 0,
+            last_handoff_reason: None,
+        } }
+    }
+
+    /// Borrowed snapshot of causal counters.
+    #[inline]
+    pub(crate) const fn metrics(&self) -> FastRunMetrics {
+        self.metrics
+    }
+
+    /// Mutable access to causal counters (used by native dirty-slot patcher).
+    #[inline]
+    pub(crate) fn metrics_mut(&mut self) -> &mut FastRunMetrics {
+        &mut self.metrics
+    }
+
+    /// Evaluates eligibility and, when eligible with a verified `StageBEntry`, executes the entry
+    /// directly via `blaze_air::interp::eval_stage_b_with_config`.
+    pub(crate) fn run_or_handoff<C: CalleeProvider>(
+        &mut self,
+        facts: &FastRunProgramFacts,
+        entry: Option<&StageBEntry<'_, C>>,
+        alloc: Alloc<'_>,
+    ) -> Result<FastRunExecution, FastRunError> {
+        match is_pure_or_sandboxed_inproc_eligible(facts, &self.policy) {
+            FastRunEligibility::Ineligible(reason) => {
+                let handoff = NativeHandoffReason::Ineligible(reason);
+                self.record_handoff(handoff);
+                if self.policy.mode == FastRunMode::ForceInproc {
+                    return Err(FastRunError::ForceInprocRejected(handoff));
+                }
+                return Ok(FastRunExecution::HandoffToNative {
+                    reason: handoff,
+                    had_side_effects: false,
+                });
+            }
+            FastRunEligibility::Eligible => {}
+        }
+
+        let Some(stage_b) = entry else {
+            let handoff = NativeHandoffReason::Ineligible(InprocIneligibleReason::StageBAirIncomplete);
+            self.record_handoff(handoff);
+            if self.policy.mode == FastRunMode::ForceInproc {
+                return Err(FastRunError::ForceInprocRejected(handoff));
+            }
+            return Ok(FastRunExecution::HandoffToNative {
+                reason: handoff,
+                had_side_effects: false,
+            });
+        };
+
+        self.execute_stage_b_inproc(stage_b, alloc)
+    }
+
+    /// Runs a verified Stage-B entry function directly on `blaze_air::interp` under `self.policy`.
+    pub(crate) fn execute_stage_b_inproc<C: CalleeProvider>(
+        &mut self,
+        entry: &StageBEntry<'_, C>,
+        alloc: Alloc<'_>,
+    ) -> Result<FastRunExecution, FastRunError> {
+        let mut mem = LinearGuard::new(EvalMem::new(), |m: EvalMem| m.drop_with(alloc));
+        let config = InterpConfig {
+            max_steps: self.policy.max_steps,
+            max_call_depth: self.policy.max_call_depth,
+            strict_overflow_traps: false,
+            check_slice_aliasing: true,
+        };
+        let report = eval_stage_b_with_config(
+            entry.view,
+            entry.args,
+            &mut mem,
+            entry.callees,
+            config,
+            alloc,
+        );
+        self.metrics.interp_steps = self.metrics.interp_steps.saturating_add(report.steps_executed);
+
+        match report.outcome {
+            EvalOutcome::Returned(values, count) => {
+                self.metrics.inproc_hits = self.metrics.inproc_hits.saturating_add(1);
+                self.metrics.clonefile_skipped = self.metrics.clonefile_skipped.saturating_add(1);
+                self.metrics.execve_skipped = self.metrics.execve_skipped.saturating_add(1);
+                let exit_code = if count == 0 {
+                    0
+                } else {
+                    u8::try_from(values[0]).unwrap_or(1)
+                };
+                Ok(FastRunExecution::CompletedInproc {
+                    exit_code,
+                    return_values: values,
+                    return_count: count,
+                    report,
+                })
+            }
+            EvalOutcome::ReturnedValues(values, count) => {
+                let checked_count = count.min(values.len());
+                let mut scalar_bits = [0u128; 2];
+                for idx in 0..checked_count {
+                    match values[idx] {
+                        SimVal::Scalar(bits) => scalar_bits[idx] = bits,
+                        SimVal::Poison(ub) => return Err(FastRunError::UndefinedBehavior(ub)),
+                        SimVal::Uninit => {
+                            return Err(FastRunError::UndefinedBehavior(UbKind::Uninitialized));
+                        }
+                        SimVal::Ptr { .. } | SimVal::Vec { .. } => {
+                            let handoff = NativeHandoffReason::UnsupportedStageBOp {
+                                detail: "non-scalar entry return value",
+                            };
+                            self.record_handoff(handoff);
+                            if self.policy.mode == FastRunMode::ForceInproc {
+                                return Err(FastRunError::ForceInprocRejected(handoff));
+                            }
+                            return Ok(FastRunExecution::HandoffToNative {
+                                reason: handoff,
+                                had_side_effects: false,
+                            });
+                        }
+                    }
+                }
+                self.metrics.inproc_hits = self.metrics.inproc_hits.saturating_add(1);
+                self.metrics.clonefile_skipped = self.metrics.clonefile_skipped.saturating_add(1);
+                self.metrics.execve_skipped = self.metrics.execve_skipped.saturating_add(1);
+                let exit_code = if checked_count == 0 {
+                    0
+                } else {
+                    u8::try_from(scalar_bits[0]).unwrap_or(1)
+                };
+                Ok(FastRunExecution::CompletedInproc {
+                    exit_code,
+                    return_values: scalar_bits,
+                    return_count: checked_count,
+                    report,
+                })
+            }
+            EvalOutcome::Trapped(code) => {
+                self.metrics.inproc_hits = self.metrics.inproc_hits.saturating_add(1);
+                self.metrics.clonefile_skipped = self.metrics.clonefile_skipped.saturating_add(1);
+                self.metrics.execve_skipped = self.metrics.execve_skipped.saturating_add(1);
+                Ok(FastRunExecution::TrappedInproc { trap_code: code, report })
+            }
+            EvalOutcome::ArithTrap => {
+                self.metrics.inproc_hits = self.metrics.inproc_hits.saturating_add(1);
+                self.metrics.clonefile_skipped = self.metrics.clonefile_skipped.saturating_add(1);
+                self.metrics.execve_skipped = self.metrics.execve_skipped.saturating_add(1);
+                Ok(FastRunExecution::TrappedInproc { trap_code: 101, report })
+            }
+            EvalOutcome::UndefinedBehavior(ub) => Err(FastRunError::UndefinedBehavior(ub)),
+            EvalOutcome::OutOfBounds => Err(FastRunError::OutOfBounds),
+            EvalOutcome::OutOfFuel => {
+                let handoff = NativeHandoffReason::OutOfFuel {
+                    steps_executed: report.steps_executed,
+                    max_steps: self.policy.max_steps,
+                };
+                self.record_handoff(handoff);
+                if self.policy.mode == FastRunMode::ForceInproc {
+                    return Err(FastRunError::ForceInprocRejected(handoff));
+                }
+                Ok(FastRunExecution::HandoffToNative {
+                    reason: handoff,
+                    had_side_effects: false,
+                })
+            }
+            EvalOutcome::EvalFailed(detail) => {
+                let handoff = NativeHandoffReason::UnsupportedStageBOp { detail };
+                self.record_handoff(handoff);
+                if self.policy.mode == FastRunMode::ForceInproc {
+                    return Err(FastRunError::ForceInprocRejected(handoff));
+                }
+                Ok(FastRunExecution::HandoffToNative {
+                    reason: handoff,
+                    had_side_effects: false,
+                })
+            }
+        }
+    }
+
+    fn record_handoff(&mut self, reason: NativeHandoffReason) {
+        self.metrics.native_handoffs = self.metrics.native_handoffs.saturating_add(1);
+        self.metrics.last_handoff_reason = Some(reason);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In-Place Dirty-Slot CodeRecord Patching (`BLZSLT01` SlotTable)
+// ---------------------------------------------------------------------------
+
+/// Typed hard failure during in-place `BLZSLT01` dirty-slot patching (Rule 3).
+/// Normal structural/ABI/slot-capacity mismatches return `DirtySlotPatchOutcome::RequiresFullLink`
+/// rather than aborting the run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DirtySlotPatchError {
+    Export(ExportError),
+}
+
+impl fmt::Display for DirtySlotPatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            DirtySlotPatchError::Export(err) => write!(f, "BLZSLT01 dirty-slot patch failed: {err}"),
+        }
+    }
+}
+
+/// Request carrying a baseline binary image buffer, its decoded `BLZSLT01` [`SlotTable`], and the
+/// candidate updated `CodeRecord`s to patch in place without `clonefile`.
+pub(crate) struct DirtySlotPatchRequest<'img, 'rec> {
+    pub(crate) image: &'img mut [u8],
+    pub(crate) slots: &'rec SlotTable<'rec>,
+    pub(crate) records: &'rec [(Symbol, RecordView<'rec>)],
+}
+
+/// Result of [`patch_dirty_code_records`].
+pub(crate) enum DirtySlotPatchOutcome<'a> {
+    /// Zero dirty slots differed from the baseline `BLZSLT01` metadata (and image identity passed).
+    AlreadyUpToDate,
+    /// Patched ONLY the dirty function slot spans in place with zero `clonefile`.
+    PatchedInPlace {
+        patched_slots: usize,
+        bytes_written: usize,
+        skipped_clonefile: bool,
+        updated_slots: OwnBox<SlotTable<'a>, Alloc<'a>>,
+    },
+    /// Structural/ABI/capacity change requires a full link (never corrupts `image`).
+    RequiresFullLink {
+        reason: DeltaRefusal,
+    },
+}
+
+/// Status returned by [`try_patch_dirty_code_records`] at the `blaze run` native handoff seam.
+pub(crate) enum DirtySlotPatchStatus<'a> {
+    NoBaselineSlots,
+    Outcome(DirtySlotPatchOutcome<'a>),
+}
+
+/// Patches ONLY dirty `CodeRecord` slots inside `image` using a `BLZSLT01` [`SlotTable`]
+/// (skipping `clonefile` and full relinking on 1-function edits).
+pub(crate) fn patch_dirty_code_records<'a>(
+    image: &mut [u8],
+    slots: &SlotTable<'_>,
+    records: &[(Symbol, RecordView<'_>)],
+    metrics: &mut FastRunMetrics,
+    alloc: Alloc<'a>,
+) -> Result<DirtySlotPatchOutcome<'a>, DirtySlotPatchError> {
+    if slots.commit_state() == PatchCommitState::InProgress {
+        return Ok(DirtySlotPatchOutcome::RequiresFullLink {
+            reason: DeltaRefusal::PatchInProgress,
+        });
+    }
+
+    // Reject duplicate symbols BEFORE filtering unchanged records so duplicates cannot hide.
+    let mut seen_symbols = AVec::with_capacity_in(records.len(), alloc);
+    for &(symbol, _) in records {
+        seen_symbols.push(symbol);
+    }
+    seen_symbols.sort_unstable();
+    if let Some(dup) = seen_symbols.windows(2).find(|w| w[0] == w[1]) {
+        return Ok(DirtySlotPatchOutcome::RequiresFullLink {
+            reason: DeltaRefusal::RelocLayoutChanged { symbol: dup[0] },
+        });
+    }
+    drop(seen_symbols);
+
+    let has_meta = slots.has_full_meta();
+    let mut edits = AVec::with_capacity_in(records.len(), alloc);
+    for &(symbol, record) in records {
+        let Some(slot_idx) = slots.slots().binary_search_by_key(&symbol, |s| s.symbol).ok() else {
+            return Ok(DirtySlotPatchOutcome::RequiresFullLink {
+                reason: DeltaRefusal::FunctionNotInSlots { symbol },
+            });
+        };
+        let slot = &slots.slots()[slot_idx];
+        if has_meta
+            && let Some(meta) = slots.slot_meta(slot_idx)
+            && raw_record_digest(record.bytes()) == meta.record_digest
+        {
+            continue;
+        }
+        let abi_hash = compute_record_abi_hash(symbol, record, None);
+        if abi_hash != slot.abi_hash {
+            return Ok(DirtySlotPatchOutcome::RequiresFullLink {
+                reason: DeltaRefusal::AbiMismatch {
+                    symbol,
+                    expected: slot.abi_hash,
+                    actual: abi_hash,
+                },
+            });
+        }
+        edits.push(PatchEdit { symbol, record, abi_hash });
+    }
+
+    // Always validate baseline image length and Mach-O/ELF UUID even when `edits` is empty.
+    let planned = plan_records_par_incremental_patch_checked(
+        image,
+        slots,
+        edits.as_slice(),
+        alloc,
+        &SequentialExportRunner,
+    )
+    .map_err(DirtySlotPatchError::Export)?;
+
+    match planned {
+        IncrementalPatchResult::Patched(batch) => {
+            if edits.is_empty() {
+                metrics.clonefile_skipped = metrics.clonefile_skipped.saturating_add(1);
+                return Ok(DirtySlotPatchOutcome::AlreadyUpToDate);
+            }
+            apply_patch_batch_to_slice(image, &batch).map_err(DirtySlotPatchError::Export)?;
+            let patched_slots = batch.patched_atoms;
+            let bytes_written = batch.bytes().len();
+            metrics.dirty_slots_patched = metrics
+                .dirty_slots_patched
+                .saturating_add(u64::try_from(patched_slots).unwrap_or(u64::MAX));
+            metrics.clonefile_skipped = metrics.clonefile_skipped.saturating_add(1);
+            Ok(DirtySlotPatchOutcome::PatchedInPlace {
+                patched_slots,
+                bytes_written,
+                skipped_clonefile: true,
+                updated_slots: OwnBox::new_in(batch.updated_slots, alloc),
+            })
+        }
+        IncrementalPatchResult::RequiresFullLink(reason) => {
+            Ok(DirtySlotPatchOutcome::RequiresFullLink { reason })
+        }
+    }
+}
+
+/// Optional live entry point invoked at the native launcher handoff seam inside `engine_start.rs`.
+pub(crate) fn try_patch_dirty_code_records<'a>(
+    request: Option<DirtySlotPatchRequest<'_, '_>>,
+    metrics: &mut FastRunMetrics,
+    alloc: Alloc<'a>,
+) -> Result<DirtySlotPatchStatus<'a>, FastRunError> {
+    let Some(req) = request else {
+        return Ok(DirtySlotPatchStatus::NoBaselineSlots);
+    };
+    patch_dirty_code_records(req.image, req.slots, req.records, metrics, alloc)
+        .map(DirtySlotPatchStatus::Outcome)
+        .map_err(FastRunError::DirtySlotPatch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_air::opt::NoCallees;
+    use blaze_export::{
+        Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier, TierEmitted,
+        encode_record, export_records_with_slots, read_record, seal_record,
+    };
+    use blaze_lir::builder::{Builder, Param, Variadic};
+    use blaze_lir::func::{BlockKind, Conv};
+    use blaze_lir::{Flags, IntCond, Op, Ty};
+    use blaze_own::testing::heap;
+
+    /// Builds a verified Stage-B LIR function returning `a + b` (1-shot eligible fast-path case).
+    fn build_stage_b_add(alloc: Alloc<'_>) -> blaze_lir::VerifiedFunc<Alloc<'_>> {
+        let mut b: Builder<Alloc<'_>> = Builder::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let a = b.param(Ty::I64);
+        let c = b.param(Ty::I64);
+        let sum = b.binary(Op::Add, Flags::NONE, a, c);
+        b.ret(&[sum]);
+        b.finish_verified().expect("verified Stage-B add")
+    }
+
+    /// Builds a verified Stage-B LIR countdown loop (`for i in 0..limit`) to test `OutOfFuel` handoff.
+    fn build_stage_b_loop(alloc: Alloc<'_>) -> blaze_lir::VerifiedFunc<Alloc<'_>> {
+        let mut b: Builder<Alloc<'_>> = Builder::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let loop_bb = b.create_block(BlockKind::Normal);
+        let exit_bb = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let limit = b.param(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        b.jump((loop_bb, &[zero]));
+
+        b.begin(loop_bb);
+        let i = b.param(Ty::I64);
+        let one = b.iconst(Ty::I64, 1);
+        let next = b.binary(Op::Add, Flags::NONE, i, one);
+        let cont = b.icmp(IntCond::Ult, next, limit);
+        b.br(Flags::NONE, cont, (loop_bb, &[next]), (exit_bb, &[next]));
+
+        b.begin(exit_bb);
+        let final_i = b.param(Ty::I64);
+        b.ret(&[final_i]);
+        b.finish_verified().expect("verified Stage-B loop")
+    }
+
+    fn eligible_facts() -> FastRunProgramFacts {
+        FastRunProgramFacts {
+            has_native_ffi: false,
+            has_link_native_libs: false,
+            has_custom_global_allocator: false,
+            stage_b_air_complete: true,
+            live_hot_reload: false,
+            has_unhandled_host_io: false,
+            estimated_hot_loop_iters: 16,
+        }
+    }
+
+    /// Rule-23 causal test:
+    /// 1. Eligible 1-shot Stage-B program executes via in-process fast-path (`inproc_hits == 1`,
+    ///    `clonefile_skipped == 1`, `execve_skipped == 1`, zero `native_handoffs`).
+    /// 2. Native-FFI program deterministically routes to native launcher (`inproc_hits == 0`,
+    ///    exact `Ineligible(HasNativeFfi)` reason recorded).
+    /// 3. `OutOfFuel` program deterministically hands off to native launcher (`inproc_hits == 0`,
+    ///    `had_side_effects == false`, exact `OutOfFuel` reason recorded).
+    #[test]
+    fn fast_run_gate_inproc_hit_vs_ffi_and_out_of_fuel_handoffs() {
+        let alloc = heap().alloc();
+
+        // 1. Eligible 1-shot Stage-B program executes in-process with zero clonefile / execve.
+        let add_fn = build_stage_b_add(alloc);
+        let add_args = [SimVal::Scalar(19), SimVal::Scalar(23)];
+        let entry = StageBEntry {
+            view: add_fn.view(),
+            args: &add_args,
+            callees: &NoCallees,
+        };
+        let mut gate = FastRunGate::new(FastRunPolicy::auto_default());
+        let exec = gate
+            .run_or_handoff(&eligible_facts(), Some(&entry), alloc)
+            .expect("eligible Stage-B program executes cleanly");
+        match exec {
+            FastRunExecution::CompletedInproc { exit_code, return_values, return_count, report } => {
+                assert_eq!(exit_code, 42);
+                assert_eq!(return_count, 1);
+                assert_eq!(return_values[0], 42);
+                assert!(report.steps_executed > 0);
+            }
+            other => panic!("expected CompletedInproc, got {other:?}"),
+        }
+        let metrics = gate.metrics();
+        assert_eq!(metrics.inproc_hits, 1, "causal: eligible run must hit in-proc fast path");
+        assert_eq!(metrics.clonefile_skipped, 1, "causal: in-proc fast path skips clonefile");
+        assert_eq!(metrics.execve_skipped, 1, "causal: in-proc fast path skips execve");
+        assert_eq!(metrics.native_handoffs, 0);
+        assert_eq!(metrics.last_handoff_reason, None);
+
+        // 2. Native-FFI program deterministically routes to native launcher with exact reason.
+        let mut ffi_facts = eligible_facts();
+        ffi_facts.has_native_ffi = true;
+        let mut ffi_gate = FastRunGate::new(FastRunPolicy::auto_default());
+        let ffi_exec = ffi_gate
+            .run_or_handoff(&ffi_facts, Some(&entry), alloc)
+            .expect("FFI handoff is not an error in Auto mode");
+        assert_eq!(
+            ffi_exec,
+            FastRunExecution::HandoffToNative {
+                reason: NativeHandoffReason::Ineligible(InprocIneligibleReason::HasNativeFfi),
+                had_side_effects: false,
+            }
+        );
+        assert_eq!(ffi_gate.metrics().inproc_hits, 0, "causal: FFI run must never execute in-proc");
+        assert_eq!(ffi_gate.metrics().native_handoffs, 1);
+        assert_eq!(
+            ffi_gate.metrics().last_handoff_reason,
+            Some(NativeHandoffReason::Ineligible(InprocIneligibleReason::HasNativeFfi))
+        );
+
+        // 3. Tight-fuel loop hits OutOfFuel and deterministically hands off with zero side effects.
+        let loop_fn = build_stage_b_loop(alloc);
+        let loop_args = [SimVal::Scalar(1_000)];
+        let loop_entry = StageBEntry {
+            view: loop_fn.view(),
+            args: &loop_args,
+            callees: &NoCallees,
+        };
+        let tight_policy = FastRunPolicy {
+            mode: FastRunMode::Auto,
+            max_steps: 40,
+            max_call_depth: 16,
+            hot_loop_threshold: DEFAULT_HOT_LOOP_THRESHOLD,
+        };
+        let mut fuel_gate = FastRunGate::new(tight_policy);
+        let fuel_exec = fuel_gate
+            .run_or_handoff(&eligible_facts(), Some(&loop_entry), alloc)
+            .expect("OutOfFuel hands off cleanly in Auto mode");
+        match fuel_exec {
+            FastRunExecution::HandoffToNative {
+                reason: NativeHandoffReason::OutOfFuel { steps_executed, max_steps },
+                had_side_effects,
+            } => {
+                assert_eq!(max_steps, 40);
+                assert!(steps_executed >= 40);
+                assert!(!had_side_effects);
+            }
+            other => panic!("expected HandoffToNative(OutOfFuel), got {other:?}"),
+        }
+        assert_eq!(fuel_gate.metrics().inproc_hits, 0, "causal: OutOfFuel must not count as inproc hit");
+        assert_eq!(fuel_gate.metrics().native_handoffs, 1);
+
+        // 4. ForceInproc refuses ineligible or OutOfFuel runs loudly (Rule 3).
+        let mut forced_gate = FastRunGate::new(FastRunPolicy::with_mode(FastRunMode::ForceInproc));
+        assert_eq!(
+            forced_gate.run_or_handoff(&ffi_facts, Some(&entry), alloc).unwrap_err(),
+            FastRunError::ForceInprocRejected(NativeHandoffReason::Ineligible(
+                InprocIneligibleReason::HasNativeFfi
+            ))
+        );
+    }
+
+    fn make_a64_leaf_record<'a>(imm: u16, alloc: Alloc<'a>) -> AVec<'a, u8> {
+        // `mov w0, #imm; ret` (8 bytes of AArch64 machine code, zero external relocs).
+        let mut emitted = TierEmitted::new_in(alloc);
+        let mov_w0 = 0x5280_0000u32 | (u32::from(imm) << 5);
+        let ret_ins = 0xD65F_03C0u32;
+        emitted.code.extend_from_slice(&mov_w0.to_le_bytes());
+        emitted.code.extend_from_slice(&ret_ins.to_le_bytes());
+        let sealed = seal_record(emitted).expect("seal AArch64 leaf record");
+        let mut out = AVec::new_in(alloc);
+        encode_record(&sealed, &mut out);
+        out
+    }
+
+    /// Causal test for in-place dirty-slot `CodeRecord` patching over `BLZSLT01` `SlotTable`:
+    /// 1-function edit patches ONLY that 1 dirty slot in place (`patched_slots == 1`,
+    /// `skipped_clonefile == true`) and leaves an unchanged re-run as `AlreadyUpToDate`.
+    #[test]
+    fn patch_dirty_code_records_updates_single_slot_in_place_without_clonefile() {
+        let alloc = heap().alloc();
+        let main_sym = Symbol::of_name("fast_run_patch_main");
+        let helper_sym = Symbol::of_name("fast_run_patch_helper");
+
+        let main_rec_bytes = make_a64_leaf_record(0, alloc);
+        let helper_v1_bytes = make_a64_leaf_record(7, alloc);
+        let helper_v2_bytes = make_a64_leaf_record(99, alloc);
+
+        let main_view = read_record(main_rec_bytes.as_slice()).expect("read main record");
+        let helper_v1_view = read_record(helper_v1_bytes.as_slice()).expect("read helper v1 record");
+        let helper_v2_view = read_record(helper_v2_bytes.as_slice()).expect("read helper v2 record");
+
+        let fns = [
+            RecordFunction { symbol: main_sym, record: main_view, tier: Tier::Fast },
+            RecordFunction { symbol: helper_sym, record: helper_v1_view, tier: Tier::Fast },
+        ];
+        let prog = RecordsProgramIn {
+            name: "fast-run-slot-patch",
+            functions: &fns,
+            data: &[],
+            entry: Entry::CMain { main: main_sym },
+            panic: Panic::Abort,
+            personality: None,
+            tls: None,
+            profile: None,
+            natives: None,
+            exports: &[],
+            inits: &[],
+            bootstrap_init: None,
+            symbol_names: &[],
+            producer: None,
+        };
+
+        let mut image = AVec::new_in(alloc);
+        let (_, maybe_slots) =
+            export_records_with_slots(&prog, Platform::MacosArm64, &mut image, alloc)
+                .expect("baseline Mach-O export with BLZSLT01 slots");
+        let baseline_slots = maybe_slots.expect("baseline SlotTable");
+        let encoded_slots = baseline_slots.encode(alloc).expect("encode BLZSLT01");
+        let decoded_slots = SlotTable::decode(encoded_slots.as_slice(), alloc).expect("decode BLZSLT01");
+
+        // Patch 1 dirty function (`helper_sym` v1 -> v2) while passing unchanged `main_sym` too.
+        let mut metrics = FastRunMetrics::default();
+        let outcome = patch_dirty_code_records(
+            image.as_mut_slice(),
+            &decoded_slots,
+            &[(main_sym, main_view), (helper_sym, helper_v2_view)],
+            &mut metrics,
+            alloc,
+        )
+        .expect("in-place dirty-slot patch");
+
+        let updated_slots = match outcome {
+            DirtySlotPatchOutcome::PatchedInPlace {
+                patched_slots,
+                bytes_written,
+                skipped_clonefile,
+                updated_slots,
+            } => {
+                assert_eq!(patched_slots, 1, "causal: only the 1 dirty function slot must be patched");
+                assert!(bytes_written > 0 && bytes_written < image.len());
+                assert!(skipped_clonefile, "causal: in-place slot patch must skip clonefile");
+                updated_slots
+            }
+            DirtySlotPatchOutcome::AlreadyUpToDate => panic!("expected PatchedInPlace, got AlreadyUpToDate"),
+            DirtySlotPatchOutcome::RequiresFullLink { reason } => {
+                panic!("unexpected RequiresFullLink for same-size 1-fn edit: {reason}")
+            }
+        };
+        assert_eq!(metrics.dirty_slots_patched, 1);
+        assert_eq!(metrics.clonefile_skipped, 1);
+
+        // Re-applying identical records against `updated_slots` is a zero-write `AlreadyUpToDate`.
+        let second = patch_dirty_code_records(
+            image.as_mut_slice(),
+            &updated_slots,
+            &[(main_sym, main_view), (helper_sym, helper_v2_view)],
+            &mut metrics,
+            alloc,
+        )
+        .expect("idempotent dirty-slot check");
+        assert!(matches!(second, DirtySlotPatchOutcome::AlreadyUpToDate));
+        assert_eq!(metrics.dirty_slots_patched, 1);
+
+        // Corrupted/truncated image must NEVER falsely report `AlreadyUpToDate`.
+        let mut empty_image: [u8; 0] = [];
+        let mismatched = patch_dirty_code_records(
+            &mut empty_image,
+            &updated_slots,
+            &[(main_sym, main_view), (helper_sym, helper_v2_view)],
+            &mut metrics,
+            alloc,
+        )
+        .expect("image mismatch degrades cleanly to RequiresFullLink");
+        assert!(matches!(
+            mismatched,
+            DirtySlotPatchOutcome::RequiresFullLink { reason: DeltaRefusal::ImageMismatch }
+        ));
+    }
+}

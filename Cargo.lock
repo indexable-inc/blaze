@@ -451,10 +451,8 @@ dependencies = [
  "blaze-cap",
  "blaze-cas",
  "blaze-causal",
- "blaze-cert",
  "blaze-cli-spec",
  "blaze-code",
- "blaze-codemod",
  "blaze-comptime",
  "blaze-comptime-sys",
  "blaze-core",
@@ -484,7 +482,6 @@ dependencies = [
  "blaze-lint",
  "blaze-lir",
  "blaze-manifest",
- "blaze-mcp",
  "blaze-mem",
  "blaze-meter",
  "blaze-native",
@@ -492,7 +489,6 @@ dependencies = [
  "blaze-paths",
  "blaze-proc-macro",
  "blaze-remote",
- "blaze-repl",
  "blaze-report",
  "blaze-run",
  "blaze-scope",
@@ -508,10 +504,10 @@ dependencies = [
  "blaze-text",
  "blaze-tier",
  "blaze-toml",
+ "blaze-tool-rt",
  "blaze-toolchain",
  "blaze-typeck",
  "blaze-unit-graph",
- "blaze-verify",
  "blaze-world",
  "blaze-zir",
  "edition",
@@ -2014,6 +2010,96 @@ dependencies = [
  "blaze-own",
  "blaze-sim",
  "blaze-text",
+]
+
+[[package]]
+name = "blaze-tool-codemod"
+version = "0.0.0"
+dependencies = [
+ "blaze-cli-spec",
+ "blaze-codemod",
+ "blaze-mem",
+ "blaze-own",
+ "blaze-std",
+ "blaze-tool-rt",
+]
+
+[[package]]
+name = "blaze-tool-deploy"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-cli-spec",
+ "blaze-core",
+ "blaze-hex",
+ "blaze-http",
+ "blaze-mem",
+ "blaze-own",
+ "blaze-std",
+ "blaze-toml",
+ "blaze-tool-rt",
+]
+
+[[package]]
+name = "blaze-tool-mcp"
+version = "0.0.0"
+dependencies = [
+ "blaze-api",
+ "blaze-cli-spec",
+ "blaze-data",
+ "blaze-mcp",
+ "blaze-mem",
+ "blaze-own",
+ "blaze-std",
+ "blaze-tool-repl",
+ "blaze-tool-rt",
+]
+
+[[package]]
+name = "blaze-tool-prove"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-cert",
+ "blaze-cli-spec",
+ "blaze-fetch",
+ "blaze-lir",
+ "blaze-manifest",
+ "blaze-mem",
+ "blaze-own",
+ "blaze-paths",
+ "blaze-report",
+ "blaze-std",
+ "blaze-toml",
+ "blaze-tool-rt",
+ "blaze-verify",
+ "parser",
+]
+
+[[package]]
+name = "blaze-tool-repl"
+version = "0.0.0"
+dependencies = [
+ "blaze-api",
+ "blaze-cli-spec",
+ "blaze-mcp",
+ "blaze-mem",
+ "blaze-own",
+ "blaze-paths",
+ "blaze-repl",
+ "blaze-std",
+ "blaze-toml",
+ "blaze-tool-rt",
+]
+
+[[package]]
+name = "blaze-tool-rt"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
+ "blaze-paths",
+ "blaze-report",
+ "blaze-std",
 ]
 
 [[package]]

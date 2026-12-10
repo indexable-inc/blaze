@@ -179,7 +179,7 @@ fn a_miss_parks_and_map_all_checks_each_once() {
     assert_eq!(read(&mut r, &key(9999)), None);
     let after_miss = (r.mapped_of_named(), r.core().checks().full);
     assert_eq!(after_miss, ((3, 3), 0), "a miss checked a segment");
-    r.map_all().unwrap();
+    r.map_all_for_maintenance().unwrap();
     assert!(r.core().whole());
     let checked = r.core().fully_checked().to_vec();
     let mut unique = checked.clone();
@@ -205,7 +205,7 @@ fn a_holder_that_maps_all_in_the_grace_outlives_the_unlink_and_a_lazy_one_is_ref
         let mut r = reader(sim, 1, 1, Plant::None, &root);
         if map_first {
             r.driver().advance(std::time::Duration::from_secs(60));
-            r.map_all().expect("map_all inside the grace");
+            r.map_all_for_maintenance().expect("map_all inside the grace");
         }
         r.driver().advance(std::time::Duration::from_nanos(GRACE_NS + 1));
         for id in &ids {

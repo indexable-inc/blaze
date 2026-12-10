@@ -500,65 +500,6 @@ impl<'a> SelectorParser<'a> {
     }
 }
 
-/// Reads a single UTF-8 file up to `max_bytes` from `root` into `alloc`, reusing `read_buf`.
-/// Returns `None` if the path is invalid, absent, a directory, larger than `max_bytes`,
-/// non-UTF-8, or fails with an ignored scan IO error.
-pub(crate) fn read_utf8_bounded<'a, W: bstd::error::Why>(
-    cx: &Cx,
-    root: &Dir<ReadWrite>,
-    rel_path: &str,
-    max_bytes: usize,
-    read_buf: &mut Bytes<'_>,
-    alloc: Alloc<'a>,
-    ignore: W,
-) -> Option<OwnString<Alloc<'a>>> {
-    let path = Path::new(rel_path).ok()?;
-    read_buf.clear();
-    match root.read_range_confined(cx, &path, 0, max_bytes.saturating_add(1), read_buf) {
-        Ok(_) if read_buf.as_slice().len() <= max_bytes => core::str::from_utf8(read_buf.as_slice())
-            .ok()
-            .map(|text| OwnString::from_str_in(text, alloc)),
-        Ok(_) => None,
-        Err(err) => {
-            bstd::error::ignored(err, ignore);
-            None
-        }
-    }
-}
-
-/// Discovers workspace member directory paths from `root_toml` using the same `blaze_toml`
-/// manifest parser and glob expansion as `-p` package selectors.
-pub(crate) fn discover_workspace_member_dirs(
-    cx: &Cx,
-    root: &Dir<ReadWrite>,
-    root_toml: &str,
-    alloc: Alloc<'static>,
-) -> Result<AVec<'static, AString<'static>>, CliError> {
-    let (has_workspace, raw_members, raw_excludes) =
-        Document::with_parsed(root_toml, Limits::CARGO, alloc, |doc| {
-            let workspace = doc.root().get("workspace");
-            Ok::<_, CliError>((
-                workspace.is_some(),
-                workspace_patterns(workspace, "members", alloc)?,
-                workspace_patterns(workspace, "exclude", alloc)?,
-            ))
-        })
-        .map_err(|error| invalid_manifest("Cargo.toml", root_toml, &error))??;
-    if !has_workspace {
-        return Ok(OwnVec::new_in(alloc));
-    }
-    let mut excludes = OwnVec::with_capacity_in(raw_excludes.len(), alloc);
-    for raw in raw_excludes.iter() {
-        excludes.push(member_pattern(raw.as_str(), alloc)?);
-    }
-    let member_dirs = expand_member_patterns(cx, root, raw_members.as_slice(), excludes.as_slice(), alloc)?;
-    let mut out = OwnVec::with_capacity_in(member_dirs.len(), alloc);
-    for member in member_dirs {
-        out.push(member.dir);
-    }
-    Ok(out)
-}
-
 fn expand_member_patterns(
     cx: &Cx,
     root: &Dir<ReadWrite>,

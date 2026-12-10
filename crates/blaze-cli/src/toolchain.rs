@@ -8,6 +8,9 @@
 //! blaze-toolchain's: the manifest by `PINNED`, a pack only when a task needs a toolchain
 //! crate's text.
 
+mod cut;
+mod ensure;
+
 use blaze_core::Mapping;
 use blaze_toolchain::shelf::Shelf;
 use bstd::cx::Cx;
@@ -104,6 +107,34 @@ impl<'c, 'f> HomeShelf<'c, 'f> {
         let folder = Path::new(SHELF).map_err(|e| failed(format!("{e}")))?;
         let dir = fs.home(cx, home, &folder).map_err(|e| failed(format!("{e}")))?.read_only();
         Ok(HomeShelf { dir, cx, frame })
+    }
+
+    /// Opens the shelf under `home`, first ensuring `env.toolchain` is installed and verified
+    /// locally on non-simulated hosts via [`ensure::ensure_local_toolchain_shelf`].
+    pub(crate) fn open_ensured(
+        cx: &'c Cx,
+        env: &crate::fetch::FetchEnv<'_>,
+        home: &str,
+        frame: &'f Frame,
+    ) -> Result<HomeShelf<'c, 'f>, ShelfError> {
+        if !cx.is_simulated() {
+            let (trimmed, sep, shelf) = shelf_place_parts(home);
+            let mut place = trimmed.to_owned();
+            place.push(sep);
+            place.push_str(shelf);
+            let erased = blaze_own::Erased::new(frame);
+            let outcome = match ensure::ensure_local_toolchain_shelf(cx, env, home, erased.handle()) {
+                Ok(outcome) => outcome,
+                Err(e) => return Err(ShelfError { place, said: format!("{e}") }),
+            };
+            if outcome.manifest_path().as_os_str().is_empty() {
+                return Err(ShelfError {
+                    place,
+                    said: format!("verified toolchain manifest path was empty ({outcome})"),
+                });
+            }
+        }
+        HomeShelf::open(cx, &env.fs, home, frame)
     }
 
     fn path(&self, name: &str) -> Result<Path, String> {

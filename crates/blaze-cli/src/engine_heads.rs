@@ -185,9 +185,10 @@ struct Worked<'p> {
     out: ContentId,
     defines: SVec<'p, (Cell, ContentId)>,
     reads: SVec<'p, CellId>,
-    /// At cell grain: each header's head read where `Owners::place` put it (a head task's cell,
-    /// or a dependency's record whole), read as is ([`HeadsStage::run_phase`]).
-    heads: SVec<'p, CellId>,
+    /// At cell grain: each header's head read where `Owners::place` put it (a head task's cell
+    /// paired with its defining `Kind::FileItems` file, or a dependency's record whole), read as
+    /// is ([`HeadsStage::run_phase`]).
+    heads: SVec<'p, (CellId, Name)>,
     payload: std::vec::Vec<u8, Global>,
 }
 
@@ -1460,12 +1461,29 @@ impl HeadsStage {
                     }
                     m
                 });
-                for id in one.heads.iter() {
+                for &(id, defining_file) in one.heads.iter() {
                     let made = index
                         .get(&id.of)
                         .and_then(|&i| buffer.done.get(i))
                         .and_then(|done| done.defines.binary_search_by_key(&id.cell, |(cell, _)| *cell).ok().and_then(|at| done.defines.get(at)).map(|(_, d)| *d));
-                    reads.push((*id, made.unwrap_or_else(|| view.cell(id))));
+                    if let Some(digest) = made {
+                        reads.push((id, digest));
+                    } else if view.row(id.of).is_some() {
+                        reads.push((id, view.cell(&id)));
+                    } else if view.row(defining_file).is_some() {
+                        // Signature task was lazily skipped under `CheckDemand::ReachableFromEntry`:
+                        // widen to the defining `Kind::FileItems` `WHOLE` cell (not `CrateScope::WHOLE`,
+                        // whose `SURFACE` cell ignores type/bound/const edits) so any edit to a
+                        // type alias, bound, or const in that file invalidates `ImplBucket` soundly
+                        // with zero undefined reads (Rule 21).
+                        let file_whole = CellId { of: defining_file, cell: WHOLE };
+                        reads.push((file_whole, view.cell(&file_whole)));
+                    } else {
+                        for crate_scope in job.scope.iter() {
+                            let whole = CellId { of: *crate_scope, cell: WHOLE };
+                            reads.push((whole, view.cell(&whole)));
+                        }
+                    }
                 }
             }
             reads.sort_unstable_by_key(|(id, _)| *id);
@@ -1595,7 +1613,7 @@ fn is_slow_impl_row(row: &ImplRow<'_>) -> bool {
 type StolenImplChunks = (
     Vec<blaze_ladder::front2::buckets::ImplChunk<SharedAlloc<'static>>, SharedAlloc<'static>>,
     Vec<CellId, SharedAlloc<'static>>,
-    Vec<CellId, SharedAlloc<'static>>,
+    Vec<(CellId, Name), SharedAlloc<'static>>,
 );
 
 /// Shared work-stealing loop executed by both the parent worker (reusing its already-opened
@@ -1664,7 +1682,7 @@ fn place_table_reads<'n, A: core::alloc::Allocator>(
     frame: &'n Frame,
     g: Alloc<'static>,
     out_alloc: A,
-) -> Result<(blaze_own::Vec<CellId, A>, blaze_own::Vec<CellId, A>), TableReadRefused>
+) -> Result<(blaze_own::Vec<CellId, A>, blaze_own::Vec<(CellId, Name), A>), TableReadRefused>
 where
     A: Copy,
 {
@@ -1673,7 +1691,7 @@ where
     let unused = Recorder::new(RecorderOpts { alloc: fa });
     let view = Tables::new(TablesOpts { records, impls: None, lang_crates: &[], reads: &unused });
     let mut reads: blaze_own::Vec<CellId, A> = blaze_own::Vec::with_capacity_in(done_reads.len(), out_alloc);
-    let mut heads: blaze_own::Vec<CellId, A> = blaze_own::Vec::new_in(out_alloc);
+    let mut heads: blaze_own::Vec<(CellId, Name), A> = blaze_own::Vec::new_in(out_alloc);
     let mut owners = at_cells.then(|| Owners::new(subjects, crates, listings, g));
     for read in done_reads.iter() {
         if read.is_source() {
@@ -1699,10 +1717,10 @@ where
             // A header's head read: at cell grain placed as a body's is; a head of no crate the
             // records hold (or `Whole`) is left for the coordinator, which widens it.
             Ok(Some(id)) if id.of.kind == Kind::Signature => match owners.as_mut().and_then(|owners| owners.place(records, &id, g)) {
-                Some(HeadAt::Cell { cell, .. }) => heads.push(cell),
+                Some(HeadAt::Cell { cell, file }) => heads.push((cell, file)),
                 // A body's own item or a head no task holds: its crate's record whole (a header
                 // reading the latter is refused at its body, `HeadAt::Unlisted`).
-                Some(HeadAt::Dependency(scope) | HeadAt::OfTheBody(scope) | HeadAt::Unlisted { scope, .. }) => heads.push(CellId { of: scope, cell: WHOLE }),
+                Some(HeadAt::Dependency(scope) | HeadAt::OfTheBody(scope) | HeadAt::Unlisted { scope, .. }) => heads.push((CellId { of: scope, cell: WHOLE }, scope)),
                 None => reads.push(id),
             },
             Ok(Some(id)) => reads.push(id),
@@ -1848,7 +1866,7 @@ fn tables_of<'p>(
         let helper_count = workers.saturating_sub(1).min(ranges_slice.len().saturating_sub(1));
         let mut chunks: Vec<blaze_ladder::front2::buckets::ImplChunk<SharedAlloc<'static>>, Alloc<'static>> = Vec::with_capacity_in(ranges_slice.len(), g);
         let mut reads: SVec<'p, CellId> = SVec::new_in(at_phase);
-        let mut heads: SVec<'p, CellId> = SVec::new_in(at_phase);
+        let mut heads: SVec<'p, (CellId, Name)> = SVec::new_in(at_phase);
         let mut chunk_err: Option<&'static str> = None;
         {
             let scope = cx.scope();
@@ -2741,6 +2759,29 @@ pub(crate) fn plan_items<'h>(outlined: &[Outlined<'_>], external: &[Name], alloc
     planned.sort_unstable_by_key(|one| (one.name, one.file));
     planned.dedup_by_key(|one| one.name);
     planned
+}
+
+/// Removes `Stage::Heads` `Kind::Signature` tasks whose defining file is in sorted
+/// `skipped_files` under `CheckDemand::ReachableFromEntry`, preserving 100% untouched
+/// `(name, phase, source, file)` — and therefore byte-for-byte identical store keys — on every
+/// retained task (Track U66, Rule 21). `Kind::ImplBucket` tasks stay planned for all crates in the
+/// active check scope so `ImplShelf` lookups never fail with `NoTables`.
+pub(crate) fn prune_skipped_heads(
+    planned: &mut SVec<'_, Planned>,
+    skipped_files: &[Name],
+) -> u32 {
+    if skipped_files.is_empty() {
+        return 0;
+    }
+    let before = planned.len();
+    planned.retain(|one| {
+        if one.name.kind == Kind::Signature {
+            skipped_files.binary_search(&one.file).is_err()
+        } else {
+            true
+        }
+    });
+    u32::try_from(before.saturating_sub(planned.len())).unwrap_or(u32::MAX)
 }
 
 /// Where a read of a head (a `Signature` cell named by its item, front2 tables/head.rs

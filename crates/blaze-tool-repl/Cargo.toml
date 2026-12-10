@@ -1,0 +1,40 @@
+[package]
+name = "blaze-tool-repl"
+description = "Sibling tool binary `blaze-repl` (`blaze repl`, `blaze eval`) and shared REPL driver library for `blaze-mcp`: typed relational queries, stateful `.blzrepl` sessions, and incremental Rust cells over sibling core `blaze`"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+name = "blaze_tool_repl"
+path = "src/lib.rs"
+doctest = false
+
+[[bin]]
+name = "blaze-repl"
+path = "src/main.rs"
+doctest = false
+
+[dependencies]
+blaze-api.workspace = true
+blaze-cli-spec.workspace = true
+blaze-mcp.workspace = true
+blaze-mem.workspace = true
+blaze-own.workspace = true
+blaze-paths.workspace = true
+blaze-repl.workspace = true
+blaze-std.workspace = true
+blaze-toml.workspace = true
+blaze-tool-rt.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["std", "testing"] }
+blaze-std = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

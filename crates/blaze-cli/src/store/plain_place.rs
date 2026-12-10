@@ -738,15 +738,15 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
         self.lent
     }
 
-    /// Every segment named mapped, and every one parked checked: asked once, when the
-    /// request's first pool task is about to start (blaze-cas `Driven::map_all`).
-    pub fn map_all(&self) -> Result<(), PlaceError> {
-        self.map_all_par(&Serial)
+    /// Every segment named mapped, and every one parked checked: restricted to explicit
+    /// maintenance, scrub, GC, and whole-store audit paths (never CLI/JIT boot; Rule 16, Rule 54).
+    pub fn map_all_for_maintenance(&self) -> Result<(), PlaceError> {
+        self.map_all_par_for_maintenance(&Serial)
     }
 
-    /// Parallel twin of [`PlainPlace::map_all`]: verifies large earlier-boot segments through `par`.
-    pub fn map_all_par<P: Par>(&self, par: &P) -> Result<(), PlaceError> {
-        Ok(self.lent.map_all_par(par)?)
+    /// Parallel twin of [`PlainPlace::map_all_for_maintenance`]: verifies large earlier-boot segments through `par`.
+    pub fn map_all_par_for_maintenance<P: Par>(&self, par: &P) -> Result<(), PlaceError> {
+        Ok(self.lent.map_all_par_for_maintenance(par)?)
     }
 
     /// What is not yet committed, laid out as one segment per namespace, and one flip.
@@ -757,12 +757,22 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
     /// Parallel twin of [`PlainPlace::commit`]: runs `TwoValues` verification, BLAKE3 segment
     /// sealing, and Bloom construction through `par`.
     pub fn commit_par<P: Par>(&mut self, par: &P) -> Result<(), PlaceError> {
+        let _phase = crate::code_pool::enter_active_phase(
+            crate::code_pool::BuildPhase::Commit,
+            1,
+            "store::commit",
+        );
         let committed = self.lent.commit_par(par)?;
         self.note_commit(committed);
         Ok(())
     }
 
     fn flush_intermediate_par<P: Par>(&mut self, par: &P) -> Result<(), PlaceError> {
+        let _phase = crate::code_pool::enter_active_phase(
+            crate::code_pool::BuildPhase::Commit,
+            1,
+            "store::flush",
+        );
         #[cfg(test)]
         if self.plant == PlacePlant::FlushPublishesPendingRoots {
             return self.commit_par(par);
@@ -796,6 +806,12 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
     /// Under `Visibility::InArena` it also sees the arena puts at the time of the snapshot.
     pub fn snapshot_in<B: Allocator>(&self, alloc: B) -> Result<Snapshot<B>, PlaceError> {
         self.lent.snapshot_in(alloc).map_err(PlaceError::Snapshot)
+    }
+
+    /// Lazy on-demand `Send + Sync` snapshot for CLI/JIT startup paths (maps 0 extra segments
+    /// upfront on native OS drivers; maps individual segments on Ribbon sidecar hit).
+    pub fn lazy_snapshot_in<B: Allocator>(&self, alloc: B) -> Result<Snapshot<B>, PlaceError> {
+        self.lent.open_lazy_snapshot_in(alloc).map_err(PlaceError::Snapshot)
     }
 
     /// This command's counts so far (before the commit after the answer: [`after_answer`]).
@@ -1145,7 +1161,7 @@ mod qos_tests {
             let held = reopened.get(&blaze_cas::Key(k.0)).expect("get").expect("durable record");
             assert_eq!(held.bytes, expected);
         }
-        reopened.map_all().expect("map_all");
+        reopened.map_all_for_maintenance().expect("map_all_for_maintenance");
         for _ in 0..2u8 {
             if !reopened.seal_foreground().expect("seal_foreground") || !reopened.needs_seal() {
                 break;

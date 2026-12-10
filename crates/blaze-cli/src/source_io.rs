@@ -239,52 +239,6 @@ impl WorkspaceSourceLoader {
             }
         }
     }
-
-    /// Batch-reads every file in `rel_paths` strictly (reporting the first OS/UTF-8/cap error),
-    /// yielding each file's index and borrowed `&str` slice directly from the fixed slab.
-    pub(crate) fn read_batch_utf8_strict(
-        &mut self,
-        cx: &Cx,
-        rel_paths: &[Path],
-        max_file_bytes: usize,
-        read_buf: &mut Bytes<'_>,
-        mut on_file: impl FnMut(usize, &str) -> Result<(), crate::CliError>,
-    ) -> Result<(), crate::CliError> {
-        if rel_paths.is_empty() {
-            return Ok(());
-        }
-        match &mut self.backend {
-            #[cfg(any(
-                target_os = "macos",
-                all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-            ))]
-            LoaderBackend::Native(native) => {
-                let res = read_native_batch_strict(
-                    cx,
-                    native,
-                    rel_paths,
-                    max_file_bytes,
-                    read_buf,
-                    &mut on_file,
-                );
-                native.flush_stats();
-                res
-            }
-            LoaderBackend::Dir(root) => {
-                for (idx, rel) in rel_paths.iter().enumerate() {
-                    crate::check_cancelled()?;
-                    read_strict_via_dir(cx, root, rel, max_file_bytes, read_buf)?;
-                    let text = core::str::from_utf8(read_buf.as_slice()).map_err(|_| {
-                        crate::CliError::Text {
-                            what: "`blaze codemod`: `.rs` source file is not valid UTF-8",
-                        }
-                    })?;
-                    on_file(idx, text)?;
-                }
-                Ok(())
-            }
-        }
-    }
 }
 
 /// Bounded positioned read through `Dir::open_read` + `File::read_at` capped at
@@ -346,22 +300,6 @@ fn read_dir_slice_lenient<W: bstd::error::Why>(
             Err(err) => bstd::error::ignored(err, ignore),
         }
     }
-}
-
-fn read_strict_via_dir(
-    cx: &Cx,
-    root: &Dir<ReadWrite>,
-    rel: &Path,
-    max_file_bytes: usize,
-    read_buf: &mut Bytes<'_>,
-) -> Result<(), crate::CliError> {
-    if !read_bounded_via_dir(cx, root, rel, max_file_bytes, read_buf)? {
-        return Err(crate::CliError::UsageText(crate::format_usage_text(&format_args!(
-            "`blaze codemod`: `{}` exceeds {max_file_bytes}-byte safety cap",
-            rel.as_str()
-        ))));
-    }
-    Ok(())
 }
 
 /// Validates `rel` via [`Path::new`] (refusing `..`, absolute paths, and NULs) and joins it with
@@ -529,105 +467,6 @@ fn read_native_batch_lenient<W: bstd::error::Why>(
         }
         pos = chunk_end;
     }
-}
-
-#[cfg(any(
-    target_os = "macos",
-    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
-fn read_native_batch_strict(
-    cx: &Cx,
-    native: &mut NativeLoader,
-    rel_paths: &[Path],
-    max_file_bytes: usize,
-    read_buf: &mut Bytes<'_>,
-    on_file: &mut impl FnMut(usize, &str) -> Result<(), crate::CliError>,
-) -> Result<(), crate::CliError> {
-    let slot_count = native.pool.slot_count().min(SOURCE_SLAB_SLOTS);
-    let slot_bytes = native.pool.slot_bytes();
-
-    let mut pos = 0usize;
-    while pos < rel_paths.len() {
-        crate::check_cancelled()?;
-        let chunk_end = pos.saturating_add(slot_count).min(rel_paths.len());
-        let chunk_len = chunk_end.saturating_sub(pos);
-        let mut path_bufs = [[0u8; 4096]; SOURCE_SLAB_SLOTS];
-        let mut path_lens = [0usize; SOURCE_SLAB_SLOTS];
-
-        for local in 0..chunk_len {
-            let abs_idx = pos.wrapping_add(local);
-            let Some(joined) = join_into_buf(native.prefix(), rel_paths[abs_idx].as_str(), &mut path_bufs[local]) else {
-                return Err(crate::CliError::Text {
-                    what: "`blaze codemod`: source path exceeds OS path limit",
-                });
-            };
-            path_lens[local] = joined.len();
-        }
-
-        let mut reqs = [BatchReadReq { path: &[], slot_index: 0, max_bytes: 0, expected_len: None };
-            SOURCE_SLAB_SLOTS];
-        let mut outcomes: [Result<BatchReadOutcome, BulkError>; SOURCE_SLAB_SLOTS] =
-            [Err(BulkError::InvalidPath { index: 0 }); SOURCE_SLAB_SLOTS];
-
-        let read_cap = slot_bytes.min(max_file_bytes);
-        for local in 0..chunk_len {
-            reqs[local] = BatchReadReq {
-                path: &path_bufs[local][..path_lens[local]],
-                slot_index: local,
-                max_bytes: read_cap,
-                expected_len: None,
-            };
-        }
-
-        native
-            .reader
-            .read_batch_into_slab(&reqs[..chunk_len], &mut native.pool, &mut outcomes[..chunk_len])
-            .map_err(|err| bulk_err_to_cli(err, rel_paths[pos].as_str()))?;
-
-        for local in 0..chunk_len {
-            crate::check_cancelled()?;
-            let abs_idx = pos.wrapping_add(local);
-            match outcomes[local] {
-                Ok(BatchReadOutcome { bytes_read, truncated: false }) => {
-                    let buf = native
-                        .pool
-                        .slot_slice(local)
-                        .map_err(|err| bulk_err_to_cli(err, rel_paths[abs_idx].as_str()))?;
-                    let Some(slice) = buf.get(..bytes_read) else {
-                        return Err(crate::CliError::Text {
-                            what: "`blaze codemod`: fixed slab read out of bounds",
-                        });
-                    };
-                    let text = core::str::from_utf8(slice).map_err(|_| crate::CliError::Text {
-                        what: "`blaze codemod`: `.rs` source file is not valid UTF-8",
-                    })?;
-                    on_file(abs_idx, text)?;
-                }
-                Ok(BatchReadOutcome { truncated: true, .. }) => {
-                    // Oversized mutable workspace file (> 256 KiB): stat & read via `Dir` with
-                    // strict byte cap so concurrent editor truncation cannot SIGBUS.
-                    read_strict_via_dir(cx, &native.root, &rel_paths[abs_idx], max_file_bytes, read_buf)?;
-                    let text = core::str::from_utf8(read_buf.as_slice()).map_err(|_| {
-                        crate::CliError::Text {
-                            what: "`blaze codemod`: `.rs` source file is not valid UTF-8",
-                        }
-                    })?;
-                    on_file(abs_idx, text)?;
-                }
-                Err(err) => return Err(bulk_err_to_cli(err, rel_paths[abs_idx].as_str())),
-            }
-        }
-        pos = chunk_end;
-    }
-    Ok(())
-}
-
-#[cfg(any(
-    target_os = "macos",
-    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
-fn bulk_err_to_cli(err: BulkError, rel: &str) -> crate::CliError {
-    crate::CliError::Fs(bulk_fs_error(err, rel))
 }
 
 #[cfg(any(

@@ -8,7 +8,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
 pub(crate) use blaze_cas::lthash::LtHash;
-use blaze_core::DirName;
 use blaze_git::Oid;
 use blaze_ids::ContentId;
 use blaze_own::{DropWith, Heap, LinearGuard};
@@ -390,7 +389,6 @@ struct OverlayHolder {
 pub(crate) struct SourceTree {
     heap: &'static Heap,
     base: BaseIndex,
-    checkout: Option<DirName>,
     overlay: RwLock<OverlayHolder>,
     /// `true` for local checkouts (disk fallback allowed on uncached misses); `false` for remote
     /// GitHub PACK v2 checkouts (zero unpacked working-tree files on disk).
@@ -409,7 +407,6 @@ impl SourceTree {
         Self {
             heap,
             base: index,
-            checkout: None,
             overlay: RwLock::new(OverlayHolder {
                 overlay,
                 entries: BTreeMap::new(),
@@ -425,10 +422,8 @@ impl SourceTree {
     }
 
     /// Opens a disk-backed checkout. Disk reads do not populate the live edit overlay.
-    pub(crate) fn open_local(root: &Dir<ReadWrite>, heap: &'static Heap) -> Self {
-        let mut tree = Self::from_base(BaseTree::from_files(BTreeMap::new()), true, heap);
-        tree.checkout = Some(root.name().clone());
-        tree
+    pub(crate) fn open_local(_root: &Dir<ReadWrite>, heap: &'static Heap) -> Self {
+        Self::from_base(BaseTree::from_files(BTreeMap::new()), true, heap)
     }
 
     /// Decodes the selected commit from a Git PACK v2 without unpacking a working tree.
@@ -512,6 +507,7 @@ impl SourceTree {
     }
 
     /// Marks `path` as deleted in the live workspace.
+    #[cfg(test)]
     pub(crate) fn mark_deleted(&self, path: &str) {
         if let Err(err) = self.try_mark_deleted(path) {
             std::eprintln!("blaze: could not record removal of `{path}`: {err}");
@@ -876,41 +872,18 @@ impl SourceTree {
 // ---------------------------------------------------------------------------
 
 std::thread_local! {
-    static ACTIVE_SOURCE_TREE: RefCell<Option<SourceBinding>> = const { RefCell::new(None) };
-}
-
-#[derive(Clone)]
-enum SourceBinding {
-    Checkout(Arc<SourceTree>),
-    Generated { tree: Arc<SourceTree>, checkout: DirName },
+    static ACTIVE_SOURCE_TREE: RefCell<Option<Arc<SourceTree>>> = const { RefCell::new(None) };
 }
 
 /// RAII guard binding the active [`SourceTree`] for the duration of a command or worker task,
 /// restoring the previous binding on drop (including early return or panic).
 pub(crate) struct ActiveSourceTreeGuard {
-    prev: Option<SourceBinding>,
+    prev: Option<Arc<SourceTree>>,
 }
 
 impl ActiveSourceTreeGuard {
     pub(crate) fn enter(tree: Option<Arc<SourceTree>>) -> Self {
-        let prev = ACTIVE_SOURCE_TREE.with(|cell| {
-            let mut active = cell.borrow_mut();
-            // JIT startup opens its own local SourceTree after the caller binds the generated
-            // workspace. Keep that caller's authoritative sources through this nested scope.
-            if let Some(SourceBinding::Generated { checkout, .. }) = &*active
-                && tree.as_ref().and_then(|tree| tree.checkout.as_ref()) == Some(checkout)
-            {
-                return active.clone();
-            }
-            core::mem::replace(&mut *active, tree.map(SourceBinding::Checkout))
-        });
-        Self { prev }
-    }
-
-    pub(crate) fn enter_generated(tree: Arc<SourceTree>, checkout: &DirName) -> Self {
-        let prev = ACTIVE_SOURCE_TREE.with(|cell| {
-            cell.borrow_mut().replace(SourceBinding::Generated { tree, checkout: checkout.clone() })
-        });
+        let prev = ACTIVE_SOURCE_TREE.with(|cell| core::mem::replace(&mut *cell.borrow_mut(), tree));
         Self { prev }
     }
 }
@@ -926,13 +899,7 @@ impl Drop for ActiveSourceTreeGuard {
 
 /// Clones the currently bound [`SourceTree`] on this thread, if any.
 pub(crate) fn active_source_tree() -> Option<Arc<SourceTree>> {
-    ACTIVE_SOURCE_TREE.with(|cell| {
-        cell.borrow().as_ref().map(|binding| match binding {
-            SourceBinding::Checkout(tree) | SourceBinding::Generated { tree, .. } => {
-                Arc::clone(tree)
-            }
-        })
-    })
+    ACTIVE_SOURCE_TREE.with(|cell| cell.borrow().clone())
 }
 
 fn normalize_rel(path: &str) -> &str {

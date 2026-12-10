@@ -78,7 +78,7 @@ impl<'m> Store<'m> for Empty {
     fn put(&mut self, _cx: &Cx, _key: Key, _bytes: &[u8]) -> Result<(), CliError> {
         Ok(())
     }
-    fn map_all(&mut self, _cx: &Cx) -> Result<(), CliError> {
+    fn map_all_for_maintenance(&mut self, _cx: &Cx) -> Result<(), CliError> {
         Ok(())
     }
     fn after_answer(&mut self, _cx: &Cx, _profile: &mut Profile) -> Result<(), CliError> {
@@ -676,7 +676,7 @@ fn a_table_is_put_at_its_certificate_and_absent_is_none() {
             self.records.push((key, bytes.to_vec()));
             Ok(())
         }
-        fn map_all(&mut self, _cx: &Cx) -> Result<(), CliError> {
+        fn map_all_for_maintenance(&mut self, _cx: &Cx) -> Result<(), CliError> {
             Ok(())
         }
         fn after_answer(&mut self, _cx: &Cx, _profile: &mut Profile) -> Result<(), CliError> {
@@ -1772,8 +1772,8 @@ impl<'m, D: blaze_core::Driver, S: crate::store::Sharing> Store<'m> for Counting
         self.beside_calls.push((owner, keys.len()));
         self.inner.index_beside(cx, owner, keys)
     }
-    fn map_all(&mut self, cx: &Cx) -> Result<(), CliError> {
-        self.inner.map_all(cx)
+    fn map_all_for_maintenance(&mut self, cx: &Cx) -> Result<(), CliError> {
+        self.inner.map_all_for_maintenance(cx)
     }
     fn after_answer(&mut self, cx: &Cx, profile: &mut Profile) -> Result<(), CliError> {
         self.inner.after_answer(cx, profile)

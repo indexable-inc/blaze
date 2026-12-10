@@ -1,0 +1,40 @@
+[package]
+name = "blaze-tool-prove"
+description = "Sibling tool binary `blaze-prove` (`blaze prove`, `blaze check --verify`): in-process BitVec-LRAT/CIC formal verification, LIR translation validation, PCC auditing, and incremental proof-carrying checks"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "blaze-prove"
+path = "src/main.rs"
+doctest = false
+
+[dependencies]
+blaze-blake3.workspace = true
+blaze-cert.workspace = true
+blaze-cli-spec.workspace = true
+blaze-fetch.workspace = true
+blaze-lir = { workspace = true, features = ["cert"] }
+blaze-manifest = { workspace = true, default-features = false }
+blaze-mem.workspace = true
+blaze-own.workspace = true
+blaze-paths.workspace = true
+blaze-report.workspace = true
+blaze-std.workspace = true
+blaze-toml.workspace = true
+blaze-tool-rt.workspace = true
+blaze-verify.workspace = true
+parser.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["std", "testing"] }
+blaze-std = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

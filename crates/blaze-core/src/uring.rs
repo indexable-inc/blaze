@@ -3114,6 +3114,10 @@ impl Driver for Uring {
         self.boot.clone()
     }
 
+    fn direct_mmap_root(&self) -> Option<String> {
+        self.root.to_str().map(str::to_owned)
+    }
+
     fn waker(&self) -> Option<crate::Waker> {
         self.waker_given.set(true);
         // clone: a handle to the ring's wake, once per waker asked for

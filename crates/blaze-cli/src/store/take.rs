@@ -2416,8 +2416,8 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
         // Map any existing local segments within `GRACE_NS` before potentially multi-read origin
         // prefix and segment fetches can run past the grace window and trip `LATE_MAP` (rule 54).
         match cx {
-            Some(cx) => place.map_all_par(&super::CxPar::new(cx)),
-            None => place.map_all(),
+            Some(cx) => place.map_all_par_for_maintenance(&super::CxPar::new(cx)),
+            None => place.map_all_for_maintenance(),
         }
         .map_err(TakeError::Place)
     };

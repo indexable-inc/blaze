@@ -305,10 +305,13 @@ pub(crate) fn keep_run_ids_anchor<D: Driver>(
 }
 
 /// Renews an existing program root's lease in O(1) without overwriting or unrooting any of its
-/// existing keys (used by default JIT `blaze build` to keep `blaze run`'s JIT code/start-list
-/// root alive without replacing it).
-pub(crate) fn renew_program<D: Driver>(lent: &Lent<D, StoreAlloc>, name: &start_list::ListName) {
-    let root = RootName::program(name);
+/// existing keys (used by default JIT `blaze build` and unchanged warm `blaze run` exits to keep
+/// the JIT code/start-list root alive without replacing it).
+///
+/// Requires `&PgoKeyBundle` (Rule 30, Rule 54) so renewal can never drift from `run_own`'s or
+/// `probe_direct_mmap_for_start`'s witness-specialized start-list name.
+pub(crate) fn renew_program<D: Driver>(lent: &Lent<D, StoreAlloc>, pgo_keys: &crate::pgo_store::PgoKeyBundle) {
+    let root = RootName::program(pgo_keys.start_list());
     // Harmless: `Renewed` is no failure; `Missing` (no `blaze run` rooted it yet, or it expired)
     // has nothing to renew, and the next run roots it anew.
     let _ = lent.renew_root(root.as_str(), ROOT_LIFE_NS);
@@ -343,6 +346,17 @@ pub(crate) fn collect_code_keys_with_targets<D: Driver, A: core::alloc::Allocato
         }
     }
     Ok(())
+}
+
+/// Renews an existing `boot.<id>` warm-boot image root's lease in O(1) without rewriting its
+/// index record (used by unchanged warm `blaze run` / `jit-exec` exits where zero new code was
+/// compiled and the existing `BZBI01` slab was reused verbatim).
+pub(crate) fn renew_warm_boot_image<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    image: &blaze_ids::ContentId,
+) {
+    let root = RootName::warm_boot_image(image);
+    let _ = lent.renew_root(root.as_str(), ROOT_LIFE_NS);
 }
 
 /// Pins a program's `BZBI01` warm-boot image CAS pointer and record keys under `boot.<id>` for

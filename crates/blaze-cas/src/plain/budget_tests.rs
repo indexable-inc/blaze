@@ -859,7 +859,7 @@ fn cpu_work_inside_on_done_does_not_trip_false_stall_while_real_io_stall_does() 
     // Part 2 (control): a genuine I/O hang still trips `StoreError::Stalled { waited_for: "compacting" }`.
     let hung = HungDriver { inner: seed_sim(), extra_clock: Cell::new(Duration::ZERO), hang: false };
     let mut driven_hung = Driven::with(hung, "/sim".as_ref(), cfg(51, 1, CAP, false, &root), &root).expect("driven opens");
-    driven_hung.map_all().expect("map_all before hang");
+    driven_hung.map_all_for_maintenance().expect("map_all before hang");
     driven_hung.driver().hang = true;
     let err = driven_hung.compact_foreground(4).expect_err("genuine I/O hang must fail with Stalled");
     assert!(

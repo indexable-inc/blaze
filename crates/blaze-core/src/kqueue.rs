@@ -1734,6 +1734,10 @@ impl<S: Split, O: Opening> Driver for Kqueue<S, O> {
         self.boot.clone()
     }
 
+    fn direct_mmap_root(&self) -> Option<String> {
+        self.root.to_str().map(str::to_owned)
+    }
+
     fn waker(&self) -> Option<crate::Waker> {
         // Only the polling thread reads it, and only after this call on that same thread.
         self.waker_given.store(true, core::sync::atomic::Ordering::Relaxed);
