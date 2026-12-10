@@ -48,6 +48,8 @@ enum Ignore {
     StaleSocketProbe,
     /// Saving a live snapshot to disk failed; the snapshot is still printed to stdout.
     SnapshotSaveOptional,
+    /// Optional default `$HOME/.blaze/profiles/jit-latest.tab` file is absent; falls back to in-process JIT snapshot.
+    JitTraceOptional,
 }
 
 impl bstd::error::Why for Ignore {
@@ -55,6 +57,7 @@ impl bstd::error::Why for Ignore {
         match self {
             Ignore::StaleSocketProbe => "stale-socket-probe: probing a candidate live profiling socket failed during `blaze prof ls`; the socket is printed as stale or unresponsive",
             Ignore::SnapshotSaveOptional => "snapshot-save-optional: persisting a live profiling snapshot file failed; the snapshot is still written to stdout",
+            Ignore::JitTraceOptional => "jit-trace-optional: default jit-latest.tab trace file is absent; falling back to in-process JIT telemetry snapshot",
         }
     }
 }
@@ -74,6 +77,8 @@ pub(crate) struct ProfArgs<'a> {
     pub(crate) no_save: bool,
     pub(crate) json: bool,
     pub(crate) cbor: bool,
+    pub(crate) jit: bool,
+    pub(crate) jit_trace: Option<&'a str>,
     pub(crate) pid: Option<&'a str>,
 }
 
@@ -299,9 +304,84 @@ pub(crate) fn command(
         no_save: parsed.flag("no-save"),
         json: parsed.flag("json"),
         cbor: parsed.flag("cbor"),
+        jit: parsed.flag("jit"),
+        jit_trace: parsed.opt("jit-trace"),
         pid: parsed.opt("pid"),
     };
     run(cx, clock, fs, home, out, err, prof_args, frame)
+}
+
+/// Renders JIT tiering, cold-compile waste, `CodeRecord` cache hit rate, and top-10 stack-frame
+/// telemetry for `blaze prof --jit`.
+fn run_jit_prof(
+    cx: &Cx,
+    profiles_dir: &Dir<ReadWrite>,
+    selector: Option<&str>,
+    json: bool,
+    cbor: bool,
+    out: &Out,
+    err: &Out,
+    frame: &Frame,
+) -> Result<Status, CliError> {
+    use blaze_launch_rt::jit_telemetry::{JitTelemetryReport, analyze_global};
+
+    if cbor {
+        return Err(prof_err(
+            "blaze prof --jit: `--cbor` is not supported for JIT telemetry (use default `blaze-tab` or `--json`)",
+        ));
+    }
+
+    let report = match selector {
+        Some(name) if !name.is_empty() && name != "latest" => {
+            let rel = Path::new(name)
+                .map_err(|_| prof_err("blaze prof --jit: invalid JIT trace file path"))?;
+            let mut bytes = Bytes::new_in(frame, "blaze prof --jit trace read");
+            _ = profiles_dir
+                .read_all(cx, &rel, &mut bytes)
+                .map_err(|_| prof_err("blaze prof --jit: JIT trace file not found"))?;
+            let text = core::str::from_utf8(bytes.as_slice())
+                .map_err(|_| prof_err("blaze prof --jit: JIT trace file is not valid UTF-8"))?;
+            JitTelemetryReport::analyze_tab_lines(text)
+        }
+        _ => {
+            let mut bytes = Bytes::new_in(frame, "blaze prof --jit default trace read");
+            match Path::new("jit-latest.tab") {
+                Ok(rel) => match profiles_dir.read_all(cx, &rel, &mut bytes) {
+                    Ok(_) => match core::str::from_utf8(bytes.as_slice()) {
+                        Ok(text) => JitTelemetryReport::analyze_tab_lines(text),
+                        Err(why) => {
+                            bstd::error::ignored(why, Ignore::JitTraceOptional);
+                            analyze_global()
+                        }
+                    },
+                    Err(why) => {
+                        bstd::error::ignored(why, Ignore::JitTraceOptional);
+                        analyze_global()
+                    }
+                },
+                Err(why) => {
+                    bstd::error::ignored(why, Ignore::JitTraceOptional);
+                    analyze_global()
+                }
+            }
+        }
+    };
+
+    if report.total_functions == 0 {
+        _ = err.write_all(
+            cx,
+            b"blaze prof --jit: no JIT telemetry records captured yet (enable with BLAZE_JIT_TRACE=1)\n",
+        );
+    }
+
+    let mut text = String::new_in(frame);
+    if json {
+        _ = report.render_json(&mut text);
+    } else {
+        _ = report.render_blaze_tab(&mut text);
+    }
+    _ = out.write_all(cx, text.as_bytes());
+    Ok(Status::OK)
 }
 
 /// Entry point for `blaze prof <ls|status|on|off|snapshot|show|advise|annotate> ...`.
@@ -316,6 +396,18 @@ pub(crate) fn run(
     frame: &Frame,
 ) -> Result<Status, CliError> {
     let (profiles_dir, live_dir) = open_profiles_dirs(cx, fs, home)?;
+    if args.jit || args.jit_trace.is_some() {
+        return run_jit_prof(
+            cx,
+            &profiles_dir,
+            args.jit_trace.or_else(|| args.rest.first().copied()),
+            args.json,
+            args.cbor,
+            out,
+            err,
+            frame,
+        );
+    }
     match args.action {
         "ls" | "list" => {
             let mut buf = String::new_in(frame);

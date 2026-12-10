@@ -104,6 +104,9 @@ pub mod tier0_dispatch;
 #[cfg(unix)]
 pub mod tls;
 pub mod jit_debug;
+pub mod jit_telemetry;
+pub mod perf_map;
+pub mod symbolize;
 pub mod unwind;
 pub mod unwind_reg;
 #[cfg(unix)]

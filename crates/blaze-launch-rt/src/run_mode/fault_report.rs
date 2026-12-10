@@ -240,6 +240,82 @@ pub fn note(row: Row) {
     // reader reads it until the store below publishes it, and no other thread writes rows.
     unsafe { rows.add(n).write(row) };
     COUNT.store(n + 1, Ordering::Release);
+    if row.kind == Kind::Code {
+        note_jit_code_metadata(&row);
+    }
+}
+
+/// Registers placed code into the signal-safe [`crate::symbolize`] table, optional
+/// `/tmp/perf-<pid>.map` writer ([`crate::perf_map`]), and optional JIT telemetry log
+/// ([`crate::jit_telemetry`]). Zero syscalls/locks when perf-map and JIT trace are disabled.
+fn note_jit_code_metadata(row: &Row) {
+    let Ok(pc_start) = usize::try_from(row.at) else {
+        return;
+    };
+    let Some(pc_end_u64) = row.at.checked_add(row.len) else {
+        return;
+    };
+    let Ok(pc_end) = usize::try_from(pc_end_u64) else {
+        return;
+    };
+    let hot_lo = EDGES[7].load(Ordering::Relaxed);
+    let hot_hi = EDGES[8].load(Ordering::Relaxed);
+    let is_hot = (hot_lo..hot_hi).contains(&row.at);
+    let code_tier = if is_hot {
+        crate::symbolize::JitCodeTier::Tier2
+    } else {
+        crate::symbolize::JitCodeTier::Tier1
+    };
+    let mut item_key = [0u8; 16];
+    item_key.copy_from_slice(&row.symbol[..16]);
+    let sym = crate::symbolize::fallback_symbol_name(&row.symbol);
+
+    let entry = crate::symbolize::JitCodeEntry {
+        pc_start,
+        pc_end,
+        frame_bytes: 0,
+        tier: code_tier.to_u8(),
+        item_key,
+        symbol: sym,
+        file: crate::symbolize::InlineText::EMPTY,
+        line: 0,
+    };
+    _ = crate::symbolize::global_register_code(&entry);
+
+    if crate::perf_map::is_enabled() {
+        let perf_entry = crate::perf_map::PerfMapEntry {
+            pc_start: row.at,
+            size: row.len,
+            tier: code_tier.to_u8(),
+            frame_bytes: 0,
+            symbol: sym,
+        };
+        _ = crate::perf_map::append_global_entry(&perf_entry);
+    }
+
+    if crate::jit_telemetry::is_trace_enabled() {
+        let (tier, bust_reason) = if is_hot {
+            (
+                crate::jit_telemetry::JitTier::Tier2,
+                crate::jit_telemetry::BustReason::PgoTierUp,
+            )
+        } else {
+            (
+                crate::jit_telemetry::JitTier::Tier1,
+                crate::jit_telemetry::BustReason::Cold,
+            )
+        };
+        crate::jit_telemetry::record_if_enabled(crate::jit_telemetry::JitFnRecord {
+            symbol: sym,
+            tier,
+            compile_ns: 0,
+            exec_ns: 0,
+            call_count: 1,
+            frame_bytes: 0,
+            code_record_hit: false,
+            bust_reason,
+        });
+    }
 }
 
 /// The handler (the module's doc). Kept lean so its stack frame stays tiny on Linux AArch64's
@@ -288,11 +364,128 @@ fn write_fallback(struck: Struck, state: Option<Regs>, placed: &[Row], why: &'st
     let mut line = Line::new();
     report_with_regs(&mut line, struck, state, placed, &Regions { edges }, DROPPED.load(Ordering::Relaxed));
     let _ = io::write(Fd::STDERR, &line.bytes[..line.at]);
+    write_symbolized_fallback(struck, state.as_ref());
     line.at = 0;
     line.put(b"blaze run: (the parent was not told where: ");
     line.put(why.as_bytes());
     line.put(b")\n");
     let _ = io::write(Fd::STDERR, &line.bytes[..line.at]);
+}
+
+/// Signal-safe symbolized backtrace, fault classification, and stack-overflow root-cause blame
+/// written to stderr during fallback crash reporting. Marked `#[inline(never)]` with separate
+/// analysis and formatting stack frames so peak altstack usage stays well under Linux AArch64's
+/// 16 KiB `SIGSTKSZ`.
+#[inline(never)]
+fn write_symbolized_fallback(struck: Struck, state: Option<&Regs>) {
+    use crate::symbolize::{
+        FaultClassifyInput, FrameArch, WalkedFrame, analyze_crash_frames, global_code_table,
+        walk_jit_frames,
+    };
+
+    const SIGNAL_WALK_CAP: usize = 32;
+
+    let (arch, fp_u64, sp_u64, pc_u64) = match state {
+        Some(Regs::Arm64(a)) => (FrameArch::Aarch64, a.x[29], Some(a.sp), Some(a.pc)),
+        Some(Regs::X86_64(x)) => (FrameArch::X86_64, x.gpr[5], Some(x.gpr[4]), Some(x.rip)),
+        None => (FrameArch::Aarch64, 0, None, struck.pc),
+    };
+
+    let fault_pc = pc_u64.or(struck.pc).and_then(|v| usize::try_from(v).ok());
+    let fault_sp = sp_u64.and_then(|v| usize::try_from(v).ok());
+    let initial_fp = usize::try_from(fp_u64).unwrap_or(0);
+    let classify_bounds = exact_thread_stack_bounds();
+    let walk_bounds = walk_stack_bounds(sp_u64, fault_sp, classify_bounds);
+
+    let mut frames = [WalkedFrame::EMPTY; SIGNAL_WALK_CAP];
+    let walked = walk_jit_frames(
+        arch,
+        fault_pc,
+        initial_fp,
+        walk_bounds,
+        &mut frames,
+        &mut |addr| {
+            let addr_u64 = u64::try_from(addr).ok()?;
+            let word = read_stack_word(addr_u64)?;
+            usize::try_from(word).ok()
+        },
+    );
+
+    let fault_addr = usize::try_from(struck.address).unwrap_or(0);
+    let table = global_code_table();
+    let classify = FaultClassifyInput {
+        is_trap_or_ill: matches!(struck.sig, os::SIGTRAP | os::SIGILL),
+        is_evicted_code: table.is_evicted(fault_addr),
+        fault_addr,
+        fault_sp,
+        stack_bounds: classify_bounds,
+    };
+    let analysis = analyze_crash_frames(&frames[..walked.len], walked.stop, table, classify);
+    emit_symbolized_report(&frames[..walked.len], &analysis, table);
+}
+
+/// Separate `#[inline(never)]` frame for formatting the 2 KiB stderr buffer so it never overlaps
+/// with `analyze_crash_frames`'s aggregation buckets on a 16 KiB alternate signal stack.
+#[inline(never)]
+fn emit_symbolized_report(
+    frames: &[crate::symbolize::WalkedFrame],
+    analysis: &crate::symbolize::CrashAnalysis,
+    table: &crate::symbolize::GlobalJitCodeTable,
+) {
+    const SIGNAL_REPORT_BUF: usize = 2048;
+    let mut out = [0u8; SIGNAL_REPORT_BUF];
+    let n = crate::symbolize::format_crash_report(frames, analysis, table, &mut out);
+    if n > 0 {
+        _ = io::write(Fd::STDERR, &out[..n]);
+    }
+}
+
+/// Returns the faulting thread's true OS stack range `(bottom, top)` when queryable in an
+/// async-signal-safe manner (macOS `pthread_get_stackaddr_np`/`pthread_get_stacksize_np`).
+/// Returns `None` on Linux so the synthetic 64 MiB walk window is never confused with real
+/// stack limits during guard-page classification or stack-usage reporting.
+fn exact_thread_stack_bounds() -> Option<(usize, usize)> {
+    #[cfg(target_os = "macos")]
+    {
+        let me = blaze_sys::posix::thread::pthread_self();
+        // SAFETY: `me` is the calling thread; `pthread_get_stackaddr_np` reads the thread's
+        // stack top without locking or allocating.
+        let top = unsafe { blaze_sys::posix::thread::pthread_get_stackaddr_np(me) }.addr();
+        // SAFETY: `me` is the calling thread; `pthread_get_stacksize_np` reads the thread's
+        // stack size without locking or allocating.
+        let size = unsafe { blaze_sys::posix::thread::pthread_get_stacksize_np(me) };
+        let bottom = top.checked_sub(size)?;
+        Some((bottom, top))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Returns safe readable stack bounds for [`crate::symbolize::walk_jit_frames`]:
+/// - On macOS: `[max(sp, bottom), top)` (committed stack pages above `sp`, or `[bottom, top)`
+///   when `sp` has dropped below `bottom` on a stack overflow).
+/// - On Linux: `[sp, sp + LINUX_STACK_REACH)` (every word is read via `process_vm_readv`).
+fn walk_stack_bounds(
+    sp_u64: Option<u64>,
+    fault_sp: Option<usize>,
+    exact_bounds: Option<(usize, usize)>,
+) -> Option<(usize, usize)> {
+    if let Some((lo, hi)) = exact_bounds {
+        let walk_lo = fault_sp.map_or(lo, |sp| sp.max(lo));
+        return (walk_lo < hi).then_some((walk_lo, hi));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let (lo, hi) = stack_bounds(sp_u64?)?;
+        Some((usize::try_from(lo).ok()?, usize::try_from(hi).ok()?))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = sp_u64;
+        None
+    }
 }
 
 /// The parent's socket, once [`channel`] named it (-1 before: no frame is sent).

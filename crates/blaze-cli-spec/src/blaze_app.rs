@@ -1789,6 +1789,7 @@ const PROF_ACTION_VALUES: &[PossibleValue<'static>] = &[
 ];
 
 const PROF_FLAGS: &[FlagSpec<'static>] = &[
+    FlagSpec { long: "jit", help: "Inspect JIT tiering, cold-compile waste, CodeRecord cache hits, and stack-frame telemetry", .. },
     FlagSpec { long: "sampler", help: "Enable on-CPU stack sampling when toggling profiling on", .. },
     FlagSpec { long: "no-sampler", help: "Disable on-CPU stack sampling when toggling profiling", .. },
     FlagSpec { long: "reset", help: "Reset live delta counters after capturing a snapshot", .. },
@@ -1811,12 +1812,18 @@ const PROF_OPTS: &[OptSpec<'static>] = &[
         help: "Target live process PID for `status`/`on`/`off`/`snapshot`/`advise`/`annotate`",
         ..
     },
+    OptSpec {
+        long: "jit-trace",
+        value_name: "FILE",
+        help: "JIT telemetry `.tab` file under `$HOME/.blaze/profiles/` to analyze with `--jit`",
+        ..
+    },
 ];
 
 const PROF_POSITIONALS: &[PositionalSpec<'static>] = &[
     PositionalSpec {
         name: "ACTION",
-        required: true,
+        required: false,
         possible_values: PROF_ACTION_VALUES,
         help: "Profiling action (`ls`, `status`, `on`, `off`, `snapshot`, `show`, `advise`, `annotate`)",
         ..
@@ -1831,13 +1838,15 @@ const PROF_POSITIONALS: &[PositionalSpec<'static>] = &[
 
 const PROF_CMD: CommandSpec<'static> = CommandSpec {
     name: "prof",
-    about: "Live CBOR profiling control, historical snapshots, and bottleneck advisor",
-    usage_args: "<ls|status|on|off|snapshot|show|advise|annotate> [args...] [options]",
+    about: "Live CBOR profiling control, historical snapshots, JIT telemetry, and bottleneck advisor",
+    usage_args: "[ls|status|on|off|snapshot|show|advise|annotate] [args...] [options]",
     flags: PROF_FLAGS,
     opts: PROF_OPTS,
     positionals: PROF_POSITIONALS,
     examples: &[
         "blaze prof ls",
+        "blaze prof --jit",
+        "blaze prof --jit --json",
         "blaze prof on 12345 --level detail --sampler",
         "blaze prof snapshot 12345 --json",
         "blaze prof advise latest",
@@ -3920,5 +3929,26 @@ mod tests {
         assert_eq!(pub_cmd.positional(0), Some("publish"));
         assert_eq!(pub_cmd.positional(1), Some("/tmp/origin"));
         assert_eq!(pub_cmd.opt("signer"), Some("key.hex"));
+    }
+
+    #[test]
+    fn prof_jit_flag_parses_with_and_without_action() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let Ok(ParseOutcome::Matched(bare_jit)) = parse_in(&BLAZE_APP, &["prof", "--jit"], alloc) else {
+            panic!("expected Matched for `blaze prof --jit`");
+        };
+        assert!(bare_jit.flag("jit"));
+        assert!(!bare_jit.flag("json"));
+        assert_eq!(bare_jit.positional(0), None);
+
+        let Ok(ParseOutcome::Matched(json_jit)) =
+            parse_in(&BLAZE_APP, &["prof", "--jit", "--jit-trace", "jit-latest.tab", "--json"], alloc)
+        else {
+            panic!("expected Matched for `blaze prof --jit --jit-trace jit-latest.tab --json`");
+        };
+        assert!(json_jit.flag("jit"));
+        assert!(json_jit.flag("json"));
+        assert_eq!(json_jit.opt("jit-trace"), Some("jit-latest.tab"));
     }
 }
