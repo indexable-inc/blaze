@@ -302,10 +302,13 @@ impl Listed {
         sidecars: Option<&SidecarMapped>,
         plant: SnapshotPlant,
     ) -> Result<Option<(Tag, Proved<'_>)>, SnapshotError> {
-        // Check the in-memory Ribbon filter BEFORE touching `self.backing` so rejected segments in
-        // a 33 GiB store are NEVER opened, NEVER `mmap`ed, and NEVER hashed (Rule 16).
-        if let Some(sidecar) = &self.sidecar
-            && !sidecar.may_contain(sidecars, &key.0.0)
+        // Resolve the sidecar accelerator ONCE and check the in-memory Ribbon filter BEFORE
+        // touching `self.backing`, so rejected segments in a 50+ GiB store are NEVER opened,
+        // NEVER `mmap`ed, NEVER hashed, and hitting segments NEVER run a second BLAKE3 Ribbon
+        // hash (Rule 16, Rule 74).
+        let accel = self.sidecar.as_ref().and_then(|sidecar| sidecar.accel(sidecars));
+        if let Some(accel) = &accel
+            && !accel.may_contain(&key.0.0)
         {
             return Ok(None);
         }
@@ -315,16 +318,16 @@ impl Listed {
         #[cfg(test)]
         let row = if plant.is_short_prefix() {
             find_by_prefix(run, &key.0)
-        } else if let Some(sidecar) = &self.sidecar {
-            sidecar.probe_segment(sidecars, run, key).row()
+        } else if let Some(accel) = accel {
+            accel.probe_segment_checked(run, key).row()
         } else {
             format::find(run, &key.0)
         };
         #[cfg(not(test))]
         let row = {
             let _ = plant;
-            if let Some(sidecar) = &self.sidecar {
-                sidecar.probe_segment(sidecars, run, key).row()
+            if let Some(accel) = accel {
+                accel.probe_segment_checked(run, key).row()
             } else {
                 format::find(run, &key.0)
             }
@@ -549,6 +552,7 @@ impl<A: Allocator> Snapshot<A> {
     /// The bytes alone: [`Snapshot::get_proved`]'s bytes, its proof dropped. A caller that hashes
     /// every byte itself (the `--verify` path: blaze-engine pages.rs `Sealed::hashed`) reads
     /// through this; one that takes the store's proof reads through `get_proved`.
+    #[blaze::max_complexity(O(N))]
     pub fn get(&self, key: &Key) -> Result<Option<&[u8]>, SnapshotError> {
         Ok(self.get_proved(key)?.map(|proved| proved.bytes))
     }
@@ -556,6 +560,7 @@ impl<A: Allocator> Snapshot<A> {
     /// [`Snapshot::get`] with the store's proof beside the bytes: the [`Proof`] of the listed
     /// segment that holds the key (made once, at the take, from its `Verified`; nothing checked
     /// here). The same pure read: no lock, no allocation, no syscall.
+    #[blaze::max_complexity(O(N))]
     pub fn get_proved(&self, key: &Key) -> Result<Option<Proved<'_>>, SnapshotError> {
         match self.get_tagged(key)? {
             Some((tag, _)) if ReservedTag::Pointer.is(tag) => Err(SnapshotError::PointerTag { key: *key }),
@@ -580,6 +585,7 @@ impl<A: Allocator> Snapshot<A> {
         Ok(None)
     }
 
+    #[blaze::max_complexity(O(N))]
     fn get_tagged(&self, key: &Key) -> Result<Option<(Tag, Proved<'_>)>, SnapshotError> {
         if let Some(record) = self.arena_record(key, None)? {
             return Ok(Some(record));

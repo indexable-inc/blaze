@@ -131,6 +131,34 @@ pub(crate) fn blocks_bytes(blocks: &[crate::writer::Block], len: usize) -> &[u8]
     unsafe { core::slice::from_raw_parts(blocks.as_ptr().cast::<u8>(), len) }
 }
 
+/// Copies `bytes` into `count = bytes.len().div_ceil(ALIGN)` aligned blocks with a single bulk
+/// copy and zeros only the trailing `< ALIGN` padding bytes of the final block (avoiding a
+/// redundant full-buffer zero-fill and per-block loop).
+pub(crate) fn copy_into_blocks<A: core::alloc::Allocator>(
+    bytes: &[u8],
+    alloc: A,
+) -> blaze_own::Vec<crate::writer::Block, A> {
+    let count = bytes.len().div_ceil(crate::ALIGN);
+    let mut blocks = blaze_own::Vec::with_capacity_in(count, alloc);
+    if count > 0 {
+        let total = count * crate::ALIGN;
+        let tail = total - bytes.len();
+        let dst = blocks.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+        // SAFETY: `blocks` has capacity `>= count` `Block`s (`total = count * ALIGN` contiguous
+        // bytes, `>= bytes.len()`). `bytes` and `blocks` are non-overlapping because `blocks` was
+        // freshly allocated. Copying `bytes.len()` bytes and zeroing the remaining `tail` bytes
+        // initializes all `count * ALIGN` bytes of the `count` `Block`s before `set_len(count)`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            if tail > 0 {
+                core::ptr::write_bytes(dst.add(bytes.len()), 0, tail);
+            }
+            blocks.set_len(count);
+        }
+    }
+    blocks
+}
+
 #[cfg(test)]
 mod tests {
     use std::vec::Vec;

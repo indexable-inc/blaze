@@ -1802,10 +1802,6 @@ impl<A: Allocator> EvictPlan<A> {
         self.names.as_str().get(row.start..row.start.saturating_add(row.len)).unwrap_or("")
     }
 
-    fn contains(&self, name: &str) -> bool {
-        self.rows.iter().any(|row| self.name_of(row) == name)
-    }
-
     fn iter(&self) -> impl Iterator<Item = (&str, &EvictRow)> {
         self.rows.iter().map(|row| (self.name_of(row), row))
     }
@@ -4074,23 +4070,35 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
             }
         }
-        let root_removed = |name: &str| -> bool {
-            if evict_plan.is_some_and(|plan| plan.contains(name)) {
-                return true;
+        {
+            let mut removed_root_names: blaze_own::Vec<&str, &A> = blaze_own::Vec::with_capacity_in(
+                evict_plan.map_or(0, EvictPlan::len).saturating_add(match change {
+                    Change::Commit { roots, .. } => roots.len(),
+                    _ => 0,
+                }),
+                &self.alloc,
+            );
+            if let Some(plan) = evict_plan {
+                for (name, _) in plan.iter() {
+                    removed_root_names.push(name);
+                }
             }
             if let Change::Commit { roots, .. } = change {
-                return roots.iter().any(|edit| match edit {
-                    RootEdit::Set { name: n, renew_only: false, .. } | RootEdit::Unset(n) => n == name,
-                    _ => false,
-                });
+                for edit in roots.iter() {
+                    if let RootEdit::Set { name, renew_only: false, .. } | RootEdit::Unset(name) = edit {
+                        removed_root_names.push(name.as_str());
+                    }
+                }
             }
-            false
-        };
-        for root in self.manifest.roots.iter() {
-            if (!payloads_only && root.expires_ns <= self.now_ns) || root_removed(&root.name) {
-                continue;
+            removed_root_names.sort_unstable();
+            for root in self.manifest.roots.iter() {
+                if (!payloads_only && root.expires_ns <= self.now_ns)
+                    || removed_root_names.binary_search(&root.name.as_str()).is_ok()
+                {
+                    continue;
+                }
+                proj_roots.push(root.key);
             }
-            proj_roots.push(root.key);
         }
         if let Change::Commit { roots, .. } = change {
             for edit in roots.iter() {
@@ -4300,6 +4308,7 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     /// Opens the head and its manifest alongside the optional read-only Ribbon sidecar map.
+    #[blaze::max_complexity(O(1))]
     pub fn open(&mut self, effects: &mut Vec<Effect>) {
         assert!(matches!(self.phase, Phase::New), "a plain store is opened once");
         self.phase = Phase::ReadHead(Ctx::Open);
@@ -4328,7 +4337,6 @@ impl<A: Allocator + Clone> Plain<A> {
             return self
                 .view
                 .iter()
-                .filter(|&&row| self.may_contain_row(row, key))
                 .filter_map(|&row| self.mapped_row(row))
                 .find_map(|at| self.probe(at, key));
         }
@@ -4338,7 +4346,7 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             self.view
                 .iter()
-                .filter(|&&row| self.manifest.segments[row].namespace == *space && self.may_contain_row(row, key))
+                .filter(|&&row| self.manifest.segments[row].namespace == *space)
                 .filter_map(|&row| self.mapped_row(row))
                 .find_map(|at| self.probe(at, key))
         })
@@ -4370,8 +4378,16 @@ impl<A: Allocator + Clone> Plain<A> {
     fn probe(&self, at: usize, key: &Key) -> Option<(usize, Entry)> {
         use super::verified::IndexProbe;
         let mapped = &self.maps[at];
+        let seg = mapped.seg();
+        if seg.count == 0 {
+            return None;
+        }
         debug_assert_eq!(mapped.boot(), self.boot);
-        let accel = self.sidecar.accel(mapped.seg(), self.plant() == Plant::TrustsCorruptSidecar);
+        let accel = if seg.boot != self.cfg.boot && !seg.sealed {
+            None
+        } else {
+            self.sidecar.accel(seg, self.plant() == Plant::TrustsCorruptSidecar)
+        };
         let row = match mapped.find(key, accel) {
             IndexProbe::Sorted(row) => row,
             IndexProbe::Learned(row) => {
@@ -4397,6 +4413,60 @@ impl<A: Allocator + Clone> Plain<A> {
         }?;
         let run = mapped.run();
         Some((at, Entry::read(&run[row * ENTRY..(row + 1) * ENTRY])))
+    }
+
+    /// Single-pass Ribbon check + index probe for `Plain::find` / `Plain::find_newest`: looks up
+    /// the segment sidecar and hashes Ribbon at most ONCE per segment, skipping `self.probes.probes`
+    /// increments on Ribbon rejections (matching `may_contain_row` + `probe` counters exactly).
+    pub(super) fn probe_counted(&mut self, at: usize, key: &Key) -> Option<(usize, Entry)> {
+        use super::verified::IndexProbe;
+        let trust_corrupt = self.plant() == Plant::TrustsCorruptSidecar;
+        let mapped = &self.maps[at];
+        let seg = mapped.seg();
+        if seg.count == 0 {
+            return None;
+        }
+        debug_assert_eq!(mapped.boot(), self.boot);
+        let accel = if seg.boot != self.cfg.boot && !seg.sealed {
+            None
+        } else {
+            self.sidecar.accel(seg, trust_corrupt)
+        };
+        if let Some(a) = &accel
+            && !a.may_contain(&key.0.0)
+        {
+            self.note_ribbon_rejection();
+            return None;
+        }
+        let row = match mapped.find_checked(key, accel) {
+            IndexProbe::Sorted(row) => row,
+            IndexProbe::Learned(row) => {
+                if row.is_some() {
+                    let mut counts = self.sealed_index_probes.get();
+                    counts.re_pgm_hits += 1;
+                    self.sealed_index_probes.set(counts);
+                }
+                row
+            }
+            IndexProbe::RibbonRejected => {
+                self.note_ribbon_rejection();
+                return None;
+            }
+            IndexProbe::Perfect(row) => {
+                if row.is_some() {
+                    let mut counts = self.sealed_index_probes.get();
+                    counts.ptrhash_hits += 1;
+                    self.sealed_index_probes.set(counts);
+                }
+                row
+            }
+        };
+        let entry = row.map(|row| {
+            let run = mapped.run();
+            Entry::read(&run[row * ENTRY..(row + 1) * ENTRY])
+        });
+        self.probes.probes += 1;
+        entry.map(|entry| (at, entry))
     }
 
     /// [`Plain::get`] in `spaces` alone, asked in their order (the caller's, never more): for
@@ -4775,6 +4845,7 @@ impl<A: Allocator + Clone> Plain<A> {
         }
     }
 
+    #[blaze::max_complexity(O(N log N))]
     fn rebuild_relied_segs(&mut self) {
         self.relied_segs.clear();
         if self.relied_reads.is_empty() {
@@ -4782,7 +4853,7 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         if self.leased {
             let opened_gen = self.opened_generation;
-            let mut leased_ids: blaze_own::Vec<u64, &A> = blaze_own::Vec::new_in(&self.alloc);
+            let mut leased_ids: blaze_own::Vec<u64, &A> = blaze_own::Vec::with_capacity_in(self.manifest.segments.len(), &self.alloc);
             for seg in self.manifest.segments.iter() {
                 if seg.generation > opened_gen {
                     leased_ids.push(seg.id);
@@ -4796,10 +4867,34 @@ impl<A: Allocator + Clone> Plain<A> {
         if self.relied_reads.is_empty() {
             return;
         }
+        let mut first_id: Option<u64> = None;
+        let mut seen: Map<u64, (), BuildKeyHasher, &A> = Map::new(MapOpts {
+            hasher: BuildKeyHasher::default(),
+            alloc: &self.alloc,
+            capacity: None,
+        });
         for &seg_id in self.relied_reads.values() {
-            if let Err(pos) = self.relied_segs.binary_search(&seg_id) {
-                self.relied_segs.insert_shift(pos, seg_id);
+            match first_id {
+                None => first_id = Some(seg_id),
+                Some(first) if first == seg_id && seen.is_empty() => {}
+                Some(first) => {
+                    if seen.is_empty() {
+                        seen.insert(first, ());
+                    }
+                    seen.insert(seg_id, ());
+                }
             }
+        }
+        if seen.is_empty() {
+            if let Some(first) = first_id {
+                self.relied_segs.push(first);
+            }
+        } else {
+            self.relied_segs.reserve(seen.len());
+            for (&seg_id, _) in seen.iter() {
+                self.relied_segs.push(seg_id);
+            }
+            self.relied_segs.sort_unstable();
         }
     }
 
@@ -5771,12 +5866,15 @@ impl<A: Allocator + Clone> Plain<A> {
         let follow_indexes = self.plant() != Plant::IndexNotFollowed;
         let trust_corrupt = self.plant() == Plant::TrustsCorruptSidecar;
 
-        let mut sets: blaze_own::Vec<Key, A> = self.own_vec();
-        let mut prior_roots: blaze_own::Vec<usize, A> = self.own_vec();
-        let mut other_roots: blaze_own::Vec<usize, A> = self.own_vec();
-        let mut r1: blaze_own::Vec<(Namespace, [u8; 32]), A> = self.own_vec();
+        let pending_cap = self.roots_pending.len();
+        let roots_cap = self.manifest.roots.len();
+        let r1_cap = pending_cap.saturating_add(roots_cap).saturating_add(self.replaced_index_hints.len());
+        let mut sets: blaze_own::Vec<Key, A> = self.own_vec_cap(pending_cap);
+        let mut prior_roots: blaze_own::Vec<usize, A> = self.own_vec_cap(roots_cap);
+        let mut other_roots: blaze_own::Vec<usize, A> = self.own_vec_cap(roots_cap);
+        let mut r1: blaze_own::Vec<(Namespace, [u8; 32]), A> = self.own_vec_cap(r1_cap);
         {
-            let mut edited_names: blaze_own::Vec<&str, &A> = blaze_own::Vec::new_in(&self.alloc);
+            let mut edited_names: blaze_own::Vec<&str, &A> = blaze_own::Vec::with_capacity_in(pending_cap, &self.alloc);
             for edit in &self.roots_pending {
                 if let RootEdit::Set { name, key, renew_only: false, .. } = edit {
                     sets.push(*key);
@@ -8172,8 +8270,8 @@ impl<A: Allocator + Clone> Plain<A> {
         let name = |idx: usize| roots.get(idx).map_or("", |root| root.name.as_str());
         groups.sort_unstable_by_key(|group| (core::cmp::Reverse(group.tier), group.head));
         let mut victims = blaze_own::Vec::with_capacity_in(groups.len(), &self.alloc);
-        let mut fifo_moves = blaze_own::Vec::new_in(SIDECAR_ALLOC);
-        let mut ghosts = blaze_own::Vec::new_in(SIDECAR_ALLOC);
+        let mut fifo_moves = blaze_own::Vec::with_capacity_in(rows.len(), SIDECAR_ALLOC);
+        let mut ghosts = blaze_own::Vec::with_capacity_in(groups.len(), SIDECAR_ALLOC);
         let mut evicted_rows = 0;
         for tier_groups in groups.chunk_by_mut(|a, b| a.tier == b.tier) {
             let Some(first) = tier_groups.first() else { continue };
@@ -8192,8 +8290,8 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             // Count fate groups, so one checkout's many reach shards occupy one queue slot.
             // Physical bytes still determine how many groups the GC pass must evict.
-            let mut small = blaze_own::VecDeque::new_in(&self.alloc);
-            let mut main = blaze_own::VecDeque::new_in(&self.alloc);
+            let mut small = blaze_own::VecDeque::with_capacity_in(tier_groups.len(), &self.alloc);
+            let mut main = blaze_own::VecDeque::with_capacity_in(tier_groups.len(), &self.alloc);
             for group in tier_groups.iter() {
                 let queue = if group.main { &mut main } else { &mut small };
                 queue.push_back((group, group.hits));
@@ -8254,15 +8352,19 @@ impl<A: Allocator + Clone> Plain<A> {
     ///
     /// Always prunes trailing [`KEEP_TIER_SUPERSEDED_TOOL_BASE`] roots first, then when over the
     /// high watermark continues in S3-FIFO order down toward the 75% low watermark.
+    #[blaze::max_complexity(O(N log N))]
     fn evict_from_reach(&self, cache: &ReachCache) -> (u64, u64, Option<EvictPlan<A>>) {
         let total_live = cache.total_live;
         let framing = (HEADER + FOOTER).widen_to::<u64>();
         let over_high = self.over_budget() && total_live.saturating_add(framing) > self.high_watermark_bytes();
         let target = self.low_watermark_bytes().saturating_sub(framing);
         let mut remaining = total_live;
-        let mut plan = EvictPlan::new(blaze_own::String::new_in(self.alloc.clone()), self.own_vec(), self.own_vec());
         // THE FATE GROUPS ([`fate_head`]): a group's rows are contiguous at one tier, and
         // eviction stops only between groups, so a group goes whole or stays whole.
+        // Pre-scan without allocating so a no-op eviction pass allocates zero bytes and an active
+        // eviction pass reserves exact capacities (avoiding bounded-allocator over-reservation).
+        let mut evict_count = 0usize;
+        let mut evict_name_bytes = 0usize;
         let mut evicting: Option<usize> = None;
         for (pos, &(idx, tier, marginal)) in cache.order.iter().enumerate().rev() {
             let fate = cache.fates.get(pos).copied().unwrap_or(idx);
@@ -8276,13 +8378,43 @@ impl<A: Allocator + Clone> Plain<A> {
                 evicting = Some(fate);
             }
             let Some(root) = self.manifest.roots.get(idx) else { continue };
-            plan.push(root, idx == fate && cache.fifo_ghosts.binary_search(&idx).is_ok());
+            evict_count += 1;
+            evict_name_bytes = evict_name_bytes.saturating_add(root.name.len());
             remaining = remaining.saturating_sub(marginal);
         }
+        if evict_count == 0 {
+            return (total_live, total_live, None);
+        }
+        let fifo_count = cache.fifo_moves.iter().take_while(|edit| edit.before < evict_count).count();
+        let mut plan = EvictPlan::new(
+            blaze_own::String::with_capacity_in(evict_name_bytes, self.alloc.clone()),
+            self.own_vec_cap(evict_count),
+            self.own_vec_cap(fifo_count),
+        );
+        let mut evicted_idx: blaze_own::Vec<usize, &A> = blaze_own::Vec::with_capacity_in(evict_count, &self.alloc);
+        let mut rem_fill = total_live;
+        let mut evicting_fill: Option<usize> = None;
+        for (pos, &(idx, tier, marginal)) in cache.order.iter().enumerate().rev() {
+            let fate = cache.fates.get(pos).copied().unwrap_or(idx);
+            if evicting_fill != Some(fate) {
+                if tier == KEEP_TIER_PROTECTED {
+                    break;
+                }
+                if tier != KEEP_TIER_DANGLING && tier != KEEP_TIER_SUPERSEDED_TOOL_BASE && (!over_high || rem_fill <= target) {
+                    break;
+                }
+                evicting_fill = Some(fate);
+            }
+            let Some(root) = self.manifest.roots.get(idx) else { continue };
+            plan.push(root, idx == fate && cache.fifo_ghosts.binary_search(&idx).is_ok());
+            evicted_idx.push(idx);
+            rem_fill = rem_fill.saturating_sub(marginal);
+        }
+        evicted_idx.sort_unstable();
         let selected = plan.len();
         for edit in cache.fifo_moves.iter().take_while(|edit| edit.before < selected) {
             if let Some(root) = self.manifest.roots.get(edit.root)
-                && !plan.contains(&root.name)
+                && evicted_idx.binary_search(&edit.root).is_err()
             {
                 plan.fifo.push(FifoEdit { name: root.name.clone(), generation: root.generation, old: root.fifo, new: RootFifo::main(edit.hits) });
             }
@@ -8346,21 +8478,31 @@ impl<A: Allocator + Clone> Plain<A> {
     /// merge's rows need not be contiguous: its copy takes the NEWEST one's place
     /// ([`Plain::build`]) and holds a pointer only at its newest value (`copy_live`), so no row
     /// the merge skipped moves past a pointer's newest value.
+    #[blaze::max_complexity(O(N log N))]
     fn plan_tiered(&self, mergeable: impl Fn(&Segment) -> bool) -> Vec<Segment, A> {
         let tiers = self.tiers();
         let segs = &self.manifest.segments;
         let mut out = Vec::new_in(self.alloc.clone());
+        if segs.is_empty() {
+            return out;
+        }
         let mut oldest = usize::MAX;
-        let mut looked = Vec::new_in(&self.alloc);
-        for first in segs {
-            let stream = (first.namespace, first.temperature);
-            if looked.contains(&stream) {
-                continue;
-            }
-            looked.push(stream);
-            let mut rows: Vec<TierRow, &A> = Vec::new_in(&self.alloc);
-            let mut at: Vec<usize, &A> = Vec::new_in(&self.alloc);
-            for (i, seg) in segs.iter().enumerate().filter(|(_, it)| same_stream(it, first)) {
+        // Group all segments by `(namespace, temperature)` in a single `O(S log S)` pass instead of
+        // `O(S * T + T^2)` rescanning, pre-sizing reusable scratch buffers to avoid interleaved
+        // bump-arena growth.
+        let mut by_stream: Vec<((u64, format::Temperature), usize), &A> = Vec::with_capacity_in(segs.len(), &self.alloc);
+        for (i, seg) in segs.iter().enumerate() {
+            by_stream.push(((seg.namespace.0, seg.temperature), i));
+        }
+        by_stream.sort_unstable_by_key(|&(stream, i)| (stream, i));
+        let mut rows: Vec<TierRow, &A> = Vec::with_capacity_in(segs.len(), &self.alloc);
+        let mut at: Vec<usize, &A> = Vec::with_capacity_in(segs.len(), &self.alloc);
+        for group in by_stream.chunk_by(|a, b| a.0 == b.0) {
+            rows.clear();
+            at.clear();
+            // complexity-proof: disjoint stream chunks partition `segs`, total iterations == `segs.len()`
+            for &(_, i) in group {
+                let seg = &segs[i];
                 rows.push(TierRow { len: seg.file_len(), mergeable: mergeable(seg) });
                 at.push(i);
             }
@@ -9956,30 +10098,59 @@ impl<A: Allocator + Clone> Plain<A> {
             self.start_flip(Change::Commit { scope, segs, started_ns, roots }, effects);
             return;
         }
-        let mut ready = self.alloc_vec();
+        let staged_len = self.staged_segments.len();
+        let segs_len = segs.len();
         let mut left = 0;
         let plant = self.plant();
-        for (i, item) in self.staged_segments.iter().enumerate() {
-            let segment = ReadySegment {
-                seg: item.seg,
-                file: item.canonical_file.share(),
-                written: true,
-                staged: Some(item.temp_file.share()),
-            };
-            ready.push(segment);
-            if plant != Plant::FlipBeforeSync && plant != Plant::SkipDataSync {
-                effects.push(Effect::Barrier { file: item.temp_file.share(), tag: tag_of(self.cfg.tags, STAGE_BARRIER, i.saturate::<u32>()) });
-                left += 1;
+        let mut ready: SegDoneVec<A> = Vec::with_capacity_in(staged_len.saturating_add(segs_len), self.alloc.clone());
+        if segs_len == 0 {
+            for (i, item) in self.staged_segments.iter().enumerate() {
+                ready.push(ReadySegment {
+                    seg: item.seg,
+                    file: item.canonical_file.share(),
+                    written: true,
+                    staged: Some(item.temp_file.share()),
+                });
+                if plant != Plant::FlipBeforeSync && plant != Plant::SkipDataSync {
+                    effects.push(Effect::Barrier { file: item.temp_file.share(), tag: tag_of(self.cfg.tags, STAGE_BARRIER, i.saturate::<u32>()) });
+                    left += 1;
+                }
             }
-        }
-        for item in segs {
-            // A replaceable record can return to an earlier staged value. Publish its row last,
-            // keeping the private inode already ordered above.
-            if let Some(at) = ready.iter().position(|earlier| earlier.seg.id == item.seg.id) {
-                let earlier = ready.remove(at);
-                ready.push(earlier);
-            } else {
-                ready.push(item);
+        } else {
+            // `O(K + M)` deduplicated move-to-tail: avoids `O(N^2)` linear `.position()` + `.remove()`
+            // shifts while preserving exact order and staged-inode preference for repeated segment IDs.
+            let mut pool: Vec<Option<ReadySegment>, &A> = Vec::with_capacity_in(staged_len.saturating_add(segs_len), &self.alloc);
+            let mut slot_by_id: Map<u64, usize, BuildKeyHasher, &A> = Map::new(MapOpts {
+                hasher: BuildKeyHasher::default(),
+                alloc: &self.alloc,
+                capacity: Some(staged_len.saturating_add(segs_len)),
+            });
+            for (i, item) in self.staged_segments.iter().enumerate() {
+                let idx = pool.len();
+                pool.push(Some(ReadySegment {
+                    seg: item.seg,
+                    file: item.canonical_file.share(),
+                    written: true,
+                    staged: Some(item.temp_file.share()),
+                }));
+                slot_by_id.insert(item.seg.id, idx);
+                if plant != Plant::FlipBeforeSync && plant != Plant::SkipDataSync {
+                    effects.push(Effect::Barrier { file: item.temp_file.share(), tag: tag_of(self.cfg.tags, STAGE_BARRIER, i.saturate::<u32>()) });
+                    left += 1;
+                }
+            }
+            for item in segs {
+                let id = item.seg.id;
+                let kept = match slot_by_id.get(&id).copied() {
+                    Some(prev_idx) => pool[prev_idx].take().unwrap_or(item),
+                    None => item,
+                };
+                let next_idx = pool.len();
+                pool.push(Some(kept));
+                slot_by_id.insert(id, next_idx);
+            }
+            for seg in pool.into_iter().flatten() {
+                ready.push(seg);
             }
         }
         let change = Change::Commit { scope, segs: ready, started_ns, roots };
@@ -10150,45 +10321,98 @@ impl<A: Allocator + Clone> Plain<A> {
             !pending.is_empty()
         };
         let apply_slice = |m: &mut Manifest, seg: &mut Option<(Segment, FileName)>, candidates: &[u64], orphans: &[(u64, bool)], evict: Option<&EvictPlan<A>>, roots_conflict: bool, stats: &mut Sliced| -> bool {
-            // As planned: named, here, of the same generation, and touched by no commit since
-            // (a root that reuses a record the plan judged dead: [`Plain::reused`]).
-            let planned = |id: &u64| own_segments.iter().find(|it| it.id == *id).map(|it| (it.generation, it.touched));
+            let alloc = &self.alloc;
             // The copy's bytes may equal a named segment's (a merge of pointers keeps each
             // name's newest value alone, which can be one candidate's whole content or an
             // older row's): that file is the copy, so it is never removed or retired here.
             let copy = seg.as_ref().map(|(it, _)| it.id);
-            let evict_conflict = evict.is_some_and(|plan| {
+            let mut planned_names: blaze_own::Vec<&str, &A> = blaze_own::Vec::with_capacity_in(evict.map_or(0, EvictPlan::len), alloc);
+            let mut ghost_hashes: blaze_own::Vec<ContentId, &A> = blaze_own::Vec::with_capacity_in(evict.map_or(0, EvictPlan::len), alloc);
+            let evict_conflict = if let Some(plan) = evict {
                 let min_lease = m
                     .leases
                     .iter()
                     .filter(|it| it.holder != own_nonce && is_lease_live(it))
                     .map(|it| it.since)
                     .min();
+                let mut cur_roots_by_name: blaze_own::Vec<(&str, usize), &A> = blaze_own::Vec::with_capacity_in(m.roots.len(), alloc);
+                for (idx, root) in m.roots.iter().enumerate() {
+                    cur_roots_by_name.push((root.name.as_str(), idx));
+                }
+                cur_roots_by_name.sort_unstable_by_key(|&(name, idx)| (name, idx));
+                let mut planned_families: blaze_own::Vec<&str, &A> = blaze_own::Vec::with_capacity_in(plan.len().saturating_mul(2), alloc);
+                for (name, row) in plan.iter() {
+                    planned_names.push(name);
+                    planned_families.push(name);
+                    if let Some(fam) = answer_family_prefix(name) {
+                        planned_families.push(fam);
+                    }
+                    if row.ghost && cur_roots_by_name.binary_search_by_key(&name, |&(n, _)| n).is_ok() {
+                        ghost_hashes.push(root_ghost(name));
+                    }
+                }
+                planned_names.sort_unstable();
+                planned_families.sort_unstable();
+                planned_families.dedup();
+
+                let matching_roots = |name: &str| {
+                    let lo = cur_roots_by_name.partition_point(|&(n, _)| n < name);
+                    let hi = cur_roots_by_name.partition_point(|&(n, _)| n <= name);
+                    &cur_roots_by_name[lo..hi]
+                };
+
                 plan.iter().any(|(name, expected)| {
                     if min_lease.is_some_and(|since| expected.generation >= since) {
                         return true;
                     }
-                    m.roots.iter().any(|it| it.name == name
-                        && (it.generation != expected.generation || it.expires_ns != expected.expires_ns || it.fifo != expected.fifo))
+                    matching_roots(name).iter().any(|&(_, idx)| {
+                        let it = &m.roots[idx];
+                        it.generation != expected.generation || it.expires_ns != expected.expires_ns || it.fifo != expected.fifo
+                    })
+                }) || plan.fifo.iter().any(|edit| {
+                    matching_roots(edit.name.as_str()).iter().any(|&(_, idx)| {
+                        let it = &m.roots[idx];
+                        it.generation != edit.generation || it.fifo != edit.old
+                    })
                 })
-                    || plan.fifo.iter().any(|edit| m.roots.iter().any(|it| it.name == edit.name
-                        && (it.generation != edit.generation || it.fifo != edit.old)))
                     // A root set since the plan that joins a group it evicts ([`fate_head`]):
                     // evicting the rest would leave it naming what the group's head held.
                     || (!split_fates && m.roots.iter().any(|it| {
-                        !plan.contains(&it.name)
+                        planned_names.binary_search(&it.name.as_str()).is_err()
                             && joins_planned(
                                 &it.name,
-                                |prefix| plan.contains(prefix),
-                                |family| {
-                                    plan.iter().any(|(planned_name, _)| {
-                                        planned_name == family || answer_family_prefix(planned_name) == Some(family)
-                                    })
-                                },
+                                |prefix| planned_names.binary_search(&prefix).is_ok(),
+                                |family| planned_families.binary_search(&family).is_ok(),
                             )
                     }))
-            });
-            if roots_conflict || evict_conflict || candidates.iter().any(|id| !m.segments.iter().any(|it| it.id == *id && it.local && Some((it.generation, it.touched)) == planned(id))) {
+            } else {
+                false
+            };
+            // Pre-index segment metadata in `O(S log S)` so candidate verification and filtering
+            // avoid `O(C * S)` linear scans under the exclusive flip lock.
+            let mut candidates_changed = false;
+            if !roots_conflict && !evict_conflict && !candidates.is_empty() {
+                let mut own_meta: blaze_own::Vec<(u64, u64, u64), &A> = blaze_own::Vec::with_capacity_in(own_segments.len(), alloc);
+                for it in own_segments {
+                    own_meta.push((it.id, it.generation, it.touched));
+                }
+                own_meta.sort_by_key(|&(id, _, _)| id);
+                let mut cur_local: blaze_own::Vec<(u64, u64, u64), &A> = blaze_own::Vec::with_capacity_in(m.segments.len(), alloc);
+                for it in &m.segments {
+                    if it.local {
+                        cur_local.push((it.id, it.generation, it.touched));
+                    }
+                }
+                cur_local.sort_unstable();
+                candidates_changed = candidates.iter().any(|&id| {
+                    let lo = own_meta.partition_point(|&(k, _, _)| k < id);
+                    match own_meta.get(lo) {
+                        Some(&(k, seg_gen, touched)) if k == id => cur_local.binary_search(&(id, seg_gen, touched)).is_err(),
+                        _ => true,
+                    }
+                });
+            }
+            if roots_conflict || evict_conflict || candidates_changed {
                 if copy.is_some_and(|id| {
                     m.segments.iter().any(|it| it.id == id && it.local)
                         || m.retired.iter().any(|it| it.id == id && !it.log)
@@ -10199,26 +10423,47 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             if let Some(plan) = evict {
                 let before = m.roots.len();
-                for (name, row) in plan.iter() {
-                    if row.ghost && m.roots.iter().any(|root| root.name == name) {
-                        m.root_ghosts.push(root_ghost(name));
+                m.root_ghosts.extend_from_slice(ghost_hashes.as_slice());
+                m.roots.retain(|it| planned_names.binary_search(&it.name.as_str()).is_err());
+                if !plan.fifo.is_empty() {
+                    let mut fifo_order: blaze_own::Vec<(&str, usize), &A> = blaze_own::Vec::with_capacity_in(plan.fifo.len(), alloc);
+                    for (idx, edit) in plan.fifo.iter().enumerate() {
+                        fifo_order.push((edit.name.as_str(), idx));
                     }
-                }
-                m.roots.retain(|it| !plan.contains(&it.name));
-                for edit in &plan.fifo {
-                    if let Some(at) = m.roots.iter().position(|it| it.name == edit.name) {
-                        let mut root = m.roots.remove(at);
-                        root.fifo = edit.new;
-                        m.roots.push(root);
+                    fifo_order.sort_unstable_by_key(|&(name, idx)| (name, idx));
+                    let mut moved: Vec<Option<Root>, &A> = Vec::with_capacity_in(plan.fifo.len(), alloc);
+                    moved.resize_with(plan.fifo.len(), || None);
+                    let mut kept = Vec::with_capacity_in(m.roots.len(), Global);
+                    for mut root in core::mem::take(&mut m.roots) {
+                        let hi = fifo_order.partition_point(|&(n, _)| n <= root.name.as_str());
+                        if hi > 0 && fifo_order[hi - 1].0 == root.name.as_str() {
+                            let edit_idx = fifo_order[hi - 1].1;
+                            if moved[edit_idx].is_none() {
+                                root.fifo = plan.fifo[edit_idx].new;
+                                moved[edit_idx] = Some(root);
+                            } else {
+                                kept.push(root);
+                            }
+                        } else {
+                            kept.push(root);
+                        }
                     }
+                    for root in moved.into_iter().flatten() {
+                        kept.push(root);
+                    }
+                    m.roots = kept;
                 }
                 stats.evicted_roots = before.saturating_sub(m.roots.len()).saturate::<u32>();
             }
+            let mut cand_sorted: blaze_own::Vec<u64, &A> = blaze_own::Vec::with_capacity_in(candidates.len(), alloc);
+            cand_sorted.extend_from_slice(candidates);
+            cand_sorted.sort_unstable();
+            let is_cand = |id: u64| cand_sorted.binary_search(&id).is_ok();
             // A row holding the copy's bytes (a candidate, or an older row: a pointer's copied
             // value is its newest, so no later row holds it) gives way to the copy at the run's
             // place.
             if let Some(copy) = copy {
-                m.retain_segments(|it| it.published || it.id != copy || candidates.contains(&it.id));
+                m.retain_segments(|it| it.published || it.id != copy || is_cand(it.id));
             }
             // The copy takes the NEWEST candidate's place: a tiered merge's candidates need not
             // be contiguous, and a row it skipped must stay on its side of every pointer's
@@ -10226,14 +10471,14 @@ impl<A: Allocator + Clone> Plain<A> {
             // no row after the newest candidate holds a newer one, and a skipped row before it
             // stays before it. (At the first candidate's place, a skipped row's older value
             // would move after the copy's newer one and read as the newest.)
-            let newest = m.segments.iter().rposition(|it| candidates.contains(&it.id));
-            let place = newest.map(|at| m.segments[..at].iter().filter(|it| it.published || !candidates.contains(&it.id)).count());
+            let newest = m.segments.iter().rposition(|it| is_cand(it.id));
+            let place = newest.map(|at| m.segments[..at].iter().filter(|it| it.published || !is_cand(it.id)).count());
             // A published candidate stays named, as not here: a source has it.
-            for it in m.segments.iter_mut().filter(|it| it.published && candidates.contains(&it.id)) {
+            for it in m.segments.iter_mut().filter(|it| it.published && is_cand(it.id)) {
                 it.local = false;
                 it.sealed = false;
             }
-            m.retain_segments(|it| it.published || !candidates.contains(&it.id));
+            m.retain_segments(|it| it.published || !is_cand(it.id));
             if let Some((seg, _)) = seg {
                 m.retired.retain(|it| !(it.id == seg.id && !it.log));
                 // When any merged candidate is covered by a live lease in `m`, preserve the
@@ -10241,15 +10486,18 @@ impl<A: Allocator + Clone> Plain<A> {
                 // active lease and cannot be swept before those leases release or expire.
                 // Otherwise the copy takes the oldest replaced generation so pruning sees its
                 // records' age and no later lease captures it.
-                let leased_max = own_segments
-                    .iter()
-                    .filter(|it| {
-                        candidates.contains(&it.id)
-                            && m.leases.iter().any(|l| it.generation >= l.since && is_lease_live(l))
-                    })
-                    .map(|it| it.generation)
-                    .max();
-                let oldest = own_segments.iter().filter(|it| candidates.contains(&it.id)).map(|it| it.generation).min();
+                let min_live_lease_since = m.leases.iter().filter(|l| is_lease_live(l)).map(|l| l.since).min();
+                let mut leased_max: Option<u64> = None;
+                let mut oldest: Option<u64> = None;
+                for it in own_segments {
+                    if !is_cand(it.id) {
+                        continue;
+                    }
+                    oldest = Some(oldest.map_or(it.generation, |o| o.min(it.generation)));
+                    if min_live_lease_since.is_some_and(|since| it.generation >= since) {
+                        leased_max = Some(leased_max.map_or(it.generation, |l| l.max(it.generation)));
+                    }
+                }
                 seg.generation = leased_max.or(oldest).unwrap_or(generation);
                 m.insert_segment(place.unwrap_or(0).min(m.segments.len()), *seg);
             }
@@ -10284,20 +10532,39 @@ impl<A: Allocator + Clone> Plain<A> {
                     });
                 let should_restore_relied = missing_relied && (has_root_sets || !segs.is_empty() || any_relied_present);
                 let stale_reused_plant = self.plant() == Plant::StalePriorRootsInReused;
+                let mut present_segs: Vec<u64, A> = Vec::with_capacity_in(m.segments.len(), self.alloc.clone());
+                present_segs.extend(m.segments.iter().map(|it| it.id));
+                present_segs.sort_unstable();
                 let roots_changed_under = should_restore_relied
                     || if stale_reused_plant {
-                        self.cfg.liveness == Liveness::Reached
+                        let check_needed = self.cfg.liveness == Liveness::Reached
                             && self.plant() != Plant::CarrySkipped
-                            && !roots.is_empty()
-                            && self.manifest.roots.iter().any(|r| r.expires_ns > now_ns && !m.roots.iter().any(|cur| cur.name == r.name))
-                            && self.manifest.segments.iter().any(|s| s.local && !m.segments.iter().any(|cur| cur.id == s.id))
+                            && !roots.is_empty();
+                        if check_needed {
+                            let mut cur_names: blaze_own::Vec<&str, &A> = blaze_own::Vec::with_capacity_in(m.roots.len(), &self.alloc);
+                            for cur in &m.roots {
+                                cur_names.push(cur.name.as_str());
+                            }
+                            cur_names.sort_unstable();
+                            self.manifest.roots.iter().any(|r| r.expires_ns > now_ns && cur_names.binary_search(&r.name.as_str()).is_err())
+                                && self.manifest.segments.iter().any(|s| s.local && present_segs.binary_search(&s.id).is_err())
+                        } else {
+                            false
+                        }
+                    } else if self.cfg.liveness == Liveness::Reached && has_root_sets {
+                        let mut cur_live: blaze_own::Vec<(&str, ContentId), &A> = blaze_own::Vec::with_capacity_in(m.roots.len(), &self.alloc);
+                        for cur in &m.roots {
+                            if cur.expires_ns > now_ns {
+                                cur_live.push((cur.name.as_str(), cur.key));
+                            }
+                        }
+                        cur_live.sort_unstable();
+                        self.manifest.roots.iter().any(|r| {
+                            r.expires_ns > self.reused_now_ns
+                                && cur_live.binary_search(&(r.name.as_str(), r.key)).is_err()
+                        })
                     } else {
-                        self.cfg.liveness == Liveness::Reached
-                            && has_root_sets
-                            && self.manifest.roots.iter().any(|r| {
-                                r.expires_ns > self.reused_now_ns
-                                    && !m.roots.iter().any(|cur| cur.name == r.name && cur.key == r.key && cur.expires_ns > now_ns)
-                            })
+                        false
                     };
                 let unmapped_under = roots_changed_under
                     && !self.eager
@@ -10305,7 +10572,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         s.local
                             && !self.by_id.contains_key(&s.id)
                             && !self.dropped.contains(&s.id)
-                            && (!stale_reused_plant || !m.segments.iter().any(|cur| cur.id == s.id))
+                            && (!stale_reused_plant || present_segs.binary_search(&s.id).is_err())
                     });
                 let (mut extra_touches, extra_carry) = if unmapped_under {
                     map_all_retry = true;
@@ -10339,9 +10606,6 @@ impl<A: Allocator + Clone> Plain<A> {
                         false
                     }
                 });
-                let mut present_segs: Vec<u64, &A> = Vec::with_capacity_in(m.segments.len(), &self.alloc);
-                present_segs.extend(m.segments.iter().map(|it| it.id));
-                present_segs.sort_unstable();
                 // A segment covered by this process's own still-live lease in `m` can only have
                 // been replaced by a lossless tiered merge (which keeps 100% of leased segments'
                 // records and preserves lease generation), never swept — unless any segment loss
@@ -10354,13 +10618,20 @@ impl<A: Allocator + Clone> Plain<A> {
                         .find(|it| it.holder == own_nonce && (it.expires_ns > now_ns || lease_never_expires))
                         .map(|it| it.since)
                 };
+                let mut leased_own_segs: blaze_own::Vec<u64, A> = blaze_own::Vec::with_capacity_in(if own_live_lease_since.is_some() { own_segments.len() } else { 0 }, self.alloc.clone());
+                if let Some(since) = own_live_lease_since {
+                    for seg in own_segments {
+                        if seg.generation >= since {
+                            leased_own_segs.push(seg.id);
+                        }
+                    }
+                    leased_own_segs.sort_unstable();
+                }
                 let touch_missing = |id: &u64| -> bool {
                     if present_segs.binary_search(id).is_ok() {
                         return false;
                     }
-                    if let Some(since) = own_live_lease_since
-                        && own_segments.iter().any(|seg| seg.id == *id && seg.generation >= since)
-                    {
+                    if !leased_own_segs.is_empty() && leased_own_segs.binary_search(id).is_ok() {
                         return false;
                     }
                     true
@@ -10493,13 +10764,17 @@ impl<A: Allocator + Clone> Plain<A> {
                         }
                     }
                 }
+                let mut moved_any = false;
                 for (key, live_id) in moved_relied {
                     if let Some(slot) = self.relied_reads.get_mut(&key.0) {
                         *slot = live_id;
-                        if let Err(at) = self.relied_segs.binary_search(&live_id) {
-                            self.relied_segs.insert_shift(at, live_id);
-                        }
+                        self.relied_segs.push(live_id);
+                        moved_any = true;
                     }
+                }
+                if moved_any {
+                    self.relied_segs.sort_unstable();
+                    self.relied_segs.dedup();
                 }
                 if refused.is_some() || map_all_retry || carry_probe_retry {
                 } else if commit_too_slow {
@@ -10543,7 +10818,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     let folded_base_roots_conflict = folded.as_ref().is_some_and(|s| {
                         !skip_roots_check
                             && !s.candidates.is_empty()
-                            && matches!(s.mode, SliceMode::Pruned { plan_now_ns } if roots_may_have_gained_reach(own_roots, &m.roots, plan_now_ns, now_ns))
+                            && matches!(s.mode, SliceMode::Pruned { plan_now_ns } if roots_may_have_gained_reach(own_roots, &m.roots, plan_now_ns, now_ns, &self.alloc))
                     });
                     // Marked before the slice below: a slice of this process that would drop
                     // a record this commit's roots reuse aborts as another's would. `self.touches`
@@ -10641,13 +10916,31 @@ impl<A: Allocator + Clone> Plain<A> {
                         if !split_fates {
                             share_fate_expiry(&mut m.roots, &self.alloc);
                         }
-                        let folded_revived_conflict = !skip_roots_check
-                            && !slice.candidates.is_empty()
-                            && matches!(slice.mode, SliceMode::Pruned { plan_now_ns } if m.roots.iter().any(|cur| {
+                        let folded_revived_conflict = if !skip_roots_check && !slice.candidates.is_empty()
+                            && let SliceMode::Pruned { plan_now_ns } = slice.mode
+                        {
+                            let mut set_names: blaze_own::Vec<&str, &A> = blaze_own::Vec::with_capacity_in(roots.len(), &self.alloc);
+                            for edit in roots.iter() {
+                                if let RootEdit::Set { name, renew_only: false, .. } = edit {
+                                    set_names.push(name.as_str());
+                                }
+                            }
+                            set_names.sort_unstable();
+                            let mut own_live: blaze_own::Vec<(&str, ContentId), &A> = blaze_own::Vec::with_capacity_in(own_roots.len(), &self.alloc);
+                            for old in own_roots {
+                                if old.expires_ns > plan_now_ns {
+                                    own_live.push((old.name.as_str(), old.key));
+                                }
+                            }
+                            own_live.sort_unstable();
+                            m.roots.iter().any(|cur| {
                                 cur.expires_ns > now_ns
-                                    && !roots.iter().any(|edit| matches!(edit, RootEdit::Set { name, renew_only: false, .. } if *name == cur.name))
-                                    && !own_roots.iter().any(|old| old.name == cur.name && old.key == cur.key && old.expires_ns > plan_now_ns)
-                            }));
+                                    && set_names.binary_search(&cur.name.as_str()).is_err()
+                                    && own_live.binary_search(&(cur.name.as_str(), cur.key)).is_err()
+                            })
+                        } else {
+                            false
+                        };
                         slice.stats.aborted = apply_slice(&mut m, &mut slice.seg, &slice.candidates, &slice.orphans, slice.evict.as_ref(), folded_base_roots_conflict || folded_revived_conflict, &mut slice.stats);
                         if !slice.stats.aborted && self.plant() == Plant::UnlinkEarly {
                             let copy = slice.seg.as_ref().map(|(it, _)| it.id);
@@ -10684,19 +10977,29 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
             }
             Change::Publish { ids } => {
-                for seg in m.segments.iter_mut().filter(|it| ids.contains(&it.id)) {
-                    seg.published = true;
+                let mut pub_ids: blaze_own::Vec<u64, &A> = blaze_own::Vec::with_capacity_in(ids.len(), &self.alloc);
+                pub_ids.extend_from_slice(ids);
+                pub_ids.sort_unstable();
+                for seg in m.segments.iter_mut() {
+                    if pub_ids.binary_search(&seg.id).is_ok() {
+                        seg.published = true;
+                    }
                 }
             }
             Change::Seal { ids } => {
-                for seg in m.segments.iter_mut().filter(|it| it.local && ids.contains(&(it.id, it.generation))) {
-                    seg.sealed = true;
+                let mut seal_ids: blaze_own::Vec<(u64, u64), &A> = blaze_own::Vec::with_capacity_in(ids.len(), &self.alloc);
+                seal_ids.extend_from_slice(ids);
+                seal_ids.sort_unstable();
+                for seg in m.segments.iter_mut() {
+                    if seg.local && seal_ids.binary_search(&(seg.id, seg.generation)).is_ok() {
+                        seg.sealed = true;
+                    }
                 }
             }
             Change::Compact { seg, candidates, orphans, evict, mode, stats } => {
                 let roots_conflict = !skip_roots_check
                     && !candidates.is_empty()
-                    && matches!(mode, SliceMode::Pruned { plan_now_ns } if roots_may_have_gained_reach(own_roots, &m.roots, *plan_now_ns, now_ns));
+                    && matches!(mode, SliceMode::Pruned { plan_now_ns } if roots_may_have_gained_reach(own_roots, &m.roots, *plan_now_ns, now_ns, &self.alloc));
                 aborted = apply_slice(&mut m, seg, candidates, orphans, evict.as_ref(), roots_conflict, stats);
             }
         }
@@ -10712,9 +11015,13 @@ impl<A: Allocator + Clone> Plain<A> {
             let ghosts_old = m.root_ghosts.len().saturating_sub(ghosts_most);
             drop(m.root_ghosts.drain(..ghosts_old));
             if self.plant() != Plant::LeaseNeverExpires {
-                let reclaimed = &self.reclaimed_leases;
                 let ignore_dead = self.plant() == Plant::IgnoreDeadPid;
-                m.leases.retain(|it| it.expires_ns > now_ns && (ignore_dead || !reclaimed.contains(&it.holder)));
+                let mut reclaimed_sorted: blaze_own::Vec<u64, &A> = blaze_own::Vec::with_capacity_in(if ignore_dead { 0 } else { self.reclaimed_leases.len() }, &self.alloc);
+                if !ignore_dead && !self.reclaimed_leases.is_empty() {
+                    reclaimed_sorted.extend_from_slice(&self.reclaimed_leases);
+                    reclaimed_sorted.sort_unstable();
+                }
+                m.leases.retain(|it| it.expires_ns > now_ns && (reclaimed_sorted.is_empty() || reclaimed_sorted.binary_search(&it.holder).is_err()));
             }
         }
         if !payloads_only && (refused.is_some() || carry || carry_probe_retry || map_all_retry || union_retry || materialize) {
@@ -10739,21 +11046,54 @@ impl<A: Allocator + Clone> Plain<A> {
         // Marks of losses whose report this process handed to its caller are cleared (rows
         // another process cleared already, or that a commit named again, need nothing); a
         // mark not yet written stays clearable for the flip after the one that writes it.
-        if !payloads_only {
+        if !payloads_only && (!self.clearable.is_empty() || !self.marks.is_empty()) {
             let clearable = core::mem::replace(&mut self.clearable, Vec::new_in(self.alloc.clone()));
-            for id in clearable {
-                if self.marks.iter().any(|(it, _)| *it == id) {
-                    self.clearable.push(id);
-                    continue;
+            let marks = core::mem::replace(&mut self.marks, Vec::new_in(self.alloc.clone()));
+            let clear_mark_at_once = self.plant() == Plant::ClearMarkAtOnce;
+            let mut mark_rows: blaze_own::Vec<(u64, LostMark, bool), &A> = blaze_own::Vec::with_capacity_in(marks.len(), &self.alloc);
+            for (id, mark) in marks {
+                mark_rows.push((id, mark, false));
+            }
+            // Stable sort + collapse keeps last-writer-wins when duplicate IDs appear in `marks`,
+            // while the `bool` flag ensures only the first matching retired row per ID is touched.
+            mark_rows.sort_by_key(|&(id, _, _)| id);
+            {
+                let mut write = 0usize;
+                for read in 0..mark_rows.len() {
+                    if write > 0 && mark_rows[write - 1].0 == mark_rows[read].0 {
+                        mark_rows[write - 1] = mark_rows[read];
+                    } else {
+                        mark_rows[write] = mark_rows[read];
+                        write += 1;
+                    }
                 }
-                if let Some(row) = m.retired.iter_mut().find(|it| it.id == id && !it.log) {
-                    row.lost = None;
+                mark_rows.truncate(write);
+            }
+            let mut to_clear: blaze_own::Vec<(u64, bool), &A> = blaze_own::Vec::with_capacity_in(clearable.len(), &self.alloc);
+            for id in clearable {
+                if mark_rows.binary_search_by_key(&id, |&(k, _, _)| k).is_ok() {
+                    self.clearable.push(id);
+                } else {
+                    to_clear.push((id, false));
                 }
             }
-            // Persist each loss report with the retirement that caused it.
-            for (id, mark) in core::mem::replace(&mut self.marks, Vec::new_in(self.alloc.clone())) {
-                if let Some(row) = m.retired.iter_mut().find(|it| it.id == id && !it.log) {
-                    row.lost = if self.plant() == Plant::ClearMarkAtOnce { None } else { Some(mark) };
+            to_clear.sort_unstable_by_key(|&(id, _)| id);
+            to_clear.dedup_by_key(|it| it.0);
+            for row in m.retired.iter_mut() {
+                if row.log {
+                    continue;
+                }
+                if let Ok(idx) = to_clear.binary_search_by_key(&row.id, |&(k, _)| k)
+                    && !to_clear[idx].1
+                {
+                    row.lost = None;
+                    to_clear[idx].1 = true;
+                }
+                if let Ok(idx) = mark_rows.binary_search_by_key(&row.id, |&(k, _, _)| k)
+                    && !mark_rows[idx].2
+                {
+                    row.lost = if clear_mark_at_once { None } else { Some(mark_rows[idx].1) };
+                    mark_rows[idx].2 = true;
                 }
             }
         }
@@ -11237,9 +11577,10 @@ impl<A: Allocator + Clone> Plain<A> {
 
     /// Splits a refused or aborted commit's root edits back into `roots_pending` and
     /// `roots_relied` so `needs_commit()` keeps exact semantics.
+    #[blaze::max_complexity(O(N))]
     fn restore_root_edits(&mut self, roots: Vec<RootEdit, A>) {
-        let mut pending = self.alloc_vec();
-        let mut relied = self.alloc_vec();
+        let mut pending = Vec::with_capacity_in(roots.len(), self.alloc.clone());
+        let mut relied = Vec::with_capacity_in(roots.len(), self.alloc.clone());
         for edit in roots {
             if matches!(edit, RootEdit::EnsureFresh { .. }) {
                 relied.push(edit);
@@ -11683,13 +12024,16 @@ impl<A: Allocator + Clone> Plain<A> {
     /// next open, which reports them again: a loss is reported at least once, never zero
     /// times, and more than once only across a crash or a failure between its report and the
     /// flip that clears it.
+    #[blaze::max_complexity(O(N log N))]
     pub fn handed(&mut self) {
         let reported = core::mem::replace(&mut self.unreported, Vec::new_in(self.alloc.clone()));
-        for id in reported {
-            if !self.clearable.contains(&id) {
-                self.clearable.push(id);
-            }
+        if reported.is_empty() {
+            return;
         }
+        self.clearable.reserve(reported.len());
+        self.clearable.extend(reported);
+        self.clearable.sort_unstable();
+        self.clearable.dedup();
     }
 
     /// For a process that makes no flip of its own: one flip that clears the marks its handed
@@ -13288,10 +13632,24 @@ fn write_hex_u64(id: u64, dst: &mut [u8; 16]) {
 /// Whether `cur_roots` contains any root live at `flip_now_ns` that was NOT already live with the
 /// exact same `(name, key)` in `own_roots` at `plan_now_ns` (meaning `cur_roots` may reference
 /// records that a pruning slice planned from `own_roots` judged dead and omitted).
-fn roots_may_have_gained_reach(own_roots: &[Root], cur_roots: &[Root], plan_now_ns: u64, flip_now_ns: u64) -> bool {
+#[blaze::max_complexity(O(N log N))]
+fn roots_may_have_gained_reach<A: Allocator>(
+    own_roots: &[Root],
+    cur_roots: &[Root],
+    plan_now_ns: u64,
+    flip_now_ns: u64,
+    alloc: &A,
+) -> bool {
+    let mut own_live: blaze_own::Vec<(&str, ContentId), &A> = blaze_own::Vec::with_capacity_in(own_roots.len(), alloc);
+    for old in own_roots {
+        if old.expires_ns > plan_now_ns {
+            own_live.push((old.name.as_str(), old.key));
+        }
+    }
+    own_live.sort_unstable();
     cur_roots.iter().any(|cur| {
         cur.expires_ns > flip_now_ns
-            && !own_roots.iter().any(|old| old.name == cur.name && old.key == cur.key && old.expires_ns > plan_now_ns)
+            && own_live.binary_search(&(cur.name.as_str(), cur.key)).is_err()
     })
 }
 

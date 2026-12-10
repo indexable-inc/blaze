@@ -367,6 +367,13 @@ pub(crate) enum SnapshotSidecar {
 }
 
 impl SnapshotSidecar {
+    pub(crate) fn accel<'a>(&'a self, mapped: Option<&'a SidecarMapped>) -> Option<SealedAccel<'a>> {
+        match self {
+            Self::Mapped(layout) => layout.accel(mapped),
+            Self::Owned(owned) => owned.accel(),
+        }
+    }
+
     pub(crate) fn may_contain(&self, mapped: Option<&SidecarMapped>, key: &[u8; 32]) -> bool {
         match self {
             Self::Mapped(layout) => layout.may_contain(mapped, key),
@@ -397,16 +404,27 @@ pub(crate) struct SealedAccel<'a> {
 }
 
 impl SealedAccel<'_> {
-    fn may_contain(&self, key: &[u8; 32]) -> bool {
+    #[blaze::max_complexity(O(1))]
+    pub(crate) fn may_contain(&self, key: &[u8; 32]) -> bool {
         self.ribbon.may_contain(key)
     }
 
-    fn probe_segment(self, run: &[u8], key: &Key) -> IndexProbe {
+    pub(crate) fn probe_segment(self, run: &[u8], key: &Key) -> IndexProbe {
         if self.count != run.len() / ENTRY {
             return IndexProbe::Sorted(format::find(run, &key.0));
         }
         if !self.may_contain(&key.0.0) {
             return IndexProbe::RibbonRejected;
+        }
+        self.probe_segment_checked(run, key)
+    }
+
+    /// Probes the segment index using PtrHash / RE-PGM / sorted lookup when the caller has
+    /// already verified `self.may_contain(&key.0.0) == true`, avoiding a duplicate BLAKE3
+    /// Ribbon hash and GF(2) parity evaluation on every hit.
+    pub(crate) fn probe_segment_checked(self, run: &[u8], key: &Key) -> IndexProbe {
+        if self.count != run.len() / ENTRY {
+            return IndexProbe::Sorted(format::find(run, &key.0));
         }
         if let Some(hash) = PtrHashRef::from_verified_bytes(self.hash) {
             let slot = hash.index(&key.0.0);
@@ -452,6 +470,17 @@ impl SealedAccel<'_> {
 pub(super) fn probe_segment(accel: Option<SealedAccel<'_>>, run: &[u8], key: &Key) -> IndexProbe {
     match accel {
         Some(accel) => accel.probe_segment(run, key),
+        None => IndexProbe::Sorted(format::find(run, &key.0)),
+    }
+}
+
+pub(super) fn probe_segment_checked(
+    accel: Option<SealedAccel<'_>>,
+    run: &[u8],
+    key: &Key,
+) -> IndexProbe {
+    match accel {
+        Some(accel) => accel.probe_segment_checked(run, key),
         None => IndexProbe::Sorted(format::find(run, &key.0)),
     }
 }

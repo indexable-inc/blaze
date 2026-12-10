@@ -172,9 +172,10 @@ impl<P: WriterIn> Writer<P> {
         P: WriterIn<Buffer = B>,
     {
         bytes.clear();
-        bytes.extend_from_slice(&MAGIC);
-        bytes.extend_from_slice(&schema.0.0);
-        bytes.extend_from_slice(&[0; 16]);
+        let mut header = [0u8; HEADER_LEN];
+        header[..8].copy_from_slice(&MAGIC);
+        header[8..40].copy_from_slice(&schema.0.0);
+        bytes.extend_from_slice(&header);
         debug_assert_eq!(bytes.len(), HEADER_LEN);
         Writer { bytes }
     }
@@ -293,15 +294,7 @@ pub struct AlignedIn<A: Allocator> {
 impl<A: Allocator> AlignedIn<A> {
     /// `bytes`, copied into blocks of [`ALIGN`] bytes in `alloc`, the last one's tail zeros.
     pub fn copy_from(bytes: &[u8], alloc: A) -> AlignedIn<A> {
-        let count = bytes.len().div_ceil(ALIGN);
-        let mut blocks = blaze_own::Vec::with_capacity_in(count, alloc);
-        blocks.resize(count, Block([0; ALIGN]));
-        for (block, chunk) in blocks.iter_mut().zip(bytes.chunks(ALIGN)) {
-            if let Some(dst) = block.0.get_mut(..chunk.len()) {
-                dst.copy_from_slice(chunk);
-            }
-        }
-        AlignedIn { blocks, len: bytes.len() }
+        AlignedIn { blocks: raw::copy_into_blocks(bytes, alloc), len: bytes.len() }
     }
 }
 

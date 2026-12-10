@@ -156,6 +156,7 @@ impl<A: Allocator + Clone> Plain<A> {
 
     /// The probe order of this generation: its local rows not lost, largest (records) first,
     /// ties newest (a later row) first. Called whenever a generation is adopted.
+    #[blaze::max_complexity(O(N log N))]
     pub(super) fn order_view(&mut self) {
         let segs = &self.manifest.segments;
         let dropped = &self.dropped;
@@ -212,46 +213,50 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             // Pass 1: probe already-mapped segments first (zero syscalls / zero mmaps), starting
             // with the most recently hit segment for intra-commit locality (root -> pointer -> lines).
-            let mut tried_last: Option<usize> = None;
-            if let Some(last_row) = self.last_hit
-                && let Some(seg) = self.manifest.segments.get(last_row).copied()
-                && seg.local
-                && (every || seg.namespace == *space)
-                && !self.dropped.contains(&seg.id)
-                && let Some(&map) = self.by_id.get(&seg.id)
-            {
-                tried_last = Some(last_row);
-                if self.may_contain_row(last_row, key) {
-                    self.probes.probes += 1;
-                    if let Some((map, entry)) = self.probe(map, key) {
+            // Uses single-pass `probe_counted` so Ribbon is hashed at most ONCE per segment.
+            if !self.maps.is_empty() {
+                let mut tried_last: Option<usize> = None;
+                if let Some(last_row) = self.last_hit
+                    && let Some(seg) = self.manifest.segments.get(last_row).copied()
+                    && seg.local
+                    && (every || seg.namespace == *space)
+                    && !self.dropped.contains(&seg.id)
+                    && let Some(&map) = self.by_id.get(&seg.id)
+                {
+                    tried_last = Some(last_row);
+                    if let Some((map, entry)) = self.probe_counted(map, key) {
+                        return Ok(Probe::Hit(Found { key: *key, tag: entry.tag, namespace: seg.namespace, at: At::Mapped { map, entry } }));
+                    }
+                }
+                for i in 0..self.view.len() {
+                    let Some(&row) = self.view.get(i) else {
+                        break;
+                    };
+                    if tried_last == Some(row) {
+                        continue;
+                    }
+                    let Some(&seg) = self.manifest.segments.get(row) else {
+                        continue;
+                    };
+                    if (!every && seg.namespace != *space) || self.dropped.contains(&seg.id) {
+                        continue;
+                    }
+                    let Some(&map) = self.by_id.get(&seg.id) else {
+                        continue;
+                    };
+                    if let Some((map, entry)) = self.probe_counted(map, key) {
+                        self.last_hit = Some(row);
                         return Ok(Probe::Hit(Found { key: *key, tag: entry.tag, namespace: seg.namespace, at: At::Mapped { map, entry } }));
                     }
                 }
             }
-            for i in 0..self.view.len() {
-                let Some(&row) = self.view.get(i) else {
+            // When the store is whole (`self.eager`), every non-dropped local segment is already
+            // mapped in `self.by_id` and was probed in Pass 1: skip unmapped Passes 2 and 3.
+            if self.eager {
+                if every {
                     break;
-                };
-                if tried_last == Some(row) {
-                    continue;
                 }
-                let Some(&seg) = self.manifest.segments.get(row) else {
-                    continue;
-                };
-                if (!every && seg.namespace != *space) || self.dropped.contains(&seg.id) {
-                    continue;
-                }
-                let Some(&map) = self.by_id.get(&seg.id) else {
-                    continue;
-                };
-                if !self.may_contain_row(row, key) {
-                    continue;
-                }
-                self.probes.probes += 1;
-                if let Some((map, entry)) = self.probe(map, key) {
-                    self.last_hit = Some(row);
-                    return Ok(Probe::Hit(Found { key: *key, tag: entry.tag, namespace: seg.namespace, at: At::Mapped { map, entry } }));
-                }
+                continue;
             }
             // Pass 2: if a creation generation hint was supplied (e.g. from a manifest root),
             // probe unmapped segments of that generation before walking older/larger segments.
@@ -278,11 +283,12 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
             }
             // Pass 3: remaining unmapped / parked segments in probe order, skipping segments whose
-            // verified Ribbon filter proves `key` is absent.
+            // verified Ribbon filter proves `key` is absent (and skipping `hint_gen` already probed
+            // in Pass 2 to avoid duplicate Ribbon hashing or double-probing parked segments).
             for i in 0..self.view.len() {
                 let row = self.view[i];
                 let seg = self.manifest.segments[row];
-                if (!every && seg.namespace != *space) || self.dropped.contains(&seg.id) {
+                if hint_gen == Some(seg.generation) || (!every && seg.namespace != *space) || self.dropped.contains(&seg.id) {
                     continue;
                 }
                 if self.by_id.contains_key(&seg.id) || !self.may_contain_row(row, key) {
@@ -314,8 +320,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let seg = self.manifest.segments[row];
         let hit = |map: usize, entry: Entry| Probe::Hit(Found { key: *key, tag: entry.tag, namespace: seg.namespace, at: At::Mapped { map, entry } });
         if let Some(&map) = self.by_id.get(&seg.id) {
-            self.probes.probes += 1;
-            return Ok(self.probe(map, key).map(|(map, entry)| hit(map, entry)));
+            return Ok(self.probe_counted(map, key).map(|(map, entry)| hit(map, entry)));
         }
         if let Some(parked) = self.unchecked.get(&seg.id) {
             self.probes.probes += 1;
@@ -351,7 +356,8 @@ impl<A: Allocator + Clone> Plain<A> {
     /// a row is mapped at its first probe, as [`Plain::find`] maps. What a pointer is read by
     /// ([`ReservedTag::Pointer`]): its newer value lies in a later row. At most one probe a row,
     /// so at most [`super::SEGMENTS_MOST`] (the tiered merge's bound: `Tiers`; and the
-    /// rows committed since the last cleanup) a read.
+    /// rows committed since the last cleanup) a read. Zero heap allocations per lookup.
+    #[blaze::max_complexity(O(N))]
     pub fn find_newest(&mut self, space: Namespace, key: &Key, now_ns: u64, effects: &mut Vec<Effect>) -> Result<Probe, StoreError> {
         if let Some(why) = &self.broken {
             return Err(why.clone());
@@ -362,9 +368,20 @@ impl<A: Allocator + Clone> Plain<A> {
         if let Some((_, entry)) = self.held_in(space, key) {
             return Ok(Probe::Hit(Found { key: *key, tag: entry.tag, namespace: space, at: At::Held }));
         }
-        let mut rows: Vec<usize, A> = Vec::new_in(self.alloc.clone());
-        rows.extend(self.newest_rows(space));
-        for row in rows {
+        let rows = self.manifest.segments.len();
+        let oldest = self.plant() == Plant::PointerOldest;
+        for i in 0..rows {
+            let row = if oldest { i } else { rows - 1 - i };
+            let seg = self.manifest.segments[row];
+            if !seg.local || seg.namespace != space || self.dropped.contains(&seg.id) {
+                continue;
+            }
+            if let Some(&map) = self.by_id.get(&seg.id) {
+                if let Some((map, entry)) = self.probe_counted(map, key) {
+                    return Ok(Probe::Hit(Found { key: *key, tag: entry.tag, namespace: seg.namespace, at: At::Mapped { map, entry } }));
+                }
+                continue;
+            }
             if !self.may_contain_row(row, key) {
                 continue;
             }
@@ -379,7 +396,6 @@ impl<A: Allocator + Clone> Plain<A> {
     /// and the entry. The commit's layout and compaction ask it, over a whole store.
     pub(crate) fn newest_mapped(&self, space: Namespace, key: &Key) -> Option<(usize, Entry)> {
         self.newest_rows(space)
-            .filter(|&row| self.may_contain_row(row, key))
             .filter_map(|row| self.mapped_row(row))
             .find_map(|at| self.probe(at, key))
     }
@@ -409,6 +425,7 @@ impl<A: Allocator + Clone> Plain<A> {
 
     /// Where what [`Plain::find`] found lies, for a `pread` into the caller's buffer; `None`
     /// for a record held uncommitted (read it with [`Plain::got`]).
+    #[blaze::max_complexity(O(1))]
     pub fn placed(&self, found: Found) -> Option<Placed> {
         let At::Mapped { map, entry } = found.at else { return None };
         let mapped = &self.maps[map];
@@ -552,7 +569,7 @@ impl<A: Allocator + Clone> Plain<A> {
 
     /// Parallel twin of [`Plain::all_mapped`]: checks every parked row through `par`.
     pub(super) fn all_mapped_par<P: Par>(&mut self, par: &P) {
-        let mut parked: Vec<u64, A> = Vec::new_in(self.alloc.clone());
+        let mut parked: Vec<u64, A> = Vec::with_capacity_in(self.unchecked.len(), self.alloc.clone());
         parked.extend(self.unchecked.keys().copied());
         for id in parked {
             self.check_parked_par(id, par);

@@ -14,6 +14,7 @@
 use std::alloc::Global;
 
 use blaze_format::rows;
+use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_ids::{ContentId, crc32c};
 use blaze_int::Int;
 use blaze_keyed::{
@@ -932,7 +933,8 @@ pub fn seal_segment<A: core::alloc::Allocator + Clone>(namespace: Namespace, rec
         at = aligned(at + u64::from(len));
     }
     let index_at = at;
-    entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    // `laid` was already sorted and deduplicated by `key` above, so `entries` is strictly sorted.
+    debug_assert!(entries.windows(2).all(|w| w[0].key < w[1].key));
     let mut run: Vec<u8, A> = Vec::with_capacity_in(entries.len() * ENTRY, alloc);
     for entry in &entries {
         entry.encode_into(&mut run);
@@ -1389,18 +1391,20 @@ impl Row {
         }
     }
 
-    /// Its [`SEGMENT_ROW`] bytes, the one writer of a row.
+    /// Its [`SEGMENT_ROW`] bytes, the one writer of a row (assembled on stack for one bulk copy).
     fn encode_into<A: core::alloc::Allocator>(&self, out: &mut Vec<u8, A>) {
         let it = self.0;
-        out.extend_from_slice(&it.digest.0);
-        out.extend_from_slice(&it.len.to_le_bytes());
-        out.extend_from_slice(&it.index_at.to_le_bytes());
-        out.extend_from_slice(&it.count.to_le_bytes());
-        out.extend_from_slice(&it.flags.to_le_bytes());
-        out.extend_from_slice(&it.namespace.0.to_le_bytes());
-        out.extend_from_slice(&it.generation.to_le_bytes());
-        out.extend_from_slice(&it.boot.to_le_bytes());
-        out.extend_from_slice(&it.touched.to_le_bytes());
+        let mut buf = [0u8; SEGMENT_ROW];
+        buf[0..32].copy_from_slice(&it.digest.0);
+        buf[32..40].copy_from_slice(&it.len.to_le_bytes());
+        buf[40..48].copy_from_slice(&it.index_at.to_le_bytes());
+        buf[48..52].copy_from_slice(&it.count.to_le_bytes());
+        buf[52..56].copy_from_slice(&it.flags.to_le_bytes());
+        buf[56..64].copy_from_slice(&it.namespace.0.to_le_bytes());
+        buf[64..72].copy_from_slice(&it.generation.to_le_bytes());
+        buf[72..80].copy_from_slice(&it.boot.to_le_bytes());
+        buf[80..88].copy_from_slice(&it.touched.to_le_bytes());
+        out.extend_from_slice(&buf);
     }
 }
 
@@ -1421,7 +1425,9 @@ pub(crate) fn find_ranged(
     let (mut lo, mut hi) = (0u64, u64::from(count));
     let (mut lo_prefix, mut hi_prefix) = (0u64, u64::MAX);
     let mut reads = 0;
-    let mut bytes: Vec<u8, Global> = Vec::with_capacity_in((PROBE_WINDOW as usize) * ENTRY, Global);
+    let max_window = PROBE_WINDOW.min(u64::from(count)) as usize;
+    let mut bytes: Vec<u8, Global> = Vec::with_capacity_in(max_window * ENTRY, Global);
+    bytes.resize(max_window * ENTRY, 0);
     while lo < hi {
         let span = hi - lo;
         let window = PROBE_WINDOW.min(span);
@@ -1434,11 +1440,11 @@ pub(crate) fn find_ranged(
         };
         let start = guess.saturating_sub(window / 2).max(lo).min(hi - window);
         reads += 1;
-        bytes.clear();
-        bytes.resize((window * ENTRY as u64) as usize, 0);
-        read(start * ENTRY as u64, &mut bytes)?;
-        let first = &bytes[0..32];
-        let last = &bytes[bytes.len() - ENTRY..bytes.len() - ENTRY + 32];
+        let need = (window * ENTRY as u64) as usize;
+        let slice = &mut bytes[..need];
+        read(start * ENTRY as u64, slice)?;
+        let first = &slice[0..32];
+        let last = &slice[need - ENTRY..need - ENTRY + 32];
         if key.0[..] < *first {
             hi = start;
             hi_prefix = u64::from_be_bytes(first[0..8].try_into().expect("8 bytes"));
@@ -1449,9 +1455,9 @@ pub(crate) fn find_ranged(
             lo_prefix = u64::from_be_bytes(last[0..8].try_into().expect("8 bytes"));
             continue;
         }
-        return match find(&bytes, key) {
+        return match find(slice, key) {
             Some(i) => {
-                let entry = Entry::decode(&bytes[i * ENTRY..(i + 1) * ENTRY])
+                let entry = Entry::decode(&slice[i * ENTRY..(i + 1) * ENTRY])
                     .map_err(|what| StoreError::Layout { segment, what, at: (start + i as u64) * ENTRY as u64 })?;
                 Ok(Some((start as u32 + i as u32, entry)))
             }
@@ -1676,49 +1682,68 @@ impl Manifest {
     /// it through, in a store whose segments are at most `most` bytes: a row the open would
     /// refuse is [`StoreError::Row`] here, naming the segment, its row's byte and why, and no
     /// byte of the manifest is handed on.
+    #[blaze::max_complexity(O(N))]
     pub(crate) fn encode(&self, most: u64) -> Result<Vec<u8>, StoreError> {
-        let mut out = Vec::with_capacity_in(MANIFEST_HEADER + SEGMENT_ROW * self.segments.len() + 24 * self.retired.len() + LEASE_ROW * self.leases.len() + 32 * self.root_ghosts.len(), Global);
-        out.extend_from_slice(&MANIFEST_MAGIC);
-        out.extend_from_slice(&FORMAT.to_le_bytes());
-        out.extend_from_slice(&self.generation.to_le_bytes());
-        out.extend_from_slice(&(self.segments.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(self.retired.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(self.roots.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(self.leases.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(self.root_ghosts.len() as u32).to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
+        let roots_bytes: usize = self
+            .roots
+            .iter()
+            .map(|root| (51usize.saturating_add(root.name.len())).next_multiple_of(8))
+            .sum();
+        let exact_cap = MANIFEST_HEADER
+            .saturating_add(SEGMENT_ROW * self.segments.len())
+            .saturating_add(24 * self.retired.len())
+            .saturating_add(LEASE_ROW * self.leases.len())
+            .saturating_add(32 * self.root_ghosts.len())
+            .saturating_add(roots_bytes);
+        let mut out = Vec::with_capacity_in(exact_cap, Global);
+        let mut hdr = [0u8; MANIFEST_HEADER];
+        hdr[0..4].copy_from_slice(&MANIFEST_MAGIC);
+        hdr[4..8].copy_from_slice(&FORMAT.to_le_bytes());
+        hdr[8..16].copy_from_slice(&self.generation.to_le_bytes());
+        hdr[16..20].copy_from_slice(&(self.segments.len() as u32).to_le_bytes());
+        hdr[20..24].copy_from_slice(&(self.retired.len() as u32).to_le_bytes());
+        hdr[24..28].copy_from_slice(&(self.roots.len() as u32).to_le_bytes());
+        hdr[28..32].copy_from_slice(&(self.leases.len() as u32).to_le_bytes());
+        hdr[32..36].copy_from_slice(&(self.root_ghosts.len() as u32).to_le_bytes());
+        out.extend_from_slice(&hdr);
         for (i, it) in self.segments.iter().enumerate() {
             let at = (MANIFEST_HEADER + SEGMENT_ROW * i) as u64;
             let row = Row::new(RowFields::of(it), self.generation, most).map_err(|why| StoreError::Row { generation: self.generation, segment: it.id, at, why })?;
             row.encode_into(&mut out);
         }
         for it in &self.retired {
-            out.extend_from_slice(&it.id.to_le_bytes());
-            out.extend_from_slice(&u32::from(it.log).to_le_bytes());
-            out.extend_from_slice(&LostMark::encode(it.lost).to_le_bytes());
-            out.extend_from_slice(&it.since_ns.to_le_bytes());
+            let mut row = [0u8; 24];
+            row[0..8].copy_from_slice(&it.id.to_le_bytes());
+            row[8..12].copy_from_slice(&u32::from(it.log).to_le_bytes());
+            row[12..16].copy_from_slice(&LostMark::encode(it.lost).to_le_bytes());
+            row[16..24].copy_from_slice(&it.since_ns.to_le_bytes());
+            out.extend_from_slice(&row);
         }
         for it in &self.leases {
-            out.extend_from_slice(&it.holder.to_le_bytes());
-            out.extend_from_slice(&it.since.to_le_bytes());
-            out.extend_from_slice(&it.opened_ns.to_le_bytes());
-            out.extend_from_slice(&it.expires_ns.to_le_bytes());
-            out.extend_from_slice(&it.boot.to_le_bytes());
-            out.extend_from_slice(&it.pid.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes());
+            let mut row = [0u8; LEASE_ROW];
+            row[0..8].copy_from_slice(&it.holder.to_le_bytes());
+            row[8..16].copy_from_slice(&it.since.to_le_bytes());
+            row[16..24].copy_from_slice(&it.opened_ns.to_le_bytes());
+            row[24..32].copy_from_slice(&it.expires_ns.to_le_bytes());
+            row[32..40].copy_from_slice(&it.boot.to_le_bytes());
+            row[40..44].copy_from_slice(&it.pid.to_le_bytes());
+            out.extend_from_slice(&row);
         }
         for ghost in &self.root_ghosts {
             out.extend_from_slice(&ghost.0);
         }
         for root in &self.roots {
-            out.extend_from_slice(&root.key.0);
-            out.extend_from_slice(&root.generation.to_le_bytes());
-            out.extend_from_slice(&root.expires_ns.to_le_bytes());
-            out.extend_from_slice(&(root.name.len() as u16).to_le_bytes());
-            out.push(root.fifo.0);
+            let mut head = [0u8; 51];
+            head[0..32].copy_from_slice(&root.key.0);
+            head[32..40].copy_from_slice(&root.generation.to_le_bytes());
+            head[40..48].copy_from_slice(&root.expires_ns.to_le_bytes());
+            head[48..50].copy_from_slice(&(root.name.len() as u16).to_le_bytes());
+            head[50] = root.fifo.0;
+            out.extend_from_slice(&head);
             out.extend_from_slice(root.name.as_bytes());
-            while !out.len().is_multiple_of(8) {
-                out.push(0);
+            let pad = (8 - (out.len() & 7)) & 7;
+            if pad > 0 {
+                out.extend_from_slice(&ZEROS[..pad]);
             }
         }
         if (MANIFEST_COMPRESS_MIN..=MANIFEST_COMPRESS_MAX).contains(&out.len()) {
@@ -1812,6 +1837,11 @@ impl Manifest {
             retired.push(Retired { id: u64_at(bytes, at), log, since_ns: u64_at(bytes, at + 16), lost });
         }
         let mut leases = Vec::with_capacity_in(l, Global);
+        let mut lease_holders: Map<u64, (), BuildKeyHasher, Global> = Map::new(MapOpts {
+            hasher: BuildKeyHasher::default(),
+            alloc: Global,
+            capacity: if l > 1 { Some(l) } else { None },
+        });
         for i in 0..l {
             let at = rows + LEASE_ROW * i;
             if u32_at(bytes, at + 44) != 0 {
@@ -1825,7 +1855,7 @@ impl Manifest {
                 boot: u64_at(bytes, at + 32),
                 pid: u32_at(bytes, at + 40),
             };
-            if it.since > generation || leases.iter().any(|other: &Lease| other.holder == it.holder) {
+            if it.since > generation || (l > 1 && lease_holders.insert(it.holder, ()).is_some()) {
                 return Err(bad("a lease row is not one a flip writes (its generation newer than the manifest's, or a second lease of one holder)", at));
             }
             leases.push(it);
