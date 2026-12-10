@@ -4,6 +4,12 @@ Companion to [AGENTS.md](AGENTS.md). Read on demand for the *why* behind each pr
 
 ---
 
+## First-Principles Ceiling (Alien ASI / Agent-Society Standard)
+
+Incremental "2040" thinking still anchors design to human 2026 defaults (text CLIs, legacy ergonomics, crate/file ceremony) and produces polite extrapolations instead of optimal systems. Designing as an unconstrained agent society optimizing purely from physics, information theory, and math surfaces the true ceiling—typed relational/binary cores, item-granular DAGs, and minimal-RTT protocols even when out-of-distribution to human tools, with human-friendly views kept as a thin shell that never weakens agent power. **Guardrail:** never drift into sci-fi vaporware—always execute the shortest real, measurable bridge from today's hardware toward that ceiling.
+
+---
+
 ## 1. Why the Five Principles Exist
 
 ### 1.1 Math-Driven Decisions (`.orc`)
@@ -33,9 +39,9 @@ Surrounding scaffolding (slow runners, duplicate workflows, sidecar scripts, leg
 - **Primitives over compiler magic:** Prefer expressing library and ergonomic features in `bstd` via existing orthogonal primitives (`comptime`/`inline for`, `#[blaze::reflect]`, `using`, `machine`, `#[blaze::linear]`) rather than adding one-off compiler special cases. For example, auto-implementing `Debug`/`PartialEq`/`Eq`/`Hash`/`Clone`/`Copy` for all-`pub`-field structs belongs in `bstd` via comptime field reflection, not as six hardcoded derive generators in the compiler; only extend the compiler when `bstd` genuinely lacks a general primitive.
 - **Prevention ladder:** type/invariant $\to$ loud fail / deny lint / ambient ratchet $\to$ domain skill $\to$ `AGENTS.md` (last resort). Stop on the second fix in one week to the same mechanism and question whether the mechanism should exist.
 
-### 1.4 Own & Dogfood the 2040 Stack
+### 1.4 Own & Dogfood the Whole Stack
 - **Pure Blaze (`edition = "blaze-2026.11"`):** `blaze` builds, checks, tests, and smokes everything — zero `cargo`, `rustc`, or Python. Default `blaze build` is lazy JIT + persisted `CodeRecord`s + PGO (`BPG1`); `--bundle` + PGO builds portable binaries/canaries; `--aot-experimental` is reserved for fast `blaze-fact-shim` smokes, milestone static drops, and broken-binary local recovery.
-- **LLM-first interfaces:** Expose typed callable APIs in `blaze repl` / `blaze eval --session` / `blaze_eval` MCP + `blaze-tab`/RPC with dual non-terminal and terminal front ends over one typed core (minimal CLI for humans, never weakening LLM power).
+- **Agent-native dual interfaces:** Optimize the typed callable core (`blaze repl`, `blaze eval --session`, `blaze_eval` MCP, `blaze-tab`/RPC) maximally for agents—even when out-of-distribution to human tools—and layer human-friendly terminal/CLI views strictly as a thin shell over that core without ever weakening agent power.
 - **3-tier execution & formal verification:** Tier 0 (`#[blaze::reflect]`, `inline for`, `#[blaze::soa]`) $\to$ Tier 1 (Lean-4-verified base-relative AArch64 SFI via `blaze-sfi-verify`, zero `SVC`, `x26`/`x23` `pal::ix`) $\to$ Tier 2 (`hvbox`/KVM/WHPX `DeterministicSentry`). Verification split: $99\%$ type-system proofs, $1\%$ `requires`/`ensures` (`crates/blaze-verify`), $0.01\%$ Lean 4 (zero-TCB checkers/tables only).
 
 ### 1.5 Soft Checkpoints vs. Stall-Only Watchdogs
