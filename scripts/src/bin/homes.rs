@@ -765,8 +765,6 @@ fn home_problems(rows: &[Row], exists: &dyn Fn(&str) -> bool) -> Vec<NoCrate> {
 
 /// The one canonical home of `.blaze/` checkout and home-shelf paths (`tools/homes.txt`, rule 30).
 const BLAZE_PATHS_HOME: &str = "crates/blaze-paths/src/lib.rs";
-/// Rule documentation database prose (`scripts/src/bin/rules.rs`).
-const RULES_BIN: &str = "scripts/src/bin/rules.rs";
 /// Maximum directory depth walked when scanning Rust sources under `crates/` and `scripts/` (rule 18).
 const MAX_SCAN_DEPTH: usize = 32;
 
@@ -1010,7 +1008,7 @@ fn path_literal_problems_in_source(rel_path: &str, text: &str) -> Vec<PathLitera
                 out.push(PathLiteralProblem::LegacyV2 { file: rel_path.to_owned(), line });
                 continue;
             }
-            if rel_path == BLAZE_PATHS_HOME || rel_path == RULES_BIN {
+            if rel_path == BLAZE_PATHS_HOME {
                 continue;
             }
             if !CANONICAL_BLAZE_SUBPATHS.contains(&seg) {

@@ -1,11 +1,9 @@
 ---
 name: build-and-test
-description: "How blaze is built, checked, tested and measured, and how a lane runs: **Mandatory `.orc` mathematical gate (`blaze run -q -p scripts --bin swarm` + `tools/orc/{priors,kpis,machines}.tab`):** before ANY `>2m` build/test/bench/CI/deploy or skip/deferral, run `scripts --bin swarm` (`validate`, `start --bg --no-ui`, `updates`, `status`, `abort`, `calibrate`, `kpi record`/`report`, `ab`, `selftest`) and cite the `.orc` receipt — NEVER invent uncalibrated prose timeouts or magic numbers. Minimize long-horizon Bellman cost `J(a) = E[T_now] + γ·N_siblings·E[T_recur]` (root-cause/PL/lint fixes beat point patches); gate `>2m` runs on empirical `tools/orc/priors.tab` + `forbid(bin, mode)` memory (`P = 0`) + Bayesian survival checkpoints (`at <t>`); assume `E[bugs_left] >= 2` and run `<30s` inner oracles (`blaze test -p blaze-ladder --test canary_ladder`, `smith`, `perfladder`) before re-entering `>5m` outer loops; run capped parallel side work whenever `p·T_saved > (1-p)·C_contention` (no binary \"0 CPU\" taboo; skip ONLY on a concrete `(worker, file)`/dep witness or higher `E[T_done]`); flag any **>50% speedup** opportunity with **`🚨`**; log every real run via `scripts --bin swarm -- kpi record` (`tools/orc/kpis.tab`) and run `scripts --bin swarm -- calibrate` (Brier score). `blaze` itself builds, checks, tests, and smokes everything — including Blaze (`blaze-cli`, `blaze-launcher`, `scripts`), user projects, demos, `bstd`, and extension crates — with zero `cargo` or `rustc` in normal dev, testing, or landing (JIT-first: default `blaze build` is lazy JIT+PGO with zero stubs, `--bundle` + PGO hot tier builds portable binaries/canaries, `--compile-all` eagerly compiles reachable `CodeRecord`s with zero AOT linking, and `--aot-experimental` is reserved for fast `blaze-fact-shim` backend/linker smokes, explicit milestone static drops, and broken-binary local recovery via `blaze`/`blaze-stage0` — NEVER use `--aot-experimental` on `blaze-cli` for local upgrades/dev/canaries). Never silently bypass a broken shared `~/.blaze/store` with a scratch `/tmp` `BLAZE_HOME` (stop/escalate as P0; fresh-store unit/DST tests only). Fail-fast by cost order (µs/ms graph/hash/schema -> ms syntax/sigs -> fast `gpt-6.2-sol -c model_reasoning_effort=low` pre-test diff review -> s unit/check -> min build/release). All agent work on the Mac (no VM/AWS); single-runner cross-compile in CI (`--target` + `Sysroot::Pinned` on ONE `ix-cpu-32` runner; OS runners strictly for native kernel checks). Timeout every command via `.orc` priors. Root coordinator delegates purely to subagents (`codex` `gpt-6.2-sol -c model_reasoning_effort=low` for exploration, diagnosis, big edits in isolated worktrees, and pre-test diff review; zero git/PR/CI/deploy ops; `inherit`-model workers orchestrate, verify, build once, and land). How tests are written is `testing`; merge smoke is `landing`. Load before any build, check, test run, CI/release/deploy/benchmark slow loop, bisect or measurement, before any command that can hang, before splitting work across subagents, and when starting or ending a lane."
+description: "How blaze is built, checked, tested and measured, and how a lane runs: **Mandatory `.orc` mathematical gate (`blaze run -q -p scripts --bin swarm` + `tools/orc/{priors,kpis,machines}.tab`):** before ANY `>2m` build/test/bench/CI/deploy or skip/deferral, run `scripts --bin swarm` (`validate`, `start --bg --no-ui`, `updates`, `status`, `abort`, `calibrate`, `kpi record`/`report`, `ab`, `selftest`) and cite the `.orc` receipt — NEVER invent uncalibrated prose timeouts or magic numbers. Minimize long-horizon Bellman cost `J(a) = E[T_now] + γ·N_siblings·E[T_recur]` (root-cause/PL/lint fixes beat point patches); gate `>2m` runs on empirical `tools/orc/priors.tab` + `forbid(bin, mode)` memory (`P = 0`) + Bayesian survival checkpoints (`at <t>`); assume `E[bugs_left] >= 2` and run `<30s` inner oracles (`blaze test -p blaze-ladder --test canary_ladder`, `smith`, `perfladder`) before re-entering `>5m` outer loops; run capped parallel side work whenever `p·T_saved > (1-p)·C_contention` (no binary \"0 CPU\" taboo; skip ONLY on a concrete `(worker, file)`/dep witness or higher `E[T_done]`); flag any **>50% speedup** opportunity with **`🚨`**; log every real run via `scripts --bin swarm -- kpi record` (`tools/orc/kpis.tab`) and run `scripts --bin swarm -- calibrate` (Brier score). `blaze` itself builds, checks, tests, and smokes everything — including Blaze (`blaze-cli`, `blaze-launcher`, `scripts`), user projects, demos, `bstd`, and extension crates — with zero `cargo` or `rustc` in normal dev, testing, or landing (JIT-first: default `blaze build` is lazy JIT+PGO with zero stubs, `--bundle` + PGO hot tier builds portable binaries/canaries, `--compile-all` eagerly compiles reachable `CodeRecord`s with zero AOT linking, and `--aot-experimental` is reserved for fast `blaze-fact-shim` backend/linker smokes, explicit milestone static drops, and broken-binary local recovery via `blaze`/`blaze-stage0` — NEVER use `--aot-experimental` on `blaze-cli` for local upgrades/dev/canaries). Never silently bypass a broken shared `~/.blaze/store` with a scratch `/tmp` `BLAZE_HOME` (stop/escalate as P0; fresh-store unit/DST tests only). Fail-fast by cost order (µs/ms graph/hash/schema -> ms syntax/sigs -> fast `gpt-6.2-sol -c model_reasoning_effort=low` pre-test diff review -> s unit/check -> min build/release). All agent work on the Mac (no VM/AWS); single-runner cross-compile in CI (`--target` + `Sysroot::Pinned` on ONE `ix-cpu-32` runner; OS runners strictly for native kernel checks). Use soft wakeup checkpoints (`NotificationTimeoutSeconds` / `.orc` `at <t>`, never killing progressing builds) + stall-only watchdogs (kill only on confirmed zero-progress / 0% CPU hang; never hard wall-clock `timeout` on an actively progressing build). Root coordinator delegates purely to subagents (`codex` `gpt-6.2-sol -c model_reasoning_effort=low` for exploration, diagnosis, big edits in isolated worktrees, and pre-test diff review; zero git/PR/CI/deploy ops; `inherit`-model workers orchestrate, verify, build once, and land). How tests are written is `testing`; merge smoke is `landing`. Load before any build, check, test run, CI/release/deploy/benchmark slow loop, bisect or measurement, before any command that can hang, before splitting work across subagents, and when starting or ending a lane."
 ---
 
 # Building, testing and measuring blaze
-
-<!-- Generated by `blaze run -q -p scripts --bin rules -- '{"command": "write"}'` from scripts/src/bin/rules.rs, down to the end marker; edit the rules there. AGENTS.md carries each rule as one line. -->
 
 ## blaze-builds-blaze (rule 2)
 
@@ -224,38 +222,47 @@ See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run
 
 ## every-command-has-a-timeout (rule 69)
 
-Every command an agent runs, and every step of a script or a job, has an empirically calibrated
-timeout grounded in `tools/orc/priors.tab` via `blaze run -q -p scripts --bin swarm` (about twice
-its calibrated expected time on that machine — NEVER an uncalibrated prose guess like `timeout 300s`
-or `"~10m"`, never none, and never hours by default). Set it where the command runs: `.orc` `prior:`
-+ `stop_when:` + `at <t>` ladder (`scripts --bin swarm -- validate`/`start --bg --no-ui`/`updates`),
-the Bash tool's `timeout`, `timeout --kill-after=10s <seconds> <command>` in a shell (coreutils),
-and a deadline on each step of a job, not one for the whole job. On expiry, before the kill, take
-the status: a stack sample of the process still running (`sample <pid>` on macOS, `gdb -p <pid>
--batch -ex 'thread apply all bt'` on Linux) and the profile path the watchdog names
-(`bounded-progress`); the report quotes that line. A timeout is a finding: a hang in blaze is a bug
-to report with that line and file (an `agents/kb/` entry via `scripts/src/bin/kb.rs` at least), and
-the fix is in blaze. Never wait a hang out, never rerun with a longer limit hoping it passes
-(`no-fallback`), and never let a script sleep and poll with no bound. A wait of more than a minute
-(a build, a long job, a pull request's checks) runs in the background with a notification when it
-ends; the root coordinator delegates builds and long jobs to subagents (`agents-are-a-cost`) and
-never sits in a foreground wait while the user or lanes need it. **Mandatory `.orc` gate, `at <t>`
-Bayesian checkpoints, & skeptical pre-mortem on every `>2 min` loop (CI, releases, full builds,
-deploys, long benchmarks):** Before launching any `>2 min` command, run `blaze run -q -p scripts
---bin swarm` (`validate`/`start --bg --no-ui`/`calibrate`) backed by
-`tools/orc/{priors,kpis,machines}.tab`, refuse memoized `forbid(bin, mode)` (`P = 0`) traps, fix a
-broken fast inner loop instead of routing around it via a 10x slower outer loop, and attach explicit
-`at <t>` Bayesian survival checkpoints (`sharpen-your-tools`) to verify live progress or pivot
-early. Never sit passively assuming it will go green — run any capped-core falsifier
-(`canary_ladder`, `smith`, `perfladder`) or disjoint task `a` in parallel whenever `E[T_done | a] <
-E[T_done | wait]` (`p * T_saved > (1 - p) * C_contention`; `agents-are-a-cost`) and actively audit
-every seam end-to-end both **before launching** AND **while waiting**: (1) **unwired callers & live
-entry points** (verify the exact binary, workflow job, release asset, or deploy entrypoint invokes
-the new path; `failing-e2e-first`); (2) **wire, auth, flag, env, and version parity** (protocol
-headers, tokens/OIDC, flags, env vars, schemas, target triples); (3) **stale pins & inputs**
-(toolchain pins, locked digests, images, manifests); and (4) **cache & timeout cliffs** (cold-cache
-fallback cost, artifact limits, per-step deadlines). Killing a P0 seam mismatch in seconds beats
-waiting out a doomed 30-minute run (`claims-from-evidence`, `sharpen-your-tools`).
+**Strictly separate soft wakeup checkpoints from stall-only watchdogs — NEVER hard wall-clock
+`timeout` an actively progressing build:** Hard shell `timeout 600` / `timeout 900` kills healthy,
+actively progressing builds right before completion and wastes the entire run. Every command an
+agent runs, and every step of a script or job, MUST use the right bound from `tools/orc/priors.tab`
+via `blaze run -q -p scripts --bin swarm` (NEVER uncalibrated prose guesses or unbounded waits):
+
+1. **Soft wakeup checkpoints (`NotificationTimeoutSeconds` / `.orc` `at <t>` ladder) — NEVER kills a
+   progressing process:** For builds, releases, long test suites, and any `>30s` command, run in the
+   background with `NotificationTimeoutSeconds` and `.orc` `prior:` + `probe every ...` + `at <t>`
+   checkpoints so you wake at calibrated intervals to inspect live spans, CPU%, and output while
+   healthy work keeps running uninterrupted.
+2. **Stall-only watchdogs — kill ONLY on confirmed zero-progress / `0%` CPU hang:** Terminate a
+   long-running build ONLY when a stall watchdog or live probe confirms zero forward progress (no
+   new spans/output AND `0%` CPU, or a `sample <pid>` / `gdb` trace proving a deadlock/infinite
+   spin), never on elapsed wall clock while cores are actively advancing stages. Reserve hard
+   wall-clock `timeout --kill-after=10s <s> <cmd>` strictly for short deterministic probes (`<30s`,
+   e.g. `git`, `rg`, status checks) or per-step CI ceilings calibrated well above the 99th-percentile
+   prior.
+
+On any confirmed stall before the kill, take a stack sample (`sample <pid>` on macOS, `gdb -p <pid>
+-batch -ex 'thread apply all bt'` on Linux) and record the profile path the watchdog names
+(`bounded-progress`); the report quotes that line. A hang in blaze is a bug to report with that line
+and file (an `agents/kb/` entry via `scripts/src/bin/kb.rs` at least), and the fix is in blaze.
+Never wait a hang out, never rerun with a longer limit hoping it passes (`no-fallback`), and never
+let a script sleep and poll with no bound. A wait of more than a minute runs in the background with
+a notification when it ends; the root coordinator delegates builds and long jobs to subagents
+(`agents-are-a-cost`) and never sits in a foreground wait while the user or lanes need it.
+**Mandatory `.orc` gate, `at <t>` Bayesian checkpoints, & skeptical pre-mortem on every `>2 min`
+loop (CI, releases, full builds, deploys, long benchmarks):** Before launching any `>2 min` command,
+run `blaze run -q -p scripts --bin swarm` (`validate`/`start --bg --no-ui`/`calibrate`) backed by
+`tools/orc/{priors,kpis,machines}.tab`, refuse memoized forbidden traps $(b,m)\in\mathcal{F}$
+($P(\text{pass})=0$), fix a broken fast inner loop instead of routing around it via a 10x slower
+outer loop, and attach explicit soft `at <t>` Bayesian survival checkpoints (`sharpen-your-tools`)
+to verify live progress or pivot early. Never sit passively assuming it will go green — run any
+capped-core falsifier (`canary_ladder`, `smith`, `perfladder`) or disjoint side task $s$ on $k_s$
+cores in parallel iff $\hat{p}_s\Delta\hat{T}_{\text{saved}} > (1-\hat{p}_s)\hat{C}_{\text{cont}}(k_s)$
+(`agents-are-a-cost`) and actively audit every seam end-to-end both **before launching** AND **while
+waiting**: (1) **unwired callers & live entry points**; (2) **wire, auth, flag, env, and version
+parity**; (3) **stale pins & inputs**; and (4) **cache & timeout cliffs**. Killing a P0 seam
+mismatch in seconds beats waiting out a doomed 30-minute run (`claims-from-evidence`,
+`sharpen-your-tools`).
 
 ## act-on-snapshots (rule 80)
 
@@ -447,8 +454,6 @@ escalate, and fix the store bug as **P0** (paired with a deterministic simulatio
 tests that explicitly exercise fresh/empty/corrupt stores, or a deliberate cold-build measurement
 where an empty store is the explicit experiment (never a workaround for a broken shared store).
 
-<!-- End of the generated rules. Hand-written notes follow. -->
-
 ## How a lane runs
 
 From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#working-in-parallel):
@@ -464,9 +469,13 @@ From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#wo
 - A lane's brief names the home (its `tools/homes.txt` row) of every shared helper the lane will
   need, and the `tools/switches.txt` row its piece opens or closes (`one-concept-one-home`).
 - Builds, tests, smokes and benchmarks run on the Mac (rule 34); in CI, cross-compile all targets in parallel on ONE fast runner (`ix-cpu-32` via `--target` + `Sysroot::Pinned`) and reserve OS-specific runners strictly for native kernel execution checks.
-- Every command has a timeout (`every-command-has-a-timeout`): `timeout --kill-after=10s <s> <cmd>`
-  in a shell, the Bash tool's `timeout`, `timeout=` in Python. On expiry take a stack sample
-  (`sample <pid>`) before the kill and quote it.
+- **Soft checkpoints vs. stall-only watchdogs (`every-command-has-a-timeout`):** For builds, tests,
+  and `>30s` runs, use **soft wakeup checkpoints** (`NotificationTimeoutSeconds` / `.orc` `at <t>`,
+  which NEVER kill an actively progressing process) paired with a **stall-only watchdog** that kills
+  ONLY on confirmed zero-progress / `0%` CPU hang (taking `sample <pid>` before the kill and
+  quoting it). NEVER wrap an actively progressing build in a hard wall-clock shell `timeout 600` /
+  `timeout 900` (reserve hard `timeout --kill-after=10s <s> <cmd>` strictly for `<30s` deterministic
+  probes).
 - The verifier checks and tests every piece in seconds with `blaze` (`blaze check` and targeted
   `blaze test -p <crate>` — no `cargo`/`rustc`, rule 2), covering the compiler crates, `scripts`,
   user projects, demos, `bstd`, Blaze-edition crates, and end-to-end smokes. Errors go back to the
