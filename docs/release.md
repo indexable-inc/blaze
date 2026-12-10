@@ -98,7 +98,7 @@ smoke gate runs via `scripts/src/bin/smoke.rs` (`harness/versus/`).
 
 ## Hermetic CI & C99 bootstrap attestation
 
-Every external GitHub Action in `.github/workflows/*.yaml` is pinned to an immutable 40-character
+Every external GitHub Action under `.github/` (workflows and composite actions) is pinned to an immutable 40-character
 commit SHA (zero floating major tags). `.github/workflows/mblaze-bootstrap.yaml` verifies the
 zero-dependency C99 Stage-0 bootstrap (`tools/mblaze`) inside a digest-pinned
 `debian:bookworm-slim` container under `SOURCE_DATE_EPOCH=0`, minimal `PATH`, and
