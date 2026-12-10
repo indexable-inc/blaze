@@ -419,6 +419,7 @@ blaze-http = { path = "crates/blaze-http", default-features = false }
 blaze-hw-probe = { path = "crates/blaze-hw-probe" }
 blaze-id = { path = "crates/blaze-id" }
 blaze-ids = { path = "crates/blaze-ids" }
+blaze-ifc = { path = "crates/blaze-ifc" }
 blaze-impls = { path = "crates/blaze-impls" }
 blaze-int = { path = "crates/blaze-int" }
 blaze-item-merkle = { path = "crates/blaze-item-merkle" }
