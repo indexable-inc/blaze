@@ -9244,7 +9244,8 @@ fn lines_of<'a, 'f>(
     bodies.plan_lines(outlined, unread, last_lines, &mut lines, frame);
     for target in skipped.targets.iter() {
         let path = outlined.binary_search_by(|one| one.name.cmp(&target.root)).ok().and_then(|at| core::str::from_utf8(&outlined[at].path).ok()).unwrap_or("?");
-        let target_name = path.rsplit('/').next().unwrap_or(path).strip_suffix(".rs").unwrap_or(path);
+        let leaf = path.rsplit('/').next().unwrap_or(path);
+        let target_name = edition::strip_source_ext(leaf).map_or(path, |(s, _)| s);
         let package = names.and_then(|stage| stage.names.as_ref()).and_then(|names| {
             let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
             let list = names.list();
@@ -18857,6 +18858,7 @@ fn outline_one_extra<'h>(
         {
             let edition = file_edition.syntax;
             let plain_rust = file_edition.blaze.is_none()
+                && !edition::is_bl_file(real_path_str)
                 && blaze_zir::detect_blaze_extensions(text) == blaze_zir::Extensions::NONE;
             if text.len() >= HUGE_FILE_RESPLIT_BYTES && plain_rust {
                 // Isolate large-file fast-path scratch allocations from the task's bump frame so

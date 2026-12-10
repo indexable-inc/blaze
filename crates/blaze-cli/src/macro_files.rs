@@ -387,7 +387,7 @@ pub(crate) fn read_script_files(
     record_file(script_root, rows)?;
     if let Some(listed) = walked(&cx, root, dir, InPackage::Root, frame)? {
         for (name, is_dir) in listed.entries() {
-            if !is_dir && name.ends_with(".rs") {
+            if !is_dir && edition::is_source_path(name) {
                 record_file(name, rows)?;
             }
         }
@@ -415,7 +415,7 @@ pub(crate) fn read_script_files(
                 let child = std::format!("{dir_rel}/{name}");
                 if is_dir {
                     stack.push(child);
-                } else if name.ends_with(".rs") {
+                } else if edition::is_source_path(name) {
                     record_file(&child, rows)?;
                 }
             }
@@ -471,7 +471,7 @@ pub(crate) fn script_files_digest_in_dir<'f>(
         for i in 0..listed.len() {
             if listed.kind(i) == EntryKind::File {
                 let name = listed.name(i);
-                if name.ends_with(".rs") {
+                if edition::is_source_path(name) {
                     add_path(name);
                 }
             }
@@ -496,7 +496,7 @@ pub(crate) fn script_files_digest_in_dir<'f>(
                 child.push_str(name);
                 match listed.kind(i) {
                     EntryKind::Dir => stack.push(child),
-                    EntryKind::File if name.ends_with(".rs") => add_path(child.as_str()),
+                    EntryKind::File if edition::is_source_path(name) => add_path(child.as_str()),
                     _ => {}
                 }
             }

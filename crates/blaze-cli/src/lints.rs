@@ -276,7 +276,7 @@ pub(crate) fn reads_own_heads(marks: RootMarks, path: &str) -> bool {
 pub(crate) fn file_scope(path: &str) -> Scope {
     let mut parts = path.split('/');
     let name = parts.next_back().unwrap_or("");
-    let mut test = matches!(name, "tests.rs" | "test.rs");
+    let mut test = matches!(name, "tests.rs" | "test.rs" | "tests.bl" | "test.bl");
     let mut prev: Option<&str> = None;
     let mut last: Option<&str> = None;
     for dir in parts {
@@ -287,10 +287,11 @@ pub(crate) fn file_scope(path: &str) -> Scope {
         last = Some(dir);
     }
     let build_script = name == "build.rs" && last.is_some_and(|dir| dir != "src");
+    let is_main = matches!(name, "main.rs" | "main.bl");
     let bin_dir = |dir: &str| matches!(dir, "bin" | "examples");
     let bin_root = match (prev, last) {
-        (Some(up), Some(_)) if name == "main.rs" && bin_dir(up) => true,
-        (_, Some(dir)) if name == "main.rs" && dir == "src" => true,
+        (Some(up), Some(_)) if is_main && bin_dir(up) => true,
+        (_, Some(dir)) if is_main && dir == "src" => true,
         (_, Some(dir)) => bin_dir(dir),
         _ => false,
     };

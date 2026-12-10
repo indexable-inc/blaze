@@ -181,7 +181,10 @@ pub trait NamesSource<'n>: Copy {
     /// `NameCell::Extensions` on `Tables` so adding or editing items in any file never records
     /// `NameCell::Whole { section: Items }`.
     fn blaze_extensions(self, krate: usize) -> parser::Extensions {
-        let defaults = self.std_is(krate).unwrap_or(blaze_unit_graph::StdIs::Rust).default_extensions();
+        let mut defaults = self.std_is(krate).unwrap_or(blaze_unit_graph::StdIs::Rust).default_extensions();
+        if self.file_paths(krate, 0).is_some_and(|p| parser::is_bl_file(p.package.as_str())) {
+            defaults = defaults.with(parser::Extensions::ALL_BLAZE);
+        }
         let written = self.file_text(krate, 0)
             .map(blaze_zir::detect_blaze_extensions)
             .unwrap_or(parser::Extensions::NONE);
@@ -1932,7 +1935,10 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         if let Some(found) = self.extensions.get(&krate) {
             return *found;
         }
-        let defaults = self.std_is(krate).unwrap_or(blaze_unit_graph::StdIs::Rust).default_extensions();
+        let mut defaults = self.std_is(krate).unwrap_or(blaze_unit_graph::StdIs::Rust).default_extensions();
+        if self.file_paths(krate, 0).is_some_and(|p| parser::is_bl_file(p.package.as_str())) {
+            defaults = defaults.with(parser::Extensions::ALL_BLAZE);
+        }
         // The read is outside the memo: a root that did not read files its error here and is not
         // kept as "default extensions only" for every later asker.
         let Some(text) = self.file_text(krate, 0) else {

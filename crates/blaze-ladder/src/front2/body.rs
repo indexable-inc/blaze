@@ -2182,7 +2182,12 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     let body_sources = store.sources;
     let mut expand = ByName::with_names(&scoped, host, alloc);
     let mut values = ModuleValues { names, module, store: &mut *store, keys: &mut *keys, failed: None, krate, item, owner, text, blocks: None };
-    let extensions = names.blaze_extensions(krate).with(extra_extensions);
+    let mut extensions = names.blaze_extensions(krate).with(extra_extensions);
+    if super::body_host::body_file(names, krate, item)
+        .is_some_and(|f| parser::is_bl_file(f.package.as_str()))
+    {
+        extensions = extensions.with(parser::Extensions::ALL_BLAZE);
+    }
     let context = if matches!(self_, SelfTy::Trait(_)) {
         blaze_zir::body::ItemContext::Trait
     } else {

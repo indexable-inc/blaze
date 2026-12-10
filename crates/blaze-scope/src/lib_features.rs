@@ -1021,16 +1021,33 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
             pop_dir(&mut parent);
             Dirs { dir: parent.clone_in(alloc), path_dir: parent, file: target }
         } else {
-            let mut file_name = AString::new_in(alloc);
-            file_name.push_str(name);
-            file_name.push_str(".rs");
-            let a = joined(&d.dir, &[&file_name], alloc);
+            let mut bl_name = AString::new_in(alloc);
+            bl_name.push_str(name);
+            bl_name.push_str(".bl");
+            let mut rs_name = AString::new_in(alloc);
+            rs_name.push_str(name);
+            rs_name.push_str(".rs");
+            let a_bl = joined(&d.dir, &[&bl_name], alloc);
+            let a_rs = joined(&d.dir, &[&rs_name], alloc);
+            let b_bl = joined(&d.dir, &[name, "mod.bl"], alloc);
+            let b_rs = joined(&d.dir, &[name, "mod.rs"], alloc);
             let sub = joined(&d.dir, &[name], alloc);
-            if self.texts.read(self.krate, &a).is_some() {
-                Dirs { dir: sub, path_dir: d.dir.clone_in(alloc), file: a }
-            } else {
-                let b = joined(&d.dir, &[name, "mod.rs"], alloc);
-                Dirs { dir: sub.clone_in(alloc), path_dir: sub, file: b }
+            let has_a_bl = self.texts.read(self.krate, &a_bl).is_some();
+            let has_a_rs = self.texts.read(self.krate, &a_rs).is_some();
+            let has_b_bl = self.texts.read(self.krate, &b_bl).is_some();
+            let has_b_rs = self.texts.read(self.krate, &b_rs).is_some();
+            match (has_a_bl, has_a_rs, has_b_bl, has_b_rs) {
+                (true, true, _, _)
+                | (_, _, true, true)
+                | (true, false, true, false)
+                | (true, false, false, true)
+                | (false, true, true, false) => {
+                    return Err(ScanError::Unfollowed { file: d.file.clone_in(alloc), at });
+                }
+                (true, false, false, false) => Dirs { dir: sub, path_dir: d.dir.clone_in(alloc), file: a_bl },
+                (false, true, false, _) => Dirs { dir: sub, path_dir: d.dir.clone_in(alloc), file: a_rs },
+                (false, false, true, false) => Dirs { dir: sub.clone_in(alloc), path_dir: sub, file: b_bl },
+                (false, false, false, _) => Dirs { dir: sub.clone_in(alloc), path_dir: sub, file: b_rs },
             }
         };
         let depth = self.deeper(d, at, depth)?;

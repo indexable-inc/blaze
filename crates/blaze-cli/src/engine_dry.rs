@@ -267,21 +267,20 @@ struct Dry<'d, 'a> {
 }
 
 impl<'d, 'a> Dry<'d, 'a> {
-    /// The stored sweep's row for `path`: its slot (`x.rs` for a file found at `x/mod.rs`) and
-    /// the leaf's flags and content id as the stored answer was made from them.
+    /// The stored sweep's row for `path`: its slot (`x.rs` for a module found at `x/mod.rs`,
+    /// `x.bl`, or `x/mod.bl`) and the leaf's flags and content id as the stored answer was made
+    /// from them.
     fn slot_of(&self, path: &'d str) -> Option<(&'d str, u8, ContentId)> {
-        let mod_rs = path.strip_suffix("/mod.rs");
         for k in 0..self.leaves.len() {
             let leaf = self.leaves.row(k);
             if !matches!(leaf.kind, LeafKind::Slot) || leaf.absent() {
                 continue;
             }
             let slot = self.leaves.path(k);
-            let at_mod_rs = leaf.flags & sweep::AT_MOD_RS != 0;
-            let hit = match (at_mod_rs, mod_rs) {
-                (false, _) => slot == path,
-                (true, Some(dir)) => slot.strip_suffix(".rs") == Some(dir),
-                (true, None) => false,
+            let hit = if leaf.flags & (sweep::AT_MOD_RS | sweep::AT_BL) == 0 {
+                slot == path
+            } else {
+                sweep::real_path(slot, leaf.flags, self.frame).as_slice() == path.as_bytes()
             };
             if hit {
                 return Some((slot, leaf.flags, leaf.id));

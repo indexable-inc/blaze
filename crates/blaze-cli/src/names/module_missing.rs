@@ -85,6 +85,9 @@ pub(crate) fn findings(c: &CrateNames<'_>, kept: SharedAlloc<'static>) -> blaze_
     };
     for note in c.tree.notes.iter() {
         let (rule, at, places): (u16, _, [&str; 2]) = match note {
+            WalkNote::AmbiguousFiles { at, first, second, .. } => {
+                (blaze_drive::task::MODULE_FILE_AMBIGUOUS_RULE, *at, [first.as_str(), second.as_str()])
+            }
             WalkNote::NeitherFile { at, rs, mod_rs, .. } => (blaze_drive::task::MODULE_FILE_MISSING_RULE, *at, [rs.as_str(), mod_rs.as_str()]),
             WalkNote::PathFileNotFound { at, path } => (blaze_drive::task::PATH_FILE_MISSING_RULE, *at, [path.as_str(), ""]),
             WalkNote::UnstableCfgVersion { at } => (CFG_VER_GATE_RULE, *at, ["", ""]),
@@ -94,10 +97,18 @@ pub(crate) fn findings(c: &CrateNames<'_>, kept: SharedAlloc<'static>) -> blaze_
         push(rule, at, places);
     }
     for note in c.notes.iter() {
-        if let NamesNote::Lower(low) = note
-            && matches!(low.kind, LowerNoteKind::UnstableCfgVersion)
-        {
-            push(CFG_VER_GATE_RULE, low.at, ["", ""]);
+        match note {
+            NamesNote::Lower(low) if matches!(low.kind, LowerNoteKind::UnstableCfgVersion) => {
+                push(CFG_VER_GATE_RULE, low.at, ["", ""]);
+            }
+            NamesNote::Made {
+                at,
+                note: blaze_scope::resolve::MadeNote::AmbiguousFiles { first, second },
+                ..
+            } => {
+                push(blaze_drive::task::MODULE_FILE_AMBIGUOUS_RULE, *at, [first, second]);
+            }
+            _ => {}
         }
     }
     own.sort_unstable_by(|a, b| (a.rule, &a.message[..], a.at).cmp(&(b.rule, &b.message[..], b.at)));

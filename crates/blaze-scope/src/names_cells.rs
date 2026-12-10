@@ -602,12 +602,19 @@ fn files_digest(items: &ItemsRecord<'_>) -> Result<Option<ContentId>, ItemsRecor
 fn extensions_digest<'a>(items: &ItemsRecord<'a>, read: ReadText<'_, 'a>) -> Result<Option<ContentId>, ItemsRecordError> {
     let std = items.std_is();
     let edition = std.blaze_edition();
-    let written = match items.file_surface(0)? {
-        Some(file) => read(TextOf::File { index: 0, path: file.path })
-            .map(blaze_zir::detect_blaze_extensions),
-        None => None,
-    }.unwrap_or(blaze_zir::Extensions::NONE);
-    let bits = std.default_extensions().with(written).bits();
+    let (root_is_bl, written) = match items.file_surface(0)? {
+        Some(file) => (
+            edition::is_bl_file(file.path.as_str()),
+            read(TextOf::File { index: 0, path: file.path }).map(blaze_zir::detect_blaze_extensions),
+        ),
+        None => (false, None),
+    };
+    let base = if root_is_bl {
+        std.default_extensions().with(blaze_zir::Extensions::ALL_BLAZE)
+    } else {
+        std.default_extensions()
+    };
+    let bits = base.with(written.unwrap_or(blaze_zir::Extensions::NONE)).bits();
     if bits == 0 && edition.is_none() {
         return Ok(None);
     }

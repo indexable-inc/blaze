@@ -130,6 +130,9 @@ pub enum TargetRefused<'a> {
     NoFile { path: Text<'a> },
     /// A second target of this kind and name; the first's line.
     Duplicate { first: Span },
+    /// Both `.bl` and `.rs` files exist for the same auto-discovered target (e.g. `tests/a.bl`
+    /// and `tests/a.rs`).
+    Ambiguous { first: Text<'a>, second: Text<'a> },
 }
 
 impl<'a> TargetRefused<'a> {
@@ -139,6 +142,9 @@ impl<'a> TargetRefused<'a> {
             TargetRefused::OutsidePackage { path } => TargetRefused::OutsidePackage { path: path.clone_in(alloc) },
             TargetRefused::NoFile { path } => TargetRefused::NoFile { path: path.clone_in(alloc) },
             TargetRefused::Duplicate { first } => TargetRefused::Duplicate { first: *first },
+            TargetRefused::Ambiguous { first, second } => {
+                TargetRefused::Ambiguous { first: first.clone_in(alloc), second: second.clone_in(alloc) }
+            }
         }
     }
 }
@@ -156,6 +162,9 @@ impl fmt::Display for TargetRefused<'_> {
                 "a second target of this kind and name (the first at manifest {} bytes {}..{})",
                 first.manifest.0, first.start, first.end
             ),
+            TargetRefused::Ambiguous { first, second } => {
+                write!(f, "ambiguous target root: both `{}` and `{}` exist", first.as_str(), second.as_str())
+            }
         }
     }
 }
@@ -213,19 +222,32 @@ impl<'l, 'a> Passing<'l, 'a> {
             let auto = auto_written(package, kind).unwrap_or(!(edition.syntax == edition::Edition::Edition2015 && any_written));
             // The found files are needed even with discovery off: a written table with no
             // `path` takes the found file of its name.
-            let Some(inferred) = self.inferred(&found.dir, kind) else {
+            let Some(found_extras) = self.inferred(&found.dir, kind) else {
                 pending = true;
                 continue;
             };
             let start = out.len();
             for raw in package.extras.iter().filter(|raw| raw.kind == kind) {
-                match self.written(found, raw, &inferred) {
+                match self.written(found, raw, &found_extras.inferred, &found_extras.ambiguous) {
                     Ok(target) => out.push(target),
                     Err(refusal) => refused.push(refusal),
                 }
             }
             if auto {
-                for (name, root) in inferred.iter() {
+                for (name, first, second) in found_extras.ambiguous.iter() {
+                    if !out[start..].iter().any(|target| target.name == *name) {
+                        refused.push(RefusedTarget {
+                            kind,
+                            target: name.clone_in(alloc),
+                            at: package.span,
+                            why: TargetRefused::Ambiguous { first: first.clone_in(alloc), second: second.clone_in(alloc) },
+                        });
+                    }
+                }
+                for (name, root) in found_extras.inferred.iter() {
+                    if found_extras.ambiguous.iter().any(|(a, _, _)| a == name) {
+                        continue;
+                    }
                     let taken = out[start..].iter().any(|target| target.name == *name || target.root == *root);
                     if !taken {
                         out.push(ExtraTarget {
@@ -263,14 +285,30 @@ impl<'l, 'a> Passing<'l, 'a> {
     }
 
     /// The targets of `kind` found by their files under the package directory `dir`, each
-    /// (name, anchor-relative root) in name-byte order; `None` while a listing is still to come.
-    fn inferred(&mut self, dir: &str, kind: ExtraKind) -> Option<Vec<(Text<'a>, Text<'a>), Alloc<'a>>> {
+    /// (name, anchor-relative root) in name-byte order, plus any `.bl`/`.rs` collisions;
+    /// `None` while a listing is still to come.
+    fn inferred(&mut self, dir: &str, kind: ExtraKind) -> Option<InferredExtras<'a>> {
         let alloc = self.alloc();
         let base = file(dir, kind.dir(), alloc);
         let mut inferred: Vec<(Text<'a>, Text<'a>), Alloc<'a>> = Vec::new_in(alloc);
+        let mut ambiguous: Vec<(Text<'a>, Text<'a>, Text<'a>), Alloc<'a>> = Vec::new_in(alloc);
         let entries = match self.list(&base)? {
-            None => return Some(inferred),
+            None => return Some(InferredExtras { inferred, ambiguous }),
             Some(entries) => entries,
+        };
+        let record = |inferred: &mut Vec<(Text<'a>, Text<'a>), Alloc<'a>>,
+                      ambiguous: &mut Vec<(Text<'a>, Text<'a>, Text<'a>), Alloc<'a>>,
+                      name: Text<'a>,
+                      root: Text<'a>| {
+            if let Some((_, existing)) = inferred.iter().find(|(n, _)| *n == name) {
+                if edition::is_bl_file(existing.as_str()) || edition::is_bl_file(root.as_str()) {
+                    if !ambiguous.iter().any(|(n, _, _)| *n == name) {
+                        ambiguous.push((name, existing.clone_in(alloc), root));
+                    }
+                    return;
+                }
+            }
+            inferred.push((name, root));
         };
         let mut pending = false;
         for (name, is_dir) in entries {
@@ -278,8 +316,8 @@ impl<'l, 'a> Passing<'l, 'a> {
                 continue;
             }
             if !*is_dir {
-                if let Some(stem) = name.strip_suffix(".rs") {
-                    inferred.push((String::from_str_in(stem, alloc), file(&base, name, alloc)));
+                if let Some((stem, _)) = edition::strip_source_ext(name) {
+                    record(&mut inferred, &mut ambiguous, String::from_str_in(stem, alloc), file(&base, name, alloc));
                 }
                 continue;
             }
@@ -287,15 +325,24 @@ impl<'l, 'a> Passing<'l, 'a> {
             match self.list(&sub) {
                 None => pending = true,
                 Some(sub_entries) => {
-                    if sub_entries.is_some_and(|sub_entries| sub_entries.iter().any(|(n, d)| n.as_str() == "main.rs" && !*d)) {
-                        inferred.push((name.clone_in(alloc), file(&sub, "main.rs", alloc)));
+                    let has_bl = sub_entries.is_some_and(|e| e.iter().any(|(n, d)| n.as_str() == "main.bl" && !*d));
+                    let has_rs = sub_entries.is_some_and(|e| e.iter().any(|(n, d)| n.as_str() == "main.rs" && !*d));
+                    match (has_bl, has_rs) {
+                        (true, true) => {
+                            if !ambiguous.iter().any(|(n, _, _)| n == name) {
+                                ambiguous.push((name.clone_in(alloc), file(&sub, "main.bl", alloc), file(&sub, "main.rs", alloc)));
+                            }
+                        }
+                        (true, false) => record(&mut inferred, &mut ambiguous, name.clone_in(alloc), file(&sub, "main.bl", alloc)),
+                        (false, true) => record(&mut inferred, &mut ambiguous, name.clone_in(alloc), file(&sub, "main.rs", alloc)),
+                        (false, false) => {}
                     }
                 }
             }
         }
         match pending {
             true => None,
-            false => Some(inferred),
+            false => Some(InferredExtras { inferred, ambiguous }),
         }
     }
 
@@ -309,6 +356,7 @@ impl<'l, 'a> Passing<'l, 'a> {
         found: &Found<'l, 'a>,
         raw: &RawExtra<'a>,
         inferred: &[(Text<'a>, Text<'a>)],
+        ambiguous: &[(Text<'a>, Text<'a>, Text<'a>)],
     ) -> Result<ExtraTarget<'a>, RefusedTarget<'a>> {
         let alloc = self.alloc();
         let dir = found.dir.as_str();
@@ -320,14 +368,22 @@ impl<'l, 'a> Passing<'l, 'a> {
         // dependency is published without these folders as a matter of course, and its tests,
         // examples and benches are never built, so its tables are read for shape only.
         let root = match &raw.path {
-            None => match inferred.iter().find(|(n, _)| n == name) {
-                Some((_, root)) => root.clone_in(alloc),
-                None => {
-                    let mut path = file(&file(dir, raw.kind.dir(), alloc), name, alloc);
-                    path.push_str(".rs");
-                    return refuse(name, TargetRefused::NoFile { path });
+            None => {
+                if let Some((_, first, second)) = ambiguous.iter().find(|(n, _, _)| n == name) {
+                    return refuse(
+                        name,
+                        TargetRefused::Ambiguous { first: first.clone_in(alloc), second: second.clone_in(alloc) },
+                    );
                 }
-            },
+                match inferred.iter().find(|(n, _)| n == name) {
+                    Some((_, root)) => root.clone_in(alloc),
+                    None => {
+                        let mut path = file(&file(dir, raw.kind.dir(), alloc), name, alloc);
+                        path.push_str(".rs");
+                        return refuse(name, TargetRefused::NoFile { path });
+                    }
+                }
+            }
             // A written path is the root, exactly that file relative to the manifest's directory,
             // wherever it is under the package (cargo's rule), as a `[lib]` or `[[bin]]` path is
             // (layout/mod.rs `rooted`): no listing is asked to look for it. Its one look is its
@@ -353,4 +409,9 @@ impl<'l, 'a> Passing<'l, 'a> {
             required_features: raw.required_features.clone_in(alloc),
         })
     }
+}
+
+struct InferredExtras<'a> {
+    inferred: Vec<(Text<'a>, Text<'a>), Alloc<'a>>,
+    ambiguous: Vec<(Text<'a>, Text<'a>, Text<'a>), Alloc<'a>>,
 }

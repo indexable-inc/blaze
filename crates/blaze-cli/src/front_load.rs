@@ -2124,7 +2124,7 @@ impl<'n> Load<'n> for StoreLoad<'n> {
             .and_then(|i| outlines.get(i))
             .filter(|one| one.path.as_slice() == real.as_bytes() && !crate::data_include::is_data(one.edition));
         let mod_slot = || {
-            let stem = real.strip_suffix("/mod.rs")?;
+            let stem = crate::sweep::module_slot_stem(real)?;
             let alloc = self.alloc;
             with alloc = alloc {
                 let mut slot = crate::guarded::Scratch::with_capacity(stem.len() + 3);

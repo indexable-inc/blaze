@@ -873,6 +873,7 @@ fn note_text(c: &CrateNames<'static>, note: &NamesNote<'static>) -> (String, Str
                 MadeNote::TooMany => (format!("more than {MAX_MADE_MODULES} modules written by macros: refused"), format!("{at}: mod {name}")),
                 MadeNote::NoPlace => ("module written by a macro: its parent module has no place".to_string(), format!("{at}: mod {name}")),
                 MadeNote::FileNotFound { path } => ("module written by a macro: its file not found".to_string(), format!("{at}: mod {name}: {path}")),
+                MadeNote::AmbiguousFiles { first, second } => ("module written by a macro: ambiguous module file".to_string(), format!("{at}: mod {name}: both {first} and {second} exist")),
                 MadeNote::CfgOff => ("module written by a macro: cfg'd out by its file's #![cfg]".to_string(), format!("{at}: mod {name}")),
             }
         }
@@ -951,6 +952,7 @@ fn count(c: &CrateNames<'static>, std_absent: bool) -> Counts {
     for note in c.tree.notes.iter() {
         let example = match note {
             WalkNote::BothFiles { at: loc } | WalkNote::TooManyModules { at: loc } | WalkNote::UnstableCfgVersion { at: loc } => at(c, *loc),
+            WalkNote::AmbiguousFiles { at: loc, name, first, second } => format!("{}: mod {name} (both {first} and {second} exist)", at(c, *loc)),
             WalkNote::NeitherFile { at: loc, name, .. } =>format!("{}: mod {name}", at(c, *loc)),
             WalkNote::PathFileNotFound { at: loc, path } => format!("{}: {path}", at(c, *loc)),
             WalkNote::PathValueRefused { at: loc, refusal } => format!("{}: {refusal}", at(c, *loc)),

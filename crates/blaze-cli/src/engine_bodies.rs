@@ -4264,15 +4264,15 @@ fn own_row_entered(kept: &crate::engine_members_record::Member<'_>, rows: &RowsI
 }
 
 /// The two names a held file's path in a member's items record may be outlined under: its own,
-/// and, for `x/mod.rs`, the slot `x.rs` it is found at (sweep.rs `real_path`).
+/// and, for `x/mod.rs`, `x.bl`, or `x/mod.bl`, the slot `x.rs` it is found at (sweep.rs `real_path`).
 fn slot_names(path: &str, g: blaze_own::Alloc<'static>) -> [Option<Name>; 2] {
-    let at_mod_rs = path.strip_suffix("/mod.rs").map(|stem| {
+    let alt = crate::sweep::module_slot_stem(path).map(|stem| {
         let mut slot: Vec<u8, blaze_own::Alloc<'static>> = Vec::with_capacity_in(stem.len() + 3, g);
         slot.extend_from_slice(stem.as_bytes());
         slot.extend_from_slice(b".rs");
         Name::file(&slot)
     });
-    [Some(Name::file(path.as_bytes())), at_mod_rs]
+    [Some(Name::file(path.as_bytes())), alt]
 }
 
 #[cfg(test)]
@@ -6211,7 +6211,7 @@ fn outline_exists(outlines: &[Outlined<'_>], real: &str, alloc: blaze_own::Alloc
     if locate(Name::file(real.as_bytes())) {
         return true;
     }
-    let Some(stem) = real.strip_suffix("/mod.rs") else { return false };
+    let Some(stem) = crate::sweep::module_slot_stem(real) else { return false };
     with alloc = alloc {
         let mut slot = crate::guarded::Scratch::with_capacity(stem.len() + 3);
         slot.extend_from_slice(stem.as_bytes());
@@ -6296,7 +6296,7 @@ impl<'n> blaze_ladder::front2::source::Load<'n> for BodiesLoad<'n> {
             if let Some(digests) = self.unread_digests {
                 let find = |path: &str| digests.binary_search_by(|(p, _)| p.as_str().cmp(path)).ok().and_then(|i| digests.get(i)).map(|row| row.1);
                 let expected = find(real).or_else(|| {
-                    let stem = real.strip_suffix("/mod.rs")?;
+                    let stem = crate::sweep::module_slot_stem(real)?;
                     let alloc = self.alloc;
                     with alloc = alloc {
                         let mut slot = crate::guarded::guard(blaze_own::cap::String::from_str(stem), alloc);

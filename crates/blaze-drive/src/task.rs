@@ -150,6 +150,10 @@ pub struct Print<'a> {
     pub message: Vec<u8, Alloc<'a>>,
 }
 
+/// The rule of a `mod x;` whose file is ambiguous because multiple candidates exist (e.g. both
+/// `x.bl` and `x.rs`, or `x/mod.bl` and `x/mod.rs`); arguments: the two conflicting paths, `\x1f`
+/// between; an error under every command.
+pub const MODULE_FILE_AMBIGUOUS_RULE: u16 = 0xC0F5;
 /// The rule of a `mod x;` whose file is at neither `x.rs` nor `x/mod.rs` (arguments: the two
 /// paths, `\x1f` between); an error under every command.
 pub const MODULE_FILE_MISSING_RULE: u16 = 0xC0F7;

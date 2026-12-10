@@ -332,6 +332,9 @@ impl core::error::Error for NoEdition {}
 impl PackageEdition {
     /// A package with no `edition`: 2015, as cargo reads it.
     pub const DEFAULT: PackageEdition = PackageEdition { syntax: Edition::Edition2015, blaze: None };
+    /// Default package edition for native Blaze `.bl` packages when `edition` is omitted in `Cargo.toml`.
+    pub const BLAZE_DEFAULT: PackageEdition =
+        PackageEdition { syntax: BlazeEdition::LATEST.rust(), blaze: Some(BlazeEdition::LATEST) };
 
     /// Whether this package uses a Blaze edition.
     pub const fn is_blaze(self) -> bool {
@@ -527,6 +530,67 @@ impl Extensions {
     }
 }
 
+/// Source file extensions recognized by Blaze: `.bl` (native Blaze) and `.rs` (Rust).
+pub const SOURCE_EXTENSIONS: [&str; 2] = [".bl", ".rs"];
+
+/// Whether a bare file extension (without leading dot, e.g. from `Path::extension()`) is a
+/// recognized Blaze/Rust source extension (`"bl"` or `"rs"`).
+pub const fn is_blaze_source_ext(ext: &str) -> bool {
+    matches!(ext.as_bytes(), b"rs" | b"bl")
+}
+
+/// Whether `path` ends with a recognized Blaze/Rust source extension (`.bl` or `.rs`).
+pub fn is_source_path(path: &str) -> bool {
+    path.ends_with(".bl") || path.ends_with(".rs")
+}
+
+/// Whether `path` is a native Blaze `.bl` source file.
+pub fn is_bl_file(path: &str) -> bool {
+    path.ends_with(".bl")
+}
+
+/// Strip a `.bl` or `.rs` extension from `path`, returning `(stem, ext_with_dot)`.
+pub fn strip_source_ext(path: &str) -> Option<(&str, &'static str)> {
+    if let Some(stem) = path.strip_suffix(".bl") {
+        Some((stem, ".bl"))
+    } else if let Some(stem) = path.strip_suffix(".rs") {
+        Some((stem, ".rs"))
+    } else {
+        None
+    }
+}
+
+/// Strip a `/mod.bl` or `/mod.rs` suffix from `path`, returning `(dir_stem, ext_with_dot)`.
+pub fn strip_mod_file_suffix(path: &str) -> Option<(&str, &'static str)> {
+    if let Some(stem) = path.strip_suffix("/mod.bl") {
+        Some((stem, ".bl"))
+    } else if let Some(stem) = path.strip_suffix("/mod.rs") {
+        Some((stem, ".rs"))
+    } else {
+        None
+    }
+}
+
+/// Whether a bare file name is a directory-module index (`"mod.bl"` or `"mod.rs"`).
+pub fn is_mod_file_name(name: &str) -> bool {
+    matches!(name, "mod.bl" | "mod.rs")
+}
+
+/// Whether a bare file name is a crate root (`"lib.bl"`, `"lib.rs"`, `"main.bl"`, or `"main.rs"`).
+pub fn is_root_file_name(name: &str) -> bool {
+    matches!(name, "lib.bl" | "lib.rs" | "main.bl" | "main.rs")
+}
+
+/// Effective default syntax extensions for a file at `path`: `.bl` files automatically enable
+/// [`Extensions::ALL_BLAZE`], while `.rs` and other files keep `base` unchanged.
+pub fn default_extensions_for_path(path: &str, base: Extensions) -> Extensions {
+    if is_bl_file(path) {
+        base.with(Extensions::ALL_BLAZE)
+    } else {
+        base
+    }
+}
+
 #[cfg(test)]
 mod blaze_edition_tests {
     use core::fmt::{self, Write};
@@ -699,5 +763,53 @@ mod blaze_edition_tests {
         assert_eq!("2021".parse::<Edition>(), Ok(Edition::Edition2021));
         assert_eq!(BlazeEdition::from_version("blaze-2026.11"), None, "the attribute says the version alone");
         assert_eq!(BlazeEdition::from_version("blaze-2027"), None, "the attribute says the version alone");
+    }
+
+    #[test]
+    fn bl_and_rs_source_extension_helpers() {
+        use super::{
+            SOURCE_EXTENSIONS, default_extensions_for_path, is_bl_file, is_blaze_source_ext,
+            is_mod_file_name, is_root_file_name, is_source_path, strip_mod_file_suffix,
+            strip_source_ext,
+        };
+
+        assert_eq!(SOURCE_EXTENSIONS, [".bl", ".rs"]);
+        assert!(is_blaze_source_ext("bl"));
+        assert!(is_blaze_source_ext("rs"));
+        assert!(!is_blaze_source_ext("toml"));
+        assert!(!is_blaze_source_ext(""));
+
+        assert!(is_source_path("src/lib.bl"));
+        assert!(is_source_path("src/lib.rs"));
+        assert!(!is_source_path("Cargo.toml"));
+
+        assert!(is_bl_file("src/main.bl"));
+        assert!(!is_bl_file("src/main.rs"));
+
+        assert_eq!(strip_source_ext("src/foo.bl"), Some(("src/foo", ".bl")));
+        assert_eq!(strip_source_ext("src/foo.rs"), Some(("src/foo", ".rs")));
+        assert_eq!(strip_source_ext("src/foo.txt"), None);
+
+        assert_eq!(strip_mod_file_suffix("src/foo/mod.bl"), Some(("src/foo", ".bl")));
+        assert_eq!(strip_mod_file_suffix("src/foo/mod.rs"), Some(("src/foo", ".rs")));
+        assert_eq!(strip_mod_file_suffix("mod.bl"), None);
+
+        assert!(is_mod_file_name("mod.bl"));
+        assert!(is_mod_file_name("mod.rs"));
+        assert!(!is_mod_file_name("lib.bl"));
+
+        assert!(is_root_file_name("lib.bl"));
+        assert!(is_root_file_name("lib.rs"));
+        assert!(is_root_file_name("main.bl"));
+        assert!(is_root_file_name("main.rs"));
+        assert!(!is_root_file_name("mod.bl"));
+
+        assert_eq!(default_extensions_for_path("src/main.bl", Extensions::NONE), Extensions::ALL_BLAZE);
+        assert_eq!(default_extensions_for_path("src/main.rs", Extensions::NONE), Extensions::NONE);
+        assert_eq!(default_extensions_for_path("src/main.rs", Extensions::UNIQ), Extensions::UNIQ);
+        assert_eq!(
+            PackageEdition::BLAZE_DEFAULT,
+            PackageEdition { syntax: BlazeEdition::LATEST.rust(), blaze: Some(BlazeEdition::LATEST) }
+        );
     }
 }

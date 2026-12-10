@@ -217,3 +217,94 @@ fn blaze_2026_11_enables_all_features_and_arbitrary_ints_by_default_while_rust_2
         );
     }
 }
+
+/// `.bl` module resolution (`mod foo;` -> `foo.bl` and `mod bar;` -> `bar/mod.bl`), explicit
+/// ambiguity error when both `dup.bl` and `dup.rs` (or `sub/mod.bl` and `sub/mod.rs`) exist,
+/// and automatic Blaze syntax/features on `.bl` crate roots without extra boilerplate.
+#[test]
+fn bl_module_resolution_ambiguity_and_default_blaze_syntax() {
+    const RUST_2024: Implicit = Implicit {
+        std: StdIs::Rust,
+        prelude: Prelude::Rust(edition::Edition::Edition2024),
+        proc_macro: false,
+        entry: false,
+    };
+    let bump = super::SyncFrame::leaked();
+    let g = bump.alloc();
+    let inputs = [
+        input("core", "/core/lib.rs", RUST),
+        CrateInput {
+            edition: blaze_surface::Edition::E2024,
+            ..input("bl_ok", "/bl_ok/lib.bl", RUST_2024)
+        },
+        CrateInput {
+            edition: blaze_surface::Edition::E2024,
+            ..input("bl_ambig", "/bl_ambig/lib.bl", RUST_2024)
+        },
+    ];
+    static BL_TEXTS: Texts = Texts(&[
+        &[("/core/lib.rs", CORE)],
+        &[
+            (
+                "/bl_ok/lib.bl",
+                "#![no_std]\nmod foo;\nmod bar;\npub fn take(x: &uniq u24) -> u24 | () { *x }\n",
+            ),
+            ("/bl_ok/foo.bl", "pub struct FromFoo;\n"),
+            ("/bl_ok/bar/mod.bl", "pub struct FromBar;\n"),
+        ],
+        &[
+            ("/bl_ambig/lib.bl", "#![no_std]\nmod dup;\nmod sub;\n"),
+            ("/bl_ambig/dup.bl", "pub struct A;\n"),
+            ("/bl_ambig/dup.rs", "pub struct B;\n"),
+            ("/bl_ambig/sub/mod.bl", "pub struct C;\n"),
+            ("/bl_ambig/sub/mod.rs", "pub struct D;\n"),
+        ],
+    ]);
+    let sys = Sysroot { core: Some(CrateId(0)), ..Sysroot::default() };
+    let (solved, _) = resolve_by_records(&inputs, sys, &BL_TEXTS, &Serial, &Ready::serial(WAIT), bump)
+        .unwrap_or_else(|e| panic!("solve: {e:?}"));
+    let all: Vec<&'static CrateNames<'static>> = solved.iter().map(|s| s.names).collect();
+    let fresh = Names::of_crates(&inputs, sys, &all, g).unwrap_or_else(|e| panic!("names: {e:?}"));
+
+    // 1. `.bl` crate root resolves `mod foo;` -> `foo.bl` and `mod bar;` -> `bar/mod.bl`, and
+    //    automatically enables arbitrary_ints + Blaze default features + Blaze syntax (`&uniq`, `|`).
+    let ok_crate = all[1];
+    assert!(ok_crate.tree.notes.is_empty(), "expected 0 walk notes, got {:?}", ok_crate.tree.notes);
+    assert!(ok_crate.crate_root.head.arbitrary_ints, ".bl root must enable arbitrary_ints by default");
+    for &feat in edition::BlazeEdition::DEFAULT_LANG_FEATURES {
+        assert!(
+            ok_crate.crate_root.features.iter().any(|&f| f == feat),
+            ".bl root must include default feature `{feat}`"
+        );
+    }
+    let ok_root = fresh.root(1);
+    for segs in [["foo", "FromFoo"], ["bar", "FromBar"]] {
+        let written = Written { kind: PathKind::Plain, segments: &segs[..] };
+        assert!(
+            path(&fresh, ok_root, Namespace::Types, written, g).is_ok(),
+            "expected `{}` to resolve via `.bl` module file",
+            segs.join("::")
+        );
+    }
+
+    // 2. Dual `dup.bl` + `dup.rs` and dual `sub/mod.bl` + `sub/mod.rs` must emit
+    //    `WalkNote::AmbiguousFiles` naming both conflicting files (no silent precedence).
+    let ambig_crate = all[2];
+    let mut saw_dup = false;
+    let mut saw_sub = false;
+    for note in ambig_crate.tree.notes.iter() {
+        if let crate::task::WalkNote::AmbiguousFiles { name, first, second, .. } = note {
+            if *name == "dup" {
+                assert_eq!(first.as_str(), "/bl_ambig/dup.bl");
+                assert_eq!(second.as_str(), "/bl_ambig/dup.rs");
+                saw_dup = true;
+            } else if *name == "sub" {
+                assert_eq!(first.as_str(), "/bl_ambig/sub/mod.bl");
+                assert_eq!(second.as_str(), "/bl_ambig/sub/mod.rs");
+                saw_sub = true;
+            }
+        }
+    }
+    assert!(saw_dup, "expected AmbiguousFiles for dup.bl + dup.rs, got {:?}", ambig_crate.tree.notes);
+    assert!(saw_sub, "expected AmbiguousFiles for sub/mod.bl + sub/mod.rs, got {:?}", ambig_crate.tree.notes);
+}

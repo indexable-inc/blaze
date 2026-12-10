@@ -85,7 +85,7 @@ pub(crate) struct Plain;
 /// The highlighter for the file shown as `path`, by its name.
 pub(crate) fn highlighter(path: &str) -> &'static dyn Highlighter {
     let name = path.rsplit('/').next().unwrap_or(path);
-    if name.ends_with(".rs") {
+    if name.ends_with(".rs") || name.ends_with(".bl") {
         &Rust
     } else if name.ends_with(".toml") || name == "Cargo.lock" {
         &Toml

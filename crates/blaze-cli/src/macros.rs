@@ -302,7 +302,7 @@ pub(crate) fn plan_elision(
             if matches!(entry.mode, blaze_fetch::Mode::Link | blaze_fetch::Mode::Submodule) {
                 return false;
             }
-            if !entry.path.ends_with(".rs") && entry.path != root_path {
+            if !edition::is_source_path(entry.path) && entry.path != root_path {
                 continue;
             }
             let Ok(bytes) = entry.read_in(scratch) else { return false };

@@ -21,8 +21,9 @@ pub trait Par {
         alloc: Alloc<'a>,
         out: &mut AVec<'a, Outline<'a>>,
     ) -> Result<(), crate::resolve::NamesError<'a>> {
-        for &(_, text) in files {
-            out.push(outline_with_defaults(text, edition, Bodies::Skipped, defaults, alloc));
+        for &(path, text) in files {
+            let file_defaults = edition::default_extensions_for_path(path, defaults);
+            out.push(outline_with_defaults(text, edition, Bodies::Skipped, file_defaults, alloc));
         }
         Ok(())
     }

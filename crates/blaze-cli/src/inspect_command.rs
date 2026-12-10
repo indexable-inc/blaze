@@ -130,16 +130,39 @@ fn split_target<'a>(raw: &'a str, lines_flag: Option<LineRange>) -> Result<(&'a 
     Ok((raw, lines_flag.map_or(InspectTarget::WholeFile, InspectTarget::Lines)))
 }
 
-/// Reads `src/main.rs` if present in `dir`, otherwise `src/lib.rs`, returning the relative file name.
+/// Reads `src/main.{bl,rs}` if present in `dir`, otherwise `src/lib.{bl,rs}`, returning the
+/// relative file name. Refuses ambiguous dual `.bl` + `.rs` entry files explicitly.
 fn read_dir_entry(cx: &Cx, dir: &Dir<ReadWrite>, out: &mut Bytes<'_>) -> Result<&'static str, CliError> {
-    let main_path = Path::new("src/main.rs")?;
-    match dir.read_all(cx, &main_path, out) {
-        Ok(_) => return Ok("src/main.rs"),
-        Err(e) if matches!(e.kind, FsKind::NotFound) => {}
-        Err(e) => return Err(e.into()),
+    let exists = |rel: &str| -> Result<bool, CliError> {
+        let p = Path::new(rel)?;
+        match dir.stat(cx, &p) {
+            Ok(Some(meta)) => Ok(!meta.dir),
+            Ok(None) => Ok(false),
+            Err(e) if matches!(e.kind, FsKind::NotFound) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    };
+    let (main_bl, main_rs) = (exists("src/main.bl")?, exists("src/main.rs")?);
+    if main_bl && main_rs {
+        return Err(CliError::Text { what: "ambiguous package entry: both `src/main.bl` and `src/main.rs` exist" });
     }
-    let lib_path = Path::new("src/lib.rs")?;
-    dir.read_all(cx, &lib_path, out)?;
+    if main_bl {
+        dir.read_all(cx, &Path::new("src/main.bl")?, out)?;
+        return Ok("src/main.bl");
+    }
+    if main_rs {
+        dir.read_all(cx, &Path::new("src/main.rs")?, out)?;
+        return Ok("src/main.rs");
+    }
+    let (lib_bl, lib_rs) = (exists("src/lib.bl")?, exists("src/lib.rs")?);
+    if lib_bl && lib_rs {
+        return Err(CliError::Text { what: "ambiguous package entry: both `src/lib.bl` and `src/lib.rs` exist" });
+    }
+    if lib_bl {
+        dir.read_all(cx, &Path::new("src/lib.bl")?, out)?;
+        return Ok("src/lib.bl");
+    }
+    dir.read_all(cx, &Path::new("src/lib.rs")?, out)?;
     Ok("src/lib.rs")
 }
 
@@ -155,7 +178,7 @@ fn read_absolute<'f>(
     let Some((folder, leaf)) = trimmed.rsplit_once('/') else {
         return Err(CliError::Text { what: "inspect target path has no folder" });
     };
-    if leaf.ends_with(".rs") {
+    if edition::is_source_path(leaf) {
         let Some((parent, name)) = folder.rsplit_once('/') else {
             return Err(CliError::Text { what: "inspect target folder is not beneath a directory" });
         };
@@ -249,7 +272,7 @@ fn load_workspace_context<'f>(
     let root = fs.root();
     let hints = collect_import_hints(source, edition, frame);
     let (target_dir, target_leaf) = target_rel.rsplit_once('/').unwrap_or(("", target_rel));
-    let target_stem = target_leaf.strip_suffix(".rs").unwrap_or(target_leaf);
+    let target_stem = edition::strip_source_ext(target_leaf).map_or(target_leaf, |(s, _)| s);
     let crate_src_dir = find_crate_src_dir(target_rel);
 
     let mut total_bytes = 0usize;
@@ -287,21 +310,24 @@ fn load_workspace_context<'f>(
             try_load(joined.as_str(), "crate", &mut loaded, &mut seen);
             continue;
         }
-        // Standard Rust module paths: `<dir>/<name>.rs`, `<dir>/<name>/mod.rs`, and `<dir>/<stem>/<name>.rs`.
-        let mut c1 = join_rel(target_dir, mod_name.as_str(), frame);
-        c1.push_str(".rs");
-        try_load(c1.as_str(), "crate", &mut loaded, &mut seen);
+        // Standard module paths: `<dir>/<name>.{bl,rs}`, `<dir>/<name>/mod.{bl,rs}`, and `<dir>/<stem>/<name>.{bl,rs}`.
+        for ext in edition::SOURCE_EXTENSIONS {
+            let mut c1 = join_rel(target_dir, mod_name.as_str(), frame);
+            c1.push_str(ext);
+            try_load(c1.as_str(), "crate", &mut loaded, &mut seen);
 
-        let mut c2 = join_rel(target_dir, mod_name.as_str(), frame);
-        c2.push_str("/mod.rs");
-        try_load(c2.as_str(), "crate", &mut loaded, &mut seen);
+            let mut c2 = join_rel(target_dir, mod_name.as_str(), frame);
+            c2.push_str("/mod");
+            c2.push_str(ext);
+            try_load(c2.as_str(), "crate", &mut loaded, &mut seen);
 
-        if target_leaf != "lib.rs" && target_leaf != "main.rs" && target_leaf != "mod.rs" {
-            let mut sub_dir = join_rel(target_dir, target_stem, frame);
-            sub_dir.push('/');
-            sub_dir.push_str(mod_name.as_str());
-            sub_dir.push_str(".rs");
-            try_load(sub_dir.as_str(), "crate", &mut loaded, &mut seen);
+            if !edition::is_root_file_name(target_leaf) && !edition::is_mod_file_name(target_leaf) {
+                let mut sub_dir = join_rel(target_dir, target_stem, frame);
+                sub_dir.push('/');
+                sub_dir.push_str(mod_name.as_str());
+                sub_dir.push_str(ext);
+                try_load(sub_dir.as_str(), "crate", &mut loaded, &mut seen);
+            }
         }
     }
 
@@ -316,44 +342,54 @@ fn load_workspace_context<'f>(
             saw_crate_or_super = true;
             if let Some(src_dir) = crate_src_dir {
                 if let Some(s) = second {
-                    let mut p1 = join_rel(src_dir, s, frame);
-                    p1.push_str(".rs");
-                    try_load(p1.as_str(), "crate", &mut loaded, &mut seen);
+                    for ext in edition::SOURCE_EXTENSIONS {
+                        let mut p1 = join_rel(src_dir, s, frame);
+                        p1.push_str(ext);
+                        try_load(p1.as_str(), "crate", &mut loaded, &mut seen);
 
-                    let mut p2 = join_rel(src_dir, s, frame);
-                    p2.push_str("/mod.rs");
-                    try_load(p2.as_str(), "crate", &mut loaded, &mut seen);
+                        let mut p2 = join_rel(src_dir, s, frame);
+                        p2.push_str("/mod");
+                        p2.push_str(ext);
+                        try_load(p2.as_str(), "crate", &mut loaded, &mut seen);
 
-                    if let Some(t) = third {
-                        let mut p3 = join_rel(src_dir, s, frame);
-                        p3.push('/');
-                        p3.push_str(t);
-                        p3.push_str(".rs");
-                        try_load(p3.as_str(), "crate", &mut loaded, &mut seen);
+                        if let Some(t) = third {
+                            let mut p3 = join_rel(src_dir, s, frame);
+                            p3.push('/');
+                            p3.push_str(t);
+                            p3.push_str(ext);
+                            try_load(p3.as_str(), "crate", &mut loaded, &mut seen);
+                        }
                     }
                 }
-                let root_lib = join_rel(src_dir, "lib.rs", frame);
-                try_load(root_lib.as_str(), "crate", &mut loaded, &mut seen);
+                for root_name in ["lib.bl", "lib.rs"] {
+                    let root_lib = join_rel(src_dir, root_name, frame);
+                    try_load(root_lib.as_str(), "crate", &mut loaded, &mut seen);
+                }
             }
         } else if first == "super" {
             saw_crate_or_super = true;
             let parent_dir = target_dir.rsplit_once('/').map_or("", |(p, _)| p);
             if let Some(s) = second {
-                let mut p1 = join_rel(parent_dir, s, frame);
-                p1.push_str(".rs");
-                try_load(p1.as_str(), "crate", &mut loaded, &mut seen);
+                for ext in edition::SOURCE_EXTENSIONS {
+                    let mut p1 = join_rel(parent_dir, s, frame);
+                    p1.push_str(ext);
+                    try_load(p1.as_str(), "crate", &mut loaded, &mut seen);
 
-                let mut p2 = join_rel(target_dir, s, frame);
-                p2.push_str(".rs");
-                try_load(p2.as_str(), "crate", &mut loaded, &mut seen);
+                    let mut p2 = join_rel(target_dir, s, frame);
+                    p2.push_str(ext);
+                    try_load(p2.as_str(), "crate", &mut loaded, &mut seen);
+                }
             }
             if !target_dir.is_empty() {
-                let mut parent_rs = OwnString::from_str_in(target_dir, frame);
-                parent_rs.push_str(".rs");
-                try_load(parent_rs.as_str(), "crate", &mut loaded, &mut seen);
-
-                let parent_mod = join_rel(target_dir, "mod.rs", frame);
-                try_load(parent_mod.as_str(), "crate", &mut loaded, &mut seen);
+                for ext in edition::SOURCE_EXTENSIONS {
+                    let mut parent_file = OwnString::from_str_in(target_dir, frame);
+                    parent_file.push_str(ext);
+                    try_load(parent_file.as_str(), "crate", &mut loaded, &mut seen);
+                }
+                for mod_name in ["mod.bl", "mod.rs"] {
+                    let parent_mod = join_rel(target_dir, mod_name, frame);
+                    try_load(parent_mod.as_str(), "crate", &mut loaded, &mut seen);
+                }
             }
         } else if !matches!(first, "core" | "alloc" | "std" | "self") {
             // Map Rust crate ident (`blaze_core`, `bstd`) to workspace crate folder (`crates/blaze-core`, `crates/blaze-std`).
@@ -364,33 +400,40 @@ fn load_workspace_context<'f>(
             ws_src.push_str("/src");
 
             if let Some(s) = second {
-                let mut m1 = join_rel(ws_src.as_str(), s, frame);
-                m1.push_str(".rs");
-                try_load(m1.as_str(), first, &mut loaded, &mut seen);
+                for ext in edition::SOURCE_EXTENSIONS {
+                    let mut m1 = join_rel(ws_src.as_str(), s, frame);
+                    m1.push_str(ext);
+                    try_load(m1.as_str(), first, &mut loaded, &mut seen);
 
-                let mut m2 = join_rel(ws_src.as_str(), s, frame);
-                m2.push_str("/mod.rs");
-                try_load(m2.as_str(), first, &mut loaded, &mut seen);
+                    let mut m2 = join_rel(ws_src.as_str(), s, frame);
+                    m2.push_str("/mod");
+                    m2.push_str(ext);
+                    try_load(m2.as_str(), first, &mut loaded, &mut seen);
 
-                if let Some(t) = third {
-                    let mut m3 = join_rel(ws_src.as_str(), s, frame);
-                    m3.push('/');
-                    m3.push_str(t);
-                    m3.push_str(".rs");
-                    try_load(m3.as_str(), first, &mut loaded, &mut seen);
+                    if let Some(t) = third {
+                        let mut m3 = join_rel(ws_src.as_str(), s, frame);
+                        m3.push('/');
+                        m3.push_str(t);
+                        m3.push_str(ext);
+                        try_load(m3.as_str(), first, &mut loaded, &mut seen);
+                    }
                 }
             }
-            let ws_lib = join_rel(ws_src.as_str(), "lib.rs", frame);
-            try_load(ws_lib.as_str(), first, &mut loaded, &mut seen);
+            for root_name in ["lib.bl", "lib.rs"] {
+                let ws_lib = join_rel(ws_src.as_str(), root_name, frame);
+                try_load(ws_lib.as_str(), first, &mut loaded, &mut seen);
+            }
         }
     }
 
-    // If the file is inside a crate and didn't already load its crate root, load `lib.rs` / `main.rs` once.
+    // If the file is inside a crate and didn't already load its crate root, load `lib.{bl,rs}` once.
     if !saw_crate_or_super
         && let Some(src_dir) = crate_src_dir
     {
-        let root_lib = join_rel(src_dir, "lib.rs", frame);
-        try_load(root_lib.as_str(), "crate", &mut loaded, &mut seen);
+        for root_name in ["lib.bl", "lib.rs"] {
+            let root_lib = join_rel(src_dir, root_name, frame);
+            try_load(root_lib.as_str(), "crate", &mut loaded, &mut seen);
+        }
     }
 
     loaded

@@ -1058,3 +1058,129 @@ fn warnings_as_errors_from_table_parses_bool_or_reports_span() {
     let err = parse(bad).expect_err("string is not a bool");
     assert_eq!(&bad[err.start..err.end], "\"yes\"");
 }
+
+#[test]
+fn bl_targets_auto_discover_and_default_to_blaze_edition() {
+    let tree = Tree {
+        files: &[
+            ("pkg/Cargo.toml", "[package]\nname = \"pkg\"\n[[test]]\nname = \"explicit\"\npath = \"other/explicit.bl\"\n"),
+            ("pkg/src/lib.bl", ""),
+            ("pkg/src/main.bl", ""),
+            ("pkg/src/bin/two.bl", ""),
+            ("pkg/src/bin/three/main.bl", ""),
+            ("pkg/tests/a.bl", ""),
+            ("pkg/tests/b/main.bl", ""),
+            ("pkg/other/explicit.bl", ""),
+            ("pkg/examples/e.bl", ""),
+            ("pkg/benches/x.bl", ""),
+        ],
+    };
+    let (units, _) = tree.read_as("pkg", true).expect("bl package lays out");
+    let pkg = &units.members[0];
+    assert_eq!(pkg.edition, edition::PackageEdition::BLAZE_DEFAULT);
+    let lib = pkg.lib.as_ref().expect("lib.bl found");
+    assert_eq!((lib.name.as_str(), lib.root.as_str(), lib.found), ("pkg", "pkg/src/lib.bl", true));
+    let bins: std::vec::Vec<(&str, &str)> = pkg.bins.iter().map(|b| (b.name.as_str(), b.root.as_str())).collect();
+    assert_eq!(
+        bins,
+        [
+            ("pkg", "pkg/src/main.bl"),
+            ("three", "pkg/src/bin/three/main.bl"),
+            ("two", "pkg/src/bin/two.bl"),
+        ]
+    );
+    let extras: std::vec::Vec<(&str, &str)> = pkg.extras.iter().map(|e| (e.name.as_str(), e.root.as_str())).collect();
+    assert_eq!(
+        extras,
+        [
+            ("a", "pkg/tests/a.bl"),
+            ("b", "pkg/tests/b/main.bl"),
+            ("explicit", "pkg/other/explicit.bl"),
+            ("e", "pkg/examples/e.bl"),
+            ("x", "pkg/benches/x.bl"),
+        ]
+    );
+    assert!(pkg.refused_targets.is_empty());
+
+    // Plain `.rs` package with omitted edition keeps Rust 2015 default unchanged.
+    let rs_tree = Tree {
+        files: &[("pkg/Cargo.toml", "[package]\nname = \"pkg\"\n"), ("pkg/src/lib.rs", "")],
+    };
+    let (rs_units, _) = rs_tree.read("pkg").expect("rs package lays out");
+    assert_eq!(rs_units.members[0].edition, edition::PackageEdition::DEFAULT);
+}
+
+#[test]
+fn dual_bl_and_rs_targets_are_explicit_ambiguity_errors() {
+    // Dual src/lib.bl + src/lib.rs
+    let dual_lib = Tree {
+        files: &[
+            ("pkg/Cargo.toml", "[package]\nname = \"pkg\"\n"),
+            ("pkg/src/lib.bl", ""),
+            ("pkg/src/lib.rs", ""),
+        ],
+    };
+    match dual_lib.read("pkg") {
+        Err(LayoutError::AmbiguousTarget { first, second, .. }) => {
+            assert_eq!(first.as_str(), "pkg/src/lib.bl");
+            assert_eq!(second.as_str(), "pkg/src/lib.rs");
+        }
+        Ok(_) => panic!("expected AmbiguousTarget for dual lib.bl + lib.rs, got Ok"),
+        Err(other) => panic!("expected AmbiguousTarget for dual lib.bl + lib.rs, got {other}"),
+    }
+
+    // Dual src/main.bl + src/main.rs
+    let dual_main = Tree {
+        files: &[
+            ("pkg/Cargo.toml", "[package]\nname = \"pkg\"\n"),
+            ("pkg/src/main.bl", ""),
+            ("pkg/src/main.rs", ""),
+        ],
+    };
+    match dual_main.read("pkg") {
+        Err(LayoutError::AmbiguousTarget { first, second, .. }) => {
+            assert_eq!(first.as_str(), "pkg/src/main.bl");
+            assert_eq!(second.as_str(), "pkg/src/main.rs");
+        }
+        Ok(_) => panic!("expected AmbiguousTarget for dual main.bl + main.rs, got Ok"),
+        Err(other) => panic!("expected AmbiguousTarget for dual main.bl + main.rs, got {other}"),
+    }
+
+    // Dual src/bin/foo.bl + src/bin/foo.rs
+    let dual_bin = Tree {
+        files: &[
+            ("pkg/Cargo.toml", "[package]\nname = \"pkg\"\n"),
+            ("pkg/src/bin/foo.bl", ""),
+            ("pkg/src/bin/foo.rs", ""),
+        ],
+    };
+    match dual_bin.read("pkg") {
+        Err(LayoutError::AmbiguousTarget { first, second, .. }) => {
+            assert_eq!(first.as_str(), "pkg/src/bin/foo.bl");
+            assert_eq!(second.as_str(), "pkg/src/bin/foo.rs");
+        }
+        Ok(_) => panic!("expected AmbiguousTarget for dual bin foo.bl + foo.rs, got Ok"),
+        Err(other) => panic!("expected AmbiguousTarget for dual bin foo.bl + foo.rs, got {other}"),
+    }
+
+    // Dual tests/a.bl + tests/a.rs is refused with TargetRefused::Ambiguous naming both files.
+    let dual_test = Tree {
+        files: &[
+            ("pkg/Cargo.toml", "[package]\nname = \"pkg\"\n"),
+            ("pkg/src/lib.bl", ""),
+            ("pkg/tests/a.bl", ""),
+            ("pkg/tests/a.rs", ""),
+        ],
+    };
+    let (units, _) = dual_test.read_as("pkg", true).expect("layout keeps refused extra target");
+    let pkg = &units.members[0];
+    assert!(pkg.extras.is_empty(), "ambiguous test target must not be emitted");
+    assert_eq!(pkg.refused_targets.len(), 1);
+    match &pkg.refused_targets[0].why {
+        super::TargetRefused::Ambiguous { first, second } => {
+            assert_eq!(first.as_str(), "pkg/tests/a.bl");
+            assert_eq!(second.as_str(), "pkg/tests/a.rs");
+        }
+        other => panic!("expected TargetRefused::Ambiguous, got {other}"),
+    }
+}

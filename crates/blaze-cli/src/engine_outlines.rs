@@ -244,7 +244,7 @@ fn discover_one_tree(
     let hi = lo + pack_targets_slice[lo..].partition_point(|t| t.tree == tree);
     let targets = &pack_targets_slice[lo..hi];
     for entry in view.entries() {
-        if entry.mode == Mode::Submodule || !entry.path.ends_with(".rs") || entry.raw_len > MAX_SINGLE_PREPARSE_BYTES {
+        if entry.mode == Mode::Submodule || !edition::is_source_path(entry.path) || entry.raw_len > MAX_SINGLE_PREPARSE_BYTES {
             continue;
         }
         for target in targets {
@@ -258,7 +258,7 @@ fn discover_one_tree(
                     path: blaze_own::String::from_str_in(entry.path, heap),
                     raw_len: entry.raw_len,
                     edition: target.edition,
-                    defaults: target.defaults,
+                    defaults: edition::default_extensions_for_path(entry.path, target.defaults),
                 });
             }
         }
@@ -391,7 +391,10 @@ pub(crate) fn preparse_world_outlines(
             root_inner,
             root_dir: dir_prefix(root_inner),
             edition: krate.input.edition,
-            defaults: krate.input.implicit.std.default_extensions(),
+            defaults: edition::default_extensions_for_path(
+                krate.input.root,
+                krate.input.implicit.std.default_extensions(),
+            ),
         };
         if tree == 0 {
             checkout_targets.push(target);
@@ -500,7 +503,7 @@ pub(crate) fn preparse_world_outlines(
                     continue;
                 }
                 let Ok(path_str) = core::str::from_utf8(one.path.as_slice()) else { continue };
-                if path_str.ends_with(".rs") && path_str.starts_with(target.root_dir) {
+                if edition::is_source_path(path_str) && path_str.starts_with(target.root_dir) {
                     let est = one
                         .made
                         .as_ref()
@@ -515,7 +518,7 @@ pub(crate) fn preparse_world_outlines(
                         path: blaze_own::String::from_str_in(path_str, heap),
                         raw_len: est,
                         edition: target.edition,
-                        defaults: target.defaults,
+                        defaults: edition::default_extensions_for_path(path_str, target.defaults),
                     });
                 }
             }

@@ -763,6 +763,8 @@ pub enum MadeNote<'a> {
     /// Its parent module has no place (no directory to find its file in).
     NoPlace,
     FileNotFound { path: &'a str },
+    /// Multiple conflicting `.bl`/`.rs` files exist for a macro-generated `mod x;`.
+    AmbiguousFiles { first: &'a str, second: &'a str },
     /// Its file's `#![cfg]` is off.
     CfgOff,
 }
@@ -1796,6 +1798,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
             index,
             key: input.key,
             edition,
+            defaults: edition::default_extensions_for_path(input.root, input.implicit.std.default_extensions()),
             shown_from: input.shown_from,
             script: input.script,
             cfg: &cfg,
@@ -2316,6 +2319,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         index: source,
         key: c.key,
         edition: c.edition,
+        defaults: edition::default_extensions_for_path(input.root, input.implicit.std.default_extensions()),
         shown_from: input.shown_from,
         script: input.script,
         cfg: &c.cfg,
@@ -2788,10 +2792,18 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
         false
     };
     let run = Run::new_in(files, prepares, alloc);
+    let defaults = {
+        let base_ext = host.items.std_is().default_extensions();
+        match host.files.first() {
+            Some(root) => edition::default_extensions_for_path(root.path, base_ext),
+            None => base_ext,
+        }
+    };
     let base = Base {
         index: source,
         key: krate_key,
         edition,
+        defaults,
         shown_from: input.shown_from,
         script: input.script,
         cfg: &cfg,
@@ -2939,7 +2951,7 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
     let unread = |error| NamesError::SourceUnread { krate: input.name, error };
     let root_text = sources.source(index, input.root).known().map_err(unread)?.ok_or(NamesError::RootNotRead { krate: input.name, path: input.root })?;
     let mut set = FileSet::new_in(alloc);
-    let defaults = input.implicit.std.default_extensions();
+    let defaults = edition::default_extensions_for_path(input.root, input.implicit.std.default_extensions());
     let mut root_outlines = AVec::with_capacity_in(1, alloc);
     par.outline_files(input.name, &[(input.root, root_text)], edition, defaults, alloc, &mut root_outlines)?;
     if root_outlines.len() != 1 {
@@ -3011,7 +3023,7 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
     let root_attrs = RootAttrs {
         no_std: attrs.no_std,
         no_core: attrs.no_core,
-        arbitrary_ints: attrs.arbitrary_ints || input.implicit.std.default_arbitrary_ints(),
+        arbitrary_ints: attrs.arbitrary_ints || input.implicit.std.default_arbitrary_ints() || edition::is_bl_file(input.root),
         recursion_limit,
     };
     let macro_exports = core::mem::replace(&mut low.macro_exports, AVec::new_in(alloc));
@@ -3037,10 +3049,17 @@ fn root_record_of<'a>(
 ) -> Result<&'a [u8], NamesError<'a>> {
     let alloc = bump.alloc();
     let recursion_limit = effective_recursion_limit(input.name, attrs)?;
+    let root_is_bl = edition::is_bl_file(input.root);
+    let default_arbitrary_ints = input.implicit.std.default_arbitrary_ints() || root_is_bl;
+    let default_features = if root_is_bl && input.implicit.std.default_lang_features().is_empty() {
+        edition::BlazeEdition::DEFAULT_LANG_FEATURES
+    } else {
+        input.implicit.std.default_lang_features()
+    };
     let root_attrs = RootAttrs {
         no_std: attrs.no_std,
         no_core: attrs.no_core,
-        arbitrary_ints: attrs.arbitrary_ints || input.implicit.std.default_arbitrary_ints(),
+        arbitrary_ints: attrs.arbitrary_ints || default_arbitrary_ints,
         recursion_limit,
     };
     let plan = root_plan(graph, id, root_attrs, built, notes, bump)?;
@@ -3071,8 +3090,8 @@ fn root_record_of<'a>(
         extern_crates: &low.decls[0].extern_crates,
         macro_use: &low.macro_use,
         macro_exports,
-        default_arbitrary_ints: input.implicit.std.default_arbitrary_ints(),
-        default_features: input.implicit.std.default_lang_features(),
+        default_arbitrary_ints,
+        default_features,
     };
     let mut root_notes = AVec::new_in(alloc);
     let cr = crate_root(&root_input, &plan, &mut root_notes, alloc);
@@ -3132,7 +3151,10 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
                 // A file gone: the file set moved under the record. One not read is no gone one.
                 let found = sources.source(index, m.file).known().map_err(|error| NamesError::SourceUnread { krate: input.name, error })?;
                 let Some(text) = found else { return Ok(None) };
-                let defaults = input.implicit.std.default_extensions();
+                let defaults = edition::default_extensions_for_path(
+                    m.file,
+                    edition::default_extensions_for_path(input.root, input.implicit.std.default_extensions()),
+                );
                 let mut file_outlines = AVec::with_capacity_in(1, alloc);
                 par.outline_files(input.name, &[(m.file, text)], edition, defaults, alloc, &mut file_outlines)?;
                 if file_outlines.len() != 1 {
@@ -3651,6 +3673,7 @@ struct Base<'r, 'a, S> {
     index: usize,
     key: CrateItemKey,
     edition: Edition,
+    defaults: blaze_zir::Extensions,
     shown_from: &'a str,
     /// The crate's build-script outputs, laid over the expansion host.
     script: Option<OutputsRef<'a>>,
@@ -8164,7 +8187,14 @@ fn file_at<'a, S: SourceTexts<'a>>(base: &Base<'_, 'a, S>, run: &Run<'a, '_, '_>
     run.files.get_or_add(path, || {
         let path = keep(path, base.bump);
         let text = base.sources.read(base.index, path)?;
-        Some(file_of(path, text, outline(text, base.edition, base.alloc), base.shown_from, base.bump))
+        let file_defaults = edition::default_extensions_for_path(path, base.defaults);
+        Some(file_of(
+            path,
+            text,
+            blaze_zir::file_items::outline_with_defaults(text, base.edition, blaze_zir::Bodies::Skipped, file_defaults, base.alloc),
+            base.shown_from,
+            base.bump,
+        ))
     })
 }
 
@@ -8244,19 +8274,46 @@ fn make_modules<'c, 'a, S: SourceTexts<'a>>(
                 };
                 (file, parent_dir, parent_dir)
             } else {
-                let mut file_name = AString::new_in(scratch);
-                file_name.push_str(m.name);
-                file_name.push_str(".rs");
-                let a = joined(dir, &[&*file_name], scratch);
-                match file_at(base, run, &a) {
-                    Some(file) => (file, sub, keep(dir, bump)),
-                    None => {
-                        let b = joined(dir, &[m.name, "mod.rs"], scratch);
-                        let Some(file) = file_at(base, run, &b) else {
-                            note(MadeNote::FileNotFound { path: keep(&b, bump) });
-                            continue;
-                        };
-                        (file, sub, sub)
+                let mut bl_name = AString::new_in(scratch);
+                bl_name.push_str(m.name);
+                bl_name.push_str(".bl");
+                let mut rs_name = AString::new_in(scratch);
+                rs_name.push_str(m.name);
+                rs_name.push_str(".rs");
+                let a_bl = joined(dir, &[&*bl_name], scratch);
+                let a_rs = joined(dir, &[&*rs_name], scratch);
+                let b_bl = joined(dir, &[m.name, "mod.bl"], scratch);
+                let b_rs = joined(dir, &[m.name, "mod.rs"], scratch);
+                let f_a_bl = file_at(base, run, &a_bl);
+                let f_a_rs = file_at(base, run, &a_rs);
+                let f_b_bl = file_at(base, run, &b_bl);
+                let f_b_rs = file_at(base, run, &b_rs);
+                match (f_a_bl, f_a_rs, f_b_bl, f_b_rs) {
+                    (Some(_), Some(_), _, _) => {
+                        note(MadeNote::AmbiguousFiles { first: keep(&a_bl, bump), second: keep(&a_rs, bump) });
+                        continue;
+                    }
+                    (_, _, Some(_), Some(_)) => {
+                        note(MadeNote::AmbiguousFiles { first: keep(&b_bl, bump), second: keep(&b_rs, bump) });
+                        continue;
+                    }
+                    (Some(_), None, Some(_), None) => {
+                        note(MadeNote::AmbiguousFiles { first: keep(&a_bl, bump), second: keep(&b_bl, bump) });
+                        continue;
+                    }
+                    (Some(_), None, None, Some(_)) => {
+                        note(MadeNote::AmbiguousFiles { first: keep(&a_bl, bump), second: keep(&b_rs, bump) });
+                        continue;
+                    }
+                    (None, Some(_), Some(_), None) => {
+                        note(MadeNote::AmbiguousFiles { first: keep(&a_rs, bump), second: keep(&b_bl, bump) });
+                        continue;
+                    }
+                    (Some(file), None, None, None) | (None, Some(file), None, _) => (file, sub, keep(dir, bump)),
+                    (None, None, Some(file), None) | (None, None, None, Some(file)) => (file, sub, sub),
+                    (None, None, None, None) => {
+                        note(MadeNote::FileNotFound { path: keep(&b_rs, bump) });
+                        continue;
                     }
                 }
             };
