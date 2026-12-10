@@ -2243,7 +2243,9 @@ impl<'a> FactCache<'a> {
             assoc,
             item_bounds,
             por: self.end(por),
-            digest: digest("blaze-typeck trait", &reads.digest(q)?) ^ digest("blaze-typeck trait item bounds", &bounds_digest),
+            digest: digest("blaze-typeck trait", &reads.digest(q)?)
+                ^ digest("blaze-typeck trait item bounds", &bounds_digest)
+                ^ digest("blaze-typeck trait lang", &lang.map_or(u32::MAX, |l| l as u32)),
             reads: row_reads,
             touched_gen: Cell::new(self.body_gen),
             reusable,

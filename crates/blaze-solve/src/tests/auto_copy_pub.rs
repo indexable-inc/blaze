@@ -80,10 +80,8 @@ goal SpecPair<u32>: Copy => yes
 "#;
 
 const STRUCTURAL_CASES: &str = r#"
-lang(eq) trait PartialEq<Rhs>
 lang(blaze_eq) trait Eq
 lang(blaze_hash) trait Hash
-lang(blaze_debug) trait Debug
 
 extern impl Copy for i32
 extern impl Clone for i32
@@ -109,6 +107,7 @@ struct Secret(i32)
 case auto_structural_all_six_traits = builtin.rs::step_auto_pub_structural
 auto_copy_pub struct Point(i32, i32)
 auto_copy_pub struct Unit
+auto_copy_pub struct UnsizedTail(i32, [u8])
 goal Point: Debug => yes
 goal Point: PartialEq<Point> => yes
 goal Point: Eq => yes
@@ -122,6 +121,8 @@ goal Unit: Hash => yes
 goal Unit: Clone => yes
 goal Unit: Copy => yes
 goal Point: PartialEq<i32> => no
+goal UnsizedTail: Debug => no
+goal UnsizedTail: PartialEq<UnsizedTail> => no
 
 case auto_structural_private_field_gets_none = builtin.rs::step_auto_pub_structural
 struct Private(i32)

@@ -1104,6 +1104,12 @@ fn step_auto_pub_structural<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &
             return Ok(Step::No);
         }
     }
+    // `bstd::reflect::auto_*` `inline for` hooks take `T: Sized`, so require `Self: Sized`
+    // (unsized structs with a DST tail such as `[u8]` / `str` do not get structural auto-impls).
+    if let Some(sized) = cx.lang(Lang::Sized)? {
+        let p = trait_pred(cx, sized, &[cand.a])?;
+        cx.add(GoalSource::ImplWhereBound, p);
+    }
     // `Eq: PartialEq<Self>`: enforce the supertrait so `#[blaze::no_auto(PartialEq)]` or
     // `impl !PartialEq for S` also prevents automatic `Eq`, while an explicit `impl PartialEq`
     // still satisfies the supertrait.
