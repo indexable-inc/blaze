@@ -86,7 +86,9 @@ typedef enum MbUnOp {
     MB_UN_NOT,
     MB_UN_DEREF,
     MB_UN_REF,
-    MB_UN_REF_MUT
+    MB_UN_REF_MUT,
+    MB_UN_RAW_CONST,
+    MB_UN_RAW_MUT
 } MbUnOp;
 
 typedef enum MbBinOp {
@@ -164,7 +166,9 @@ typedef enum MbPatKind {
     MB_PAT_STRUCT,
     MB_PAT_VARIANT,
     MB_PAT_OR,
-    MB_PAT_BIND_AT
+    MB_PAT_BIND_AT,
+    MB_PAT_RANGE,
+    MB_PAT_STR
 } MbPatKind;
 
 struct MbPat {
@@ -176,8 +180,12 @@ struct MbPat {
     bool is_ref_mut;
     bool has_rest;          /* `..` rest pattern in struct/tuple/variant */
     uint64_t int_val;
+    uint64_t range_end_val; /* MB_PAT_RANGE upper bound */
+    bool range_end_neg;     /* MB_PAT_RANGE negative upper bound */
+    bool range_inclusive;   /* MB_PAT_RANGE: `..=` vs `..` */
+    bool range_is_char;     /* MB_PAT_RANGE: char bounds */
     bool bool_val;
-    uint8_t char_val;
+    uint32_t char_val;
     MbStr name;             /* MB_PAT_IDENT, MB_PAT_BIND_AT */
     MbPat *inner;           /* MB_PAT_REF, MB_PAT_BIND_AT */
     MbPat **sub_pats;       /* MB_PAT_TUPLE, MB_PAT_ARRAY, MB_PAT_OR, MB_PAT_VARIANT tuple */
@@ -242,6 +250,8 @@ typedef enum MbRtMethodKind {
     MB_RT_PTR_READ,
     MB_RT_PTR_WRITE,
     MB_RT_PTR_CAST,
+    MB_RT_PTR_CAST_MUT,
+    MB_RT_PTR_ADDR,
     MB_RT_PTR_READ_UNALIGNED,
     MB_RT_PTR_WRITE_UNALIGNED,
     MB_RT_PTR_NULL,
@@ -277,6 +287,7 @@ typedef enum MbRtMethodKind {
     MB_RT_INT_SATURATING_ADD,
     MB_RT_INT_SATURATING_SUB,
     MB_RT_INT_SATURATING_MUL,
+    MB_RT_INT_DIV_CEIL,
     MB_RT_INT_ROTATE_LEFT,
     MB_RT_INT_ROTATE_RIGHT,
     MB_RT_INT_LEADING_ZEROS,
@@ -285,6 +296,8 @@ typedef enum MbRtMethodKind {
     MB_RT_INT_FROM_LE,
     MB_RT_INT_TO_LE,
     MB_RT_INT_FROM_LE_BYTES,
+    MB_RT_INT_TO_NE_BYTES,
+    MB_RT_INT_FROM_NE_BYTES,
     MB_RT_INT_MIN,
     MB_RT_INT_MAX,
     MB_RT_INT_CAST_SIGNED,
@@ -325,6 +338,7 @@ typedef enum MbRtMethodKind {
     MB_RT_MAYBEUNINIT_AS_PTR,
     MB_RT_MAYBEUNINIT_AS_MUT_PTR,
     MB_RT_ATOMIC_NEW,
+    MB_RT_ATOMIC_FROM_PTR,
     MB_RT_ATOMIC_LOAD,
     MB_RT_ATOMIC_STORE,
     MB_RT_ATOMIC_FETCH_ADD,
@@ -376,7 +390,7 @@ struct MbExpr {
     uint64_t int_val;
     MbPrimKind int_suffix;
     bool bool_val;
-    uint8_t char_val;
+    uint32_t char_val;
     MbStr str_val;
     MbStr name;
     MbStr *path_segs;
@@ -403,10 +417,12 @@ struct MbExpr {
     /* Struct / Array / Tuple literals */
     MbFieldInit *fields;
     size_t field_count;
+    MbExpr *struct_base; /* `..base` in struct update syntax */
     MbExpr **elems;
     size_t elem_count;
     bool is_array_repeat;
     uint64_t repeat_count;
+    MbExpr *repeat_count_expr; /* non-NULL when repeat count is a const/path expr `[x; N]` */
 
     /* Control flow / blocks / for / closure */
     MbStmt **stmts;
@@ -463,9 +479,12 @@ struct MbExpr {
     size_t closure_cap_count;
 };
 
+typedef struct MbItem MbItem;
+
 typedef enum MbStmtKind {
     MB_STMT_LET = 0,
-    MB_STMT_EXPR
+    MB_STMT_EXPR,
+    MB_STMT_ITEM
 } MbStmtKind;
 
 struct MbStmt {
@@ -478,6 +497,7 @@ struct MbStmt {
     MbExpr *init;
     MbExpr *else_branch; /* non-NULL for `let Pat = expr else { ... };` */
     MbExpr *expr;
+    MbItem *item; /* MB_STMT_ITEM: block-local struct/enum/const/static/type/use/fn/impl */
     bool has_semi;
     /* Populated by resolve.c */
     MbType *resolved_ty;
@@ -525,8 +545,6 @@ typedef enum MbItemKind {
     MB_ITEM_MOD,
     MB_ITEM_USE
 } MbItemKind;
-
-typedef struct MbItem MbItem;
 
 struct MbItem {
     MbItemKind kind;
@@ -591,6 +609,7 @@ struct MbItem {
     /* Mod */
     MbItem **mod_items;
     size_t mod_item_count;
+    bool is_extern_crate;
 
     /* Use */
     MbUseEntry *use_entries;

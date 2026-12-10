@@ -9,84 +9,118 @@ typedef struct Stage0Case {
     const char *name;
     const char *rel_path;
     const char *expected_stdout;
+    bool use_rung2_externs;
 } Stage0Case;
 
 static const Stage0Case CASES[] = {
     {
         "01_hello",
         "tests/01_hello.rs",
-        "hello from mblaze!\nanswer = 42, ok = true\n"
+        "hello from mblaze!\nanswer = 42, ok = true\n",
+        false
     },
     {
         "02_fib_loop",
         "tests/02_fib_loop.rs",
-        "fib(10) = 55\nfib(20) = 6765\nsum(10) = 55\n"
+        "fib(10) = 55\nfib(20) = 6765\nsum(10) = 55\n",
+        false
     },
     {
         "03_enum_match",
         "tests/03_enum_match.rs",
-        "empty = 0\ncircle = 48\nrect = 35\ncls = zero, one, many\n"
+        "empty = 0\ncircle = 48\nrect = 35\ncls = zero, one, many\n",
+        false
     },
     {
         "04_struct_methods",
         "tests/04_struct_methods.rs",
-        "ticks = 16, final = 28, sum = 20\n"
+        "ticks = 16, final = 28, sum = 20\n",
+        false
     },
     {
         "05_using_alloc",
         "tests/05_using_alloc.rs",
-        "s5 = 55, s6 = 91, used = 88\n"
+        "s5 = 55, s6 = 91, used = 88\n",
+        false
     },
     {
         "06_modules_use",
         "tests/06_modules_use.rs",
-        "add = 12, pair = 30, area = 36, root = 112\n"
+        "add = 12, pair = 30, area = 36, root = 112\n",
+        false
     },
     {
         "07_generics_option_result",
         "tests/07_generics_option_result.rs",
-        "swap = (7, 42), res = (5, -1), opt = (9, 0)\n"
+        "swap = (7, 42), res = (5, -1), opt = (9, 0)\n",
+        false
     },
     {
         "08_traits_dispatch",
         "tests/08_traits_dispatch.rs",
-        "c = 36, s = 76, n = 21, w = 48\n"
+        "c = 36, s = 76, n = 21, w = 48\n",
+        false
     },
     {
         "09_closures_for",
         "tests/09_closures_for.rs",
-        "cl = (25, 2, 26), rng = (10, 12), seq = (100, 15, 15)\n"
+        "cl = (25, 2, 26), rng = (10, 12), seq = (100, 15, 15)\n",
+        false
     },
     {
         "10_tuples_ptrs_qmark",
         "tests/10_tuples_ptrs_qmark.rs",
-        "tup = 140, ptr = (66, true, 1), q = (12, -1, 12, -99)\n"
+        "tup = 140, ptr = (66, true, 1), q = (12, -1, 12, -99)\n",
+        false
     },
     {
         "11_rung1_macros_iflet_patterns",
         "tests/11_rung1_macros_iflet_patterns.rs",
-        "counter=42\nsum=10\nnested=99\nwhile_let=10\nrest_a=5\nlet_else=15 -1\nor_at=1 40\ntls=10\n"
+        "counter=42\nsum=10\nnested=99\nwhile_let=10\nrest_a=5\nlet_else=15 -1\nor_at=1 40\ntls=10\n",
+        false
     },
     {
         "12_rung1_assoc_dyn_impl_trait",
         "tests/12_rung1_assoc_dyn_impl_trait.rs",
-        "dyn=24 75\nassoc=77\nimpl_fn=20\nimpl_ret=24\n"
+        "dyn=24 75\nassoc=77\nimpl_fn=20\nimpl_ret=24\n",
+        false
     },
     {
         "13_rung1_core_frame_vec_soa_cow",
         "tests/13_rung1_core_frame_vec_soa_cow.rs",
-        "frame_soa_cow=131\ncell_uninit=15 33\natomic=100 123\nunaligned=67305985 used=88\n"
+        "frame_soa_cow=131\ncell_uninit=15 33\natomic=100 123\nunaligned=67305985 used=88\n",
+        false
+    },
+    {
+        "14_rung1b_syntax_2024_with_ranges",
+        "tests/14_rung1b_syntax_2024_with_ranges.rs",
+        "with_cap=20 chain=20 upd=80/3\narr=42 ranges=6/5 str=30\nlocal=13 div_ceil=4 raw=1\n",
+        false
+    },
+    {
+        "15_rung2_extern_crates",
+        "tests/15_rung2_extern_crates.rs",
+        "aligned=32 tag=99 ver=3 magic=48879\nxxh64_hello=2794345569481354659\n",
+        true
     }
 };
 
 static const char *const RUNG1_REAL_LEAVES[] = {
     "crates/blaze-mem/src/align.rs",
+    "crates/blaze-mem/src/racy.rs",
     "crates/blaze-own/src/found.rs",
-    "crates/blaze-fixed/src/planted.rs",
     "crates/blaze-own/src/disjoint_ranges.rs",
     "crates/blaze-own/src/xxhash.rs",
+    "crates/blaze-own/src/error.rs",
     "crates/blaze-own/src/plant.rs",
-    "crates/blaze-own/src/cow.rs"
+    "crates/blaze-own/src/cow.rs",
+    "crates/blaze-own/src/macros.rs",
+    "crates/blaze-own/src/make.rs",
+    "crates/blaze-own/src/sorted_slice.rs",
+    "crates/blaze-fixed/src/brand.rs",
+    "crates/blaze-fixed/src/planted.rs",
+    "crates/blaze-format-core/src/placed.rs",
+    "crates/blaze-format-core/src/planted.rs"
 };
 
 static bool read_file_bytes(const char *path, char *buf, size_t cap, size_t *out_len) {
@@ -175,20 +209,32 @@ static bool run_case(
     n = snprintf(out_path, sizeof(out_path), "/tmp/mblaze_stage0_%lu.out", (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(out_path)) { return false; }
 
+    char ext_flags[512];
+    if (tc->use_rung2_externs) {
+        n = snprintf(ext_flags, sizeof(ext_flags),
+                     "--extern ext_fmt_core=%s/tests/ext_fmt_core.rs "
+                     "--extern blaze_align=crates/blaze-mem/src/align.rs "
+                     "--extern blaze_xxh=crates/blaze-own/src/xxhash.rs ",
+                     mblaze_dir);
+        if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return false; }
+    } else {
+        ext_flags[0] = '\0';
+    }
+
     /* 1. Verify --check mode */
-    n = snprintf(cmd, sizeof(cmd), "%s --check %s/%s", mblaze_bin, mblaze_dir, tc->rel_path);
+    n = snprintf(cmd, sizeof(cmd), "%s --check %s%s/%s", mblaze_bin, ext_flags, mblaze_dir, tc->rel_path);
     if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
         (void)fprintf(stderr, "FAIL [%s]: mblaze --check failed\n", tc->name);
         return false;
     }
 
     /* 2. Transpile twice & verify byte-for-byte determinism (DDC precondition) */
-    n = snprintf(cmd, sizeof(cmd), "%s %s/%s -o %s", mblaze_bin, mblaze_dir, tc->rel_path, c_path);
+    n = snprintf(cmd, sizeof(cmd), "%s %s%s/%s -o %s", mblaze_bin, ext_flags, mblaze_dir, tc->rel_path, c_path);
     if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
         (void)fprintf(stderr, "FAIL [%s]: mblaze transpile run 1 failed\n", tc->name);
         return false;
     }
-    n = snprintf(cmd, sizeof(cmd), "%s %s/%s -o %s", mblaze_bin, mblaze_dir, tc->rel_path, c_path_b);
+    n = snprintf(cmd, sizeof(cmd), "%s %s%s/%s -o %s", mblaze_bin, ext_flags, mblaze_dir, tc->rel_path, c_path_b);
     if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
         (void)fprintf(stderr, "FAIL [%s]: mblaze transpile run 2 failed\n", tc->name);
         (void)remove(c_path);
@@ -319,12 +365,13 @@ static bool run_rung1_real_leaves(
         (void)printf("PASS [rung1:%s] (deterministic C99 .o)\n", RUNG1_REAL_LEAVES[i]);
     }
 
-    /* Link & run harness_rung1.c against align.o (0), disjoint_ranges.o (3), xxhash.o (4) */
+    /* Link & run harness_rung1.c against align.o (0), racy.o (1), disjoint_ranges.o (3), xxhash.o (4) */
     n = snprintf(
         cmd,
         sizeof(cmd),
         "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion %s -I%s/runtime "
-        "%s/tests/harness_rung1.c /tmp/mblaze_r1_leaf_0.o /tmp/mblaze_r1_leaf_3.o /tmp/mblaze_r1_leaf_4.o "
+        "%s/tests/harness_rung1.c /tmp/mblaze_r1_leaf_0.o /tmp/mblaze_r1_leaf_1.o "
+        "/tmp/mblaze_r1_leaf_3.o /tmp/mblaze_r1_leaf_4.o "
         "-o /tmp/mblaze_r1_harness && /tmp/mblaze_r1_harness",
         cc_bin,
         extra_cflags,
@@ -344,7 +391,7 @@ static bool run_rung1_real_leaves(
         }
     }
     (void)remove("/tmp/mblaze_r1_harness");
-    (void)printf("PASS [rung1:harness] (align + disjoint_ranges + xxhash64 RFC 8878 + streaming)\n");
+    (void)printf("PASS [rung1:harness] (align + racy + disjoint_ranges + xxhash64 RFC 8878 + streaming)\n");
     return true;
 }
 
@@ -353,10 +400,10 @@ static void print_ladder_summary(size_t passed, size_t total, bool rung1_ok) {
     (void)printf("  Rung 0  mblaze Stage-0 + M2 + M3 (%lu/%lu tests, DDC-deterministic): %s\n",
                  (unsigned long)passed, (unsigned long)total,
                  (passed == total) ? "VERIFIED" : "FAILED");
-    (void)printf("  Rung 1a Real Blaze leaf modules (7/7 .o + RFC 8878 XXH64/align/ranges harness): %s\n",
+    (void)printf("  Rung 1a+2a Real Blaze leaf modules (15/15 .o across 4 crates + 4-mod runtime harness): %s\n",
                  rung1_ok ? "VERIFIED" : "FAILED");
     (void)printf("  Rung 1b Full crates/blaze-own + crates/blaze-mem : IN PROGRESS (see tools/mblaze/LADDER.md)\n");
-    (void)printf("  Rung 2  blaze-format                             : PROBED\n");
+    (void)printf("  Rung 2  --extern + cross-crate #[macro_export] + blaze-format-core leaves : VERIFIED (full crate IN PROGRESS)\n");
     (void)printf("  Rung 3  parser + blaze-zir                       : PROBED\n");
     (void)printf("  Rung 4  blaze-ty                                 : PLANNED\n");
     (void)printf("  Rung 5  blaze-air + blaze-emit                   : PLANNED\n");

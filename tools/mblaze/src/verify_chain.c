@@ -347,29 +347,41 @@ typedef struct ChainTarget {
     const char *path;
     bool is_lib;
     bool relative_to_mblaze_dir;
+    bool use_rung2_externs;
+    bool harness_obj;
 } ChainTarget;
 
 static const ChainTarget TARGETS[] = {
-    { "Rung 0",  "tests/01_hello.rs",                      false, true  },
-    { "Rung 0",  "tests/02_fib_loop.rs",                   false, true  },
-    { "Rung 0",  "tests/03_enum_match.rs",                 false, true  },
-    { "Rung 0",  "tests/04_struct_methods.rs",             false, true  },
-    { "Rung 0",  "tests/05_using_alloc.rs",                false, true  },
-    { "Rung 0",  "tests/06_modules_use.rs",                false, true  },
-    { "Rung 0",  "tests/07_generics_option_result.rs",     false, true  },
-    { "Rung 0",  "tests/08_traits_dispatch.rs",            false, true  },
-    { "Rung 0",  "tests/09_closures_for.rs",               false, true  },
-    { "Rung 0",  "tests/10_tuples_ptrs_qmark.rs",          false, true  },
-    { "Rung 1",  "tests/11_rung1_macros_iflet_patterns.rs",false, true  },
-    { "Rung 1",  "tests/12_rung1_assoc_dyn_impl_trait.rs", false, true  },
-    { "Rung 1",  "tests/13_rung1_core_frame_vec_soa_cow.rs",false, true },
-    { "Rung 1a", "crates/blaze-mem/src/align.rs",          true,  false },
-    { "Rung 1a", "crates/blaze-own/src/found.rs",          true,  false },
-    { "Rung 1a", "crates/blaze-fixed/src/planted.rs",      true,  false },
-    { "Rung 1a", "crates/blaze-own/src/disjoint_ranges.rs",true,  false },
-    { "Rung 1a", "crates/blaze-own/src/xxhash.rs",         true,  false },
-    { "Rung 1a", "crates/blaze-own/src/plant.rs",          true,  false },
-    { "Rung 1a", "crates/blaze-own/src/cow.rs",            true,  false }
+    { "Rung 0",  "tests/01_hello.rs",                          false, true,  false, false },
+    { "Rung 0",  "tests/02_fib_loop.rs",                       false, true,  false, false },
+    { "Rung 0",  "tests/03_enum_match.rs",                     false, true,  false, false },
+    { "Rung 0",  "tests/04_struct_methods.rs",                 false, true,  false, false },
+    { "Rung 0",  "tests/05_using_alloc.rs",                    false, true,  false, false },
+    { "Rung 0",  "tests/06_modules_use.rs",                    false, true,  false, false },
+    { "Rung 0",  "tests/07_generics_option_result.rs",         false, true,  false, false },
+    { "Rung 0",  "tests/08_traits_dispatch.rs",                false, true,  false, false },
+    { "Rung 0",  "tests/09_closures_for.rs",                   false, true,  false, false },
+    { "Rung 0",  "tests/10_tuples_ptrs_qmark.rs",              false, true,  false, false },
+    { "Rung 1",  "tests/11_rung1_macros_iflet_patterns.rs",    false, true,  false, false },
+    { "Rung 1",  "tests/12_rung1_assoc_dyn_impl_trait.rs",     false, true,  false, false },
+    { "Rung 1",  "tests/13_rung1_core_frame_vec_soa_cow.rs",   false, true,  false, false },
+    { "Rung 1b", "tests/14_rung1b_syntax_2024_with_ranges.rs", false, true,  false, false },
+    { "Rung 2",  "tests/15_rung2_extern_crates.rs",            false, true,  true,  false },
+    { "Rung 1a", "crates/blaze-mem/src/align.rs",              true,  false, false, true  },
+    { "Rung 1b", "crates/blaze-mem/src/racy.rs",               true,  false, false, true  },
+    { "Rung 1a", "crates/blaze-own/src/found.rs",              true,  false, false, false },
+    { "Rung 1a", "crates/blaze-own/src/disjoint_ranges.rs",    true,  false, false, true  },
+    { "Rung 1a", "crates/blaze-own/src/xxhash.rs",             true,  false, false, true  },
+    { "Rung 1b", "crates/blaze-own/src/error.rs",              true,  false, false, false },
+    { "Rung 1a", "crates/blaze-own/src/plant.rs",              true,  false, false, false },
+    { "Rung 1a", "crates/blaze-own/src/cow.rs",                true,  false, false, false },
+    { "Rung 1b", "crates/blaze-own/src/macros.rs",             true,  false, false, false },
+    { "Rung 1b", "crates/blaze-own/src/make.rs",               true,  false, false, false },
+    { "Rung 1b", "crates/blaze-own/src/sorted_slice.rs",       true,  false, false, false },
+    { "Rung 1b", "crates/blaze-fixed/src/brand.rs",            true,  false, false, false },
+    { "Rung 1a", "crates/blaze-fixed/src/planted.rs",          true,  false, false, false },
+    { "Rung 2a", "crates/blaze-format-core/src/placed.rs",     true,  false, false, false },
+    { "Rung 2a", "crates/blaze-format-core/src/planted.rs",    true,  false, false, false }
 };
 
 int main(int argc, char **argv) {
@@ -480,9 +492,10 @@ int main(int argc, char **argv) {
 
     for (i = 0u; i < target_count; i += 1u) {
         char in_path[512];
+        char ext_flags[512];
         char out_a[256];
         char out_b[256];
-        char cmd[1024];
+        char cmd[2048];
         uint8_t dig_a[32];
         uint8_t dig_b[32];
         char hex_a[65];
@@ -497,17 +510,29 @@ int main(int argc, char **argv) {
         if (n < 0 || (size_t)n >= sizeof(in_path)) {
             return 1;
         }
+        if (TARGETS[i].use_rung2_externs) {
+            n = snprintf(ext_flags, sizeof(ext_flags),
+                         "--extern ext_fmt_core=%s/tests/ext_fmt_core.rs "
+                         "--extern blaze_align=crates/blaze-mem/src/align.rs "
+                         "--extern blaze_xxh=crates/blaze-own/src/xxhash.rs ",
+                         mblaze_dir);
+            if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
+        } else {
+            ext_flags[0] = '\0';
+        }
         n = snprintf(out_a, sizeof(out_a), "/tmp/mblaze_vc_a_%lu.c", (unsigned long)i);
         if (n < 0 || (size_t)n >= sizeof(out_a)) { return 1; }
         n = snprintf(out_b, sizeof(out_b), "/tmp/mblaze_vc_b_%lu.c", (unsigned long)i);
         if (n < 0 || (size_t)n >= sizeof(out_b)) { return 1; }
 
-        n = snprintf(cmd, sizeof(cmd), "%s %s%s -o %s", bin_a, TARGETS[i].is_lib ? "--lib " : "", in_path, out_a);
+        n = snprintf(cmd, sizeof(cmd), "%s %s%s%s -o %s",
+                     bin_a, TARGETS[i].is_lib ? "--lib " : "", ext_flags, in_path, out_a);
         if (n < 0 || (size_t)n >= sizeof(cmd) || system(cmd) != 0) {
             (void)fprintf(stderr, "FAIL [%s]: mblaze_ddc_a failed to transpile\n", in_path);
             return 1;
         }
-        n = snprintf(cmd, sizeof(cmd), "%s %s%s -o %s", bin_b, TARGETS[i].is_lib ? "--lib " : "", in_path, out_b);
+        n = snprintf(cmd, sizeof(cmd), "%s %s%s%s -o %s",
+                     bin_b, TARGETS[i].is_lib ? "--lib " : "", ext_flags, in_path, out_b);
         if (n < 0 || (size_t)n >= sizeof(cmd) || system(cmd) != 0) {
             (void)fprintf(stderr, "FAIL [%s]: mblaze_ddc_b failed to transpile\n", in_path);
             return 1;
@@ -534,8 +559,8 @@ int main(int argc, char **argv) {
 
         (void)printf("  [%s] %s  %s\n", TARGETS[i].rung, hex_a, in_path);
 
-        /* Compile & link Rung 1a real-crate harness objects (align=13, disjoint=16, xxhash=17) */
-        if (i == 13u || i == 16u || i == 17u) {
+        /* Compile real-crate harness objects (align, racy, disjoint_ranges, xxhash) */
+        if (TARGETS[i].harness_obj) {
             char o_path[256];
             n = snprintf(o_path, sizeof(o_path), "/tmp/mblaze_vc_leaf_%lu.o", (unsigned long)i);
             if (n < 0 || (size_t)n >= sizeof(o_path)) { return 1; }
@@ -554,23 +579,25 @@ int main(int argc, char **argv) {
         (void)remove(out_b);
     }
 
-    /* Link & run Rung-1a real-crate harness */
+    /* Link & run 4-module real-crate harness (align=15, racy=16, disjoint_ranges=18, xxhash=19) */
     {
-        char cmd[1024];
+        char cmd[2048];
         int n = snprintf(
             cmd, sizeof(cmd),
             "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -I%s/runtime "
-            "%s/tests/harness_rung1.c /tmp/mblaze_vc_leaf_13.o /tmp/mblaze_vc_leaf_16.o /tmp/mblaze_vc_leaf_17.o "
+            "%s/tests/harness_rung1.c /tmp/mblaze_vc_leaf_15.o /tmp/mblaze_vc_leaf_16.o "
+            "/tmp/mblaze_vc_leaf_18.o /tmp/mblaze_vc_leaf_19.o "
             "-o /tmp/mblaze_vc_harness && /tmp/mblaze_vc_harness",
             c2.bin, mblaze_dir, mblaze_dir
         );
         if (n < 0 || (size_t)n >= sizeof(cmd) || system(cmd) != 0) {
-            (void)fprintf(stderr, "FAIL: Rung-1a real-crate harness failed\n");
+            (void)fprintf(stderr, "FAIL: real-crate harness failed\n");
             return 1;
         }
-        (void)remove("/tmp/mblaze_vc_leaf_13.o");
+        (void)remove("/tmp/mblaze_vc_leaf_15.o");
         (void)remove("/tmp/mblaze_vc_leaf_16.o");
-        (void)remove("/tmp/mblaze_vc_leaf_17.o");
+        (void)remove("/tmp/mblaze_vc_leaf_18.o");
+        (void)remove("/tmp/mblaze_vc_leaf_19.o");
         (void)remove("/tmp/mblaze_vc_harness");
     }
 

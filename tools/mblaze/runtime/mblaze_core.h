@@ -160,10 +160,18 @@ static inline MbLayout MbLayout__pad_to_align(MbLayout self) {
  * Sequential ISO C99 atomic wrappers (zero C11 <stdatomic.h> dependency)
  * ------------------------------------------------------------------------- */
 
+typedef struct MbAtomicU8 { uint8_t val; } MbAtomicU8;
 typedef struct MbAtomicU32 { uint32_t val; } MbAtomicU32;
 typedef struct MbAtomicU64 { uint64_t val; } MbAtomicU64;
 typedef struct MbAtomicUsize { size_t val; } MbAtomicUsize;
 typedef struct MbAtomicBool { bool val; } MbAtomicBool;
+
+static inline MbAtomicU8 MbAtomicU8__new(uint8_t v) { MbAtomicU8 a; a.val = v; return a; }
+static inline uint8_t MbAtomicU8__load(const MbAtomicU8 *a) { return a->val; }
+static inline void MbAtomicU8__store(MbAtomicU8 *a, uint8_t v) { a->val = v; }
+static inline uint8_t MbAtomicU8__fetch_add(MbAtomicU8 *a, uint8_t v) { uint8_t o = a->val; a->val = (uint8_t)(o + v); return o; }
+static inline uint8_t MbAtomicU8__fetch_sub(MbAtomicU8 *a, uint8_t v) { uint8_t o = a->val; a->val = (uint8_t)(o - v); return o; }
+static inline uint8_t MbAtomicU8__swap(MbAtomicU8 *a, uint8_t v) { uint8_t o = a->val; a->val = v; return o; }
 
 static inline MbAtomicU32 MbAtomicU32__new(uint32_t v) { MbAtomicU32 a; a.val = v; return a; }
 static inline uint32_t MbAtomicU32__load(const MbAtomicU32 *a) { return a->val; }

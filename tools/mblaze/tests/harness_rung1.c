@@ -4,6 +4,7 @@
  * Links directly against object files produced by `mblaze --lib` from REAL
  * unmodified Blaze source files:
  *   - crates/blaze-mem/src/align.rs
+ *   - crates/blaze-mem/src/racy.rs
  *   - crates/blaze-own/src/disjoint_ranges.rs
  *   - crates/blaze-own/src/xxhash.rs
  *
@@ -87,6 +88,11 @@ extern uint64_t mb_fn_xxh64(MbSliceConst_u8 bytes, uint64_t seed);
 extern Xxh64 Xxh64__new(uint64_t seed);
 extern Xxh64 *Xxh64__update(Xxh64 *self, MbSliceConst_u8 bytes);
 extern uint64_t Xxh64__finish(const Xxh64 *self);
+
+/* ---- External ABI from crates/blaze-mem/src/racy.rs ---- */
+extern void mb_fn_copy_out(const uint8_t *from, MbSlice_u8 out);
+extern void mb_fn_copy_in(uint8_t *to, MbSliceConst_u8 bytes);
+extern void mb_fn_zero(uint8_t *to, size_t len);
 
 #define CHECK(cond, msg)                                                           \
     do {                                                                           \
@@ -265,6 +271,48 @@ static int test_xxhash64(void) {
     return 0;
 }
 
+static int test_racy(void) {
+    uint8_t src[96];
+    uint8_t mid[96];
+    uint8_t dst[96];
+    const size_t lens[9] = { 0u, 1u, 7u, 8u, 9u, 15u, 16u, 33u, 73u };
+    size_t li;
+    size_t off;
+    size_t i;
+
+    for (i = 0u; i < sizeof(src); i += 1u) {
+        src[i] = (uint8_t)((i * 17u + 3u) & 0xFFu);
+    }
+
+    for (li = 0u; li < 9u; li += 1u) {
+        size_t len = lens[li];
+        for (off = 0u; off < 8u; off += 1u) {
+            MbSlice_u8 out_sl;
+            memset(mid, 0xAA, sizeof(mid));
+            memset(dst, 0x55, sizeof(dst));
+
+            mb_fn_copy_in(mid + off, make_u8_slice(src + off, len));
+            out_sl.ptr = dst + off;
+            out_sl.len = len;
+            mb_fn_copy_out(mid + off, out_sl);
+            if (len > 0u) {
+                CHECK(memcmp(src + off, dst + off, len) == 0, "racy copy_in + copy_out roundtrip");
+            }
+            CHECK(mid[off + len] == 0xAAu, "racy copy_in no right-edge overwrite");
+            if (off > 0u) {
+                CHECK(mid[off - 1u] == 0xAAu, "racy copy_in no left-edge overwrite");
+            }
+
+            mb_fn_zero(mid + off, len);
+            for (i = 0u; i < len; i += 1u) {
+                CHECK(mid[off + i] == 0u, "racy zero cleared byte");
+            }
+            CHECK(mid[off + len] == 0xAAu, "racy zero no right-edge overwrite");
+        }
+    }
+    return 0;
+}
+
 int main(void) {
     if (test_align() != 0) {
         return 1;
@@ -275,6 +323,9 @@ int main(void) {
     if (test_xxhash64() != 0) {
         return 1;
     }
-    printf("RUNG1_HARNESS_OK: align + disjoint_ranges + xxhash64 (RFC 8878 + streaming)\n");
+    if (test_racy() != 0) {
+        return 1;
+    }
+    printf("RUNG1_HARNESS_OK: align + racy + disjoint_ranges + xxhash64 (RFC 8878 + streaming)\n");
     return 0;
 }
