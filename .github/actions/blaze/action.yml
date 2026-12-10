@@ -99,7 +99,7 @@ runs:
     - name: restore pinned blaze binary and toolchain shelf
       id: tools-cache
       if: inputs.install-pinned == 'true' && runner.environment != 'self-hosted'
-      uses: actions/cache/restore@v6
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.blaze/bin
@@ -113,7 +113,7 @@ runs:
     - name: restore pinned clang-23 shelf (pins/clang.json)
       id: clang-cache
       if: steps.resolve.outputs.need-clang == 'true' && runner.environment != 'self-hosted'
-      uses: actions/cache/restore@v6
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.blaze/toolchain/clang
         key: ${{ steps.resolve.outputs.clang-key }}
@@ -153,7 +153,7 @@ runs:
     # Save tools cache immediately on miss so a failing check/test never loses the downloaded release.
     - name: save pinned blaze binary and toolchain shelf
       if: inputs.install-pinned == 'true' && runner.environment != 'self-hosted' && steps.tools-cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v6
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.blaze/bin
@@ -163,7 +163,7 @@ runs:
 
     - name: save pinned clang-23 shelf (pins/clang.json)
       if: steps.resolve.outputs.need-clang == 'true' && runner.environment != 'self-hosted' && steps.clang-cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v6
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.blaze/toolchain/clang
         key: ${{ steps.resolve.outputs.clang-key }}
@@ -172,7 +172,7 @@ runs:
     - name: restore incremental blaze store
       id: store-cache
       if: inputs.cache-store == 'true' && runner.environment != 'self-hosted'
-      uses: actions/cache/restore@v6
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.blaze/store
@@ -196,7 +196,7 @@ runs:
     - name: restore immutable warmed stdlib seed
       id: warm-stdlib-cache
       if: inputs.warm-toolchain == 'true' && inputs.cache-store == 'true' && runner.environment != 'self-hosted' && steps.store-cache.outputs.cache-matched-key == ''
-      uses: actions/cache/restore@v6
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.blaze/store
@@ -220,7 +220,7 @@ runs:
     # Immediately save clean stdlib-only seed before any repo build runs so future cold branches hit in ~2s.
     - name: save immutable warmed stdlib seed
       if: inputs.warm-toolchain == 'true' && inputs.cache-store == 'true' && runner.environment != 'self-hosted' && steps.store-cache.outputs.cache-matched-key == '' && steps.warm-stdlib-cache.outputs.cache-hit != 'true' && steps.warm.outputs.ran-warm == 'true'
-      uses: actions/cache/save@v6
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.blaze/store
