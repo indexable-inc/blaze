@@ -13,6 +13,7 @@ Blaze is a full-stack 2040 Rust toolchain and runtime (language, comptime, stand
 ## Non-Negotiables
 
 - **No silent fallbacks or stubs:** fail loudly naming what broke and where; put any compile failure or unchecked item at the top of your reply.
+- **Primitives over compiler magic:** build features in `bstd` using existing language primitives (`comptime`/`inline for`, `#[blaze::reflect]`, `using`, `machine`, `#[blaze::linear]`) rather than compiler special cases; touch the compiler only to add or strengthen a general primitive that `bstd` cannot express.
 - **Protect the shared store:** never bypass a broken `~/.blaze/store` with a scratch `/tmp` home — stop and fix the store bug as P0.
 - **Work on the Mac; delegate from the root:** sync `origin/main` first; the root coordinator only delegates to subagents; land through PRs quoting an exact-tree `blaze-smoke 2` run.
 
