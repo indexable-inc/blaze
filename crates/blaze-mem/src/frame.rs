@@ -71,9 +71,11 @@ mod shelf_tests;
 pub use grow::{Abandoned, abandoned_on_thread};
 pub use table::{FrameTable, TableRefused};
 
-/// The most one frame holds unless made with [`Frame::with_reserve`]: what one task may take.
+/// The most one frame holds unless made with [`Frame::with_reserve`]: unbounded on 64-bit targets
+/// so the kernel's actual memory limit is the one ceiling (never an arbitrary 4 GiB soft cap),
+/// while callers needing an explicit budget still pass it to [`Frame::with_reserve`] / [`Frame::child`].
 #[cfg(target_pointer_width = "64")]
-pub const FRAME_RESERVE: usize = 4 << 30;
+pub const FRAME_RESERVE: usize = usize::MAX;
 
 /// The most one frame holds on a 32-bit target: 16 MB. There (wasm32) a reservation is memory
 /// taken whole, and the whole address space is 4 GB.

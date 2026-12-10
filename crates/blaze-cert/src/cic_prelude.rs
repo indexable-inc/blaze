@@ -2863,10 +2863,732 @@ fn mk_div_fuel_zero_case<'a>(
     Ok(env.mk_apps(eq_rec_01, &[nat_c, zero_c, m, minor, mul_0b, zm_sym]))
 }
 
+/// Shared handles for constructive Euclidean division & `Word.eq` symmetry theorems.
+struct WordDivCtx {
+    one_lvl: LevelId,
+    prop: ExprId,
+    true_c: ExprId,
+    true_intro_c: ExprId,
+    false_c: ExprId,
+    false_rec_0: ExprId,
+    eq_rec_01: ExprId,
+    bool_c: ExprId,
+    bf_c: ExprId,
+    bt_c: ExprId,
+    bool_rec_0: ExprId,
+    bool_rec_1: ExprId,
+    bcond_1: ExprId,
+    nat_c: ExprId,
+    zero_c: ExprId,
+    succ_c: ExprId,
+    nat_rec_0: ExprId,
+    add_c: ExprId,
+    sub_c: ExprId,
+    mul_c: ExprId,
+    ble_c: ExprId,
+    beq_c: ExprId,
+    div_fuel_c: ExprId,
+    add_comm_c: ExprId,
+    add_assoc_c: ExprId,
+    sub_ss_c: ExprId,
+    word_c: ExprId,
+    word0: ExprId,
+    word_eq_c: ExprId,
+    word_mul_c: ExprId,
+    word_div_c: ExprId,
+    word_rem_c: ExprId,
+}
+
+/// 1. `Bool.false_ne_true_elim : ∀ (P : Prop), Eq Bool Bool.false Bool.true → P`
+fn install_false_ne_true<'a>(
+    env: &mut KernelEnv<'a>,
+    logic: &CoreLogic,
+    c: &WordDivCtx,
+) -> Result<ExprId, KernelError> {
+    let thm_false_ne_true = env.intern_name("Bool.false_ne_true_elim");
+    let p = fresh(env, c.prop);
+    let h_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, c.bf_c, c.bt_c);
+    let h = fresh(env, h_ty);
+    let ty = pis(env, &[p, h], p.expr)?;
+
+    let b_m = fresh(env, c.bool_c);
+    let const_prop_m = lam(env, b_m, c.prop)?;
+    let b_v = fresh(env, c.bool_c);
+    let hb_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, c.bf_c, b_v.expr);
+    let hb_v = fresh(env, hb_ty);
+    let disc_b = env.mk_apps(c.bool_rec_1, &[const_prop_m, c.true_c, c.false_c, b_v.expr]);
+    let eq_motive = lams(env, &[b_v, hb_v], disc_b)?;
+    let h_false = env.mk_apps(c.eq_rec_01, &[c.bool_c, c.bf_c, eq_motive, c.true_intro_c, c.bt_c, h.expr]);
+
+    let f_v = fresh(env, c.false_c);
+    let f_motive = lam(env, f_v, p.expr)?;
+    let elim = env.mk_apps(c.false_rec_0, &[f_motive, h_false]);
+    let pf = lams(env, &[p, h], elim)?;
+    check_def(env, thm_false_ne_true, &[], ty, pf, true)?;
+    Ok(env.mk_const(thm_false_ne_true, &[]))
+}
+
+/// 2. `Word.eq_symm : ∀ (a b : Word), Eq Bool (Word.eq a b) Bool.true → Eq Bool (Word.eq b a) Bool.true`
+fn install_word_eq_symm<'a>(
+    env: &mut KernelEnv<'a>,
+    logic: &CoreLogic,
+    c: &WordDivCtx,
+    fnt_c: ExprId,
+) -> Result<NameId, KernelError> {
+    let thm_word_eq_symm = env.intern_name("Word.eq_symm");
+    let a = fresh(env, c.word_c);
+    let b = fresh(env, c.word_c);
+    let eq_ab = env.mk_apps(c.word_eq_c, &[a.expr, b.expr]);
+    let eq_ba = env.mk_apps(c.word_eq_c, &[b.expr, a.expr]);
+    let h_ab = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_ab, c.bt_c);
+    let h_ba = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_ba, c.bt_c);
+    let body_ab = arrow(env, h_ab, h_ba)?;
+    let ty = pis(env, &[a, b], body_ab)?;
+
+    let motive_a_body = pi(env, b, body_ab)?;
+    let motive_a = lam(env, a, motive_a_body)?;
+
+    // Base a = 0: Nat.rec on b
+    let b0 = fresh(env, c.nat_c);
+    let eq_0b = env.mk_apps(c.beq_c, &[c.zero_c, b0.expr]);
+    let eq_b0 = env.mk_apps(c.beq_c, &[b0.expr, c.zero_c]);
+    let h_0b_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_0b, c.bt_c);
+    let h_b0_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_b0, c.bt_c);
+    let m_b0_body = arrow(env, h_0b_ty, h_b0_ty)?;
+    let m_b0 = lam(env, b0, m_b0_body)?;
+    let eq_tt = logic.eq_expr(env, c.one_lvl, c.bool_c, c.bt_c, c.bt_c);
+    let h_00 = fresh(env, eq_tt);
+    let refl_bt = logic.refl_expr(env, c.one_lvl, c.bool_c, c.bt_c);
+    let base_00 = lam(env, h_00, refl_bt)?;
+    let bk = fresh(env, c.nat_c);
+    let bk_eq_0 = env.mk_apps(c.beq_c, &[c.zero_c, bk.expr]);
+    let bk_eq_1 = env.mk_apps(c.beq_c, &[bk.expr, c.zero_c]);
+    let p_bk0 = logic.eq_expr(env, c.one_lvl, c.bool_c, bk_eq_0, c.bt_c);
+    let p_bk1 = logic.eq_expr(env, c.one_lvl, c.bool_c, bk_eq_1, c.bt_c);
+    let ih_bk_ty = arrow(env, p_bk0, p_bk1)?;
+    let ih_bk = fresh(env, ih_bk_ty);
+    let sbk = env.mk_app(c.succ_c, bk.expr);
+    let beq_0_sbk = env.mk_apps(c.beq_c, &[c.zero_c, sbk]);
+    let beq_sbk_0 = env.mk_apps(c.beq_c, &[sbk, c.zero_c]);
+    let h_0s_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_0_sbk, c.bt_c);
+    let g_s0_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_sbk_0, c.bt_c);
+    let h_0s = fresh(env, h_0s_ty);
+    let elim_0s = env.mk_apps(fnt_c, &[g_s0_ty, h_0s.expr]);
+    let step_0s = lams(env, &[bk, ih_bk, h_0s], elim_0s)?;
+    let base_a = env.mk_apps(c.nat_rec_0, &[m_b0, base_00, step_0s]);
+
+    // Step a = succ a': Nat.rec on b
+    let a_k = fresh(env, c.nat_c);
+    let b_ih = fresh(env, c.nat_c);
+    let ak_b = env.mk_apps(c.beq_c, &[a_k.expr, b_ih.expr]);
+    let b_ak = env.mk_apps(c.beq_c, &[b_ih.expr, a_k.expr]);
+    let p_ak_b = logic.eq_expr(env, c.one_lvl, c.bool_c, ak_b, c.bt_c);
+    let p_b_ak = logic.eq_expr(env, c.one_lvl, c.bool_c, b_ak, c.bt_c);
+    let ih_a_inner = arrow(env, p_ak_b, p_b_ak)?;
+    let ih_a_ty = pi(env, b_ih, ih_a_inner)?;
+    let ih_a = fresh(env, ih_a_ty);
+    let sak = env.mk_app(c.succ_c, a_k.expr);
+
+    let bs = fresh(env, c.nat_c);
+    let eq_sb = env.mk_apps(c.beq_c, &[sak, bs.expr]);
+    let eq_bs = env.mk_apps(c.beq_c, &[bs.expr, sak]);
+    let p_sb = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_sb, c.bt_c);
+    let p_bs = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_bs, c.bt_c);
+    let m_bs_body = arrow(env, p_sb, p_bs)?;
+    let m_bs = lam(env, bs, m_bs_body)?;
+
+    let beq_sak_0 = env.mk_apps(c.beq_c, &[sak, c.zero_c]);
+    let beq_0_sak = env.mk_apps(c.beq_c, &[c.zero_c, sak]);
+    let h_s0_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_sak_0, c.bt_c);
+    let g_0s_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_0_sak, c.bt_c);
+    let h_s0 = fresh(env, h_s0_ty);
+    let elim_s0 = env.mk_apps(fnt_c, &[g_0s_ty, h_s0.expr]);
+    let base_s0 = lam(env, h_s0, elim_s0)?;
+
+    let b2 = fresh(env, c.nat_c);
+    let beq_sak_b2 = env.mk_apps(c.beq_c, &[sak, b2.expr]);
+    let beq_b2_sak = env.mk_apps(c.beq_c, &[b2.expr, sak]);
+    let p_sak_b2 = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_sak_b2, c.bt_c);
+    let p_b2_sak = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_b2_sak, c.bt_c);
+    let ih_b2_ty = arrow(env, p_sak_b2, p_b2_sak)?;
+    let ih_b2 = fresh(env, ih_b2_ty);
+    let sb2 = env.mk_app(c.succ_c, b2.expr);
+    let beq_sak_sb2 = env.mk_apps(c.beq_c, &[sak, sb2]);
+    let h_ss_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_sak_sb2, c.bt_c);
+    let h_ss = fresh(env, h_ss_ty);
+    let call_ih = env.mk_apps(ih_a.expr, &[b2.expr, h_ss.expr]);
+    let step_ss = lams(env, &[b2, ih_b2, h_ss], call_ih)?;
+
+    let step_a_body = env.mk_apps(c.nat_rec_0, &[m_bs, base_s0, step_ss]);
+    let step_a = lams(env, &[a_k, ih_a], step_a_body)?;
+
+    let pf = env.mk_apps(c.nat_rec_0, &[motive_a, base_a, step_a]);
+    check_def(env, thm_word_eq_symm, &[], ty, pf, true)?;
+    Ok(thm_word_eq_symm)
+}
+
+/// 3. `Nat.zero_mul : ∀ n, Nat.mul 0 n = 0`
+fn install_nat_zero_mul<'a>(
+    env: &mut KernelEnv<'a>,
+    logic: &CoreLogic,
+    c: &WordDivCtx,
+) -> Result<ExprId, KernelError> {
+    let thm_nat_zero_mul = env.intern_name("Nat.zero_mul");
+    let n = fresh(env, c.nat_c);
+    let lhs = env.mk_apps(c.mul_c, &[c.zero_c, n.expr]);
+    let eq_0 = logic.eq_expr(env, c.one_lvl, c.nat_c, lhs, c.zero_c);
+    let ty = pi(env, n, eq_0)?;
+    let motive = lam(env, n, eq_0)?;
+    let base = logic.refl_expr(env, c.one_lvl, c.nat_c, c.zero_c);
+    let k = fresh(env, c.nat_c);
+    let mul_0k = env.mk_apps(c.mul_c, &[c.zero_c, k.expr]);
+    let ih_ty = logic.eq_expr(env, c.one_lvl, c.nat_c, mul_0k, c.zero_c);
+    let ih = fresh(env, ih_ty);
+    let step = lams(env, &[k, ih], ih.expr)?;
+    let pf = env.mk_apps(c.nat_rec_0, &[motive, base, step]);
+    check_def(env, thm_nat_zero_mul, &[], ty, pf, true)?;
+    Ok(env.mk_const(thm_nat_zero_mul, &[]))
+}
+
+/// 4. `Nat.succ_mul : ∀ m n, Nat.mul (Nat.succ m) n = Nat.add (Nat.mul m n) n`
+fn install_nat_succ_mul<'a>(
+    env: &mut KernelEnv<'a>,
+    logic: &CoreLogic,
+    c: &WordDivCtx,
+) -> Result<ExprId, KernelError> {
+    let thm_nat_succ_mul = env.intern_name("Nat.succ_mul");
+    let m = fresh(env, c.nat_c);
+    let n = fresh(env, c.nat_c);
+    let sm = env.mk_app(c.succ_c, m.expr);
+    let lhs = env.mk_apps(c.mul_c, &[sm, n.expr]);
+    let mn = env.mk_apps(c.mul_c, &[m.expr, n.expr]);
+    let rhs = env.mk_apps(c.add_c, &[mn, n.expr]);
+    let eq_lr = logic.eq_expr(env, c.one_lvl, c.nat_c, lhs, rhs);
+    let ty = pis(env, &[m, n], eq_lr)?;
+
+    let motive = lam(env, n, eq_lr)?;
+    let base = logic.refl_expr(env, c.one_lvl, c.nat_c, c.zero_c);
+
+    let k = fresh(env, c.nat_c);
+    let sm_k = env.mk_apps(c.mul_c, &[sm, k.expr]);
+    let m_k = env.mk_apps(c.mul_c, &[m.expr, k.expr]);
+    let mk_plus_k = env.mk_apps(c.add_c, &[m_k, k.expr]);
+    let ih_ty = logic.eq_expr(env, c.one_lvl, c.nat_c, sm_k, mk_plus_k);
+    let ih = fresh(env, ih_ty);
+
+    let z = fresh(env, c.nat_c);
+    let z_plus_m = env.mk_apps(c.add_c, &[z.expr, m.expr]);
+    let fn_add_m = lam(env, z, z_plus_m)?;
+    let t0 = env.mk_apps(c.add_c, &[sm_k, m.expr]);
+    let t1 = env.mk_apps(c.add_c, &[mk_plus_k, m.expr]);
+    let p1 = logic.congr_arg_expr(env, c.one_lvl, c.one_lvl, c.nat_c, c.nat_c, fn_add_m, sm_k, mk_plus_k, ih.expr);
+
+    let k_plus_m = env.mk_apps(c.add_c, &[k.expr, m.expr]);
+    let t2 = env.mk_apps(c.add_c, &[m_k, k_plus_m]);
+    let p2 = env.mk_apps(c.add_assoc_c, &[m_k, k.expr, m.expr]);
+
+    let m_plus_k = env.mk_apps(c.add_c, &[m.expr, k.expr]);
+    let t3 = env.mk_apps(c.add_c, &[m_k, m_plus_k]);
+    let z2 = fresh(env, c.nat_c);
+    let mk_plus_z2 = env.mk_apps(c.add_c, &[m_k, z2.expr]);
+    let fn_mk_add = lam(env, z2, mk_plus_z2)?;
+    let comm_km = env.mk_apps(c.add_comm_c, &[k.expr, m.expr]);
+    let p3 = logic.congr_arg_expr(env, c.one_lvl, c.one_lvl, c.nat_c, c.nat_c, fn_mk_add, k_plus_m, m_plus_k, comm_km);
+
+    let mk_plus_m = env.mk_apps(c.add_c, &[m_k, m.expr]);
+    let t4 = env.mk_apps(c.add_c, &[mk_plus_m, k.expr]);
+    let assoc_mk = env.mk_apps(c.add_assoc_c, &[m_k, m.expr, k.expr]);
+    let p4 = logic.symm_expr(env, c.one_lvl, c.nat_c, t4, t3, assoc_mk);
+
+    let p12 = logic.trans_expr(env, c.one_lvl, c.nat_c, t0, t1, t2, p1, p2);
+    let p123 = logic.trans_expr(env, c.one_lvl, c.nat_c, t0, t2, t3, p12, p3);
+    let p1234 = logic.trans_expr(env, c.one_lvl, c.nat_c, t0, t3, t4, p123, p4);
+    let step_body = logic.congr_arg_expr(env, c.one_lvl, c.one_lvl, c.nat_c, c.nat_c, c.succ_c, t0, t4, p1234);
+
+    let step = lams(env, &[k, ih], step_body)?;
+    let rec_app = env.mk_apps(c.nat_rec_0, &[motive, base, step]);
+    let pf = lam(env, m, rec_app)?;
+    check_def(env, thm_nat_succ_mul, &[], ty, pf, true)?;
+    Ok(env.mk_const(thm_nat_succ_mul, &[]))
+}
+
+/// 5. `Nat.ble_add_of_ble_sub`
+fn install_nat_ble_add_of_ble_sub<'a>(
+    env: &mut KernelEnv<'a>,
+    logic: &CoreLogic,
+    c: &WordDivCtx,
+    fnt_c: ExprId,
+) -> Result<ExprId, KernelError> {
+    let thm_ble_add = env.intern_name("Nat.ble_add_of_ble_sub");
+    let b = fresh(env, c.nat_c);
+    let a = fresh(env, c.nat_c);
+    let x = fresh(env, c.nat_c);
+    let ble_ba = env.mk_apps(c.ble_c, &[b.expr, a.expr]);
+    let p_ba = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_ba, c.bt_c);
+    let sub_ab = env.mk_apps(c.sub_c, &[a.expr, b.expr]);
+    let ble_x_sub = env.mk_apps(c.ble_c, &[x.expr, sub_ab]);
+    let p_sub = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_x_sub, c.bt_c);
+    let add_xb = env.mk_apps(c.add_c, &[x.expr, b.expr]);
+    let ble_add_a = env.mk_apps(c.ble_c, &[add_xb, a.expr]);
+    let p_goal = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_add_a, c.bt_c);
+    let inner = arrow2(env, p_ba, p_sub, p_goal)?;
+    let body_b = pis(env, &[a, x], inner)?;
+    let ty = pi(env, b, body_b)?;
+    let motive_b = lam(env, b, body_b)?;
+
+    // Base b = 0: λ a x _ h_sub => h_sub
+    let a0 = fresh(env, c.nat_c);
+    let x0 = fresh(env, c.nat_c);
+    let ble_0_a0 = env.mk_apps(c.ble_c, &[c.zero_c, a0.expr]);
+    let h0_ba_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_0_a0, c.bt_c);
+    let h0_ba = fresh(env, h0_ba_ty);
+    let sub_a0_0 = env.mk_apps(c.sub_c, &[a0.expr, c.zero_c]);
+    let ble_x0_sub = env.mk_apps(c.ble_c, &[x0.expr, sub_a0_0]);
+    let h0_sub_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_x0_sub, c.bt_c);
+    let h0_sub = fresh(env, h0_sub_ty);
+    let base_b = lams(env, &[a0, x0, h0_ba, h0_sub], h0_sub.expr)?;
+
+    // Step b = succ b': Nat.rec on a
+    let b_k = fresh(env, c.nat_c);
+    let a_ih = fresh(env, c.nat_c);
+    let x_ih = fresh(env, c.nat_c);
+    let ih_b_ty = {
+        let e_ba = env.mk_apps(c.ble_c, &[b_k.expr, a_ih.expr]);
+        let q_ba = logic.eq_expr(env, c.one_lvl, c.bool_c, e_ba, c.bt_c);
+        let e_sub0 = env.mk_apps(c.sub_c, &[a_ih.expr, b_k.expr]);
+        let e_sub = env.mk_apps(c.ble_c, &[x_ih.expr, e_sub0]);
+        let q_sub = logic.eq_expr(env, c.one_lvl, c.bool_c, e_sub, c.bt_c);
+        let e_add0 = env.mk_apps(c.add_c, &[x_ih.expr, b_k.expr]);
+        let e_add = env.mk_apps(c.ble_c, &[e_add0, a_ih.expr]);
+        let q_goal = logic.eq_expr(env, c.one_lvl, c.bool_c, e_add, c.bt_c);
+        let arr = arrow2(env, q_ba, q_sub, q_goal)?;
+        pis(env, &[a_ih, x_ih], arr)?
+    };
+    let ih_b = fresh(env, ih_b_ty);
+    let sbk = env.mk_app(c.succ_c, b_k.expr);
+
+    let a_m = fresh(env, c.nat_c);
+    let x_m = fresh(env, c.nat_c);
+    let ma_body = {
+        let e_ba = env.mk_apps(c.ble_c, &[sbk, a_m.expr]);
+        let q_ba = logic.eq_expr(env, c.one_lvl, c.bool_c, e_ba, c.bt_c);
+        let e_sub0 = env.mk_apps(c.sub_c, &[a_m.expr, sbk]);
+        let e_sub = env.mk_apps(c.ble_c, &[x_m.expr, e_sub0]);
+        let q_sub = logic.eq_expr(env, c.one_lvl, c.bool_c, e_sub, c.bt_c);
+        let e_add0 = env.mk_apps(c.add_c, &[x_m.expr, sbk]);
+        let e_add = env.mk_apps(c.ble_c, &[e_add0, a_m.expr]);
+        let q_goal = logic.eq_expr(env, c.one_lvl, c.bool_c, e_add, c.bt_c);
+        let arr = arrow2(env, q_ba, q_sub, q_goal)?;
+        pi(env, x_m, arr)?
+    };
+    let motive_a = lam(env, a_m, ma_body)?;
+
+    // a = 0: ble (succ b') 0 = false = true -> False.rec
+    let x_a0 = fresh(env, c.nat_c);
+    let ble_sbk_0 = env.mk_apps(c.ble_c, &[sbk, c.zero_c]);
+    let h_ba0_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_sbk_0, c.bt_c);
+    let h_ba0 = fresh(env, h_ba0_ty);
+    let sub_0_sbk = env.mk_apps(c.sub_c, &[c.zero_c, sbk]);
+    let ble_xa0_sub = env.mk_apps(c.ble_c, &[x_a0.expr, sub_0_sbk]);
+    let h_sub0_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_xa0_sub, c.bt_c);
+    let h_sub0 = fresh(env, h_sub0_ty);
+    let add_xa0_sbk = env.mk_apps(c.add_c, &[x_a0.expr, sbk]);
+    let ble_xa0_0 = env.mk_apps(c.ble_c, &[add_xa0_sbk, c.zero_c]);
+    let g_a0 = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_xa0_0, c.bt_c);
+    let elim_a0 = env.mk_apps(fnt_c, &[g_a0, h_ba0.expr]);
+    let base_a = lams(env, &[x_a0, h_ba0, h_sub0], elim_a0)?;
+
+    // a = succ a': transport h_sub along Nat.sub_succ_succ a' b', apply ih_b a' x
+    let a_k = fresh(env, c.nat_c);
+    let x_ih_a = fresh(env, c.nat_c);
+    let ih_a_ty = {
+        let e_ba = env.mk_apps(c.ble_c, &[sbk, a_k.expr]);
+        let q_ba = logic.eq_expr(env, c.one_lvl, c.bool_c, e_ba, c.bt_c);
+        let e_sub0 = env.mk_apps(c.sub_c, &[a_k.expr, sbk]);
+        let e_sub = env.mk_apps(c.ble_c, &[x_ih_a.expr, e_sub0]);
+        let q_sub = logic.eq_expr(env, c.one_lvl, c.bool_c, e_sub, c.bt_c);
+        let e_add0 = env.mk_apps(c.add_c, &[x_ih_a.expr, sbk]);
+        let e_add = env.mk_apps(c.ble_c, &[e_add0, a_k.expr]);
+        let q_goal = logic.eq_expr(env, c.one_lvl, c.bool_c, e_add, c.bt_c);
+        let arr = arrow2(env, q_ba, q_sub, q_goal)?;
+        pi(env, x_ih_a, arr)?
+    };
+    let ih_a = fresh(env, ih_a_ty);
+    let sak = env.mk_app(c.succ_c, a_k.expr);
+    let x_s = fresh(env, c.nat_c);
+    let ble_sbk_sak = env.mk_apps(c.ble_c, &[sbk, sak]);
+    let h_bas_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_sbk_sak, c.bt_c);
+    let h_bas = fresh(env, h_bas_ty);
+    let sub_ss_lhs = env.mk_apps(c.sub_c, &[sak, sbk]);
+    let sub_ss_rhs = env.mk_apps(c.sub_c, &[a_k.expr, b_k.expr]);
+    let ble_xs_lhs = env.mk_apps(c.ble_c, &[x_s.expr, sub_ss_lhs]);
+    let h_subs_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_xs_lhs, c.bt_c);
+    let h_subs = fresh(env, h_subs_ty);
+
+    let t_v = fresh(env, c.nat_c);
+    let ht_ty = logic.eq_expr(env, c.one_lvl, c.nat_c, sub_ss_lhs, t_v.expr);
+    let ht_v = fresh(env, ht_ty);
+    let ble_xs_t = env.mk_apps(c.ble_c, &[x_s.expr, t_v.expr]);
+    let eq_m_body = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_xs_t, c.bt_c);
+    let eq_m = lams(env, &[t_v, ht_v], eq_m_body)?;
+    let pf_sub_ss = env.mk_apps(c.sub_ss_c, &[a_k.expr, b_k.expr]);
+    let h_sub_transported =
+        env.mk_apps(c.eq_rec_01, &[c.nat_c, sub_ss_lhs, eq_m, h_subs.expr, sub_ss_rhs, pf_sub_ss]);
+    let step_a_body = env.mk_apps(ih_b.expr, &[a_k.expr, x_s.expr, h_bas.expr, h_sub_transported]);
+    let step_a = lams(env, &[a_k, ih_a, x_s, h_bas, h_subs], step_a_body)?;
+
+    let step_b_body = env.mk_apps(c.nat_rec_0, &[motive_a, base_a, step_a]);
+    let step_b = lams(env, &[b_k, ih_b], step_b_body)?;
+
+    let pf = env.mk_apps(c.nat_rec_0, &[motive_b, base_b, step_b]);
+    check_def(env, thm_ble_add, &[], ty, pf, true)?;
+    Ok(env.mk_const(thm_ble_add, &[]))
+}
+
+/// 6. `Nat.divFuel_mul_ble : ∀ fuel a b, Nat.ble (Nat.mul (Nat.divFuel fuel a b) b) a = true`
+fn install_nat_div_fuel_mul_ble<'a>(
+    env: &mut KernelEnv<'a>,
+    logic: &CoreLogic,
+    c: &WordDivCtx,
+    zero_mul_c: ExprId,
+    succ_mul_c: ExprId,
+    ble_add_c: ExprId,
+) -> Result<ExprId, KernelError> {
+    let thm_div_fuel_ble = env.intern_name("Nat.divFuel_mul_ble");
+    let f = fresh(env, c.nat_c);
+    let a = fresh(env, c.nat_c);
+    let b = fresh(env, c.nat_c);
+    let q_f = env.mk_apps(c.div_fuel_c, &[f.expr, a.expr, b.expr]);
+    let qb_f = env.mk_apps(c.mul_c, &[q_f, b.expr]);
+    let ble_qb_a = env.mk_apps(c.ble_c, &[qb_f, a.expr]);
+    let eq_f = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_qb_a, c.bt_c);
+    let body_f = pis(env, &[a, b], eq_f)?;
+    let ty = pi(env, f, body_f)?;
+    let motive_f = lam(env, f, body_f)?;
+
+    // Base fuel = 0
+    let a0 = fresh(env, c.nat_c);
+    let b0 = fresh(env, c.nat_c);
+    let z0_body = mk_div_fuel_zero_case(
+        env, logic, c.one_lvl, c.nat_c, c.zero_c, c.bool_c, c.bt_c, c.mul_c, c.ble_c, zero_mul_c, c.eq_rec_01,
+        a0.expr, b0.expr,
+    )?;
+    let base_f = lams(env, &[a0, b0], z0_body)?;
+
+    // Step fuel = succ f'
+    let f_k = fresh(env, c.nat_c);
+    let a_ih = fresh(env, c.nat_c);
+    let b_ih = fresh(env, c.nat_c);
+    let ih_f_ty = {
+        let q = env.mk_apps(c.div_fuel_c, &[f_k.expr, a_ih.expr, b_ih.expr]);
+        let qb = env.mk_apps(c.mul_c, &[q, b_ih.expr]);
+        let ble_q = env.mk_apps(c.ble_c, &[qb, a_ih.expr]);
+        let e = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_q, c.bt_c);
+        pis(env, &[a_ih, b_ih], e)?
+    };
+    let ih_f = fresh(env, ih_f_ty);
+
+    let a_s = fresh(env, c.nat_c);
+    let b_s = fresh(env, c.nat_c);
+    let ble_ba = env.mk_apps(c.ble_c, &[b_s.expr, a_s.expr]);
+    let a_sub_b = env.mk_apps(c.sub_c, &[a_s.expr, b_s.expr]);
+    let q_sub = env.mk_apps(c.div_fuel_c, &[f_k.expr, a_sub_b, b_s.expr]);
+    let sq_sub = env.mk_app(c.succ_c, q_sub);
+
+    // Bool.rec on `c : Bool` with hypothesis `hc : ble b a = c`
+    let c_v = fresh(env, c.bool_c);
+    let hc_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_ba, c_v.expr);
+    let cond_c = env.mk_apps(c.bcond_1, &[c.nat_c, c_v.expr, sq_sub, c.zero_c]);
+    let mul_cond = env.mk_apps(c.mul_c, &[cond_c, b_s.expr]);
+    let ble_mul_a = env.mk_apps(c.ble_c, &[mul_cond, a_s.expr]);
+    let goal_c = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_mul_a, c.bt_c);
+    let arr_c = arrow(env, hc_ty, goal_c)?;
+    let motive_c = lam(env, c_v, arr_c)?;
+
+    // c = false: cond false sq_sub 0 ≡ 0
+    let hc_f_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_ba, c.bf_c);
+    let hc_f = fresh(env, hc_f_ty);
+    let pf_c_false_body = mk_div_fuel_zero_case(
+        env, logic, c.one_lvl, c.nat_c, c.zero_c, c.bool_c, c.bt_c, c.mul_c, c.ble_c, zero_mul_c, c.eq_rec_01,
+        a_s.expr, b_s.expr,
+    )?;
+    let pf_c_false = lam(env, hc_f, pf_c_false_body)?;
+
+    // c = true: cond true sq_sub 0 ≡ succ q_sub
+    let hc_t_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_ba, c.bt_c);
+    let hc_t = fresh(env, hc_t_ty);
+    let ih_sub = env.mk_apps(ih_f.expr, &[a_sub_b, b_s.expr]);
+    let qb_sub = env.mk_apps(c.mul_c, &[q_sub, b_s.expr]);
+    let h_add = env.mk_apps(ble_add_c, &[b_s.expr, a_s.expr, qb_sub, hc_t.expr, ih_sub]);
+    let mul_sq = env.mk_apps(c.mul_c, &[sq_sub, b_s.expr]);
+    let add_qb_b = env.mk_apps(c.add_c, &[qb_sub, b_s.expr]);
+    let sm_eq = env.mk_apps(succ_mul_c, &[q_sub, b_s.expr]);
+    let sm_sym = logic.symm_expr(env, c.one_lvl, c.nat_c, mul_sq, add_qb_b, sm_eq);
+    let t2 = fresh(env, c.nat_c);
+    let ht2_ty = logic.eq_expr(env, c.one_lvl, c.nat_c, add_qb_b, t2.expr);
+    let ht2 = fresh(env, ht2_ty);
+    let ble_t2_a = env.mk_apps(c.ble_c, &[t2.expr, a_s.expr]);
+    let m_sm_body = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_t2_a, c.bt_c);
+    let m_sm = lams(env, &[t2, ht2], m_sm_body)?;
+    let pf_c_true_body = env.mk_apps(c.eq_rec_01, &[c.nat_c, add_qb_b, m_sm, h_add, mul_sq, sm_sym]);
+    let pf_c_true = lam(env, hc_t, pf_c_true_body)?;
+
+    let refl_ble_ba = logic.refl_expr(env, c.one_lvl, c.bool_c, ble_ba);
+    let step_f_body = env.mk_apps(c.bool_rec_0, &[motive_c, pf_c_false, pf_c_true, ble_ba, refl_ble_ba]);
+    let step_f = lams(env, &[f_k, ih_f, a_s, b_s], step_f_body)?;
+
+    let pf = env.mk_apps(c.nat_rec_0, &[motive_f, base_f, step_f]);
+    check_def(env, thm_div_fuel_ble, &[], ty, pf, true)?;
+    Ok(env.mk_const(thm_div_fuel_ble, &[]))
+}
+
+/// 7. `Nat.ble_sub_zero_beq`
+fn install_nat_ble_sub_zero_beq<'a>(
+    env: &mut KernelEnv<'a>,
+    logic: &CoreLogic,
+    c: &WordDivCtx,
+    fnt_c: ExprId,
+) -> Result<ExprId, KernelError> {
+    let thm_ble_sub_zero = env.intern_name("Nat.ble_sub_zero_beq");
+    let x = fresh(env, c.nat_c);
+    let y = fresh(env, c.nat_c);
+    let ble_yx = env.mk_apps(c.ble_c, &[y.expr, x.expr]);
+    let p_ble = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_yx, c.bt_c);
+    let sub_xy = env.mk_apps(c.sub_c, &[x.expr, y.expr]);
+    let beq_sub_0 = env.mk_apps(c.beq_c, &[sub_xy, c.zero_c]);
+    let p_sub = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_sub_0, c.bt_c);
+    let beq_yx = env.mk_apps(c.beq_c, &[y.expr, x.expr]);
+    let p_eq = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_yx, c.bt_c);
+    let arr_xy = arrow2(env, p_ble, p_sub, p_eq)?;
+    let body_x = pi(env, y, arr_xy)?;
+    let ty = pi(env, x, body_x)?;
+    let motive_x = lam(env, x, body_x)?;
+
+    // Base x = 0: Nat.rec on y
+    let y0 = fresh(env, c.nat_c);
+    let ble_y0_0 = env.mk_apps(c.ble_c, &[y0.expr, c.zero_c]);
+    let p0_1 = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_y0_0, c.bt_c);
+    let sub_0_y0 = env.mk_apps(c.sub_c, &[c.zero_c, y0.expr]);
+    let beq_sub0 = env.mk_apps(c.beq_c, &[sub_0_y0, c.zero_c]);
+    let p0_2 = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_sub0, c.bt_c);
+    let beq_y0_0 = env.mk_apps(c.beq_c, &[y0.expr, c.zero_c]);
+    let p0_3 = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_y0_0, c.bt_c);
+    let m_y0_body = arrow2(env, p0_1, p0_2, p0_3)?;
+    let m_y0 = lam(env, y0, m_y0_body)?;
+    let eq_tt = logic.eq_expr(env, c.one_lvl, c.bool_c, c.bt_c, c.bt_c);
+    let h0_1 = fresh(env, eq_tt);
+    let h0_2 = fresh(env, eq_tt);
+    let refl_bt = logic.refl_expr(env, c.one_lvl, c.bool_c, c.bt_c);
+    let base_00 = lams(env, &[h0_1, h0_2], refl_bt)?;
+
+    let yk = fresh(env, c.nat_c);
+    let ble_yk_0 = env.mk_apps(c.ble_c, &[yk.expr, c.zero_c]);
+    let qk_1 = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_yk_0, c.bt_c);
+    let sub_0_yk = env.mk_apps(c.sub_c, &[c.zero_c, yk.expr]);
+    let beq_sub_yk = env.mk_apps(c.beq_c, &[sub_0_yk, c.zero_c]);
+    let qk_2 = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_sub_yk, c.bt_c);
+    let beq_yk_0 = env.mk_apps(c.beq_c, &[yk.expr, c.zero_c]);
+    let qk_3 = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_yk_0, c.bt_c);
+    let ih_yk_ty = arrow2(env, qk_1, qk_2, qk_3)?;
+    let ih_yk = fresh(env, ih_yk_ty);
+    let syk = env.mk_app(c.succ_c, yk.expr);
+    let ble_syk_0 = env.mk_apps(c.ble_c, &[syk, c.zero_c]);
+    let h_ble_s0_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_syk_0, c.bt_c);
+    let h_ble_s0 = fresh(env, h_ble_s0_ty);
+    let sub_0_syk = env.mk_apps(c.sub_c, &[c.zero_c, syk]);
+    let beq_sub_syk = env.mk_apps(c.beq_c, &[sub_0_syk, c.zero_c]);
+    let h_sub_s0_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_sub_syk, c.bt_c);
+    let h_sub_s0 = fresh(env, h_sub_s0_ty);
+    let beq_syk_0 = env.mk_apps(c.beq_c, &[syk, c.zero_c]);
+    let g_s0 = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_syk_0, c.bt_c);
+    let elim_0s = env.mk_apps(fnt_c, &[g_s0, h_ble_s0.expr]);
+    let step_0s = lams(env, &[yk, ih_yk, h_ble_s0, h_sub_s0], elim_0s)?;
+    let base_x = env.mk_apps(c.nat_rec_0, &[m_y0, base_00, step_0s]);
+
+    // Step x = succ x': Nat.rec on y
+    let x_k = fresh(env, c.nat_c);
+    let y_ih = fresh(env, c.nat_c);
+    let ih_x_ty = {
+        let e1 = env.mk_apps(c.ble_c, &[y_ih.expr, x_k.expr]);
+        let p1 = logic.eq_expr(env, c.one_lvl, c.bool_c, e1, c.bt_c);
+        let e2a = env.mk_apps(c.sub_c, &[x_k.expr, y_ih.expr]);
+        let e2 = env.mk_apps(c.beq_c, &[e2a, c.zero_c]);
+        let p2 = logic.eq_expr(env, c.one_lvl, c.bool_c, e2, c.bt_c);
+        let e3 = env.mk_apps(c.beq_c, &[y_ih.expr, x_k.expr]);
+        let p3 = logic.eq_expr(env, c.one_lvl, c.bool_c, e3, c.bt_c);
+        let arr = arrow2(env, p1, p2, p3)?;
+        pi(env, y_ih, arr)?
+    };
+    let ih_x = fresh(env, ih_x_ty);
+    let sxk = env.mk_app(c.succ_c, x_k.expr);
+
+    let ys = fresh(env, c.nat_c);
+    let m_ys_body = {
+        let e1 = env.mk_apps(c.ble_c, &[ys.expr, sxk]);
+        let p1 = logic.eq_expr(env, c.one_lvl, c.bool_c, e1, c.bt_c);
+        let e2a = env.mk_apps(c.sub_c, &[sxk, ys.expr]);
+        let e2 = env.mk_apps(c.beq_c, &[e2a, c.zero_c]);
+        let p2 = logic.eq_expr(env, c.one_lvl, c.bool_c, e2, c.bt_c);
+        let e3 = env.mk_apps(c.beq_c, &[ys.expr, sxk]);
+        let p3 = logic.eq_expr(env, c.one_lvl, c.bool_c, e3, c.bt_c);
+        arrow2(env, p1, p2, p3)?
+    };
+    let m_ys = lam(env, ys, m_ys_body)?;
+
+    // y = 0: sub (succ x') 0 ≡ succ x', beq (succ x') 0 ≡ false = true -> False.rec
+    let ble_0_sxk = env.mk_apps(c.ble_c, &[c.zero_c, sxk]);
+    let h_ble_0s_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_0_sxk, c.bt_c);
+    let h_ble_0s = fresh(env, h_ble_0s_ty);
+    let sub_sxk_0 = env.mk_apps(c.sub_c, &[sxk, c.zero_c]);
+    let beq_sub_sxk = env.mk_apps(c.beq_c, &[sub_sxk_0, c.zero_c]);
+    let h_sub_0s_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_sub_sxk, c.bt_c);
+    let h_sub_0s = fresh(env, h_sub_0s_ty);
+    let beq_0_sxk = env.mk_apps(c.beq_c, &[c.zero_c, sxk]);
+    let g_0s = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_0_sxk, c.bt_c);
+    let elim_s0 = env.mk_apps(fnt_c, &[g_0s, h_sub_0s.expr]);
+    let base_s0 = lams(env, &[h_ble_0s, h_sub_0s], elim_s0)?;
+
+    // y = succ y': transport h_sub along Nat.sub_succ_succ x' y', apply ih_x y'
+    let y2 = fresh(env, c.nat_c);
+    let ih_y2_ty = {
+        let e1 = env.mk_apps(c.ble_c, &[y2.expr, sxk]);
+        let p1 = logic.eq_expr(env, c.one_lvl, c.bool_c, e1, c.bt_c);
+        let e2a = env.mk_apps(c.sub_c, &[sxk, y2.expr]);
+        let e2 = env.mk_apps(c.beq_c, &[e2a, c.zero_c]);
+        let p2 = logic.eq_expr(env, c.one_lvl, c.bool_c, e2, c.bt_c);
+        let e3 = env.mk_apps(c.beq_c, &[y2.expr, sxk]);
+        let p3 = logic.eq_expr(env, c.one_lvl, c.bool_c, e3, c.bt_c);
+        arrow2(env, p1, p2, p3)?
+    };
+    let ih_y2 = fresh(env, ih_y2_ty);
+    let sy2 = env.mk_app(c.succ_c, y2.expr);
+    let ble_sy2_sxk = env.mk_apps(c.ble_c, &[sy2, sxk]);
+    let h_ble_ss_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_sy2_sxk, c.bt_c);
+    let h_ble_ss = fresh(env, h_ble_ss_ty);
+    let sub_ss_lhs = env.mk_apps(c.sub_c, &[sxk, sy2]);
+    let sub_ss_rhs = env.mk_apps(c.sub_c, &[x_k.expr, y2.expr]);
+    let beq_sub_ss = env.mk_apps(c.beq_c, &[sub_ss_lhs, c.zero_c]);
+    let h_sub_ss_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_sub_ss, c.bt_c);
+    let h_sub_ss = fresh(env, h_sub_ss_ty);
+
+    let t_v = fresh(env, c.nat_c);
+    let ht_ty = logic.eq_expr(env, c.one_lvl, c.nat_c, sub_ss_lhs, t_v.expr);
+    let ht_v = fresh(env, ht_ty);
+    let beq_t_0 = env.mk_apps(c.beq_c, &[t_v.expr, c.zero_c]);
+    let eq_m_body = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_t_0, c.bt_c);
+    let eq_m = lams(env, &[t_v, ht_v], eq_m_body)?;
+    let pf_ss = env.mk_apps(c.sub_ss_c, &[x_k.expr, y2.expr]);
+    let h_sub_tr = env.mk_apps(c.eq_rec_01, &[c.nat_c, sub_ss_lhs, eq_m, h_sub_ss.expr, sub_ss_rhs, pf_ss]);
+    let call_ih_x = env.mk_apps(ih_x.expr, &[y2.expr, h_ble_ss.expr, h_sub_tr]);
+    let step_ss = lams(env, &[y2, ih_y2, h_ble_ss, h_sub_ss], call_ih_x)?;
+
+    let step_x_body = env.mk_apps(c.nat_rec_0, &[m_ys, base_s0, step_ss]);
+    let step_x = lams(env, &[x_k, ih_x], step_x_body)?;
+
+    let pf = env.mk_apps(c.nat_rec_0, &[motive_x, base_x, step_x]);
+    check_def(env, thm_ble_sub_zero, &[], ty, pf, true)?;
+    Ok(env.mk_const(thm_ble_sub_zero, &[]))
+}
+
+/// 8. `Word.rem_zero_mul_div`
+fn install_word_rem_zero_mul_div<'a>(
+    env: &mut KernelEnv<'a>,
+    logic: &CoreLogic,
+    c: &WordDivCtx,
+    fnt_c: ExprId,
+    div_fuel_ble_c: ExprId,
+    ble_sub_zero_c: ExprId,
+) -> Result<NameId, KernelError> {
+    let thm_word_rem_zero_mul_div = env.intern_name("Word.rem_zero_mul_div");
+    let a = fresh(env, c.word_c);
+    let b = fresh(env, c.word_c);
+    let rem_ab = env.mk_apps(c.word_rem_c, &[a.expr, b.expr]);
+    let div_ab = env.mk_apps(c.word_div_c, &[a.expr, b.expr]);
+    let mul_qb = env.mk_apps(c.word_mul_c, &[div_ab, b.expr]);
+    let eq_rem_0 = env.mk_apps(c.word_eq_c, &[rem_ab, c.word0]);
+    let eq_mul_a = env.mk_apps(c.word_eq_c, &[mul_qb, a.expr]);
+    let p_rem = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_rem_0, c.bt_c);
+    let p_mul = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_mul_a, c.bt_c);
+    let inner = arrow(env, p_rem, p_mul)?;
+    let ty = pis(env, &[a, b], inner)?;
+
+    let motive_b = lam(env, b, inner)?;
+
+    // Case b = 0: Nat.rec on a
+    let a_m = fresh(env, c.nat_c);
+    let rem_a0 = env.mk_apps(c.word_rem_c, &[a_m.expr, c.zero_c]);
+    let div_a0 = env.mk_apps(c.word_div_c, &[a_m.expr, c.zero_c]);
+    let mul_a0 = env.mk_apps(c.word_mul_c, &[div_a0, c.zero_c]);
+    let eq_rem_a0 = env.mk_apps(c.word_eq_c, &[rem_a0, c.word0]);
+    let eq_mul_a0 = env.mk_apps(c.word_eq_c, &[mul_a0, a_m.expr]);
+    let p_rem_a0 = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_rem_a0, c.bt_c);
+    let p_mul_a0 = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_mul_a0, c.bt_c);
+    let m_a0_body = arrow(env, p_rem_a0, p_mul_a0)?;
+    let m_a0 = lam(env, a_m, m_a0_body)?;
+    let eq_tt = logic.eq_expr(env, c.one_lvl, c.bool_c, c.bt_c, c.bt_c);
+    let h_00 = fresh(env, eq_tt);
+    let refl_bt = logic.refl_expr(env, c.one_lvl, c.bool_c, c.bt_c);
+    let base_a0 = lam(env, h_00, refl_bt)?;
+
+    let a_k = fresh(env, c.nat_c);
+    let ih_ak_ty = {
+        let r = env.mk_apps(c.word_rem_c, &[a_k.expr, c.zero_c]);
+        let d = env.mk_apps(c.word_div_c, &[a_k.expr, c.zero_c]);
+        let m = env.mk_apps(c.word_mul_c, &[d, c.zero_c]);
+        let er = env.mk_apps(c.word_eq_c, &[r, c.word0]);
+        let em = env.mk_apps(c.word_eq_c, &[m, a_k.expr]);
+        let pr = logic.eq_expr(env, c.one_lvl, c.bool_c, er, c.bt_c);
+        let pm = logic.eq_expr(env, c.one_lvl, c.bool_c, em, c.bt_c);
+        arrow(env, pr, pm)?
+    };
+    let ih_ak = fresh(env, ih_ak_ty);
+    let sak = env.mk_app(c.succ_c, a_k.expr);
+    let rem_sa0 = env.mk_apps(c.word_rem_c, &[sak, c.zero_c]);
+    let eq_rem_sa0 = env.mk_apps(c.word_eq_c, &[rem_sa0, c.word0]);
+    let h_sa0_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_rem_sa0, c.bt_c);
+    let h_sa0 = fresh(env, h_sa0_ty);
+    let div_sa0 = env.mk_apps(c.word_div_c, &[sak, c.zero_c]);
+    let mul_sa0 = env.mk_apps(c.word_mul_c, &[div_sa0, c.zero_c]);
+    let eq_mul_sa0 = env.mk_apps(c.word_eq_c, &[mul_sa0, sak]);
+    let g_sa0 = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_mul_sa0, c.bt_c);
+    let elim_sa0 = env.mk_apps(fnt_c, &[g_sa0, h_sa0.expr]);
+    let step_a0 = lams(env, &[a_k, ih_ak, h_sa0], elim_sa0)?;
+    let base_b = env.mk_apps(c.nat_rec_0, &[m_a0, base_a0, step_a0, a.expr]);
+
+    // Case b = succ b': directly apply `Nat.ble_sub_zero_beq a (mul q (succ b')) (Nat.divFuel_mul_ble a a (succ b')) h_rem`!
+    let b_k = fresh(env, c.nat_c);
+    let ih_bk_ty = {
+        let r = env.mk_apps(c.word_rem_c, &[a.expr, b_k.expr]);
+        let d = env.mk_apps(c.word_div_c, &[a.expr, b_k.expr]);
+        let m = env.mk_apps(c.word_mul_c, &[d, b_k.expr]);
+        let er = env.mk_apps(c.word_eq_c, &[r, c.word0]);
+        let em = env.mk_apps(c.word_eq_c, &[m, a.expr]);
+        let pr = logic.eq_expr(env, c.one_lvl, c.bool_c, er, c.bt_c);
+        let pm = logic.eq_expr(env, c.one_lvl, c.bool_c, em, c.bt_c);
+        arrow(env, pr, pm)?
+    };
+    let ih_bk = fresh(env, ih_bk_ty);
+    let sbk = env.mk_app(c.succ_c, b_k.expr);
+    let rem_as = env.mk_apps(c.word_rem_c, &[a.expr, sbk]);
+    let eq_rem_as = env.mk_apps(c.word_eq_c, &[rem_as, c.word0]);
+    let h_rem_s_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_rem_as, c.bt_c);
+    let h_rem_s = fresh(env, h_rem_s_ty);
+    let q_s = env.mk_apps(c.div_fuel_c, &[a.expr, a.expr, sbk]);
+    let qb_s = env.mk_apps(c.mul_c, &[q_s, sbk]);
+    let h_ble_s = env.mk_apps(div_fuel_ble_c, &[a.expr, a.expr, sbk]);
+    let pf_s = env.mk_apps(ble_sub_zero_c, &[a.expr, qb_s, h_ble_s, h_rem_s.expr]);
+    let step_b = lams(env, &[b_k, ih_bk, h_rem_s], pf_s)?;
+
+    let rec_b = env.mk_apps(c.nat_rec_0, &[motive_b, base_b, step_b]);
+    let pf = lam(env, a, rec_b)?;
+    check_def(env, thm_word_rem_zero_mul_div, &[], ty, pf, true)?;
+    Ok(thm_word_rem_zero_mul_div)
+}
+
 /// Constructive, zero-axiom Euclidean division & `Word.eq` symmetry theorems:
 /// - `Word.eq_symm : ∀ a b, Word.eq a b = true → Word.eq b a = true`
 /// - `Word.rem_zero_mul_div : ∀ a b, Word.eq (Word.rem a b) 0 = true → Word.eq (Word.mul (Word.div a b) b) a = true`
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "explicit CIC prelude decl handles passed from install_word")]
 fn install_word_div_theorems<'a>(
     env: &mut KernelEnv<'a>,
     logic: &CoreLogic,
@@ -2881,681 +3603,50 @@ fn install_word_div_theorems<'a>(
 ) -> Result<(NameId, NameId), KernelError> {
     let zero_lvl = env.level_zero();
     let one_lvl = env.mk_level_nat(1);
-    let prop = env.mk_prop();
+    let ctx = WordDivCtx {
+        one_lvl,
+        prop: env.mk_prop(),
+        true_c: env.mk_const(logic.prop_true, &[]),
+        true_intro_c: env.mk_const(logic.true_intro, &[]),
+        false_c: env.mk_const(logic.prop_false, &[]),
+        false_rec_0: env.mk_const(logic.false_rec, &[zero_lvl]),
+        eq_rec_01: env.mk_const(logic.eq_rec, &[zero_lvl, one_lvl]),
+        bool_c: env.mk_const(bools.ty_bool, &[]),
+        bf_c: env.mk_const(bools.bool_false, &[]),
+        bt_c: env.mk_const(bools.bool_true, &[]),
+        bool_rec_0: env.mk_const(bools.bool_rec, &[zero_lvl]),
+        bool_rec_1: env.mk_const(bools.bool_rec, &[one_lvl]),
+        bcond_1: env.mk_const(bools.bool_cond, &[one_lvl]),
+        nat_c: env.mk_const(nats.ty_nat, &[]),
+        zero_c: env.mk_const(nats.nat_zero, &[]),
+        succ_c: env.mk_const(nats.nat_succ, &[]),
+        nat_rec_0: env.mk_const(nats.nat_rec, &[zero_lvl]),
+        add_c: env.mk_const(nats.nat_add, &[]),
+        sub_c: env.mk_const(nats.nat_sub, &[]),
+        mul_c: env.mk_const(nats.nat_mul, &[]),
+        ble_c: env.mk_const(nats.nat_ble, &[]),
+        beq_c: env.mk_const(nats.nat_beq, &[]),
+        div_fuel_c: env.mk_const(nats.nat_div_fuel, &[]),
+        add_comm_c: env.mk_const(nats.thm_nat_add_comm, &[]),
+        add_assoc_c: env.mk_const(nats.thm_nat_add_assoc, &[]),
+        sub_ss_c: env.mk_const(nats.thm_nat_sub_ss, &[]),
+        word_c,
+        word0,
+        word_eq_c,
+        word_mul_c,
+        word_div_c,
+        word_rem_c,
+    };
 
-    let true_c = env.mk_const(logic.prop_true, &[]);
-    let true_intro_c = env.mk_const(logic.true_intro, &[]);
-    let false_c = env.mk_const(logic.prop_false, &[]);
-    let false_rec_0 = env.mk_const(logic.false_rec, &[zero_lvl]);
-    let eq_rec_01 = env.mk_const(logic.eq_rec, &[zero_lvl, one_lvl]);
-
-    let bool_c = env.mk_const(bools.ty_bool, &[]);
-    let bf_c = env.mk_const(bools.bool_false, &[]);
-    let bt_c = env.mk_const(bools.bool_true, &[]);
-    let bool_rec_0 = env.mk_const(bools.bool_rec, &[zero_lvl]);
-    let bool_rec_1 = env.mk_const(bools.bool_rec, &[one_lvl]);
-    let bcond_1 = env.mk_const(bools.bool_cond, &[one_lvl]);
-
-    let nat_c = env.mk_const(nats.ty_nat, &[]);
-    let zero_c = env.mk_const(nats.nat_zero, &[]);
-    let succ_c = env.mk_const(nats.nat_succ, &[]);
-    let nat_rec_0 = env.mk_const(nats.nat_rec, &[zero_lvl]);
-    let add_c = env.mk_const(nats.nat_add, &[]);
-    let sub_c = env.mk_const(nats.nat_sub, &[]);
-    let mul_c = env.mk_const(nats.nat_mul, &[]);
-    let ble_c = env.mk_const(nats.nat_ble, &[]);
-    let beq_c = env.mk_const(nats.nat_beq, &[]);
-    let div_fuel_c = env.mk_const(nats.nat_div_fuel, &[]);
-    let add_comm_c = env.mk_const(nats.thm_nat_add_comm, &[]);
-    let add_assoc_c = env.mk_const(nats.thm_nat_add_assoc, &[]);
-    let sub_ss_c = env.mk_const(nats.thm_nat_sub_ss, &[]);
-
-    // 1. Bool.false_ne_true_elim : ∀ (P : Prop), Eq Bool Bool.false Bool.true → P
-    let thm_false_ne_true = env.intern_name("Bool.false_ne_true_elim");
-    {
-        let p = fresh(env, prop);
-        let h_ty = logic.eq_expr(env, one_lvl, bool_c, bf_c, bt_c);
-        let h = fresh(env, h_ty);
-        let ty = pis(env, &[p, h], p.expr)?;
-
-        let b_m = fresh(env, bool_c);
-        let const_prop_m = lam(env, b_m, prop)?;
-        let b_v = fresh(env, bool_c);
-        let hb_ty = logic.eq_expr(env, one_lvl, bool_c, bf_c, b_v.expr);
-        let hb_v = fresh(env, hb_ty);
-        let disc_b = env.mk_apps(bool_rec_1, &[const_prop_m, true_c, false_c, b_v.expr]);
-        let eq_motive = lams(env, &[b_v, hb_v], disc_b)?;
-        let h_false = env.mk_apps(eq_rec_01, &[bool_c, bf_c, eq_motive, true_intro_c, bt_c, h.expr]);
-
-        let f_v = fresh(env, false_c);
-        let f_motive = lam(env, f_v, p.expr)?;
-        let elim = env.mk_apps(false_rec_0, &[f_motive, h_false]);
-        let pf = lams(env, &[p, h], elim)?;
-        check_def(env, thm_false_ne_true, &[], ty, pf, true)?;
-    }
-    let fnt_c = env.mk_const(thm_false_ne_true, &[]);
-
-    // 2. Word.eq_symm : ∀ (a b : Word), Eq Bool (Word.eq a b) Bool.true → Eq Bool (Word.eq b a) Bool.true
-    let thm_word_eq_symm = env.intern_name("Word.eq_symm");
-    {
-        let a = fresh(env, word_c);
-        let b = fresh(env, word_c);
-        let eq_ab = env.mk_apps(word_eq_c, &[a.expr, b.expr]);
-        let eq_ba = env.mk_apps(word_eq_c, &[b.expr, a.expr]);
-        let h_ab = logic.eq_expr(env, one_lvl, bool_c, eq_ab, bt_c);
-        let h_ba = logic.eq_expr(env, one_lvl, bool_c, eq_ba, bt_c);
-        let body_ab = arrow(env, h_ab, h_ba)?;
-        let ty = pis(env, &[a, b], body_ab)?;
-
-        let motive_a_body = pi(env, b, body_ab)?;
-        let motive_a = lam(env, a, motive_a_body)?;
-
-        // Base a = 0: Nat.rec on b
-        let b0 = fresh(env, nat_c);
-        let eq_0b = env.mk_apps(beq_c, &[zero_c, b0.expr]);
-        let eq_b0 = env.mk_apps(beq_c, &[b0.expr, zero_c]);
-        let h_0b_ty = logic.eq_expr(env, one_lvl, bool_c, eq_0b, bt_c);
-        let h_b0_ty = logic.eq_expr(env, one_lvl, bool_c, eq_b0, bt_c);
-        let m_b0_body = arrow(env, h_0b_ty, h_b0_ty)?;
-        let m_b0 = lam(env, b0, m_b0_body)?;
-        let eq_tt = logic.eq_expr(env, one_lvl, bool_c, bt_c, bt_c);
-        let h_00 = fresh(env, eq_tt);
-        let refl_bt = logic.refl_expr(env, one_lvl, bool_c, bt_c);
-        let base_00 = lam(env, h_00, refl_bt)?;
-        let bk = fresh(env, nat_c);
-        let bk_eq_0 = env.mk_apps(beq_c, &[zero_c, bk.expr]);
-        let bk_eq_1 = env.mk_apps(beq_c, &[bk.expr, zero_c]);
-        let p_bk0 = logic.eq_expr(env, one_lvl, bool_c, bk_eq_0, bt_c);
-        let p_bk1 = logic.eq_expr(env, one_lvl, bool_c, bk_eq_1, bt_c);
-        let ih_bk_ty = arrow(env, p_bk0, p_bk1)?;
-        let ih_bk = fresh(env, ih_bk_ty);
-        let sbk = env.mk_app(succ_c, bk.expr);
-        let beq_0_sbk = env.mk_apps(beq_c, &[zero_c, sbk]);
-        let beq_sbk_0 = env.mk_apps(beq_c, &[sbk, zero_c]);
-        let h_0s_ty = logic.eq_expr(env, one_lvl, bool_c, beq_0_sbk, bt_c);
-        let g_s0_ty = logic.eq_expr(env, one_lvl, bool_c, beq_sbk_0, bt_c);
-        let h_0s = fresh(env, h_0s_ty);
-        let elim_0s = env.mk_apps(fnt_c, &[g_s0_ty, h_0s.expr]);
-        let step_0s = lams(env, &[bk, ih_bk, h_0s], elim_0s)?;
-        let base_a = env.mk_apps(nat_rec_0, &[m_b0, base_00, step_0s]);
-
-        // Step a = succ a': Nat.rec on b
-        let a_k = fresh(env, nat_c);
-        let b_ih = fresh(env, nat_c);
-        let ak_b = env.mk_apps(beq_c, &[a_k.expr, b_ih.expr]);
-        let b_ak = env.mk_apps(beq_c, &[b_ih.expr, a_k.expr]);
-        let p_ak_b = logic.eq_expr(env, one_lvl, bool_c, ak_b, bt_c);
-        let p_b_ak = logic.eq_expr(env, one_lvl, bool_c, b_ak, bt_c);
-        let ih_a_inner = arrow(env, p_ak_b, p_b_ak)?;
-        let ih_a_ty = pi(env, b_ih, ih_a_inner)?;
-        let ih_a = fresh(env, ih_a_ty);
-        let sak = env.mk_app(succ_c, a_k.expr);
-
-        let bs = fresh(env, nat_c);
-        let eq_sb = env.mk_apps(beq_c, &[sak, bs.expr]);
-        let eq_bs = env.mk_apps(beq_c, &[bs.expr, sak]);
-        let p_sb = logic.eq_expr(env, one_lvl, bool_c, eq_sb, bt_c);
-        let p_bs = logic.eq_expr(env, one_lvl, bool_c, eq_bs, bt_c);
-        let m_bs_body = arrow(env, p_sb, p_bs)?;
-        let m_bs = lam(env, bs, m_bs_body)?;
-
-        let beq_sak_0 = env.mk_apps(beq_c, &[sak, zero_c]);
-        let beq_0_sak = env.mk_apps(beq_c, &[zero_c, sak]);
-        let h_s0_ty = logic.eq_expr(env, one_lvl, bool_c, beq_sak_0, bt_c);
-        let g_0s_ty = logic.eq_expr(env, one_lvl, bool_c, beq_0_sak, bt_c);
-        let h_s0 = fresh(env, h_s0_ty);
-        let elim_s0 = env.mk_apps(fnt_c, &[g_0s_ty, h_s0.expr]);
-        let base_s0 = lam(env, h_s0, elim_s0)?;
-
-        let b2 = fresh(env, nat_c);
-        let beq_sak_b2 = env.mk_apps(beq_c, &[sak, b2.expr]);
-        let beq_b2_sak = env.mk_apps(beq_c, &[b2.expr, sak]);
-        let p_sak_b2 = logic.eq_expr(env, one_lvl, bool_c, beq_sak_b2, bt_c);
-        let p_b2_sak = logic.eq_expr(env, one_lvl, bool_c, beq_b2_sak, bt_c);
-        let ih_b2_ty = arrow(env, p_sak_b2, p_b2_sak)?;
-        let ih_b2 = fresh(env, ih_b2_ty);
-        let sb2 = env.mk_app(succ_c, b2.expr);
-        let beq_sak_sb2 = env.mk_apps(beq_c, &[sak, sb2]);
-        let h_ss_ty = logic.eq_expr(env, one_lvl, bool_c, beq_sak_sb2, bt_c);
-        let h_ss = fresh(env, h_ss_ty);
-        let call_ih = env.mk_apps(ih_a.expr, &[b2.expr, h_ss.expr]);
-        let step_ss = lams(env, &[b2, ih_b2, h_ss], call_ih)?;
-
-        let step_a_body = env.mk_apps(nat_rec_0, &[m_bs, base_s0, step_ss]);
-        let step_a = lams(env, &[a_k, ih_a], step_a_body)?;
-
-        let pf = env.mk_apps(nat_rec_0, &[motive_a, base_a, step_a]);
-        check_def(env, thm_word_eq_symm, &[], ty, pf, true)?;
-    }
-
-    // 3. Nat.zero_mul : ∀ n, Nat.mul 0 n = 0
-    let thm_nat_zero_mul = env.intern_name("Nat.zero_mul");
-    {
-        let n = fresh(env, nat_c);
-        let lhs = env.mk_apps(mul_c, &[zero_c, n.expr]);
-        let eq_0 = logic.eq_expr(env, one_lvl, nat_c, lhs, zero_c);
-        let ty = pi(env, n, eq_0)?;
-        let motive = lam(env, n, eq_0)?;
-        let base = logic.refl_expr(env, one_lvl, nat_c, zero_c);
-        let k = fresh(env, nat_c);
-        let mul_0k = env.mk_apps(mul_c, &[zero_c, k.expr]);
-        let ih_ty = logic.eq_expr(env, one_lvl, nat_c, mul_0k, zero_c);
-        let ih = fresh(env, ih_ty);
-        let step = lams(env, &[k, ih], ih.expr)?;
-        let pf = env.mk_apps(nat_rec_0, &[motive, base, step]);
-        check_def(env, thm_nat_zero_mul, &[], ty, pf, true)?;
-    }
-    let zero_mul_c = env.mk_const(thm_nat_zero_mul, &[]);
-
-    // 4. Nat.succ_mul : ∀ m n, Nat.mul (Nat.succ m) n = Nat.add (Nat.mul m n) n
-    let thm_nat_succ_mul = env.intern_name("Nat.succ_mul");
-    {
-        let m = fresh(env, nat_c);
-        let n = fresh(env, nat_c);
-        let sm = env.mk_app(succ_c, m.expr);
-        let lhs = env.mk_apps(mul_c, &[sm, n.expr]);
-        let mn = env.mk_apps(mul_c, &[m.expr, n.expr]);
-        let rhs = env.mk_apps(add_c, &[mn, n.expr]);
-        let eq_lr = logic.eq_expr(env, one_lvl, nat_c, lhs, rhs);
-        let ty = pis(env, &[m, n], eq_lr)?;
-
-        let motive = lam(env, n, eq_lr)?;
-        let base = logic.refl_expr(env, one_lvl, nat_c, zero_c);
-
-        let k = fresh(env, nat_c);
-        let sm_k = env.mk_apps(mul_c, &[sm, k.expr]);
-        let m_k = env.mk_apps(mul_c, &[m.expr, k.expr]);
-        let mk_plus_k = env.mk_apps(add_c, &[m_k, k.expr]);
-        let ih_ty = logic.eq_expr(env, one_lvl, nat_c, sm_k, mk_plus_k);
-        let ih = fresh(env, ih_ty);
-
-        let z = fresh(env, nat_c);
-        let z_plus_m = env.mk_apps(add_c, &[z.expr, m.expr]);
-        let fn_add_m = lam(env, z, z_plus_m)?;
-        let t0 = env.mk_apps(add_c, &[sm_k, m.expr]);
-        let t1 = env.mk_apps(add_c, &[mk_plus_k, m.expr]);
-        let p1 = logic.congr_arg_expr(env, one_lvl, one_lvl, nat_c, nat_c, fn_add_m, sm_k, mk_plus_k, ih.expr);
-
-        let k_plus_m = env.mk_apps(add_c, &[k.expr, m.expr]);
-        let t2 = env.mk_apps(add_c, &[m_k, k_plus_m]);
-        let p2 = env.mk_apps(add_assoc_c, &[m_k, k.expr, m.expr]);
-
-        let m_plus_k = env.mk_apps(add_c, &[m.expr, k.expr]);
-        let t3 = env.mk_apps(add_c, &[m_k, m_plus_k]);
-        let z2 = fresh(env, nat_c);
-        let mk_plus_z2 = env.mk_apps(add_c, &[m_k, z2.expr]);
-        let fn_mk_add = lam(env, z2, mk_plus_z2)?;
-        let comm_km = env.mk_apps(add_comm_c, &[k.expr, m.expr]);
-        let p3 = logic.congr_arg_expr(env, one_lvl, one_lvl, nat_c, nat_c, fn_mk_add, k_plus_m, m_plus_k, comm_km);
-
-        let mk_plus_m = env.mk_apps(add_c, &[m_k, m.expr]);
-        let t4 = env.mk_apps(add_c, &[mk_plus_m, k.expr]);
-        let assoc_mk = env.mk_apps(add_assoc_c, &[m_k, m.expr, k.expr]);
-        let p4 = logic.symm_expr(env, one_lvl, nat_c, t4, t3, assoc_mk);
-
-        let p12 = logic.trans_expr(env, one_lvl, nat_c, t0, t1, t2, p1, p2);
-        let p123 = logic.trans_expr(env, one_lvl, nat_c, t0, t2, t3, p12, p3);
-        let p1234 = logic.trans_expr(env, one_lvl, nat_c, t0, t3, t4, p123, p4);
-        let step_body = logic.congr_arg_expr(env, one_lvl, one_lvl, nat_c, nat_c, succ_c, t0, t4, p1234);
-
-        let step = lams(env, &[k, ih], step_body)?;
-        let rec_app = env.mk_apps(nat_rec_0, &[motive, base, step]);
-        let pf = lam(env, m, rec_app)?;
-        check_def(env, thm_nat_succ_mul, &[], ty, pf, true)?;
-    }
-    let succ_mul_c = env.mk_const(thm_nat_succ_mul, &[]);
-
-    // 5. Nat.ble_add_of_ble_sub :
-    //    ∀ b a x, Nat.ble b a = true → Nat.ble x (Nat.sub a b) = true → Nat.ble (Nat.add x b) a = true
-    let thm_ble_add = env.intern_name("Nat.ble_add_of_ble_sub");
-    {
-        let b = fresh(env, nat_c);
-        let a = fresh(env, nat_c);
-        let x = fresh(env, nat_c);
-        let ble_ba = env.mk_apps(ble_c, &[b.expr, a.expr]);
-        let p_ba = logic.eq_expr(env, one_lvl, bool_c, ble_ba, bt_c);
-        let sub_ab = env.mk_apps(sub_c, &[a.expr, b.expr]);
-        let ble_x_sub = env.mk_apps(ble_c, &[x.expr, sub_ab]);
-        let p_sub = logic.eq_expr(env, one_lvl, bool_c, ble_x_sub, bt_c);
-        let add_xb = env.mk_apps(add_c, &[x.expr, b.expr]);
-        let ble_add_a = env.mk_apps(ble_c, &[add_xb, a.expr]);
-        let p_goal = logic.eq_expr(env, one_lvl, bool_c, ble_add_a, bt_c);
-        let inner = arrow2(env, p_ba, p_sub, p_goal)?;
-        let body_b = pis(env, &[a, x], inner)?;
-        let ty = pi(env, b, body_b)?;
-        let motive_b = lam(env, b, body_b)?;
-
-        // Base b = 0: λ a x _ h_sub => h_sub
-        let a0 = fresh(env, nat_c);
-        let x0 = fresh(env, nat_c);
-        let ble_0_a0 = env.mk_apps(ble_c, &[zero_c, a0.expr]);
-        let h0_ba_ty = logic.eq_expr(env, one_lvl, bool_c, ble_0_a0, bt_c);
-        let h0_ba = fresh(env, h0_ba_ty);
-        let sub_a0_0 = env.mk_apps(sub_c, &[a0.expr, zero_c]);
-        let ble_x0_sub = env.mk_apps(ble_c, &[x0.expr, sub_a0_0]);
-        let h0_sub_ty = logic.eq_expr(env, one_lvl, bool_c, ble_x0_sub, bt_c);
-        let h0_sub = fresh(env, h0_sub_ty);
-        let base_b = lams(env, &[a0, x0, h0_ba, h0_sub], h0_sub.expr)?;
-
-        // Step b = succ b': Nat.rec on a
-        let b_k = fresh(env, nat_c);
-        let a_ih = fresh(env, nat_c);
-        let x_ih = fresh(env, nat_c);
-        let ih_b_ty = {
-            let e_ba = env.mk_apps(ble_c, &[b_k.expr, a_ih.expr]);
-            let q_ba = logic.eq_expr(env, one_lvl, bool_c, e_ba, bt_c);
-            let e_sub0 = env.mk_apps(sub_c, &[a_ih.expr, b_k.expr]);
-            let e_sub = env.mk_apps(ble_c, &[x_ih.expr, e_sub0]);
-            let q_sub = logic.eq_expr(env, one_lvl, bool_c, e_sub, bt_c);
-            let e_add0 = env.mk_apps(add_c, &[x_ih.expr, b_k.expr]);
-            let e_add = env.mk_apps(ble_c, &[e_add0, a_ih.expr]);
-            let q_goal = logic.eq_expr(env, one_lvl, bool_c, e_add, bt_c);
-            let arr = arrow2(env, q_ba, q_sub, q_goal)?;
-            pis(env, &[a_ih, x_ih], arr)?
-        };
-        let ih_b = fresh(env, ih_b_ty);
-        let sbk = env.mk_app(succ_c, b_k.expr);
-
-        let a_m = fresh(env, nat_c);
-        let x_m = fresh(env, nat_c);
-        let ma_body = {
-            let e_ba = env.mk_apps(ble_c, &[sbk, a_m.expr]);
-            let q_ba = logic.eq_expr(env, one_lvl, bool_c, e_ba, bt_c);
-            let e_sub0 = env.mk_apps(sub_c, &[a_m.expr, sbk]);
-            let e_sub = env.mk_apps(ble_c, &[x_m.expr, e_sub0]);
-            let q_sub = logic.eq_expr(env, one_lvl, bool_c, e_sub, bt_c);
-            let e_add0 = env.mk_apps(add_c, &[x_m.expr, sbk]);
-            let e_add = env.mk_apps(ble_c, &[e_add0, a_m.expr]);
-            let q_goal = logic.eq_expr(env, one_lvl, bool_c, e_add, bt_c);
-            let arr = arrow2(env, q_ba, q_sub, q_goal)?;
-            pi(env, x_m, arr)?
-        };
-        let motive_a = lam(env, a_m, ma_body)?;
-
-        // a = 0: ble (succ b') 0 = false = true -> False.rec
-        let x_a0 = fresh(env, nat_c);
-        let ble_sbk_0 = env.mk_apps(ble_c, &[sbk, zero_c]);
-        let h_ba0_ty = logic.eq_expr(env, one_lvl, bool_c, ble_sbk_0, bt_c);
-        let h_ba0 = fresh(env, h_ba0_ty);
-        let sub_0_sbk = env.mk_apps(sub_c, &[zero_c, sbk]);
-        let ble_xa0_sub = env.mk_apps(ble_c, &[x_a0.expr, sub_0_sbk]);
-        let h_sub0_ty = logic.eq_expr(env, one_lvl, bool_c, ble_xa0_sub, bt_c);
-        let h_sub0 = fresh(env, h_sub0_ty);
-        let add_xa0_sbk = env.mk_apps(add_c, &[x_a0.expr, sbk]);
-        let ble_xa0_0 = env.mk_apps(ble_c, &[add_xa0_sbk, zero_c]);
-        let g_a0 = logic.eq_expr(env, one_lvl, bool_c, ble_xa0_0, bt_c);
-        let elim_a0 = env.mk_apps(fnt_c, &[g_a0, h_ba0.expr]);
-        let base_a = lams(env, &[x_a0, h_ba0, h_sub0], elim_a0)?;
-
-        // a = succ a': transport h_sub along Nat.sub_succ_succ a' b', apply ih_b a' x
-        let a_k = fresh(env, nat_c);
-        let x_ih_a = fresh(env, nat_c);
-        let ih_a_ty = {
-            let e_ba = env.mk_apps(ble_c, &[sbk, a_k.expr]);
-            let q_ba = logic.eq_expr(env, one_lvl, bool_c, e_ba, bt_c);
-            let e_sub0 = env.mk_apps(sub_c, &[a_k.expr, sbk]);
-            let e_sub = env.mk_apps(ble_c, &[x_ih_a.expr, e_sub0]);
-            let q_sub = logic.eq_expr(env, one_lvl, bool_c, e_sub, bt_c);
-            let e_add0 = env.mk_apps(add_c, &[x_ih_a.expr, sbk]);
-            let e_add = env.mk_apps(ble_c, &[e_add0, a_k.expr]);
-            let q_goal = logic.eq_expr(env, one_lvl, bool_c, e_add, bt_c);
-            let arr = arrow2(env, q_ba, q_sub, q_goal)?;
-            pi(env, x_ih_a, arr)?
-        };
-        let ih_a = fresh(env, ih_a_ty);
-        let sak = env.mk_app(succ_c, a_k.expr);
-        let x_s = fresh(env, nat_c);
-        let ble_sbk_sak = env.mk_apps(ble_c, &[sbk, sak]);
-        let h_bas_ty = logic.eq_expr(env, one_lvl, bool_c, ble_sbk_sak, bt_c);
-        let h_bas = fresh(env, h_bas_ty);
-        let sub_ss_lhs = env.mk_apps(sub_c, &[sak, sbk]);
-        let sub_ss_rhs = env.mk_apps(sub_c, &[a_k.expr, b_k.expr]);
-        let ble_xs_lhs = env.mk_apps(ble_c, &[x_s.expr, sub_ss_lhs]);
-        let h_subs_ty = logic.eq_expr(env, one_lvl, bool_c, ble_xs_lhs, bt_c);
-        let h_subs = fresh(env, h_subs_ty);
-
-        let t_v = fresh(env, nat_c);
-        let ht_ty = logic.eq_expr(env, one_lvl, nat_c, sub_ss_lhs, t_v.expr);
-        let ht_v = fresh(env, ht_ty);
-        let ble_xs_t = env.mk_apps(ble_c, &[x_s.expr, t_v.expr]);
-        let eq_m_body = logic.eq_expr(env, one_lvl, bool_c, ble_xs_t, bt_c);
-        let eq_m = lams(env, &[t_v, ht_v], eq_m_body)?;
-        let pf_sub_ss = env.mk_apps(sub_ss_c, &[a_k.expr, b_k.expr]);
-        let h_sub_transported =
-            env.mk_apps(eq_rec_01, &[nat_c, sub_ss_lhs, eq_m, h_subs.expr, sub_ss_rhs, pf_sub_ss]);
-        let step_a_body = env.mk_apps(ih_b.expr, &[a_k.expr, x_s.expr, h_bas.expr, h_sub_transported]);
-        let step_a = lams(env, &[a_k, ih_a, x_s, h_bas, h_subs], step_a_body)?;
-
-        let step_b_body = env.mk_apps(nat_rec_0, &[motive_a, base_a, step_a]);
-        let step_b = lams(env, &[b_k, ih_b], step_b_body)?;
-
-        let pf = env.mk_apps(nat_rec_0, &[motive_b, base_b, step_b]);
-        check_def(env, thm_ble_add, &[], ty, pf, true)?;
-    }
-    let ble_add_c = env.mk_const(thm_ble_add, &[]);
-
-    // 6. Nat.divFuel_mul_ble : ∀ fuel a b, Nat.ble (Nat.mul (Nat.divFuel fuel a b) b) a = true
-    let thm_div_fuel_ble = env.intern_name("Nat.divFuel_mul_ble");
-    {
-        let f = fresh(env, nat_c);
-        let a = fresh(env, nat_c);
-        let b = fresh(env, nat_c);
-        let q_f = env.mk_apps(div_fuel_c, &[f.expr, a.expr, b.expr]);
-        let qb_f = env.mk_apps(mul_c, &[q_f, b.expr]);
-        let ble_qb_a = env.mk_apps(ble_c, &[qb_f, a.expr]);
-        let eq_f = logic.eq_expr(env, one_lvl, bool_c, ble_qb_a, bt_c);
-        let body_f = pis(env, &[a, b], eq_f)?;
-        let ty = pi(env, f, body_f)?;
-        let motive_f = lam(env, f, body_f)?;
-
-        // Base fuel = 0
-        let a0 = fresh(env, nat_c);
-        let b0 = fresh(env, nat_c);
-        let z0_body = mk_div_fuel_zero_case(
-            env, logic, one_lvl, nat_c, zero_c, bool_c, bt_c, mul_c, ble_c, zero_mul_c, eq_rec_01,
-            a0.expr, b0.expr,
-        )?;
-        let base_f = lams(env, &[a0, b0], z0_body)?;
-
-        // Step fuel = succ f'
-        let f_k = fresh(env, nat_c);
-        let a_ih = fresh(env, nat_c);
-        let b_ih = fresh(env, nat_c);
-        let ih_f_ty = {
-            let q = env.mk_apps(div_fuel_c, &[f_k.expr, a_ih.expr, b_ih.expr]);
-            let qb = env.mk_apps(mul_c, &[q, b_ih.expr]);
-            let ble_q = env.mk_apps(ble_c, &[qb, a_ih.expr]);
-            let e = logic.eq_expr(env, one_lvl, bool_c, ble_q, bt_c);
-            pis(env, &[a_ih, b_ih], e)?
-        };
-        let ih_f = fresh(env, ih_f_ty);
-
-        let a_s = fresh(env, nat_c);
-        let b_s = fresh(env, nat_c);
-        let ble_ba = env.mk_apps(ble_c, &[b_s.expr, a_s.expr]);
-        let a_sub_b = env.mk_apps(sub_c, &[a_s.expr, b_s.expr]);
-        let q_sub = env.mk_apps(div_fuel_c, &[f_k.expr, a_sub_b, b_s.expr]);
-        let sq_sub = env.mk_app(succ_c, q_sub);
-
-        // Bool.rec on `c : Bool` with hypothesis `hc : ble b a = c`
-        let c_v = fresh(env, bool_c);
-        let hc_ty = logic.eq_expr(env, one_lvl, bool_c, ble_ba, c_v.expr);
-        let cond_c = env.mk_apps(bcond_1, &[nat_c, c_v.expr, sq_sub, zero_c]);
-        let mul_cond = env.mk_apps(mul_c, &[cond_c, b_s.expr]);
-        let ble_mul_a = env.mk_apps(ble_c, &[mul_cond, a_s.expr]);
-        let goal_c = logic.eq_expr(env, one_lvl, bool_c, ble_mul_a, bt_c);
-        let arr_c = arrow(env, hc_ty, goal_c)?;
-        let motive_c = lam(env, c_v, arr_c)?;
-
-        // c = false: cond false sq_sub 0 ≡ 0
-        let hc_f_ty = logic.eq_expr(env, one_lvl, bool_c, ble_ba, bf_c);
-        let hc_f = fresh(env, hc_f_ty);
-        let pf_c_false_body = mk_div_fuel_zero_case(
-            env, logic, one_lvl, nat_c, zero_c, bool_c, bt_c, mul_c, ble_c, zero_mul_c, eq_rec_01,
-            a_s.expr, b_s.expr,
-        )?;
-        let pf_c_false = lam(env, hc_f, pf_c_false_body)?;
-
-        // c = true: cond true sq_sub 0 ≡ succ q_sub
-        let hc_t_ty = logic.eq_expr(env, one_lvl, bool_c, ble_ba, bt_c);
-        let hc_t = fresh(env, hc_t_ty);
-        let ih_sub = env.mk_apps(ih_f.expr, &[a_sub_b, b_s.expr]);
-        let qb_sub = env.mk_apps(mul_c, &[q_sub, b_s.expr]);
-        let h_add = env.mk_apps(ble_add_c, &[b_s.expr, a_s.expr, qb_sub, hc_t.expr, ih_sub]);
-        let mul_sq = env.mk_apps(mul_c, &[sq_sub, b_s.expr]);
-        let add_qb_b = env.mk_apps(add_c, &[qb_sub, b_s.expr]);
-        let sm_eq = env.mk_apps(succ_mul_c, &[q_sub, b_s.expr]);
-        let sm_sym = logic.symm_expr(env, one_lvl, nat_c, mul_sq, add_qb_b, sm_eq);
-        let t2 = fresh(env, nat_c);
-        let ht2_ty = logic.eq_expr(env, one_lvl, nat_c, add_qb_b, t2.expr);
-        let ht2 = fresh(env, ht2_ty);
-        let ble_t2_a = env.mk_apps(ble_c, &[t2.expr, a_s.expr]);
-        let m_sm_body = logic.eq_expr(env, one_lvl, bool_c, ble_t2_a, bt_c);
-        let m_sm = lams(env, &[t2, ht2], m_sm_body)?;
-        let pf_c_true_body = env.mk_apps(eq_rec_01, &[nat_c, add_qb_b, m_sm, h_add, mul_sq, sm_sym]);
-        let pf_c_true = lam(env, hc_t, pf_c_true_body)?;
-
-        let refl_ble_ba = logic.refl_expr(env, one_lvl, bool_c, ble_ba);
-        let step_f_body = env.mk_apps(bool_rec_0, &[motive_c, pf_c_false, pf_c_true, ble_ba, refl_ble_ba]);
-        let step_f = lams(env, &[f_k, ih_f, a_s, b_s], step_f_body)?;
-
-        let pf = env.mk_apps(nat_rec_0, &[motive_f, base_f, step_f]);
-        check_def(env, thm_div_fuel_ble, &[], ty, pf, true)?;
-    }
-    let div_fuel_ble_c = env.mk_const(thm_div_fuel_ble, &[]);
-
-    // 7. Nat.ble_sub_zero_beq :
-    //    ∀ x y, Nat.ble y x = true → Nat.beq (Nat.sub x y) 0 = true → Nat.beq y x = true
-    let thm_ble_sub_zero = env.intern_name("Nat.ble_sub_zero_beq");
-    {
-        let x = fresh(env, nat_c);
-        let y = fresh(env, nat_c);
-        let ble_yx = env.mk_apps(ble_c, &[y.expr, x.expr]);
-        let p_ble = logic.eq_expr(env, one_lvl, bool_c, ble_yx, bt_c);
-        let sub_xy = env.mk_apps(sub_c, &[x.expr, y.expr]);
-        let beq_sub_0 = env.mk_apps(beq_c, &[sub_xy, zero_c]);
-        let p_sub = logic.eq_expr(env, one_lvl, bool_c, beq_sub_0, bt_c);
-        let beq_yx = env.mk_apps(beq_c, &[y.expr, x.expr]);
-        let p_eq = logic.eq_expr(env, one_lvl, bool_c, beq_yx, bt_c);
-        let arr_xy = arrow2(env, p_ble, p_sub, p_eq)?;
-        let body_x = pi(env, y, arr_xy)?;
-        let ty = pi(env, x, body_x)?;
-        let motive_x = lam(env, x, body_x)?;
-
-        // Base x = 0: Nat.rec on y
-        let y0 = fresh(env, nat_c);
-        let ble_y0_0 = env.mk_apps(ble_c, &[y0.expr, zero_c]);
-        let p0_1 = logic.eq_expr(env, one_lvl, bool_c, ble_y0_0, bt_c);
-        let sub_0_y0 = env.mk_apps(sub_c, &[zero_c, y0.expr]);
-        let beq_sub0 = env.mk_apps(beq_c, &[sub_0_y0, zero_c]);
-        let p0_2 = logic.eq_expr(env, one_lvl, bool_c, beq_sub0, bt_c);
-        let beq_y0_0 = env.mk_apps(beq_c, &[y0.expr, zero_c]);
-        let p0_3 = logic.eq_expr(env, one_lvl, bool_c, beq_y0_0, bt_c);
-        let m_y0_body = arrow2(env, p0_1, p0_2, p0_3)?;
-        let m_y0 = lam(env, y0, m_y0_body)?;
-        let eq_tt = logic.eq_expr(env, one_lvl, bool_c, bt_c, bt_c);
-        let h0_1 = fresh(env, eq_tt);
-        let h0_2 = fresh(env, eq_tt);
-        let refl_bt = logic.refl_expr(env, one_lvl, bool_c, bt_c);
-        let base_00 = lams(env, &[h0_1, h0_2], refl_bt)?;
-
-        let yk = fresh(env, nat_c);
-        let ble_yk_0 = env.mk_apps(ble_c, &[yk.expr, zero_c]);
-        let qk_1 = logic.eq_expr(env, one_lvl, bool_c, ble_yk_0, bt_c);
-        let sub_0_yk = env.mk_apps(sub_c, &[zero_c, yk.expr]);
-        let beq_sub_yk = env.mk_apps(beq_c, &[sub_0_yk, zero_c]);
-        let qk_2 = logic.eq_expr(env, one_lvl, bool_c, beq_sub_yk, bt_c);
-        let beq_yk_0 = env.mk_apps(beq_c, &[yk.expr, zero_c]);
-        let qk_3 = logic.eq_expr(env, one_lvl, bool_c, beq_yk_0, bt_c);
-        let ih_yk_ty = arrow2(env, qk_1, qk_2, qk_3)?;
-        let ih_yk = fresh(env, ih_yk_ty);
-        let syk = env.mk_app(succ_c, yk.expr);
-        let ble_syk_0 = env.mk_apps(ble_c, &[syk, zero_c]);
-        let h_ble_s0_ty = logic.eq_expr(env, one_lvl, bool_c, ble_syk_0, bt_c);
-        let h_ble_s0 = fresh(env, h_ble_s0_ty);
-        let sub_0_syk = env.mk_apps(sub_c, &[zero_c, syk]);
-        let beq_sub_syk = env.mk_apps(beq_c, &[sub_0_syk, zero_c]);
-        let h_sub_s0_ty = logic.eq_expr(env, one_lvl, bool_c, beq_sub_syk, bt_c);
-        let h_sub_s0 = fresh(env, h_sub_s0_ty);
-        let beq_syk_0 = env.mk_apps(beq_c, &[syk, zero_c]);
-        let g_s0 = logic.eq_expr(env, one_lvl, bool_c, beq_syk_0, bt_c);
-        let elim_0s = env.mk_apps(fnt_c, &[g_s0, h_ble_s0.expr]);
-        let step_0s = lams(env, &[yk, ih_yk, h_ble_s0, h_sub_s0], elim_0s)?;
-        let base_x = env.mk_apps(nat_rec_0, &[m_y0, base_00, step_0s]);
-
-        // Step x = succ x': Nat.rec on y
-        let x_k = fresh(env, nat_c);
-        let y_ih = fresh(env, nat_c);
-        let ih_x_ty = {
-            let e1 = env.mk_apps(ble_c, &[y_ih.expr, x_k.expr]);
-            let p1 = logic.eq_expr(env, one_lvl, bool_c, e1, bt_c);
-            let e2a = env.mk_apps(sub_c, &[x_k.expr, y_ih.expr]);
-            let e2 = env.mk_apps(beq_c, &[e2a, zero_c]);
-            let p2 = logic.eq_expr(env, one_lvl, bool_c, e2, bt_c);
-            let e3 = env.mk_apps(beq_c, &[y_ih.expr, x_k.expr]);
-            let p3 = logic.eq_expr(env, one_lvl, bool_c, e3, bt_c);
-            let arr = arrow2(env, p1, p2, p3)?;
-            pi(env, y_ih, arr)?
-        };
-        let ih_x = fresh(env, ih_x_ty);
-        let sxk = env.mk_app(succ_c, x_k.expr);
-
-        let ys = fresh(env, nat_c);
-        let m_ys_body = {
-            let e1 = env.mk_apps(ble_c, &[ys.expr, sxk]);
-            let p1 = logic.eq_expr(env, one_lvl, bool_c, e1, bt_c);
-            let e2a = env.mk_apps(sub_c, &[sxk, ys.expr]);
-            let e2 = env.mk_apps(beq_c, &[e2a, zero_c]);
-            let p2 = logic.eq_expr(env, one_lvl, bool_c, e2, bt_c);
-            let e3 = env.mk_apps(beq_c, &[ys.expr, sxk]);
-            let p3 = logic.eq_expr(env, one_lvl, bool_c, e3, bt_c);
-            arrow2(env, p1, p2, p3)?
-        };
-        let m_ys = lam(env, ys, m_ys_body)?;
-
-        // y = 0: sub (succ x') 0 ≡ succ x', beq (succ x') 0 ≡ false = true -> False.rec
-        let ble_0_sxk = env.mk_apps(ble_c, &[zero_c, sxk]);
-        let h_ble_0s_ty = logic.eq_expr(env, one_lvl, bool_c, ble_0_sxk, bt_c);
-        let h_ble_0s = fresh(env, h_ble_0s_ty);
-        let sub_sxk_0 = env.mk_apps(sub_c, &[sxk, zero_c]);
-        let beq_sub_sxk = env.mk_apps(beq_c, &[sub_sxk_0, zero_c]);
-        let h_sub_0s_ty = logic.eq_expr(env, one_lvl, bool_c, beq_sub_sxk, bt_c);
-        let h_sub_0s = fresh(env, h_sub_0s_ty);
-        let beq_0_sxk = env.mk_apps(beq_c, &[zero_c, sxk]);
-        let g_0s = logic.eq_expr(env, one_lvl, bool_c, beq_0_sxk, bt_c);
-        let elim_s0 = env.mk_apps(fnt_c, &[g_0s, h_sub_0s.expr]);
-        let base_s0 = lams(env, &[h_ble_0s, h_sub_0s], elim_s0)?;
-
-        // y = succ y': transport h_sub along Nat.sub_succ_succ x' y', apply ih_x y'
-        let y2 = fresh(env, nat_c);
-        let ih_y2_ty = {
-            let e1 = env.mk_apps(ble_c, &[y2.expr, sxk]);
-            let p1 = logic.eq_expr(env, one_lvl, bool_c, e1, bt_c);
-            let e2a = env.mk_apps(sub_c, &[sxk, y2.expr]);
-            let e2 = env.mk_apps(beq_c, &[e2a, zero_c]);
-            let p2 = logic.eq_expr(env, one_lvl, bool_c, e2, bt_c);
-            let e3 = env.mk_apps(beq_c, &[y2.expr, sxk]);
-            let p3 = logic.eq_expr(env, one_lvl, bool_c, e3, bt_c);
-            arrow2(env, p1, p2, p3)?
-        };
-        let ih_y2 = fresh(env, ih_y2_ty);
-        let sy2 = env.mk_app(succ_c, y2.expr);
-        let ble_sy2_sxk = env.mk_apps(ble_c, &[sy2, sxk]);
-        let h_ble_ss_ty = logic.eq_expr(env, one_lvl, bool_c, ble_sy2_sxk, bt_c);
-        let h_ble_ss = fresh(env, h_ble_ss_ty);
-        let sub_ss_lhs = env.mk_apps(sub_c, &[sxk, sy2]);
-        let sub_ss_rhs = env.mk_apps(sub_c, &[x_k.expr, y2.expr]);
-        let beq_sub_ss = env.mk_apps(beq_c, &[sub_ss_lhs, zero_c]);
-        let h_sub_ss_ty = logic.eq_expr(env, one_lvl, bool_c, beq_sub_ss, bt_c);
-        let h_sub_ss = fresh(env, h_sub_ss_ty);
-
-        let t_v = fresh(env, nat_c);
-        let ht_ty = logic.eq_expr(env, one_lvl, nat_c, sub_ss_lhs, t_v.expr);
-        let ht_v = fresh(env, ht_ty);
-        let beq_t_0 = env.mk_apps(beq_c, &[t_v.expr, zero_c]);
-        let eq_m_body = logic.eq_expr(env, one_lvl, bool_c, beq_t_0, bt_c);
-        let eq_m = lams(env, &[t_v, ht_v], eq_m_body)?;
-        let pf_ss = env.mk_apps(sub_ss_c, &[x_k.expr, y2.expr]);
-        let h_sub_tr = env.mk_apps(eq_rec_01, &[nat_c, sub_ss_lhs, eq_m, h_sub_ss.expr, sub_ss_rhs, pf_ss]);
-        let call_ih_x = env.mk_apps(ih_x.expr, &[y2.expr, h_ble_ss.expr, h_sub_tr]);
-        let step_ss = lams(env, &[y2, ih_y2, h_ble_ss, h_sub_ss], call_ih_x)?;
-
-        let step_x_body = env.mk_apps(nat_rec_0, &[m_ys, base_s0, step_ss]);
-        let step_x = lams(env, &[x_k, ih_x], step_x_body)?;
-
-        let pf = env.mk_apps(nat_rec_0, &[motive_x, base_x, step_x]);
-        check_def(env, thm_ble_sub_zero, &[], ty, pf, true)?;
-    }
-    let ble_sub_zero_c = env.mk_const(thm_ble_sub_zero, &[]);
-
-    // 8. Word.rem_zero_mul_div :
-    //    ∀ (a b : Word), Eq Bool (Word.eq (Word.rem a b) (Word.mk 0)) Bool.true
-    //                  → Eq Bool (Word.eq (Word.mul (Word.div a b) b) a) Bool.true
-    let thm_word_rem_zero_mul_div = env.intern_name("Word.rem_zero_mul_div");
-    {
-        let a = fresh(env, word_c);
-        let b = fresh(env, word_c);
-        let rem_ab = env.mk_apps(word_rem_c, &[a.expr, b.expr]);
-        let div_ab = env.mk_apps(word_div_c, &[a.expr, b.expr]);
-        let mul_qb = env.mk_apps(word_mul_c, &[div_ab, b.expr]);
-        let eq_rem_0 = env.mk_apps(word_eq_c, &[rem_ab, word0]);
-        let eq_mul_a = env.mk_apps(word_eq_c, &[mul_qb, a.expr]);
-        let p_rem = logic.eq_expr(env, one_lvl, bool_c, eq_rem_0, bt_c);
-        let p_mul = logic.eq_expr(env, one_lvl, bool_c, eq_mul_a, bt_c);
-        let inner = arrow(env, p_rem, p_mul)?;
-        let ty = pis(env, &[a, b], inner)?;
-
-        let motive_b = lam(env, b, inner)?;
-
-        // Case b = 0: Nat.rec on a
-        let a_m = fresh(env, nat_c);
-        let rem_a0 = env.mk_apps(word_rem_c, &[a_m.expr, zero_c]);
-        let div_a0 = env.mk_apps(word_div_c, &[a_m.expr, zero_c]);
-        let mul_a0 = env.mk_apps(word_mul_c, &[div_a0, zero_c]);
-        let eq_rem_a0 = env.mk_apps(word_eq_c, &[rem_a0, word0]);
-        let eq_mul_a0 = env.mk_apps(word_eq_c, &[mul_a0, a_m.expr]);
-        let p_rem_a0 = logic.eq_expr(env, one_lvl, bool_c, eq_rem_a0, bt_c);
-        let p_mul_a0 = logic.eq_expr(env, one_lvl, bool_c, eq_mul_a0, bt_c);
-        let m_a0_body = arrow(env, p_rem_a0, p_mul_a0)?;
-        let m_a0 = lam(env, a_m, m_a0_body)?;
-        let eq_tt = logic.eq_expr(env, one_lvl, bool_c, bt_c, bt_c);
-        let h_00 = fresh(env, eq_tt);
-        let refl_bt = logic.refl_expr(env, one_lvl, bool_c, bt_c);
-        let base_a0 = lam(env, h_00, refl_bt)?;
-
-        let a_k = fresh(env, nat_c);
-        let ih_ak_ty = {
-            let r = env.mk_apps(word_rem_c, &[a_k.expr, zero_c]);
-            let d = env.mk_apps(word_div_c, &[a_k.expr, zero_c]);
-            let m = env.mk_apps(word_mul_c, &[d, zero_c]);
-            let er = env.mk_apps(word_eq_c, &[r, word0]);
-            let em = env.mk_apps(word_eq_c, &[m, a_k.expr]);
-            let pr = logic.eq_expr(env, one_lvl, bool_c, er, bt_c);
-            let pm = logic.eq_expr(env, one_lvl, bool_c, em, bt_c);
-            arrow(env, pr, pm)?
-        };
-        let ih_ak = fresh(env, ih_ak_ty);
-        let sak = env.mk_app(succ_c, a_k.expr);
-        let rem_sa0 = env.mk_apps(word_rem_c, &[sak, zero_c]);
-        let eq_rem_sa0 = env.mk_apps(word_eq_c, &[rem_sa0, word0]);
-        let h_sa0_ty = logic.eq_expr(env, one_lvl, bool_c, eq_rem_sa0, bt_c);
-        let h_sa0 = fresh(env, h_sa0_ty);
-        let div_sa0 = env.mk_apps(word_div_c, &[sak, zero_c]);
-        let mul_sa0 = env.mk_apps(word_mul_c, &[div_sa0, zero_c]);
-        let eq_mul_sa0 = env.mk_apps(word_eq_c, &[mul_sa0, sak]);
-        let g_sa0 = logic.eq_expr(env, one_lvl, bool_c, eq_mul_sa0, bt_c);
-        let elim_sa0 = env.mk_apps(fnt_c, &[g_sa0, h_sa0.expr]);
-        let step_a0 = lams(env, &[a_k, ih_ak, h_sa0], elim_sa0)?;
-        let base_b = env.mk_apps(nat_rec_0, &[m_a0, base_a0, step_a0, a.expr]);
-
-        // Case b = succ b': directly apply `Nat.ble_sub_zero_beq a (mul q (succ b')) (Nat.divFuel_mul_ble a a (succ b')) h_rem`!
-        let b_k = fresh(env, nat_c);
-        let ih_bk_ty = {
-            let r = env.mk_apps(word_rem_c, &[a.expr, b_k.expr]);
-            let d = env.mk_apps(word_div_c, &[a.expr, b_k.expr]);
-            let m = env.mk_apps(word_mul_c, &[d, b_k.expr]);
-            let er = env.mk_apps(word_eq_c, &[r, word0]);
-            let em = env.mk_apps(word_eq_c, &[m, a.expr]);
-            let pr = logic.eq_expr(env, one_lvl, bool_c, er, bt_c);
-            let pm = logic.eq_expr(env, one_lvl, bool_c, em, bt_c);
-            arrow(env, pr, pm)?
-        };
-        let ih_bk = fresh(env, ih_bk_ty);
-        let sbk = env.mk_app(succ_c, b_k.expr);
-        let rem_as = env.mk_apps(word_rem_c, &[a.expr, sbk]);
-        let eq_rem_as = env.mk_apps(word_eq_c, &[rem_as, word0]);
-        let h_rem_s_ty = logic.eq_expr(env, one_lvl, bool_c, eq_rem_as, bt_c);
-        let h_rem_s = fresh(env, h_rem_s_ty);
-        let q_s = env.mk_apps(div_fuel_c, &[a.expr, a.expr, sbk]);
-        let qb_s = env.mk_apps(mul_c, &[q_s, sbk]);
-        let h_ble_s = env.mk_apps(div_fuel_ble_c, &[a.expr, a.expr, sbk]);
-        let pf_s = env.mk_apps(ble_sub_zero_c, &[a.expr, qb_s, h_ble_s, h_rem_s.expr]);
-        let step_b = lams(env, &[b_k, ih_bk, h_rem_s], pf_s)?;
-
-        let rec_b = env.mk_apps(nat_rec_0, &[motive_b, base_b, step_b]);
-        let pf = lam(env, a, rec_b)?;
-        check_def(env, thm_word_rem_zero_mul_div, &[], ty, pf, true)?;
-    }
+    let fnt_c = install_false_ne_true(env, logic, &ctx)?;
+    let thm_word_eq_symm = install_word_eq_symm(env, logic, &ctx, fnt_c)?;
+    let zero_mul_c = install_nat_zero_mul(env, logic, &ctx)?;
+    let succ_mul_c = install_nat_succ_mul(env, logic, &ctx)?;
+    let ble_add_c = install_nat_ble_add_of_ble_sub(env, logic, &ctx, fnt_c)?;
+    let div_fuel_ble_c = install_nat_div_fuel_mul_ble(env, logic, &ctx, zero_mul_c, succ_mul_c, ble_add_c)?;
+    let ble_sub_zero_c = install_nat_ble_sub_zero_beq(env, logic, &ctx, fnt_c)?;
+    let thm_word_rem_zero_mul_div =
+        install_word_rem_zero_mul_div(env, logic, &ctx, fnt_c, div_fuel_ble_c, ble_sub_zero_c)?;
 
     Ok((thm_word_eq_symm, thm_word_rem_zero_mul_div))
 }

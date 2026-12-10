@@ -18168,12 +18168,23 @@ pub(super) fn insert_prologue_epilogue<'a>(
         };
         let unwind_frame = blaze_code::unwind::Frame { x_pairs, d_pairs };
 
-        let mut framed = MFunc::new(MFuncOpts {
-            os: func.os,
-            is_ssa: false,
-            ret_live_gprs: func.ret_live_gprs,
-            alloc,
-        });
+        let framed_inst_cap = func
+            .ops
+            .len()
+            .saturating_add(func.block_order.len().saturating_mul(16))
+            .saturating_add(64);
+        let framed_blk_cap = func.block_align16.len().saturating_add(4);
+        let mut framed = MFunc::with_capacity(
+            MFuncOpts {
+                os: func.os,
+                is_ssa: false,
+                ret_live_gprs: func.ret_live_gprs,
+                alloc,
+            },
+            framed_inst_cap,
+            framed_blk_cap,
+            func.notes.len(),
+        );
         for &note in func.notes.iter() {
             framed.notes.push(note);
         }
@@ -18436,12 +18447,23 @@ pub(super) fn insert_prologue_epilogue<'a>(
     }
 
     // 3. Rebuild `MFunc` with prologue at entry, patched incoming stack loads, and epilogue before `Ret`.
-    let mut framed = MFunc::new(MFuncOpts {
-        os: func.os,
-        is_ssa: false,
-        ret_live_gprs: func.ret_live_gprs,
-        alloc,
-    });
+    let framed_inst_cap = func
+        .ops
+        .len()
+        .saturating_add(func.block_order.len().saturating_mul(16))
+        .saturating_add(64);
+    let framed_blk_cap = func.block_align16.len().saturating_add(4);
+    let mut framed = MFunc::with_capacity(
+        MFuncOpts {
+            os: func.os,
+            is_ssa: false,
+            ret_live_gprs: func.ret_live_gprs,
+            alloc,
+        },
+        framed_inst_cap,
+        framed_blk_cap,
+        func.notes.len(),
+    );
     // Preserve every `MNote` node verbatim so `note_idx` links stay 100% intact!
     for &note in func.notes.iter() {
         framed.notes.push(note);
@@ -19136,12 +19158,23 @@ fn lower_sfi_mfunc<'a>(
         }
     }
 
-    let mut framed = MFunc::new(MFuncOpts {
-        os: func.os,
-        is_ssa: false,
-        ret_live_gprs: func.ret_live_gprs,
-        alloc,
-    });
+    let framed_inst_cap = func
+        .ops
+        .len()
+        .saturating_add(func.block_order.len().saturating_mul(16))
+        .saturating_add(64);
+    let framed_blk_cap = func.block_align16.len().saturating_add(4);
+    let mut framed = MFunc::with_capacity(
+        MFuncOpts {
+            os: func.os,
+            is_ssa: false,
+            ret_live_gprs: func.ret_live_gprs,
+            alloc,
+        },
+        framed_inst_cap,
+        framed_blk_cap,
+        func.notes.len(),
+    );
     for &note in func.notes.iter() {
         framed.notes.push(note);
     }
