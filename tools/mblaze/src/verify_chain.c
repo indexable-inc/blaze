@@ -367,6 +367,7 @@ static const ChainTarget TARGETS[] = {
     { "Rung 1",  "tests/13_rung1_core_frame_vec_soa_cow.rs",   false, true,  false, false },
     { "Rung 1b", "tests/14_rung1b_syntax_2024_with_ranges.rs", false, true,  false, false },
     { "Rung 2",  "tests/15_rung2_extern_crates.rs",            false, true,  true,  false },
+    { "Wave D",  "tests/16_waved_offset_labels_slices.rs",     false, true,  false, false },
     { "Rung 1a", "crates/blaze-mem/src/align.rs",              true,  false, false, true  },
     { "Rung 1b", "crates/blaze-mem/src/racy.rs",               true,  false, false, true  },
     { "Rung 1a", "crates/blaze-own/src/found.rs",              true,  false, false, false },
@@ -381,7 +382,8 @@ static const ChainTarget TARGETS[] = {
     { "Rung 1b", "crates/blaze-fixed/src/brand.rs",            true,  false, false, false },
     { "Rung 1a", "crates/blaze-fixed/src/planted.rs",          true,  false, false, false },
     { "Rung 2a", "crates/blaze-format-core/src/placed.rs",     true,  false, false, false },
-    { "Rung 2a", "crates/blaze-format-core/src/planted.rs",    true,  false, false, false }
+    { "Rung 2a", "crates/blaze-format-core/src/planted.rs",    true,  false, false, false },
+    { "Rung 3a", "crates/parser/src/line_break.rs",            true,  false, false, true  }
 };
 
 int main(int argc, char **argv) {
@@ -579,25 +581,40 @@ int main(int argc, char **argv) {
         (void)remove(out_b);
     }
 
-    /* Link & run 4-module real-crate harness (align=15, racy=16, disjoint_ranges=18, xxhash=19) */
+    /* Link & run 5-module real-crate harness dynamically from all TARGETS[i].harness_obj entries */
     {
+        char objs[1024];
+        size_t opos = 0u;
         char cmd[2048];
-        int n = snprintf(
+        int n;
+        objs[0] = '\0';
+        for (i = 0u; i < target_count; i += 1u) {
+            if (TARGETS[i].harness_obj) {
+                n = snprintf(objs + opos, sizeof(objs) - opos, " /tmp/mblaze_vc_leaf_%lu.o", (unsigned long)i);
+                if (n < 0 || (size_t)n >= sizeof(objs) - opos) { return 1; }
+                opos += (size_t)n;
+            }
+        }
+        n = snprintf(
             cmd, sizeof(cmd),
             "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -I%s/runtime "
-            "%s/tests/harness_rung1.c /tmp/mblaze_vc_leaf_15.o /tmp/mblaze_vc_leaf_16.o "
-            "/tmp/mblaze_vc_leaf_18.o /tmp/mblaze_vc_leaf_19.o "
+            "%s/tests/harness_rung1.c%s "
             "-o /tmp/mblaze_vc_harness && /tmp/mblaze_vc_harness",
-            c2.bin, mblaze_dir, mblaze_dir
+            c2.bin, mblaze_dir, mblaze_dir, objs
         );
         if (n < 0 || (size_t)n >= sizeof(cmd) || system(cmd) != 0) {
             (void)fprintf(stderr, "FAIL: real-crate harness failed\n");
             return 1;
         }
-        (void)remove("/tmp/mblaze_vc_leaf_15.o");
-        (void)remove("/tmp/mblaze_vc_leaf_16.o");
-        (void)remove("/tmp/mblaze_vc_leaf_18.o");
-        (void)remove("/tmp/mblaze_vc_leaf_19.o");
+        for (i = 0u; i < target_count; i += 1u) {
+            if (TARGETS[i].harness_obj) {
+                char o_path[256];
+                n = snprintf(o_path, sizeof(o_path), "/tmp/mblaze_vc_leaf_%lu.o", (unsigned long)i);
+                if (n >= 0 && (size_t)n < sizeof(o_path)) {
+                    (void)remove(o_path);
+                }
+            }
+        }
         (void)remove("/tmp/mblaze_vc_harness");
     }
 

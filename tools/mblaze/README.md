@@ -28,35 +28,37 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -fsanitize=address
   tools/mblaze/src/clone.c tools/mblaze/src/parser.c tools/mblaze/src/resolve.c \
   tools/mblaze/src/emit_c99.c tools/mblaze/src/main.c -o /tmp/mblaze
 
-# 2. Run Rung-0 + Rung-1 + Rung-2a suite (15/15 tests + 15 real Blaze leaf modules + 4-mod harness)
+# 2. Run Rung-0 + Rung-1..3a suite (16/16 tests + 16 real Blaze leaf modules + 5-mod harness)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/tests/verify_stage0.c -o /tmp/verify_stage0
 /tmp/verify_stage0 --ladder /tmp/mblaze tools/mblaze cc -fsanitize=address,undefined
 
-# 3. Run zero-dep DDC SHA-256 chain verifier across all 30 targets (pass --cc1 clang --cc2 gcc-14 for 2-family DDC)
+# 3. Run zero-dep DDC SHA-256 chain verifier across all 32 targets (pass --cc1 clang --cc2 gcc-14 for 2-family DDC)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/src/verify_chain.c -o /tmp/verify_chain
 /tmp/verify_chain
 ```
 
-## Implemented Subset (Stage 0 + M2 + Rung 1 + Rung 2a)
+## Implemented Subset (Stage 0 + M2 + Rung 1..3a / Wave D)
 
 - **Multi-Crate & Macros:** Repeatable `--extern <name>=<path>` cross-crate loader with isolated
-  `crate::` roots, `pub use` re-exports, and cross-crate `#[macro_export] macro_rules!` expansion;
-  token-tree `macro_rules!` expander (`:ident`/`:ty`/`:expr`/`:pat`/`:stmt`/`:block`/`:path`/`:literal`/`:tt`/`:vis`/`:meta`/`:item`,
-  `$(...)*`/`+`/`?`); built-in `matches!`, `assert!`, `debug_assert!`, `assert_eq!`, `assert_ne!`,
-  `panic!`, `unreachable!`, `todo!`, `unimplemented!`, `format!`, `write!`, `writeln!`, `cfg!`,
-  `stringify!`, `thread_local!`, `cfg_if!`, `#![cfg(...)]` and `#[cfg(test)]` filtering.
+  `crate::` roots, `pub use` re-exports, order-independent sibling-module macro tree prescanning
+  (`mb_prescan_mod_tree`), `use Macro_ as Macro;` macro aliases (`T![#]`, `$crate`), and cross-crate
+  `#[macro_export] macro_rules!` expansion; built-in `offset_of!`, `matches!`, `assert!`,
+  `debug_assert!`, `assert_eq!`, `assert_ne!`, `panic!`, `unreachable!`, `todo!`, `unimplemented!`,
+  `format!`, `format_args!`, `vec!`, `write!`, `writeln!`, `cfg!`, `stringify!`, `thread_local!`,
+  `cfg_if!`, `#![cfg(...)]` and field/item-level `#[cfg(test)]` filtering.
 - **Modules, Generics & Traits:** `mod foo;` (`.rs` / `foo/mod.rs`), inline `mod`, nested `use`
   trees (`{self, *, a::B}`), leading `::` paths, generic `struct`/`enum`/`fn`/`impl<T>` + `where`
-  (including lifetime predicates & default/const generic params & GATs), turbofish, demand-driven
-  monomorphization, associated types/consts (`Self::Assoc`, `<T as Trait>::Assoc`), `impl Trait`
-  args/returns + `Fn`/`FnMut`/`FnOnce`, `dyn Trait` fat-pointer vtable dispatch, and named `fn(...)`
-  pointer types.
+  (including `for<'a>` HRTBs, associated type bounds `Assoc: Bound`, `+ use<'a>` precise capturing,
+  default/const generic params, GATs), `::<<T as Trait>::Assoc>` nested turbofish, demand-driven
+  monomorphization, associated types/consts, `impl Trait` args/returns + `Option<impl Iterator>`,
+  `dyn Trait` (including `dyn FnMut(...) -> R`), default struct field values, `extern "ABI"` fns/blocks.
 - **Rust 2024, Blaze Capabilities & `core` Runtime:** Real Blaze `with cap = expr { ... }` +
-  `using cap: Ty` / `using (cap: Ty)` capability threading, Rust 2024 let-chains
-  (`if cond && let Pat = expr`), `&raw const`/`&raw mut`, prelude `size_of::<T>()`/`align_of::<T>()`,
-  `if let`/`while let`/`let ... else`, nested/or/`@`/`..`/range (`..=`, `..`)/string patterns,
-  unicode `\u{...}` escapes & 128-bit integer literals, struct update syntax (`..base`), block-local
-  items, path-const array repeat counts (`[v; mod::N]`), `const { ... }`, `const fn`, closures, `?`,
-  same-block `let` shadowing, and C99 `core` prelude (`runtime/mblaze_core.h` + `runtime/mblaze_rt.h`).
+  `using cap: Ty` / `using (cap: Ty)` capability threading, arbitrary-length Rust 2024 let-chains
+  (`if let A = e1 && let B = e2 && cond`), `if let` match arm guards, labeled loops & value blocks
+  (`'lbl: loop`/`{ ... }` + `break 'lbl [expr]`), destructuring `fn`/closure pattern parameters,
+  slice patterns (`[b'\r', b'\n', ..]`), uninitialized `let [mut] x;` deferred typing, `&&`
+  types/patterns/unary refs, `c"..."` C-strings, `&raw const`/`&raw mut`, structural `==`/`!=` on
+  enums/structs/`&str`/`&T`, `Iter::position`, `slice.contains`, `core::iter::from_fn`, `&str` ops,
+  persistent `FnMut` closure captures, `?`, and C99 `core` prelude (`runtime/mblaze_core.h` + `runtime/mblaze_rt.h`).

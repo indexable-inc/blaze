@@ -242,6 +242,7 @@ int main(int argc, char **argv) {
             if (!mb_lex_all(&arena, externs[ei].path, esrc_arena, esrc_len, &eraw, stderr)) {
                 goto cleanup;
             }
+            mb_prescan_mod_tree(&arena, externs[ei].path, &eraw, &macro_env, 0u);
             if (!mb_expand_macros(&arena, externs[ei].path, &eraw, &etoks, &macro_env, stderr)) {
                 goto cleanup;
             }
@@ -262,6 +263,7 @@ int main(int argc, char **argv) {
         if (!mb_lex_all(&arena, input_path, src, src_len, &raw_tokens, stderr)) {
             goto cleanup;
         }
+        mb_prescan_mod_tree(&arena, input_path, &raw_tokens, &macro_env, 0u);
         if (!mb_expand_macros(&arena, input_path, &raw_tokens, &tokens, &macro_env, stderr)) {
             goto cleanup;
         }

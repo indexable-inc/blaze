@@ -32,6 +32,21 @@ void mb_macro_env_free(MbMacroEnv *env);
 
 bool mb_eval_cfg_tokens(const MbToken *toks, size_t len, size_t *pos_io);
 
+void mb_prescan_macros(
+    MbArena *arena,
+    const char *filename,
+    const MbTokenList *in,
+    MbMacroEnv *env
+);
+
+void mb_prescan_mod_tree(
+    MbArena *arena,
+    const char *filename,
+    const MbTokenList *in,
+    MbMacroEnv *env,
+    uint32_t depth
+);
+
 bool mb_expand_macros(
     MbArena *arena,
     const char *filename,

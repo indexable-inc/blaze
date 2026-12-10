@@ -606,6 +606,16 @@ static MbToken lex_next(MbLexer *lx) {
         (void)lex_advance(lx);
         return lex_raw_string(lx, start_line, start_col, start_pos, MB_TOK_BYTE_STRING);
     }
+    if (c == (unsigned char)'c' && lex_peek(lx, 1u) == (unsigned char)'"') {
+        (void)lex_advance(lx); /* 'c' */
+        return lex_string_kind(lx, start_line, start_col, start_pos, MB_TOK_STRING);
+    }
+    if (c == (unsigned char)'c' && lex_peek(lx, 1u) == (unsigned char)'r' &&
+        (lex_peek(lx, 2u) == (unsigned char)'"' || lex_peek(lx, 2u) == (unsigned char)'#')) {
+        (void)lex_advance(lx);
+        (void)lex_advance(lx);
+        return lex_raw_string(lx, start_line, start_col, start_pos, MB_TOK_STRING);
+    }
     if (c == (unsigned char)'r' &&
         (lex_peek(lx, 1u) == (unsigned char)'"' || lex_peek(lx, 1u) == (unsigned char)'#')) {
         size_t k = 1u;
@@ -664,6 +674,9 @@ static MbToken lex_next(MbLexer *lx) {
                 if (lex_peek(lx, 0u) == (unsigned char)'=') {
                     (void)lex_advance(lx);
                     tok.kind = MB_TOK_DOTDOTEQ;
+                } else if (lex_peek(lx, 0u) == (unsigned char)'.') {
+                    (void)lex_advance(lx);
+                    tok.kind = MB_TOK_DOTDOTDOT;
                 } else {
                     tok.kind = MB_TOK_DOTDOT;
                 }
@@ -675,6 +688,7 @@ static MbToken lex_next(MbLexer *lx) {
         case (unsigned char)'#': tok.kind = MB_TOK_HASH; break;
         case (unsigned char)'$': tok.kind = MB_TOK_DOLLAR; break;
         case (unsigned char)'@': tok.kind = MB_TOK_AT; break;
+        case (unsigned char)'~': tok.kind = MB_TOK_TILDE; break;
         case (unsigned char)':':
             if (lex_peek(lx, 0u) == (unsigned char)':') {
                 (void)lex_advance(lx);
@@ -886,6 +900,8 @@ const char *mb_tok_kind_name(MbTokKind kind) {
         case MB_TOK_HASH: return "'#'";
         case MB_TOK_DOLLAR: return "'$'";
         case MB_TOK_AT: return "'@'";
+        case MB_TOK_TILDE: return "'~'";
+        case MB_TOK_DOTDOTDOT: return "'...'";
         case MB_TOK_PLUS: return "'+'";
         case MB_TOK_MINUS: return "'-'";
         case MB_TOK_STAR: return "'*'";
