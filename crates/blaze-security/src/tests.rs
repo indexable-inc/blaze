@@ -16,6 +16,11 @@ use crate::cap_lock::{
     CapEscalationApproval, CapEscalationError, CapLockCodecError, CapLockEntry, decode_cap_lock,
     encode_cap_lock, verify_lock_transition, verify_lock_transition_with_approvals,
 };
+use crate::hop_chain::{
+    BootstrapChain, BootstrapHop, HOP_BODY_LEN, HOP_CHAIN_HEADER_LEN, HOP_SIG_ENTRY_LEN,
+    HOP_SIG_HEADER_LEN, HopChainCodecError, HopChainError, SignedBootstrapHop, decode_hop_chain,
+    encode_hop_chain, sign_bootstrap_hop, verify_hop_chain, verify_latest_hop_with_tlog,
+};
 use crate::pkg_caps::{
     CapKind, CapMask, CapUseSite, ObservedPackageCaps, PackageCapPolicy, PolicyParseError,
     ViolationKind, parse_package_cap_policies, parse_package_cap_policy, verify_capability_sandbox,
@@ -1512,6 +1517,411 @@ fn cap_lock_silent_unsafe_addition_and_mutation_fail_loudly() {
                 }
                 other => panic!("expected UnsafeDigestChanged, got {other:?}"),
             }
+        }
+    });
+}
+
+fn hop_pattern(seed: u8) -> [u8; 32] {
+    core::array::from_fn(|i| seed.wrapping_add(u8::try_from(i).expect("index < 32")))
+}
+
+fn build_golden_hops() -> ([u8; 32], [BootstrapHop; 3]) {
+    let expected_genesis_mblaze = hop_pattern(0x10);
+    let hop0 = BootstrapHop {
+        hop_index: 0,
+        prev_hop_hash: [0u8; 32],
+        compiler_hash: expected_genesis_mblaze,
+        source_tree_hash: hop_pattern(0x20),
+        output_seed_hash: hop_pattern(0x30),
+        stage2_eq_3_hash: hop_pattern(0x40),
+        version_tag: BootstrapHop::version_tag_from_str("mblaze-genesis-v1")
+            .expect("valid genesis tag"),
+    };
+    let d0 = hop0.hop_digest();
+
+    let hop1 = BootstrapHop {
+        hop_index: 1,
+        prev_hop_hash: d0,
+        compiler_hash: hop0.output_seed_hash,
+        source_tree_hash: hop_pattern(0x50),
+        output_seed_hash: hop_pattern(0x60),
+        stage2_eq_3_hash: hop_pattern(0x70),
+        version_tag: BootstrapHop::version_tag_from_str("0.20261210.1").expect("valid hop 1 tag"),
+    };
+    let d1 = hop1.hop_digest();
+
+    let hop2 = BootstrapHop {
+        hop_index: 2,
+        prev_hop_hash: d1,
+        compiler_hash: hop1.output_seed_hash,
+        source_tree_hash: hop_pattern(0x80),
+        output_seed_hash: hop_pattern(0x90),
+        stage2_eq_3_hash: hop_pattern(0xa0),
+        version_tag: BootstrapHop::version_tag_from_str("0.20261210.2").expect("valid hop 2 tag"),
+    };
+
+    (expected_genesis_mblaze, [hop0, hop1, hop2])
+}
+
+#[test]
+fn hop_chain_golden_blake3_vectors_match_c99_and_bzhc01_roundtrips() {
+    // Exact golden BLAKE3 digests verified bit-for-bit in `tools/mblaze/tests/test_hop_chain.c`.
+    const GOLDEN_D0: [u8; 32] = [
+        0xce, 0xf9, 0xcc, 0x07, 0x20, 0x17, 0x21, 0x14, 0xd1, 0xd8, 0xf3, 0xd2, 0xc0, 0xdd, 0x55,
+        0x15, 0x4e, 0x2a, 0x4b, 0x72, 0x03, 0x4c, 0x4b, 0xd9, 0xce, 0x0d, 0x9d, 0x70, 0x1d, 0xa8,
+        0xac, 0xe8,
+    ];
+    const GOLDEN_D1: [u8; 32] = [
+        0x2b, 0x40, 0x39, 0x2b, 0x29, 0xaf, 0x86, 0xd8, 0x52, 0x5b, 0x13, 0xbe, 0x8c, 0x1a, 0xb4,
+        0x3d, 0x51, 0xc2, 0x2f, 0x14, 0xbd, 0xfe, 0x6b, 0xeb, 0xda, 0xe6, 0xcd, 0xa4, 0xca, 0x09,
+        0xbe, 0xb4,
+    ];
+    const GOLDEN_D2: [u8; 32] = [
+        0xfc, 0x79, 0x64, 0xdf, 0x40, 0xe3, 0x3d, 0x6f, 0x96, 0x3f, 0x32, 0xd0, 0x23, 0x1d, 0x8b,
+        0xac, 0x7b, 0xf1, 0xae, 0x20, 0x53, 0x33, 0x47, 0xb2, 0xa3, 0x1b, 0x0e, 0x13, 0x0b, 0xe5,
+        0x12, 0x9d,
+    ];
+
+    with_arena(|arena| {
+        let cap: Alloc<'_> = arena.alloc();
+        with alloc = cap {
+            let (expected_genesis_mblaze, [hop0, hop1, hop2]) = build_golden_hops();
+
+            assert_eq!(hop0.canonical_body().len(), HOP_BODY_LEN);
+            assert_eq!(hop0.hop_digest(), GOLDEN_D0);
+            assert_eq!(hop1.hop_digest(), GOLDEN_D1);
+            assert_eq!(hop2.hop_digest(), GOLDEN_D2);
+            assert_eq!(hop0.version_str(), Ok("mblaze-genesis-v1"));
+            assert_eq!(hop1.version_str(), Ok("0.20261210.1"));
+            assert_eq!(hop2.version_str(), Ok("0.20261210.2"));
+
+            let k1 = Ed25519SigningKey::from_seed([0x11; 32]);
+            let k2 = Ed25519SigningKey::from_seed([0x22; 32]);
+            let k3 = Ed25519SigningKey::from_seed([0x33; 32]);
+            let policy = LinearGuard::new(
+                ThresholdPolicy::new(2, &[*k1.public_key(), *k2.public_key(), *k3.public_key()])
+                    .expect("valid 2-of-3 policy"),
+                |p| p.drop_with(cap),
+            );
+
+            let mut hops = LinearGuard::new(Vec::<SignedBootstrapHop>::new(), |v| {
+                v.drop_with_alloc_elems(cap);
+            });
+            hops.push(sign_bootstrap_hop(hop0, &[&k1, &k2]));
+            hops.push(sign_bootstrap_hop(hop1, &[&k2, &k3]));
+            hops.push(sign_bootstrap_hop(hop2, &[&k1, &k3]));
+
+            let tip = verify_hop_chain(hops.as_slice(), expected_genesis_mblaze, &policy)
+                .expect("valid 3-hop 2-of-3 chain must verify");
+            assert_eq!(tip, GOLDEN_D2);
+
+            let chain = LinearGuard::new(
+                BootstrapChain { hops: LinearGuard::dismiss(hops) },
+                |c| c.drop_with(cap),
+            );
+            assert_eq!(chain.verify(expected_genesis_mblaze, &policy), Ok(GOLDEN_D2));
+
+            // Canonical BZHC01 encode -> decode round-trip preserves exact bytes and signatures.
+            let encoded =
+                LinearGuard::new(chain.encode().expect("encode BZHC01"), |v| v.drop_with(cap));
+            let expected_wire_len =
+                HOP_CHAIN_HEADER_LEN + 3 * (HOP_BODY_LEN + HOP_SIG_HEADER_LEN + 2 * HOP_SIG_ENTRY_LEN);
+            assert_eq!(encoded.len(), expected_wire_len);
+
+            let decoded = LinearGuard::new(
+                BootstrapChain::decode(encoded.as_slice()).expect("decode BZHC01"),
+                |c| c.drop_with(cap),
+            );
+            assert_eq!(decoded.hops.len(), 3);
+            assert_eq!(decoded.verify(expected_genesis_mblaze, &policy), Ok(GOLDEN_D2));
+
+            // Codec rejects bad magic, unsupported version, non-zero reserved, truncation, and trailing bytes.
+            let mut bad_magic = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(cap));
+            bad_magic.extend_from_slice(encoded.as_slice());
+            bad_magic.as_mut_slice()[0] = b'X';
+            match decode_hop_chain(bad_magic.as_slice()) {
+                Ok(c) => {
+                    c.drop_with(cap);
+                    panic!("bad magic must fail");
+                }
+                Err(err) => assert_eq!(err, HopChainCodecError::InvalidMagic),
+            }
+
+            let mut bad_ver = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(cap));
+            bad_ver.extend_from_slice(encoded.as_slice());
+            bad_ver.as_mut_slice()[6] = 2;
+            match decode_hop_chain(bad_ver.as_slice()) {
+                Ok(c) => {
+                    c.drop_with(cap);
+                    panic!("unsupported version must fail");
+                }
+                Err(err) => assert_eq!(err, HopChainCodecError::UnsupportedVersion { version: 2 }),
+            }
+
+            let mut bad_reserved = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(cap));
+            bad_reserved.extend_from_slice(encoded.as_slice());
+            bad_reserved.as_mut_slice()[HOP_CHAIN_HEADER_LEN + 4] = 1;
+            match decode_hop_chain(bad_reserved.as_slice()) {
+                Ok(c) => {
+                    c.drop_with(cap);
+                    panic!("non-zero body reserved bytes must fail");
+                }
+                Err(err) => assert_eq!(err, HopChainCodecError::NonZeroReserved),
+            }
+
+            let trunc_slice = &encoded.as_slice()[..encoded.len() - 1];
+            match decode_hop_chain(trunc_slice) {
+                Ok(c) => {
+                    c.drop_with(cap);
+                    panic!("truncated BZHC01 must fail");
+                }
+                Err(err) => assert_eq!(err, HopChainCodecError::Truncated),
+            }
+
+            let mut trailing = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(cap));
+            trailing.extend_from_slice(encoded.as_slice());
+            trailing.push(0x00);
+            match decode_hop_chain(trailing.as_slice()) {
+                Ok(c) => {
+                    c.drop_with(cap);
+                    panic!("trailing byte must fail");
+                }
+                Err(err) => assert_eq!(err, HopChainCodecError::TrailingBytes { remaining: 1 }),
+            }
+
+            match encode_hop_chain(&[]) {
+                Ok(v) => {
+                    v.drop_with(cap);
+                    panic!("empty chain encode must fail");
+                }
+                Err(err) => assert_eq!(err, HopChainCodecError::EmptyChain),
+            }
+        }
+    });
+}
+
+#[test]
+fn hop_chain_rejects_broken_genesis_links_indices_and_quorum() {
+    with_arena(|arena| {
+        let cap: Alloc<'_> = arena.alloc();
+        with alloc = cap {
+            let (expected_genesis_mblaze, [hop0, hop1, hop2]) = build_golden_hops();
+            let k1 = Ed25519SigningKey::from_seed([0x51; 32]);
+            let k2 = Ed25519SigningKey::from_seed([0x52; 32]);
+            let k3 = Ed25519SigningKey::from_seed([0x53; 32]);
+            let rogue = Ed25519SigningKey::from_seed([0xee; 32]);
+            let policy = LinearGuard::new(
+                ThresholdPolicy::new(2, &[*k1.public_key(), *k2.public_key(), *k3.public_key()])
+                    .expect("policy"),
+                |p| p.drop_with(cap),
+            );
+
+            // 1. Empty chain rejected.
+            assert_eq!(
+                verify_hop_chain(&[], expected_genesis_mblaze, &policy),
+                Err(HopChainError::EmptyChain)
+            );
+
+            // 2. Wrong genesis hop_index != 0 rejected.
+            let mut bad_gen_idx = hop0;
+            bad_gen_idx.hop_index = 1;
+            let s_bad_gen_idx =
+                LinearGuard::new(sign_bootstrap_hop(bad_gen_idx, &[&k1, &k2]), |s| s.drop_with(cap));
+            assert_eq!(
+                verify_hop_chain(core::slice::from_ref(&*s_bad_gen_idx), expected_genesis_mblaze, &policy),
+                Err(HopChainError::InvalidGenesisIndex { actual: 1 })
+            );
+
+            // 3. Non-zero genesis prev_hop_hash rejected.
+            let mut bad_gen_prev = hop0;
+            bad_gen_prev.prev_hop_hash[0] = 0x01;
+            let s_bad_gen_prev =
+                LinearGuard::new(sign_bootstrap_hop(bad_gen_prev, &[&k1, &k2]), |s| {
+                    s.drop_with(cap);
+                });
+            assert_eq!(
+                verify_hop_chain(
+                    core::slice::from_ref(&*s_bad_gen_prev),
+                    expected_genesis_mblaze,
+                    &policy
+                ),
+                Err(HopChainError::NonZeroGenesisPrevHash { actual: bad_gen_prev.prev_hop_hash })
+            );
+
+            // 4. Mismatched expected_genesis_mblaze rejected.
+            let s0 = LinearGuard::new(sign_bootstrap_hop(hop0, &[&k1, &k2]), |s| s.drop_with(cap));
+            let wrong_mblaze = hop_pattern(0xff);
+            assert_eq!(
+                verify_hop_chain(core::slice::from_ref(&*s0), wrong_mblaze, &policy),
+                Err(HopChainError::GenesisCompilerMismatch {
+                    expected: wrong_mblaze,
+                    actual: expected_genesis_mblaze,
+                })
+            );
+
+            // 5. Non-consecutive hop_index rejected.
+            let mut skipped = hop1;
+            skipped.hop_index = 2;
+            let mut skip_chain = LinearGuard::new(Vec::<SignedBootstrapHop>::new(), |v| {
+                v.drop_with_alloc_elems(cap);
+            });
+            skip_chain.push(sign_bootstrap_hop(hop0, &[&k1, &k2]));
+            skip_chain.push(sign_bootstrap_hop(skipped, &[&k1, &k2]));
+            assert_eq!(
+                verify_hop_chain(skip_chain.as_slice(), expected_genesis_mblaze, &policy),
+                Err(HopChainError::NonConsecutiveHopIndex { expected: 1, actual: 2 })
+            );
+
+            // 6. Broken prev_hop_hash rejected.
+            let mut bad_prev = hop1;
+            bad_prev.prev_hop_hash[3] ^= 0xff;
+            let mut prev_chain = LinearGuard::new(Vec::<SignedBootstrapHop>::new(), |v| {
+                v.drop_with_alloc_elems(cap);
+            });
+            prev_chain.push(sign_bootstrap_hop(hop0, &[&k1, &k2]));
+            prev_chain.push(sign_bootstrap_hop(bad_prev, &[&k1, &k2]));
+            assert_eq!(
+                verify_hop_chain(prev_chain.as_slice(), expected_genesis_mblaze, &policy),
+                Err(HopChainError::BrokenPrevHopHash {
+                    hop_index: 1,
+                    expected: hop0.hop_digest(),
+                    actual: bad_prev.prev_hop_hash,
+                })
+            );
+
+            // 7. Broken compiler_hash != prev.output_seed_hash rejected.
+            let mut bad_compiler = hop2;
+            bad_compiler.compiler_hash[10] ^= 0x01;
+            let mut comp_chain = LinearGuard::new(Vec::<SignedBootstrapHop>::new(), |v| {
+                v.drop_with_alloc_elems(cap);
+            });
+            comp_chain.push(sign_bootstrap_hop(hop0, &[&k1, &k2]));
+            comp_chain.push(sign_bootstrap_hop(hop1, &[&k1, &k2]));
+            comp_chain.push(sign_bootstrap_hop(bad_compiler, &[&k1, &k2]));
+            assert_eq!(
+                verify_hop_chain(comp_chain.as_slice(), expected_genesis_mblaze, &policy),
+                Err(HopChainError::BrokenCompilerLink {
+                    hop_index: 2,
+                    expected: hop1.output_seed_hash,
+                    actual: bad_compiler.compiler_hash,
+                })
+            );
+
+            // 8. Under-quorum (1-of-3) rejected.
+            let mut under_chain = LinearGuard::new(Vec::<SignedBootstrapHop>::new(), |v| {
+                v.drop_with_alloc_elems(cap);
+            });
+            under_chain.push(sign_bootstrap_hop(hop0, &[&k1, &k2]));
+            under_chain.push(sign_bootstrap_hop(hop1, &[&k1]));
+            assert_eq!(
+                verify_hop_chain(under_chain.as_slice(), expected_genesis_mblaze, &policy),
+                Err(HopChainError::ThresholdFailed {
+                    hop_index: 1,
+                    error: ThresholdError::InsufficientSignatures { required: 2, verified: 1 },
+                })
+            );
+
+            // 9. Unauthorized signer rejected.
+            let mut rogue_chain = LinearGuard::new(Vec::<SignedBootstrapHop>::new(), |v| {
+                v.drop_with_alloc_elems(cap);
+            });
+            rogue_chain.push(sign_bootstrap_hop(hop0, &[&k1, &rogue]));
+            assert_eq!(
+                verify_hop_chain(rogue_chain.as_slice(), expected_genesis_mblaze, &policy),
+                Err(HopChainError::ThresholdFailed {
+                    hop_index: 0,
+                    error: ThresholdError::UnknownSigner { signer_pubkey: *rogue.public_key() },
+                })
+            );
+        }
+    });
+}
+
+#[test]
+fn hop_chain_verify_latest_hop_with_tlog_passes_and_rejects_tampering() {
+    with_arena(|arena| {
+        let cap: Alloc<'_> = arena.alloc();
+        with alloc = cap {
+            let (_expected_genesis_mblaze, [hop0, hop1, hop2]) = build_golden_hops();
+            let k1 = Ed25519SigningKey::from_seed([0x61; 32]);
+            let k2 = Ed25519SigningKey::from_seed([0x62; 32]);
+            let k3 = Ed25519SigningKey::from_seed([0x63; 32]);
+            let policy = LinearGuard::new(
+                ThresholdPolicy::new(2, &[*k1.public_key(), *k2.public_key(), *k3.public_key()])
+                    .expect("policy"),
+                |p| p.drop_with(cap),
+            );
+
+            let leaf_hashes = [hop0.tlog_leaf_hash(), hop1.tlog_leaf_hash(), hop2.tlog_leaf_hash()];
+            let root = compute_merkle_root(&leaf_hashes);
+            let sth = LinearGuard::new(sign_tree_head(3, root, &[&k1, &k3]), |s| s.drop_with(cap));
+            let inclusion = LinearGuard::new(
+                build_inclusion_proof(&leaf_hashes, 2).expect("build inclusion proof"),
+                |p| p.drop_with(cap),
+            );
+            let latest =
+                LinearGuard::new(sign_bootstrap_hop(hop2, &[&k1, &k2]), |s| s.drop_with(cap));
+
+            // 1. Valid 1-hop transparency-log verification succeeds and returns hop 2 digest.
+            let verified_digest = verify_latest_hop_with_tlog(&latest, &policy, &sth, &inclusion)
+                .expect("valid latest hop + STH + inclusion must pass");
+            assert_eq!(verified_digest, hop2.hop_digest());
+
+            // 2. Tampered inclusion proof fails with TlogFailed(RootMismatch).
+            let mut bad_inclusion = LinearGuard::new(
+                build_inclusion_proof(&leaf_hashes, 2).expect("build inclusion proof"),
+                |p| p.drop_with(cap),
+            );
+            bad_inclusion.hashes.as_mut_slice()[0][0] ^= 0xff;
+            assert!(matches!(
+                verify_latest_hop_with_tlog(&latest, &policy, &sth, &bad_inclusion),
+                Err(HopChainError::TlogFailed(TlogError::RootMismatch { .. }))
+            ));
+
+            // 3. Under-quorum STH fails with TlogFailed(Threshold(InsufficientSignatures)).
+            let weak_sth = LinearGuard::new(sign_tree_head(3, root, &[&k1]), |s| s.drop_with(cap));
+            assert_eq!(
+                verify_latest_hop_with_tlog(&latest, &policy, &weak_sth, &inclusion),
+                Err(HopChainError::TlogFailed(TlogError::Threshold(
+                    ThresholdError::InsufficientSignatures { required: 2, verified: 1 }
+                )))
+            );
+
+            // 4. Tampered hop signature fails with ThresholdFailed(InvalidSignature).
+            let mut bad_latest =
+                LinearGuard::new(sign_bootstrap_hop(hop2, &[&k1, &k2]), |s| s.drop_with(cap));
+            bad_latest.signatures.as_mut_slice()[1].signature[32] ^= 0x01;
+            assert!(matches!(
+                verify_latest_hop_with_tlog(&bad_latest, &policy, &sth, &inclusion),
+                Err(HopChainError::ThresholdFailed {
+                    hop_index: 2,
+                    error: ThresholdError::InvalidSignature { signer_pubkey, .. },
+                }) if signer_pubkey == *k2.public_key()
+            ));
+
+            // 5. Historical hop rollback (hop 1 against tree_size 3) fails with NotLatestHop.
+            let old_hop =
+                LinearGuard::new(sign_bootstrap_hop(hop1, &[&k1, &k2]), |s| s.drop_with(cap));
+            let old_inclusion = LinearGuard::new(
+                build_inclusion_proof(&leaf_hashes, 1).expect("build hop 1 inclusion proof"),
+                |p| p.drop_with(cap),
+            );
+            assert_eq!(
+                verify_latest_hop_with_tlog(&old_hop, &policy, &sth, &old_inclusion),
+                Err(HopChainError::NotLatestHop { hop_index: 1, tree_size: 3 })
+            );
+
+            // 6. Non-genesis hop with all-zero prev_hop_hash fails closed immediately.
+            let mut zero_prev_hop = hop2;
+            zero_prev_hop.prev_hop_hash = [0u8; 32];
+            let bad_zero_prev = LinearGuard::new(
+                sign_bootstrap_hop(zero_prev_hop, &[&k1, &k2]),
+                |s| s.drop_with(cap),
+            );
+            assert_eq!(
+                verify_latest_hop_with_tlog(&bad_zero_prev, &policy, &sth, &inclusion),
+                Err(HopChainError::ZeroNonGenesisPrevHash { hop_index: 2 })
+            );
         }
     });
 }

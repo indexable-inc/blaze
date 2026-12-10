@@ -20,6 +20,10 @@
 //! 6. [`cap_lock`]: Capability-pinned `Blaze.lock` anti-escalation verifier (`CapLockEntry`,
 //!    `CapLockDiff`, `CapEscalationError`, `verify_lock_transition`, `encode_cap_lock`,
 //!    `decode_cap_lock`) rejecting silent capability or `unsafe_digest` escalations.
+//! 7. [`hop_chain`]: Merkle-chained bootstrap provenance verifier (`BootstrapHop`,
+//!    `SignedBootstrapHop`, `BootstrapChain`, `verify_hop_chain`, `verify_latest_hop_with_tlog`,
+//!    `encode_hop_chain`, `decode_hop_chain`) matching `tools/mblaze/src/hop_chain.{h,c}` (`BZHC01`)
+//!    bit-for-bit.
 
 #![no_std]
 #![feature(register_tool, custom_inner_attributes)]
@@ -29,6 +33,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cap_lock;
+pub mod hop_chain;
 pub mod pkg_caps;
 pub mod sbom;
 pub mod signing;
@@ -43,6 +48,13 @@ pub use cap_lock::{
     CapEscalationError, CapLockAdded, CapLockCodecError, CapLockDiff, CapLockEntry, CapLockRemoved,
     CapLockUpdate, MAX_CAP_LOCK_BYTES, MAX_CAP_LOCK_ENTRIES, decode_cap_lock, encode_cap_lock,
     verify_lock_transition, verify_lock_transition_with_approvals,
+};
+pub use hop_chain::{
+    BootstrapChain, BootstrapHop, HOP_BODY_LEN, HOP_CHAIN_HEADER_LEN, HOP_CHAIN_MAGIC,
+    HOP_CHAIN_WIRE_VERSION, HOP_DIGEST_DOMAIN, HOP_SIG_ENTRY_LEN, HOP_SIG_HEADER_LEN,
+    HOP_SIGN_DOMAIN, HopChainCodecError, HopChainError, MAX_HOP_CHAIN_BYTES, MAX_HOP_CHAIN_LEN,
+    MAX_HOP_SIGNATURES, SignedBootstrapHop, decode_hop_chain, encode_hop_chain, sign_bootstrap_hop,
+    verify_hop_chain, verify_latest_hop_with_tlog, verify_signed_hop,
 };
 pub use pkg_caps::{
     CAP_SANDBOX_PROOF_DOMAIN, CapKind, CapMask, CapSandboxProof, CapUseSite, CapViolation,
