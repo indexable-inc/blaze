@@ -611,8 +611,8 @@ fn splice_one_call<'a>(
         with alloc = alloc { Vec::from_elem(NONE_U32, n_caller_insts) },
         alloc,
     );
-    let mut val_fixups = guard_vec(with alloc = alloc { Vec::new() }, alloc);
-    let mut blk_fixups = guard_vec(with alloc = alloc { Vec::new() }, alloc);
+    let mut val_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(n_caller_insts / 4 + 8) }, alloc);
+    let mut blk_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(n_caller_blocks + 8) }, alloc);
 
     let single_block_callee = n_callee_blocks == 1
         && callee.op(callee.terminator(Block(0))) == Op::Return;
@@ -780,8 +780,8 @@ fn splice_one_call<'a>(
             with alloc = alloc { Vec::from_elem(NONE_U32, n_callee_insts) },
             alloc,
         );
-        let mut callee_val_fixups = guard_vec(with alloc = alloc { Vec::new() }, alloc);
-        let mut callee_blk_fixups = guard_vec(with alloc = alloc { Vec::new() }, alloc);
+        let mut callee_val_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(n_callee_insts / 4 + 8) }, alloc);
+        let mut callee_blk_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(n_callee_blocks + 8) }, alloc);
 
         for (k, p_inst) in callee_entry_params.clone().enumerate() {
             callee_val_map[p_inst] = caller_args_mapped[k];
@@ -1920,8 +1920,8 @@ fn pack_cold_tail<'a>(
         with alloc = alloc { Vec::from_elem(NONE_U32, n_insts) },
         alloc,
     );
-    let mut val_fixups = guard_vec(with alloc = alloc { Vec::new() }, alloc);
-    let mut blk_fixups = guard_vec(with alloc = alloc { Vec::new() }, alloc);
+    let mut val_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(n_insts / 4 + 8) }, alloc);
+    let mut blk_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(n_blocks + 8) }, alloc);
 
     let mut any_change = new_order.len() != n_blocks;
     for (new_idx, &old_b) in new_order.as_slice().iter().enumerate() {

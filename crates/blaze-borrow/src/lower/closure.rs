@@ -161,7 +161,7 @@ pub fn escapes_closure<A: Allocator>(
     if end(from) != Some(External::Late) || !owner_names(end(into)) {
         return false;
     }
-    let mut reached: Vec<Origin, A> = Vec::new_in(alloc);
+    let mut reached: Vec<Origin, A> = Vec::with_capacity_in(known.len().clamp(1, 32), alloc);
     reached.push(from);
     let mut i = 0;
     while i < reached.len() {

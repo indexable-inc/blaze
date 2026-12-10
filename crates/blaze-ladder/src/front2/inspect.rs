@@ -171,6 +171,8 @@ pub enum InspectError {
     CrateEnv,
     /// Name resolution of the source file failed.
     Resolve { message: OwnString<Alloc<'static>> },
+    /// Item-level `comptime for` expansion failed.
+    ComptimeFor(blaze_zir::ItemComptimeForError),
     /// Front2 initialization failed.
     Front(super::FrontError),
     /// The requested `::item` filter did not match any function in the file.
@@ -185,6 +187,7 @@ impl fmt::Display for InspectError {
             InspectError::Frame(e) => write!(f, "inspect: failed to allocate frame: {e}"),
             InspectError::CrateEnv => f.write_str("inspect: failed to initialize crate environment"),
             InspectError::Resolve { message } => write!(f, "inspect: name resolution failed: {}", message.as_str()),
+            InspectError::ComptimeFor(e) => write!(f, "inspect: {e}"),
             InspectError::Front(e) => write!(f, "inspect: front-end setup failed: {e}"),
             InspectError::ItemNotFound => f.write_str("inspect: no matching function found for filter"),
             InspectError::CheckFailed { message } => write!(f, "inspect: {message}"),
@@ -1876,6 +1879,14 @@ pub(super) fn inspect_source_detailed<A: Allocator + Copy>(
     store_alloc: Alloc<'static>,
     alloc: A,
 ) -> Result<DetailedInspect<A>, InspectError> {
+    let expanded_comptime = super::item_comptime_for::expand_source_item_comptime_fors(
+        source,
+        edition,
+        store_alloc,
+    )
+    .map_err(InspectError::ComptimeFor)?;
+    let source = expanded_comptime.expanded_text().unwrap_or(source);
+
     let names_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).map_err(InspectError::Frame)?;
     let names_erased = blaze_own::Erased::new(&names_frame);
     let bump = names_erased.bump();

@@ -459,41 +459,68 @@ fn may_specialize_ty(
     match nb {
         // `b`'s parameters become fresh inference vars, and aliases/opaques/errors may normalize.
         N::Param(_) | N::ConstParam(_) | N::Alias { .. } | N::Opaque(..) | N::Infer | N::Error => return true,
-        _ => {}
+        N::Bool
+        | N::Char
+        | N::Int(_)
+        | N::Uint(_)
+        | N::Float(_)
+        | N::Str
+        | N::Never
+        | N::Tuple(_)
+        | N::Record(_, _)
+        | N::Union(_)
+        | N::Ref(_, _)
+        | N::OutRef(_)
+        | N::Ptr(_, _)
+        | N::Array(_, _)
+        | N::Slice(_)
+        | N::Pat(_, _)
+        | N::Adt(_, _)
+        | N::FnDef(_, _)
+        | N::FnPtr(_, _)
+        | N::Closure { .. }
+        | N::Future(_, _, _)
+        | N::Coroutine { .. }
+        | N::ConstValue { .. }
+        | N::Dynamic(_)
+        | N::ExTrait(_, _)
+        | N::ExProj { .. }
+        | N::ExAuto(_)
+        | N::Foreign(_) => {}
     }
     match na {
         // `a`'s aliases/opaques/errors may normalize to `b`'s head.
-        N::Alias { .. } | N::Opaque(..) | N::Infer | N::Error => return true,
+        N::Alias { .. } | N::Opaque(..) | N::Infer | N::Error => true,
         // `a`'s rigid `Param`/`ConstParam` cannot unify with a non-param rigid constructor in `b`.
-        N::Param(_) | N::ConstParam(_) => return false,
-        _ => {}
-    }
-    match (na, nb) {
-        (N::Bool, N::Bool) | (N::Char, N::Char) | (N::Str, N::Str) | (N::Never, N::Never) => true,
-        (N::Int(x), N::Int(y)) => x == y,
-        (N::Uint(x), N::Uint(y)) => x == y,
-        (N::Float(x), N::Float(y)) => x == y,
-        (N::Adt(x, _), N::Adt(y, _)) => x == y,
-        (N::FnDef(x, _), N::FnDef(y, _)) => x == y,
-        (N::Foreign(x), N::Foreign(y)) => x == y,
-        (N::Ref(x, _), N::Ref(y, _)) => x == y,
-        (N::Ptr(x, _), N::Ptr(y, _)) => x == y,
-        (N::Tuple(x), N::Tuple(y)) => x.len == y.len,
-        (N::Record(sx, lx), N::Record(sy, ly)) => sx == sy && lx.len == ly.len,
-        (N::Union(x), N::Union(y)) => x.len == y.len,
-        (N::Array(..), N::Array(..))
-        | (N::Slice(_), N::Slice(_))
-        | (N::Pat(..), N::Pat(..))
-        | (N::FnPtr(..), N::FnPtr(..))
-        | (N::Closure { .. }, N::Closure { .. })
-        | (N::Future(..), N::Future(..))
-        | (N::Coroutine { .. }, N::Coroutine { .. })
-        | (N::ConstValue { .. }, N::ConstValue { .. })
-        | (N::Dynamic(_), N::Dynamic(_))
-        | (N::ExTrait(..), N::ExTrait(..))
-        | (N::ExProj { .. }, N::ExProj { .. })
-        | (N::ExAuto(_), N::ExAuto(_)) => true,
-        _ => false,
+        N::Param(_) | N::ConstParam(_) => false,
+        N::Bool => matches!(nb, N::Bool),
+        N::Char => matches!(nb, N::Char),
+        N::Str => matches!(nb, N::Str),
+        N::Never => matches!(nb, N::Never),
+        N::Int(x) => matches!(nb, N::Int(y) if x == y),
+        N::Uint(x) => matches!(nb, N::Uint(y) if x == y),
+        N::Float(x) => matches!(nb, N::Float(y) if x == y),
+        N::Adt(x, _) => matches!(nb, N::Adt(y, _) if x == y),
+        N::FnDef(x, _) => matches!(nb, N::FnDef(y, _) if x == y),
+        N::Foreign(x) => matches!(nb, N::Foreign(y) if x == y),
+        N::Ref(x, _) => matches!(nb, N::Ref(y, _) if x == y),
+        N::OutRef(_) => matches!(nb, N::OutRef(_)),
+        N::Ptr(x, _) => matches!(nb, N::Ptr(y, _) if x == y),
+        N::Tuple(x) => matches!(nb, N::Tuple(y) if x.len == y.len),
+        N::Record(sx, lx) => matches!(nb, N::Record(sy, ly) if sx == sy && lx.len == ly.len),
+        N::Union(x) => matches!(nb, N::Union(y) if x.len == y.len),
+        N::Array(_, _) => matches!(nb, N::Array(_, _)),
+        N::Slice(_) => matches!(nb, N::Slice(_)),
+        N::Pat(_, _) => matches!(nb, N::Pat(_, _)),
+        N::FnPtr(_, _) => matches!(nb, N::FnPtr(_, _)),
+        N::Closure { .. } => matches!(nb, N::Closure { .. }),
+        N::Future(_, _, _) => matches!(nb, N::Future(_, _, _)),
+        N::Coroutine { .. } => matches!(nb, N::Coroutine { .. }),
+        N::ConstValue { .. } => matches!(nb, N::ConstValue { .. }),
+        N::Dynamic(_) => matches!(nb, N::Dynamic(_)),
+        N::ExTrait(_, _) => matches!(nb, N::ExTrait(_, _)),
+        N::ExProj { .. } => matches!(nb, N::ExProj { .. }),
+        N::ExAuto(_) => matches!(nb, N::ExAuto(_)),
     }
 }
 

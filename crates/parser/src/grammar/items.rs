@@ -76,6 +76,22 @@ fn item_or_macro_here<S: Sink>(
     let m = p.start();
     attributes::outer_attrs(p);
 
+    if !is_in_trait
+        && is_in_extern
+        && p.blaze_comptime_enabled()
+        && p.at_contextual_kw(T![comptime])
+        && p.nth_at(1, T![for])
+    {
+        comptime_for_item(p, m);
+        if stray_semicolon && p.at(T![;]) {
+            p.err_and_bump(
+                "expected item, found `;`\n\
+                 consider removing this semicolon",
+            );
+        }
+        return;
+    }
+
     let m = match opt_item(p, m, is_in_extern, is_in_trait) {
         Ok(()) => {
             if stray_semicolon && p.at(T![;]) {
@@ -464,6 +480,81 @@ pub(crate) fn item_list<S: Sink>(p: &mut Parser<'_, S>) {
     mod_contents(p, true);
     p.expect(T!['}']);
     m.complete(p, ITEM_LIST);
+}
+
+/// Parses an item/module-level `comptime for <binding> in <type_list_or_const> { <item>* }`
+/// block (Blaze edition / `blaze_comptime` extension gated; reuses `FOR_EXPR` + `ITEM_LIST`).
+fn comptime_for_item<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
+    assert!(p.at_contextual_kw(T![comptime]) && p.nth_at(1, T![for]));
+    p.bump_remap(T![comptime]);
+    p.bump(T![for]);
+    if p.at(IDENT) {
+        name(p);
+    } else if p.at(T![_]) {
+        p.bump(T![_]);
+    } else if p.at(T!['(']) {
+        comptime_for_tuple_binding(p);
+    } else {
+        p.error("expected loop binding identifier after `comptime for`");
+    }
+    p.expect(T![in]);
+    if p.at(T!['[']) {
+        comptime_for_type_list(p);
+    } else {
+        p.in_full(expressions::expr_no_struct);
+    }
+    if p.at(T!['{']) {
+        item_list(p);
+    } else {
+        p.error("expected `{`");
+    }
+    m.complete(p, FOR_EXPR);
+}
+
+/// Parses a tuple binding `(A, B, ...)` in `comptime for (A, B) in [(u8, i8), ...] { ... }`.
+fn comptime_for_tuple_binding<S: Sink>(p: &mut Parser<'_, S>) {
+    assert!(p.at(T!['(']));
+    let m = p.start();
+    p.bump(T!['(']);
+    while !p.at(EOF) && !p.at(T![')']) && !p.at(T![in]) && !p.at(T!['{']) {
+        if p.at(IDENT) {
+            name(p);
+        } else if p.at(T![_]) {
+            p.bump(T![_]);
+        } else {
+            p.err_and_bump("expected type binding identifier in `comptime for` tuple pattern");
+            continue;
+        }
+        if !p.at(T![')']) && !p.expect(T![,]) {
+            break;
+        }
+    }
+    p.expect(T![')']);
+    m.complete(p, TUPLE_PAT);
+}
+
+/// Parses an inline compile-time type list `[Ty1, Ty2, ...]` in item-level `comptime for`.
+fn comptime_for_type_list<S: Sink>(p: &mut Parser<'_, S>) {
+    assert!(p.at(T!['[']));
+    let m = p.start();
+    p.bump(T!['[']);
+    p.in_full(|p| {
+        while !p.at(EOF) && !p.at(T![']']) {
+            if p.at(T!['{'])
+                && !(p.records_gate()
+                    && (matches!(p.nth(1), T!['}'] | T![..] | T![-])
+                        || (p.nth_at(1, IDENT) && p.nth_at(2, T![:]))))
+            {
+                break;
+            }
+            types::type_(p);
+            if !p.at(T![']']) && !p.expect(T![,]) {
+                break;
+            }
+        }
+    });
+    p.expect(T![']']);
+    m.complete(p, ARRAY_EXPR);
 }
 
 pub(crate) fn extern_item_list<S: Sink>(p: &mut Parser<'_, S>) {

@@ -447,23 +447,39 @@ impl<'a, 's> RecordTy<'a, 's> {
         base: &RecordTy<'_, 's>,
         alloc: Alloc<'b>,
     ) -> Result<AVec<'b, usize>, RecordError<'s>> {
-        for f in self.fields.iter() {
-            match base.field(f.name) {
-                None => return Err(RecordError::UpdateBaseMismatch { expected_field: f.name }),
-                Some(bf) if bf.key != f.key => {
-                    return Err(RecordError::FieldTypeMismatch {
-                        field: f.name,
-                        expected: f.key,
-                        found: bf.key,
-                    });
+        // O(N + M) sorted merge over canonical field lists, preserving error precedence
+        // (`UpdateBaseMismatch` / `FieldTypeMismatch` on `self` fields before `UnknownField` on `base`).
+        let mut first_extra: Option<&'s str> = None;
+        let (mut i, mut j) = (0usize, 0usize);
+        while let (Some(&sf), Some(&bf)) = (self.fields.get(i), base.fields.get(j)) {
+            match sf.name.as_bytes().cmp(bf.name.as_bytes()) {
+                Ordering::Less => {
+                    return Err(RecordError::UpdateBaseMismatch { expected_field: sf.name });
                 }
-                Some(_) => {}
+                Ordering::Equal => {
+                    if bf.key != sf.key {
+                        return Err(RecordError::FieldTypeMismatch {
+                            field: sf.name,
+                            expected: sf.key,
+                            found: bf.key,
+                        });
+                    }
+                    i += 1;
+                    j += 1;
+                }
+                Ordering::Greater => {
+                    if first_extra.is_none() {
+                        first_extra = Some(bf.name);
+                    }
+                    j += 1;
+                }
             }
         }
-        for bf in base.fields.iter() {
-            if !self.contains(bf.name) {
-                return Err(RecordError::UnknownField { field: bf.name });
-            }
+        if let Some(sf) = self.fields.get(i) {
+            return Err(RecordError::UpdateBaseMismatch { expected_field: sf.name });
+        }
+        if let Some(extra) = first_extra.or_else(|| base.fields.get(j).map(|bf| bf.name)) {
+            return Err(RecordError::UnknownField { field: extra });
         }
 
         let mut seen = GuardedVec::with_capacity_in(self.fields.len(), alloc);

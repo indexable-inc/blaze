@@ -6058,17 +6058,7 @@ fn thread_branch_target(func: &MFunc<'_>, next_in_order: &[u32], orig: MBlock) -
 }
 
 fn set_branch_target(op: &mut MOp, new_target: MBlock) {
-    match op {
-        MOp::B { target }
-        | MOp::BCond { target, .. }
-        | MOp::Cbz { target, .. }
-        | MOp::Cbnz { target, .. }
-        | MOp::Tbz { target, .. }
-        | MOp::Tbnz { target, .. } => {
-            *target = new_target;
-        }
-        _ => {}
-    }
+    let _ = op.retarget_branch(new_target);
 }
 
 #[inline]

@@ -168,6 +168,7 @@ extern crate alloc;
 
 pub mod actors;
 pub mod alloc_stacks;
+pub mod archive;
 pub mod args;
 /// Zero-alloc ANSI escape sequence parsing, stripping, terminal display width, and styling.
 pub mod ansi;
@@ -246,6 +247,7 @@ pub mod dns;
 /// Strict, bounded, sans-IO `.env` file parser, variable interpolator, and formatter.
 pub mod dotenv;
 pub mod entry;
+pub mod enum_int;
 pub mod env;
 /// What may be done with an error: propagate it, match it, `absent_if` its named variants, or
 /// `ignored(err, why)`, the one counted sink (errors-must-be-handled.md).
@@ -316,6 +318,9 @@ pub use blaze_machine as machine;
 /// Bounded, non-recursive CommonMark + GFM Markdown parser with HTML and ANSI terminal renderers.
 pub mod markdown;
 pub mod mem;
+/// Safe `'module` unload capability (`with_loaded_module`, `ModuleScope`, `ModuleRef`, `ModuleFn`),
+/// `OwnedMarker` / `StableBacking` traits, and movable `Pin`-free `SelfCell` / `RelPtr` helpers.
+pub mod module_region;
 /// Typed names: a key's, a device's, a module's, an application's.
 pub mod name;
 pub mod namespace;
@@ -345,6 +350,7 @@ pub use blaze_own::pod;
               impls of the `unsafe` property traits, and `Shares`' one pointer, each with its SAFETY"
 )]
 pub mod own;
+pub mod ownership;
 pub mod path;
 // `main`'s parameters as grants, and the run spec that grants them (run.md).
 pub mod grant;
@@ -407,6 +413,8 @@ pub mod query;
 pub use blaze_regex as regex;
 /// Sans-IO explicit-clock rate limiters (`Gcra`, `TokenBucket`), `CircuitBreaker`, and jittered `Backoff`.
 pub mod rate;
+/// Deterministic `using`-capability recording and time-travel replay (`BZTR01\0\0`).
+pub mod replay_trace;
 /// Making requests: `Http`, one type over a `Net`, the host or a handler. Behind `requests`.
 #[cfg(feature = "requests")]
 pub mod requests;

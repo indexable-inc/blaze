@@ -35,6 +35,7 @@ mod guest;
 mod host;
 pub mod impl_for;
 mod plant;
+pub mod prim_lists;
 pub mod types;
 pub mod wire;
 
@@ -66,11 +67,12 @@ pub use types::{
     SYNTHESIZED_ENUM_DOMAIN, SYNTHESIZED_STRUCT_DOMAIN, SourceStructEntry, StructDesc, StructRepr,
     SynthesizedEnumEntry, SynthesizedEnumKey, SynthesizedEnumVariant, SynthesizedField,
     SynthesizedStructEntry, SynthesizedStructKey, TYPE_KEY_DOMAIN, TextSpan, Type, TypeExprKind,
-    TypeKey, TypeSynthesisError, diff_fn_key, is_rust_keyword, key_of_fn_key, omit_fn_key,
-    partial_fn_key, pick_fn_key, required_fn_key, soa_columns_fn_key, strip_raw_ident,
-    synthesize_diff, synthesize_key_of, synthesize_mapped_fields, synthesize_omit,
-    synthesize_partial, synthesize_pick, synthesize_required, synthesize_soa_columns,
-    validate_ident,
+    TypeKey, TypeSynthesisError, archived_fn_key, borrowed_except_fn_key, borrowed_fn_key,
+    diff_fn_key, is_rust_keyword, key_of_fn_key, omit_fn_key, partial_fn_key, pick_fn_key,
+    required_fn_key, soa_columns_fn_key, strip_raw_ident, synthesize_archived, synthesize_borrowed,
+    synthesize_borrowed_except, synthesize_diff, synthesize_key_of, synthesize_mapped_fields,
+    synthesize_omit, synthesize_partial, synthesize_pick, synthesize_required,
+    synthesize_soa_columns, validate_ident, validate_lifetime,
 };
 pub use wire::{WireError, WireLimits};
 

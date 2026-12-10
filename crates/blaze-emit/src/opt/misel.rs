@@ -56,8 +56,8 @@ use super::layout::{
 use super::mfunc::{
     AddrMode, DEFAULT_RET_LIVE_GPRS, EncodedMFunc, FpAluOp, LocalStubKind, LogicalKind, MBlock,
     MCond, MEncodeError, MExt, MFunc, MFuncOpts, MInst, MInstFlags, MLseOp, MNoteKind, MOp, MReg,
-    MShift, MemSize, NO_NOTE, NO_VFLAG, PReg, ShiftKind, VReg, VRegClass, VecAluOp, mencode,
-    mencode_preverified_with_metering,
+    MShift, MemSize, NO_NOTE, NO_VFLAG, PReg, ShiftKind, VReg, VRegClass, VecAluOp, a64_abi,
+    mencode, mencode_preverified_with_metering,
 };
 use super::mfunc::{MVerifyError, mverify};
 use super::mopt::{MOptStats, optimize_mfunc};
@@ -16866,12 +16866,19 @@ fn select_mfunc_ssa<'a>(
         }
     }
 
-    let mfunc = MFunc::new(MFuncOpts {
-        os: opts.machine.os,
-        is_ssa: true,
-        ret_live_gprs: DEFAULT_RET_LIVE_GPRS | ret_gpr_mask,
-        alloc,
-    });
+    let mfunc = MFunc::with_full_capacity(
+        MFuncOpts {
+            os: opts.machine.os,
+            is_ssa: true,
+            ret_live_gprs: DEFAULT_RET_LIVE_GPRS | ret_gpr_mask,
+            alloc,
+        },
+        n_insts.saturating_mul(2).saturating_add(n_blocks.saturating_mul(2)).saturating_add(32),
+        n_blocks.saturating_add(n_blocks / 4).saturating_add(8),
+        n_insts / 8,
+        n_insts.saturating_add(n_blocks),
+        n_blocks.saturating_mul(2),
+    );
 
     // Identify unwind landing blocks and all blocks reachable from `Cleanup | Terminate` via
     // ordinary edges (`is_cleanup`: calls inside cleanup code get NO unwind row).
@@ -16998,10 +17005,7 @@ fn select_mfunc_ssa<'a>(
         && !has_landing_blocks
         && (0..n_insts).any(|i| matches!(view.op(i), Op::Call | Op::CallIndirect))
     {
-        let emit_os = match opts.machine.os {
-            blaze_tier::Os::MacOs => crate::Os::MacOs,
-            _ => crate::Os::Linux,
-        };
+        let emit_os = to_pass_os(opts.machine.os);
         let tail_calls = super::release_opts::detect_tail_calls(
             view,
             opts.call_mode == CallMode::DirectBl,
@@ -17937,8 +17941,8 @@ pub(super) fn insert_prologue_epilogue<'a>(
     let needs_dynamic_align = most_slot_align > 16;
     let fp_anchored_sp = needs_dynamic_align || has_dyn_alloca;
     // 1. Collect registers to save/restore.
-    let mut gprs_to_save: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
-    let mut fps_to_save: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
+    let mut gprs_to_save: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(30, alloc);
+    let mut fps_to_save: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(32, alloc);
     let mut saved_gpr_mask: u32 = 0;
     let mut saved_fp_mask: u32 = 0;
 
@@ -17973,15 +17977,23 @@ pub(super) fn insert_prologue_epilogue<'a>(
             }
         }
     } else {
-        let max_callee_gpr = if has_calls { 28u8 } else { 30u8 };
-        for r in 19u8..=max_callee_gpr {
+        for &r in &a64_abi::CALLEE_SAVED_GPRS {
             let bit = 1u32 << u32::from(r);
             if (mra_out.used_callee_saved_gprs & bit) != 0 {
                 gprs_to_save.push(r);
                 saved_gpr_mask |= bit;
             }
         }
-        for v in 8u8..=15u8 {
+        if !has_calls {
+            for r in [29u8, 30u8] {
+                let bit = 1u32 << u32::from(r);
+                if (mra_out.used_callee_saved_gprs & bit) != 0 {
+                    gprs_to_save.push(r);
+                    saved_gpr_mask |= bit;
+                }
+            }
+        }
+        for &v in &a64_abi::CALLEE_SAVED_FPS {
             let bit = 1u32 << u32::from(v);
             if (mra_out.used_callee_saved_fps & bit) != 0 {
                 fps_to_save.push(v);
@@ -17995,7 +18007,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
         .checked_add(mra_out.spill_bytes)
         .ok_or(TierError::TooLarge { tier: TIER, what: "stack frame" })?;
     let mut cursor = saved_base;
-    let mut save_entries: Vec<SaveEntry, Alloc<'a>> = Vec::new_in(alloc);
+    let mut save_entries: Vec<SaveEntry, Alloc<'a>> = Vec::with_capacity_in(32, alloc);
 
     let fp_lr_off = if has_calls {
         let at = cursor;
@@ -18074,29 +18086,25 @@ pub(super) fn insert_prologue_epilogue<'a>(
         let mut d_pairs: u8 = 0;
         let mut canonical_saved_gpr_mask: u32 = (1u32 << 29) | (1u32 << 30);
         let mut canonical_saved_fp_mask: u32 = 0;
-        let mut cold_save_entries: Vec<SaveEntry, Alloc<'a>> = Vec::new_in(alloc);
+        let mut cold_save_entries: Vec<SaveEntry, Alloc<'a>> = Vec::with_capacity_in(32, alloc);
         let mut cold_cursor = saved_base;
 
-        for k in 0u8..5u8 {
-            let lo = 19u8 + 2 * k;
-            let hi = lo + 1;
+        for (k, &(lo, hi)) in a64_abi::UNWIND_X_PAIRS.iter().enumerate() {
             let bits = (1u32 << u32::from(lo)) | (1u32 << u32::from(hi));
             if (saved_gpr_mask & bits) != 0 {
-                x_pairs |= 1u8 << k;
+                x_pairs |= 1u8 << u8_of(k).unwrap_or(0);
                 canonical_saved_gpr_mask |= bits;
             }
         }
-        for k in 0u8..4u8 {
-            let lo = 8u8 + 2 * k;
-            let hi = lo + 1;
+        for (k, &(lo, hi)) in a64_abi::UNWIND_D_PAIRS.iter().enumerate() {
             let bits = (1u32 << u32::from(lo)) | (1u32 << u32::from(hi));
             if (saved_fp_mask & bits) != 0 && !preserve_all_cold {
-                d_pairs |= 1u8 << k;
+                d_pairs |= 1u8 << u8_of(k).unwrap_or(0);
                 canonical_saved_fp_mask |= bits;
             }
         }
         if preserve_all_cold {
-            let mut extra_gprs: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
+            let mut extra_gprs: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(gprs_to_save.len(), alloc);
             for &r in gprs_to_save.iter() {
                 if (canonical_saved_gpr_mask & (1u32 << u32::from(r))) == 0 {
                     extra_gprs.push(r);
@@ -18168,23 +18176,24 @@ pub(super) fn insert_prologue_epilogue<'a>(
         };
         let unwind_frame = blaze_code::unwind::Frame { x_pairs, d_pairs };
 
-        let framed_inst_cap = func
+        let exit_count = func
             .ops
-            .len()
-            .saturating_add(func.block_order.len().saturating_mul(16))
+            .iter()
+            .enumerate()
+            .filter(|&(i, op)| {
+                matches!(op, MOp::Ret | MOp::BExt)
+                    || (matches!(op, MOp::Br { .. })
+                        && at(&func.flags, i, MInstFlags::NONE).contains(MInstFlags::CALL))
+            })
+            .count();
+        let per_exit_insts = to_idx(pair_count)
+            .saturating_add(cold_save_entries.len().saturating_mul(4))
+            .saturating_add(6);
+        let extra_insts = per_exit_insts
+            .saturating_mul(exit_count.saturating_add(1))
+            .saturating_add(incoming_stack_params.len().saturating_mul(4))
             .saturating_add(64);
-        let framed_blk_cap = func.block_align16.len().saturating_add(4);
-        let mut framed = MFunc::with_capacity(
-            MFuncOpts {
-                os: func.os,
-                is_ssa: false,
-                ret_live_gprs: func.ret_live_gprs,
-                alloc,
-            },
-            framed_inst_cap,
-            framed_blk_cap,
-            func.notes.len(),
-        );
+        let mut framed = MFunc::with_rebuild_capacity(func, false, extra_insts, 4, alloc);
         for &note in func.notes.iter() {
             framed.notes.push(note);
         }
@@ -18221,10 +18230,8 @@ pub(super) fn insert_prologue_epilogue<'a>(
                     },
                     MInstFlags::PINNED,
                 );
-                for k in 0u8..5u8 {
-                    if (x_pairs & (1u8 << k)) != 0 {
-                        let lo = 19u8 + 2 * k;
-                        let hi = lo + 1;
+                for (k, &(lo, hi)) in a64_abi::UNWIND_X_PAIRS.iter().enumerate() {
+                    if (x_pairs & (1u8 << u8_of(k).unwrap_or(0))) != 0 {
                         framed.push_inst(
                             MOp::Stp {
                                 src0: MReg::gpr(hi),
@@ -18239,10 +18246,8 @@ pub(super) fn insert_prologue_epilogue<'a>(
                         );
                     }
                 }
-                for k in 0u8..4u8 {
-                    if (d_pairs & (1u8 << k)) != 0 {
-                        let lo = 8u8 + 2 * k;
-                        let hi = lo + 1;
+                for (k, &(lo, hi)) in a64_abi::UNWIND_D_PAIRS.iter().enumerate() {
+                    if (d_pairs & (1u8 << u8_of(k).unwrap_or(0))) != 0 {
                         framed.push_inst(
                             MOp::Stp {
                                 src0: MReg::vec(hi),
@@ -18302,9 +18307,6 @@ pub(super) fn insert_prologue_epilogue<'a>(
                     continue;
                 };
                 let fl = at(&func.flags, i, MInstFlags::NONE);
-                let vdef = at(&func.vflag_def, i, NO_VFLAG);
-                let vuse = at(&func.vflag_use, i, NO_VFLAG);
-                let note = at(&func.note_idx, i, NO_NOTE);
 
                 if ord_pos == 0
                     && fl.contains(MInstFlags::PINNED)
@@ -18373,11 +18375,8 @@ pub(super) fn insert_prologue_epilogue<'a>(
                     } else if local_bytes > 0 {
                         push_sp_adjust(&mut framed, false, local_bytes);
                     }
-                    for rev in 0u8..4u8 {
-                        let k = 3u8 - rev;
-                        if (d_pairs & (1u8 << k)) != 0 {
-                            let lo = 8u8 + 2 * k;
-                            let hi = lo + 1;
+                    for (k, &(lo, hi)) in a64_abi::UNWIND_D_PAIRS.iter().enumerate().rev() {
+                        if (d_pairs & (1u8 << u8_of(k).unwrap_or(0))) != 0 {
                             framed.push_inst(
                                 MOp::Ldp {
                                     dst0: MReg::vec(hi),
@@ -18392,11 +18391,8 @@ pub(super) fn insert_prologue_epilogue<'a>(
                             );
                         }
                     }
-                    for rev in 0u8..5u8 {
-                        let k = 4u8 - rev;
-                        if (x_pairs & (1u8 << k)) != 0 {
-                            let lo = 19u8 + 2 * k;
-                            let hi = lo + 1;
+                    for (k, &(lo, hi)) in a64_abi::UNWIND_X_PAIRS.iter().enumerate().rev() {
+                        if (x_pairs & (1u8 << u8_of(k).unwrap_or(0))) != 0 {
                             framed.push_inst(
                                 MOp::Ldp {
                                     dst0: MReg::gpr(hi),
@@ -18425,18 +18421,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
                     );
                 }
 
-                let new_inst = framed.push_inst(op, fl);
-                if vdef != NO_VFLAG {
-                    framed.set_vflag_def(new_inst, vdef);
-                }
-                if vuse != NO_VFLAG {
-                    framed.set_vflag_use(new_inst, vuse);
-                }
-                if note != NO_NOTE
-                    && let Some(slot) = framed.note_idx.get_mut(to_idx(new_inst.0))
-                {
-                    *slot = note;
-                }
+                let _ = framed.copy_inst_from(func, i);
             }
             framed.end_block(active_blk);
         }
@@ -18447,23 +18432,22 @@ pub(super) fn insert_prologue_epilogue<'a>(
     }
 
     // 3. Rebuild `MFunc` with prologue at entry, patched incoming stack loads, and epilogue before `Ret`.
-    let framed_inst_cap = func
+    let exit_count = func
         .ops
-        .len()
-        .saturating_add(func.block_order.len().saturating_mul(16))
+        .iter()
+        .enumerate()
+        .filter(|&(i, op)| {
+            matches!(op, MOp::Ret | MOp::BExt)
+                || (matches!(op, MOp::Br { .. })
+                    && at(&func.flags, i, MInstFlags::NONE).contains(MInstFlags::CALL))
+        })
+        .count();
+    let per_exit_insts = save_entries.len().saturating_mul(4).saturating_add(6);
+    let extra_insts = per_exit_insts
+        .saturating_mul(exit_count.saturating_add(1))
+        .saturating_add(incoming_stack_params.len().saturating_mul(4))
         .saturating_add(64);
-    let framed_blk_cap = func.block_align16.len().saturating_add(4);
-    let mut framed = MFunc::with_capacity(
-        MFuncOpts {
-            os: func.os,
-            is_ssa: false,
-            ret_live_gprs: func.ret_live_gprs,
-            alloc,
-        },
-        framed_inst_cap,
-        framed_blk_cap,
-        func.notes.len(),
-    );
+    let mut framed = MFunc::with_rebuild_capacity(func, false, extra_insts, 4, alloc);
     // Preserve every `MNote` node verbatim so `note_idx` links stay 100% intact!
     for &note in func.notes.iter() {
         framed.notes.push(note);
@@ -18497,9 +18481,6 @@ pub(super) fn insert_prologue_epilogue<'a>(
                 continue;
             };
             let fl = at(&func.flags, i, MInstFlags::NONE);
-            let vdef = at(&func.vflag_def, i, NO_VFLAG);
-            let vuse = at(&func.vflag_use, i, NO_VFLAG);
-            let note = at(&func.note_idx, i, NO_NOTE);
 
             // Patch incoming stacked-parameter placeholder loads in entry block.
             if ord_pos == 0
@@ -18531,18 +18512,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
                 push_sp_adjust(&mut framed, false, frame_size);
             }
 
-            let new_inst = framed.push_inst(op, fl);
-            if vdef != NO_VFLAG {
-                framed.set_vflag_def(new_inst, vdef);
-            }
-            if vuse != NO_VFLAG {
-                framed.set_vflag_use(new_inst, vuse);
-            }
-            if note != NO_NOTE
-                && let Some(slot) = framed.note_idx.get_mut(to_idx(new_inst.0))
-            {
-                *slot = note;
-            }
+            let _ = framed.copy_inst_from(func, i);
         }
 
         framed.end_block(active_blk);
@@ -19120,6 +19090,9 @@ fn lower_sfi_mfunc<'a>(
 
     // Pre-scan to determine whether the shared cold trap block is needed.
     let mut need_trap_blk = false;
+    let mut extra_sfi_insts = 64usize;
+    let mut extra_sfi_blocks = 4usize;
+    let mut pending_backedge_cap = 0usize;
     for (pos, &blk) in func.block_order.iter().enumerate() {
         let cur_p = u32_of(pos).unwrap_or(u32::MAX);
         let range = func.block_inst_range(blk);
@@ -19138,9 +19111,15 @@ fn lower_sfi_mfunc<'a>(
                     let tgt_p = ord_pos.get(to_idx(target.0)).copied().unwrap_or(u32::MAX);
                     if metered_policy.is_none() && tgt_p <= cur_p {
                         need_trap_blk = true;
+                        extra_sfi_insts = extra_sfi_insts.saturating_add(8);
+                        if !matches!(op, MOp::B { .. }) {
+                            extra_sfi_blocks = extra_sfi_blocks.saturating_add(1);
+                            pending_backedge_cap = pending_backedge_cap.saturating_add(1);
+                        }
                     }
                 }
                 MOp::Ldr { addr, size, .. } => {
+                    extra_sfi_insts = extra_sfi_insts.saturating_add(10);
                     if sfi.uses_slh_mem_guard()
                         && !is_sp_stack_addr(addr, size)
                         && !is_hostcall_ldr(op, next_op)
@@ -19149,32 +19128,20 @@ fn lower_sfi_mfunc<'a>(
                     }
                 }
                 MOp::Str { addr, size, .. } => {
+                    extra_sfi_insts = extra_sfi_insts.saturating_add(10);
                     if sfi.uses_slh_mem_guard() && !is_sp_stack_addr(addr, size) {
                         need_trap_blk = true;
                     }
+                }
+                MOp::MovImm { .. } | MOp::Ret => {
+                    extra_sfi_insts = extra_sfi_insts.saturating_add(8);
                 }
                 _ => {}
             }
         }
     }
 
-    let framed_inst_cap = func
-        .ops
-        .len()
-        .saturating_add(func.block_order.len().saturating_mul(16))
-        .saturating_add(64);
-    let framed_blk_cap = func.block_align16.len().saturating_add(4);
-    let mut framed = MFunc::with_capacity(
-        MFuncOpts {
-            os: func.os,
-            is_ssa: false,
-            ret_live_gprs: func.ret_live_gprs,
-            alloc,
-        },
-        framed_inst_cap,
-        framed_blk_cap,
-        func.notes.len(),
-    );
+    let mut framed = MFunc::with_rebuild_capacity(func, false, extra_sfi_insts, extra_sfi_blocks, alloc);
     for &note in func.notes.iter() {
         framed.notes.push(note);
     }
@@ -19184,11 +19151,12 @@ fn lower_sfi_mfunc<'a>(
     let trap_blk = if need_trap_blk { Some(framed.new_block(false)) } else { None };
 
     // Pending conditional backward-branch trampolines: `(trampoline_blk, orig_target, fuel_weight)`.
-    let mut pending_backedges: Vec<(MBlock, MBlock, u16), Alloc<'a>> = Vec::new_in(alloc);
+    let mut pending_backedges: Vec<(MBlock, MBlock, u16), Alloc<'a>> =
+        Vec::with_capacity_in(pending_backedge_cap, alloc);
 
-    let mut entry_bytes: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
+    let mut entry_bytes: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(32, alloc);
     let _ = crate::aarch64_spectre::emit_tenant_entry_barrier(&mut entry_bytes, sfi.policy);
-    let mut exit_bytes: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
+    let mut exit_bytes: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(32, alloc);
     let _ = crate::aarch64_spectre::emit_tenant_exit_barrier(&mut exit_bytes, sfi.policy);
 
     for (pos, &blk) in func.block_order.iter().enumerate() {

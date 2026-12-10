@@ -363,7 +363,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     pub(crate) fn resolve_dyn_metadata_unsized(&mut self) -> Result<bool, Stop> {
         const MAX_PAIRS: u32 = 256;
         let mut facing_dyn = blaze_hash::HashSet::new_in(self.alloc);
-        let mut work = blaze_own::Vec::new_in(self.alloc);
+        let mut work = blaze_own::Vec::with_capacity_in(16, self.alloc);
         let mut visited = blaze_hash::HashSet::new_in(self.alloc);
         for i in 0..self.deferred_dyn_unsizes.len() {
             let Some(&(a, b)) = self.deferred_dyn_unsizes.get(i) else { break };
@@ -448,7 +448,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// bound, returns `true` conservatively so callers do not miss a nested `dyn` target.
     fn ty_reaches_dyn(&mut self, t: Ty) -> bool {
         const MAX_NODES: u32 = 256;
-        let mut work = blaze_own::Vec::new_in(self.alloc);
+        let mut work = blaze_own::Vec::with_capacity_in(16, self.alloc);
         let mut visited = blaze_hash::HashSet::new_in(self.alloc);
         work.push(t);
         let mut head = 0usize;
@@ -526,7 +526,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         if a == b || !self.ty_reaches_dyn(b) {
             return false;
         }
-        let mut work = blaze_own::Vec::new_in(self.alloc);
+        let mut work = blaze_own::Vec::with_capacity_in(16, self.alloc);
         let mut visited = blaze_hash::HashSet::new_in(self.alloc);
         work.push((a, b));
         let mut head = 0usize;
@@ -649,7 +649,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// as `target_reaches_unsized` is (rule 18); `None` past it.
     fn unsize_pair(&mut self, a: Ty, b: Ty) -> Result<Option<(Ty, Ty)>, Stop> {
         const MAX_PAIRS: u32 = 256;
-        let mut work = blaze_own::Vec::new_in(self.alloc);
+        let mut work = blaze_own::Vec::with_capacity_in(16, self.alloc);
         work.push((a, b));
         let mut seen = 0u32;
         while let Some((x, y)) = work.pop() {

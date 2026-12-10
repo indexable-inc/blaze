@@ -45,6 +45,145 @@ const IMM26_MAX_WORDS: i64 = (1 << 25) - 1;
 /// Conservative default GPR bitmask live at `ret`: `X0..=X7`, `X19..=X30`, and `SP`.
 pub const DEFAULT_RET_LIVE_GPRS: u32 = 0xfff8_00ff;
 
+/// Single canonical AAPCS64 register & compact-unwind table shared by `mra`, `mra_fast`,
+/// `misel`, `edge_csel`, and `shrink_wrap` (Rule 30: one concept, one home).
+pub(super) mod a64_abi {
+    /// Callee-saved GPRs (`X19..=X28`; `X29`/`X30` appended only when leaf frame allows).
+    pub(crate) const CALLEE_SAVED_GPRS: [u8; 10] = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
+
+    /// Callee-saved FP/NEON registers (`V8..=V15`).
+    pub(crate) const CALLEE_SAVED_FPS: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
+
+    /// Canonical ARM64 compact-unwind callee-saved GPR pairs (`(lo, hi)`).
+    pub(crate) const UNWIND_X_PAIRS: [(u8, u8); 5] = [
+        (19, 20),
+        (21, 22),
+        (23, 24),
+        (25, 26),
+        (27, 28),
+    ];
+
+    /// Canonical ARM64 compact-unwind callee-saved FP pairs (`(lo, hi)`).
+    pub(crate) const UNWIND_D_PAIRS: [(u8, u8); 4] = [
+        (8, 9),
+        (10, 11),
+        (12, 13),
+        (14, 15),
+    ];
+
+    /// Bitmask of callee-saved GPRs (`X19..=X29`: bits 19..=29).
+    pub(crate) const CALLEE_SAVED_GPR_MASK: u32 = 0x3ff8_0000;
+
+    /// Bitmask of callee-saved GPRs including `LR` (`X19..=X30`: bits 19..=30) for zero-call leaves.
+    pub(crate) const CALLEE_SAVED_GPR_LEAF_LR_MASK: u32 = 0x7ff8_0000;
+
+    /// Bitmask of callee-saved FP/NEON registers (`V8..=V15`: bits 8..=15).
+    pub(crate) const CALLEE_SAVED_FP_MASK: u32 = 0x0000_ff00;
+
+    /// Bitmask of AAPCS64 call argument / indirect-result physical regs (`X0..=X8`, `V0..=V7`).
+    pub(crate) const CALL_ARG_PHYS_MASK: u64 = 0x0000_01ff | (0x0000_00ffu64 << 32);
+
+    /// Bitmask of AAPCS64 return-value physical regs (`X0..=X7`, `V0..=V7`).
+    pub(crate) const RET_VAL_PHYS_MASK: u64 = 0x0000_00ff | (0x0000_00ffu64 << 32);
+
+    /// Combined 64-bit mask of callee-saved GPRs (`X19..=X30`), `SP` (bit 31), and `V8..=V15`.
+    pub(crate) const CALLEE_SAVED_WITH_SP_MASK: u64 =
+        u32_to_u64(CALLEE_SAVED_GPR_LEAF_LR_MASK)
+            | (1u64 << 31)
+            | (u32_to_u64(CALLEE_SAVED_FP_MASK) << 32);
+
+    #[inline]
+    const fn u32_to_u64(v: u32) -> u64 {
+        let b = v.to_le_bytes();
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], 0, 0, 0, 0])
+    }
+
+    /// True if GPR hardware number `r` is callee-saved (`X19..=X28`, plus `X29`/`X30` if `include_fp_lr`).
+    #[inline]
+    pub(crate) const fn is_callee_saved_gpr(r: u8, include_fp_lr: bool) -> bool {
+        let mask = if include_fp_lr {
+            CALLEE_SAVED_GPR_LEAF_LR_MASK
+        } else {
+            CALLEE_SAVED_GPR_MASK & !(1u32 << 29)
+        };
+        r < 32 && (mask & (1u32 << r)) != 0
+    }
+
+    /// True if FP/NEON hardware number `v` is callee-saved (`V8..=V15`).
+    #[inline]
+    pub(crate) const fn is_callee_saved_fp(v: u8) -> bool {
+        v < 32 && (CALLEE_SAVED_FP_MASK & (1u32 << v)) != 0
+    }
+
+    /// True if `(hi, lo)` matches one of ARM64's canonical compact-unwind GPR pairs.
+    #[inline]
+    pub(crate) const fn is_canonical_unwind_x_pair(hi: u8, lo: u8) -> bool {
+        let mut i = 0;
+        while i < UNWIND_X_PAIRS.len() {
+            let (p_lo, p_hi) = UNWIND_X_PAIRS[i];
+            if lo == p_lo && hi == p_hi {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// True if `(hi, lo)` matches one of ARM64's canonical compact-unwind FP pairs.
+    #[inline]
+    pub(crate) const fn is_canonical_unwind_d_pair(hi: u8, lo: u8) -> bool {
+        let mut i = 0;
+        while i < UNWIND_D_PAIRS.len() {
+            let (p_lo, p_hi) = UNWIND_D_PAIRS[i];
+            if lo == p_lo && hi == p_hi {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    const _: () = {
+        let mut gpr_bits = 0u32;
+        let mut i = 0;
+        while i < CALLEE_SAVED_GPRS.len() {
+            gpr_bits |= 1u32 << CALLEE_SAVED_GPRS[i];
+            i += 1;
+        }
+        assert!(gpr_bits | (1u32 << 29) == CALLEE_SAVED_GPR_MASK);
+        assert!(gpr_bits | (1u32 << 29) | (1u32 << 30) == CALLEE_SAVED_GPR_LEAF_LR_MASK);
+
+        let mut pair_gpr_bits = 0u32;
+        let mut p = 0;
+        while p < UNWIND_X_PAIRS.len() {
+            let (lo, hi) = UNWIND_X_PAIRS[p];
+            assert!(hi == lo + 1);
+            pair_gpr_bits |= (1u32 << lo) | (1u32 << hi);
+            p += 1;
+        }
+        assert!(pair_gpr_bits == gpr_bits);
+
+        let mut fp_bits = 0u32;
+        let mut j = 0;
+        while j < CALLEE_SAVED_FPS.len() {
+            fp_bits |= 1u32 << CALLEE_SAVED_FPS[j];
+            j += 1;
+        }
+        assert!(fp_bits == CALLEE_SAVED_FP_MASK);
+
+        let mut pair_fp_bits = 0u32;
+        let mut q = 0;
+        while q < UNWIND_D_PAIRS.len() {
+            let (lo, hi) = UNWIND_D_PAIRS[q];
+            assert!(hi == lo + 1);
+            pair_fp_bits |= (1u32 << lo) | (1u32 << hi);
+            q += 1;
+        }
+        assert!(pair_fp_bits == fp_bits);
+        assert!((super::DEFAULT_RET_LIVE_GPRS & CALLEE_SAVED_GPR_LEAF_LR_MASK) == CALLEE_SAVED_GPR_LEAF_LR_MASK);
+    };
+}
+
 // -----------------------------------------------------------------------------
 // Zero-`as` numeric conversion helpers
 // -----------------------------------------------------------------------------
@@ -1094,17 +1233,93 @@ impl MOp {
         }
     }
 
-    /// True if this instruction is a conditional branch to an internal [`MBlock`].
+    /// True if this instruction is a conditional branch to an internal [`MBlock`] (exhaustive over
+    /// all `MOp` variants so new branch opcodes cannot silently fall through).
     #[inline]
     pub const fn is_conditional_branch(&self) -> bool {
         match *self {
             Self::BCond { cond, .. } => !matches!(cond, MCond::Al | MCond::Nv),
             Self::Cbz { .. } | Self::Cbnz { .. } | Self::Tbz { .. } | Self::Tbnz { .. } => true,
-            _ => false,
+            Self::Mov { .. }
+            | Self::MovImm { .. }
+            | Self::MovSp { .. }
+            | Self::AddImm { .. }
+            | Self::SubImm { .. }
+            | Self::AddReg { .. }
+            | Self::SubReg { .. }
+            | Self::AddExt { .. }
+            | Self::SubExt { .. }
+            | Self::LogicalImm { .. }
+            | Self::LogicalReg { .. }
+            | Self::Mvn { .. }
+            | Self::ShiftVar { .. }
+            | Self::Ubfm { .. }
+            | Self::Sbfm { .. }
+            | Self::Bfxil { .. }
+            | Self::Extr { .. }
+            | Self::Rbit { .. }
+            | Self::Clz { .. }
+            | Self::Rev { .. }
+            | Self::Mul { .. }
+            | Self::Madd { .. }
+            | Self::Msub { .. }
+            | Self::Umulh { .. }
+            | Self::Smulh { .. }
+            | Self::CarryAddSub { .. }
+            | Self::Udiv { .. }
+            | Self::Sdiv { .. }
+            | Self::Umin { .. }
+            | Self::Umax { .. }
+            | Self::Smin { .. }
+            | Self::Smax { .. }
+            | Self::CmpImm { .. }
+            | Self::CmpReg { .. }
+            | Self::TstImm { .. }
+            | Self::TstReg { .. }
+            | Self::CcmpImm { .. }
+            | Self::CcmpReg { .. }
+            | Self::Csel { .. }
+            | Self::Csinc { .. }
+            | Self::Csinv { .. }
+            | Self::Csneg { .. }
+            | Self::Ldr { .. }
+            | Self::Str { .. }
+            | Self::Ldp { .. }
+            | Self::Stp { .. }
+            | Self::FpAlu { .. }
+            | Self::FpCmp { .. }
+            | Self::Fcsel { .. }
+            | Self::VecAlu { .. }
+            | Self::Adrp { .. }
+            | Self::AddLo12 { .. }
+            | Self::AdrTable { .. }
+            | Self::Bl
+            | Self::BExt
+            | Self::Blr { .. }
+            | Self::Br { .. }
+            | Self::B { .. }
+            | Self::Ret
+            | Self::Brk { .. }
+            | Self::Prfm { .. }
+            | Self::Crc32 { .. }
+            | Self::Sha256H { .. }
+            | Self::Sha256H2 { .. }
+            | Self::Sha256Su0 { .. }
+            | Self::Sha256Su1 { .. }
+            | Self::Ldar { .. }
+            | Self::Stlr { .. }
+            | Self::LseRmw { .. }
+            | Self::LseCas { .. }
+            | Self::Ldxr { .. }
+            | Self::Stxr { .. }
+            | Self::Udf
+            | Self::Nop
+            | Self::RawWord { .. }
+            | Self::ParallelCopy { .. } => false,
         }
     }
 
-    /// Returns the internal [`MBlock`] branch target, if any.
+    /// Returns the internal [`MBlock`] branch target, if any (exhaustive over all `MOp` variants).
     #[inline]
     pub const fn branch_target(&self) -> Option<MBlock> {
         match *self {
@@ -1114,7 +1329,173 @@ impl MOp {
             | Self::Cbnz { target, .. }
             | Self::Tbz { target, .. }
             | Self::Tbnz { target, .. } => Some(target),
-            _ => None,
+            Self::Mov { .. }
+            | Self::MovImm { .. }
+            | Self::MovSp { .. }
+            | Self::AddImm { .. }
+            | Self::SubImm { .. }
+            | Self::AddReg { .. }
+            | Self::SubReg { .. }
+            | Self::AddExt { .. }
+            | Self::SubExt { .. }
+            | Self::LogicalImm { .. }
+            | Self::LogicalReg { .. }
+            | Self::Mvn { .. }
+            | Self::ShiftVar { .. }
+            | Self::Ubfm { .. }
+            | Self::Sbfm { .. }
+            | Self::Bfxil { .. }
+            | Self::Extr { .. }
+            | Self::Rbit { .. }
+            | Self::Clz { .. }
+            | Self::Rev { .. }
+            | Self::Mul { .. }
+            | Self::Madd { .. }
+            | Self::Msub { .. }
+            | Self::Umulh { .. }
+            | Self::Smulh { .. }
+            | Self::CarryAddSub { .. }
+            | Self::Udiv { .. }
+            | Self::Sdiv { .. }
+            | Self::Umin { .. }
+            | Self::Umax { .. }
+            | Self::Smin { .. }
+            | Self::Smax { .. }
+            | Self::CmpImm { .. }
+            | Self::CmpReg { .. }
+            | Self::TstImm { .. }
+            | Self::TstReg { .. }
+            | Self::CcmpImm { .. }
+            | Self::CcmpReg { .. }
+            | Self::Csel { .. }
+            | Self::Csinc { .. }
+            | Self::Csinv { .. }
+            | Self::Csneg { .. }
+            | Self::Ldr { .. }
+            | Self::Str { .. }
+            | Self::Ldp { .. }
+            | Self::Stp { .. }
+            | Self::FpAlu { .. }
+            | Self::FpCmp { .. }
+            | Self::Fcsel { .. }
+            | Self::VecAlu { .. }
+            | Self::Adrp { .. }
+            | Self::AddLo12 { .. }
+            | Self::AdrTable { .. }
+            | Self::Bl
+            | Self::BExt
+            | Self::Blr { .. }
+            | Self::Br { .. }
+            | Self::Ret
+            | Self::Brk { .. }
+            | Self::Prfm { .. }
+            | Self::Crc32 { .. }
+            | Self::Sha256H { .. }
+            | Self::Sha256H2 { .. }
+            | Self::Sha256Su0 { .. }
+            | Self::Sha256Su1 { .. }
+            | Self::Ldar { .. }
+            | Self::Stlr { .. }
+            | Self::LseRmw { .. }
+            | Self::LseCas { .. }
+            | Self::Ldxr { .. }
+            | Self::Stxr { .. }
+            | Self::Udf
+            | Self::Nop
+            | Self::RawWord { .. }
+            | Self::ParallelCopy { .. } => None,
+        }
+    }
+
+    /// Retargets an internal [`MBlock`] branch in place, returning `true` if `self` had a target
+    /// (exhaustive over all `MOp` variants so new branch opcodes cannot silently keep stale targets).
+    #[inline]
+    pub const fn retarget_branch(&mut self, new_target: MBlock) -> bool {
+        match self {
+            Self::B { target }
+            | Self::BCond { target, .. }
+            | Self::Cbz { target, .. }
+            | Self::Cbnz { target, .. }
+            | Self::Tbz { target, .. }
+            | Self::Tbnz { target, .. } => {
+                *target = new_target;
+                true
+            }
+            Self::Mov { .. }
+            | Self::MovImm { .. }
+            | Self::MovSp { .. }
+            | Self::AddImm { .. }
+            | Self::SubImm { .. }
+            | Self::AddReg { .. }
+            | Self::SubReg { .. }
+            | Self::AddExt { .. }
+            | Self::SubExt { .. }
+            | Self::LogicalImm { .. }
+            | Self::LogicalReg { .. }
+            | Self::Mvn { .. }
+            | Self::ShiftVar { .. }
+            | Self::Ubfm { .. }
+            | Self::Sbfm { .. }
+            | Self::Bfxil { .. }
+            | Self::Extr { .. }
+            | Self::Rbit { .. }
+            | Self::Clz { .. }
+            | Self::Rev { .. }
+            | Self::Mul { .. }
+            | Self::Madd { .. }
+            | Self::Msub { .. }
+            | Self::Umulh { .. }
+            | Self::Smulh { .. }
+            | Self::CarryAddSub { .. }
+            | Self::Udiv { .. }
+            | Self::Sdiv { .. }
+            | Self::Umin { .. }
+            | Self::Umax { .. }
+            | Self::Smin { .. }
+            | Self::Smax { .. }
+            | Self::CmpImm { .. }
+            | Self::CmpReg { .. }
+            | Self::TstImm { .. }
+            | Self::TstReg { .. }
+            | Self::CcmpImm { .. }
+            | Self::CcmpReg { .. }
+            | Self::Csel { .. }
+            | Self::Csinc { .. }
+            | Self::Csinv { .. }
+            | Self::Csneg { .. }
+            | Self::Ldr { .. }
+            | Self::Str { .. }
+            | Self::Ldp { .. }
+            | Self::Stp { .. }
+            | Self::FpAlu { .. }
+            | Self::FpCmp { .. }
+            | Self::Fcsel { .. }
+            | Self::VecAlu { .. }
+            | Self::Adrp { .. }
+            | Self::AddLo12 { .. }
+            | Self::AdrTable { .. }
+            | Self::Bl
+            | Self::BExt
+            | Self::Blr { .. }
+            | Self::Br { .. }
+            | Self::Ret
+            | Self::Brk { .. }
+            | Self::Prfm { .. }
+            | Self::Crc32 { .. }
+            | Self::Sha256H { .. }
+            | Self::Sha256H2 { .. }
+            | Self::Sha256Su0 { .. }
+            | Self::Sha256Su1 { .. }
+            | Self::Ldar { .. }
+            | Self::Stlr { .. }
+            | Self::LseRmw { .. }
+            | Self::LseCas { .. }
+            | Self::Ldxr { .. }
+            | Self::Stxr { .. }
+            | Self::Udf
+            | Self::Nop
+            | Self::RawWord { .. }
+            | Self::ParallelCopy { .. } => false,
         }
     }
 
@@ -1345,6 +1726,19 @@ impl<'a> MFunc<'a> {
     /// Creates an empty [`MFunc`] with pre-sized SoA instruction, block, and note columns so
     /// lockstep `push_inst` calls on a bump `Frame` avoid interleaved geometric doubling leaks.
     pub fn with_capacity(opts: MFuncOpts<'a>, inst_cap: usize, block_cap: usize, note_cap: usize) -> Self {
+        Self::with_full_capacity(opts, inst_cap, block_cap, note_cap, 0, 0)
+    }
+
+    /// Creates an empty [`MFunc`] with pre-sized SoA instruction, block, note, `vreg_class`, and
+    /// `copy_pairs` columns so every lockstep push on a bump `Frame` performs zero reallocations.
+    pub fn with_full_capacity(
+        opts: MFuncOpts<'a>,
+        inst_cap: usize,
+        block_cap: usize,
+        note_cap: usize,
+        vreg_cap: usize,
+        copy_pair_cap: usize,
+    ) -> Self {
         let a = opts.alloc;
         Self {
             ops: Vec::with_capacity_in(inst_cap, a),
@@ -1353,7 +1747,7 @@ impl<'a> MFunc<'a> {
             vflag_use: Vec::with_capacity_in(inst_cap, a),
             note_idx: Vec::with_capacity_in(inst_cap, a),
             notes: Vec::with_capacity_in(note_cap, a),
-            vreg_class: Vec::new_in(a),
+            vreg_class: Vec::with_capacity_in(vreg_cap, a),
             block_insts: Vec::with_capacity_in(block_cap, a),
             block_order: Vec::with_capacity_in(block_cap, a),
             block_align16: Vec::with_capacity_in(block_cap, a),
@@ -1361,11 +1755,61 @@ impl<'a> MFunc<'a> {
             block_preds_data: Vec::new_in(a),
             block_succs_off: Vec::new_in(a),
             block_succs_data: Vec::new_in(a),
-            copy_pairs: Vec::new_in(a),
+            copy_pairs: Vec::with_capacity_in(copy_pair_cap, a),
             os: opts.os,
             is_ssa: opts.is_ssa,
             ret_live_gprs: opts.ret_live_gprs,
         }
+    }
+
+    /// Creates a pre-sized rebuild target matching `src` plus `extra_insts` / `extra_blocks`,
+    /// preserving `os` and `ret_live_gprs` so rebuilding passes (`insert_prologue_epilogue`,
+    /// `lower_sfi_mfunc`, `edge_csel`, `shrink_wrap`, `direct_isel`) never leak via interleaved
+    /// multi-`Vec` geometric doubling on a bump `Frame`.
+    pub(super) fn with_rebuild_capacity(
+        src: &MFunc<'_>,
+        is_ssa: bool,
+        extra_insts: usize,
+        extra_blocks: usize,
+        alloc: Alloc<'a>,
+    ) -> Self {
+        Self::with_full_capacity(
+            MFuncOpts {
+                os: src.os,
+                is_ssa,
+                ret_live_gprs: src.ret_live_gprs,
+                alloc,
+            },
+            src.ops.len().saturating_add(extra_insts),
+            src.block_align16.len().saturating_add(extra_blocks),
+            src.notes.len(),
+            src.vreg_class.len(),
+            src.copy_pairs.len(),
+        )
+    }
+
+    /// Copies instruction `idx` from `src` into `self` with its flags, virtual-flag links, and
+    /// side-band `note_idx` preserved verbatim.
+    #[inline]
+    pub(super) fn copy_inst_from(&mut self, src: &MFunc<'_>, idx: usize) -> Option<MInst> {
+        let &op = src.ops.get(idx)?;
+        let fl = src.flags.get(idx).copied().unwrap_or(MInstFlags::NONE);
+        let inst = self.push_inst(op, fl);
+        let vdef = src.vflag_def.get(idx).copied().unwrap_or(NO_VFLAG);
+        if vdef != NO_VFLAG {
+            self.set_vflag_def(inst, vdef);
+        }
+        let vuse = src.vflag_use.get(idx).copied().unwrap_or(NO_VFLAG);
+        if vuse != NO_VFLAG {
+            self.set_vflag_use(inst, vuse);
+        }
+        let note = src.note_idx.get(idx).copied().unwrap_or(NO_NOTE);
+        if note != NO_NOTE
+            && let Some(slot) = self.note_idx.get_mut(to_idx(inst.0))
+        {
+            *slot = note;
+        }
+        Some(inst)
     }
 
     /// Allocates a new virtual register of `class`.
@@ -1511,6 +1955,7 @@ impl<'a> MFunc<'a> {
 
         // Pass 1: build `block_succs_off` / `block_succs_data` and count predecessors.
         self.block_succs_off.reserve(num_blocks + 1);
+        self.block_succs_data.reserve(num_blocks.saturating_mul(2));
         for b in 0..num_blocks {
             self.block_succs_off.push(u32_of(self.block_succs_data.len()).unwrap_or(u32::MAX));
             let (start, end) = self.block_insts.get(b).copied().unwrap_or((0, 0));
@@ -2912,23 +3357,97 @@ pub(super) fn mencode_preverified_with_metering<'a>(
                     continue;
                 };
                 let inst_off = inst_word_off.get(i).copied().unwrap_or(0);
-                let needs_relax = match op {
-                    MOp::Tbz { target, .. } | MOp::Tbnz { target, .. } => {
-                        let target_off = block_word_off.get(to_idx(target.0)).copied().unwrap_or(0);
-                        let delta = i64::from(target_off) - i64::from(inst_off);
-                        !(IMM14_MIN_WORDS..=IMM14_MAX_WORDS).contains(&delta)
+                let needs_relax = if op.is_conditional_branch() {
+                    match op {
+                        MOp::Tbz { target, .. } | MOp::Tbnz { target, .. } => {
+                            let target_off = block_word_off.get(to_idx(target.0)).copied().unwrap_or(0);
+                            let delta = i64::from(target_off) - i64::from(inst_off);
+                            !(IMM14_MIN_WORDS..=IMM14_MAX_WORDS).contains(&delta)
+                        }
+                        MOp::BCond { target, .. } | MOp::Cbz { target, .. } | MOp::Cbnz { target, .. } => {
+                            let target_off = block_word_off.get(to_idx(target.0)).copied().unwrap_or(0);
+                            let delta = i64::from(target_off) - i64::from(inst_off);
+                            !(IMM19_MIN_WORDS..=IMM19_MAX_WORDS).contains(&delta)
+                        }
+                        MOp::Mov { .. }
+                        | MOp::MovImm { .. }
+                        | MOp::MovSp { .. }
+                        | MOp::AddImm { .. }
+                        | MOp::SubImm { .. }
+                        | MOp::AddReg { .. }
+                        | MOp::SubReg { .. }
+                        | MOp::AddExt { .. }
+                        | MOp::SubExt { .. }
+                        | MOp::LogicalImm { .. }
+                        | MOp::LogicalReg { .. }
+                        | MOp::Mvn { .. }
+                        | MOp::ShiftVar { .. }
+                        | MOp::Ubfm { .. }
+                        | MOp::Sbfm { .. }
+                        | MOp::Bfxil { .. }
+                        | MOp::Extr { .. }
+                        | MOp::Rbit { .. }
+                        | MOp::Clz { .. }
+                        | MOp::Rev { .. }
+                        | MOp::Mul { .. }
+                        | MOp::Madd { .. }
+                        | MOp::Msub { .. }
+                        | MOp::Umulh { .. }
+                        | MOp::Smulh { .. }
+                        | MOp::CarryAddSub { .. }
+                        | MOp::Udiv { .. }
+                        | MOp::Sdiv { .. }
+                        | MOp::Umin { .. }
+                        | MOp::Umax { .. }
+                        | MOp::Smin { .. }
+                        | MOp::Smax { .. }
+                        | MOp::CmpImm { .. }
+                        | MOp::CmpReg { .. }
+                        | MOp::TstImm { .. }
+                        | MOp::TstReg { .. }
+                        | MOp::CcmpImm { .. }
+                        | MOp::CcmpReg { .. }
+                        | MOp::Csel { .. }
+                        | MOp::Csinc { .. }
+                        | MOp::Csinv { .. }
+                        | MOp::Csneg { .. }
+                        | MOp::Ldr { .. }
+                        | MOp::Str { .. }
+                        | MOp::Ldp { .. }
+                        | MOp::Stp { .. }
+                        | MOp::FpAlu { .. }
+                        | MOp::FpCmp { .. }
+                        | MOp::Fcsel { .. }
+                        | MOp::VecAlu { .. }
+                        | MOp::Adrp { .. }
+                        | MOp::AddLo12 { .. }
+                        | MOp::AdrTable { .. }
+                        | MOp::Bl
+                        | MOp::BExt
+                        | MOp::Blr { .. }
+                        | MOp::Br { .. }
+                        | MOp::B { .. }
+                        | MOp::Ret
+                        | MOp::Brk { .. }
+                        | MOp::Prfm { .. }
+                        | MOp::Crc32 { .. }
+                        | MOp::Sha256H { .. }
+                        | MOp::Sha256H2 { .. }
+                        | MOp::Sha256Su0 { .. }
+                        | MOp::Sha256Su1 { .. }
+                        | MOp::Ldar { .. }
+                        | MOp::Stlr { .. }
+                        | MOp::LseRmw { .. }
+                        | MOp::LseCas { .. }
+                        | MOp::Ldxr { .. }
+                        | MOp::Stxr { .. }
+                        | MOp::Udf
+                        | MOp::Nop
+                        | MOp::RawWord { .. }
+                        | MOp::ParallelCopy { .. } => false,
                     }
-                    MOp::BCond { cond, target } if !matches!(cond, MCond::Al | MCond::Nv) => {
-                        let target_off = block_word_off.get(to_idx(target.0)).copied().unwrap_or(0);
-                        let delta = i64::from(target_off) - i64::from(inst_off);
-                        !(IMM19_MIN_WORDS..=IMM19_MAX_WORDS).contains(&delta)
-                    }
-                    MOp::Cbz { target, .. } | MOp::Cbnz { target, .. } => {
-                        let target_off = block_word_off.get(to_idx(target.0)).copied().unwrap_or(0);
-                        let delta = i64::from(target_off) - i64::from(inst_off);
-                        !(IMM19_MIN_WORDS..=IMM19_MAX_WORDS).contains(&delta)
-                    }
-                    _ => false,
+                } else {
+                    false
                 };
                 if needs_relax && let Some(slot) = relaxed.get_mut(i) {
                     *slot = true;
@@ -2949,12 +3468,33 @@ pub(super) fn mencode_preverified_with_metering<'a>(
 
     let _total_bytes = total_words.checked_mul(4).ok_or(MEncodeError::CodeTooLarge)?;
 
+    let mut n_relocs = 0usize;
+    let mut n_traps = 0usize;
+    let mut n_unwinds = 0usize;
+    let mut n_tables = 0usize;
+    let mut n_stubs = 0usize;
+    for note in func.notes.iter() {
+        match note.kind {
+            MNoteKind::Reloc { .. } => n_relocs += 1,
+            MNoteKind::Trap { .. } => n_traps += 1,
+            MNoteKind::Unwind { .. } => n_unwinds += 1,
+            MNoteKind::JumpTableAnchor { .. } => n_tables += 1,
+            MNoteKind::LocalStub { .. } => n_stubs += 1,
+            MNoteKind::Volatile | MNoteKind::CallClobbers { .. } => {}
+        }
+    }
+    for op in func.ops.iter() {
+        if matches!(op, MOp::AdrTable { .. }) {
+            n_tables += 1;
+        }
+    }
+
     let mut words: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(to_idx(total_words), alloc);
-    let mut reloc_byte_offs: Vec<RelocAt, Alloc<'a>> = Vec::new_in(alloc);
-    let mut trap_byte_offs: Vec<TrapAt, Alloc<'a>> = Vec::new_in(alloc);
-    let mut unwind_byte_offs: Vec<UnwindAt, Alloc<'a>> = Vec::new_in(alloc);
-    let mut table_adr_word_idxs: Vec<TableAdrAt, Alloc<'a>> = Vec::new_in(alloc);
-    let mut local_stub_sites: Vec<(LocalStubKind, u32), Alloc<'a>> = Vec::new_in(alloc);
+    let mut reloc_byte_offs: Vec<RelocAt, Alloc<'a>> = Vec::with_capacity_in(n_relocs, alloc);
+    let mut trap_byte_offs: Vec<TrapAt, Alloc<'a>> = Vec::with_capacity_in(n_traps, alloc);
+    let mut unwind_byte_offs: Vec<UnwindAt, Alloc<'a>> = Vec::with_capacity_in(n_unwinds, alloc);
+    let mut table_adr_word_idxs: Vec<TableAdrAt, Alloc<'a>> = Vec::with_capacity_in(n_tables, alloc);
+    let mut local_stub_sites: Vec<(LocalStubKind, u32), Alloc<'a>> = Vec::with_capacity_in(n_stubs, alloc);
     let mut relaxed_branches: u32 = 0;
 
     // Final 1-pass emission: every block offset & displacement is exact!
@@ -3241,7 +3781,80 @@ fn inst_word_count(op: &MOp, is_relaxed: bool, inst: MInst) -> Result<u32, MEnco
             Ok(if is_relaxed { 2 } else { 1 })
         }
         MOp::ParallelCopy { .. } => Err(MEncodeError::UnloweredParallelCopy { inst }),
-        _ => Ok(1),
+        MOp::Mov { .. }
+        | MOp::MovSp { .. }
+        | MOp::AddImm { .. }
+        | MOp::SubImm { .. }
+        | MOp::AddReg { .. }
+        | MOp::SubReg { .. }
+        | MOp::AddExt { .. }
+        | MOp::SubExt { .. }
+        | MOp::LogicalImm { .. }
+        | MOp::LogicalReg { .. }
+        | MOp::Mvn { .. }
+        | MOp::ShiftVar { .. }
+        | MOp::Ubfm { .. }
+        | MOp::Sbfm { .. }
+        | MOp::Bfxil { .. }
+        | MOp::Extr { .. }
+        | MOp::Rbit { .. }
+        | MOp::Clz { .. }
+        | MOp::Rev { .. }
+        | MOp::Mul { .. }
+        | MOp::Madd { .. }
+        | MOp::Msub { .. }
+        | MOp::Umulh { .. }
+        | MOp::Smulh { .. }
+        | MOp::CarryAddSub { .. }
+        | MOp::Udiv { .. }
+        | MOp::Sdiv { .. }
+        | MOp::Umin { .. }
+        | MOp::Umax { .. }
+        | MOp::Smin { .. }
+        | MOp::Smax { .. }
+        | MOp::CmpImm { .. }
+        | MOp::CmpReg { .. }
+        | MOp::TstImm { .. }
+        | MOp::TstReg { .. }
+        | MOp::CcmpImm { .. }
+        | MOp::CcmpReg { .. }
+        | MOp::Csel { .. }
+        | MOp::Csinc { .. }
+        | MOp::Csinv { .. }
+        | MOp::Csneg { .. }
+        | MOp::Ldr { .. }
+        | MOp::Str { .. }
+        | MOp::Ldp { .. }
+        | MOp::Stp { .. }
+        | MOp::FpAlu { .. }
+        | MOp::FpCmp { .. }
+        | MOp::Fcsel { .. }
+        | MOp::VecAlu { .. }
+        | MOp::Adrp { .. }
+        | MOp::AddLo12 { .. }
+        | MOp::AdrTable { .. }
+        | MOp::Bl
+        | MOp::BExt
+        | MOp::Blr { .. }
+        | MOp::Br { .. }
+        | MOp::B { .. }
+        | MOp::Ret
+        | MOp::Brk { .. }
+        | MOp::Prfm { .. }
+        | MOp::Crc32 { .. }
+        | MOp::Sha256H { .. }
+        | MOp::Sha256H2 { .. }
+        | MOp::Sha256Su0 { .. }
+        | MOp::Sha256Su1 { .. }
+        | MOp::Ldar { .. }
+        | MOp::Stlr { .. }
+        | MOp::LseRmw { .. }
+        | MOp::LseCas { .. }
+        | MOp::Ldxr { .. }
+        | MOp::Stxr { .. }
+        | MOp::Udf
+        | MOp::Nop
+        | MOp::RawWord { .. } => Ok(1),
     }
 }
 
@@ -5347,5 +5960,156 @@ mod tests {
         assert!(asm.contains("sha256h2 q3, q4, v5.4s"), "mfmt sha256h2:\n{asm}");
         assert!(asm.contains("sha256su0 v6.4s, v7.4s"), "mfmt sha256su0:\n{asm}");
         assert!(asm.contains("sha256su1 v8.4s, v9.4s, v10.4s"), "mfmt sha256su1:\n{asm}");
+    }
+
+    #[test]
+    fn with_rebuild_capacity_performs_zero_bump_reallocations_vs_capacity_zero_new() {
+        use blaze_own::testing::{TestArena, TestArenaOpts};
+
+        // Build a 2,112-instruction, 33-block source MFunc (past the 2,048 power-of-two boundary)
+        // on the test heap so capacity-0 doubling hits 4,096 capacity across all 5 SoA columns.
+        let src_alloc = test_alloc();
+        let mut src = MFunc::with_capacity(
+            MFuncOpts { os: Os::MacOs, is_ssa: false, ret_live_gprs: DEFAULT_RET_LIVE_GPRS, alloc: src_alloc },
+            2112,
+            33,
+            33,
+        );
+        for b in 0..33u32 {
+            let blk = src.new_block(b == 0);
+            src.begin_block(blk);
+            for i in 0..63u32 {
+                let mi = src.push_inst(
+                    MOp::AddImm {
+                        dst: MReg::gpr(0),
+                        rn: MReg::gpr(0),
+                        imm12: u16::try_from((i + 1) & 0xfff).unwrap_or(1),
+                        shift12: false,
+                        wide: true,
+                        sets_flags: false,
+                    },
+                    MInstFlags::NONE,
+                );
+                if i == 0 {
+                    src.attach_note(mi, MNoteKind::Trap { trap_idx: b });
+                }
+            }
+            if b + 1 < 33 {
+                src.push_inst(MOp::B { target: MBlock(b + 1) }, MInstFlags::TERMINATOR);
+            } else {
+                src.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+            }
+            src.end_block(blk);
+        }
+
+        // Control: rebuilding via capacity-0 `MFunc::new` into a bump `TestArena` leaks abandoned
+        // doubling buffers across the 5 interleaved instruction columns.
+        let leak_arena = TestArena::new(TestArenaOpts { chunk: 1 << 20 });
+        let leak_alloc = leak_arena.arena().alloc();
+        let mut leaked = MFunc::new(MFuncOpts {
+            os: src.os,
+            is_ssa: false,
+            ret_live_gprs: src.ret_live_gprs,
+            alloc: leak_alloc,
+        });
+        for &note in src.notes.iter() {
+            leaked.notes.push(note);
+        }
+        for &align in src.block_align16.iter() {
+            leaked.new_block(align);
+        }
+        for &blk in src.block_order.iter() {
+            leaked.begin_block(blk);
+            for i in src.block_inst_range(blk) {
+                leaked.copy_inst_from(&src, i);
+            }
+            leaked.end_block(blk);
+        }
+        let leaked_bytes = leak_arena.used();
+
+        // Pre-sized rebuild via `MFunc::with_rebuild_capacity`: exact 0 reallocations & 0 bump waste.
+        let clean_arena = TestArena::new(TestArenaOpts { chunk: 1 << 20 });
+        let clean_alloc = clean_arena.arena().alloc();
+        let mut rebuilt = MFunc::with_rebuild_capacity(&src, false, 0, 0, clean_alloc);
+        let init_caps = (
+            rebuilt.ops.capacity(),
+            rebuilt.flags.capacity(),
+            rebuilt.vflag_def.capacity(),
+            rebuilt.vflag_use.capacity(),
+            rebuilt.note_idx.capacity(),
+            rebuilt.notes.capacity(),
+            rebuilt.block_insts.capacity(),
+            rebuilt.block_order.capacity(),
+            rebuilt.block_align16.capacity(),
+        );
+        let bytes_after_reserve = clean_arena.used();
+        for &note in src.notes.iter() {
+            rebuilt.notes.push(note);
+        }
+        for &align in src.block_align16.iter() {
+            rebuilt.new_block(align);
+        }
+        for &blk in src.block_order.iter() {
+            rebuilt.begin_block(blk);
+            for i in src.block_inst_range(blk) {
+                rebuilt.copy_inst_from(&src, i);
+            }
+            rebuilt.end_block(blk);
+        }
+        let bytes_after_copy = clean_arena.used();
+        assert_eq!(bytes_after_copy, bytes_after_reserve, "pre-sized rebuild must allocate 0 extra bump bytes");
+        assert_eq!(
+            (
+                rebuilt.ops.capacity(),
+                rebuilt.flags.capacity(),
+                rebuilt.vflag_def.capacity(),
+                rebuilt.vflag_use.capacity(),
+                rebuilt.note_idx.capacity(),
+                rebuilt.notes.capacity(),
+                rebuilt.block_insts.capacity(),
+                rebuilt.block_order.capacity(),
+                rebuilt.block_align16.capacity(),
+            ),
+            init_caps,
+            "zero SoA columns may reallocate during pre-sized rebuild"
+        );
+        assert!(
+            bytes_after_copy * 2 < leaked_bytes,
+            "causal control: capacity-0 MFunc::new ({leaked_bytes} B) must leak >2x bump bytes vs pre-sized ({bytes_after_copy} B)"
+        );
+        assert_eq!(rebuilt.ops.len(), src.ops.len());
+        assert_eq!(mverify(&rebuilt), Ok(()));
+    }
+
+    #[test]
+    fn exhaustive_branch_retarget_and_a64_abi_table_invariants() {
+        let b1 = MBlock(1);
+        let b2 = MBlock(2);
+        let mut branches = [
+            MOp::B { target: b1 },
+            MOp::BCond { cond: MCond::Eq, target: b1 },
+            MOp::Cbz { rt: MReg::gpr(0), target: b1, wide: true },
+            MOp::Cbnz { rt: MReg::gpr(0), target: b1, wide: false },
+            MOp::Tbz { rt: MReg::gpr(0), bit: 3, target: b1 },
+            MOp::Tbnz { rt: MReg::gpr(0), bit: 3, target: b1 },
+        ];
+        for op in branches.iter_mut() {
+            assert_eq!(op.branch_target(), Some(b1));
+            assert!(op.retarget_branch(b2));
+            assert_eq!(op.branch_target(), Some(b2));
+        }
+        let mut nop = MOp::Nop;
+        assert!(!nop.retarget_branch(b2));
+        assert_eq!(nop.branch_target(), None);
+
+        assert!(super::a64_abi::is_callee_saved_gpr(19, false));
+        assert!(!super::a64_abi::is_callee_saved_gpr(30, false));
+        assert!(super::a64_abi::is_callee_saved_gpr(30, true));
+        assert!(super::a64_abi::is_callee_saved_fp(8));
+        assert!(!super::a64_abi::is_callee_saved_fp(7));
+        assert!(super::a64_abi::is_canonical_unwind_x_pair(20, 19));
+        assert!(!super::a64_abi::is_canonical_unwind_x_pair(21, 20));
+        assert!(super::a64_abi::is_canonical_unwind_d_pair(9, 8));
+        assert!(!super::a64_abi::is_canonical_unwind_d_pair(10, 9));
     }
 }

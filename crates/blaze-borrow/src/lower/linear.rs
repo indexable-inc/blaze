@@ -86,6 +86,8 @@ use crate::lower::{Facts, Form, Refusal};
 /// The two kinds of marked value, as bits.
 const L: u8 = 1;
 const M: u8 = 2;
+/// Sentinel for uncached entries in `Types::memo` (valid bitsets are `0..=(L | M)`).
+const MEMO_UNSET: u8 = u8::MAX;
 /// A row's state: `OWN` bits are `L`/`M`, `REST` bits are the same shifted by two.
 const OWN: u8 = L | M;
 const REST_SHIFT: u8 = 2;
@@ -370,7 +372,8 @@ const CANCEL: u32 = u32::MAX;
 struct Types<'t, 'l, A: Allocator + Copy> {
     tys: PTys<'t>,
     lin: &'l dyn LinearFacts,
-    memo: Vec<(PTy, u8), A>,
+    /// Dense memo indexed by `PTy::0` (`MEMO_UNSET` = uncomputed), eliminating O(N^2) linear scans.
+    memo: Vec<u8, A>,
     /// The first ADT asked and not answered, and where.
     unread: Option<(ItemKey, MetAt)>,
     /// Where the check is now (what an unread ADT is met at).
@@ -422,8 +425,44 @@ impl<A: Allocator + Copy> Types<'_, '_, A> {
     fn own(&mut self, t: PTy) -> u8 {
         match self.tys.node(t) {
             Ok(PNode::Adt(k, _)) => self.adt(k).map_or(0, |a| Self::mark_bits(a.mark)),
-            Ok(PNode::Param(i)) if i < 64 && (self.lin.owner_linear_params() & (1u64 << i)) != 0 => L,
-            _ => 0,
+            Ok(PNode::Param(i)) => {
+                if i < 64 && (self.lin.owner_linear_params() & (1u64 << i)) != 0 { L } else { 0 }
+            }
+            Ok(
+                PNode::Bool
+                | PNode::Char
+                | PNode::Int(_)
+                | PNode::Uint(_)
+                | PNode::Float(_)
+                | PNode::Str
+                | PNode::Never
+                | PNode::Tuple(_)
+                | PNode::Record(_, _)
+                | PNode::Union(_)
+                | PNode::Ref(_, _)
+                | PNode::OutRef(_)
+                | PNode::Ptr(_, _)
+                | PNode::Array(_, _)
+                | PNode::Slice(_)
+                | PNode::Pat(_, _)
+                | PNode::FnDef(_, _)
+                | PNode::FnPtr(_, _)
+                | PNode::Closure { .. }
+                | PNode::Future(_, _, _)
+                | PNode::Coroutine { .. }
+                | PNode::Alias { .. }
+                | PNode::Opaque(_, _)
+                | PNode::Infer
+                | PNode::Error
+                | PNode::ConstValue { .. }
+                | PNode::ConstParam(_)
+                | PNode::Dynamic(_)
+                | PNode::ExTrait(_, _)
+                | PNode::ExProj { .. }
+                | PNode::ExAuto(_)
+                | PNode::Foreign(_),
+            )
+            | Err(_) => 0,
         }
     }
 
@@ -446,7 +485,10 @@ impl<A: Allocator + Copy> Types<'_, '_, A> {
     }
 
     fn holds_at(&mut self, t: PTy, depth: u32) -> u8 {
-        if let Some(&(_, b)) = self.memo.iter().find(|(m, _)| *m == t) {
+        let idx = t.0 as usize;
+        if let Some(&b) = self.memo.get(idx)
+            && b != MEMO_UNSET
+        {
             return b;
         }
         if depth > MOST_TY_DEPTH {
@@ -462,8 +504,10 @@ impl<A: Allocator + Copy> Types<'_, '_, A> {
                 }
                 None => 0,
             },
-            Ok(PNode::Param(i)) if i < 64 && (self.lin.owner_linear_params() & (1u64 << i)) != 0 => L,
-            Ok(PNode::Tuple(l) | PNode::Record(_, l)) => {
+            Ok(PNode::Param(i)) => {
+                if i < 64 && (self.lin.owner_linear_params() & (1u64 << i)) != 0 { L } else { 0 }
+            }
+            Ok(PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l)) => {
                 let mut b = 0;
                 for &e in tys.list(l).unwrap_or(&[]) {
                     b |= self.holds_at(e, depth + 1);
@@ -474,24 +518,62 @@ impl<A: Allocator + Copy> Types<'_, '_, A> {
             // A closure of this body: what its by-value captures hold (rule 1, "captures of a
             // closure"), must-handle errors included (a closure is not a struct the error is
             // moved into: it hands the error to its body, which must handle it).
-            Ok(PNode::Closure { owner, ordinal, .. }) if owner == self.owner => {
-                let mut b = 0;
-                let mut i = self.caps.partition_point(|&(o, _)| o < ordinal);
-                while let Some(&(o, ct)) = self.caps.get(i) {
-                    if o != ordinal {
-                        break;
+            Ok(PNode::Closure { owner, ordinal, .. }) => {
+                if owner == self.owner {
+                    let mut b = 0;
+                    let mut i = self.caps.partition_point(|&(o, _)| o < ordinal);
+                    while let Some(&(o, ct)) = self.caps.get(i) {
+                        if o != ordinal {
+                            break;
+                        }
+                        b |= self.holds_at(ct, depth + 1);
+                        i += 1;
                     }
-                    b |= self.holds_at(ct, depth + 1);
-                    i += 1;
+                    b
+                } else {
+                    0
                 }
-                b
             }
             // An `async` block's future of this body: what its by-value captures hold.
             Ok(PNode::Future(block, _, _)) => self.future_holds(|&(e, _, _)| e == block, depth),
-            Ok(PNode::Coroutine { owner, ordinal, .. }) if owner == self.owner => self.future_holds(|&(_, o, _)| o == ordinal, depth),
-            _ => 0,
+            Ok(PNode::Coroutine { owner, ordinal, .. }) => {
+                if owner == self.owner {
+                    self.future_holds(|&(_, o, _)| o == ordinal, depth)
+                } else {
+                    0
+                }
+            }
+            Ok(
+                PNode::Bool
+                | PNode::Char
+                | PNode::Int(_)
+                | PNode::Uint(_)
+                | PNode::Float(_)
+                | PNode::Str
+                | PNode::Never
+                | PNode::Ref(_, _)
+                | PNode::OutRef(_)
+                | PNode::Ptr(_, _)
+                | PNode::FnDef(_, _)
+                | PNode::FnPtr(_, _)
+                | PNode::Alias { .. }
+                | PNode::Opaque(_, _)
+                | PNode::Infer
+                | PNode::Error
+                | PNode::ConstValue { .. }
+                | PNode::ConstParam(_)
+                | PNode::Dynamic(_)
+                | PNode::ExTrait(_, _)
+                | PNode::ExProj { .. }
+                | PNode::ExAuto(_)
+                | PNode::Foreign(_),
+            )
+            | Err(_) => 0,
         };
-        self.memo.push((t, bits));
+        if idx >= self.memo.len() {
+            self.memo.resize(idx + 1, MEMO_UNSET);
+        }
+        self.memo[idx] = bits;
         bits
     }
 
@@ -640,10 +722,13 @@ fn prepare_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
         }
     }
     // The checked types' table, as the lowering reads it (`Lower::new`).
+    let tys = ck.types.view();
+    let mut memo = Vec::with_capacity_in(tys.len(), alloc);
+    memo.resize(tys.len(), MEMO_UNSET);
     let mut types = Types {
-        tys: ck.types.view(),
+        tys,
         lin,
-        memo: Vec::new_in(alloc),
+        memo,
         unread: None,
         here: MetAt::Range { lo: 0, hi: 0 },
         bound: false,
@@ -813,10 +898,13 @@ fn check_prepared<F: Facts, A: Allocator + Copy>(
     alloc: A,
 ) -> Result<LinearOutcome<A>, NotChecked> {
     let (body, ck) = (p.body, p.ck);
+    let tys = ck.types.view();
+    let mut memo = Vec::with_capacity_in(tys.len(), alloc);
+    memo.resize(tys.len(), MEMO_UNSET);
     let mut types = Types {
-        tys: ck.types.view(),
+        tys,
         lin,
-        memo: Vec::new_in(alloc),
+        memo,
         unread: None,
         here: MetAt::Range { lo: 0, hi: 0 },
         bound: false,
@@ -1796,7 +1884,17 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 }
                 (own, rest)
             }
-            Ok(PNode::Tuple(l) | PNode::Record(_, l)) => {
+            Ok(PNode::Param(i)) => {
+                if downcast.is_none()
+                    && i < 64
+                    && (self.types.lin.owner_linear_params() & (1u64 << i)) != 0
+                {
+                    (L, 0)
+                } else {
+                    (0, 0)
+                }
+            }
+            Ok(PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l)) => {
                 let mut rest = 0;
                 for (i, &e) in tys.list(l).unwrap_or(&[]).iter().enumerate() {
                     if self.child(q, Proj::Field(i as u32)).is_none() {
@@ -1809,7 +1907,32 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             // A closure value: its captures are parts no row covers (`Types::holds`).
             // So is an `async` block's future (`Types::futs`).
             Ok(PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }) => (0, self.types.holds(t)),
-            _ => (0, 0),
+            Ok(
+                PNode::Bool
+                | PNode::Char
+                | PNode::Int(_)
+                | PNode::Uint(_)
+                | PNode::Float(_)
+                | PNode::Str
+                | PNode::Never
+                | PNode::Ref(_, _)
+                | PNode::OutRef(_)
+                | PNode::Ptr(_, _)
+                | PNode::FnDef(_, _)
+                | PNode::FnPtr(_, _)
+                | PNode::Alias { .. }
+                | PNode::Opaque(_, _)
+                | PNode::Infer
+                | PNode::Error
+                | PNode::ConstValue { .. }
+                | PNode::ConstParam(_)
+                | PNode::Dynamic(_)
+                | PNode::ExTrait(_, _)
+                | PNode::ExProj { .. }
+                | PNode::ExAuto(_)
+                | PNode::Foreign(_),
+            )
+            | Err(_) => (0, 0),
         }
     }
 

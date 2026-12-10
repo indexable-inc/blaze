@@ -41,36 +41,108 @@ mod asm;
 
 const TIER: TierName = TierName::Optimizer;
 
-/// System V AMD64 integer argument registers (`rdi, rsi, rdx, rcx, r8, r9`).
-const SYSV_ARG_GPR: [XReg; 6] = [RDI, RSI, RDX, RCX, R8, R9];
-/// System V AMD64 FP argument registers (`xmm0..xmm7`).
-const SYSV_ARG_FP: [XReg; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+/// Single canonical x86-64 ABI specification (SysV AMD64 vs Win64) used by argument marshaling,
+/// register allocation, prologue/epilogue save/restore, and C runtime calls (Rule 30).
+struct X64AbiSpec {
+    arg_gprs: &'static [XReg],
+    arg_fps: &'static [XReg],
+    c_routine_arg_gprs: [XReg; 3],
+    caller_saved_gprs: &'static [XReg],
+    callee_saved_gprs: &'static [XReg],
+    caller_saved_xmms: &'static [XReg],
+    /// Allocatable callee-saved XMMs (`xmm14`/`xmm15` stay permanently reserved as FP scratch).
+    callee_saved_xmms: &'static [XReg],
+    /// All ABI callee-saved XMMs (including Win64's `xmm14`/`xmm15` when FP scratch is touched).
+    all_callee_saved_xmms: &'static [XReg],
+    callee_saved_gpr_mask: u16,
+    callee_saved_xmm_mask: u16,
+    shadow_bytes: i32,
+    /// `[rbp + incoming_stack_base + slot*8]` is the address of stacked incoming argument `slot`.
+    incoming_stack_base: i32,
+}
 
-/// Windows x64 (Win64) positional integer argument registers (`rcx, rdx, r8, r9`).
-const WIN64_ARG_GPR: [XReg; 4] = [RCX, RDX, R8, R9];
-/// Windows x64 (Win64) positional FP argument registers (`xmm0..xmm3`).
-const WIN64_ARG_FP: [XReg; 4] = [0, 1, 2, 3];
+const fn reg_slice_mask(regs: &[XReg]) -> u16 {
+    let mut mask = 0u16;
+    let mut i = 0;
+    while i < regs.len() {
+        assert!(regs[i] < 16);
+        mask |= 1u16 << regs[i];
+        i += 1;
+    }
+    mask
+}
 
-/// SysV64 caller-saved allocatable GPRs (`r10`/`r11` permanently reserved as scratch/cycle-breakers).
-const CALLER_SAVED_SYSV_GPR: &[XReg] = &[R8, R9, RDI, RSI, RAX, RDX, RCX];
-/// SysV64 callee-saved allocatable GPRs (`rbx, r12..r15`).
-const CALLEE_SAVED_SYSV_GPR: &[XReg] = &[RBX, R12, R13, R14, R15];
-/// SysV64 caller-saved allocatable XMMs (`xmm14`/`xmm15` permanently reserved as FP scratch).
-const CALLER_SAVED_SYSV_XMM: &[XReg] = &[8, 9, 10, 11, 12, 13, 0, 1, 2, 3, 4, 5, 6, 7];
+/// Canonical System V AMD64 ABI table (`r10`/`r11` GPR scratch, `xmm14`/`xmm15` FP scratch).
+const SYSV64_ABI: X64AbiSpec = X64AbiSpec {
+    arg_gprs: &[RDI, RSI, RDX, RCX, R8, R9],
+    arg_fps: &[0, 1, 2, 3, 4, 5, 6, 7],
+    c_routine_arg_gprs: [RDI, RSI, RDX],
+    caller_saved_gprs: &[R8, R9, RDI, RSI, RAX, RDX, RCX],
+    callee_saved_gprs: &[RBX, R12, R13, R14, R15],
+    caller_saved_xmms: &[8, 9, 10, 11, 12, 13, 0, 1, 2, 3, 4, 5, 6, 7],
+    callee_saved_xmms: &[],
+    all_callee_saved_xmms: &[],
+    callee_saved_gpr_mask: reg_slice_mask(&[RBX, R12, R13, R14, R15]),
+    callee_saved_xmm_mask: 0,
+    shadow_bytes: 0,
+    incoming_stack_base: 16, // [rbp+0]=saved rbp, [rbp+8]=ret addr, [rbp+16]=arg 0
+};
 
-/// Win64 caller-saved allocatable GPRs (`r10`/`r11` scratch; `rdi`/`rsi` are callee-saved!).
-const CALLER_SAVED_WIN64_GPR: &[XReg] = &[R8, R9, RAX, RDX, RCX];
-/// Win64 callee-saved allocatable GPRs (`rbx, rdi, rsi, r12..r15`).
-const CALLEE_SAVED_WIN64_GPR: &[XReg] = &[RBX, RDI, RSI, R12, R13, R14, R15];
-/// Win64 caller-saved allocatable XMMs (`xmm0..xmm5`).
-const CALLER_SAVED_WIN64_XMM: &[XReg] = &[0, 1, 2, 3, 4, 5];
-/// Win64 callee-saved allocatable XMMs (`xmm6..xmm13`; `xmm14`/`xmm15` saved when scratch is used).
-const CALLEE_SAVED_WIN64_XMM: &[XReg] = &[6, 7, 8, 9, 10, 11, 12, 13];
-/// All Win64 callee-saved XMMs (`xmm6..xmm15`).
-const ALL_CALLEE_SAVED_WIN64_XMM: &[XReg] = &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+/// Canonical Windows x64 (Win64) ABI table (`rdi`/`rsi` and `xmm6..=xmm15` callee-saved; 32B shadow).
+const WIN64_ABI: X64AbiSpec = X64AbiSpec {
+    arg_gprs: &[RCX, RDX, R8, R9],
+    arg_fps: &[0, 1, 2, 3],
+    c_routine_arg_gprs: [RCX, RDX, R8],
+    caller_saved_gprs: &[R8, R9, RAX, RDX, RCX],
+    callee_saved_gprs: &[RBX, RDI, RSI, R12, R13, R14, R15],
+    caller_saved_xmms: &[0, 1, 2, 3, 4, 5],
+    callee_saved_xmms: &[6, 7, 8, 9, 10, 11, 12, 13],
+    all_callee_saved_xmms: &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    callee_saved_gpr_mask: reg_slice_mask(&[RBX, RDI, RSI, R12, R13, R14, R15]),
+    callee_saved_xmm_mask: reg_slice_mask(&[6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+    shadow_bytes: 32,
+    incoming_stack_base: 48, // +32B mandatory caller home/shadow space
+};
 
 const XMM14: XReg = 14;
 const XMM15: XReg = 15;
+
+// Compile-time invariants locking both x86-64 ABI tables against scratch/caller/callee drift.
+const _: () = {
+    const RESERVED_GPRS: u16 = (1 << RSP) | (1 << RBP) | (1 << R10) | (1 << R11);
+    const RESERVED_XMMS: u16 = (1 << XMM14) | (1 << XMM15);
+    const SPECS: [&X64AbiSpec; 2] = [&SYSV64_ABI, &WIN64_ABI];
+    let mut s = 0;
+    while s < SPECS.len() {
+        let spec = SPECS[s];
+        let caller_g = reg_slice_mask(spec.caller_saved_gprs);
+        let callee_g = reg_slice_mask(spec.callee_saved_gprs);
+        assert!(callee_g == spec.callee_saved_gpr_mask);
+        assert!(caller_g & callee_g == 0, "x64 caller/callee GPR pools must be disjoint");
+        assert!((caller_g | callee_g) & RESERVED_GPRS == 0, "reserved GPR leaked into allocatable pool");
+        assert!(
+            (caller_g | callee_g | RESERVED_GPRS) == 0xffff,
+            "every x64 GPR must be accounted for in ABI spec"
+        );
+        let caller_x = reg_slice_mask(spec.caller_saved_xmms);
+        let callee_x = reg_slice_mask(spec.callee_saved_xmms);
+        let all_callee_x = reg_slice_mask(spec.all_callee_saved_xmms);
+        assert!(all_callee_x == spec.callee_saved_xmm_mask);
+        assert!(caller_x & callee_x == 0, "x64 caller/callee XMM pools must be disjoint");
+        assert!((caller_x | callee_x) & RESERVED_XMMS == 0, "reserved XMM leaked into allocatable pool");
+        assert!((callee_x & !all_callee_x) == 0, "allocatable callee-saved XMMs must be subset of all callee-saved XMMs");
+        assert!(
+            (caller_x | callee_x | RESERVED_XMMS) == 0xffff,
+            "every x64 XMM must be accounted for in ABI spec"
+        );
+        assert!(spec.arg_gprs.len() >= 3);
+        assert!(spec.c_routine_arg_gprs[0] == spec.arg_gprs[0]);
+        assert!(spec.c_routine_arg_gprs[1] == spec.arg_gprs[1]);
+        assert!(spec.c_routine_arg_gprs[2] == spec.arg_gprs[2]);
+        s += 1;
+    }
+};
+
 /// Maximum byte length for x86-64 `Optimizer`'s inline overlap-safe `Op::Memmove`.
 const OPT_X64_MEMMOVE_INLINE_MOST: u64 = 32;
 /// Maximum byte length for x86-64 `Optimizer`'s inline unrolled `Op::Memcpy` / `Op::Memset`.
@@ -85,58 +157,77 @@ enum X64Abi {
 
 impl X64Abi {
     #[inline]
+    const fn spec(self) -> &'static X64AbiSpec {
+        match self {
+            Self::SysV64 => &SYSV64_ABI,
+            Self::Win64 => &WIN64_ABI,
+        }
+    }
+
+    #[inline]
     fn of_conv(conv: Conv) -> Option<Self> {
         match conv {
             Conv::C | Conv::SysV64 => Some(Self::SysV64),
             Conv::Win64 => Some(Self::Win64),
-            _ => None,
+            Conv::Aapcs
+            | Conv::PreserveMost
+            | Conv::BlazeResult
+            | Conv::GpuVertex
+            | Conv::GpuFragment
+            | Conv::GpuKernel
+            | Conv::GpuDevice => None,
         }
     }
 
     #[inline]
-    fn is_callee_saved_gpr(self, r: XReg) -> bool {
-        match self {
-            Self::SysV64 => matches!(r, RBX | R12 | R13 | R14 | R15),
-            Self::Win64 => matches!(r, RBX | RDI | RSI | R12 | R13 | R14 | R15),
-        }
+    const fn is_callee_saved_gpr(self, r: XReg) -> bool {
+        r < 16 && (self.spec().callee_saved_gpr_mask & (1u16 << r)) != 0
     }
 
     #[inline]
-    fn is_callee_saved_xmm(self, x: XReg) -> bool {
-        matches!(self, Self::Win64) && (6..=15).contains(&x)
+    const fn is_callee_saved_xmm(self, x: XReg) -> bool {
+        x < 16 && (self.spec().callee_saved_xmm_mask & (1u16 << x)) != 0
     }
 
     #[inline]
-    fn caller_saved_gprs(self) -> &'static [XReg] {
-        match self {
-            Self::SysV64 => CALLER_SAVED_SYSV_GPR,
-            Self::Win64 => CALLER_SAVED_WIN64_GPR,
-        }
+    const fn caller_saved_gprs(self) -> &'static [XReg] {
+        self.spec().caller_saved_gprs
     }
 
     #[inline]
-    fn callee_saved_gprs(self) -> &'static [XReg] {
-        match self {
-            Self::SysV64 => CALLEE_SAVED_SYSV_GPR,
-            Self::Win64 => CALLEE_SAVED_WIN64_GPR,
-        }
+    const fn callee_saved_gprs(self) -> &'static [XReg] {
+        self.spec().callee_saved_gprs
     }
 
     #[inline]
-    fn shadow_bytes(self) -> i32 {
-        match self {
-            Self::SysV64 => 0,
-            Self::Win64 => 32,
-        }
+    const fn caller_saved_xmms(self) -> &'static [XReg] {
+        self.spec().caller_saved_xmms
+    }
+
+    #[inline]
+    const fn callee_saved_xmms(self) -> &'static [XReg] {
+        self.spec().callee_saved_xmms
+    }
+
+    #[inline]
+    const fn all_callee_saved_xmms(self) -> &'static [XReg] {
+        self.spec().all_callee_saved_xmms
+    }
+
+    #[inline]
+    const fn c_routine_arg_gprs(self) -> [XReg; 3] {
+        self.spec().c_routine_arg_gprs
+    }
+
+    #[inline]
+    const fn shadow_bytes(self) -> i32 {
+        self.spec().shadow_bytes
     }
 
     /// `[rbp + incoming_stack_base + slot*8]` is the address of stacked incoming argument `slot`.
     #[inline]
-    fn incoming_stack_base(self) -> i32 {
-        match self {
-            Self::SysV64 => 16, // [rbp+0]=saved rbp, [rbp+8]=ret addr, [rbp+16]=arg 0
-            Self::Win64 => 48,  // +32B mandatory caller home/shadow space
-        }
+    const fn incoming_stack_base(self) -> i32 {
+        self.spec().incoming_stack_base
     }
 }
 
@@ -179,6 +270,7 @@ fn next_x64_arg(
     let ty = Ty(param.ty);
     let kind = ParamKind::from_byte(param.kind);
     let is_fp = is_fp_ty(ty).is_some();
+    let spec = abi.spec();
     match abi {
         X64Abi::SysV64 => {
             if kind == Some(ParamKind::Byval) {
@@ -189,9 +281,9 @@ fn next_x64_arg(
                 *stack_bytes = stack_bytes.saturating_add(size.next_multiple_of(8));
                 X64ArgLoc::SysVByval { stack_off: off, size }
             } else if is_i128_ty(ty) {
-                if *gpr_idx + 2 <= SYSV_ARG_GPR.len() {
-                    let lo = SYSV_ARG_GPR[*gpr_idx];
-                    let hi = SYSV_ARG_GPR[*gpr_idx + 1];
+                if *gpr_idx + 2 <= spec.arg_gprs.len() {
+                    let lo = spec.arg_gprs[*gpr_idx];
+                    let hi = spec.arg_gprs[*gpr_idx + 1];
                     *gpr_idx += 2;
                     X64ArgLoc::GprPair(lo, hi)
                 } else {
@@ -201,7 +293,7 @@ fn next_x64_arg(
                     X64ArgLoc::StackPair(off)
                 }
             } else if is_fp {
-                if let Some(&reg) = SYSV_ARG_FP.get(*fp_idx) {
+                if let Some(&reg) = spec.arg_fps.get(*fp_idx) {
                     *fp_idx += 1;
                     X64ArgLoc::Xmm(reg)
                 } else {
@@ -209,7 +301,7 @@ fn next_x64_arg(
                     *stack_bytes = stack_bytes.saturating_add(8);
                     X64ArgLoc::Stack(off)
                 }
-            } else if let Some(&reg) = SYSV_ARG_GPR.get(*gpr_idx) {
+            } else if let Some(&reg) = spec.arg_gprs.get(*gpr_idx) {
                 *gpr_idx += 1;
                 X64ArgLoc::Gpr(reg)
             } else {
@@ -221,19 +313,19 @@ fn next_x64_arg(
         X64Abi::Win64 => {
             if kind == Some(ParamKind::Byval) {
                 let (size, align) = view.facts(param).map_or((0u32, 3u8), |f| (f.size, f.align.min(12)));
-                if param_idx < 4 {
-                    X64ArgLoc::Win64ByvalGpr { reg: WIN64_ARG_GPR[param_idx], size, align }
+                if param_idx < spec.arg_gprs.len() {
+                    X64ArgLoc::Win64ByvalGpr { reg: spec.arg_gprs[param_idx], size, align }
                 } else {
                     let off = *stack_bytes;
                     *stack_bytes = stack_bytes.saturating_add(8);
                     X64ArgLoc::Win64ByvalStack { stack_off: off, size, align }
                 }
-            } else if param_idx < 4 {
+            } else if param_idx < spec.arg_gprs.len() {
                 // Positional slots 0..4: slot `i` uses GPR[i] OR XMM[i], NOT independent counters!
                 if is_fp {
-                    X64ArgLoc::Xmm(WIN64_ARG_FP[param_idx])
+                    X64ArgLoc::Xmm(spec.arg_fps[param_idx])
                 } else {
-                    X64ArgLoc::Gpr(WIN64_ARG_GPR[param_idx])
+                    X64ArgLoc::Gpr(spec.arg_gprs[param_idx])
                 }
             } else {
                 let off = *stack_bytes;
@@ -1100,8 +1192,320 @@ pub(super) fn x64_inst_vec_supported(
             })
         }
         Op::Bitcast => !ty_at(view.tys, to_idx(at_u32(view.data, inst))).is_vector(),
-        Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Vconst | Op::Swizzle => false,
-        _ => true,
+        Op::MaskedLoad
+        | Op::MaskedStore
+        | Op::Gather
+        | Op::Scatter
+        | Op::Vconst
+        | Op::Swizzle
+        | Op::Splat
+        | Op::Insert
+        | Op::Shuffle => false,
+        Op::Param
+        | Op::Iconst
+        | Op::IconstWide
+        | Op::Fconst
+        | Op::FconstWide
+        | Op::Null
+        | Op::Uninit
+        | Op::Add
+        | Op::Sub
+        | Op::Mul
+        | Op::Neg
+        | Op::Udiv
+        | Op::Sdiv
+        | Op::Urem
+        | Op::Srem
+        | Op::And
+        | Op::Or
+        | Op::Xor
+        | Op::Not
+        | Op::Shl
+        | Op::Lshr
+        | Op::Ashr
+        | Op::Rotl
+        | Op::Rotr
+        | Op::Umulhi
+        | Op::Smulhi
+        | Op::UaddSat
+        | Op::SaddSat
+        | Op::UsubSat
+        | Op::SsubSat
+        | Op::Umin
+        | Op::Umax
+        | Op::Smin
+        | Op::Smax
+        | Op::UaddOverflow
+        | Op::SaddOverflow
+        | Op::UsubOverflow
+        | Op::SsubOverflow
+        | Op::UmulOverflow
+        | Op::SmulOverflow
+        | Op::Clz
+        | Op::Ctz
+        | Op::Popcnt
+        | Op::Bswap
+        | Op::Bitrev
+        | Op::Icmp
+        | Op::Fcmp
+        | Op::Select
+        | Op::Zext
+        | Op::Sext
+        | Op::Trunc
+        | Op::Fpext
+        | Op::Fptrunc
+        | Op::FptoUi
+        | Op::FptoSi
+        | Op::UitoFp
+        | Op::SitoFp
+        | Op::Fadd
+        | Op::Fsub
+        | Op::Fmul
+        | Op::Fdiv
+        | Op::Frem
+        | Op::FminNum
+        | Op::FmaxNum
+        | Op::Fminimum
+        | Op::Fmaximum
+        | Op::Fcopysign
+        | Op::Fneg
+        | Op::Fabs
+        | Op::Sqrt
+        | Op::Floor
+        | Op::Ceil
+        | Op::Ftrunc
+        | Op::Nearest
+        | Op::Fround
+        | Op::Fma
+        | Op::Fmuladd
+        | Op::Freeze
+        | Op::Assume
+        | Op::PtrAdd
+        | Op::PtrAddr
+        | Op::Expose
+        | Op::FromExposed
+        | Op::PtrWithAddr
+        | Op::FuncAddr
+        | Op::DataAddr
+        | Op::TlsAddr
+        | Op::SlotAddr
+        | Op::SlotLive
+        | Op::SlotDead
+        | Op::Load
+        | Op::Store
+        | Op::Memcpy
+        | Op::Memmove
+        | Op::Memset
+        | Op::Memcmp
+        | Op::AtomicLoad
+        | Op::AtomicStore
+        | Op::AtomicRmw
+        | Op::Cmpxchg
+        | Op::Fence
+        | Op::Call
+        | Op::CallIndirect
+        | Op::TargetIntrinsic
+        | Op::Asm
+        | Op::Project
+        | Op::FrameAddress
+        | Op::ReturnAddress
+        | Op::StackPointer
+        | Op::Jump
+        | Op::Br
+        | Op::Switch
+        | Op::Return
+        | Op::Unreachable
+        | Op::Trap
+        | Op::Resume
+        | Op::Invoke
+        | Op::InvokeIndirect
+        | Op::TailCall
+        | Op::TailCallIndirect
+        | Op::AsmBr
+        | Op::Suspend
+        | Op::Cancelled
+        | Op::AddrSpaceCast
+        | Op::GpuBarrier
+        | Op::SubgroupOp
+        | Op::GpuBuiltin
+        | Op::GpuDiscard
+        | Op::GpuDeriv
+        | Op::TexSample
+        | Op::RayQuery
+        | Op::DynAlloca
+        | Op::StackSave
+        | Op::StackRestore => true,
+    }
+}
+
+/// Exhaustive side-effect classifier for x86-64 codegen (`emit_x64_body`).
+///
+/// Any operation returning `true` MUST be emitted even when its allocated destination is
+/// `X64Loc::None` (e.g., `Op::StackRestore`, `Op::DynAlloca`, `Op::Frem`, traps, calls,
+/// memory/atomic ops, and terminators). Exhaustive over `Op` so newly added side-effecting LIR
+/// opcodes fail compilation here instead of being silently skipped as dead code.
+#[inline]
+const fn x64_op_has_side_effect(op: Op) -> bool {
+    match op {
+        Op::Jump
+        | Op::Br
+        | Op::Switch
+        | Op::Return
+        | Op::Unreachable
+        | Op::Trap
+        | Op::Resume
+        | Op::Invoke
+        | Op::InvokeIndirect
+        | Op::TailCall
+        | Op::TailCallIndirect
+        | Op::AsmBr
+        | Op::Suspend
+        | Op::Cancelled
+        | Op::GpuDiscard
+        | Op::Call
+        | Op::CallIndirect
+        | Op::TargetIntrinsic
+        | Op::Asm
+        | Op::TlsAddr
+        | Op::Frem
+        | Op::Load
+        | Op::Store
+        | Op::Memcpy
+        | Op::Memmove
+        | Op::Memset
+        | Op::Memcmp
+        | Op::AtomicLoad
+        | Op::AtomicStore
+        | Op::AtomicRmw
+        | Op::Cmpxchg
+        | Op::Fence
+        | Op::MaskedLoad
+        | Op::MaskedStore
+        | Op::Gather
+        | Op::Scatter
+        | Op::GpuBarrier
+        | Op::Udiv
+        | Op::Sdiv
+        | Op::Urem
+        | Op::Srem
+        | Op::DynAlloca
+        | Op::StackRestore => true,
+        Op::Param
+        | Op::Iconst
+        | Op::IconstWide
+        | Op::Fconst
+        | Op::FconstWide
+        | Op::Vconst
+        | Op::Null
+        | Op::Uninit
+        | Op::Add
+        | Op::Sub
+        | Op::Mul
+        | Op::Neg
+        | Op::And
+        | Op::Or
+        | Op::Xor
+        | Op::Not
+        | Op::Shl
+        | Op::Lshr
+        | Op::Ashr
+        | Op::Rotl
+        | Op::Rotr
+        | Op::Umulhi
+        | Op::Smulhi
+        | Op::UaddSat
+        | Op::SaddSat
+        | Op::UsubSat
+        | Op::SsubSat
+        | Op::Umin
+        | Op::Umax
+        | Op::Smin
+        | Op::Smax
+        | Op::UaddOverflow
+        | Op::SaddOverflow
+        | Op::UsubOverflow
+        | Op::SsubOverflow
+        | Op::UmulOverflow
+        | Op::SmulOverflow
+        | Op::Clz
+        | Op::Ctz
+        | Op::Popcnt
+        | Op::Bswap
+        | Op::Bitrev
+        | Op::Icmp
+        | Op::Fcmp
+        | Op::Select
+        | Op::Zext
+        | Op::Sext
+        | Op::Trunc
+        | Op::Fpext
+        | Op::Fptrunc
+        | Op::FptoUi
+        | Op::FptoSi
+        | Op::UitoFp
+        | Op::SitoFp
+        | Op::Bitcast
+        | Op::Fadd
+        | Op::Fsub
+        | Op::Fmul
+        | Op::Fdiv
+        | Op::FminNum
+        | Op::FmaxNum
+        | Op::Fminimum
+        | Op::Fmaximum
+        | Op::Fcopysign
+        | Op::Fneg
+        | Op::Fabs
+        | Op::Sqrt
+        | Op::Floor
+        | Op::Ceil
+        | Op::Ftrunc
+        | Op::Nearest
+        | Op::Fround
+        | Op::Fma
+        | Op::Fmuladd
+        | Op::Freeze
+        | Op::Assume
+        | Op::PtrAdd
+        | Op::PtrAddr
+        | Op::Expose
+        | Op::FromExposed
+        | Op::PtrWithAddr
+        | Op::FuncAddr
+        | Op::DataAddr
+        | Op::SlotAddr
+        | Op::SlotLive
+        | Op::SlotDead
+        | Op::Splat
+        | Op::Extract
+        | Op::Insert
+        | Op::Shuffle
+        | Op::Swizzle
+        | Op::ReduceAdd
+        | Op::ReduceMul
+        | Op::ReduceAnd
+        | Op::ReduceOr
+        | Op::ReduceXor
+        | Op::ReduceUmin
+        | Op::ReduceUmax
+        | Op::ReduceSmin
+        | Op::ReduceSmax
+        | Op::ReduceFadd
+        | Op::ReduceFmul
+        | Op::ReduceFmin
+        | Op::ReduceFmax
+        | Op::Bitmask
+        | Op::Project
+        | Op::FrameAddress
+        | Op::ReturnAddress
+        | Op::StackPointer
+        | Op::AddrSpaceCast
+        | Op::SubgroupOp
+        | Op::GpuBuiltin
+        | Op::GpuDeriv
+        | Op::TexSample
+        | Op::RayQuery
+        | Op::StackSave => false,
     }
 }
 
@@ -1720,7 +2124,9 @@ fn emit_parallel_x64_gpr<A: Allocator>(
             x64::load_disp(buf, 8, R11, frame_reg, spill_off(spill_base, s));
             x64::store_disp(buf, 8, R11, frame_reg, spill_off(spill_base, d));
         }
-        _ => {}
+        other => {
+            debug_assert!(false, "unexpected non-GPR location pair in emit_parallel_x64_gpr: {other:?}");
+        }
     };
     while !moves.is_empty() {
         let mut ready = None;
@@ -1738,7 +2144,19 @@ fn emit_parallel_x64_gpr<A: Allocator>(
             match dst {
                 X64Loc::Gpr(d) => x64::mov_rr(buf, true, R10, d),
                 X64Loc::GprSpill(s) => x64::load_disp(buf, 8, R10, frame_reg, spill_off(spill_base, s)),
-                _ => {}
+                X64Loc::None
+                | X64Loc::Xmm(_)
+                | X64Loc::XmmSpill(_)
+                | X64Loc::VecSpill(_)
+                | X64Loc::Vec256Spill(_)
+                | X64Loc::Vec512Spill(_)
+                | X64Loc::GprPair(_, _)
+                | X64Loc::XmmPair(_, _)
+                | X64Loc::PairSpill(_, _)
+                | X64Loc::AsmSpill(_)
+                | X64Loc::WideOvfSpill(_) => {
+                    debug_assert!(false, "unexpected non-GPR cycle dst in emit_parallel_x64_gpr: {dst:?}");
+                }
             }
             for m in moves.iter_mut() {
                 if m.1 == dst {
@@ -1819,7 +2237,9 @@ fn emit_parallel_x64_xmm<A: Allocator>(
             x64::avx512_vmovdqu64_load(buf, XMM15, frame_reg, spill_off(spill_base, s));
             x64::avx512_vmovdqu64_store(buf, XMM15, frame_reg, spill_off(spill_base, d));
         }
-        _ => {}
+        other => {
+            debug_assert!(false, "unexpected non-XMM location pair in emit_parallel_x64_xmm: {other:?}");
+        }
     };
     while !moves.is_empty() {
         let mut ready = None;
@@ -1840,7 +2260,16 @@ fn emit_parallel_x64_xmm<A: Allocator>(
                 X64Loc::VecSpill(s) => x64::movdqu_load(buf, XMM14, frame_reg, spill_off(spill_base, s)),
                 X64Loc::Vec256Spill(s) => x64::vmovdqu_load(buf, true, XMM14, frame_reg, spill_off(spill_base, s)),
                 X64Loc::Vec512Spill(s) => x64::avx512_vmovdqu64_load(buf, XMM14, frame_reg, spill_off(spill_base, s)),
-                _ => {}
+                X64Loc::None
+                | X64Loc::Gpr(_)
+                | X64Loc::GprSpill(_)
+                | X64Loc::GprPair(_, _)
+                | X64Loc::XmmPair(_, _)
+                | X64Loc::PairSpill(_, _)
+                | X64Loc::AsmSpill(_)
+                | X64Loc::WideOvfSpill(_) => {
+                    debug_assert!(false, "unexpected non-XMM cycle dst in emit_parallel_x64_xmm: {dst:?}");
+                }
             }
             for m in moves.iter_mut() {
                 if m.1 == dst {
@@ -1923,10 +2352,7 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
         name: &str,
         args: [u32; 3],
     ) {
-        let arg_regs = match self.func_abi {
-            X64Abi::SysV64 => [RDI, RSI, RDX],
-            X64Abi::Win64 => [RCX, RDX, R8],
-        };
+        let arg_regs = self.func_abi.c_routine_arg_gprs();
         gpr_m.clear();
         cw.clear();
         for (dst_reg, arg_v) in arg_regs.into_iter().zip(args) {
@@ -2657,7 +3083,8 @@ fn emit_opt_x64_inner<'a>(
         .enumerate()
         .find_map(|(k, p)| (ParamKind::from_byte(p.kind) == Some(ParamKind::Sret)).then_some(entry_params.start + k))
         .filter(|&p| p < entry_params.end);
-    let mut call_sites: Vec<(usize, X64Abi), Alloc<'a>> = Vec::new_in(alloc);
+    let mut call_sites: Vec<(usize, X64Abi), Alloc<'a>> =
+        Vec::with_capacity_in((len / 16).min(blocks.saturating_mul(2)), alloc);
     let mut used_callee = [false; 16];
     let mut used_callee_xmm = [false; 16];
     let mut num_spills = 0u32;
@@ -2683,6 +3110,13 @@ fn emit_opt_x64_inner<'a>(
             set_at(const_u64, i, extract_const_u64(&view, i));
             set_at(last_use, i, i);
         }
+        let mut depth_delta: Vec<i64, Alloc<'a>> = if fast_mode {
+            Vec::new_in(alloc)
+        } else {
+            let mut v = Vec::with_capacity_in(blocks.saturating_add(1), alloc);
+            v.resize(blocks.saturating_add(1), 0);
+            v
+        };
         for b in 0..blocks {
             let b_u32 = u32_of(b);
             for inst in view.block(Block(b_u32)) {
@@ -2700,11 +3134,21 @@ fn emit_opt_x64_inner<'a>(
                     let tbi = to_idx(tb);
                     if tbi <= b {
                         set_at(is_loop_header, tbi, true);
-                        for lb in tbi..=b {
-                            inc_sat_u32(block_depth, lb);
+                        if let Some(s) = depth_delta.get_mut(tbi) {
+                            *s += 1;
+                        }
+                        if let Some(e) = depth_delta.get_mut(b + 1) {
+                            *e -= 1;
                         }
                     }
                 });
+            }
+        }
+        if !fast_mode {
+            let mut running = 0i64;
+            for b in 0..blocks {
+                running += depth_delta.get(b).copied().unwrap_or(0);
+                set_at(block_depth, b, u32::try_from(running).unwrap_or(u32::MAX));
             }
         }
 
@@ -3161,35 +3605,117 @@ fn emit_opt_x64_inner<'a>(
                 });
             }
         }
-        loop {
-            let mut changed = false;
-            for b in 0..blocks {
-                let term = view.terminator(Block(u32_of(b)));
-                lir_helpers::for_each_edge(&view, term, |tb, _, _| {
-                    let tstart = view.block(Block(tb)).start;
-                    if tstart <= term {
-                        for v in 0..tstart {
-                            let lu = at_usize(last_use, v);
-                            if has_flag(inst_flags, v, X64_HAS_ANY_USE) && lu >= tstart && lu < term {
-                                set_at(last_use, v, term);
-                                changed = true;
-                            }
+        // O(N + H log H) exact backedge live-range extension: deduplicate backedges to per-header
+        // `(tstart, max_term)` and answer `max { term | v < tstart <= last_use[v] }` with an
+        // iterative bottom-up max-segment tree (instant O(0) exit for acyclic functions, O(1)
+        // fast-skip for every block-local value).
+        let mut header_max_term: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
+        header_max_term.resize(blocks, 0);
+        let mut n_active_headers = 0usize;
+        for b in 0..blocks {
+            let term = view.terminator(Block(u32_of(b)));
+            lir_helpers::for_each_edge(&view, term, |tb, _, _| {
+                let tbi = to_idx(tb);
+                let tstart = view.block(Block(tb)).start;
+                if tstart > 0 && tstart <= term && tbi < blocks {
+                    if let Some(slot) = header_max_term.get_mut(tbi) {
+                        if *slot == 0 {
+                            n_active_headers += 1;
+                        }
+                        if term > *slot {
+                            *slot = term;
                         }
                     }
-                });
+                }
+            });
+        }
+        if n_active_headers > 0 {
+            let mut headers: Vec<(usize, usize), Alloc<'a>> =
+                Vec::with_capacity_in(n_active_headers, alloc);
+            for tb in 0..blocks {
+                let max_term = at_usize(&header_max_term, tb);
+                if max_term > 0 {
+                    let tstart = view.block(Block(u32_of(tb))).start;
+                    if let Some(last) = headers.last_mut()
+                        && last.0 == tstart
+                    {
+                        last.1 = last.1.max(max_term);
+                    } else {
+                        headers.push((tstart, max_term));
+                    }
+                }
             }
-            if !changed {
-                break;
+            let h_len = headers.len();
+            let mut seg: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(h_len.saturating_mul(2), alloc);
+            seg.resize(h_len.saturating_mul(2), 0);
+            for (i, &(_, max_term)) in headers.iter().enumerate() {
+                set_at(&mut seg, h_len + i, max_term);
             }
-            for inst in (0..len).rev() {
-                if has_flag(inst_flags, inst, X64_SKIP_EMIT) {
-                    let end = at_usize(last_use, inst);
-                    lir_helpers::for_each_use(&view, inst, |v| {
-                        let vi = to_idx(v);
-                        if vi < len && end > at_usize(last_use, vi) {
-                            set_at(last_use, vi, end);
+            for i in (1..h_len).rev() {
+                let best = at_usize(&seg, i * 2).max(at_usize(&seg, i * 2 + 1));
+                set_at(&mut seg, i, best);
+            }
+            let query_max = |l: usize, r: usize| -> usize {
+                let mut left = l + h_len;
+                let mut right = r + h_len;
+                let mut best = 0usize;
+                while left < right {
+                    if (left & 1) != 0 {
+                        best = best.max(at_usize(&seg, left));
+                        left += 1;
+                    }
+                    if (right & 1) != 0 {
+                        right -= 1;
+                        best = best.max(at_usize(&seg, right));
+                    }
+                    left >>= 1;
+                    right >>= 1;
+                }
+                best
+            };
+            loop {
+                let mut changed = false;
+                let mut lo = 0usize;
+                for v in 0..len {
+                    while let Some(&(hs, _)) = headers.get(lo) {
+                        if hs <= v {
+                            lo += 1;
+                        } else {
+                            break;
                         }
-                    });
+                    }
+                    let Some(&(lo_start, _)) = headers.get(lo) else {
+                        break;
+                    };
+                    if !has_flag(inst_flags, v, X64_HAS_ANY_USE) {
+                        continue;
+                    }
+                    let mut lu = at_usize(last_use, v);
+                    while lu >= lo_start {
+                        let hi = headers.partition_point(|&(hs, _)| hs <= lu);
+                        let best = query_max(lo, hi);
+                        if best > lu {
+                            lu = best;
+                            set_at(last_use, v, lu);
+                            changed = true;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+                for inst in (0..len).rev() {
+                    if has_flag(inst_flags, inst, X64_SKIP_EMIT) {
+                        let end = at_usize(last_use, inst);
+                        lir_helpers::for_each_use(&view, inst, |v| {
+                            let vi = to_idx(v);
+                            if vi < len && end > at_usize(last_use, vi) {
+                                set_at(last_use, vi, end);
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -3242,11 +3768,11 @@ fn emit_opt_x64_inner<'a>(
             }
         }
 
-        let mut active_gpr: Vec<ActiveX64, Alloc<'a>> = Vec::new_in(alloc);
-        let mut active_xmm: Vec<ActiveX64, Alloc<'a>> = Vec::new_in(alloc);
+        let mut active_gpr: Vec<ActiveX64, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
+        let mut active_xmm: Vec<ActiveX64, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
         let mut gpr_used = [false; 16];
         let mut xmm_used = [false; 16];
-        let mut spill_busy: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
+        let mut spill_busy: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(64, alloc);
 
         let alloc_spill = |busy: &mut Vec<usize, Alloc<'a>>, cnt: &mut u32, start: usize, end: usize| -> u32 {
             for (idx, until) in busy.iter_mut().enumerate() {
@@ -3263,14 +3789,11 @@ fn emit_opt_x64_inner<'a>(
 
         let caller_gprs = func_abi.caller_saved_gprs();
         let callee_gprs = func_abi.callee_saved_gprs();
-        let caller_xmms = match func_abi {
-            X64Abi::SysV64 => CALLER_SAVED_SYSV_XMM,
-            X64Abi::Win64 => CALLER_SAVED_WIN64_XMM,
-        };
-        let callee_xmms: &[XReg] = match func_abi {
-            X64Abi::SysV64 => &[],
-            X64Abi::Win64 => CALLEE_SAVED_WIN64_XMM,
-        };
+        let caller_xmms = func_abi.caller_saved_xmms();
+        let callee_xmms = func_abi.callee_saved_xmms();
+        debug_assert!(call_sites.windows(2).all(|w| w[0].0 < w[1].0));
+        let mut next_sysv_call = 0usize;
+        let mut next_win64_call = 0usize;
 
         for inst in 0..len {
             let mut w = 0;
@@ -3322,16 +3845,21 @@ fn emit_opt_x64_inner<'a>(
                 }
             }
             let end = at_usize(last_use, inst);
-            let mut crosses_sysv_call = false;
-            let mut crosses_win64_call = false;
-            for &(c, cabi) in call_sites.iter() {
-                if c > inst && c < end {
-                    match cabi {
-                        X64Abi::SysV64 => crosses_sysv_call = true,
-                        X64Abi::Win64 => crosses_win64_call = true,
-                    }
+            // O(1) amortized call-crossing check over strictly-increasing `call_sites`.
+            while let Some(&(c, cabi)) = call_sites.get(next_sysv_call) {
+                if c > inst && cabi == X64Abi::SysV64 {
+                    break;
                 }
+                next_sysv_call += 1;
             }
+            while let Some(&(c, cabi)) = call_sites.get(next_win64_call) {
+                if c > inst && cabi == X64Abi::Win64 {
+                    break;
+                }
+                next_win64_call += 1;
+            }
+            let crosses_sysv_call = call_sites.get(next_sysv_call).is_some_and(|&(c, _)| c < end);
+            let crosses_win64_call = call_sites.get(next_win64_call).is_some_and(|&(c, _)| c < end);
             let crosses_any_call = crosses_sysv_call || crosses_win64_call;
             let gpr_survives = |r: XReg| -> bool {
                 (!crosses_sysv_call || X64Abi::SysV64.is_callee_saved_gpr(r))
@@ -3642,8 +4170,9 @@ fn emit_x64_body<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Emitted<'a>, TierError> {
     let mut code: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(len * 6 + 32, alloc);
-    let mut patches: Vec<Rel32Patch, Alloc<'a>> = Vec::new_in(alloc);
-    let mut jt_patches: Vec<JumpTablePatch, Alloc<'a>> = Vec::new_in(alloc);
+    let mut patches: Vec<Rel32Patch, Alloc<'a>> =
+        Vec::with_capacity_in(block_order.len().saturating_mul(2), alloc);
+    let mut jt_patches: Vec<JumpTablePatch, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
     let mut guard_patches = Vec::new_in(alloc);
     let mut out = Emitted::new_in(alloc);
     out.is_x86_64 = true;
@@ -3655,11 +4184,9 @@ fn emit_x64_body<'a>(
         }
     }
     let mut saved_cs_xmm: Vec<XReg, Alloc<'a>> = Vec::with_capacity_in(10, alloc);
-    if func_abi == X64Abi::Win64 {
-        for &x in ALL_CALLEE_SAVED_WIN64_XMM {
-            if at_bool(used_callee_xmm, to_idx(x)) {
-                saved_cs_xmm.push(x);
-            }
+    for &x in func_abi.all_callee_saved_xmms() {
+        if at_bool(used_callee_xmm, to_idx(x)) {
+            saved_cs_xmm.push(x);
         }
     }
     let func_sig = view.sig(SigId(view.head.sig));
@@ -3706,7 +4233,7 @@ fn emit_x64_body<'a>(
 
     if needs_frame {
         let mut x_pairs = 0u8;
-        for (bit, &cs_reg) in CALLEE_SAVED_SYSV_GPR.iter().enumerate() {
+        for (bit, &cs_reg) in X64Abi::SysV64.callee_saved_gprs().iter().enumerate() {
             if saved_cs.contains(&cs_reg) {
                 x_pairs |= 1u8 << u8_of(bit);
             }
@@ -3795,7 +4322,8 @@ fn emit_x64_body<'a>(
             ByvalAddr(usize, u32),
         }
         let (mut gi, mut fi, mut sb) = (0usize, 0usize, 0u32);
-        let mut stack_loads: Vec<IncomingStack, Alloc<'a>> = Vec::new_in(alloc);
+        let mut stack_loads: Vec<IncomingStack, Alloc<'a>> =
+            Vec::with_capacity_in(func_sig.params.len(), alloc);
         for (k, p) in (entry_params.start..entry_params.end).enumerate() {
             let Some(param_rec) = func_sig.params.get(k) else {
                 continue;
@@ -3969,31 +4497,7 @@ fn emit_x64_body<'a>(
                 ty.bits(64)
             };
             let loc = at_loc(loc_of, inst);
-            let has_side_effect = op.is_terminator()
-                || matches!(
-                    op,
-                    Op::Call
-                        | Op::CallIndirect
-                        | Op::TargetIntrinsic
-                        | Op::TlsAddr
-                        | Op::Load
-                        | Op::Store
-                        | Op::Memcpy
-                        | Op::Memmove
-                        | Op::Memset
-                        | Op::Memcmp
-                        | Op::AtomicLoad
-                        | Op::AtomicStore
-                        | Op::AtomicRmw
-                        | Op::Cmpxchg
-                        | Op::Fence
-                        | Op::Trap
-                        | Op::Udiv
-                        | Op::Sdiv
-                        | Op::Urem
-                        | Op::Srem
-                );
-            if !has_side_effect && loc == X64Loc::None {
+            if !x64_op_has_side_effect(op) && loc == X64Loc::None {
                 inst += 1;
                 continue;
             }
@@ -4070,6 +4574,7 @@ fn emit_x64_body<'a>(
             row.landing = u32_of(at_usize(block_byte_off, to_idx(row.landing)));
         }
     }
+    out.pads.reserve(out.unwind.len());
     for i in 0..out.unwind.len() {
         let pad = out.unwind[i].pad();
         out.pads.push(pad);
@@ -12631,5 +13136,112 @@ mod tests {
                 .expect("Optimizer must legalize ReduceMul despite scalar pause TargetIntrinsic");
             assert!(blaze_tier::record::seal(em).is_ok());
         }
+    }
+
+    #[test]
+    fn stack_restore_and_unused_dyn_alloca_are_emitted_by_exhaustive_side_effect_classifier() {
+        let alloc = test_alloc();
+        // Causal regression: `Op::StackRestore` returns `Ty::NONE` (`X64Loc::None`) and was
+        // previously skipped silently because `has_side_effect` omitted `Op::StackRestore` / `Op::DynAlloca`.
+        assert!(super::x64_op_has_side_effect(Op::StackRestore));
+        assert!(super::x64_op_has_side_effect(Op::DynAlloca));
+        assert!(super::x64_op_has_side_effect(Op::Frem));
+        assert!(!super::x64_op_has_side_effect(Op::Add));
+
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let saved = b.stack_save();
+        b.stack_restore(saved);
+        b.ret(&[]);
+        let func = b.finish_verified().expect("stack_save + stack_restore LIR verifies");
+        let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
+            .expect("x86-64 must emit stack_save + stack_restore");
+        // `mov rsp, <reg>` is `[0x48 | 0x4c, 0x89, modrm]` with `(modrm & 0xc7) == 0xc4`.
+        let has_mov_rsp_from_reg = em.code.windows(3).any(|w| {
+            (w[0] == 0x48 || w[0] == 0x4c) && w[1] == 0x89 && (w[2] & 0xc7) == 0xc4
+        });
+        assert!(
+            has_mov_rsp_from_reg,
+            "Op::StackRestore must emit `mov rsp, <saved>` (not be skipped as dead X64Loc::None)"
+        );
+        assert!(blaze_tier::record::seal(em).is_ok());
+
+        // Also verify `Op::DynAlloca` with unused result pointer still emits its probe loop.
+        let mut b2 = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig2 = b2.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[]);
+        b2.set_signature(sig2);
+        let entry2 = b2.create_block(BlockKind::Normal);
+        b2.begin(entry2);
+        let sz = b2.param(Ty::I64);
+        let saved2 = b2.stack_save();
+        let align = b2.iconst(Ty::I64, 16);
+        let _unused_ptr = b2.dyn_alloca(sz, align);
+        b2.stack_restore(saved2);
+        b2.ret(&[]);
+        let func2 = b2.finish_verified().expect("unused dyn_alloca + stack_restore verifies");
+        let em2 = emit_opt_x64(func2.view(), &NoNames, CallMode::DirectBl, 0, alloc)
+            .expect("x86-64 must emit unused dyn_alloca + stack_restore");
+        assert!(em2.code.len() > em.code.len(), "unused DynAlloca must still be emitted");
+        assert!(blaze_tier::record::seal(em2).is_ok());
+    }
+
+    #[test]
+    fn linear_backedge_liveness_segtree_and_two_cursor_call_crossing_preserve_callee_saved_gprs() {
+        let alloc = test_alloc();
+        // Multi-loop function with a value defined before an outer loop and used inside an inner
+        // loop across an external call — exercises the O(B) depth prefix sum, O(N + H log H)
+        // backedge liveness segment tree, and O(1) amortized call-crossing cursors.
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(128, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        let callee = b.reference(RefKind::Func, 0);
+        let entry = b.create_block(BlockKind::Normal);
+        let outer = b.create_block(BlockKind::Normal);
+        let inner = b.create_block(BlockKind::Normal);
+        let outer_latch = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        let bias = b.param(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        let one = b.iconst(Ty::I64, 1);
+        b.jump((outer, &[zero, zero]));
+
+        b.begin(outer);
+        let i = b.param(Ty::I64);
+        let acc_out = b.param(Ty::I64);
+        b.jump((inner, &[zero, acc_out]));
+
+        b.begin(inner);
+        let j = b.param(Ty::I64);
+        let acc_in = b.param(Ty::I64);
+        let called = b.call(Flags::NONE, callee, callee_sig, &[acc_in]);
+        let acc_step = b.binary(Op::Add, Flags::NONE, called, bias);
+        let j_next = b.binary(Op::Add, Flags::NONE, j, one);
+        let j_lt = b.icmp(blaze_lir::IntCond::Slt, j_next, n);
+        b.br(Flags::NONE, j_lt, (inner, &[j_next, acc_step]), (outer_latch, &[acc_step]));
+
+        b.begin(outer_latch);
+        let acc_mid = b.param(Ty::I64);
+        let i_next = b.binary(Op::Add, Flags::NONE, i, one);
+        let i_lt = b.icmp(blaze_lir::IntCond::Slt, i_next, n);
+        b.br(Flags::NONE, i_lt, (outer, &[i_next, acc_mid]), (exit, &[acc_mid]));
+
+        b.begin(exit);
+        let final_acc = b.param(Ty::I64);
+        b.ret(&[final_acc]);
+
+        let func = b.finish_verified().expect("nested loop + call LIR verifies");
+        let em = emit_opt_x64(func.view(), &OneCName("helper_fn"), CallMode::DirectBl, 0, alloc)
+            .expect("nested loop + call x86-64 emit must succeed");
+        // Live values `n` and `bias` cross the inner-loop call and must save callee-saved GPRs!
+        let unwind = em.unwind_frame.expect("nested loop with call must emit unwind frame");
+        assert_ne!(unwind.x_pairs, 0, "values live across loop call must allocate callee-saved GPRs");
+        assert!(blaze_tier::record::seal(em).is_ok());
     }
 }
