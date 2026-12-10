@@ -436,7 +436,7 @@ struct Made<'n> {
 /// each looked up once in [`Front2Program::make`], a refusal stopping the program by the item's
 /// name there, so those answers never meet a lookup that fails. `Clone`: its `clone`, the
 /// builtin clone's (blaze-ladder clone_shim.rs).
-const SEAM_LANGS: [LangItem; 13] = [
+const SEAM_LANGS: [LangItem; 17] = [
     LangItem::Drop,
     LangItem::DropWith,
     LangItem::Provide,
@@ -450,6 +450,10 @@ const SEAM_LANGS: [LangItem; 13] = [
     LangItem::Clone,
     LangItem::From,
     LangItem::FnPtrTrait,
+    LangItem::PartialEq,
+    LangItem::Eq,
+    LangItem::Hash,
+    LangItem::FmtDebug,
 ];
 
 fn lang_of(front: &Front2<'_>, item: LangItem) -> Result<Option<ItemKey>, crate::seam::LangRefusal> {
@@ -2333,8 +2337,12 @@ impl FrontEnd for Front2Program<'_> {
     }
 
     fn holds(&self, i: usize, trait_: ItemKey, ty: PTy, ground: &mut PortableTys<'_>) -> Result<bool, ResolveError> {
+        self.holds_args(i, trait_, &[ty], ground)
+    }
+
+    fn holds_args(&self, i: usize, trait_: ItemKey, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<bool, ResolveError> {
         let alloc = self.store.tys.alloc();
-        self.in_world(i, |w| blaze_typeck::holds(w, trait_, &[ty], ground, alloc))?
+        self.in_world(i, |w| blaze_typeck::holds(w, trait_, args, ground, alloc))?
     }
 
     /// As the lazy program's: the graph's compiler_builtins exports (their rows were reached

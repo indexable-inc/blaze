@@ -74,6 +74,10 @@ fn lang_of(name: &str) -> Option<Lang> {
         "blaze_enum" => Lang::Enum,
         "blaze_unit_enum" => Lang::UnitEnum,
         "try_as_dyn" => Lang::TryAsDyn,
+        "eq" => Lang::PartialEq,
+        "blaze_eq" => Lang::Eq,
+        "blaze_hash" => Lang::Hash,
+        "blaze_debug" => Lang::Debug,
         _ => return None,
     })
 }
@@ -1001,7 +1005,29 @@ impl World {
                     flags |= AdtFlags::FUNDAMENTAL;
                 }
                 if attrs.auto_copy_pub {
-                    flags |= AdtFlags::AUTO_COPY_PUB;
+                    flags |= AdtFlags::AUTO_COPY_PUB | AdtFlags::AUTO_STRUCTURAL_PUB;
+                }
+                if attrs.auto_structural_pub {
+                    flags |= AdtFlags::AUTO_STRUCTURAL_PUB;
+                }
+                for name in &attrs.no_auto {
+                    flags |= match name.as_str() {
+                        "Debug" => AdtFlags::NO_AUTO_DEBUG,
+                        "PartialEq" => AdtFlags::NO_AUTO_PARTIAL_EQ,
+                        "Eq" => AdtFlags::NO_AUTO_EQ,
+                        "Hash" => AdtFlags::NO_AUTO_HASH,
+                        "Clone" => AdtFlags::NO_AUTO_CLONE,
+                        "Copy" => AdtFlags::NO_AUTO_COPY,
+                        "all" => {
+                            AdtFlags::NO_AUTO_DEBUG
+                                | AdtFlags::NO_AUTO_PARTIAL_EQ
+                                | AdtFlags::NO_AUTO_EQ
+                                | AdtFlags::NO_AUTO_HASH
+                                | AdtFlags::NO_AUTO_CLONE
+                                | AdtFlags::NO_AUTO_COPY
+                        }
+                        other => return Err(err(line, format!("unknown `no_auto` trait `{other}`"))),
+                    };
                 }
                 if let Some(l) = &attrs.lang {
                     let l = lang_of(l).ok_or_else(|| err(line, format!("no lang item `{l}`")))?;

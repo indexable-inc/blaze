@@ -80,7 +80,7 @@ const fn known(name: &'static str, planned: Stage) -> KnownAttr {
 /// and syscall policy, 2026-11-28), and `coarse_key`, `item_query`, and `pure` (item-grained key
 /// boundary and effect checking, 2026-11-29). A stage that starts to check one, or the verdict
 /// that removes one, changes its `state` here and nowhere else.
-pub const KNOWN: [KnownAttr; 74] = {
+pub const KNOWN: [KnownAttr; 76] = {
     use Stage::*;
     [
         known("answers_request", Effects),
@@ -89,6 +89,9 @@ pub const KNOWN: [KnownAttr; 74] = {
         // (blaze-typeck rules/args_inline.rs), read from the ADT's head (front2 heads.rs).
         KnownAttr { name: "args", state: State::Checked(Syntax), planned: Syntax },
         known("attr", Comptime),
+        // Marks a `bstd` comptime-reflection implementation of an automatic structural trait
+        // (`Debug`, `PartialEq`, `Eq`, `Hash`, `Clone`, `Copy`) for Blaze-edition all-`pub` structs.
+        KnownAttr { name: "auto_pub_struct", state: State::Checked(Traits), planned: Traits },
         known("bits", Syntax),
         // `#![blaze::bound_root = "<why>"]`: a file that makes root allocators by design (the
         // scheduler's task frames); blaze-lint `freestanding-bound` reads it (rules.rs FILE_MARKS).
@@ -169,6 +172,9 @@ pub const KNOWN: [KnownAttr; 74] = {
         known("memo", Comptime),
         known("multiversion", Codegen),
         KnownAttr { name: "must_handle", state: State::Checked(Ownership), planned: Ownership },
+        // Suppresses automatic structural trait impls (`Debug`, `PartialEq`, `Eq`, `Hash`, `Clone`,
+        // `Copy`) on Blaze-edition all-`pub` structs (`#[blaze::no_auto(Copy, Hash)]`).
+        KnownAttr { name: "no_auto", state: State::Checked(Traits), planned: Traits },
         known("noalloc", Effects),
         known("nonblocking", Effects),
         known("nopanic", Effects),
@@ -357,6 +363,19 @@ mod tests {
             assert!(
                 matches!(classify(stale), BlazeAttr::Unknown { .. }),
                 "stale legacy attribute `blaze::{stale}` must not remain in KNOWN",
+            );
+        }
+    }
+
+    #[test]
+    fn auto_pub_struct_and_no_auto_are_checked_traits_attrs() {
+        for name in ["auto_pub_struct", "no_auto"] {
+            let BlazeAttr::Known(idx) = classify(name) else {
+                panic!("expected `blaze::{name}` to classify as Known");
+            };
+            assert_eq!(
+                KNOWN[usize::from(idx)],
+                KnownAttr { name, state: State::Checked(Stage::Traits), planned: Stage::Traits },
             );
         }
     }

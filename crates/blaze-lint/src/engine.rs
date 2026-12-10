@@ -1577,7 +1577,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     module_stream.token(self.rules, &view, self.cands, i);
                 }
                 if run_edition {
-                    crate::rules::edition_token(self.rules, &view, self.cands, i, self.in_use);
+                    crate::rules::edition_token(self.rules, &view, self.cands, self.fix_buf, i, self.in_use);
                 }
             }
             if run_seqs && i >= seq_skip_until {

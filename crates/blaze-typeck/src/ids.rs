@@ -338,6 +338,12 @@ pub enum LangItem {
     Provide,
     /// The standard library function `core::mem::forget`, including its re-exports.
     MemForget,
+    /// `core::cmp::Eq` (`#[lang = "blaze_eq"]` or `core::cmp::Eq`), for automatic structural `Eq`
+    /// on Blaze-edition all-`pub` structs. Last, so earlier items keep their content hashes.
+    Eq,
+    /// `core::hash::Hash` (`#[lang = "blaze_hash"]` or `core::hash::Hash`), for automatic
+    /// structural `Hash` on Blaze-edition all-`pub` structs.
+    Hash,
 }
 
 impl LangItem {
@@ -373,7 +379,7 @@ impl LangItem {
     /// and the checked-body record ([`crate::checked_record`]) write. The one home of the list
     /// (blaze-ladder's front2/langs.rs `ALL` names this one; tests/front2_bounds.rs checks its
     /// length against `variant_count` and its order, so a new variant cannot be left out).
-    pub const ALL: [LangItem; 112] = {
+    pub const ALL: [LangItem; 114] = {
         use LangItem::*;
         [
             Sized, Copy, Deref, DerefMut, Add, Sub, Mul, Div, Rem, BitAnd, BitOr, BitXor, Shl, Shr, AddAssign, SubAssign, MulAssign, DivAssign, RemAssign, BitAndAssign, BitOrAssign,
@@ -386,7 +392,7 @@ impl LangItem {
             AsyncFn, AsyncFnMut, AsyncFnOnce, AsyncFnOnceOutput, CallOnceFuture, CallRefFuture,
             From, Enum, UnitEnum, TryAsDyn, VaList, Request,
             GpuUniform, GpuSubgroupUniform, GpuVarying,
-            Soa, UnmanagedSoa, DropWith, Provide, MemForget,
+            Soa, UnmanagedSoa, DropWith, Provide, MemForget, Eq, Hash,
         ]
     };
 

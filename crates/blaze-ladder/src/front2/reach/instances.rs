@@ -378,16 +378,48 @@ impl Instances {
                 true => AMBIENT,
                 false => m.f,
             };
-            // A provided method of `Clone` (`Clone::clone_from`) has no written impl item for
-            // language-given `Clone` types (tuples, closures, fn items, fn pointers, records,
-            // unions, `AUTO_COPY_PUB` ADTs): walk its default body once when declared so the back
-            // half can compile `*self = source.clone()` even when no written `impl Clone` omits it.
-            if self.declared.contains_key(&m.f)
-                && r.store.fns.get(&m.f).is_some_and(|h| h.has_body)
-                && r.index.lang("clone").is_some_and(|lib| checker_of(lib) == m.trait_)
-            {
-                queue.push((m.f, None));
-                note_edges(&mut census.edges, source, &[(m.f, None)], &[]);
+            // Provided default methods (`Clone::clone_from`, `PartialEq::ne`,
+            // `Eq::assert_receiver_is_total_eq`, `Hash::hash_slice`) and `bstd`-owned
+            // `#[blaze::auto_pub_struct(..)]` comptime `inline for` hooks (`blaze_auto_partial_eq`,
+            // `blaze_auto_hash`, `blaze_auto_debug_fmt`) have no written impl item on Blaze-edition
+            // all-`pub` structs: walk them into the reachability census when the trait method is
+            // declared so both eager and lazy pipelines table and specialize them.
+            if self.declared.contains_key(&m.f) {
+                let paths = crate::resolve::Paths { names: r.names };
+                let is_lang_trait = |li: tc::LangItem| {
+                    crate::front2::langs::find(r.index, paths, li)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|lib| checker_of(lib) == m.trait_)
+                };
+                let is_auto_trait = [
+                    tc::LangItem::Clone,
+                    tc::LangItem::PartialEq,
+                    tc::LangItem::Eq,
+                    tc::LangItem::Hash,
+                ]
+                .into_iter()
+                .any(is_lang_trait);
+                if is_auto_trait && r.store.fns.get(&m.f).is_some_and(|h| h.has_body) {
+                    queue.push((m.f, None));
+                    note_edges(&mut census.edges, source, &[(m.f, None)], &[]);
+                }
+                let hook_lang = if m.name.as_str() == "eq" && is_lang_trait(tc::LangItem::PartialEq) {
+                    Some("blaze_auto_partial_eq")
+                } else if m.name.as_str() == "hash" && is_lang_trait(tc::LangItem::Hash) {
+                    Some("blaze_auto_hash")
+                } else if m.name.as_str() == "fmt" && is_lang_trait(tc::LangItem::FmtDebug) {
+                    Some("blaze_auto_debug_fmt")
+                } else {
+                    None
+                };
+                if let Some(lang) = hook_lang
+                    && let Some(hook_lib) = r.index.lang(lang)
+                {
+                    let hook_key = r.keys.file_asked_key(r.names, hook_lib);
+                    queue.push((hook_key, None));
+                    note_edges(&mut census.edges, source, &[(hook_key, None)], &[]);
+                }
             }
             for &shape in shapes.iter() {
                 let new_pair = with alloc = alloc { self.asked.insert((m.f, shape)) };

@@ -898,8 +898,70 @@ impl Heads for Maps {
     }
 }
 
+/// Compact 8-bit side-table flags for Blaze-edition automatic structural trait derivation
+/// (`Debug`, `PartialEq`, `Eq`, `Hash`, `Clone`, `Copy`) and `#[blaze::no_auto(...)]` /
+/// `#[no_auto(...)]` suppression on an all-`pub` struct.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AutoPubFlags(pub u8);
+
+impl AutoPubFlags {
+    pub const NONE: Self = Self(0);
+    /// Blaze-edition all-`pub` struct (or `pub` unit struct): eligible for structural
+    /// `Debug`, `PartialEq`, `Eq`, `Hash` (even when `#[blaze::linear]` / `#[blaze::immovable]`).
+    pub const STRUCTURAL: u8 = 1 << 0;
+    /// Also neither `#[blaze::linear]`, `#[blaze::must_handle]`, nor `#[blaze::immovable]`:
+    /// eligible for automatic `Copy` and `Clone`.
+    pub const COPY_CLONE: u8 = 1 << 1;
+    pub const NO_DEBUG: u8 = 1 << 2;
+    pub const NO_PARTIAL_EQ: u8 = 1 << 3;
+    pub const NO_EQ: u8 = 1 << 4;
+    pub const NO_HASH: u8 = 1 << 5;
+    pub const NO_CLONE: u8 = 1 << 6;
+    pub const NO_COPY: u8 = 1 << 7;
+    pub const NO_ALL: u8 =
+        Self::NO_DEBUG | Self::NO_PARTIAL_EQ | Self::NO_EQ | Self::NO_HASH | Self::NO_CLONE | Self::NO_COPY;
+
+    #[inline]
+    pub const fn has(self, bits: u8) -> bool {
+        (self.0 & bits) != 0
+    }
+}
+
+/// Whether an attribute path is `blaze::no_auto` (spaces around `::` allowed) or bare `no_auto`.
+pub(crate) fn is_no_auto_attr(path: &str) -> bool {
+    is_blaze_attr(path, "no_auto") || path.trim() == "no_auto"
+}
+
+/// Parses the trait list inside `#[blaze::no_auto(...)]` / `#[no_auto(...)]` into [`AutoPubFlags`]
+/// suppression bits. Empty arguments (`#[blaze::no_auto]`) or `all` suppress all 6 auto traits.
+pub(crate) fn parse_no_auto_args(args: &str) -> Result<u8, &'static str> {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return Ok(AutoPubFlags::NO_ALL);
+    }
+    let inner = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(trimmed).trim();
+    if inner.is_empty() {
+        return Ok(AutoPubFlags::NO_ALL);
+    }
+    let mut mask = 0u8;
+    for part in inner.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let last = part.rsplit("::").next().unwrap_or(part).trim();
+        mask |= match last {
+            "Debug" => AutoPubFlags::NO_DEBUG,
+            "PartialEq" => AutoPubFlags::NO_PARTIAL_EQ,
+            "Eq" => AutoPubFlags::NO_EQ,
+            "Hash" => AutoPubFlags::NO_HASH,
+            "Clone" => AutoPubFlags::NO_CLONE,
+            "Copy" => AutoPubFlags::NO_COPY,
+            "all" => AutoPubFlags::NO_ALL,
+            _ => return Err("unknown trait in `#[blaze::no_auto(..)]` (expected `Debug`, `PartialEq`, `Eq`, `Hash`, `Clone`, `Copy`, or `all`)"),
+        };
+    }
+    Ok(mask)
+}
+
 /// Whether a lowered struct view `v` of item `key` (in `module`) is eligible for Blaze-edition
-/// automatic `Copy`/`Clone` (`AdtFlags::AUTO_COPY_PUB`):
+/// automatic structural traits (`AdtFlags::AUTO_STRUCTURAL_PUB` / `AdtFlags::AUTO_COPY_PUB`):
 /// - defined in a crate on Blaze edition (`StdIs::Bstd(_)`),
 /// - `AdtKind::Struct`,
 /// - if it has fields: every field is `pub` (`lf::Vis::Pub`),
@@ -3407,9 +3469,9 @@ pub struct Store<'n> {
     /// owning item (`Want`) so its synthetic `FnHead` can be reconstructed on demand.
     pub(super) where_const_owners: Rows<ItemKey, Want>,
     pub adts: Rows<ItemKey, AdtRow>,
-    /// Each ADT's Blaze-edition automatic `Copy`/`Clone` eligibility (`AdtFlags::AUTO_COPY_PUB`),
-    /// kept in a side table so `AdtRow` and `head_record::VERSION` stay untouched.
-    pub auto_copy_pub: Rows<ItemKey, bool>,
+    /// Each ADT's Blaze-edition automatic structural-trait eligibility and `no_auto` suppression
+    /// bits, kept in a side table so `AdtRow` and `head_record::VERSION` stay untouched.
+    pub(crate) auto_copy_pub: Rows<ItemKey, AutoPubFlags>,
     /// Each ADT's `#[blaze::hot_state]` / `#[hot_state]` marker, kept in a side table so `AdtRow`
     /// and `head_record::VERSION` stay untouched.
     pub hot_state: Rows<ItemKey, bool>,
@@ -5045,30 +5107,62 @@ impl<'n> Store<'n> {
         Ok(())
     }
 
-    /// Whether ADT `item` is eligible for Blaze-edition automatic `Copy`/`Clone`
-    /// (`AdtFlags::AUTO_COPY_PUB`). Cached in `self.auto_copy_pub` so `AdtRow` and
-    /// `head_record::VERSION` stay untouched; for an ADT loaded from a frozen head record,
-    /// Rust-edition crates immediately answer and cache `false` without lowering text.
-    pub(crate) fn is_auto_copy_pub<S: NamesSource<'n>>(&self, names: S, keys: &Keys, item: ItemKey) -> bool {
+    /// Blaze-edition automatic structural-trait flags (`AutoPubFlags`) for ADT `item`.
+    /// Cached in `self.auto_copy_pub` so `AdtRow` and `head_record::VERSION` stay untouched; for
+    /// an ADT loaded from a frozen head record, Rust-edition crates immediately answer and cache
+    /// [`AutoPubFlags::NONE`] without lowering text.
+    pub(crate) fn auto_pub_flags<S: NamesSource<'n>>(&self, names: S, keys: &Keys, item: ItemKey) -> AutoPubFlags {
         if let Some(&v) = self.auto_copy_pub.get(&item) {
             return v;
         }
-        let eligible = self
-            .adts
-            .get(&item)
-            .is_some_and(|a| a.kind == tc::AdtKind::Struct && !a.linear.linear() && !a.linear.must_handle() && !a.immovable)
-            && keys.library_in(names, item).is_some_and(|lib| {
-                let Some(krate) = names.crate_of(lib) else { return false };
+        let Some(row) = self.adts.get(&item) else {
+            self.auto_copy_pub.insert_absent(item, AutoPubFlags::NONE);
+            return AutoPubFlags::NONE;
+        };
+        let flags = if row.kind == tc::AdtKind::Struct {
+            keys.library_in(names, item).map_or(AutoPubFlags::NONE, |lib| {
+                let Some(krate) = names.crate_of(lib) else { return AutoPubFlags::NONE };
                 if !matches!(names.std_is(krate), Some(blaze_unit_graph::StdIs::Bstd(_))) {
-                    return false;
+                    return AutoPubFlags::NONE;
                 }
-                let Some(text) = names.signature_text_of(lib) else { return false };
-                let Ok(low) = self.lower_alloc_here(names, lib, text.text, self.work_alloc()) else { return false };
+                let Some(text) = names.signature_text_of(lib) else { return AutoPubFlags::NONE };
+                let Ok(low) = self.lower_alloc_here(names, lib, text.text, self.work_alloc()) else {
+                    return AutoPubFlags::NONE;
+                };
                 let view = low.view();
-                is_auto_copy_pub_view(names, lib, lib, tc::AdtKind::Struct, &view).is_ok_and(|x| x)
-            });
-        self.auto_copy_pub.insert_absent(item, eligible);
-        eligible
+                if !is_auto_copy_pub_view(names, lib, lib, tc::AdtKind::Struct, &view).is_ok_and(|x| x) {
+                    return AutoPubFlags::NONE;
+                }
+                let mut bits = AutoPubFlags::STRUCTURAL;
+                if !row.linear.linear() && !row.linear.must_handle() && !row.immovable {
+                    bits |= AutoPubFlags::COPY_CLONE;
+                }
+                if let Ok(attr_rows) = view.rows(view.list(head::ATTRS)) {
+                    for &n in attr_rows {
+                        if let Ok(a) = view.attr(n)
+                            && let Ok(path) = view.text_at(a.path)
+                            && is_no_auto_attr(path)
+                            && let Ok(arg_text) = view.text_at(a.args)
+                            && let Ok(mask) = parse_no_auto_args(arg_text)
+                        {
+                            bits |= mask;
+                        }
+                    }
+                }
+                AutoPubFlags(bits)
+            })
+        } else {
+            AutoPubFlags::NONE
+        };
+        self.auto_copy_pub.insert_absent(item, flags);
+        flags
+    }
+
+    /// Whether ADT `item` is eligible for Blaze-edition automatic `Copy` (excluding
+    /// `#[blaze::no_auto(Copy)]` and `#[blaze::no_auto(Clone)]`, used by borrow analysis).
+    pub(crate) fn is_auto_copy_pub<S: NamesSource<'n>>(&self, names: S, keys: &Keys, item: ItemKey) -> bool {
+        let f = self.auto_pub_flags(names, keys, item);
+        f.has(AutoPubFlags::COPY_CLONE) && !f.has(AutoPubFlags::NO_COPY) && !f.has(AutoPubFlags::NO_CLONE)
     }
 
     /// Whether ADT `root` is directly `#[blaze::immovable]` or transitively owns an immovable
@@ -7489,6 +7583,7 @@ impl<'n> Store<'n> {
         let mut reflect = false;
         let mut soa = false;
         let mut hot_state = false;
+        let mut no_auto_mask = 0u8;
         let mut linear = LinearMarks::default();
         let decl = self.adt_declarations.get(&ck).ok_or(Why::Need(key))?;
         let coherence = decl.marks;
@@ -7522,6 +7617,11 @@ impl<'n> Store<'n> {
             reflect |= is_reflect_attr(path);
             soa |= is_soa_attr(path);
             hot_state |= is_hot_state_attr(path);
+            if is_no_auto_attr(path) {
+                let r = v.site(v.row_range(attrs.start + i as u32)?)?;
+                no_auto_mask |= parse_no_auto_args(v.text_at(a.args)?)
+                    .map_err(|what| Why::Program(Box::from(what), r))?;
+            }
             linear.attribute(path);
         }
         soa |= repr.soa;
@@ -7530,9 +7630,19 @@ impl<'n> Store<'n> {
         self.register_record_defaults(names, keys, key, ck, owner, &env, marks, v)?;
         let (lifetimes, field_region_at, field_region_list) = super::borrows::freeze_field_regions(names, keys, self, ck, v, kind, &fields, self.tys.alloc())?;
         let field_regions = super::borrows::FieldRegions::new(field_region_at, field_region_list, self.tys.alloc());
-        // Linear, must-handle, and immovable types are never `Copy`: exclude from `AUTO_COPY_PUB`.
-        let auto_copy = !linear.linear() && !linear.must_handle() && !immovable && is_auto_copy_pub_view(names, key, module, kind, v)?;
-        self.auto_copy_pub.insert(ck, auto_copy);
+        // Blaze-edition all-`pub` structs get structural `Debug`/`PartialEq`/`Eq`/`Hash` even
+        // when `#[blaze::linear]` / `#[blaze::must_handle]` / `#[blaze::immovable]` (those traits
+        // only borrow `&self`). Linear, must-handle, and immovable types never get auto `Copy`/`Clone`.
+        let auto_pub = if is_auto_copy_pub_view(names, key, module, kind, v)? {
+            let mut bits = AutoPubFlags::STRUCTURAL | no_auto_mask;
+            if !linear.linear() && !linear.must_handle() && !immovable {
+                bits |= AutoPubFlags::COPY_CLONE;
+            }
+            AutoPubFlags(bits)
+        } else {
+            AutoPubFlags::NONE
+        };
+        self.auto_copy_pub.insert(ck, auto_pub);
         self.hot_state.insert(ck, hot_state && kind == tc::AdtKind::Struct);
         self.adts.insert(ck, AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, reflect, soa, linear, marks: coherence, always_sized, lifetimes, field_regions });
         self.adt_life_from_view(names, keys, key, module, v);

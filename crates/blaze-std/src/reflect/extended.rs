@@ -156,3 +156,81 @@ pub fn reflect_fields_in<T, A: core::alloc::Allocator + Copy>(
     }
     Ok(out)
 }
+
+/// Structural `core::fmt::Debug::fmt` for Blaze-edition all-`pub` structs, owned by `bstd` via
+/// comptime `inline for (name, val) in this` reflection (zero proc macros, zero hardcoded
+/// compiler derive generator).
+///
+/// The compiler resolves `<S as Debug>::fmt` here on demand whenever `S` is a Blaze-edition
+/// all-`pub` struct whose fields all satisfy `Debug` and no explicit `impl Debug` or
+/// `#[blaze::no_auto(Debug)]` suppresses it.
+#[blaze::auto_pub_struct(Debug)]
+#[lang = "blaze_auto_debug_fmt"]
+#[inline]
+pub fn auto_debug_fmt<T>(this: &T, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut ds = f.debug_struct(core::any::type_name::<T>());
+    inline for (name, val) in this {
+        ds.field(name, val);
+    }
+    ds.finish()
+}
+
+/// Structural `core::cmp::PartialEq::eq` for Blaze-edition all-`pub` structs, owned by `bstd`
+/// via lockstep `inline for (a, b) in zip_fields(lhs, rhs)` comptime reflection.
+///
+/// The compiler resolves `<S as PartialEq>::eq` here on demand whenever `S` is a Blaze-edition
+/// all-`pub` struct whose fields all satisfy `PartialEq` and no explicit `impl PartialEq` or
+/// `#[blaze::no_auto(PartialEq)]` suppresses it.
+#[blaze::auto_pub_struct(PartialEq)]
+#[lang = "blaze_auto_partial_eq"]
+#[inline]
+pub fn auto_partial_eq<T>(lhs: &T, rhs: &T) -> bool {
+    inline for (a, b) in zip_fields(lhs, rhs) {
+        if !core::cmp::PartialEq::eq(a, b) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Structural `core::cmp::Eq::assert_receiver_is_total_eq` witness for Blaze-edition all-`pub`
+/// structs (field-wise `Eq` and supertrait `PartialEq` obligations verified by the solver).
+#[blaze::auto_pub_struct(Eq)]
+#[lang = "blaze_auto_eq_assert"]
+#[inline]
+pub fn auto_eq_assert<T>(_this: &T) {}
+
+/// Structural `core::hash::Hash::hash` for Blaze-edition all-`pub` structs, owned by `bstd` via
+/// comptime `inline for (_name, val) in this` reflection.
+///
+/// The compiler resolves `<S as Hash>::hash` here on demand whenever `S` is a Blaze-edition
+/// all-`pub` struct whose fields all satisfy `Hash` and no explicit `impl Hash` or
+/// `#[blaze::no_auto(Hash)]` suppresses it.
+#[blaze::auto_pub_struct(Hash)]
+#[lang = "blaze_auto_hash"]
+#[inline]
+pub fn auto_hash<T, H: core::hash::Hasher>(this: &T, state: &mut H) {
+    inline for (_name, val) in this {
+        core::hash::Hash::hash(val, state);
+    }
+}
+
+/// Structural `core::clone::Clone::clone` entry point for Blaze-edition non-linear all-`pub`
+/// structs (excluded on `#[blaze::linear]`, `#[blaze::must_handle]`, `#[blaze::immovable]`,
+/// `Drop`, or `#[blaze::no_auto(Clone)]`).
+#[blaze::auto_pub_struct(Clone)]
+#[lang = "blaze_auto_clone"]
+#[inline]
+pub fn auto_clone<T: core::clone::Clone>(this: &T) -> T {
+    core::clone::Clone::clone(this)
+}
+
+/// Structural `core::marker::Copy` witness for Blaze-edition non-linear all-`pub` structs
+/// (excluded on `#[blaze::linear]`, `#[blaze::must_handle]`, `#[blaze::immovable]`, `Drop`,
+/// `#[blaze::no_auto(Copy)]`, or `#[blaze::no_auto(Clone)]`).
+#[blaze::auto_pub_struct(Copy)]
+#[lang = "blaze_auto_copy"]
+#[inline]
+pub const fn auto_copy<T: core::marker::Copy>(this: T) -> T {
+    this
+}

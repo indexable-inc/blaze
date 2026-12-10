@@ -2577,7 +2577,7 @@ pub fn callee_target<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,scope: &
             | tc::PNode::Closure { .. }
             | tc::PNode::FnDef(..)
             | tc::PNode::FnPtr(..) => true,
-            tc::PNode::Adt(adt, _) => r.store.is_auto_copy_pub(r.names, r.keys, adt),
+            tc::PNode::Adt(adt, _) => r.store.auto_pub_flags(r.names, r.keys, adt).has(super::heads::AutoPubFlags::COPY_CLONE),
             _ => false,
         },
         None => false,

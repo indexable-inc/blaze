@@ -157,6 +157,23 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         r
     }
 
+    fn holds_args(&self, i: usize, trait_: ItemKey, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<bool, ResolveError> {
+        let mut q = self.text();
+        write!(q, "holds_args in {:?}: {trait_:?} for [", self.key_of(i)).expect(WRITES);
+        for (idx, &ty) in args.iter().enumerate() {
+            if idx > 0 {
+                write!(q, ", ").expect(WRITES);
+            }
+            shown::ty(&mut q, ground.view(), ty).expect(WRITES);
+        }
+        write!(q, "]").expect(WRITES);
+        let r = self.inner.holds_args(i, trait_, args, ground);
+        let mut o = self.text();
+        write!(o, "{r:?}").expect(WRITES);
+        self.push(q, o);
+        r
+    }
+
     fn adt_drop_impl(&self, i: usize, drop_trait: ItemKey, adt: ItemKey, alloc: Alloc<'_>) -> Result<Option<ItemKey>, ResolveError> {
         let r = self.inner.adt_drop_impl(i, drop_trait, adt, alloc);
         self.note(format_args!("adt_drop_impl in {:?}: {drop_trait:?} {adt:?}", self.key_of(i)), |o| write!(o, "{r:?}"));

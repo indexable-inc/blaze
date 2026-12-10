@@ -20,6 +20,11 @@
 #[cfg(blaze)]
 mod extended;
 
+#[cfg(blaze)]
+pub use extended::{
+    auto_clone, auto_copy, auto_debug_fmt, auto_eq_assert, auto_hash, auto_partial_eq,
+};
+
 /// Compiler-builtin marker trait satisfied by every `enum` type (unit or payload, including
 /// uninhabited enums). Provably disjoint from structs, unions, and primitives.
 ///

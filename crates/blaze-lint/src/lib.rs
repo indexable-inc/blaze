@@ -61,6 +61,7 @@ mod linear_in_loop;
 mod marks;
 mod message;
 pub mod pgo;
+mod redundant_auto_derive;
 mod rules;
 pub mod scan;
 mod sequences;
@@ -571,6 +572,10 @@ pub enum Rule {
     /// nesting depth and callee complexity contracts (deny-by-default on core compiler crates):
     /// `blaze::max_complexity_attr`, complexity_lint.rs.
     MaxComplexityAttr = 111,
+    /// Redundant `#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]` on all-`pub`-field structs
+    /// in Blaze editions (machine-applicable autofix): `blaze::redundant_auto_derive`,
+    /// redundant_auto_derive.rs.
+    RedundantAutoDerive = 112,
 }
 
 impl Rule {
@@ -1196,6 +1201,7 @@ pub enum Template {
     BlazeEditionAsCast = 1106,
     DuplicateContainer = 1107,
     ChainedStrMatch = 1108,
+    RedundantAutoDerive = 1112,
 }
 
 impl Template {
@@ -1944,11 +1950,12 @@ pub struct RuleSet {
 
 impl RuleSet {
     pub(crate) const BLAZE_EDITION_MASK: u128 = RuleSet::only(&Rule::BLAZE_EDITION).enabled;
-    /// Every rule that is strictly a Blaze-edition rule (complete no-op on Rust 2015-2024):
-    /// the mandatory unsuppressible gates in [`Self::BLAZE_EDITION_MASK`] plus
-    /// [`Rule::BlazeEditionAsCast`].
+    /// Every rule that applies exclusively on Blaze editions (`.bl` / `blaze-2026.11` /
+    /// `blaze-2027`, complete no-op on Rust 2015–2024): the mandatory unsuppressible gates in
+    /// [`Self::BLAZE_EDITION_MASK`], [`Rule::BlazeEditionAsCast`], and
+    /// [`Rule::RedundantAutoDerive`].
     pub(crate) const BLAZE_EDITION_ONLY_MASK: u128 =
-        Self::BLAZE_EDITION_MASK | Rule::BlazeEditionAsCast.bit();
+        Self::BLAZE_EDITION_MASK | Rule::BlazeEditionAsCast.bit() | Rule::RedundantAutoDerive.bit();
     /// Bitmask of [`Rule::COMPLEXITY_DENY`].
     pub(crate) const COMPLEXITY_DENY_MASK: u128 = RuleSet::only(&Rule::COMPLEXITY_DENY).enabled;
 
@@ -2115,7 +2122,7 @@ impl Step {
         Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 42] = [
+    pub const EDITION: [Rule; 43] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -2158,6 +2165,7 @@ impl Step {
         Rule::InterleavedBumpVecPush,
         Rule::QuadraticLoopOp,
         Rule::MaxComplexityAttr,
+        Rule::RedundantAutoDerive,
     ];
 
     /// The step as configuration writes it (`rust`, `suggest`, `edition`, `strict`).
@@ -2216,7 +2224,8 @@ impl Step {
                 .with(Rule::ChainedStrMatch)
                 .with(Rule::InterleavedBumpVecPush)
                 .with(Rule::QuadraticLoopOp)
-                .with(Rule::MaxComplexityAttr),
+                .with(Rule::MaxComplexityAttr)
+                .with(Rule::RedundantAutoDerive),
         }
     }
 

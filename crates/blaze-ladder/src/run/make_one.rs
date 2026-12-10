@@ -4895,10 +4895,10 @@ fn name_ref<'p, 'f, P: FrontEnd>(
                 };
                 return reach.declare(program.function(c).key, called, ground, alloc).map(Named1::Instance).map_err(|e| named(e, called, &*ground));
             }
-            if let Some(clone_from) = crate::clone_shim::language_clone_from_adt(program, i, called, trait_, ground)
+            if let Some((hook_item, hook_args)) = crate::clone_shim::language_auto_struct_method_adt(program, i, called, trait_, ground)
                 .map_err(|error| resolve_refusal(program, adts, ground, name(), called, error))?
             {
-                (clone_from, called.args)
+                (hook_item, hook_args)
             } else {
                 return Err(resolve_refusal(program, adts, ground, name(), called, blaze_typeck::ResolveError::NoImpl { trait_, item: called.item }));
             }

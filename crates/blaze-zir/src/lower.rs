@@ -592,7 +592,7 @@ fn attribute(file: &ZirFile, at: u32) -> (ZirTag, u16) {
         "doc" | "allow" | "warn" | "deny" | "forbid" | "expect" | "repr" | "inline" |
         "cold" | "must_use" | "no_mangle" | "export_name" | "link_name" | "link" |
         "path" | "test" | "ignore" | "should_panic" | "deprecated" | "non_exhaustive" |
-        "target_feature" | "track_caller" | "feature" | "no_std" | "no_main" |
+        "target_feature" | "track_caller" | "feature" | "no_std" | "no_main" | "no_auto" |
         "recursion_limit" | "type_length_limit" => (ZirTag::Attr, 0),
         _ => (ZirTag::MacroCall, item_flags::HAS_NON_INERT_ATTR | item_flags::HAS_MACRO_CALL),
     }

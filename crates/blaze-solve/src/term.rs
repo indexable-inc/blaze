@@ -862,6 +862,14 @@ pub enum Lang {
     /// `core::any::TryAsDynCompatible` (`#[lang = "try_as_dyn"]`): implemented for `dyn Trait + 'a`
     /// without associated type bounds.
     TryAsDyn,
+    /// `core::cmp::PartialEq` (`#[lang = "eq"]`): structural auto-impl on Blaze-edition all-`pub` structs.
+    PartialEq,
+    /// `core::cmp::Eq`: structural auto-impl on Blaze-edition all-`pub` structs.
+    Eq,
+    /// `core::hash::Hash`: structural auto-impl on Blaze-edition all-`pub` structs.
+    Hash,
+    /// `core::fmt::Debug`: structural auto-impl on Blaze-edition all-`pub` structs.
+    Debug,
 }
 
 /// The shape of a self type impls are bucketed by (rustc's `SimplifiedType`, blaze-impls'

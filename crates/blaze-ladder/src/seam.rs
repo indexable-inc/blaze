@@ -175,6 +175,15 @@ pub trait FrontEnd {
         ty: PTy,
         ground: &mut PortableTys<'_>,
     ) -> Result<bool, ResolveError>;
+    /// Whether `trait_<args..>` holds in fn `i`'s world (supports multi-argument traits such as
+    /// `PartialEq<Rhs>` alongside unary traits).
+    fn holds_args(
+        &self,
+        i: usize,
+        trait_: ItemKey,
+        args: &[PTy],
+        ground: &mut PortableTys<'_>,
+    ) -> Result<bool, ResolveError>;
     /// ADT `adt`'s `Drop` impl, by the ADT's item alone in fn `i`'s world (blaze-typeck
     /// `adt_drop_impl`): a `Drop` impl covers every instance of its ADT (E0366/E0367), so no
     /// argument is imported and nothing is selected. Its scratch lives in `alloc`, the caller's.
