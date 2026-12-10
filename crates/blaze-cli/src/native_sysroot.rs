@@ -918,7 +918,7 @@ pub(crate) fn acquire_command_lease() -> HostSysrootLease {
 
 fn active_bridge() -> Option<Arc<HostSysrootBridge>> {
     let guard = ACTIVE_HOST_SYSROOT.lock();
-    guard.as_ref().and_then(Weak::upgrade)
+    guard.as_ref().and_then(|weak| weak.upgrade())
 }
 
 /// Registers host toolchain `CrateItemKey`s discovered by `Names::of_list` or `Toolchain::open`
