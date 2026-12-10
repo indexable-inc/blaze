@@ -263,7 +263,7 @@ pub fn code() -> i32 { 19 }
     let output = run_with_deadline(batched, "multi-target build", secs(240));
     let stderr = utf8(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{}\n{stderr}", utf8(&output.stdout));
-    let profile = std::fs::read_to_string(dir.join(".blaze/profile.txt")).expect("multi-target profile");
+    let profile = std::fs::read_to_string(dir.join(blaze_paths::checkout::PROFILE)).expect("multi-target profile");
     for (key, value) in [
         ("multi_target_count", TARGETS.len()),
         ("multi_target_source_reads", FILES),

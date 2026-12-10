@@ -754,7 +754,7 @@ impl<Z: Zygotes, P: RowSfiProbe> Zygotes for HybridJitZygotes<'_, '_, Z, P> {
 mod tests {
     use blaze_ids::Hasher;
     use blaze_sfi_verify::constants_gen::{AARCH64_RET, AARCH64_SVC_BITS};
-    use blaze_sim::{Broke, Config, Tape, check as sim_check};
+    use blaze_sim::{Broke, Config, Tape, check as sim_check, control as sim_control};
     use blaze_typeck::ItemKey;
 
     use crate::affected_tests::{
@@ -846,11 +846,12 @@ mod tests {
         assert_eq!(clean, Ok(()));
     }
 
-    /// Tight-loop combined `blaze-sim` DST: 200-test call graph + affected cone + zero-fork
+    /// Tight-loop combined `blaze-sim` DST: 200-test 2-hop call graph + affected cone + zero-fork
     /// `JitPoolCore` with panicking, `#[should_panic]`, timed-out, SFI-trapped, and isolated-process
     /// sibling tests.
-    fn run_combined_200_test_jit_dst(tape: &Tape) -> Result<(), Broke> {
+    fn run_combined_200_test_jit_dst(tape: &Tape, plant: AffectedPlant) -> Result<(), Broke> {
         const NUM_TESTS: usize = 200;
+        const MID_BASE: u128 = 300;
         const LEAF_BASE: u128 = 500;
         let alloc = blaze_own::testing::heap().alloc();
         let cfg = ConfigDigest([0x33; 32]);
@@ -858,12 +859,15 @@ mod tests {
         let mut builder = TestConeBuilder::new(alloc);
         for i in 0..NUM_TESTS {
             let item = ItemKey(i as u128 + 1);
+            let mid = ItemKey(MID_BASE + u128::from(u32::try_from(i / 2).unwrap_or(0)));
             let leaf = ItemKey(LEAF_BASE + (i / 2) as u128);
             let digest = ItemDigest(Hasher::new("jit dst item").part(&(i as u64).to_le_bytes()).finish().0);
             builder.add_item(item, digest);
+            builder.add_item(mid, digest);
             builder.add_item(leaf, digest);
-            builder.add_edge(item, leaf);
-            let pass = compute_test_pass_digest(item, cfg, &[(item, digest), (leaf, digest)]);
+            builder.add_edge(item, mid);
+            builder.add_edge(mid, leaf);
+            let pass = compute_test_pass_digest(item, cfg, &[(item, digest), (mid, digest), (leaf, digest)]);
             builder.add_test(TestConeEntry {
                 test_item: item,
                 test_id: test_id(u32::try_from(i).unwrap_or(0)),
@@ -874,7 +878,7 @@ mod tests {
         }
         let map = builder.build(cfg, alloc);
 
-        // Edit 1 leaf (reaches exactly 2 tests out of 200) plus draw a fault batch on sibling tests.
+        // Edit 1 leaf (reaches exactly 2 tests out of 200 via 2 hops) plus draw a fault batch on sibling tests.
         let edited_leaf = tape.below(100, "edited_leaf_idx");
         let changed = [ItemKey(LEAF_BASE + edited_leaf as u128)];
         let plan = compute_affected_tests(
@@ -883,7 +887,7 @@ mod tests {
             &changed,
             &[],
             TestSelectionMode::SmartAffected,
-            AffectedPlant::None,
+            plant,
             alloc,
         );
 
@@ -1022,6 +1026,17 @@ mod tests {
     /// SFI traps, and isolated-process siblings.
     #[test]
     fn dst_zero_fork_jit_and_affected_cone_end_to_end() {
-        sim_check(Config::cases(128), run_combined_200_test_jit_dst);
+        sim_check(Config::cases(128), |tape| run_combined_200_test_jit_dst(tape, AffectedPlant::None));
+    }
+
+    #[test]
+    fn the_oracle_catches_dropped_two_hop_affected_cone() {
+        sim_control(
+            Config::cases(8),
+            AffectedPlant::None,
+            AffectedPlant::DropTwoHopReverseEdges,
+            "dropping 2-hop reverse edges skips affected tests",
+            run_combined_200_test_jit_dst,
+        );
     }
 }

@@ -1915,6 +1915,40 @@ fn pure_calls_impure() {
     bump_counter();
 }
 
+#[blaze::noalloc]
+fn clean_noalloc(x: u32) -> u32 {
+    x + 1
+}
+
+#[blaze::pure]
+fn pure_calls_materializable_noalloc(x: u32) -> u32 {
+    clean_noalloc(x)
+}
+
+#[blaze::noalloc]
+fn broken_noalloc() {
+    let _bad: u32 = "not a u32";
+}
+
+fn broken_unmarked() {
+    let _bad: u32 = "not a u32";
+}
+
+#[blaze::noalloc]
+fn noalloc_calls_broken_noalloc() {
+    broken_noalloc();
+}
+
+#[blaze::pure]
+fn pure_calls_broken_noalloc() {
+    broken_noalloc();
+}
+
+#[blaze::noalloc]
+fn noalloc_calls_broken_unmarked() {
+    broken_unmarked();
+}
+
 #[blaze::coarse_key]
 pub struct WholeCrate {
     pub id: u32,
@@ -1984,6 +2018,30 @@ fn pure_effects_and_coarse_key_item_query_end_to_end() {
     assert!(
         v_trans.diagnostics.iter().any(|d| d.code == "effect" && d.text.contains("state")),
         "pure_calls_impure must emit a transitive `effect` diagnostic naming `state`: {v_trans:?}"
+    );
+
+    let v_mat_noalloc = check(&mut world, "pure_calls_materializable_noalloc");
+    assert!(
+        v_mat_noalloc.is_clean(),
+        "pure_calls_materializable_noalloc must still walk clean `#[blaze::noalloc]` body: {v_mat_noalloc:?}"
+    );
+
+    let v_unseen_noalloc = check(&mut world, "noalloc_calls_broken_noalloc");
+    assert!(
+        v_unseen_noalloc.is_clean(),
+        "noalloc_calls_broken_noalloc must honor callee's `#[blaze::noalloc]` bound on Unseen::NoBody: {v_unseen_noalloc:?}"
+    );
+
+    let v_unseen_strict = check(&mut world, "pure_calls_broken_noalloc");
+    assert!(
+        v_unseen_strict.diagnostics.iter().any(|d| d.code == "effect" && d.text.contains("state")),
+        "pure_calls_broken_noalloc must still reject effects permitted by callee's `#[blaze::noalloc]` bound: {v_unseen_strict:?}"
+    );
+
+    let v_unseen_unmarked = check(&mut world, "noalloc_calls_broken_unmarked");
+    assert!(
+        v_unseen_unmarked.diagnostics.iter().any(|d| d.code == "effect" && d.text.contains("alloc")),
+        "noalloc_calls_broken_unmarked must still degrade unmarked Unseen::NoBody to HOST_ALL: {v_unseen_unmarked:?}"
     );
 
     let v_coarse = check(&mut world, "query_with_coarse_key");
