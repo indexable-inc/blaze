@@ -20,6 +20,7 @@ pub(crate) mod permit;
 pub(crate) mod procs;
 pub(crate) mod progress;
 pub(crate) mod sched;
+pub(crate) mod telemetry;
 pub(crate) mod worker;
 
 pub(crate) use body_cache::{
@@ -36,6 +37,11 @@ pub(crate) use procs::{
 pub(crate) use progress::{
     ActiveWorkerSlots, ProgressReporter, WalkProgress, format_item_short_label, format_slot_label,
     write_short_path,
+};
+pub(crate) use telemetry::{
+    ActivePhaseGuard, ActiveTelemetryGuard, BuildPhase, BuildTelemetry, PhaseSnapshot, SpanLabel,
+    active_telemetry_snapshot, enter_active_phase, format_heartbeat_line,
+    format_profile_phase_line,
 };
 pub(crate) use sched::{
     BatchWalkBegin, BatchWalkConfig, BatchWalkDriver, BatchWalkHost, CachedLirTierDriver,

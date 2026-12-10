@@ -217,6 +217,109 @@ pub enum EmitProfile {
     Opt,
 }
 
+/// High-level optimization tier mapping CLI build modes (`--fast-dev`, cold `--bundle` /
+/// `--bundle-hot`, PGO-hot functions, and `--release`) cleanly onto [`EmitProfile`]:
+///
+/// - [`OptTier::FastDev`]: `-O0`-equivalent fast dev codegen (`EmitProfile::Fast`). Skips all
+///   expensive multi-pass optimizations (SROA, `aegraph` GVN, LICM, BCE, inlining, peephole
+///   `mopt`, `msched`, Ext-TSP layout, and coalescing regalloc), running only correctness-required
+///   lowering + linear single-pass `mra_fast` + prologue/epilogue for 3-5x faster cold/dev
+///   compile time.
+/// - [`OptTier::Balanced`]: lean PGO-hot optimization (`EmitProfile::MidOpt`). Runs single-pass
+///   `aegraph` + LICM + BCE + coalescing `mra` while skipping heavy release-only passes
+///   (GEMM, AoS->SoA, AMAC, SMS, 1024-enode `mach_egraph`, `superopt_a64`, auto-vectorize).
+/// - [`OptTier::Release`]: full optimizing pipeline (`EmitProfile::Opt`). Runs the complete
+///   25-pass mid-end, Ext-TSP layout, pre/post-RA `mopt` + `msched`, and full coalescing `mra`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(u8)]
+pub enum OptTier {
+    FastDev = 0,
+    Balanced = 1,
+    Release = 2,
+}
+
+impl OptTier {
+    /// Human-readable name for telemetry, `--stats`, and `.blaze/profile.txt`.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FastDev => "fast-dev",
+            Self::Balanced => "balanced",
+            Self::Release => "release",
+        }
+    }
+
+    /// Maps this high-level tier to the backend [`EmitProfile`].
+    #[inline]
+    pub const fn emit_profile(self) -> EmitProfile {
+        match self {
+            Self::FastDev => EmitProfile::Fast,
+            Self::Balanced => EmitProfile::MidOpt,
+            Self::Release => EmitProfile::Opt,
+        }
+    }
+
+    /// Maps a backend [`EmitProfile`] back to its canonical [`OptTier`].
+    #[inline]
+    pub const fn from_emit_profile(profile: EmitProfile) -> Self {
+        match profile {
+            EmitProfile::Fast => Self::FastDev,
+            EmitProfile::MidOpt => Self::Balanced,
+            EmitProfile::Opt => Self::Release,
+        }
+    }
+
+    /// Selects the canonical [`OptTier`] for one function given build flags and PGO heat:
+    /// - `--release` (without `--fast-dev`): [`OptTier::Release`]
+    /// - PGO-hot functions in dev / `--bundle` / `--bundle-hot` / `--fast-dev`: [`OptTier::Balanced`]
+    /// - Cold / non-hot functions in dev / `--bundle` / `--bundle-hot` / `--fast-dev`: [`OptTier::FastDev`]
+    #[inline]
+    pub const fn for_function(fast_dev: bool, is_release: bool, is_pgo_hot: bool) -> Self {
+        if is_release && !fast_dev {
+            Self::Release
+        } else if is_pgo_hot {
+            Self::Balanced
+        } else {
+            Self::FastDev
+        }
+    }
+
+    /// Returns `true` iff this tier skips expensive multi-pass optimization (`OptTier::FastDev`).
+    #[inline]
+    pub const fn skips_heavy_opt_passes(self) -> bool {
+        matches!(self, Self::FastDev)
+    }
+
+    /// Constructs the matching [`Optimizer`] configuration for `call_mode`.
+    #[inline]
+    pub const fn optimizer(self, call_mode: CallMode) -> Optimizer {
+        match self {
+            Self::FastDev => Optimizer { call_mode, ..Optimizer::fast() },
+            Self::Balanced => Optimizer { call_mode, ..Optimizer::mid_opt() },
+            Self::Release => Optimizer {
+                profile: EmitProfile::Opt,
+                max_rounds: 3,
+                call_mode,
+                superopt: Some(SuperoptOpts::apple_silicon()),
+                auto_vectorize: true,
+            },
+        }
+    }
+}
+
+/// Causal pass-execution telemetry returned by [`emit_with_opt_tier`] (Rule 23).
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct OptTierEmissionStats {
+    pub tier: Option<OptTier>,
+    pub midend_passes_run: u32,
+    pub pre_sroa_runs: u32,
+    pub aegraph_runs: u32,
+    pub licm_runs: u32,
+    pub bce_runs: u32,
+    pub heavy_opt_runs: u32,
+    pub fast_mode: bool,
+}
+
 /// How `Optimizer` lowers direct `Op::Call` sites.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CallMode {
@@ -1993,16 +2096,14 @@ fn x64_vector_needs_lanes(view: &View<'_>, machine: Machine, preserve_intrinsics
         })
 }
 
-impl Tier for Optimizer {
-    const NAME: TierName = TierName::Optimizer;
-
-    fn emit<'a>(
+impl Optimizer {
+    fn emit_with_counters<'a>(
         &self,
         func: Verified<'_>,
         names: &dyn Names,
         machine: Machine,
         alloc: Alloc<'a>,
-    ) -> Result<Emitted<'a>, TierError> {
+    ) -> Result<(Emitted<'a>, MidendCounters, bool), TierError> {
         let x64_legal = if machine.arch == Arch::X86_64 && x64_lanes_needed(&func.view(), machine) {
             let mut owned = func.view().to_func_in(alloc);
             blaze_lir::legalize::legalize(&mut owned, &NoQuad, alloc).map_err(|_| TierError::Refused {
@@ -2038,6 +2139,7 @@ impl Tier for Optimizer {
             )
             .map_err(MidendError::into_tier)?,
         };
+        let counters = staged.counters;
         let opt_verified = staged.verified();
         let backend_fast_mode =
             fast_mode || is_mega_fn(opt_verified.view()) || is_tiny_backend_fast_fn(opt_verified.view());
@@ -2059,18 +2161,81 @@ impl Tier for Optimizer {
                     fast_mode: backend_fast_mode,
                     sfi: None,
                 };
-                misel::emit_mfunc_ssa_a64(opt_verified, names, opts, alloc).map(|(emitted, _, _)| emitted)
+                let (emitted, _, _) = misel::emit_mfunc_ssa_a64(opt_verified, names, opts, alloc)?;
+                Ok((emitted, counters, backend_fast_mode))
             }
-            Arch::X86_64 => x86_64::emit_opt_x64(
-                opt_verified.view(),
-                names,
-                self.call_mode,
-                machine.features,
-                x64_fast_mode,
-                alloc,
-            ),
+            Arch::X86_64 => {
+                let emitted = x86_64::emit_opt_x64(
+                    opt_verified.view(),
+                    names,
+                    self.call_mode,
+                    machine.features,
+                    x64_fast_mode,
+                    alloc,
+                )?;
+                Ok((emitted, counters, x64_fast_mode))
+            }
             Arch::Nvptx64 | Arch::Amdgpu => Err(TierError::Machine { tier: Self::NAME, machine }),
         }
+    }
+}
+
+/// Emits one verified LIR function at the explicit [`OptTier`], returning both the emitted
+/// machine code and causal [`OptTierEmissionStats`] proving which mid-end passes ran (Rule 23).
+pub fn emit_with_opt_tier<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    machine: Machine,
+    tier: OptTier,
+    call_mode: CallMode,
+    alloc: Alloc<'a>,
+) -> Result<(Emitted<'a>, OptTierEmissionStats), TierError> {
+    let opt = tier.optimizer(call_mode);
+    let (emitted, c, fast_mode) = opt.emit_with_counters(func, names, machine, alloc)?;
+    let heavy_opt_runs = c
+        .bce_hoist_runs
+        .saturating_add(c.gemm_runs)
+        .saturating_add(c.aos_to_soa_runs)
+        .saturating_add(c.amac_runs)
+        .saturating_add(c.auto_vectorize_runs)
+        .saturating_add(c.unroll_runs)
+        .saturating_add(c.rotate_runs)
+        .saturating_add(c.sms_runs)
+        .saturating_add(c.mach_egraph_runs)
+        .saturating_add(c.superopt_runs);
+    let midend_passes_run = c
+        .pre_sroa_runs
+        .saturating_add(c.aegraph_runs)
+        .saturating_add(c.licm_runs)
+        .saturating_add(c.bce_runs)
+        .saturating_add(heavy_opt_runs);
+    Ok((
+        emitted,
+        OptTierEmissionStats {
+            tier: Some(tier),
+            midend_passes_run,
+            pre_sroa_runs: c.pre_sroa_runs,
+            aegraph_runs: c.aegraph_runs,
+            licm_runs: c.licm_runs,
+            bce_runs: c.bce_runs,
+            heavy_opt_runs,
+            fast_mode,
+        },
+    ))
+}
+
+impl Tier for Optimizer {
+    const NAME: TierName = TierName::Optimizer;
+
+    fn emit<'a>(
+        &self,
+        func: Verified<'_>,
+        names: &dyn Names,
+        machine: Machine,
+        alloc: Alloc<'a>,
+    ) -> Result<Emitted<'a>, TierError> {
+        let (emitted, _, _) = self.emit_with_counters(func, names, machine, alloc)?;
+        Ok(emitted)
     }
 }
 

@@ -1364,6 +1364,16 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
             }
             RowOutcome::Unkeyed(bytes) => AssemblePayload::Entry { entry_bytes: bytes.as_slice() },
             RowOutcome::DeadStripped => AssemblePayload::DeadStripped,
+            RowOutcome::SkippedColdLazy => {
+                return Err(box_err(
+                    ExportCliError::Decode {
+                        symbol: symbol.0,
+                        what: "skipped cold lazy row",
+                        shown: owned_str("bundle-hot skipped cold row reached standalone AOT assemble (Rule 3)", heap.alloc()),
+                    },
+                    heap,
+                ));
+            }
             RowOutcome::LirStub { .. } | RowOutcome::LirStubKeyed(_) => {
                 return Err(box_err(
                     ExportCliError::Decode {

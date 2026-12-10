@@ -801,12 +801,56 @@ pub(crate) fn resolve_canonical_blaze<'a>(
 }
 
 
+/// Builds the synthetic `blaze build` argv used by `blaze self upgrade`.
+fn self_upgrade_build_argv<'a>(
+    dir: Option<&'a str>,
+    hot: bool,
+    fast_dev: bool,
+    pgo_profile: Option<&'a str>,
+    output: &'a str,
+    alloc: Alloc<'a>,
+) -> blaze_own::Vec<&'a str, Alloc<'a>> {
+    let mut words = blaze_own::Vec::with_capacity_in(14, alloc);
+    words.push("blaze");
+    words.push("build");
+    if let Some(d) = dir {
+        words.push(d);
+    }
+    words.push("-p");
+    words.push("blaze-cli");
+    words.push("--bin");
+    words.push("blaze");
+    if hot {
+        words.push("--bundle-hot");
+        words.push("--fast-dev");
+    } else {
+        words.push("--bundle");
+        if fast_dev {
+            words.push("--fast-dev");
+        }
+    }
+    if let Some(pgo) = pgo_profile {
+        words.push("--pgo-profile");
+        words.push(pgo);
+    }
+    words.push("-o");
+    words.push(output);
+    words
+}
+
+#[expect(clippy::too_many_arguments, reason = "top-level self command entry takes explicit CLI capabilities for self upgrade/promote")]
 pub(crate) fn run_self_command(
     cx: &bstd::Cx,
     args: &bstd::args::Args,
+    bstd_fs: &bstd::fs::Fs,
     env: Option<&bstd::env::Env>,
+    net: Option<&bstd::net::Net>,
+    host: &bstd::host::Host,
     clock: &bstd::clock::Clock,
+    rng: &mut bstd::rng::Rng,
     out: &bstd::out::Out,
+    err: &bstd::out::Out,
+    phases: &mut crate::phases::Phases,
     heap: &'static blaze_own::Heap,
 ) -> Result<bstd::entry::Status, crate::CliError> {
     use blaze_cli_spec::blaze_app::BLAZE_APP;
@@ -861,6 +905,81 @@ pub(crate) fn run_self_command(
     let positionals = parsed.pre_passthrough_positionals();
     let json = parsed.flag("json");
     let output = match action {
+        "upgrade" => {
+            let hot = parsed.flag("hot");
+            let fast_dev = parsed.flag("fast-dev");
+            let pgo_profile = parsed.opt("pgo-profile");
+            let dir = positionals.first().copied();
+            let seq = TEMP_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let stage_dir = root.bins_dir().join(".tmp-upgrade");
+            fs::create_dir_all(&stage_dir).map_err(|source| shelf_error(BinShelfError::Io {
+                what: "creating self-upgrade staging directory",
+                path: stage_dir.clone(),
+                source,
+            }))?;
+            let staged_bin = stage_dir.join(std::format!("blaze-upgrade-{seq}"));
+            let staged_str = staged_bin.to_str().ok_or_else(|| {
+                CliError::Usage("self upgrade staging path is not valid UTF-8")
+            })?;
+            let build_words = self_upgrade_build_argv(dir, hot, fast_dev, pgo_profile, staged_str, alloc);
+            let build_list = bstd::args::ArgList::from_slices_in(build_words.as_slice(), heap.shared());
+            let build_args = bstd::args::Args::from_list(build_list);
+            let status = crate::build::command(
+                cx,
+                &build_args,
+                bstd_fs,
+                env,
+                net,
+                host,
+                clock,
+                rng,
+                out,
+                err,
+                phases,
+                heap,
+            )?;
+            if status != Status::OK {
+                if let Err(rm_err) = fs::remove_file(&staged_bin) {
+                    bstd::error::ignored(rm_err, BinShelfIgnore::TempCleanup);
+                }
+                return Ok(status);
+            }
+            let launcher = host.exe().ok().and_then(|exe| {
+                let sibling = Path::new(&exe).with_file_name(LAUNCHER_BIN);
+                sibling.is_file().then_some(sibling)
+            });
+            let [b0, b1, b2, b3] = crate::producers::compiler_source_tag();
+            let src_rev = std::format!("src-{b0:02x}{b1:02x}{b2:02x}{b3:02x}");
+            let promoted = promote_generation(&root, PromoteOpts {
+                blaze: staged_bin.as_path(),
+                launcher: launcher.as_deref(),
+                fact_shim: None,
+                version: crate::BLAZE_VERSION.trim(),
+                src_rev: src_rev.as_str(),
+                store_format: blaze_cas::plain::FORMAT,
+                created_at: clock.wall().secs(),
+                verified: true,
+                pinned: parsed.flag("pin"),
+            }, alloc);
+            if let Err(rm_err) = fs::remove_file(&staged_bin) {
+                bstd::error::ignored(rm_err, BinShelfIgnore::TempCleanup);
+            }
+            let promoted = promoted.map_err(shelf_error)?;
+            let generation = promoted.generation;
+            if json {
+                Some(json_object([
+                    ("generation", generation.to_json(alloc)),
+                    ("hot", Value::Bool(hot)),
+                    ("fast_dev", Value::Bool(hot || fast_dev)),
+                    ("already_present", Value::Bool(promoted.already_present)),
+                ], alloc))
+            } else {
+                let mode = if hot { "hot-tiered" } else { "full-bundle" };
+                let verb = if promoted.already_present { "Already active" } else { "Upgraded to" };
+                out.line(cx, format_args!("{verb} generation #{} ({}, {mode})", generation.gen_id, generation.hash()))?;
+                None
+            }
+        }
         "promote" => {
             let blaze = Path::new(positionals.first().copied().ok_or_else(|| CliError::Usage("self promote requires BLAZE_BIN"))?);
             let sibling = blaze.with_file_name(LAUNCHER_BIN);
@@ -1388,5 +1507,23 @@ mod tests {
 
         let from_mutable = resolve_canonical_blaze(mutable_blaze.to_str().expect("utf8"), home_str, alloc);
         assert!(from_mutable.0.as_str() == expected.to_str().expect("utf8"));
+    }
+
+    #[test]
+    fn self_upgrade_argv_composes_bundle_hot_and_fast_dev_flags() {
+        let alloc = test_alloc();
+        let hot = self_upgrade_build_argv(Some("/repo"), true, false, Some("pgo.blzpgo"), "/tmp/out", alloc);
+        assert_eq!(
+            hot.as_slice(),
+            &[
+                "blaze", "build", "/repo", "-p", "blaze-cli", "--bin", "blaze",
+                "--bundle-hot", "--fast-dev", "--pgo-profile", "pgo.blzpgo", "-o", "/tmp/out",
+            ]
+        );
+        let full = self_upgrade_build_argv(None, false, false, None, "/tmp/out2", alloc);
+        assert_eq!(
+            full.as_slice(),
+            &["blaze", "build", "-p", "blaze-cli", "--bin", "blaze", "--bundle", "-o", "/tmp/out2"]
+        );
     }
 }

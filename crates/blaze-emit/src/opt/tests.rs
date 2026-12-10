@@ -4468,4 +4468,135 @@ block4 normal:
             assert!(!x64.code.is_empty());
         }
     }
+
+    /// Rule 23 causal proof for `OptTier::{FastDev, Balanced, Release}`:
+    /// - `OptTier::FastDev` skips all heavy mid-end opt passes (`midend_passes_run == 0`,
+    ///   `aegraph_runs == 0`, `licm_runs == 0`, `heavy_opt_runs == 0`, `fast_mode == true`).
+    /// - `OptTier::Balanced` runs lean `aegraph` + `licm` + `bce` (`heavy_opt_runs == 0`).
+    /// - `OptTier::Release` runs the full heavy pass pipeline (`heavy_opt_runs >= 1`).
+    /// - All three tiers seal valid `CodeRecord`s and produce identical execution output on a
+    ///   loop-bearing reference function.
+    #[test]
+    fn opt_tier_fast_dev_skips_heavy_passes_and_preserves_identical_output() {
+        use crate::opt::{CallMode, OptTier, emit_with_opt_tier};
+
+        // Routing table contract: cold dev -> FastDev, PGO-hot dev -> Balanced, release -> Release.
+        assert_eq!(OptTier::for_function(false, false, false), OptTier::FastDev);
+        assert_eq!(OptTier::for_function(false, false, true), OptTier::Balanced);
+        assert_eq!(OptTier::for_function(true, false, false), OptTier::FastDev);
+        assert_eq!(OptTier::for_function(true, false, true), OptTier::Balanced);
+        assert_eq!(OptTier::for_function(false, true, false), OptTier::Release);
+        assert_eq!(OptTier::for_function(true, true, false), OptTier::FastDev);
+        assert_eq!(OptTier::for_function(true, true, true), OptTier::Balanced);
+        assert!(OptTier::FastDev.skips_heavy_opt_passes());
+        assert!(!OptTier::Balanced.skips_heavy_opt_passes());
+        assert!(!OptTier::Release.skips_heavy_opt_passes());
+
+        let alloc = test_alloc();
+        let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        let seed = b.param(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        let one = b.iconst(Ty::I64, 1);
+        let three = b.iconst(Ty::I64, 3);
+        let five = b.iconst(Ty::I64, 5);
+        b.jump((header, &[zero, seed]));
+
+        b.begin(header);
+        let i = b.param(Ty::I64);
+        let acc = b.param(Ty::I64);
+        let cond = b.icmp(IntCond::Slt, i, n);
+        b.br(Flags::NONE, cond, (body, &[]), (exit, &[acc]));
+
+        b.begin(body);
+        let inv1 = b.binary(Op::Mul, Flags::NONE, seed, three);
+        let inv2 = b.binary(Op::Add, Flags::NONE, inv1, five);
+        let inv_dup = b.binary(Op::Mul, Flags::NONE, seed, three);
+        let mix = b.binary(Op::Xor, Flags::NONE, inv2, inv_dup);
+        let step_v = b.binary(Op::Add, Flags::NONE, acc, mix);
+        let next_acc = b.binary(Op::Add, Flags::NONE, step_v, i);
+        let next_i = b.binary(Op::Add, Flags::NONE, i, one);
+        b.jump((header, &[next_i, next_acc]));
+
+        b.begin(exit);
+        let out = b.param(Ty::I64);
+        b.ret(&[out]);
+
+        let func = b.finish_verified().expect("reference loop LIR verifies");
+
+        let (em_fast, st_fast) =
+            emit_with_opt_tier(func.verified(), &NoNames, MAC_ARM64, OptTier::FastDev, CallMode::GotSlot, alloc)
+                .expect("OptTier::FastDev must emit cleanly");
+        let (em_bal, st_bal) =
+            emit_with_opt_tier(func.verified(), &NoNames, MAC_ARM64, OptTier::Balanced, CallMode::GotSlot, alloc)
+                .expect("OptTier::Balanced must emit cleanly");
+        let (em_rel, st_rel) =
+            emit_with_opt_tier(func.verified(), &NoNames, MAC_ARM64, OptTier::Release, CallMode::DirectBl, alloc)
+                .expect("OptTier::Release must emit cleanly");
+
+        // Causal proof: FastDev executes 0 mid-end opt passes and runs fast linear backend.
+        assert_eq!(st_fast.tier, Some(OptTier::FastDev));
+        assert_eq!(st_fast.midend_passes_run, 0, "FastDev must skip all mid-end passes");
+        assert_eq!(st_fast.aegraph_runs, 0, "FastDev must skip aegraph/GVN");
+        assert_eq!(st_fast.licm_runs, 0, "FastDev must skip LICM");
+        assert_eq!(st_fast.bce_runs, 0, "FastDev must skip BCE");
+        assert_eq!(st_fast.heavy_opt_runs, 0, "FastDev must skip heavy opt passes");
+        assert!(st_fast.fast_mode, "FastDev must select fast linear-scan backend");
+
+        // Balanced runs lean aegraph/LICM/BCE while skipping heavy release-only passes.
+        assert_eq!(st_bal.tier, Some(OptTier::Balanced));
+        assert_eq!(st_bal.aegraph_runs, 1, "Balanced must run single-pass aegraph");
+        assert_eq!(st_bal.licm_runs, 1, "Balanced must run LICM on loops");
+        assert_eq!(st_bal.heavy_opt_runs, 0, "Balanced must skip heavy release-only passes");
+        assert!(!st_bal.fast_mode, "Balanced uses coalescing regalloc");
+
+        // Release runs the full heavy optimization stack.
+        assert_eq!(st_rel.tier, Some(OptTier::Release));
+        assert!(st_rel.aegraph_runs >= 1, "Release must run aegraph");
+        assert!(st_rel.heavy_opt_runs >= 1, "Release must run heavy loop/vector/superopt passes");
+        assert!(!st_rel.fast_mode, "Release uses full coalescing regalloc + scheduling");
+
+        assert!(!em_fast.code.is_empty());
+        assert!(!em_bal.code.is_empty());
+        assert!(!em_rel.code.is_empty());
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            let (ex_fast, _) = load_exec(em_fast);
+            let (ex_bal, _) = load_exec(em_bal);
+            let (ex_rel, _) = load_exec(em_rel);
+            let f_fast = unsafe { ex_fast.as_fn::<extern "C" fn(i64, i64) -> i64>() };
+            let f_bal = unsafe { ex_bal.as_fn::<extern "C" fn(i64, i64) -> i64>() };
+            let f_rel = unsafe { ex_rel.as_fn::<extern "C" fn(i64, i64) -> i64>() };
+            for &(nv, sv) in &[(0i64, 17i64), (1, -5), (12, 42), (64, 999)] {
+                let Outcome::Returned(vals) = eval::run_in(
+                    func.view(),
+                    &[Val::Int(nv as u64 as u128), Val::Int(sv as u64 as u128)],
+                    100_000,
+                    alloc,
+                )
+                .expect("reference eval")
+                else {
+                    panic!("expected Returned");
+                };
+                let Val::Int(want) = vals[0] else {
+                    panic!("expected Int");
+                };
+                let expected = want as u64 as i64;
+                assert_eq!(f_fast(nv, sv), expected, "FastDev diverged on ({nv}, {sv})");
+                assert_eq!(f_bal(nv, sv), expected, "Balanced diverged on ({nv}, {sv})");
+                assert_eq!(f_rel(nv, sv), expected, "Release diverged on ({nv}, {sv})");
+            }
+        }
+    }
 }

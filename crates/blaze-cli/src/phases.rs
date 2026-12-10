@@ -35,6 +35,7 @@ pub(crate) struct ExportProfile {
     pub stubs: usize,
     pub lto_times: blaze_ladder::run::make_one::export_lto::ExportLtoTimes,
     pub link_times: blaze_export::ExportLinkTimes,
+    pub phase_telemetry: Option<crate::code_pool::PhaseSnapshot>,
 }
 
 pub struct Phases {
@@ -678,6 +679,12 @@ impl fmt::Display for Phases {
                     lk.aot_in_place_patched_atoms,
                     lk.aot_full_relink_count,
                 )?;
+            }
+            if let Some(snap) = exp.phase_telemetry
+                && snap.has_activity()
+            {
+                crate::code_pool::format_profile_phase_line(&snap, "phase ticks  ", f)?;
+                writeln!(f)?;
             }
         }
         if let Some(top) = self.top_compile.as_ref()

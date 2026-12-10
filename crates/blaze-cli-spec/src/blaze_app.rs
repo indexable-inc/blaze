@@ -353,6 +353,16 @@ const BUILD_FLAGS: &[FlagSpec<'static>] = &[
         ..
     },
     FlagSpec {
+        long: "bundle-hot",
+        help: "Compile ONLY PGO-hot/entry symbols in parallel and leave cold symbols lazy (CodePool/Tier-0)",
+        ..
+    },
+    FlagSpec {
+        long: "fast-dev",
+        help: "Fast dev codegen (-O0): skip expensive multi-pass optimization on cold/dev functions",
+        ..
+    },
+    FlagSpec {
         long: "jit",
         help: "Build a fast slot-based JIT + persisted PGO executable (default; primary path)",
         ..
@@ -2385,11 +2395,52 @@ const SELF_GC_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
+const SELF_UPGRADE_CMD: CommandSpec<'static> = CommandSpec {
+    name: "upgrade",
+    about: "Build Blaze from the current checkout and promote it as the active generation",
+    usage_args: "[DIR] [--hot] [--fast-dev] [--pgo-profile <PATH>] [--pin] [--json]",
+    flags: &[
+        FlagSpec {
+            long: "hot",
+            help: "Fast self-iteration: build with `--bundle-hot --fast-dev` (compiles only hot/entry symbols, leaves cold symbols lazy)",
+            ..
+        },
+        FlagSpec {
+            long: "fast-dev",
+            help: "Skip expensive multi-pass optimization on cold/dev functions during self-build",
+            ..
+        },
+        FlagSpec { long: "pin", help: "Pin the promoted generation against garbage collection", .. },
+        FlagSpec { long: "json", help: "Emit machine-readable JSON output", .. },
+    ],
+    opts: &[
+        OptSpec {
+            long: "pgo-profile",
+            value_name: "PATH",
+            value_hint: ValueHint::FilePath,
+            help: "Portable `.blzpgo` profile to merge into the self-build",
+            ..
+        },
+    ],
+    positionals: &[
+        PositionalSpec {
+            name: "DIR",
+            required: false,
+            value_hint: ValueHint::DirPath,
+            help: "Blaze repository checkout directory (defaults to current directory)",
+            ..
+        },
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
 const SELF_CMD: CommandSpec<'static> = CommandSpec {
     name: "self",
     about: "Manage installed Blaze binary generations",
     usage_args: "<command> [options]",
     subcommands: &[
+        SubcommandSpec { name: "upgrade", about: SELF_UPGRADE_CMD.about, spec: &SELF_UPGRADE_CMD, .. },
         SubcommandSpec { name: "promote", about: SELF_PROMOTE_CMD.about, spec: &SELF_PROMOTE_CMD, .. },
         SubcommandSpec { name: "list", about: SELF_LIST_CMD.about, spec: &SELF_LIST_CMD, .. },
         SubcommandSpec { name: "use", about: SELF_USE_CMD.about, spec: &SELF_USE_CMD, .. },
@@ -3800,7 +3851,7 @@ mod tests {
         };
         assert!(command.name == "self");
         assert!(path.as_slice() == ["blaze", "self"]);
-        for name in ["promote", "list", "use", "rollback", "gc"] {
+        for name in ["upgrade", "promote", "list", "use", "rollback", "gc"] {
             assert!(command.subcommands.iter().any(|entry| entry.name == name));
             let Ok(ParseOutcome::Help { command, path }) =
                 parse_in(&BLAZE_APP, &["self", name, "--help"], alloc)
@@ -3812,6 +3863,20 @@ mod tests {
             let help = format_help_with_path_in(command, path.as_slice(), false, alloc).expect("nested help");
             assert!(help.as_str().contains("--json"));
         }
+        let Ok(ParseOutcome::Matched(hot_build)) =
+            parse_in(&BLAZE_APP, &["build", "--bundle-hot", "--fast-dev", "-p", "blaze-cli"], alloc)
+        else {
+            panic!("expected Matched for `blaze build --bundle-hot --fast-dev`");
+        };
+        assert!(hot_build.flag("bundle-hot"));
+        assert!(hot_build.flag("fast-dev"));
+        let Ok(ParseOutcome::Matched(self_up)) =
+            parse_in(&BLAZE_APP, &["self", "upgrade", "--hot", "--fast-dev"], alloc)
+        else {
+            panic!("expected Matched for `blaze self upgrade --hot --fast-dev`");
+        };
+        assert!(self_up.flag("hot"));
+        assert!(self_up.flag("fast-dev"));
     }
 
     #[test]

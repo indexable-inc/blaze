@@ -178,19 +178,27 @@ fn select_export_tier_policy_optimizes_all_when_no_pgo_and_gates_when_pgo_presen
     // (heavy `Opt` for loop-bearing / `#[inline(always)]` functions, `EmitProfile::Fast` for
     // loop-free cold functions); explicit `--opt-all` always resolves to `OptAll`.
     bstd::test::assert_eq!(
-        select_export_tier_policy(false, false),
+        select_export_tier_policy(false, false, false),
         AotTierPolicy::PgoGated {
             min_pgo_weight: 100,
             promote_unprofiled_loops: true,
             without_pgo: NoPgoBehavior::StaticLoopsOnly,
         }
     );
-    bstd::test::assert_eq!(select_export_tier_policy(true, false), AotTierPolicy::OptAll);
-    bstd::test::assert_eq!(select_export_tier_policy(true, true), AotTierPolicy::OptAll);
+    bstd::test::assert_eq!(
+        select_export_tier_policy(false, true, false),
+        AotTierPolicy::PgoGated {
+            min_pgo_weight: 100,
+            promote_unprofiled_loops: false,
+            without_pgo: NoPgoBehavior::FastOnly,
+        }
+    );
+    bstd::test::assert_eq!(select_export_tier_policy(true, false, false), AotTierPolicy::OptAll);
+    bstd::test::assert_eq!(select_export_tier_policy(true, false, true), AotTierPolicy::OptAll);
 
     // When a persisted `BPG1` PGO profile IS loaded without `--opt-all`, PGO-gated tiering stays active.
     bstd::test::assert_eq!(
-        select_export_tier_policy(false, true),
+        select_export_tier_policy(false, false, true),
         AotTierPolicy::PgoGated {
             min_pgo_weight: 100,
             promote_unprofiled_loops: true,

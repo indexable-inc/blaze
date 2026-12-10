@@ -67,6 +67,11 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
     if roots.form == EntryForm::Comptime {
         return Err(CliError::Usage("--bundle cannot launch a comptime entry"));
     }
+    let _link_phase = crate::code_pool::enter_active_phase(
+        crate::code_pool::BuildPhase::Link,
+        1,
+        "bundle::boot_image",
+    );
     let alloc = heap.alloc();
     let mut records = Vec::new_in(alloc);
     let mut datums = Vec::new_in(alloc);

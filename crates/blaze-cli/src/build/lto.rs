@@ -1517,11 +1517,14 @@ impl ExportLirBuilder for NoFallbackLirBuilder<'_, '_, '_> {
 ///   `EmitProfile::Opt` and simple loops to `EmitProfile::MidOpt`. Other bodies use the baseline tier.
 pub(super) const fn select_export_tier_policy(
     opt_all: bool,
+    fast_dev: bool,
     has_pgo: bool,
 ) -> blaze_ladder::run::make_one::export_lto::AotTierPolicy {
     use blaze_ladder::run::make_one::export_lto::AotTierPolicy;
     if opt_all {
         AotTierPolicy::OptAll
+    } else if fast_dev {
+        AotTierPolicy::fast_dev().resolve(has_pgo)
     } else {
         AotTierPolicy::pgo_gated_default().resolve(has_pgo)
     }
@@ -1691,6 +1694,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     builder: &blaze_ladder::code_records::Builder,
     isa: blaze_emit::Isa,
     opt_all: bool,
+    fast_dev: bool,
     lto_mode: blaze_api::LtoMode,
     maker_entry: Option<ItemKey>,
     maker_start: blaze_ladder::run::special::MakerStart,
@@ -1731,6 +1735,11 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     // (cached in `Namespace::LOCAL` under Merkle SCC keys `BLZOLT01`, never polluting portable
     // `HomeCodeStore`).
     let lto_workers = usize::try_from(workers.get().min(cx.workers())).unwrap_or(1).max(1);
+    let _opt_phase = crate::code_pool::enter_active_phase(
+        crate::code_pool::BuildPhase::Opt,
+        u32::try_from(lto_workers).unwrap_or(u32::MAX),
+        "export_lto",
+    );
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Lto));
     let lto_hint = match lto_mode {
         blaze_api::LtoMode::Thin => "thin-lto",
@@ -1771,7 +1780,10 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
                     .flatten()
                     .map(DirectCallSource::LirStub),
                 RowOutcome::Lto { record, .. } => Some(DirectCallSource::Record(record.as_slice())),
-                RowOutcome::LtoCached(_) | RowOutcome::UnbuiltStub(_) | RowOutcome::DeadStripped => None,
+                RowOutcome::LtoCached(_)
+                | RowOutcome::UnbuiltStub(_)
+                | RowOutcome::DeadStripped
+                | RowOutcome::SkippedColdLazy => None,
             }
         } else {
             None
@@ -1809,7 +1821,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
         blaze_api::LtoMode::Thin => ExportLtoMode::Thin,
         blaze_api::LtoMode::Full => ExportLtoMode::Full,
     };
-    lto_opts.tier_policy = select_export_tier_policy(opt_all, prepared_pgo.bpg1.is_some());
+    lto_opts.tier_policy = select_export_tier_policy(opt_all, fast_dev, prepared_pgo.bpg1.is_some());
     lto_opts.machine = export_lto_machine(isa);
     let lto_machine_features = lto_opts.machine.features;
     lto_opts.pgo_bytes = prepared_pgo.bpg1.as_ref().map(ResolvedBpg1::as_slice);
@@ -2056,6 +2068,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
             0
         };
         let mut extra_row_lir_keys = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
+        let mut extra_row_depths = Vec::new_in(heap.shared());
         walk_remaining_parallel(
             cx,
             clock,
@@ -2092,6 +2105,13 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
             &mut counts.unkeyed,
             &mut counts.stubs,
             &mut counts.verify_ns,
+            &mut counts.hot_selected,
+            &mut counts.cold_skipped,
+            &mut counts.pgo_hot_hits,
+            &mut counts.fast_dev_bodies,
+            &mut counts.balanced_bodies,
+            None,
+            &mut extra_row_depths,
             top_stats,
             None,
             watch,
@@ -2221,15 +2241,23 @@ mod tests {
         use blaze_ladder::run::make_one::export_lto::{AotTierPolicy, NoPgoBehavior};
 
         bstd::test::assert_eq!(
-            select_export_tier_policy(false, false),
+            select_export_tier_policy(false, false, false),
             AotTierPolicy::PgoGated {
                 min_pgo_weight: 100,
                 promote_unprofiled_loops: true,
                 without_pgo: NoPgoBehavior::StaticLoopsOnly,
             }
         );
-        bstd::test::assert_eq!(select_export_tier_policy(true, false), AotTierPolicy::OptAll);
-        bstd::test::assert_eq!(select_export_tier_policy(true, true), AotTierPolicy::OptAll);
+        bstd::test::assert_eq!(
+            select_export_tier_policy(false, true, false),
+            AotTierPolicy::PgoGated {
+                min_pgo_weight: 100,
+                promote_unprofiled_loops: false,
+                without_pgo: NoPgoBehavior::FastOnly,
+            }
+        );
+        bstd::test::assert_eq!(select_export_tier_policy(true, false, false), AotTierPolicy::OptAll);
+        bstd::test::assert_eq!(select_export_tier_policy(true, false, true), AotTierPolicy::OptAll);
     }
 
     #[test]

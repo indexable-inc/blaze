@@ -757,12 +757,22 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
     /// Parallel twin of [`PlainPlace::commit`]: runs `TwoValues` verification, BLAKE3 segment
     /// sealing, and Bloom construction through `par`.
     pub fn commit_par<P: Par>(&mut self, par: &P) -> Result<(), PlaceError> {
+        let _phase = crate::code_pool::enter_active_phase(
+            crate::code_pool::BuildPhase::Commit,
+            1,
+            "store::commit",
+        );
         let committed = self.lent.commit_par(par)?;
         self.note_commit(committed);
         Ok(())
     }
 
     fn flush_intermediate_par<P: Par>(&mut self, par: &P) -> Result<(), PlaceError> {
+        let _phase = crate::code_pool::enter_active_phase(
+            crate::code_pool::BuildPhase::Commit,
+            1,
+            "store::flush",
+        );
         #[cfg(test)]
         if self.plant == PlacePlant::FlushPublishesPendingRoots {
             return self.commit_par(par);

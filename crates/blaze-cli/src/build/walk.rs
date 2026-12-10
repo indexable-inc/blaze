@@ -181,6 +181,14 @@ struct ExportWalkHost<'h, 'a, 'f, 'n, 'c, 'i, 'l, D: blaze_core::Driver> {
     unkeyed: &'h mut usize,
     stubs: &'h mut usize,
     verify_ns: &'h mut u64,
+    hot_selected: &'h mut usize,
+    cold_skipped: &'h mut usize,
+    pgo_hot_hits: &'h mut usize,
+    fast_dev_bodies: &'h mut usize,
+    balanced_bodies: &'h mut usize,
+    hot_filter: Option<&'h super::bundle_hot::HotBundlePolicy>,
+    hot_crate_names: Option<Map<[u8; 8], &'h str, FixedState, Alloc<'static>>>,
+    row_depths: &'h mut Vec<u32, SharedAlloc<'static>>,
     top_stats: Option<&'h mut CompileTopStats>,
     lto_lir_capture: Option<(ExportLtoMachine, LtoProducerId, EmitMode)>,
     put_flusher: ExportPutFlusher,
@@ -188,6 +196,64 @@ struct ExportWalkHost<'h, 'a, 'f, 'n, 'c, 'i, 'l, D: blaze_core::Driver> {
     row_scratch: &'h mut Frame,
     frame: &'f Frame,
     heap: &'static blaze_own::Heap,
+}
+
+#[inline]
+fn propagate_row_depths(
+    row_depths: &mut Vec<u32, SharedAlloc<'static>>,
+    parent_row: usize,
+    new_walk_len: usize,
+) {
+    let parent_depth = row_depths.get(parent_row).copied().unwrap_or(0);
+    let child_depth = parent_depth.saturating_add(1);
+    while row_depths.len() < new_walk_len {
+        row_depths.push(child_depth);
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "hot-bundle classifier takes policy, crate map, depth table, row metadata, and counters")]
+fn admit_hot_row(
+    policy: &super::bundle_hot::HotBundlePolicy,
+    crate_names: Option<&Map<[u8; 8], &str, FixedState, Alloc<'static>>>,
+    row_depths: &[u32],
+    row: usize,
+    root_count: usize,
+    symbol: CodeSymbol,
+    tabled: ItemKey,
+    kind: RowKind,
+    hot_selected: &mut usize,
+    cold_skipped: &mut usize,
+    pgo_hot_hits: &mut usize,
+    fast_dev_bodies: &mut usize,
+    balanced_bodies: &mut usize,
+) -> bool {
+    let depth = row_depths.get(row).copied().unwrap_or(0);
+    let krate = crate_names.and_then(|map| {
+        let b = tabled.0.to_be_bytes();
+        let prefix = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
+        map.get(&prefix).copied()
+    });
+    match policy.classify_row(symbol.0, krate, depth, row < root_count, kind, *hot_selected) {
+        super::bundle_hot::HotRowDecision::CompileHot { reason, opt_tier } => {
+            *hot_selected = hot_selected.saturating_add(1);
+            if reason == super::bundle_hot::HotReason::PgoHot {
+                *pgo_hot_hits = pgo_hot_hits.saturating_add(1);
+            }
+            match opt_tier {
+                blaze_emit::OptTier::FastDev => {
+                    *fast_dev_bodies = fast_dev_bodies.saturating_add(1);
+                }
+                blaze_emit::OptTier::Balanced | blaze_emit::OptTier::Release => {
+                    *balanced_bodies = balanced_bodies.saturating_add(1);
+                }
+            }
+            true
+        }
+        super::bundle_hot::HotRowDecision::SkipColdLazy => {
+            *cold_skipped = cold_skipped.saturating_add(1);
+            false
+        }
+    }
 }
 
 impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
@@ -226,12 +292,33 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
             .saturating_add(*self.cached)
             .saturating_add(*self.unkeyed)
             .saturating_add(*self.stubs)
+            .saturating_add(*self.cold_skipped)
     }
 
     fn run_serial_row(&mut self, row: usize) -> Result<(), CliError> {
         let tabled = self.walk.tabled(row);
         let symbol = self.walk.symbol(row);
         let kind = self.walk.kind(row);
+        if let Some(policy) = self.hot_filter
+            && !admit_hot_row(
+                policy,
+                self.hot_crate_names.as_ref(),
+                self.row_depths.as_slice(),
+                row,
+                self.root_count,
+                symbol,
+                tabled,
+                kind,
+                self.hot_selected,
+                self.cold_skipped,
+                self.pgo_hot_hits,
+                self.fast_dev_bodies,
+                self.balanced_bodies,
+            )
+        {
+            with alloc = self.heap.alloc() { self.outcomes.push(RowOutcome::SkippedColdLazy); }
+            return Ok(());
+        }
         let proof = self.ids.runnable(tabled).map_err(|why| {
             let krate = crate_of_item(self.list, tabled, self.heap.alloc());
             box_err(
@@ -281,6 +368,9 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
             self.heap.shared(),
         );
         *self.verify_ns = self.verify_ns.saturating_add(verify_maker.verify_ns);
+        if self.hot_filter.is_some() {
+            propagate_row_depths(self.row_depths, row, self.walk.len());
+        }
         let verified_closed = verify_maker.last_verified_closed;
         drop(verify_maker);
         match step {
@@ -450,6 +540,28 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
         let tabled = self.walk.tabled(row);
         let symbol = self.walk.symbol(row);
         let kind = self.walk.kind(row);
+        if let Some(policy) = self.hot_filter
+            && !admit_hot_row(
+                policy,
+                self.hot_crate_names.as_ref(),
+                self.row_depths.as_slice(),
+                row,
+                self.root_count,
+                symbol,
+                tabled,
+                kind,
+                self.hot_selected,
+                self.cold_skipped,
+                self.pgo_hot_hits,
+                self.fast_dev_bodies,
+                self.balanced_bodies,
+            )
+        {
+            if let Some(slot) = self.par_outcomes.get_mut(rel) {
+                *slot = Some(RowOutcome::SkippedColdLazy);
+            }
+            return Ok(BatchWalkBegin::Done);
+        }
         let proof = self.ids.runnable(tabled).map_err(|why| {
             let krate = crate_of_item(self.list, tabled, self.heap.alloc());
             box_err(
@@ -498,6 +610,9 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
             });
         let resolved_lir_key = store.resolved_lir_key();
         drop(store);
+        if self.hot_filter.is_some() {
+            propagate_row_depths(self.row_depths, row, self.walk.len());
+        }
         if let Some(lk) = resolved_lir_key {
             with alloc = self.heap.alloc() { set_row_lir_key(self.row_lir_keys, row, lk); }
         }
@@ -736,6 +851,9 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                             self.heap,
                         )
                     })?;
+                if self.hot_filter.is_some() {
+                    propagate_row_depths(self.row_depths, row, self.walk.len());
+                }
                 let found_key = match finished.stepped.key() {
                     Some(content) if content == under => under,
                     other => {
@@ -827,6 +945,9 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                         ));
                     }
                 };
+                if self.hot_filter.is_some() {
+                    propagate_row_depths(self.row_depths, row, self.walk.len());
+                }
                 let outcome = match stepped {
                     Stepped::Found(key) => {
                         *self.cached += 1;
@@ -1026,6 +1147,13 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     unkeyed: &mut usize,
     stubs: &mut usize,
     verify_ns: &mut u64,
+    hot_selected: &mut usize,
+    cold_skipped: &mut usize,
+    pgo_hot_hits: &mut usize,
+    fast_dev_bodies: &mut usize,
+    balanced_bodies: &mut usize,
+    hot_filter: Option<&super::bundle_hot::HotBundlePolicy>,
+    row_depths: &mut Vec<u32, SharedAlloc<'static>>,
     top_stats: Option<&mut CompileTopStats>,
     lto_lir_capture: Option<(ExportLtoMachine, LtoProducerId, EmitMode)>,
     watch: &dyn blaze_screen::Watch,
@@ -1051,6 +1179,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
         heap,
     );
 
+    let hot_crate_names = hot_filter.map(|_| build_crate_name_map(list, heap.alloc()));
     let mut host = ExportWalkHost {
         start_row,
         root_count,
@@ -1084,6 +1213,14 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
         unkeyed,
         stubs,
         verify_ns,
+        hot_selected,
+        cold_skipped,
+        pgo_hot_hits,
+        fast_dev_bodies,
+        balanced_bodies,
+        hot_filter,
+        hot_crate_names,
+        row_depths,
         top_stats,
         lto_lir_capture,
         put_flusher: ExportPutFlusher::new(EXPORT_PUT_FLUSH_BATCH),
@@ -1181,6 +1318,11 @@ pub(super) struct ExportWalkCounts {
     pub(super) unkeyed: usize,
     pub(super) stubs: usize,
     pub(super) verify_ns: u64,
+    pub(super) hot_selected: usize,
+    pub(super) cold_skipped: usize,
+    pub(super) pgo_hot_hits: usize,
+    pub(super) fast_dev_bodies: usize,
+    pub(super) balanced_bodies: usize,
 }
 
 /// Read-only command and walk inputs for [`run_export_walk_phase`], statically requiring
@@ -1208,6 +1350,7 @@ pub(super) struct WalkInputs<'r, 'f, 'p, 'n, 's> {
     pub(super) export_verified_id: blaze_ids::ContentId,
     pub(super) lto_producer_digest: [u8; 32],
     pub(super) walk_lto_capture: Option<(ExportLtoMachine, LtoProducerId, EmitMode)>,
+    pub(super) hot_filter: Option<&'r super::bundle_hot::HotBundlePolicy>,
     pub(super) phases: &'r Phases,
     pub(super) watch: &'r dyn blaze_screen::Watch,
     pub(super) bin_label: &'r str,
@@ -1246,8 +1389,19 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
 ) -> Result<u64, CliError> {
     let ids: &crate::run_ids::RunIds<'_> = &**inputs.ids;
     let mut serial_made_buf: AVec<'_, u8> = Vec::new_in(inputs.heap.alloc());
+    let mut row_depths: Vec<u32, SharedAlloc<'static>> = Vec::new_in(inputs.heap.shared());
+    if inputs.hot_filter.is_some() {
+        row_depths.resize(state.walk.len(), 0);
+    }
+    let hot_crate_names = inputs.hot_filter.map(|_| build_crate_name_map(inputs.list, inputs.heap.alloc()));
     let walk_began = inputs.phases.now();
     let mut uncached_verifies = 0usize;
+    let codegen_workers = u32::try_from(inputs.export_workers.max(1)).unwrap_or(u32::MAX);
+    let _codegen_phase = crate::code_pool::enter_active_phase(
+        crate::code_pool::BuildPhase::Codegen,
+        codegen_workers,
+        "export_walk",
+    );
     report_build_activity(inputs.watch, "compiling", inputs.bin_label, Some((0, state.walk.len())), 1, "lowering", 0);
     {
         let _walk_span = inputs.cx.span("export: walk reachable functions");
@@ -1289,6 +1443,13 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
                     &mut state.counts.unkeyed,
                     &mut state.counts.stubs,
                     &mut state.counts.verify_ns,
+                    &mut state.counts.hot_selected,
+                    &mut state.counts.cold_skipped,
+                    &mut state.counts.pgo_hot_hits,
+                    &mut state.counts.fast_dev_bodies,
+                    &mut state.counts.balanced_bodies,
+                    inputs.hot_filter,
+                    &mut row_depths,
                     state.top_stats.as_mut(),
                     inputs.walk_lto_capture,
                     inputs.watch,
@@ -1316,6 +1477,26 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
             let tabled = state.walk.tabled(row);
             let symbol = state.walk.symbol(row);
             let kind = state.walk.kind(row);
+            if let Some(policy) = inputs.hot_filter
+                && !admit_hot_row(
+                    policy,
+                    hot_crate_names.as_ref(),
+                    row_depths.as_slice(),
+                    row,
+                    inputs.root_count,
+                    symbol,
+                    tabled,
+                    kind,
+                    &mut state.counts.hot_selected,
+                    &mut state.counts.cold_skipped,
+                    &mut state.counts.pgo_hot_hits,
+                    &mut state.counts.fast_dev_bodies,
+                    &mut state.counts.balanced_bodies,
+                )
+            {
+                with alloc = inputs.heap.alloc() { state.outcomes.push(RowOutcome::SkippedColdLazy); }
+                continue;
+            }
             let proof = ids.runnable(tabled).map_err(|why| {
                 let krate = crate_of_item(inputs.list, tabled, inputs.heap.alloc());
                 box_err(
@@ -1366,6 +1547,9 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
             );
             uncached_verifies = uncached_verifies.saturating_add(verify_maker.uncached_verifies);
             state.counts.verify_ns = state.counts.verify_ns.saturating_add(verify_maker.verify_ns);
+            if inputs.hot_filter.is_some() {
+                propagate_row_depths(&mut row_depths, row, state.walk.len());
+            }
             let verified_closed = verify_maker.last_verified_closed;
             drop(verify_maker);
             match step {

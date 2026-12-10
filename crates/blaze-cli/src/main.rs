@@ -708,6 +708,10 @@ pub(crate) struct Flags<'a> {
     pub(crate) compile_all: bool,
     /// `--bundle`: build a self-contained JIT executable.
     pub(crate) bundle: bool,
+    /// `--bundle-hot`: compile ONLY PGO-hot/entry symbols in parallel and leave cold symbols lazy.
+    pub(crate) bundle_hot: bool,
+    /// `--fast-dev`: skip expensive multi-pass optimization on cold/dev functions (`OptTier::FastDev`).
+    pub(crate) fast_dev: bool,
     /// `--emit=jit|precompiled|bundle|standalone`: canonical build output mode ADT.
     pub(crate) emit: Option<blaze_api::EmitMode>,
     /// Link mode for `EmitMode::Standalone` (`Full` default on `--release`, `Incremental` on dev).
@@ -810,6 +814,8 @@ impl<'a> Flags<'a> {
             patch_no_activate_got: false,
             compile_all: false,
             bundle: false,
+            bundle_hot: false,
+            fast_dev: false,
             emit: None,
             link_mode: None,
             lto_mode: None,
@@ -1244,6 +1250,12 @@ pub(crate) fn parse_flags_in<'a>(
     if parsed.flag("bundle") {
         flags.bundle = true;
     }
+    if parsed.flag("bundle-hot") {
+        flags.bundle_hot = true;
+    }
+    if parsed.flag("fast-dev") {
+        flags.fast_dev = true;
+    }
     if let Some(lto_raw) = parsed.opt("lto") {
         let Some(lto) = blaze_api::LtoMode::parse(lto_raw) else {
             return Err(CliError::Usage("invalid `--lto` mode (valid: `thin`, `full`)"));
@@ -1254,9 +1266,9 @@ pub(crate) fn parse_flags_in<'a>(
         let profile = if flags.release { blaze_api::Profile::Release } else { blaze_api::Profile::Dev };
         let emit_mode = blaze_api::EmitMode::parse_cli_shorthand(emit_raw, profile)
             .map_err(CliError::Usage)?;
-        if flags.jit || flags.compile_all || flags.bundle || flags.aot_experimental {
+        if flags.jit || flags.compile_all || flags.bundle || flags.bundle_hot || flags.aot_experimental {
             return Err(CliError::Usage(
-                "pass either `--emit=<mode>` or legacy `--jit`/`--compile-all`/`--bundle`/`--aot-experimental`, not both",
+                "pass either `--emit=<mode>` or legacy `--jit`/`--compile-all`/`--bundle`/`--bundle-hot`/`--aot-experimental`, not both",
             ));
         }
         let emit_mode = match emit_mode {
@@ -1960,7 +1972,7 @@ fn command(
         "deploy" => deploy::command(cx, args, fs, env, net, &clock, out, heap),
         "login" => auth_command::run_login(cx, args, fs, env, rng, out, heap),
         "logout" => auth_command::run_logout(cx, args, fs, env, out, heap),
-        "self" => bin_shelf::run_self_command(cx, args, env, &clock, out, heap),
+        "self" => bin_shelf::run_self_command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "update" => env_cmd::run_update(cx, args, fs, env, &clock, out, err, heap),
         "env" => env_cmd::run_env(cx, args, fs, env, &clock, out, err, heap),
         "home" => env_cmd::run_home(cx, args, fs, env, out, heap),
