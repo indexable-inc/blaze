@@ -141,6 +141,8 @@ MbStr mb_mangle_inst_name(MbArena *arena, MbStr base, MbType *const *args, size_
     return res;
 }
 
+static MbStr *clone_segs_subst(MbArena *arena, const MbStr *segs, size_t count, const MbSubst *s);
+
 MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s) {
     MbType *out;
     size_t i;
@@ -162,8 +164,7 @@ MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s) 
     out->resolved_sym_idx = ty->resolved_sym_idx;
 
     if (ty->path_seg_count > 0u) {
-        out->path_segs = (MbStr *)mb_arena_alloc_array(arena, ty->path_seg_count, sizeof(MbStr), 8u);
-        memcpy(out->path_segs, ty->path_segs, ty->path_seg_count * sizeof(MbStr));
+        out->path_segs = clone_segs_subst(arena, ty->path_segs, ty->path_seg_count, s);
     }
     if (ty->type_arg_count > 0u) {
         out->type_args = (MbType **)mb_arena_alloc_array(arena, ty->type_arg_count, sizeof(MbType *), 8u);
@@ -173,6 +174,13 @@ MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s) 
     }
     if (ty->inner != NULL) {
         out->inner = mb_clone_type_subst(arena, ty->inner, s);
+        /* Collapse `&N` where `N: ?Sized` substituted to `[T]` (represented as MB_TY_SLICE) */
+        if (s != NULL && ty->kind == MB_TY_REF &&
+            (ty->inner->kind == MB_TY_TYPE_PARAM || ty->inner->kind == MB_TY_NAMED) &&
+            out->inner != NULL && out->inner->kind == MB_TY_SLICE) {
+            out->inner->is_mut = ty->is_mut;
+            return out->inner;
+        }
     }
     if (s != NULL && ty->kind == MB_TY_ARRAY && ty->array_len_const.len > 0u) {
         const MbType *rep = subst_lookup(s, ty->array_len_const);

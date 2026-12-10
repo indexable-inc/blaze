@@ -25,21 +25,35 @@ and CompCert using only the six ISO C99 headers (`<stdint.h>`, `<stddef.h>`, `<s
 # 1. Build mblaze (strict ISO C99 + ASan/UBSan)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -fsanitize=address,undefined \
   tools/mblaze/src/arena.c tools/mblaze/src/lexer.c tools/mblaze/src/macro.c \
-  tools/mblaze/src/clone.c tools/mblaze/src/parser.c tools/mblaze/src/resolve.c \
+  tools/mblaze/src/clone.c tools/mblaze/src/const_eval.c tools/mblaze/src/trait_solver.c \
+  tools/mblaze/src/parser.c tools/mblaze/src/resolve.c \
   tools/mblaze/src/emit_c99.c tools/mblaze/src/main.c -o /tmp/mblaze
 
-# 2. Run full suite (18/18 tests incl. 5 real crates live + 16 leaf .o + 6 full real crates .o + 5-mod harness)
+# 2. Run full suite (20/20 tests incl. 10 real crates live + 16 leaf .o + 11 full real crates .o + 5-mod harness)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/tests/verify_stage0.c -o /tmp/verify_stage0
 /tmp/verify_stage0 --ladder /tmp/mblaze tools/mblaze cc -fsanitize=address,undefined
 
-# 3. Run zero-dep DDC SHA-256 chain verifier across all 40 targets (pass --cc1 clang --cc2 gcc-14 for 2-family DDC)
+# 3. Run zero-dep DDC SHA-256 chain verifier across all 47 targets (pass --cc1 clang --cc2 gcc-14 for 2-family DDC)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/src/verify_chain.c -o /tmp/verify_chain
 /tmp/verify_chain
 ```
 
-## Implemented Subset (Stage 0 + M2 + Rung 1..3 + Wave D + Wave E)
+## Implemented Subset (Stage 0 + M2 + Rung 1..3 + Wave D + Wave E + Wave F)
+
+- **Wired Engines & Runtime Shims (Wave F):**
+  - `src/const_eval.{h,c}` wired into `resolve.c` / `emit_c99.c` for compile-time `const fn` &
+    inherent enum `const fn` methods, const struct/enum/array initializers, and `const` array
+    lengths (`PackageEdition::BLAZE_DEFAULT`, `const N: usize = ...`).
+  - `src/trait_solver.{h,c}` wired into `resolve.c` / `emit_c99.c` for `Deref::deref` auto-deref
+    method resolution and associated type projections (`F::Bits`, `Self::Target`).
+  - `runtime/mblaze_intrinsics.h` + `runtime/mblaze_atomics.h` included by every emitted C99 unit
+    (hardware/portable atomics including `compare_exchange`/`fetch_{add,sub,and,or,xor}`, bit ops,
+    unaligned loads/stores, big/little-endian `from_be_bytes`/`to_be_bytes`).
+  - ISO C99 sret `[T; N]` return lowering, `[T; 0]` pedantic-safe sizing, `FnMut` mutable-pointer
+    closure captures, full `chunks`/`chunks_exact`/`chunks_exact_mut`/`zip`/`rev`/`take_while`/
+    `filter`/`fold`/`count`/`first_chunk::<N>`/`get_mut` slice & iterator lowering.
 
 - **Multi-Crate & Macros:** Repeatable `--extern <name>=<path>` cross-crate loader with isolated
   `crate::` roots, `pub use` re-exports, `use Enum::*;` glob variant imports, order-independent

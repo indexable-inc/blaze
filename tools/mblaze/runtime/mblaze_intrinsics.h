@@ -1390,6 +1390,7 @@ static inline int16_t mb_read_unaligned_i16(const void *p) {
     return v;
 }
 
+#ifndef MBLAZE_CORE_H
 static inline int32_t mb_read_unaligned_i32(const void *p) {
     int32_t v = 0;
     memcpy(&v, p, sizeof(v));
@@ -1401,6 +1402,7 @@ static inline int64_t mb_read_unaligned_i64(const void *p) {
     memcpy(&v, p, sizeof(v));
     return v;
 }
+#endif
 
 static inline ptrdiff_t mb_read_unaligned_isize(const void *p) {
     ptrdiff_t v = 0;
@@ -1411,8 +1413,10 @@ static inline ptrdiff_t mb_read_unaligned_isize(const void *p) {
 static inline void mb_write_unaligned_usize(void *p, size_t v) { memcpy(p, &v, sizeof(v)); }
 static inline void mb_write_unaligned_i8(void *p, int8_t v) { memcpy(p, &v, sizeof(v)); }
 static inline void mb_write_unaligned_i16(void *p, int16_t v) { memcpy(p, &v, sizeof(v)); }
+#ifndef MBLAZE_CORE_H
 static inline void mb_write_unaligned_i32(void *p, int32_t v) { memcpy(p, &v, sizeof(v)); }
 static inline void mb_write_unaligned_i64(void *p, int64_t v) { memcpy(p, &v, sizeof(v)); }
+#endif
 static inline void mb_write_unaligned_isize(void *p, ptrdiff_t v) { memcpy(p, &v, sizeof(v)); }
 
 /* Volatile scalar & byte-wise reads/writes + non-elidable volatile zeroize */

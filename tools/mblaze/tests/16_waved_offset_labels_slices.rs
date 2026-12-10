@@ -23,7 +23,7 @@ fn classify_bytes(bs: &[u8]) -> i64 {
     match bs {
         [b'\r', b'\n', ..] => 2,
         [b'\n', ..] => 1,
-        [a, b] => (a as i64) + (b as i64),
+        [a, b] => (*a as i64) + (*b as i64),
         _ => 0,
     }
 }

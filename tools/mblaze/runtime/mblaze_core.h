@@ -444,6 +444,24 @@ static inline uint64_t mb_from_le_bytes_u64(const uint8_t b[8]) {
            ((uint64_t)b[7] << 56u);
 }
 
+static inline uint32_t mb_from_be_bytes_u32(const uint8_t b[4]) {
+    return ((uint32_t)b[0] << 24u) |
+           ((uint32_t)b[1] << 16u) |
+           ((uint32_t)b[2] << 8u) |
+           ((uint32_t)b[3]);
+}
+
+static inline uint64_t mb_from_be_bytes_u64(const uint8_t b[8]) {
+    return ((uint64_t)b[0] << 56u) |
+           ((uint64_t)b[1] << 48u) |
+           ((uint64_t)b[2] << 40u) |
+           ((uint64_t)b[3] << 32u) |
+           ((uint64_t)b[4] << 24u) |
+           ((uint64_t)b[5] << 16u) |
+           ((uint64_t)b[6] << 8u) |
+           ((uint64_t)b[7]);
+}
+
 /* -------------------------------------------------------------------------
  * Portable ISO C99 integer intrinsics (power-of-two, rotate, saturating, wrapping)
  * ------------------------------------------------------------------------- */

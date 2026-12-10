@@ -330,9 +330,11 @@ static bool build_mblaze(
         sizeof(cmd),
         "%s -std=c99 %s -Wall -Wextra -Werror -Wpedantic -Wconversion "
         "%s/src/arena.c %s/src/lexer.c %s/src/macro.c %s/src/clone.c "
+        "%s/src/const_eval.c %s/src/trait_solver.c "
         "%s/src/parser.c %s/src/resolve.c %s/src/emit_c99.c %s/src/main.c -o %s",
         cc_bin, opt_flag,
         mblaze_dir, mblaze_dir, mblaze_dir, mblaze_dir,
+        mblaze_dir, mblaze_dir,
         mblaze_dir, mblaze_dir, mblaze_dir, mblaze_dir,
         out_bin
     );
@@ -347,7 +349,7 @@ typedef struct ChainTarget {
     const char *path;
     bool is_lib;
     bool relative_to_mblaze_dir;
-    int extern_mode; /* 0=none, 1=rung2, 2=wavee 5 real crates, 3=blaze_unicode */
+    int extern_mode; /* 0=none, 1=rung2, 2=wavee 5 crates, 3=blaze_unicode, 4=wavef 5 crates, 5=blaze_int */
     bool harness_obj;
 } ChainTarget;
 
@@ -370,6 +372,8 @@ static const ChainTarget TARGETS[] = {
     { "Wave D",  "tests/16_waved_offset_labels_slices.rs",     false, true,  0, false },
     { "Wave E",  "tests/17_wavee_full_crates.rs",              false, true,  0, false },
     { "Wave E",  "tests/18_wavee_live_real_crates.rs",         false, true,  2, false },
+    { "Wave F",  "tests/19_wavef_engines_and_crates.rs",       false, true,  0, false },
+    { "Wave F",  "tests/20_wavef_live_foundation_crates.rs",   false, true,  4, false },
     { "Rung 1a", "crates/blaze-mem/src/align.rs",              true,  false, 0, true  },
     { "Rung 1b", "crates/blaze-mem/src/racy.rs",               true,  false, 0, true  },
     { "Rung 1a", "crates/blaze-own/src/found.rs",              true,  false, 0, false },
@@ -391,7 +395,12 @@ static const ChainTarget TARGETS[] = {
     { "Wave E",  "crates/blaze-unicode/src/lib.rs",            true,  false, 0, false },
     { "Wave E",  "crates/blaze-phf/src/lib.rs",                true,  false, 0, false },
     { "Wave E",  "crates/blaze-int/src/lib.rs",                true,  false, 0, false },
-    { "Wave E",  "crates/rustc_lexer/src/lib.rs",              true,  false, 3, false }
+    { "Wave E",  "crates/rustc_lexer/src/lib.rs",              true,  false, 3, false },
+    { "Wave F",  "crates/blaze-rng/src/lib.rs",                true,  false, 0, false },
+    { "Wave F",  "crates/blaze-leb128/src/lib.rs",             true,  false, 0, false },
+    { "Wave F",  "crates/blaze-memchr/src/lib.rs",             true,  false, 5, false },
+    { "Wave F",  "crates/blaze-bitflags/src/lib.rs",           true,  false, 0, false },
+    { "Wave F",  "crates/blaze-sha256/src/lib.rs",             true,  false, 0, false }
 };
 
 int main(int argc, char **argv) {
@@ -538,6 +547,19 @@ int main(int argc, char **argv) {
         } else if (TARGETS[i].extern_mode == 3) {
             n = snprintf(ext_flags, sizeof(ext_flags),
                          "--extern blaze_unicode=crates/blaze-unicode/src/lib.rs ");
+            if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
+        } else if (TARGETS[i].extern_mode == 4) {
+            n = snprintf(ext_flags, sizeof(ext_flags),
+                         "--extern blaze_rng=crates/blaze-rng/src/lib.rs "
+                         "--extern blaze_leb128=crates/blaze-leb128/src/lib.rs "
+                         "--extern blaze_int=crates/blaze-int/src/lib.rs "
+                         "--extern blaze_memchr=crates/blaze-memchr/src/lib.rs "
+                         "--extern blaze_bitflags=crates/blaze-bitflags/src/lib.rs "
+                         "--extern blaze_sha256=crates/blaze-sha256/src/lib.rs ");
+            if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
+        } else if (TARGETS[i].extern_mode == 5) {
+            n = snprintf(ext_flags, sizeof(ext_flags),
+                         "--extern blaze_int=crates/blaze-int/src/lib.rs ");
             if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
         } else {
             ext_flags[0] = '\0';
