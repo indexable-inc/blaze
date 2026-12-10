@@ -97,6 +97,7 @@ pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
     include_bytes!("hv_pure.rs"),
     include_bytes!("hv_macos.rs"),
     include_bytes!("hv_linux_kvm.rs"),
+    include_bytes!("hv_windows_whpx.rs"),
 ];
 
 mod errno;
@@ -182,6 +183,10 @@ pub mod hv_macos;
 /// Thin Linux ARM64 `/dev/kvm` driver with `AnonymousPrivateGuestRam`.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub mod hv_linux_kvm;
+
+/// Thin Windows Hypervisor Platform (`WHPX`) normalized driver over `windows::whpx`.
+#[cfg(target_os = "windows")]
+pub mod hv_windows_whpx;
 
 #[cfg(windows)]
 pub mod windows;

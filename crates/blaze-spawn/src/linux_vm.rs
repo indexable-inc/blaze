@@ -236,14 +236,15 @@ impl<'a> GuestAddressSpace<'a> {
         }
         let aligned_len = page_align_up(len, LINUX_PAGE_SIZE).ok_or(ENOMEM)?;
         let end = start.checked_add(aligned_len).ok_or(ENOMEM)?;
+        if !self.is_range_fully_mapped(start, end) {
+            return Err(ENOMEM);
+        }
 
         let mut next_vmas = AVec::with_capacity_in(self.vmas.len() + 2, self.alloc);
-        let mut matched_any = false;
         for vma in self.vmas.iter() {
             if vma.end <= start || vma.start >= end {
                 next_vmas.push(vma.clone());
             } else {
-                matched_any = true;
                 if vma.start < start {
                     next_vmas.push(Vma {
                         start: vma.start,
@@ -273,14 +274,32 @@ impl<'a> GuestAddressSpace<'a> {
                 }
             }
         }
-        if !matched_any {
-            return Err(ENOMEM);
-        }
         if next_vmas.len() > MAX_VMAS {
             return Err(ENOMEM);
         }
         self.vmas = next_vmas;
         Ok(())
+    }
+
+    /// Returns `true` iff every byte in `[start..end)` is covered by contiguous VMAs.
+    pub fn is_range_fully_mapped(&self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return true;
+        }
+        let mut cursor = start;
+        let idx = self.vmas.partition_point(|v| v.end <= start);
+        for vma in &self.vmas[idx..] {
+            if vma.start > cursor {
+                return false;
+            }
+            if vma.end > cursor {
+                cursor = vma.end;
+                if cursor >= end {
+                    return true;
+                }
+            }
+        }
+        cursor >= end
     }
 
     /// Drops resident physical pages in `[start..end)` (used by `MADV_DONTNEED` / `MADV_FREE` and `munmap`).

@@ -209,6 +209,7 @@ type FnVcpuGetReg = unsafe extern "C" fn(HvVcpuId, HvReg, *mut u64) -> HvReturn;
 type FnVcpuSetReg = unsafe extern "C" fn(HvVcpuId, HvReg, u64) -> HvReturn;
 type FnVcpuGetSysReg = unsafe extern "C" fn(HvVcpuId, HvSysReg, *mut u64) -> HvReturn;
 type FnVcpuSetSysReg = unsafe extern "C" fn(HvVcpuId, HvSysReg, u64) -> HvReturn;
+type FnVcpuSetVtimerMask = unsafe extern "C" fn(HvVcpuId, bool) -> HvReturn;
 
 #[derive(Clone, Copy)]
 struct HvApi {
@@ -224,6 +225,7 @@ struct HvApi {
     vcpu_set_reg: FnVcpuSetReg,
     vcpu_get_sys_reg: FnVcpuGetSysReg,
     vcpu_set_sys_reg: FnVcpuSetSysReg,
+    vcpu_set_vtimer_mask: FnVcpuSetVtimerMask,
 }
 
 const RTLD_LAZY: c_int = 1;
@@ -267,6 +269,7 @@ impl HvApi {
             vcpu_set_reg: load_sym(handle, c"hv_vcpu_set_reg")?,
             vcpu_get_sys_reg: load_sym(handle, c"hv_vcpu_get_sys_reg")?,
             vcpu_set_sys_reg: load_sym(handle, c"hv_vcpu_set_sys_reg")?,
+            vcpu_set_vtimer_mask: load_sym(handle, c"hv_vcpu_set_vtimer_mask")?,
         })
     }
 }
@@ -281,8 +284,8 @@ pub struct HvVm {
 
 impl HvVm {
     /// Creates the process's `Hypervisor.framework` VM instance.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::noalloc(trusted = "Hypervisor.framework hv_vm_create C fn pointer")]
+    #[blaze::nopanic(trusted = "Hypervisor.framework hv_vm_create C fn pointer")]
     pub fn create() -> Result<HvVm, HvMacosError> {
         let api = HvApi::load()?;
         // SAFETY: `hv_vm_create(NULL)` creates a VM with default configuration.
@@ -292,11 +295,12 @@ impl HvVm {
 
     /// Explicitly destroys the VM, surfacing any `hv_vm_destroy` failure so the caller can invoke
     /// [`AnonymousPrivateGuestRam::leak_on_teardown_failure`] if teardown fails (per `hvbox.md`).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::noalloc(trusted = "Hypervisor.framework hv_vm_destroy C fn pointer")]
+    #[blaze::nopanic(trusted = "Hypervisor.framework hv_vm_destroy C fn pointer")]
     pub fn destroy(mut self) -> Result<(), HvMacosError> {
         self.destroyed = true;
-        // SAFETY: Consuming `self` proves all borrowed `HvVcpu<'_>` handles have already dropped.
+        // SAFETY: `HvVcpu<'_>` borrows `&HvVm` and must not be leaked; `hv_vm_destroy` returns
+        // an error code (`HV_BUSY`) if any vCPU is still attached.
         check_hv(unsafe { (self.api.vm_destroy)() })
     }
 
@@ -310,8 +314,8 @@ impl HvVm {
     ///    (calling [`AnonymousPrivateGuestRam::leak_on_teardown_failure`] if destroy fails).
     /// 2. Ensure no Rust slice borrows (`as_slice`/`as_mut_slice`) of `ram` overlap concurrent
     ///    guest vCPU execution (`HvVcpu::run`).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::noalloc(trusted = "Hypervisor.framework hv_vm_map C fn pointer")]
+    #[blaze::nopanic(trusted = "Hypervisor.framework hv_vm_map C fn pointer")]
     pub unsafe fn map_ipa(
         &self,
         ram: &AnonymousPrivateGuestRam,
@@ -332,8 +336,8 @@ impl HvVm {
     }
 
     /// Unmaps `[guest_ipa .. guest_ipa + size_in_bytes)` from stage-2 guest physical space.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::noalloc(trusted = "Hypervisor.framework hv_vm_unmap C fn pointer")]
+    #[blaze::nopanic(trusted = "Hypervisor.framework hv_vm_unmap C fn pointer")]
     pub fn unmap_ipa(&self, guest_ipa: u64, size_in_bytes: u64) -> Result<(), HvMacosError> {
         let mask = HV_PAGE_SIZE_16K - 1;
         if size_in_bytes == 0 || (guest_ipa & mask) != 0 || (size_in_bytes & mask) != 0 {
@@ -346,8 +350,8 @@ impl HvVm {
     }
 
     /// Updates stage-2 permissions on `[guest_ipa .. guest_ipa + size_in_bytes)` (e.g., W^X JIT).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::noalloc(trusted = "Hypervisor.framework hv_vm_protect C fn pointer")]
+    #[blaze::nopanic(trusted = "Hypervisor.framework hv_vm_protect C fn pointer")]
     pub fn protect_ipa(
         &self,
         guest_ipa: u64,
@@ -365,8 +369,8 @@ impl HvVm {
     }
 
     /// Creates one vCPU on the calling thread scoped to `&self` so it always drops before `hv_vm_destroy`.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::noalloc(trusted = "Hypervisor.framework hv_vcpu_create C fn pointer")]
+    #[blaze::nopanic(trusted = "Hypervisor.framework hv_vcpu_create C fn pointer")]
     pub fn create_vcpu(&self) -> Result<HvVcpu<'_>, HvMacosError> {
         let mut id: HvVcpuId = 0;
         let mut exit_ptr: *mut HvVcpuExit = core::ptr::null_mut();
@@ -399,28 +403,47 @@ pub struct HvVcpu<'v> {
 
 impl HvVcpu<'_> {
     /// Runs the vCPU until the next VM exit and returns the normalized [`HvExit`].
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::noalloc(trusted = "Hypervisor.framework hv_vcpu_run C fn pointer")]
+    #[blaze::nopanic(trusted = "Hypervisor.framework hv_vcpu_run C fn pointer")]
     pub fn run(&mut self) -> Result<HvExit, HvMacosError> {
         // SAFETY: `self.id` is a live vCPU owned by this thread on the live VM `self.vm`.
         check_hv(unsafe { (self.vm.api.vcpu_run)(self.id) })?;
-        // SAFETY: `hv_vcpu_create` populated `self.exit` with a kernel-mapped `hv_vcpu_exit_t`
-        // valid for the lifetime of this vCPU; volatile read prevents compiler caching across runs.
-        let raw = unsafe { core::ptr::read_volatile(self.exit.as_ptr()) };
-        Ok(match raw.reason {
-            HV_EXIT_REASON_EXCEPTION => HvExit::Exception {
-                syndrome: raw.exception.syndrome,
-                virtual_address: raw.exception.virtual_address,
-                physical_address: raw.exception.physical_address,
-            },
+        let ptr = self.exit.as_ptr();
+        // SAFETY: `hv_vcpu_create` populated `self.exit` with a kernel-mapped `hv_vcpu_exit_t`;
+        // read `reason` field directly (never reading implicit struct padding) and read
+        // `exception` fields only when `reason == HV_EXIT_REASON_EXCEPTION`.
+        let reason = unsafe { core::ptr::read_volatile(&raw const (*ptr).reason) };
+        Ok(match reason {
+            HV_EXIT_REASON_EXCEPTION => {
+                // SAFETY: Kernel populates `exception` whenever `reason == HV_EXIT_REASON_EXCEPTION`.
+                let (syndrome, virtual_address, physical_address) = unsafe {
+                    (
+                        core::ptr::read_volatile(&raw const (*ptr).exception.syndrome),
+                        core::ptr::read_volatile(&raw const (*ptr).exception.virtual_address),
+                        core::ptr::read_volatile(&raw const (*ptr).exception.physical_address),
+                    )
+                };
+                HvExit::Exception { syndrome, virtual_address, physical_address }
+            }
             HV_EXIT_REASON_VTIMER_ACTIVATED => HvExit::VTimer,
             HV_EXIT_REASON_CANCELED => HvExit::Interrupted,
             other => HvExit::Unknown { code: other },
         })
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    /// Sets or clears the virtual timer interrupt mask (`hv_vcpu_set_vtimer_mask`).
+    ///
+    /// Hypervisor.framework automatically masks the vtimer on [`HvExit::VTimer`]; call
+    /// `set_vtimer_mask(false)` to re-arm subsequent timer exits.
+    #[blaze::noalloc(trusted = "Hypervisor.framework hv_vcpu_set_vtimer_mask C fn pointer")]
+    #[blaze::nopanic(trusted = "Hypervisor.framework hv_vcpu_set_vtimer_mask C fn pointer")]
+    pub fn set_vtimer_mask(&mut self, masked: bool) -> Result<(), HvMacosError> {
+        // SAFETY: `self.id` is a live vCPU owned by this thread.
+        check_hv(unsafe { (self.vm.api.vcpu_set_vtimer_mask)(self.id, masked) })
+    }
+
+    #[blaze::noalloc(trusted = "Hypervisor.framework hv_vcpu_get_reg C fn pointer")]
+    #[blaze::nopanic(trusted = "Hypervisor.framework hv_vcpu_get_reg C fn pointer")]
     pub fn get_reg(&self, reg: HvReg) -> Result<u64, HvMacosError> {
         let mut val = 0u64;
         // SAFETY: `self.id` is live and `val` is a writable stack slot.
@@ -428,15 +451,15 @@ impl HvVcpu<'_> {
         Ok(val)
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::noalloc(trusted = "Hypervisor.framework hv_vcpu_set_reg C fn pointer")]
+    #[blaze::nopanic(trusted = "Hypervisor.framework hv_vcpu_set_reg C fn pointer")]
     pub fn set_reg(&mut self, reg: HvReg, val: u64) -> Result<(), HvMacosError> {
         // SAFETY: `self.id` is live and `set_reg` modifies only guest architectural state.
         check_hv(unsafe { (self.vm.api.vcpu_set_reg)(self.id, reg, val) })
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::noalloc(trusted = "Hypervisor.framework hv_vcpu_get_sys_reg C fn pointer")]
+    #[blaze::nopanic(trusted = "Hypervisor.framework hv_vcpu_get_sys_reg C fn pointer")]
     pub fn get_sys_reg(&self, reg: HvSysReg) -> Result<u64, HvMacosError> {
         let mut val = 0u64;
         // SAFETY: `self.id` is live and `val` is a writable stack slot.
@@ -444,8 +467,8 @@ impl HvVcpu<'_> {
         Ok(val)
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::noalloc(trusted = "Hypervisor.framework hv_vcpu_set_sys_reg C fn pointer")]
+    #[blaze::nopanic(trusted = "Hypervisor.framework hv_vcpu_set_sys_reg C fn pointer")]
     pub fn set_sys_reg(&mut self, reg: HvSysReg, val: u64) -> Result<(), HvMacosError> {
         // SAFETY: `self.id` is live and `set_sys_reg` modifies only guest system registers.
         check_hv(unsafe { (self.vm.api.vcpu_set_sys_reg)(self.id, reg, val) })
@@ -474,7 +497,9 @@ impl HvVcpu<'_> {
         Ok(regs)
     }
 
-    /// Writes updated EL0 registers back into the vCPU before resuming execution.
+    /// Writes updated mutable EL0/EL1 execution registers (`x0..x30`, `pc`, `pstate`, `sp_el0`,
+    /// `tpidr_el0`, `elr_el1`, `spsr_el1`) back into the vCPU before resuming execution.
+    /// Read-only exception syndrome registers (`esr_el1`, `far_el1`) are left untouched.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn write_regs(&mut self, regs: &HvAarch64Regs) -> Result<(), HvMacosError> {

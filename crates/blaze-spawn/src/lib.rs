@@ -37,8 +37,11 @@ pub mod linux_sentry;
 /// V8-ready COW/lazy virtual memory, COW overlay VFS, descriptors, and zero-trust virtual sockets.
 pub mod linux_vm;
 pub mod request;
-/// Unified deterministic hypervisor Sentry core (`hvbox` macOS + KVM Linux) and pooled RPCs.
+/// Unified deterministic hypervisor Sentry core (`hvbox` macOS + KVM Linux + WHPX Windows) and pooled RPCs.
 pub mod sentry;
+/// Thin Windows Hypervisor Platform (`WHPX`) driver for [`LinuxSentry`] over `blaze-sys::windows::whpx`.
+#[cfg(target_os = "windows")]
+pub mod hv_windows_whpx;
 
 #[cfg(test)]
 mod linux_sentry_tests;

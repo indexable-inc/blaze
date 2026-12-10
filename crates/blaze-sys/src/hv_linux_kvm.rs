@@ -1,8 +1,8 @@
 //! Linux ARM64 `/dev/kvm` thin hypervisor driver with anonymous-private
 //! [`AnonymousPrivateGuestRam`] proof enforcement (`#![no_std]`, zero libc, raw syscalls only).
 //!
-//! Drives the exact same sans-IO `LinuxSentry::step` callback shape as [`crate::hv_macos`] and
-//! [`crate::windows::whpx`]:
+//! Drives the exact same sans-IO `LinuxSentry::step` callback shape as `crate::hv_macos` and
+//! `crate::hv_windows_whpx`:
 //! - Opens `/dev/kvm` via `crate::linux::openat`, verifies `KVM_GET_API_VERSION == 12`, creates
 //!   a VM (`KVM_CREATE_VM`), maps only validated [`AnonymousPrivateGuestRam`] regions via
 //!   `KVM_SET_USER_MEMORY_REGION`, initializes an ARM64 vCPU via `KVM_ARM_PREFERRED_TARGET` +
@@ -49,6 +49,7 @@ pub const KVM_EXIT_MMIO: u32 = 6;
 pub const KVM_EXIT_SHUTDOWN: u32 = 8;
 pub const KVM_EXIT_INTR: u32 = 10;
 pub const KVM_EXIT_SYSTEM_EVENT: u32 = 24;
+pub const KVM_SYSTEM_EVENT_SHUTDOWN: u32 = 1;
 
 /// ARM64 `KVM_GET_ONE_REG` / `KVM_SET_ONE_REG` register ID builders (`asm/kvm.h`).
 pub const KVM_REG_ARM64: u64 = 0x6000_0000_0000_0000;
@@ -359,6 +360,23 @@ impl KvmVm {
         Ok(())
     }
 
+    /// Clears a previously mapped KVM guest physical memory slot (`memory_size = 0`).
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn clear_user_memory_region(&self, slot: u32, guest_phys_addr: u64) -> Result<(), KvmError> {
+        let mut region = KvmUserspaceMemoryRegion {
+            slot,
+            flags: 0,
+            guest_phys_addr,
+            memory_size: 0,
+            userspace_addr: 0,
+        };
+        // SAFETY: `memory_size = 0` instructs KVM to delete `slot` without referencing host RAM.
+        unsafe { ioctl(self.vm_fd.fd(), KVM_SET_USER_MEMORY_REGION, (&raw mut region).cast()) }
+            .map_err(KvmError::Os)?;
+        Ok(())
+    }
+
     /// Creates and initializes one ARM64 KVM vCPU scoped to `&self`.
     #[blaze::noalloc]
     #[blaze::nopanic]
@@ -415,25 +433,52 @@ impl KvmVcpu<'_> {
             return Ok(HvExit::Interrupted);
         }
         res.map_err(KvmError::Os)?;
+        let hdr_ptr = self.run_ptr.as_ptr().cast::<KvmRunHeader>();
         // SAFETY: `self.run_ptr` is mapped for at least `size_of::<KvmRunHeader>()` bytes by `create_vcpu`;
-        // volatile read prevents compiler caching across `KVM_RUN` calls.
-        let hdr = unsafe { core::ptr::read_volatile(self.run_ptr.as_ptr().cast::<KvmRunHeader>()) };
-        Ok(match hdr.exit_reason {
-            KVM_EXIT_MMIO => HvExit::Mmio {
-                phys_addr: hdr.mmio.phys_addr,
-                data: hdr.mmio.data,
-                len: hdr.mmio.len,
-                is_write: hdr.mmio.is_write != 0,
-            },
+        // read `exit_reason` first and inspect payload fields only for the active exit variant.
+        let exit_reason = unsafe { core::ptr::read_volatile(&raw const (*hdr_ptr).exit_reason) };
+        Ok(match exit_reason {
+            KVM_EXIT_MMIO => {
+                // SAFETY: KVM populates `kvm_run.mmio` whenever `exit_reason == KVM_EXIT_MMIO`.
+                let (phys_addr, data, len, is_write) = unsafe {
+                    (
+                        core::ptr::read_volatile(&raw const (*hdr_ptr).mmio.phys_addr),
+                        core::ptr::read_volatile(&raw const (*hdr_ptr).mmio.data),
+                        core::ptr::read_volatile(&raw const (*hdr_ptr).mmio.len),
+                        core::ptr::read_volatile(&raw const (*hdr_ptr).mmio.is_write),
+                    )
+                };
+                HvExit::Mmio { phys_addr, data, len, is_write: is_write != 0 }
+            }
             KVM_EXIT_INTR => HvExit::Interrupted,
-            KVM_EXIT_SHUTDOWN | KVM_EXIT_SYSTEM_EVENT => HvExit::Shutdown,
+            KVM_EXIT_SHUTDOWN => HvExit::Shutdown,
+            KVM_EXIT_SYSTEM_EVENT => {
+                // SAFETY: `kvm_run.system_event.type` (`u32`) starts at union offset 32 (same as `mmio`).
+                let event_type = unsafe {
+                    core::ptr::read_volatile(self.run_ptr.as_ptr().add(32).cast::<u32>())
+                };
+                if event_type == KVM_SYSTEM_EVENT_SHUTDOWN {
+                    HvExit::Shutdown
+                } else {
+                    HvExit::Unknown { code: KVM_EXIT_SYSTEM_EVENT }
+                }
+            }
             KVM_EXIT_EXCEPTION | KVM_EXIT_HYPERCALL => HvExit::Exception {
-                syndrome: self.get_one_reg(KVM_SYSREG_ESR_EL1).unwrap_or(0),
-                virtual_address: self.get_one_reg(KVM_SYSREG_FAR_EL1).unwrap_or(0),
+                syndrome: self.get_one_reg(KVM_SYSREG_ESR_EL1)?,
+                virtual_address: self.get_one_reg(KVM_SYSREG_FAR_EL1)?,
                 physical_address: 0,
             },
             other => HvExit::Unknown { code: other },
         })
+    }
+
+    /// Writes MMIO read response bytes into `kvm_run.mmio.data` before resuming after an MMIO read exit.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn write_mmio_read_result(&mut self, data: [u8; 8]) {
+        let hdr_ptr = self.run_ptr.as_ptr().cast::<KvmRunHeader>();
+        // SAFETY: `self.run_ptr` is uniquely mapped RW for this vCPU and covers `KvmRunHeader`.
+        unsafe { core::ptr::write_volatile(&raw mut (*hdr_ptr).mmio.data, data) };
     }
 
     #[blaze::noalloc]
@@ -489,6 +534,9 @@ impl KvmVcpu<'_> {
         Ok(regs)
     }
 
+    /// Writes updated mutable EL0/EL1 execution registers (`x0..x30`, `pc`, `pstate`, `sp_el0`,
+    /// `tpidr_el0`, `elr_el1`, `spsr_el1`) back into the KVM vCPU before resuming execution.
+    /// Read-only exception syndrome registers (`esr_el1`, `far_el1`) are left untouched.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn write_regs(&mut self, regs: &HvAarch64Regs) -> Result<(), KvmError> {

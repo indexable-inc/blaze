@@ -48,8 +48,9 @@ use crate::linux_abi::{
     FIONCLEX, FIONREAD, FUTEX_BITSET_MATCH_ANY, FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_REQUEUE,
     FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE, FUTEX_WAKE_BITSET, LinuxCloneArgs, LinuxEpollEvent,
     LinuxIovec, LinuxItimerspec, LinuxMsghdr, LinuxPollfd, LinuxSigAction, LinuxStat, LinuxSysinfo,
-    LinuxTermios, LinuxTimespec, LinuxUtsname, LinuxWinsize, MADV_DONTNEED, MADV_FREE,
-    MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY,
+    LinuxTermios, LinuxTimespec, LinuxUtsname, LinuxWinsize, MADV_DONTDUMP, MADV_DONTFORK,
+    MADV_DONTNEED, MADV_FREE, MADV_HUGEPAGE, MADV_NOHUGEPAGE, MADV_NORMAL, MADV_RANDOM,
+    MADV_SEQUENTIAL, MADV_WILLNEED, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY,
     O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_TRUNC, O_WRONLY, POLLERR, POLLHUP, POLLIN,
     POLLNVAL, POLLOUT, PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_GET_PDEATHSIG,
     PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_PDEATHSIG, PR_SET_VMA, PROT_EXEC,
@@ -631,12 +632,27 @@ impl<'a> LinuxSentry<'a> {
                         self.handle_abort(&regs, far, false, true)
                     }
                     GuestTrapCause::SysRegTrap { iss } => {
-                        // ARMv8 ESR_EL1.ISS for EC=0x18 (MSR/MRS): Rt = bits[9:5], CRm = bits[4:1], Op2 = bits[19:17].
+                        // ARMv8 ESR_EL1.ISS for EC=0x18 (MSR/MRS):
+                        // Op0 = [21:20], Op2 = [19:17], Op1 = [16:14], CRn = [13:10],
+                        // Rt = [9:5], CRm = [4:1], Direction = [0] (1 = MRS read).
+                        let is_read = (iss & 1) != 0;
+                        let op0 = (iss >> 20) & 0x3;
+                        let op2 = (iss >> 17) & 0x7;
+                        let op1 = (iss >> 14) & 0x7;
+                        let crn = (iss >> 10) & 0xF;
                         let rt = u8::try_from((iss >> 5) & 0x1F).unwrap_or(0);
                         let crm = (iss >> 1) & 0xF;
-                        let op2 = (iss >> 17) & 0x7;
-                        let is_freq = crm == 0 && op2 == 0;
-                        self.step(&TrapInput::CounterTrap { regs, target_reg: rt, is_freq })
+                        if is_read && op0 == 3 && op1 == 3 && crn == 14 && crm == 0 && (op2 == 0 || op2 == 1 || op2 == 2) {
+                            let is_freq = op2 == 0;
+                            self.step(&TrapInput::CounterTrap { regs, target_reg: rt, is_freq })
+                        } else {
+                            SentryEffect::Fault {
+                                tid: self.active_tid,
+                                signal: 4, // SIGILL
+                                addr: regs.pc,
+                                reason: "disallowed EL0 system register access",
+                            }
+                        }
                     }
                     GuestTrapCause::Breakpoint { .. } => SentryEffect::Fault {
                         tid: self.active_tid,
@@ -3027,14 +3043,39 @@ impl<'a> LinuxSentry<'a> {
         if (addr & (LINUX_PAGE_SIZE - 1)) != 0 {
             return neg_errno(EINVAL);
         }
+        let valid_advice = matches!(
+            advice,
+            MADV_NORMAL
+                | MADV_RANDOM
+                | MADV_SEQUENTIAL
+                | MADV_WILLNEED
+                | MADV_DONTNEED
+                | MADV_FREE
+                | MADV_DONTFORK
+                | MADV_HUGEPAGE
+                | MADV_NOHUGEPAGE
+                | MADV_DONTDUMP
+        );
+        if !valid_advice {
+            return neg_errno(EINVAL);
+        }
+        if len == 0 {
+            return 0;
+        }
+        let Some(aligned) = page_align_up(len, LINUX_PAGE_SIZE) else {
+            return neg_errno(EINVAL);
+        };
+        let Some(end) = addr.checked_add(aligned) else {
+            return neg_errno(EINVAL);
+        };
+        let Some(p) = self.processes.get_mut(&pid) else {
+            return neg_errno(ENOMEM);
+        };
+        if !p.addr_space.is_range_fully_mapped(addr, end) {
+            return neg_errno(ENOMEM);
+        }
         if advice == MADV_DONTNEED || advice == MADV_FREE {
-            if let Some(aligned) = page_align_up(len, LINUX_PAGE_SIZE) {
-                if let Some(end) = addr.checked_add(aligned) {
-                    if let Some(p) = self.processes.get_mut(&pid) {
-                        ARc::make_mut(&mut p.addr_space).drop_pages_in_range(addr, end);
-                    }
-                }
-            }
+            ARc::make_mut(&mut p.addr_space).drop_pages_in_range(addr, end);
         }
         0
     }
@@ -3842,22 +3883,55 @@ impl<'a> LinuxSentry<'a> {
             }
         }
 
-        if ready.is_empty() && timeout_ms > 0 {
-            let advance = u64::try_from(timeout_ms).unwrap_or(0).saturating_mul(1_000_000);
-            self.virtual_ns = self.virtual_ns.saturating_add(advance);
-            self.advance_timers();
-            // Re-scan once after virtual timeout advance (fires armed timerfds deterministically!).
-            for item in interests.iter() {
-                if ready.len() >= max_ev {
-                    break;
+        if ready.is_empty() && timeout_ms != 0 {
+            let mut should_rescan = false;
+            if timeout_ms > 0 {
+                let advance = u64::try_from(timeout_ms).unwrap_or(0).saturating_mul(1_000_000);
+                self.virtual_ns = self.virtual_ns.saturating_add(advance);
+                should_rescan = true;
+            } else {
+                // `timeout_ms < 0`: if any monitored armed timerfd has a scheduled expiration,
+                // deterministically advance virtual time to the earliest timer deadline.
+                let mut earliest_expiry: Option<u64> = None;
+                for item in interests.iter() {
+                    if !item.armed {
+                        continue;
+                    }
+                    if let Some(desc_id) = self.lookup_desc_id(pid, item.fd) {
+                        if let Some(desc) = self.open_files.get(&desc_id) {
+                            if let OpenFileKind::TimerFd { next_expiry_ns, .. } = desc.kind {
+                                if next_expiry_ns > 0 {
+                                    earliest_expiry = Some(match earliest_expiry {
+                                        Some(cur) => cur.min(next_expiry_ns),
+                                        None => next_expiry_ns,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
-                if !item.armed {
-                    continue;
+                if let Some(target_ns) = earliest_expiry {
+                    if target_ns > self.virtual_ns {
+                        self.virtual_ns = target_ns;
+                    }
+                    should_rescan = true;
                 }
-                let mask = self.fd_readiness(pid, item.fd);
-                let matched = mask & (item.events | EPOLLERR | EPOLLHUP);
-                if matched != 0 {
-                    ready.push(LinuxEpollEvent { events: matched, _pad: 0, data: item.data });
+            }
+            if should_rescan {
+                self.advance_timers();
+                // Re-scan once after virtual timeout advance (fires armed timerfds deterministically!).
+                for item in interests.iter() {
+                    if ready.len() >= max_ev {
+                        break;
+                    }
+                    if !item.armed {
+                        continue;
+                    }
+                    let mask = self.fd_readiness(pid, item.fd);
+                    let matched = mask & (item.events | EPOLLERR | EPOLLHUP);
+                    if matched != 0 {
+                        ready.push(LinuxEpollEvent { events: matched, _pad: 0, data: item.data });
+                    }
                 }
             }
         }
@@ -4295,12 +4369,17 @@ impl<'a> LinuxSentry<'a> {
             p.sig_actions[usize::try_from(sig - 1).unwrap_or(0)]
         });
 
-        if action.sa_handler == SIG_IGN && sig != SIGKILL {
+        if action.sa_handler == SIG_IGN && sig != SIGKILL && sig != SIGSTOP {
             return self.resume_with_x0(caller_tid, 0);
         }
 
-        if action.sa_handler == SIG_DFL || sig == SIGKILL {
-            if sig == crate::linux_abi::SIGCHLD || sig == crate::linux_abi::SIGCONT {
+        if action.sa_handler == SIG_DFL || sig == SIGKILL || sig == SIGSTOP {
+            if sig == crate::linux_abi::SIGCHLD
+                || sig == crate::linux_abi::SIGCONT
+                || sig == SIGSTOP
+            {
+                // `SIGCHLD` and `SIGCONT` default to ignore/resume; `SIGSTOP` is non-fatal
+                // (never terminates the process).
                 return self.resume_with_x0(caller_tid, 0);
             }
             if target_pid == self.root_pid {

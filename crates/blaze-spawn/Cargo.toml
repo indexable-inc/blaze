@@ -19,6 +19,10 @@ blaze-own.workspace = true
 # `ContentId`: the step, the userland, every read's and present file's content, and the record keys.
 blaze-ids.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+# Thin Windows WHPX (`WhvPartition` + `AnonymousPrivateGuestRam`) driver binding for `LinuxSentry`.
+blaze-sys.workspace = true
+
 [dev-dependencies]
 # `blaze_own::testing::heap()`, the tests' root allocator (D102), never `Global`.
 blaze-own = { workspace = true, features = ["testing"] }
