@@ -19,7 +19,9 @@ pub mod alias;
 pub mod amac;
 pub mod bce;
 pub mod bce_hoist;
+#[cfg(any(test, feature = "cert"))]
 pub mod cert_validate;
+#[cfg(any(test, feature = "cert"))]
 pub mod certified_opt;
 pub mod coldsplit;
 pub mod coro_opt;
@@ -64,10 +66,12 @@ pub use alias::{
 pub use amac::{AmacOpts, AmacOutput, AmacStats, interleave_amac_loops};
 pub use bce::{BceOutput, BceStats, eliminate_redundant_checks};
 pub use bce_hoist::{BceHoistOpts, BceHoistOutput, BceHoistStats, hoist_loop_bounds_checks};
+#[cfg(any(test, feature = "cert"))]
 pub use cert_validate::{
     BvTranslationCert, BvTranslationVerdict, CertLowerError, CertValidateOpts, LirCertOutcome,
     LirProofCert, certify_lir_equivalence, lower_lir_to_cic, validate_pass_bv_lrat,
 };
+#[cfg(any(test, feature = "cert"))]
 pub use certified_opt::{RewriteRuleReport, verify_optimizer_rewrite_suite};
 pub use coldsplit::{ColdSplitOutput, ColdSplitStats, RpoOrderOutput, partition_cold_blocks, reorder_blocks_rpo};
 pub use coro_opt::{
@@ -104,8 +108,10 @@ pub use reg_budget::{
 };
 pub use rvsdg::{PortCostModel, RegionCost, RvsdgOutput, RvsdgStats, co_optimize_regions};
 pub use sched::{SchedOutput, SchedStats, schedule_dag};
+#[cfg(any(test, feature = "cert"))]
+pub use semproof::CertifiedParamProof;
 pub use semproof::{
-    CertifiedParamProof, ParamProof, SemProofOutput, SemProofStats, apply_semantic_proofs,
+    ParamProof, SemProofOutput, SemProofStats, apply_semantic_proofs,
     apply_semantic_proofs_auto, extract_param_proofs_from_view,
 };
 pub use simd_idioms::{

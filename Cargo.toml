@@ -132,6 +132,11 @@ std-allow-rust = [
     "blaze-sql",
     "blaze-std",
     "blaze-surface",
+    "blaze-tool-codemod",
+    "blaze-tool-deploy",
+    "blaze-tool-mcp",
+    "blaze-tool-prove",
+    "blaze-tool-repl",
     "blaze-trace",
     "blaze-typeck",
     "blaze-url",
@@ -493,6 +498,8 @@ blaze-tier = { path = "crates/blaze-tier" }
 blaze-tls = { path = "crates/blaze-tls" }
 blaze-tokens = { path = "crates/blaze-tokens" }
 blaze-toml = { path = "crates/blaze-toml" }
+blaze-tool-repl = { path = "crates/blaze-tool-repl" }
+blaze-tool-rt = { path = "crates/blaze-tool-rt" }
 blaze-toolchain = { path = "crates/blaze-toolchain" }
 blaze-trace = { path = "crates/blaze-trace" }
 blaze-tts = { path = "crates/blaze-tts" }

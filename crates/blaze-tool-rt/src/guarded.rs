@@ -1,6 +1,6 @@
 //! Shared lifetime-covariant, `#![forbid(unsafe_code)]` RAII guards and formatting helpers for
-//! `blaze_own::cap::*` and `blaze_hash::cap::*` linear containers inside `blaze-cli`.
-#![allow(dead_code)]
+//! `blaze_own::cap::*` and `blaze_hash::cap::*` linear containers across `blaze-cli` and sibling
+//! tool binaries.
 
 use core::fmt;
 use core::ops::{Deref, DerefMut};
@@ -13,12 +13,12 @@ use blaze_own::{Alloc, DropWith, LinearGuard};
 // instantiate `for<'b> fn(...)` directly.
 type Cleanup<'a, T> = LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>;
 
-pub(crate) struct Guarded<'a, T> {
+pub struct Guarded<'a, T> {
     inner: Cleanup<'a, T>,
 }
 
 impl<'a, T> Guarded<'a, T> {
-    pub(crate) fn dismiss(#[blaze::consumes] self) -> (T, Alloc<'a>) {
+    pub fn dismiss(#[blaze::consumes] self) -> (T, Alloc<'a>) {
         LinearGuard::dismiss(self.inner)
     }
 }
@@ -51,7 +51,7 @@ impl<T: PartialEq> PartialEq for Guarded<'_, T> {
 
 impl<T: Eq> Eq for Guarded<'_, T> {}
 
-pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
+pub fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
     #[blaze::consumes] value: T,
     alloc: Alloc<'a>,
 ) -> Guarded<'a, T> {
@@ -62,18 +62,18 @@ pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
 }
 
 /// A scratch vector whose guard releases the allocation on every exit path.
-pub(crate) struct Scratch<'a, T>(Guarded<'a, Vec<T>>);
+pub struct Scratch<'a, T>(Guarded<'a, Vec<T>>);
 
 impl<'a, T> Scratch<'a, T> {
-    pub(crate) fn new() -> Self using alloc: Alloc<'a> {
+    pub fn new() -> Self using alloc: Alloc<'a> {
         Self(guard(Vec::new(), alloc))
     }
 
-    pub(crate) fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'a> {
+    pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'a> {
         Self(guard(Vec::with_capacity(capacity), alloc))
     }
 
-    pub(crate) fn into_inner(self) -> Guarded<'a, Vec<T>> {
+    pub fn into_inner(self) -> Guarded<'a, Vec<T>> {
         self.0
     }
 }
@@ -106,7 +106,7 @@ impl<T: PartialEq> PartialEq for Scratch<'_, T> {
 
 impl<T: Eq> Eq for Scratch<'_, T> {}
 
-pub(crate) fn format_into(out: &mut String, args: fmt::Arguments<'_>) using alloc: Alloc<'_> {
+pub fn format_into(out: &mut String, args: fmt::Arguments<'_>) using alloc: Alloc<'_> {
     struct Writer<'s, 'a>(&'s mut String, Alloc<'a>);
 
     impl fmt::Write for Writer<'_, '_> {
@@ -121,7 +121,7 @@ pub(crate) fn format_into(out: &mut String, args: fmt::Arguments<'_>) using allo
     blaze_own::text::format_into(&mut Writer(out, alloc), args);
 }
 
-pub(crate) fn format_scratch<'a>(
+pub fn format_scratch<'a>(
     alloc: Alloc<'a>,
     args: fmt::Arguments<'_>,
 ) -> Guarded<'a, String> {
@@ -133,7 +133,7 @@ pub(crate) fn format_scratch<'a>(
 }
 
 /// Keep the first of each equal run in an already sorted vector.
-pub(crate) fn dedup_sorted<T: Copy + PartialEq>(values: &mut Vec<T>) {
+pub fn dedup_sorted<T: Copy + PartialEq>(values: &mut Vec<T>) {
     let mut kept = 0;
     for read in 0..values.len() {
         let value = values[read];

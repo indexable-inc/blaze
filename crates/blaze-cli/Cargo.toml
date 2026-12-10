@@ -71,10 +71,6 @@ blaze-ladder.workspace = true
 blaze-tier.workspace = true
 # Persisted cross-run `BPG1` PGO profiles (`pgo_store.rs`, shared by primary JIT runs/builds and `--aot-experimental`).
 blaze-lir.workspace = true
-# In-process Lean 4 CIC formal verification kernel, LCF solver, and world induction proofs (`blaze prove`, `blaze check --verify`).
-blaze-cert.workspace = true
-# Fast `#![no_std]` unbounded deductive verifier, `ValidEntryArgs` synthesis, `UnsafeObligation`, and modular `ProofDb` (`blaze prove`).
-blaze-verify.workspace = true
 # `blaze build --aot-experimental` (engine_export.rs): experimental standalone native AArch64 executable writer (Mach-O on macOS,
 # ELF PIE on Linux), pure `#![no_std]` with zero third-party deps.
 blaze-export.workspace = true
@@ -86,17 +82,14 @@ blaze-env.workspace = true
 blaze-sha256.workspace = true
 # Typed LLM/REPL request/response ADT & strict JSON/TAB codec (`blaze --api`).
 blaze-api.workspace = true
-# Thin zero-dep `#![no_std]` sans-IO stdio MCP JSON-RPC 2.0 connector (`blaze mcp`).
-blaze-mcp.workspace = true
-# Persistent Rust JIT REPL session core driven in-process by `blaze mcp` (`blaze_eval`).
-blaze-repl.workspace = true
-# Canonical dynamic data `Value` / `ToValue` for MCP structuredContent encoding.
+# Shared no_std runtime helpers for core `blaze` and `git`-style sibling tool binaries (`tool_dispatch.rs`, `guarded`, `checkout`).
+blaze-tool-rt.workspace = true
+# Canonical dynamic data `Value` / `ToValue` for structured encoding (`bin_shelf.rs`, `engine_heads_once.rs`).
 blaze-data.workspace = true
 # Causal rebuild provenance, O(E) causal-forest attribution, Parquet & `blaze-tab` queries (`blaze why`).
 blaze-causal.workspace = true
 # Instrumented `std` / capability-checked comptime runtime for safe native `build.rs` & proc macros.
 blaze-comptime-sys.workspace = true
-blaze-codemod.workspace = true
 # The run parent (run_parent.rs): the run wire to the launcher's run mode, the records' ISA, and
 # the BLAKE3 a record's file is named by (blaze-launch-rt `run_mode::Folder`).
 blaze-launch.workspace = true

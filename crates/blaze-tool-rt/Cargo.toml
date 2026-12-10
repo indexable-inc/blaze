@@ -1,0 +1,26 @@
+[package]
+name = "blaze-tool-rt"
+description = "Shared no_std runtime helpers for core `blaze` and `git`-style sibling tool binaries (`blaze-prove`, `blaze-repl`, `blaze-mcp`, `blaze-codemod`, `blaze-deploy`): guarded linear scratch containers, checkout path normalization, sibling binary resolution, and missing-tool FixBox rendering"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-own.workspace = true
+blaze-paths.workspace = true
+blaze-report.workspace = true
+blaze-std = { workspace = true, default-features = false }
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["std", "testing"] }
+
+[lints]
+workspace = true

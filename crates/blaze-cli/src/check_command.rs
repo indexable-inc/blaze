@@ -16,7 +16,7 @@
 //! | `--each` | taken (`Shown::each`: each consequence and borrow note drawn) |
 //! | `--status-every S` | taken (engine_status.rs; the engine's alone) |
 //! | `--fix <selector>..` | taken (engine_check.rs `serve`: a quiet check, fix.rs `apply`, a second check, through main.rs `fix_then_check`; the listed findings are in the request's frame, which outlives both checks) |
-//! | `--verify` / `--no-verify` | taken (prove_command.rs `run_verify_after_check`: runs scoped in-process BitVec-LRAT/CIC verification by default after `check` returns `Status::OK` with zero-read warm no-op caching and incremental changed-file-only re-verification on edits via `.blaze/answer`, silent when no specs/proofs exist; `--no-verify` opts out and invalidates the clean receipt) |
+//! | `--verify` / `--no-verify` | taken (tool_dispatch.rs `run_check_verify_hook`: runs scoped BitVec-LRAT/CIC verification via sibling `blaze-prove --check-hook` after `check` returns `Status::OK`, failing loudly with a `FixBox` if explicit `--verify` is passed without `blaze-prove` installed; `--no-verify` opts out and invalidates `.blaze/answer`) |
 //! | `--no-reflect-patches` | taken (`Opts::reflect_patches`: compile and run real proc macros) |
 //! | `--stats` | taken (engine_check.rs `stats_line`: one line on stderr; the profile holds the rest) |
 //! | `--origin`, `--origin-key` | taken (`Opts::origin`: the store opened with the named origin) |
@@ -27,12 +27,63 @@
 //! are refused by name in [`refuse_not_taken`].
 
 use bstd::entry::Status;
+use bstd::fs::{Durable, Fs};
 use bstd::out::Out;
+use bstd::path::Path;
 use bstd::Cx;
 
 use crate::CliError;
 use crate::git_replay::{CommandReplay, ReplayCommandKind, ReplayVerdict};
 use crate::phases::Phases;
+
+#[derive(Clone, Copy)]
+enum VerifyCacheIgnore {
+    BestEffort,
+}
+
+impl bstd::error::Why for VerifyCacheIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            VerifyCacheIgnore::BestEffort => {
+                "check-verify-cache-invalidate: best-effort removal of `.blaze/answer` receipt when `--no-verify` is passed"
+            }
+        }
+    }
+}
+
+fn invalidate_check_verify_cache(
+    cx: &Cx,
+    fs: &Fs,
+    dir: Option<&str>,
+    manifest_path: Option<&str>,
+) {
+    if let Some(raw) = dir
+        && (blaze_fetch::remote_spec::is_any_remote_spec(raw)
+            || crate::single_file::is_script_arg(raw))
+    {
+        return;
+    }
+    let remove_in = |root: &bstd::fs::Dir<bstd::fs::ReadWrite>| match Path::new(blaze_paths::checkout::ANSWER) {
+        Ok(answer_path) => {
+            if let Err(e) = root.remove(cx, &answer_path, Durable::No) {
+                bstd::error::ignored(e, VerifyCacheIgnore::BestEffort);
+            }
+        }
+        Err(e) => bstd::error::ignored(e, VerifyCacheIgnore::BestEffort),
+    };
+    if dir.is_none() {
+        remove_in(&fs.root());
+        return;
+    }
+    let frame = cx.frame();
+    match crate::checkout::checkout(dir, frame) {
+        Ok(checkout) => match crate::run_package::locate_with_manifest(cx, fs, &checkout, manifest_path, frame) {
+            Ok(located) => remove_in(&located.root),
+            Err(e) => bstd::error::ignored(e, VerifyCacheIgnore::BestEffort),
+        },
+        Err(e) => bstd::error::ignored(e, VerifyCacheIgnore::BestEffort),
+    }
+}
 
 /// The command: `check`'s arguments refused where the engine does not honour them, then the
 /// engine's check (engine_check.rs `run`), which prints its findings, notes and closing line
@@ -67,9 +118,9 @@ pub(crate) fn run(
             return Ok(status);
         }
         if !flags.no_verify || flags.verify {
-            return crate::prove_command::run_verify_after_check(
+            return crate::tool_dispatch::run_check_verify_hook(
                 cx,
-                fs,
+                env,
                 flags.dir,
                 flags.manifest_path,
                 flags.packages.as_slice(),
@@ -77,12 +128,11 @@ pub(crate) fn run(
                 flags.view,
                 flags.color,
                 flags.stats,
-                out,
                 err,
                 heap,
             );
         }
-        crate::prove_command::invalidate_check_verify_cache(
+        invalidate_check_verify_cache(
             cx,
             fs,
             flags.dir,

@@ -32,10 +32,9 @@ mod code_pool;
 mod code_store;
 mod compile_stats;
 mod item_name;
-mod checkout;
+pub(crate) use blaze_tool_rt::checkout;
 mod clean;
 mod data_include;
-mod deploy;
 mod auth_command;
 mod env_cmd;
 mod fast_run;
@@ -45,7 +44,7 @@ mod front_load;
 mod gc;
 mod git_replay;
 mod grant_spec;
-mod guarded;
+pub(crate) use blaze_tool_rt::guarded;
 mod home;
 mod jit_exec;
 mod job_texts;
@@ -56,8 +55,6 @@ mod live_slot;
 mod macro_files;
 mod macros;
 mod multi_target;
-mod mcp_command;
-mod repl_command;
 mod probe_checker;
 mod proc_callers;
 mod proc_env;
@@ -92,7 +89,6 @@ mod program;
 mod pkg_picker;
 mod pkg_selector;
 mod query_command;
-mod codemod_command;
 mod single_flight;
 // Remote GitHub repository checkout cache (`github:owner/repo[@rev]`, `https://github.com/...`).
 mod remote_checkout;
@@ -167,7 +163,7 @@ mod ci_command;
 mod inspect_command;
 mod doctor_command;
 mod size_command;
-mod prove_command;
+mod tool_dispatch;
 mod engine_answer;
 mod engine_answer_rows;
 mod engine_check;
@@ -407,8 +403,6 @@ pub enum CliError {
     RunLine(run_line::RunLineError),
     /// `blaze peer` failed (peer.rs).
     Peer(peer::PeerError),
-    /// `blaze deploy` failed (deploy.rs). Boxed in the process heap (`CliError`'s size cap).
-    Deploy(blaze_own::Box<deploy::DeployError, blaze_own::Alloc<'static>>),
     /// `blaze update` / `blaze env` / `blaze home` / `blaze os` failed (env_cmd.rs). Boxed in the process heap (`CliError`'s size cap).
     Env(blaze_own::Box<env_cmd::EnvCliError, blaze_own::Alloc<'static>>),
     /// `blaze self` failed (bin_shelf.rs). Boxed in the process heap (`CliError`'s size cap).
@@ -539,7 +533,6 @@ impl fmt::Display for CliError {
             CliError::ClangShelf(error) => write!(f, "{error}"),
             CliError::RunLine(error) => write!(f, "{error}"),
             CliError::Peer(error) => write!(f, "{error}"),
-            CliError::Deploy(error) => write!(f, "{error}"),
             CliError::Env(error) => write!(f, "{error}"),
             CliError::SelfShelf(error) => write!(f, "{error}"),
             CliError::Sysroot(error) => write!(f, "{error}"),
@@ -1023,45 +1016,7 @@ fn push_shell_arg(out: &mut blaze_own::String<&Frame>, word: &str) {
     push_shell_word(out, word);
 }
 
-pub(crate) fn format_usage_text(display: &dyn fmt::Display) -> blaze_own::fixed::FixedString<160> {
-    struct Capped {
-        buf: blaze_own::fixed::FixedString<160>,
-        truncated: bool,
-    }
-    impl fmt::Write for Capped {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            if self.truncated {
-                return Ok(());
-            }
-            let room = self.buf.capacity().saturating_sub(self.buf.len());
-            if s.len() <= room {
-                if self.buf.try_push_str(s).is_err() {
-                    self.truncated = true;
-                }
-                return Ok(());
-            }
-            self.truncated = true;
-            if room >= 3 {
-                let mut take = room - 3;
-                while take > 0 && !s.is_char_boundary(take) {
-                    take -= 1;
-                }
-                if let Some(prefix) = s.get(..take)
-                    && self.buf.try_push_str(prefix).is_ok()
-                    && self.buf.try_push_str("...").is_err()
-                {
-                    return Ok(());
-                }
-            }
-            Ok(())
-        }
-    }
-    let mut out = Capped { buf: blaze_own::fixed::FixedString::new(), truncated: false };
-    if fmt::write(&mut out, format_args!("{display}")).is_err() {
-        out.truncated = true;
-    }
-    out.buf
-}
+pub(crate) use blaze_tool_rt::cli_util::format_usage_text;
 
 pub(crate) fn parse_error_to_cli(error: bstd::cli::CliError<'_>) -> CliError {
     match error {
@@ -1970,7 +1925,14 @@ fn command(
         "inspect" => inspect_command::run(cx, args, fs, out, err, heap),
         "size" => size_command::run(cx, args, fs, env, out, heap),
         "doctor" => doctor_command::run(cx, args, fs, env, &clock, out),
-        "prove" => prove_command::run(cx, args, fs, out, err, heap),
+        "prove" => tool_dispatch::dispatch_sibling_tool(
+            cx,
+            tool_dispatch::SiblingTool::Prove,
+            args,
+            env,
+            err,
+            heap,
+        ),
         "why" => engine_check::why(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         // Hidden: the edit path's forward wake over the stored answer, dry (D187; engine_dry.rs).
         "engine-dry" => engine_dry::run(cx, args, fs, env, host, rng, out, err, phases, heap, engine_dry::Mode::Dry),
@@ -1986,7 +1948,14 @@ fn command(
         "build" => build::command(cx, effective_args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "patch" => patch_command::command(cx, args, fs, env, net, host, rng, out, err, phases, heap),
         // Primary typed relational & stateful REPL interface (`blaze repl` and `blaze eval`).
-        "repl" | "eval" => repl_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
+        "repl" | "eval" => tool_dispatch::dispatch_sibling_tool(
+            cx,
+            tool_dispatch::SiblingTool::Repl,
+            args,
+            env,
+            err,
+            heap,
+        ),
         "explain" => explain(cx, args.get(2), out),
         // The checkout's state, and with `--store` the home's store, removed (clean.rs).
         "clean" => clean::run(cx, fs, env, args, host, rng, out, heap),
@@ -2017,10 +1986,31 @@ fn command(
         "prof" => prof::command(cx, args, fs, env, &clock, out, err),
         "top" => top_command::command(cx, args, fs, env, out),
         "query" => query_command::command(cx, args, fs, env, out, heap),
-        "codemod" => codemod_command::command(cx, args, fs, out, heap),
+        "codemod" => tool_dispatch::dispatch_sibling_tool(
+            cx,
+            tool_dispatch::SiblingTool::Codemod,
+            args,
+            env,
+            err,
+            heap,
+        ),
         "rpc" => rpc_command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
-        "mcp" => mcp_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
-        "deploy" => deploy::command(cx, args, fs, env, net, &clock, out, heap),
+        "mcp" => tool_dispatch::dispatch_sibling_tool(
+            cx,
+            tool_dispatch::SiblingTool::Mcp,
+            args,
+            env,
+            err,
+            heap,
+        ),
+        "deploy" => tool_dispatch::dispatch_sibling_tool(
+            cx,
+            tool_dispatch::SiblingTool::Deploy,
+            args,
+            env,
+            err,
+            heap,
+        ),
         "login" => auth_command::run_login(cx, args, fs, env, rng, out, heap),
         "logout" => auth_command::run_logout(cx, args, fs, env, out, heap),
         "self" => bin_shelf::run_self_command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
@@ -2678,7 +2668,6 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::Draw(_)
         | CliError::Lints(_)
         | CliError::Peer(_)
-        | CliError::Deploy(_)
         | CliError::Env(_)
         | CliError::Inspect(_)
         | CliError::ShellAssets(_)
