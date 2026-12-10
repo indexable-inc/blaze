@@ -135,6 +135,9 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::wildcard_in_ir_match",
             "blaze::swallowed_error_cause",
             "blaze::chained_str_match",
+            "blaze::interleaved_bump_vec_push",
+            "blaze::quadratic_loop_op",
+            "blaze::max_complexity_attr",
         ],
     ),
     (

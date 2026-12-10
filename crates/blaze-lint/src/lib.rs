@@ -53,6 +53,7 @@ extern crate alloc;
 
 mod allowed;
 mod autofix;
+pub mod complexity_lint;
 pub mod dup;
 mod engine;
 mod fix;
@@ -80,6 +81,11 @@ use blaze_own::{AVec, Alloc};
 pub use allowed::{
     ALLOWED_STATICS, Allowed, AllowedStatic, is_fmt_impl_path, is_format_core_path,
     is_hermetic_path, statics_of_path,
+};
+pub use complexity_lint::{
+    CORE_COMPILER_CRATES, ComplexityClass, ComplexityConfig, ComplexityFinding,
+    ComplexityLintKind, analyze_complexity, analyze_complexity_with,
+    is_core_compiler_crate_path, parse_max_complexity_attr,
 };
 pub use engine::Scratch;
 pub use fix::{FixError, apply, apply_all};
@@ -553,6 +559,18 @@ pub enum Rule {
     /// Chained `if`/`else if` string tests replaceable by `match s { re"..." => ... }`:
     /// `blaze::chained_str_match`, rules/chained_str_match.rs.
     ChainedStrMatch = 108,
+    /// Loop pushing into `>= 2` distinct collections backed by the same bump `Frame`/`Arena`
+    /// without dominating `with_capacity` / `reserve` (deny-by-default on core compiler crates):
+    /// `blaze::interleaved_bump_vec_push`, complexity_lint.rs.
+    InterleavedBumpVecPush = 109,
+    /// `O(N)` collection shift/scan (`insert_shift`, `remove(0)`, `.contains(..)`, `.position(..)`,
+    /// `.iter().find(..)`) nested inside a non-constant loop (deny-by-default on core compiler
+    /// crates): `blaze::quadratic_loop_op`, complexity_lint.rs.
+    QuadraticLoopOp = 110,
+    /// Compile-time enforcement of `#[blaze::max_complexity(O(1) | O(N) | O(N log N))]` loop
+    /// nesting depth and callee complexity contracts (deny-by-default on core compiler crates):
+    /// `blaze::max_complexity_attr`, complexity_lint.rs.
+    MaxComplexityAttr = 111,
 }
 
 impl Rule {
@@ -563,6 +581,14 @@ impl Rule {
         Rule::BlazeEditionMacroRules,
         Rule::BlazeEditionDerefImpl,
         Rule::BlazeEditionManualFuture,
+    ];
+
+    /// Compile-time complexity & bump-arena leak rules enforced as deny-by-default errors across
+    /// Blaze's core compiler crates and `Step::Edition` / `Step::Strict`.
+    pub const COMPLEXITY_DENY: [Rule; 3] = [
+        Rule::InterleavedBumpVecPush,
+        Rule::QuadraticLoopOp,
+        Rule::MaxComplexityAttr,
     ];
 
     pub const fn is_blaze_edition_gate(self) -> bool {
@@ -610,7 +636,7 @@ impl Rule {
     };
 
     /// The rules defined in this file, by id.
-    const BUILT_IN: [Rule; 57] = [
+    const BUILT_IN: [Rule; 60] = [
         Rule::Casts,
         Rule::Clones,
         Rule::Allocs,
@@ -668,6 +694,9 @@ impl Rule {
         Rule::ZeroableInvariant,
         Rule::ConstantTime,
         Rule::UnprovenUnsafe,
+        Rule::InterleavedBumpVecPush,
+        Rule::QuadraticLoopOp,
+        Rule::MaxComplexityAttr,
     ];
 
     /// The ten rules ported from blaze's scripts: what [`Step::Strict`] runs. The rules after
@@ -752,6 +781,9 @@ impl Rule {
             Rule::ZeroableInvariant => "zeroable-invariant",
             Rule::ConstantTime => "constant-time",
             Rule::UnprovenUnsafe => "unproven-unsafe",
+            Rule::InterleavedBumpVecPush => "interleaved-bump-vec-push",
+            Rule::QuadraticLoopOp => "quadratic-loop-op",
+            Rule::MaxComplexityAttr => "max-complexity-attr",
             // A module rule is answered above from its row.
             _ => "",
         }
@@ -810,6 +842,9 @@ impl Rule {
             Rule::ZeroableInvariant => Some("zeroable_invariant"),
             Rule::ConstantTime => Some("constant_time"),
             Rule::UnprovenUnsafe => Some("unproven_unsafe"),
+            Rule::InterleavedBumpVecPush => Some("interleaved_bump_vec_push"),
+            Rule::QuadraticLoopOp => Some("quadratic_loop_op"),
+            Rule::MaxComplexityAttr => Some("max_complexity_attr"),
             _ => None,
         }
     }
@@ -1098,6 +1133,16 @@ pub enum Template {
     /// An `unsafe { ... }` block with no machine-checked proof obligation (`#[blaze::proof(..)]`,
     /// enclosing refinement contract, or local `#[blaze::trust(unsafe, reason = "..")]`).
     UnprovenUnsafe = 460,
+    /// Loop pushing into `>= 2` un-preallocated collections backed by the same bump arena.
+    InterleavedBumpVecPush = 470,
+    /// `O(N)` collection operation nested inside a non-constant loop (`O(N²)` total).
+    QuadraticLoopOp = 471,
+    /// `#[blaze::max_complexity(...)]` loop nesting depth exceeds declared Big-O bound.
+    MaxComplexityDepth = 472,
+    /// `#[blaze::max_complexity(...)]` calls a callee whose complexity exceeds the contract.
+    MaxComplexityCall = 473,
+    /// Malformed `#[blaze::max_complexity(...)]` attribute payload.
+    MaxComplexityMalformed = 474,
     // ---- module rules (rules.rs): one template each, numbered `TEMPLATE_BASE` + the rule's
     // id; the kind is the finding's first argument.
     DiscardedError = 1049,
@@ -1204,6 +1249,9 @@ impl Template {
             440 => Rule::UnsafeDisallowed,
             450 => Rule::ConstantTime,
             460 => Rule::UnprovenUnsafe,
+            470 => Rule::InterleavedBumpVecPush,
+            471 => Rule::QuadraticLoopOp,
+            472..=474 => Rule::MaxComplexityAttr,
             _ => match rules::by_template(self) {
                 Some(module) => module.rule,
                 None => Rule::VariantCount,
@@ -1310,6 +1358,11 @@ impl Template {
             Template::UnsafeDisallowed => "unsafe-disallowed",
             Template::ConstantTimeDiv => "constant-time-div",
             Template::UnprovenUnsafe => "unproven-unsafe",
+            Template::InterleavedBumpVecPush => "interleaved-bump-vec-push",
+            Template::QuadraticLoopOp => "quadratic-loop-op",
+            Template::MaxComplexityDepth => "max-complexity-loop-depth",
+            Template::MaxComplexityCall => "max-complexity-callee",
+            Template::MaxComplexityMalformed => "max-complexity-malformed",
             // A module rule's template: its rule's name (its kinds are its findings' first
             // argument, `kind_of`).
             module => match rules::by_template(module) {
@@ -1896,6 +1949,8 @@ impl RuleSet {
     /// [`Rule::BlazeEditionAsCast`].
     pub(crate) const BLAZE_EDITION_ONLY_MASK: u128 =
         Self::BLAZE_EDITION_MASK | Rule::BlazeEditionAsCast.bit();
+    /// Bitmask of [`Rule::COMPLEXITY_DENY`].
+    pub(crate) const COMPLEXITY_DENY_MASK: u128 = RuleSet::only(&Rule::COMPLEXITY_DENY).enabled;
 
     /// Every rule, with [`RENAMES`].
     pub const ALL: RuleSet = RuleSet { enabled: u128::MAX, renames: &RENAMES };
@@ -1920,6 +1975,12 @@ impl RuleSet {
     /// `self` and `rule`: how a workspace adds a rule its step does not run.
     pub const fn with(self, rule: Rule) -> RuleSet {
         RuleSet { enabled: self.enabled | rule.bit(), renames: self.renames }
+    }
+
+    /// `self` with all deny-by-default complexity & bump-arena leak rules enabled
+    /// ([`Rule::COMPLEXITY_DENY`]).
+    pub const fn with_complexity_deny(self) -> RuleSet {
+        RuleSet { enabled: self.enabled | Self::COMPLEXITY_DENY_MASK, renames: self.renames }
     }
 
     /// The same set with its Blaze edition gates made consistent with the active edition.
@@ -2054,7 +2115,7 @@ impl Step {
         Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 39] = [
+    pub const EDITION: [Rule; 42] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -2094,6 +2155,9 @@ impl Step {
         Rule::WildcardInIrMatch,
         Rule::SwallowedErrorCause,
         Rule::BlazeEditionAsCast,
+        Rule::InterleavedBumpVecPush,
+        Rule::QuadraticLoopOp,
+        Rule::MaxComplexityAttr,
     ];
 
     /// The step as configuration writes it (`rust`, `suggest`, `edition`, `strict`).
@@ -2149,7 +2213,10 @@ impl Step {
                 .with(Rule::WildcardInIrMatch)
                 .with(Rule::SwallowedErrorCause)
                 .with(Rule::BlazeEditionAsCast)
-                .with(Rule::ChainedStrMatch),
+                .with(Rule::ChainedStrMatch)
+                .with(Rule::InterleavedBumpVecPush)
+                .with(Rule::QuadraticLoopOp)
+                .with(Rule::MaxComplexityAttr),
         }
     }
 
@@ -2184,6 +2251,9 @@ impl Step {
             .with(Rule::WildcardInIrMatch, Level::Error)
             .with(Rule::SwallowedErrorCause, Level::Error)
             .with(Rule::BlazeEditionAsCast, Level::Error)
+            .with(Rule::InterleavedBumpVecPush, Level::Error)
+            .with(Rule::QuadraticLoopOp, Level::Error)
+            .with(Rule::MaxComplexityAttr, Level::Error)
     }
 }
 

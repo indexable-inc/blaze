@@ -1801,6 +1801,15 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         self.cands.extend_from_slice(&deferred);
         deferred.free();
         module_stream.finish(self.cands);
+        if !top_level_imports && self.rules.runs_any(RuleSet::COMPLEXITY_DENY_MASK) {
+            crate::complexity_lint::run_for_pass(
+                self.text,
+                self.toks.as_slice(),
+                self.rules,
+                &mut self.cost,
+                self.cands,
+            );
+        }
     }
 
     #[inline]

@@ -18375,7 +18375,7 @@ fn try_resplit_outline<'h>(
         if !top_trivia_equal || crate::lints::reads_own_heads(marks, path) {
             return None;
         }
-        let marked_rules = marks.rules(rules);
+        let marked_rules = crate::lints::effective_rules(marks, rules, path);
         if marked_rules.runs(blaze_lint::Rule::UnusedImport)
             || (marked_rules.runs(blaze_lint::Rule::VariantCount) && text.contains("enum"))
             || (marked_rules.runs(blaze_lint::Rule::PreferBstdBattery)
@@ -18553,7 +18553,7 @@ fn try_resplit_outline<'h>(
 
     // Add fresh `Lint` unit parts from `changed_outline` and rebuild `file_part` in exact unit order.
     if let Some(rules) = lints.as_ref() {
-        let marked_rules = marks.rules(*rules);
+        let marked_rules = crate::lints::effective_rules(marks, *rules, path);
         let file_battery_bound = if marked_rules.runs(blaze_lint::Rule::PreferBstdBattery)
             && marks.scope(crate::lints::file_scope(path)).test == blaze_lint::TestBits::NONE
         {

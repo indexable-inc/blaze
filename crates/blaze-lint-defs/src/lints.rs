@@ -714,4 +714,10 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::chained_str_match", Warn, "detects `if`/`else if`/`else if` chains (>= 3 branches) testing the same target string with `.ends_with(...)`, `.starts_with(...)`, `.contains(...)`, or `== \"...\"`, where Blaze's compile-time DFA `match target { re\"...\" => ..., _ => ... }` belongs")
         .externally_loaded(),
+    l("blaze::interleaved_bump_vec_push", Deny, "detects loops pushing into >= 2 un-preallocated collections backed by the same bump `Frame`/`Arena` without dominating `with_capacity` or `reserve`, preventing geometric bump-arena leaks")
+        .externally_loaded(),
+    l("blaze::quadratic_loop_op", Deny, "detects `O(N)` collection operations (`insert_shift`, `remove(0)`, `.contains(..)`, `.position(..)`, `.iter().find(..)`) nested inside a non-constant loop over a collection, preventing hidden `O(N²)` blowups")
+        .externally_loaded(),
+    l("blaze::max_complexity_attr", Deny, "enforces `#[blaze::max_complexity(O(1) | O(N) | O(N log N))]` loop nesting depth and callee complexity contracts on annotated functions")
+        .externally_loaded(),
 ];
