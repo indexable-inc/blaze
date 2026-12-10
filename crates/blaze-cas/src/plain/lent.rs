@@ -428,29 +428,119 @@ impl fmt::Display for PutTally {
 }
 
 /// The planted bug of `lent_tests` (an arena that moves what it lent); outside tests, none.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum LentPlant {
     None,
     /// The arena as ONE growing buffer: a put past its capacity reallocates it, moving every
     /// byte lent before (the address check of the test catches the move).
+    #[cfg(test)]
     OneBuffer,
     /// The commit flips the roots in a commit of their own BEFORE the records' (root_commit_tests:
     /// a cut between the two leaves a root naming records no generation holds).
+    #[cfg(test)]
     RootFirst,
     /// The commit makes the pointers durable in a commit of their own BEFORE the records they
     /// name (pointer_tests: a cut between the two leaves a pointer to a target no generation
     /// holds).
+    #[cfg(test)]
     PointerFirst,
     /// The commit frees every chunk, a chunk a get lent from too (lent_tests: the held bytes
     /// after a commit under a live lend show it; the freed lend is never read).
+    #[cfg(test)]
     FreesLent,
     /// The commit leaves the keys of a chunk a get lent from in `puts`, as it did until
     /// 2026-11-18: a later get of any key of that chunk is answered from the arena, which a
     /// reader in place refuses (aligned_tests: the key beside the one lent shows it).
+    #[cfg(test)]
     KeepsLentKeys,
     /// The shared arena refuses a put at the first slab's capacity instead of rotating.
+    #[cfg(test)]
     SingleSlab,
+}
+
+impl LentPlant {
+    #[inline(always)]
+    const fn is_none(self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    #[inline(always)]
+    const fn is_one_buffer(self) -> bool {
+        #[cfg(test)]
+        {
+            matches!(self, Self::OneBuffer)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
+    #[inline(always)]
+    const fn is_root_first(self) -> bool {
+        #[cfg(test)]
+        {
+            matches!(self, Self::RootFirst)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
+    #[inline(always)]
+    const fn is_pointer_first(self) -> bool {
+        #[cfg(test)]
+        {
+            matches!(self, Self::PointerFirst)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
+    #[inline(always)]
+    const fn is_frees_lent(self) -> bool {
+        #[cfg(test)]
+        {
+            matches!(self, Self::FreesLent)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
+    #[inline(always)]
+    const fn is_keeps_lent_keys(self) -> bool {
+        #[cfg(test)]
+        {
+            matches!(self, Self::KeepsLentKeys)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
+    #[inline(always)]
+    const fn is_single_slab(self) -> bool {
+        #[cfg(test)]
+        {
+            matches!(self, Self::SingleSlab)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = self;
+            false
+        }
+    }
 }
 
 /// Sixteen bytes at sixteen-byte alignment: a put's payload starts as a segment's does.
@@ -1014,7 +1104,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             inner.order.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
             let fits = inner.shared.last().zip(inner.shared_pending.last())
                 .is_some_and(|(arena, pending)| arena.can_fit_put(need, *pending));
-            let block = if inner.shared.is_empty() || (!fits && self.plant != LentPlant::SingleSlab) {
+            let block = if inner.shared.is_empty() || (!fits && !self.plant.is_single_slab()) {
                 let caps = ArenaCaps {
                     blocks: self.arena_caps.blocks.max(need),
                     records: self.arena_caps.records.max(1),
@@ -1048,32 +1138,29 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             inner.counts.copied += 1;
             return Ok((Place::Shared { slab: slab as u32, crc }, block, len));
         }
-        let chunk_at = match self.plant {
-            LentPlant::OneBuffer => {
-                if inner.chunks.is_empty() {
-                    inner.chunks.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
-                    inner.lent.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
-                    inner.chunks.push(Vec::new_in(self.alloc.clone()));
-                    inner.lent.push(false);
-                }
-                // The planted bug: one buffer, grown in place or moved.
-                inner.chunks[0].try_reserve(need).map_err(|_| LentError::Arena { bytes: total })?;
-                0
+        let chunk_at = if self.plant.is_one_buffer() {
+            if inner.chunks.is_empty() {
+                inner.chunks.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
+                inner.lent.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
+                inner.chunks.push(Vec::new_in(self.alloc.clone()));
+                inner.lent.push(false);
             }
-            LentPlant::None | LentPlant::RootFirst | LentPlant::PointerFirst | LentPlant::FreesLent | LentPlant::KeepsLentKeys | LentPlant::SingleSlab => {
-                // A chunk that lent takes no more puts: they would be kept with it.
-                let fits = inner.chunks.last().is_some_and(|chunk| chunk.capacity() - chunk.len() >= need) && inner.lent.last() == Some(&false);
-                if !fits {
-                    let mut chunk: Vec<Block, A> = Vec::new_in(self.alloc.clone());
-                    chunk.try_reserve_exact(need.max(CHUNK_BLOCKS)).map_err(|_| LentError::Arena { bytes: total })?;
-                    inner.chunks.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
-                    inner.lent.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
-                    inner.chunks.push(chunk);
-                    inner.lent.push(false);
-                    inner.counts.chunks += 1;
-                }
-                inner.chunks.len() - 1
+            // The planted bug: one buffer, grown in place or moved.
+            inner.chunks[0].try_reserve(need).map_err(|_| LentError::Arena { bytes: total })?;
+            0
+        } else {
+            // A chunk that lent takes no more puts: they would be kept with it.
+            let fits = inner.chunks.last().is_some_and(|chunk| chunk.capacity() - chunk.len() >= need) && inner.lent.last() == Some(&false);
+            if !fits {
+                let mut chunk: Vec<Block, A> = Vec::new_in(self.alloc.clone());
+                chunk.try_reserve_exact(need.max(CHUNK_BLOCKS)).map_err(|_| LentError::Arena { bytes: total })?;
+                inner.chunks.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
+                inner.lent.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
+                inner.chunks.push(chunk);
+                inner.lent.push(false);
+                inner.counts.chunks += 1;
             }
+            inner.chunks.len() - 1
         };
         inner.puts.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
         inner.order.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
@@ -1257,11 +1344,11 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
     fn commit_scoped_par<P: Par>(&self, scope: CommitScope, par: &P) -> Result<Committed<A>, LentError> {
         let mut inner = self.inner.borrow_mut();
         let inner = &mut *inner;
-        if self.plant == LentPlant::RootFirst {
+        if self.plant.is_root_first() {
             inner.store.commit_with_par(&[], par).map_err(stopped("committing the roots first (planted)"))?;
         }
         let upto = inner.order.len();
-        if self.plant == LentPlant::None
+        if self.plant.is_none()
             && inner.committed == upto
             && (scope == CommitScope::PayloadsOnly || !inner.store.core().needs_commit())
         {
@@ -1299,7 +1386,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                     });
                     continue;
                 }
-                if self.plant == LentPlant::PointerFirst && at.tag == ReservedTag::Pointer.tag() {
+                if self.plant.is_pointer_first() && at.tag == ReservedTag::Pointer.tag() {
                     // The planted bug: the pointers laid apart, for a commit before their targets'.
                     first.put(Key(ContentId(*key)), at.tag, bytes).map_err(|why| LentError::Store { doing: "laying out the pointers first (planted)", why: why.into_store(at.tag) })?;
                     continue;
@@ -1329,8 +1416,8 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         // place, to the `Lent`'s end. The first `blaze run` in a fresh home ended so.) Each
         // chunk no get lent from is freed; a chunk that lent stays to the `Lent`'s end, holding
         // no key: its lends are read until then (`lend`'s contract), and nothing new reaches it.
-        let free_lent = self.plant == LentPlant::FreesLent;
-        let keep_lent_keys = self.plant == LentPlant::KeepsLentKeys;
+        let free_lent = self.plant.is_frees_lent();
+        let keep_lent_keys = self.plant.is_keeps_lent_keys();
         let Inner { chunks, lent, puts, counts, shared, shared_lent, shared_pending, sealed, kept_arenas, .. } = inner;
         for (chunk, lent) in chunks.iter_mut().zip(lent.iter()) {
             if (!*lent || free_lent) && chunk.capacity() > 0 {
@@ -1385,7 +1472,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 .expect("an own put in the shared arena lies in the current arena, published whole (lent.rs copy_in)");
             records.push(LentRecord { key: Key(ContentId(*key)), tag: at.tag, namespace: at.namespace, crc, bytes, refresh: at.refresh });
         }
-        if self.plant == LentPlant::PointerFirst && records.iter().any(|it| it.tag == ReservedTag::Pointer.tag()) {
+        if self.plant.is_pointer_first() && records.iter().any(|it| it.tag == ReservedTag::Pointer.tag()) {
             // The planted bug: the pointers laid apart, for a commit before their targets'.
             let mut first: Vec<LentRecord<'_>, &A> = Vec::new_in(&self.alloc);
             first.extend(records.iter().filter(|it| it.tag == ReservedTag::Pointer.tag()).copied());

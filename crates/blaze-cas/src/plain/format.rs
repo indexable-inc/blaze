@@ -1237,12 +1237,17 @@ pub struct Segment {
     pub touched: u64,
 }
 
+/// Canonical 64-bit local segment identifier derived from the first 8 LE bytes of its BLAKE3 digest.
+pub(crate) fn segment_id(digest: &ContentId) -> u64 {
+    u64::from_le_bytes(digest.0[0..8].try_into().expect("8 bytes"))
+}
+
 impl Segment {
     /// The segment `described` says, of `len` bytes, as a manifest row holds it before it is
     /// named (generation, boot: zero; here, not published).
     pub fn of(described: &Described, len: u64) -> Segment {
         Segment {
-            id: u64::from_le_bytes(described.digest.0[0..8].try_into().expect("8 bytes")),
+            id: segment_id(&described.digest),
             digest: described.digest,
             len,
             index_at: described.index_at,

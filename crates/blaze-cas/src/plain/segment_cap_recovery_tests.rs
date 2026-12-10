@@ -1974,3 +1974,562 @@ fn phase_commit_carries_relied_cratescope_and_owned_child_across_concurrent_gc()
 fn the_oracle_catches_phase_commit_dropping_relied_reads() {
     blaze_sim::controls(SimConfig::cases(6), run_phase_commit_relied_cratescope);
 }
+
+#[derive(Debug)]
+enum HostileFaultBroken {
+    TornPullAdopted,
+    CorruptSegmentServed { id: u32 },
+    RottedScrubMissed,
+    PlainStoreMismatch { id: u32 },
+    Store { doing: &'static str, why: StoreError },
+    BadHistory(&'static str),
+}
+
+impl fmt::Display for HostileFaultBroken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HostileFaultBroken::TornPullAdopted => {
+                write!(f, "Driven::pull adopted a fetched segment after Done::Broken write failure")
+            }
+            HostileFaultBroken::CorruptSegmentServed { id } => {
+                write!(f, "corrupted earlier-boot unsealed segment served bytes for record {id}")
+            }
+            HostileFaultBroken::RottedScrubMissed => {
+                write!(f, "scrub_next failed to flag a rotted sealed index entry pointing into HEADER")
+            }
+            HostileFaultBroken::PlainStoreMismatch { id } => {
+                write!(f, "PlainStore Ribbon-accelerated read returned wrong bytes for record {id}")
+            }
+            HostileFaultBroken::Store { doing, why } => write!(f, "{doing}: {why}"),
+            HostileFaultBroken::BadHistory(what) => write!(f, "{what}"),
+        }
+    }
+}
+
+blaze_sim::plants! {
+    enum HostileFaultPlant breaks HostileFaultBroken {
+        None,
+        PullIgnoresBroken => HostileFaultBroken::TornPullAdopted,
+        TrustUnverifiedBoot => HostileFaultBroken::CorruptSegmentServed { .. },
+    }
+}
+
+blaze_sim::points! {
+    enum HostileFaultPoint {
+        BrokenPullRefused,
+        RottedHeaderIndexScrubbed,
+        TornBootRejected,
+        MidGcEvictionRecovered,
+        PlainStoreRibbonCompactRead,
+    }
+}
+
+const HOSTILE_FAULT_REACH: &[PointId] = &[
+    HostileFaultPoint::BrokenPullRefused.id(),
+    HostileFaultPoint::RottedHeaderIndexScrubbed.id(),
+    HostileFaultPoint::TornBootRejected.id(),
+    HostileFaultPoint::MidGcEvictionRecovered.id(),
+    HostileFaultPoint::PlainStoreRibbonCompactRead.id(),
+    StorageFaultPoint::TornTail.id(),
+    StorageFaultPoint::ReorderedSync.id(),
+    StorageFaultPoint::CrashMidGc.id(),
+];
+
+struct MemSegmentSource {
+    seg: blaze_keyed::store::SegmentRef,
+    bytes: std::vec::Vec<u8>,
+    statement: blaze_keyed::store::Statement,
+}
+
+impl blaze_keyed::store::Source for MemSegmentSource {
+    fn find(
+        &mut self,
+        _namespace: Namespace,
+        keys: &[blaze_keyed::exec::RecordRef],
+        found: &mut [Option<blaze_keyed::store::Located>],
+    ) -> Result<(), StoreError> {
+        if found.len() != keys.len() {
+            return Err(StoreError::Other { what: "mem source find slot mismatch" });
+        }
+        found.fill(None);
+        Ok(())
+    }
+
+    fn fetch_into(
+        &mut self,
+        segment: &blaze_keyed::store::SegmentRef,
+        range: core::ops::Range<u64>,
+        out: &mut [u8],
+    ) -> Result<(), StoreError> {
+        if segment.digest() != self.seg.digest() {
+            return Err(StoreError::Fetched {
+                segment: segment.digest(),
+                len: 0,
+                wanted: range.end.saturating_sub(range.start),
+            });
+        }
+        let start = range.start as usize;
+        let end = range.end as usize;
+        let Some(slice) = self.bytes.get(start..end) else {
+            return Err(StoreError::Fetched {
+                segment: segment.digest(),
+                len: self.bytes.len() as u64,
+                wanted: range.end,
+            });
+        };
+        if out.len() != slice.len() {
+            return Err(StoreError::Fetched {
+                segment: segment.digest(),
+                len: out.len() as u64,
+                wanted: slice.len() as u64,
+            });
+        }
+        out.copy_from_slice(slice);
+        Ok(())
+    }
+
+    fn statement(
+        &mut self,
+        _segment: &blaze_keyed::store::SegmentRef,
+    ) -> Result<blaze_keyed::store::Statement, StoreError> {
+        Ok(self.statement)
+    }
+}
+
+struct TrustAllVerifier;
+
+impl blaze_keyed::store::Verifier for TrustAllVerifier {
+    fn verify(
+        &self,
+        _statement: &blaze_keyed::store::Statement,
+        _segment: &blaze_keyed::store::SegmentRef,
+    ) -> Result<(), blaze_keyed::store::Refused> {
+        Ok(())
+    }
+}
+
+/// Wraps `Sim` and turns the first `Effect::WriteUnsynced` to a segment file into a same-length
+/// corrupted write completing with `Done::Broken`, exercising the `Driven::pull` broken-write path.
+struct BrokenPullDriver {
+    inner: Sim,
+    armed: bool,
+    ready: Vec<Completion>,
+}
+
+impl BrokenPullDriver {
+    fn new(inner: Sim) -> Self {
+        Self { inner, armed: true, ready: Vec::new_in(Global) }
+    }
+}
+
+impl Driver for BrokenPullDriver {
+    fn submit(&mut self, effects: &mut Vec<Effect>) {
+        let mut forward = Vec::with_capacity_in(effects.len(), Global);
+        for effect in effects.drain(..) {
+            match effect {
+                Effect::WriteUnsynced { file, mut bytes, tag }
+                    if self.armed && file.as_str().contains("/seg-") =>
+                {
+                    self.armed = false;
+                    if let Some(byte) = bytes.get_mut(HEADER) {
+                        *byte ^= 0xff;
+                    }
+                    self.inner.change(&file, &bytes);
+                    self.ready.push(Completion {
+                        tag,
+                        done: blaze_core::Done::Broken {
+                            buffer: Vec::new_in(Global),
+                            error: blaze_core::IoError(format!("{file}: simulated broken write")),
+                        },
+                    });
+                }
+                other => forward.push(other),
+            }
+        }
+        if !forward.is_empty() {
+            self.inner.submit(&mut forward);
+        }
+    }
+
+    fn poll(&mut self, out: &mut Vec<Completion>, until: Deadline) -> usize {
+        if !self.ready.is_empty() {
+            let n = self.ready.len();
+            out.append(&mut self.ready);
+            return n;
+        }
+        self.inner.poll(out, until)
+    }
+
+    fn in_flight(&self) -> usize {
+        self.ready.len() + self.inner.in_flight()
+    }
+
+    fn now(&self) -> Duration {
+        self.inner.now()
+    }
+
+    fn wall_ns(&self) -> u64 {
+        self.inner.wall_ns()
+    }
+
+    fn boot(&self) -> Result<blaze_core::Boot, blaze_core::NoBoot> {
+        self.inner.boot()
+    }
+
+    fn waker(&self) -> Option<blaze_core::Waker> {
+        self.inner.waker()
+    }
+
+    fn inline_files(&self) -> Option<blaze_core::threads::inline::Inline> {
+        self.inner.inline_files()
+    }
+}
+
+fn hostile_err(doing: &'static str, why: StoreError) -> Broken<HostileFaultBroken> {
+    Broken::Oracle(HostileFaultBroken::Store { doing, why })
+}
+
+fn hostile_bad(what: &'static str) -> Broken<HostileFaultBroken> {
+    Broken::Oracle(HostileFaultBroken::BadHistory(what))
+}
+
+fn run_hostile_proof_and_fault_dst(
+    tape: &Tape,
+    control: HostileFaultPlant,
+) -> Result<(), Broken<HostileFaultBroken>> {
+    use blaze_keyed::{
+        exec::RecordRef,
+        kind::Tier,
+        store::{SegmentId, SegmentLen, SegmentRef, Statement, StoreFile},
+    };
+    use std::path::Path;
+
+    let frame = test_root();
+    let seed = tape.next_u64("hostile proof dst seed");
+    let cap = SimLimits::draw_between(
+        tape,
+        SimLimits { segment_bytes: 2048, ..SimLimits::HOSTILE_MIN },
+        SimLimits::HOSTILE_MAX,
+    )
+    .segment_bytes;
+    let swarm = StorageFaultSwarm::draw(tape);
+
+    // 1. Driven::pull MUST reject `Done::Broken` on `Effect::WriteUnsynced` and NEVER adopt a
+    //    corrupted/torn fetched segment (catches `Plant::PullIgnoresBroken`).
+    {
+        let pull_key = key_of("hostile broken pull", 1);
+        let pull_val = payload_of(1, 256);
+        let mut raw: Vec<u8> = Vec::new_in(Global);
+        let described = super::format::seal_segment(
+            Namespace::PUBLIC,
+            &[(RecordRef { tag: TAG, key: pull_key.0 }, pull_val.as_slice())],
+            &mut raw,
+        )
+        .map_err(|why| hostile_err("seal pull fixture", why))?;
+        let raw_len = raw.len() as u64;
+        let seg_len = SegmentLen::new(raw_len)
+            .map_err(|why| hostile_err("pull seg len", StoreError::Wire { what: "pull fixture", why }))?;
+        let seg_ref = SegmentRef::new(SegmentId(described.digest), raw_len, described.index_at, described.count)
+            .map_err(|why| hostile_err("pull seg ref", StoreError::Wire { what: "pull fixture", why }))?;
+        let want_id = super::format::segment_id(&described.digest);
+        let mut source = MemSegmentSource {
+            seg: seg_ref,
+            bytes: raw.to_vec(),
+            statement: Statement {
+                namespace: Namespace::PUBLIC,
+                segment: SegmentId(described.digest),
+                len: seg_len,
+                toolchain: ContentId([7u8; 32]),
+                records: described.count,
+                tier: Tier::Top,
+                issued: 1,
+                signer: [3u8; 32],
+                signature: [5u8; 64],
+            },
+        };
+        let mut pull_cfg = cfg("hostile-pull", 1, 1, false, &frame);
+        pull_cfg.reads.push(Namespace::PUBLIC);
+        let pull_plant = match control {
+            HostileFaultPlant::PullIgnoresBroken => Plant::PullIgnoresBroken,
+            HostileFaultPlant::None | HostileFaultPlant::TrustUnverifiedBoot => Plant::None,
+        };
+        let driver = BrokenPullDriver::new(Sim::new(seed, Faults::default()));
+        let mut store = super::driven::Driven::planted(driver, Path::new("/sim"), pull_cfg, &frame, pull_plant)
+            .map_err(|why| hostile_err("open broken pull store", why))?;
+        match store.pull(&mut source, &TrustAllVerifier, Namespace::PUBLIC, &[seg_ref]) {
+            Ok(_) => return Err(Broken::Oracle(HostileFaultBroken::TornPullAdopted)),
+            Err(StoreError::Io { file: StoreFile::Segment { id }, .. })
+                if id == want_id && store.core().generation() == 0 =>
+            {
+                tape.reach(HostileFaultPoint::BrokenPullRefused);
+            }
+            Err(why) => return Err(hostile_err("pull on broken write", why)),
+        }
+    }
+
+    // 2. Hostile-cap store with ReorderedSync, TornTail, corrupted unsealed boot segment (catches
+    //    `Plant::TrustBoot`), rotted sealed-segment HEADER-overlapping index (`scrub_next` bounds),
+    //    and CrashMidGc + eviction + PlainStore Ribbon-accelerated reads.
+    let mut sim = Sim::new(seed.wrapping_add(1), Faults::default());
+    let d = "hostile-proof";
+    let key = |id| key_of("hostile proof key", id);
+    let open_plain = |sim: &mut Sim, proc: u64, boot: u64, durable: bool, plant: Plant| -> Result<Plain<&Frame>, Broken<HostileFaultBroken>> {
+        let tiers = Tiers::capped(128, cap, TierPlant::None);
+        let mut s = Plain::tiered(cfg(d, proc, boot, durable, &frame), &frame, plant, tiers, MERGE_BUFFER, INDEX_CHUNK);
+        let mut fx = Vec::new_in(Global);
+        s.open_whole(&mut fx);
+        settle(sim, &mut s, &mut fx, "hostile open", hostile_err, hostile_bad)?;
+        s.handed();
+        Ok(s)
+    };
+    let commit_plain = |sim: &mut Sim, store: &mut Plain<&Frame>, doing: &'static str| -> Result<Vec<u64>, Broken<HostileFaultBroken>> {
+        let mut fx = Vec::new_in(Global);
+        let wall = sim.wall_ns();
+        store.commit(&[], wall, &mut fx).map_err(|why| hostile_err(doing, why))?;
+        settle(sim, store, &mut fx, doing, hostile_err, hostile_bad)?;
+        match store.take_committed() {
+            Some(Ok(c)) => Ok(c.segments.iter().copied().collect()),
+            Some(Err(why)) => Err(hostile_err(doing, why)),
+            None => Err(hostile_bad(doing)),
+        }
+    };
+
+    // 2a. Two concurrent writers under `StorageFault::ReorderedSync`: `keep-a` and `evict-b`.
+    let keep_v = payload_of(10, 256);
+    let evict_v = payload_of(11, 512);
+    let mut w1 = open_plain(&mut sim, 1, 1, true, Plant::None)?;
+    let mut w2 = open_plain(&mut sim, 2, 1, true, Plant::None)?;
+    w1.put(key(10), Namespace::LOCAL, TAG, &keep_v).map_err(|why| hostile_err("put keep", why.into_store(TAG)))?;
+    w1.root("keep-a", &[key(10)]).map_err(|why| hostile_err("root keep", why))?;
+    w1.release_lease();
+    w2.put(key(11), Namespace::LOCAL, TAG, &evict_v).map_err(|why| hostile_err("put evict", why.into_store(TAG)))?;
+    w2.root_for("evict-b", &[key(11)], ROOT_LIFE_NS).map_err(|why| hostile_err("root evict", why))?;
+    w2.release_lease();
+    let mut fx = Vec::new_in(Global);
+    w1.commit(&[], sim.wall_ns(), &mut fx).map_err(|why| hostile_err("start w1 commit", why))?;
+    run_until_with(&mut sim, &mut w1, &mut fx, &[], &[], |e| matches!(e, Effect::Barrier { .. } | Effect::Sync { .. }))
+        .map_err(|_| hostile_bad("w1 did not reach barrier"))?;
+    let reorder = recovery_fault(
+        swarm,
+        tape,
+        StorageFaultState { pending_syncs: 2, ..StorageFaultState::default() },
+        StorageFault::ReorderedSync { promote_slot: 1, defer_slot: 0 },
+    );
+    reorder
+        .apply(&mut GcFaultTarget::PausedCommit { sim: &mut sim, later: &mut w2 }, tape)
+        .map_err(|_| hostile_bad("reordered sync failed"))?;
+    settle(&mut sim, &mut w1, &mut fx, "finish w1 commit", hostile_err, hostile_bad)?;
+    match w1.take_committed() {
+        Some(Ok(_)) => {}
+        Some(Err(why)) => return Err(hostile_err("finish w1 reordered commit", why)),
+        None => return Err(hostile_bad("w1 reordered commit produced no outcome")),
+    }
+    fx.clear();
+    if w1.seal(&mut fx) {
+        settle(&mut sim, &mut w1, &mut fx, "seal keep/evict", hostile_err, hostile_bad)?;
+    }
+    drop((w1, w2));
+
+    // 2b. Sealed segment `rot-hdr` whose index entry will be rotted to point inside HEADER (`at = 0`).
+    let rot_seg_id = {
+        let mut s = open_plain(&mut sim, 3, 1, true, Plant::None)?;
+        s.put(key(12), Namespace::LOCAL, TAG, &payload_of(12, 192))
+            .map_err(|why| hostile_err("put rot-hdr", why.into_store(TAG)))?;
+        s.root("rot-hdr", &[key(12)]).map_err(|why| hostile_err("root rot-hdr", why))?;
+        s.release_lease();
+        let segs = commit_plain(&mut sim, &mut s, "commit rot-hdr")?;
+        fx.clear();
+        if s.seal(&mut fx) {
+            settle(&mut sim, &mut s, &mut fx, "seal rot-hdr", hostile_err, hostile_bad)?;
+        }
+        segs[0]
+    };
+
+    // 2c. Two unsealed segments in boot 1: one will get a same-length payload corruption (testing
+    //     BLAKE3 proof enforcement on boot 2), and one will get `StorageFault::TornTail`.
+    let corrupt_unsealed_id = {
+        let mut s = open_plain(&mut sim, 4, 1, false, Plant::None)?;
+        s.put(key(13), Namespace::LOCAL, TAG, &payload_of(13, 256))
+            .map_err(|why| hostile_err("put unsealed corrupt", why.into_store(TAG)))?;
+        s.root("unsealed-bad", &[key(13)]).map_err(|why| hostile_err("root unsealed bad", why))?;
+        s.release_lease();
+        let segs = commit_plain(&mut sim, &mut s, "commit unsealed bad")?;
+        segs[0]
+    };
+    let torn_tail_id = {
+        let mut s = open_plain(&mut sim, 5, 1, false, Plant::None)?;
+        s.put(key(14), Namespace::LOCAL, TAG, &payload_of(14, 256))
+            .map_err(|why| hostile_err("put torn tail", why.into_store(TAG)))?;
+        s.root("torn-tail", &[key(14)]).map_err(|why| hostile_err("root torn tail", why))?;
+        s.release_lease();
+        let segs = commit_plain(&mut sim, &mut s, "commit torn tail")?;
+        segs[0]
+    };
+
+    // Inject payload corruption in `corrupt_unsealed_id` (same length -> ONLY BLAKE3 catches it!).
+    let corrupt_file = seg_file(d, corrupt_unsealed_id);
+    let mut corrupt_bytes = sim.contents(&corrupt_file);
+    corrupt_bytes[HEADER + 4] ^= 0xaa;
+    sim.change(&corrupt_file, &corrupt_bytes);
+
+    // Inject `StorageFault::TornTail` on `torn_tail_id`.
+    let torn_file = seg_file(d, torn_tail_id);
+    let torn_len = sim.contents(&torn_file).len();
+    let torn_fault = recovery_fault(
+        swarm,
+        tape,
+        StorageFaultState { artifacts: 1, unsynced_tail_bytes: torn_len, ..StorageFaultState::default() },
+        StorageFault::TornTail { artifact_slot: 0, keep_bytes: HEADER, granularity: TearGranularity::AnyByte },
+    );
+    torn_fault
+        .apply(&mut GcFaultTarget::Segment { sim: &mut sim, file: &torn_file }, tape)
+        .map_err(|_| hostile_bad("torn tail fault failed"))?;
+
+    // Inject index-offset rot in sealed `rot_seg_id`: clear the low 40 offset bits of entry 0 so
+    // `entry.at == 0 < HEADER` (must be caught by `Verified::scrub_entry` without panicking).
+    {
+        let rot_file = seg_file(d, rot_seg_id);
+        let mut rot_bytes = sim.contents(&rot_file);
+        let described = super::format::check_segment(&rot_bytes)
+            .map_err(|why| hostile_err("describe rot-hdr", why))?;
+        let place_off = described.index_at as usize + 32;
+        let orig_place = u64::from_le_bytes(rot_bytes[place_off..place_off + 8].try_into().expect("8 bytes"));
+        let rotted_place = orig_place & !((1u64 << 40) - 1);
+        rot_bytes[place_off..place_off + 8].copy_from_slice(&rotted_place.to_le_bytes());
+        sim.change(&rot_file, &rot_bytes);
+    }
+
+    // Boot 2: verify BLAKE3 proof rejects corrupted unsealed segment (and `Plant::TrustBoot` is caught!).
+    // Check manifest membership before probing so `Plant::TrustBoot` (which skips length/digest
+    // checks on `torn_tail_id`) fails the oracle cleanly instead of slicing a torn mapping.
+    let boot2_plant = match control {
+        HostileFaultPlant::TrustUnverifiedBoot => Plant::TrustBoot,
+        HostileFaultPlant::None | HostileFaultPlant::PullIgnoresBroken => Plant::None,
+    };
+    let mut boot2 = open_plain(&mut sim, 6, 2, true, boot2_plant)?;
+    if boot2.segment(corrupt_unsealed_id).is_some() || boot2.get(&key(13)).is_some() {
+        return Err(Broken::Oracle(HostileFaultBroken::CorruptSegmentServed { id: 13 }));
+    }
+    if boot2.segment(torn_tail_id).is_some() || boot2.get(&key(14)).is_some() {
+        return Err(Broken::Oracle(HostileFaultBroken::CorruptSegmentServed { id: 14 }));
+    }
+    tape.reach(HostileFaultPoint::TornBootRejected);
+
+    // Run `scrub_next` on boot 2: MUST flag `rot_seg_id`'s header-overlapping rotted index entry
+    // cleanly as `CorruptWhy::Entry(_)` without panicking and drop `rot-hdr`.
+    let mut caught_header_rot = false;
+    for _ in 0..8u32 {
+        fx.clear();
+        let Some(scrubbed) = boot2.scrub_next(1 << 20, &mut fx) else { break };
+        if scrubbed.segment == rot_seg_id
+            && matches!(scrubbed.rot.as_ref().map(|c| c.what), Some(crate::CorruptWhy::Entry(_)))
+        {
+            caught_header_rot = true;
+        }
+        settle(&mut sim, &mut boot2, &mut fx, "scrub rotted header index", hostile_err, hostile_bad)?;
+    }
+    if !caught_header_rot || boot2.get(&key(12)).is_some() {
+        return Err(Broken::Oracle(HostileFaultBroken::RottedScrubMissed));
+    }
+    tape.reach(HostileFaultPoint::RottedHeaderIndexScrubbed);
+
+    // 2d. Mid-GC crash + eviction via `StorageFault::CrashMidGc`: evict `evict-b`, crash before
+    //     reclaiming its segment, recover on boot 3 and finish GC.
+    sim.advance(MINUTE);
+    boot2.set_cap(1);
+    fx.clear();
+    if !boot2.compact(&mut fx) {
+        return Err(hostile_bad("could not start eviction slice"));
+    }
+    run_until_with(&mut sim, &mut boot2, &mut fx, &[], &[], |e| matches!(e, Effect::Lock { .. }))
+        .map_err(|_| hostile_bad("eviction did not reach flip lock"))?;
+    let crash = recovery_fault(
+        swarm,
+        tape,
+        StorageFaultState { gc_phases: 2, ..StorageFaultState::default() },
+        StorageFault::CrashMidGc { phase: u8::from(tape.coin("crash mid hostile gc")) },
+    );
+    crash
+        .apply(&mut GcFaultTarget::GcFlip { sim: &mut sim, effects: &mut fx }, tape)
+        .map_err(|_| hostile_bad("crash mid gc failed"))?;
+    drop(boot2);
+
+    let mut boot3 = open_plain(&mut sim, 7, 3, true, Plant::None)?;
+    boot3.set_cap(1);
+    for _ in 0..6u32 {
+        fx.clear();
+        if !boot3.compact(&mut fx) {
+            break;
+        }
+        settle(&mut sim, &mut boot3, &mut fx, "finish hostile gc", hostile_err, hostile_bad)?;
+        let Some(sliced) = boot3.take_sliced() else { break };
+        if !sliced.more {
+            break;
+        }
+    }
+    if boot3.get(&key(10)).map(|g| g.bytes) != Some(keep_v.as_slice()) {
+        return Err(Broken::Oracle(HostileFaultBroken::PlainStoreMismatch { id: 10 }));
+    }
+    if boot3.root_named("evict-b").is_some() || boot3.get(&key(11)).is_some() {
+        return Err(hostile_bad("evict-b or its exclusive record survived hostile-cap GC"));
+    }
+    tape.reach(HostileFaultPoint::MidGcEvictionRecovered);
+    drop(boot3);
+
+    // 2e. Open `PlainStore` (lock-free Ribbon-accelerated + retired-segment-skipping table),
+    //     commit 5 tier-0 segments so compaction merges them and exercises `table_epoch` +
+    //     retired-segment skipping, and verify lock-free reads match the oracle!
+    let mut handle_cfg = cfg(d, 8, 3, true, &frame);
+    handle_cfg.liveness = Liveness::Everything;
+    let driven = super::driven::Driven::with(sim, Path::new("/sim"), handle_cfg, &frame)
+        .map_err(|why| hostile_err("open PlainStore driven", why))?;
+    let store = super::handle::PlainStore::new(driven)
+        .map_err(|why| hostile_err("wrap PlainStore", why))?;
+    let lane = store.lane().map_err(|why| hostile_err("PlainStore lane", why))?;
+    for id in 20..25u32 {
+        let v = payload_of(id, 192);
+        store
+            .put_in(lane, key(id), Namespace::LOCAL, TAG, &v)
+            .map_err(|why| hostile_err("PlainStore put_in", why.into_store(TAG)))?;
+        store.commit_lanes().map_err(|why| hostile_err("PlainStore commit_lanes", why))?;
+    }
+    {
+        let mut w = store.writer();
+        let _ = w.compact_foreground(4).map_err(|why| hostile_err("PlainStore compact", why))?;
+    }
+    // Commit empty lanes to refresh `PlainStore`'s lock-free table after compaction.
+    store.commit_lanes().map_err(|why| hostile_err("PlainStore refresh commit", why))?;
+    if store.get(None, &key(10), &frame).map(|(_, b, _)| b.to_vec()) != Some(keep_v) {
+        return Err(Broken::Oracle(HostileFaultBroken::PlainStoreMismatch { id: 10 }));
+    }
+    for id in 20..25u32 {
+        if store.get(None, &key(id), &frame).map(|(_, b, _)| b.to_vec()) != Some(payload_of(id, 192)) {
+            return Err(Broken::Oracle(HostileFaultBroken::PlainStoreMismatch { id }));
+        }
+    }
+    if store.get(None, &key(12), &frame).is_some() || store.get(None, &key(11), &frame).is_some() {
+        return Err(Broken::Oracle(HostileFaultBroken::PlainStoreMismatch { id: 12 }));
+    }
+    tape.reach(HostileFaultPoint::PlainStoreRibbonCompactRead);
+    Ok(())
+}
+
+/// Hostile-cap `StorageFaultSwarm` DST proving:
+/// - `Driven::pull` rejects `Done::Broken` writes without adopting corrupted segments;
+/// - `Verified::check_par` rejects corrupted earlier-boot unsealed segments and `TornTail`;
+/// - `Verified::scrub_entry` flags rotted sealed index entries pointing inside `HEADER` safely;
+/// - `StorageFault::ReorderedSync` + `CrashMidGc` recover cleanly; and
+/// - `PlainStore` lock-free Ribbon-accelerated reads stay exact across compaction.
+#[test]
+fn hostile_cap_storage_fault_proof_and_eviction_recovery() {
+    blaze_sim::check(SimConfig::cases(8).must_reach_points(HOSTILE_FAULT_REACH), |tape| {
+        run_hostile_proof_and_fault_dst(tape, HostileFaultPlant::None)
+    });
+}
+
+/// Control (rule 23, rule 43): proves the oracle catches both `PullIgnoresBroken` (silent
+/// `Done::Broken` adoption) and `TrustUnverifiedBoot` (serving unverified earlier-boot bytes).
+#[test]
+fn the_oracle_catches_hostile_storage_fault_plants() {
+    blaze_sim::controls(SimConfig::cases(4), run_hostile_proof_and_fault_dst);
+}
