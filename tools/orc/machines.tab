@@ -1,4 +1,0 @@
-# Committed machine/fleet table for Amdahl moldable-job core allocation and >50% speedup alerts.
-[[machine_id host cores ram_gb arch speed_factor role];
-  [local-mac localhost 16 64 aarch64 1.00 primary]
-  [ix-cpu-32 ix-cpu-32.internal 32 128 x86_64 1.15 remote_burst]]
