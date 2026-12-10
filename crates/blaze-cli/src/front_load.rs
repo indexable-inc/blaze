@@ -681,6 +681,7 @@ pub(crate) fn store_refusal(key: Key, error: blaze_cas::plain::SnapshotError) ->
         SnapshotError::Alloc { segments } => StoreRefusal::Alloc { segments },
         SnapshotError::PointerTag { key: _ } => StoreRefusal::PointerTag,
         SnapshotError::Unpublished { key: _ } => StoreRefusal::Unpublished,
+        SnapshotError::LazyMap { segment, generation, why: _ } => StoreRefusal::LazyMap { segment, generation },
     };
     OpenRefusal::StoreRead { key: key.0, why }
 }
@@ -2437,7 +2438,7 @@ mod tests {
             fn put(&mut self, _cx: &Cx, _key: Key, _bytes: &[u8]) -> Result<(), CliError> {
                 Ok(())
             }
-            fn map_all(&mut self, _cx: &Cx) -> Result<(), CliError> {
+            fn map_all_for_maintenance(&mut self, _cx: &Cx) -> Result<(), CliError> {
                 Ok(())
             }
             fn after_answer(&mut self, _cx: &Cx, _profile: &mut blaze_drive::profile::Profile) -> Result<(), CliError> {

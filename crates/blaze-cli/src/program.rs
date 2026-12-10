@@ -102,6 +102,8 @@ pub(crate) fn run<'h>(
     // The request's certificate and the start list's name (start_list.rs): own_process.rs reads
     // and writes the list under them.
     today: crate::start_list::Today,
+    // Canonical witness-specialization-aware `(CodeBuilder, ListName)` pair (Rule 30, Rule 54).
+    pgo_keys: &crate::pgo_store::PgoKeyBundle,
     // Optional overrides (`blaze jit-exec` launcher/arg0/store_home + PGO pointer key).
     overrides: crate::own_process::OwnOverrides<'_>,
     // The names records the roots and the maker read, opened on the first need of them, and
@@ -131,7 +133,7 @@ pub(crate) fn run<'h>(
 ) -> Result<u8, CliError> {
     let cx = cx.span("blaze run: the program");
     let package = picked.package;
-    let run_verified_id = blaze_ids::ContentId::of(RUN_VERIFIED_DOMAIN, &today.name.id().0);
+    let run_verified_id = blaze_ids::ContentId::of(RUN_VERIFIED_DOMAIN, &pgo_keys.start_list().id().0);
     let mut verified = crate::test_cache::VerifiedCache::new(heap.alloc());
     if let Err(why) = verified.load_split(lent, run_verified_id, *today.certificate.bytes(), closed_crates_digest) {
         return Err(CliError::OwnProcess(blaze_own::Box::new_in(
@@ -152,9 +154,11 @@ pub(crate) fn run<'h>(
     let exports = native.map_or(&[][..], |send| send.items);
     // The make watch's clock starts here, at the command's edge (rule 75).
     let make_watch = crate::run_parent::command_make_watch();
-    let snapshot = crate::store::StoreSnapshot::from_lent(lent).map_err(crate::store::plain_place::PlaceError::Snapshot)?;
+    let snapshot = crate::store::StoreSnapshot::from_lent_lazy(lent).map_err(crate::store::plain_place::PlaceError::Snapshot)?;
     let backing_poly_code = crate::engine_seeds::StandingPolyCodeBacking::handle(snapshot, heap.shared());
-    let front = crate::run_parent::CommandFront::new(root, names, ids, typed, builder, heap, roots.handle(), watch, exports, make_watch, Some(verified), backing_heads, Some(backing_poly_code), impl_shelf);
+    let mut front_builder = builder;
+    front_builder.producer = pgo_keys.producer();
+    let front = crate::run_parent::CommandFront::new(root, names, ids, typed, front_builder, heap, roots.handle(), watch, exports, make_watch, Some(verified), backing_heads, Some(backing_poly_code), impl_shelf);
     crate::own_process::run_own(
         &cx,
         launch,
@@ -165,6 +169,7 @@ pub(crate) fn run<'h>(
         native,
         lent,
         today,
+        pgo_keys,
         overrides,
         grants_wire.as_deref(),
         run_verified_id,

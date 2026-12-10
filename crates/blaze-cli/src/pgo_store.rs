@@ -121,6 +121,114 @@ impl<'a> WitnessSpecializationPlanner<'a> {
     }
 }
 
+/// Maximum number of hot witness call contexts admitted into one specialization plan.
+pub(crate) const WITNESS_SPECIALIZATION_BUDGET: usize = 64;
+
+/// Branded, canonical `(CodeBuilder, start_list::ListName)` pair derived from a
+/// [`WitnessSpecializationPlanner`] (Rule 30, Rule 54).
+///
+/// Constructed ONLY via [`PgoKeyBundle::derive`] or [`PgoKeyBundle::derive_for_store`] so
+/// `run_own`, `probe_direct_mmap_for_start`, `renew_program`, and `build/jit.rs` (`--bundle`,
+/// `--compile-all`, PGO pre-warm) cannot drift on either `CodeRecord` producer keys or start-list
+/// / GC root names at compile time.
+///
+/// When `plan.selected().is_empty()`, derivation is the exact identity on
+/// `(base_producer, base_name)` so cold/unspecialized `blaze run` / `jit-exec` achieve 100%
+/// `CodeRecord` reuse with `--bundle` / `--compile-all` and 100% warm `DirectMmap` hits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PgoKeyBundle {
+    producer: blaze_ids::producer::ProducerId<blaze_ids::producer::CodeBuilder>,
+    start_list: crate::start_list::ListName,
+    has_specializations: bool,
+}
+
+impl PgoKeyBundle {
+    /// Derives the canonical `(CodeBuilder, ListName)` pair for `plan`.
+    ///
+    /// Returns `(base_producer, base_name)` **unmutated** when `plan.selected().is_empty()`.
+    #[must_use]
+    pub(crate) fn derive(
+        base_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::CodeBuilder>,
+        base_name: crate::start_list::ListName,
+        plan: &WitnessSpecializationPlanner<'_>,
+    ) -> Self {
+        let selected = plan.selected();
+        if selected.is_empty() {
+            return Self {
+                producer: base_producer,
+                start_list: base_name,
+                has_specializations: false,
+            };
+        }
+        let mut digest = blaze_ids::Hasher::new("blaze witness profiling plan 3");
+        digest.id(base_producer.id());
+        for context in selected {
+            digest.id(&context.caller_body_digest);
+            digest.id(&context.callee_body_digest);
+            digest.id(&context.type_arg_shape_digest);
+        }
+        let digest = digest.finish();
+        let producer = blaze_ids::producer::Producers::of_code(
+            &[],
+            &[(blaze_ids::producer::Row::CodeBuilder, digest.0)],
+        )
+        .get();
+        let mut start = blaze_ids::Hasher::new("blaze witness specialization start list 1");
+        start.id(&base_name.id());
+        start.id(&digest);
+        let start_list = crate::start_list::ListName::of(&start.finish());
+        Self { producer, start_list, has_specializations: true }
+    }
+
+    /// Loads any persisted BPG3 record at `pgo_key`, plans witness specializations with the single
+    /// canonical threshold/budget, and derives the matching [`PgoKeyBundle`].
+    pub(crate) fn derive_for_store<'a, D: Driver>(
+        lent: &Lent<D, StoreAlloc>,
+        base_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::CodeBuilder>,
+        base_name: crate::start_list::ListName,
+        pgo_key: Option<&CasKey>,
+        alloc: Alloc<'a>,
+    ) -> Result<(Self, WitnessSpecializationPlanner<'a>), PgoStoreError> {
+        let record = match pgo_key {
+            Some(key) => load_pgo_record(lent, key)?,
+            None => None,
+        };
+        let plan = WitnessSpecializationPlanner::new(
+            record.as_ref().map(|(_, rec)| rec),
+            PGO_OPT_PROMOTE_THRESHOLD,
+            WITNESS_SPECIALIZATION_BUDGET,
+            alloc,
+        );
+        let bundle = Self::derive(base_producer, base_name, &plan);
+        Ok((bundle, plan))
+    }
+
+    #[must_use]
+    pub(crate) const fn producer(&self) -> blaze_ids::producer::ProducerId<blaze_ids::producer::CodeBuilder> {
+        self.producer
+    }
+
+    #[must_use]
+    pub(crate) const fn start_list(&self) -> &crate::start_list::ListName {
+        &self.start_list
+    }
+
+    #[must_use]
+    pub(crate) const fn has_specializations(&self) -> bool {
+        self.has_specializations
+    }
+
+    /// Applies both derived keys to `builder` and `today` atomically so they can never diverge.
+    pub(crate) fn apply_to(
+        &self,
+        builder: &mut blaze_ladder::code_records::Builder,
+        today: &mut crate::start_list::Today,
+    ) {
+        builder.producer = self.producer;
+        today.name = self.start_list;
+    }
+}
+
 /// A BPG3 envelope with canonical, sorted context weights and an embedded BPG1 table.
 pub(crate) struct PgoRecord<'a> {
     flat: &'a [u8],
@@ -128,6 +236,10 @@ pub(crate) struct PgoRecord<'a> {
 }
 
 impl<'a> PgoRecord<'a> {
+    #[must_use]
+    pub(crate) const fn flat_bytes(&self) -> &'a [u8] {
+        self.flat
+    }
     fn verify(key: CasKey, bytes: &'a [u8]) -> Result<Self, PgoRecordError> {
         let Some(header) = bytes.first_chunk::<PGO_HEADER_BYTES>() else {
             return Err(PgoRecordError::TooShort);
@@ -1678,5 +1790,52 @@ mod tests {
             let map = hot_symbols_in(resolved_bpg1.as_slice(), alloc).expect("hot_symbols_in");
             assert_eq!(map.get(&body_foo_edited).copied(), Some(750));
         });
+    }
+
+    #[test]
+    fn pgo_key_bundle_is_identity_when_empty_and_canonical_when_specialized() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let base_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::CodeBuilder> =
+            blaze_ids::producer::Producers::of_code(
+                &[],
+                &[(blaze_ids::producer::Row::CodeBuilder, [0x42; 32])],
+            )
+            .get();
+        let base_name = crate::start_list::ListName::of(&ContentId([0x77; 32]));
+
+        // Causal case (a): empty plan (`None` record, or record with only below-threshold contexts)
+        // MUST preserve exact identity so `blaze run`/`jit-exec` reuse 100% of `--bundle` /
+        // `--compile-all` `CodeRecord`s and hit `DirectMmap` on warm start.
+        let empty_plan = WitnessSpecializationPlanner::new(None, PGO_OPT_PROMOTE_THRESHOLD, WITNESS_SPECIALIZATION_BUDGET, alloc);
+        let empty_bundle = PgoKeyBundle::derive(base_producer, base_name, &empty_plan);
+        assert!(!empty_bundle.has_specializations());
+        assert_eq!(empty_bundle.producer(), base_producer, "empty PGO plan must not mutate CodeBuilder producer");
+        assert_eq!(*empty_bundle.start_list(), base_name, "empty PGO plan must not mutate start-list ListName");
+
+        // Causal case (b): non-empty specialized plan deterministically derives identical
+        // `(producer, start_list)` across every caller (`run_own`, `probe_direct_mmap_for_start`,
+        // `renew_program`, `build/jit.rs`), distinct from the unspecialized base.
+        let ctx = CallContextKey {
+            caller_body_digest: ContentId([0x11; 32]),
+            callee_body_digest: ContentId([0x22; 32]),
+            type_arg_shape_digest: ContentId([0x33; 32]),
+        };
+        let encoded = encode_pgo_record(b"", None, &[(ctx, PGO_OPT_PROMOTE_THRESHOLD + 50)], alloc)
+            .expect("encode bpg3");
+        let rec_key = CasKey(ContentId::of(PGO_REC_DOMAIN, encoded.as_slice()));
+        let rec = verify_pgo_record(rec_key, encoded.as_slice()).expect("verify bpg3");
+        let hot_plan = WitnessSpecializationPlanner::new(
+            Some(&rec),
+            PGO_OPT_PROMOTE_THRESHOLD,
+            WITNESS_SPECIALIZATION_BUDGET,
+            alloc,
+        );
+        assert_eq!(hot_plan.selected(), &[ctx]);
+        let hot_a = PgoKeyBundle::derive(base_producer, base_name, &hot_plan);
+        let hot_b = PgoKeyBundle::derive(base_producer, base_name, &hot_plan);
+        assert!(hot_a.has_specializations());
+        assert_eq!(hot_a, hot_b, "derived PgoKeyBundle must be deterministic across callers");
+        assert_ne!(hot_a.producer(), base_producer, "active witness specialization must distinguish CodeBuilder producer");
+        assert_ne!(*hot_a.start_list(), base_name, "active witness specialization must distinguish start-list ListName");
     }
 }

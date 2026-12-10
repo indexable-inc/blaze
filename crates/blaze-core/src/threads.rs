@@ -2510,4 +2510,8 @@ impl Driver for Threads {
     fn boot(&self) -> Result<crate::Boot, crate::NoBoot> {
         self.boot.clone()
     }
+
+    fn direct_mmap_root(&self) -> Option<String> {
+        self.shared.root.to_str().map(str::to_owned)
+    }
 }

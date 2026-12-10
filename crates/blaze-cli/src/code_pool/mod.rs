@@ -57,7 +57,7 @@ pub(crate) use worker::{
     CachedLirWork, CompileError, CompileOutcome, CompileRequest, CompileSuccess, LirKeySpec,
     RunCratesSource, SUITE_WORKER_MOST_MAKERS, SerialMaker, SuiteFront, SuiteRequest, SuiteSource,
     TierUpOutcome, TierUpWork, VerifyCandidate, WorkerEpochParts, WorkerInitError, WorkerSource,
-    cross_walk_error, panicked_refusal,
+    WorkerVerify, cross_walk_error, panicked_refusal,
 };
 
 use blaze_ladder::body_ids::{BodyIds, Form, Make, One, Scratch, Walk, WalkError};

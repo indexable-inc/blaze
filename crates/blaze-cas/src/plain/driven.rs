@@ -499,7 +499,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         if !self.core.names_a_root() || (!self.core.earlier_tail() && self.core.report().lost.is_empty()) {
             return Ok(());
         }
-        self.map_all_par(par)?;
+        self.map_all_par_for_maintenance(par)?;
         if self.core.report().lost.is_empty() || self.core.keeps_holed_root() {
             return Ok(());
         }
@@ -694,21 +694,22 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         Ok(self.get(key)?.is_some())
     }
 
-    /// Every row mapped and every parked row checked: whole from now on ([`Plain::map_all`]).
-    /// The command asks it once, when the request's first pool task is about to start (the
-    /// handle cannot map); scrub and fetch also ask it first.
-    pub fn map_all(&mut self) -> Result<(), StoreError> {
-        self.map_all_par(&Serial)
+    /// Every row mapped and every parked row checked: whole from now on
+    /// ([`Plain::map_all_for_maintenance`]). Restricted to explicit maintenance, scrub, GC, and
+    /// whole-store audit paths so no CLI/JIT boot path can accidentally scan 33 GiB on launch
+    /// (Rule 16, Rule 54).
+    pub fn map_all_for_maintenance(&mut self) -> Result<(), StoreError> {
+        self.map_all_par_for_maintenance(&Serial)
     }
 
-    /// Parallel twin of [`Driven::map_all`]: verifies large earlier-boot segments through `par`.
-    pub fn map_all_par<P: Par>(&mut self, par: &P) -> Result<(), StoreError> {
+    /// Parallel twin of [`Driven::map_all_for_maintenance`]: verifies large earlier-boot segments through `par`.
+    pub fn map_all_par_for_maintenance<P: Par>(&mut self, par: &P) -> Result<(), StoreError> {
         if self.core.whole() && self.core.broken().is_none() && self.core.ready() {
             return Ok(());
         }
         let lost = self.core.report().lost.len();
         let now = self.driver.wall_ns();
-        if !self.core.map_all_par(now, par, &mut self.effects)? {
+        if !self.core.map_all_par_for_maintenance(now, par, &mut self.effects)? {
             return Ok(());
         }
         if !self.effects.is_empty() {
@@ -747,7 +748,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     /// The explicit scrub ([`Plain::scrub`]): every record's CRC-32C against its bytes now,
     /// over a whole store.
     pub fn scrub(&mut self) -> Result<Vec<Corrupt, A>, StoreError> {
-        self.map_all()?;
+        self.map_all_for_maintenance()?;
         Ok(self.core.scrub())
     }
 
@@ -875,7 +876,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
                 }
                 CommitRootMap::NeedAll => {
                     self.hand_losses(lost);
-                    self.map_all_par(par)?;
+                    self.map_all_par_for_maintenance(par)?;
                     return Ok(());
                 }
             }
@@ -883,7 +884,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         // Not settled within bounded targeted rounds: fall back to whole map, counted and traced.
         self.unsettled_root_maps = self.unsettled_root_maps.saturating_add(1);
         let _span = blaze_trace::info_span!("plain.commit_roots_unsettled", rounds = rounds).entered();
-        self.map_all_par(par)
+        self.map_all_par_for_maintenance(par)
     }
 
     /// How many commits' targeted commit-root mapping did not settle within its bounded rounds, so
@@ -919,12 +920,12 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         #[cfg(test)]
         let mut auto_folded = false;
         if self.core.needs_whole_for_commit() {
-            self.map_all_par(par)?;
+            self.map_all_par_for_maintenance(par)?;
         }
         if writing {
             #[cfg(test)]
             if scope == CommitScope::All && self.auto_merge && !self.core.slice_parked() && self.core.planted_foreground_tier_merge() {
-                self.map_all_par(par)?;
+                self.map_all_par_for_maintenance(par)?;
                 let now = self.driver.wall_ns();
                 if self.core.fold_tiered_slice(now, &mut self.effects)? {
                     self.run_par("auto-merging tiers on commit", par)?;
@@ -999,7 +1000,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     /// `par` and parks it for the next commit's flip. Foreground commits never invoke this
     /// synchronously; it runs strictly via explicit maintenance or background GC.
     pub fn fold_tiered_slice_par<P: Par>(&mut self, par: &P) -> Result<bool, StoreError> {
-        self.map_all_par(par)?;
+        self.map_all_par_for_maintenance(par)?;
         let now = self.driver.wall_ns();
         let lost = self.core.report().lost.len();
         if self.core.fold_tiered_slice(now, &mut self.effects)? {
@@ -1178,6 +1179,11 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         self.core.set_session_pinned(pinned);
     }
 
+    /// Host filesystem root path when backed by a real OS driver (used by lazy `Snapshot`s).
+    pub(crate) fn direct_mmap_root(&self) -> Option<String> {
+        self.driver.direct_mmap_root()
+    }
+
     /// [`Plain::reclaim_dead_leases`].
     pub fn reclaim_dead_leases(&mut self, check: &dyn PidCheck) -> u32 {
         self.core.reclaim_dead_leases(check)
@@ -1284,7 +1290,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     /// [`Driven::report`]'s losses, handed to the caller with the slice.
     pub fn scrub_next(&mut self, budget_bytes: u64) -> Result<Option<Scrubbed>, StoreError> {
         lower_this_thread()?;
-        self.map_all()?;
+        self.map_all_for_maintenance()?;
         let Some(slice) = self.core.scrub_next(budget_bytes, &mut self.effects) else { return Ok(None) };
         if !self.core.ready() {
             self.run("recording the background pass")?;
@@ -1326,7 +1332,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             return Err(StoreError::Other { what: "a fetch from a namespace this store does not read: a key is never answered from a namespace the caller did not ask for" });
         }
         // What is held is asked of every row, not of the mapped ones alone.
-        self.map_all()?;
+        self.map_all_for_maintenance()?;
         let alloc = self.core.alloc().clone();
         let mut missing: Vec<RecordRef, &A> = Vec::with_capacity_in(keys.len(), &alloc);
         missing.extend(keys.iter().filter(|it| self.core.get_in(&[namespace], &Key(it.key)).is_none()).copied());
@@ -1353,7 +1359,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     /// set), each verified and checked as [`Driven::fetch_missing`] says, and names them here.
     pub fn pull(&mut self, source: &mut dyn Source, verifier: &dyn Verifier, namespace: Namespace, wanted: &[SegmentRef]) -> Result<Vec<u64, A>, StoreError> {
         // The adopted segments are mapped as their flip lands: a whole store.
-        self.map_all()?;
+        self.map_all_for_maintenance()?;
         let mut adopted = Vec::with_capacity_in(wanted.len(), self.core.alloc().clone());
         let mut ids = Vec::with_capacity_in(wanted.len(), self.core.alloc().clone());
         for (i, want) in wanted.iter().enumerate() {
@@ -2223,7 +2229,7 @@ mod par_commit_and_open_dst_tests {
             par,
         )
         .expect("boot 2 reopen");
-        reopened.map_all_par(par).expect("boot 2 map_all_par");
+        reopened.map_all_par_for_maintenance(par).expect("boot 2 map_all_par_for_maintenance");
         assert!(reopened.core().checks().full >= 2, "cold boot must verify unsealed segments");
         assert!(reopened.scrub().expect("scrub").is_empty(), "scrub must find zero corrupt records");
 

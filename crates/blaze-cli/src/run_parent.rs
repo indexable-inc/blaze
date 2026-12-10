@@ -106,9 +106,9 @@ pub(crate) const MOST_SLOTS: u32 = 1 << 20;
 /// Maximum BFS frontier steps during PGO-guided startup JIT warm-up (Rule 18).
 pub(crate) const MAX_WARMUP_FRONTIER_STEPS: usize = 4096;
 
-/// Maximum direct callees speculatively prefetched per cold depth-2 expansion, and floor for
+/// Maximum direct callees speculatively prefetched per cold deeper-hop expansion, and floor for
 /// [`cold_spec_limit`].
-pub(crate) const COLD_PREFETCH_FANOUT: usize = 4;
+pub(crate) const COLD_PREFETCH_FANOUT: usize = 16;
 
 /// Maximum item source-text size (in bytes) eligible for cold depth-1 speculative prefetch
 /// (direct callees of a demanded or proven-executed function). Covers real application entry and
@@ -116,16 +116,17 @@ pub(crate) const COLD_PREFETCH_FANOUT: usize = 4;
 /// generated tables until actually demanded unless ranked by positive `BPG1` PGO weight.
 pub(crate) const COLD_SPEC_MAX_TEXT_BYTES: usize = 32_768;
 
-/// Maximum item source-text size (in bytes) eligible for cold depth-2 speculative prefetch
-/// (callees of a depth-1 cold speculative function). Strictly narrower than depth-1 so secondary
-/// lookahead stays cheap and never stalls workers on large uncalled branches.
-pub(crate) const COLD_DEPTH2_MAX_TEXT_BYTES: usize = 4096;
+/// Maximum item source-text size (in bytes) eligible for cold depth-2+ speculative prefetch
+/// (callees of a cold speculative function). Matches [`COLD_SPEC_MAX_TEXT_BYTES`] so cold
+/// multi-hop prefetch keeps 8-16 workers saturated while still skipping huge generated tables.
+pub(crate) const COLD_DEPTH2_MAX_TEXT_BYTES: usize = 32_768;
 
 /// Maximum cold (unweighted) speculative lookahead depth from any `Demand` or proven-executed
-/// root (Rule 18): depth 0 fans out to depth 1, depth 1 fans out to depth 2 (strictly capped at
-/// [`COLD_PREFETCH_FANOUT`] and [`COLD_DEPTH2_MAX_TEXT_BYTES`]), and depth >= 2 expands ONLY hot
-/// PGO-weighted callees (`weight >= PGO_OPT_PROMOTE_THRESHOLD`) — zero unbounded BFS snowball.
-pub(crate) const COLD_SPEC_MAX_DEPTH: u8 = 2;
+/// root (Rule 18): depth 0..4 expands cold callees under bounded concurrency
+/// ([`cold_spec_limit`], [`COLD_PREFETCH_FANOUT`], [`COLD_DEPTH2_MAX_TEXT_BYTES`]), and
+/// depth >= 4 expands ONLY hot PGO-weighted callees (`weight >= PGO_OPT_PROMOTE_THRESHOLD`) —
+/// zero unbounded BFS snowball.
+pub(crate) const COLD_SPEC_MAX_DEPTH: u8 = 4;
 
 /// Maximum cached `HomeCodeStore` wrapper rows expanded per [`Lazy::prefetch_direct_callees`]
 /// call (Rule 18) so cached `std`/`core` combinators are published unsolicited and stepped
@@ -134,11 +135,11 @@ pub(crate) const MAX_CACHED_PASSTHROUGH_STEPS: usize = 32;
 
 /// Derives the bounded cold in-flight speculative cap from `spec_limit`
 /// (`JitConfig::max_speculative_queued`, which scales at `8 * compile_workers` in `[64, 512]`):
-/// yields `compile_workers` headroom (e.g. 17 instead of 136 on an 18-core Mac), bounded to
-/// `[min(COLD_PREFETCH_FANOUT, spec_limit), spec_limit]`.
+/// yields `spec_limit / 2` headroom so cold lazy-JIT saturates all worker cores while preserving
+/// strict backpressure, bounded to `[min(COLD_PREFETCH_FANOUT, spec_limit), spec_limit]`.
 #[inline]
 pub(crate) const fn cold_spec_limit(spec_limit: usize) -> usize {
-    let scaled = spec_limit / 8;
+    let scaled = spec_limit / 2;
     let floor = if scaled > COLD_PREFETCH_FANOUT { scaled } else { COLD_PREFETCH_FANOUT };
     if floor < spec_limit { floor } else { spec_limit }
 }
@@ -881,6 +882,27 @@ pub(crate) trait Front: Publication {
         _under: CodeKey,
         _builder: &Builder,
     ) {}
+    /// Records a worker-verified CAS cache hit (`CompileSuccess::VerifiedHit`) into `BZTV`.
+    #[expect(clippy::too_many_arguments, reason = "records a worker-verified entry into VerifiedCache")]
+    fn record_verified(
+        &self,
+        _maker: &mut Self::Maker,
+        _ids: &Self::Ids,
+        _key: CodeKey,
+        _under: CodeKey,
+        _tabled: ItemKey,
+        _name: &[u8],
+        _entry: &[u8],
+    ) {}
+    /// Borrows `(VerifiedCache, SharedLazyFront)` from `maker` so `Codes::Pooled` can run
+    /// `DeferredVerifyMaker` on the coordinator thread and offload uncached read-list verification
+    /// onto parallel Tier-0 workers via [`crate::code_pool::WorkerVerify::Deferred`] (Rule 16).
+    fn deferred_verify_parts<'m>(
+        &self,
+        _maker: &'m mut Self::Maker,
+    ) -> Option<(&'m mut crate::test_cache::VerifiedCache, &'m blaze_ladder::front2::program::lazy::SharedLazyFront)> {
+        None
+    }
     /// Proof set of closed entry content keys verified under today's `closed_crates_digest`,
     /// used by [`ahead_of_closed`] to pre-place closed groups from a prior certificate's start list.
     fn verified_closed_contents<'a>(&self, alloc: Alloc<'a>) -> crate::test_cache::VerifiedClosedContents<'a> {
@@ -1155,6 +1177,14 @@ impl<'h> VerifiedRunMaker<'h> {
         self.verified.take()
     }
 
+    pub(crate) fn deferred_verify_parts(
+        &mut self,
+    ) -> Option<(&mut crate::test_cache::VerifiedCache, &blaze_ladder::front2::program::lazy::SharedLazyFront)> {
+        let verified = self.verified.as_mut()?;
+        let shared = self.prefetch.as_ref()?.shared_front.as_ref();
+        Some((verified, shared))
+    }
+
     /// Lowers `(tabled, name)` on demand into a verified, libm-prepared `BLZLIR02` payload
     /// (with full reached `declared` rows, byte-identical to `export_lto::encode_built_lir`)
     /// inside this maker's resettable bump frame, appending the encoded bytes into `out`.
@@ -1398,6 +1428,28 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
         if let Some(verified) = maker.verified.as_mut() {
             verified.record_made(symbol, tabled, name, entry, under, ids, builder, self.heap.alloc());
         }
+    }
+
+    fn record_verified(
+        &self,
+        maker: &mut VerifiedRunMaker<'h>,
+        ids: &ReadableRunIds<'h>,
+        key: CodeKey,
+        under: CodeKey,
+        tabled: ItemKey,
+        name: &[u8],
+        entry: &[u8],
+    ) {
+        if let Some(verified) = maker.verified.as_mut() {
+            verified.record_verified(key, under, tabled, name, entry, ids);
+        }
+    }
+
+    fn deferred_verify_parts<'m>(
+        &self,
+        maker: &'m mut VerifiedRunMaker<'h>,
+    ) -> Option<(&'m mut crate::test_cache::VerifiedCache, &'m blaze_ladder::front2::program::lazy::SharedLazyFront)> {
+        maker.deferred_verify_parts()
     }
 
     fn verified_closed_contents<'a>(&self, alloc: Alloc<'a>) -> crate::test_cache::VerifiedClosedContents<'a> {
@@ -1992,13 +2044,16 @@ struct InFlight {
     seq: u64,
 }
 
-/// Owned, `Send` work descriptor for compiling one walk row on a parallel Tier-0 worker thread.
+/// Owned, `Send` work descriptor for compiling or verifying one walk row on a parallel Tier-0
+/// worker thread. Carries an explicit [`crate::code_pool::WorkerVerify`] directive (never `Option`)
+/// so coordinator-thread verification bottlenecks cannot silently recur (Rule 16, Rule 54).
 pub(crate) struct PooledJob {
     pub symbol: [u8; 32],
     pub order: body_ids::Order,
     pub name: Vec<u8, blaze_own::SharedAlloc<'static>>,
     pub proof: Runnable,
     pub enclosers: crate::test_drive::suite_cache::LocalEnclosers,
+    pub verify: crate::code_pool::WorkerVerify,
 }
 
 /// Owned, `Send` lowering work descriptor for background `TierUpJob::LowerAndOptimize`.
@@ -2103,6 +2158,7 @@ fn make_pooled_job(
     pending: &body_ids::Pending,
     proof: Runnable,
     symbol: [u8; 32],
+    verify: crate::code_pool::WorkerVerify,
     shared: blaze_own::SharedAlloc<'static>,
 ) -> PooledJob {
     let row = pending.row();
@@ -2111,7 +2167,61 @@ fn make_pooled_job(
     let raw_name = walk.name(row);
     let mut name = Vec::with_capacity_in(raw_name.len(), shared);
     name.extend_from_slice(raw_name);
-    PooledJob { symbol, order: pending.order(), name, proof, enclosers }
+    PooledJob { symbol, order: pending.order(), name, proof, enclosers, verify }
+}
+
+/// Runs `walk.begin` on the coordinator thread under `Codes::Pooled`, offloading unverified CAS
+/// candidate verification onto parallel workers via `DeferredVerifyMaker` whenever `front` exposes
+/// `(VerifiedCache, SharedLazyFront)` (Rule 16, Rule 54).
+#[expect(clippy::too_many_arguments, reason = "shared coordinator Walk::begin helper for demand and speculative pooled dispatch")]
+fn begin_walk_for_pool<'w, 'a, F: Front>(
+    front: &F,
+    walk: &'w mut Walk<'a>,
+    row: usize,
+    ids: &F::Ids,
+    store: &mut dyn CodeStore,
+    builder: &Builder,
+    maker: &mut F::Maker,
+    scratch: &mut body_ids::Scratch<'a>,
+    shared: blaze_own::SharedAlloc<'static>,
+) -> Result<(body_ids::Begun<'w>, crate::code_pool::WorkerVerify), body_ids::WalkError<RunError>> {
+    if let Some((verified, shared_front)) = front.deferred_verify_parts(maker) {
+        let mut verify_maker = crate::build::walk_cache::DeferredVerifyMaker {
+            verified,
+            shared: shared_front,
+            alloc: shared,
+            deferred: None,
+        };
+        let begun = walk.begin(
+            row,
+            ids,
+            store,
+            builder,
+            &builder.producer,
+            &mut verify_maker,
+            front.form(),
+            MOST_WALKED,
+            scratch,
+        )?;
+        let verify = match verify_maker.deferred.take() {
+            Some(cand) => crate::code_pool::WorkerVerify::Deferred(cand),
+            None => crate::code_pool::WorkerVerify::CacheMiss,
+        };
+        Ok((begun, verify))
+    } else {
+        let begun = walk.begin(
+            row,
+            ids,
+            store,
+            builder,
+            &builder.producer,
+            maker,
+            front.form(),
+            MOST_WALKED,
+            scratch,
+        )?;
+        Ok((begun, crate::code_pool::WorkerVerify::CacheMiss))
+    }
 }
 
 /// Outcome of one speculative step attempt in [`Lazy::try_begin_speculative`].
@@ -2631,18 +2741,18 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             }
         };
         self.front.set_local_enclosers(&mut heavy.maker, enclosers);
-        match started.walk.begin(
+        match begin_walk_for_pool(
+            &self.front,
+            &mut started.walk,
             row,
             &heavy.ids,
             &mut *self.store,
             &self.builder,
-            &self.builder.producer,
             &mut heavy.maker,
-            self.front.form(),
-            MOST_WALKED,
             &mut started.scratch,
+            shared,
         ) {
-            Ok(body_ids::Begun::Stepped(one)) => {
+            Ok((body_ids::Begun::Stepped(one), _)) => {
                 let stepped = match one.stepped {
                     body_ids::Stepped::Found(key) => Stepped::Found(key),
                     body_ids::Stepped::Made(key) => {
@@ -2663,8 +2773,8 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                 self.ahead.push(ahead_of_step(row, stepped, &started.scratch, self.alloc));
                 SpeculativeBegin::CachedReady
             }
-            Ok(body_ids::Begun::Make(pending)) => {
-                let job = make_pooled_job(&started.walk, &pending, proof, symbol, shared);
+            Ok((body_ids::Begun::Make(pending), verify)) => {
+                let job = make_pooled_job(&started.walk, &pending, proof, symbol, verify, shared);
                 self.next_flight_seq = self.next_flight_seq.saturating_add(1);
                 let seq = self.next_flight_seq;
                 self.in_flight.push(InFlight {
@@ -3166,6 +3276,102 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             }
         };
         self.ahead.push(kept);
+        let parent_depth = if kind == FlightKind::Demand { 0 } else { spec_depth };
+        self.prefetch_direct_callees(
+            row,
+            parent_depth,
+            pgo_weights,
+            spec_limit,
+            shared,
+            out_callees,
+            out_cached_ready,
+        );
+        Ok(true)
+    }
+
+    /// Completes an in-flight pooled row whose deferred CAS verification returned
+    /// [`crate::code_pool::CompileSuccess::VerifiedHit`] on a parallel worker: records
+    /// `(key, under)` in `BZTV`, advances `Walk` via [`crate::build::walk_cache::VerifiedHitNoopStore`]
+    /// with zero redundant CAS write or re-walk, stages `Ahead::Found`, and prefetches callees.
+    #[expect(clippy::too_many_arguments, reason = "completes one worker-verified hit with PGO map, limit, shared alloc, and two callee sinks")]
+    pub(crate) fn finish_pooled_verified_hit(
+        &mut self,
+        symbol: [u8; 32],
+        key: CodeKey,
+        under: CodeKey,
+        pgo_weights: Option<&dyn PgoWeights>,
+        spec_limit: usize,
+        shared: blaze_own::SharedAlloc<'static>,
+        out_callees: &mut AVec<'_, (PooledJob, u64)>,
+        out_cached_ready: &mut AVec<'_, [u8; 32]>,
+    ) -> Result<bool, ParentError> {
+        let Some(pos) = self.in_flight.iter().position(|f| f.symbol == symbol) else {
+            return Ok(false);
+        };
+        let InFlight { pending, symbol, kind, spec_depth, .. } = self.in_flight.remove_swap(pos);
+        if self.last_asked == Some(symbol) {
+            self.last_asked = None;
+        }
+        let started = self.started.as_mut().ok_or_else(|| ParentError::NothingAsked)?;
+        let heavy = started.heavy.as_mut().ok_or_else(|| ParentError::NothingAsked)?;
+        let row = pending.row();
+        let tabled = started.walk.tabled(row);
+        let entry_bytes = match self.store.get(under) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                started
+                    .walk
+                    .abandon::<RunError>(pending)
+                    .map_err(|why| ParentError::Walk { symbol, why })?;
+                return Err(ParentError::Store {
+                    symbol,
+                    why: blaze_ladder::code_records::StoreError::Failed {
+                        key: under,
+                        what: "worker-verified code entry missing from store",
+                    },
+                });
+            }
+            Err(why) => {
+                started
+                    .walk
+                    .abandon::<RunError>(pending)
+                    .map_err(|err| ParentError::Walk { symbol, why: err })?;
+                return Err(ParentError::Store { symbol, why });
+            }
+        };
+        self.front.record_verified(
+            &mut heavy.maker,
+            &heavy.ids,
+            key,
+            under,
+            tabled,
+            started.walk.name(row),
+            entry_bytes,
+        );
+        let mut noop_store = crate::build::walk_cache::VerifiedHitNoopStore;
+        let finish_res = started.walk.finish::<RunError>(
+            pending,
+            entry_bytes,
+            &heavy.ids,
+            &mut noop_store,
+            self.front.form(),
+            MOST_WALKED,
+            &mut started.scratch,
+        );
+        if let Err(why) = finish_res {
+            let err = ParentError::Walk { symbol, why };
+            match kind {
+                FlightKind::Demand => return Err(err),
+                FlightKind::Speculative => {
+                    self.held_errors.push((symbol, err));
+                    return Ok(true);
+                }
+            }
+        }
+        if kind == FlightKind::Demand {
+            say_how(&self.cx.span(FIRST_CALL_SPAN), &self.front, Stepped::Found(under));
+        }
+        self.ahead.push(Ahead::Found { row: WalkRow(row), key: under });
         let parent_depth = if kind == FlightKind::Demand { 0 } else { spec_depth };
         self.prefetch_direct_callees(
             row,
@@ -4333,12 +4539,20 @@ fn begin_row_pooled<'a, F: Front>(
     let path = if front.watch().paths() { front.path_of(tabled) } else { None };
     front.watch().see(Step::Resolving { path: path.as_deref() });
     let span = cx.span(FIRST_CALL_SPAN);
-    match started
-        .walk
-        .begin(row, &heavy.ids, store, builder, &builder.producer, &mut heavy.maker, front.form(), MOST_WALKED, &mut started.scratch)
-        .map_err(|why| ParentError::Walk { symbol, why })?
+    match begin_walk_for_pool(
+        front,
+        &mut started.walk,
+        row,
+        &heavy.ids,
+        store,
+        builder,
+        &mut heavy.maker,
+        &mut started.scratch,
+        shared,
+    )
+    .map_err(|why| ParentError::Walk { symbol, why })?
     {
-        body_ids::Begun::Stepped(one) => {
+        (body_ids::Begun::Stepped(one), _) => {
             let stepped = match one.stepped {
                 body_ids::Stepped::Found(key) => Stepped::Found(key),
                 body_ids::Stepped::Made(key) => {
@@ -4361,8 +4575,8 @@ fn begin_row_pooled<'a, F: Front>(
             }
             Ok(None)
         }
-        body_ids::Begun::Make(pending) => {
-            let job = make_pooled_job(&started.walk, &pending, proof, symbol, shared);
+        (body_ids::Begun::Make(pending), verify) => {
+            let job = make_pooled_job(&started.walk, &pending, proof, symbol, verify, shared);
             *next_flight_seq = next_flight_seq.saturating_add(1);
             in_flight.push(InFlight {
                 pending,

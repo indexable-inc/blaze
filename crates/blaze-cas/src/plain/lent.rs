@@ -1521,10 +1521,10 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         ArenaView::of_slabs(&inner.shared, shared)
     }
 
-    /// Every segment mapped and every parked one checked (probe.rs): asked once, when the
-    /// request's first pool task is about to start.
-    pub fn map_all(&self) -> Result<(), LentError> {
-        self.map_all_par(&Serial)
+    /// Every segment mapped and every parked one checked (probe.rs): restricted to explicit
+    /// maintenance, scrub, GC, and whole-store audit paths (never CLI/JIT boot; Rule 16, Rule 54).
+    pub fn map_all_for_maintenance(&self) -> Result<(), LentError> {
+        self.map_all_par_for_maintenance(&Serial)
     }
 
     /// Sets the lifetime stream for subsequently committed records.
@@ -1532,9 +1532,9 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         self.inner.borrow_mut().store.set_temperature(temperature);
     }
 
-    /// Parallel twin of [`Lent::map_all`]: verifies large earlier-boot segments through `par`.
-    pub fn map_all_par<P: Par>(&self, par: &P) -> Result<(), LentError> {
-        self.inner.borrow_mut().store.map_all_par(par).map_err(stopped("mapping every segment named"))
+    /// Parallel twin of [`Lent::map_all_for_maintenance`]: verifies large earlier-boot segments through `par`.
+    pub fn map_all_par_for_maintenance<P: Par>(&self, par: &P) -> Result<(), LentError> {
+        self.inner.borrow_mut().store.map_all_par_for_maintenance(par).map_err(stopped("mapping every segment named"))
     }
 
     /// After the answer: the exit tail sealed (`Driven::seal`). Whether a flip was made.

@@ -649,7 +649,7 @@ fn emergency_foreground_fold_survives_crashes_at_every_cut() {
         for power in [false, true] {
             let cut_root = test_root();
             let mut p2 = Driven::with(seed_sim(&cut_root), Path::new("/sim"), durable_reached(2, &cut_root), &cut_root).expect("p2 open");
-            p2.map_all().expect("map_all");
+            p2.map_all_for_maintenance().expect("map_all");
             p2.put(trigger_k, Namespace::LOCAL, TAG, &value(trigger_n)).expect("trigger put");
             p2.cut(Some(Cut::After(cut_at)));
             let reached = p2.fold_tiered_slice().and_then(|_| p2.commit_with(&[])).is_ok();
@@ -1445,7 +1445,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
         let mut effects = EffectList::new();
         store.open(&mut effects);
         settle(sim, &mut store, &mut effects);
-        store.map_all(sim.wall_ns(), &mut effects);
+        store.map_all_for_maintenance(sim.wall_ns(), &mut effects);
         settle(sim, &mut store, &mut effects);
         assert!(store.broken().is_none(), "open_plain broke: {:?}", store.broken());
         store
@@ -1465,7 +1465,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
         if reader.broken().is_some() {
             return Err("fresh reader broke during open");
         }
-        reader.map_all(sim.wall_ns(), &mut effects);
+        reader.map_all_for_maintenance(sim.wall_ns(), &mut effects);
         settle(sim, &mut reader, &mut effects);
         if reader.broken().is_some() {
             return Err("fresh reader broke while mapping committed segments");
@@ -1806,7 +1806,7 @@ fn external_session_lease_pins_retired_segments_and_late_reads_until_released() 
         let mut effects = EffectList::new();
         w.open(&mut effects);
         settle(&mut sim, &mut w, &mut effects);
-        w.map_all(sim.wall_ns(), &mut effects).expect("w map_all");
+        w.map_all_for_maintenance(sim.wall_ns(), &mut effects).expect("w map_all");
         settle(&mut sim, &mut w, &mut effects);
         w.put(live_k, Namespace::LOCAL, TAG, &value(457_001)).expect("live put");
         w.root_for("live.root", &[live_k], ROOT_LIFE_NS).expect("live root");
@@ -1838,7 +1838,7 @@ fn external_session_lease_pins_retired_segments_and_late_reads_until_released() 
         let mut ge = EffectList::new();
         gc.open(&mut ge);
         settle(&mut sim, &mut gc, &mut ge);
-        gc.map_all(sim.wall_ns(), &mut ge).expect("gc1 map_all");
+        gc.map_all_for_maintenance(sim.wall_ns(), &mut ge).expect("gc1 map_all");
         settle(&mut sim, &mut gc, &mut ge);
         let mut retired_any = false;
         for _ in 0..4u32 {
@@ -1863,7 +1863,7 @@ fn external_session_lease_pins_retired_segments_and_late_reads_until_released() 
         let mut ge = EffectList::new();
         gc.open(&mut ge);
         settle(&mut sim, &mut gc, &mut ge);
-        gc.map_all(sim.wall_ns(), &mut ge).expect("gc2 map_all");
+        gc.map_all_for_maintenance(sim.wall_ns(), &mut ge).expect("gc2 map_all");
         settle(&mut sim, &mut gc, &mut ge);
         gc.set_external_reader_since(Some(reader_opened_ns));
         let plan = gc.plan_gc(sim.wall_ns()).expect("plan while pinned");
@@ -1900,7 +1900,7 @@ fn external_session_lease_pins_retired_segments_and_late_reads_until_released() 
         let mut ge = EffectList::new();
         gc.open(&mut ge);
         settle(&mut sim, &mut gc, &mut ge);
-        gc.map_all(sim.wall_ns(), &mut ge).expect("gc3 map_all");
+        gc.map_all_for_maintenance(sim.wall_ns(), &mut ge).expect("gc3 map_all");
         settle(&mut sim, &mut gc, &mut ge);
         gc.set_external_reader_since(None);
         let plan = gc.plan_gc(sim.wall_ns()).expect("plan after release");
@@ -2105,7 +2105,7 @@ fn stream_hasher_and_parallel_compact_match_serial_bit_for_bit() {
         let mut c2 = cfg(2, &r);
         c2.boot = 2;
         let mut reopen = Driven::with(sim, Path::new("/sim"), c2, &r).expect("boot 2 reopen");
-        reopen.map_all().expect("boot 2 full BLAKE3 verify");
+        reopen.map_all_for_maintenance().expect("boot 2 full BLAKE3 verify");
         assert!(reopen.core().checks().full >= 1, "boot 2 reopen must full-hash the unsealed merged segment");
         assert!(reopen.core().report().lost.is_empty(), "streamed merged segment must pass full BLAKE3 verification");
         merged

@@ -795,7 +795,7 @@ fn run_concurrent_and_cross_version_gc_case(
                     }
                 }
                 Ok(CommitRootMap::NeedAll) => {
-                    writer_a.map_all(w, &mut effects);
+                    writer_a.map_all_for_maintenance(w, &mut effects);
                     settle_one(&mut sim, &mut writer_a, &mut effects, "map all commit roots")?;
                     break;
                 }

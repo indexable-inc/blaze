@@ -21,7 +21,7 @@ use crate::body_types::{SyncPackDirs, TreesSeen};
 use crate::code_pool::{CodePool, DepBodyIrPool, DepBodyIrWriteback, MAX_WORKERS};
 use crate::code_store::HomeCodeStore;
 use crate::compile_stats::CompileTopStats;
-use crate::engine_check::{Standing, StoreMapped};
+use crate::engine_check::Standing;
 use crate::engine_records::EngineRecords;
 use crate::engine_start::{RunProcs, StartError, body_ids, end_procs, start_facts};
 use crate::phases::Phases;
@@ -175,6 +175,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
     read: &mut EngineRecords<'m>,
     seen: &TreesSeen,
     jit_boot_shape: blaze_ids::ContentId,
+    pgo_keys: &crate::pgo_store::PgoKeyBundle,
     budget: JitRootBudget<'_>,
     image: Option<&mut AVec<'_, u8>>,
     hot_filter: Option<&super::bundle_hot::HotBundlePolicy>,
@@ -183,8 +184,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
     watch: &dyn blaze_screen::Watch,
 ) -> Result<(StubCheckWalkSummary, JitRootsCommitted), CliError> {
     let (root, frame, heap, lent) = (standing.checkout, standing.frame, standing.heap, standing.lent);
-    let producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
-    let builder = program::run_builder(cx, root, picked.edition, producer, heap, frame)?;
+    let builder = program::run_builder(cx, root, picked.edition, pgo_keys.producer(), heap, frame)?;
 
     let pack_dirs = SyncPackDirs::default();
     let typed = crate::engine_body_record::TypedFrom { cx, lent, records: standing.records(), alloc: heap.alloc() };
@@ -447,6 +447,7 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
     read: &mut EngineRecords<'m>,
     seen: &TreesSeen,
     jit_boot_shape: blaze_ids::ContentId,
+    pgo_keys: &crate::pgo_store::PgoKeyBundle,
     budget: JitRootBudget<'_>,
     candidates: &[blaze_run::pgo_warmup::WarmupCandidate],
     phases: &mut Phases,
@@ -458,8 +459,7 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
     for cand in candidates {
         wanted.insert(cand.symbol);
     }
-    let producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
-    let builder = program::run_builder(cx, root, picked.edition, producer, heap, frame)?;
+    let builder = program::run_builder(cx, root, picked.edition, pgo_keys.producer(), heap, frame)?;
 
     let pack_dirs = SyncPackDirs::default();
     let typed = crate::engine_body_record::TypedFrom { cx, lent, records: standing.records(), alloc: heap.alloc() };
@@ -939,11 +939,6 @@ pub(super) fn build_jit_program<'f>(
     let prefetch_store_home = standing.place.home;
 
     let mut run_front_and_roots = || -> Result<_, CliError> {
-        if parallel_walk {
-            // Ensure the store is mapped before reading records: on a warm certificate hit,
-            // `engine_check` skipped pool tasks and never triggered `Store::map_all`.
-            let _mapped: StoreMapped = standing.map_all(cx)?;
-        }
         let mut run_crates_and_native = || -> Result<_, CliError> {
             let at = run_names::program_row(cx, root, &answered, &mut *standing.store, &mut facts, picked.root, heap, frame)
                 .map_err(CliError::RunNames)?;
@@ -992,11 +987,12 @@ pub(super) fn build_jit_program<'f>(
         } else {
             (run_crates_and_native(), None)
         };
-        let (owner, mut found, native, build_shape) = early_res?;
+        let (owner, found, native, build_shape) = early_res?;
         phases.mark_cx(cx, "build_jit_crates", frame);
 
         let run_shape = blaze_ids::ContentId::of(crate::engine_start::RUN_SHAPE, picked.root.as_bytes());
-        let run_list_name = crate::start_list::ListName::of(&run_shape);
+        let base_run_list_name = crate::start_list::ListName::of(&run_shape);
+        let base_producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
         let native_cas = blaze_cas::Key(native.key.0);
         let native_export_items: &[blaze_id::ItemKey] = native.send.map_or(&[], |s| s.items);
         let jit_boot_shape = blaze_ids::ContentId::of(JIT_BUILD_SHAPE, &build_shape.0);
@@ -1004,14 +1000,22 @@ pub(super) fn build_jit_program<'f>(
 
         let lent = standing.lent;
         let mut extra_keys = with alloc = alloc { crate::guarded::Scratch::new() };
-        let pgo_bytes_cas = match crate::pgo_store::load_pgo(lent, &pgo_key) {
-            Ok(Some((pgo_rec_key, bytes))) => {
+        let pgo_record = match crate::pgo_store::load_pgo_record(lent, &pgo_key) {
+            Ok(Some((pgo_rec_key, record))) => {
                 with alloc = alloc { extra_keys.extend_from_slice(&[pgo_key, pgo_rec_key]); }
-                Some(bytes)
+                Some(record)
             }
             Ok(None) => None,
             Err(why) => return Err(box_err(ExportCliError::Pgo(why), heap)),
         };
+        let pgo_plan = crate::pgo_store::WitnessSpecializationPlanner::new(
+            pgo_record.as_ref(),
+            crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD,
+            crate::pgo_store::WITNESS_SPECIALIZATION_BUDGET,
+            alloc,
+        );
+        let pgo_keys = crate::pgo_store::PgoKeyBundle::derive(base_producer, base_run_list_name, &pgo_plan);
+        let pgo_bytes_cas = pgo_record.as_ref().map(crate::pgo_store::PgoRecord::flat_bytes);
         let merged_ext_pgo = match pgo_profile {
             Some(ext_path) => {
                 let ext_bytes: Vec<u8, SharedAlloc<'static>> = match ext_pgo_prefetched {
@@ -1065,17 +1069,12 @@ pub(super) fn build_jit_program<'f>(
         } else {
             Vec::new_in(alloc)
         };
-        if !parallel_walk && !pgo_candidates.is_empty() {
-            let _mapped: StoreMapped = standing.map_all(cx)?;
-            found = run_names::found_answered(cx, &answered, owner, &mut *standing.store, &mut facts.bodies, &mut read, heap, frame)
-                .map_err(CliError::RunNames)?;
-        }
         let list = found.list().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
         let need_walk_ids = parallel_walk || !pgo_candidates.is_empty();
 
         watch.see(blaze_screen::Step::Began(blaze_screen::Stage::BodyIds));
         let asked = crate::run_ids::Asked::default();
-        let ids_snap = standing.store.snapshot()?;
+        let ids_snap = standing.store.lazy_snapshot()?;
         let cert = crate::engine_start::body_ids_cert(standing.root, standing.scope);
         let whole_cert = blaze_drive::Key(standing.root);
         let is_scoped = !matches!(standing.scope, crate::engine_check::CheckScope::Whole);
@@ -1193,6 +1192,7 @@ pub(super) fn build_jit_program<'f>(
                 &mut read,
                 &seen,
                 jit_boot_shape,
+                &pgo_keys,
                 root_budget,
                 image.as_mut(),
                 hot_policy.as_ref(),
@@ -1242,6 +1242,7 @@ pub(super) fn build_jit_program<'f>(
                 &mut read,
                 &seen,
                 jit_boot_shape,
+                &pgo_keys,
                 root_budget,
                 pgo_candidates.as_slice(),
                 phases,
@@ -1258,7 +1259,7 @@ pub(super) fn build_jit_program<'f>(
         // renew `RUN_SHAPE` + `toolchain` in O(1) without overwriting or unrooting `blaze run` /
         // `jit-exec`'s JIT code/start-list root or `--aot-experimental`'s code root.
         crate::engine_check::pin_jit_cert_roots(lent, standing.answer_root, standing.root, frame)?;
-        crate::store::roots::renew_program(lent, &run_list_name);
+        crate::store::roots::renew_program(lent, &pgo_keys);
         crate::store::roots::keep_toolchain(lent, standing.toolchain, &[], &[])
             .map_err(|why| box_err(ExportCliError::KeepRoots { class: "toolchain", why }, heap))?;
         let front_ns = phases.since(front_began);

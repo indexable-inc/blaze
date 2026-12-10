@@ -523,6 +523,14 @@ pub trait Memory {
     }
     /// Sets the countdown threshold used when emitting new `ObserveKind::Count` stubs.
     fn set_count_threshold(&mut self, _threshold: u32) {}
+    /// Opens a code-patch batch so subsequent executable writes (`stub`, `Step::Copy`,
+    /// `ensure_observe_stub`) stage without per-helper `sys_icache_invalidate` calls and flush
+    /// together at `Step::Flush` / [`Memory::finish_code_batch`].
+    fn begin_code_batch(&mut self) {}
+    /// Closes the active code-patch batch, flushing any remaining staged executable spans.
+    fn finish_code_batch(&mut self) -> Result<(), RunModeError> {
+        Ok(())
+    }
     /// Batched pre-arming of `ObserveKind::Count` stubs for `(slot, body)` pairs, appending each
     /// stub's run-view address into `out_addrs` (1:1 with `slots`). Implementations may batch the
     /// code allocation and issue a single `flush_range` for the entire slice.
@@ -2155,8 +2163,26 @@ impl<'a> RunMode<'a> {
         apply_observe_writes(memory, &writes)
     }
 
-    /// Places `record` as `slot`'s code in `region` and publishes it.
+    /// Places `record` as `slot`'s code in `region` and publishes it, batching all executable
+    /// writes (callee stubs + thunks + code + Count observe stub) into a single coalesced
+    /// [`crate::sys::CodePatchBatch`] flush (Rule 16, Rule 54).
     fn lay(
+        &mut self,
+        slot: SlotId,
+        record: RecordId,
+        source: &impl RecordSource,
+        memory: &mut impl Memory,
+        plant: Plant,
+        region: Region,
+    ) -> Result<(), RunModeError> {
+        memory.begin_code_batch();
+        let res = self.lay_batched(slot, record, source, memory, plant, region);
+        let flush_res = memory.finish_code_batch();
+        res?;
+        flush_res
+    }
+
+    fn lay_batched(
         &mut self,
         slot: SlotId,
         record: RecordId,
@@ -2243,6 +2269,20 @@ impl<'a> RunMode<'a> {
         match region {
             Region::Area => self.observe.publish(Slot(slot.0), code_at, &mut obs_writes),
             Region::Hot => self.observe.publish_optimized(Slot(slot.0), code_at, inlined.get().0.as_slice(), &mut obs_writes),
+        }
+        // When placing a cold Area function eligible for tier-up counting, arm its `Count` observe
+        // stub BEFORE `Step::Flush` inside this open `CodePatchBatch` so `code_at` and the adjacent
+        // `count_stub` coalesce into ONE `sys_icache_invalidate` and `words[slot]` is stored ONCE.
+        if region == Region::Area
+            && self.tier_up.can_arm_counter()
+            && self.tier_up.state(slot) == TierState::Cold
+            && slot.0 < self.observe.len()
+            && matches!(self.observe.word(Slot(slot.0)), Slotword::Body(_))
+        {
+            let stub_addr = memory.ensure_observe_stub(slot, ObserveKind::Count)?;
+            obs_writes.clear();
+            self.observe.observe(&[Slot(slot.0)], ObserveKind::Count, |_| stub_addr, &mut obs_writes);
+            self.tier_up.counted += 1;
         }
         let plain_store = obs_writes.iter().any(|w| matches!(w, ObserveWrite::Slot { slot: s, to: Slotword::Body(addr) } if *s == Slot(slot.0) && *addr == code_at));
         let mut publication = Publication { memory, placing: &placing, obs_writes: &obs_writes, plain_store, failed: None };
@@ -3105,20 +3145,160 @@ impl Layout {
     }
 }
 
+/// O(1) append-only table mapping external C [`CodeSymbol`] digests to their word-table index in
+/// `Layout::outside` (replaces O(N^2) `binary_search` + `insert_shift`, Rule 16, Rule 54).
+struct OutsideSymbolTable<'a> {
+    by_symbol: HashIndexMap<'a, u32>,
+}
+
+impl<'a> OutsideSymbolTable<'a> {
+    fn new_in(alloc: Alloc<'a>) -> Self {
+        Self { by_symbol: HashIndexMap::new_in(alloc) }
+    }
+
+    fn get(&self, symbol: CodeSymbol) -> Option<u32> {
+        self.by_symbol.get(&symbol.0).copied()
+    }
+
+    fn contains(&self, symbol: CodeSymbol) -> bool {
+        self.by_symbol.contains_key(&symbol.0)
+    }
+
+    fn next_index(&self) -> Result<u32, RunModeError> {
+        let count = self.by_symbol.len() as u32;
+        if count >= MOST_OUTSIDE {
+            return Err(RunModeError::OutsideFull);
+        }
+        Ok(count)
+    }
+
+    fn insert(&mut self, symbol: CodeSymbol, index: u32) {
+        self.by_symbol.insert(symbol.0, index);
+    }
+}
+
+/// Encapsulates [`crate::sys::Code`] so `NativeMemory` can ONLY perform executable writes through
+/// [`crate::sys::CodePatchBatch`], eliminating per-helper `sys_icache_invalidate` calls by
+/// construction (Rule 16, Rule 54).
+///
+/// While `batch_depth > 0`, executable writes stage into `pending_exec` and slot-word stores
+/// stage into `pending_words` so no thread can ever observe an unflushed stub, thunk, or body;
+/// `flush_staged()` flushes all coalesced spans in ONE `CodePatchBatch::finish()` and then
+/// publishes all staged words atomically.
+struct BatchedCode<'a> {
+    code: crate::sys::Code,
+    pending_exec: [(usize, usize); crate::sys::PATCH_BATCH_CAP],
+    pending_exec_len: usize,
+    pending_words: Guarded<'a, cap::Vec<(usize, u64)>>,
+    batch_depth: u32,
+}
+
+impl<'a> BatchedCode<'a> {
+    fn new(code: crate::sys::Code, alloc: Alloc<'a>) -> Self {
+        Self {
+            code,
+            pending_exec: [(0, 0); crate::sys::PATCH_BATCH_CAP],
+            pending_exec_len: 0,
+            pending_words: guard(cap::Vec::new(), alloc),
+            batch_depth: 0,
+        }
+    }
+
+    fn begin_batch(&mut self) {
+        self.batch_depth = self.batch_depth.saturating_add(1);
+    }
+
+    fn end_batch(&mut self) -> Result<usize, crate::sys::SysError> {
+        self.batch_depth = self.batch_depth.saturating_sub(1);
+        if self.batch_depth == 0 {
+            self.flush_staged()
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn begin_patch_batch(&mut self) -> crate::sys::CodePatchBatch<'_> {
+        self.code.begin_patch_batch()
+    }
+
+    fn stage_exec(&mut self, at: usize, bytes: &[u8]) -> Result<(), crate::sys::SysError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.code.copy_raw(at, bytes)?;
+        let end = at + bytes.len();
+        if let Some((ev_lo, ev_hi)) =
+            crate::sys::coalesce_exec_span(&mut self.pending_exec, &mut self.pending_exec_len, at, end)
+        {
+            let mut batch = self.code.begin_patch_batch();
+            batch.record_exec_range(ev_lo, ev_hi - ev_lo)?;
+            let _ = batch.finish()?;
+        }
+        if self.batch_depth == 0 {
+            let _ = self.flush_staged()?;
+        }
+        Ok(())
+    }
+
+    fn copy_data(&mut self, at: usize, bytes: &[u8]) -> Result<(), crate::sys::SysError> {
+        self.code.copy_raw(at, bytes)
+    }
+
+    fn add_u64_data(&mut self, at: usize, delta: u64) -> Result<(), crate::sys::SysError> {
+        self.code.add_u64_raw(at, delta)
+    }
+
+    fn stage_word(&mut self, at: usize, word: u64) -> Result<(), crate::sys::SysError> {
+        if self.batch_depth > 0 && self.pending_exec_len > 0 {
+            let (words, alloc) = self.pending_words.get_mut();
+            with alloc = *alloc { words.push((at, word)); }
+            Ok(())
+        } else {
+            self.code.store(at, word)
+        }
+    }
+
+    fn store_word(&mut self, at: usize, word: u64) -> Result<(), crate::sys::SysError> {
+        self.code.store(at, word)
+    }
+
+    fn flush_staged(&mut self) -> Result<usize, crate::sys::SysError> {
+        let mut flushes = 0usize;
+        if self.pending_exec_len > 0 {
+            let mut batch = self.code.begin_patch_batch();
+            for i in 0..self.pending_exec_len {
+                let (lo, hi) = self.pending_exec[i];
+                batch.record_exec_range(lo, hi - lo)?;
+            }
+            flushes = batch.finish()?;
+            self.pending_exec_len = 0;
+        }
+        let words_len = self.pending_words.get().0.len();
+        for idx in 0..words_len {
+            let (at, word) = self.pending_words.get().0[idx];
+            self.code.store(at, word)?;
+        }
+        if words_len > 0 {
+            self.pending_words.get_mut().0.clear();
+        }
+        Ok(flushes)
+    }
+}
+
 /// The process's run memory: one `sys::Code` mapping laid out as [`Layout`] says, its C names
 /// bound by strategy `B` (run_mode/bind.rs).
 pub struct NativeMemory<'a, B: Bind> {
     /// How a C name the program does not define is bound: [`Dlsym`] or [`Table`].
     bind: B,
-    code: crate::sys::Code,
+    code: BatchedCode<'a>,
     layout: Layout,
     base: u64,
     /// The next free byte of the area, from the mapping's base.
     next: usize,
     /// The next free byte of the hot region, from the mapping's base.
     hot_next: usize,
-    /// The C names bound, sorted by symbol: each with its word's index.
-    outside: Guarded<'a, cap::Vec<(CodeSymbol, u32)>>,
+    /// O(1) open-addressed table of bound C names: each with its word's index.
+    outside: OutsideSymbolTable<'a>,
     shared: std::sync::Arc<crate::table::Shared>,
     /// The run's unwind registry's one writer (run_mode/personality.rs `run_registry`): every
     /// placed record's entry is added through it at its publication's Register step.
@@ -3196,26 +3376,33 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
         // code: one count of the `Arc` is leaked for it (as `Driver::new` does).
         let context = std::sync::Arc::into_raw(std::sync::Arc::clone(&shared)) as u64;
         let entry = crate::arch::resolver as usize as u64;
-        code.write(layout.stubs, &crate::arch::stub_head(context, entry)).map_err(RunModeError::Sys)?;
         let mut next = layout.area;
+        let mut init_batch = code.begin_patch_batch();
+        init_batch
+            .write_exec(layout.stubs, &crate::arch::stub_head(context, entry))
+            .map_err(RunModeError::Sys)?;
         #[cfg(target_arch = "aarch64")]
         let (hook_veneer, span_veneer, alloc_veneer) = {
             let hv_off = next;
-            code.write(hv_off, &crate::observe::veneer(crate::observe::hook_entry as *const () as usize as u64))
+            init_batch
+                .write_exec(hv_off, &crate::observe::veneer(crate::observe::hook_entry as *const () as usize as u64))
                 .map_err(RunModeError::Sys)?;
             next += crate::observe::VENEER;
             let sv_off = next;
-            code.write(sv_off, &crate::observe::veneer(crate::observe::span_entry as *const () as usize as u64))
+            init_batch
+                .write_exec(sv_off, &crate::observe::veneer(crate::observe::span_entry as *const () as usize as u64))
                 .map_err(RunModeError::Sys)?;
             next += crate::observe::VENEER;
             let av_off = next;
-            code.write(av_off, &crate::observe::veneer(crate::observe::alloc_entry as *const () as usize as u64))
+            init_batch
+                .write_exec(av_off, &crate::observe::veneer(crate::observe::alloc_entry as *const () as usize as u64))
                 .map_err(RunModeError::Sys)?;
             next += crate::observe::VENEER;
             ((base + hv_off) as u64, (base + sv_off) as u64, (base + av_off) as u64)
         };
         #[cfg(not(target_arch = "aarch64"))]
         let (hook_veneer, span_veneer, alloc_veneer) = (0u64, 0u64, 0u64);
+        let _ = init_batch.finish().map_err(RunModeError::Sys)?;
         let hot_next = layout.hot;
         let at = |offset: usize| (base + offset) as u64;
         let regions = fault_report::Regions {
@@ -3235,14 +3422,15 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
         // written and so before any program code runs.
         unsafe { fault_report::install(regions) }?;
         let data_base = map_data()?;
+        let batched_code = BatchedCode::new(code, alloc);
         Ok(NativeMemory {
             bind,
-            code,
+            code: batched_code,
             layout,
             base: base as u64,
             next,
             hot_next,
-            outside: guard(cap::Vec::new(), alloc),
+            outside: OutsideSymbolTable::new_in(alloc),
             shared,
             unwind,
             data_base,
@@ -3270,20 +3458,48 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
 }
 
 impl<B: Bind> Memory for NativeMemory<'_, B> {
+    fn begin_code_batch(&mut self) {
+        self.code.begin_batch();
+    }
+
+    fn finish_code_batch(&mut self) -> Result<(), RunModeError> {
+        let _ = self.code.end_batch().map_err(RunModeError::Sys)?;
+        Ok(())
+    }
+
     fn stub(&mut self, slot: SlotId) -> Result<(), RunModeError> {
         if slot.0 >= MOST_SLOTS {
             return Err(RunModeError::SlotPast { slot: Slot(slot.0), most: MOST_SLOTS });
         }
         let stub_off = self.layout.stubs + crate::arch::STUB_HEAD + slot.index() * crate::arch::STUB;
         let thunk_off = self.layout.thunks + slot.index() * crate::arch::THUNK;
+        let stub_addr = self.at(stub_off);
+        let thunk_addr = self.at(thunk_off);
+        let addr_word_off = self.layout.address_words + slot.index() * 8;
+        let call_word_off = self.layout.words + slot.index() * 8;
         let stub = crate::arch::stub(slot.0).map_err(RunModeError::Reach)?;
-        self.code.write(stub_off, &stub).map_err(RunModeError::Sys)?;
-        let thunk = crate::arch::thunk(self.at(thunk_off), self.word(slot)).map_err(RunModeError::Reach)?;
-        self.code.write(thunk_off, &thunk).map_err(RunModeError::Sys)?;
-        // The address word, then the call word: nothing names the slot before both hold.
-        self.code.store(self.layout.address_words + slot.index() * 8, self.at(thunk_off)).map_err(RunModeError::Sys)?;
-        self.code.store(self.layout.words + slot.index() * 8, self.at(stub_off)).map_err(RunModeError::Sys)?;
-        Ok(())
+        let thunk = crate::arch::thunk(thunk_addr, self.word(slot)).map_err(RunModeError::Reach)?;
+        let standalone = self.code.batch_depth == 0;
+        if standalone {
+            self.code.begin_batch();
+        }
+        let write_res = (|| -> Result<(), RunModeError> {
+            self.code.stage_exec(stub_off, &stub).map_err(RunModeError::Sys)?;
+            self.code.stage_exec(thunk_off, &thunk).map_err(RunModeError::Sys)?;
+            // The address word, then the call word: staged until after `CodePatchBatch::finish()`
+            // so nothing can ever name the slot before both stub and thunk are flushed.
+            self.code.stage_word(addr_word_off, thunk_addr).map_err(RunModeError::Sys)?;
+            self.code.stage_word(call_word_off, stub_addr).map_err(RunModeError::Sys)?;
+            Ok(())
+        })();
+        if standalone {
+            let flush_res = self.code.end_batch().map_err(RunModeError::Sys);
+            write_res?;
+            let _ = flush_res?;
+            Ok(())
+        } else {
+            write_res
+        }
     }
 
     fn word(&self, slot: SlotId) -> u64 {
@@ -3299,14 +3515,10 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     }
 
     fn outside(&mut self, record: RecordId, symbol: CodeSymbol, name: &str, weak: bool) -> Result<Outside, RunModeError> {
-        let found = self.outside.get().0.binary_search_by_key(&symbol, |&(it, _)| it);
-        let index = match found {
-            Ok(at) => self.outside.get().0[at].1,
-            Err(at) => {
-                let count = self.outside.get().0.len() as u32;
-                if count >= MOST_OUTSIDE {
-                    return Err(RunModeError::OutsideFull);
-                }
+        let index = match self.outside.get(symbol) {
+            Some(at) => at,
+            None => {
+                let count = self.outside.next_index()?;
                 let refused = |why| RunModeError::Outside { record, symbol, name: CName::new(name), why };
                 let mut cname = [0u8; 512];
                 if name.len() >= cname.len() || name.as_bytes().contains(&0) {
@@ -3345,9 +3557,8 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                         },
                     },
                 };
-                self.code.store(self.layout.outside + count as usize * 8, address).map_err(RunModeError::Sys)?;
-                let (outside, alloc) = self.outside.get_mut();
-                with alloc = *alloc { outside.insert_shift(at, (symbol, count)); }
+                self.code.store_word(self.layout.outside + count as usize * 8, address).map_err(RunModeError::Sys)?;
+                self.outside.insert(symbol, count);
                 count
             }
         };
@@ -3388,15 +3599,22 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     fn carry(&mut self, step: Step, placing: &Placing<'_>) -> Result<(), RunModeError> {
         match step {
             Step::Copy => {
-                self.code.copy(self.offset(placing.code_at), placing.code).map_err(RunModeError::Sys)?;
+                // Stage executable code into `BatchedCode` (0 per-helper flush; coalesced with
+                // any adjacent observe stub and flushed together in `Step::Flush`).
+                let code_off = self.offset(placing.code_at);
+                let relro_off = self.offset(placing.relro_at);
+                self.code.stage_exec(code_off, placing.code).map_err(RunModeError::Sys)?;
                 // `relro` and `.eh_frame` are read-only data (never executed), so they need no
-                // per-write instruction-cache invalidation (`copy_raw`).
-                self.code.copy_raw(self.offset(placing.relro_at), placing.relro).map_err(RunModeError::Sys)?;
+                // per-write instruction-cache invalidation (`copy_data`).
+                self.code.copy_data(relro_off, placing.relro).map_err(RunModeError::Sys)?;
                 if let Some((at, bytes, _)) = placing.entry {
-                    self.code.copy_raw(self.offset(at), bytes).map_err(RunModeError::Sys)?;
+                    let entry_off = self.offset(at);
+                    self.code.copy_data(entry_off, bytes).map_err(RunModeError::Sys)?;
                 }
             }
-            Step::Flush => self.code.settle().map_err(RunModeError::Sys)?,
+            Step::Flush => {
+                let _ = self.code.flush_staged().map_err(RunModeError::Sys)?;
+            }
             Step::Register => {
                 if let Some(span) = personality::span_of(placing) {
                     // SAFETY: `Writer::add`'s contract: the entry's bytes, made by eh.rs for
@@ -3408,7 +3626,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                 }
             }
             Step::Store => {
-                self.code.store(self.layout.words + placing.slot.index() * 8, placing.code_at).map_err(RunModeError::Sys)?;
+                self.code.store_word(self.layout.words + placing.slot.index() * 8, placing.code_at).map_err(RunModeError::Sys)?;
             }
         }
         Ok(())
@@ -3434,7 +3652,10 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
         }
         match room {
             // Through the write view (read-only data in the run view, never executed: no icache flush).
-            Room::Code => self.code.copy_raw(self.offset(at), bytes).map_err(RunModeError::Sys)?,
+            Room::Code => {
+                let off = self.offset(at);
+                self.code.copy_data(off, bytes).map_err(RunModeError::Sys)?;
+            }
             Room::Data => {
                 let inside = at.checked_sub(self.data_base).and_then(|off| off.checked_add(bytes.len() as u64)).is_some_and(|end| end <= self.data_next as u64);
                 if !inside {
@@ -3447,7 +3668,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
             }
         }
         // Then the word: a load of the address finds the bytes.
-        self.code.store(self.layout.statics + index as usize * 8, at).map_err(RunModeError::Sys)?;
+        self.code.store_word(self.layout.statics + index as usize * 8, at).map_err(RunModeError::Sys)?;
         Ok(())
     }
 
@@ -3457,7 +3678,8 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
 
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), RunModeError> {
         // Through the write view: read-only data in the run view (TLS descriptor/index words), never executed.
-        self.code.copy_raw(self.offset(at), bytes).map_err(RunModeError::Sys)
+        let off = self.offset(at);
+        self.code.copy_data(off, bytes).map_err(RunModeError::Sys)
     }
 
     fn note(&mut self, row: fault_report::Row) {
@@ -3489,8 +3711,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     let at = self.reserve(crate::observe::COUNT_STUB, 8)?;
                     let stub_bytes = crate::observe::count(at, counter_at, 0).map_err(RunModeError::Reach)?;
                     let off = self.offset(at);
-                    self.code.copy_raw(off, &stub_bytes).map_err(RunModeError::Sys)?;
-                    self.code.flush_range(off, stub_bytes.len()).map_err(RunModeError::Sys)?;
+                    self.code.stage_exec(off, &stub_bytes).map_err(RunModeError::Sys)?;
                     let (counters, alloc) = self.count_counters.get_mut();
                     with alloc = *alloc { counters.push((slot, counter_at)); }
                     let (stub_at, alloc) = self.count_stub_at.get_mut();
@@ -3509,7 +3730,8 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     let at = self.reserve(crate::observe::HOOK_STUB, 8)?;
                     let bytes = crate::observe::hook_stub_slot(at, self.hook_veneer, slot.0, 0)
                         .map_err(RunModeError::Reach)?;
-                    self.code.write(self.offset(at), &bytes).map_err(RunModeError::Sys)?;
+                    let off = self.offset(at);
+                    self.code.stage_exec(off, &bytes).map_err(RunModeError::Sys)?;
                     let (stubs, alloc) = self.observe_stubs.get_mut();
                     with alloc = *alloc { stubs.push((slot, kind, at)); }
                     Ok(at)
@@ -3519,7 +3741,8 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     let at = self.reserve(crate::observe::SPAN_STUB, 8)?;
                     let bytes = crate::observe::span_stub(at, self.span_veneer, slot.0, 0)
                         .map_err(RunModeError::Reach)?;
-                    self.code.write(self.offset(at), &bytes).map_err(RunModeError::Sys)?;
+                    let off = self.offset(at);
+                    self.code.stage_exec(off, &bytes).map_err(RunModeError::Sys)?;
                     let (stubs, alloc) = self.observe_stubs.get_mut();
                     with alloc = *alloc { stubs.push((slot, kind, at)); }
                     Ok(at)
@@ -3529,7 +3752,8 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     let at = self.reserve(crate::observe::ALLOC_STUB, 8)?;
                     let bytes = crate::observe::alloc_stub(at, self.alloc_veneer, ak, 0)
                         .map_err(RunModeError::Reach)?;
-                    self.code.write(self.offset(at), &bytes).map_err(RunModeError::Sys)?;
+                    let off = self.offset(at);
+                    self.code.stage_exec(off, &bytes).map_err(RunModeError::Sys)?;
                     let (stubs, alloc) = self.observe_stubs.get_mut();
                     with alloc = *alloc { stubs.push((slot, kind, at)); }
                     Ok(at)
@@ -3597,17 +3821,19 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                 let at = stubs_base + (alloc_i * crate::observe::COUNT_STUB) as u64;
                 let stub_bytes = crate::observe::count(at, counter_at, body).map_err(RunModeError::Reach)?;
                 let off = stubs_off + alloc_i * crate::observe::COUNT_STUB;
-                self.code.copy_raw(off, &stub_bytes).map_err(RunModeError::Sys)?;
+                self.code.copy_data(off, &stub_bytes).map_err(RunModeError::Sys)?;
                 let (counters, alloc) = self.count_counters.get_mut();
                 with alloc = *alloc { counters.push((slot, counter_at)); }
                 self.count_stub_at.get_mut().0[slot.index()] = at;
                 out_addrs.push(at);
                 alloc_i += 1;
             }
-            // ONE batched icache flush for the entire pre-armed count-stub slab.
-            self.code
-                .flush_range(stubs_off, need_new * crate::observe::COUNT_STUB)
+            // ONE batched `CodePatchBatch` flush for the entire pre-armed count-stub slab.
+            let mut batch = self.code.begin_patch_batch();
+            batch
+                .record_exec_range(stubs_off, need_new * crate::observe::COUNT_STUB)
                 .map_err(RunModeError::Sys)?;
+            let _ = batch.finish().map_err(RunModeError::Sys)?;
             Ok(())
         }
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -3624,7 +3850,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                 && at != 0
             {
                 let body_off = self.offset(at) + crate::observe::body_offset(crate::observe::Kind::Count);
-                self.code.store(body_off, body).map_err(RunModeError::Sys)?;
+                self.code.store_word(body_off, body).map_err(RunModeError::Sys)?;
             }
             for i in 0..self.observe_stubs.get().0.len() {
                 let (s, k, at) = self.observe_stubs.get().0[i];
@@ -3637,7 +3863,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                         ObserveKind::Alloc(_) => crate::observe::Kind::Alloc,
                     };
                     let body_off = self.offset(at) + crate::observe::body_offset(rt_kind);
-                    self.code.store(body_off, body).map_err(RunModeError::Sys)?;
+                    self.code.store_word(body_off, body).map_err(RunModeError::Sys)?;
                 }
             }
         }
@@ -3647,7 +3873,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     }
 
     fn store_slot_word(&mut self, slot: SlotId, target: u64) -> Result<(), RunModeError> {
-        self.code.store(self.layout.words + slot.index() * 8, target).map_err(RunModeError::Sys)
+        self.code.store_word(self.layout.words + slot.index() * 8, target).map_err(RunModeError::Sys)
     }
 
     fn set_count_threshold(&mut self, threshold: u32) {
@@ -3702,23 +3928,25 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
             .ok_or(RunModeError::AreaFull { want: u64::MAX, left: 0 })?;
         let gate_at = self.reserve(total, align)?;
         let gate_off = self.offset(gate_at);
+        let mut batch = self.code.begin_patch_batch();
         // Flag = 0: every call routed through the gate executes `old_body` until `commit_gate`.
-        self.code.copy_raw(gate_off, &[0u8; 8]).map_err(RunModeError::Sys)?;
+        batch.write_data(gate_off, &[0u8; 8]).map_err(RunModeError::Sys)?;
         for (idx, &(old_body, new_body)) in pairs.iter().enumerate() {
             let entry_at = gate_at + (head + idx * entry_size) as u64;
             let bytes = crate::arch::gate_entry(entry_at, gate_at, old_body, new_body)
                 .map_err(RunModeError::Reach)?;
-            self.code
-                .copy_raw(gate_off + head + idx * entry_size, &bytes)
+            batch
+                .write_exec(gate_off + head + idx * entry_size, &bytes)
                 .map_err(RunModeError::Sys)?;
             out_entries.push(entry_at);
         }
-        self.code.flush_range(gate_off, total).map_err(RunModeError::Sys)?;
+        let _ = batch.finish().map_err(RunModeError::Sys)?;
         Ok(gate_at)
     }
 
     fn commit_gate(&mut self, gate_at: u64) -> Result<(), RunModeError> {
-        self.code.store(self.offset(gate_at), 1).map_err(RunModeError::Sys)
+        let gate_off = self.offset(gate_at);
+        self.code.store_word(gate_off, 1).map_err(RunModeError::Sys)
     }
 
     fn publish_hot_blob(&mut self, asset_id: u64, bytes: &[u8]) -> Result<u64, RunModeError> {
@@ -4291,9 +4519,16 @@ fn call_entry_with(thunk: u64, handed: Handed, argc: core::ffi::c_int, argv: *co
 /// nothing before tiers, piece 14), so a hang's report can say how many there were.
 static THREAD_EVENTS: AtomicU64 = AtomicU64::new(0);
 
+pub use crate::bundle_mmap::{
+    BundleStamp, BundleVerifyOutcome, MmapBundleSlice, VerifiedBundleProof,
+};
+
 /// Reads the entry symbol and calling convention of a verified `BZBA01` bundle archive payload.
-pub fn bundle_start(bytes: &[u8]) -> Result<Start, RunModeError> {
-    let archive = blaze_launch::bundle_archive::BundleArchiveView::decode(bytes)
+///
+/// Requires `&MmapBundleSlice` and `&VerifiedBundleProof` by construction so standalone bundle
+/// launch cannot heap-copy or skip boot-scoped verification (Rule 51, Rule 54, Rule 74).
+pub fn bundle_start(bundle: &MmapBundleSlice, _proof: &VerifiedBundleProof) -> Result<Start, RunModeError> {
+    let archive = blaze_launch::bundle_archive::BundleArchiveView::decode(bundle.as_bytes())
         .map_err(RunModeError::BundleArchive)?;
     let (flags, entry) = boot_image_rt::image_header(archive.boot_image())?;
     let form = match flags & (blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG | blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG) {
@@ -4308,11 +4543,13 @@ pub fn bundle_start(bytes: &[u8]) -> Result<Start, RunModeError> {
 /// Installs a complete `BZBA01` bundle archive (embedded native libraries + `BZBI01` boot image)
 /// and runs its entry on the initial thread.
 ///
-/// The caller checks the outer `BZBUNDL1` digest before calling. Any embedded native libraries are
-/// verified by full 32-byte BLAKE3 digest, materialized into a user-private cache slot (or sealed
-/// Linux memfd), and opened before `BZBI01` rebasing so symbol resolution order matches `blaze run`.
+/// Takes [`MmapBundleSlice`] + [`VerifiedBundleProof`] by construction (zero heap copy, verified
+/// at least once per boot). Any embedded native libraries are verified by full 32-byte BLAKE3
+/// digest, materialized into a user-private cache slot (or sealed Linux memfd), and opened before
+/// `BZBI01` rebasing so symbol resolution order matches `blaze run`.
 pub fn run_bundle(
-    bytes: AVec<'_, u8>,
+    bundle: MmapBundleSlice,
+    _proof: VerifiedBundleProof,
     start: Start,
     handed: Handed,
     queue: blaze_own::SharedAlloc<'static>,
@@ -4332,7 +4569,7 @@ pub fn run_bundle(
         }
         _ => return Err(RunModeError::BootImage { why: "BZBI01 entry calling convention disagrees with arguments" }),
     };
-    let archive = blaze_launch::bundle_archive::BundleArchiveView::decode(&bytes)
+    let archive = blaze_launch::bundle_archive::BundleArchiveView::decode(bundle.as_bytes())
         .map_err(RunModeError::BundleArchive)?;
     let unwind = personality::run_registry(queue)?;
     let alloc = queue.local();
@@ -4394,7 +4631,7 @@ pub fn run_bundle(
         None
     };
 
-    drop(bytes);
+    drop(bundle);
     drop(mode);
     drop(acts);
 
@@ -4574,11 +4811,16 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
             return ready.put(Err(why));
         }
     } else {
+        memory.begin_code_batch();
         for index in 0..acts.len() {
             let Act::Stub { slot } = acts[index] else { continue };
             if let Err(why) = memory.stub(slot) {
+                let _ = memory.finish_code_batch();
                 return ready.put(Err(why));
             }
+        }
+        if let Err(why) = memory.finish_code_batch() {
+            return ready.put(Err(why));
         }
         acts.clear();
     }
@@ -4817,7 +5059,7 @@ fn refuse_prebound_dso_symbols<B: Bind>(memory: &NativeMemory<'_, B>) -> Result<
     // DSO-handle-dependent symbol from before the native library was opened.
     for name in DSO_BOUND_NAMES {
         let sym = CodeSymbol::of_name(name);
-        if memory.outside.get().0.binary_search_by_key(&sym, |&(it, _)| it).is_ok() {
+        if memory.outside.contains(sym) {
             return Err(RunModeError::NoNativeLibrary { symbol: sym });
         }
     }
@@ -5866,7 +6108,7 @@ mod boot_image_rt {
         }
 
         // 1. Single memcpy for area slab (executable code + RO statics + relro + .eh_frame).
-        memory.code.copy_raw(img.area_start, img.area_bytes).map_err(RunModeError::Sys)?;
+        memory.code.copy_data(img.area_start, img.area_bytes).map_err(RunModeError::Sys)?;
 
         // 2. Single memcpy for initialized writable data; tail up to `data_reserved_len` is already zero.
         if !img.data_bytes.is_empty() {
@@ -5925,7 +6167,7 @@ mod boot_image_rt {
                     if end > img.area_bytes.len() {
                         return Err(err("area fix past area_bytes"));
                     }
-                    memory.code.add_u64_raw(img.area_start + offset, delta).map_err(RunModeError::Sys)?;
+                    memory.code.add_u64_data(img.area_start + offset, delta).map_err(RunModeError::Sys)?;
                 }
                 1 => {
                     let end = offset.checked_add(8).ok_or_else(|| err("data fix overflow"))?;
@@ -5989,9 +6231,10 @@ mod boot_image_rt {
 
             // Emit entry thunk and address word for every slot.
             let thunk_off = memory.layout.thunks + i * crate::arch::THUNK;
-            let thunk_bytes = crate::arch::thunk(memory.at(thunk_off), memory.word(local)).map_err(RunModeError::Reach)?;
-            memory.code.copy_raw(thunk_off, &thunk_bytes).map_err(RunModeError::Sys)?;
-            memory.code.store(memory.layout.address_words + i * 8, memory.at(thunk_off)).map_err(RunModeError::Sys)?;
+            let thunk_addr = memory.at(thunk_off);
+            let thunk_bytes = crate::arch::thunk(thunk_addr, memory.word(local)).map_err(RunModeError::Reach)?;
+            memory.code.copy_data(thunk_off, &thunk_bytes).map_err(RunModeError::Sys)?;
+            memory.code.store_word(memory.layout.address_words + i * 8, thunk_addr).map_err(RunModeError::Sys)?;
 
             if code_off != NONE_U32 {
                 let code_off_usize = usize::try_from(code_off).map_err(|_| err("code_off"))?;
@@ -6007,7 +6250,7 @@ mod boot_image_rt {
                     return Err(err("slot code range past code_exec_len"));
                 }
                 let code_at = memory.at(img.area_start + code_off_usize);
-                memory.code.store(memory.layout.words + i * 8, code_at).map_err(RunModeError::Sys)?;
+                memory.code.store_word(memory.layout.words + i * 8, code_at).map_err(RunModeError::Sys)?;
 
                 dos.clear();
                 mode.slots.first.know(first_call::Symbol(sym), CodeRef(rec_id), true, &mut dos)?;
@@ -6054,9 +6297,10 @@ mod boot_image_rt {
                 }
                 any_stubbed = true;
                 let stub_off = memory.layout.stubs + crate::arch::STUB_HEAD + i * crate::arch::STUB;
+                let stub_addr = memory.at(stub_off);
                 let stub_bytes = crate::arch::stub(local.0).map_err(RunModeError::Reach)?;
-                memory.code.copy_raw(stub_off, &stub_bytes).map_err(RunModeError::Sys)?;
-                memory.code.store(memory.layout.words + i * 8, memory.at(stub_off)).map_err(RunModeError::Sys)?;
+                memory.code.copy_data(stub_off, &stub_bytes).map_err(RunModeError::Sys)?;
+                memory.code.store_word(memory.layout.words + i * 8, stub_addr).map_err(RunModeError::Sys)?;
             }
         }
         if counted_opt_slots != img.opt_slot_count {
@@ -6098,7 +6342,7 @@ mod boot_image_rt {
                 }
                 _ => return Err(err("invalid static room byte")),
             };
-            memory.code.store(memory.layout.statics + i * 8, at).map_err(RunModeError::Sys)?;
+            memory.code.store_word(memory.layout.statics + i * 8, at).map_err(RunModeError::Sys)?;
             let idx_u32 = u32::try_from(i).map_err(|_| err("static index overflow"))?;
             if !mode.statics.insert(sym, StaticAt { index: idx_u32, at, len: u64::from(len), align: u64::from(align) }) {
                 return Err(err("duplicate static in BZBI01"));
@@ -6161,16 +6405,19 @@ mod boot_image_rt {
         }
         memory.next = img.area_start + img.area_reserved_len;
 
-        // 9. Batched icache invalidation: ONE call for executable code, ONE for thunks, and
-        //    at most ONE for stubs (if any slot stays stubbed).
-        memory.code.flush_range(img.area_start, img.code_exec_len).map_err(RunModeError::Sys)?;
-        memory.code.flush_range(memory.layout.thunks, slot_count * crate::arch::THUNK).map_err(RunModeError::Sys)?;
+        // 9. Batched `CodePatchBatch` icache invalidation: ONE call for executable code, ONE for
+        //    thunks, and at most ONE for stubs (if any slot stays stubbed), plus ONE `settle_cores`.
+        let mut batch = memory.code.begin_patch_batch();
+        batch.record_exec_range(img.area_start, img.code_exec_len).map_err(RunModeError::Sys)?;
+        batch
+            .record_exec_range(memory.layout.thunks, slot_count * crate::arch::THUNK)
+            .map_err(RunModeError::Sys)?;
         if any_stubbed {
-            memory
-                .code
-                .flush_range(memory.layout.stubs + crate::arch::STUB_HEAD, slot_count * crate::arch::STUB)
+            batch
+                .record_exec_range(memory.layout.stubs + crate::arch::STUB_HEAD, slot_count * crate::arch::STUB)
                 .map_err(RunModeError::Sys)?;
         }
+        let _ = batch.finish().map_err(RunModeError::Sys)?;
 
         // 10. Bulk-register pre-sorted unwind spans (O(1) monotonic append in `unwind_reg::Writer::add`).
         let mut prev_hi = 0usize;
@@ -7455,5 +7702,57 @@ mod tier_up_tests {
         mode.on(Event::Frame(skip_buf.as_slice()), &mut acts).expect("late skip");
         assert_eq!(mode.tier_state(SlotId(0)), TierState::Opt);
         assert_eq!(mode.inflight_tierup(), 2);
+    }
+
+    /// Causal proof (Rule 23): staging 4 adjacent executable writes (`stub`, `thunk`, `code`,
+    /// `count_stub`) through `CodePatchBatch` coalesces them into **exactly 1**
+    /// `sys_icache_invalidate` call instead of 4 separate syscalls, while distant spans stay
+    /// separate so untouched virtual pages are never faulted.
+    #[test]
+    fn code_patch_batch_coalesces_adjacent_writes_to_single_icache_flush() {
+        let page = crate::sys::page().expect("page size");
+        let mut code = crate::sys::Code::map(page * 16).expect("map code");
+        let mut batch = code.begin_patch_batch();
+        batch.write_exec(0, &[0x90; 16]).expect("write 1");
+        batch.write_exec(32, &[0x90; 16]).expect("write 2");
+        batch.write_exec(64, &[0x90; 64]).expect("write 3");
+        batch.write_exec(160, &[0x90; 32]).expect("write 4");
+        let flushes = batch.finish().expect("finish batch");
+        assert_eq!(flushes, 1, "4 adjacent executable writes must coalesce into exactly 1 icache flush");
+
+        // Distant regions (> PATCH_COALESCE_GAP apart) stay separate so untouched zero pages
+        // between them are never faulted during `sys_icache_invalidate`.
+        let mut batch2 = code.begin_patch_batch();
+        batch2.write_exec(0, &[0x90; 16]).expect("low write");
+        batch2.write_exec(page * 8, &[0x90; 16]).expect("high write");
+        let flushes2 = batch2.finish().expect("finish distant batch");
+        assert_eq!(flushes2, 2, "distant regions must flush independently without faulting middle pages");
+    }
+
+    /// Causal proof (Rule 23): `OutsideSymbolTable` maps thousands of external C symbols in O(1)
+    /// without `insert_shift`, preserving exact slot indices and deduplication.
+    #[test]
+    fn outside_symbol_table_is_o1_and_deduplicates() {
+        let alloc = blaze_own::Alloc::global();
+        let mut table = OutsideSymbolTable::new_in(alloc);
+        for i in 0..4096u32 {
+            let mut digest = [0u8; 32];
+            digest[0..4].copy_from_slice(&i.to_le_bytes());
+            digest[4..8].copy_from_slice(&(i.wrapping_mul(0x9E37_79B1)).to_le_bytes());
+            let sym = CodeSymbol(digest);
+            assert!(!table.contains(sym));
+            let idx = table.next_index().expect("below MOST_OUTSIDE");
+            assert_eq!(idx, i);
+            table.insert(sym, idx);
+            assert!(table.contains(sym));
+            assert_eq!(table.get(sym), Some(i));
+        }
+        // Re-verify random lookup round-trip across the whole table.
+        for i in [0u32, 1, 777, 2048, 4095] {
+            let mut digest = [0u8; 32];
+            digest[0..4].copy_from_slice(&i.to_le_bytes());
+            digest[4..8].copy_from_slice(&(i.wrapping_mul(0x9E37_79B1)).to_le_bytes());
+            assert_eq!(table.get(CodeSymbol(digest)), Some(i));
+        }
     }
 }

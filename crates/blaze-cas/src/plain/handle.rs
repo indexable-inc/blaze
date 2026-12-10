@@ -147,10 +147,10 @@ impl<A: Allocator + Clone> PlainStore<Native, A> {
 
 // `S`, the store's allocator: `A` names a read's frame in the methods below.
 impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
-    /// The handle over an opened store, made whole first ([`Driven::map_all`]): a reader of the
+    /// The handle over an opened store, made whole first ([`Driven::map_all_for_maintenance`]): a reader of the
     /// handle cannot map, so every row is mapped (and every parked row checked) here.
     pub fn new(mut driven: Driven<D, S>) -> Result<PlainStore<D, S>, StoreError> {
-        driven.map_all()?;
+        driven.map_all_for_maintenance()?;
         let mut reads = Vec::with_capacity_in(driven.core().reads().len(), Global);
         reads.extend_from_slice(driven.core().reads());
         let mut writes = Vec::with_capacity_in(driven.core().writes().len(), Global);

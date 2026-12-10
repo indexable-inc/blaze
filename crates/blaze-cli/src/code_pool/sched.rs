@@ -1878,7 +1878,7 @@ mod tests {
                 name: Vec::new_in(shared),
                 enclosers: LocalEnclosers::default(),
                 lir_key_spec: None,
-                verify_candidate: None,
+                verify: super::worker::WorkerVerify::CacheMiss,
                 code_flight: None,
             };
 

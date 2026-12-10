@@ -348,7 +348,7 @@ fn pull<'a>(root: &'a Path, env: Env<'_>, toolchain: &str, target: &str, cfg: &s
         return Err(CmdError::NotRead { namespace: String::from_str_in(namespace, alloc), reads: Vec::from_slice_in(&reads, alloc) });
     }
     let mut driven = Driven::open(root, &store_settings, store)?;
-    driven.map_all()?;
+    driven.map_all_for_maintenance()?;
     let mut have = BTreeMap::new_in(alloc);
     for segment in driven.core().mapped_segments(ns) {
         let id = SegmentId(segment.digest);
@@ -467,7 +467,7 @@ fn push<'a>(root: &'a Path, env: Env<'_>, json: &str, now_s: u64, connect: Conne
 
     // The store opens lazily (a segment mapped at its first probe): a push reads every
     // segment's bytes, so every one is mapped first.
-    driven.map_all()?;
+    driven.map_all_for_maintenance()?;
     // blaze-cas takes the ids to mark published as a `std` vector, in the store's allocator.
     let mut ids = std::vec::Vec::new_in(store);
     let (report, counts, other) = {

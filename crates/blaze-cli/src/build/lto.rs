@@ -1146,7 +1146,7 @@ impl<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
     ) -> Self {
         let mut init_fault: Option<LtoCacheFault> = None;
         let par = crate::store::CxPar::with_workers(cx, workers);
-        let sync_reader = match lent.map_all_par(&par) {
+        let sync_reader = match lent.map_all_par_for_maintenance(&par) {
             Ok(()) => match lent.snapshot_in(heap.shared()) {
                 Ok(snapshot) => Some(HomeLtoSyncReader {
                     snapshot,
