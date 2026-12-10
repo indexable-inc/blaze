@@ -12,6 +12,10 @@ fn with_arena<R>(body: impl FnOnce(Arena<'_>) -> R) -> R {
     body(arena.arena())
 }
 
+use crate::cap_lock::{
+    CapEscalationApproval, CapEscalationError, CapLockCodecError, CapLockEntry, decode_cap_lock,
+    encode_cap_lock, verify_lock_transition, verify_lock_transition_with_approvals,
+};
 use crate::pkg_caps::{
     CapKind, CapMask, CapUseSite, ObservedPackageCaps, PackageCapPolicy, PolicyParseError,
     ViolationKind, parse_package_cap_policies, parse_package_cap_policy, verify_capability_sandbox,
@@ -21,6 +25,12 @@ use crate::sbom::{
     audit_cve, emit_cyclonedx_json, encode_canonical_sbom, sign_sbom, verify_attestation,
 };
 use crate::signing::{Ed25519SigningKey, Refused, verify};
+use crate::tlog::{
+    ConsistencyProof, InclusionProof, LogEntry, ThresholdError, ThresholdPolicy, TlogError,
+    build_consistency_proof, build_inclusion_proof, compute_merkle_root, sign_release_payload,
+    sign_tree_head, verify_consistency, verify_inclusion, verify_release_in_log,
+    verify_release_in_log_after, verify_release_threshold, verify_signed_tree_head,
+};
 use crate::unsafe_audit::{
     TrustedAuditor, UnsafeAuditFailureKind, UnsafeBlockRecord, compute_unsafe_def_hash,
     sign_unsafe_approval, verify_unsafe_audit_trail,
@@ -852,6 +862,656 @@ fn pkg_caps_undeclared_fail_closed_cycles_and_missing_dep() {
                     && v.cap == CapKind::Proc
                     && v.kind == ViolationKind::Direct
             }));
+        }
+    });
+}
+
+#[test]
+fn tlog_threshold_2_of_3_passes_and_rejects_underquorum_duplicate_unknown_and_forged() {
+    with_arena(|arena| {
+        let cap: Alloc<'_> = arena.alloc();
+        with alloc = cap {
+            let k1 = Ed25519SigningKey::from_seed([0x11; 32]);
+            let k2 = Ed25519SigningKey::from_seed([0x22; 32]);
+            let k3 = Ed25519SigningKey::from_seed([0x33; 32]);
+            let rogue = Ed25519SigningKey::from_seed([0x99; 32]);
+
+            let authorized = [*k1.public_key(), *k2.public_key(), *k3.public_key()];
+            let policy = LinearGuard::new(
+                ThresholdPolicy::new(2, &authorized).expect("valid 2-of-3 policy"),
+                |p| p.drop_with(cap),
+            );
+
+            let payload = b"blaze-cli v0.20261210.1 aarch64-apple-darwin";
+            let s1 = sign_release_payload(payload, &k1);
+            let s2 = sign_release_payload(payload, &k2);
+            let s3 = sign_release_payload(payload, &k3);
+            let s_rogue = sign_release_payload(payload, &rogue);
+
+            // Valid 2-of-3 quorum passes.
+            let proof2 = verify_release_threshold(&policy, payload, &[s1, s2])
+                .expect("2-of-3 valid signatures must pass");
+            assert_eq!(proof2.threshold(), 2);
+            assert_eq!(proof2.verified_signers(), 2);
+            assert_ne!(proof2.message_digest(), [0u8; 32]);
+
+            // Valid 3-of-3 quorum passes.
+            let proof3 = verify_release_threshold(&policy, payload, &[s1, s2, s3])
+                .expect("3-of-3 valid signatures must pass");
+            assert_eq!(proof3.verified_signers(), 3);
+
+            // 1-of-3 fails with InsufficientSignatures.
+            assert_eq!(
+                verify_release_threshold(&policy, payload, &[s1]),
+                Err(ThresholdError::InsufficientSignatures { required: 2, verified: 1 })
+            );
+
+            // Duplicate signer key fails loudly even when 2 entries are provided.
+            assert_eq!(
+                verify_release_threshold(&policy, payload, &[s1, s1]),
+                Err(ThresholdError::DuplicateSigner { signer_pubkey: *k1.public_key() })
+            );
+
+            // Unknown signer fails loudly (including trailing unknown after 2 valid signers).
+            assert_eq!(
+                verify_release_threshold(&policy, payload, &[s1, s_rogue]),
+                Err(ThresholdError::UnknownSigner { signer_pubkey: *rogue.public_key() })
+            );
+            assert_eq!(
+                verify_release_threshold(&policy, payload, &[s1, s2, s_rogue]),
+                Err(ThresholdError::UnknownSigner { signer_pubkey: *rogue.public_key() })
+            );
+
+            // Tampered signature fails loudly with Refused::Mismatch.
+            let mut tampered = s2;
+            tampered.signature[17] ^= 0x40;
+            assert_eq!(
+                verify_release_threshold(&policy, payload, &[s1, tampered]),
+                Err(ThresholdError::InvalidSignature {
+                    signer_pubkey: *k2.public_key(),
+                    refused: Refused::Mismatch,
+                })
+            );
+
+            // Malformed policies (zero threshold, threshold > N, duplicate authorized key) fail.
+            match ThresholdPolicy::new(0, &authorized) {
+                Ok(p) => {
+                    p.drop_with(cap);
+                    panic!("zero threshold must fail");
+                }
+                Err(err) => assert_eq!(err, ThresholdError::ZeroThreshold),
+            }
+            match ThresholdPolicy::new(4, &authorized) {
+                Ok(p) => {
+                    p.drop_with(cap);
+                    panic!("threshold > N must fail");
+                }
+                Err(err) => assert_eq!(
+                    err,
+                    ThresholdError::ThresholdExceedsKeyCount { threshold: 4, key_count: 3 }
+                ),
+            }
+            let dup_keys = [*k1.public_key(), *k2.public_key(), *k1.public_key()];
+            match ThresholdPolicy::new(2, &dup_keys) {
+                Ok(p) => {
+                    p.drop_with(cap);
+                    panic!("duplicate authorized key must fail");
+                }
+                Err(err) => assert_eq!(
+                    err,
+                    ThresholdError::DuplicateAuthorizedKey { pubkey: *k1.public_key() }
+                ),
+            }
+        }
+    });
+}
+
+#[test]
+fn tlog_inclusion_proof_verifies_all_sizes_and_rejects_tampered_proofs() {
+    with_arena(|arena| {
+        let cap: Alloc<'_> = arena.alloc();
+        with alloc = cap {
+            let mut entries = LinearGuard::new(Vec::<LogEntry>::new(), |v| {
+                v.drop_with_alloc_elems(cap);
+            });
+            let mut leaf_hashes = LinearGuard::new(Vec::<[u8; 32]>::new(), |v| v.drop_with(cap));
+
+            for i in 0u8..9u8 {
+                let ver_buf = [b'0', b'.', b'1', b'.', b'0' + i];
+                let ver_str = core::str::from_utf8(&ver_buf).expect("ascii version");
+                let entry = LogEntry {
+                    artifact_name: String::from_str("blaze-cli"),
+                    version: String::from_str(ver_str),
+                    target_triple: String::from_str("aarch64-apple-darwin"),
+                    artifact_digest: h(&ver_buf),
+                };
+                leaf_hashes.push(entry.leaf_hash());
+                entries.push(entry);
+            }
+
+            // Every tree size 1..=9 and every leaf index 0..size verifies cleanly.
+            for tree_size in 1usize..=9usize {
+                let slice = &leaf_hashes.as_slice()[..tree_size];
+                let root = compute_merkle_root(slice);
+                let tree_size_u64 = u64::try_from(tree_size).expect("usize fits u64");
+                for leaf_idx in 0..tree_size {
+                    let proof = LinearGuard::new(
+                        build_inclusion_proof(slice, leaf_idx).expect("build inclusion proof"),
+                        |p| p.drop_with(cap),
+                    );
+                    let leaf_idx_u64 = u64::try_from(leaf_idx).expect("usize fits u64");
+                    verify_inclusion(&slice[leaf_idx], leaf_idx_u64, tree_size_u64, &root, &proof)
+                        .expect("valid inclusion proof must verify");
+                }
+            }
+
+            // Tampered inclusion proof hash fails with RootMismatch.
+            let full = leaf_hashes.as_slice();
+            let root = compute_merkle_root(full);
+            let mut tampered = LinearGuard::new(
+                build_inclusion_proof(full, 5).expect("build inclusion proof"),
+                |p| p.drop_with(cap),
+            );
+            tampered.hashes.as_mut_slice()[0][0] ^= 0xff;
+            assert!(matches!(
+                verify_inclusion(&full[5], 5, 9, &root, &tampered),
+                Err(TlogError::RootMismatch { .. })
+            ));
+
+            // Truncated inclusion proof fails with InvalidProofLength.
+            let mut truncated = LinearGuard::new(
+                build_inclusion_proof(full, 5).expect("build inclusion proof"),
+                |p| p.drop_with(cap),
+            );
+            assert!(truncated.hashes.pop().is_some());
+            assert!(matches!(
+                verify_inclusion(&full[5], 5, 9, &root, &truncated),
+                Err(TlogError::InvalidProofLength { .. })
+            ));
+
+            // Extra trailing hash fails with InvalidProofLength.
+            let mut extra = LinearGuard::new(
+                build_inclusion_proof(full, 5).expect("build inclusion proof"),
+                |p| p.drop_with(cap),
+            );
+            extra.hashes.push([0xab; 32]);
+            assert!(matches!(
+                verify_inclusion(&full[5], 5, 9, &root, &extra),
+                Err(TlogError::InvalidProofLength { .. })
+            ));
+
+            // Out-of-range leaf index fails with LeafIndexOutOfRange.
+            let empty_proof =
+                LinearGuard::new(InclusionProof { hashes: Vec::new() }, |p| p.drop_with(cap));
+            assert_eq!(
+                verify_inclusion(&full[0], 9, 9, &root, &empty_proof),
+                Err(TlogError::LeafIndexOutOfRange { leaf_idx: 9, tree_size: 9 })
+            );
+
+            // End-to-end SignedTreeHead + 2-of-3 threshold policy + inclusion proof.
+            let k1 = Ed25519SigningKey::from_seed([0x41; 32]);
+            let k2 = Ed25519SigningKey::from_seed([0x42; 32]);
+            let k3 = Ed25519SigningKey::from_seed([0x43; 32]);
+            let policy = LinearGuard::new(
+                ThresholdPolicy::new(2, &[*k1.public_key(), *k2.public_key(), *k3.public_key()])
+                    .expect("policy"),
+                |p| p.drop_with(cap),
+            );
+            let sth = LinearGuard::new(sign_tree_head(9, root, &[&k1, &k3]), |s| s.drop_with(cap));
+            let valid_proof = LinearGuard::new(
+                build_inclusion_proof(full, 5).expect("build inclusion proof"),
+                |p| p.drop_with(cap),
+            );
+            let tproof = verify_release_in_log(&policy, &sth, &full[5], 5, &valid_proof)
+                .expect("2-of-3 STH + inclusion proof must verify");
+            assert_eq!(tproof.verified_signers(), 2);
+
+            let under_sth =
+                LinearGuard::new(sign_tree_head(9, root, &[&k1]), |s| s.drop_with(cap));
+            assert_eq!(
+                verify_release_in_log(&policy, &under_sth, &full[5], 5, &valid_proof),
+                Err(TlogError::Threshold(ThresholdError::InsufficientSignatures {
+                    required: 2,
+                    verified: 1,
+                }))
+            );
+
+            // Size-0 STH with non-empty root fails closed.
+            let bogus_empty_sth =
+                LinearGuard::new(sign_tree_head(0, [0xde; 32], &[&k1, &k2]), |s| s.drop_with(cap));
+            assert!(matches!(
+                verify_signed_tree_head(&policy, &bogus_empty_sth),
+                Err(TlogError::RootMismatch { .. })
+            ));
+
+            // Stateful end-to-end verification checks STH threshold + consistency + inclusion.
+            let prev_root = compute_merkle_root(&full[..4]);
+            let cons_proof = LinearGuard::new(
+                build_consistency_proof(full, 4).expect("consistency 4->9"),
+                |p| p.drop_with(cap),
+            );
+            let stateful_proof = verify_release_in_log_after(
+                &policy,
+                4,
+                &prev_root,
+                &sth,
+                &cons_proof,
+                &full[5],
+                5,
+                &valid_proof,
+            )
+            .expect("stateful 2-of-3 STH + consistency + inclusion must pass");
+            assert_eq!(stateful_proof.verified_signers(), 2);
+        }
+    });
+}
+
+#[test]
+fn tlog_consistency_proof_verifies_append_only_and_catches_split_view() {
+    with_arena(|arena| {
+        let cap: Alloc<'_> = arena.alloc();
+        with alloc = cap {
+            let mut leaves = LinearGuard::new(Vec::<[u8; 32]>::new(), |v| v.drop_with(cap));
+            for i in 0u8..9u8 {
+                let tag = [b'r', b'e', b'l', b'-', b'0' + i];
+                leaves.push(crate::tlog::hash_leaf(&tag));
+            }
+
+            // Exhaustively verify all append-only transitions 0 <= old_size <= new_size <= 9.
+            for new_size in 0usize..=9usize {
+                let new_slice = &leaves.as_slice()[..new_size];
+                let new_root = compute_merkle_root(new_slice);
+                let new_u64 = u64::try_from(new_size).expect("usize fits u64");
+                for old_size in 0usize..=new_size {
+                    let old_root = compute_merkle_root(&new_slice[..old_size]);
+                    let old_u64 = u64::try_from(old_size).expect("usize fits u64");
+                    let proof = LinearGuard::new(
+                        build_consistency_proof(new_slice, old_size)
+                            .expect("build consistency proof"),
+                        |p| p.drop_with(cap),
+                    );
+                    verify_consistency(old_u64, new_u64, &old_root, &new_root, &proof)
+                        .expect("valid consistency proof must verify");
+                }
+            }
+
+            // Split-view attack: attacker rewrites historical leaf 2 in a 7-entry forked log
+            // while client previously observed honest 4-entry root.
+            let honest_old_root = compute_merkle_root(&leaves.as_slice()[..4]);
+            let mut forked_leaves = LinearGuard::new(Vec::<[u8; 32]>::new(), |v| v.drop_with(cap));
+            forked_leaves.extend_from_slice(&leaves.as_slice()[..7]);
+            forked_leaves.as_mut_slice()[2] = crate::tlog::hash_leaf(b"backdoored-release-2");
+            let forked_new_root = compute_merkle_root(forked_leaves.as_slice());
+
+            let forked_proof = LinearGuard::new(
+                build_consistency_proof(forked_leaves.as_slice(), 4)
+                    .expect("build forked consistency proof"),
+                |p| p.drop_with(cap),
+            );
+            // Forked proof proves consistency with forked_old_root, NOT honest_old_root!
+            assert!(matches!(
+                verify_consistency(4, 7, &honest_old_root, &forked_new_root, &forked_proof),
+                Err(TlogError::NewRootMismatch { .. } | TlogError::OldRootMismatch { .. })
+            ));
+
+            // Non-power-of-two split-view attack (old_size = 3 -> new_size = 7):
+            let honest_3_root = compute_merkle_root(&leaves.as_slice()[..3]);
+            let forked_3_proof = LinearGuard::new(
+                build_consistency_proof(forked_leaves.as_slice(), 3)
+                    .expect("build forked 3->7 proof"),
+                |p| p.drop_with(cap),
+            );
+            assert!(matches!(
+                verify_consistency(3, 7, &honest_3_root, &forked_new_root, &forked_3_proof),
+                Err(TlogError::OldRootMismatch { .. })
+            ));
+
+            // Tampered consistency proof hash on honest roots fails loudly.
+            let honest_7_root = compute_merkle_root(&leaves.as_slice()[..7]);
+            let mut tampered = LinearGuard::new(
+                build_consistency_proof(&leaves.as_slice()[..7], 3).expect("honest 3->7 proof"),
+                |p| p.drop_with(cap),
+            );
+            tampered.hashes.as_mut_slice()[0][3] ^= 0x01;
+            assert!(matches!(
+                verify_consistency(3, 7, &honest_3_root, &honest_7_root, &tampered),
+                Err(TlogError::OldRootMismatch { .. } | TlogError::NewRootMismatch { .. })
+            ));
+
+            // Tree rollback / shrink fails with TreeShrunk.
+            let empty =
+                LinearGuard::new(ConsistencyProof { hashes: Vec::new() }, |p| p.drop_with(cap));
+            assert_eq!(
+                verify_consistency(5, 4, &honest_7_root, &honest_old_root, &empty),
+                Err(TlogError::TreeShrunk { old_size: 5, new_size: 4 })
+            );
+        }
+    });
+}
+
+#[test]
+fn cap_lock_clean_patch_bump_passes_and_canonical_codec_roundtrips() {
+    with_arena(|arena| {
+        let cap: Alloc<'_> = arena.alloc();
+        with alloc = cap {
+            let mut old_lock = LinearGuard::new(Vec::<CapLockEntry>::new(), |v| {
+                v.drop_with_alloc_elems(cap);
+            });
+            old_lock.push(CapLockEntry {
+                crate_name: String::from_str("json_lite"),
+                version: String::from_str("1.2.3"),
+                blake3_tree_hash: h(b"json_lite-1.2.3"),
+                granted_caps: CapMask::PURE,
+                unsafe_digest: None,
+            });
+            old_lock.push(CapLockEntry {
+                crate_name: String::from_str("http_core"),
+                version: String::from_str("0.4.0"),
+                blake3_tree_hash: h(b"http_core-0.4.0"),
+                granted_caps: CapMask::of(CapKind::Net).with(CapKind::Fs),
+                unsafe_digest: Some(h(b"http_core-unsafe-v1")),
+            });
+
+            let mut new_lock = LinearGuard::new(Vec::<CapLockEntry>::new(), |v| {
+                v.drop_with_alloc_elems(cap);
+            });
+            // Clean patch bump for json_lite (PURE -> PURE, no unsafe) + capability & unsafe
+            // reduction for http_core (NET|FS -> NET, unsafe removed).
+            new_lock.push(CapLockEntry {
+                crate_name: String::from_str("http_core"),
+                version: String::from_str("0.4.1"),
+                blake3_tree_hash: h(b"http_core-0.4.1"),
+                granted_caps: CapMask::of(CapKind::Net),
+                unsafe_digest: None,
+            });
+            new_lock.push(CapLockEntry {
+                crate_name: String::from_str("json_lite"),
+                version: String::from_str("1.2.4"),
+                blake3_tree_hash: h(b"json_lite-1.2.4"),
+                granted_caps: CapMask::PURE,
+                unsafe_digest: None,
+            });
+
+            let diff = match verify_lock_transition(old_lock.as_slice(), new_lock.as_slice()) {
+                Ok(d) => LinearGuard::new(d, |d| d.drop_with(cap)),
+                Err(err) => {
+                    err.drop_with(cap);
+                    panic!("clean patch bump and de-escalation must pass");
+                }
+            };
+            assert_eq!(diff.added.len(), 0);
+            assert_eq!(diff.removed.len(), 0);
+            assert_eq!(diff.unchanged_count, 0);
+            assert_eq!(diff.updated.len(), 2);
+            // Canonical crate_name ordering: http_core before json_lite.
+            let u0 = &diff.updated.as_slice()[0];
+            assert_eq!(u0.crate_name.as_str(), "http_core");
+            assert_eq!(u0.dropped_caps, CapMask::of(CapKind::Fs));
+            assert!(u0.unsafe_removed);
+            let u1 = &diff.updated.as_slice()[1];
+            assert_eq!(u1.crate_name.as_str(), "json_lite");
+            assert_eq!(u1.old_version.as_str(), "1.2.3");
+            assert_eq!(u1.new_version.as_str(), "1.2.4");
+            assert_eq!(u1.dropped_caps, CapMask::PURE);
+            assert!(!u1.unsafe_removed);
+            assert_ne!(diff.transition_digest, [0u8; 32]);
+
+            // Canonical serialization is order-independent and round-trips losslessly.
+            let encoded_a = LinearGuard::new(
+                encode_cap_lock(old_lock.as_slice()).expect("encode old_lock"),
+                |v| v.drop_with(cap),
+            );
+            let mut reversed_old = LinearGuard::new(Vec::<CapLockEntry>::new(), |v| {
+                v.drop_with_alloc_elems(cap);
+            });
+            reversed_old.push(CapLockEntry {
+                crate_name: String::from_str("http_core"),
+                version: String::from_str("0.4.0"),
+                blake3_tree_hash: h(b"http_core-0.4.0"),
+                granted_caps: CapMask::of(CapKind::Net).with(CapKind::Fs),
+                unsafe_digest: Some(h(b"http_core-unsafe-v1")),
+            });
+            reversed_old.push(CapLockEntry {
+                crate_name: String::from_str("json_lite"),
+                version: String::from_str("1.2.3"),
+                blake3_tree_hash: h(b"json_lite-1.2.3"),
+                granted_caps: CapMask::PURE,
+                unsafe_digest: None,
+            });
+            let encoded_b = LinearGuard::new(
+                encode_cap_lock(reversed_old.as_slice()).expect("encode reversed_old"),
+                |v| v.drop_with(cap),
+            );
+            assert_eq!(encoded_a.as_slice(), encoded_b.as_slice());
+
+            let decoded = LinearGuard::new(
+                decode_cap_lock(encoded_a.as_slice()).expect("decode canonical lock"),
+                |v| v.drop_with_alloc_elems(cap),
+            );
+            assert_eq!(decoded.len(), 2);
+            assert_eq!(decoded.as_slice()[0].crate_name.as_str(), "http_core");
+            assert_eq!(decoded.as_slice()[0].unsafe_digest, Some(h(b"http_core-unsafe-v1")));
+            assert_eq!(decoded.as_slice()[1].crate_name.as_str(), "json_lite");
+            assert_eq!(decoded.as_slice()[1].unsafe_digest, None);
+
+            // Codec rejects bad magic and trailing bytes.
+            let mut bad_magic = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(cap));
+            bad_magic.extend_from_slice(encoded_a.as_slice());
+            bad_magic.as_mut_slice()[0] = b'X';
+            match decode_cap_lock(bad_magic.as_slice()) {
+                Ok(v) => {
+                    v.drop_with_alloc_elems(cap);
+                    panic!("bad magic must fail");
+                }
+                Err(err) => assert_eq!(err, CapLockCodecError::InvalidMagic),
+            }
+
+            let mut trailing = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(cap));
+            trailing.extend_from_slice(encoded_a.as_slice());
+            trailing.push(0x00);
+            match decode_cap_lock(trailing.as_slice()) {
+                Ok(v) => {
+                    v.drop_with_alloc_elems(cap);
+                    panic!("trailing byte must fail");
+                }
+                Err(err) => assert_eq!(err, CapLockCodecError::TrailingBytes { remaining: 1 }),
+            }
+        }
+    });
+}
+
+#[test]
+fn cap_lock_silent_pure_to_net_escalation_fails_loudly() {
+    with_arena(|arena| {
+        let cap: Alloc<'_> = arena.alloc();
+        with alloc = cap {
+            let mut old_lock = LinearGuard::new(Vec::<CapLockEntry>::new(), |v| {
+                v.drop_with_alloc_elems(cap);
+            });
+            old_lock.push(CapLockEntry {
+                crate_name: String::from_str("json_lite"),
+                version: String::from_str("1.2.3"),
+                blake3_tree_hash: h(b"json_lite-1.2.3"),
+                granted_caps: CapMask::PURE,
+                unsafe_digest: None,
+            });
+
+            let evil_tree_hash = h(b"json_lite-1.2.4-backdoor");
+            let mut new_lock = LinearGuard::new(Vec::<CapLockEntry>::new(), |v| {
+                v.drop_with_alloc_elems(cap);
+            });
+            new_lock.push(CapLockEntry {
+                crate_name: String::from_str("json_lite"),
+                version: String::from_str("1.2.4"),
+                blake3_tree_hash: evil_tree_hash,
+                granted_caps: CapMask::of(CapKind::Net),
+                unsafe_digest: None,
+            });
+
+            let err = match verify_lock_transition(old_lock.as_slice(), new_lock.as_slice()) {
+                Ok(d) => {
+                    d.drop_with(cap);
+                    panic!("silent PURE -> NET escalation must fail");
+                }
+                Err(e) => LinearGuard::new(e, |e| e.drop_with(cap)),
+            };
+            match &*err {
+                CapEscalationError::CapabilityEscalated {
+                    crate_name,
+                    old_version,
+                    new_version,
+                    old_caps,
+                    new_caps,
+                    gained_caps,
+                } => {
+                    assert_eq!(crate_name.as_str(), "json_lite");
+                    assert_eq!(old_version.as_str(), "1.2.3");
+                    assert_eq!(new_version.as_str(), "1.2.4");
+                    assert_eq!(*old_caps, CapMask::PURE);
+                    assert_eq!(*new_caps, CapMask::of(CapKind::Net));
+                    assert_eq!(*gained_caps, CapMask::of(CapKind::Net));
+                }
+                other => panic!("expected CapabilityEscalated, got {other:?}"),
+            }
+
+            // Approval with wrong tree hash is still rejected.
+            let mut wrong_approvals = LinearGuard::new(Vec::<CapEscalationApproval>::new(), |v| {
+                v.drop_with_alloc_elems(cap);
+            });
+            wrong_approvals.push(CapEscalationApproval {
+                crate_name: String::from_str("json_lite"),
+                new_version: String::from_str("1.2.4"),
+                new_blake3_tree_hash: h(b"different-tree"),
+                approved_caps: CapMask::of(CapKind::Net),
+                approved_unsafe_digest: None,
+            });
+            match verify_lock_transition_with_approvals(
+                old_lock.as_slice(),
+                new_lock.as_slice(),
+                wrong_approvals.as_slice(),
+            ) {
+                Ok(d) => {
+                    d.drop_with(cap);
+                    panic!("approval with wrong tree hash must fail");
+                }
+                Err(e) => e.drop_with(cap),
+            }
+
+            // Exact content-pinned approval permits the reviewed escalation.
+            let mut exact_approvals = LinearGuard::new(Vec::<CapEscalationApproval>::new(), |v| {
+                v.drop_with_alloc_elems(cap);
+            });
+            exact_approvals.push(CapEscalationApproval {
+                crate_name: String::from_str("json_lite"),
+                new_version: String::from_str("1.2.4"),
+                new_blake3_tree_hash: evil_tree_hash,
+                approved_caps: CapMask::of(CapKind::Net),
+                approved_unsafe_digest: None,
+            });
+            let approved_diff = match verify_lock_transition_with_approvals(
+                old_lock.as_slice(),
+                new_lock.as_slice(),
+                exact_approvals.as_slice(),
+            ) {
+                Ok(d) => LinearGuard::new(d, |d| d.drop_with(cap)),
+                Err(e) => {
+                    e.drop_with(cap);
+                    panic!("exact content-pinned approval must pass");
+                }
+            };
+            assert_eq!(approved_diff.updated.len(), 1);
+        }
+    });
+}
+
+#[test]
+fn cap_lock_silent_unsafe_addition_and_mutation_fail_loudly() {
+    with_arena(|arena| {
+        let cap: Alloc<'_> = arena.alloc();
+        with alloc = cap {
+            let mut old_lock = LinearGuard::new(Vec::<CapLockEntry>::new(), |v| {
+                v.drop_with_alloc_elems(cap);
+            });
+            old_lock.push(CapLockEntry {
+                crate_name: String::from_str("fast_parse"),
+                version: String::from_str("0.9.0"),
+                blake3_tree_hash: h(b"fast_parse-0.9.0"),
+                granted_caps: CapMask::PURE,
+                unsafe_digest: None,
+            });
+
+            // 1. Silent `unsafe` block addition (`None -> Some(digest)`) fails loudly.
+            let new_unsafe = h(b"fast_parse-sneaky-unsafe");
+            let mut added_unsafe_lock = LinearGuard::new(Vec::<CapLockEntry>::new(), |v| {
+                v.drop_with_alloc_elems(cap);
+            });
+            added_unsafe_lock.push(CapLockEntry {
+                crate_name: String::from_str("fast_parse"),
+                version: String::from_str("0.9.1"),
+                blake3_tree_hash: h(b"fast_parse-0.9.1"),
+                granted_caps: CapMask::PURE,
+                unsafe_digest: Some(new_unsafe),
+            });
+
+            let err =
+                match verify_lock_transition(old_lock.as_slice(), added_unsafe_lock.as_slice()) {
+                    Ok(d) => {
+                        d.drop_with(cap);
+                        panic!("silent unsafe block addition must fail");
+                    }
+                    Err(e) => LinearGuard::new(e, |e| e.drop_with(cap)),
+                };
+            match &*err {
+                CapEscalationError::UnsafeAdded {
+                    crate_name,
+                    old_version,
+                    new_version,
+                    new_unsafe_digest,
+                } => {
+                    assert_eq!(crate_name.as_str(), "fast_parse");
+                    assert_eq!(old_version.as_str(), "0.9.0");
+                    assert_eq!(new_version.as_str(), "0.9.1");
+                    assert_eq!(*new_unsafe_digest, new_unsafe);
+                }
+                other => panic!("expected UnsafeAdded, got {other:?}"),
+            }
+
+            // 2. Silent `unsafe_digest` mutation (`Some(d1) -> Some(d2)`) fails loudly.
+            let mutated_unsafe = h(b"fast_parse-edited-unsafe");
+            let mut mutated_lock = LinearGuard::new(Vec::<CapLockEntry>::new(), |v| {
+                v.drop_with_alloc_elems(cap);
+            });
+            mutated_lock.push(CapLockEntry {
+                crate_name: String::from_str("fast_parse"),
+                version: String::from_str("0.9.2"),
+                blake3_tree_hash: h(b"fast_parse-0.9.2"),
+                granted_caps: CapMask::PURE,
+                unsafe_digest: Some(mutated_unsafe),
+            });
+
+            let err2 = match verify_lock_transition(
+                added_unsafe_lock.as_slice(),
+                mutated_lock.as_slice(),
+            ) {
+                Ok(d) => {
+                    d.drop_with(cap);
+                    panic!("silent unsafe_digest mutation must fail");
+                }
+                Err(e) => LinearGuard::new(e, |e| e.drop_with(cap)),
+            };
+            match &*err2 {
+                CapEscalationError::UnsafeDigestChanged {
+                    crate_name,
+                    old_unsafe_digest,
+                    new_unsafe_digest,
+                    ..
+                } => {
+                    assert_eq!(crate_name.as_str(), "fast_parse");
+                    assert_eq!(*old_unsafe_digest, new_unsafe);
+                    assert_eq!(*new_unsafe_digest, mutated_unsafe);
+                }
+                other => panic!("expected UnsafeDigestChanged, got {other:?}"),
+            }
         }
     });
 }

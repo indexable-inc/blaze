@@ -1,0 +1,37 @@
+# Tiered High-Scrutiny Code Ownership for Blaze
+#
+# Paths are grouped into three security scrutiny tiers; any PR touching these
+# paths automatically requests review from `@andrewgazelka` and is classified
+# by `.github/workflows/security-gate.yaml`.
+
+# -----------------------------------------------------------------------------
+# Tier 0: Trust Root (maximum scrutiny — bootstrap, formal proofs, CI/CD)
+# -----------------------------------------------------------------------------
+/tools/mblaze/ @andrewgazelka
+/bootstrap.sh @andrewgazelka
+/bootstrap.cmd @andrewgazelka
+/lean/ @andrewgazelka
+/.github/workflows/ @andrewgazelka
+/.github/actions/ @andrewgazelka
+/.github/CODEOWNERS @andrewgazelka
+
+# -----------------------------------------------------------------------------
+# Tier 1: Crypto, Sandbox & Security Primitives
+# -----------------------------------------------------------------------------
+/crates/blaze-tls/ @andrewgazelka
+/crates/blaze-pqc/ @andrewgazelka
+/crates/blaze-ed25519/ @andrewgazelka
+/crates/blaze-sha256/ @andrewgazelka
+/crates/blaze-security/ @andrewgazelka
+/crates/blaze-ifc/ @andrewgazelka
+/crates/blaze-sfi-verify/ @andrewgazelka
+/crates/blaze-spawn/ @andrewgazelka
+/crates/blaze-sys/ @andrewgazelka
+
+# -----------------------------------------------------------------------------
+# Tier 2: Allocator, Dependency Pinning & Release Surface
+# -----------------------------------------------------------------------------
+/crates/blaze-mem/ @andrewgazelka
+/crates/blaze-std/src/secret* @andrewgazelka
+/Cargo.lock @andrewgazelka
+/crates/blaze-toolchain/PINNED @andrewgazelka
