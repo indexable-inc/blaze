@@ -13,14 +13,15 @@
 pub mod graph;
 pub mod icons;
 
-use core::alloc::Allocator;
 use core::fmt::Write as _;
 
 use blaze_data::{Map, Value};
 use blaze_int::Int as _;
 use blaze_json::Limits as JsonLimits;
-use blaze_own::{String as OwnString, Vec as OwnVec};
+use blaze_own::cap::{String as CapString, Vec as CapVec};
+use blaze_own::{Alloc, Arena, Bump, DropWith, swap_linear};
 
+use crate::guarded::{CapStringWriter, dismiss_in, guard, guard_in, guard_vec_linear};
 use crate::{Builtins, World};
 
 use self::graph::{GraphBuffers, GraphMode, GraphNode, NodeEntry, RemoteSlot, SpatialBody};
@@ -39,21 +40,21 @@ pub enum ViewKind {
 impl ViewKind {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Inspector => "inspector",
-            Self::Graph => "graph",
-            Self::Archetypes => "archetypes",
-            Self::Query => "query",
-            Self::Schemas => "schemas",
+            .Inspector => "inspector",
+            .Graph => "graph",
+            .Archetypes => "archetypes",
+            .Query => "query",
+            .Schemas => "schemas",
         }
     }
 
     fn from_str(s: &str) -> Option<Self> {
         match s {
-            "inspector" => Some(Self::Inspector),
-            "graph" => Some(Self::Graph),
-            "archetypes" => Some(Self::Archetypes),
-            "query" => Some(Self::Query),
-            "schemas" => Some(Self::Schemas),
+            "inspector" => Some(.Inspector),
+            "graph" => Some(.Graph),
+            "archetypes" => Some(.Archetypes),
+            "query" => Some(.Query),
+            "schemas" => Some(.Schemas),
             _ => None,
         }
     }
@@ -77,67 +78,73 @@ struct FindMatch {
     field_end: usize,
 }
 
-/// Complete client-side Relational ECS Explorer application state.
-pub struct ExplorerApp<A: Allocator + Copy + 'static> {
-    alloc: A,
+/// Complete client-side Relational ECS Explorer application state (zero stored allocator bytes).
+#[blaze::linear]
+pub struct ExplorerApp<'a> {
     /// Client-side relational ECS mirroring entities, `ChildOf`/`IsA` pairs, and WebGPU scene state.
-    pub world: World<A>,
-    entries: OwnVec<NodeEntry, A>,
-    entry_names: OwnString<A>,
-    snapshot: Option<Value<A>>,
+    pub world: World<'a>,
+    entries: CapVec<NodeEntry>,
+    entry_names: CapString,
+    snapshot: Option<Value<Alloc<'a>>>,
     selected_slot: Option<u32>,
     active_view: ViewKind,
     graph_mode: GraphMode,
     hide_builtins: bool,
     light_theme: bool,
-    collapsed_tree: OwnVec<u32, A>,
-    collapsed_comps: OwnVec<OwnString<A>, A>,
+    collapsed_tree: CapVec<u32>,
+    collapsed_comps: CapVec<CapString>,
     find_open: bool,
-    find_query: OwnString<A>,
-    find_matches: OwnVec<FindMatch, A>,
-    find_match_text: OwnString<A>,
+    find_query: CapString,
+    find_matches: CapVec<FindMatch>,
+    find_match_text: CapString,
     find_cur: Option<usize>,
     hovered_slot: Option<u32>,
-    query_with: OwnString<A>,
-    query_without: OwnString<A>,
-    query_result: Option<Value<A>>,
+    query_with: CapString,
+    query_without: CapString,
+    query_result: Option<Value<Alloc<'a>>>,
     /// Packed WebGPU buffers updated by [`Self::step_graph`].
-    pub gpu: GraphBuffers<A>,
-    out_buf: OwnString<A>,
+    pub gpu: GraphBuffers,
+    out_buf: CapString,
 }
 
-impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
-    /// Construct a fresh Explorer app backed by an explicit allocator and client [`World`].
-    pub fn new_in(alloc: A) -> Result<Self, crate::EcsError> {
-        let mut world = World::new_in(alloc)?;
-        let _ = world.register_copy::<RemoteSlot>()?;
-        let _ = world.register_copy::<GraphNode>()?;
-        let _ = world.register_copy::<SpatialBody>()?;
+impl<'a> ExplorerApp<'a> {
+    /// Construct a fresh Explorer app backed by `using alloc: Alloc<'a>` and a client [`World`].
+    pub fn new() -> Result<Self, crate::EcsError> using alloc: Alloc<'a> {
+        let mut world = guard_in(World::new()?, alloc);
+        let _ = world.0.register_copy::<RemoteSlot>()?;
+        let _ = world.0.register_copy::<GraphNode>()?;
+        let _ = world.0.register_copy::<SpatialBody>()?;
         Ok(Self {
-            alloc,
-            world,
-            entries: OwnVec::new_in(alloc),
-            entry_names: OwnString::new_in(alloc),
+            world: dismiss_in(world),
+            entries: CapVec::new(),
+            entry_names: CapString::new(),
             snapshot: None,
             selected_slot: None,
-            active_view: ViewKind::Inspector,
-            graph_mode: GraphMode::Relational,
+            active_view: .Inspector,
+            graph_mode: .Relational,
             hide_builtins: true,
             light_theme: false,
-            collapsed_tree: OwnVec::new_in(alloc),
-            collapsed_comps: OwnVec::new_in(alloc),
+            collapsed_tree: CapVec::new(),
+            collapsed_comps: CapVec::new(),
             find_open: false,
-            find_query: OwnString::new_in(alloc),
-            find_matches: OwnVec::new_in(alloc),
-            find_match_text: OwnString::new_in(alloc),
+            find_query: CapString::new(),
+            find_matches: CapVec::new(),
+            find_match_text: CapString::new(),
             find_cur: None,
             hovered_slot: None,
-            query_with: OwnString::new_in(alloc),
-            query_without: OwnString::new_in(alloc),
+            query_with: CapString::new(),
+            query_without: CapString::new(),
             query_result: None,
-            gpu: GraphBuffers::new_in(alloc),
-            out_buf: OwnString::new_in(alloc),
+            gpu: GraphBuffers::new(),
+            out_buf: CapString::new(),
         })
+    }
+
+    /// Free all Explorer buffers and its client-side [`World`] via `using alloc: Alloc<'a>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'a> {
+        self.drop_with(alloc);
     }
 
     #[inline]
@@ -166,8 +173,8 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
     }
 
     /// Load a `/api/world` JSON snapshot into the client-side relational [`World`].
-    pub fn load_world_json(&mut self, bytes: &[u8]) -> bool {
-        let Ok(val) = blaze_json::read_in(bytes, JsonLimits::SHIPPED, self.alloc) else {
+    pub fn load_world_json(&mut self, bytes: &[u8]) -> bool using alloc: Alloc<'a> {
+        let Ok(val) = blaze_json::read_in(bytes, JsonLimits::SHIPPED, alloc) else {
             return false;
         };
         if !matches!(val, Value::Map(_)) {
@@ -183,8 +190,8 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
     }
 
     /// Apply a JSON UI action from the thin JS host shim.
-    pub fn apply_action_json(&mut self, bytes: &[u8]) -> bool {
-        let Ok(val) = blaze_json::read_in(bytes, JsonLimits::SHIPPED, self.alloc) else {
+    pub fn apply_action_json(&mut self, bytes: &[u8]) -> bool using alloc: Alloc<'a> {
+        let Ok(val) = blaze_json::read_in(bytes, JsonLimits::SHIPPED, alloc) else {
             return false;
         };
         let Some(map) = val.as_map() else { return false };
@@ -194,7 +201,7 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                 if let Some(slot) = map_u32(map, "slot") {
                     self.selected_slot = Some(slot);
                     if map_bool(map, "openInspector").unwrap_or(false) {
-                        self.active_view = ViewKind::Inspector;
+                        self.active_view = .Inspector;
                     }
                     self.expand_ancestors(slot);
                     true
@@ -210,22 +217,20 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                     false
                 }
             }
-            "graph_mode" => {
-                match map_str(map, "mode") {
-                    Some("spatial") => {
-                        self.graph_mode = GraphMode::Spatial;
-                        true
-                    }
-                    Some("relational") => {
-                        self.graph_mode = GraphMode::Relational;
-                        true
-                    }
-                    _ => false,
+            "graph_mode" => match map_str(map, "mode") {
+                Some("spatial") => {
+                    self.graph_mode = .Spatial;
+                    true
                 }
-            }
+                Some("relational") => {
+                    self.graph_mode = .Relational;
+                    true
+                }
+                _ => false,
+            },
             "toggle_tree" => {
                 if let Some(slot) = map_u32(map, "slot") {
-                    if let Some(pos) = self.collapsed_tree.iter().position(|&s| s == slot) {
+                    if let Some(pos) = self.collapsed_tree.as_slice().iter().position(|&s| s == slot) {
                         let _ = self.collapsed_tree.remove_swap(pos);
                     } else {
                         let _ = self.collapsed_tree.try_push(slot);
@@ -238,21 +243,21 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
             "toggle_comp" => {
                 if let Some(name) = map_str(map, "name") {
                     let want_open = map_bool(map, "open");
-                    let pos = self.collapsed_comps.iter().position(|s| s.as_str() == name);
+                    let pos = self.collapsed_comps.as_slice().iter().position(|s| s.as_str() == name);
                     match (want_open, pos) {
-                        (Some(true), Some(i)) => { let _ = self.collapsed_comps.remove_swap(i); }
-                        (Some(false), None) => {
-                            if let Ok(s) = OwnString::try_from_str_in(name, self.alloc) {
-                                let _ = self.collapsed_comps.try_push(s);
+                        (Some(true), Some(i)) | (None, Some(i)) => {
+                            if let Some(removed) = self.collapsed_comps.remove_swap(i) {
+                                removed.free();
                             }
                         }
-                        (None, Some(i)) => { let _ = self.collapsed_comps.remove_swap(i); }
-                        (None, None) => {
-                            if let Ok(s) = OwnString::try_from_str_in(name, self.alloc) {
-                                let _ = self.collapsed_comps.try_push(s);
+                        (Some(false), None) | (None, None) => {
+                            if let Ok(s) = CapString::try_from_str(name) {
+                                if let Err(r) = self.collapsed_comps.try_push(s) {
+                                    r.value.free();
+                                }
                             }
                         }
-                        _ => {}
+                        (Some(true), None) | (Some(false), Some(_)) => {}
                     }
                     true
                 } else {
@@ -314,14 +319,14 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                     let _ = self.query_without.try_push_str(wo);
                 }
                 if let Some(raw) = map_str(map, "raw") {
-                    if let Ok(parsed) = blaze_json::read_in(raw.as_bytes(), JsonLimits::SHIPPED, self.alloc) {
+                    if let Ok(parsed) = blaze_json::read_in(raw.as_bytes(), JsonLimits::SHIPPED, alloc)
+                    {
                         self.query_result = Some(parsed);
                     }
                 }
                 true
             }
             "patch_local" => {
-                // Live-update SpatialBody in the client ECS immediately during drag-scrubbing!
                 let Some(slot) = map_u32(map, "slot") else { return false };
                 let Some(comp) = map_str(map, "comp") else { return false };
                 let Some(field) = map_str(map, "field") else { return false };
@@ -342,7 +347,9 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
         num: Option<f64>,
         flag: Option<bool>,
     ) {
-        let Some(entry) = self.entries.iter().find(|e| e.slot == slot) else { return };
+        let Some(entry) = self.entries.as_slice().iter().find(|e| e.slot == slot) else {
+            return;
+        };
         let ent = entry.entity;
         if let Ok(Some(sb)) = self.world.get_mut::<SpatialBody>(ent) {
             if comp == "Transform" {
@@ -376,25 +383,24 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
 
     /// Sync the parsed remote JSON snapshot into our real client-side relational [`World`],
     /// preserving existing force-graph positions so live refreshes stay rock-steady.
-    fn sync_client_world(&mut self) {
-        // Save prior graph positions by slot so nodes don't jump on refresh.
-        let mut prev_pos: OwnVec<(u32, f32, f32, f32, f32, bool), A> = OwnVec::new_in(self.alloc);
+    fn sync_client_world(&mut self) using alloc: Alloc<'a> {
+        let mut prev_pos = guard(CapVec::<(u32, f32, f32, f32, f32, bool)>::new(), alloc);
         for e in self.entries.as_slice() {
             if let Ok(Some(gb)) = self.world.get::<GraphNode>(e.entity) {
-                let _ = prev_pos.try_push((e.slot, gb.x, gb.y, gb.vx, gb.vy, gb.pinned));
+                let _ = prev_pos.0.try_push((e.slot, gb.x, gb.y, gb.vx, gb.vy, gb.pinned));
             }
         }
 
-        // Rebuild the client-side relational ECS world cleanly.
-        let Ok(mut new_world) = World::new_in(self.alloc) else { return };
-        if new_world.register_copy::<RemoteSlot>().is_err()
-            || new_world.register_copy::<GraphNode>().is_err()
-            || new_world.register_copy::<SpatialBody>().is_err()
+        let Ok(w_raw) = World::new() else { return };
+        let mut new_world = guard_in(w_raw, alloc);
+        if new_world.0.register_copy::<RemoteSlot>().is_err()
+            || new_world.0.register_copy::<GraphNode>().is_err()
+            || new_world.0.register_copy::<SpatialBody>().is_err()
         {
             return;
         }
-        let mut new_entries: OwnVec<NodeEntry, A> = OwnVec::new_in(self.alloc);
-        let mut new_entry_names = OwnString::new_in(self.alloc);
+        let mut new_entries = guard(CapVec::<NodeEntry>::new(), alloc);
+        let mut new_entry_names = guard(CapString::new(), alloc);
 
         if let Some(ents) = self.snapshot_entities() {
             let mut vis_idx = 0usize;
@@ -420,8 +426,10 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                     .and_then(|l| l.first())
                     .and_then(val_u32);
 
-                let Ok(ent) = new_world.spawn() else { continue };
+                let Ok(ent) = new_world.0.spawn() else { continue };
                 let (x, y, vx, vy, pinned) = prev_pos
+                    .0
+                    .as_slice()
                     .iter()
                     .find(|p| p.0 == slot)
                     .map(|p| (p.1, p.2, p.3, p.4, p.5))
@@ -436,8 +444,8 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                 } else {
                     6.5 + f32::from(comp_count.min(6)) * 1.15
                 };
-                let _ = new_world.set_copy(ent, RemoteSlot(slot));
-                let _ = new_world.set_copy(
+                let _ = new_world.0.set_copy(ent, RemoteSlot(slot));
+                let _ = new_world.0.set_copy(
                     ent,
                     GraphNode {
                         x,
@@ -451,16 +459,17 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                     },
                 );
                 let spatial = extract_spatial(em);
-                let _ = new_world.set_copy(ent, spatial);
+                let _ = new_world.0.set_copy(ent, spatial);
 
-                let name_start = new_entry_names.len();
+                let name_start = new_entry_names.0.len();
                 if name_str.is_empty() {
-                    let _ = write!(new_entry_names, "entity_{}", slot);
+                    let mut nw = CapStringWriter::new(&mut new_entry_names.0, alloc);
+                    let _ = write!(nw, "entity_{}", slot);
                 } else {
-                    let _ = new_entry_names.try_push_str(name_str);
+                    let _ = new_entry_names.0.try_push_str(name_str);
                 }
-                let name_end = new_entry_names.len();
-                let _ = new_entries.try_push(NodeEntry {
+                let name_end = new_entry_names.0.len();
+                let _ = new_entries.0.try_push(NodeEntry {
                     entity: ent,
                     slot,
                     name_start,
@@ -470,39 +479,39 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                 });
             }
 
-            // Wire real relational ECS `(ChildOf, parent)` and `(IsA, prefab)` pairs in `new_world`!
-            let child_of = new_world.builtins().child_of;
-            let is_a = new_world.builtins().is_a;
-            for entry in new_entries.as_slice() {
+            let child_of = new_world.0.builtins().child_of;
+            let is_a = new_world.0.builtins().is_a;
+            for entry in new_entries.0.as_slice() {
                 if let Some(ps) = entry.parent_slot {
-                    if let Some(pe) = new_entries.iter().find(|x| x.slot == ps) {
-                        let _ = new_world.add_pair(entry.entity, child_of, pe.entity);
+                    if let Some(pe) = new_entries.0.as_slice().iter().find(|x| x.slot == ps) {
+                        let _ = new_world.0.add_pair(entry.entity, child_of, pe.entity);
                     }
                 }
                 if let Some(is_s) = entry.prefab_slot {
-                    if let Some(pe) = new_entries.iter().find(|x| x.slot == is_s) {
-                        let _ = new_world.add_pair(entry.entity, is_a, pe.entity);
+                    if let Some(pe) = new_entries.0.as_slice().iter().find(|x| x.slot == is_s) {
+                        let _ = new_world.0.add_pair(entry.entity, is_a, pe.entity);
                     }
                 }
             }
         }
 
-        self.world = new_world;
-        self.entries = new_entries;
-        self.entry_names = new_entry_names;
+        swap_linear(&mut self.world, &mut new_world.0);
+        swap_linear(&mut self.entries, &mut new_entries.0);
+        swap_linear(&mut self.entry_names, &mut new_entry_names.0);
     }
 
     /// Advance client-side relational ECS physics & pack WebGPU buffers.
-    pub fn step_graph(&mut self, dt: f32) {
-        let mut hit_slots = OwnVec::new_in(self.alloc);
+    pub fn step_graph(&mut self, dt: f32) using alloc: Alloc<'a> {
+        let mut hit_slots = guard(CapVec::<u32>::new(), alloc);
         let mut cur_slot = None;
         if self.find_open {
             for m in self.find_matches.as_slice() {
-                if !hit_slots.iter().any(|&s| s == m.slot) {
-                    let _ = hit_slots.try_push(m.slot);
+                if !hit_slots.0.as_slice().iter().any(|&s| s == m.slot) {
+                    let _ = hit_slots.0.try_push(m.slot);
                 }
             }
-            cur_slot = self.find_cur.and_then(|i| self.find_matches.get(i)).map(|m| m.slot);
+            cur_slot =
+                self.find_cur.and_then(|i| self.find_matches.as_slice().get(i)).map(|m| m.slot);
         }
         graph::step_and_pack(
             &mut self.world,
@@ -512,11 +521,10 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
             dt,
             self.selected_slot,
             self.hovered_slot,
-            hit_slots.as_slice(),
+            hit_slots.0.as_slice(),
             cur_slot,
             self.light_theme,
             &mut self.gpu,
-            self.alloc,
         );
     }
 
@@ -530,7 +538,7 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
 
     /// Pin/move a node during pointer drag in the WebGPU graph.
     pub fn drag_graph(&mut self, slot: u32, wx: f32, wy: f32, active: bool) {
-        if let Some(e) = self.entries.iter().find(|x| x.slot == slot) {
+        if let Some(e) = self.entries.as_slice().iter().find(|x| x.slot == slot) {
             if let Ok(Some(gb)) = self.world.get_mut::<GraphNode>(e.entity) {
                 gb.pinned = active;
                 if active {
@@ -545,38 +553,41 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
 
     /// Set currently hovered WebGPU graph node slot (`< 0` clears hover).
     pub fn hover_graph(&mut self, slot: i32) {
-        self.hovered_slot = if slot < 0 {
-            None
-        } else {
-            slot.narrow::<u32>().ok()
-        };
+        self.hovered_slot = if slot < 0 { None } else { slot.narrow::<u32>().ok() };
     }
 
     /// Return JSON `[cx, cy, span_w, span_h]` to fit all active WebGPU nodes cleanly.
-    pub fn fit_graph_json(&mut self) -> &str {
-        let (cx, cy, w, h) = graph::fit_bounds(&self.world, self.entries.as_slice(), self.graph_mode);
+    pub fn fit_graph_json(&mut self) -> &str using alloc: Alloc<'_> {
+        let (cx, cy, w, h) =
+            graph::fit_bounds(&self.world, self.entries.as_slice(), self.graph_mode);
         self.out_buf.clear();
-        let _ = write!(self.out_buf, "[{:.2},{:.2},{:.2},{:.2}]", cx, cy, w, h);
+        let mut ow = CapStringWriter::new(&mut self.out_buf, alloc);
+        let _ = write!(ow, "[{:.2},{:.2},{:.2},{:.2}]", cx, cy, w, h);
         self.out_buf.as_str()
     }
 
     /// Return JSON status for the `.page-find` bar and topbar counts.
-    pub fn render_status_json(&mut self) -> &str {
+    pub fn render_status_json(&mut self) -> &str using alloc: Alloc<'_> {
         let arch_cnt = self.snapshot_stat("archetypes");
         let comp_cnt = self.snapshot_stat("components");
         let ent_cnt = self.snapshot_stat("entities");
-        let has_builtins = self
-            .snapshot_entities()
-            .is_some_and(|es| es.iter().any(|v| v.as_map().and_then(|m| map_str(m, "name")).is_some_and(Builtins::is_builtin_name)));
+        let has_builtins = self.snapshot_entities().is_some_and(|es| {
+            es.iter().any(|v| {
+                v.as_map()
+                    .and_then(|m| map_str(m, "name"))
+                    .is_some_and(Builtins::is_builtin_name)
+            })
+        });
         let n = self.find_matches.len();
         let cur_idx = self.find_cur.map_or(0, |i| i + 1);
         let q_empty = self.find_query.as_str().trim().is_empty();
         self.out_buf.clear();
+        let mut ow = CapStringWriter::new(&mut self.out_buf, alloc);
         let _ = write!(
-            self.out_buf,
+            ow,
             r#"{{"view":"{}","graphMode":"{}","selected":{},"entities":{},"archetypes":{},"components":{},"hasBuiltins":{},"showBuiltins":{},"findOpen":{},"findTotal":{},"findCur":{},"findNone":{}}}"#,
             self.active_view.as_str(),
-            if self.graph_mode == GraphMode::Spatial { "spatial" } else { "relational" },
+            if self.graph_mode == .Spatial { "spatial" } else { "relational" },
             self.selected_slot.map_or(-1i64, i64::from),
             ent_cnt,
             arch_cnt,
@@ -592,143 +603,141 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
     }
 
     /// Render the complete compact left sidebar HTML (Hierarchy + Prefabs + icon-labeled footer).
-    pub fn render_sidebar(&mut self) -> &str {
-        self.out_buf.clear();
-        let alloc = self.alloc;
-        let mut out = OwnString::new_in(alloc);
+    pub fn render_sidebar(&mut self) -> &str using alloc: Alloc<'_> {
+        let mut out_buf = guard(CapString::new(), alloc);
+        {
+            let mut out = CapStringWriter::new(&mut out_buf.0, alloc);
 
-        // Top brand bar with actual Blaze pixel-art flame logo + Spawn icon button
-        let _ = out.try_push_str(r##"<div class="sidetop"><a class="brand" href="#" data-act="home" title="Blaze ECS Explorer">"##);
-        let _ = out.try_push_str(BLAZE_LOGO_SVG);
-        let _ = out.try_push_str(r#"<span>blaze</span><span class="sub">ecs</span></a><button class="iconbtn" id="btnSpawn" type="button" title="Spawn entity">"#);
-        write_icon(&mut out, Icon::Plus, 14, "");
-        let _ = out.try_push_str(r#"</button></div>"#);
+            let _ = out.write_str(r##"<div class="sidetop"><a class="brand" href="#" data-act="home" title="Blaze ECS Explorer">"##);
+            let _ = out.write_str(BLAZE_LOGO_SVG);
+            let _ = out.write_str(r#"<span>blaze</span><span class="sub">ecs</span></a><button class="iconbtn" id="btnSpawn" type="button" title="Spawn entity">"#);
+            write_icon(&mut out, Icon::Plus, 14, "");
+            let _ = out.write_str(r#"</button></div>"#);
 
-        // Compact Find button
-        let _ = out.try_push_str(r#"<button class="searchbtn" id="btnOpenFind" type="button">"#);
-        write_icon(&mut out, Icon::Search, 13, "");
-        let _ = out.try_push_str(r#"<span>Find…</span><kbd>⌘F</kbd></button>"#);
+            let _ = out.write_str(r#"<button class="searchbtn" id="btnOpenFind" type="button">"#);
+            write_icon(&mut out, Icon::Search, 13, "");
+            let _ = out.write_str(r#"<span>Find…</span><kbd>⌘F</kbd></button>"#);
 
-        // Scrollable navlist with glide-hov + Hierarchy + Prefabs
-        let _ = out.try_push_str(r#"<div class="scrollbox"><div class="navlist" id="navList"><div class="glide-hov" id="glideHov"></div>"#);
+            let _ = out.write_str(r#"<div class="scrollbox"><div class="navlist" id="navList"><div class="glide-hov" id="glideHov"></div>"#);
 
-        let vis_count = self.entries.len();
-        let _ = out.try_push_str(r#"<details class="sec" open><summary class="sechead">"#);
-        write_icon(&mut out, Icon::Caret, 11, " chev");
-        write_icon(&mut out, Icon::Tree, 12, " sec-ico");
-        let _ = write!(out, r#"<span>Hierarchy</span><span class="cnt">{}</span></summary><div id="tree">"#, vis_count);
+            let vis_count = self.entries.len();
+            let _ = out.write_str(r#"<details class="sec" open><summary class="sechead">"#);
+            write_icon(&mut out, Icon::Caret, 11, " chev");
+            write_icon(&mut out, Icon::Tree, 12, " sec-ico");
+            let _ = write!(out, r#"<span>Hierarchy</span><span class="cnt">{}</span></summary><div id="tree">"#, vis_count);
 
-        self.write_hierarchy_tree(&mut out);
+            self.write_hierarchy_tree(&mut out);
 
-        let _ = out.try_push_str(r#"</div></details>"#);
+            let _ = out.write_str(r#"</div></details>"#);
 
-        // Prefabs section
-        let prefab_count = self.snapshot_prefabs().map_or(0, |p| p.len());
-        let _ = out.try_push_str(r#"<details class="sec" open><summary class="sechead">"#);
-        write_icon(&mut out, Icon::Caret, 11, " chev");
-        write_icon(&mut out, Icon::Diamond, 12, " sec-ico");
-        let _ = write!(out, r#"<span>Prefabs</span><span class="cnt">{}</span></summary><div id="prefabs">"#, prefab_count);
+            let prefab_count = self.snapshot_prefabs().map_or(0, |p| p.len());
+            let _ = out.write_str(r#"<details class="sec" open><summary class="sechead">"#);
+            write_icon(&mut out, Icon::Caret, 11, " chev");
+            write_icon(&mut out, Icon::Diamond, 12, " sec-ico");
+            let _ = write!(out, r#"<span>Prefabs</span><span class="cnt">{}</span></summary><div id="prefabs">"#, prefab_count);
 
-        if let Some(prefabs) = self.snapshot_prefabs() {
-            if prefabs.is_empty() {
-                let _ = out.try_push_str(r#"<div class="empty-sm">None</div>"#);
-            } else {
-                for pv in prefabs {
-                    let Some(pm) = pv.as_map() else { continue };
-                    let Some(slot) = map_u32(pm, "slot") else { continue };
-                    let is_sel = self.selected_slot == Some(slot);
-                    let _ = write!(
-                        out,
-                        r#"<div class="row" data-slot="{}"{}>"#,
-                        slot,
-                        if is_sel { r#" aria-current="page""# } else { "" }
-                    );
-                    write_icon(&mut out, Icon::Diamond, 12, " row-ico fire");
-                    let _ = out.try_push_str(r#"<span class="label">"#);
-                    write_entity_label_escaped(&mut out, pm, slot);
-                    let _ = write!(
-                        out,
-                        r#"</span><button class="inst" data-inst="{}" type="button" title="Instantiate from prefab">"#,
-                        slot
-                    );
-                    write_icon(&mut out, Icon::Plus, 11, "");
-                    let _ = out.try_push_str(r#"</button></div>"#);
+            if let Some(prefabs) = self.snapshot_prefabs() {
+                if prefabs.is_empty() {
+                    let _ = out.write_str(r#"<div class="empty-sm">None</div>"#);
+                } else {
+                    for pv in prefabs {
+                        let Some(pm) = pv.as_map() else { continue };
+                        let Some(slot) = map_u32(pm, "slot") else { continue };
+                        let is_sel = self.selected_slot == Some(slot);
+                        let _ = write!(
+                            out,
+                            r#"<div class="row" data-slot="{}"{}>"#,
+                            slot,
+                            if is_sel { r#" aria-current="page""# } else { "" }
+                        );
+                        write_icon(&mut out, Icon::Diamond, 12, " row-ico fire");
+                        let _ = out.write_str(r#"<span class="label">"#);
+                        write_entity_label_escaped(&mut out, pm, slot);
+                        let _ = write!(
+                            out,
+                            r#"</span><button class="inst" data-inst="{}" type="button" title="Instantiate from prefab">"#,
+                            slot
+                        );
+                        write_icon(&mut out, Icon::Plus, 11, "");
+                        let _ = out.write_str(r#"</button></div>"#);
+                    }
                 }
             }
+            let _ = out.write_str(r#"</div></details></div></div>"#);
+
+            let ent_cnt = self.snapshot_stat("entities");
+            let arch_cnt = self.snapshot_stat("archetypes");
+            let _ = write!(
+                out,
+                r#"<div class="foot"><div class="foot-stats" title="{} entities · {} archetype tables"><span class="fstat">"#,
+                ent_cnt, arch_cnt
+            );
+            write_icon(&mut out, Icon::Cube, 12, "");
+            let _ = write!(out, r#"{}</span><span class="fstat">"#, ent_cnt);
+            write_icon(&mut out, Icon::Table, 12, "");
+            let _ = write!(out, r#"{}</span></div><div class="foot-acts">"#, arch_cnt);
+            let _ = out.write_str(r#"<button class="iconbtn sm" id="btnJson" type="button" title="Export world JSON">"#);
+            write_icon(&mut out, Icon::Braces, 13, "");
+            let _ = out.write_str(r#"</button><button class="iconbtn sm" id="btnTab" type="button" title="Export world TAB">"#);
+            write_icon(&mut out, Icon::Rows, 13, "");
+            let _ = out.write_str(r#"</button><button class="iconbtn sm" id="btnTheme" type="button" title="Toggle light / dark">"#);
+            write_icon(&mut out, Icon::Contrast, 13, "");
+            let _ = out.write_str(r#"</button></div></div>"#);
         }
-        let _ = out.try_push_str(r#"</div></details></div></div>"#);
 
-        // Icon-labeled footer (zero clipped text!)
-        let ent_cnt = self.snapshot_stat("entities");
-        let arch_cnt = self.snapshot_stat("archetypes");
-        let _ = write!(
-            out,
-            r#"<div class="foot"><div class="foot-stats" title="{} entities · {} archetype tables"><span class="fstat">"#,
-            ent_cnt, arch_cnt
-        );
-        write_icon(&mut out, Icon::Cube, 12, "");
-        let _ = write!(out, r#"{}</span><span class="fstat">"#, ent_cnt);
-        write_icon(&mut out, Icon::Table, 12, "");
-        let _ = write!(out, r#"{}</span></div><div class="foot-acts">"#, arch_cnt);
-        let _ = out.try_push_str(r#"<button class="iconbtn sm" id="btnJson" type="button" title="Export world JSON">"#);
-        write_icon(&mut out, Icon::Braces, 13, "");
-        let _ = out.try_push_str(r#"</button><button class="iconbtn sm" id="btnTab" type="button" title="Export world TAB">"#);
-        write_icon(&mut out, Icon::Rows, 13, "");
-        let _ = out.try_push_str(r#"</button><button class="iconbtn sm" id="btnTheme" type="button" title="Toggle light / dark">"#);
-        write_icon(&mut out, Icon::Contrast, 13, "");
-        let _ = out.try_push_str(r#"</button></div></div>"#);
-
-        self.out_buf = out;
+        swap_linear(&mut self.out_buf, &mut out_buf.0);
         self.out_buf.as_str()
     }
 
     /// Iterative (zero-recursion) hierarchy tree renderer using an explicit stack.
-    fn write_hierarchy_tree(&self, out: &mut OwnString<A>) {
+    fn write_hierarchy_tree(&self, out: &mut CapStringWriter<'_, '_>) using alloc: Alloc<'_> {
         let Some(ents) = self.snapshot_entities() else {
-            let _ = out.try_push_str(r#"<div class="empty-sm">Loading…</div>"#);
+            let _ = out.write_str(r#"<div class="empty-sm">Loading…</div>"#);
             return;
         };
-        let mut vis_slots: OwnVec<u32, A> = OwnVec::new_in(self.alloc);
+        let mut vis_slots = guard(CapVec::<u32>::new(), alloc);
         for e in self.entries.as_slice() {
-            let _ = vis_slots.try_push(e.slot);
+            let _ = vis_slots.0.try_push(e.slot);
         }
-        if vis_slots.is_empty() {
-            let _ = out.try_push_str(r#"<div class="empty-sm">No entities</div>"#);
+        if vis_slots.0.is_empty() {
+            let _ = out.write_str(r#"<div class="empty-sm">No entities</div>"#);
             return;
         }
 
-        // Collect root slots (no visible parent)
-        let mut stack: OwnVec<(u32, bool), A> = OwnVec::new_in(self.alloc);
-        let mut roots: OwnVec<u32, A> = OwnVec::new_in(self.alloc);
+        let mut stack = guard(CapVec::<(u32, bool)>::new(), alloc);
+        let mut roots = guard(CapVec::<u32>::new(), alloc);
         for ev in ents {
             let Some(em) = ev.as_map() else { continue };
             let Some(slot) = map_u32(em, "slot") else { continue };
-            if !vis_slots.iter().any(|&s| s == slot) {
+            if !vis_slots.0.as_slice().iter().any(|&s| s == slot) {
                 continue;
             }
             let has_vis_parent = em
                 .get("parents")
                 .and_then(Value::as_list)
-                .is_some_and(|ps| ps.iter().filter_map(val_u32).any(|p| vis_slots.iter().any(|&s| s == p)));
+                .is_some_and(|ps| {
+                    ps.iter()
+                        .filter_map(val_u32)
+                        .any(|p| vis_slots.0.as_slice().iter().any(|&s| s == p))
+                });
             if !has_vis_parent {
-                let _ = roots.try_push(slot);
+                let _ = roots.0.try_push(slot);
             }
         }
-        // Push roots in reverse so stack pops in order
-        for &rslot in roots.iter().rev() {
-            let _ = stack.try_push((rslot, false));
+        for &rslot in roots.0.as_slice().iter().rev() {
+            let _ = stack.0.try_push((rslot, false));
         }
 
         let cur_match_slot = if self.find_open {
-            self.find_cur.and_then(|i| self.find_matches.get(i)).map(|m| m.slot)
+            self.find_cur.and_then(|i| self.find_matches.as_slice().get(i)).map(|m| m.slot)
         } else {
             None
         };
 
         let mut depth_guard = 0usize;
-        while let Some((slot, is_close)) = stack.pop() {
+        while let Some((slot, is_close)) = stack.0.pop() {
             if is_close {
-                let _ = out.try_push_str("</div>");
+                let _ = out.write_str("</div>");
                 continue;
             }
             depth_guard += 1;
@@ -738,28 +747,29 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
             let Some(em) = self.entity_map_by_slot(slot) else { continue };
             let is_prefab = map_bool(em, "is_prefab").unwrap_or(false);
             let is_sel = self.selected_slot == Some(slot);
-            let is_shut = self.collapsed_tree.iter().any(|&s| s == slot);
-            let is_hit = self.find_open && self.find_matches.iter().any(|m| m.slot == slot);
+            let is_shut = self.collapsed_tree.as_slice().iter().any(|&s| s == slot);
+            let is_hit =
+                self.find_open && self.find_matches.as_slice().iter().any(|m| m.slot == slot);
             let is_cur = cur_match_slot == Some(slot);
 
-            let mut kids: OwnVec<u32, A> = OwnVec::new_in(self.alloc);
+            let mut kids = guard(CapVec::<u32>::new(), alloc);
             if let Some(cl) = em.get("children").and_then(Value::as_list) {
                 for cv in cl {
                     if let Some(cs) = val_u32(cv) {
-                        if vis_slots.iter().any(|&s| s == cs) {
-                            let _ = kids.try_push(cs);
+                        if vis_slots.0.as_slice().iter().any(|&s| s == cs) {
+                            let _ = kids.0.try_push(cs);
                         }
                     }
                 }
             }
-            let has_kids = !kids.is_empty();
+            let has_kids = !kids.0.is_empty();
 
-            let _ = out.try_push_str(r#"<div class="row"#);
+            let _ = out.write_str(r#"<div class="row"#);
             if is_hit {
-                let _ = out.try_push_str(" find-hit");
+                let _ = out.write_str(" find-hit");
             }
             if is_cur {
-                let _ = out.try_push_str(" find-cur");
+                let _ = out.write_str(" find-cur");
             }
             let _ = write!(
                 out,
@@ -768,7 +778,6 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                 if is_sel { r#" aria-current="page""# } else { "" }
             );
 
-            // Caret twisty
             let _ = write!(
                 out,
                 r#"<span class="twisty{}" data-toggle="{}">"#,
@@ -782,9 +791,8 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                 slot
             );
             write_icon(out, Icon::Caret, 10, "");
-            let _ = out.try_push_str("</span>");
+            let _ = out.write_str("</span>");
 
-            // Semantic node icon (Diamond for prefab, Tree for group, Cube for entity)
             if is_prefab {
                 write_icon(out, Icon::Diamond, 12, " row-ico fire");
             } else if has_kids {
@@ -793,10 +801,10 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                 write_icon(out, Icon::Cube, 12, " row-ico");
             }
 
-            let _ = out.try_push_str(r#"<span class="label">"#);
+            let _ = out.write_str(r#"<span class="label">"#);
             let name = map_str(em, "name").unwrap_or("");
             if name.is_empty() {
-                let mut fb = OwnString::new_in(self.alloc);
+                let mut fb = blaze_own::FixedString::<32>::new();
                 let _ = write!(fb, "entity_{}", slot);
                 self.write_highlighted(out, fb.as_str(), is_cur);
             } else {
@@ -805,37 +813,39 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
             let _ = write!(out, r#"</span><span class="num">{}</span></div>"#, slot);
 
             if has_kids && !is_shut {
-                let _ = out.try_push_str(r#"<div class="kids">"#);
-                let _ = stack.try_push((slot, true));
-                for &kslot in kids.iter().rev() {
-                    let _ = stack.try_push((kslot, false));
+                let _ = out.write_str(r#"<div class="kids">"#);
+                let _ = stack.0.try_push((slot, true));
+                for &kslot in kids.0.as_slice().iter().rev() {
+                    let _ = stack.0.try_push((kslot, false));
                 }
             }
         }
     }
 
     /// Render the active main view HTML (`Inspector` / `Graph` / `Archetypes` / `Query` / `Schemas`).
-    pub fn render_main(&mut self) -> &str {
-        self.out_buf.clear();
-        let mut out = OwnString::new_in(self.alloc);
-        match self.active_view {
-            ViewKind::Inspector => self.write_inspector(&mut out),
-            ViewKind::Graph => self.write_graph_view(&mut out),
-            ViewKind::Archetypes => self.write_archetypes(&mut out),
-            ViewKind::Query => self.write_query(&mut out),
-            ViewKind::Schemas => self.write_schemas(&mut out),
+    pub fn render_main(&mut self) -> &str using alloc: Alloc<'_> {
+        let mut out_buf = guard(CapString::new(), alloc);
+        {
+            let mut out = CapStringWriter::new(&mut out_buf.0, alloc);
+            match self.active_view {
+                .Inspector => self.write_inspector(&mut out),
+                .Graph => self.write_graph_view(&mut out),
+                .Archetypes => self.write_archetypes(&mut out),
+                .Query => self.write_query(&mut out),
+                .Schemas => self.write_schemas(&mut out),
+            }
         }
-        self.out_buf = out;
+        swap_linear(&mut self.out_buf, &mut out_buf.0);
         self.out_buf.as_str()
     }
 
-    fn write_inspector(&self, out: &mut OwnString<A>) {
+    fn write_inspector(&self, out: &mut CapStringWriter<'_, '_>) using alloc: Alloc<'_> {
         let Some(slot) = self.selected_slot else {
-            let _ = out.try_push_str(r#"<div class="empty">Select an entity from the hierarchy to inspect and live-edit its components.</div>"#);
+            let _ = out.write_str(r#"<div class="empty">Select an entity from the hierarchy to inspect and live-edit its components.</div>"#);
             return;
         };
         let Some(em) = self.entity_map_by_slot(slot) else {
-            let _ = out.try_push_str(r#"<div class="empty">Select an entity from the hierarchy.</div>"#);
+            let _ = out.write_str(r#"<div class="empty">Select an entity from the hierarchy.</div>"#);
             return;
         };
 
@@ -843,22 +853,21 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
         let table_id = map_u32(em, "table_id").unwrap_or(0);
         let is_prefab = map_bool(em, "is_prefab").unwrap_or(false);
         let cur_match = if self.find_open {
-            self.find_cur.and_then(|i| self.find_matches.get(i))
+            self.find_cur.and_then(|i| self.find_matches.as_slice().get(i))
         } else {
             None
         };
-        let is_ent_cur = cur_match.is_some_and(|m| m.slot == slot && m.kind == MatchKind::Entity);
+        let is_ent_cur = cur_match.is_some_and(|m| m.slot == slot && m.kind == .Entity);
 
-        // Breadcrumb chain (iterative, omitted for root entities)
-        let mut chain: OwnVec<u32, A> = OwnVec::new_in(self.alloc);
+        let mut chain = guard(CapVec::<u32>::new(), alloc);
         let mut walk = Some(slot);
-        let mut guard = 0usize;
+        let mut depth_guard = 0usize;
         while let Some(ws) = walk {
-            if guard >= 16 {
+            if depth_guard >= 16 {
                 break;
             }
-            guard += 1;
-            let _ = chain.try_push(ws);
+            depth_guard += 1;
+            let _ = chain.0.try_push(ws);
             walk = self
                 .entity_map_by_slot(ws)
                 .and_then(|m| m.get("parents"))
@@ -867,13 +876,13 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                 .and_then(val_u32);
         }
 
-        let _ = out.try_push_str(r#"<div class="ehead">"#);
-        if chain.len() > 1 {
-            let _ = out.try_push_str(r#"<div class="crumb">"#);
+        let _ = out.write_str(r#"<div class="ehead">"#);
+        if chain.0.len() > 1 {
+            let _ = out.write_str(r#"<div class="crumb">"#);
             let mut first_crumb = true;
-            for &ps in chain.iter().skip(1).rev() {
+            for &ps in chain.0.as_slice().iter().skip(1).rev() {
                 if !first_crumb {
-                    let _ = out.try_push_str(r#"<span class="sep">/</span>"#);
+                    let _ = out.write_str(r#"<span class="sep">/</span>"#);
                 }
                 first_crumb = false;
                 let _ = write!(out, r#"<a data-jump="{}">"#, ps);
@@ -882,30 +891,28 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                 } else {
                     let _ = write!(out, "{}", ps);
                 }
-                let _ = out.try_push_str("</a>");
+                let _ = out.write_str("</a>");
             }
-            let _ = out.try_push_str(r#"<span class="sep">/</span></div>"#);
+            let _ = out.write_str(r#"<span class="sep">/</span></div>"#);
         }
 
-        // Main title row with icon-labeled stats (NO verbose "slot", "gen", "tbl" text!)
-        let _ = out.try_push_str(r#"<div class="ehead-main"><div class="ehead-left">"#);
+        let _ = out.write_str(r#"<div class="ehead-main"><div class="ehead-left">"#);
         if is_prefab {
             write_icon(out, Icon::Diamond, 17, " title-ico fire");
         } else {
             write_icon(out, Icon::Cube, 17, " title-ico");
         }
-        let _ = out.try_push_str("<h1>");
+        let _ = out.write_str("<h1>");
         let name = map_str(em, "name").unwrap_or("");
         if name.is_empty() {
-            let mut fb = OwnString::new_in(self.alloc);
+            let mut fb = blaze_own::FixedString::<32>::new();
             let _ = write!(fb, "entity_{}", slot);
             self.write_highlighted(out, fb.as_str(), is_ent_cur);
         } else {
             self.write_highlighted(out, name, is_ent_cur);
         }
-        let _ = out.try_push_str("</h1>");
+        let _ = out.write_str("</h1>");
 
-        // Crisp icon stat pills: [Slot] 9  [Gen] 1  [Table] 31
         let _ = write!(out, r#"<div class="stat-pills"><span class="spill" title="Entity slot {}">"#, slot);
         write_icon(out, Icon::Slot, 12, "");
         let _ = write!(out, r#"{}</span><span class="spill" title="Generation {}">"#, slot, generation);
@@ -915,9 +922,9 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
         let _ = write!(out, r#"{}</span>"#, table_id);
 
         if is_prefab {
-            let _ = out.try_push_str(r#"<span class="isa-chip" title="Prefab archetype">"#);
+            let _ = out.write_str(r#"<span class="isa-chip" title="Prefab archetype">"#);
             write_icon(out, Icon::Diamond, 11, "");
-            let _ = out.try_push_str("Prefab</span>");
+            let _ = out.write_str("Prefab</span>");
         }
         if let Some(prefabs) = em.get("prefabs").and_then(Value::as_list) {
             for pv in prefabs {
@@ -929,29 +936,27 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                     } else {
                         let _ = write!(out, "{}", ps);
                     }
-                    let _ = out.try_push_str("</a>");
+                    let _ = out.write_str("</a>");
                 }
             }
         }
-        let _ = out.try_push_str("</div></div>");
+        let _ = out.write_str("</div></div>");
 
-        // Header right actions: open in WebGPU Graph + Delete icon button
-        let _ = out.try_push_str(r#"<div class="ehead-acts"><button class="iconbtn" data-open-graph="1" type="button" title="Focus in WebGPU Graph">"#);
+        let _ = out.write_str(r#"<div class="ehead-acts"><button class="iconbtn" data-open-graph="1" type="button" title="Focus in WebGPU Graph">"#);
         write_icon(out, Icon::Graph, 14, "");
-        let _ = out.try_push_str(r#"</button><button class="iconbtn danger" id="btnDeleteEnt" type="button" title="Delete entity">"#);
+        let _ = out.write_str(r#"</button><button class="iconbtn danger" id="btnDeleteEnt" type="button" title="Delete entity">"#);
         write_icon(out, Icon::Trash, 14, "");
-        let _ = out.try_push_str(r#"</button></div></div>"#);
+        let _ = out.write_str(r#"</button></div></div>"#);
 
-        // Compact icon-labeled properties strip: [Parent] select  +  [Tag] flat chips (NO `#`!) + borderless `+ tag`
         let cur_parent = em
             .get("parents")
             .and_then(Value::as_list)
             .and_then(|l| l.first())
             .and_then(val_u32);
 
-        let _ = out.try_push_str(r#"<div class="props-bar"><div class="prop-group" title="Parent entity (ChildOf)">"#);
+        let _ = out.write_str(r#"<div class="props-bar"><div class="prop-group" title="Parent entity (ChildOf)">"#);
         write_icon(out, Icon::Parent, 13, " prop-ico");
-        let _ = out.try_push_str(r#"<select class="flat-select" id="selParent" aria-label="Parent entity"><option value="">Root</option>"#);
+        let _ = out.write_str(r#"<select class="flat-select" id="selParent" aria-label="Parent entity"><option value="">Root</option>"#);
         if let Some(ents) = self.snapshot_entities() {
             for ev in ents {
                 let Some(om) = ev.as_map() else { continue };
@@ -970,36 +975,36 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                     if cur_parent == Some(os) { " selected" } else { "" }
                 );
                 write_entity_label_escaped(out, om, os);
-                let _ = out.try_push_str("</option>");
+                let _ = out.write_str("</option>");
             }
         }
-        let _ = out.try_push_str(r#"</select></div><span class="prop-sep"></span><div class="prop-group" title="Entity tags">"#);
+        let _ = out.write_str(r#"</select></div><span class="prop-sep"></span><div class="prop-group" title="Entity tags">"#);
         write_icon(out, Icon::Tag, 13, " prop-ico");
 
         if let Some(tags) = em.get("tags").and_then(Value::as_list) {
             for tv in tags {
                 if let Some(t) = tv.as_str() {
-                    let _ = out.try_push_str(r#"<span class="tag">"#);
+                    let _ = out.write_str(r#"<span class="tag">"#);
                     self.write_highlighted(out, t, false);
-                    let _ = out.try_push_str(r#"<button data-rm-tag=""#);
+                    let _ = out.write_str(r#"<button data-rm-tag=""#);
                     write_html_escaped(out, t);
-                    let _ = out.try_push_str(r#"" type="button" title="Remove tag">"#);
+                    let _ = out.write_str(r#"" type="button" title="Remove tag">"#);
                     write_icon(out, Icon::Close, 10, "");
-                    let _ = out.try_push_str("</button></span>");
+                    let _ = out.write_str("</button></span>");
                 }
             }
         }
-        let _ = out.try_push_str(r#"<input class="tag-add" id="inTag" placeholder="+ tag" aria-label="Add tag"></div></div></div>"#);
+        let _ = out.write_str(r#"<input class="tag-add" id="inTag" placeholder="+ tag" aria-label="Add tag"></div></div></div>"#);
 
-        // Components toolbar
         let comps_map = em.get("components").and_then(Value::as_map);
         let comp_cnt = comps_map.map_or(0, Map::len);
         let all_shut = comp_cnt > 0
             && comps_map.is_some_and(|cm| {
-                cm.iter().all(|(k, _)| self.collapsed_comps.iter().any(|c| c.as_str() == k))
+                cm.iter()
+                    .all(|(k, _)| self.collapsed_comps.as_slice().iter().any(|c| c.as_str() == k))
             });
 
-        let _ = out.try_push_str(r#"<div class="comp-bar"><div class="comp-bar-l"><span class="comp-bar-title">"#);
+        let _ = out.write_str(r#"<div class="comp-bar"><div class="comp-bar-l"><span class="comp-bar-title">"#);
         write_icon(out, Icon::Layers, 13, "");
         let _ = write!(out, r#"<span>Components</span><span class="mono cnt-pill">{}</span></span>"#, comp_cnt);
         if comp_cnt > 0 {
@@ -1009,95 +1014,100 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                 if all_shut { "Expand all components" } else { "Collapse all components" }
             );
             write_icon(out, if all_shut { Icon::Unfold } else { Icon::Fold }, 13, "");
-            let _ = out.try_push_str("</button>");
+            let _ = out.write_str("</button>");
         }
-        let _ = out.try_push_str(r#"</div><div class="comp-bar-r">"#);
+        let _ = out.write_str(r#"</div><div class="comp-bar-r">"#);
 
-        // Attachable reflected components
         let mut attachable_any = false;
         if let Some(all_comps) = self.snapshot_components() {
-            let mut opts = OwnString::new_in(self.alloc);
-            for cv in all_comps {
-                let Some(cm) = cv.as_map() else { continue };
-                if !map_bool(cm, "reflected").unwrap_or(false) {
-                    continue;
+            let mut opts_buf = guard(CapString::new(), alloc);
+            {
+                let mut opts = CapStringWriter::new(&mut opts_buf.0, alloc);
+                for cv in all_comps {
+                    let Some(cm) = cv.as_map() else { continue };
+                    if !map_bool(cm, "reflected").unwrap_or(false) {
+                        continue;
+                    }
+                    let Some(cname) = map_str(cm, "name") else { continue };
+                    if comps_map.is_some_and(|m| m.get(cname).is_some()) {
+                        continue;
+                    }
+                    attachable_any = true;
+                    let _ = opts.write_str(r#"<option value=""#);
+                    write_html_escaped(&mut opts, cname);
+                    let _ = opts.write_str(r#"">"#);
+                    write_html_escaped(&mut opts, cname);
+                    let _ = opts.write_str("</option>");
                 }
-                let Some(cname) = map_str(cm, "name") else { continue };
-                if comps_map.is_some_and(|m| m.get(cname).is_some()) {
-                    continue;
-                }
-                attachable_any = true;
-                let _ = opts.try_push_str(r#"<option value=""#);
-                write_html_escaped(&mut opts, cname);
-                let _ = opts.try_push_str(r#"">"#);
-                write_html_escaped(&mut opts, cname);
-                let _ = opts.try_push_str("</option>");
             }
             if attachable_any {
-                let _ = out.try_push_str(r#"<select class="flat-select framed" id="attachSel" aria-label="Attach component">"#);
-                let _ = out.try_push_str(opts.as_str());
-                let _ = out.try_push_str(r#"</select><button class="btn-subtle" id="btnAttach" type="button" title="Attach component">"#);
+                let _ = out.write_str(r#"<select class="flat-select framed" id="attachSel" aria-label="Attach component">"#);
+                let _ = out.write_str(opts_buf.0.as_str());
+                let _ = out.write_str(r#"</select><button class="btn-subtle" id="btnAttach" type="button" title="Attach component">"#);
                 write_icon(out, Icon::Plus, 12, "");
-                let _ = out.try_push_str("<span>Attach</span></button>");
+                let _ = out.write_str("<span>Attach</span></button>");
             }
         }
-        let _ = out.try_push_str("</div></div>");
+        let _ = out.write_str("</div></div>");
 
-        // Dense 2-column component cards!
         if comp_cnt == 0 {
-            let _ = out.try_push_str(r#"<div class="empty">No components attached.</div>"#);
+            let _ = out.write_str(r#"<div class="empty">No components attached.</div>"#);
             return;
         }
-        let _ = out.try_push_str(r#"<div class="comp-grid">"#);
+        let _ = out.write_str(r#"<div class="comp-grid">"#);
         if let Some(cm) = comps_map {
             for (cname, cval) in cm.iter() {
-                let is_open = !self.collapsed_comps.iter().any(|c| c.as_str() == cname);
-                let is_comp_cur = cur_match.is_some_and(|m| m.slot == slot && self.match_comp(m) == cname);
+                let is_open = !self.collapsed_comps.as_slice().iter().any(|c| c.as_str() == cname);
+                let is_comp_cur =
+                    cur_match.is_some_and(|m| m.slot == slot && self.match_comp(m) == cname);
                 let size_bytes = self.comp_size(cname);
                 let c_ico = self.component_shape_icon(cname, cval);
 
-                let _ = out.try_push_str(r#"<details class="comp-card" data-cname=""#);
+                let _ = out.write_str(r#"<details class="comp-card" data-cname=""#);
                 write_html_escaped(out, cname);
                 let _ = write!(out, r#""{}><summary>"#, if is_open { " open" } else { "" });
                 write_icon(out, Icon::Caret, 11, " chev");
                 write_icon(out, c_ico, 13, " comp-ico");
-                let _ = out.try_push_str(r#"<span class="comp-name">"#);
-                self.write_highlighted(out, cname, is_comp_cur && cur_match.is_some_and(|m| m.kind == MatchKind::Comp));
-                let _ = out.try_push_str("</span>");
+                let _ = out.write_str(r#"<span class="comp-name">"#);
+                self.write_highlighted(
+                    out,
+                    cname,
+                    is_comp_cur && cur_match.is_some_and(|m| m.kind == .Comp),
+                );
+                let _ = out.write_str("</span>");
                 if let Some(sz) = size_bytes {
                     let _ = write!(out, r#"<span class="comp-size" title="{} bytes">{}B</span>"#, sz, sz);
                 }
-                let _ = out.try_push_str(r#"<span class="comp-status" id="st_"#);
+                let _ = out.write_str(r#"<span class="comp-status" id="st_"#);
                 write_html_escaped(out, cname);
-                let _ = out.try_push_str(r#""></span><button class="comp-copy" data-copy-comp=""#);
+                let _ = out.write_str(r#""></span><button class="comp-copy" data-copy-comp=""#);
                 write_html_escaped(out, cname);
-                let _ = out.try_push_str(r#"" type="button" title="Copy JSON">"#);
+                let _ = out.write_str(r#"" type="button" title="Copy JSON">"#);
                 write_icon(out, Icon::Copy, 12, "");
-                let _ = out.try_push_str(r#"</button></summary><div class="comp-body">"#);
+                let _ = out.write_str(r#"</button></summary><div class="comp-body">"#);
 
                 self.write_component_fields(out, cname, cval, cur_match, is_comp_cur);
 
-                let _ = out.try_push_str("</div></details>");
+                let _ = out.write_str("</div></details>");
             }
         }
-        let _ = out.try_push_str("</div>");
+        let _ = out.write_str("</div>");
     }
 
     fn write_component_fields(
         &self,
-        out: &mut OwnString<A>,
+        out: &mut CapStringWriter<'_, '_>,
         cname: &str,
-        cval: &Value<A>,
+        cval: &Value<Alloc<'a>>,
         cur_match: Option<&FindMatch>,
         is_comp_cur: bool,
-    ) {
+    ) using alloc: Alloc<'_> {
         if cval.as_str() == Some("<opaque>") {
-            let _ = out.try_push_str(r#"<div class="well"><span class="well-k">value</span><span class="mono" style="margin-left:auto;font-size:11px;color:var(--ink-4)">opaque</span></div>"#);
+            let _ = out.write_str(r#"<div class="well"><span class="well-k">value</span><span class="mono" style="margin-left:auto;font-size:11px;color:var(--ink-4)">opaque</span></div>"#);
             return;
         }
 
-        // Gather ordered (name, type, value) field tuples from schema or live map
-        let mut fields: OwnVec<(&str, &str, Option<&Value<A>>), A> = OwnVec::new_in(self.alloc);
+        let mut fields = guard(CapVec::<(&str, &str, Option<&Value<Alloc<'a>>>)>::new(), alloc);
         let schema = self.comp_schema(cname);
         if let Some(sm) = schema.and_then(Value::as_map) {
             if map_str(sm, "kind") == Some("struct") {
@@ -1108,14 +1118,14 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                             let fname = map_str(fm, "name").unwrap_or("");
                             let ftype = map_str(fm, "type").unwrap_or("str");
                             let v = val_map.and_then(|vm| vm.get(fname));
-                            let _ = fields.try_push((fname, ftype, v));
+                            let _ = fields.0.try_push((fname, ftype, v));
                         }
                     }
                 }
             }
         }
 
-        if fields.is_empty() {
+        if fields.0.is_empty() {
             if let Some(vm) = cval.as_map() {
                 for (fk, fv) in vm.iter() {
                     let ftype = match fv {
@@ -1124,38 +1134,33 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                         Value::Float(_) => "f64",
                         _ => "str",
                     };
-                    let _ = fields.try_push((fk, ftype, Some(fv)));
+                    let _ = fields.0.try_push((fk, ftype, Some(fv)));
                 }
             } else {
-                // Direct primitive/newtype value
                 let ftype = schema
                     .and_then(Value::as_map)
                     .and_then(|m| map_str(m, "type"))
                     .unwrap_or("f64");
                 let is_num = is_numeric_type(ftype);
                 let _ = write!(out, r#"<div class="well" title="{}">"#, ftype);
-                let _ = out.try_push_str(r#"<span class="well-k"#);
+                let _ = out.write_str(r#"<span class="well-k"#);
                 if is_num {
-                    let _ = out.try_push_str(r#" scrub" data-scrub="1""#);
+                    let _ = out.write_str(r#" scrub" data-scrub="1""#);
                 } else {
-                    let _ = out.try_push_str(r#"""#);
+                    let _ = out.write_str(r#"""#);
                 }
-                let _ = out.try_push_str(r#">value</span><input type=""#);
-                let _ = out.try_push_str(if is_num { "number" } else { "text" });
-                let _ = out.try_push_str(r#"" step="any" data-comp=""#);
+                let _ = out.write_str(r#">value</span><input type=""#);
+                let _ = out.write_str(if is_num { "number" } else { "text" });
+                let _ = out.write_str(r#"" step="any" data-comp=""#);
                 write_html_escaped(out, cname);
                 let _ = write!(out, r#"" data-direct="1" data-type="{}" value=""#, ftype);
                 write_value_inline(out, cval);
-                let _ = out.try_push_str(r#""></div>"#);
+                let _ = out.write_str(r#""></div>"#);
                 return;
             }
         }
 
-        // Pure structural field packing (zero hardcoded field-name tables!):
-        // Any run of 2..=4 consecutive short numeric fields (name <= 4 chars, e.g. x/y/z, dx/dy/dz,
-        // r/g/b/a, u/v, lo/hi, ax/ay/az) packs horizontally into an N-column strip; other fields
-        // pack into a crisp 2-column property grid.
-        let n = fields.len();
+        let n = fields.0.len();
         let mut i = 0usize;
         let mut scalar_start = 0usize;
         let mut scalar_len = 0usize;
@@ -1163,7 +1168,7 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
         while i < n {
             let mut run = 0usize;
             while run < 4 {
-                let Some(f) = fields.get(i + run) else { break };
+                let Some(f) = fields.0.as_slice().get(i + run) else { break };
                 if is_numeric_type(f.1) && f.0.len() <= 4 {
                     run += 1;
                 } else {
@@ -1172,19 +1177,21 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
             }
             if run >= 2 {
                 if scalar_len > 0 {
-                    if let Some(sl) = fields.get(scalar_start..scalar_start + scalar_len) {
+                    if let Some(sl) = fields.0.as_slice().get(scalar_start..scalar_start + scalar_len)
+                    {
                         self.write_scalar_grid(out, cname, sl, cur_match, is_comp_cur);
                     }
                     scalar_len = 0;
                 }
                 let _ = write!(out, r#"<div class="vec-row n{}">"#, run);
-                if let Some(vsl) = fields.get(i..i + run) {
+                if let Some(vsl) = fields.0.as_slice().get(i..i + run) {
                     for f in vsl {
-                        let is_fcur = is_comp_cur && cur_match.is_some_and(|m| self.match_field(m) == f.0);
+                        let is_fcur =
+                            is_comp_cur && cur_match.is_some_and(|m| self.match_field(m) == f.0);
                         self.write_field_well(out, cname, f.0, f.1, f.2, is_fcur);
                     }
                 }
-                let _ = out.try_push_str("</div>");
+                let _ = out.write_str("</div>");
                 i += run;
                 scalar_start = i;
             } else {
@@ -1196,7 +1203,7 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
             }
         }
         if scalar_len > 0 {
-            if let Some(sl) = fields.get(scalar_start..scalar_start + scalar_len) {
+            if let Some(sl) = fields.0.as_slice().get(scalar_start..scalar_start + scalar_len) {
                 self.write_scalar_grid(out, cname, sl, cur_match, is_comp_cur);
             }
         }
@@ -1204,9 +1211,9 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
 
     fn write_scalar_grid(
         &self,
-        out: &mut OwnString<A>,
+        out: &mut CapStringWriter<'_, '_>,
         cname: &str,
-        slice: &[(&str, &str, Option<&Value<A>>)],
+        slice: &[(&str, &str, Option<&Value<Alloc<'a>>>)],
         cur_match: Option<&FindMatch>,
         is_comp_cur: bool,
     ) {
@@ -1215,16 +1222,16 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
             let is_fcur = is_comp_cur && cur_match.is_some_and(|m| self.match_field(m) == fname);
             self.write_field_well(out, cname, fname, ftype, fval, is_fcur);
         }
-        let _ = out.try_push_str("</div>");
+        let _ = out.write_str("</div>");
     }
 
     fn write_field_well(
         &self,
-        out: &mut OwnString<A>,
+        out: &mut CapStringWriter<'_, '_>,
         cname: &str,
         fname: &str,
         ftype: &str,
-        fval: Option<&Value<A>>,
+        fval: Option<&Value<Alloc<'a>>>,
         is_cur: bool,
     ) {
         let is_bool = ftype == "bool" || matches!(fval, Some(Value::Bool(_)));
@@ -1232,13 +1239,13 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
 
         if is_bool {
             let checked = matches!(fval, Some(Value::Bool(true)));
-            let _ = out.try_push_str(r#"<label class="well well-bool" title=""#);
+            let _ = out.write_str(r#"<label class="well well-bool" title=""#);
             write_html_escaped(out, fname);
-            let _ = out.try_push_str(r#": bool"><span class="well-k">"#);
+            let _ = out.write_str(r#": bool"><span class="well-k">"#);
             self.write_highlighted(out, fname, is_cur);
-            let _ = out.try_push_str(r#"</span><span class="sw-wrap"><input type="checkbox" data-comp=""#);
+            let _ = out.write_str(r#"</span><span class="sw-wrap"><input type="checkbox" data-comp=""#);
             write_html_escaped(out, cname);
-            let _ = out.try_push_str(r#"" data-field=""#);
+            let _ = out.write_str(r#"" data-field=""#);
             write_html_escaped(out, fname);
             let _ = write!(
                 out,
@@ -1261,63 +1268,65 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
             if is_num { r#" data-scrub="1""# } else { "" }
         );
         self.write_highlighted(out, fname, is_cur);
-        let _ = out.try_push_str(r#"</span><input type=""#);
-        let _ = out.try_push_str(if is_num { "number" } else { "text" });
-        let _ = out.try_push_str(r#"" step="any" data-comp=""#);
+        let _ = out.write_str(r#"</span><input type=""#);
+        let _ = out.write_str(if is_num { "number" } else { "text" });
+        let _ = out.write_str(r#"" step="any" data-comp=""#);
         write_html_escaped(out, cname);
-        let _ = out.try_push_str(r#"" data-field=""#);
+        let _ = out.write_str(r#"" data-field=""#);
         write_html_escaped(out, fname);
         let _ = write!(out, r#"" data-type="{}" value=""#, ftype);
         if let Some(v) = fval {
             write_value_inline(out, v);
         }
-        let _ = out.try_push_str(r#""></div>"#);
+        let _ = out.write_str(r#""></div>"#);
     }
 
-    /// Render the WebGPU Relational Graph / Live Spatial Viewport tab!
-    fn write_graph_view(&self, out: &mut OwnString<A>) {
-        let is_spatial = self.graph_mode == GraphMode::Spatial;
-        let _ = out.try_push_str(r#"<div class="gpu-stage" id="gpuStage">"#);
-        let _ = out.try_push_str(r#"<canvas class="gpu-canvas" id="gpuCanvas"></canvas>"#);
-        let _ = out.try_push_str(r#"<canvas class="gpu-labels" id="gpuLabels"></canvas>"#);
+    fn write_graph_view(&self, out: &mut CapStringWriter<'_, '_>) {
+        let is_spatial = self.graph_mode == .Spatial;
+        let _ = out.write_str(r#"<div class="gpu-stage" id="gpuStage">"#);
+        let _ = out.write_str(r#"<canvas class="gpu-canvas" id="gpuCanvas"></canvas>"#);
+        let _ = out.write_str(r#"<canvas class="gpu-labels" id="gpuLabels"></canvas>"#);
 
-        // Top-left compact WebGPU toolbar
-        let _ = out.try_push_str(r#"<div class="gpu-hud-tl"><div class="seg">"#);
+        let _ = out.write_str(r#"<div class="gpu-hud-tl"><div class="seg">"#);
         let _ = write!(
             out,
             r#"<button class="seg-btn{}" data-gmode="relational" type="button" title="Force-directed relational ECS graph (ChildOf &amp; IsA)">"#,
             if !is_spatial { " active" } else { "" }
         );
         write_icon(out, Icon::Graph, 12, "");
-        let _ = out.try_push_str("<span>Relational</span></button>");
+        let _ = out.write_str("<span>Relational</span></button>");
         let _ = write!(
             out,
             r#"<button class="seg-btn{}" data-gmode="spatial" type="button" title="Live Transform (x,y,z) &amp; Velocity vectors">"#,
             if is_spatial { " active" } else { "" }
         );
         write_icon(out, Icon::Compass, 12, "");
-        let _ = out.try_push_str("<span>Spatial</span></button></div>");
-        let _ = out.try_push_str(r#"<button class="gpu-pill" id="btnGpuFit" type="button" title="Fit view (F)">"#);
+        let _ = out.write_str("<span>Spatial</span></button></div>");
+        let _ = out.write_str(r#"<button class="gpu-pill" id="btnGpuFit" type="button" title="Fit view (F)">"#);
         write_icon(out, Icon::Fit, 12, "");
-        let _ = out.try_push_str(r#"</button><span class="gpu-badge" id="gpuBackendBadge">WebGPU · WASM ECS</span></div>"#);
+        let _ = out.write_str(r#"</button><span class="gpu-badge" id="gpuBackendBadge">WebGPU · WASM ECS</span></div>"#);
 
-        // Bottom-left selected node compact readout card (zero overlap, click to open Inspector)
         if let Some(slot) = self.selected_slot {
             if let Some(em) = self.entity_map_by_slot(slot) {
                 let comp_cnt = em.get("components").and_then(Value::as_map).map_or(0, Map::len);
-                let _ = out.try_push_str(r#"<div class="gpu-hud-bl"><div class="gpu-sel-row">"#);
-                write_icon(out, if map_bool(em, "is_prefab").unwrap_or(false) { Icon::Diamond } else { Icon::Cube }, 13, " fire");
-                let _ = out.try_push_str(r#"<span class="gpu-sel-name">"#);
+                let _ = out.write_str(r#"<div class="gpu-hud-bl"><div class="gpu-sel-row">"#);
+                write_icon(
+                    out,
+                    if map_bool(em, "is_prefab").unwrap_or(false) { Icon::Diamond } else { Icon::Cube },
+                    13,
+                    " fire",
+                );
+                let _ = out.write_str(r#"<span class="gpu-sel-name">"#);
                 write_entity_label_escaped(out, em, slot);
                 let _ = write!(out, r#"</span><span class="spill">"#);
                 write_icon(out, Icon::Slot, 11, "");
                 let _ = write!(out, r#"{}</span><span class="spill">"#, slot);
                 write_icon(out, Icon::Layers, 11, "");
                 let _ = write!(out, r#"{}</span>"#, comp_cnt);
-                let _ = out.try_push_str(r#"<button class="btn-subtle" data-open-insp="1" type="button" title="Open in Inspector">"#);
+                let _ = out.write_str(r#"<button class="btn-subtle" data-open-insp="1" type="button" title="Open in Inspector">"#);
                 write_icon(out, Icon::Sliders, 11, "");
-                let _ = out.try_push_str("<span>Inspect</span></button></div>");
-                if let Some(entry) = self.entries.iter().find(|e| e.slot == slot) {
+                let _ = out.write_str("<span>Inspect</span></button></div>");
+                if let Some(entry) = self.entries.as_slice().iter().find(|e| e.slot == slot) {
                     if let Ok(Some(sb)) = self.world.get::<SpatialBody>(entry.entity) {
                         if sb.has_transform {
                             let _ = write!(
@@ -1331,33 +1340,32 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                         }
                     }
                 }
-                let _ = out.try_push_str("</div>");
+                let _ = out.write_str("</div>");
             }
         }
 
-        // Bottom-right quiet legend
-        let _ = out.try_push_str(r#"<div class="gpu-hud-br"><span>drag node · scroll zoom · F fit</span></div>"#);
-        let _ = out.try_push_str(r#"<div class="gpu-err" id="gpuErr" hidden></div></div>"#);
+        let _ = out.write_str(r#"<div class="gpu-hud-br"><span>drag node · scroll zoom · F fit</span></div>"#);
+        let _ = out.write_str(r#"<div class="gpu-err" id="gpuErr" hidden></div></div>"#);
     }
 
-    fn write_archetypes(&self, out: &mut OwnString<A>) {
+    fn write_archetypes(&self, out: &mut CapStringWriter<'_, '_>) {
         let archs = self.snapshot_archetypes();
         let cnt = archs.map_or(0, |a| a.len());
         let ent_cnt = self.snapshot_stat("entities");
-        let _ = out.try_push_str(r#"<div class="view-head"><div class="vh-l">"#);
+        let _ = out.write_str(r#"<div class="view-head"><div class="vh-l">"#);
         write_icon(out, Icon::Table, 16, " title-ico");
-        let _ = out.try_push_str("<h1>Archetypes</h1></div><div class=\"stat-pills\">");
+        let _ = out.write_str("<h1>Archetypes</h1></div><div class=\"stat-pills\">");
         let _ = write!(out, r#"<span class="spill" title="{} tables">"#, cnt);
         write_icon(out, Icon::Table, 12, "");
         let _ = write!(out, r#"{}</span><span class="spill" title="{} entities">"#, cnt, ent_cnt);
         write_icon(out, Icon::Cube, 12, "");
         let _ = write!(out, r#"{}</span></div></div>"#, ent_cnt);
 
-        let _ = out.try_push_str(r#"<table class="etable"><thead><tr><th style="width:58px">"#);
+        let _ = out.write_str(r#"<table class="etable"><thead><tr><th style="width:58px">"#);
         write_icon(out, Icon::Table, 11, " th-ico");
-        let _ = out.try_push_str(r#"</th><th style="width:68px">"#);
+        let _ = out.write_str(r#"</th><th style="width:68px">"#);
         write_icon(out, Icon::Cube, 11, " th-ico");
-        let _ = out.try_push_str(r#"</th><th style="width:76px">Edges</th><th>Signature</th></tr></thead><tbody>"#);
+        let _ = out.write_str(r#"</th><th style="width:76px">Edges</th><th>Signature</th></tr></thead><tbody>"#);
         if let Some(list) = archs {
             for av in list {
                 let Some(am) = av.as_map() else { continue };
@@ -1372,7 +1380,7 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                 );
                 if let Some(comps) = am.get("components").and_then(Value::as_list) {
                     if comps.is_empty() {
-                        let _ = out.try_push_str(r#"<span class="mono faint">[]</span>"#);
+                        let _ = out.write_str(r#"<span class="mono faint">[]</span>"#);
                     } else {
                         for cv in comps {
                             if let Some(cs) = cv.as_str() {
@@ -1380,32 +1388,32 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                                 let clean = cs.strip_prefix('#').unwrap_or(cs);
                                 let _ = write!(out, r#"<span class="sig-chip{}">"#, if is_rel { " rel" } else { "" });
                                 write_html_escaped(out, clean);
-                                let _ = out.try_push_str("</span>");
+                                let _ = out.write_str("</span>");
                             }
                         }
                     }
                 }
-                let _ = out.try_push_str("</div></td></tr>");
+                let _ = out.write_str("</div></td></tr>");
             }
         }
-        let _ = out.try_push_str("</tbody></table>");
+        let _ = out.write_str("</tbody></table>");
     }
 
-    fn write_query(&self, out: &mut OwnString<A>) {
-        let _ = out.try_push_str(r#"<div class="view-head"><div class="vh-l">"#);
+    fn write_query(&self, out: &mut CapStringWriter<'_, '_>) {
+        let _ = out.write_str(r#"<div class="view-head"><div class="vh-l">"#);
         write_icon(out, Icon::Funnel, 16, " title-ico");
-        let _ = out.try_push_str(r#"<h1>Query</h1></div></div><div class="qbar"><input class="qinput" id="qWith" placeholder="With: Transform, Health" value=""#);
+        let _ = out.write_str(r#"<h1>Query</h1></div></div><div class="qbar"><input class="qinput" id="qWith" placeholder="With: Transform, Health" value=""#);
         write_html_escaped(out, self.query_with.as_str());
-        let _ = out.try_push_str(r#""><input class="qinput" id="qWithout" placeholder="Without: Docked" value=""#);
+        let _ = out.write_str(r#""><input class="qinput" id="qWithout" placeholder="Without: Docked" value=""#);
         write_html_escaped(out, self.query_without.as_str());
-        let _ = out.try_push_str(r#""><button class="btn-primary" id="btnRunQ" type="button">Run</button></div>"#);
+        let _ = out.write_str(r#""><button class="btn-primary" id="btnRunQ" type="button">Run</button></div>"#);
 
         if let Some(rm) = self.query_result.as_ref().and_then(Value::as_map) {
             let cnt = map_u32(rm, "count").unwrap_or(0);
             let _ = write!(out, r#"<div class="stat-pills" style="margin-bottom:8px"><span class="spill">"#);
             write_icon(out, Icon::Cube, 12, "");
             let _ = write!(out, r#"{} matching</span></div>"#, cnt);
-            let _ = out.try_push_str(r#"<table class="etable"><thead><tr><th>Entity</th><th>Tags</th><th>Components</th></tr></thead><tbody>"#);
+            let _ = out.write_str(r#"<table class="etable"><thead><tr><th>Entity</th><th>Tags</th><th>Components</th></tr></thead><tbody>"#);
             if let Some(ents) = rm.get("entities").and_then(Value::as_list) {
                 for ev in ents {
                     let Some(em) = ev.as_map() else { continue };
@@ -1416,34 +1424,36 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                     if let Some(tags) = em.get("tags").and_then(Value::as_list) {
                         for tv in tags {
                             if let Some(t) = tv.as_str() {
-                                let _ = out.try_push_str(r#"<span class="sig-chip">"#);
+                                let _ = out.write_str(r#"<span class="sig-chip">"#);
                                 write_html_escaped(out, t);
-                                let _ = out.try_push_str("</span>");
+                                let _ = out.write_str("</span>");
                             }
                         }
                     }
-                    let _ = out.try_push_str(r#"</div></td><td class="mono muted" style="font-size:11.5px">"#);
+                    let _ = out.write_str(r#"</div></td><td class="mono muted" style="font-size:11.5px">"#);
                     if let Some(cm) = em.get("components").and_then(Value::as_map) {
                         let mut first = true;
                         for (cn, _) in cm.iter() {
-                            if !first { let _ = out.try_push_str(", "); }
+                            if !first {
+                                let _ = out.write_str(", ");
+                            }
                             first = false;
                             write_html_escaped(out, cn);
                         }
                     }
-                    let _ = out.try_push_str("</td></tr>");
+                    let _ = out.write_str("</td></tr>");
                 }
             }
-            let _ = out.try_push_str("</tbody></table>");
+            let _ = out.write_str("</tbody></table>");
         } else {
-            let _ = out.try_push_str(r#"<div class="empty">Filter entities by component or tag names (comma-separated).</div>"#);
+            let _ = out.write_str(r#"<div class="empty">Filter entities by component or tag names (comma-separated).</div>"#);
         }
     }
 
-    fn write_schemas(&self, out: &mut OwnString<A>) {
+    fn write_schemas(&self, out: &mut CapStringWriter<'_, '_>) {
         let comps = self.snapshot_components();
         let cnt = comps.map_or(0, |c| c.len());
-        let _ = out.try_push_str(r#"<div class="view-head"><div class="vh-l">"#);
+        let _ = out.write_str(r#"<div class="view-head"><div class="vh-l">"#);
         write_icon(out, Icon::Code, 16, " title-ico");
         let _ = write!(
             out,
@@ -1463,44 +1473,46 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                 );
                 let sm = cm.get("schema").and_then(Value::as_map);
                 if sm.and_then(|m| map_str(m, "kind")) == Some("struct") {
-                    let _ = out.try_push_str(r#"<span class="kw">struct</span> <span class="ty">"#);
+                    let _ = out.write_str(r#"<span class="kw">struct</span> <span class="ty">"#);
                     write_html_escaped(out, cname);
-                    let _ = out.try_push_str("</span> {\n");
+                    let _ = out.write_str("</span> {\n");
                     if let Some(fl) = sm.and_then(|m| m.get("fields")).and_then(Value::as_list) {
                         for fv in fl {
                             if let Some(fm) = fv.as_map() {
                                 let fn_s = map_str(fm, "name").unwrap_or("");
                                 let ft_s = map_str(fm, "type").unwrap_or("");
-                                let _ = out.try_push_str(r#"    <span class="kw">pub</span> "#);
+                                let _ = out.write_str(r#"    <span class="kw">pub</span> "#);
                                 write_html_escaped(out, fn_s);
-                                let _ = out.try_push_str(r#": <span class="ty">"#);
+                                let _ = out.write_str(r#": <span class="ty">"#);
                                 write_html_escaped(out, ft_s);
-                                let _ = out.try_push_str("</span>,\n");
+                                let _ = out.write_str("</span>,\n");
                             }
                         }
                     }
-                    let _ = out.try_push_str("}</pre>");
+                    let _ = out.write_str("}</pre>");
                 } else {
                     let kind = sm.and_then(|m| map_str(m, "type")).unwrap_or("opaque");
-                    let _ = out.try_push_str(r#"<span class="kw">struct</span> <span class="ty">"#);
+                    let _ = out.write_str(r#"<span class="kw">struct</span> <span class="ty">"#);
                     write_html_escaped(out, cname);
-                    let _ = out.try_push_str(r#"</span>(<span class="ty">"#);
+                    let _ = out.write_str(r#"</span>(<span class="ty">"#);
                     write_html_escaped(out, kind);
-                    let _ = out.try_push_str("</span>);</pre>");
+                    let _ = out.write_str("</span>);</pre>");
                 }
             }
         }
-        let _ = out.try_push_str("</div>");
+        let _ = out.write_str("</div>");
     }
 
-    fn recompute_find(&mut self, keep_current: bool) {
+    fn recompute_find(&mut self, keep_current: bool) using alloc: Alloc<'_> {
         let prev = if keep_current {
-            self.find_cur.and_then(|i| self.find_matches.get(i)).map(|m| (m.slot, m.kind))
+            self.find_cur
+                .and_then(|i| self.find_matches.as_slice().get(i))
+                .map(|m| (m.slot, m.kind))
         } else {
             None
         };
-        let mut new_matches: OwnVec<FindMatch, A> = OwnVec::new_in(self.alloc);
-        let mut new_match_text = OwnString::new_in(self.alloc);
+        let mut new_matches = guard(CapVec::<FindMatch>::new(), alloc);
+        let mut new_match_text = guard(CapString::new(), alloc);
         let q = self.find_query.as_str().trim();
         if !q.is_empty() {
             if let Some(ents) = self.snapshot_entities() {
@@ -1512,9 +1524,9 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                         continue;
                     }
                     if contains_icase(name, q) {
-                        let _ = new_matches.try_push(FindMatch {
+                        let _ = new_matches.0.try_push(FindMatch {
                             slot,
-                            kind: MatchKind::Entity,
+                            kind: .Entity,
                             comp_start: 0,
                             comp_end: 0,
                             field_start: 0,
@@ -1525,9 +1537,9 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                         for tv in tags {
                             if let Some(t) = tv.as_str() {
                                 if contains_icase(t, q) {
-                                    let _ = new_matches.try_push(FindMatch {
+                                    let _ = new_matches.0.try_push(FindMatch {
                                         slot,
-                                        kind: MatchKind::Tag,
+                                        kind: .Tag,
                                         comp_start: 0,
                                         comp_end: 0,
                                         field_start: 0,
@@ -1540,12 +1552,12 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                     if let Some(cm) = em.get("components").and_then(Value::as_map) {
                         for (cn, cv) in cm.iter() {
                             if contains_icase(cn, q) {
-                                let comp_start = new_match_text.len();
-                                if new_match_text.try_push_str(cn).is_ok() {
-                                    let comp_end = new_match_text.len();
-                                    let _ = new_matches.try_push(FindMatch {
+                                let comp_start = new_match_text.0.len();
+                                if new_match_text.0.try_push_str(cn).is_ok() {
+                                    let comp_end = new_match_text.0.len();
+                                    let _ = new_matches.0.try_push(FindMatch {
                                         slot,
-                                        kind: MatchKind::Comp,
+                                        kind: .Comp,
                                         comp_start,
                                         comp_end,
                                         field_start: 0,
@@ -1555,18 +1567,23 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                             }
                             if let Some(vm) = cv.as_map() {
                                 for (fk, fv) in vm.iter() {
-                                    let mut val_str = OwnString::new_in(self.alloc);
-                                    write_value_inline(&mut val_str, fv);
-                                    if contains_icase(fk, q) || contains_icase(val_str.as_str(), q) {
-                                        let comp_start = new_match_text.len();
-                                        if new_match_text.try_push_str(cn).is_ok() {
-                                            let comp_end = new_match_text.len();
-                                            let field_start = new_match_text.len();
-                                            if new_match_text.try_push_str(fk).is_ok() {
-                                                let field_end = new_match_text.len();
-                                                let _ = new_matches.try_push(FindMatch {
+                                    let mut val_str = guard(CapString::new(), alloc);
+                                    {
+                                        let mut vw = CapStringWriter::new(&mut val_str.0, alloc);
+                                        write_value_inline(&mut vw, fv);
+                                    }
+                                    if contains_icase(fk, q)
+                                        || contains_icase(val_str.0.as_str(), q)
+                                    {
+                                        let comp_start = new_match_text.0.len();
+                                        if new_match_text.0.try_push_str(cn).is_ok() {
+                                            let comp_end = new_match_text.0.len();
+                                            let field_start = new_match_text.0.len();
+                                            if new_match_text.0.try_push_str(fk).is_ok() {
+                                                let field_end = new_match_text.0.len();
+                                                let _ = new_matches.0.try_push(FindMatch {
                                                     slot,
-                                                    kind: MatchKind::Field,
+                                                    kind: .Field,
                                                     comp_start,
                                                     comp_end,
                                                     field_start,
@@ -1582,26 +1599,27 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                 }
             }
         }
-        self.find_matches = new_matches;
-        self.find_match_text = new_match_text;
+        swap_linear(&mut self.find_matches, &mut new_matches.0);
+        swap_linear(&mut self.find_match_text, &mut new_match_text.0);
 
         if self.find_matches.is_empty() {
             self.find_cur = None;
         } else if let Some((ps, pk)) = prev {
             self.find_cur = self
                 .find_matches
+                .as_slice()
                 .iter()
                 .position(|m| m.slot == ps && m.kind == pk)
                 .or(Some(0));
         } else {
             self.find_cur = self
                 .selected_slot
-                .and_then(|ss| self.find_matches.iter().position(|m| m.slot == ss))
+                .and_then(|ss| self.find_matches.as_slice().iter().position(|m| m.slot == ss))
                 .or(Some(0));
         }
     }
 
-    fn step_find(&mut self, delta: i64) {
+    fn step_find(&mut self, delta: i64) using alloc: Alloc<'_> {
         let n = self.find_matches.len();
         if n == 0 {
             return;
@@ -1616,34 +1634,36 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
         self.reveal_current_match();
     }
 
-    fn reveal_current_match(&mut self) {
+    fn reveal_current_match(&mut self) using alloc: Alloc<'_> {
         let Some(idx) = self.find_cur else { return };
-        let Some(&m) = self.find_matches.get(idx) else { return };
+        let Some(&m) = self.find_matches.as_slice().get(idx) else { return };
         let slot = m.slot;
         let comp = self.match_comp(&m);
         let comp_pos = if comp.is_empty() {
             None
         } else {
-            self.collapsed_comps.iter().position(|c| c.as_str() == comp)
+            self.collapsed_comps.as_slice().iter().position(|c| c.as_str() == comp)
         };
         if let Some(p) = comp_pos {
-            let _ = self.collapsed_comps.remove_swap(p);
+            if let Some(removed) = self.collapsed_comps.remove_swap(p) {
+                removed.free();
+            }
         }
         self.expand_ancestors(slot);
         self.selected_slot = Some(slot);
-        if self.active_view != ViewKind::Graph {
-            self.active_view = ViewKind::Inspector;
+        if self.active_view != .Graph {
+            self.active_view = .Inspector;
         }
     }
 
     fn expand_ancestors(&mut self, slot: u32) {
         let mut cur = Some(slot);
-        let mut guard = 0usize;
+        let mut depth_guard = 0usize;
         while let Some(s) = cur {
-            if guard >= 16 {
+            if depth_guard >= 16 {
                 break;
             }
-            guard += 1;
+            depth_guard += 1;
             let parent = self
                 .entity_map_by_slot(s)
                 .and_then(|m| m.get("parents"))
@@ -1651,7 +1671,7 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                 .and_then(|l| l.first())
                 .and_then(val_u32);
             if let Some(p) = parent {
-                if let Some(pos) = self.collapsed_tree.iter().position(|&c| c == p) {
+                if let Some(pos) = self.collapsed_tree.as_slice().iter().position(|&c| c == p) {
                     let _ = self.collapsed_tree.remove_swap(pos);
                 }
             }
@@ -1659,37 +1679,47 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
         }
     }
 
-    fn toggle_all_selected_comps(&mut self) {
+    fn toggle_all_selected_comps(&mut self) using alloc: Alloc<'_> {
         let Some(slot) = self.selected_slot else { return };
-        let mut names: OwnVec<OwnString<A>, A> = OwnVec::new_in(self.alloc);
+        let mut names = guard_vec_linear(CapVec::<CapString>::new(), alloc);
         if let Some(cm) = self
             .entity_map_by_slot(slot)
             .and_then(|m| m.get("components"))
             .and_then(Value::as_map)
         {
             for (cn, _) in cm.iter() {
-                if let Ok(s) = OwnString::try_from_str_in(cn, self.alloc) {
-                    let _ = names.try_push(s);
+                if let Ok(s) = CapString::try_from_str(cn) {
+                    if let Err(r) = names.0.try_push(s) {
+                        r.value.free();
+                    }
                 }
             }
         }
-        if names.is_empty() {
+        if names.0.is_empty() {
             return;
         }
         let all_shut = names
+            .0
+            .as_slice()
             .iter()
-            .all(|n| self.collapsed_comps.iter().any(|c| c.as_str() == n.as_str()));
+            .all(|n| self.collapsed_comps.as_slice().iter().any(|c| c.as_str() == n.as_str()));
         if all_shut {
-            for n in names.as_slice() {
-                if let Some(p) = self.collapsed_comps.iter().position(|c| c.as_str() == n.as_str()) {
-                    let _ = self.collapsed_comps.remove_swap(p);
+            for n in names.0.as_slice() {
+                if let Some(p) =
+                    self.collapsed_comps.as_slice().iter().position(|c| c.as_str() == n.as_str())
+                {
+                    if let Some(removed) = self.collapsed_comps.remove_swap(p) {
+                        removed.free();
+                    }
                 }
             }
         } else {
-            for n in names.as_slice() {
-                if !self.collapsed_comps.iter().any(|c| c.as_str() == n.as_str()) {
-                    if let Ok(s) = OwnString::try_from_str_in(n.as_str(), self.alloc) {
-                        let _ = self.collapsed_comps.try_push(s);
+            for n in names.0.as_slice() {
+                if !self.collapsed_comps.as_slice().iter().any(|c| c.as_str() == n.as_str()) {
+                    if let Ok(s) = CapString::try_from_str(n.as_str()) {
+                        if let Err(r) = self.collapsed_comps.try_push(s) {
+                            r.value.free();
+                        }
                     }
                 }
             }
@@ -1703,7 +1733,6 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
             }
         }
         if let Some(ents) = self.snapshot_entities() {
-            // Prefer first non-prefab multi-component entity (e.g. Flagship_Apollo)
             for ev in ents {
                 let Some(em) = ev.as_map() else { continue };
                 let Some(slot) = map_u32(em, "slot") else { continue };
@@ -1718,13 +1747,13 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                     return;
                 }
             }
-            if let Some(first) = self.entries.first() {
+            if let Some(first) = self.entries.as_slice().first() {
                 self.selected_slot = Some(first.slot);
             }
         }
     }
 
-    fn write_highlighted(&self, out: &mut OwnString<A>, text: &str, is_cur: bool) {
+    fn write_highlighted(&self, out: &mut CapStringWriter<'_, '_>, text: &str, is_cur: bool) {
         let q = if self.find_open { self.find_query.as_str().trim() } else { "" };
         if q.is_empty() {
             write_html_escaped(out, text);
@@ -1742,7 +1771,7 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
                 if let Some(hit) = text.get(pos..pos + qb.len()) {
                     let _ = write!(out, r#"<mark class="fm{}">"#, if is_cur { " cur" } else { "" });
                     write_html_escaped(out, hit);
-                    let _ = out.try_push_str("</mark>");
+                    let _ = out.write_str("</mark>");
                     pos += qb.len();
                     continue;
                 }
@@ -1760,19 +1789,19 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
         }
     }
 
-    fn snapshot_entities(&self) -> Option<&[Value<A>]> {
+    fn snapshot_entities(&self) -> Option<&[Value<Alloc<'a>>]> {
         self.snapshot.as_ref()?.as_map()?.get("entities")?.as_list()
     }
 
-    fn snapshot_prefabs(&self) -> Option<&[Value<A>]> {
+    fn snapshot_prefabs(&self) -> Option<&[Value<Alloc<'a>>]> {
         self.snapshot.as_ref()?.as_map()?.get("prefabs")?.as_list()
     }
 
-    fn snapshot_components(&self) -> Option<&[Value<A>]> {
+    fn snapshot_components(&self) -> Option<&[Value<Alloc<'a>>]> {
         self.snapshot.as_ref()?.as_map()?.get("components")?.as_list()
     }
 
-    fn snapshot_archetypes(&self) -> Option<&[Value<A>]> {
+    fn snapshot_archetypes(&self) -> Option<&[Value<Alloc<'a>>]> {
         self.snapshot.as_ref()?.as_map()?.get("archetypes")?.as_list()
     }
 
@@ -1786,7 +1815,7 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
             .unwrap_or(0)
     }
 
-    fn entity_map_by_slot(&self, slot: u32) -> Option<&Map<A>> {
+    fn entity_map_by_slot(&self, slot: u32) -> Option<&Map<Alloc<'a>>> {
         let ents = self.snapshot_entities()?;
         for ev in ents {
             if let Some(m) = ev.as_map() {
@@ -1809,7 +1838,7 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
         None
     }
 
-    fn component_shape_icon(&self, cname: &str, cval: &Value<A>) -> Icon {
+    fn component_shape_icon(&self, cname: &str, cval: &Value<Alloc<'a>>) -> Icon {
         if cval.as_str() == Some("<opaque>") {
             return schema_icon(0, 0, 0, true);
         }
@@ -1846,7 +1875,7 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
         schema_icon(total, num, bools, false)
     }
 
-    fn comp_schema(&self, cname: &str) -> Option<&Value<A>> {
+    fn comp_schema(&self, cname: &str) -> Option<&Value<Alloc<'a>>> {
         for cv in self.snapshot_components()? {
             if let Some(m) = cv.as_map() {
                 if map_str(m, "name") == Some(cname) {
@@ -1858,7 +1887,70 @@ impl<A: Allocator + Copy + 'static> ExplorerApp<A> {
     }
 }
 
-fn extract_spatial<A: Allocator + Copy>(em: &Map<A>) -> SpatialBody {
+impl<'a> DropWith<Alloc<'a>> for ExplorerApp<'a> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.world.drop_with(alloc);
+        self.entries.drop_with(alloc);
+        self.entry_names.drop_with(alloc);
+        drop(self.snapshot);
+        self.collapsed_tree.drop_with(alloc);
+        self.collapsed_comps.drop_with_fn(alloc, |s| s.drop_with(alloc));
+        self.find_query.drop_with(alloc);
+        self.find_matches.drop_with(alloc);
+        self.find_match_text.drop_with(alloc);
+        self.query_with.drop_with(alloc);
+        self.query_without.drop_with(alloc);
+        drop(self.query_result);
+        self.gpu.drop_with(alloc);
+        self.out_buf.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Bump<'a>> for ExplorerApp<'a> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, bump: Bump<'a>) {
+        self.world.drop_with(bump);
+        self.entries.drop_with(bump);
+        self.entry_names.drop_with(bump);
+        drop(self.snapshot);
+        self.collapsed_tree.drop_with(bump);
+        self.collapsed_comps.drop_in_bump_fn(|s| s.drop_with(bump));
+        self.find_query.drop_with(bump);
+        self.find_matches.drop_with(bump);
+        self.find_match_text.drop_with(bump);
+        self.query_with.drop_with(bump);
+        self.query_without.drop_with(bump);
+        drop(self.query_result);
+        self.gpu.drop_with(bump);
+        self.out_buf.drop_with(bump);
+    }
+}
+
+impl<'a> DropWith<Arena<'a>> for ExplorerApp<'a> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, arena: Arena<'a>) {
+        self.world.drop_with(arena);
+        self.entries.drop_with(arena);
+        self.entry_names.drop_with(arena);
+        drop(self.snapshot);
+        self.collapsed_tree.drop_with(arena);
+        self.collapsed_comps.drop_in_bump_fn(|s| s.drop_with(arena));
+        self.find_query.drop_with(arena);
+        self.find_matches.drop_with(arena);
+        self.find_match_text.drop_with(arena);
+        self.query_with.drop_with(arena);
+        self.query_without.drop_with(arena);
+        drop(self.query_result);
+        self.gpu.drop_with(arena);
+        self.out_buf.drop_with(arena);
+    }
+}
+
+fn extract_spatial<'a>(em: &Map<Alloc<'a>>) -> SpatialBody {
     let mut sb = SpatialBody {
         x: 0.0,
         y: 0.0,
@@ -1890,40 +1982,41 @@ fn extract_spatial<A: Allocator + Copy>(em: &Map<A>) -> SpatialBody {
 fn is_numeric_type(t: &str) -> bool {
     matches!(
         t,
-        "f32" | "f64" | "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" | "number"
+        "f32" | "f64" | "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64"
+            | "usize" | "number"
     )
 }
 
-fn map_str<'a, A: Allocator + Copy>(m: &'a Map<A>, key: &str) -> Option<&'a str> {
+fn map_str<'m, 'a>(m: &'m Map<Alloc<'a>>, key: &str) -> Option<&'m str> {
     m.get(key)?.as_str()
 }
 
-fn map_bool<A: Allocator + Copy>(m: &Map<A>, key: &str) -> Option<bool> {
+fn map_bool<'a>(m: &Map<Alloc<'a>>, key: &str) -> Option<bool> {
     match m.get(key)? {
         Value::Bool(b) => Some(*b),
         _ => None,
     }
 }
 
-fn map_i64<A: Allocator + Copy>(m: &Map<A>, key: &str) -> Option<i64> {
+fn map_i64<'a>(m: &Map<Alloc<'a>>, key: &str) -> Option<i64> {
     match m.get(key)? {
         Value::Int(n) => n.as_i64(),
         _ => None,
     }
 }
 
-fn map_u32<A: Allocator + Copy>(m: &Map<A>, key: &str) -> Option<u32> {
+fn map_u32<'a>(m: &Map<Alloc<'a>>, key: &str) -> Option<u32> {
     val_u32(m.get(key)?)
 }
 
-fn val_u32<A: Allocator + Copy>(v: &Value<A>) -> Option<u32> {
+fn val_u32<'a>(v: &Value<Alloc<'a>>) -> Option<u32> {
     match v {
         Value::Int(n) => n.as_u64().and_then(|u| u32::try_from(u).ok()),
         _ => None,
     }
 }
 
-fn map_f64<A: Allocator + Copy>(m: &Map<A>, key: &str) -> Option<f64> {
+fn map_f64<'a>(m: &Map<Alloc<'a>>, key: &str) -> Option<f64> {
     match m.get(key)? {
         Value::Float(f) => Some(*f),
         Value::Int(n) => {
@@ -1935,7 +2028,11 @@ fn map_f64<A: Allocator + Copy>(m: &Map<A>, key: &str) -> Option<f64> {
     }
 }
 
-fn write_entity_label_escaped<A: Allocator + Copy>(out: &mut OwnString<A>, em: &Map<A>, slot: u32) {
+fn write_entity_label_escaped<'a, W: core::fmt::Write>(
+    out: &mut W,
+    em: &Map<Alloc<'a>>,
+    slot: u32,
+) {
     let name = map_str(em, "name").unwrap_or("");
     if name.is_empty() {
         let _ = write!(out, "entity_{}", slot);
@@ -1944,12 +2041,18 @@ fn write_entity_label_escaped<A: Allocator + Copy>(out: &mut OwnString<A>, em: &
     }
 }
 
-fn write_value_inline<A: Allocator + Copy>(out: &mut OwnString<A>, v: &Value<A>) {
+fn write_value_inline<'a, W: core::fmt::Write>(out: &mut W, v: &Value<Alloc<'a>>) {
     match v {
         Value::Null => {}
-        Value::Bool(b) => { let _ = out.try_push_str(if *b { "true" } else { "false" }); }
-        Value::Int(n) => { let _ = write!(out, "{}", n); }
-        Value::Float(f) => { let _ = write!(out, "{}", f); }
+        Value::Bool(b) => {
+            let _ = out.write_str(if *b { "true" } else { "false" });
+        }
+        Value::Int(n) => {
+            let _ = write!(out, "{}", n);
+        }
+        Value::Float(f) => {
+            let _ = write!(out, "{}", f);
+        }
         Value::Text(s) => write_html_escaped(out, s.as_str()),
         _ => {}
     }
@@ -1958,11 +2061,21 @@ fn write_value_inline<A: Allocator + Copy>(out: &mut OwnString<A>, v: &Value<A>)
 fn write_html_escaped<W: core::fmt::Write>(out: &mut W, s: &str) {
     for ch in s.chars() {
         match ch {
-            '&' => { let _ = out.write_str("&amp;"); }
-            '<' => { let _ = out.write_str("&lt;"); }
-            '>' => { let _ = out.write_str("&gt;"); }
-            '"' => { let _ = out.write_str("&quot;"); }
-            c => { let _ = out.write_char(c); }
+            '&' => {
+                let _ = out.write_str("&amp;");
+            }
+            '<' => {
+                let _ = out.write_str("&lt;");
+            }
+            '>' => {
+                let _ = out.write_str("&gt;");
+            }
+            '"' => {
+                let _ = out.write_str("&quot;");
+            }
+            c => {
+                let _ = out.write_char(c);
+            }
         }
     }
 }

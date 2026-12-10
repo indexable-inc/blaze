@@ -1,0 +1,303 @@
+//! Internal zero-stored-allocator linearity, formatting, bit-column, and float helpers for
+//! `blaze-ecs` (`#![no_std]`, `#![forbid(unsafe_code)]`, zero `as` casts).
+
+use core::fmt::{self, Write as _};
+
+use blaze_own::cap::{BitCol as CapBitCol, FlatMap as CapFlatMap, String as CapString, Vec as CapVec};
+use blaze_own::{Alloc, AllocFailure, DropWith, FixedString, LinearGuard};
+
+use super::error::EcsError;
+
+/// Covariant linear teardown guard pairing a `#[blaze::linear]` value with its owning `Alloc<'a>`.
+///
+/// Matches Blaze's canonical `Guarded<'a, T>` pattern with zero `as` casts.
+pub(crate) type Guarded<'a, T> = LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>;
+
+/// Lifetime-bound linear teardown guard for types that implement `DropWith<Alloc<'a>>` (for
+/// example `World<'a>`, `Table<'a>`, `CapVec<Table<'a>>`, `CapVec<DeferredOp<'a>>`).
+pub(crate) type GuardedIn<'a, T> = LinearGuard<(T, Alloc<'a>), fn((T, Alloc<'a>))>;
+
+/// Wrap a `#[blaze::linear]` value in a [`Guarded`] so early `?` returns always tear it down.
+#[inline]
+pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
+    #[blaze::consumes] value: T,
+    alloc: Alloc<'a>,
+) -> Guarded<'a, T> {
+    fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
+        value.drop_with(alloc);
+    }
+    let release_fn: for<'b> fn((T, Alloc<'b>)) = release::<T>;
+    LinearGuard::new((value, alloc), release_fn)
+}
+
+/// Dismiss a [`Guarded`] without running teardown, returning the linear value.
+#[inline]
+pub(crate) fn dismiss<'a, T>(#[blaze::consumes] g: Guarded<'a, T>) -> T {
+    let (value, _alloc) = LinearGuard::dismiss(g);
+    value
+}
+
+/// Wrap a `'a`-bound `#[blaze::linear]` value in a [`GuardedIn`] so early `?` returns always tear
+/// it down via `DropWith<Alloc<'a>>`.
+#[inline]
+pub(crate) fn guard_in<'a, T: DropWith<Alloc<'a>>>(
+    #[blaze::consumes] value: T,
+    alloc: Alloc<'a>,
+) -> GuardedIn<'a, T> {
+    fn release<'a, T: DropWith<Alloc<'a>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'a>)) {
+        value.drop_with(alloc);
+    }
+    let release_fn: fn((T, Alloc<'a>)) = release::<'a, T>;
+    LinearGuard::new((value, alloc), release_fn)
+}
+
+/// Dismiss a [`GuardedIn`] without running teardown, returning the linear value.
+#[inline]
+pub(crate) fn dismiss_in<'a, T>(#[blaze::consumes] g: GuardedIn<'a, T>) -> T {
+    let (value, _alloc) = LinearGuard::dismiss(g);
+    value
+}
+
+/// Guard a [`CapVec`] of `#[blaze::linear]` elements so early `?` returns run `T::drop_with(alloc)`
+/// on every pushed element before freeing the vector buffer.
+#[inline]
+pub(crate) fn guard_vec_linear<'a, T: DropWith<Alloc<'a>>>(
+    #[blaze::consumes] value: CapVec<T>,
+    alloc: Alloc<'a>,
+) -> GuardedIn<'a, CapVec<T>> {
+    fn release<'a, T: DropWith<Alloc<'a>>>(
+        #[blaze::consumes] (value, alloc): (CapVec<T>, Alloc<'a>),
+    ) {
+        value.drop_with_fn(alloc, |item| item.drop_with(alloc));
+    }
+    let release_fn: fn((CapVec<T>, Alloc<'a>)) = release::<'a, T>;
+    LinearGuard::new((value, alloc), release_fn)
+}
+
+/// Guard a [`CapFlatMap`] with `#[blaze::linear]` keys so early `?` returns run `K::drop_with(alloc)`
+/// on every entry before freeing the map buffer.
+#[inline]
+pub(crate) fn guard_flatmap_linear_key<'a, K: DropWith<Alloc<'a>>, V>(
+    #[blaze::consumes] value: CapFlatMap<K, V>,
+    alloc: Alloc<'a>,
+) -> GuardedIn<'a, CapFlatMap<K, V>> {
+    fn release<'a, K: DropWith<Alloc<'a>>, V>(
+        #[blaze::consumes] (value, alloc): (CapFlatMap<K, V>, Alloc<'a>),
+    ) {
+        drop_flatmap_linear_key(value, alloc);
+    }
+    let release_fn: fn((CapFlatMap<K, V>, Alloc<'a>)) = release::<'a, K, V>;
+    LinearGuard::new((value, alloc), release_fn)
+}
+
+/// Push a `#[blaze::linear]` element onto a [`CapVec`], properly consuming the element via
+/// [`DropWith`] if allocation is refused.
+#[inline]
+pub(crate) fn push_linear<T: for<'b> DropWith<Alloc<'b>>>(
+    vec: &mut CapVec<T>,
+    #[blaze::consumes] value: T,
+) -> Result<(), EcsError>
+using alloc: Alloc<'_> {
+    if let Err(refused) = vec.try_push(value) {
+        refused.value.drop_with(alloc);
+        return Err(EcsError::Alloc(refused.why));
+    }
+    Ok(())
+}
+
+/// Push a `#[blaze::linear]` element onto a [`CapVec`] where `T: DropWith<Alloc<'a>>` (for `'a`-bound
+/// linear structs such as `Table<'a>` or `Observer<'a>`).
+#[inline]
+pub(crate) fn push_linear_in<'a, T: DropWith<Alloc<'a>>>(
+    vec: &mut CapVec<T>,
+    #[blaze::consumes] value: T,
+) -> Result<(), EcsError>
+using alloc: Alloc<'a> {
+    if let Err(refused) = vec.try_push(value) {
+        refused.value.drop_with(alloc);
+        return Err(EcsError::Alloc(refused.why));
+    }
+    Ok(())
+}
+
+/// Insert `(key, value)` into a [`CapFlatMap`] with a `#[blaze::linear]` key and non-linear value,
+/// guaranteeing `key` is never dropped implicitly on overwrite or refusal.
+#[inline]
+pub(crate) fn insert_linear_key<'a, K: Ord + DropWith<Alloc<'a>>, V>(
+    map: &mut CapFlatMap<K, V>,
+    #[blaze::consumes] key: K,
+    value: V,
+) -> Result<Option<V>, EcsError>
+using alloc: Alloc<'a> {
+    if let Some(slot) = map.get_mut(&key) {
+        let prev = core::mem::replace(slot, value);
+        key.drop_with(alloc);
+        return Ok(Some(prev));
+    }
+    match map.try_insert(key, value) {
+        Ok(prev) => Ok(prev),
+        Err(refused) => {
+            refused.value.0.drop_with(alloc);
+            Err(EcsError::Alloc(refused.why))
+        }
+    }
+}
+
+/// Insert `(key, value)` into a [`CapFlatMap`] with a non-linear key and a `#[blaze::linear]`
+/// value, properly consuming any replaced previous value or refused value via [`DropWith`].
+#[inline]
+pub(crate) fn insert_linear_val<'a, K: Ord, V: DropWith<Alloc<'a>>>(
+    map: &mut CapFlatMap<K, V>,
+    key: K,
+    #[blaze::consumes] value: V,
+) -> Result<(), EcsError>
+using alloc: Alloc<'a> {
+    match map.try_insert(key, value) {
+        Ok(Some(prev)) => {
+            prev.drop_with(alloc);
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(refused) => {
+            refused.value.1.drop_with(alloc);
+            Err(EcsError::Alloc(refused.why))
+        }
+    }
+}
+
+/// Tear down a [`CapFlatMap`] whose keys are `#[blaze::linear]` and values are non-linear.
+#[inline]
+#[blaze::consumes]
+pub(crate) fn drop_flatmap_linear_key<'a, K: DropWith<Alloc<'a>>, V>(
+    map: CapFlatMap<K, V>,
+    alloc: Alloc<'a>,
+) {
+    map.into_vec().drop_with_fn(alloc, |(k, _v)| {
+        k.drop_with(alloc);
+    });
+}
+
+/// Tear down a [`CapFlatMap`] whose keys are non-linear and values are `#[blaze::linear]`.
+#[inline]
+#[blaze::consumes]
+pub(crate) fn drop_flatmap_linear_val<'a, K, V: DropWith<Alloc<'a>>>(
+    map: CapFlatMap<K, V>,
+    alloc: Alloc<'a>,
+) {
+    map.into_vec().drop_with_fn(alloc, |(_k, v)| {
+        v.drop_with(alloc);
+    });
+}
+
+/// Tear down a [`CapFlatMap`] whose keys AND values are both `#[blaze::linear]`.
+#[inline]
+#[blaze::consumes]
+pub(crate) fn drop_flatmap_linear_kv<'a, K: DropWith<Alloc<'a>>, V: DropWith<Alloc<'a>>>(
+    map: CapFlatMap<K, V>,
+    alloc: Alloc<'a>,
+) {
+    map.into_vec().drop_with_fn(alloc, |(k, v)| {
+        k.drop_with(alloc);
+        v.drop_with(alloc);
+    });
+}
+
+/// Bump-teardown a [`CapFlatMap`] whose keys implement `DropWith<C>` and values are non-linear.
+#[inline]
+#[blaze::consumes]
+pub(crate) fn bump_flatmap_linear_key<K: DropWith<C>, V, C: Copy>(map: CapFlatMap<K, V>, cx: C) {
+    map.into_vec().drop_in_bump_fn(|(k, _v)| {
+        k.drop_with(cx);
+    });
+}
+
+/// Bump-teardown a [`CapFlatMap`] whose keys are non-linear and values implement `DropWith<C>`.
+#[inline]
+#[blaze::consumes]
+pub(crate) fn bump_flatmap_linear_val<K, V: DropWith<C>, C: Copy>(map: CapFlatMap<K, V>, cx: C) {
+    map.into_vec().drop_in_bump_fn(|(_k, v)| {
+        v.drop_with(cx);
+    });
+}
+
+/// Bump-teardown a [`CapFlatMap`] whose keys and values both implement `DropWith<C>`.
+#[inline]
+#[blaze::consumes]
+pub(crate) fn bump_flatmap_linear_kv<K: DropWith<C>, V: DropWith<C>, C: Copy>(
+    map: CapFlatMap<K, V>,
+    cx: C,
+) {
+    map.into_vec().drop_in_bump_fn(|(k, v)| {
+        k.drop_with(cx);
+        v.drop_with(cx);
+    });
+}
+
+/// O(1) swap-remove of bit `row` inside a [`CapBitCol`], preserving alignment with a table's
+/// swap-removed entity slice. Returns the removed bit value if `row < len`.
+#[inline]
+pub(crate) fn bitcol_swap_remove(bits: &mut CapBitCol, row: usize) -> Option<bool> {
+    let len = bits.len();
+    if row >= len {
+        return None;
+    }
+    let last = bits.pop()?;
+    if row < bits.len() {
+        let prev = bits.get(row)?;
+        bits.set(row, last);
+        Some(prev)
+    } else {
+        Some(last)
+    }
+}
+
+/// Safe `fmt::Write` adapter over [`CapString`] that records any [`AllocFailure`] instead of
+/// panicking or silently swallowing allocation refusal.
+pub(crate) struct CapStringWriter<'s, 'a> {
+    pub(crate) out: &'s mut CapString,
+    pub(crate) alloc: Alloc<'a>,
+    pub(crate) err: Option<AllocFailure>,
+}
+
+impl<'s, 'a> CapStringWriter<'s, 'a> {
+    #[inline]
+    pub(crate) fn new(out: &'s mut CapString, alloc: Alloc<'a>) -> Self {
+        Self { out, alloc, err: None }
+    }
+
+    #[inline]
+    pub(crate) fn finish(self) -> Result<(), AllocFailure> {
+        match self.err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+impl fmt::Write for CapStringWriter<'_, '_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if self.err.is_some() {
+            return Err(fmt::Error);
+        }
+        with alloc = self.alloc {
+            if let Err(e) = self.out.try_push_str(s) {
+                self.err = Some(e);
+                return Err(fmt::Error);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Convert a finite `f64` to `f32` without integer/float `as` casts (Rule 106) by formatting to a
+/// stack buffer and parsing via Eisel-Lemire exact rounding.
+#[inline]
+pub(crate) fn f64_to_f32_no_cast(v: f64) -> Option<f32> {
+    if !v.is_finite() {
+        return None;
+    }
+    let mut buf = FixedString::<64>::new();
+    write!(buf, "{v}").ok()?;
+    let parsed = buf.as_str().parse::<f32>().ok()?;
+    if parsed.is_finite() { Some(parsed) } else { None }
+}

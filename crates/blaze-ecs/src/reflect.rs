@@ -1,29 +1,21 @@
-//! Live `bstd::data`-backed ECS component reflection (`#![forbid(unsafe_code)]`, `#![no_std]`).
-//!
-//! - [`ReflectError`]: typed reflection, decoding, and lookup error enum.
-//! - [`ReflectComponent`]: reflection trait bridging Rust component types with
-//!   [`blaze_data::Value`], [`TypeReflect`] layout descriptors, schema inspection, full decoding,
-//!   and partial-map in-place patching.
-//! - Zero-proc-macro `#[blaze::reflect]` + `inline for` helpers (under `cfg(blaze)` in
-//!   `reflect_extended`): [`reflect_fields_in`], [`reflect_struct_to_value`],
-//!   [`reflect_struct_patch`], and [`reflect_struct_schema`].
+//! Live `bstd::data`-backed ECS component reflection (`#![forbid(unsafe_code)]`, `#![no_std]`,
+//! zero `<A: Allocator>`, zero `macro_rules!`).
 
-use core::alloc::Allocator;
 use core::fmt::{self, Write as _};
 
-use blaze_own::{AllocFailure, FixedString, String as OwnString};
-
 use blaze_data::{Cursor, FromValue, Kind, Map, Shape, ShapeError, ToValue, Value};
+use blaze_own::{Alloc, AllocFailure, FixedString, String as OwnString};
 
 pub use blaze_data::reflect::{FieldDesc, ReflectType, TypeReflect, TypeTag};
 
 #[cfg(blaze)]
 pub use super::reflect_extended::{
-    FieldsOf, fields_of, reflect_fields_in, reflect_struct_patch, reflect_struct_schema,
+    FieldsOf, fields_of, reflect_fields, reflect_struct_patch, reflect_struct_schema,
     reflect_struct_to_value,
 };
 
 use super::error::EcsError;
+use super::guarded::f64_to_f32_no_cast;
 use super::id::{ComponentId, Entity};
 
 /// Typed error returned by live ECS reflection, inspection, and patching operations.
@@ -52,7 +44,7 @@ pub enum ReflectError {
 impl From<AllocFailure> for ReflectError {
     #[inline]
     fn from(err: AllocFailure) -> Self {
-        Self::Alloc(err)
+        .Alloc(err)
     }
 }
 
@@ -60,34 +52,53 @@ impl From<EcsError> for ReflectError {
     #[inline]
     fn from(err: EcsError) -> Self {
         match err {
-            EcsError::DeadEntity(e) => Self::EntityNotFound(e),
-            EcsError::MissingComponent(cid) => Self::MissingComponent(cid),
-            EcsError::Alloc(a) => Self::Alloc(a),
-            other => Self::Ecs(other),
+            EcsError::DeadEntity(e) => .EntityNotFound(e),
+            EcsError::MissingComponent(cid) => .MissingComponent(cid),
+            EcsError::Alloc(a) => .Alloc(a),
+            EcsError::ComponentAlreadyRegistered(_)
+            | EcsError::UnknownComponent(_)
+            | EcsError::ComponentTypeMismatch { .. }
+            | EcsError::AliasedComponentAccess(_)
+            | EcsError::ConflictingAccess { .. }
+            | EcsError::HierarchyCycle { .. }
+            | EcsError::InvalidWildcardUse
+            | EcsError::DuplicateEntityName
+            | EcsError::InvalidTable(_)
+            | EcsError::RowOutOfBounds { .. }
+            | EcsError::EntityCapacityExceeded
+            | EcsError::ComponentCapacityExceeded
+            | EcsError::SystemAccessConflict { .. }
+            | EcsError::TraversalBoundExceeded { .. }
+            | EcsError::OneOfViolation { .. }
+            | EcsError::OnDeleteTargetPanic { .. }
+            | EcsError::SlotNotFound { .. }
+            | EcsError::ComponentNotToggleable(_)
+            | EcsError::DeferDepthUnderflow
+            | EcsError::InvalidSnapshot { .. } => .Ecs(err),
         }
     }
 }
 
-impl<A: Allocator> From<ShapeError<A>> for ReflectError {
+impl From<ShapeError<Alloc<'_>>> for ReflectError {
     #[inline]
-    fn from(err: ShapeError<A>) -> Self {
-        Self::Shape(err.shape)
+    fn from(err: ShapeError<Alloc<'_>>) -> Self {
+        .Shape(err.shape)
     }
 }
 
 impl From<blaze_json::Error> for ReflectError {
     #[inline]
     fn from(err: blaze_json::Error) -> Self {
-        Self::InvalidJson(err)
+        .InvalidJson(err)
     }
 }
 
 impl fmt::Display for ReflectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Self::Alloc(err) => write!(f, "allocation failed: {err}"),
-            Self::Ecs(err) => write!(f, "{err}"),
-            Self::Shape(shape) => match shape {
+            .Alloc(err) => write!(f, "allocation failed: {err}"),
+            .Ecs(err) => write!(f, "{err}"),
+            .Shape(shape) => match shape {
                 Shape::Expected { expected, found } => {
                     write!(f, "shape mismatch: expected {expected}, found {found}")
                 }
@@ -98,35 +109,33 @@ impl fmt::Display for ReflectError {
                 Shape::NoIndex { len } => write!(f, "index past end of list of length {len}"),
                 Shape::Invalid { ty } => write!(f, "invalid value for {ty}"),
             },
-            Self::NotReflected(cid) => write!(f, "component {cid:?} is not reflected"),
-            Self::EntityNotFound(e) => write!(f, "entity not found: {e}"),
-            Self::ComponentNotFound => f.write_str("component not found"),
-            Self::MissingComponent(cid) => write!(f, "entity does not have component {cid:?}"),
-            Self::InvalidJson(err) => write!(f, "invalid json: {err}"),
-            Self::NotFinite => f.write_str("non-finite floating-point value"),
+            .NotReflected(cid) => write!(f, "component {cid:?} is not reflected"),
+            .EntityNotFound(e) => write!(f, "entity not found: {e}"),
+            .ComponentNotFound => f.write_str("component not found"),
+            .MissingComponent(cid) => write!(f, "entity does not have component {cid:?}"),
+            .InvalidJson(err) => write!(f, "invalid json: {err}"),
+            .NotFinite => f.write_str("non-finite floating-point value"),
         }
     }
 }
 
 impl core::error::Error for ReflectError {}
 
-/// Live runtime reflection interface for ECS components backed by `bstd::data::Value`.
+/// Live runtime reflection interface for ECS components backed by `bstd::data::Value<Alloc<'a>>`.
 pub trait ReflectComponent: 'static {
     /// Convert `&self` into a format-neutral [`Value`].
-    fn reflect_to_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, ReflectError>;
+    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a>;
 
     /// Decode `Self` from a [`Cursor`] (accepting JSON integers as floats for floating-point
     /// fields and checking all numeric ranges strictly).
-    fn reflect_from_cursor<A: Allocator + Copy>(
-        cursor: &Cursor<'_, '_, A>,
-    ) -> Result<Self, ShapeError<A>>
+    fn reflect_from_cursor<'a>(
+        cursor: &Cursor<'_, '_, Alloc<'a>>,
+    ) -> Result<Self, ShapeError<Alloc<'a>>>
     where
         Self: Sized;
 
-    /// Describe this component's type and fields as a [`Value`]:
-    /// - Primitives: `{"kind": "primitive", "type": "i32"}`
-    /// - Structs: `{"kind": "struct", "name": "Pos", "fields": [{"name": "x", "type": "f32"}, ...]}`
-    fn schema<A: Allocator + Copy>(alloc: A) -> Result<Value<A>, AllocFailure>;
+    /// Describe this component's type and fields as a [`Value`].
+    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a>;
 
     /// Optional static [`TypeReflect`] metadata (field names, offsets, sizes, alignments, and
     /// canonical [`TypeTag`]s) for automatic Flecs Explorer inspection and zero-copy V1 -> V2
@@ -136,11 +145,10 @@ pub trait ReflectComponent: 'static {
         None
     }
 
-    /// Construct a fresh value from a [`Value`] (used by `POST /api/entity` and component attach).
-    fn from_patch_value<A: Allocator + Copy>(
-        val: &Value<A>,
-        alloc: A,
-    ) -> Result<Self, ReflectError>
+    /// Construct a fresh value from a [`Value`] (used by `POST /api/entity`, component attach, and
+    /// snapshot restore).
+    fn from_patch_value<'a>(val: &Value<Alloc<'a>>) -> Result<Self, ReflectError>
+    using alloc: Alloc<'a>
     where
         Self: Sized,
     {
@@ -148,43 +156,34 @@ pub trait ReflectComponent: 'static {
         Self::reflect_from_cursor(&cursor).map_err(ReflectError::from)
     }
 
-    /// Patch `self` in-place from a full or partial [`Value`]:
-    /// - If both `patch` and `self.reflect_to_value(alloc)` are `Value::Map`, merges `patch`
-    ///   entries over the current map (so partial edits like `{"x": 42}` preserve `y`) and
-    ///   decodes back into `Self`.
-    /// - Otherwise decodes `patch` directly into `Self`.
-    fn patch_value<A: Allocator + Copy>(
-        &mut self,
-        patch: &Value<A>,
-        alloc: A,
-    ) -> Result<(), ReflectError>
+    /// Patch `self` in-place from a full or partial [`Value`].
+    fn patch_value<'a>(&mut self, patch: &Value<Alloc<'a>>) -> Result<(), ReflectError>
+    using alloc: Alloc<'a>
     where
         Self: Sized,
     {
         if let Value::Map(patch_map) = patch {
-            let mut current = self.reflect_to_value(alloc)?;
+            let mut current = self.reflect_to_value()?;
             if let Value::Map(ref mut cur_map) = current {
                 for (k, v) in patch_map.iter() {
                     let key_owned = OwnString::try_from_str_in(k, alloc)?;
                     let val_copy = v.copy_in(alloc);
                     let _ = cur_map.insert(key_owned, val_copy);
                 }
-                let updated = Self::from_patch_value(&current, alloc)?;
+                let updated = Self::from_patch_value(&current)?;
                 *self = updated;
                 return Ok(());
             }
         }
-        let updated = Self::from_patch_value(patch, alloc)?;
+        let updated = Self::from_patch_value(patch)?;
         *self = updated;
         Ok(())
     }
 }
 
 /// Build a `{"kind": "primitive", "type": ty_name}` schema value.
-pub(crate) fn primitive_schema<A: Allocator + Copy>(
-    ty_name: &str,
-    alloc: A,
-) -> Result<Value<A>, AllocFailure> {
+pub(crate) fn primitive_schema<'a>(ty_name: &str) -> Result<Value<Alloc<'a>>, AllocFailure>
+using alloc: Alloc<'a> {
     let mut map = Map::new_in(alloc);
     let _ = map.insert(
         OwnString::try_from_str_in("kind", alloc)?,
@@ -195,18 +194,6 @@ pub(crate) fn primitive_schema<A: Allocator + Copy>(
         Value::Text(OwnString::try_from_str_in(ty_name, alloc)?),
     );
     Ok(Value::Map(map))
-}
-
-/// Convert a finite `f64` to `f32` without integer/float `as` casts by formatting to a stack
-/// buffer and parsing via Eisel-Lemire exact rounding.
-fn f64_to_f32_no_cast(v: f64) -> Option<f32> {
-    if !v.is_finite() {
-        return None;
-    }
-    let mut buf = FixedString::<64>::new();
-    write!(buf, "{v}").ok()?;
-    let parsed = buf.as_str().parse::<f32>().ok()?;
-    if parsed.is_finite() { Some(parsed) } else { None }
 }
 
 /// Convert a `blaze_data::Int` to `f32` without `as` casts.
@@ -225,46 +212,166 @@ fn int_to_f64_no_cast(n: blaze_data::Int) -> Option<f64> {
     if parsed.is_finite() { Some(parsed) } else { None }
 }
 
-macro_rules! impl_reflect_from_value_primitive {
-    ($($ty:ty),+ $(,)?) => {
-        $(
-            impl ReflectComponent for $ty {
-                #[inline]
-                fn reflect_to_value<A: Allocator + Copy>(
-                    &self,
-                    alloc: A,
-                ) -> Result<Value<A>, ReflectError> {
-                    Ok(ToValue::to_value(self, alloc))
-                }
-
-                #[inline]
-                fn reflect_from_cursor<A: Allocator + Copy>(
-                    cursor: &Cursor<'_, '_, A>,
-                ) -> Result<Self, ShapeError<A>> {
-                    <Self as FromValue<A>>::from_value(cursor)
-                }
-
-                #[inline]
-                fn schema<A: Allocator + Copy>(alloc: A) -> Result<Value<A>, AllocFailure> {
-                    primitive_schema(stringify!($ty), alloc)
-                }
-            }
-        )+
-    };
+impl ReflectComponent for bool {
+    #[inline]
+    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
+        Ok(ToValue::to_value(self, alloc))
+    }
+    #[inline]
+    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        <Self as FromValue<Alloc<'a>>>::from_value(cursor)
+    }
+    #[inline]
+    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
+        primitive_schema("bool")
+    }
 }
 
-impl_reflect_from_value_primitive!(bool, i8, i16, i32, i64, u8, u16, u32, u64, usize);
+impl ReflectComponent for i8 {
+    #[inline]
+    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
+        Ok(ToValue::to_value(self, alloc))
+    }
+    #[inline]
+    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        <Self as FromValue<Alloc<'a>>>::from_value(cursor)
+    }
+    #[inline]
+    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
+        primitive_schema("i8")
+    }
+}
+
+impl ReflectComponent for i16 {
+    #[inline]
+    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
+        Ok(ToValue::to_value(self, alloc))
+    }
+    #[inline]
+    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        <Self as FromValue<Alloc<'a>>>::from_value(cursor)
+    }
+    #[inline]
+    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
+        primitive_schema("i16")
+    }
+}
+
+impl ReflectComponent for i32 {
+    #[inline]
+    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
+        Ok(ToValue::to_value(self, alloc))
+    }
+    #[inline]
+    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        <Self as FromValue<Alloc<'a>>>::from_value(cursor)
+    }
+    #[inline]
+    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
+        primitive_schema("i32")
+    }
+}
+
+impl ReflectComponent for i64 {
+    #[inline]
+    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
+        Ok(ToValue::to_value(self, alloc))
+    }
+    #[inline]
+    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        <Self as FromValue<Alloc<'a>>>::from_value(cursor)
+    }
+    #[inline]
+    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
+        primitive_schema("i64")
+    }
+}
+
+impl ReflectComponent for u8 {
+    #[inline]
+    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
+        Ok(ToValue::to_value(self, alloc))
+    }
+    #[inline]
+    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        <Self as FromValue<Alloc<'a>>>::from_value(cursor)
+    }
+    #[inline]
+    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
+        primitive_schema("u8")
+    }
+}
+
+impl ReflectComponent for u16 {
+    #[inline]
+    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
+        Ok(ToValue::to_value(self, alloc))
+    }
+    #[inline]
+    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        <Self as FromValue<Alloc<'a>>>::from_value(cursor)
+    }
+    #[inline]
+    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
+        primitive_schema("u16")
+    }
+}
+
+impl ReflectComponent for u32 {
+    #[inline]
+    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
+        Ok(ToValue::to_value(self, alloc))
+    }
+    #[inline]
+    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        <Self as FromValue<Alloc<'a>>>::from_value(cursor)
+    }
+    #[inline]
+    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
+        primitive_schema("u32")
+    }
+}
+
+impl ReflectComponent for u64 {
+    #[inline]
+    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
+        Ok(ToValue::to_value(self, alloc))
+    }
+    #[inline]
+    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        <Self as FromValue<Alloc<'a>>>::from_value(cursor)
+    }
+    #[inline]
+    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
+        primitive_schema("u64")
+    }
+}
+
+impl ReflectComponent for usize {
+    #[inline]
+    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
+        Ok(ToValue::to_value(self, alloc))
+    }
+    #[inline]
+    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        <Self as FromValue<Alloc<'a>>>::from_value(cursor)
+    }
+    #[inline]
+    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
+        primitive_schema("usize")
+    }
+}
 
 impl ReflectComponent for isize {
     #[inline]
-    fn reflect_to_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, ReflectError> {
+    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
         Ok(ToValue::to_value(self, alloc))
     }
 
     #[inline]
-    fn reflect_from_cursor<A: Allocator + Copy>(
-        cursor: &Cursor<'_, '_, A>,
-    ) -> Result<Self, ShapeError<A>> {
+    fn reflect_from_cursor<'a>(
+        cursor: &Cursor<'_, '_, Alloc<'a>>,
+    ) -> Result<Self, ShapeError<Alloc<'a>>> {
         let n = cursor.value().as_int().ok_or_else(|| cursor.expected(Kind::Int))?;
         n.as_i64()
             .and_then(|v| isize::try_from(v).ok())
@@ -272,46 +379,51 @@ impl ReflectComponent for isize {
     }
 
     #[inline]
-    fn schema<A: Allocator + Copy>(alloc: A) -> Result<Value<A>, AllocFailure> {
-        primitive_schema("isize", alloc)
+    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
+        primitive_schema("isize")
     }
 }
 
 impl ReflectComponent for f32 {
     #[inline]
-    fn reflect_to_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, ReflectError> {
+    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
         Ok(ToValue::to_value(self, alloc))
     }
 
     #[inline]
-    fn reflect_from_cursor<A: Allocator + Copy>(
-        cursor: &Cursor<'_, '_, A>,
-    ) -> Result<Self, ShapeError<A>> {
+    fn reflect_from_cursor<'a>(
+        cursor: &Cursor<'_, '_, Alloc<'a>>,
+    ) -> Result<Self, ShapeError<Alloc<'a>>> {
         match cursor.value() {
             Value::Float(f) => f64_to_f32_no_cast(*f)
                 .ok_or_else(|| cursor.error(Shape::OutOfRange { ty: "f32" })),
             Value::Int(n) => int_to_f32_no_cast(*n)
                 .ok_or_else(|| cursor.error(Shape::OutOfRange { ty: "f32" })),
-            _ => Err(cursor.expected(Kind::Float)),
+            Value::Null
+            | Value::Bool(_)
+            | Value::Text(_)
+            | Value::Bytes(_)
+            | Value::List(_)
+            | Value::Map(_) => Err(cursor.expected(Kind::Float)),
         }
     }
 
     #[inline]
-    fn schema<A: Allocator + Copy>(alloc: A) -> Result<Value<A>, AllocFailure> {
-        primitive_schema("f32", alloc)
+    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
+        primitive_schema("f32")
     }
 }
 
 impl ReflectComponent for f64 {
     #[inline]
-    fn reflect_to_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, ReflectError> {
+    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
         Ok(ToValue::to_value(self, alloc))
     }
 
     #[inline]
-    fn reflect_from_cursor<A: Allocator + Copy>(
-        cursor: &Cursor<'_, '_, A>,
-    ) -> Result<Self, ShapeError<A>> {
+    fn reflect_from_cursor<'a>(
+        cursor: &Cursor<'_, '_, Alloc<'a>>,
+    ) -> Result<Self, ShapeError<Alloc<'a>>> {
         match cursor.value() {
             Value::Float(f) => {
                 if f.is_finite() {
@@ -322,27 +434,32 @@ impl ReflectComponent for f64 {
             }
             Value::Int(n) => int_to_f64_no_cast(*n)
                 .ok_or_else(|| cursor.error(Shape::OutOfRange { ty: "f64" })),
-            _ => Err(cursor.expected(Kind::Float)),
+            Value::Null
+            | Value::Bool(_)
+            | Value::Text(_)
+            | Value::Bytes(_)
+            | Value::List(_)
+            | Value::Map(_) => Err(cursor.expected(Kind::Float)),
         }
     }
 
     #[inline]
-    fn schema<A: Allocator + Copy>(alloc: A) -> Result<Value<A>, AllocFailure> {
-        primitive_schema("f64", alloc)
+    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
+        primitive_schema("f64")
     }
 }
 
 impl<T: ReflectComponent> ReflectComponent for Option<T> {
-    fn reflect_to_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, ReflectError> {
+    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
         match self {
-            Some(v) => v.reflect_to_value(alloc),
+            Some(v) => v.reflect_to_value(),
             None => Ok(Value::Null),
         }
     }
 
-    fn reflect_from_cursor<A: Allocator + Copy>(
-        cursor: &Cursor<'_, '_, A>,
-    ) -> Result<Self, ShapeError<A>> {
+    fn reflect_from_cursor<'a>(
+        cursor: &Cursor<'_, '_, Alloc<'a>>,
+    ) -> Result<Self, ShapeError<Alloc<'a>>> {
         if cursor.is_null() {
             Ok(None)
         } else {
@@ -350,24 +467,24 @@ impl<T: ReflectComponent> ReflectComponent for Option<T> {
         }
     }
 
-    fn schema<A: Allocator + Copy>(alloc: A) -> Result<Value<A>, AllocFailure> {
+    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
         let mut map = Map::new_in(alloc);
         let _ = map.insert(
             OwnString::try_from_str_in("kind", alloc)?,
             Value::Text(OwnString::try_from_str_in("option", alloc)?),
         );
-        let _ = map.insert(OwnString::try_from_str_in("inner", alloc)?, T::schema(alloc)?);
+        let _ = map.insert(OwnString::try_from_str_in("inner", alloc)?, T::schema()?);
         Ok(Value::Map(map))
     }
 }
 
 /// Build a canonical struct schema:
 /// `{"kind": "struct", "name": "<Name>", "fields": [{"name": "x", "type": "f32"}, ...]}`.
-pub fn struct_schema<A: Allocator + Copy>(
+pub fn struct_schema<'a>(
     name: &str,
     fields: &[(&str, &str)],
-    alloc: A,
-) -> Result<Value<A>, AllocFailure> {
+) -> Result<Value<Alloc<'a>>, AllocFailure>
+using alloc: Alloc<'a> {
     let mut root = Map::new_in(alloc);
     let _ = root.insert(
         OwnString::try_from_str_in("kind", alloc)?,
@@ -395,23 +512,22 @@ pub fn struct_schema<A: Allocator + Copy>(
 }
 
 /// Build a canonical struct schema [`Value`] directly from a deterministic [`TypeReflect`]
-/// descriptor (preserving `"name"`/`"type"` for Flecs Explorer alongside `"tag"`, `"index"`,
-/// `"offset"`, `"size"`, and `"align"`).
+/// descriptor.
 #[inline]
-pub fn struct_schema_from_reflect<A: Allocator + Copy>(
+pub fn struct_schema_from_reflect<'a>(
     reflect: &TypeReflect,
-    alloc: A,
-) -> Result<Value<A>, AllocFailure> {
+) -> Result<Value<Alloc<'a>>, AllocFailure>
+using alloc: Alloc<'a> {
     reflect.to_schema_value(alloc)
 }
 
 /// Build a canonical single-field newtype struct schema:
 /// `{"kind": "newtype", "name": "<Name>", "type": "<Inner>"}`.
-pub fn newtype_schema<A: Allocator + Copy>(
+pub fn newtype_schema<'a>(
     name: &str,
     inner_type: &str,
-    alloc: A,
-) -> Result<Value<A>, AllocFailure> {
+) -> Result<Value<Alloc<'a>>, AllocFailure>
+using alloc: Alloc<'a> {
     let mut root = Map::new_in(alloc);
     let _ = root.insert(
         OwnString::try_from_str_in("kind", alloc)?,
