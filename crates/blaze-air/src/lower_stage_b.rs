@@ -1637,8 +1637,34 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                     ConstKind::Scalar { bits } => self.constant(row.ty, bits),
                     ConstKind::FnItem { .. } if self.local_layout(row.ty)?.size == 0 => Ok(ZST),
                     ConstKind::Item { .. } | ConstKind::Anon(_) => self.symbolic_constant(id, row.ty),
-                    ConstKind::Promoted(_) | ConstKind::StaticAddr(_) => {
+                    ConstKind::Promoted(_) => {
                         self.cx.constant_address(&mut self.builder, id)
+                    }
+                    ConstKind::StaticAddr(_) => {
+                        let addr = self.cx.constant_address(&mut self.builder, id)?;
+                        let layout = self.local_layout(row.ty)?;
+                        let ptr_bytes = u64::from(self.opts.ptr_bits / 8);
+                        match layout.ty {
+                            Some(Ty::PTR) => Ok(addr),
+                            Some(ty)
+                                if !ty.is_float()
+                                    && !ty.is_vector()
+                                    && ty.bits(self.opts.ptr_bits) == self.opts.ptr_bits =>
+                            {
+                                Ok(self.builder.convert(Op::Expose, Flags::NONE, ty, addr))
+                            }
+                            None if layout.size == ptr_bytes => {
+                                let size = u32::try_from(layout.size)
+                                    .map_err(|_| StageBError::Layout { ty: row.ty })?;
+                                let align = align_log(layout.align)
+                                    .ok_or(StageBError::Layout { ty: row.ty })?;
+                                let slot = self.builder.slot(size, align, SlotKind::Temp);
+                                let temp = self.builder.slot_addr(slot);
+                                self.store_mem(addr, temp, 0);
+                                Ok(temp)
+                            }
+                            _ => Err(StageBError::Layout { ty: row.ty }),
+                        }
                     }
                     ConstKind::Bytes(bytes) | ConstKind::CStr(bytes) => {
                         let data = &self.view.data[index_range(bytes)];
@@ -4061,6 +4087,149 @@ mod tests {
                 return Err(Broken::Oracle(DispatchOracle::Coroutine));
             }
             Ok(())
+        }
+    }
+
+    struct StaticAddrFacts;
+
+    impl StageBLowerCx for StaticAddrFacts {
+        fn layout_of(&mut self, ty: AirTy, tys: &PortableTys) -> Result<TypeLayout<'_>, StageBError> {
+            let (size, align, kind) = match tys.get(ty) {
+                Some(PortableTy::U8) => (1, 1, LayoutKind::Scalar(Ty::I8)),
+                Some(PortableTy::Usize) => (8, 8, LayoutKind::Scalar(Ty::I64)),
+                Some(PortableTy::RawConst(_)) => (8, 8, LayoutKind::Scalar(Ty::PTR)),
+                Some(PortableTy::Adt { .. }) => (8, 8, LayoutKind::Aggregate),
+                _ => return Err(StageBError::Layout { ty }),
+            };
+            Ok(TypeLayout { size, align, stride: size, kind, fields: &[] })
+        }
+
+        fn needs_drop(&mut self, _: AirTy, _: &PortableTys) -> NeedsDrop {
+            NeedsDrop::No
+        }
+
+        fn call_pass(&mut self, ty: AirTy, tys: &PortableTys, _: CallAbi) -> Result<CallPass, StageBError> {
+            match tys.get(ty) {
+                Some(PortableTy::Adt { .. }) => Ok(CallPass::Scalar { ty: Ty::I64, ext: Ext::None, aggregate: true }),
+                Some(PortableTy::Usize) => Ok(CallPass::Scalar { ty: Ty::I64, ext: Ext::None, aggregate: false }),
+                Some(PortableTy::RawConst(_)) => Ok(CallPass::Scalar { ty: Ty::PTR, ext: Ext::None, aggregate: false }),
+                _ => Err(StageBError::Layout { ty }),
+            }
+        }
+
+        fn witness_for(&mut self, _: CalleeId, _: &PortableTys) -> WitnessPlan {
+            WitnessPlan::Unavailable
+        }
+
+        fn constant_address<A: Allocator + Clone, S: Sink<A>>(
+            &mut self,
+            builder: &mut Builder<A, S>,
+            _: ConstId,
+        ) -> Result<Ssa, StageBError> {
+            let reference = builder.reference(RefKind::Static, 0);
+            Ok(builder.data_addr(reference))
+        }
+    }
+
+    #[test]
+    fn static_addr_aggregate_enum_stores_address_without_deref() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            // 1. Pointer-sized aggregate/niche-enum `ConstKind::StaticAddr` (the exact layout of
+            //    `Option<unsafe extern "C" fn(...)>` for `#[linkage = "extern_weak"]` statics):
+            //    MUST store `data_addr` into a temp slot rather than copying bytes FROM `data_addr`.
+            let mut types = PortableTys::new();
+            let opt_fn = types.push(PortableTy::Adt { item: ItemId(0), args: EMPTY });
+            let mut body = AirBodyBuilder::new(types);
+            body.refs.push(crate::tys::RefEntry::new(
+                blaze_ids::Fingerprint(1),
+                EMPTY,
+                0,
+                crate::tys::ref_kind::STATIC,
+                0,
+            ));
+            let ret = add_local(&mut body, opt_fn, LocalKind::Return);
+            body.consts.push(ConstDecl { ty: opt_fn, kind: ConstKind::StaticAddr(ItemId(0)) });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: ret,
+                value: Value::Use(Operand::Const(ConstId(0))),
+            });
+            add_statement(&mut body, StmtKind::Return);
+            end_block(&mut body, 0);
+            let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
+            let lowered = lower_stage_a_to_b(&body.verify().unwrap(), &mut StaticAddrFacts, OPTS).unwrap();
+            let text = blaze_lir::print(lowered.view());
+            let addr_val = text
+                .lines()
+                .find_map(|line| {
+                    line.contains("data_addr")
+                        .then(|| line.trim().split_whitespace().next())
+                        .flatten()
+                })
+                .expect("expected data_addr in LIR");
+            let reads_sym_bytes = text.lines().any(|line| {
+                (line.contains("load") || line.contains("memcpy") || line.contains("memmove"))
+                    && line.contains(addr_val)
+            });
+            assert!(
+                !reads_sym_bytes,
+                "ConstKind::StaticAddr for pointer-sized enum/aggregate must store `{addr_val}` into a slot, never read bytes from `[{addr_val}]`:\n{text}"
+            );
+            assert!(
+                text.lines().any(|line| line.contains("store") && line.contains(addr_val)),
+                "expected store of `{addr_val}` into temp slot:\n{text}"
+            );
+
+            // 2. Pointer-typed `ConstKind::StaticAddr` (`*const u8`): returns `data_addr` directly.
+            let mut types = PortableTys::new();
+            let byte = types.push(PortableTy::U8);
+            let ptr_ty = types.push(PortableTy::RawConst(byte));
+            let mut body = AirBodyBuilder::new(types);
+            body.refs.push(crate::tys::RefEntry::new(
+                blaze_ids::Fingerprint(2),
+                EMPTY,
+                0,
+                crate::tys::ref_kind::STATIC,
+                0,
+            ));
+            let ret = add_local(&mut body, ptr_ty, LocalKind::Return);
+            body.consts.push(ConstDecl { ty: ptr_ty, kind: ConstKind::StaticAddr(ItemId(0)) });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: ret,
+                value: Value::Use(Operand::Const(ConstId(0))),
+            });
+            add_statement(&mut body, StmtKind::Return);
+            end_block(&mut body, 0);
+            let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
+            let lowered = lower_stage_a_to_b(&body.verify().unwrap(), &mut StaticAddrFacts, OPTS).unwrap();
+            let text = blaze_lir::print(lowered.view());
+            assert!(text.contains("data_addr"), "expected data_addr:\n{text}");
+            assert!(!text.contains("load"), "pointer StaticAddr must not dereference:\n{text}");
+
+            // 3. Pointer-width integer `ConstKind::StaticAddr` (`usize`): converts via `ptrtoint`.
+            let mut types = PortableTys::new();
+            let usize_ty = types.push(PortableTy::Usize);
+            let mut body = AirBodyBuilder::new(types);
+            body.refs.push(crate::tys::RefEntry::new(
+                blaze_ids::Fingerprint(3),
+                EMPTY,
+                0,
+                crate::tys::ref_kind::STATIC,
+                0,
+            ));
+            let ret = add_local(&mut body, usize_ty, LocalKind::Return);
+            body.consts.push(ConstDecl { ty: usize_ty, kind: ConstKind::StaticAddr(ItemId(0)) });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: ret,
+                value: Value::Use(Operand::Const(ConstId(0))),
+            });
+            add_statement(&mut body, StmtKind::Return);
+            end_block(&mut body, 0);
+            let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
+            let lowered = lower_stage_a_to_b(&body.verify().unwrap(), &mut StaticAddrFacts, OPTS).unwrap();
+            let text = blaze_lir::print(lowered.view());
+            assert!(text.contains("data_addr"), "expected data_addr:\n{text}");
+            assert!(text.contains("expose"), "expected expose for usize StaticAddr:\n{text}");
         }
     }
 }
