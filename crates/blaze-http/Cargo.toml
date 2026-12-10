@@ -1,6 +1,6 @@
 [package]
 name = "blaze-http"
-description = "blaze's HTTP: an HTTP/1.1 client and an HTTP/3 WebTransport endpoint, each a sans-IO core (deadlines on an injected clock; TLS through rustls, QUIC through quinn-proto), driven on blaze-core's effects"
+description = "blaze's HTTP: an HTTP/1.1 client (over native zero-third-party-deps blaze-tls) and an optional HTTP/3 WebTransport endpoint (over quinn-proto), each a sans-IO core driven on blaze-core's effects"
 publish = false
 
 version.workspace = true
@@ -30,15 +30,18 @@ blaze-deflate.workspace = true
 blaze-h1.workspace = true
 # Addresses: blaze's checked URL and host-and-port, ASCII only, userinfo refused.
 blaze-url.workspace = true
-# TLS, sans-IO (`ClientConnection` driven by hand), on rustls's pure-Rust blaze-pqc provider.
-rustls.workspace = true
+# Native zero-third-party-deps TLS 1.3 client & X.509 v3 verifier over blaze-pqc.
+blaze-tls.workspace = true
+# OS secure random for native TLS 1.3 client handshakes.
+blaze-sys.workspace = true
 # QUIC under h3: quinn-proto's sans-IO endpoint and connections, on rustls with blaze-pqc. Under `h3`.
+rustls = { workspace = true, optional = true }
 quinn-proto = { workspace = true, optional = true }
 
 [features]
-# HTTP/3 and WebTransport (`h3`): quinn-proto and `bytes`. Off for a program that only fetches
-# over HTTP/1.1 (blaze's binary), whose closure is then the TLS stack alone.
-h3 = ["dep:quinn-proto", "dep:bytes"]
+# HTTP/3 and WebTransport (`h3`): quinn-proto, rustls, and `bytes`. Off for a program that only
+# fetches over HTTP/1.1 (blaze's binary), whose closure has ZERO third-party crates.
+h3 = ["dep:quinn-proto", "dep:bytes", "dep:rustls"]
 
 [dev-dependencies]
 # The tests' allocator: `blaze_own::testing::heap()`, never the global heap named in place.
@@ -47,6 +50,8 @@ blaze-own = { workspace = true, features = ["testing"] }
 blaze-pqc.workspace = true
 # The driver loop's simulation under scheduled wakes (`driver/tests.rs`).
 blaze-sim.workspace = true
+# In-memory TLS 1.3 server for independent interoperability tests against `blaze-tls`.
+rustls.workspace = true
 
 [lints]
 workspace = true

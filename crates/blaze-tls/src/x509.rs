@@ -1,0 +1,1280 @@
+//! Pure `#![no_std]`, zero-`unsafe`, zero-allocation ASN.1 DER cursor and X.509 v3
+//! certificate chain + RFC 6125 hostname verifier.
+//!
+//! Replaces `untrusted` + `rustls-webpki` + `rustls-pki-types` using `blaze-pqc::{nist_ecc, rsa}`
+//! and `blaze-ed25519`.
+
+#![blaze::sans_io]
+
+use core::fmt;
+use core::net::IpAddr;
+
+use blaze_pqc::nist_ecc::{
+    p256_verify_ecdsa_sha256, p256_verify_ecdsa_sha384, p384_verify_ecdsa_sha256,
+    p384_verify_ecdsa_sha384,
+};
+use blaze_pqc::rsa::{MAX_RSA_BYTES, RsaHash, rsa_verify_pkcs1v15, rsa_verify_pss};
+
+use crate::error::{TlsError, X509Error};
+
+/// Maximum certificate chain depth verified (leaf + intermediates -> root).
+pub const MAX_CHAIN_DEPTH: usize = 8;
+
+/// Maximum RSA SPKI DER size accepted (8192-bit modulus + DER wrapper overhead).
+pub const MAX_RSA_SPKI_LEN: usize = MAX_RSA_BYTES + 64;
+
+/// Default maximum number of roots in the inline `#![no_std]` [`RootCertStore`].
+pub const INLINE_MAX_ROOTS: usize = 16;
+
+/// Default inline DER byte capacity of [`RootCertStore`].
+pub const INLINE_ROOT_BYTES: usize = 24_576;
+
+// ---------------------------------------------------------------------------
+// ASN.1 DER Tags & OIDs
+// ---------------------------------------------------------------------------
+
+const TAG_BOOLEAN: u8 = 0x01;
+const TAG_INTEGER: u8 = 0x02;
+const TAG_BIT_STRING: u8 = 0x03;
+const TAG_OCTET_STRING: u8 = 0x04;
+const TAG_NULL: u8 = 0x05;
+const TAG_OID: u8 = 0x06;
+const TAG_UTC_TIME: u8 = 0x17;
+const TAG_GENERALIZED_TIME: u8 = 0x18;
+const TAG_SEQUENCE: u8 = 0x30;
+
+// Signature Algorithm OIDs (raw DER value bytes, without tag/len):
+// 1.3.101.112 (Ed25519)
+const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
+// 1.2.840.10045.4.3.2 (ecdsa-with-SHA256)
+const OID_ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+// 1.2.840.10045.4.3.3 (ecdsa-with-SHA384)
+const OID_ECDSA_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+// 1.2.840.113549.1.1.1 (rsaEncryption)
+const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+// 1.2.840.113549.1.1.10 (id-RSASSA-PSS)
+const OID_RSA_PSS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
+// 1.2.840.113549.1.1.8 (id-mgf1)
+const OID_MGF1: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08];
+// 1.2.840.113549.1.1.11 (sha256WithRSAEncryption)
+const OID_RSA_PKCS1_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+// 1.2.840.113549.1.1.12 (sha384WithRSAEncryption)
+const OID_RSA_PKCS1_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+// 1.2.840.113549.1.1.13 (sha512WithRSAEncryption)
+const OID_RSA_PKCS1_SHA512: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
+
+// Hash OIDs for RSASSA-PSS parameters:
+// 2.16.840.1.101.3.4.2.1 (SHA-256)
+const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+// 2.16.840.1.101.3.4.2.2 (SHA-384)
+const OID_SHA384: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+// 2.16.840.1.101.3.4.2.3 (SHA-512)
+const OID_SHA512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
+
+// SPKI EC Public Key & Named Curves:
+// 1.2.840.10045.2.1 (id-ecPublicKey)
+const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+// 1.2.840.10045.3.1.7 (prime256v1 / secp256r1)
+const OID_SECP256R1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+// 1.3.132.0.34 (secp384r1)
+const OID_SECP384R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
+
+// X.509 v3 Extension OIDs:
+// 2.5.29.15 (keyUsage)
+const OID_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
+// 2.5.29.17 (subjectAltName)
+const OID_EXT_SAN: &[u8] = &[0x55, 0x1d, 0x11];
+// 2.5.29.19 (basicConstraints)
+const OID_EXT_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
+// 2.5.29.37 (extKeyUsage)
+const OID_EXT_EKU: &[u8] = &[0x55, 0x1d, 0x25];
+// 2.5.29.32 (certificatePolicies) — widely marked critical by public CAs; policy-neutral here
+const OID_EXT_CERT_POLICIES: &[u8] = &[0x55, 0x1d, 0x20];
+// 1.3.6.1.5.5.7.3.1 (id-kp-serverAuth)
+const OID_EKU_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+// 2.5.29.37.0 (anyExtendedKeyUsage)
+const OID_EKU_ANY: &[u8] = &[0x55, 0x1d, 0x25, 0x00];
+
+// ---------------------------------------------------------------------------
+// Bounded Zero-Panic Canonical ASN.1 DER Cursor
+// ---------------------------------------------------------------------------
+
+/// Bounded, zero-panic, zero-allocation canonical ASN.1 DER cursor (replaces `untrusted`).
+#[derive(Clone, Copy, Debug)]
+pub struct DerCursor<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> DerCursor<'a> {
+    /// Wrap a DER byte slice.
+    #[inline]
+    #[must_use]
+    pub const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes }
+    }
+
+    /// Whether all bytes have been consumed.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Remaining unconsumed bytes.
+    #[inline]
+    #[must_use]
+    pub const fn remaining(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Peek the next tag byte without advancing.
+    #[inline]
+    #[must_use]
+    pub fn peek_tag(&self) -> Option<u8> {
+        self.bytes.first().copied()
+    }
+
+    /// Require that no trailing bytes remain.
+    #[inline]
+    pub fn expect_empty(&self) -> Result<(), X509Error> {
+        if self.bytes.is_empty() { Ok(()) } else { Err(X509Error::TrailingData) }
+    }
+
+    /// Read one canonical DER TLV, returning `(tag, value_slice, full_tlv_slice)`.
+    pub fn read_tlv(&mut self) -> Result<(u8, &'a [u8], &'a [u8]), X509Error> {
+        let start = self.bytes;
+        let (&tag, rest) = start.split_first().ok_or(X509Error::UnexpectedEof)?;
+        let (&len_byte, rest) = rest.split_first().ok_or(X509Error::UnexpectedEof)?;
+
+        let (len, after_len) = if len_byte < 0x80 {
+            (usize::from(len_byte), rest)
+        } else {
+            let num_octets = usize::from(len_byte & 0x7f);
+            if num_octets == 0 || num_octets > 4 {
+                return Err(X509Error::InvalidDerLength);
+            }
+            let (len_bytes, tail) =
+                rest.split_at_checked(num_octets).ok_or(X509Error::UnexpectedEof)?;
+            // Canonical DER: no leading zero octet in long-form length.
+            if len_bytes[0] == 0 {
+                return Err(X509Error::InvalidDerLength);
+            }
+            let mut val = 0usize;
+            for &b in len_bytes {
+                val = (val << 8) | usize::from(b);
+            }
+            // Canonical DER: long form only allowed for lengths >= 128.
+            if val < 0x80 {
+                return Err(X509Error::InvalidDerLength);
+            }
+            (val, tail)
+        };
+
+        let (value, tail) = after_len.split_at_checked(len).ok_or(X509Error::UnexpectedEof)?;
+        let consumed = start.len() - tail.len();
+        let whole = &start[..consumed];
+        self.bytes = tail;
+        Ok((tag, value, whole))
+    }
+
+    /// Read a TLV and require its tag equals `expected`, returning `(value_slice, whole_tlv)`.
+    pub fn expect_tag(&mut self, expected: u8) -> Result<(&'a [u8], &'a [u8]), X509Error> {
+        let (tag, value, whole) = self.read_tlv()?;
+        if tag != expected {
+            return Err(X509Error::UnexpectedTag { expected, got: tag });
+        }
+        Ok((value, whole))
+    }
+
+    /// Read a `SEQUENCE` and return a sub-cursor over its inner contents plus its full TLV slice.
+    pub fn read_sequence(&mut self) -> Result<(DerCursor<'a>, &'a [u8]), X509Error> {
+        let (value, whole) = self.expect_tag(TAG_SEQUENCE)?;
+        Ok((DerCursor::new(value), whole))
+    }
+
+    /// Read an `OBJECT IDENTIFIER` value slice (raw DER OID content bytes).
+    pub fn read_oid(&mut self) -> Result<&'a [u8], X509Error> {
+        let (value, _) = self.expect_tag(TAG_OID)?;
+        if value.is_empty() {
+            return Err(X509Error::InvalidOid);
+        }
+        Ok(value)
+    }
+
+    /// Read an `OCTET STRING` value slice.
+    pub fn read_octet_string(&mut self) -> Result<&'a [u8], X509Error> {
+        let (value, _) = self.expect_tag(TAG_OCTET_STRING)?;
+        Ok(value)
+    }
+
+    /// Read a `BIT STRING` requiring 0 unused bits (standard for keys and signatures).
+    pub fn read_bit_string_zero_unused(&mut self) -> Result<&'a [u8], X509Error> {
+        let (value, _) = self.expect_tag(TAG_BIT_STRING)?;
+        let (&unused, bits) = value.split_first().ok_or(X509Error::InvalidBitString)?;
+        if unused != 0 {
+            return Err(X509Error::InvalidBitString);
+        }
+        Ok(bits)
+    }
+
+    /// Read a `BIT STRING` returning `(unused_bits, raw_bytes)` (used for `KeyUsage`).
+    pub fn read_bit_string_raw(&mut self) -> Result<(u8, &'a [u8]), X509Error> {
+        let (value, _) = self.expect_tag(TAG_BIT_STRING)?;
+        let (&unused, bits) = value.split_first().ok_or(X509Error::InvalidBitString)?;
+        if unused > 7 || (bits.is_empty() && unused != 0) {
+            return Err(X509Error::InvalidBitString);
+        }
+        Ok((unused, bits))
+    }
+
+    /// Read a canonical DER `BOOLEAN` (`0x00` = false, `0xFF` = true).
+    pub fn read_bool(&mut self) -> Result<bool, X509Error> {
+        let (value, _) = self.expect_tag(TAG_BOOLEAN)?;
+        match value {
+            [0x00] => Ok(false),
+            [0xff] => Ok(true),
+            _ => Err(X509Error::InvalidExtension("boolean")),
+        }
+    }
+
+    /// Read a canonical DER non-negative small integer (`INTEGER` fitting in `u8`).
+    pub fn read_small_uint_u8(&mut self) -> Result<u8, X509Error> {
+        let (value, _) = self.expect_tag(TAG_INTEGER)?;
+        match value {
+            [b] if *b < 0x80 => Ok(*b),
+            [0x00, b] if *b >= 0x80 => Ok(*b),
+            _ => Err(X509Error::InvalidExtension("integer")),
+        }
+    }
+
+    /// Read a DER `INTEGER` validating minimal canonical encoding (returning raw content bytes).
+    pub fn read_integer(&mut self) -> Result<&'a [u8], X509Error> {
+        let (value, _) = self.expect_tag(TAG_INTEGER)?;
+        if value.is_empty() {
+            return Err(X509Error::InvalidDerLength);
+        }
+        if value.len() >= 2
+            && ((value[0] == 0x00 && value[1] < 0x80) || (value[0] == 0xff && value[1] >= 0x80))
+        {
+            return Err(X509Error::InvalidDerLength);
+        }
+        Ok(value)
+    }
+
+    /// Read an optional NULL parameter; rejects any non-NULL trailing bytes.
+    pub fn read_optional_null_and_end(&mut self) -> Result<(), X509Error> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let (val, _) = self.expect_tag(TAG_NULL)?;
+        if !val.is_empty() {
+            return Err(X509Error::InvalidDerLength);
+        }
+        self.expect_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validated Server Name (DNS Name or IP Address) — Zero Allocation
+// ---------------------------------------------------------------------------
+
+/// Validated TLS server name (DNS hostname or literal IP address) for SNI and SAN matching.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ServerName {
+    /// Lowercased ASCII DNS hostname (1..=253 bytes, no trailing dot).
+    DnsName { bytes: [u8; 255], len: u8 },
+    /// Literal IPv4 or IPv6 address (never sent in SNI per RFC 6066 §3; matched against IP SANs).
+    IpAddress(IpAddr),
+}
+
+impl ServerName {
+    /// Parse and validate a host string (DNS name or IPv4/IPv6 literal without brackets).
+    pub fn try_from_str(host: &str) -> Result<Self, TlsError> {
+        if host.is_empty() {
+            return Err(TlsError::InvalidServerName);
+        }
+        // Accept literal IPv4 / IPv6 addresses.
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(Self::IpAddress(ip));
+        }
+
+        // Strip at most one trailing DNS root dot.
+        let trimmed = host.strip_suffix('.').unwrap_or(host);
+        if trimmed.is_empty() || trimmed.len() > 253 {
+            return Err(TlsError::InvalidServerName);
+        }
+
+        let mut bytes = [0u8; 255];
+        let mut label_len = 0usize;
+        let mut prev_dot = true;
+        for (i, &b) in trimmed.as_bytes().iter().enumerate() {
+            if b == b'.' {
+                if prev_dot || label_len > 63 {
+                    return Err(TlsError::InvalidServerName);
+                }
+                bytes[i] = b'.';
+                label_len = 0;
+                prev_dot = true;
+            } else if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                bytes[i] = b.to_ascii_lowercase();
+                label_len += 1;
+                prev_dot = false;
+            } else {
+                return Err(TlsError::InvalidServerName);
+            }
+        }
+        if prev_dot || label_len > 63 {
+            return Err(TlsError::InvalidServerName);
+        }
+        let len = u8::try_from(trimmed.len()).map_err(|_| TlsError::InvalidServerName)?;
+        Ok(Self::DnsName { bytes, len })
+    }
+
+    /// Borrow the normalized DNS hostname if this is a [`ServerName::DnsName`].
+    #[must_use]
+    pub fn as_dns_str(&self) -> Option<&str> {
+        match self {
+            Self::DnsName { bytes, len } => {
+                core::str::from_utf8(&bytes[..usize::from(*len)]).ok()
+            }
+            Self::IpAddress(_) => None,
+        }
+    }
+}
+
+impl fmt::Debug for ServerName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DnsName { bytes, len } => {
+                let s = core::str::from_utf8(&bytes[..usize::from(*len)]).unwrap_or("<dns>");
+                write!(f, "ServerName::DnsName({s:?})")
+            }
+            Self::IpAddress(ip) => write!(f, "ServerName::IpAddress({ip})"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Keys, Signature Algorithms, and X.509 Extensions
+// ---------------------------------------------------------------------------
+
+/// Borrowed SubjectPublicKeyInfo key material.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PublicKey<'a> {
+    Ed25519([u8; 32]),
+    EcdsaP256(&'a [u8]),
+    EcdsaP384(&'a [u8]),
+    Rsa(&'a [u8]),
+}
+
+/// Owned copy of a verified leaf certificate's public key (proof token for `CertificateVerify`).
+#[derive(Clone, Debug)]
+pub enum OwnedPublicKey {
+    Ed25519([u8; 32]),
+    EcdsaP256([u8; 65]),
+    EcdsaP384([u8; 97]),
+    Rsa { der: [u8; MAX_RSA_SPKI_LEN], len: usize },
+}
+
+impl OwnedPublicKey {
+    /// Copy a borrowed [`PublicKey`] into an owned fixed-size buffer.
+    pub fn from_borrowed(pk: PublicKey<'_>) -> Result<Self, X509Error> {
+        match pk {
+            PublicKey::Ed25519(k) => Ok(Self::Ed25519(k)),
+            PublicKey::EcdsaP256(bytes) => {
+                let arr: [u8; 65] = bytes.try_into().map_err(|_| X509Error::InvalidPublicKey)?;
+                Ok(Self::EcdsaP256(arr))
+            }
+            PublicKey::EcdsaP384(bytes) => {
+                let arr: [u8; 97] = bytes.try_into().map_err(|_| X509Error::InvalidPublicKey)?;
+                Ok(Self::EcdsaP384(arr))
+            }
+            PublicKey::Rsa(bytes) => {
+                if bytes.len() > MAX_RSA_SPKI_LEN {
+                    return Err(X509Error::InvalidPublicKey);
+                }
+                let mut der = [0u8; MAX_RSA_SPKI_LEN];
+                der[..bytes.len()].copy_from_slice(bytes);
+                Ok(Self::Rsa { der, len: bytes.len() })
+            }
+        }
+    }
+
+    /// Borrow as [`PublicKey`].
+    #[must_use]
+    pub fn as_borrowed(&self) -> PublicKey<'_> {
+        match self {
+            Self::Ed25519(k) => PublicKey::Ed25519(*k),
+            Self::EcdsaP256(k) => PublicKey::EcdsaP256(k),
+            Self::EcdsaP384(k) => PublicKey::EcdsaP384(k),
+            Self::Rsa { der, len } => PublicKey::Rsa(&der[..*len]),
+        }
+    }
+}
+
+/// X.509 certificate signature algorithm.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CertSignatureAlgorithm {
+    Ed25519,
+    EcdsaSha256,
+    EcdsaSha384,
+    RsaPkcs1Sha256,
+    RsaPkcs1Sha384,
+    RsaPkcs1Sha512,
+    RsaPss(RsaHash),
+}
+
+/// Parsed X.509 `BasicConstraints` extension (`2.5.29.19`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BasicConstraints {
+    pub is_ca: bool,
+    pub path_len: Option<u8>,
+}
+
+/// Parsed X.509 `KeyUsage` extension (`2.5.29.15`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct KeyUsage {
+    pub digital_signature: bool,
+    pub key_cert_sign: bool,
+}
+
+/// Zero-copy parsed X.509 certificate borrowing slices from the original DER buffer.
+#[derive(Clone, Copy, Debug)]
+pub struct ParsedCert<'a> {
+    pub tbs_der: &'a [u8],
+    pub sig_alg: CertSignatureAlgorithm,
+    pub sig_value: &'a [u8],
+    pub issuer_raw: &'a [u8],
+    pub subject_raw: &'a [u8],
+    pub not_before: u64,
+    pub not_after: u64,
+    pub public_key: PublicKey<'a>,
+    pub basic_constraints: Option<BasicConstraints>,
+    pub key_usage: Option<KeyUsage>,
+    pub eku_present: bool,
+    pub eku_server_auth: bool,
+    pub san_raw: Option<&'a [u8]>,
+}
+
+/// Parsed X.509 root trust anchor (verified once on load).
+#[derive(Clone, Copy, Debug)]
+pub struct TrustAnchor<'a> {
+    pub subject_raw: &'a [u8],
+    pub public_key: PublicKey<'a>,
+    pub not_before: u64,
+    pub not_after: u64,
+    pub cert_sha256: [u8; 32],
+}
+
+/// Trait implemented by trust anchor stores (both inline `#![no_std]` [`RootCertStore`]
+/// and heap-backed system root stores in `blaze-http`).
+pub trait RootStore {
+    /// Total number of trusted root anchors in this store.
+    fn anchor_count(&self) -> usize;
+
+    /// Borrow the parsed trust anchor at `index`.
+    fn anchor(&self, index: usize) -> Option<TrustAnchor<'_>>;
+
+    /// Whether the store holds zero roots.
+    fn is_empty(&self) -> bool {
+        self.anchor_count() == 0
+    }
+}
+
+/// Parse and validate a single DER-encoded root certificate as a [`TrustAnchor`].
+pub fn parse_trust_anchor(der: &[u8]) -> Result<TrustAnchor<'_>, X509Error> {
+    let cert = parse_certificate(der)?;
+    Ok(TrustAnchor {
+        subject_raw: cert.subject_raw,
+        public_key: cert.public_key,
+        not_before: cert.not_before,
+        not_after: cert.not_after,
+        cert_sha256: blaze_sha256::digest(der),
+    })
+}
+
+/// Inline, fixed-capacity `#![no_std]` root certificate store (zero heap allocation).
+///
+/// Holds up to [`INLINE_MAX_ROOTS`] DER root certificates in a contiguous inline byte slab.
+/// For large OS trust stores (150+ CAs), callers can implement [`RootStore`] over a flat slab.
+pub struct RootCertStore {
+    der_bytes: [u8; INLINE_ROOT_BYTES],
+    der_len: usize,
+    ranges: [(usize, usize); INLINE_MAX_ROOTS],
+    count: usize,
+}
+
+impl RootCertStore {
+    /// Create an empty root store (refuses every server certificate).
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            der_bytes: [0u8; INLINE_ROOT_BYTES],
+            der_len: 0,
+            ranges: [(0, 0); INLINE_MAX_ROOTS],
+            count: 0,
+        }
+    }
+
+    /// Validate and add a DER-encoded X.509 root certificate to the store.
+    pub fn add_der(&mut self, der: &[u8]) -> Result<(), X509Error> {
+        let _validated = parse_trust_anchor(der)?;
+        if self.count >= INLINE_MAX_ROOTS {
+            return Err(X509Error::RootStoreFull);
+        }
+        let end = self.der_len.checked_add(der.len()).ok_or(X509Error::RootStoreFull)?;
+        if end > INLINE_ROOT_BYTES {
+            return Err(X509Error::RootStoreFull);
+        }
+        self.der_bytes[self.der_len..end].copy_from_slice(der);
+        self.ranges[self.count] = (self.der_len, end);
+        self.der_len = end;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Number of stored root certificates.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Whether the store is empty.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
+impl RootStore for RootCertStore {
+    fn anchor_count(&self) -> usize {
+        self.count
+    }
+
+    fn anchor(&self, index: usize) -> Option<TrustAnchor<'_>> {
+        if index >= self.count {
+            return None;
+        }
+        let (start, end) = self.ranges[index];
+        parse_trust_anchor(&self.der_bytes[start..end]).ok()
+    }
+}
+
+impl fmt::Debug for RootCertStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RootCertStore")
+            .field("count", &self.count)
+            .field("der_len", &self.der_len)
+            .finish()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parsing X.509 Certificates (RFC 5280)
+// ---------------------------------------------------------------------------
+
+fn parse_hash_alg_id(der: &[u8]) -> Result<RsaHash, X509Error> {
+    let mut seq = DerCursor::new(der);
+    let (mut inner, _) = seq.read_sequence()?;
+    seq.expect_empty()?;
+    let oid = inner.read_oid()?;
+    inner.read_optional_null_and_end()?;
+    if oid == OID_SHA256 {
+        Ok(RsaHash::Sha256)
+    } else if oid == OID_SHA384 {
+        Ok(RsaHash::Sha384)
+    } else if oid == OID_SHA512 {
+        Ok(RsaHash::Sha512)
+    } else {
+        Err(X509Error::UnsupportedSignatureAlgorithm)
+    }
+}
+
+fn parse_rsa_pss_params(params: &[u8]) -> Result<RsaHash, X509Error> {
+    let mut outer = DerCursor::new(params);
+    let (mut seq, _) = outer.read_sequence()?;
+    outer.expect_empty()?;
+
+    let mut hash = None;
+    let mut mgf_hash = None;
+    let mut salt_len: Option<u8> = None;
+
+    if seq.peek_tag() == Some(0xa0) {
+        let (v, _) = seq.expect_tag(0xa0)?;
+        hash = Some(parse_hash_alg_id(v)?);
+    }
+    if seq.peek_tag() == Some(0xa1) {
+        let (v, _) = seq.expect_tag(0xa1)?;
+        let mut mgf_outer = DerCursor::new(v);
+        let (mut mgf_seq, _) = mgf_outer.read_sequence()?;
+        mgf_outer.expect_empty()?;
+        let mgf_oid = mgf_seq.read_oid()?;
+        if mgf_oid != OID_MGF1 {
+            return Err(X509Error::UnsupportedSignatureAlgorithm);
+        }
+        mgf_hash = Some(parse_hash_alg_id(mgf_seq.remaining())?);
+    }
+    if seq.peek_tag() == Some(0xa2) {
+        let (v, _) = seq.expect_tag(0xa2)?;
+        let mut sl = DerCursor::new(v);
+        salt_len = Some(sl.read_small_uint_u8()?);
+        sl.expect_empty()?;
+    }
+    if seq.peek_tag() == Some(0xa3) {
+        let (v, _) = seq.expect_tag(0xa3)?;
+        let mut tf = DerCursor::new(v);
+        let trailer = tf.read_small_uint_u8()?;
+        tf.expect_empty()?;
+        if trailer != 1 {
+            return Err(X509Error::UnsupportedSignatureAlgorithm);
+        }
+    }
+    seq.expect_empty()?;
+
+    let h = hash.ok_or(X509Error::UnsupportedSignatureAlgorithm)?;
+    if mgf_hash != Some(h) {
+        return Err(X509Error::UnsupportedSignatureAlgorithm);
+    }
+    let expected_salt = match h {
+        RsaHash::Sha256 => 32u8,
+        RsaHash::Sha384 => 48u8,
+        RsaHash::Sha512 => 64u8,
+    };
+    if salt_len != Some(expected_salt) {
+        return Err(X509Error::UnsupportedSignatureAlgorithm);
+    }
+    Ok(h)
+}
+
+fn parse_signature_algorithm<'a>(
+    cursor: &mut DerCursor<'a>,
+) -> Result<(CertSignatureAlgorithm, &'a [u8]), X509Error> {
+    let (mut seq, whole) = cursor.read_sequence()?;
+    let oid = seq.read_oid()?;
+    let alg = if oid == OID_ED25519 {
+        seq.expect_empty()?;
+        CertSignatureAlgorithm::Ed25519
+    } else if oid == OID_ECDSA_SHA256 {
+        seq.expect_empty()?;
+        CertSignatureAlgorithm::EcdsaSha256
+    } else if oid == OID_ECDSA_SHA384 {
+        seq.expect_empty()?;
+        CertSignatureAlgorithm::EcdsaSha384
+    } else if oid == OID_RSA_PKCS1_SHA256 {
+        seq.read_optional_null_and_end()?;
+        CertSignatureAlgorithm::RsaPkcs1Sha256
+    } else if oid == OID_RSA_PKCS1_SHA384 {
+        seq.read_optional_null_and_end()?;
+        CertSignatureAlgorithm::RsaPkcs1Sha384
+    } else if oid == OID_RSA_PKCS1_SHA512 {
+        seq.read_optional_null_and_end()?;
+        CertSignatureAlgorithm::RsaPkcs1Sha512
+    } else if oid == OID_RSA_PSS {
+        let h = parse_rsa_pss_params(seq.remaining())?;
+        CertSignatureAlgorithm::RsaPss(h)
+    } else {
+        return Err(X509Error::UnsupportedSignatureAlgorithm);
+    };
+    Ok((alg, whole))
+}
+
+fn parse_spki<'a>(cursor: &mut DerCursor<'a>) -> Result<PublicKey<'a>, X509Error> {
+    let (mut spki, _) = cursor.read_sequence()?;
+    let (mut alg_seq, _) = spki.read_sequence()?;
+    let oid = alg_seq.read_oid()?;
+    let key_bits = spki.read_bit_string_zero_unused()?;
+    spki.expect_empty()?;
+
+    if oid == OID_ED25519 {
+        alg_seq.expect_empty()?;
+        let arr: [u8; 32] = key_bits.try_into().map_err(|_| X509Error::InvalidPublicKey)?;
+        // Validate canonical Ed25519 key once at parse time.
+        let _ = blaze_ed25519::VerifyingKey::decode(&arr).map_err(|_| X509Error::InvalidPublicKey)?;
+        Ok(PublicKey::Ed25519(arr))
+    } else if oid == OID_EC_PUBLIC_KEY {
+        let curve_oid = alg_seq.read_oid()?;
+        alg_seq.expect_empty()?;
+        if curve_oid == OID_SECP256R1 {
+            if key_bits.len() != 65 || key_bits[0] != 0x04 {
+                return Err(X509Error::InvalidPublicKey);
+            }
+            Ok(PublicKey::EcdsaP256(key_bits))
+        } else if curve_oid == OID_SECP384R1 {
+            if key_bits.len() != 97 || key_bits[0] != 0x04 {
+                return Err(X509Error::InvalidPublicKey);
+            }
+            Ok(PublicKey::EcdsaP384(key_bits))
+        } else {
+            Err(X509Error::UnsupportedPublicKey)
+        }
+    } else if oid == OID_RSA_ENCRYPTION {
+        alg_seq.read_optional_null_and_end()?;
+        // Basic structural validation of RSAPublicKey ::= SEQUENCE { n INTEGER, e INTEGER }.
+        let mut rsa_c = DerCursor::new(key_bits);
+        let (mut rsa_seq, _) = rsa_c.read_sequence()?;
+        rsa_c.expect_empty()?;
+        let _n = rsa_seq.read_integer()?;
+        let _e = rsa_seq.read_integer()?;
+        rsa_seq.expect_empty()?;
+        Ok(PublicKey::Rsa(key_bits))
+    } else {
+        Err(X509Error::UnsupportedPublicKey)
+    }
+}
+
+fn parse_2_digits(bytes: &[u8]) -> Result<u32, X509Error> {
+    if bytes.len() < 2 || !bytes[0].is_ascii_digit() || !bytes[1].is_ascii_digit() {
+        return Err(X509Error::InvalidValidityTime);
+    }
+    Ok(u32::from(bytes[0] - b'0') * 10 + u32::from(bytes[1] - b'0'))
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Convert a validated proleptic Gregorian UTC timestamp to Unix seconds (Howard Hinnant's
+/// `days_from_civil`).
+fn civil_to_unix_secs(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    min: u32,
+    sec: u32,
+) -> Result<u64, X509Error> {
+    if !(1..=12).contains(&month) {
+        return Err(X509Error::InvalidValidityTime);
+    }
+    let max_day = days_in_month(year, month);
+    if day == 0 || day > max_day || hour > 23 || min > 59 || sec > 59 {
+        return Err(X509Error::InvalidValidityTime);
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    if days < 0 {
+        // Pre-1970 timestamps clamp cleanly to 0 for validity start comparisons.
+        return Ok(0);
+    }
+    let days_u64 = u64::try_from(days).map_err(|_| X509Error::InvalidValidityTime)?;
+    let secs = days_u64
+        .checked_mul(86_400)
+        .and_then(|s| s.checked_add(u64::from(hour) * 3600 + u64::from(min) * 60 + u64::from(sec)))
+        .ok_or(X509Error::InvalidValidityTime)?;
+    Ok(secs)
+}
+
+fn parse_x509_time(cursor: &mut DerCursor<'_>) -> Result<u64, X509Error> {
+    let (tag, value, _) = cursor.read_tlv()?;
+    match tag {
+        TAG_UTC_TIME => {
+            // RFC 5280 §4.1.2.5.1: YYMMDDHHMMSSZ (13 bytes).
+            if value.len() != 13 || value[12] != b'Z' {
+                return Err(X509Error::InvalidValidityTime);
+            }
+            let yy = parse_2_digits(&value[0..2])?;
+            let year = if yy >= 50 { 1900 + i64::from(yy) } else { 2000 + i64::from(yy) };
+            let month = parse_2_digits(&value[2..4])?;
+            let day = parse_2_digits(&value[4..6])?;
+            let hour = parse_2_digits(&value[6..8])?;
+            let min = parse_2_digits(&value[8..10])?;
+            let sec = parse_2_digits(&value[10..12])?;
+            civil_to_unix_secs(year, month, day, hour, min, sec)
+        }
+        TAG_GENERALIZED_TIME => {
+            // RFC 5280 §4.1.2.5.2: YYYYMMDDHHMMSSZ (15 bytes).
+            if value.len() != 15 || value[14] != b'Z' {
+                return Err(X509Error::InvalidValidityTime);
+            }
+            let cc = parse_2_digits(&value[0..2])?;
+            let yy = parse_2_digits(&value[2..4])?;
+            let year = i64::from(cc) * 100 + i64::from(yy);
+            let month = parse_2_digits(&value[4..6])?;
+            let day = parse_2_digits(&value[6..8])?;
+            let hour = parse_2_digits(&value[8..10])?;
+            let min = parse_2_digits(&value[10..12])?;
+            let sec = parse_2_digits(&value[12..14])?;
+            civil_to_unix_secs(year, month, day, hour, min, sec)
+        }
+        _ => Err(X509Error::InvalidValidityTime),
+    }
+}
+
+fn parse_basic_constraints(bytes: &[u8]) -> Result<BasicConstraints, X509Error> {
+    let mut outer = DerCursor::new(bytes);
+    let (mut seq, _) = outer.read_sequence()?;
+    outer.expect_empty()?;
+    let mut is_ca = false;
+    let mut path_len = None;
+    if seq.peek_tag() == Some(TAG_BOOLEAN) {
+        is_ca = seq.read_bool()?;
+    }
+    if seq.peek_tag() == Some(TAG_INTEGER) {
+        path_len = Some(seq.read_small_uint_u8()?);
+    }
+    seq.expect_empty()?;
+    Ok(BasicConstraints { is_ca, path_len })
+}
+
+fn parse_key_usage(bytes: &[u8]) -> Result<KeyUsage, X509Error> {
+    let mut outer = DerCursor::new(bytes);
+    let (_unused, bits) = outer.read_bit_string_raw()?;
+    outer.expect_empty()?;
+    let first = bits.first().copied().unwrap_or(0);
+    // ASN.1 BIT STRING bit 0 is MSB (0x80) = digitalSignature; bit 5 (0x04) = keyCertSign.
+    let digital_signature = (first & 0x80) != 0;
+    let key_cert_sign = (first & 0x04) != 0;
+    Ok(KeyUsage { digital_signature, key_cert_sign })
+}
+
+fn parse_eku_allows_server_auth(bytes: &[u8]) -> Result<bool, X509Error> {
+    let mut outer = DerCursor::new(bytes);
+    let (mut seq, _) = outer.read_sequence()?;
+    outer.expect_empty()?;
+    let mut allowed = false;
+    while !seq.is_empty() {
+        let oid = seq.read_oid()?;
+        if oid == OID_EKU_SERVER_AUTH || oid == OID_EKU_ANY {
+            allowed = true;
+        }
+    }
+    Ok(allowed)
+}
+
+/// Parse a DER-encoded X.509 certificate without heap allocation.
+pub fn parse_certificate(der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
+    let mut root = DerCursor::new(der);
+    let (mut cert_seq, _) = root.read_sequence()?;
+    root.expect_empty()?;
+
+    let (mut tbs, tbs_der) = cert_seq.read_sequence()?;
+    let (outer_sig_alg, outer_alg_raw) = parse_signature_algorithm(&mut cert_seq)?;
+    let sig_value = cert_seq.read_bit_string_zero_unused()?;
+    cert_seq.expect_empty()?;
+
+    // Optional [0] EXPLICIT version (default v1 = 0).
+    let version = if tbs.peek_tag() == Some(0xa0) {
+        let (v_bytes, _) = tbs.expect_tag(0xa0)?;
+        let mut vc = DerCursor::new(v_bytes);
+        let v = vc.read_small_uint_u8()?;
+        vc.expect_empty()?;
+        v
+    } else {
+        0
+    };
+    if version != 0 && version != 2 {
+        return Err(X509Error::UnsupportedVersion(version));
+    }
+
+    // serialNumber
+    let _serial = tbs.read_integer()?;
+    // signature (must match outer signatureAlgorithm per RFC 5280 §4.1.1.2)
+    let (_inner_sig_alg, inner_alg_raw) = parse_signature_algorithm(&mut tbs)?;
+    if inner_alg_raw != outer_alg_raw {
+        return Err(X509Error::SignatureAlgorithmMismatch);
+    }
+
+    // issuer (raw DER SEQUENCE)
+    let (_, issuer_raw) = tbs.read_sequence()?;
+
+    // validity
+    let (mut validity, _) = tbs.read_sequence()?;
+    let not_before = parse_x509_time(&mut validity)?;
+    let not_after = parse_x509_time(&mut validity)?;
+    validity.expect_empty()?;
+    if not_before > not_after {
+        return Err(X509Error::InvalidValidityTime);
+    }
+
+    // subject (raw DER SEQUENCE)
+    let (_, subject_raw) = tbs.read_sequence()?;
+
+    // subjectPublicKeyInfo
+    let public_key = parse_spki(&mut tbs)?;
+
+    // Optional [1] issuerUniqueID and [2] subjectUniqueID (v2/v3).
+    if tbs.peek_tag() == Some(0x81) {
+        let _ = tbs.expect_tag(0x81)?;
+    }
+    if tbs.peek_tag() == Some(0x82) {
+        let _ = tbs.expect_tag(0x82)?;
+    }
+
+    // Optional [3] EXPLICIT extensions (v3 only).
+    let mut basic_constraints = None;
+    let mut key_usage = None;
+    let mut eku_present = false;
+    let mut eku_server_auth = false;
+    let mut san_raw = None;
+
+    if tbs.peek_tag() == Some(0xa3) {
+        if version != 2 {
+            return Err(X509Error::UnsupportedVersion(version));
+        }
+        let (ext_wrap, _) = tbs.expect_tag(0xa3)?;
+        let mut ew = DerCursor::new(ext_wrap);
+        let (mut ext_list, _) = ew.read_sequence()?;
+        ew.expect_empty()?;
+
+        let mut seen_oids: [&[u8]; 32] = [&[]; 32];
+        let mut seen_count = 0usize;
+
+        while !ext_list.is_empty() {
+            let (mut ext, _) = ext_list.read_sequence()?;
+            let oid = ext.read_oid()?;
+
+            // Reject duplicate extension OIDs (RFC 5280 §4.2).
+            for prev in &seen_oids[..seen_count] {
+                if *prev == oid {
+                    return Err(X509Error::DuplicateExtension);
+                }
+            }
+            if seen_count < seen_oids.len() {
+                seen_oids[seen_count] = oid;
+                seen_count += 1;
+            }
+
+            let critical = if ext.peek_tag() == Some(TAG_BOOLEAN) {
+                ext.read_bool()?
+            } else {
+                false
+            };
+            let ext_val = ext.read_octet_string()?;
+            ext.expect_empty()?;
+
+            if oid == OID_EXT_BASIC_CONSTRAINTS {
+                basic_constraints = Some(parse_basic_constraints(ext_val)?);
+            } else if oid == OID_EXT_KEY_USAGE {
+                key_usage = Some(parse_key_usage(ext_val)?);
+            } else if oid == OID_EXT_EKU {
+                eku_present = true;
+                eku_server_auth = parse_eku_allows_server_auth(ext_val)?;
+            } else if oid == OID_EXT_SAN {
+                let mut sc = DerCursor::new(ext_val);
+                let (san_seq, _) = sc.read_sequence()?;
+                sc.expect_empty()?;
+                san_raw = Some(san_seq.remaining());
+            } else if oid == OID_EXT_CERT_POLICIES {
+                // Policy-neutral WebPKI client accepts certificatePolicies even when critical.
+            } else if critical {
+                return Err(X509Error::UnsupportedCriticalExtension);
+            }
+        }
+    }
+    tbs.expect_empty()?;
+
+    Ok(ParsedCert {
+        tbs_der,
+        sig_alg: outer_sig_alg,
+        sig_value,
+        issuer_raw,
+        subject_raw,
+        not_before,
+        not_after,
+        public_key,
+        basic_constraints,
+        key_usage,
+        eku_present,
+        eku_server_auth,
+        san_raw,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// RFC 6125 Hostname & IP Matching over SubjectAltName
+// ---------------------------------------------------------------------------
+
+/// RFC 6125 §6.4.3 DNS pattern matching against a lowercased validated `target`.
+///
+/// Wildcard `*` is ONLY allowed as the complete leftmost label (`*.example.com`) with at least
+/// two remaining labels (`*.com` refused) and matches exactly one non-empty label.
+#[must_use]
+pub fn dns_pattern_matches(pattern_raw: &[u8], target: &str) -> bool {
+    let Ok(pattern_str) = core::str::from_utf8(pattern_raw) else {
+        return false;
+    };
+    // Strip at most one trailing dot from SAN DNS entry if present.
+    let pattern = pattern_str.strip_suffix('.').unwrap_or(pattern_str);
+    if pattern.is_empty() || pattern.len() > 253 {
+        return false;
+    }
+
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        // Must have at least two labels after `*.` (e.g. `example.com`, never `*.com`).
+        if !suffix.contains('.') || suffix.contains('*') {
+            return false;
+        }
+        // Validate suffix labels have no empty labels or control chars.
+        if suffix.starts_with('.') || suffix.ends_with('.') || suffix.contains("..") {
+            return false;
+        }
+        // Target must have `<leftmost-label>.<suffix>` with exactly one leftmost label.
+        let Some((left, rest)) = target.split_once('.') else {
+            return false;
+        };
+        if left.is_empty() || left.contains('.') {
+            return false;
+        }
+        rest.eq_ignore_ascii_case(suffix)
+    } else {
+        if pattern.contains('*') {
+            return false;
+        }
+        pattern.eq_ignore_ascii_case(target)
+    }
+}
+
+/// Check whether `san_raw` (inner bytes of the SAN `SEQUENCE`) contains a matching DNS or IP
+/// entry for `server_name`.
+pub fn check_san_matches(san_raw: Option<&[u8]>, server_name: &ServerName) -> Result<(), X509Error> {
+    let Some(raw) = san_raw else {
+        return Err(X509Error::HostnameMismatch);
+    };
+    let mut cursor = DerCursor::new(raw);
+    while !cursor.is_empty() {
+        let (tag, value, _) = cursor.read_tlv()?;
+        match (tag, server_name) {
+            // [2] IMPLICIT IA5String (dNSName)
+            (0x82, ServerName::DnsName { .. }) => {
+                if let Some(target) = server_name.as_dns_str() {
+                    if dns_pattern_matches(value, target) {
+                        return Ok(());
+                    }
+                }
+            }
+            // [7] IMPLICIT OCTET STRING (iPAddress)
+            (0x87, ServerName::IpAddress(IpAddr::V4(v4))) => {
+                if value == v4.octets() {
+                    return Ok(());
+                }
+            }
+            (0x87, ServerName::IpAddress(IpAddr::V6(v6))) => {
+                if value == v6.octets() {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(X509Error::HostnameMismatch)
+}
+
+// ---------------------------------------------------------------------------
+// Cryptographic Signature Verification & Chain Building
+// ---------------------------------------------------------------------------
+
+/// Verify `cert`'s TBSCertificate signature using `issuer_key`.
+pub fn verify_cert_signature(
+    issuer_key: PublicKey<'_>,
+    cert: &ParsedCert<'_>,
+) -> Result<(), X509Error> {
+    let ok = match (issuer_key, cert.sig_alg) {
+        (PublicKey::Ed25519(pk), CertSignatureAlgorithm::Ed25519) => {
+            let Ok(sig): Result<[u8; 64], _> = cert.sig_value.try_into() else {
+                return Err(X509Error::BadSignature);
+            };
+            blaze_ed25519::verify(&pk, cert.tbs_der, &sig).is_ok()
+        }
+        (PublicKey::EcdsaP256(pk), CertSignatureAlgorithm::EcdsaSha256) => {
+            p256_verify_ecdsa_sha256(pk, cert.tbs_der, cert.sig_value)
+        }
+        (PublicKey::EcdsaP256(pk), CertSignatureAlgorithm::EcdsaSha384) => {
+            p256_verify_ecdsa_sha384(pk, cert.tbs_der, cert.sig_value)
+        }
+        (PublicKey::EcdsaP384(pk), CertSignatureAlgorithm::EcdsaSha384) => {
+            p384_verify_ecdsa_sha384(pk, cert.tbs_der, cert.sig_value)
+        }
+        (PublicKey::EcdsaP384(pk), CertSignatureAlgorithm::EcdsaSha256) => {
+            p384_verify_ecdsa_sha256(pk, cert.tbs_der, cert.sig_value)
+        }
+        (PublicKey::Rsa(pk), CertSignatureAlgorithm::RsaPkcs1Sha256) => {
+            rsa_verify_pkcs1v15(pk, RsaHash::Sha256, cert.tbs_der, cert.sig_value)
+        }
+        (PublicKey::Rsa(pk), CertSignatureAlgorithm::RsaPkcs1Sha384) => {
+            rsa_verify_pkcs1v15(pk, RsaHash::Sha384, cert.tbs_der, cert.sig_value)
+        }
+        (PublicKey::Rsa(pk), CertSignatureAlgorithm::RsaPkcs1Sha512) => {
+            rsa_verify_pkcs1v15(pk, RsaHash::Sha512, cert.tbs_der, cert.sig_value)
+        }
+        (PublicKey::Rsa(pk), CertSignatureAlgorithm::RsaPss(hash)) => {
+            rsa_verify_pss(pk, hash, cert.tbs_der, cert.sig_value)
+        }
+        _ => return Err(X509Error::BadSignature),
+    };
+    if ok { Ok(()) } else { Err(X509Error::BadSignature) }
+}
+
+fn check_validity(not_before: u64, not_after: u64, now_unix_secs: u64) -> Result<(), X509Error> {
+    if now_unix_secs < not_before {
+        return Err(X509Error::NotYetValid { now: now_unix_secs, not_before });
+    }
+    if now_unix_secs > not_after {
+        return Err(X509Error::Expired { now: now_unix_secs, not_after });
+    }
+    Ok(())
+}
+
+fn verify_path_recursive(
+    current: &ParsedCert<'_>,
+    intermediates: &[ParsedCert<'_>],
+    used_mask: u32,
+    depth: usize,
+    roots: &dyn RootStore,
+    now_unix_secs: u64,
+) -> Result<(), X509Error> {
+    if depth >= MAX_CHAIN_DEPTH {
+        return Err(X509Error::ChainTooDeep);
+    }
+
+    let mut last_err: Option<X509Error> = None;
+
+    // 1. Try matching directly against a trusted root anchor in `roots`.
+    let anchor_count = roots.anchor_count();
+    for i in 0..anchor_count {
+        let Some(anchor) = roots.anchor(i) else {
+            continue;
+        };
+        if anchor.subject_raw != current.issuer_raw {
+            continue;
+        }
+        if let Err(e) = check_validity(anchor.not_before, anchor.not_after, now_unix_secs) {
+            last_err = Some(e);
+            continue;
+        }
+        match verify_cert_signature(anchor.public_key, current) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    // 2. Try stepping through an unused intermediate CA certificate.
+    for (idx, inter) in intermediates.iter().enumerate() {
+        let bit = 1u32 << idx;
+        if (used_mask & bit) != 0 {
+            continue;
+        }
+        if inter.subject_raw != current.issuer_raw {
+            continue;
+        }
+        // RFC 5280 §6.1.4: intermediate CA MUST assert BasicConstraints cA = true.
+        let Some(bc) = inter.basic_constraints else {
+            last_err = Some(X509Error::InvalidCaConstraints);
+            continue;
+        };
+        if !bc.is_ca {
+            last_err = Some(X509Error::InvalidCaConstraints);
+            continue;
+        }
+        // pathLenConstraint counts the maximum number of non-self-issued intermediate CAs
+        // below this CA (`depth` intermediates are already below `inter`).
+        if let Some(max_below) = bc.path_len {
+            if depth > usize::from(max_below) {
+                last_err = Some(X509Error::InvalidCaConstraints);
+                continue;
+            }
+        }
+        // If KeyUsage is present on an intermediate CA, keyCertSign MUST be set.
+        if let Some(ku) = inter.key_usage {
+            if !ku.key_cert_sign {
+                last_err = Some(X509Error::InvalidCaConstraints);
+                continue;
+            }
+        }
+        if let Err(e) = check_validity(inter.not_before, inter.not_after, now_unix_secs) {
+            last_err = Some(e);
+            continue;
+        }
+        if let Err(e) = verify_cert_signature(inter.public_key, current) {
+            last_err = Some(e);
+            continue;
+        }
+        match verify_path_recursive(
+            inter,
+            intermediates,
+            used_mask | bit,
+            depth + 1,
+            roots,
+            now_unix_secs,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    Err(last_err.unwrap_or(X509Error::UnknownIssuer))
+}
+
+/// Verify a server's X.509 v3 certificate chain against `roots`, `server_name`, and explicit
+/// `now_unix_secs` (no ambient clock).
+///
+/// Returns the verified leaf certificate's [`OwnedPublicKey`] on success.
+pub fn verify_server_chain(
+    leaf_der: &[u8],
+    intermediate_ders: &[&[u8]],
+    roots: &dyn RootStore,
+    server_name: &ServerName,
+    now_unix_secs: u64,
+) -> Result<OwnedPublicKey, X509Error> {
+    if roots.is_empty() {
+        return Err(X509Error::UnknownIssuer);
+    }
+
+    let leaf = parse_certificate(leaf_der)?;
+    check_validity(leaf.not_before, leaf.not_after, now_unix_secs)?;
+    check_san_matches(leaf.san_raw, server_name)?;
+
+    if leaf.eku_present && !leaf.eku_server_auth {
+        return Err(X509Error::InvalidExtendedKeyUsage);
+    }
+    if let Some(ku) = leaf.key_usage {
+        if !ku.digital_signature {
+            return Err(X509Error::InvalidKeyUsage);
+        }
+    }
+
+    // Parse up to MAX_CHAIN_DEPTH intermediates on the stack (zero allocation).
+    let mut parsed_inters: [Option<ParsedCert<'_>>; MAX_CHAIN_DEPTH] = [None; MAX_CHAIN_DEPTH];
+    let mut inter_count = 0usize;
+    for &der in intermediate_ders.iter().take(MAX_CHAIN_DEPTH) {
+        // Ignore unparseable extraneous intermediates sent by misconfigured servers,
+        // only failing if the needed path cannot be built.
+        if let Ok(parsed) = parse_certificate(der) {
+            parsed_inters[inter_count] = Some(parsed);
+            inter_count += 1;
+        }
+    }
+
+    // Pack into a contiguous stack array for recursive verification.
+    let mut inter_buf = [leaf; MAX_CHAIN_DEPTH];
+    for i in 0..inter_count {
+        if let Some(p) = parsed_inters[i] {
+            inter_buf[i] = p;
+        }
+    }
+
+    verify_path_recursive(&leaf, &inter_buf[..inter_count], 0, 0, roots, now_unix_secs)?;
+    OwnedPublicKey::from_borrowed(leaf.public_key)
+}

@@ -1,21 +1,69 @@
-//! Third-party boundary, and a driver call: the TLS every `https` connection of blaze's HTTP
-//! client makes, rustls over `blaze-pqc`'s post-quantum hybrid provider (defaulting to
-//! `X25519MLKEM768` key exchange and 256-bit TLS 1.3 cipher suites) at its safe default versions,
-//! checking servers against the roots it is given (rule 75), with no client certificate and no
-//! ALPN (this client speaks HTTP/1.1 only). It names `std` by path for rustls's `Arc`'d provider
-//! and config, and [`system`] reads the machine's store. The roots are the operating system's,
-//! read when a client first connects ([`system`]), or a configured bundle's ([`with_der`]); never
-//! a list built in.
+//! Root certificate trust store and native TLS 1.3 client configuration for blaze's HTTP/1.1
+//! client, powered directly by `blaze-tls` (zero third-party crates!).
+//!
+//! Defaults to `TlsPolicy::HybridPostQuantumPreferred` (`X25519MLKEM768` + `X25519` on flight 1,
+//! 256-bit TLS 1.3 cipher suites preferred), verifying servers strictly against the roots passed
+//! in (rule 75), with no client certificate and no ALPN (HTTP/1.1 only).
 
 use core::fmt;
 
 use blaze_own::Alloc;
+use blaze_tls::{RootStore, TlsClientConfig, TrustAnchor, X509Error, parse_trust_anchor};
 
-use crate::tls::Tls;
+use crate::tls::{Tls, TlsInner};
 
 /// Where [`system`] looks on Linux, from the caller's environment (rule 75).
 pub use blaze_core::trust::Places;
-pub use rustls::crypto::blaze_pqc::TlsPolicy;
+pub use blaze_tls::TlsPolicy;
+
+/// Heap-backed flat-slab root certificate store holding validated X.509 DER trust anchors
+/// (handles 200+ OS system CAs in a single contiguous byte slab).
+#[derive(Clone, Debug)]
+pub struct RootCertStore {
+    der_bytes: std::vec::Vec<u8>,
+    ranges: std::vec::Vec<(usize, usize)>,
+}
+
+impl RootCertStore {
+    /// Create an empty root store that refuses every TLS server certificate.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self { der_bytes: std::vec::Vec::new(), ranges: std::vec::Vec::new() }
+    }
+
+    /// Validate and append a single DER-encoded X.509 root certificate.
+    pub fn add_der(&mut self, der: &[u8]) -> Result<(), X509Error> {
+        let _validated = parse_trust_anchor(der)?;
+        let start = self.der_bytes.len();
+        self.der_bytes.extend_from_slice(der);
+        let end = self.der_bytes.len();
+        self.ranges.push((start, end));
+        Ok(())
+    }
+
+    /// Number of stored root certificates.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    /// Whether the store has no roots.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+}
+
+impl RootStore for RootCertStore {
+    fn anchor_count(&self) -> usize {
+        self.ranges.len()
+    }
+
+    fn anchor(&self, index: usize) -> Option<TrustAnchor<'_>> {
+        let &(start, end) = self.ranges.get(index)?;
+        parse_trust_anchor(&self.der_bytes[start..end]).ok()
+    }
+}
 
 /// Why the client's TLS can't be set up.
 #[derive(Debug)]
@@ -24,10 +72,8 @@ pub enum TlsSetup {
     NoRoots,
     /// The machine's store gave no root, or would not read: every place looked.
     Untrusted(blaze_core::trust::TrustError),
-    /// rustls with blaze-pqc refused its safe default TLS versions: why.
-    Versions(rustls::Error),
-    /// The root at `at` of the list given was refused by rustls: why.
-    BadRoot { at: usize, why: rustls::Error },
+    /// The root at `at` of the list given was refused by `blaze-tls`: why.
+    BadRoot { at: usize, why: X509Error },
 }
 
 impl fmt::Display for TlsSetup {
@@ -35,9 +81,8 @@ impl fmt::Display for TlsSetup {
         match self {
             TlsSetup::NoRoots => f.write_str("no root certificate was given to check servers with"),
             TlsSetup::Untrusted(error) => write!(f, "{error}"),
-            TlsSetup::BadRoot { at, why } => write!(f, "root {at} of the trust anchors given is refused: {why}"),
-            TlsSetup::Versions(why) => {
-                write!(f, "rustls with blaze-pqc has no safe default TLS versions: {why}")
+            TlsSetup::BadRoot { at, why } => {
+                write!(f, "root {at} of the trust anchors given is refused: {why}")
             }
         }
     }
@@ -45,28 +90,39 @@ impl fmt::Display for TlsSetup {
 
 impl core::error::Error for TlsSetup {}
 
-/// rustls with `blaze-pqc`'s post-quantum hybrid defaults (`X25519MLKEM768` + 256-bit TLS 1.3
-/// cipher suites) and the machine's roots, read now from the operating system's store
-/// ([`blaze_core::trust::system`]: Security.framework opened at this call on macOS, the PEM
-/// bundles `places` and the standard paths name on Linux), the roots as read held in `alloc`
-/// until rustls has taken them (then freed). Call it when a client first connects, never at
-/// start; a store that gives no root is [`TlsSetup::Untrusted`] naming every place looked.
+/// Native `blaze-tls` with post-quantum hybrid defaults (`X25519MLKEM768` + `X25519`, 256-bit
+/// TLS 1.3 cipher suites preferred) and the machine's roots read from the OS trust store
+/// ([`blaze_core::trust::system`]).
 pub fn system(places: blaze_core::trust::Places<'_>, alloc: Alloc<'_>) -> Result<Tls, TlsSetup> {
     let roots = blaze_core::trust::system(places, alloc).map_err(TlsSetup::Untrusted)?;
-    with_der(roots.each())
+    // System stores on macOS/Linux occasionally include legacy SHA-1 or unsupported-curve
+    // roots alongside modern SHA-256/384/512 RSA/ECDSA/Ed25519 roots; accept all valid modern
+    // roots and refuse only if zero valid roots were loaded.
+    let mut store = RootCertStore::empty();
+    let mut last_err: Option<(usize, X509Error)> = None;
+    for (at, der) in roots.each().enumerate() {
+        match store.add_der(der) {
+            Ok(()) => {}
+            Err(why) => last_err = Some((at, why)),
+        }
+    }
+    if store.is_empty() {
+        return match last_err {
+            Some((at, why)) => Err(TlsSetup::BadRoot { at, why }),
+            None => Err(TlsSetup::NoRoots),
+        };
+    }
+    with_roots(store)
 }
 
-/// rustls with `blaze-pqc`'s post-quantum hybrid defaults (`X25519MLKEM768` + 256-bit TLS 1.3
-/// cipher suites) checking servers against the roots whose DERs `ders` gives: the system's,
-/// as `blaze_core::trust` read them on first use, or a configured bundle's. A DER rustls
-/// cannot take is [`TlsSetup::BadRoot`] naming its place in the list, never skipped; none is
-/// [`TlsSetup::NoRoots`].
+/// Native `blaze-tls` checking servers strictly against the DER roots `ders` gives.
+///
+/// Every DER in `ders` must be valid (never skipped: malformed DER returns [`TlsSetup::BadRoot`]);
+/// an empty iterator returns [`TlsSetup::NoRoots`].
 pub fn with_der<'d>(ders: impl Iterator<Item = &'d [u8]>) -> Result<Tls, TlsSetup> {
-    let mut roots = rustls::RootCertStore::empty();
+    let mut roots = RootCertStore::empty();
     for (at, der) in ders.enumerate() {
-        roots
-            .add(rustls::pki_types::CertificateDer::from_slice(der))
-            .map_err(|why| TlsSetup::BadRoot { at, why })?;
+        roots.add_der(der).map_err(|why| TlsSetup::BadRoot { at, why })?;
     }
     if roots.is_empty() {
         return Err(TlsSetup::NoRoots);
@@ -76,44 +132,35 @@ pub fn with_der<'d>(ders: impl Iterator<Item = &'d [u8]>) -> Result<Tls, TlsSetu
 
 /// An empty root store for plain-HTTP-only clients (such as LAN peer fetches) that must refuse
 /// any accidental TLS handshake.
-pub fn empty_roots() -> rustls::RootCertStore {
-    rustls::RootCertStore::empty()
+pub fn empty_roots() -> RootCertStore {
+    RootCertStore::empty()
 }
 
-/// rustls with `blaze-pqc`'s post-quantum hybrid defaults (`X25519MLKEM768` + 256-bit TLS 1.3
-/// cipher suites) at its safe default versions, checking servers against `roots`, with no client
-/// certificate and no ALPN. rustls's provider and config are in its heap (the third party's,
-/// std's `Arc`), made once per client.
-pub fn with_roots(roots: rustls::RootCertStore) -> Result<Tls, TlsSetup> {
-    let provider = std::sync::Arc::new(rustls::crypto::blaze_pqc::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(TlsSetup::Versions)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Tls(std::sync::Arc::new(config)))
+/// Native `blaze-tls` with post-quantum hybrid defaults checking servers against `roots`.
+pub fn with_roots(roots: RootCertStore) -> Result<Tls, TlsSetup> {
+    with_roots_policy(roots, TlsPolicy::HybridPostQuantumPreferred)
 }
 
-/// rustls configured with an explicit [`TlsPolicy`] (for example [`TlsPolicy::PostQuantumRequired`]
-/// to refuse any classical-only server with zero fallback), checking servers against `roots`, with
-/// no client certificate and no ALPN.
-pub fn with_roots_policy(
-    roots: rustls::RootCertStore,
-    policy: rustls::crypto::blaze_pqc::TlsPolicy,
-) -> Result<Tls, TlsSetup> {
-    let provider = std::sync::Arc::new(rustls::crypto::blaze_pqc::provider_with_policy(policy));
-    let builder = rustls::ClientConfig::builder_with_provider(provider);
-    let builder = if matches!(
-        policy,
-        TlsPolicy::PostQuantumRequired | TlsPolicy::BlazeQuadHybridRequired
-    ) {
-        builder.with_protocol_versions(&[&rustls::version::TLS13])
-    } else {
-        builder.with_safe_default_protocol_versions()
-    };
-    let config = builder
-        .map_err(TlsSetup::Versions)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Tls(std::sync::Arc::new(config)))
+/// Native `blaze-tls` configured with an explicit [`TlsPolicy`] (for example
+/// [`TlsPolicy::PostQuantumRequired`] to refuse classical-only servers with zero fallback).
+pub fn with_roots_policy(roots: RootCertStore, policy: TlsPolicy) -> Result<Tls, TlsSetup> {
+    Ok(Tls(std::sync::Arc::new(TlsInner {
+        roots,
+        client: TlsClientConfig::with_policy(policy),
+    })))
+}
+
+/// Host OS boundary: gather 64 bytes of CSPRNG entropy for a TLS 1.3 client handshake.
+pub(crate) fn os_handshake_seed() -> Result<[u8; 64], ()> {
+    let mut seed = [0u8; 64];
+    blaze_sys::fill_os_random(&mut seed).map_err(|_| ())?;
+    Ok(seed)
+}
+
+/// Host OS boundary: current UTC Unix timestamp in seconds for X.509 certificate validity checks.
+pub(crate) fn wall_clock_unix_secs() -> Result<u64, ()> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| ())
 }
