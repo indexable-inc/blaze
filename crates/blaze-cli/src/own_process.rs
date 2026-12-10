@@ -2158,6 +2158,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             #[cfg(any(
                 all(target_os = "macos", target_arch = "aarch64"),
                 all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+                all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")),
             ))]
             let inproc = {
                 let hosted_grants_wire = vars
@@ -2188,6 +2189,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 #[cfg(any(
                     all(target_os = "macos", target_arch = "aarch64"),
                     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+                    all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")),
                 ))]
                 &inproc,
                 &mut needs,
@@ -5186,6 +5188,7 @@ fn format_dock_symbol<'r, 'a, F: Front, R: run_parent::Folder>(
 const IN_PROCESS_JIT_SUPPORTED: bool = cfg!(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")),
 ));
 
 /// Typed 1-process launch parameters handed directly to [`blaze_launch_rt::run_mode::run_in_process`]
@@ -5193,6 +5196,7 @@ const IN_PROCESS_JIT_SUPPORTED: bool = cfg!(any(
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")),
 ))]
 struct InProcessLaunch<'a> {
     store_dir: &'a str,
@@ -5209,6 +5213,7 @@ struct InProcessLaunch<'a> {
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")),
 ))]
 mod in_process_jit {
     use core::alloc::Allocator;
@@ -5633,6 +5638,7 @@ fn run_program_tiered<'h, 'r, 'a, 'm, 't, 'b, 'id, F: Front<Maker = run_parent::
     #[cfg(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")),
     ))]
     inproc: &InProcessLaunch<'_>,
     needs: &mut Needs<'a>,
@@ -5663,6 +5669,7 @@ where
     #[cfg(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")),
     ))]
     if !cx.is_simulated() {
         lazy.watch().see(Step::Started);

@@ -76,9 +76,7 @@ pub mod fault;
 pub mod hot_blob;
 #[cfg(unix)]
 pub(crate) mod libc_interpose;
-#[cfg(unix)]
 pub mod native_lib;
-#[cfg(unix)]
 pub mod observe;
 #[cfg(unix)]
 pub mod overlay;
@@ -86,7 +84,6 @@ pub mod poll;
 #[cfg(unix)]
 pub mod records;
 pub mod retired;
-#[cfg(unix)]
 pub mod run_mode;
 #[cfg(unix)]
 pub mod sample;
@@ -99,7 +96,6 @@ pub mod sys;
 pub mod table;
 #[cfg(unix)]
 pub mod telemetry;
-#[cfg(unix)]
 pub mod threads;
 pub mod tier0_dispatch;
 #[cfg(unix)]

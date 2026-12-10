@@ -153,6 +153,7 @@ pub(super) fn made<'m, 'a>(state: &'m mut ThreadLocals<'a>, record: RecordId, sy
 
 /// The process's side: the key made with `ender` (the ender's entry thunk) as its destructor,
 /// and the descriptor's `root` word.
+#[cfg(unix)]
 pub(super) fn native_thread_key(ender: u64) -> Result<ThreadKey, RunModeError> {
     let Ok(ender) = usize::try_from(ender) else { return Err(RunModeError::NotBuilt { what: "an ender past the address space" }) };
     if ender == 0 {
@@ -188,6 +189,11 @@ pub(super) fn native_thread_key(ender: u64) -> Result<ThreadKey, RunModeError> {
             Err(why)
         }
     }
+}
+
+#[cfg(not(unix))]
+pub(super) fn native_thread_key(_ender: u64) -> Result<ThreadKey, RunModeError> {
+    Err(RunModeError::NotBuilt { what: "thread-locals off AArch64 macOS/Linux and x86-64 Linux" })
 }
 
 /// Linux stage-0 rustc bootstrap only: under rustc, `#[thread_local] static ROOT` lives directly
@@ -384,8 +390,8 @@ fn root_word(_key: u64) -> Result<u64, RunModeError> {
     linux_x86_64_hosted_tls_root().map_err(|offset| RunModeError::TlsRoot { offset })
 }
 
-/// Any other system: the access sequence is AArch64's on macOS or Linux, and x86-64's on Linux.
-#[cfg(not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))))]
+/// Any other Unix system: the access sequence is AArch64's on macOS or Linux, and x86-64's on Linux.
+#[cfg(all(unix, not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))))]
 fn root_word(_key: u64) -> Result<u64, RunModeError> {
     Err(RunModeError::NotBuilt { what: "thread-locals off AArch64 macOS/Linux and x86-64 Linux" })
 }

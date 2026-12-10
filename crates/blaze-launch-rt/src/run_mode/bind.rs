@@ -22,12 +22,15 @@
 //! 3. Otherwise the strategy's [`Bind::address`] resolves the symbol (`Dlsym`, `Table`, or
 //!    `native_lib` when present). Refusal is a typed [`BindError`].
 
-use core::ffi::{CStr, c_char, c_int, c_void};
+#[cfg(unix)]
+use core::ffi::{c_char, c_int, c_void};
+use core::ffi::CStr;
 use core::fmt;
 
 use blaze_comptime_sys::child::{Binding, binding};
 use blaze_comptime_sys::{How, NAMES, Os, Unbound, find};
 
+#[cfg(unix)]
 use crate::telemetry::{AllocOp, Event, IoOp, current_thread_id, emit_lossy, now_ns};
 
 /// Why [`Bind::address`] refused to bind a C name (rule 19 & 76: typed error, never bare `&str`).
@@ -96,11 +99,20 @@ impl Bind for Dlsym {
             return Ok(jit);
         }
         let _ = name;
-        // SAFETY: `RTLD_DEFAULT` searches all loaded images and `cname` is NUL-terminated.
-        let address = unsafe {
-            blaze_sys::posix::thread::dlsym(blaze_sys::posix::thread::RTLD_DEFAULT, cname.as_ptr())
-        };
-        crate::native_lib::dlsym_addr(address).ok_or(BindError::NotFound)
+        #[cfg(unix)]
+        {
+            // SAFETY: `RTLD_DEFAULT` searches all loaded images and `cname` is NUL-terminated.
+            let address = unsafe {
+                blaze_sys::posix::thread::dlsym(blaze_sys::posix::thread::RTLD_DEFAULT, cname.as_ptr())
+            };
+            crate::native_lib::dlsym_addr(address).ok_or(BindError::NotFound)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            blaze_sys::windows::system::find_process_symbol(cname)
+                .and_then(|addr| u64::try_from(addr).ok())
+                .ok_or(BindError::NotFound)
+        }
     }
 }
 
@@ -140,6 +152,7 @@ impl<B> LauncherOwn<B> {
     }
 
     /// Bundle runs have no control thread to receive thread lifecycle messages.
+    #[cfg(unix)]
     pub(crate) const fn for_bundle(inner: B) -> LauncherOwn<B> {
         LauncherOwn { inner, remap_bins: false, observe_test_reads: false, standalone: true }
     }
@@ -157,8 +170,9 @@ impl<B: Bind> Bind for LauncherOwn<B> {
     fn intercept(&mut self, name: &str) -> Option<u64> {
         if let Some(addr) = match name {
             "__dso_handle" => u64::try_from((&raw const crate::native_lib::GUEST_DSO_HANDLE).addr()).ok(),
+            #[cfg(unix)]
             "pthread_create" if !self.standalone => Some(crate::threads::create as *const () as u64),
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(unix, target_arch = "aarch64"))]
             "_Unwind_RaiseException" => Some(crate::observe::unwind_raise_exception as *const () as u64),
             #[cfg(target_os = "linux")]
             "dl_iterate_phdr" => Some(crate::symbols::iterate as *const () as u64),
@@ -168,6 +182,9 @@ impl<B: Bind> Bind for LauncherOwn<B> {
         } {
             return Some(addr);
         }
+        #[cfg(not(unix))]
+        let _ = (self.remap_bins, self.observe_test_reads, self.standalone);
+        #[cfg(unix)]
         if self.remap_bins {
             use super::bin_remap;
             let addr = |p: *const ()| u64::try_from(p.addr()).unwrap_or(0);
@@ -223,6 +240,7 @@ impl<B: Bind> Bind for LauncherOwn<B> {
                 return Some(target);
             }
         }
+        #[cfg(unix)]
         if self.observe_test_reads
             && let Some(target) = crate::observe::test_reads::test_intercept(name)
         {
@@ -239,17 +257,20 @@ impl<B: Bind> Bind for LauncherOwn<B> {
 /// Zero-touch OS/allocator/sync telemetry wrapper layered over any `B: Bind` (typically
 /// `ObservedBind<LauncherOwn<Dlsym>>`). Active only when chosen by the launcher (`BLAZE_LAUNCH_TELEMETRY`);
 /// plain `LauncherOwn<Dlsym>` pays zero overhead.
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ObservedBind<B> {
     inner: B,
 }
 
+#[cfg(unix)]
 impl<B> ObservedBind<B> {
     pub const fn new(inner: B) -> ObservedBind<B> {
         ObservedBind { inner }
     }
 }
 
+#[cfg(unix)]
 impl<B: Bind> Bind for ObservedBind<B> {
     fn intercept(&mut self, name: &str) -> Option<u64> {
         if let Some(addr) = self.inner.intercept(name) {
@@ -279,21 +300,25 @@ impl<B: Bind> Bind for ObservedBind<B> {
 
 /// Sets the allocation telemetry byte-sampling interval (`0` records every allocation;
 /// `N > 0` samples roughly every `N` allocated bytes like Go's `MemProfileRate`).
+#[cfg(unix)]
 pub fn set_alloc_sample_bytes(bytes: u64) {
     crate::telemetry::set_alloc_sample_bytes(bytes);
 }
 
+#[cfg(unix)]
 #[inline(always)]
 fn caller_frames() -> [u64; 3] {
     crate::telemetry::capture_caller_frames(1)
 }
 
 /// Reads the immediate caller's return address from the current frame record.
+#[cfg(unix)]
 #[inline(always)]
 fn caller_return_addr() -> u64 {
     caller_frames()[0]
 }
 
+#[cfg(unix)]
 extern "C" fn traced_malloc(size: usize) -> *mut c_void {
     let guard = crate::telemetry::try_enter_alloc_hook();
     // SAFETY: standard C-library `malloc`.
@@ -312,6 +337,7 @@ extern "C" fn traced_malloc(size: usize) -> *mut c_void {
     ptr
 }
 
+#[cfg(unix)]
 extern "C" fn traced_calloc(count: usize, size: usize) -> *mut c_void {
     let guard = crate::telemetry::try_enter_alloc_hook();
     // SAFETY: standard C-library `calloc`.
@@ -331,6 +357,7 @@ extern "C" fn traced_calloc(count: usize, size: usize) -> *mut c_void {
     ptr
 }
 
+#[cfg(unix)]
 unsafe extern "C" fn traced_realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
     let guard = crate::telemetry::try_enter_alloc_hook();
     // SAFETY: forwarded from caller with C-library `realloc` contract.
@@ -349,6 +376,7 @@ unsafe extern "C" fn traced_realloc(ptr: *mut c_void, size: usize) -> *mut c_voi
     out
 }
 
+#[cfg(unix)]
 unsafe extern "C" fn traced_posix_memalign(
     memptr: *mut *mut c_void,
     alignment: usize,
@@ -373,6 +401,7 @@ unsafe extern "C" fn traced_posix_memalign(
     ret
 }
 
+#[cfg(unix)]
 unsafe extern "C" fn traced_free(ptr: *mut c_void) {
     let guard = crate::telemetry::try_enter_alloc_hook();
     if guard.is_some() && crate::telemetry::alloc_sample_bytes() == 0 && !ptr.is_null() {
@@ -390,6 +419,7 @@ unsafe extern "C" fn traced_free(ptr: *mut c_void) {
     unsafe { crate::libc_interpose::free(ptr) };
 }
 
+#[cfg(unix)]
 unsafe extern "C" fn traced_read(fd: c_int, buf: *mut c_void, count: usize) -> isize {
     let lr = caller_return_addr();
     let start = now_ns();
@@ -408,6 +438,7 @@ unsafe extern "C" fn traced_read(fd: c_int, buf: *mut c_void, count: usize) -> i
     ret
 }
 
+#[cfg(unix)]
 unsafe extern "C" fn traced_write(fd: c_int, buf: *const c_void, count: usize) -> isize {
     let lr = caller_return_addr();
     let start = now_ns();
@@ -426,6 +457,7 @@ unsafe extern "C" fn traced_write(fd: c_int, buf: *const c_void, count: usize) -
     ret
 }
 
+#[cfg(unix)]
 extern "C" fn traced_close(fd: c_int) -> c_int {
     let lr = caller_return_addr();
     let start = now_ns();
@@ -444,6 +476,7 @@ extern "C" fn traced_close(fd: c_int) -> c_int {
     ret
 }
 
+#[cfg(unix)]
 unsafe extern "C" fn traced_connect(
     fd: c_int,
     addr: *const blaze_sys::posix::net::sockaddr,
@@ -466,6 +499,7 @@ unsafe extern "C" fn traced_connect(
     ret
 }
 
+#[cfg(unix)]
 unsafe extern "C" fn traced_getenv(name: *const c_char) -> *mut c_char {
     let lr = caller_return_addr();
     let start = now_ns();
@@ -486,12 +520,14 @@ unsafe extern "C" fn traced_getenv(name: *const c_char) -> *mut c_char {
 
 /// Bounded lock-free mutex-holder cache (`mutex_ptr -> (holder_tid, holder_pc)`) so blocked
 /// threads report WHO held the lock and WHERE they acquired it (YourKit/Tracy lock attribution).
+#[cfg(unix)]
 struct LockSlot {
     mutex: core::sync::atomic::AtomicU64,
     holder_tid: core::sync::atomic::AtomicU32,
     holder_pc: core::sync::atomic::AtomicU64,
 }
 
+#[cfg(unix)]
 impl LockSlot {
     const fn empty() -> Self {
         Self {
@@ -502,14 +538,18 @@ impl LockSlot {
     }
 }
 
+#[cfg(unix)]
 const LOCK_SLOTS: usize = 1024;
+#[cfg(unix)]
 static LOCK_HOLDERS: [LockSlot; LOCK_SLOTS] = [const { LockSlot::empty() }; LOCK_SLOTS];
 
+#[cfg(unix)]
 #[inline]
 fn lock_slot_idx(mutex_addr: u64) -> usize {
     ((mutex_addr.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 54) as usize & (LOCK_SLOTS - 1)
 }
 
+#[cfg(unix)]
 #[inline]
 fn read_lock_holder(mutex_addr: u64) -> (u32, u64) {
     use core::sync::atomic::Ordering;
@@ -521,6 +561,7 @@ fn read_lock_holder(mutex_addr: u64) -> (u32, u64) {
     }
 }
 
+#[cfg(unix)]
 #[inline]
 fn set_lock_holder(mutex_addr: u64, tid: u32, pc: u64) {
     use core::sync::atomic::Ordering;
@@ -530,6 +571,7 @@ fn set_lock_holder(mutex_addr: u64, tid: u32, pc: u64) {
     slot.mutex.store(mutex_addr, Ordering::Release);
 }
 
+#[cfg(unix)]
 #[inline]
 fn clear_lock_holder(mutex_addr: u64, tid: u32) {
     use core::sync::atomic::Ordering;
@@ -540,6 +582,7 @@ fn clear_lock_holder(mutex_addr: u64, tid: u32) {
     }
 }
 
+#[cfg(unix)]
 unsafe extern "C" fn traced_mutex_lock(mutex: *mut blaze_sys::posix::thread::pthread_mutex_t) -> c_int {
     let lr = caller_return_addr();
     let tid = current_thread_id();
@@ -564,6 +607,7 @@ unsafe extern "C" fn traced_mutex_lock(mutex: *mut blaze_sys::posix::thread::pth
     ret
 }
 
+#[cfg(unix)]
 unsafe extern "C" fn traced_mutex_unlock(mutex: *mut blaze_sys::posix::thread::pthread_mutex_t) -> c_int {
     let addr = mutex as usize as u64;
     clear_lock_holder(addr, current_thread_id());
@@ -681,7 +725,7 @@ impl Bind for Table {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod test_read_bind_tests {
     use super::{Bind, Dlsym, LauncherOwn, ObservedBind};
     use crate::observe::test_reads;

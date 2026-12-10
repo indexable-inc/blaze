@@ -19,19 +19,25 @@
 //! program) is not known and is not waited for: not built (`Launch::thread_found` is the
 //! core's side of it).
 
+#[cfg(unix)]
 use core::ffi::c_void;
 #[cfg(target_os = "linux")]
 use core::sync::atomic::AtomicBool;
+#[cfg(unix)]
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+#[cfg(unix)]
 use blaze_sys::posix::thread;
 
-use crate::table::{Birth, Mutator, Shared};
+#[cfg(unix)]
+use crate::table::Birth;
+use crate::table::{Mutator, Shared};
 
 /// Process-wide launcher thread state: the leaked [`Shared`] (`adopt`), the pthread destructor
 /// key (`+ 1`, 0 until `adopt`), and (on Linux) whether the `__cxa_atexit` quiesce hook has been
 /// registered.
+#[cfg(unix)]
 struct ThreadState {
     shared: AtomicPtr<Shared>,
     key: AtomicUsize,
@@ -39,6 +45,7 @@ struct ThreadState {
     exit_quiesce_registered: AtomicBool,
 }
 
+#[cfg(unix)]
 static STATE: ThreadState = ThreadState {
     shared: AtomicPtr::new(core::ptr::null_mut()),
     key: AtomicUsize::new(0),
@@ -73,6 +80,7 @@ pub(crate) fn unclaim_exit_quiesce_registration() {
 }
 
 /// A thread's [`Mutator`] and how many destructor rounds have passed.
+#[cfg(unix)]
 struct Ending {
     me: Mutator,
     rounds: u8,
@@ -82,18 +90,21 @@ struct Ending {
 }
 
 /// The rounds a thread's end waits through: the program's destructors run in the earlier.
+#[cfg(unix)]
 const ROUNDS: u8 = 4;
 
 /// Scoped primary-thread adoption handle returned by [`adopt_scoped`]: leaves the sampler
 /// strictly before dropping its [`Mutator`] (matching [`ended`]), or keeps both alive until
 /// process exit when forgotten via `core::mem::forget` (`End::Exit`).
 pub struct AdoptedMain {
+    #[cfg(unix)]
     sampled: Option<crate::sample::register::Entered>,
     mutator: Option<Mutator>,
 }
 
 impl Drop for AdoptedMain {
     fn drop(&mut self) {
+        #[cfg(unix)]
         if let Some(entered) = self.sampled.take() {
             crate::sample::register::leave(entered);
         }
@@ -101,6 +112,7 @@ impl Drop for AdoptedMain {
     }
 }
 
+#[cfg(unix)]
 fn adopt_parts(shared: &Arc<Shared>) -> Result<(Mutator, Option<crate::sample::register::Entered>), i32> {
     #[cfg(target_os = "macos")]
     let key = thread::key_create(Some(ended)).map_err(|error| i32::from(error.raw()))?;
@@ -126,14 +138,24 @@ fn adopt_parts(shared: &Arc<Shared>) -> Result<(Mutator, Option<crate::sample::r
 /// Like [`adopt`], returning an [`AdoptedMain`] guard that cleanly unregisters the calling thread
 /// from the sampler on drop (used when `run_mode` executes guest `main()` on a dedicated 64 MiB
 /// stack thread and returns via `End::Return`).
+#[cfg(unix)]
 pub fn adopt_scoped(shared: &Arc<Shared>) -> Result<AdoptedMain, i32> {
     let (me, sampled) = adopt_parts(shared)?;
     Ok(AdoptedMain { sampled, mutator: Some(me) })
 }
 
+/// Registers the calling thread as an active [`Mutator`] on Windows for the duration of an
+/// in-process JIT run, unregistering cleanly on drop.
+#[cfg(windows)]
+pub fn adopt_scoped(shared: &Arc<Shared>) -> Result<AdoptedMain, i32> {
+    let me = shared.birth().begin();
+    Ok(AdoptedMain { mutator: Some(me) })
+}
+
 /// Makes this process's launcher the one [`create`] tells of new threads, and gives the
 /// calling thread (the program's main thread) its [`Mutator`], which it keeps until the
 /// process ends. Called once, before any of the program's code runs.
+#[cfg(unix)]
 pub fn adopt(shared: &Arc<Shared>) -> Result<Mutator, i32> {
     let (me, sampled) = adopt_parts(shared)?;
     // The main thread is sampled for the life of the process (D100 point 4).
@@ -144,6 +166,7 @@ pub fn adopt(shared: &Arc<Shared>) -> Result<Mutator, i32> {
 }
 
 /// The key's destructor: `ending` is the ending thread's [`Ending`].
+#[cfg(unix)]
 unsafe extern "C" fn ended(ending: *mut c_void) {
     let ending = ending.cast::<Ending>();
     // SAFETY: the key's value is only ever an `Ending` boxed in `run`, owned by the thread
@@ -179,6 +202,7 @@ unsafe extern "C" fn ended(ending: *mut c_void) {
 }
 
 /// What a new thread is started with.
+#[cfg(unix)]
 struct Born {
     birth: Birth,
     start: extern "C" fn(*mut c_void) -> *mut c_void,
@@ -188,6 +212,7 @@ struct Born {
 }
 
 /// The new thread's first function: begins as a mutator, then runs the program's.
+#[cfg(unix)]
 extern "C" fn run(born: *mut c_void) -> *mut c_void {
     // SAFETY: `born` is the `Born` `create` boxed for exactly this thread.
     let Born { birth, start, arg, parent_tid, spawn_frames } = *unsafe { Box::from_raw(born.cast::<Born>()) };
@@ -221,6 +246,7 @@ extern "C" fn run(born: *mut c_void) -> *mut c_void {
 ///
 /// As `pthread_create`'s: `thread` and `attr` as it takes them, `start` a function the new
 /// thread may run with `arg`. [`adopt`] has been called.
+#[cfg(unix)]
 pub unsafe extern "C" fn create(
     thread: *mut thread::pthread_t,
     attr: *const thread::pthread_attr_t,

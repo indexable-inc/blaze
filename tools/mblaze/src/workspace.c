@@ -1,21 +1,31 @@
+#ifndef _WIN32
 #if !defined(_POSIX_C_SOURCE) || _POSIX_C_SOURCE < 200809L
 #undef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 #endif
 
 #include "workspace.h"
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <direct.h>
+#else
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 /* =========================================================================
  * Internal Utilities (zero ambient state, strict C99, zero UB)
@@ -233,34 +243,103 @@ static void mb_strlist_free(char **list, size_t count) {
 }
 
 /* =========================================================================
- * Filesystem & Lexical Path Normalization (pure POSIX.1-2008)
+ * Filesystem & Lexical Path Normalization (POSIX.1-2008 + Win32)
  * ========================================================================= */
 
-static bool mb_path_is_file(const char *path) {
-    struct stat st;
+static bool mb_is_path_sep(char c) {
+#ifdef _WIN32
+    return c == '/' || c == '\\';
+#else
+    return c == '/';
+#endif
+}
+
+#ifdef _WIN32
+static bool mb_has_drive_prefix(const char *path) {
+    return path != NULL &&
+           isalpha((unsigned char)path[0]) != 0 &&
+           path[1] == ':';
+}
+
+static bool mb_is_abs_path(const char *path) {
     if (!path || path[0] == '\0') {
         return false;
     }
-    if (stat(path, &st) != 0) {
+    if (mb_is_path_sep(path[0])) {
+        return true;
+    }
+    return mb_has_drive_prefix(path) && mb_is_path_sep(path[2]);
+}
+#else
+static bool mb_is_abs_path(const char *path) {
+    return path != NULL && path[0] == '/';
+}
+#endif
+
+static bool mb_is_root_dir(const char *dir) {
+    if (!dir || dir[0] == '\0') {
+        return true;
+    }
+    if (strcmp(dir, "/") == 0 || strcmp(dir, ".") == 0) {
+        return true;
+    }
+#ifdef _WIN32
+    if (mb_has_drive_prefix(dir) &&
+        mb_is_path_sep(dir[2]) &&
+        dir[3] == '\0') {
+        return true;
+    }
+    if (mb_is_path_sep(dir[0]) &&
+        mb_is_path_sep(dir[1]) &&
+        dir[2] == '\0') {
+        return true;
+    }
+#endif
+    return false;
+}
+
+static bool mb_path_is_file(const char *path) {
+    if (!path || path[0] == '\0') {
         return false;
     }
-    return S_ISREG(st.st_mode) != 0;
+#ifdef _WIN32
+    {
+        DWORD attrs = GetFileAttributesA(path);
+        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u;
+    }
+#else
+    {
+        struct stat st;
+        if (stat(path, &st) != 0) {
+            return false;
+        }
+        return S_ISREG(st.st_mode) != 0;
+    }
+#endif
 }
 
 static bool mb_path_is_dir(const char *path) {
-    struct stat st;
     if (!path || path[0] == '\0') {
         return false;
     }
-    if (stat(path, &st) != 0) {
-        return false;
+#ifdef _WIN32
+    {
+        DWORD attrs = GetFileAttributesA(path);
+        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u;
     }
-    return S_ISDIR(st.st_mode) != 0;
+#else
+    {
+        struct stat st;
+        if (stat(path, &st) != 0) {
+            return false;
+        }
+        return S_ISDIR(st.st_mode) != 0;
+    }
+#endif
 }
 
 static bool mb_read_entire_file(const char *path, char **out_buf, size_t *out_len, MbWsError *err) {
     FILE *fp;
-    struct stat st;
     size_t sz;
     char *buf;
     size_t nread;
@@ -269,19 +348,75 @@ static bool mb_read_entire_file(const char *path, char **out_buf, size_t *out_le
     if (out_len) {
         *out_len = 0u;
     }
-    if (stat(path, &st) != 0) {
-        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot stat '%s': %s", path, strerror(errno));
-        return false;
+#ifdef _WIN32
+    {
+        HANDLE h = CreateFileA(
+            path,
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            NULL,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            NULL
+        );
+        BY_HANDLE_FILE_INFORMATION info;
+        uint64_t fsz;
+        if (h == INVALID_HANDLE_VALUE) {
+            mb_ws_set_err(
+                err,
+                MB_WS_ERR_IO,
+                path,
+                0u,
+                "cannot open '%s': win32 error %lu",
+                path,
+                (unsigned long)GetLastError()
+            );
+            return false;
+        }
+        if (!GetFileInformationByHandle(h, &info)) {
+            DWORD win_err = GetLastError();
+            CloseHandle(h);
+            mb_ws_set_err(
+                err,
+                MB_WS_ERR_IO,
+                path,
+                0u,
+                "cannot stat '%s': win32 error %lu",
+                path,
+                (unsigned long)win_err
+            );
+            return false;
+        }
+        CloseHandle(h);
+        if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "'%s' is not a regular file", path);
+            return false;
+        }
+        fsz = (((uint64_t)info.nFileSizeHigh) << 32u) | (uint64_t)info.nFileSizeLow;
+        if (fsz > (uint64_t)(SIZE_MAX - 1u)) {
+            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "file too large: '%s'", path);
+            return false;
+        }
+        sz = (size_t)fsz;
     }
-    if (!S_ISREG(st.st_mode)) {
-        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "'%s' is not a regular file", path);
-        return false;
+#else
+    {
+        struct stat st;
+        if (stat(path, &st) != 0) {
+            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot stat '%s': %s", path, strerror(errno));
+            return false;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "'%s' is not a regular file", path);
+            return false;
+        }
+        if (st.st_size < 0 || (uintmax_t)st.st_size > (uintmax_t)(SIZE_MAX - 1u)) {
+            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "file too large: '%s'", path);
+            return false;
+        }
+        sz = (size_t)st.st_size;
     }
-    if (st.st_size < 0 || (uintmax_t)st.st_size > (uintmax_t)(SIZE_MAX - 1u)) {
-        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "file too large: '%s'", path);
-        return false;
-    }
-    sz = (size_t)st.st_size;
+#endif
     fp = fopen(path, "rb");
     if (!fp) {
         mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot open '%s': %s", path, strerror(errno));
@@ -314,17 +449,22 @@ static bool mb_normalize_path(const char *path, char *out, size_t out_cap, MbWsE
     const char *segs[512];
     size_t seg_lens[512];
     size_t seg_count = 0u;
-    bool is_abs;
+    bool is_abs = false;
     const char *p;
     size_t pos;
     size_t i;
+#ifdef _WIN32
+    char drive_letter = '\0';
+    bool is_unc = false;
+    size_t min_seg_depth = 0u;
+#endif
 
     if (!path || path[0] == '\0' || !out || out_cap == 0u) {
         mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, path, 0u, "invalid path argument");
         return false;
     }
 
-    if (path[0] == '/') {
+    if (mb_is_abs_path(path)) {
         if (strlen(path) >= sizeof(combined)) {
             mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "path too long");
             return false;
@@ -333,30 +473,76 @@ static bool mb_normalize_path(const char *path, char *out, size_t out_cap, MbWsE
     } else {
         char cwd[2048];
         int n;
+#ifdef _WIN32
+        if (mb_has_drive_prefix(path)) {
+            /* Let Win32 resolve drive-relative paths like "D:src" against that drive's CWD. */
+            DWORD full_len = GetFullPathNameA(path, (DWORD)sizeof(combined), combined, NULL);
+            if (full_len == 0u || (size_t)full_len >= sizeof(combined)) {
+                mb_ws_set_err(
+                    err,
+                    MB_WS_ERR_IO,
+                    path,
+                    0u,
+                    "GetFullPathNameA failed for '%s': win32 error %lu",
+                    path,
+                    (unsigned long)GetLastError()
+                );
+                return false;
+            }
+            n = (int)full_len;
+        } else {
+            if (!_getcwd(cwd, (int)sizeof(cwd))) {
+                mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "_getcwd failed: %s", strerror(errno));
+                return false;
+            }
+            n = snprintf(combined, sizeof(combined), "%s/%s", cwd, path);
+        }
+#else
         if (!getcwd(cwd, sizeof(cwd))) {
             mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "getcwd failed: %s", strerror(errno));
             return false;
         }
         n = snprintf(combined, sizeof(combined), "%s/%s", cwd, path);
+#endif
         if (n < 0 || (size_t)n >= sizeof(combined)) {
             mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "normalized path too long");
             return false;
         }
     }
 
-    is_abs = (combined[0] == '/');
     p = combined;
+#ifdef _WIN32
+    if (mb_has_drive_prefix(p)) {
+        drive_letter = (char)toupper((unsigned char)p[0]);
+        p += 2;
+        if (mb_is_path_sep(*p)) {
+            is_abs = true;
+            ++p;
+        }
+    } else if (mb_is_path_sep(p[0]) && mb_is_path_sep(p[1])) {
+        is_unc = true;
+        is_abs = true;
+        min_seg_depth = 2u; /* Preserve //server/share against ".." popping */
+        p += 2;
+    } else if (mb_is_path_sep(p[0])) {
+        is_abs = true;
+        ++p;
+    }
+#else
+    is_abs = (combined[0] == '/');
+#endif
+
     while (*p != '\0') {
         const char *start;
         size_t len;
-        while (*p == '/') {
+        while (mb_is_path_sep(*p)) {
             ++p;
         }
         if (*p == '\0') {
             break;
         }
         start = p;
-        while (*p != '\0' && *p != '/') {
+        while (*p != '\0' && !mb_is_path_sep(*p)) {
             ++p;
         }
         len = (size_t)(p - start);
@@ -364,9 +550,15 @@ static bool mb_normalize_path(const char *path, char *out, size_t out_cap, MbWsE
             continue;
         }
         if (len == 2u && start[0] == '.' && start[1] == '.') {
+#ifdef _WIN32
+            if (seg_count > min_seg_depth) {
+                --seg_count;
+            }
+#else
             if (seg_count > 0u) {
                 --seg_count;
             }
+#endif
             continue;
         }
         if (seg_count >= sizeof(segs) / sizeof(segs[0])) {
@@ -379,6 +571,32 @@ static bool mb_normalize_path(const char *path, char *out, size_t out_cap, MbWsE
     }
 
     pos = 0u;
+#ifdef _WIN32
+    if (drive_letter != '\0') {
+        if (pos + (is_abs ? 3u : 2u) >= out_cap) {
+            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "output path buffer too small");
+            return false;
+        }
+        out[pos++] = drive_letter;
+        out[pos++] = ':';
+        if (is_abs) {
+            out[pos++] = '/';
+        }
+    } else if (is_unc) {
+        if (pos + 2u >= out_cap) {
+            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "output path buffer too small");
+            return false;
+        }
+        out[pos++] = '/';
+        out[pos++] = '/';
+    } else if (is_abs) {
+        if (pos + 1u >= out_cap) {
+            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "output path buffer too small");
+            return false;
+        }
+        out[pos++] = '/';
+    }
+#else
     if (is_abs) {
         if (pos + 1u >= out_cap) {
             mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "output path buffer too small");
@@ -386,6 +604,7 @@ static bool mb_normalize_path(const char *path, char *out, size_t out_cap, MbWsE
         }
         out[pos++] = '/';
     }
+#endif
     for (i = 0u; i < seg_count; ++i) {
         if (i > 0u) {
             if (pos + 1u >= out_cap) {
@@ -424,9 +643,14 @@ static bool mb_join_and_normalize(
     if (!rel || rel[0] == '\0') {
         return mb_normalize_path(base_dir, out, out_cap, err);
     }
-    if (rel[0] == '/') {
+    if (mb_is_abs_path(rel)) {
         return mb_normalize_path(rel, out, out_cap, err);
     }
+#ifdef _WIN32
+    if (mb_has_drive_prefix(rel)) {
+        return mb_normalize_path(rel, out, out_cap, err);
+    }
+#endif
     n = snprintf(joined, sizeof(joined), "%s/%s", base_dir, rel);
     if (n < 0 || (size_t)n >= sizeof(joined)) {
         mb_ws_set_err(err, MB_WS_ERR_IO, rel, 0u, "joined path too long");
@@ -435,8 +659,23 @@ static bool mb_join_and_normalize(
     return mb_normalize_path(joined, out, out_cap, err);
 }
 
+static const char *mb_last_path_sep(const char *path) {
+    const char *last = NULL;
+    const char *p = path;
+    if (!p) {
+        return NULL;
+    }
+    while (*p != '\0') {
+        if (mb_is_path_sep(*p)) {
+            last = p;
+        }
+        ++p;
+    }
+    return last;
+}
+
 static void mb_dirname_copy(const char *path, char *out, size_t out_cap) {
-    const char *slash = strrchr(path, '/');
+    const char *slash = mb_last_path_sep(path);
     size_t len;
     if (!slash) {
         (void)snprintf(out, out_cap, ".");
@@ -446,6 +685,12 @@ static void mb_dirname_copy(const char *path, char *out, size_t out_cap) {
         (void)snprintf(out, out_cap, "/");
         return;
     }
+#ifdef _WIN32
+    if (mb_has_drive_prefix(path) && slash == path + 2) {
+        (void)snprintf(out, out_cap, "%c:/", path[0]);
+        return;
+    }
+#endif
     len = (size_t)(slash - path);
     if (len >= out_cap) {
         len = out_cap - 1u;
@@ -455,7 +700,7 @@ static void mb_dirname_copy(const char *path, char *out, size_t out_cap) {
 }
 
 static const char *mb_basename_ptr(const char *path) {
-    const char *slash = strrchr(path, '/');
+    const char *slash = mb_last_path_sep(path);
     return slash ? (slash + 1) : path;
 }
 
@@ -2294,7 +2539,7 @@ bool mb_ws_find_workspace_root(
             mb_ws_root_free(&tmp);
         }
 
-        if (strcmp(cur_dir, "/") == 0 || strcmp(cur_dir, ".") == 0) {
+        if (mb_is_root_dir(cur_dir)) {
             break;
         }
         {
@@ -3895,10 +4140,22 @@ bool mb_mbi_read_file(const char *path, MbCrateIface *out_iface, MbWsError *err)
 }
 
 /* =========================================================================
- * Section 6: Parallel Multi-Core cc Object Compiler & Deterministic Linker
+ * Section 6: Parallel Multi-Core cc/cl Object Compiler & Deterministic Linker
  * ========================================================================= */
 
 static size_t mb_detect_cpu_jobs(void) {
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    if (si.dwNumberOfProcessors > 0u) {
+        DWORD n = si.dwNumberOfProcessors;
+        if (n > (DWORD)MAXIMUM_WAIT_OBJECTS) {
+            n = (DWORD)MAXIMUM_WAIT_OBJECTS;
+        }
+        return (size_t)n;
+    }
+    return 4u;
+#else
 #ifdef _SC_NPROCESSORS_ONLN
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     if (n > 0) {
@@ -3909,7 +4166,208 @@ static size_t mb_detect_cpu_jobs(void) {
     }
 #endif
     return 4u;
+#endif
 }
+
+#ifdef _WIN32
+
+static bool mb_win_is_msvc_cl(const char *cc_bin) {
+    const char *base = mb_basename_ptr(cc_bin);
+    if (!base) {
+        return false;
+    }
+    if ((base[0] == 'c' || base[0] == 'C') &&
+        (base[1] == 'l' || base[1] == 'L')) {
+        if (base[2] == '\0') {
+            return true;
+        }
+        if (base[2] == '.' &&
+            (base[3] == 'e' || base[3] == 'E') &&
+            (base[4] == 'x' || base[4] == 'X') &&
+            (base[5] == 'e' || base[5] == 'E') &&
+            base[6] == '\0') {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool mb_win_has_exe_suffix(const char *path) {
+    size_t len = strlen(path);
+    if (len < 4u) {
+        return false;
+    }
+    return path[len - 4u] == '.' &&
+           (path[len - 3u] == 'e' || path[len - 3u] == 'E') &&
+           (path[len - 2u] == 'x' || path[len - 2u] == 'X') &&
+           (path[len - 1u] == 'e' || path[len - 1u] == 'E');
+}
+
+static bool mb_win_append_quoted_arg(MbBuf *b, const char *arg) {
+    bool needs_quote = false;
+    const char *p;
+    size_t backslashes = 0u;
+
+    if (!arg || arg[0] == '\0') {
+        return mb_buf_push_cstr(b, "\"\"");
+    }
+    for (p = arg; *p != '\0'; ++p) {
+        if (*p == ' ' || *p == '\t' || *p == '"' || *p == '\n' || *p == '\v') {
+            needs_quote = true;
+            break;
+        }
+    }
+    if (!needs_quote) {
+        return mb_buf_push_cstr(b, arg);
+    }
+    if (!mb_buf_push_char(b, '"')) {
+        return false;
+    }
+    for (p = arg; *p != '\0'; ++p) {
+        if (*p == '\\') {
+            ++backslashes;
+        } else if (*p == '"') {
+            size_t k;
+            for (k = 0u; k < backslashes * 2u + 1u; ++k) {
+                if (!mb_buf_push_char(b, '\\')) {
+                    return false;
+                }
+            }
+            backslashes = 0u;
+            if (!mb_buf_push_char(b, '"')) {
+                return false;
+            }
+        } else {
+            size_t k;
+            for (k = 0u; k < backslashes; ++k) {
+                if (!mb_buf_push_char(b, '\\')) {
+                    return false;
+                }
+            }
+            backslashes = 0u;
+            if (!mb_buf_push_char(b, *p)) {
+                return false;
+            }
+        }
+    }
+    {
+        size_t k;
+        for (k = 0u; k < backslashes * 2u; ++k) {
+            if (!mb_buf_push_char(b, '\\')) {
+                return false;
+            }
+        }
+    }
+    return mb_buf_push_char(b, '"');
+}
+
+static bool mb_win_spawn_cc(
+    const char *const *argv,
+    bool suppress_output,
+    HANDLE *out_proc,
+    DWORD *out_win_err
+) {
+    MbBuf cmd;
+    size_t i;
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    HANDLE nul_handle = INVALID_HANDLE_VALUE;
+    BOOL inherit = FALSE;
+    BOOL ok;
+    DWORD saved_err = ERROR_SUCCESS;
+
+    *out_proc = NULL;
+    if (out_win_err) {
+        *out_win_err = ERROR_SUCCESS;
+    }
+    mb_buf_init(&cmd);
+    for (i = 0u; argv[i] != NULL; ++i) {
+        if (i > 0u && !mb_buf_push_char(&cmd, ' ')) {
+            mb_buf_free(&cmd);
+            if (out_win_err) {
+                *out_win_err = ERROR_OUTOFMEMORY;
+            }
+            return false;
+        }
+        if (!mb_win_append_quoted_arg(&cmd, argv[i])) {
+            mb_buf_free(&cmd);
+            if (out_win_err) {
+                *out_win_err = ERROR_OUTOFMEMORY;
+            }
+            return false;
+        }
+    }
+    if (!cmd.data) {
+        mb_buf_free(&cmd);
+        if (out_win_err) {
+            *out_win_err = ERROR_INVALID_PARAMETER;
+        }
+        return false;
+    }
+
+    memset(&si, 0, sizeof(si));
+    si.cb = (DWORD)sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+
+    if (suppress_output) {
+        SECURITY_ATTRIBUTES sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.nLength = (DWORD)sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        nul_handle = CreateFileA(
+            "NUL",
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &sa,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            NULL
+        );
+        if (nul_handle != INVALID_HANDLE_VALUE) {
+            si.dwFlags |= STARTF_USESTDHANDLES;
+            si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+            si.hStdOutput = nul_handle;
+            si.hStdError = nul_handle;
+            inherit = TRUE;
+        }
+    }
+
+    ok = CreateProcessA(
+        NULL,
+        cmd.data,
+        NULL,
+        NULL,
+        inherit,
+        0u,
+        NULL,
+        NULL,
+        &si,
+        &pi
+    );
+    if (!ok) {
+        saved_err = GetLastError();
+    }
+    mb_buf_free(&cmd);
+    if (nul_handle != INVALID_HANDLE_VALUE) {
+        CloseHandle(nul_handle);
+    }
+    if (!ok) {
+        if (out_win_err) {
+            *out_win_err = saved_err;
+        }
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    *out_proc = pi.hProcess;
+    return true;
+}
+
+typedef struct MbWorkerSlot {
+    HANDLE proc;
+    size_t unit_index;
+} MbWorkerSlot;
+
+#else
 
 static int mb_wait_status_to_code(int status) {
     if (WIFEXITED(status)) {
@@ -3942,6 +4400,8 @@ typedef struct MbWorkerSlot {
     pid_t pid;
     size_t unit_index;
 } MbWorkerSlot;
+
+#endif
 
 bool mb_ws_compile_objects_parallel(
     const MbCompileUnit *units,
@@ -3989,6 +4449,11 @@ bool mb_ws_compile_objects_parallel(
     if (max_jobs > unit_count) {
         max_jobs = unit_count;
     }
+#ifdef _WIN32
+    if (max_jobs > (size_t)MAXIMUM_WAIT_OBJECTS) {
+        max_jobs = (size_t)MAXIMUM_WAIT_OBJECTS;
+    }
+#endif
     if (max_jobs == 0u) {
         max_jobs = 1u;
     }
@@ -3999,7 +4464,130 @@ bool mb_ws_compile_objects_parallel(
         return false;
     }
 
-    /* Parallel compile phase: bounded worker pool via fork/execvp/waitpid. */
+    /* Parallel compile phase: bounded worker pool (CreateProcessA on Win32, fork/execvp on POSIX). */
+#ifdef _WIN32
+    {
+        bool is_msvc = mb_win_is_msvc_cl(cc_bin);
+        while ((!had_compile_fail && next_unit < unit_count) || active > 0u) {
+            while (!had_compile_fail && next_unit < unit_count && active < max_jobs) {
+                size_t argv_cap = 10u + extra_cflags;
+                const char **argv = (const char **)malloc(argv_cap * sizeof(const char *));
+                char fo_arg[4096];
+                size_t ac = 0u;
+                size_t k;
+                HANDLE proc = NULL;
+
+                if (!argv) {
+                    had_compile_fail = true;
+                    lowest_fail_idx = next_unit;
+                    lowest_fail_code = 1;
+                    mb_ws_set_err(err, MB_WS_ERR_OOM, units[next_unit].c_path, 0u, "out of memory");
+                    break;
+                }
+
+                argv[ac++] = cc_bin;
+                if (is_msvc) {
+                    int n = snprintf(fo_arg, sizeof(fo_arg), "/Fo%s", units[next_unit].o_path);
+                    if (n < 0 || (size_t)n >= sizeof(fo_arg)) {
+                        free(argv);
+                        had_compile_fail = true;
+                        lowest_fail_idx = next_unit;
+                        lowest_fail_code = 1;
+                        mb_ws_set_err(err, MB_WS_ERR_IO, units[next_unit].o_path, 0u, "object path too long");
+                        break;
+                    }
+                    argv[ac++] = "/nologo";
+                    argv[ac++] = "/TC";
+                    argv[ac++] = "/O2";
+                    for (k = 0u; k < extra_cflags; ++k) {
+                        argv[ac++] = opts->extra_cflags[k];
+                    }
+                    argv[ac++] = "/c";
+                    argv[ac++] = units[next_unit].c_path;
+                    argv[ac++] = fo_arg;
+                } else {
+                    argv[ac++] = "-std=c99";
+                    argv[ac++] = "-O2";
+                    for (k = 0u; k < extra_cflags; ++k) {
+                        argv[ac++] = opts->extra_cflags[k];
+                    }
+                    argv[ac++] = "-c";
+                    argv[ac++] = units[next_unit].c_path;
+                    argv[ac++] = "-o";
+                    argv[ac++] = units[next_unit].o_path;
+                }
+                argv[ac] = NULL;
+
+                DWORD win_err = ERROR_SUCCESS;
+                if (!mb_win_spawn_cc(argv, suppress, &proc, &win_err)) {
+                    free(argv);
+                    had_compile_fail = true;
+                    lowest_fail_idx = next_unit;
+                    lowest_fail_code = 1;
+                    mb_ws_set_err(
+                        err,
+                        MB_WS_ERR_COMPILE_FAILED,
+                        units[next_unit].c_path,
+                        0u,
+                        "CreateProcessA() failed for '%s': win32 error %lu",
+                        units[next_unit].c_path,
+                        (unsigned long)win_err
+                    );
+                    break;
+                }
+                free(argv);
+
+                slots[active].proc = proc;
+                slots[active].unit_index = next_unit;
+                ++active;
+                ++next_unit;
+            }
+
+            if (active > 0u) {
+                HANDLE handles[MAXIMUM_WAIT_OBJECTS];
+                DWORD wr;
+                size_t s;
+                for (s = 0u; s < active; ++s) {
+                    handles[s] = slots[s].proc;
+                }
+                wr = WaitForMultipleObjects((DWORD)active, handles, FALSE, INFINITE);
+                if ((wr - WAIT_OBJECT_0) >= (DWORD)active) {
+                    had_compile_fail = true;
+                    if (lowest_fail_idx == SIZE_MAX) {
+                        lowest_fail_idx = slots[0].unit_index;
+                        lowest_fail_code = 1;
+                    }
+                    for (s = 0u; s < active; ++s) {
+                        (void)WaitForSingleObject(slots[s].proc, INFINITE);
+                        CloseHandle(slots[s].proc);
+                    }
+                    active = 0u;
+                    break;
+                }
+                {
+                    size_t slot_idx = (size_t)(wr - WAIT_OBJECT_0);
+                    size_t uidx = slots[slot_idx].unit_index;
+                    DWORD exit_code = 1u;
+                    if (!GetExitCodeProcess(slots[slot_idx].proc, &exit_code)) {
+                        exit_code = 1u;
+                    }
+                    CloseHandle(slots[slot_idx].proc);
+                    if (exit_code == 0u) {
+                        ++compiled_ok;
+                    } else {
+                        had_compile_fail = true;
+                        if (uidx < lowest_fail_idx) {
+                            lowest_fail_idx = uidx;
+                            lowest_fail_code = (int)exit_code;
+                        }
+                    }
+                    slots[slot_idx] = slots[active - 1u];
+                    --active;
+                }
+            }
+        }
+    }
+#else
     while ((!had_compile_fail && next_unit < unit_count) || active > 0u) {
         while (!had_compile_fail && next_unit < unit_count && active < max_jobs) {
             size_t argv_cap = 8u + extra_cflags;
@@ -4094,6 +4682,7 @@ bool mb_ws_compile_objects_parallel(
             }
         }
     }
+#endif
 
     free(slots);
 
@@ -4125,6 +4714,131 @@ bool mb_ws_compile_objects_parallel(
 
     /* Deterministic link phase: exact units[0..unit_count-1] order regardless of compile finish order. */
     if (out_exe != NULL && out_exe[0] != '\0') {
+#ifdef _WIN32
+        bool is_msvc = mb_win_is_msvc_cl(cc_bin);
+        char exe_buf[4096];
+        char fe_arg[4096];
+        const char *target_exe = out_exe;
+        size_t argv_cap = 6u + unit_count + extra_ldflags;
+        const char **argv = (const char **)malloc(argv_cap * sizeof(const char *));
+        size_t ac = 0u;
+        size_t k;
+        HANDLE link_proc = NULL;
+        DWORD exit_code = 1u;
+
+        if (!mb_win_has_exe_suffix(out_exe)) {
+            int n = snprintf(exe_buf, sizeof(exe_buf), "%s.exe", out_exe);
+            if (n < 0 || (size_t)n >= sizeof(exe_buf)) {
+                free(argv);
+                mb_ws_set_err(err, MB_WS_ERR_IO, out_exe, 0u, "output executable path too long");
+                res.ok = false;
+                res.exit_status = 1;
+                res.failed_in_link = true;
+                (void)snprintf(res.failed_path, sizeof(res.failed_path), "%s", out_exe);
+                if (out_result) {
+                    *out_result = res;
+                }
+                return false;
+            }
+            target_exe = exe_buf;
+        }
+
+        if (!argv) {
+            mb_ws_set_err(err, MB_WS_ERR_OOM, target_exe, 0u, "out of memory building link argv");
+            res.ok = false;
+            res.exit_status = 1;
+            res.failed_in_link = true;
+            (void)snprintf(res.failed_path, sizeof(res.failed_path), "%s", target_exe);
+            if (out_result) {
+                *out_result = res;
+            }
+            return false;
+        }
+
+        argv[ac++] = cc_bin;
+        if (is_msvc) {
+            int n = snprintf(fe_arg, sizeof(fe_arg), "/Fe%s", target_exe);
+            if (n < 0 || (size_t)n >= sizeof(fe_arg)) {
+                free(argv);
+                mb_ws_set_err(err, MB_WS_ERR_IO, target_exe, 0u, "output executable path too long");
+                res.ok = false;
+                res.exit_status = 1;
+                res.failed_in_link = true;
+                (void)snprintf(res.failed_path, sizeof(res.failed_path), "%s", target_exe);
+                if (out_result) {
+                    *out_result = res;
+                }
+                return false;
+            }
+            argv[ac++] = "/nologo";
+            for (k = 0u; k < unit_count; ++k) {
+                argv[ac++] = units[k].o_path;
+            }
+            argv[ac++] = fe_arg;
+            for (k = 0u; k < extra_ldflags; ++k) {
+                argv[ac++] = opts->extra_ldflags[k];
+            }
+        } else {
+            for (k = 0u; k < unit_count; ++k) {
+                argv[ac++] = units[k].o_path;
+            }
+            for (k = 0u; k < extra_ldflags; ++k) {
+                argv[ac++] = opts->extra_ldflags[k];
+            }
+            argv[ac++] = "-o";
+            argv[ac++] = target_exe;
+        }
+        argv[ac] = NULL;
+
+        DWORD link_win_err = ERROR_SUCCESS;
+        if (!mb_win_spawn_cc(argv, suppress, &link_proc, &link_win_err)) {
+            free(argv);
+            mb_ws_set_err(
+                err,
+                MB_WS_ERR_LINK_FAILED,
+                target_exe,
+                0u,
+                "CreateProcessA() failed for linker: win32 error %lu",
+                (unsigned long)link_win_err
+            );
+            res.ok = false;
+            res.exit_status = 1;
+            res.failed_in_link = true;
+            (void)snprintf(res.failed_path, sizeof(res.failed_path), "%s", target_exe);
+            if (out_result) {
+                *out_result = res;
+            }
+            return false;
+        }
+        free(argv);
+
+        if (WaitForSingleObject(link_proc, INFINITE) != WAIT_OBJECT_0 ||
+            !GetExitCodeProcess(link_proc, &exit_code)) {
+            exit_code = 1u;
+        }
+        CloseHandle(link_proc);
+
+        if (exit_code != 0u) {
+            res.ok = false;
+            res.exit_status = (int)exit_code;
+            res.failed_in_link = true;
+            res.failed_index = SIZE_MAX;
+            (void)snprintf(res.failed_path, sizeof(res.failed_path), "%s", target_exe);
+            if (out_result) {
+                *out_result = res;
+            }
+            mb_ws_set_err(
+                err,
+                MB_WS_ERR_LINK_FAILED,
+                target_exe,
+                0u,
+                "cc link failed (exit %d) producing '%s'",
+                res.exit_status,
+                target_exe
+            );
+            return false;
+        }
+#else
         size_t argv_cap = 4u + unit_count + extra_ldflags;
         char **argv = (char **)malloc(argv_cap * sizeof(char *));
         size_t ac = 0u;
@@ -4195,6 +4909,7 @@ bool mb_ws_compile_objects_parallel(
             );
             return false;
         }
+#endif
     }
 
     res.ok = true;

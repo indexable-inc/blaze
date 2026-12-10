@@ -1,7 +1,7 @@
 //! blaze's one lock home (rule `standard-structures`, docs/plan/design/named-locks.md): a
 //! mutex [`Lock`], a reader-writer lock [`ReadLock`] and a condition [`Signal`], each named at
 //! construction (`Lock::new("store.packs", ..)`) and built on blaze's own word locks
-//! ([`raw`]: a futex word on Linux, `os_sync_wait_on_address` on macOS).
+//! ([`raw`]: a futex word on Linux, `os_sync_wait_on_address` on macOS, `WaitOnAddress` on Windows).
 //!
 //! The fast path is [`raw`]'s: an uncontended acquire is its one compare-and-swap, and a
 //! release adds one relaxed load of a counter on the same cache line. Nothing reads a clock,

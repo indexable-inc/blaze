@@ -173,7 +173,6 @@ impl Shared {
 
     /// Publishes a lazily loaded native library's initializer list so the waking mutator thread
     /// runs it once before executing the newly bound foreign function.
-    #[cfg(unix)]
     pub(crate) fn publish_lazy_inits(&self, loaded: crate::native_lib::Loaded) {
         if loaded.inits == 0 {
             return;
@@ -831,7 +830,6 @@ pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const 
             // this stub, run its C initializers once here on the mutator thread before entering
             // the newly bound function (the control thread is free to serve any Rust word stubs
             // the initializers call).
-            #[cfg(unix)]
             if shared.native_inits_count.load(Ordering::Acquire) != 0 {
                 let inits = shared.native_inits_count.swap(0, Ordering::AcqRel);
                 if inits > 0 {
