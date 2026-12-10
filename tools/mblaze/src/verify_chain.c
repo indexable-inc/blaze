@@ -11,7 +11,7 @@
  *      tools/mblaze/src/verify_chain.c -o /tmp/verify_chain
  *
  * Usage:
- *   /tmp/verify_chain [--mblaze-dir tools/mblaze] [--cc1 clang] [--cc2 gcc]
+ *   /tmp/verify_chain [--mblaze-dir tools/mblaze] [--cc1 clang] [--cc2 gcc] [--cc3 filcc]
  */
 #include <stdbool.h>
 #include <stddef.h>
@@ -305,7 +305,9 @@ static void probe_compiler(const char *bin, CompilerInfo *out) {
     }
     (void)remove("/tmp/mblaze_vc_ccver.txt");
     out->available = true;
-    if (contains_ci(out->version_line, "clang")) {
+    if (contains_ci(out->version_line, "fil-c") || contains_ci(out->version_line, "filc") || contains_ci(bin, "filcc")) {
+        out->family = "filc";
+    } else if (contains_ci(out->version_line, "clang")) {
         out->family = "clang";
     } else if (contains_ci(out->version_line, "tinycc") || contains_ci(out->version_line, "tcc")) {
         out->family = "tcc";
@@ -407,20 +409,30 @@ int main(int argc, char **argv) {
     const char *mblaze_dir = "tools/mblaze";
     const char *arg_cc1 = NULL;
     const char *arg_cc2 = NULL;
+    const char *arg_cc3 = NULL;
     CompilerInfo c1;
     CompilerInfo c2;
+    CompilerInfo c3;
+    bool has_cc3 = false;
     bool independent_families;
+    bool three_way_independent = false;
     const char *bin_a = "/tmp/mblaze_ddc_a";
     const char *bin_b = "/tmp/mblaze_ddc_b";
+    const char *bin_c = "/tmp/mblaze_ddc_c";
     size_t target_count = sizeof(TARGETS) / sizeof(TARGETS[0]);
     size_t i;
     MbSha256 manifest_a;
     MbSha256 manifest_b;
+    MbSha256 manifest_c;
     uint8_t man_dig_a[32];
     uint8_t man_dig_b[32];
+    uint8_t man_dig_c[32];
     char man_hex_a[65];
     char man_hex_b[65];
+    char man_hex_c[65];
     int ai;
+
+    memset(&c3, 0, sizeof(c3));
 
     for (ai = 1; ai < argc; ai += 1) {
         if (strcmp(argv[ai], "--mblaze-dir") == 0 && ai + 1 < argc) {
@@ -432,8 +444,11 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[ai], "--cc2") == 0 && ai + 1 < argc) {
             ai += 1;
             arg_cc2 = argv[ai];
+        } else if (strcmp(argv[ai], "--cc3") == 0 && ai + 1 < argc) {
+            ai += 1;
+            arg_cc3 = argv[ai];
         } else if (strcmp(argv[ai], "--help") == 0 || strcmp(argv[ai], "-h") == 0) {
-            (void)printf("Usage: verify_chain [--mblaze-dir DIR] [--cc1 CC] [--cc2 CC]\n");
+            (void)printf("Usage: verify_chain [--mblaze-dir DIR] [--cc1 CC] [--cc2 CC] [--cc3 CC]\n");
             return 0;
         }
     }
@@ -483,12 +498,38 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (arg_cc3 != NULL) {
+        probe_compiler(arg_cc3, &c3);
+        if (!c3.available) {
+            (void)fprintf(stderr, "ERROR: no working C99 compiler found for CC3 (%s)\n", arg_cc3);
+            return 1;
+        }
+        has_cc3 = true;
+    }
+
     independent_families = (strcmp(c1.family, c2.family) != 0);
+    if (has_cc3) {
+        three_way_independent =
+            (strcmp(c1.family, c2.family) != 0) &&
+            (strcmp(c1.family, c3.family) != 0) &&
+            (strcmp(c2.family, c3.family) != 0);
+    }
     (void)printf("=== mblaze DDC Bootstrap Chain Verifier (pure ISO C99, built-in SHA-256) ===\n");
     (void)printf("  CC1 (%s): %s [%s]\n", c1.family, c1.bin, c1.version_line);
     (void)printf("  CC2 (%s): %s [%s]\n", c2.family, c2.bin, c2.version_line);
-    if (independent_families) {
-        (void)printf("  DDC MODE: INDEPENDENT COMPILER FAMILIES (%s -O0 vs %s -O2)\n", c1.family, c2.family);
+    if (has_cc3) {
+        (void)printf("  CC3 (%s): %s [%s]\n", c3.family, c3.bin, c3.version_line);
+    }
+    if (has_cc3 && three_way_independent) {
+        (void)printf("  DDC MODE: 3-WAY INDEPENDENT COMPILER FAMILIES (%s -O0 vs %s -O2 vs %s -O2)\n",
+                     c1.family, c2.family, c3.family);
+    } else if (independent_families) {
+        if (has_cc3) {
+            (void)printf("  DDC MODE: INDEPENDENT COMPILER FAMILIES (%s -O0 vs %s -O2 vs %s -O2)\n",
+                         c1.family, c2.family, c3.family);
+        } else {
+            (void)printf("  DDC MODE: INDEPENDENT COMPILER FAMILIES (%s -O0 vs %s -O2)\n", c1.family, c2.family);
+        }
     } else {
         (void)printf("  DDC MODE: SINGLE-FAMILY CROSS-OPT (%s -O0 vs %s -O2)\n", c1.bin, c2.bin);
         (void)printf("  NOTE    : Only one C compiler family (%s) is installed on this host.\n", c1.family);
@@ -505,21 +546,34 @@ int main(int argc, char **argv) {
         (void)remove(bin_a);
         return 1;
     }
+    if (has_cc3 && !build_mblaze(c3.bin, "-O2", mblaze_dir, bin_c)) {
+        (void)fprintf(stderr, "ERROR: failed to build mblaze_ddc_c with %s -O2\n", c3.bin);
+        (void)remove(bin_a);
+        (void)remove(bin_b);
+        return 1;
+    }
 
     sha256_init(&manifest_a);
     sha256_init(&manifest_b);
+    sha256_init(&manifest_c);
 
     for (i = 0u; i < target_count; i += 1u) {
         char in_path[512];
         char ext_flags[1024];
         char out_a[256];
         char out_b[256];
+        char out_c[256];
         char cmd[2048];
         uint8_t dig_a[32];
         uint8_t dig_b[32];
+        uint8_t dig_c[32];
         char hex_a[65];
         char hex_b[65];
+        char hex_c[65];
         int n;
+
+        memset(dig_c, 0, sizeof(dig_c));
+        hex_c[0] = '\0';
 
         if (TARGETS[i].relative_to_mblaze_dir) {
             n = snprintf(in_path, sizeof(in_path), "%s/%s", mblaze_dir, TARGETS[i].path);
@@ -568,6 +622,8 @@ int main(int argc, char **argv) {
         if (n < 0 || (size_t)n >= sizeof(out_a)) { return 1; }
         n = snprintf(out_b, sizeof(out_b), "/tmp/mblaze_vc_b_%lu.c", (unsigned long)i);
         if (n < 0 || (size_t)n >= sizeof(out_b)) { return 1; }
+        n = snprintf(out_c, sizeof(out_c), "/tmp/mblaze_vc_c_%lu.c", (unsigned long)i);
+        if (n < 0 || (size_t)n >= sizeof(out_c)) { return 1; }
 
         n = snprintf(cmd, sizeof(cmd), "%s %s%s%s -o %s",
                      bin_a, TARGETS[i].is_lib ? "--lib " : "", ext_flags, in_path, out_a);
@@ -579,18 +635,41 @@ int main(int argc, char **argv) {
                      bin_b, TARGETS[i].is_lib ? "--lib " : "", ext_flags, in_path, out_b);
         if (n < 0 || (size_t)n >= sizeof(cmd) || system(cmd) != 0) {
             (void)fprintf(stderr, "FAIL [%s]: mblaze_ddc_b failed to transpile\n", in_path);
+            (void)remove(out_a);
             return 1;
         }
+        if (has_cc3) {
+            n = snprintf(cmd, sizeof(cmd), "%s %s%s%s -o %s",
+                         bin_c, TARGETS[i].is_lib ? "--lib " : "", ext_flags, in_path, out_c);
+            if (n < 0 || (size_t)n >= sizeof(cmd) || system(cmd) != 0) {
+                (void)fprintf(stderr, "FAIL [%s]: mblaze_ddc_c (%s) failed to transpile\n", in_path, c3.bin);
+                (void)remove(out_a);
+                (void)remove(out_b);
+                return 1;
+            }
+        }
 
-        if (!sha256_file(out_a, dig_a) || !sha256_file(out_b, dig_b)) {
+        if (!sha256_file(out_a, dig_a) || !sha256_file(out_b, dig_b) || (has_cc3 && !sha256_file(out_c, dig_c))) {
             (void)fprintf(stderr, "FAIL [%s]: unable to hash generated C99\n", in_path);
+            (void)remove(out_a);
+            (void)remove(out_b);
+            if (has_cc3) { (void)remove(out_c); }
             return 1;
         }
         sha256_to_hex(dig_a, hex_a);
         sha256_to_hex(dig_b, hex_b);
+        if (has_cc3) {
+            sha256_to_hex(dig_c, hex_c);
+        }
 
-        if (memcmp(dig_a, dig_b, 32u) != 0) {
-            (void)fprintf(stderr, "MISMATCH [%s]:\n  A: %s\n  B: %s\n", in_path, hex_a, hex_b);
+        if (memcmp(dig_a, dig_b, 32u) != 0 || (has_cc3 && memcmp(dig_a, dig_c, 32u) != 0)) {
+            if (has_cc3) {
+                (void)fprintf(stderr, "MISMATCH [%s]:\n  A (%s): %s\n  B (%s): %s\n  C (%s): %s\n",
+                              in_path, c1.family, hex_a, c2.family, hex_b, c3.family, hex_c);
+                (void)remove(out_c);
+            } else {
+                (void)fprintf(stderr, "MISMATCH [%s]:\n  A: %s\n  B: %s\n", in_path, hex_a, hex_b);
+            }
             (void)remove(out_a);
             (void)remove(out_b);
             return 1;
@@ -600,6 +679,10 @@ int main(int argc, char **argv) {
         sha256_update(&manifest_a, dig_a, 32u);
         sha256_update(&manifest_b, (const uint8_t *)in_path, strlen(in_path));
         sha256_update(&manifest_b, dig_b, 32u);
+        if (has_cc3) {
+            sha256_update(&manifest_c, (const uint8_t *)in_path, strlen(in_path));
+            sha256_update(&manifest_c, dig_c, 32u);
+        }
 
         (void)printf("  [%s] %s  %s\n", TARGETS[i].rung, hex_a, in_path);
 
@@ -621,6 +704,9 @@ int main(int argc, char **argv) {
 
         (void)remove(out_a);
         (void)remove(out_b);
+        if (has_cc3) {
+            (void)remove(out_c);
+        }
     }
 
     /* Link & run 5-module real-crate harness dynamically from all TARGETS[i].harness_obj entries */
@@ -662,14 +748,24 @@ int main(int argc, char **argv) {
 
     (void)remove(bin_a);
     (void)remove(bin_b);
+    if (has_cc3) {
+        (void)remove(bin_c);
+    }
 
     sha256_final(&manifest_a, man_dig_a);
     sha256_final(&manifest_b, man_dig_b);
+    sha256_final(&manifest_c, man_dig_c);
     sha256_to_hex(man_dig_a, man_hex_a);
     sha256_to_hex(man_dig_b, man_hex_b);
+    sha256_to_hex(man_dig_c, man_hex_c);
 
-    if (memcmp(man_dig_a, man_dig_b, 32u) != 0) {
-        (void)fprintf(stderr, "FATAL: aggregate manifest SHA-256 mismatch!\n");
+    if (memcmp(man_dig_a, man_dig_b, 32u) != 0 || (has_cc3 && memcmp(man_dig_a, man_dig_c, 32u) != 0)) {
+        if (has_cc3) {
+            (void)fprintf(stderr, "FATAL: aggregate manifest SHA-256 mismatch!\n  A: %s\n  B: %s\n  C: %s\n",
+                          man_hex_a, man_hex_b, man_hex_c);
+        } else {
+            (void)fprintf(stderr, "FATAL: aggregate manifest SHA-256 mismatch!\n");
+        }
         return 1;
     }
 
