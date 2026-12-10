@@ -71,3 +71,70 @@ fn a_visible_field_read_is_accepted() {
     assert!(diags.is_empty(), "{diags:?}");
     assert_eq!(shown, "u8");
 }
+
+/// Regression for `crc@3.4.0` (`Digest::new(self, value)` where `Digest<'a, W, I>` has 5 sibling
+/// modules each defining a private `const fn new` for `u8`/`u16`/`u32`/`u64`/`u128`):
+/// `inherent_value` must skip inaccessible private inherent items instead of reporting E0034
+/// `AmbiguousMethod`, report E0624 `PrivateMethod` when only private impls match, and keep
+/// E0034 when two visible impls match.
+fn inherent_path_case(hide_u8: bool, hide_u16: bool, hide_u32: bool) -> (Vec<Finding>, std::string::String) {
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, Vec::new(), &[]);
+    fx.lang(LangItem::Sized, sized);
+    let (u8_, u16_, u32_) = (fx.u8(), fx.u16(), fx.u32());
+    let digest = fx.strukt("Digest", 1, &[]);
+    let d_u8 = fx.adt(digest, &[u8_]);
+    let d_u16 = fx.adt(digest, &[u16_]);
+    let d_u32 = fx.adt(digest, &[u32_]);
+    let imp_u8 = fx.imp("impl Digest<u8>", 0, d_u8, None, &[], Vec::new());
+    fx.impl_fn(imp_u8, "new", false, &[u8_], d_u8);
+    let imp_u16 = fx.imp("impl Digest<u16>", 0, d_u16, None, &[], Vec::new());
+    fx.impl_fn(imp_u16, "new", false, &[u16_], d_u16);
+    let imp_u32 = fx.imp("impl Digest<u32>", 0, d_u32, None, &[], Vec::new());
+    fx.impl_fn(imp_u32, "new", false, &[u32_], d_u32);
+    if hide_u8 {
+        fx.hide_member(imp_u8, "new");
+    }
+    if hide_u16 {
+        fx.hide_member(imp_u16, "new");
+    }
+    if hide_u32 {
+        fx.hide_member(imp_u32, "new");
+    }
+    let f = fx.func("f", 0, &[u32_], d_u32, Vec::new());
+    fx.finish();
+
+    let mut b = Bb::new();
+    let v = b.param("v");
+    let callee = b.path(&["Digest", "new"]);
+    let arg = b.local(v);
+    let call = b.call(callee, &[arg]);
+    let c = check_body(&fx, &b, f, call, Plant::None, InferPlant::None);
+    let shown = show(&fx, c.types.view(), c.expr_ty[call.0 as usize]);
+    (c.diags.iter().map(|d| (d.code, d.node, d.name)).collect(), shown)
+}
+
+#[test]
+fn inherent_path_skips_private_sibling_impls() {
+    let (diags, shown) = inherent_path_case(true, true, false);
+    assert!(diags.is_empty(), "private sibling impls must not cause E0034: {diags:?}");
+    assert_eq!(shown, "Digest<u32>");
+}
+
+#[test]
+fn inherent_path_only_private_impls_is_e0624() {
+    let (diags, _) = inherent_path_case(true, true, true);
+    assert!(
+        diags.iter().any(|(code, _, name)| *code == DiagCode::PrivateMethod && *name == Some(Name::of("new"))),
+        "expected PrivateMethod (E0624) when all matching inherent impls are private, got {diags:?}"
+    );
+}
+
+#[test]
+fn inherent_path_two_visible_impls_is_still_e0034() {
+    let (diags, _) = inherent_path_case(false, true, false);
+    assert!(
+        diags.iter().any(|(code, _, name)| *code == DiagCode::AmbiguousMethod && *name == Some(Name::of("new"))),
+        "expected AmbiguousMethod (E0034) when two visible inherent impls match, got {diags:?}"
+    );
+}

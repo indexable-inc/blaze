@@ -426,9 +426,9 @@ fn float(f: FloatTy) -> blaze_solve::term::FloatTy {
     }
 }
 
-/// Computes a single impl-side SIMD fingerprint byte (`0` for wildcard) directly from a
-/// [`PNode`] in `types`, matching `blaze_solve::prefilter::fingerprint_impl` bit-for-bit.
-fn portable_head_byte(types: PTys<'_>, n: PNode) -> u8 {
+/// Computes the impl-side head hash (`None` for wildcard) directly from a [`PNode`] in `types`,
+/// matching `blaze_solve::prefilter::impl_head_hash` bit-for-bit.
+fn portable_head_hash(types: PTys<'_>, n: PNode) -> Option<u64> {
     let k = match n {
         PNode::Bool => K::Bool,
         PNode::Char => K::Char,
@@ -458,7 +458,7 @@ fn portable_head_byte(types: PTys<'_>, n: PNode) -> u8 {
                 Some(PNode::Int(i)) => blaze_solve::term::ValTy::Int(int(i)),
                 Some(PNode::Uint(u)) => blaze_solve::term::ValTy::Uint(uint(u)),
                 Some(PNode::Adt(k, l)) if l.len == 0 => blaze_solve::term::ValTy::Enum(SDef(k.0)),
-                _ => return 0,
+                _ => return None,
             };
             K::ConstValue(val_ty, bits)
         }
@@ -475,9 +475,98 @@ fn portable_head_byte(types: PTys<'_>, n: PNode) -> u8 {
         | PNode::ExAuto(_)
         | PNode::Closure { .. }
         | PNode::Future(..)
-        | PNode::Coroutine { .. } => return 0,
+        | PNode::Coroutine { .. } => return None,
     };
-    prefilter::impl_head_byte(k)
+    prefilter::impl_head_hash(k)
+}
+
+/// Computes a single impl-side SIMD fingerprint byte (`0` for wildcard) directly from a
+/// [`PNode`] in `types`, matching `blaze_solve::prefilter::fingerprint_impl` bit-for-bit.
+fn portable_head_byte(types: PTys<'_>, n: PNode) -> u8 {
+    prefilter::byte(portable_head_hash(types, n))
+}
+
+/// Computes the iterative deep ground-type hash directly from `types`, matching
+/// `blaze_solve::prefilter::fingerprint_impl` bit-for-bit with zero recursion and zero allocation.
+fn portable_deep_hash(types: PTys<'_>, root: PTy) -> Option<u64> {
+    let mut stack = [(root, 0u32); prefilter::DEEP_STACK_CAP];
+    let mut sp = 1usize;
+    let mut acc = prefilter::DEEP_SEED;
+    let mut nodes = 0u32;
+    while sp > 0 {
+        sp -= 1;
+        let (p, depth) = stack[sp];
+        if nodes >= prefilter::MAX_DEEP_NODES || depth > prefilter::MAX_DEEP_DEPTH {
+            return None;
+        }
+        nodes += 1;
+        let node = *types.get(p)?;
+        match node {
+            PNode::FnPtr(..)
+            | PNode::Dynamic(..)
+            | PNode::Alias { .. }
+            | PNode::Opaque(..)
+            | PNode::Closure { .. }
+            | PNode::Future(..)
+            | PNode::Coroutine { .. } => return None,
+            _ => {}
+        }
+        let h0 = portable_head_hash(types, node)?;
+        acc = prefilter::mix_deep(acc, h0);
+        let next_depth = depth + 1;
+        match node {
+            PNode::Bool
+            | PNode::Char
+            | PNode::Int(_)
+            | PNode::Uint(_)
+            | PNode::Float(_)
+            | PNode::Str
+            | PNode::Never
+            | PNode::Foreign(_)
+            | PNode::ConstValue { .. } => {}
+            PNode::Ref(_, pointee) | PNode::OutRef(pointee) | PNode::Ptr(_, pointee) | PNode::Slice(pointee) => {
+                if sp >= prefilter::DEEP_STACK_CAP {
+                    return None;
+                }
+                stack[sp] = (pointee, next_depth);
+                sp += 1;
+            }
+            PNode::Array(elem, len) => {
+                if sp + 2 > prefilter::DEEP_STACK_CAP {
+                    return None;
+                }
+                stack[sp] = (len, next_depth);
+                stack[sp + 1] = (elem, next_depth);
+                sp += 2;
+            }
+            PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) | PNode::FnDef(_, l) => {
+                acc = prefilter::mix_deep(acc, u64::from(l.len));
+                let len = usize::try_from(l.len).ok()?;
+                if sp + len > prefilter::DEEP_STACK_CAP {
+                    return None;
+                }
+                for slot in l.range().rev() {
+                    stack[sp] = (types.list_slot(slot)?, next_depth);
+                    sp += 1;
+                }
+            }
+            PNode::Pat(base, ranges) => {
+                acc = prefilter::mix_deep(acc, u64::from(ranges.len));
+                let len = usize::try_from(ranges.len).ok()?;
+                if sp + len + 1 > prefilter::DEEP_STACK_CAP {
+                    return None;
+                }
+                stack[sp] = (base, next_depth);
+                sp += 1;
+                for slot in ranges.range().rev() {
+                    stack[sp] = (types.list_slot(slot)?, next_depth);
+                    sp += 1;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(acc)
 }
 
 /// The first 3 children of `n` in `blaze_solve::term::children` order, for impl fingerprinting.
@@ -516,7 +605,7 @@ fn portable_first_children(types: PTys<'_>, n: PNode) -> [Option<PTy>; 3] {
     }
 }
 
-/// Computes the 16-byte SIMD impl fingerprint (`blaze_solve::prefilter::Fingerprint`) directly
+/// Computes the `prefilter::WIDTH`-byte SIMD impl fingerprint (`blaze_solve::prefilter::Fingerprint`) directly
 /// from a portable [`PTys`] table, `self_ty`, and `trait_args` (arguments after `Self`) with
 /// zero allocations and without converting the impl header into solver `Portable` tables.
 pub fn fingerprint_portable_impl(types: PTys<'_>, self_ty: PTy, trait_args: crate::ids::List) -> Fingerprint {
@@ -538,6 +627,7 @@ pub fn fingerprint_portable_impl(types: PTys<'_>, self_ty: PTy, trait_args: crat
         }
     };
     fill_arg(0, self_ty);
+    prefilter::write_deep_bytes(&mut fp, portable_deep_hash(types, self_ty));
     for (idx, slot) in trait_args.range().take(3).enumerate() {
         if let Some(p) = types.list_slot(slot) {
             fill_arg(1 + idx, p);
@@ -3040,6 +3130,16 @@ mod fingerprint_tests {
         let Ok(foreign) = t.intern(PNode::Foreign(ItemKey(33))) else { panic!("intern foreign failed") };
         let Ok(alias) = t.intern(PNode::Alias { trait_: ItemKey(5), name: Name::of("Item"), args: pair_l }) else { panic!("intern alias failed") };
         let Ok(dyn_ty) = t.intern(PNode::Dynamic(List::EMPTY)) else { panic!("intern dyn failed") };
+        // Deep nested ground typenum-like `UInt<UInt<UTerm, B1>, B0>` vs `UInt<UInt<UTerm, B0>, B0>`.
+        let Ok(uterm) = t.intern(PNode::Adt(ItemKey(101), List::EMPTY)) else { panic!("intern uterm failed") };
+        let Ok(b0) = t.intern(PNode::Adt(ItemKey(102), List::EMPTY)) else { panic!("intern b0 failed") };
+        let Ok(b1) = t.intern(PNode::Adt(ItemKey(103), List::EMPTY)) else { panic!("intern b1 failed") };
+        let Ok(u1_l) = t.intern_list(&[uterm, b1]) else { panic!("intern u1 list failed") };
+        let Ok(u1) = t.intern(PNode::Adt(ItemKey(100), u1_l)) else { panic!("intern u1 failed") };
+        let Ok(u2_l) = t.intern_list(&[u1, b0]) else { panic!("intern u2 list failed") };
+        let Ok(u2) = t.intern(PNode::Adt(ItemKey(100), u2_l)) else { panic!("intern u2 failed") };
+        let Ok(u4_l) = t.intern_list(&[u2, b0]) else { panic!("intern u4 list failed") };
+        let Ok(u4) = t.intern(PNode::Adt(ItemKey(100), u4_l)) else { panic!("intern u4 failed") };
 
         let Ok(r0) = t.intern_list(&[adt, tuple, arr]) else { panic!("intern r0 failed") };
         let Ok(r1) = t.intern_list(&[slice, record, union_ty]) else { panic!("intern r1 failed") };
@@ -3051,6 +3151,9 @@ mod fingerprint_tests {
             (pat, r2, &[fn_ptr, foreign, alias]),
             (dyn_ty, r3, &[param0, bool_ty, fn_def]),
             (adt, List::EMPTY, &[]),
+            (arr, List::EMPTY, &[]),
+            (u2, List::EMPTY, &[]),
+            (u4, List::EMPTY, &[]),
         ];
 
         let view = t.view();

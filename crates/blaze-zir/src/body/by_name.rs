@@ -553,8 +553,8 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
     /// The `macro_rules!` or `macro` of the body a single-name `path` names (the last written
     /// of the name in scope), as a definition in the body's crate at `edition`.
     fn local(&self, path: &str, locals: &[LocalMacro<'_>], edition: Edition) -> Option<Result<MacroDefinition<'a>, Refused<'a>>> {
-        let name = path.trim();
-        let written = locals.iter().rev().find(|l| l.name == name)?;
+        let name = strip_raw_ident(path.trim());
+        let written = locals.iter().rev().find(|l| strip_raw_ident(l.name) == name)?;
         let Some(site) = self.local_site() else { return Some(Err(Refused::Unknown(NoMacro::LocalWithoutCrate))) };
         let at = DefAt { site, edition, export: Export::Local, local_inner: LocalInner::No, transparency: None };
         let lex_text = |text: &str, marks: InputMarks<'_>| match marks.is_empty() {
@@ -1163,7 +1163,7 @@ impl<'d: 'a, 'a, C: ExpandCx> Expand for ByName<'d, 'a, C> {
         // A body's own `macro_rules!` of a one-word path is in textual scope first (`call`'s
         // `local`), and no block is read for it.
         let local = !at.mark.is_some_and(|m| m.local_inner || m.transparency == blaze_expand::Transparency::Opaque)
-            && call.locals.iter().any(|l| l.name == call.path.trim());
+            && call.locals.iter().any(|l| strip_raw_ident(l.name) == strip_raw_ident(call.path.trim()));
         if !local && call.range.start >= call.expansions.item_len && call_site_path(call.path, at.mark) {
             let block = match &self.names {
                 Names::Lists(_) => Ok(None),
@@ -1221,6 +1221,9 @@ impl<'d: 'a, 'a, C: ExpandCx> Expand for ByName<'d, 'a, C> {
         self.buffers.0.call_reads.clear();
         self.reads = Reads::new_in(self.alloc);
     }
+}
 
-
+#[inline]
+fn strip_raw_ident(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
 }
