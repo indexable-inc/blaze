@@ -72,6 +72,118 @@ static inline MbU128 mb_u128_mul_u64(uint64_t a, uint64_t b) {
     return r;
 }
 
+static inline MbU128 mb_u128_from_i64(int64_t v) {
+    MbU128 r;
+    r.lo = (uint64_t)v;
+    r.hi = (v < 0) ? UINT64_MAX : 0u;
+    return r;
+}
+
+static inline MbI128 mb_i128_from_i64(int64_t v) {
+    MbI128 r;
+    r.lo = (uint64_t)v;
+    r.hi = (v < 0) ? -1 : 0;
+    return r;
+}
+
+static inline MbI128 mb_i128_from_u64(uint64_t v) {
+    MbI128 r;
+    r.lo = v;
+    r.hi = 0;
+    return r;
+}
+
+static inline MbU128 mb_u128_from_i128(MbI128 v) {
+    MbU128 r;
+    r.lo = v.lo;
+    r.hi = (uint64_t)v.hi;
+    return r;
+}
+
+static inline MbI128 mb_i128_from_u128(MbU128 v) {
+    MbI128 r;
+    r.lo = v.lo;
+    r.hi = (int64_t)v.hi;
+    return r;
+}
+
+static inline uint64_t mb_u128_to_u64(MbU128 v) { return v.lo; }
+static inline int64_t mb_i128_to_i64(MbI128 v) { return (int64_t)v.lo; }
+
+static inline MbU128 mb_u128_sub(MbU128 a, MbU128 b) {
+    MbU128 r;
+    r.lo = a.lo - b.lo;
+    r.hi = a.hi - b.hi - (a.lo < b.lo ? 1u : 0u);
+    return r;
+}
+
+static inline MbU128 mb_u128_mul(MbU128 a, MbU128 b) {
+    MbU128 r = mb_u128_mul_u64(a.lo, b.lo);
+    r.hi += a.lo * b.hi + a.hi * b.lo;
+    return r;
+}
+
+static inline MbU128 mb_u128_shr(MbU128 a, uint32_t s) {
+    MbU128 r;
+    s &= 127u;
+    if (s == 0u) { return a; }
+    if (s >= 64u) {
+        r.lo = a.hi >> (s - 64u);
+        r.hi = 0u;
+    } else {
+        r.lo = (a.lo >> s) | (a.hi << (64u - s));
+        r.hi = a.hi >> s;
+    }
+    return r;
+}
+
+static inline MbU128 mb_u128_shl(MbU128 a, uint32_t s) {
+    MbU128 r;
+    s &= 127u;
+    if (s == 0u) { return a; }
+    if (s >= 64u) {
+        r.hi = a.lo << (s - 64u);
+        r.lo = 0u;
+    } else {
+        r.hi = (a.hi << s) | (a.lo >> (64u - s));
+        r.lo = a.lo << s;
+    }
+    return r;
+}
+
+static inline MbU128 mb_u128_and(MbU128 a, MbU128 b) { MbU128 r = { a.lo & b.lo, a.hi & b.hi }; return r; }
+static inline MbU128 mb_u128_or(MbU128 a, MbU128 b)  { MbU128 r = { a.lo | b.lo, a.hi | b.hi }; return r; }
+static inline MbU128 mb_u128_xor(MbU128 a, MbU128 b) { MbU128 r = { a.lo ^ b.lo, a.hi ^ b.hi }; return r; }
+
+static inline int mb_u128_cmp(MbU128 a, MbU128 b) {
+    if (a.hi != b.hi) { return a.hi < b.hi ? -1 : 1; }
+    if (a.lo != b.lo) { return a.lo < b.lo ? -1 : 1; }
+    return 0;
+}
+
+static inline int mb_i128_cmp(MbI128 a, MbI128 b) {
+    if (a.hi != b.hi) { return a.hi < b.hi ? -1 : 1; }
+    if (a.lo != b.lo) { return a.lo < b.lo ? -1 : 1; }
+    return 0;
+}
+
+static inline MbI128 mb_i128_add(MbI128 a, MbI128 b) {
+    return mb_i128_from_u128(mb_u128_add(mb_u128_from_i128(a), mb_u128_from_i128(b)));
+}
+static inline MbI128 mb_i128_sub(MbI128 a, MbI128 b) {
+    return mb_i128_from_u128(mb_u128_sub(mb_u128_from_i128(a), mb_u128_from_i128(b)));
+}
+static inline MbI128 mb_i128_mul(MbI128 a, MbI128 b) {
+    return mb_i128_from_u128(mb_u128_mul(mb_u128_from_i128(a), mb_u128_from_i128(b)));
+}
+static inline MbI128 mb_i128_neg(MbI128 a) {
+    MbU128 z = { 0u, 0u };
+    return mb_i128_from_u128(mb_u128_sub(z, mb_u128_from_i128(a)));
+}
+static inline MbU128 mb_u128_max(void) { MbU128 r = { UINT64_MAX, UINT64_MAX }; return r; }
+static inline MbI128 mb_i128_max(void) { MbI128 r = { UINT64_MAX, INT64_MAX }; return r; }
+static inline MbI128 mb_i128_min(void) { MbI128 r = { 0u, INT64_MIN }; return r; }
+
 /* -------------------------------------------------------------------------
  * core::cmp::Ordering, core::time::Duration, core::fmt::Formatter, core::alloc::Layout
  * ------------------------------------------------------------------------- */
@@ -355,6 +467,225 @@ static inline uint32_t mb_popcnt_u64(uint64_t x) {
         c += 1u;
     }
     return c;
+}
+
+/* -------------------------------------------------------------------------
+ * UTF-8 `Chars<'a>` iterator & `char` / `str` ASCII helpers (pure ISO C99)
+ * ------------------------------------------------------------------------- */
+
+typedef struct MbChars {
+    const char *ptr;
+    size_t len;
+} MbChars;
+
+typedef struct MbCharIndices {
+    const char *ptr;
+    size_t len;
+    size_t pos;
+} MbCharIndices;
+
+static inline bool mb_chars_next(MbChars *c, uint32_t *out_cp) {
+    unsigned char b0;
+    if (c->len == 0u) {
+        return false;
+    }
+    b0 = (unsigned char)c->ptr[0];
+    if ((b0 & 0x80u) == 0u) {
+        *out_cp = (uint32_t)b0;
+        c->ptr += 1u;
+        c->len -= 1u;
+        return true;
+    }
+    if ((b0 & 0xE0u) == 0xC0u && c->len >= 2u) {
+        unsigned char b1 = (unsigned char)c->ptr[1];
+        *out_cp = ((uint32_t)(b0 & 0x1Fu) << 6u) | (uint32_t)(b1 & 0x3Fu);
+        c->ptr += 2u;
+        c->len -= 2u;
+        return true;
+    }
+    if ((b0 & 0xF0u) == 0xE0u && c->len >= 3u) {
+        unsigned char b1 = (unsigned char)c->ptr[1];
+        unsigned char b2 = (unsigned char)c->ptr[2];
+        *out_cp = ((uint32_t)(b0 & 0x0Fu) << 12u) |
+                  ((uint32_t)(b1 & 0x3Fu) << 6u) |
+                  (uint32_t)(b2 & 0x3Fu);
+        c->ptr += 3u;
+        c->len -= 3u;
+        return true;
+    }
+    if ((b0 & 0xF8u) == 0xF0u && c->len >= 4u) {
+        unsigned char b1 = (unsigned char)c->ptr[1];
+        unsigned char b2 = (unsigned char)c->ptr[2];
+        unsigned char b3 = (unsigned char)c->ptr[3];
+        *out_cp = ((uint32_t)(b0 & 0x07u) << 18u) |
+                  ((uint32_t)(b1 & 0x3Fu) << 12u) |
+                  ((uint32_t)(b2 & 0x3Fu) << 6u) |
+                  (uint32_t)(b3 & 0x3Fu);
+        c->ptr += 4u;
+        c->len -= 4u;
+        return true;
+    }
+    *out_cp = (uint32_t)b0;
+    c->ptr += 1u;
+    c->len -= 1u;
+    return true;
+}
+
+static inline bool mb_chars_next_back(MbChars *c, uint32_t *out_cp) {
+    size_t start;
+    MbChars sub;
+    if (c->len == 0u) {
+        return false;
+    }
+    start = c->len - 1u;
+    while (start > 0u && (((unsigned char)c->ptr[start]) & 0xC0u) == 0x80u) {
+        start -= 1u;
+    }
+    sub.ptr = c->ptr + start;
+    sub.len = c->len - start;
+    c->len = start;
+    return mb_chars_next(&sub, out_cp);
+}
+
+static inline bool mb_char_indices_next(MbCharIndices *ci, size_t *out_idx, uint32_t *out_cp) {
+    MbChars tmp;
+    size_t before;
+    if (ci->pos >= ci->len) {
+        return false;
+    }
+    before = ci->pos;
+    tmp.ptr = ci->ptr + ci->pos;
+    tmp.len = ci->len - ci->pos;
+    if (!mb_chars_next(&tmp, out_cp)) {
+        return false;
+    }
+    ci->pos = ci->len - tmp.len;
+    *out_idx = before;
+    return true;
+}
+
+static inline bool mb_str_is_ascii(const char *ptr, size_t len) {
+    size_t i;
+    for (i = 0u; i < len; i += 1u) {
+        if (((unsigned char)ptr[i]) >= 0x80u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static inline bool mb_char_is_ascii(uint32_t c) { return c <= 0x7Fu; }
+static inline bool mb_char_is_ascii_alphabetic(uint32_t c) {
+    return (c >= (uint32_t)'A' && c <= (uint32_t)'Z') || (c >= (uint32_t)'a' && c <= (uint32_t)'z');
+}
+static inline bool mb_char_is_ascii_digit(uint32_t c) {
+    return c >= (uint32_t)'0' && c <= (uint32_t)'9';
+}
+static inline bool mb_char_is_ascii_alphanumeric(uint32_t c) {
+    return mb_char_is_ascii_alphabetic(c) || mb_char_is_ascii_digit(c);
+}
+static inline bool mb_char_is_ascii_hexdigit(uint32_t c) {
+    return mb_char_is_ascii_digit(c) ||
+           (c >= (uint32_t)'a' && c <= (uint32_t)'f') ||
+           (c >= (uint32_t)'A' && c <= (uint32_t)'F');
+}
+static inline bool mb_char_is_ascii_control(uint32_t c) {
+    return c <= 0x1Fu || c == 0x7Fu;
+}
+static inline bool mb_char_is_ascii_whitespace(uint32_t c) {
+    return c == (uint32_t)' ' || c == (uint32_t)'\t' || c == (uint32_t)'\n' ||
+           c == (uint32_t)'\r' || c == (uint32_t)'\f';
+}
+static inline size_t mb_char_len_utf8(uint32_t c) {
+    if (c < 0x80u) { return 1u; }
+    if (c < 0x800u) { return 2u; }
+    if (c < 0x10000u) { return 3u; }
+    return 4u;
+}
+
+typedef struct MbLines {
+    const char *ptr;
+    size_t len;
+} MbLines;
+
+static inline MbLines mb_str_lines(const char *ptr, size_t len) {
+    MbLines l;
+    l.ptr = ptr;
+    l.len = len;
+    return l;
+}
+
+static inline bool mb_lines_next(MbLines *l, const char **out_ptr, size_t *out_len) {
+    size_t i;
+    size_t line_len;
+    if (l->len == 0u) {
+        return false;
+    }
+    i = 0u;
+    while (i < l->len && l->ptr[i] != '\n') {
+        i += 1u;
+    }
+    line_len = i;
+    if (line_len > 0u && l->ptr[line_len - 1u] == '\r') {
+        line_len -= 1u;
+    }
+    *out_ptr = l->ptr;
+    *out_len = line_len;
+    if (i < l->len) {
+        l->ptr += i + 1u;
+        l->len -= i + 1u;
+    } else {
+        l->ptr += l->len;
+        l->len = 0u;
+    }
+    return true;
+}
+
+static inline double mb_f64_min(double a, double b) { return a < b ? a : b; }
+static inline double mb_f64_max(double a, double b) { return a > b ? a : b; }
+static inline double mb_f64_abs(double a) { return a < 0.0 ? -a : a; }
+static inline double mb_f64_floor(double a) {
+    int64_t i = (int64_t)a;
+    double d = (double)i;
+    return (a < d) ? (d - 1.0) : d;
+}
+static inline double mb_f64_round(double a) {
+    return (a >= 0.0) ? mb_f64_floor(a + 0.5) : -mb_f64_floor(-a + 0.5);
+}
+static inline uint64_t mb_f64_to_bits(double a) {
+    uint64_t u = 0u;
+    memcpy(&u, &a, sizeof(u));
+    return u;
+}
+static inline double mb_f64_from_bits(uint64_t u) {
+    double a = 0.0;
+    memcpy(&a, &u, sizeof(a));
+    return a;
+}
+static inline float mb_f32_min(float a, float b) { return a < b ? a : b; }
+static inline float mb_f32_max(float a, float b) { return a > b ? a : b; }
+static inline float mb_f32_abs(float a) { return a < 0.0f ? -a : a; }
+static inline uint32_t mb_f32_to_bits(float a) {
+    uint32_t u = 0u;
+    memcpy(&u, &a, sizeof(u));
+    return u;
+}
+static inline float mb_f32_from_bits(uint32_t u) {
+    float a = 0.0f;
+    memcpy(&a, &u, sizeof(a));
+    return a;
+}
+
+static inline uint64_t mb_next_pow2_u64(uint64_t x) {
+    if (x <= 1u) { return 1u; }
+    x -= 1u;
+    x |= x >> 1u;
+    x |= x >> 2u;
+    x |= x >> 4u;
+    x |= x >> 8u;
+    x |= x >> 16u;
+    x |= x >> 32u;
+    return x + 1u;
 }
 
 #endif /* MBLAZE_CORE_H */

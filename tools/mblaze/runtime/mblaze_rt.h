@@ -91,6 +91,9 @@ typedef struct MbSliceConst_i64 { const int64_t *ptr; size_t len; } MbSliceConst
 typedef struct MbSlice_isize { ptrdiff_t *ptr; size_t len; } MbSlice_isize;
 typedef struct MbSliceConst_isize { const ptrdiff_t *ptr; size_t len; } MbSliceConst_isize;
 
+typedef struct MbSlice_str { MbStrSlice *ptr; size_t len; } MbSlice_str;
+typedef struct MbSliceConst_str { const MbStrSlice *ptr; size_t len; } MbSliceConst_str;
+
 /* -------------------------------------------------------------------------
  * Checked signed and unsigned arithmetic (zero UB in ISO C99)
  * ------------------------------------------------------------------------- */

@@ -336,6 +336,83 @@ static MbToken lex_number(MbLexer *lx, uint32_t start_line, uint32_t start_col, 
         tok.kind = MB_TOK_ERROR;
         return tok;
     }
+
+    /* Check for floating-point literal: decimal `.digit`, `[eE][+-]?digit`, or `f32`/`f64` suffix */
+    if (base == 10u) {
+        unsigned char c0 = lex_peek(lx, 0u);
+        unsigned char c1 = lex_peek(lx, 1u);
+        bool has_dot = (c0 == (unsigned char)'.' && mb_is_digit(c1));
+        bool has_exp = (c0 == (unsigned char)'e' || c0 == (unsigned char)'E');
+        bool has_fsuf = (c0 == (unsigned char)'f' &&
+                         ((c1 == (unsigned char)'3' && lex_peek(lx, 2u) == (unsigned char)'2') ||
+                          (c1 == (unsigned char)'6' && lex_peek(lx, 2u) == (unsigned char)'4')));
+        if (has_dot || has_exp || has_fsuf) {
+            MbStrBuf fb;
+            size_t j;
+            mb_strbuf_init(&fb);
+            /* Copy integer part without underscores */
+            for (j = start_pos; j < lx->pos; j += 1u) {
+                if (lx->src[j] != '_') {
+                    mb_strbuf_push_char(&fb, lx->src[j]);
+                }
+            }
+            if (has_dot) {
+                (void)lex_advance(lx); /* '.' */
+                mb_strbuf_push_char(&fb, '.');
+                while (!lex_eof(lx)) {
+                    unsigned char dc = lex_peek(lx, 0u);
+                    if (dc == (unsigned char)'_') {
+                        (void)lex_advance(lx);
+                        continue;
+                    }
+                    if (!mb_is_digit(dc)) {
+                        break;
+                    }
+                    (void)lex_advance(lx);
+                    mb_strbuf_push_char(&fb, (char)dc);
+                }
+            }
+            if (!lex_eof(lx) && (lex_peek(lx, 0u) == (unsigned char)'e' ||
+                                 lex_peek(lx, 0u) == (unsigned char)'E')) {
+                (void)lex_advance(lx);
+                mb_strbuf_push_char(&fb, 'e');
+                if (!lex_eof(lx) && (lex_peek(lx, 0u) == (unsigned char)'+' ||
+                                     lex_peek(lx, 0u) == (unsigned char)'-')) {
+                    char sign = (char)lex_advance(lx);
+                    mb_strbuf_push_char(&fb, sign);
+                }
+                while (!lex_eof(lx)) {
+                    unsigned char dc = lex_peek(lx, 0u);
+                    if (dc == (unsigned char)'_') {
+                        (void)lex_advance(lx);
+                        continue;
+                    }
+                    if (!mb_is_digit(dc)) {
+                        break;
+                    }
+                    (void)lex_advance(lx);
+                    mb_strbuf_push_char(&fb, (char)dc);
+                }
+            }
+            /* Optional float suffix: f32 / f64 */
+            if (!lex_eof(lx) && mb_is_ident_start(lex_peek(lx, 0u))) {
+                size_t suf_start = lx->pos;
+                while (!lex_eof(lx) && mb_is_ident_cont(lex_peek(lx, 0u))) {
+                    (void)lex_advance(lx);
+                }
+                tok.int_suffix.ptr = lx->src + suf_start;
+                tok.int_suffix.len = lx->pos - suf_start;
+            }
+            tok.str_val = mb_arena_copy_str(lx->arena, mb_strbuf_as_str(&fb));
+            mb_strbuf_free(&fb);
+            tok.kind = MB_TOK_FLOAT;
+            tok.span.len = lx->pos - start_pos;
+            tok.text.ptr = lx->src + start_pos;
+            tok.text.len = tok.span.len;
+            return tok;
+        }
+    }
+
     if (overflow) {
         lex_error(lx, start_line, start_col, "integer literal overflows u128");
         tok.kind = MB_TOK_ERROR;
@@ -839,6 +916,7 @@ const char *mb_tok_kind_name(MbTokKind kind) {
         case MB_TOK_ERROR: return "error";
         case MB_TOK_IDENT: return "identifier";
         case MB_TOK_INT: return "integer literal";
+        case MB_TOK_FLOAT: return "float literal";
         case MB_TOK_CHAR: return "char literal";
         case MB_TOK_STRING: return "string literal";
         case MB_TOK_BYTE_STRING: return "byte string literal";

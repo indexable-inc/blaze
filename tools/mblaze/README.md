@@ -28,37 +28,38 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -fsanitize=address
   tools/mblaze/src/clone.c tools/mblaze/src/parser.c tools/mblaze/src/resolve.c \
   tools/mblaze/src/emit_c99.c tools/mblaze/src/main.c -o /tmp/mblaze
 
-# 2. Run Rung-0 + Rung-1..3a suite (16/16 tests + 16 real Blaze leaf modules + 5-mod harness)
+# 2. Run full suite (18/18 tests incl. 5 real crates live + 16 leaf .o + 6 full real crates .o + 5-mod harness)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/tests/verify_stage0.c -o /tmp/verify_stage0
 /tmp/verify_stage0 --ladder /tmp/mblaze tools/mblaze cc -fsanitize=address,undefined
 
-# 3. Run zero-dep DDC SHA-256 chain verifier across all 32 targets (pass --cc1 clang --cc2 gcc-14 for 2-family DDC)
+# 3. Run zero-dep DDC SHA-256 chain verifier across all 40 targets (pass --cc1 clang --cc2 gcc-14 for 2-family DDC)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/src/verify_chain.c -o /tmp/verify_chain
 /tmp/verify_chain
 ```
 
-## Implemented Subset (Stage 0 + M2 + Rung 1..3a / Wave D)
+## Implemented Subset (Stage 0 + M2 + Rung 1..3 + Wave D + Wave E)
 
 - **Multi-Crate & Macros:** Repeatable `--extern <name>=<path>` cross-crate loader with isolated
-  `crate::` roots, `pub use` re-exports, order-independent sibling-module macro tree prescanning
-  (`mb_prescan_mod_tree`), `use Macro_ as Macro;` macro aliases (`T![#]`, `$crate`), and cross-crate
-  `#[macro_export] macro_rules!` expansion; built-in `offset_of!`, `matches!`, `assert!`,
-  `debug_assert!`, `assert_eq!`, `assert_ne!`, `panic!`, `unreachable!`, `todo!`, `unimplemented!`,
-  `format!`, `format_args!`, `vec!`, `write!`, `writeln!`, `cfg!`, `stringify!`, `thread_local!`,
-  `cfg_if!`, `#![cfg(...)]` and field/item-level `#[cfg(test)]` filtering.
-- **Modules, Generics & Traits:** `mod foo;` (`.rs` / `foo/mod.rs`), inline `mod`, nested `use`
-  trees (`{self, *, a::B}`), leading `::` paths, generic `struct`/`enum`/`fn`/`impl<T>` + `where`
-  (including `for<'a>` HRTBs, associated type bounds `Assoc: Bound`, `+ use<'a>` precise capturing,
-  default/const generic params, GATs), `::<<T as Trait>::Assoc>` nested turbofish, demand-driven
-  monomorphization, associated types/consts, `impl Trait` args/returns + `Option<impl Iterator>`,
-  `dyn Trait` (including `dyn FnMut(...) -> R`), default struct field values, `extern "ABI"` fns/blocks.
-- **Rust 2024, Blaze Capabilities & `core` Runtime:** Real Blaze `with cap = expr { ... }` +
-  `using cap: Ty` / `using (cap: Ty)` capability threading, arbitrary-length Rust 2024 let-chains
-  (`if let A = e1 && let B = e2 && cond`), `if let` match arm guards, labeled loops & value blocks
-  (`'lbl: loop`/`{ ... }` + `break 'lbl [expr]`), destructuring `fn`/closure pattern parameters,
-  slice patterns (`[b'\r', b'\n', ..]`), uninitialized `let [mut] x;` deferred typing, `&&`
-  types/patterns/unary refs, `c"..."` C-strings, `&raw const`/`&raw mut`, structural `==`/`!=` on
-  enums/structs/`&str`/`&T`, `Iter::position`, `slice.contains`, `core::iter::from_fn`, `&str` ops,
-  persistent `FnMut` closure captures, `?`, and C99 `core` prelude (`runtime/mblaze_core.h` + `runtime/mblaze_rt.h`).
+  `crate::` roots, `pub use` re-exports, `use Enum::*;` glob variant imports, order-independent
+  sibling-module macro tree prescanning (`mb_prescan_mod_tree`), `use Macro_ as Macro;` aliases
+  (`T![#]`, `$crate`), and cross-crate `#[macro_export] macro_rules!` expansion; portable
+  deterministic `#[cfg(...)]` / `cfg!(...)` evaluator (`target_arch="c99"`, `target_os="linux"`,
+  `debug_assertions=false`, no-op `debug_assert*!`); built-in `offset_of!`, `matches!`, `assert!`,
+  `assert_eq!`, `assert_ne!`, `panic!`, `unreachable!`, `todo!`, `unimplemented!`, `format!`,
+  `vec!`, `write!`, `writeln!`, `stringify!`, `thread_local!`, `cfg_if!`.
+- **Generics, Const Generics, Traits & Fn Pointers:** Generic & `const N: usize` / `const B: bool`
+  `struct`/`enum`/`fn`/`impl` + demand-driven monomorphization, `<T>::MAX`/`MIN`/`BITS`, associated
+  types/consts, `impl Trait` args/returns + `Option<impl Iterator>`, `dyn Trait` fat pointers,
+  true ISO C99 `fn(A) -> R` function pointers (from non-capturing closures & free functions),
+  default struct field values, `extern "ABI"` fns/blocks.
+- **Full Primitives, UTF-8, Rust 2024 & Blaze Capabilities:** Portable ISO C99 128-bit `u128`/`i128`
+  (zero `__int128` GNU extension), `f32`/`f64` floats, 32-bit Unicode `char` + `Chars` / `CharIndices`
+  / `Lines` UTF-8 iterators, `const` pattern matching, C99 reserved keyword escaping, `with`/`using`
+  capability threading, Rust 2024 let-chains, labeled loops & value blocks, destructuring pattern
+  params, slice patterns, `&[u8; N]` byte strings, `split_first_chunk::<N>`, deferred `let x;` /
+  `let x = None;` / untyped-int inference, `Option`/`Result` combinators (`map`/`map_err`/`map_or`/
+  `or_else`/`unwrap_or_default`/`is_some_and`/`is_none_or`), `Iterator` (`map`/`find`/`all`/
+  `position`/`rposition`/`eq`/`from_fn`), `memchr`, and C99 `core` prelude (`runtime/mblaze_core.h`
+  + `runtime/mblaze_rt.h`).

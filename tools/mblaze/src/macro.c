@@ -213,7 +213,10 @@ bool mb_eval_cfg_tokens(const MbToken *toks, size_t len, size_t *pos_io) {
                 return mb_str_eq_cstr(val, "little");
             }
             if (mb_str_eq_cstr(name, "target_os")) {
-                return mb_str_eq_cstr(val, "macos") || mb_str_eq_cstr(val, "linux");
+                return mb_str_eq_cstr(val, "linux");
+            }
+            if (mb_str_eq_cstr(name, "target_arch")) {
+                return mb_str_eq_cstr(val, "c99");
             }
             if (mb_str_eq_cstr(name, "feature")) {
                 return false;
@@ -269,6 +272,9 @@ static size_t skip_one_item_tokens(const MbToken *toks, size_t len, size_t i) {
                 (fk == MB_TOK_KW_CONST && p + 1u < len &&
                  toks[p + 1u].kind != MB_TOK_KW_FN && toks[p + 1u].kind != MB_TOK_KW_UNSAFE)) {
                 ends_at_semi = true;
+            } else if (fk == MB_TOK_LBRACE) {
+                size_t cl = find_matching_delim(toks, len, p);
+                return (cl < len) ? (cl + 1u) : len;
             } else if (fk == MB_TOK_KW_IF) {
                 is_if_stmt = true;
             } else if (fk == MB_TOK_KW_FN || fk == MB_TOK_KW_STRUCT || fk == MB_TOK_KW_ENUM ||
@@ -442,7 +448,7 @@ static bool tok_eq_literal(const MbToken *a, const MbToken *b) {
     if (a->kind != b->kind) {
         return false;
     }
-    if (a->kind == MB_TOK_IDENT || a->kind == MB_TOK_INT ||
+    if (a->kind == MB_TOK_IDENT || a->kind == MB_TOK_INT || a->kind == MB_TOK_FLOAT ||
         a->kind == MB_TOK_CHAR || a->kind == MB_TOK_STRING ||
         a->kind == MB_TOK_BYTE_STRING || a->kind == MB_TOK_LIFETIME) {
         return mb_str_eq(a->text, b->text);
@@ -501,12 +507,14 @@ static bool match_fragment(
         return true;
     }
     if (mb_str_eq_cstr(frag, "literal")) {
-        if (args[p].kind == MB_TOK_MINUS && p + 1u < arg_len && args[p + 1u].kind == MB_TOK_INT) {
+        if (args[p].kind == MB_TOK_MINUS && p + 1u < arg_len &&
+            (args[p + 1u].kind == MB_TOK_INT || args[p + 1u].kind == MB_TOK_FLOAT)) {
             *out_end = p + 2u;
             *arg_pos_io = p + 2u;
             return true;
         }
-        if (args[p].kind == MB_TOK_INT || args[p].kind == MB_TOK_CHAR ||
+        if (args[p].kind == MB_TOK_INT || args[p].kind == MB_TOK_FLOAT ||
+            args[p].kind == MB_TOK_CHAR ||
             args[p].kind == MB_TOK_STRING || args[p].kind == MB_TOK_BYTE_STRING ||
             args[p].kind == MB_TOK_KW_TRUE || args[p].kind == MB_TOK_KW_FALSE) {
             *out_end = p + 1u;
@@ -1125,8 +1133,18 @@ static bool expand_builtin_macro(
         return ok;
     }
 
-    /* assert!(cond[, msg...]) / debug_assert!(cond[, msg...]) */
-    if (mb_str_eq_cstr(name, "assert") || mb_str_eq_cstr(name, "debug_assert")) {
+    /* debug_assert*! is a no-op when cfg(debug_assertions) is false */
+    if (mb_str_eq_cstr(name, "debug_assert") ||
+        mb_str_eq_cstr(name, "debug_assert_eq") ||
+        mb_str_eq_cstr(name, "debug_assert_ne")) {
+        *handled_out = true;
+        tv_push(out, make_syn_tok(MB_TOK_LBRACE, "{", span));
+        tv_push(out, make_syn_tok(MB_TOK_RBRACE, "}", span));
+        return true;
+    }
+
+    /* assert!(cond[, msg...]) */
+    if (mb_str_eq_cstr(name, "assert")) {
         size_t s[4], e[4];
         size_t n = split_top_commas(args, arg_len, s, e, 4u);
         MbTokVec tmp;
@@ -1281,6 +1299,17 @@ static bool expand_builtin_macro(
         return true;
     }
 
+    /* write!(f, ...) / writeln!(f, ...) -> Ok(()) (matches core::fmt::Result) */
+    if (mb_str_eq_cstr(name, "write") || mb_str_eq_cstr(name, "writeln")) {
+        *handled_out = true;
+        tv_push(out, make_syn_tok(MB_TOK_IDENT, "Ok", span));
+        tv_push(out, make_syn_tok(MB_TOK_LPAREN, "(", span));
+        tv_push(out, make_syn_tok(MB_TOK_LPAREN, "(", span));
+        tv_push(out, make_syn_tok(MB_TOK_RPAREN, ")", span));
+        tv_push(out, make_syn_tok(MB_TOK_RPAREN, ")", span));
+        return true;
+    }
+
     /* Tracing/logging macros (`info_span!`, `debug_span!`, `trace_span!`, `info!`, `debug!`, etc.) -> () */
     if (mb_str_eq_cstr(name, "info_span") || mb_str_eq_cstr(name, "debug_span") ||
         mb_str_eq_cstr(name, "trace_span") || mb_str_eq_cstr(name, "warn_span") ||
@@ -1288,8 +1317,7 @@ static bool expand_builtin_macro(
         mb_str_eq_cstr(name, "info") || mb_str_eq_cstr(name, "debug") ||
         mb_str_eq_cstr(name, "trace") || mb_str_eq_cstr(name, "warn") ||
         mb_str_eq_cstr(name, "error") || mb_str_eq_cstr(name, "eprintln") ||
-        mb_str_eq_cstr(name, "eprint") || mb_str_eq_cstr(name, "write") ||
-        mb_str_eq_cstr(name, "writeln")) {
+        mb_str_eq_cstr(name, "eprint")) {
         *handled_out = true;
         tv_push(out, make_syn_tok(MB_TOK_LPAREN, "(", span));
         tv_push(out, make_syn_tok(MB_TOK_RPAREN, ")", span));

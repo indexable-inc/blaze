@@ -347,43 +347,51 @@ typedef struct ChainTarget {
     const char *path;
     bool is_lib;
     bool relative_to_mblaze_dir;
-    bool use_rung2_externs;
+    int extern_mode; /* 0=none, 1=rung2, 2=wavee 5 real crates, 3=blaze_unicode */
     bool harness_obj;
 } ChainTarget;
 
 static const ChainTarget TARGETS[] = {
-    { "Rung 0",  "tests/01_hello.rs",                          false, true,  false, false },
-    { "Rung 0",  "tests/02_fib_loop.rs",                       false, true,  false, false },
-    { "Rung 0",  "tests/03_enum_match.rs",                     false, true,  false, false },
-    { "Rung 0",  "tests/04_struct_methods.rs",                 false, true,  false, false },
-    { "Rung 0",  "tests/05_using_alloc.rs",                    false, true,  false, false },
-    { "Rung 0",  "tests/06_modules_use.rs",                    false, true,  false, false },
-    { "Rung 0",  "tests/07_generics_option_result.rs",         false, true,  false, false },
-    { "Rung 0",  "tests/08_traits_dispatch.rs",                false, true,  false, false },
-    { "Rung 0",  "tests/09_closures_for.rs",                   false, true,  false, false },
-    { "Rung 0",  "tests/10_tuples_ptrs_qmark.rs",              false, true,  false, false },
-    { "Rung 1",  "tests/11_rung1_macros_iflet_patterns.rs",    false, true,  false, false },
-    { "Rung 1",  "tests/12_rung1_assoc_dyn_impl_trait.rs",     false, true,  false, false },
-    { "Rung 1",  "tests/13_rung1_core_frame_vec_soa_cow.rs",   false, true,  false, false },
-    { "Rung 1b", "tests/14_rung1b_syntax_2024_with_ranges.rs", false, true,  false, false },
-    { "Rung 2",  "tests/15_rung2_extern_crates.rs",            false, true,  true,  false },
-    { "Wave D",  "tests/16_waved_offset_labels_slices.rs",     false, true,  false, false },
-    { "Rung 1a", "crates/blaze-mem/src/align.rs",              true,  false, false, true  },
-    { "Rung 1b", "crates/blaze-mem/src/racy.rs",               true,  false, false, true  },
-    { "Rung 1a", "crates/blaze-own/src/found.rs",              true,  false, false, false },
-    { "Rung 1a", "crates/blaze-own/src/disjoint_ranges.rs",    true,  false, false, true  },
-    { "Rung 1a", "crates/blaze-own/src/xxhash.rs",             true,  false, false, true  },
-    { "Rung 1b", "crates/blaze-own/src/error.rs",              true,  false, false, false },
-    { "Rung 1a", "crates/blaze-own/src/plant.rs",              true,  false, false, false },
-    { "Rung 1a", "crates/blaze-own/src/cow.rs",                true,  false, false, false },
-    { "Rung 1b", "crates/blaze-own/src/macros.rs",             true,  false, false, false },
-    { "Rung 1b", "crates/blaze-own/src/make.rs",               true,  false, false, false },
-    { "Rung 1b", "crates/blaze-own/src/sorted_slice.rs",       true,  false, false, false },
-    { "Rung 1b", "crates/blaze-fixed/src/brand.rs",            true,  false, false, false },
-    { "Rung 1a", "crates/blaze-fixed/src/planted.rs",          true,  false, false, false },
-    { "Rung 2a", "crates/blaze-format-core/src/placed.rs",     true,  false, false, false },
-    { "Rung 2a", "crates/blaze-format-core/src/planted.rs",    true,  false, false, false },
-    { "Rung 3a", "crates/parser/src/line_break.rs",            true,  false, false, true  }
+    { "Rung 0",  "tests/01_hello.rs",                          false, true,  0, false },
+    { "Rung 0",  "tests/02_fib_loop.rs",                       false, true,  0, false },
+    { "Rung 0",  "tests/03_enum_match.rs",                     false, true,  0, false },
+    { "Rung 0",  "tests/04_struct_methods.rs",                 false, true,  0, false },
+    { "Rung 0",  "tests/05_using_alloc.rs",                    false, true,  0, false },
+    { "Rung 0",  "tests/06_modules_use.rs",                    false, true,  0, false },
+    { "Rung 0",  "tests/07_generics_option_result.rs",         false, true,  0, false },
+    { "Rung 0",  "tests/08_traits_dispatch.rs",                false, true,  0, false },
+    { "Rung 0",  "tests/09_closures_for.rs",                   false, true,  0, false },
+    { "Rung 0",  "tests/10_tuples_ptrs_qmark.rs",              false, true,  0, false },
+    { "Rung 1",  "tests/11_rung1_macros_iflet_patterns.rs",    false, true,  0, false },
+    { "Rung 1",  "tests/12_rung1_assoc_dyn_impl_trait.rs",     false, true,  0, false },
+    { "Rung 1",  "tests/13_rung1_core_frame_vec_soa_cow.rs",   false, true,  0, false },
+    { "Rung 1b", "tests/14_rung1b_syntax_2024_with_ranges.rs", false, true,  0, false },
+    { "Rung 2",  "tests/15_rung2_extern_crates.rs",            false, true,  1, false },
+    { "Wave D",  "tests/16_waved_offset_labels_slices.rs",     false, true,  0, false },
+    { "Wave E",  "tests/17_wavee_full_crates.rs",              false, true,  0, false },
+    { "Wave E",  "tests/18_wavee_live_real_crates.rs",         false, true,  2, false },
+    { "Rung 1a", "crates/blaze-mem/src/align.rs",              true,  false, 0, true  },
+    { "Rung 1b", "crates/blaze-mem/src/racy.rs",               true,  false, 0, true  },
+    { "Rung 1a", "crates/blaze-own/src/found.rs",              true,  false, 0, false },
+    { "Rung 1a", "crates/blaze-own/src/disjoint_ranges.rs",    true,  false, 0, true  },
+    { "Rung 1a", "crates/blaze-own/src/xxhash.rs",             true,  false, 0, true  },
+    { "Rung 1b", "crates/blaze-own/src/error.rs",              true,  false, 0, false },
+    { "Rung 1a", "crates/blaze-own/src/plant.rs",              true,  false, 0, false },
+    { "Rung 1a", "crates/blaze-own/src/cow.rs",                true,  false, 0, false },
+    { "Rung 1b", "crates/blaze-own/src/macros.rs",             true,  false, 0, false },
+    { "Rung 1b", "crates/blaze-own/src/make.rs",               true,  false, 0, false },
+    { "Rung 1b", "crates/blaze-own/src/sorted_slice.rs",       true,  false, 0, false },
+    { "Rung 1b", "crates/blaze-fixed/src/brand.rs",            true,  false, 0, false },
+    { "Rung 1a", "crates/blaze-fixed/src/planted.rs",          true,  false, 0, false },
+    { "Rung 2a", "crates/blaze-format-core/src/placed.rs",     true,  false, 0, false },
+    { "Rung 2a", "crates/blaze-format-core/src/planted.rs",    true,  false, 0, false },
+    { "Rung 3a", "crates/parser/src/line_break.rs",            true,  false, 0, true  },
+    { "Wave E",  "crates/blaze-fixed/src/lib.rs",              true,  false, 0, false },
+    { "Wave E",  "crates/edition/src/lib.rs",                  true,  false, 0, false },
+    { "Wave E",  "crates/blaze-unicode/src/lib.rs",            true,  false, 0, false },
+    { "Wave E",  "crates/blaze-phf/src/lib.rs",                true,  false, 0, false },
+    { "Wave E",  "crates/blaze-int/src/lib.rs",                true,  false, 0, false },
+    { "Wave E",  "crates/rustc_lexer/src/lib.rs",              true,  false, 3, false }
 };
 
 int main(int argc, char **argv) {
@@ -494,7 +502,7 @@ int main(int argc, char **argv) {
 
     for (i = 0u; i < target_count; i += 1u) {
         char in_path[512];
-        char ext_flags[512];
+        char ext_flags[1024];
         char out_a[256];
         char out_b[256];
         char cmd[2048];
@@ -512,12 +520,24 @@ int main(int argc, char **argv) {
         if (n < 0 || (size_t)n >= sizeof(in_path)) {
             return 1;
         }
-        if (TARGETS[i].use_rung2_externs) {
+        if (TARGETS[i].extern_mode == 1) {
             n = snprintf(ext_flags, sizeof(ext_flags),
                          "--extern ext_fmt_core=%s/tests/ext_fmt_core.rs "
                          "--extern blaze_align=crates/blaze-mem/src/align.rs "
                          "--extern blaze_xxh=crates/blaze-own/src/xxhash.rs ",
                          mblaze_dir);
+            if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
+        } else if (TARGETS[i].extern_mode == 2) {
+            n = snprintf(ext_flags, sizeof(ext_flags),
+                         "--extern edition=crates/edition/src/lib.rs "
+                         "--extern blaze_phf=crates/blaze-phf/src/lib.rs "
+                         "--extern blaze_int=crates/blaze-int/src/lib.rs "
+                         "--extern blaze_unicode=crates/blaze-unicode/src/lib.rs "
+                         "--extern rustc_lexer=crates/rustc_lexer/src/lib.rs ");
+            if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
+        } else if (TARGETS[i].extern_mode == 3) {
+            n = snprintf(ext_flags, sizeof(ext_flags),
+                         "--extern blaze_unicode=crates/blaze-unicode/src/lib.rs ");
             if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
         } else {
             ext_flags[0] = '\0';
