@@ -151,6 +151,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-bench"
+version = "0.0.0"
+dependencies = [
+ "blaze-rng",
+ "blaze-sys",
+]
+
+[[package]]
 name = "blaze-bitflags"
 version = "0.0.0"
 dependencies = [
