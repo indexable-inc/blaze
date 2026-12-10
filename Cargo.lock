@@ -1710,6 +1710,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-security"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-ed25519",
+ "blaze-std",
+]
+
+[[package]]
 name = "blaze-semver"
 version = "0.0.0"
 dependencies = [

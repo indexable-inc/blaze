@@ -1,0 +1,25 @@
+[package]
+name = "blaze-security"
+description = "Enterprise Security Core: compile-time dependency capability sandboxing, deterministic signed SBOM (BZSBM01 + CycloneDX JSON) with mathematical reachability & CVE call-chain proofs, and content-hash-pinned unsafe audit attestations (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`)"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-blake3.workspace = true
+blaze-ed25519.workspace = true
+blaze-std.workspace = true
+
+[dev-dependencies]
+blaze-std = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true
