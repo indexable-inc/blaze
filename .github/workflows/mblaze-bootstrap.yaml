@@ -8,7 +8,7 @@
 #   3. Fil-C (`filcc -O2`, SHA-256-pinned memory-safe C compiler with pointer capabilities)
 # Runs `verify_stage0 --ladder` under all three compilers, and runs
 # `verify_chain --cc1 clang --cc2 gcc --cc3 "$FILCC"` to prove 3-way bit-for-bit SHA-256 identity
-# of emitted C99 across all 40 Rung 0 / Rung 1 / Wave D / Wave E targets.
+# of emitted C99 across all 47 Rung 0 / Rung 1 / Wave D / Wave E / Wave F targets.
 name: mblaze-bootstrap
 
 on:
@@ -23,6 +23,11 @@ on:
       - "crates/blaze-phf/**"
       - "crates/blaze-int/**"
       - "crates/rustc_lexer/**"
+      - "crates/blaze-rng/**"
+      - "crates/blaze-leb128/**"
+      - "crates/blaze-memchr/**"
+      - "crates/blaze-bitflags/**"
+      - "crates/blaze-sha256/**"
       - "crates/blaze-mem/src/align.rs"
       - "crates/blaze-mem/src/racy.rs"
       - "crates/blaze-own/src/**"
@@ -42,6 +47,11 @@ on:
       - "crates/blaze-phf/**"
       - "crates/blaze-int/**"
       - "crates/rustc_lexer/**"
+      - "crates/blaze-rng/**"
+      - "crates/blaze-leb128/**"
+      - "crates/blaze-memchr/**"
+      - "crates/blaze-bitflags/**"
+      - "crates/blaze-sha256/**"
       - "crates/blaze-mem/src/align.rs"
       - "crates/blaze-mem/src/racy.rs"
       - "crates/blaze-own/src/**"
@@ -160,6 +170,8 @@ jobs:
             tools/mblaze/src/lexer.c
             tools/mblaze/src/macro.c
             tools/mblaze/src/clone.c
+            tools/mblaze/src/const_eval.c
+            tools/mblaze/src/trait_solver.c
             tools/mblaze/src/parser.c
             tools/mblaze/src/resolve.c
             tools/mblaze/src/emit_c99.c
