@@ -420,18 +420,30 @@ impl SealedAccel<'_> {
             };
             return IndexProbe::Perfect((format::key_at(run, row) == key.0).then_some(row));
         }
-        if let Ok(learned) = RePgmView::from_verified_bytes(self.learned) {
-            let window = learned.predict_range(digest_prefix(&key.0.0));
-            let Some(rows) = window
-                .start
-                .checked_mul(ENTRY)
-                .zip(window.end.checked_mul(ENTRY))
-                .filter(|&(start, end)| start <= end)
-                .and_then(|(start, end)| run.get(start..end))
-            else {
-                return IndexProbe::Sorted(format::find(run, &key.0));
-            };
-            return IndexProbe::Learned(format::find(rows, &key.0).map(|row| row + window.start));
+        match RePgmView::from_verified_bytes(self.learned) {
+            Ok(learned) => {
+                let window = learned.predict_range(digest_prefix(&key.0.0));
+                let Some(rows) = window
+                    .start
+                    .checked_mul(ENTRY)
+                    .zip(window.end.checked_mul(ENTRY))
+                    .filter(|&(start, end)| start <= end)
+                    .and_then(|(start, end)| run.get(start..end))
+                else {
+                    return IndexProbe::Sorted(format::find(run, &key.0));
+                };
+                return IndexProbe::Learned(
+                    format::find(rows, &key.0).map(|row| row + window.start),
+                );
+            }
+            Err(
+                crate::re_pgm::Error::InvalidHeader
+                | crate::re_pgm::Error::InvalidChecksum
+                | crate::re_pgm::Error::InvalidLayout
+                | crate::re_pgm::Error::Unsorted { .. }
+                | crate::re_pgm::Error::TooLarge
+                | crate::re_pgm::Error::Allocation,
+            ) => {}
         }
         IndexProbe::Sorted(format::find(run, &key.0))
     }
@@ -544,13 +556,9 @@ impl SidecarIndex {
 
     pub(crate) fn corrupt(&self) -> u32 {
         self.shared.as_ref().map_or(0, |shared| {
-            let count = shared
-                .0
-                .states
-                .iter()
-                .filter(|state| state.load(Ordering::Relaxed) == STATE_CORRUPT)
-                .count();
-            u32::try_from(count).unwrap_or(u32::MAX)
+            shared.0.states.iter().fold(0u32, |count, state| {
+                count.saturating_add(u32::from(state.load(Ordering::Relaxed) == STATE_CORRUPT))
+            })
         })
     }
 

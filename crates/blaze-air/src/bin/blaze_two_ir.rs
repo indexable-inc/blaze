@@ -5,6 +5,10 @@
 //! Resolve the checkout from the runtime directory: Blaze remaps compile-time manifest paths
 //! to `/workspace`, so `CARGO_MANIFEST_DIR` cannot locate host source files.
 
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::host_glue]
+
 use std::path::Path;
 
 use blaze_air::{AirFunc, AirToSink, StageB, compile};
@@ -12,7 +16,7 @@ use blaze_air::opt::StageBPassToggles;
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 use blaze_air::native::DirectAArch64Sink;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-use blaze_air::native::NativeFunction;
+use blaze_air::native_host::NativeFunction;
 use blaze_own::{Alloc, DropWith, Heap, LinearGuard};
 use blaze_zir::{ItemKind, ZirFile, ZirInst, ZirTag};
 

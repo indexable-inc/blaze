@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "blaze-algebra (`bstd::algebra`), built: a `no_std` sans-IO symbolic algebra library (hash-consed expression DAG, forward, reverse and second-order differentiation, bounded e-graph simplification, equation and linear-system solving, exact polynomials, `const fn` expression graphs and a CSE Rust emitter), and blaze-body-flow's algebra module, which lifts a verified pure body into the DAG, transforms it and splices a verified body back: built, not wired (called only from tests). Not built: the `expr_of` / `splice!` seams that let a `#[blaze::pure]` function reach the transform."
+summary: "Symbolic algebra in bstd, with a plan to lift pure AIR bodies into expression graphs and splice transformed bodies back into the compiler."
 date: 2026-11-22
 ---
 # Symbolic Algebra & Differentiation (`bstd::algebra`)
@@ -76,44 +76,15 @@ re-exported as `bstd::algebra`), backed by two small compiler seams when lifting
      simplification, and `eval_const` inside `const` items today.
    - `emit_rust_fn` and multi-output `emit_rust_multi_fn` emit zero-allocation, CSE-shared SSA
      Rust functions (`pub fn f_and_grad(...) -> [f64; K]`) over `blaze_math`.
-7. **Proof-Carrying MIR Compiler Seam (`crates/blaze-body-flow/src/algebra`) & Native Float/Intrinsic LIR Lowering (`crates/blaze-body-build`)**:
-   - `lift_body` / `lift_body_with_helpers`: lifts verified pure `blaze_body::Verified<'_>` —
-     including comparison `StmtKind::Switch` diamonds (both `case 1` and `blaze-body-lower`'s
-     `case 0` conventions), nested `if/else` returns, constant-trip-count `for i in 0..K` loops
-     (bounded by `MAX_UNROLL_STEPS = 64`), fixed-size `[f64; N]` / tuple element indexing
-     (`Proj::Field`, `Proj::ConstIndex`, `Proj::Index(Local)`, bounded by `MAX_ARRAY_ELEMS = 16`),
-     and bounded interprocedural inlining of pure user-defined helper callees (`CalleeBodyResolver`,
-     `MAX_INLINE_DEPTH = 8`) — into `ExprGraph<A>`, refusing unbounded cycles, recursion past the
-     depth cap (`InlineDepthLimit`), and impure calls with typed `BodyAlgebraError` naming `Block`
-     and `Stmt`.
-   - `splice_body` & `splice_multi_body` (taking typed `ScalarTys { f64_ty, bool_ty }`): CSE
-     topological walk emitting a fresh `blaze_body::Body<A>` — including math `Call` continuation
-     blocks (including 3-arg `MathOp::Fma`), `bool`-typed `BinOp::Gt` + `StmtKind::Switch` diamond
-     CFGs for `Op::Select`, and `Value::Aggregate { kind: Array, .. }` for multi-output `[f64; K]`
-     bodies — checked via `blaze_body::verify`.
-   - `BodyTransform` + `run_body_transform` / `run_body_transform_with_helpers` (`Simplify`, `Diff`,
-     `DiffWith`, `ValueAndGrad`, `Hvp`) provide a single compiler pass entry point over
-     `Verified<Body>`, alongside `diff_body`, `grad_bodies`, `value_and_grad_body`, `hvp_body`, and
-     `simplify_body_with`.
-   - `blaze-body-build` lowers all IEEE 754 floating-point scalar constants (`fconst`), arithmetic
-     (`fadd`, `fsub`, `fmul`, `fdiv`, `frem`, `fneg`), ordered/unordered comparisons (`fcmp`),
-     float/int casts (`sitofp`, `uitofp`, `fptosi`, `fptoui`, `fpext`, `fptrunc`), and all 15
-     scalar hardware float intrinsics (`Intrinsic::Target(Target::Float(_))`: `Op::Fma`, `Op::Sqrt`,
-     `Op::Fabs`, `Op::Floor`, `Op::Ceil`, `Op::Ftrunc`, `Op::Fround`, `Op::Nearest`, `Op::FminNum`,
-     `Op::FmaxNum`, `Op::Fminimum`, `Op::Fmaximum`, `Op::Fcopysign`) directly into native LIR
-     instructions with zero call overhead, enabling full `blaze-body` → `blaze-body-flow::algebra` →
-     `blaze-body-build` → `blaze-lir::eval` compilation and execution.
+## Compiler integration
 
-## Not wired, not built
-
-blaze-body-flow's algebra module (`run_body_transform` and the bodies around it) is built, not
-wired: no compiler pass calls it. Not built: the two seams that reach it from user code, `expr_of`
-(a `#[blaze::pure]` function's verified body as an expression graph) and `splice!` (the transformed
-body in place of a call). docs/future/autodiff.md is the wider plan they serve.
+The previous body-IR prototype was removed in the two-IR migration. The planned integration
+lifts a verified pure body from `crates/blaze-air` into an expression graph, then splices the
+transformed graph back into AIR for verification and code generation. The user-facing
+`expr_of` and `splice!` interfaces also remain planned. See [autodiff.md](../../future/autodiff.md).
 
 ## Tests
 
 crates/blaze-algebra/src/tests.rs (blaze-sim properties over random DAGs and exact polynomials,
 with planted-bug controls, and the check that `lean/analysis/BlazeDiff/Generated.lean` matches the
-rule tables byte for byte) and crates/blaze-body-flow/src/algebra/tests.rs (typeck, lower, verify,
-transform, build to LIR and `blaze_lir::eval`, with a planted-bug control).
+rule tables byte for byte).

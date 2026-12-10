@@ -418,8 +418,8 @@ measured file); the rest was syntax.
     including generic capability-parameter checks (`crates/blaze-typeck/src/rules/capability.rs`,
     lint `blaze::capability_in_sans_io`).
   - Linearity check (D233, `linear.md` "Status") + unique-binding lexical scope resolver for
-    `DropWith<C>` (`crates/blaze-typeck/src/rules/drop_with.rs`) and MIR `DropWith<C>` drop
-    elaboration (`crates/blaze-body-drops`).
+    `DropWith<C>` (`crates/blaze-typeck/src/rules/drop_with.rs`) and `DropWith<C>` drop
+    elaboration (`crates/blaze-build`).
 - **Planned (front end):** comptime reflection `DropWith` derivation over `fields_of` /
   `variants_of`, migrating legacy `#![blaze::sans_io]` `AVec` fields so `Alloc` / `SharedAlloc`
   can be marked `#[blaze::capability]`, and the optional `let v = .. with(cx);` disambiguator.

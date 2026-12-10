@@ -407,12 +407,12 @@ private def meteredBoundsBranchAt (words : List (BitVec 32)) (i : Nat) : Bool :=
     | none => false
   | _, _ => false
 
-private def meteredChargeEntry (words : List (BitVec 32)) (prefix i : Nat) : Bool :=
+private def meteredChargeEntry (words : List (BitVec 32)) (pfx i : Nat) : Bool :=
   i == 0 ||
-    (prefix < i && (meteredFuelWeightAt words i).isSome &&
+    (pfx < i && (meteredFuelWeightAt words i).isSome &&
       (i < 2 || (meteredFuelWeightAt words (i - 2)).isNone))
 
-private def checkMeteredInstAt (words : List (BitVec 32)) (prefix i : Nat) : Bool :=
+private def checkMeteredInstAt (words : List (BitVec 32)) (pfx i : Nat) : Bool :=
   match words[i]? with
   | none => false
   | some w =>
@@ -437,18 +437,18 @@ private def checkMeteredInstAt (words : List (BitVec 32)) (prefix i : Nat) : Boo
          else match meteredBranchTarget words i delta with
          | none => false
          | some tgt =>
-           meteredChargeEntry words prefix tgt &&
+           meteredChargeEntry words pfx tgt &&
              (match inst with
               | .b _ => true
               | _ => (meteredFuelWeightAt words (i + 1)).isSome))
 
 private inductive MeteredRegion where
   | idle
-  | charge (cost prefix : Nat)
+  | charge (cost pfx : Nat)
   | payload (cost seen : Nat)
 
-private def meterNextCharge (prefix weight : Nat) : MeteredRegion → Option MeteredRegion
-  | .idle => some (.charge weight prefix)
+private def meterNextCharge (pfx weight : Nat) : MeteredRegion → Option MeteredRegion
+  | .idle => some (.charge weight pfx)
   | .charge cost seen => some (.charge (cost + weight) seen)
   | .payload cost seen => if seen == cost then some (.charge weight 0) else none
 
@@ -466,22 +466,22 @@ private def meterNextPayload (terminal : Bool) (w : BitVec 32) :
       if seen + 1 == cost then some .idle else none
     else if seen < cost then some (.payload cost (seen + 1)) else none
 
-private def checkMeteredRegions (words : List (BitVec 32)) (prefix : Nat) :
+private def checkMeteredRegions (words : List (BitVec 32)) (pfx : Nat) :
     Nat → MeteredRegion → List (BitVec 32) → Bool
   | _, .idle, [] => true
   | _, _, [] => false
   | i, region, w :: rest =>
     match meteredFuelWeightAt words i with
     | some weight =>
-      match rest, meterNextCharge (if i == prefix then prefix else 0) weight region with
-      | _ :: tail, some next => checkMeteredRegions words prefix (i + 2) next tail
+      match rest, meterNextCharge (if i == pfx then pfx else 0) weight region with
+      | _ :: tail, some next => checkMeteredRegions words pfx (i + 2) next tail
       | _, _ => false
     | none =>
       match decode w with
       | none => false
       | some inst =>
         match meterNextPayload (meteredRegionEndsAt words i inst) w region with
-        | some next => checkMeteredRegions words prefix (i + 1) next rest
+        | some next => checkMeteredRegions words pfx (i + 1) next rest
         | none => false
 
 /--
@@ -494,12 +494,12 @@ address starts a new charge. The existing soundness theorem concerns
 `verifyAarch64Blob`.
 -/
 def verifyMeteredAarch64Blob (words : List (BitVec 32)) (policy : VerifyPolicy) : Bool :=
-  let prefix := meteredPrefix policy
+  let pfx := meteredPrefix policy
   4 * words.length < 2 ^ 64 &&
-  words.take prefix.length == prefix &&
-  (meteredFuelWeightAt words prefix.length).isSome &&
-  (List.range words.length).all (checkMeteredInstAt words prefix.length) &&
-  checkMeteredRegions words prefix.length prefix.length .idle (words.drop prefix.length)
+  words.take pfx.length == pfx &&
+  (meteredFuelWeightAt words pfx.length).isSome &&
+  (List.range words.length).all (checkMeteredInstAt words pfx.length) &&
+  checkMeteredRegions words pfx.length pfx.length .idle (words.drop pfx.length)
 
 private def meteredLoop (cost : BitVec 12) : List (BitVec 32) :=
   [encSubsImm FUEL_REG FUEL_REG cost false, encBCond .lo 2#19,

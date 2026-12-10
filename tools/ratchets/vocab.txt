@@ -8,7 +8,7 @@ blaze-base-tools	3
 blaze-bstd-convert	3
 blaze-build-script	50
 blaze-cli	48
-blaze-cli-spec	75
+blaze-cli-spec	76
 blaze-core	2
 blaze-ctx	3
 blaze-env	3

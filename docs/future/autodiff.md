@@ -14,9 +14,9 @@ own:
    read, and exact Hessians.
 3. **E-graph simplification**, shared by both, which shrinks the code either one produces.
 
-Layer 2 and the minimum of layer 3 it needs are built as libraries, up to the derivative's MIR
-body: `crates/blaze-algebra` (`bstd::algebra`) and `crates/blaze-body-flow/src/algebra`. Layer 1, the GPU side and the `blaze::grad!` call in
-user code are not. Like every blaze extension, it's opt-in (`superset-of-rust`): a crate that
+The symbolic differentiation and simplification library is built in `crates/blaze-algebra`
+(`bstd::algebra`). Compiler integration with AIR, GPU differentiation and the user-facing
+`blaze::grad!` call remain planned. Like every blaze extension, it's opt-in (`superset-of-rust`): a crate that
 doesn't use `#[blaze::differentiable]` builds exactly as before.
 
 ## Why in blaze
@@ -108,9 +108,6 @@ Layers 2 and 3 as libraries, described in
 - `crates/blaze-algebra` (`bstd::algebra`): the hash-consed expression DAG, differentiation
   (`diff`, `grad`, `hessian`, `taylor`) checked against a forward-mode `Dual` oracle, the
   bounded e-graph simplifier, the solver, `const fn` graphs and the Rust emitter.
-- `crates/blaze-body-flow/src/algebra`: `lift_body`, `splice_body`, `diff_body`, `grad_bodies`
-  and `simplify_body`, from a verified MIR body to the DAG and back. Built, not wired: only its
-  tests call it.
 
 
 ### Choices the plan left open

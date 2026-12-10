@@ -394,10 +394,9 @@ impl Stamps for FromMeta {
     }
 }
 
-/// A file's content id: the same domain as `blaze_vfs::FILE_DOMAIN` (one digest of a file in the
-/// tree). blaze-vfs is not a dependency here (std, and much else); the constant belongs in
-/// blaze-ids (a gap for its lane, rule 30).
-pub const FILE_DOMAIN: &str = "blaze v2 vfs file 1";
+/// A file's content id: re-exported from `blaze_zir::FILE_ITEMS_DOMAIN` (one digest of a file in
+/// the tree, single canonical home per Rule 30).
+pub const FILE_DOMAIN: &str = blaze_zir::FILE_ITEMS_DOMAIN;
 const LISTING_DOMAIN: &str = "blaze-cli listing 1";
 pub(crate) const BOTH_DOMAIN: &str = "blaze-cli module at both 1";
 const UNITS_SOURCE_DOMAIN: &str = "blaze-cli units source 2";

@@ -33,7 +33,7 @@ blaze-fetch	3	7	0	4	1	0
 blaze-fmt	3	8	0	2	0	0
 blaze-format-core	1	0	0	0	0	0
 blaze-hash	3	1	1	0	0	0
-blaze-http	0	1	0	0	0	0
+blaze-http	1	1	0	0	0	0
 blaze-ids	1	0	0	0	0	0
 blaze-kit	1	0	0	0	0	0
 blaze-ladder	25	10	0	12	0	0

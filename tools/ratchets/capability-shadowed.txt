@@ -5,15 +5,15 @@
 # crate	sites
 blaze-algebra	9
 blaze-arrow-ipc	2
-blaze-borrow	1
-blaze-build	9
+blaze-borrow	4
+blaze-build	15
 blaze-build-script	2
 blaze-bzip2	2
 blaze-cad-field	1
 blaze-cad-out	1
 blaze-cas	7
 blaze-cbor	2
-blaze-cli	154
+blaze-cli	155
 blaze-consteval	5
 blaze-core	1
 blaze-data	1
@@ -24,8 +24,9 @@ blaze-expand	7
 blaze-fetch	1
 blaze-flow	2
 blaze-glob	1
+blaze-gpu-emit	1
 blaze-hash	2
-blaze-ladder	30
+blaze-ladder	24
 blaze-lir	72
 blaze-manifest	1
 blaze-mcp	1

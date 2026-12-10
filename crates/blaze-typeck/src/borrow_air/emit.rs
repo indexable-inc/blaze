@@ -402,120 +402,135 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         Ok(())
     }
 
-    fn bind(&mut self, p: PatId, source: Option<Place>) -> Emit<()> {
-        let span = self.pat_span(p);
-        let ty = self.pat_ty(p)?;
-        match *self.body.pats.get(p.ix()).ok_or(INVALID)? {
-            Pat::Bind { ann, sub, .. } => {
-                let local = match self.bindings[p.ix()] {
-                    Some(local) => {
-                        self.builder.stmt(StmtKind::StorageLive(local), span);
-                        self.cleanup.push(Cleanup::Local(local, span, true));
-                        local
-                    }
-                    None => {
-                        let local = self.local(Identity::Binding(p), span);
-                        self.bindings[p.ix()] = Some(local);
-                        self.locals_by_pat.push((p, local));
-                        local
-                    }
-                };
-                let dest = self.builder.local(local.0);
-                let binding_ty = *self.ck.local_ty.get(p.ix()).ok_or(INVALID)?;
-                if let Some(place) = source {
-                    let mode = ann.by_ref.or(match (self.node(ty)?, self.node(binding_ty)?) {
-                        (_, PNode::Ref(mutbl, inner)) if inner == ty && ty != binding_ty => {
-                            Some(mutbl)
+    fn bind(&mut self, root: PatId, root_source: Option<Place>) -> Emit<()> {
+        let mut work = Vec::new_in(self.alloc);
+        work.push((root, root_source));
+        while let Some((p, source)) = work.pop() {
+            let span = self.pat_span(p);
+            let ty = self.pat_ty(p)?;
+            match *self.body.pats.get(p.ix()).ok_or(INVALID)? {
+                Pat::Bind { ann, sub, .. } => {
+                    let local = match self.bindings[p.ix()] {
+                        Some(local) => {
+                            self.builder.stmt(StmtKind::StorageLive(local), span);
+                            self.cleanup.push(Cleanup::Local(local, span, true));
+                            local
                         }
-                        _ => None,
-                    });
-                    if let Some(mutbl) = mode {
-                        self.borrow(dest, place, borrow_kind(mutbl), span);
-                    } else {
-                        self.builder.assign(dest, self.operand(place, binding_ty)?, span);
-                    }
-                }
-                if let Some(sub) = sub {
-                    self.bind(sub, source)?;
-                }
-            }
-            Pat::Ref { inner, .. } => {
-                let source = source.map(|place| self.deref(place, ty)).transpose()?;
-                self.bind(inner, source)?;
-            }
-            Pat::Tuple { elems, rest } | Pat::TupleStruct { elems, rest, .. } => {
-                let (source, ty) = self.pattern_base(source, ty)?;
-                let (source, variant) = self.variant(p, source, ty)?;
-                let count = match self.node(ty)? {
-                    PNode::Tuple(list) => list.len,
-                    PNode::Adt(key, _) => self.facts.field_count(key, variant).unwrap_or(elems.len),
-                    _ => elems.len,
-                };
-                let elems = self.body.pat_lists.get(elems.range()).ok_or(INVALID)?;
-                for (i, &child) in elems.iter().enumerate() {
-                    let mut field = i as u32;
-                    if rest.is_some_and(|rest| field >= rest) {
-                        field += count.checked_sub(elems.len() as u32).ok_or(INVALID)?;
-                    }
-                    let place = source.map(|place| self.field(place, ty, field)).transpose()?;
-                    self.bind(child, place)?;
-                }
-            }
-            Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
-                let (source, ty) = self.pattern_base(source, ty)?;
-                let (source, variant) = self.variant(p, source, ty)?;
-                let fields = self.body.field_pats.get(fields.range()).ok_or(INVALID)?;
-                for field in fields {
-                    let index = match self.node(ty)? {
-                        PNode::Adt(key, _) => self.facts.field(key, variant, field.name),
-                        PNode::Record(schema, _) => {
-                            self.ck.types.view().record_field_index(schema, field.name)
+                        None => {
+                            let local = self.local(Identity::Binding(p), span);
+                            self.bindings[p.ix()] = Some(local);
+                            self.locals_by_pat.push((p, local));
+                            local
                         }
-                        _ => None,
                     };
-                    let place = match source {
-                        Some(place) => Some(self.field(place, ty, index.ok_or(INVALID)?)?),
-                        None => None,
-                    };
-                    self.bind(field.pat, place)?;
-                }
-            }
-            Pat::Slice { elems, rest } => {
-                let (source, ty) = self.pattern_base(source, ty)?;
-                let slice = matches!(self.node(ty)?, PNode::Slice(_));
-                let elems = self.body.pat_lists.get(elems.range()).ok_or(INVALID)?;
-                let len = elems.len() as u32;
-                let min_length = len.checked_sub(u32::from(rest.is_some())).ok_or(INVALID)?;
-                let mark = if slice { PlaceMark::SliceElement } else { PlaceMark::None };
-                for (i, &child) in elems.iter().enumerate() {
-                    let i = i as u32;
-                    let proj = match rest {
-                        Some(rest) if i == rest => {
-                            Proj::Subslice { from: i, to: len - i - 1, from_end: true }
+                    let dest = self.builder.local(local.0);
+                    let binding_ty = *self.ck.local_ty.get(p.ix()).ok_or(INVALID)?;
+                    if let Some(place) = source {
+                        let mode = ann.by_ref.or(match (self.node(ty)?, self.node(binding_ty)?) {
+                            (_, PNode::Ref(mutbl, inner)) if inner == ty && ty != binding_ty => {
+                                Some(mutbl)
+                            }
+                            _ => None,
+                        });
+                        if let Some(mutbl) = mode {
+                            self.borrow(dest, place, borrow_kind(mutbl), span);
+                        } else {
+                            self.builder.assign(dest, self.operand(place, binding_ty)?, span);
                         }
-                        Some(rest) if i > rest => {
-                            Proj::ConstantIndex { offset: len - i, min_length, from_end: true }
-                        }
-                        _ => Proj::ConstantIndex { offset: i, min_length, from_end: false },
-                    };
-                    let place = source.map(|place| self.builder.project_in(place, proj, mark));
-                    self.bind(child, place)?;
+                    }
+                    if let Some(sub) = sub {
+                        work.push((sub, source));
+                    }
                 }
-            }
-            Pat::Or { alts } => {
-                let alts = self.body.pat_lists.get(alts.range()).ok_or(INVALID)?;
-                let (&first, _) = alts.split_first().ok_or(INVALID)?;
-                self.bind(first, source)?;
-            }
-            Pat::Lit(_)
-            | Pat::NegLit(_)
-            | Pat::Path(_)
-            | Pat::Range { .. }
-            | Pat::Regex { .. }
-            | Pat::Missing
-            | Pat::Wild => {
-                if let Some(place) = source {
-                    self.builder.mention(place, span);
+                Pat::Ref { inner, .. } => {
+                    let source = source.map(|place| self.deref(place, ty)).transpose()?;
+                    work.push((inner, source));
+                }
+                Pat::Tuple { elems, rest } | Pat::TupleStruct { elems, rest, .. } => {
+                    let (source, ty) = self.pattern_base(source, ty)?;
+                    let (source, variant) = self.variant(p, source, ty)?;
+                    let count = match self.node(ty)? {
+                        PNode::Tuple(list) => list.len,
+                        PNode::Adt(key, _) => {
+                            self.facts.field_count(key, variant).unwrap_or(elems.len)
+                        }
+                        _ => elems.len,
+                    };
+                    let elems = self.body.pat_lists.get(elems.range()).ok_or(INVALID)?;
+                    let base = work.len();
+                    for (i, &child) in elems.iter().enumerate() {
+                        let mut field = i as u32;
+                        if rest.is_some_and(|rest| field >= rest) {
+                            field += count.checked_sub(elems.len() as u32).ok_or(INVALID)?;
+                        }
+                        let place =
+                            source.map(|place| self.field(place, ty, field)).transpose()?;
+                        work.push((child, place));
+                    }
+                    work[base..].reverse();
+                }
+                Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
+                    let (source, ty) = self.pattern_base(source, ty)?;
+                    let (source, variant) = self.variant(p, source, ty)?;
+                    let fields = self.body.field_pats.get(fields.range()).ok_or(INVALID)?;
+                    let base = work.len();
+                    for field in fields {
+                        let index = match self.node(ty)? {
+                            PNode::Adt(key, _) => self.facts.field(key, variant, field.name),
+                            PNode::Record(schema, _) => {
+                                self.ck.types.view().record_field_index(schema, field.name)
+                            }
+                            _ => None,
+                        };
+                        let place = match source {
+                            Some(place) => Some(self.field(place, ty, index.ok_or(INVALID)?)?),
+                            None => None,
+                        };
+                        work.push((field.pat, place));
+                    }
+                    work[base..].reverse();
+                }
+                Pat::Slice { elems, rest } => {
+                    let (source, ty) = self.pattern_base(source, ty)?;
+                    let slice = matches!(self.node(ty)?, PNode::Slice(_));
+                    let elems = self.body.pat_lists.get(elems.range()).ok_or(INVALID)?;
+                    let len = elems.len() as u32;
+                    let min_length =
+                        len.checked_sub(u32::from(rest.is_some())).ok_or(INVALID)?;
+                    let mark = if slice { PlaceMark::SliceElement } else { PlaceMark::None };
+                    let base = work.len();
+                    for (i, &child) in elems.iter().enumerate() {
+                        let i = i as u32;
+                        let proj = match rest {
+                            Some(rest) if i == rest => {
+                                Proj::Subslice { from: i, to: len - i - 1, from_end: true }
+                            }
+                            Some(rest) if i > rest => {
+                                Proj::ConstantIndex { offset: len - i, min_length, from_end: true }
+                            }
+                            _ => Proj::ConstantIndex { offset: i, min_length, from_end: false },
+                        };
+                        let place =
+                            source.map(|place| self.builder.project_in(place, proj, mark));
+                        work.push((child, place));
+                    }
+                    work[base..].reverse();
+                }
+                Pat::Or { alts } => {
+                    let alts = self.body.pat_lists.get(alts.range()).ok_or(INVALID)?;
+                    let (&first, _) = alts.split_first().ok_or(INVALID)?;
+                    work.push((first, source));
+                }
+                Pat::Lit(_)
+                | Pat::NegLit(_)
+                | Pat::Path(_)
+                | Pat::Range { .. }
+                | Pat::Regex { .. }
+                | Pat::Missing
+                | Pat::Wild => {
+                    if let Some(place) = source {
+                        self.builder.mention(place, span);
+                    }
                 }
             }
         }
