@@ -1,0 +1,174 @@
+//! Typed Blaze CSS stylesheet builder (`#![no_std]`, zero hand-written `.css` files).
+//!
+//! Generates every stylesheet shipped in `site/dist/`:
+//! - `site.css` (fonts + design tokens + syntax roles + docs base/blocks/shell)
+//! - `blaze-home.css` (fonts + homepage & charter isometric pixel-art manual system)
+//! - `explore/explore.css` (WebGPU timeline/explorer canvas chrome)
+//! - `graph/graph.css` (force-directed code graph chrome)
+
+mod docs;
+mod home;
+
+use blaze_own::{Alloc, String as OwnString};
+
+/// One CSS `@font-face` declaration.
+#[derive(Clone, Copy)]
+pub struct FontFace {
+    pub family: &'static str,
+    pub src_woff2: &'static str,
+    pub weight: &'static str,
+    pub display: &'static str,
+}
+
+/// Typed zero-overhead CSS builder over an explicit-allocator `blaze_own::String`.
+pub struct CssSheet<'a> {
+    buf: OwnString<Alloc<'a>>,
+}
+
+impl<'a> CssSheet<'a> {
+    pub fn new_in(cap: usize, alloc: Alloc<'a>) -> Self {
+        Self { buf: OwnString::with_capacity_in(cap, alloc) }
+    }
+
+    pub fn font_face(&mut self, f: FontFace) -> &mut Self {
+        self.buf.push_str("@font-face{font-family:'");
+        self.buf.push_str(f.family);
+        self.buf.push_str("';src:url('");
+        self.buf.push_str(f.src_woff2);
+        self.buf.push_str("') format('woff2');font-weight:");
+        self.buf.push_str(f.weight);
+        self.buf.push_str(";font-style:normal;font-display:");
+        self.buf.push_str(f.display);
+        self.buf.push_str("}\n");
+        self
+    }
+
+    pub fn rule(&mut self, selector: &str, decls: &[(&str, &str)]) -> &mut Self {
+        self.buf.push_str(selector);
+        self.buf.push('{');
+        for (i, &(prop, val)) in decls.iter().enumerate() {
+            if i > 0 {
+                self.buf.push(';');
+            }
+            self.buf.push_str(prop);
+            self.buf.push(':');
+            self.buf.push_str(val);
+        }
+        self.buf.push_str("}\n");
+        self
+    }
+
+    pub fn at_block<F>(&mut self, header: &str, f: F) -> &mut Self
+    where
+        F: FnOnce(&mut Self),
+    {
+        self.buf.push_str(header);
+        self.buf.push_str("{\n");
+        f(self);
+        self.buf.push_str("}\n");
+        self
+    }
+
+    pub fn media<F>(&mut self, query: &str, f: F) -> &mut Self
+    where
+        F: FnOnce(&mut Self),
+    {
+        self.buf.push_str("@media ");
+        self.buf.push_str(query);
+        self.buf.push_str("{\n");
+        f(self);
+        self.buf.push_str("}\n");
+        self
+    }
+
+    pub fn container<F>(&mut self, query: &str, f: F) -> &mut Self
+    where
+        F: FnOnce(&mut Self),
+    {
+        self.buf.push_str("@container ");
+        self.buf.push_str(query);
+        self.buf.push_str("{\n");
+        f(self);
+        self.buf.push_str("}\n");
+        self
+    }
+
+    pub fn keyframes(&mut self, name: &str, stops: &[(&str, &[(&str, &str)])]) -> &mut Self {
+        self.buf.push_str("@keyframes ");
+        self.buf.push_str(name);
+        self.buf.push('{');
+        for &(stop, decls) in stops {
+            self.buf.push_str(stop);
+            self.buf.push('{');
+            for (i, &(prop, val)) in decls.iter().enumerate() {
+                if i > 0 {
+                    self.buf.push(';');
+                }
+                self.buf.push_str(prop);
+                self.buf.push(':');
+                self.buf.push_str(val);
+            }
+            self.buf.push('}');
+        }
+        self.buf.push_str("}\n");
+        self
+    }
+
+    pub fn finish(self) -> OwnString<Alloc<'a>> {
+        self.buf
+    }
+}
+
+/// Shared web fonts used by docs and homepage stylesheets.
+pub(crate) fn write_fonts(s: &mut CssSheet<'_>) {
+    s.font_face(FontFace {
+        family: "Inter",
+        src_woff2: "fonts/InterVariable-latin.woff2",
+        weight: "100 900",
+        display: "swap",
+    });
+    s.font_face(FontFace {
+        family: "Berkeley Mono",
+        src_woff2: "fonts/BerkeleyMono-Variable.woff2",
+        weight: "100 700",
+        display: "swap",
+    });
+    s.font_face(FontFace {
+        family: "Departure Mono",
+        src_woff2: "fonts/DepartureMono-Regular-subset.woff2",
+        weight: "400",
+        display: "swap",
+    });
+    s.font_face(FontFace {
+        family: "Jersey 10",
+        src_woff2: "fonts/Jersey10-Regular-subset.woff2",
+        weight: "400",
+        display: "block",
+    });
+    s.font_face(FontFace {
+        family: "Jersey 15",
+        src_woff2: "fonts/Jersey15-Regular-subset.woff2",
+        weight: "400",
+        display: "block",
+    });
+}
+
+/// Generate `dist/site.css` (docs, RFCs, install, 404).
+pub fn emit_site_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
+    docs::emit_site_css(alloc)
+}
+
+/// Generate `dist/blaze-home.css` (homepage `/` and `/charter`).
+pub fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
+    home::emit_home_css(alloc)
+}
+
+/// Generate `dist/explore/explore.css` (`/explore`).
+pub fn emit_explore_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
+    docs::emit_explore_css(alloc)
+}
+
+/// Generate `dist/graph/graph.css` (`/graph`).
+pub fn emit_graph_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
+    docs::emit_graph_css(alloc)
+}

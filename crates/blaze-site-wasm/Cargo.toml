@@ -1,0 +1,22 @@
+[package]
+name = "blaze-site-wasm"
+description = "Zero-import, `#![no_std]`, `#![blaze::sans_io]` WebAssembly (`wasm32-unknown-unknown`) client runtime over `blaze-ecs` for the Blaze site (install tabs, scoreboard replay, sidebar state, ranked docs search, SPA routing)"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition = "blaze-2026.11"
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[dependencies]
+blaze-ecs.workspace = true
+blaze-own.workspace = true
+
+[lints]
+workspace = true
