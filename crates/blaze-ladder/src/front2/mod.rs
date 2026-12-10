@@ -85,6 +85,7 @@ pub mod index;
 pub mod inline_for;
 pub mod inspect;
 pub mod inspect_view;
+pub mod item_comptime_for;
 pub mod keys;
 pub mod linked;
 pub mod langs;
