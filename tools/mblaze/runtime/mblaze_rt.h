@@ -1,0 +1,387 @@
+#ifndef MBLAZE_RT_H
+#define MBLAZE_RT_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* -------------------------------------------------------------------------
+ * Runtime trap helpers (bounds, overflow, division by zero, unreachable)
+ * ------------------------------------------------------------------------- */
+
+static inline void mb_trap_msg(const char *kind, const char *file, uint32_t line) {
+    (void)fprintf(stderr, "mblaze runtime trap (%s) at %s:%lu\n",
+                  kind, file, (unsigned long)line);
+    abort();
+}
+
+static inline void mb_bounds_fail(size_t idx, size_t len, const char *file, uint32_t line) {
+    (void)fprintf(stderr,
+                  "mblaze runtime trap (index out of bounds: index %llu >= len %llu) at %s:%lu\n",
+                  (unsigned long long)idx,
+                  (unsigned long long)len,
+                  file,
+                  (unsigned long)line);
+    abort();
+}
+
+static inline size_t mb_bounds_check(size_t idx, size_t len, const char *file, uint32_t line) {
+    if (idx >= len) {
+        mb_bounds_fail(idx, len, file, line);
+    }
+    return idx;
+}
+
+static inline void mb_overflow_fail(const char *file, uint32_t line) {
+    mb_trap_msg("integer overflow", file, line);
+}
+
+static inline void mb_divzero_fail(const char *file, uint32_t line) {
+    mb_trap_msg("division by zero", file, line);
+}
+
+static inline void mb_unreachable(const char *file, uint32_t line) {
+    mb_trap_msg("unreachable", file, line);
+}
+
+/* -------------------------------------------------------------------------
+ * Slice types for primitive elements and strings
+ * ------------------------------------------------------------------------- */
+
+typedef struct MbStrSlice {
+    const char *ptr;
+    size_t len;
+} MbStrSlice;
+
+typedef struct MbSlice_bool { bool *ptr; size_t len; } MbSlice_bool;
+typedef struct MbSliceConst_bool { const bool *ptr; size_t len; } MbSliceConst_bool;
+
+typedef struct MbSlice_u8 { uint8_t *ptr; size_t len; } MbSlice_u8;
+typedef struct MbSliceConst_u8 { const uint8_t *ptr; size_t len; } MbSliceConst_u8;
+
+typedef struct MbSlice_u16 { uint16_t *ptr; size_t len; } MbSlice_u16;
+typedef struct MbSliceConst_u16 { const uint16_t *ptr; size_t len; } MbSliceConst_u16;
+
+typedef struct MbSlice_u32 { uint32_t *ptr; size_t len; } MbSlice_u32;
+typedef struct MbSliceConst_u32 { const uint32_t *ptr; size_t len; } MbSliceConst_u32;
+
+typedef struct MbSlice_u64 { uint64_t *ptr; size_t len; } MbSlice_u64;
+typedef struct MbSliceConst_u64 { const uint64_t *ptr; size_t len; } MbSliceConst_u64;
+
+typedef struct MbSlice_usize { size_t *ptr; size_t len; } MbSlice_usize;
+typedef struct MbSliceConst_usize { const size_t *ptr; size_t len; } MbSliceConst_usize;
+
+typedef struct MbSlice_i8 { int8_t *ptr; size_t len; } MbSlice_i8;
+typedef struct MbSliceConst_i8 { const int8_t *ptr; size_t len; } MbSliceConst_i8;
+
+typedef struct MbSlice_i16 { int16_t *ptr; size_t len; } MbSlice_i16;
+typedef struct MbSliceConst_i16 { const int16_t *ptr; size_t len; } MbSliceConst_i16;
+
+typedef struct MbSlice_i32 { int32_t *ptr; size_t len; } MbSlice_i32;
+typedef struct MbSliceConst_i32 { const int32_t *ptr; size_t len; } MbSliceConst_i32;
+
+typedef struct MbSlice_i64 { int64_t *ptr; size_t len; } MbSlice_i64;
+typedef struct MbSliceConst_i64 { const int64_t *ptr; size_t len; } MbSliceConst_i64;
+
+typedef struct MbSlice_isize { ptrdiff_t *ptr; size_t len; } MbSlice_isize;
+typedef struct MbSliceConst_isize { const ptrdiff_t *ptr; size_t len; } MbSliceConst_isize;
+
+/* -------------------------------------------------------------------------
+ * Checked signed and unsigned arithmetic (zero UB in ISO C99)
+ * ------------------------------------------------------------------------- */
+
+static inline int64_t mb_add_i64(int64_t a, int64_t b, const char *file, uint32_t line) {
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {
+        mb_overflow_fail(file, line);
+    }
+    return a + b;
+}
+
+static inline int64_t mb_sub_i64(int64_t a, int64_t b, const char *file, uint32_t line) {
+    if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) {
+        mb_overflow_fail(file, line);
+    }
+    return a - b;
+}
+
+static inline int64_t mb_mul_i64(int64_t a, int64_t b, const char *file, uint32_t line) {
+    if (a > 0) {
+        if (b > 0) {
+            if (a > INT64_MAX / b) { mb_overflow_fail(file, line); }
+        } else if (b < 0) {
+            if (b < INT64_MIN / a) { mb_overflow_fail(file, line); }
+        }
+    } else if (a < 0) {
+        if (b > 0) {
+            if (a < INT64_MIN / b) { mb_overflow_fail(file, line); }
+        } else if (b < 0) {
+            if (b < INT64_MAX / a) { mb_overflow_fail(file, line); }
+        }
+    }
+    return a * b;
+}
+
+static inline int64_t mb_div_i64(int64_t a, int64_t b, const char *file, uint32_t line) {
+    if (b == 0) { mb_divzero_fail(file, line); }
+    if (a == INT64_MIN && b == -1) { mb_overflow_fail(file, line); }
+    return a / b;
+}
+
+static inline int64_t mb_rem_i64(int64_t a, int64_t b, const char *file, uint32_t line) {
+    if (b == 0) { mb_divzero_fail(file, line); }
+    if (a == INT64_MIN && b == -1) { mb_overflow_fail(file, line); }
+    return a % b;
+}
+
+static inline int64_t mb_neg_i64(int64_t a, const char *file, uint32_t line) {
+    if (a == INT64_MIN) { mb_overflow_fail(file, line); }
+    return -a;
+}
+
+static inline int64_t mb_shl_i64(int64_t a, uint64_t sh, const char *file, uint32_t line) {
+    uint64_t ua = (uint64_t)a;
+    if (sh >= 64u) { mb_overflow_fail(file, line); }
+    return (int64_t)(ua << (unsigned int)sh);
+}
+
+static inline int64_t mb_shr_i64(int64_t a, uint64_t sh, const char *file, uint32_t line) {
+    if (sh >= 64u) { mb_overflow_fail(file, line); }
+    if (a >= 0) {
+        return (int64_t)((uint64_t)a >> (unsigned int)sh);
+    }
+    /* Arithmetic right shift without relying on implementation-defined signed >> */
+    if (sh == 0u) {
+        return a;
+    }
+    return (int64_t)(~((~(uint64_t)a) >> (unsigned int)sh));
+}
+
+static inline uint64_t mb_add_u64(uint64_t a, uint64_t b, const char *file, uint32_t line) {
+    if (a > UINT64_MAX - b) { mb_overflow_fail(file, line); }
+    return a + b;
+}
+
+static inline uint64_t mb_sub_u64(uint64_t a, uint64_t b, const char *file, uint32_t line) {
+    if (a < b) { mb_overflow_fail(file, line); }
+    return a - b;
+}
+
+static inline uint64_t mb_mul_u64(uint64_t a, uint64_t b, const char *file, uint32_t line) {
+    if (b != 0u && a > UINT64_MAX / b) { mb_overflow_fail(file, line); }
+    return a * b;
+}
+
+static inline uint64_t mb_div_u64(uint64_t a, uint64_t b, const char *file, uint32_t line) {
+    if (b == 0u) { mb_divzero_fail(file, line); }
+    return a / b;
+}
+
+static inline uint64_t mb_rem_u64(uint64_t a, uint64_t b, const char *file, uint32_t line) {
+    if (b == 0u) { mb_divzero_fail(file, line); }
+    return a % b;
+}
+
+static inline uint64_t mb_shl_u64(uint64_t a, uint64_t sh, const char *file, uint32_t line) {
+    if (sh >= 64u) { mb_overflow_fail(file, line); }
+    return a << (unsigned int)sh;
+}
+
+static inline uint64_t mb_shr_u64(uint64_t a, uint64_t sh, const char *file, uint32_t line) {
+    if (sh >= 64u) { mb_overflow_fail(file, line); }
+    return a >> (unsigned int)sh;
+}
+
+static inline size_t mb_add_usize(size_t a, size_t b, const char *file, uint32_t line) {
+    if (a > SIZE_MAX - b) { mb_overflow_fail(file, line); }
+    return a + b;
+}
+
+static inline size_t mb_sub_usize(size_t a, size_t b, const char *file, uint32_t line) {
+    if (a < b) { mb_overflow_fail(file, line); }
+    return a - b;
+}
+
+static inline size_t mb_mul_usize(size_t a, size_t b, const char *file, uint32_t line) {
+    if (b != 0u && a > SIZE_MAX / b) { mb_overflow_fail(file, line); }
+    return a * b;
+}
+
+static inline size_t mb_div_usize(size_t a, size_t b, const char *file, uint32_t line) {
+    if (b == 0u) { mb_divzero_fail(file, line); }
+    return a / b;
+}
+
+static inline size_t mb_rem_usize(size_t a, size_t b, const char *file, uint32_t line) {
+    if (b == 0u) { mb_divzero_fail(file, line); }
+    return a % b;
+}
+
+static inline int32_t mb_narrow_i32(int64_t v, const char *file, uint32_t line) {
+    if (v < INT32_MIN || v > INT32_MAX) { mb_overflow_fail(file, line); }
+    return (int32_t)v;
+}
+
+static inline int16_t mb_narrow_i16(int64_t v, const char *file, uint32_t line) {
+    if (v < INT16_MIN || v > INT16_MAX) { mb_overflow_fail(file, line); }
+    return (int16_t)v;
+}
+
+static inline int8_t mb_narrow_i8(int64_t v, const char *file, uint32_t line) {
+    if (v < INT8_MIN || v > INT8_MAX) { mb_overflow_fail(file, line); }
+    return (int8_t)v;
+}
+
+static inline ptrdiff_t mb_narrow_isize(int64_t v, const char *file, uint32_t line) {
+    if (v < PTRDIFF_MIN || v > PTRDIFF_MAX) { mb_overflow_fail(file, line); }
+    return (ptrdiff_t)v;
+}
+
+static inline uint32_t mb_narrow_u32(uint64_t v, const char *file, uint32_t line) {
+    if (v > UINT32_MAX) { mb_overflow_fail(file, line); }
+    return (uint32_t)v;
+}
+
+static inline uint16_t mb_narrow_u16(uint64_t v, const char *file, uint32_t line) {
+    if (v > UINT16_MAX) { mb_overflow_fail(file, line); }
+    return (uint16_t)v;
+}
+
+static inline uint8_t mb_narrow_u8(uint64_t v, const char *file, uint32_t line) {
+    if (v > UINT8_MAX) { mb_overflow_fail(file, line); }
+    return (uint8_t)v;
+}
+
+/* -------------------------------------------------------------------------
+ * MbBumpAlloc: simple zero-leak bump allocator for `using alloc` capabilities
+ * ------------------------------------------------------------------------- */
+
+typedef struct MbBumpAlloc {
+    uint8_t *base;
+    size_t cap;
+    size_t used;
+} MbBumpAlloc;
+
+static inline MbBumpAlloc MbBumpAlloc__new(void) {
+    MbBumpAlloc a;
+    a.cap = 65536u;
+    a.used = 0u;
+    a.base = (uint8_t *)malloc(a.cap);
+    if (a.base == NULL) {
+        mb_trap_msg("out of memory in MbBumpAlloc::new", __FILE__, (uint32_t)__LINE__);
+    }
+    return a;
+}
+
+static inline void *mb_bump_alloc_raw(MbBumpAlloc *self, size_t count, size_t elem_size, size_t align) {
+    size_t mask;
+    size_t aligned;
+    size_t total;
+    void *ptr;
+    if (self == NULL || self->base == NULL) {
+        mb_trap_msg("null MbBumpAlloc", __FILE__, (uint32_t)__LINE__);
+    }
+    if (align == 0u || (align & (align - 1u)) != 0u) {
+        mb_trap_msg("invalid alignment", __FILE__, (uint32_t)__LINE__);
+    }
+    if (elem_size != 0u && count > SIZE_MAX / elem_size) {
+        mb_trap_msg("allocation size overflow", __FILE__, (uint32_t)__LINE__);
+    }
+    total = count * elem_size;
+    mask = align - 1u;
+    if (self->used > SIZE_MAX - mask) {
+        mb_trap_msg("bump offset overflow", __FILE__, (uint32_t)__LINE__);
+    }
+    aligned = (self->used + mask) & ~mask;
+    if (total > self->cap || aligned > self->cap - total) {
+        mb_trap_msg("MbBumpAlloc out of capacity", __FILE__, (uint32_t)__LINE__);
+    }
+    ptr = (void *)(self->base + aligned);
+    if (total > 0u) {
+        memset(ptr, 0, total);
+    }
+    self->used = aligned + total;
+    return ptr;
+}
+
+static inline MbSlice_u8 MbBumpAlloc__alloc_u8(MbBumpAlloc *self, size_t count) {
+    MbSlice_u8 s;
+    s.ptr = (uint8_t *)mb_bump_alloc_raw(self, count, sizeof(uint8_t), 1u);
+    s.len = count;
+    return s;
+}
+
+static inline MbSlice_u32 MbBumpAlloc__alloc_u32(MbBumpAlloc *self, size_t count) {
+    MbSlice_u32 s;
+    s.ptr = (uint32_t *)mb_bump_alloc_raw(self, count, sizeof(uint32_t), 4u);
+    s.len = count;
+    return s;
+}
+
+static inline MbSlice_u64 MbBumpAlloc__alloc_u64(MbBumpAlloc *self, size_t count) {
+    MbSlice_u64 s;
+    s.ptr = (uint64_t *)mb_bump_alloc_raw(self, count, sizeof(uint64_t), 8u);
+    s.len = count;
+    return s;
+}
+
+static inline MbSlice_i64 MbBumpAlloc__alloc_i64(MbBumpAlloc *self, size_t count) {
+    MbSlice_i64 s;
+    s.ptr = (int64_t *)mb_bump_alloc_raw(self, count, sizeof(int64_t), 8u);
+    s.len = count;
+    return s;
+}
+
+static inline size_t MbBumpAlloc__used(const MbBumpAlloc *self) {
+    if (self == NULL) {
+        mb_trap_msg("null MbBumpAlloc", __FILE__, (uint32_t)__LINE__);
+    }
+    return self->used;
+}
+
+static inline void MbBumpAlloc__free(MbBumpAlloc *self) {
+    if (self != NULL && self->base != NULL) {
+        free(self->base);
+        self->base = NULL;
+        self->cap = 0u;
+        self->used = 0u;
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Print helpers for Stage-0 println! / print!
+ * ------------------------------------------------------------------------- */
+
+static inline void mb_print_cstr(const char *s, size_t len) {
+    if (len > 0u && s != NULL) {
+        (void)fwrite(s, 1u, len, stdout);
+    }
+}
+
+static inline void mb_print_str(MbStrSlice s) {
+    mb_print_cstr(s.ptr, s.len);
+}
+
+static inline void mb_print_i64(int64_t v) {
+    (void)printf("%lld", (long long)v);
+}
+
+static inline void mb_print_u64(uint64_t v) {
+    (void)printf("%llu", (unsigned long long)v);
+}
+
+static inline void mb_print_bool(bool v) {
+    (void)fputs(v ? "true" : "false", stdout);
+}
+
+static inline void mb_print_char(uint8_t c) {
+    (void)putchar((int)c);
+}
+
+static inline void mb_print_newline(void) {
+    (void)putchar('\n');
+}
+
+#endif /* MBLAZE_RT_H */
