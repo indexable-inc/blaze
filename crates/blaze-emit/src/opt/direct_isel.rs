@@ -6757,7 +6757,7 @@ mod tests {
             for (i, &slot) in slots.iter().enumerate() {
                 b.slot_live(slot);
                 let p = b.slot_addr(slot);
-                let k = b.iconst(Ty::I64, i64::try_from(i).unwrap_or(0) + 1);
+                let k = b.iconst(Ty::I64, u128::try_from(i).unwrap_or(0) + 1);
                 let val = b.binary(Op::Add, Flags::NONE, acc, k);
                 b.store(Flags::NONE, val, p, 0, MemAttrs::aligned(3));
                 let loaded = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3));
