@@ -1311,6 +1311,13 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             let size = self.opts.ptr_bits / 8;
             self.exception = Some(self.builder.slot(size, size.trailing_zeros() as u8, SlotKind::Temp));
         }
+        // Without per-block liveness filtering, SSA-promoting every scalar local emits
+        // `blocks * ssa_locals` `Op::Param` instructions (quadratic O(B * L) blowup on giant
+        // string-match CFGs). When `blocks * locals` exceeds this cap, route scalar locals through
+        // stack slots (the same O(B + L) path `throw_storage` already uses).
+        const MAX_BLOCK_PARAM_MATRIX: usize = 65_536;
+        let spill_large_cfg = self.plan.is_none()
+            && self.view.blocks.len().saturating_mul(self.view.locals.len()) > MAX_BLOCK_PARAM_MATRIX;
         for (index, local) in self.view.locals.iter().copied().enumerate() {
             let layout = self.local_layout(local.ty)?;
             let pass = match local.kind {
@@ -1331,7 +1338,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             let incoming_copy = !abi.c_abi && pass == Some(CallPass::Indirect)
                 && layout.ty.is_none() && self.plan.is_none() && !throw_storage;
             if !naked && !incoming_copy && (state.address_taken || layout.ty.is_none()
-                || ((throw_storage || (self.plan.is_some() && !do_machine)) && layout.size != 0 && !machine_pointer)
+                || ((throw_storage || spill_large_cfg || (self.plan.is_some() && !do_machine)) && layout.size != 0 && !machine_pointer)
             ) {
                 let size = u32::try_from(layout.size).map_err(|_| StageBError::Layout { ty: local.ty })?;
                 let kind = if matches!(local.kind, LocalKind::Var(_)) { SlotKind::Named } else { SlotKind::Temp };
