@@ -1,0 +1,39 @@
+[package]
+name = "blaze-tool-deploy"
+description = "Sibling tool binary `blaze-deploy` (`blaze deploy`): content-addressed serverless deployment client over `bstd::requests` / `blaze-http`"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "blaze-deploy"
+path = "src/main.rs"
+doctest = false
+
+[dependencies]
+blaze-blake3.workspace = true
+blaze-cli-spec.workspace = true
+blaze-core.workspace = true
+blaze-hex.workspace = true
+blaze-http = { workspace = true, optional = true }
+blaze-mem.workspace = true
+blaze-own.workspace = true
+blaze-std = { workspace = true, features = ["requests"] }
+blaze-toml.workspace = true
+blaze-tool-rt.workspace = true
+
+[features]
+default = ["fetch"]
+fetch = ["dep:blaze-http"]
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["std", "testing"] }
+blaze-std = { workspace = true, features = ["requests", "testing"] }
+
+[lints]
+workspace = true

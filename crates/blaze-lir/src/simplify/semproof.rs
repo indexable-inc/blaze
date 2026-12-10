@@ -25,19 +25,26 @@
 //! Pure sans-IO, `#![forbid(unsafe_code)]`, deterministic (Rule 25), explicit allocator only.
 
 use core::alloc::Allocator;
+#[cfg(any(test, feature = "cert"))]
 use core::fmt::Write as _;
 
+#[cfg(any(test, feature = "cert"))]
 use blaze_cert::bv_lrat::{
     BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvVerdict, prove_bv,
 };
+#[cfg(any(test, feature = "cert"))]
 use blaze_cert::cic_ir::CicFn;
+#[cfg(any(test, feature = "cert"))]
 use blaze_cert::cic_solver::{
     ParamFactKind, ProofCertificate, ProveOpts, ProveVerdict, prove_param_refinement,
 };
+#[cfg(any(test, feature = "cert"))]
 use blaze_cert::pcc::{
     EffectManifest, VerifiedArtifact, seal_bitvec_lrat, serialize_envelope, verify_pcc_envelope,
 };
-use blaze_own::{AString, AVec, Alloc, Vec, format_in};
+#[cfg(any(test, feature = "cert"))]
+use blaze_own::{AString, AVec, Alloc, format_in};
+use blaze_own::Vec;
 
 use super::{
     SimplifyError,
@@ -89,6 +96,7 @@ pub struct SemProofOutput<A: Allocator> {
 ///   [`ProofCertificate`] with zero rogue axioms, or
 /// - `blaze_cert::bv_lrat::prove_bv` + `blaze_cert::pcc::verify_pcc_envelope` produces a
 ///   `BLAZE-PCC-V1` [`VerifiedArtifact`].
+#[cfg(any(test, feature = "cert"))]
 #[derive(Debug)]
 pub struct CertifiedParamProof<'a> {
     proof: ParamProof,
@@ -96,6 +104,7 @@ pub struct CertifiedParamProof<'a> {
     pcc_envelope_blake3: Option<[u8; 32]>,
 }
 
+#[cfg(any(test, feature = "cert"))]
 #[inline]
 const fn bv_width_mask(width: u8) -> u64 {
     if width == 0 {
@@ -107,6 +116,7 @@ const fn bv_width_mask(width: u8) -> u64 {
     }
 }
 
+#[cfg(any(test, feature = "cert"))]
 #[inline]
 const fn bv_signed_bounds(width: u8) -> (i64, i64) {
     if width == 0 {
@@ -119,6 +129,7 @@ const fn bv_signed_bounds(width: u8) -> (i64, i64) {
     }
 }
 
+#[cfg(any(test, feature = "cert"))]
 fn format_bv_counterexample<'a>(
     item_name: &str,
     fact_desc: &str,
@@ -146,6 +157,7 @@ fn format_bv_counterexample<'a>(
     msg
 }
 
+#[cfg(any(test, feature = "cert"))]
 fn seal_and_mint_bv_proof<'a>(
     item_name: &str,
     fact_desc: &str,
@@ -209,6 +221,7 @@ fn seal_and_mint_bv_proof<'a>(
     }
 }
 
+#[cfg(any(test, feature = "cert"))]
 impl<'a> CertifiedParamProof<'a> {
     /// Certifies that entry parameter `param_idx` of `func` is always non-zero under `func`'s
     /// preconditions inside `KernelEnv`.

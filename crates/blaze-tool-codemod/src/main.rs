@@ -1,0 +1,106 @@
+//! `blaze-codemod`: standalone sibling binary for `blaze codemod`, transparently dispatched by
+//! lean core `blaze` via `tool_dispatch.rs`.
+
+#![feature(allocator_api, register_tool)]
+#![register_tool(blaze)]
+#![deny(unsafe_code)]
+
+mod codemod_command;
+
+use core::fmt;
+
+use blaze_own::fixed::FixedString;
+pub(crate) use blaze_tool_rt::checkout;
+pub(crate) use blaze_tool_rt::cli_util::format_usage_text;
+use blaze_tool_rt::sibling::normalize_tool_argv;
+use bstd::args::{ArgList, Args};
+use bstd::entry::{Error, Exit, Os, Status};
+use bstd::fs::FsError;
+use bstd::io::Missing;
+use bstd::out::OutError;
+use bstd::path::PathError;
+use bstd::{Cx, Io};
+
+#[global_allocator]
+static HEAP: blaze_mem::counted::Counted = blaze_mem::counted::Counted;
+
+#[derive(Debug)]
+pub(crate) enum CliError {
+    Usage(&'static str),
+    UsageText(FixedString<160>),
+    Missing(Missing),
+    Path(PathError),
+    Fs(FsError),
+    Out(OutError),
+    Text { what: &'static str },
+    Interrupted(bstd::procs::By),
+    Signals(bstd::procs::SignalError),
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CliError::Usage(what) => write!(f, "{what}"),
+            CliError::UsageText(what) => f.write_str(what.as_str()),
+            CliError::Missing(err) => write!(f, "{err}"),
+            CliError::Path(err) => write!(f, "{err}"),
+            CliError::Fs(err) => write!(f, "{err}"),
+            CliError::Out(err) => write!(f, "{err}"),
+            CliError::Text { what } => f.write_str(what),
+            CliError::Interrupted(by) => write!(f, "interrupted by {}", by.name()),
+            CliError::Signals(err) => write!(f, "command signal handler: {err}"),
+        }
+    }
+}
+
+impl core::error::Error for CliError {}
+
+blaze_own::enum_from!(CliError {
+    Missing(Missing),
+    Path(PathError),
+    Fs(FsError),
+    Out(OutError),
+});
+
+#[inline]
+pub(crate) fn check_cancelled() -> Result<(), CliError> {
+    match bstd::procs::CancelToken::active().reason() {
+        Some(by) => Err(CliError::Interrupted(by)),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn parse_error_to_cli(error: bstd::cli::CliError<'_>) -> CliError {
+    CliError::UsageText(format_usage_text(&error))
+}
+
+fn telemetry_level(_args: &Args) -> bstd::telemetry::Level {
+    bstd::telemetry::Level::Totals
+}
+
+fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
+    let _command_interrupt = bstd::procs::CommandInterrupt::install().map_err(CliError::Signals)?;
+    let heap = heap.root();
+    let out = io.need_out()?;
+    let args = io.need_args()?;
+    let fs = io.need_fs()?;
+    drop(io);
+
+    let frame = cx.frame();
+    let mut raw: blaze_own::Vec<&str, &bstd::mem::Frame> =
+        blaze_own::Vec::with_capacity_in(args.len(), frame);
+    raw.extend(args.each());
+    let erased = blaze_own::Erased::new(frame);
+    let norm = normalize_tool_argv("codemod", &["codemod"], raw.as_slice(), erased.handle());
+    let arg_list = ArgList::from_slices_in(norm.as_slice(), heap.shared());
+    let norm_args = Args::from_list(arg_list);
+
+    match codemod_command::command(cx, &norm_args, &fs, &out, heap) {
+        Err(CliError::Interrupted(by)) => Ok(Status(128 + by.number())),
+        other => other.map_err(Error::from),
+    }
+}
+
+fn main() -> Exit {
+    bstd::entry::run_with_heap_at(Os::process(), telemetry_level, run)
+}

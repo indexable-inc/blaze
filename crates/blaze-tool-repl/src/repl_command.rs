@@ -50,13 +50,12 @@ use bstd::out::Out;
 use bstd::path::Path;
 use bstd::rng::Rng;
 
-use crate::mcp_command::ReplDriver;
-use crate::phases::Phases;
-use crate::pkg_selector::{
-    MAX_MANIFEST_BYTES, MAX_WORKSPACE_MEMBERS, detect_changed_files,
-    discover_workspace_member_dirs, read_utf8_bounded,
+use crate::Phases;
+use crate::CliError;
+use crate::host::pkg_selector::{
+    MAX_MANIFEST_BYTES, MAX_WORKSPACE_MEMBERS, discover_workspace_member_dirs, read_utf8_bounded,
 };
-use crate::{CapturePair, CliError, build, check_command, engine_start};
+use crate::repl_driver::ReplDriver;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(60);
 const RPC_TIMEOUT: Duration = Duration::from_secs(300);
@@ -71,7 +70,6 @@ enum Ignore {
     TelemetryRead,
     CleanupSocket,
     FinishConn,
-    SaidInPipeline,
     SaidInSessionReply,
     WorkerConnRead,
     SaveOnClose,
@@ -87,7 +85,6 @@ impl bstd::error::Why for Ignore {
             Ignore::TelemetryRead => "repl-telemetry-read: absent or unreadable optional profile/KPI ledger file",
             Ignore::CleanupSocket => "repl-cleanup-socket: best-effort removal of stale or closed session socket",
             Ignore::FinishConn => "repl-finish-conn: best-effort socket hang-up after frame exchange",
-            Ignore::SaidInPipeline => "repl-said-in-pipeline: command error captured into structured pipeline action row",
             Ignore::SaidInSessionReply => "repl-said-in-session-reply: snapshot error formatted into structured SessionReply::Error",
             Ignore::WorkerConnRead => "repl-worker-conn-read: client connection closed or errored while reading session request frame",
             Ignore::SaveOnClose => "repl-save-on-close: best-effort snapshot save while shutting down session worker",
@@ -104,7 +101,7 @@ impl bstd::error::Why for Ignore {
 
 /// Load the workspace crate catalog (name, path, edition, is_proc_macro, has_bin, has_lib, deps)
 /// from `Cargo.toml` and all member manifests under `root`.
-pub(crate) fn load_workspace_catalog<'id>(
+pub fn load_workspace_catalog<'id>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     heap: &'static Heap,
@@ -140,51 +137,40 @@ pub(crate) fn load_workspace_catalog<'id>(
         records.push(alloc, rec);
     }
 
-    let mut manifest_paths: OwnVec<OwnString<Alloc<'static>>, Alloc<'static>> =
-        OwnVec::with_capacity_in(member_dirs.len(), raw_alloc);
-    for dir_name in member_dirs.as_slice() {
-        let mut mp = OwnString::with_capacity_in(dir_name.len() + 11, raw_alloc);
-        mp.push_str(dir_name.as_str());
-        mp.push_str("/Cargo.toml");
-        manifest_paths.push(mp);
-    }
-    let mut path_refs: OwnVec<&str, Alloc<'static>> =
-        OwnVec::with_capacity_in(manifest_paths.len(), raw_alloc);
-    for mp in manifest_paths.as_slice() {
-        path_refs.push(mp.as_str());
-    }
-
-    let mut loader = crate::source_io::WorkspaceSourceLoader::open(cx, root);
     let mut total_bytes = 0usize;
     let max_total = MAX_MANIFEST_BYTES.saturating_mul(MAX_WORKSPACE_MEMBERS);
-    loader.read_batch_utf8_lenient(
-        cx,
-        path_refs.as_slice(),
-        MAX_MANIFEST_BYTES,
-        max_total,
-        &mut total_bytes,
-        &mut read_buf,
-        Ignore::ManifestScan,
-        |idx, toml| {
-            if let Some(dir_name) = member_dirs.as_slice().get(idx) {
-                let (has_lib, has_bin) = probe_crate_targets(cx, root, dir_name.as_str());
-                if let Some(rec) = parse_cargo_toml_crate_record(
-                    dir_name.as_str(),
-                    toml,
-                    ws_edition,
-                    has_lib,
-                    has_bin,
-                    alloc,
-                ) {
-                    if !records.iter().any(|existing| existing.name.as_str() == rec.name.as_str()) {
-                        records.push(alloc, rec);
-                    } else {
-                        rec.free(alloc);
-                    }
+    for dir_name in member_dirs.as_slice() {
+        let mp = bstd::mem::format_in!(cx.frame(), "{}/Cargo.toml", dir_name.as_str());
+        if let Some(toml) = read_utf8_bounded(
+            cx,
+            root,
+            mp.as_str(),
+            MAX_MANIFEST_BYTES,
+            &mut read_buf,
+            raw_alloc,
+            Ignore::ManifestScan,
+        ) {
+            total_bytes = total_bytes.saturating_add(toml.len());
+            if total_bytes > max_total {
+                break;
+            }
+            let (has_lib, has_bin) = probe_crate_targets(cx, root, dir_name.as_str());
+            if let Some(rec) = parse_cargo_toml_crate_record(
+                dir_name.as_str(),
+                toml.as_str(),
+                ws_edition,
+                has_lib,
+                has_bin,
+                alloc,
+            ) {
+                if !records.iter().any(|existing| existing.name.as_str() == rec.name.as_str()) {
+                    records.push(alloc, rec);
+                } else {
+                    rec.free(alloc);
                 }
             }
-        },
-    );
+        }
+    }
 
     Ok(WorkspaceCatalog::from_crates(records, alloc))
 }
@@ -219,10 +205,8 @@ pub(crate) struct CliPipelineHost<'a> {
     pub(crate) cx: &'a Cx,
     pub(crate) fs: &'a Fs,
     pub(crate) env: Option<&'a Env>,
-    pub(crate) net: Option<&'a bstd::net::Net>,
     pub(crate) host: &'a Host,
     pub(crate) clock: &'a Clock,
-    pub(crate) rng: &'a mut Rng,
     pub(crate) phases: &'a mut Phases,
     pub(crate) heap: &'static Heap,
 }
@@ -234,40 +218,35 @@ impl<'id> PipelineHost<'id, Alloc<'static>> for CliPipelineHost<'_> {
         alloc: &BrandedAlloc<'id, Alloc<'static>>,
     ) -> Result<UnmanagedVec<'id, UnmanagedString<'id>>, UnmanagedString<'id>> {
         let raw_alloc = self.heap.alloc();
-        let root = self.fs.root();
         let mut out = UnmanagedVec::new();
-
-        // Always include working-tree dirty/untracked files via sans-IO git status.
-        match detect_changed_files(self.cx, &root, self.cx.frame(), raw_alloc) {
-            Ok(files) => {
-                for f in files.iter() {
-                    if !out.iter().any(|e: &UnmanagedString<'id>| e.as_str() == f.as_str()) {
-                        out.push(alloc, UnmanagedString::from_str_in(alloc, f.as_str()));
-                    }
-                }
-            }
-            Err(err) => {
-                let msg = bstd::mem::format_in!(self.cx.frame(), "{err}");
-                bstd::error::ignored(err, Ignore::SaidInPipeline);
-                out.free_elements_with(alloc);
-                return Err(UnmanagedString::from_str_in(alloc, msg.as_str()));
+        if self.cx.is_simulated() {
+            return Err(UnmanagedString::from_str_in(
+                alloc,
+                "`.changed()` requires a real git checkout",
+            ));
+        }
+        let ws_dir = resolve_workspace_root(self.cx, self.env, raw_alloc);
+        let (status_out, status_err) = run_git_bounded(
+            self.cx,
+            ws_dir.as_str(),
+            self.clock,
+            self.host,
+            &["status", "--porcelain=v1", "-uall"],
+            alloc,
+        )?;
+        status_err.free(alloc);
+        for path in status_out.as_str().lines().filter_map(|line| line.get(3..)) {
+            if !out.iter().any(|e: &UnmanagedString<'id>| e.as_str() == path) {
+                out.push(alloc, UnmanagedString::from_str_in(alloc, path));
             }
         }
+        status_out.free(alloc);
 
-        // If an explicit git ref (e.g. "origin/main") was requested, also diff against that ref
-        // using a bounded `git diff --name-only <ref>` when running on a real host.
+        // If an explicit git ref (e.g. "origin/main") was requested, also diff against that ref.
         if let Some(ref_name) = git_ref
             && !ref_name.is_empty()
             && ref_name != "HEAD"
         {
-            if self.cx.is_simulated() {
-                out.free_elements_with(alloc);
-                return Err(UnmanagedString::from_str_in(
-                    alloc,
-                    "`.changed(git_ref)` with an explicit branch/commit ref requires a real git checkout",
-                ));
-            }
-            let ws_dir = resolve_workspace_root(self.cx, self.env, raw_alloc);
             match run_git_diff_names(self.cx, ws_dir.as_str(), self.clock, self.host, ref_name, alloc) {
                 Ok(diff_files) => {
                     for f in diff_files.iter() {
@@ -294,7 +273,7 @@ impl<'id> PipelineHost<'id, Alloc<'static>> for CliPipelineHost<'_> {
     ) -> ActionExecution<'id> {
         let raw_alloc = self.heap.alloc();
         let argv = spec.to_cli_argv_in(raw_alloc);
-        self.dispatch_single_batch(argv.as_slice(), BatchKind::Check, alloc)
+        self.dispatch_single_batch(argv.as_slice(), alloc)
     }
 
     fn execute_build(
@@ -304,7 +283,7 @@ impl<'id> PipelineHost<'id, Alloc<'static>> for CliPipelineHost<'_> {
     ) -> ActionExecution<'id> {
         let raw_alloc = self.heap.alloc();
         let argv = spec.to_cli_argv_in(raw_alloc);
-        self.dispatch_single_batch(argv.as_slice(), BatchKind::Build, alloc)
+        self.dispatch_single_batch(argv.as_slice(), alloc)
     }
 
     fn execute_test(
@@ -314,7 +293,7 @@ impl<'id> PipelineHost<'id, Alloc<'static>> for CliPipelineHost<'_> {
     ) -> ActionExecution<'id> {
         let raw_alloc = self.heap.alloc();
         let argv = spec.to_cli_argv_in(raw_alloc);
-        self.dispatch_single_batch(argv.as_slice(), BatchKind::Test, alloc)
+        self.dispatch_single_batch(argv.as_slice(), alloc)
     }
 
     fn store_usage(
@@ -323,8 +302,12 @@ impl<'id> PipelineHost<'id, Alloc<'static>> for CliPipelineHost<'_> {
         format: OutputFormat,
         alloc: &BrandedAlloc<'id, Alloc<'static>>,
     ) -> Result<TableValue<'id>, UnmanagedString<'id>> {
-        crate::store_usage::collect_for_repl(
-            self.cx, self.fs, self.env, query, format, self.heap, alloc,
+        crate::host::collect_store_usage_via_blaze(
+            self.env,
+            query,
+            format,
+            self.heap.alloc(),
+            alloc,
         )
     }
 
@@ -474,18 +457,10 @@ impl<'id> PipelineHost<'id, Alloc<'static>> for CliPipelineHost<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum BatchKind {
-    Check,
-    Build,
-    Test,
-}
-
 impl CliPipelineHost<'_> {
     fn dispatch_single_batch<'id>(
         &mut self,
         argv_owned: &[OwnString<Alloc<'static>>],
-        kind: BatchKind,
         alloc: &BrandedAlloc<'id, Alloc<'static>>,
     ) -> ActionExecution<'id> {
         let raw_alloc = self.heap.alloc();
@@ -508,78 +483,25 @@ impl CliPipelineHost<'_> {
             final_argv.push(w);
         }
 
-        let arg_list = bstd::args::ArgList::from_slices_in(final_argv.as_slice(), self.heap.shared());
-        let synthetic_args = Args::from_list(arg_list);
-        let capture = CapturePair::new(self.heap);
         let started = self.phases.now();
-
-        let result = match kind {
-            BatchKind::Check => check_command::run(
-                self.cx,
-                &synthetic_args,
-                self.fs,
-                self.env,
-                self.net,
-                self.host,
-                self.clock,
-                self.rng,
-                &capture.out,
-                &capture.err,
-                self.phases,
-                self.heap,
-            ),
-            BatchKind::Build => build::command(
-                self.cx,
-                &synthetic_args,
-                self.fs,
-                self.env,
-                self.net,
-                self.host,
-                self.clock,
-                self.rng,
-                &capture.out,
-                &capture.err,
-                self.phases,
-                self.heap,
-            ),
-            BatchKind::Test => engine_start::command(
-                self.cx,
-                &synthetic_args,
-                self.fs,
-                self.env,
-                self.net,
-                self.host,
-                self.clock,
-                self.rng,
-                &capture.out,
-                &capture.err,
-                self.phases,
-                self.heap,
-                blaze_drive::Command::Test,
-            ),
-        };
+        let sub_args = final_argv.as_slice().get(1..).unwrap_or(&[]);
+        let result = crate::host::run_sibling_blaze_capture(self.env, sub_args, None, raw_alloc);
         let wall_ms = self.phases.since(started) / 1_000_000;
-        let (cap_out, cap_err) = capture.take_strings(raw_alloc);
 
         match result {
-            Ok(status) => {
-                let exit_code = i32::from(status.0);
-                let ok = exit_code == 0;
-                let summary_src = first_meaningful_line(cap_err.as_str())
-                    .or_else(|| first_meaningful_line(cap_out.as_str()))
+            Ok(out) => {
+                let ok = out.exit_code == 0;
+                let summary_src = first_meaningful_line(out.stderr.as_str())
+                    .or_else(|| first_meaningful_line(out.stdout.as_str()))
                     .unwrap_or(if ok { "ok" } else { "failed" });
                 ActionExecution {
                     ok,
-                    exit_code,
+                    exit_code: out.exit_code,
                     summary: UnmanagedString::from_str_in(alloc, summary_src),
                     wall_ms,
                 }
             }
-            Err(err) => {
-                let msg = bstd::mem::format_in!(self.cx.frame(), "{err}");
-                bstd::error::ignored(err, Ignore::SaidInPipeline);
-                ActionExecution::err_in(1, msg.as_str(), wall_ms, alloc)
-            }
+            Err(msg) => ActionExecution::err_in(1, msg.as_str(), wall_ms, alloc),
         }
     }
 }
@@ -668,8 +590,9 @@ fn run_ab_single_command<'id>(
 }
 
 fn resolve_workspace_root(cx: &Cx, env: Option<&Env>, alloc: Alloc<'static>) -> OwnString<Alloc<'static>> {
-    if let Ok(served) = crate::engine_script_reads::Served::at_edge(cx.is_simulated(), ".", cx.frame())
-        && let Some(root) = served.root_text()
+    if !cx.is_simulated()
+        && let Ok(cwd) = std::env::current_dir()
+        && let Some(root) = cwd.to_str()
         && !root.is_empty()
     {
         return OwnString::from_str_in(root, alloc);
@@ -849,7 +772,7 @@ fn run_git_diff_names<'id>(
 
 /// Shared pipeline evaluator used by BOTH `blaze repl`/`blaze eval` AND `blaze mcp` (`blaze_eval`).
 #[expect(clippy::too_many_arguments, reason = "in-process pipeline evaluator with explicit capabilities")]
-pub(crate) fn eval_pipeline_in_process<'id>(
+pub fn eval_pipeline_in_process<'id>(
     cx: &Cx,
     code: &str,
     turn: u64,
@@ -858,16 +781,16 @@ pub(crate) fn eval_pipeline_in_process<'id>(
     format: OutputFormat,
     fs: &Fs,
     env: Option<&Env>,
-    net: Option<&bstd::net::Net>,
+    _net: Option<&bstd::net::Net>,
     host: &Host,
     clock: &Clock,
-    rng: &mut Rng,
+    _rng: &mut Rng,
     phases: &mut Phases,
     heap: &'static Heap,
     alloc: &BrandedAlloc<'id, Alloc<'static>>,
 ) -> EvalResponse<'id> {
     let started = phases.now();
-    let mut cli_host = CliPipelineHost { cx, fs, env, net, host, clock, rng, phases, heap };
+    let mut cli_host = CliPipelineHost { cx, fs, env, host, clock, phases, heap };
     let res = eval_pipeline(code, catalog, pipeline_env, &mut cli_host, format, alloc);
     let wall_ms = cli_host.phases.since(started) / 1_000_000;
     match res {
@@ -1138,7 +1061,7 @@ fn try_spawn_session_worker(
 // ---------------------------------------------------------------------------
 
 #[expect(clippy::too_many_arguments, reason = "top-level repl/eval command: explicit capabilities")]
-pub(crate) fn run(
+pub fn run(
     cx: &Cx,
     args: &Args,
     fs: &Fs,
@@ -1374,7 +1297,6 @@ fn eval_ephemeral_once(
                     )
                 },
                 raw_alloc,
-                heap,
             ),
             |mut r| {
                 r.cleanup_scratch(cx, fs, raw_alloc);
@@ -1489,7 +1411,6 @@ fn eval_in_named_session(
                     )
                 },
                 raw_alloc,
-                heap,
             ),
             |mut r| {
                 r.cleanup_scratch(cx, fs, raw_alloc);
@@ -1622,7 +1543,6 @@ fn serve_session_worker(
                     )
                 },
                 raw_alloc,
-                heap,
             ),
             |mut r| {
                 r.cleanup_scratch(cx, fs, raw_alloc);
@@ -1820,7 +1740,6 @@ fn run_interactive_repl(
                     )
                 },
                 raw_alloc,
-                heap,
             ),
             |mut r| {
                 r.cleanup_scratch(cx, fs, raw_alloc);

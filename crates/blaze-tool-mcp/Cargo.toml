@@ -1,0 +1,34 @@
+[package]
+name = "blaze-tool-mcp"
+description = "Sibling tool binary `blaze-mcp` (`blaze mcp`): thin zero-dep stdio MCP JSON-RPC 2.0 connector driving `blaze_eval` (via `blaze-tool-repl`) and `blaze_rpc` (via sibling core `blaze rpc`)"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "blaze-mcp"
+path = "src/main.rs"
+doctest = false
+
+[dependencies]
+blaze-api.workspace = true
+blaze-cli-spec.workspace = true
+blaze-data.workspace = true
+blaze-mcp.workspace = true
+blaze-mem.workspace = true
+blaze-own.workspace = true
+blaze-std.workspace = true
+blaze-tool-repl.workspace = true
+blaze-tool-rt.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["std", "testing"] }
+blaze-std = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true
