@@ -1,0 +1,23 @@
+[package]
+name = "blaze-bench"
+description = "Interleaved A/B microbenchmark harness (counterbalanced randomized AB/BA scheduling, adaptive warmup, auto-batching, pluggable sans-IO ClockSource with native Linux/macOS/Windows blaze-sys clocks), zero-noise deterministic silicon cost & code-size model, pure no_std non-parametric paired statistics (Hodges-Lehmann, Wilcoxon signed-rank, seeded paired bootstrap CI), and blaze-tab/Markdown reporters (`#![no_std]`, `#![forbid(unsafe_code)]`, zero third-party deps)"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+# Canonical seeded SplitMix64 for deterministic pair schedules, bootstrap resampling, and DST noise.
+blaze-rng.workspace = true
+# Canonical OS monotonic clocks across Linux (vDSO/raw), macOS (Mach), and Windows (QPC/QPF).
+blaze-sys.workspace = true
+
+[lints]
+workspace = true

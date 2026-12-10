@@ -359,6 +359,7 @@ blaze-ask = { path = "crates/blaze-ask" }
 blaze-audit = { path = "crates/blaze-audit" }
 blaze-base-tools = { path = "crates/blaze-base-tools" }
 blaze-base64 = { path = "crates/blaze-base64" }
+blaze-bench = { path = "crates/blaze-bench" }
 blaze-bitflags = { path = "crates/blaze-bitflags" }
 blaze-blake3 = { path = "crates/blaze-blake3" }
 blaze-bootstrap = { path = "crates/blaze-bootstrap" }
