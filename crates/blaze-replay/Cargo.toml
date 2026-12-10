@@ -1,0 +1,27 @@
+[package]
+name = "blaze-replay"
+description = "Cross-OS deterministic time-travel replay & reverse debugger (`BZRL01` BLAKE3-chained boundary event log with optional Ed25519 crash-bundle signing, checkpointed O(log N) reverse-stepping/divergence-bisection engine over O(1) COW `ReplayableState`, `ReplayClock`/`ReplayRng` seams, and `blaze-tab` timelines; `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero third-party deps)"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+# BLAKE3 hash chaining over every `BZRL01` event and header/trailer integrity digests.
+blaze-blake3.workspace = true
+# Strict RFC 8032 Ed25519 signature verification for portable signed crash bundles.
+blaze-ed25519.workspace = true
+# Canonical hex formatting/decoding for digests, keys, and `blaze-tab` timeline output.
+blaze-hex.workspace = true
+# Canonical seeded SplitMix64 for deterministic RNG adapters and replay tests.
+blaze-rng.workspace = true
+
+[lints]
+workspace = true

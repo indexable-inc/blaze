@@ -160,6 +160,8 @@ blaze-sha1.workspace = true
 # root manifest's `[workspace.metadata.blaze] lints` step read with blaze-toml.
 blaze-lint.workspace = true
 blaze-toml.workspace = true
+# Built-in deterministic time-travel replay & reverse debugger (`blaze replay`).
+blaze-replay.workspace = true
 
 [features]
 default = ["fetch", "sandbox"]
