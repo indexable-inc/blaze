@@ -345,4 +345,56 @@ fn facts_subjects() {
     );
     assert_eq!(subject(&Fact::SwVers { args: &["-productVersion"] }, g), "sw_vers\n-productVersion");
     assert_eq!(subject(&Fact::CompilerVersion { program: "/usr/bin/clang", arg: "--version" }, g), "cc-version\nclang\n--version");
+    assert_eq!(
+        subject(&Fact::RustcPrintTargetFeatures { target: Some("aarch64-unknown-linux-gnu") }, g),
+        "rustc\n--print\ntarget-features\n--target\naarch64-unknown-linux-gnu"
+    );
+    assert_eq!(
+        subject(&Fact::RustcPrintTargetFeatures { target: None }, g),
+        "rustc\n--print\ntarget-features"
+    );
+}
+
+/// `cpufeatures@0.3.2` build.rs runs `rustc --print target-features --target <triple>` and parses
+/// the first section (after line 0, before the blank line). Verify pinned feature lists for
+/// aarch64, x86_64, and i686, plus refusal on unknown targets/prints (Rule 3, Rule 23).
+#[test]
+fn facts_rustc_print_target_features_cpufeatures() {
+    let has_feature = |stdout: &str, feat: &str| -> bool {
+        stdout
+            .lines()
+            .skip(1)
+            .take_while(|line| !line.trim().is_empty())
+            .filter_map(|line| line.split_whitespace().next())
+            .any(|name| name == feat)
+    };
+
+    let a64 = ask("rustc", &["--print", "target-features", "--target", "aarch64-unknown-linux-gnu"]);
+    assert_eq!((a64.code, a64.stderr.as_str()), (0, ""));
+    assert!(has_feature(a64.stdout.as_str(), "aes"));
+    assert!(has_feature(a64.stdout.as_str(), "sha2"));
+    assert!(has_feature(a64.stdout.as_str(), "neon"));
+    assert!(!has_feature(a64.stdout.as_str(), "fpmr"));
+
+    let x64 = ask("rustc", &["--print=target-features", "--target=x86_64-unknown-linux-gnu"]);
+    assert_eq!((x64.code, x64.stderr.as_str()), (0, ""));
+    for expected in ["apxf", "avx2", "avx10.1", "avx10.2", "clflushopt", "fma4", "kl", "movdir64b", "movdiri", "movrs", "sha", "widekl"] {
+        assert!(has_feature(x64.stdout.as_str(), expected), "missing x86_64 feature {expected}");
+    }
+    assert!(!has_feature(x64.stdout.as_str(), "avx512er"));
+    assert!(!has_feature(x64.stdout.as_str(), "avx512pf"));
+
+    let x86 = ask("rustc", &["--target", "i686-unknown-linux-gnu", "--print", "target-features"]);
+    assert_eq!((x86.code, x86.stderr.as_str()), (0, ""));
+    assert!(has_feature(x86.stdout.as_str(), "sse2"));
+
+    // Host fallback from pins when `--target` is omitted.
+    let host_only = ask("rustc", &["--print", "target-features"]);
+    assert_eq!((host_only.code, host_only.stderr.as_str()), (0, ""));
+    assert!(has_feature(host_only.stdout.as_str(), "neon"));
+
+    // Controls: unknown target refused loudly; unknown --print not claimed as a derived fact.
+    let bad_target = question("rustc", &["--print", "target-features", "--target", "mysteryarch-unknown-none"]).expect("recognized form");
+    assert!(matches!(answer(&bad_target, &PINS, Alloc::global()), Err(FactRefused::RustcTargetFeatures { .. })));
+    assert_eq!(question("rustc", &["--print", "unknown-kind"]), None);
 }

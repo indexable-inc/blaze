@@ -46,8 +46,8 @@ const MAX_ELAB_VISITED: usize = 256;
 const MAX_ELAB_STACK: usize = 512;
 const MAX_ELAB_DEPTH: u32 = 24;
 const MOST_IMPL_SEEN: usize = 4096;
-type ElabKey = (ItemKey, PTy, bool);
-const ELAB_KEY_ZERO: ElabKey = (ItemKey(0), PTy(0), false);
+type ElabKey = (ItemKey, u64, u64, bool);
+const ELAB_KEY_ZERO: ElabKey = (ItemKey(0), 0, 0, false);
 
 /// What a fresh origin is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -583,7 +583,21 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             (RegAt::Known(a), RegAt::Unbound { env, param }) => {
                 return self.envs.bind_reg(env, param, a).map_err(|w| self.malformed(node, w));
             }
-            (RegAt::Unbound { param, .. }, RegAt::Unbound { .. }) => return Err(self.malformed(node, Bad::Unconstrained { index: param })),
+            (RegAt::Unbound { env: env_a, param: pa }, RegAt::Unbound { env: env_b, param: pb }) => {
+                if v == Variance::In || (env_a == env_b && pa == pb) {
+                    let o = self.out.fresh(Kind::Existential);
+                    self.envs.bind_reg(env_a, pa, Reg::Origin(o)).map_err(|w| self.malformed(node, w))?;
+                    if env_a != env_b || pa != pb {
+                        self.envs.bind_reg(env_b, pb, Reg::Origin(o)).map_err(|w| self.malformed(node, w))?;
+                    }
+                    return Ok(());
+                }
+                let oa = self.out.fresh(Kind::Existential);
+                let ob = self.out.fresh(Kind::Existential);
+                self.envs.bind_reg(env_a, pa, Reg::Origin(oa)).map_err(|w| self.malformed(node, w))?;
+                self.envs.bind_reg(env_b, pb, Reg::Origin(ob)).map_err(|w| self.malformed(node, w))?;
+                (Reg::Origin(oa), Reg::Origin(ob))
+            }
         };
         let allow_bound_pair = !self.no_bound_pair
             || matches!(self.binder_v, BinderCtx::FnPtr(Variance::In) | BinderCtx::Dynamic(Variance::In));
@@ -1533,10 +1547,15 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         }
         // A GAT's own lifetimes: numbered after the impl's.
         for j in 0..gat_lifetimes {
-            match self.slot(s, tl.get() + j)? {
-                RegAt::Known(r) => self.envs.bind_reg(env, head.lifetimes + j, r).map_err(|w| self.malformed(s.ty, w))?,
-                RegAt::Unbound { param, .. } => return Err(self.malformed(s.ty, Bad::Unconstrained { index: param })),
-            }
+            let r = match self.slot(s, tl.get() + j)? {
+                RegAt::Known(r) => r,
+                RegAt::Unbound { env: se, param } => {
+                    let o = self.out.fresh(Kind::Existential);
+                    self.envs.bind_reg(se, param, Reg::Origin(o)).map_err(|w| self.malformed(s.ty, w))?;
+                    Reg::Origin(o)
+                }
+            };
+            self.envs.bind_reg(env, head.lifetimes + j, r).map_err(|w| self.malformed(s.ty, w))?;
         }
         // `Self`, then the trait's type arguments: the header's children against the alias's.
         let kids = self.kids_of(s)?;
@@ -1547,7 +1566,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         let (_, rest) = s.slots.split(own).ok_or(self.malformed(s.ty, Bad::StepBound))?;
         let (_, hrest) = header.slots.split(tl).ok_or(self.malformed(s.ty, Bad::StepBound))?;
         self.walk_header_kids(header, &hkids, hrest, s, &kids, rest, None, true, depth + 1)?;
-        self.impl_where(head.imp, trait_, s.ty, env, head.lifetimes)?;
+        self.impl_where(head.imp, trait_, s.ty, env, head.lifetimes, Some(value.ty))?;
         Ok(Side { ty: value.ty, slots: Slots::Sig { col: value.col, env } })
     }
 
@@ -1861,7 +1880,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             let t_side = Side { ty: t_ty, slots: Slots::Sig { col: t_sl, env: call_env } };
             self.walk(i_side, t_side, Variance::In, depth + 1)?;
         }
-        self.impl_where(head.imp, trait_, s.ty, impl_env, head.lifetimes)?;
+        self.impl_where(head.imp, trait_, s.ty, impl_env, head.lifetimes, impl_sig_kids.get(n_in))?;
         for i in head.lifetimes..impl_params.count() {
             if let RegAt::Unbound { param, .. } = self.envs.reg(impl_env, Region::Param(i)).map_err(|w| self.malformed(s.ty, w))? {
                 let o = self.out.fresh(Kind::Existential);
@@ -1937,6 +1956,22 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         Ok(None)
     }
 
+    /// Whether two `Reg`s name the same universal/static/origin region (normalizing `Reg::Owner`
+    /// and `Reg::Static` through `self.owner.universal` so a caller signature slot matches a body
+    /// universal slot).
+    fn reg_eq(&self, a: Reg, b: Reg) -> bool {
+        if a == b {
+            return true;
+        }
+        let to_orig = |r: Reg| match r {
+            Reg::Origin(o) => Some(o),
+            Reg::Owner(reg) => self.owner.universal(reg),
+            Reg::Static => self.owner.universal(Region::Static),
+            Reg::Slot(_) | Reg::Bound { .. } => None,
+        };
+        matches!((to_orig(a), to_orig(b)), (Some(oa), Some(ob)) if oa == ob)
+    }
+
     /// Every component of `s` outlives `region`.
     fn alias_side_eq(&mut self, a: Side<'c>, b: Side<'c>) -> bool {
         let Some(n) = a.slots.len() else { return false };
@@ -1945,9 +1980,83 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             && (0..n.get()).all(|k| {
                 matches!(
                     (self.slot(a, k), self.slot(b, k)),
-                    (Ok(RegAt::Known(ra)), Ok(RegAt::Known(rb))) if ra == rb
+                    (Ok(RegAt::Known(ra)), Ok(RegAt::Known(rb))) if self.reg_eq(ra, rb)
                 )
             })
+    }
+
+    /// Whether `cur` contains any caller `PNode::Param(p)` that has no direct `P: 'static` clause
+    /// in `clauses` (so componentwise outlives would fail with `ParamOutlivesUnread` unless an
+    /// assumed alias bound proves `cur: region`).
+    fn cur_has_non_static_caller_param(&self, cur: Side<'c>, clauses: &[blaze_typeck::region_facts::ClauseView<'c>]) -> bool {
+        let mut stack: [Option<Side<'c>>; 64] = [None; 64];
+        if let Some(slot) = stack.get_mut(0) {
+            *slot = Some(cur);
+        }
+        let mut sp = 1usize;
+        let mut steps = 0u32;
+        while let Some(top) = sp.checked_sub(1) {
+            sp = top;
+            steps += 1;
+            if steps > 128 {
+                return false;
+            }
+            let Some(s) = stack.get(top).copied().flatten() else { continue };
+            let Ok(Resolved::Side(s)) = self.resolve(s) else { continue };
+            match self.node(s) {
+                Ok(PNode::Param(p)) => {
+                    let is_static = clauses.iter().any(|cv| {
+                        cv.binders == 0
+                            && cv.outlives == Some(Region::Static)
+                            && matches!(self.sig_types.node(cv.col.ty()), Ok(PNode::Param(q)) if q == p)
+                    });
+                    if !is_static {
+                        return true;
+                    }
+                }
+                Ok(_) if self.fits(s).is_ok() => {
+                    let (Ok(own), Ok(kids)) = (self.own(s), self.kids_of(s)) else { continue };
+                    let Some((_, mut rest)) = s.slots.split(own) else { continue };
+                    for k in 0..kids.len() {
+                        let Ok((child, rem)) = self.kid(s, &kids, rest, k) else { break };
+                        rest = rem;
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = Some(child);
+                            sp += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Extract a slot-equating fallback candidate `(rhs_reg, cand_slots, nslots)` when `cand`
+    /// (from `owner.clauses()` or `owner.sig()`) has the exact same raw syntactic alias tree as
+    /// `cur` (`erased_sides_raw`), carries universal/static slots, and every slot of `cur` either
+    /// already equals `cand`'s slot or is an inference origin/slot that can be equated invariantly
+    /// by type congruence.
+    fn alias_slot_fallback_cand(&self, cand: Side<'c>, cur: Side<'c>, rhs_reg: Reg) -> Option<(Reg, [Reg; 16], usize)> {
+        let n = cand.slots.len()?;
+        let n_usize = usize::try_from(n.get()).ok()?;
+        if n_usize == 0 || n_usize > 16 || cur.slots.len() != Some(n) || !self.erased_sides_raw(cand, cur) {
+            return None;
+        }
+        let mut regs = [Reg::Static; 16];
+        for k in 0..n.get() {
+            let Ok(RegAt::Known(sr)) = self.slot(cand, k) else { return None };
+            let Ok(RegAt::Known(cr)) = self.slot(cur, k) else { return None };
+            if !matches!(sr, Reg::Owner(_) | Reg::Static) {
+                return None;
+            }
+            if !(self.reg_eq(sr, cr) || matches!(cr, Reg::Origin(_) | Reg::Slot(_))) {
+                return None;
+            }
+            let ki = usize::try_from(k).ok()?;
+            *regs.get_mut(ki)? = sr;
+        }
+        Some((rhs_reg, regs, n_usize))
     }
 
     /// Whether `cur` (an unselected alias) is already assumed to outlive some region `rhs_reg`
@@ -1962,8 +2071,14 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             Some(Some(prev)) if prev == r => {}
             _ => *unique = Some(None),
         };
-        // 1. Associated type item bounds (`type Error: Error + Send + Sync + 'static`) and the
-        //    trait's own clauses (`selected.assoc_clauses` / `selected.trait_clauses`).
+        let mut unique_fallback: Option<Option<(Reg, [Reg; 16], usize)>> = None;
+        let record_fallback = |unique: &mut Option<Option<(Reg, [Reg; 16], usize)>>, cand: (Reg, [Reg; 16], usize)| match *unique {
+            None => *unique = Some(Some(cand)),
+            Some(Some(prev)) if prev.0 == cand.0 && prev.2 == cand.2 && prev.1.get(..prev.2) == cand.1.get(..cand.2) => {}
+            _ => *unique = Some(None),
+        };
+        // 1. Associated type item bounds (`type Error: Error + Send + Sync + 'static`, `type ULE: ULE`)
+        //    and the trait's own clauses (`selected.assoc_clauses` / `selected.trait_clauses`).
         if let Ok(PNode::Alias { trait_: at, name, .. }) = self.node(cur)
             && self.fits(cur).is_ok()
         {
@@ -1972,7 +2087,12 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             let skids = self.kids_of(cur)?;
             for source in [selected.assoc_clauses(at, name)??, selected.trait_clauses(at)??] {
                 let Some((at_lts, views)) = source else { continue };
-                if views.is_empty() || !views.iter().any(|cv| cv.outlives.is_some() && cv.binders == 0) {
+                if views.is_empty()
+                    || !views.iter().any(|cv| {
+                        (cv.outlives.is_some() && cv.binders == 0)
+                            || matches!(self.sig_types.node(cv.col.ty()), Ok(PNode::ExTrait(..)))
+                    })
+                {
                     continue;
                 }
                 let env_mark = self.envs.len();
@@ -2030,7 +2150,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     record_rhs(&mut unique_rhs, rhs_reg);
                 }
                 // Also elaborate supertrait outlives bounds (`type Convert: ConvertTx<...>` where
-                // `trait ConvertTx: 'static`).
+                // `trait ConvertTx: 'static`, `type ULE: ULE` where `trait ULE: 'static`).
                 let mut visited = [ItemKey(0); MAX_ELAB_VISITED];
                 let mut vlen = 0usize;
                 for cv in views {
@@ -2071,15 +2191,44 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     }
                     let rhs_reg = if rhs == Region::Static { Reg::Static } else { Reg::Owner(rhs) };
                     let c = Side { ty: cv.col.ty(), slots: Slots::Sig { col: cv.col.as_slice(), env: oenv } };
-                    if !self.alias_side_eq(c, cur) {
+                    if self.alias_side_eq(c, cur) {
+                        if rhs_reg == Reg::Static || rhs_reg == region {
+                            self.outlives(cur.ty, rhs_reg, region)?;
+                            return Ok(true);
+                        }
+                        record_rhs(&mut unique_rhs, rhs_reg);
+                    } else if let Some(cand) = self.alias_slot_fallback_cand(c, cur, rhs_reg) {
+                        record_fallback(&mut unique_fallback, cand);
+                    }
+                }
+                // Elaborate supertrait outlives bounds from caller's `where <Alias>: Trait` clauses
+                // (e.g. `where <T as ValueParserFactory>::Parser: TypedValueParser` where
+                // `trait TypedValueParser: 'static`). Require `alias_side_eq` when `binders == 0`
+                // so `<T as Tr<'a>>::A: StaticTrait` never proves `<T as Tr<'b>>::A: 'static`.
+                let elab_env_mark = self.envs.len();
+                let mut visited = [ItemKey(0); MAX_ELAB_VISITED];
+                let mut vlen = 0usize;
+                for cv in clauses {
+                    if cv.outlives.is_some() || cv.binders != 0 {
                         continue;
                     }
-                    if rhs_reg == Reg::Static || rhs_reg == region {
-                        self.outlives(cur.ty, rhs_reg, region)?;
-                        return Ok(true);
+                    let c = Side { ty: cv.col.ty(), slots: Slots::Sig { col: cv.col.as_slice(), env: oenv } };
+                    if let Ok(PNode::ExTrait(ct, _)) = self.node(c)
+                        && self.fits(c).is_ok()
+                        && let Ok(c_own) = self.own(c)
+                        && let Ok(ckids) = self.kids_of(c)
+                        && ckids.len() > 0
+                        && let Some((_, crest)) = c.slots.split(c_own)
+                        && let Ok((c_self, _)) = self.kid(c, &ckids, crest, 0)
+                        && self.alias_side_eq(c_self, cur)
+                    {
+                        if self.elaborate_outlives_from_trait(ct, c_self, c, true, cur, region, &mut unique_rhs, &mut visited, &mut vlen)? {
+                            self.truncate_envs(elab_env_mark);
+                            return Ok(true);
+                        }
                     }
-                    record_rhs(&mut unique_rhs, rhs_reg);
                 }
+                self.truncate_envs(elab_env_mark);
                 if let Some(sig) = sig {
                     // Walk the caller's signature (`FnPtr([inputs.., output])`) to collect RFC 1214
                     // implied bounds `&'rhs T` -> `T: 'rhs` where `T` contains an unselected alias.
@@ -2109,6 +2258,10 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                                         break;
                                     }
                                     record_rhs(&mut unique_rhs, rhs_reg);
+                                    continue;
+                                }
+                                if let Some(cand) = self.alias_slot_fallback_cand(s, cur, rhs_reg) {
+                                    record_fallback(&mut unique_fallback, cand);
                                     continue;
                                 }
                                 // RFC 1214 implied bound under `&'rhs <T as Trait>::Assoc`: if the
@@ -2175,6 +2328,22 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             && let Some(Some(rhs_reg)) = unique_rhs
         {
             self.outlives(cur.ty, rhs_reg, region)?;
+            return Ok(true);
+        }
+        if matches!(region, Reg::Origin(_) | Reg::Slot(_))
+            && unique_rhs.is_none()
+            && let Some(Some((cand_rhs, cand_slots, nslots))) = unique_fallback
+            && self.cur_has_non_static_caller_param(cur, clauses)
+        {
+            for k in 0..nslots {
+                if let (Some(&sr), Ok(k_u32)) = (cand_slots.get(k), u32::try_from(k))
+                    && let Ok(RegAt::Known(cr)) = self.slot(cur, k_u32)
+                {
+                    self.outlives(cur.ty, sr, cr)?;
+                    self.outlives(cur.ty, cr, sr)?;
+                }
+            }
+            self.outlives(cur.ty, cand_rhs, region)?;
             return Ok(true);
         }
         Ok(false)
@@ -2655,7 +2824,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 let (_, hrest) = header.slots.split(tl).ok_or(self.malformed(header.ty, Bad::StepBound))?;
                 let (_, rest) = trait_ref.slots.split(own).ok_or(self.malformed(trait_ref.ty, Bad::StepBound))?;
                 self.walk_header_kids(header, &hkids, hrest, trait_ref, &kids, rest, Some(subject), false, 1)?;
-                self.impl_where(head.imp, trait_, trait_ref.ty, env, head.lifetimes)
+                self.impl_where(head.imp, trait_, trait_ref.ty, env, head.lifetimes, None)
             }
             Selection::Not(NotSelected::Builtin) if self.nothing_to_tie(trait_ref, 0)? => Ok(()),
             Selection::Not(NotSelected::Unanswered | NotSelected::Generic | NotSelected::GenericSelf(_)) if param_miss => {
@@ -2835,7 +3004,41 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         })
     }
 
-    fn impl_where(&mut self, imp: ItemKey, trait_: ItemKey, node: PTy, env: EnvId, lifetimes: u32) -> Result<(), Refused> {
+    /// Whether `root` (in `self.sig_types`) contains `PNode::Param(target)` anywhere in its tree.
+    /// Conservatively returns `true` if the stack or step bound is exceeded or any node is unread.
+    fn sig_types_mentions_param(&self, root: PTy, target: u32) -> bool {
+        let mut stack = [PTy(0); 64];
+        if let Some(slot) = stack.get_mut(0) {
+            *slot = root;
+        }
+        let mut sp = 1usize;
+        let mut steps = 0u32;
+        while let Some(top) = sp.checked_sub(1) {
+            sp = top;
+            steps += 1;
+            if steps > 256 {
+                return true;
+            }
+            let Some(&cur) = stack.get(top) else { return true };
+            let Ok(node) = self.sig_types.node(cur) else { return true };
+            if matches!(node, PNode::Param(p) if p == target) {
+                return true;
+            }
+            let Ok(kids) = self.sig_types.kids(cur) else { return true };
+            for k in 0..kids.len() {
+                let Some(c) = kids.get(k) else { return true };
+                if let Some(slot) = stack.get_mut(sp) {
+                    *slot = c;
+                    sp += 1;
+                } else {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn impl_where(&mut self, imp: ItemKey, trait_: ItemKey, node: PTy, env: EnvId, lifetimes: u32, extra_ty: Option<PTy>) -> Result<(), Refused> {
         let selected: &'c dyn Selected = self.selected;
         let w = selected.impl_where(imp).map_err(|why| Refused::Unselected { item: self.item, node, trait_, name: None, why })?;
         if w.params.is_empty() && w.outlives.is_empty() && w.views.is_empty() {
@@ -2866,7 +3069,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         }
         let saved = (self.bound, self.bound_len, self.hr, self.hr_len, self.binder_v);
         self.nested += 1;
-        let res = self.impl_where_in(w, trait_, node, env);
+        let res = self.impl_where_in(w, trait_, node, env, extra_ty);
         self.nested -= 1;
         (self.bound, self.bound_len, self.hr, self.hr_len, self.binder_v) = saved;
         if res.is_err() {
@@ -2875,18 +3078,41 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         res
     }
 
-    fn impl_where_in(&mut self, w: crate::inst::ImplWhere<'c>, trait_: ItemKey, node: PTy, env: EnvId) -> Result<(), Refused> {
+    fn impl_where_in(&mut self, w: crate::inst::ImplWhere<'c>, trait_: ItemKey, node: PTy, env: EnvId, extra_ty: Option<PTy>) -> Result<(), Refused> {
         // Projection clauses FIRST: an impl type parameter that only appears in a projection
         // where-clause (`impl<'a, I, T: 'a + Clone> Iterator for Cloned<I> where I: Iterator<Item = &'a T>`)
         // is bound by `proj_of` before `T: 'a` and `T: Clone` read `T`.
-        for cv in w.views {
+        for (idx, cv) in w.views.iter().enumerate() {
             let subject = w.outlives.iter().any(|o| matches!(*o, Outlives::Type { clause, .. } if clause == cv.nth));
             if subject {
                 continue;
             }
             let side = Side { ty: cv.col.ty(), slots: Slots::Sig { col: cv.col.as_slice(), env } };
             if matches!(self.node(side)?, PNode::ExProj { .. }) {
-                self.proj_of(side, cv.binders)?;
+                if let Err(err) = self.proj_of(side, cv.binders) {
+                    // Tautological existential projection witness:
+                    // `impl<S, T: Iterator<Item = S>> ProgressIterator for T {}` where `T` is a
+                    // rigid caller generic and `S` (`Param(p)`) is unbound after the header walk,
+                    // never appears in `extra_ty` (e.g. an associated type `value`), never appears
+                    // in any other clause of `w.views`, and never appears in the projection's own
+                    // subject/args. Once the sibling `ExTrait` clause (`T: Iterator`) is proved
+                    // below, `exists S. <T as Iterator>::Item == S` holds with zero region
+                    // constraints.
+                    if cv.binders == 0
+                        && matches!(err, Refused::Unselected { why: NotSelected::GenericSelf(_), .. })
+                        && let Ok(kids) = self.sig_types.kids(cv.col.ty())
+                        && let Some(last) = kids.len().checked_sub(1)
+                        && let Some(term_ty) = kids.get(last)
+                        && let Ok(PNode::Param(p)) = self.sig_types.node(term_ty)
+                        && matches!(self.envs.type_of(env, p), Ok(TypeAt::Unbound { .. }))
+                        && extra_ty.is_none_or(|et| !self.sig_types_mentions_param(et, p))
+                        && (0..last).all(|k| kids.get(k).is_some_and(|a| !self.sig_types_mentions_param(a, p)))
+                        && w.views.iter().enumerate().all(|(j, other)| j == idx || !self.sig_types_mentions_param(other.col.ty(), p))
+                    {
+                        continue;
+                    }
+                    return Err(err);
+                }
             }
         }
         for &(long, short) in w.params {
@@ -3404,10 +3630,15 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             self.pair(proj.ty, x, y, Variance::In, Self::env_of(header), Self::env_of(proj))?;
         }
         for j in 0..gat_lifetimes {
-            match self.slot(proj, tl.get() + j)? {
-                RegAt::Known(r) => self.envs.bind_reg(env, head.lifetimes + j, r).map_err(|w| self.malformed(proj.ty, w))?,
-                RegAt::Unbound { param, .. } => return Err(self.malformed(proj.ty, Bad::Unconstrained { index: param })),
-            }
+            let r = match self.slot(proj, tl.get() + j)? {
+                RegAt::Known(r) => r,
+                RegAt::Unbound { env: pe, param } => {
+                    let o = self.out.fresh(Kind::Existential);
+                    self.envs.bind_reg(pe, param, Reg::Origin(o)).map_err(|w| self.malformed(proj.ty, w))?;
+                    Reg::Origin(o)
+                }
+            };
+            self.envs.bind_reg(env, head.lifetimes + j, r).map_err(|w| self.malformed(proj.ty, w))?;
         }
         let hkids = self.kids_of(header)?;
         if last != hkids.len() {
@@ -3415,7 +3646,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         }
         let (_, hrest) = header.slots.split(tl).ok_or(self.malformed(header.ty, Bad::StepBound))?;
         self.walk_header_kids(header, &hkids, hrest, proj, &kids, args_rest, None, true, 1)?;
-        self.impl_where(head.imp, trait_, proj.ty, env, head.lifetimes)?;
+        self.impl_where(head.imp, trait_, proj.ty, env, head.lifetimes, Some(value.ty))?;
         let norm = Side { ty: value.ty, slots: Slots::Sig { col: value.col, env } };
         self.walk(norm, term, Variance::In, 1)
     }
@@ -3548,7 +3779,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         }
         let (_, hrest) = header.slots.split(tl).ok_or(self.malformed(header.ty, Bad::StepBound))?;
         self.walk_header_kids(header, &hkids, hrest, trait_ref, &kids, args_rest, Some(subject), true, 1)?;
-        self.impl_where(head.imp, trait_, trait_ref.ty, env, head.lifetimes)
+        self.impl_where(head.imp, trait_, trait_ref.ty, env, head.lifetimes, None)
     }
 
     // ---- Non-impl proofs: builtin Fn*, owner bounds + supertraits, Dynamic, Opaque, Alias ----
@@ -4259,6 +4490,171 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         Ok(Some((tenv, views)))
     }
 
+    /// Deterministic 64-bit region-erased structural hash of `s` (following `self.resolve()`).
+    /// Used in `ElabKey` so supertrait elaboration deduplicates diamond paths without conflating
+    /// distinct instantiations of the same trait (e.g. `ScalarMul<Self::Scalar>` vs
+    /// `for<'r> ScalarMul<&'r Self::Scalar>` in `group`) and without retaining `EnvId`s past
+    /// `truncate_envs`.
+    fn erased_side_hash(&self, s: Side<'c>) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mix = |h: &mut u64, x: u64| {
+            *h ^= x;
+            *h = h.wrapping_mul(0x100000001b3);
+        };
+        let mix_u128 = |h: &mut u64, v: u128| {
+            let b = v.to_le_bytes();
+            mix(h, u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]));
+            mix(h, u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]));
+        };
+        let mix_key = |h: &mut u64, k: ItemKey| mix_u128(h, k.0);
+        let mut stack: [Option<Side<'c>>; 64] = [None; 64];
+        if let Some(slot) = stack.get_mut(0) {
+            *slot = Some(s);
+        }
+        let mut sp = 1usize;
+        let mut steps = 0u32;
+        while let Some(top) = sp.checked_sub(1) {
+            sp = top;
+            steps += 1;
+            if steps > 64 {
+                mix(&mut h, 0xff);
+                break;
+            }
+            let Some(cur) = stack.get(top).copied().flatten() else { continue };
+            let cur = match self.resolve(cur) {
+                Ok(Resolved::Side(r)) => r,
+                Ok(Resolved::Unbound { param, .. }) => {
+                    mix(&mut h, 0xfe);
+                    mix(&mut h, u64::from(param));
+                    continue;
+                }
+                Err(_) => {
+                    mix(&mut h, 0xfd);
+                    continue;
+                }
+            };
+            let Ok(node) = self.node(cur) else {
+                mix(&mut h, 0xfc);
+                continue;
+            };
+            match node {
+                PNode::Bool => mix(&mut h, 1),
+                PNode::Char => mix(&mut h, 2),
+                PNode::Str => mix(&mut h, 3),
+                PNode::Never => mix(&mut h, 4),
+                PNode::Error => mix(&mut h, 5),
+                PNode::Infer => mix(&mut h, 6),
+                PNode::Int(i) => {
+                    mix(&mut h, 7);
+                    mix(&mut h, i as u64);
+                }
+                PNode::Uint(u) => {
+                    mix(&mut h, 8);
+                    mix(&mut h, u as u64);
+                }
+                PNode::Float(f) => {
+                    mix(&mut h, 9);
+                    mix(&mut h, f as u64);
+                }
+                PNode::Param(p) => {
+                    mix(&mut h, 10);
+                    mix(&mut h, u64::from(p));
+                }
+                PNode::ConstParam(p) => {
+                    mix(&mut h, 11);
+                    mix(&mut h, u64::from(p));
+                }
+                PNode::ConstValue { bits, .. } => {
+                    mix(&mut h, 12);
+                    mix_u128(&mut h, bits);
+                }
+                PNode::Ref(m, _) => {
+                    mix(&mut h, 13);
+                    mix(&mut h, m as u64);
+                }
+                PNode::OutRef(_) => mix(&mut h, 14),
+                PNode::Ptr(m, _) => {
+                    mix(&mut h, 15);
+                    mix(&mut h, m as u64);
+                }
+                PNode::Slice(_) => mix(&mut h, 16),
+                PNode::Array(..) => mix(&mut h, 17),
+                PNode::Pat(..) => mix(&mut h, 18),
+                PNode::Tuple(_) => mix(&mut h, 19),
+                PNode::Record(sym, _) => {
+                    mix(&mut h, 20);
+                    mix(&mut h, sym.0);
+                }
+                PNode::Union(_) => mix(&mut h, 21),
+                PNode::Dynamic(_) => mix(&mut h, 22),
+                PNode::FnPtr(..) => mix(&mut h, 23),
+                PNode::Adt(k, _) => {
+                    mix(&mut h, 24);
+                    mix_key(&mut h, k);
+                }
+                PNode::FnDef(k, _) => {
+                    mix(&mut h, 25);
+                    mix_key(&mut h, k);
+                }
+                PNode::Opaque(k, _) => {
+                    mix(&mut h, 26);
+                    mix_key(&mut h, k);
+                }
+                PNode::Foreign(k) => {
+                    mix(&mut h, 27);
+                    mix_key(&mut h, k);
+                }
+                PNode::ExTrait(k, _) => {
+                    mix(&mut h, 28);
+                    mix_key(&mut h, k);
+                }
+                PNode::ExAuto(k) => {
+                    mix(&mut h, 29);
+                    mix_key(&mut h, k);
+                }
+                PNode::Alias { trait_, name, .. } => {
+                    mix(&mut h, 30);
+                    mix_key(&mut h, trait_);
+                    mix(&mut h, name.0);
+                }
+                PNode::ExProj { trait_, name, .. } => {
+                    mix(&mut h, 31);
+                    mix_key(&mut h, trait_);
+                    mix(&mut h, name.0);
+                }
+                PNode::Closure { owner, ordinal, .. } => {
+                    mix(&mut h, 32);
+                    mix_key(&mut h, owner);
+                    mix(&mut h, u64::from(ordinal));
+                }
+                PNode::Coroutine { owner, ordinal, .. } => {
+                    mix(&mut h, 33);
+                    mix_key(&mut h, owner);
+                    mix(&mut h, u64::from(ordinal));
+                }
+                PNode::Future(e, ..) => {
+                    mix(&mut h, 34);
+                    mix(&mut h, u64::from(e.0));
+                }
+            }
+            if self.fits(cur).is_ok()
+                && let (Ok(own), Ok(kids)) = (self.own(cur), self.kids_of(cur))
+                && let Some((_, mut rest)) = cur.slots.split(own)
+            {
+                mix(&mut h, u64::from(kids.len()));
+                for k in 0..kids.len() {
+                    let Ok((child, rem)) = self.kid(cur, &kids, rest, k) else { break };
+                    rest = rem;
+                    if let Some(slot) = stack.get_mut(sp) {
+                        *slot = Some(child);
+                        sp += 1;
+                    }
+                }
+            }
+        }
+        h
+    }
+
     fn elaborate_for_trait(
         &mut self,
         seed_tr: ItemKey,
@@ -4287,7 +4683,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 continue;
             };
             let is_sub = self.erased_sides(cur_self, subject);
-            let visit_key = (cur_tr, cur_self.ty, is_sub);
+            let visit_key = (cur_tr, self.erased_side_hash(cur_self), self.erased_side_hash(cur_trait), is_sub);
             if cur_depth >= MAX_ELAB_DEPTH || *vlen >= MAX_ELAB_VISITED || visited.iter().take(*vlen).any(|&k| k == visit_key) {
                 continue;
             }
@@ -4371,7 +4767,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 continue;
             };
             let is_sub = self.erased_sides(cur_self, subject);
-            let visit_key = (cur_tr, cur_self.ty, is_sub);
+            let visit_key = (cur_tr, self.erased_side_hash(cur_self), self.erased_side_hash(cur_trait), is_sub);
             if cur_depth >= MAX_ELAB_DEPTH || *vlen >= MAX_ELAB_VISITED || visited.iter().take(*vlen).any(|&k| k == visit_key) {
                 continue;
             }

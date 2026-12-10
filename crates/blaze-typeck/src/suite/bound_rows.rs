@@ -1290,3 +1290,163 @@ fn opaque_return_is_not_shadowed_by_generic_param_clause() {
         );
     }
 }
+
+/// Wave 22C (`pkcs1@0.8.0` & `wyz@0.6.1`): compound non-ground projections bounded by a caller
+/// `where`-clause (`<PubKey<U> as Decode>::Error`, `<&T as IntoIter>::IntoIter`) are rigid when
+/// un-equated in `proj_eqs`, so caller clauses naming them do not shadow blanket impls
+/// (`impl<T> From<T> for T`, `impl<I: Iter> IntoIter for I`).
+///
+/// Negative control: when the caller ALSO equates `<PubKey<U> as Decode>::Error = MyErr`, the
+/// projection is no longer rigid and `any_clause_may_match` keeps `Selected::Generic` (never
+/// bypassing the caller clause to the blanket impl).
+#[test]
+fn compound_clause_bounded_alias_is_rigid_and_does_not_shadow_blanket_impl() {
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, clauses(&[]), &[]);
+    fx.lang(LangItem::Sized, sized);
+    let p0 = fx.param(0);
+    let unit = fx.unit();
+
+    let decode_tr = fx.tr("Decode", 1, clauses(&[]), &["Error"]);
+    let from_tr = fx.tr("From", 2, clauses(&[]), &[]);
+    let impl_from_refl = fx.imp("impl<T> From<T> for T", 1, p0, Some((from_tr, &[p0])), &[], clauses(&[]));
+
+    let err_k = fx.strukt("MyErr", 0, &[]);
+    let err_ty = fx.adt(err_k, &[]);
+    let pubkey_k = fx.strukt("PubKey", 1, &[]);
+    let pubkey_u = fx.adt(pubkey_k, &[p0]);
+    let pk_err = fx.alias(decode_tr, "Error", &[pubkey_u]);
+
+    // `fn need_refl<E: From<E>>()`
+    let e_from_e = fx.bound(from_tr, &[p0, p0]);
+    let pk_decode = fx.bound(decode_tr, &[pubkey_u]);
+    fx.func("need_refl", 1, &[p0], unit, clauses(&[e_from_e]));
+    fx.func("mk_err", 1, &[], pk_err, clauses(&[pk_decode]));
+
+    // Positive caller (`pkcs1`): `where PubKey<U>: Decode, MyErr: From<<PubKey<U> as Decode>::Error>`
+    let err_from_pk_err = fx.bound(from_tr, &[err_ty, pk_err]);
+    let caller_rigid = fx.func("caller_rigid", 1, &[], unit, clauses(&[pk_decode, err_from_pk_err]));
+
+    // Negative control: adding `PubKey<U>: Decode<Error = MyErr>` equates the alias to `MyErr`,
+    // so `MyErr: From<PubKey<U>::Error>` MAY match `PubKey<U>::Error: From<PubKey<U>::Error>`.
+    let pk_err_eq = fx.proj(decode_tr, &[pubkey_u], "Error", err_ty);
+    let caller_equated = fx.func("caller_equated", 1, &[], unit, clauses(&[pk_decode, pk_err_eq, err_from_pk_err]));
+    fx.finish();
+
+    // Positive: `<PubKey<U> as Decode>::Error: From<...>` selects blanket `impl<T> From<T> for T`.
+    {
+        let mut b = Bb::new();
+        let mk = b.path(&["mk_err"]);
+        let ev = b.call(mk, &[]);
+        let nr = b.path(&["need_refl"]);
+        let call = b.call(nr, &[ev]);
+        let root = b.block(&[], Some(call));
+        let c = check_body(&fx, &b, caller_rigid, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "POSITIVE diags: {:?}", c.diags);
+        let rows = c.call_selections(call);
+        assert!(
+            rows.iter().any(|r| r.trait_ == from_tr && r.name.is_none() && matches!(r.selected, Selected::Impl { imp, .. } if imp == impl_from_refl)),
+            "POSITIVE: un-equated `<PubKey<U> as Decode>::Error` must select blanket From<T> for T: {rows:?}"
+        );
+    }
+
+    // Negative control: equated `<PubKey<U> as Decode>::Error = MyErr` stays conservative (`Selected::Generic`).
+    {
+        let mut b = Bb::new();
+        let mk = b.path(&["mk_err"]);
+        let ev = b.call(mk, &[]);
+        let nr = b.path(&["need_refl"]);
+        let call = b.call(nr, &[ev]);
+        let root = b.block(&[], Some(call));
+        let c = check_body(&fx, &b, caller_equated, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "NEGATIVE diags: {:?}", c.diags);
+        let rows = c.call_selections(call);
+        assert!(
+            !rows.iter().any(|r| r.trait_ == from_tr && r.name.is_none() && matches!(r.selected, Selected::Impl { .. })),
+            "NEGATIVE CONTROL: equated `<PubKey<U> as Decode>::Error = MyErr` must not bypass caller From clause: {rows:?}"
+        );
+    }
+}
+
+/// Wave 22C (`petgraph@0.8.3` `update_edge`): a direct projection equality on a non-`Param`
+/// subject (`where &G: GraphBase<NodeId = G::NodeId>`) records `ProjEqSubject::NonParam`, NOT a
+/// wildcard over `Param(G)`. Thus `<G as GraphBase>::NodeId` remains rigid so `G::NodeId: Debug`
+/// does not shadow `impl<N: Debug> Debug for EdgeErr<N>`.
+///
+/// Negative control: when the caller equates `<G as GraphBase>::NodeId = EdgeErr<u8>` directly on
+/// `Param(G)`, `G::NodeId` is NOT rigid and the caller's `G::NodeId: Debug` clause conservatively
+/// blocks bypassing to `impl<N: Debug> Debug for EdgeErr<N>`.
+#[test]
+fn non_param_projection_eq_does_not_wildcard_param_alias() {
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, clauses(&[]), &[]);
+    fx.lang(LangItem::Sized, sized);
+    let p0 = fx.param(0);
+    let u8_ = fx.u8();
+    let unit = fx.unit();
+
+    let dbg_tr = fx.tr("Dbg", 1, clauses(&[]), &[]);
+    let gb_tr = fx.tr("GraphBase", 1, clauses(&[]), &["NodeId"]);
+    let err_k = fx.strukt("EdgeErr", 1, &[]);
+    let err_p0 = fx.adt(err_k, &[p0]);
+    let err_u8 = fx.adt(err_k, &[u8_]);
+    let p0_dbg = fx.bound(dbg_tr, &[p0]);
+    let impl_err_dbg = fx.imp("impl<N: Dbg> Dbg for EdgeErr<N>", 1, err_p0, Some((dbg_tr, &[])), &[], clauses(&[p0_dbg]));
+    let impl_u8_dbg = fx.imp("impl Dbg for u8", 0, u8_, Some((dbg_tr, &[])), &[], clauses(&[]));
+    let _ = impl_u8_dbg;
+
+    let ref_g = fx.r(Mutbl::Not, p0);
+    let g_nid = fx.alias(gb_tr, "NodeId", &[p0]);
+    let err_g_nid = fx.adt(err_k, &[g_nid]);
+
+    let g_gb = fx.bound(gb_tr, &[p0]);
+    fx.func("need_dbg", 1, &[p0], unit, clauses(&[p0_dbg]));
+    fx.func("mk_edge_err", 1, &[], err_g_nid, clauses(&[g_gb]));
+    fx.func("mk_u8_err", 0, &[], err_u8, clauses(&[]));
+
+    // Positive (`petgraph`): `where G: GraphBase, G::NodeId: Dbg, &G: GraphBase<NodeId = G::NodeId>`
+    let nid_dbg = fx.bound(dbg_tr, &[g_nid]);
+    let ref_g_gb = fx.bound(gb_tr, &[ref_g]);
+    let ref_g_proj = fx.proj(gb_tr, &[ref_g], "NodeId", g_nid);
+    let caller_ok = fx.func("caller_ok", 1, &[], unit, clauses(&[g_gb, nid_dbg, ref_g_gb, ref_g_proj]));
+
+    // Negative control: `where G: GraphBase<NodeId = EdgeErr<u8>>, G::NodeId: Dbg`
+    let g_proj_err = fx.proj(gb_tr, &[p0], "NodeId", err_u8);
+    let caller_eq_param = fx.func("caller_eq_param", 1, &[], unit, clauses(&[g_gb, g_proj_err, nid_dbg]));
+    fx.finish();
+
+    // Positive: `EdgeErr<G::NodeId>: Dbg` selects `impl<N: Dbg> Dbg for EdgeErr<N>`.
+    {
+        let mut b = Bb::new();
+        let mk = b.path(&["mk_edge_err"]);
+        let ev = b.call(mk, &[]);
+        let nd = b.path(&["need_dbg"]);
+        let call = b.call(nd, &[ev]);
+        let root = b.block(&[], Some(call));
+        let c = check_body(&fx, &b, caller_ok, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "POSITIVE diags: {:?}", c.diags);
+        let rows = c.call_selections(call);
+        assert!(
+            rows.iter().any(|r| r.trait_ == dbg_tr && r.name.is_none() && matches!(r.selected, Selected::Impl { imp, .. } if imp == impl_err_dbg)),
+            "POSITIVE: `&G: GraphBase<NodeId = G::NodeId>` must not un-rigid `G::NodeId` or shadow impl Dbg for EdgeErr<N>: {rows:?}"
+        );
+    }
+
+    // Negative control: `G: GraphBase<NodeId = EdgeErr<u8>>, G::NodeId: Dbg` must NOT shadow the
+    // caller clause when proving `EdgeErr<u8>: Dbg`.
+    {
+        let mut b = Bb::new();
+        let mk = b.path(&["mk_u8_err"]);
+        let ev = b.call(mk, &[]);
+        let nd = b.path(&["need_dbg"]);
+        let call = b.call(nd, &[ev]);
+        let root = b.block(&[], Some(call));
+        let c = check_body(&fx, &b, caller_eq_param, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "NEGATIVE diags: {:?}", c.diags);
+        let rows = c.call_selections(call);
+        assert!(
+            !rows.iter().any(|r| r.trait_ == dbg_tr && r.name.is_none() && matches!(r.selected, Selected::Impl { .. })),
+            "NEGATIVE CONTROL: direct `G: GraphBase<NodeId = EdgeErr<u8>>` must keep `G::NodeId: Dbg` candidate: {rows:?}"
+        );
+    }
+}
