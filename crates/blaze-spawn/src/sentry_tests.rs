@@ -561,6 +561,11 @@ fn hypervisor_memory_policy_enforces_sptm_and_kvm_invariants() {
     assert_eq!(kvm_proof.kvm_region().flags, KVM_MEM_READONLY);
     assert_eq!(kvm_proof.macos_hv_flags(), HV_MEMORY_READ | HV_MEMORY_EXEC);
 
+    let whpx = HypervisorMemoryPolicy::windows_whpx_v1();
+    let whpx_proof = whpx.verify_region(ok_req).expect("anonymous private RW backing allowed on WHPX");
+    assert_eq!(whpx_proof.backend(), HypervisorBackendKind::WindowsWhpx);
+    assert_eq!(whpx_proof.backing(), GuestRamBacking::AnonymousPrivate);
+
     // Compile-time + runtime SPTM refusals: file-backed, dyld shared cache, shared, host exec, JIT.
     assert_eq!(
         macos.verify_region(GuestRegionRequest { source: HostBackingSource::FileBacked, ..ok_req }),

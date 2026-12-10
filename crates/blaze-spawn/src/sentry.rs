@@ -100,6 +100,11 @@ pub const HV_MEMORY_READ: u64 = 1 << 0;
 pub const HV_MEMORY_WRITE: u64 = 1 << 1;
 pub const HV_MEMORY_EXEC: u64 = 1 << 2;
 
+/// Windows Hypervisor Platform (`WHPX`) GPA mapping permission bits matching `WinHvPlatformDefs.h`.
+pub const WHV_MAP_GPA_RANGE_FLAG_READ: u32 = 1 << 0;
+pub const WHV_MAP_GPA_RANGE_FLAG_WRITE: u32 = 1 << 1;
+pub const WHV_MAP_GPA_RANGE_FLAG_EXECUTE: u32 = 1 << 2;
+
 /// Returns the 5 sorted deterministic environment variables enforced by the Sentry:
 /// the 4 entries of [`fixed_env`] (`LANG=C`, `LC_ALL=C`, `SOURCE_DATE_EPOCH=0`, `TZ=UTC0`)
 /// plus `ZERO_AR_DATE=1`.
@@ -205,6 +210,8 @@ pub enum HypervisorBackendKind {
     MacOsHypervisorFramework,
     /// Linux `/dev/kvm` (`KVM_SET_USER_MEMORY_REGION`).
     LinuxKvm,
+    /// Windows Hypervisor Platform (`WHvMapGpaRange` over `AnonymousPrivateGuestRam`).
+    WindowsWhpx,
 }
 
 /// The SOLE representable host backing for guest physical RAM.
@@ -267,6 +274,24 @@ impl GuestStage2Access {
         match self {
             GuestStage2Access::ReadOnly | GuestStage2Access::ReadExec => KVM_MEM_READONLY,
             GuestStage2Access::ReadWrite | GuestStage2Access::ReadWriteExec => 0,
+        }
+    }
+
+    /// GPA mapping permission bitmask for Windows `WHvMapGpaRange`.
+    pub const fn windows_whpx_flags(self) -> u32 {
+        match self {
+            GuestStage2Access::ReadOnly => WHV_MAP_GPA_RANGE_FLAG_READ,
+            GuestStage2Access::ReadWrite => {
+                WHV_MAP_GPA_RANGE_FLAG_READ | WHV_MAP_GPA_RANGE_FLAG_WRITE
+            }
+            GuestStage2Access::ReadExec => {
+                WHV_MAP_GPA_RANGE_FLAG_READ | WHV_MAP_GPA_RANGE_FLAG_EXECUTE
+            }
+            GuestStage2Access::ReadWriteExec => {
+                WHV_MAP_GPA_RANGE_FLAG_READ
+                    | WHV_MAP_GPA_RANGE_FLAG_WRITE
+                    | WHV_MAP_GPA_RANGE_FLAG_EXECUTE
+            }
         }
     }
 }
@@ -380,6 +405,11 @@ impl HypervisorMemoryPolicy {
     /// Convenience policy for Linux KVM on [`MACHINE_V1`].
     pub const fn linux_kvm_v1() -> HypervisorMemoryPolicy {
         HypervisorMemoryPolicy::new(HypervisorBackendKind::LinuxKvm, MACHINE_V1)
+    }
+
+    /// Convenience policy for Windows Hypervisor Platform (`WHPX`) on [`MACHINE_V1`].
+    pub const fn windows_whpx_v1() -> HypervisorMemoryPolicy {
+        HypervisorMemoryPolicy::new(HypervisorBackendKind::WindowsWhpx, MACHINE_V1)
     }
 
     pub const fn backend(&self) -> HypervisorBackendKind {
