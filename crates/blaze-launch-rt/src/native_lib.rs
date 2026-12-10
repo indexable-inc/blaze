@@ -39,6 +39,7 @@ use blaze_code::record::Symbol as CodeSymbol;
 use blaze_launch::wire::RecordId;
 use blaze_native::descriptor::DescriptorError;
 use blaze_run::SlotId;
+#[cfg(unix)]
 use blaze_sys::posix::thread as dyld;
 #[cfg(target_os = "macos")]
 use blaze_sys::posix::thread::RtldFlags;
@@ -531,6 +532,7 @@ impl DlNatives {
         core::str::from_utf8(&self.said[..self.said_len]).unwrap_or("(dlerror's text is not UTF-8)")
     }
 
+    #[cfg(unix)]
     fn keep_dlerror(&mut self) {
         // SAFETY: `dlerror` returns null or a NUL-terminated string owned by the dynamic loader,
         // valid until the next dl* call on this thread; it is copied out before any.
@@ -546,31 +548,81 @@ impl DlNatives {
         self.said_len = n;
     }
 
-    fn dlopen_cstr(&mut self, cpath: &[u8; PATH_MOST], record: RecordId) -> Result<*mut c_void, NativeError> {
-        // `cpath` is NUL-terminated. Assumptions this load rests on:
-        // (1) the file is immutable once published (written via temp + exclusive rename, or a
-        //     sealed memfd on Linux): dyld/ld.so maps its pages and checks code-signing hashes as
-        //     they fault in, so a file changed under the mapping would kill the process;
-        // (2) it is ad hoc signed (W4, `sign::sign`) and the launcher runs without the
-        //     hardened runtime's library validation (run_mode's "ad hoc signed runs"), so dyld
-        //     accepts a library signed by no team;
-        // (3) its initializers are not `__mod_init_func` (W4 writes none), so this call runs
-        //     only the libraries' own initializers, before any Rust word is filled;
-        // (4) its imports bind by flat lookup among the libraries it loads (`RTLD_NOW`: every
-        //     one now, so a missing name fails here, named by dlerror, not at a later call);
-        // (5) `RTLD_LOCAL`: its names do not join the process's global lookup, so nothing
-        //     loaded later binds against the program's C code by accident.
-        #[cfg(target_os = "macos")]
-        let flags = (RtldFlags::NOW | RtldFlags::LOCAL).bits();
-        #[cfg(target_os = "linux")]
-        let flags = dyld::RTLD_NOW | dyld::RTLD_LOCAL;
-        // SAFETY: `cpath` is NUL-terminated and names the verified library file described above.
-        let handle = unsafe { dyld::dlopen(cpath.as_ptr().cast(), flags) };
-        if handle.is_null() {
-            self.keep_dlerror();
-            return Err(NativeError::Open { record });
+    #[cfg(target_os = "windows")]
+    fn keep_win_error(&mut self, err: blaze_sys::windows::WinError) {
+        struct Buf<'a> {
+            dst: &'a mut [u8],
+            len: usize,
         }
-        Ok(handle)
+        impl fmt::Write for Buf<'_> {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                let take = s.len().min(self.dst.len().saturating_sub(self.len));
+                self.dst[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+                self.len += take;
+                Ok(())
+            }
+        }
+        let mut buf = Buf { dst: &mut self.said, len: 0 };
+        let _ = fmt::Write::write_fmt(&mut buf, format_args!("LoadLibraryW failed: {err}"));
+        self.said_len = buf.len;
+    }
+
+    fn dlopen_cstr(&mut self, cpath: &[u8; PATH_MOST], record: RecordId) -> Result<*mut c_void, NativeError> {
+        #[cfg(unix)]
+        {
+            // `cpath` is NUL-terminated. Assumptions this load rests on:
+            // (1) the file is immutable once published (written via temp + exclusive rename, or a
+            //     sealed memfd on Linux): dyld/ld.so maps its pages and checks code-signing hashes as
+            //     they fault in, so a file changed under the mapping would kill the process;
+            // (2) it is ad hoc signed (W4, `sign::sign`) and the launcher runs without the
+            //     hardened runtime's library validation (run_mode's "ad hoc signed runs"), so dyld
+            //     accepts a library signed by no team;
+            // (3) its initializers are not `__mod_init_func` (W4 writes none), so this call runs
+            //     only the libraries' own initializers, before any Rust word is filled;
+            // (4) its imports bind by flat lookup among the libraries it loads (`RTLD_NOW`: every
+            //     one now, so a missing name fails here, named by dlerror, not at a later call);
+            // (5) `RTLD_LOCAL`: its names do not join the process's global lookup, so nothing
+            //     loaded later binds against the program's C code by accident.
+            #[cfg(target_os = "macos")]
+            let flags = (RtldFlags::NOW | RtldFlags::LOCAL).bits();
+            #[cfg(target_os = "linux")]
+            let flags = dyld::RTLD_NOW | dyld::RTLD_LOCAL;
+            // SAFETY: `cpath` is NUL-terminated and names the verified library file described above.
+            let handle = unsafe { dyld::dlopen(cpath.as_ptr().cast(), flags) };
+            if handle.is_null() {
+                self.keep_dlerror();
+                return Err(NativeError::Open { record });
+            }
+            Ok(handle)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let Ok(cstr) = core::ffi::CStr::from_bytes_until_nul(cpath) else {
+                return Err(NativeError::Path { record, len: PATH_MOST });
+            };
+            let Ok(text) = cstr.to_str() else {
+                return Err(NativeError::Path { record, len: cstr.to_bytes().len() });
+            };
+            let mut wide = [0u16; PATH_MOST];
+            let mut wlen = 0usize;
+            for unit in text.encode_utf16() {
+                if wlen + 1 >= wide.len() {
+                    return Err(NativeError::Path { record, len: wlen + 1 });
+                }
+                wide[wlen] = unit;
+                wlen += 1;
+            }
+            wide[wlen] = 0;
+            wlen += 1;
+            // SAFETY: `wide[..wlen]` is NUL-terminated UTF-16 naming the verified library file.
+            match unsafe { blaze_sys::windows::system::load_library_w(&wide[..wlen]) } {
+                Ok(handle) => Ok(handle),
+                Err(err) => {
+                    self.keep_win_error(err);
+                    Err(NativeError::Open { record })
+                }
+            }
+        }
     }
 
     fn open_primary_cstr(&mut self, cpath: &[u8; PATH_MOST], record: RecordId) -> Result<u64, NativeError> {
@@ -579,32 +631,50 @@ impl DlNatives {
         }
         let handle = self.dlopen_cstr(cpath, record)?;
         self.handle = handle;
-        // The base: the descriptor's image-relative addresses are from the image's first byte,
-        // where its Mach-O header (or ELF header) is. `dladdr` of the descriptor names that
-        // image's load address.
-        // SAFETY: a lookup on a live handle by a NUL-terminated name.
-        let descriptor = unsafe { dyld::dlsym(handle, DESCRIPTOR_NAME.as_ptr()) };
-        if descriptor.is_null() {
-            return Err(NativeError::NoDescriptor { record });
-        }
-        #[cfg(target_os = "macos")]
-        let info = dyld::address_info(descriptor).ok_or(NativeError::NoDescriptor { record })?;
-        #[cfg(target_os = "linux")]
-        let info = {
-            let mut info = dyld::Dl_info::ZERO;
-            // SAFETY: `descriptor` is an address inside the image just loaded; `info` a live local.
-            let found = unsafe { dyld::dladdr(descriptor, &mut info) };
-            if found == 0 {
+        #[cfg(unix)]
+        {
+            // The base: the descriptor's image-relative addresses are from the image's first byte,
+            // where its Mach-O header (or ELF header) is. `dladdr` of the descriptor names that
+            // image's load address.
+            // SAFETY: a lookup on a live handle by a NUL-terminated name.
+            let descriptor = unsafe { dyld::dlsym(handle, DESCRIPTOR_NAME.as_ptr()) };
+            if descriptor.is_null() {
                 return Err(NativeError::NoDescriptor { record });
             }
-            info
-        };
-        if info.dli_fbase.is_null() {
-            return Err(NativeError::NoDescriptor { record });
+            #[cfg(target_os = "macos")]
+            let info = dyld::address_info(descriptor).ok_or(NativeError::NoDescriptor { record })?;
+            #[cfg(target_os = "linux")]
+            let info = {
+                let mut info = dyld::Dl_info::ZERO;
+                // SAFETY: `descriptor` is an address inside the image just loaded; `info` a live local.
+                let found = unsafe { dyld::dladdr(descriptor, &mut info) };
+                if found == 0 {
+                    return Err(NativeError::NoDescriptor { record });
+                }
+                info
+            };
+            if info.dli_fbase.is_null() {
+                return Err(NativeError::NoDescriptor { record });
+            }
+            let base = info.dli_fbase as u64;
+            self.base = Some(base);
+            Ok(base)
         }
-        let base = info.dli_fbase as u64;
-        self.base = Some(base);
-        Ok(base)
+        #[cfg(target_os = "windows")]
+        {
+            // SAFETY: `handle` is a live `HMODULE` returned by `LoadLibraryW` and `DESCRIPTOR_NAME`
+            // is a NUL-terminated static CStr.
+            let descriptor = unsafe {
+                blaze_sys::windows::system::GetProcAddress(handle, DESCRIPTOR_NAME.as_ptr().cast::<u8>())
+            };
+            if descriptor.is_none() {
+                return Err(NativeError::NoDescriptor { record });
+            }
+            // On Windows, `HMODULE` IS the mapped PE image base address.
+            let base = u64::try_from(handle.addr()).map_err(|_| NativeError::NoDescriptor { record })?;
+            self.base = Some(base);
+            Ok(base)
+        }
     }
 }
 
@@ -654,16 +724,30 @@ impl Natives for DlNatives {
         if self.handle.is_null() {
             return Err(NativeError::Open { record });
         }
-        // SAFETY: a lookup on the live handle by a NUL-terminated name.
-        let at = unsafe { dyld::dlsym(self.handle, DESCRIPTOR_NAME.as_ptr()) };
-        if at.is_null() {
-            return Err(NativeError::NoDescriptor { record });
-        }
+        #[cfg(unix)]
+        let at: *const Descriptor = {
+            // SAFETY: a lookup on the live handle by a NUL-terminated name.
+            let ptr = unsafe { dyld::dlsym(self.handle, DESCRIPTOR_NAME.as_ptr()) };
+            if ptr.is_null() {
+                return Err(NativeError::NoDescriptor { record });
+            }
+            ptr.cast::<Descriptor>()
+        };
+        #[cfg(target_os = "windows")]
+        let at: *const Descriptor = {
+            // SAFETY: `self.handle` is a live `HMODULE` and `DESCRIPTOR_NAME` is NUL-terminated.
+            let Some(proc_fn) = (unsafe {
+                blaze_sys::windows::system::GetProcAddress(self.handle, DESCRIPTOR_NAME.as_ptr().cast::<u8>())
+            }) else {
+                return Err(NativeError::NoDescriptor { record });
+            };
+            (proc_fn as *const ()).cast::<Descriptor>()
+        };
         // SAFETY: the exported `__blaze_native_v1` is the first DESCRIPTOR_LEN bytes of the
         // image's `__data` (W3 layout: the descriptor starts Data, 8-aligned), mapped readable
         // for the image's life. Read unaligned all the same: the reader does not trust the
         // writer's alignment.
-        Ok(unsafe { (at as *const Descriptor).read_unaligned() })
+        Ok(unsafe { at.read_unaligned() })
     }
 
     fn pointer_row(&mut self, address: u64) -> PointerRow {
@@ -687,22 +771,46 @@ impl Natives for DlNatives {
         }
         let mut cname = [0u8; NAME_MOST];
         cname[..name.len()].copy_from_slice(name.as_bytes());
-        if !self.handle.is_null() {
-            // SAFETY: a lookup on the live handle by a NUL-terminated name: the image, then the
-            // libraries it loaded, in load order (dlsym(3) with a handle). On Linux, `blaze-native`
-            // links DSO-bound `libc_nonshared.a` stubs (`pthread_atfork`, `atexit`, `at_quick_exit`,
-            // `__stack_chk_fail_local`) directly into the guest image with its own `__dso_handle`.
-            let address = unsafe { dyld::dlsym(self.handle, cname.as_ptr().cast()) };
-            if let Some(found) = dlsym_addr(address) {
-                return Some(found);
+        #[cfg(unix)]
+        {
+            if !self.handle.is_null() {
+                // SAFETY: a lookup on the live handle by a NUL-terminated name: the image, then the
+                // libraries it loaded, in load order (dlsym(3) with a handle). On Linux, `blaze-native`
+                // links DSO-bound `libc_nonshared.a` stubs (`pthread_atfork`, `atexit`, `at_quick_exit`,
+                // `__stack_chk_fail_local`) directly into the guest image with its own `__dso_handle`.
+                let address = unsafe { dyld::dlsym(self.handle, cname.as_ptr().cast()) };
+                if let Some(found) = dlsym_addr(address) {
+                    return Some(found);
+                }
+            }
+            for &aux in &self.extra_handles[..self.extra_len] {
+                // SAFETY: each auxiliary handle came from a live `dlopen` call in declared bundle
+                // order and is never closed for the process's life; `cname` is NUL-terminated.
+                let address = unsafe { dyld::dlsym(aux, cname.as_ptr().cast()) };
+                if let Some(found) = dlsym_addr(address) {
+                    return Some(found);
+                }
             }
         }
-        for &aux in &self.extra_handles[..self.extra_len] {
-            // SAFETY: each auxiliary handle came from a live `dlopen` call in declared bundle
-            // order and is never closed for the process's life; `cname` is NUL-terminated.
-            let address = unsafe { dyld::dlsym(aux, cname.as_ptr().cast()) };
-            if let Some(found) = dlsym_addr(address) {
-                return Some(found);
+        #[cfg(target_os = "windows")]
+        {
+            if !self.handle.is_null() {
+                // SAFETY: `self.handle` is a live `HMODULE` and `cname` is NUL-terminated.
+                if let Some(proc_fn) = unsafe {
+                    blaze_sys::windows::system::GetProcAddress(self.handle, cname.as_ptr())
+                } && let Ok(addr) = u64::try_from((proc_fn as *const ()).addr())
+                {
+                    return Some(addr);
+                }
+            }
+            for &aux in &self.extra_handles[..self.extra_len] {
+                // SAFETY: `aux` is a live `HMODULE` and `cname` is NUL-terminated.
+                if let Some(proc_fn) = unsafe {
+                    blaze_sys::windows::system::GetProcAddress(aux, cname.as_ptr())
+                } && let Ok(addr) = u64::try_from((proc_fn as *const ()).addr())
+                {
+                    return Some(addr);
+                }
             }
         }
         None
@@ -716,6 +824,7 @@ impl Natives for DlNatives {
 pub(crate) static GUEST_DSO_HANDLE: u8 = 0;
 
 /// Converts a non-null `dlsym` pointer into a `u64` address without an integer `as` cast.
+#[cfg(unix)]
 #[inline]
 pub(crate) fn dlsym_addr(ptr: *mut c_void) -> Option<u64> {
     if ptr.is_null() {

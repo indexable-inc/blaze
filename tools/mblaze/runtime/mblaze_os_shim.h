@@ -19,11 +19,13 @@
  * prototypes (`setenv`, `clock_gettime`, `mmap`, `pread`, etc.) are exposed.
  */
 
+#if !defined(_WIN32)
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE 1
+#endif
 #endif
 
 #include <errno.h>
@@ -36,7 +38,19 @@
 #include <string.h>
 #include <time.h>
 
-#if defined(__unix__) || defined(__APPLE__) || defined(__linux__) || defined(_POSIX_VERSION)
+#if defined(_WIN32)
+#define MBLAZE_OS_WINDOWS 1
+#define MBLAZE_OS_POSIX 0
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <direct.h>
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#elif defined(__unix__) || defined(__APPLE__) || defined(__linux__) || defined(_POSIX_VERSION)
+#define MBLAZE_OS_WINDOWS 0
 #define MBLAZE_OS_POSIX 1
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -44,6 +58,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 #else
+#define MBLAZE_OS_WINDOWS 0
 #define MBLAZE_OS_POSIX 0
 #endif
 
@@ -86,6 +101,28 @@ static inline MbOsErr mb_os_errno_to_err(int e) {
         default:     return MB_OS_ERR_IO;
     }
 }
+
+#if MBLAZE_OS_WINDOWS
+static inline MbOsErr mb_os_winerr_to_err(DWORD e) {
+    switch (e) {
+        case ERROR_SUCCESS:          return MB_OS_OK;
+        case ERROR_INVALID_PARAMETER:
+        case ERROR_INVALID_NAME:     return MB_OS_ERR_INVALID;
+        case ERROR_FILE_NOT_FOUND:
+        case ERROR_PATH_NOT_FOUND:   return MB_OS_ERR_NOT_FOUND;
+        case ERROR_ACCESS_DENIED:
+        case ERROR_SHARING_VIOLATION:return MB_OS_ERR_PERMISSION;
+        case ERROR_ALREADY_EXISTS:
+        case ERROR_FILE_EXISTS:      return MB_OS_ERR_ALREADY_EXISTS;
+        case ERROR_DIRECTORY:        return MB_OS_ERR_NOT_DIR;
+        case ERROR_NOT_ENOUGH_MEMORY:
+        case ERROR_OUTOFMEMORY:      return MB_OS_ERR_NO_MEM;
+        case ERROR_ARITHMETIC_OVERFLOW:
+        case ERROR_INSUFFICIENT_BUFFER:return MB_OS_ERR_RANGE;
+        default:                     return MB_OS_ERR_IO;
+    }
+}
+#endif
 
 static inline const char *mb_os_err_str(MbOsErr err) {
     switch (err) {
@@ -320,6 +357,14 @@ static inline bool mb_os_rename(const char *old_path, const char *new_path, MbOs
         mb_os_set_err(err_out, MB_OS_ERR_INVALID);
         return false;
     }
+#if MBLAZE_OS_WINDOWS
+    if (!MoveFileExA(old_path, new_path, MOVEFILE_REPLACE_EXISTING)) {
+        mb_os_set_err(err_out, mb_os_winerr_to_err(GetLastError()));
+        return false;
+    }
+    mb_os_set_err(err_out, MB_OS_OK);
+    return true;
+#else
     errno = 0;
     if (rename(old_path, new_path) != 0) {
         mb_os_set_err(err_out, mb_os_errno_to_err(errno));
@@ -327,6 +372,7 @@ static inline bool mb_os_rename(const char *old_path, const char *new_path, MbOs
     }
     mb_os_set_err(err_out, MB_OS_OK);
     return true;
+#endif
 }
 
 /* -------------------------------------------------------------------------
@@ -350,6 +396,32 @@ static inline bool mb_os_open_read(const char *path, int *fd_out, MbOsErr *err_o
         } while (fd < 0 && errno == EINTR);
         if (fd < 0) {
             mb_os_set_err(err_out, mb_os_errno_to_err(errno));
+            return false;
+        }
+        *fd_out = fd;
+        mb_os_set_err(err_out, MB_OS_OK);
+        return true;
+    }
+#elif MBLAZE_OS_WINDOWS
+    {
+        HANDLE h = CreateFileA(
+            path,
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            NULL,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            NULL
+        );
+        int fd;
+        if (h == INVALID_HANDLE_VALUE) {
+            mb_os_set_err(err_out, mb_os_winerr_to_err(GetLastError()));
+            return false;
+        }
+        fd = _open_osfhandle((intptr_t)h, _O_RDONLY | _O_BINARY);
+        if (fd < 0) {
+            CloseHandle(h);
+            mb_os_set_err(err_out, MB_OS_ERR_IO);
             return false;
         }
         *fd_out = fd;
@@ -386,6 +458,34 @@ static inline bool mb_os_open_write_create(
         mb_os_set_err(err_out, MB_OS_OK);
         return true;
     }
+#elif MBLAZE_OS_WINDOWS
+    {
+        HANDLE h;
+        int fd;
+        (void)mode;
+        h = CreateFileA(
+            path,
+            GENERIC_WRITE | GENERIC_READ,
+            FILE_SHARE_READ,
+            NULL,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            NULL
+        );
+        if (h == INVALID_HANDLE_VALUE) {
+            mb_os_set_err(err_out, mb_os_winerr_to_err(GetLastError()));
+            return false;
+        }
+        fd = _open_osfhandle((intptr_t)h, _O_RDWR | _O_BINARY);
+        if (fd < 0) {
+            CloseHandle(h);
+            mb_os_set_err(err_out, MB_OS_ERR_IO);
+            return false;
+        }
+        *fd_out = fd;
+        mb_os_set_err(err_out, MB_OS_OK);
+        return true;
+    }
 #else
     (void)mode;
     mb_os_set_err(err_out, MB_OS_ERR_UNSUPPORTED);
@@ -401,6 +501,18 @@ static inline bool mb_os_close(int fd, MbOsErr *err_out) {
     }
     errno = 0;
     if (close(fd) != 0) {
+        mb_os_set_err(err_out, mb_os_errno_to_err(errno));
+        return false;
+    }
+    mb_os_set_err(err_out, MB_OS_OK);
+    return true;
+#elif MBLAZE_OS_WINDOWS
+    if (fd < 0) {
+        mb_os_set_err(err_out, MB_OS_ERR_INVALID);
+        return false;
+    }
+    errno = 0;
+    if (_close(fd) != 0) {
         mb_os_set_err(err_out, mb_os_errno_to_err(errno));
         return false;
     }
@@ -447,6 +559,40 @@ static inline bool mb_os_pread(
         mb_os_set_err(err_out, MB_OS_OK);
         return true;
     }
+#elif MBLAZE_OS_WINDOWS
+    {
+        intptr_t osf = _get_osfhandle(fd);
+        HANDLE h;
+        OVERLAPPED ov;
+        DWORD chunk;
+        DWORD got = 0u;
+        if (osf == -1) {
+            mb_os_set_err(err_out, MB_OS_ERR_INVALID);
+            return false;
+        }
+        h = (HANDLE)osf;
+        memset(&ov, 0, sizeof(ov));
+        ov.Offset = (DWORD)(offset & 0xFFFFFFFFULL);
+        ov.OffsetHigh = (DWORD)(offset >> 32u);
+        chunk = (len > (size_t)UINT32_MAX) ? (DWORD)UINT32_MAX : (DWORD)len;
+        if (!ReadFile(h, buf, chunk, &got, &ov)) {
+            DWORD e = GetLastError();
+            if (e == ERROR_HANDLE_EOF) {
+                if (nread_out != NULL) {
+                    *nread_out = 0u;
+                }
+                mb_os_set_err(err_out, MB_OS_OK);
+                return true;
+            }
+            mb_os_set_err(err_out, mb_os_winerr_to_err(e));
+            return false;
+        }
+        if (nread_out != NULL) {
+            *nread_out = (size_t)got;
+        }
+        mb_os_set_err(err_out, MB_OS_OK);
+        return true;
+    }
 #else
     mb_os_set_err(err_out, MB_OS_ERR_UNSUPPORTED);
     return false;
@@ -487,6 +633,32 @@ static inline bool mb_os_pwrite(
         mb_os_set_err(err_out, MB_OS_OK);
         return true;
     }
+#elif MBLAZE_OS_WINDOWS
+    {
+        intptr_t osf = _get_osfhandle(fd);
+        HANDLE h;
+        OVERLAPPED ov;
+        DWORD chunk;
+        DWORD wrote = 0u;
+        if (osf == -1) {
+            mb_os_set_err(err_out, MB_OS_ERR_INVALID);
+            return false;
+        }
+        h = (HANDLE)osf;
+        memset(&ov, 0, sizeof(ov));
+        ov.Offset = (DWORD)(offset & 0xFFFFFFFFULL);
+        ov.OffsetHigh = (DWORD)(offset >> 32u);
+        chunk = (len > (size_t)UINT32_MAX) ? (DWORD)UINT32_MAX : (DWORD)len;
+        if (!WriteFile(h, buf, chunk, &wrote, &ov)) {
+            mb_os_set_err(err_out, mb_os_winerr_to_err(GetLastError()));
+            return false;
+        }
+        if (nwritten_out != NULL) {
+            *nwritten_out = (size_t)wrote;
+        }
+        mb_os_set_err(err_out, MB_OS_OK);
+        return true;
+    }
 #else
     mb_os_set_err(err_out, MB_OS_ERR_UNSUPPORTED);
     return false;
@@ -506,6 +678,25 @@ static inline bool mb_os_fsync(int fd, MbOsErr *err_out) {
     }
     mb_os_set_err(err_out, MB_OS_OK);
     return true;
+#elif MBLAZE_OS_WINDOWS
+    {
+        intptr_t osf;
+        if (fd < 0) {
+            mb_os_set_err(err_out, MB_OS_ERR_INVALID);
+            return false;
+        }
+        osf = _get_osfhandle(fd);
+        if (osf == -1) {
+            mb_os_set_err(err_out, MB_OS_ERR_INVALID);
+            return false;
+        }
+        if (!FlushFileBuffers((HANDLE)osf)) {
+            mb_os_set_err(err_out, mb_os_winerr_to_err(GetLastError()));
+            return false;
+        }
+        mb_os_set_err(err_out, MB_OS_OK);
+        return true;
+    }
 #else
     (void)fd;
     mb_os_set_err(err_out, MB_OS_ERR_UNSUPPORTED);
@@ -597,6 +788,39 @@ static inline void mb_os_fill_stat(const struct stat *st, MbOsStat *out) {
 }
 #endif /* MBLAZE_OS_POSIX */
 
+#if MBLAZE_OS_WINDOWS
+static inline uint64_t mb_os_filetime_to_unix_ns(FILETIME ft) {
+    uint64_t ticks = (((uint64_t)ft.dwHighDateTime) << 32u) | (uint64_t)ft.dwLowDateTime;
+    const uint64_t epoch_diff = 116444736000000000ULL;
+    uint64_t delta;
+    if (ticks <= epoch_diff) {
+        return 0ULL;
+    }
+    delta = ticks - epoch_diff;
+    if (delta > UINT64_MAX / 100ULL) {
+        return UINT64_MAX;
+    }
+    return delta * 100ULL;
+}
+
+static inline void mb_os_fill_win_attrs(
+    DWORD attrs, uint64_t size, FILETIME mtime, bool is_symlink, MbOsStat *out) {
+    out->size = size;
+    out->mtime_ns = mb_os_filetime_to_unix_ns(mtime);
+    out->exists = true;
+    if (is_symlink) {
+        out->kind = MB_OS_FILE_SYMLINK;
+        out->mode = 0777u;
+    } else if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+        out->kind = MB_OS_FILE_DIR;
+        out->mode = 0755u;
+    } else {
+        out->kind = MB_OS_FILE_REGULAR;
+        out->mode = ((attrs & FILE_ATTRIBUTE_READONLY) != 0u) ? 0444u : 0644u;
+    }
+}
+#endif /* MBLAZE_OS_WINDOWS */
+
 static inline bool mb_os_stat(const char *path, MbOsStat *out, MbOsErr *err_out) {
     if (out != NULL) {
         memset(out, 0, sizeof(*out));
@@ -614,6 +838,40 @@ static inline bool mb_os_stat(const char *path, MbOsStat *out, MbOsErr *err_out)
             return false;
         }
         mb_os_fill_stat(&st, out);
+        mb_os_set_err(err_out, MB_OS_OK);
+        return true;
+    }
+#elif MBLAZE_OS_WINDOWS
+    {
+        /* Open target (following symlinks, including directories via FILE_FLAG_BACKUP_SEMANTICS). */
+        HANDLE h = CreateFileA(
+            path,
+            0u,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            NULL,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            NULL
+        );
+        BY_HANDLE_FILE_INFORMATION info;
+        if (h == INVALID_HANDLE_VALUE) {
+            mb_os_set_err(err_out, mb_os_winerr_to_err(GetLastError()));
+            return false;
+        }
+        if (!GetFileInformationByHandle(h, &info)) {
+            DWORD e = GetLastError();
+            CloseHandle(h);
+            mb_os_set_err(err_out, mb_os_winerr_to_err(e));
+            return false;
+        }
+        CloseHandle(h);
+        mb_os_fill_win_attrs(
+            info.dwFileAttributes,
+            (((uint64_t)info.nFileSizeHigh) << 32u) | (uint64_t)info.nFileSizeLow,
+            info.ftLastWriteTime,
+            false,
+            out
+        );
         mb_os_set_err(err_out, MB_OS_OK);
         return true;
     }
@@ -640,6 +898,35 @@ static inline bool mb_os_lstat(const char *path, MbOsStat *out, MbOsErr *err_out
             return false;
         }
         mb_os_fill_stat(&st, out);
+        mb_os_set_err(err_out, MB_OS_OK);
+        return true;
+    }
+#elif MBLAZE_OS_WINDOWS
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        bool is_symlink = false;
+        if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) {
+            mb_os_set_err(err_out, mb_os_winerr_to_err(GetLastError()));
+            return false;
+        }
+        if ((fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+            WIN32_FIND_DATAA fd;
+            HANDLE fh = FindFirstFileA(path, &fd);
+            if (fh != INVALID_HANDLE_VALUE) {
+                if (fd.dwReserved0 == IO_REPARSE_TAG_SYMLINK ||
+                    fd.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT) {
+                    is_symlink = true;
+                }
+                FindClose(fh);
+            }
+        }
+        mb_os_fill_win_attrs(
+            fad.dwFileAttributes,
+            (((uint64_t)fad.nFileSizeHigh) << 32u) | (uint64_t)fad.nFileSizeLow,
+            fad.ftLastWriteTime,
+            is_symlink,
+            out
+        );
         mb_os_set_err(err_out, MB_OS_OK);
         return true;
     }
@@ -677,6 +964,15 @@ static inline bool mb_os_mkdir(const char *path, uint32_t mode, MbOsErr *err_out
     }
     mb_os_set_err(err_out, MB_OS_OK);
     return true;
+#elif MBLAZE_OS_WINDOWS
+    (void)mode;
+    errno = 0;
+    if (_mkdir(path) != 0) {
+        mb_os_set_err(err_out, mb_os_errno_to_err(errno));
+        return false;
+    }
+    mb_os_set_err(err_out, MB_OS_OK);
+    return true;
 #else
     (void)mode;
     mb_os_set_err(err_out, MB_OS_ERR_UNSUPPORTED);
@@ -688,13 +984,15 @@ static inline bool mb_os_mkdir_all(const char *path, uint32_t mode, MbOsErr *err
     size_t len;
     char *tmp;
     size_t i;
+    size_t start_i = 1u;
 
     if (path == NULL || path[0] == '\0') {
         mb_os_set_err(err_out, MB_OS_ERR_INVALID);
         return false;
     }
-#if !MBLAZE_OS_POSIX
+#if !MBLAZE_OS_POSIX && !MBLAZE_OS_WINDOWS
     (void)mode;
+    (void)start_i;
     mb_os_set_err(err_out, MB_OS_ERR_UNSUPPORTED);
     return false;
 #else
@@ -706,14 +1004,50 @@ static inline bool mb_os_mkdir_all(const char *path, uint32_t mode, MbOsErr *err
     }
     memcpy(tmp, path, len + 1u);
 
+#if MBLAZE_OS_WINDOWS
+    /* Strip trailing slashes except root ("/", "\", or "X:/"). */
+    while (len > 1u && (tmp[len - 1u] == '/' || tmp[len - 1u] == '\\')) {
+        if (len == 3u && tmp[1] == ':') {
+            break;
+        }
+        tmp[len - 1u] = '\0';
+        len -= 1u;
+    }
+    if (len >= 2u && tmp[1] == ':') {
+        start_i = (len >= 3u && (tmp[2] == '/' || tmp[2] == '\\')) ? 3u : 2u;
+    } else if (len >= 2u && (tmp[0] == '/' || tmp[0] == '\\') && (tmp[1] == '/' || tmp[1] == '\\')) {
+        /* Skip UNC \\server\share prefix before creating subdirectories. */
+        size_t p = 2u;
+        while (p < len && tmp[p] != '/' && tmp[p] != '\\') {
+            ++p;
+        }
+        while (p < len && (tmp[p] == '/' || tmp[p] == '\\')) {
+            ++p;
+        }
+        while (p < len && tmp[p] != '/' && tmp[p] != '\\') {
+            ++p;
+        }
+        while (p < len && (tmp[p] == '/' || tmp[p] == '\\')) {
+            ++p;
+        }
+        start_i = (p <= len) ? p : len;
+    }
+#else
     /* Strip trailing slashes (except root "/"). */
     while (len > 1u && tmp[len - 1u] == '/') {
         tmp[len - 1u] = '\0';
         len -= 1u;
     }
+#endif
 
-    for (i = 1u; i <= len; ++i) {
-        if (tmp[i] == '/' || tmp[i] == '\0') {
+    for (i = start_i; i <= len; ++i) {
+        bool is_sep = (tmp[i] == '/' || tmp[i] == '\0');
+#if MBLAZE_OS_WINDOWS
+        if (tmp[i] == '\\') {
+            is_sep = true;
+        }
+#endif
+        if (is_sep) {
             char saved = tmp[i];
             MbOsErr e = MB_OS_OK;
             tmp[i] = '\0';
@@ -747,6 +1081,14 @@ static inline bool mb_os_rmdir(const char *path, MbOsErr *err_out) {
     }
     mb_os_set_err(err_out, MB_OS_OK);
     return true;
+#elif MBLAZE_OS_WINDOWS
+    errno = 0;
+    if (_rmdir(path) != 0) {
+        mb_os_set_err(err_out, mb_os_errno_to_err(errno));
+        return false;
+    }
+    mb_os_set_err(err_out, MB_OS_OK);
+    return true;
 #else
     mb_os_set_err(err_out, MB_OS_ERR_UNSUPPORTED);
     return false;
@@ -772,6 +1114,20 @@ static inline bool mb_os_getcwd(char *buf, size_t buf_len, size_t *out_len, MbOs
     }
     mb_os_set_err(err_out, MB_OS_OK);
     return true;
+#elif MBLAZE_OS_WINDOWS
+    {
+        int cap = (buf_len > (size_t)INT_MAX) ? INT_MAX : (int)buf_len;
+        errno = 0;
+        if (_getcwd(buf, cap) == NULL) {
+            mb_os_set_err(err_out, mb_os_errno_to_err(errno));
+            return false;
+        }
+        if (out_len != NULL) {
+            *out_len = strlen(buf);
+        }
+        mb_os_set_err(err_out, MB_OS_OK);
+        return true;
+    }
 #else
     mb_os_set_err(err_out, MB_OS_ERR_UNSUPPORTED);
     return false;
@@ -786,6 +1142,7 @@ typedef struct MbOsMmap {
     void *ptr;
     size_t len;
     bool is_mapped;
+    bool is_file_view;
 } MbOsMmap;
 
 static inline MbOsMmap mb_os_mmap_empty(void) {
@@ -793,6 +1150,7 @@ static inline MbOsMmap mb_os_mmap_empty(void) {
     m.ptr = NULL;
     m.len = 0u;
     m.is_mapped = false;
+    m.is_file_view = false;
     return m;
 }
 
@@ -801,6 +1159,12 @@ static inline size_t mb_os_page_size(void) {
     long ps = sysconf(_SC_PAGESIZE);
     if (ps > 0L) {
         return (size_t)ps;
+    }
+#elif MBLAZE_OS_WINDOWS
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    if (si.dwPageSize > 0u) {
+        return (size_t)si.dwPageSize;
     }
 #endif
     return 4096u;
@@ -860,6 +1224,77 @@ static inline bool mb_os_mmap_file_ro(const char *path, MbOsMmap *out, MbOsErr *
         out->ptr = addr;
         out->len = sz;
         out->is_mapped = true;
+        out->is_file_view = true;
+        mb_os_set_err(err_out, MB_OS_OK);
+        return true;
+    }
+#elif MBLAZE_OS_WINDOWS
+    {
+        DWORD attrs = GetFileAttributesA(path);
+        HANDLE file;
+        LARGE_INTEGER fsz;
+        HANDLE mapping;
+        void *view;
+
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            mb_os_set_err(err_out, mb_os_winerr_to_err(GetLastError()));
+            return false;
+        }
+        if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+            mb_os_set_err(err_out, MB_OS_ERR_IS_DIR);
+            return false;
+        }
+        file = CreateFileA(
+            path,
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            NULL,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            NULL
+        );
+        if (file == INVALID_HANDLE_VALUE) {
+            mb_os_set_err(err_out, mb_os_winerr_to_err(GetLastError()));
+            return false;
+        }
+        if (!GetFileSizeEx(file, &fsz)) {
+            DWORD e = GetLastError();
+            CloseHandle(file);
+            mb_os_set_err(err_out, mb_os_winerr_to_err(e));
+            return false;
+        }
+        if (fsz.QuadPart <= 0) {
+            CloseHandle(file);
+            *out = mb_os_mmap_empty();
+            mb_os_set_err(err_out, MB_OS_OK);
+            return true;
+        }
+        if ((uint64_t)fsz.QuadPart > (uint64_t)SIZE_MAX) {
+            CloseHandle(file);
+            mb_os_set_err(err_out, MB_OS_ERR_RANGE);
+            return false;
+        }
+        mapping = CreateFileMappingA(file, NULL, PAGE_READONLY, 0u, 0u, NULL);
+        if (mapping == NULL) {
+            DWORD e = GetLastError();
+            CloseHandle(file);
+            mb_os_set_err(err_out, mb_os_winerr_to_err(e));
+            return false;
+        }
+        view = MapViewOfFile(mapping, FILE_MAP_READ, 0u, 0u, 0u);
+        if (view == NULL) {
+            DWORD e = GetLastError();
+            CloseHandle(mapping);
+            CloseHandle(file);
+            mb_os_set_err(err_out, mb_os_winerr_to_err(e));
+            return false;
+        }
+        CloseHandle(mapping);
+        CloseHandle(file);
+        out->ptr = view;
+        out->len = (size_t)fsz.QuadPart;
+        out->is_mapped = true;
+        out->is_file_view = true;
         mb_os_set_err(err_out, MB_OS_OK);
         return true;
     }
@@ -902,6 +1337,21 @@ static inline bool mb_os_mmap_anon_rw(size_t len, MbOsMmap *out, MbOsErr *err_ou
         out->ptr = addr;
         out->len = len;
         out->is_mapped = true;
+        out->is_file_view = false;
+        mb_os_set_err(err_out, MB_OS_OK);
+        return true;
+    }
+#elif MBLAZE_OS_WINDOWS
+    {
+        void *addr = VirtualAlloc(NULL, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (addr == NULL) {
+            mb_os_set_err(err_out, mb_os_winerr_to_err(GetLastError()));
+            return false;
+        }
+        out->ptr = addr;
+        out->len = len;
+        out->is_mapped = true;
+        out->is_file_view = false;
         mb_os_set_err(err_out, MB_OS_OK);
         return true;
     }
@@ -930,6 +1380,17 @@ static inline bool mb_os_munmap(MbOsMmap *m, MbOsErr *err_out) {
     *m = mb_os_mmap_empty();
     mb_os_set_err(err_out, MB_OS_OK);
     return true;
+#elif MBLAZE_OS_WINDOWS
+    {
+        BOOL ok = m->is_file_view ? UnmapViewOfFile(m->ptr) : VirtualFree(m->ptr, 0u, MEM_RELEASE);
+        if (!ok) {
+            mb_os_set_err(err_out, mb_os_winerr_to_err(GetLastError()));
+            return false;
+        }
+        *m = mb_os_mmap_empty();
+        mb_os_set_err(err_out, MB_OS_OK);
+        return true;
+    }
 #else
     mb_os_set_err(err_out, MB_OS_ERR_UNSUPPORTED);
     return false;
@@ -961,6 +1422,17 @@ static inline bool mb_os_setenv(
     }
     mb_os_set_err(err_out, MB_OS_OK);
     return true;
+#elif MBLAZE_OS_WINDOWS
+    if (!overwrite && getenv(name) != NULL) {
+        mb_os_set_err(err_out, MB_OS_OK);
+        return true;
+    }
+    if (_putenv_s(name, value) != 0) {
+        mb_os_set_err(err_out, mb_os_errno_to_err(errno));
+        return false;
+    }
+    mb_os_set_err(err_out, MB_OS_OK);
+    return true;
 #else
     (void)overwrite;
     mb_os_set_err(err_out, MB_OS_ERR_UNSUPPORTED);
@@ -976,6 +1448,13 @@ static inline bool mb_os_unsetenv(const char *name, MbOsErr *err_out) {
 #if MBLAZE_OS_POSIX
     errno = 0;
     if (unsetenv(name) != 0) {
+        mb_os_set_err(err_out, mb_os_errno_to_err(errno));
+        return false;
+    }
+    mb_os_set_err(err_out, MB_OS_OK);
+    return true;
+#elif MBLAZE_OS_WINDOWS
+    if (_putenv_s(name, "") != 0) {
         mb_os_set_err(err_out, mb_os_errno_to_err(errno));
         return false;
     }
@@ -1048,6 +1527,19 @@ static inline uint64_t mb_os_monotonic_ns(void) {
     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0) {
         return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
     }
+#elif MBLAZE_OS_WINDOWS
+    LARGE_INTEGER counter;
+    LARGE_INTEGER freq;
+    if (QueryPerformanceCounter(&counter) &&
+        QueryPerformanceFrequency(&freq) &&
+        counter.QuadPart >= 0 &&
+        freq.QuadPart > 0) {
+        uint64_t c = (uint64_t)counter.QuadPart;
+        uint64_t f = (uint64_t)freq.QuadPart;
+        uint64_t sec = c / f;
+        uint64_t rem = c % f;
+        return sec * 1000000000ULL + (rem * 1000000000ULL) / f;
+    }
 #endif
     {
         clock_t c = clock();
@@ -1068,6 +1560,12 @@ static inline uint64_t mb_os_realtime_ns(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_REALTIME, &ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0) {
         return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    }
+#elif MBLAZE_OS_WINDOWS
+    {
+        FILETIME ft;
+        GetSystemTimeAsFileTime(&ft);
+        return mb_os_filetime_to_unix_ns(ft);
     }
 #endif
     {

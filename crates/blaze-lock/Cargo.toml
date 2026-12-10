@@ -1,6 +1,6 @@
 [package]
 name = "blaze-lock"
-description = "blaze's one `#![no_std]` lock home (docs/plan/design/named-locks.md): named `Lock`, `ReadLock`, `Signal`, wait-for graph and stall analysis over `blaze-sys` futex/os_sync waits"
+description = "blaze's one `#![no_std]` lock home (docs/plan/design/named-locks.md): named `Lock`, `ReadLock`, `Signal`, wait-for graph and stall analysis over `blaze-sys` futex/os_sync/WaitOnAddress waits"
 publish = false
 
 version.workspace = true

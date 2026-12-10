@@ -1,6 +1,6 @@
 //! The bottom of blaze's locks: a mutex, a reader-writer lock and a condition, each on one or
-//! two 32-bit words that threads wait on in the kernel (a futex on Linux and
-//! `os_sync_wait_on_address` on macOS). [`super::Lock`], [`super::ReadLock`] and
+//! two 32-bit words that threads wait on in the kernel (a futex on Linux,
+//! `os_sync_wait_on_address` on macOS, and `WaitOnAddress` on Windows). [`super::Lock`], [`super::ReadLock`] and
 //! [`super::Signal`] are these with a name and the profile's records; nothing else in the tree
 //! takes them (rule standard-structures).
 //!
@@ -110,6 +110,38 @@ mod macos_clock {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod windows_clock {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    /// Cached `QueryPerformanceFrequency` ticks per second (constant after boot), 0 until read.
+    static FREQ: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn frequency() -> u64 {
+        let known = FREQ.load(Ordering::Relaxed);
+        if known != 0 {
+            return known;
+        }
+        let raw = blaze_sys::windows::system::query_performance_frequency()
+            .expect("blaze-lock: QueryPerformanceFrequency failed (rule no-fallback)");
+        let freq = u64::try_from(raw)
+            .ok()
+            .filter(|&it| it > 0)
+            .expect("blaze-lock: QueryPerformanceFrequency returned non-positive frequency");
+        FREQ.store(freq, Ordering::Relaxed);
+        freq
+    }
+
+    pub(super) fn now_ns() -> u64 {
+        let freq = frequency();
+        let raw = blaze_sys::windows::system::query_performance_counter()
+            .expect("blaze-lock: QueryPerformanceCounter failed (rule no-fallback)");
+        let ticks = u64::try_from(raw).unwrap_or(0);
+        let ns = u128::from(ticks) * 1_000_000_000u128 / u128::from(freq);
+        u64::try_from(ns).unwrap_or(u64::MAX)
+    }
+}
+
 /// Monotonic nanoseconds from an unspecified origin: read only on contended slow paths and
 /// timed waits, never on an uncontended lock acquire/release.
 pub(crate) fn monotonic_ns() -> u64 {
@@ -125,7 +157,11 @@ pub(crate) fn monotonic_ns() -> u64 {
     {
         macos_clock::now_ns()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_clock::now_ns()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         0
     }
@@ -257,15 +293,71 @@ impl Word {
         };
     }
 
+    #[cfg(all(not(blaze_check), target_os = "windows"))]
+    pub fn wait(&self, expected: u32, within: Option<Duration>) -> bool {
+        use blaze_sys::windows::{ParkOutcome, park, threading::INFINITE};
+
+        match within {
+            None => match park(&self.value, expected, INFINITE) {
+                Ok(ParkOutcome::Woken) | Ok(ParkOutcome::TimedOut) => false,
+                Err(err) => panic!(
+                    "a lock's word: WaitOnAddress failed with Windows error {} (rule no-fallback: a lock's wait has no other way)",
+                    err.code()
+                ),
+            },
+            Some(limit) => {
+                if limit.is_zero() {
+                    return match park(&self.value, expected, 0) {
+                        Ok(ParkOutcome::Woken) => false,
+                        Ok(ParkOutcome::TimedOut) => true,
+                        Err(err) => panic!(
+                            "a lock's word: WaitOnAddress failed with Windows error {} (rule no-fallback: a lock's wait has no other way)",
+                            err.code()
+                        ),
+                    };
+                }
+                // Never pass `INFINITE` (`u32::MAX`) for a finite timeout: chunk waits longer than
+                // `u32::MAX - 1` ms (~49.7 days) and round sub-millisecond waits up to 1 ms.
+                const MAX_FINITE_MS: u32 = INFINITE - 1;
+                let mut remaining_ms = limit.as_nanos().div_ceil(1_000_000);
+                loop {
+                    let step_ms = u32::try_from(remaining_ms).unwrap_or(MAX_FINITE_MS).min(MAX_FINITE_MS);
+                    match park(&self.value, expected, step_ms) {
+                        Ok(ParkOutcome::Woken) => return false,
+                        Ok(ParkOutcome::TimedOut) => {
+                            remaining_ms = remaining_ms.saturating_sub(u128::from(step_ms));
+                            if remaining_ms == 0 {
+                                return true;
+                            }
+                        }
+                        Err(err) => panic!(
+                            "a lock's word: WaitOnAddress failed with Windows error {} (rule no-fallback: a lock's wait has no other way)",
+                            err.code()
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(not(blaze_check), target_os = "windows"))]
+    pub fn wake(&self, all: bool) {
+        if all {
+            blaze_sys::windows::unpark_all(&self.value);
+        } else {
+            blaze_sys::windows::unpark(&self.value);
+        }
+    }
+
     /// Targets without a futex/address wait: spin-pause and let the caller's loop re-check.
-    #[cfg(all(not(blaze_check), not(any(target_os = "linux", target_os = "macos"))))]
+    #[cfg(all(not(blaze_check), not(any(target_os = "linux", target_os = "macos", target_os = "windows"))))]
     pub fn wait(&self, expected: u32, within: Option<Duration>) -> bool {
         _ = (expected, within);
         core::hint::spin_loop();
         false
     }
 
-    #[cfg(all(not(blaze_check), not(any(target_os = "linux", target_os = "macos"))))]
+    #[cfg(all(not(blaze_check), not(any(target_os = "linux", target_os = "macos", target_os = "windows"))))]
     pub fn wake(&self, all: bool) {
         _ = all;
     }

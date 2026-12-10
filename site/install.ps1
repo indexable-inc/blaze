@@ -8,13 +8,14 @@
     aarch64-pc-windows-msvc) from https://blaze-releases.ix.dev (or GitHub Releases
     when -Source github is requested), verifies its SHA-256 checksum against the
     published SHA256SUMS, installs blaze.exe and its helper binaries into
-    %BLAZE_HOME%\bin (default: %USERPROFILE%\.blaze\bin), syncs any bundled
-    toolchain shelf, and adds that folder to the current user's PATH.
+    -InstallDir (or %BLAZE_HOME%\bin, default: %USERPROFILE%\.blaze\bin), syncs
+    any bundled toolchain shelf, and adds that folder to the current user's PATH.
 
     Usage:
       irm https://ix.dev/blaze/install.ps1 | iex
       & ([scriptblock]::Create((irm https://ix.dev/blaze/install.ps1))) -Channel canary
       & ([scriptblock]::Create((irm https://ix.dev/blaze/install.ps1))) -Version 0.2
+      & ([scriptblock]::Create((irm https://ix.dev/blaze/install.ps1))) -InstallDir C:\tools\blaze
       & ([scriptblock]::Create((irm https://ix.dev/blaze/install.ps1))) -Source github
 
     Environment variables (matching site/install.sh):
@@ -24,7 +25,8 @@
       BLAZE_CHANNEL         'stable' (default) or 'canary'
       BLAZE_VERSION         Specific release version (e.g. '0.2' or 'v0.2.0')
       BLAZE_HOME            Installation root (default: %USERPROFILE%\.blaze)
-      BLAZE_ARCHIVE         Local .zip, .tar.gz, or .tar.xz release archive to install directly
+      BLAZE_INSTALL_DIR     Override binary install directory (same as -InstallDir)
+      BLAZE_ARCHIVE         Local .zip, .tar.gz, .tar.xz, or .exe.gz release asset to install directly
       BLAZE_NO_TOOLCHAIN    Set to '1' to skip initial toolchain warm-up
       BLAZE_NO_COMPLETIONS  Set to '1' to skip installing shell completions
 
@@ -39,6 +41,7 @@
 param(
     [string]$Version = $env:BLAZE_VERSION,
     [string]$Channel = $env:BLAZE_CHANNEL,
+    [string]$InstallDir = $env:BLAZE_INSTALL_DIR,
     [ValidateSet('releases', 'github')]
     [string]$Source = $(if ($env:BLAZE_RELEASE_SOURCE) { $env:BLAZE_RELEASE_SOURCE } else { 'releases' }),
     [switch]$NoToolchain,
@@ -157,6 +160,25 @@ function Verify-Sha256([string]$FilePath, [string]$ExpectedHash, [string]$AssetL
     }
 }
 
+function Expand-GzipFile([string]$SourcePath, [string]$DestinationPath) {
+    $InStream = [System.IO.File]::OpenRead($SourcePath)
+    try {
+        $GzStream = New-Object System.IO.Compression.GZipStream($InStream, [System.IO.Compression.CompressionMode]::Decompress)
+        try {
+            $OutStream = [System.IO.File]::Create($DestinationPath)
+            try {
+                $GzStream.CopyTo($OutStream)
+            } finally {
+                $OutStream.Dispose()
+            }
+        } finally {
+            $GzStream.Dispose()
+        }
+    } finally {
+        $InStream.Dispose()
+    }
+}
+
 # Create isolated temp directory.
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("blaze-install-" + [System.Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
@@ -166,6 +188,8 @@ try {
     $Shown = 'blaze'
     $AssetPath = ''
     $AssetName = ''
+    $ReleaseBaseUrl = ''
+    $ReleaseSums = @{}
     $Headers = @{ 'User-Agent' = 'blaze-install-ps1' }
 
     if ($ArchiveOverride) {
@@ -211,7 +235,15 @@ try {
         }
 
         $Sums = Parse-Sha256Sums (Get-Content -LiteralPath $SumsPath -Raw)
-        $Candidates = @("blaze-$Tag-$Target.zip", "blaze-$Tag-$Target.tar.xz", "blaze-$Tag-$Target.tar.gz")
+        $ReleaseSums = $Sums
+        $ReleaseBaseUrl = "$Releases/$Tag"
+        $Candidates = @(
+            "blaze-$Tag-$Target.zip",
+            "blaze-$Tag-$Target.tar.xz",
+            "blaze-$Tag-$Target.tar.gz",
+            "blaze-$Tag-$Target.exe.gz",
+            "blaze-$Tag-$Target.gz"
+        )
         $WantHash = ''
         foreach ($cand in $Candidates) {
             if ($Sums.ContainsKey($cand)) {
@@ -303,7 +335,15 @@ try {
                     "Check https://github.com/$Repo/releases/tag/$Tag or follow https://github.com/$Repo/issues/1389."
             }
             $Sums = Parse-Sha256Sums (Get-Content -LiteralPath $SumsPath -Raw)
-            foreach ($cand in @("blaze-$Tag-$Target.zip", "blaze-$Tag-$Target.tar.xz", "blaze-$Tag-$Target.tar.gz")) {
+            $ReleaseSums = $Sums
+            $ReleaseBaseUrl = $BaseUrl
+            foreach ($cand in @(
+                "blaze-$Tag-$Target.zip",
+                "blaze-$Tag-$Target.tar.xz",
+                "blaze-$Tag-$Target.tar.gz",
+                "blaze-$Tag-$Target.exe.gz",
+                "blaze-$Tag-$Target.gz"
+            )) {
                 if ($Sums.ContainsKey($cand)) {
                     $AssetName = $cand
                     $WantHash = $Sums[$cand]
@@ -328,7 +368,7 @@ try {
         Verify-Sha256 -FilePath $AssetPath -ExpectedHash $WantHash -AssetLabel $AssetName
     }
 
-    # Unpack archive (.zip via Expand-Archive, .tar.gz/.tar.xz via Windows built-in tar.exe).
+    # Unpack release asset (.zip, .tar.gz/.tar.xz, or single-file .exe.gz/.gz).
     $UnpackDir = Join-Path $TempDir 'unpacked'
     New-Item -ItemType Directory -Path $UnpackDir -Force | Out-Null
     Step "extracting $AssetName"
@@ -343,8 +383,31 @@ try {
         if ($LASTEXITCODE -ne 0) {
             Fail "tar.exe failed to unpack $AssetName (exit code $LASTEXITCODE)."
         }
+    } elseif ($AssetName.EndsWith('.gz', [System.StringComparison]::OrdinalIgnoreCase)) {
+        Expand-GzipFile -SourcePath $AssetPath -DestinationPath (Join-Path $UnpackDir 'blaze.exe')
+        # Download any optional single-file sidecars listed in SHA256SUMS (matching site/install.sh).
+        if ($ReleaseBaseUrl -and $ReleaseSums.Count -gt 0) {
+            foreach ($Helper in @('blaze-launcher', 'blaze-fact-shim')) {
+                $HelperAsset = ''
+                foreach ($Suffix in @('.exe.gz', '.gz')) {
+                    $CandHelper = "$Helper-$Tag-$Target$Suffix"
+                    if ($ReleaseSums.ContainsKey($CandHelper)) {
+                        $HelperAsset = $CandHelper
+                        break
+                    }
+                }
+                if ($HelperAsset) {
+                    $HelperPath = Join-Path $TempDir $HelperAsset
+                    $HelperUrl = "$ReleaseBaseUrl/$HelperAsset"
+                    Step "downloading $HelperUrl"
+                    Invoke-WebRequest -Uri $HelperUrl -OutFile $HelperPath -Headers $Headers -UseBasicParsing -TimeoutSec 180
+                    Verify-Sha256 -FilePath $HelperPath -ExpectedHash $ReleaseSums[$HelperAsset] -AssetLabel $HelperAsset
+                    Expand-GzipFile -SourcePath $HelperPath -DestinationPath (Join-Path $UnpackDir "$Helper.exe")
+                }
+            }
+        }
     } else {
-        Fail "unsupported archive format '$AssetName'." 'Expected a .zip or .tar.gz blaze release archive.'
+        Fail "unsupported archive format '$AssetName'." 'Expected a .zip, .tar.gz, .tar.xz, or .exe.gz blaze release asset.'
     }
 
     # Locate folder containing blaze.exe (either top-level or single nested release folder).
@@ -370,7 +433,7 @@ try {
         Fail 'could not determine installation directory: BLAZE_HOME, USERPROFILE, and LOCALAPPDATA are all unset.'
     }
 
-    $BinDir = Join-Path $BlazeHome 'bin'
+    $BinDir = if ($InstallDir) { [System.IO.Path]::GetFullPath($InstallDir) } else { Join-Path $BlazeHome 'bin' }
     New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
 
     function Install-File([string]$SrcFile, [string]$DestName) {

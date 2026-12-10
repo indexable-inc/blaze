@@ -236,14 +236,17 @@ mod a64 {
         0xB900_0000 | ((off / 4) << 10) | (rn << 5) | rt
     }
     /// `ldr x<rt>, [x<rn>, #<off>]`: `off` a multiple of 8 below 32768.
+    #[cfg(unix)]
     pub(super) const fn ldr_x(rt: u32, rn: u32, off: u32) -> u32 {
         0xF940_0000 | ((off / 8) << 10) | (rn << 5) | rt
     }
     /// `strb w<rt>, [x<rn>]`.
+    #[cfg(unix)]
     pub(super) const fn strb(rt: u32, rn: u32) -> u32 {
         0x3900_0000 | (rn << 5) | rt
     }
     /// `add x<rd>, x<rn>, #<imm12>` (`shift12`: `imm12` shifted left 12). Sets no flags.
+    #[cfg(unix)]
     pub(super) const fn add_imm(rd: u32, rn: u32, imm12: u32, shift12: bool) -> u32 {
         0x9100_0000 | ((shift12 as u32) << 22) | (imm12 << 10) | (rn << 5) | rd
     }
@@ -252,6 +255,7 @@ mod a64 {
         0x5100_0000 | (imm12 << 10) | (rn << 5) | rd
     }
     /// `and x<rd>, x<rn>, #~7` (logical immediate N=1, immr=61, imms=60). Sets no flags.
+    #[cfg(unix)]
     pub(super) const fn and_not7(rd: u32, rn: u32) -> u32 {
         0x9240_0000 | (61 << 16) | (60 << 10) | (rn << 5) | rd
     }
@@ -266,23 +270,29 @@ mod a64 {
     pub(super) const fn br(rn: u32) -> u32 {
         0xD61F_0000 | (rn << 5)
     }
+    #[cfg(unix)]
     pub(super) const fn b(delta: i64) -> u32 {
         0x1400_0000 | (((delta >> 2) as u32) & 0x03ff_ffff)
     }
+    #[cfg(unix)]
     pub(super) const fn adr_here(rd: u32) -> u32 {
         0x1000_0000 | rd
     }
     /// `udf #0`: the padding after a stub's last branch, which nothing reaches.
+    #[cfg(unix)]
     pub(super) const UDF: u32 = 0;
     /// `mrs x<rt>, <sysreg>`: `sysreg` is the instruction with Rt = 0 ([`TPIDRRO_EL0`],
     /// [`TPIDR_EL0`]), so the register is never left out of the word.
+    #[cfg(unix)]
     pub(super) const fn mrs(rt: u32, sysreg: u32) -> u32 {
         sysreg | rt
     }
     /// `mrs x0, TPIDRRO_EL0` (op0 3, op1 3, CRn 13, CRm 0, op2 3): Rt is or-ed in by [`mrs`].
+    #[cfg(unix)]
     #[cfg_attr(target_os = "linux", allow(dead_code, reason = "macOS's thread register"))]
     pub(super) const TPIDRRO_EL0: u32 = 0xd53b_d060;
     /// `mrs x0, TPIDR_EL0` (op2 2): Rt is or-ed in by [`mrs`].
+    #[cfg(unix)]
     #[cfg_attr(target_os = "macos", allow(dead_code, reason = "Linux's thread register"))]
     pub(super) const TPIDR_EL0: u32 = 0xd53b_d040;
 }
@@ -347,7 +357,7 @@ pub fn count(at: u64, counter: u64, body: u64) -> Result<[u8; COUNT_STUB], OutOf
 /// and x17 only, and no flags; a `slot` of [`MARK_SLOTS`] or more is refused.
 ///
 /// adapted from makepad/relax (MIT), libs/relax/backend/src/arm64.rs (`entry_thunk`).
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64"))]
 pub fn mark(at: u64, tp_off: u32, slot: u32, body: u64) -> Result<[u8; MARK_STUB], OutOfReach> {
     use a64::*;
 
@@ -394,14 +404,14 @@ pub fn mark(at: u64, tp_off: u32, slot: u32, body: u64) -> Result<[u8; MARK_STUB
 
 /// A hook stub at `at`: `adr x16, .; b entry; .quad 0; .quad body`. The branch is near (±128 MiB):
 /// `entry` is [`hook_entry`] or a [`veneer`] to it in the same mapping.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64"))]
 pub fn hook_stub(at: u64, entry: u64, body: u64) -> Result<[u8; HOOK_STUB], OutOfReach> {
     hook_stub_slot(at, entry, 0, body)
 }
 
 /// A hook stub at `at` carrying its `slot` id at offset 8 so [`hook_resolve`] identifies the
 /// slot in one load with no table lookup: `adr x16, .; b entry; .quad slot; .quad body`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64"))]
 pub fn hook_stub_slot(at: u64, entry: u64, slot: u32, body: u64) -> Result<[u8; HOOK_STUB], OutOfReach> {
     use a64::*;
 
@@ -419,7 +429,7 @@ pub fn hook_stub_slot(at: u64, entry: u64, slot: u32, body: u64) -> Result<[u8; 
 
 /// An entry+exit span stub at `at` carrying its `slot` id at offset 8:
 /// `adr x16, .; b entry; .quad slot; .quad body`, where `entry` is [`span_entry`] or a veneer.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64"))]
 pub fn span_stub(at: u64, entry: u64, slot: u32, body: u64) -> Result<[u8; SPAN_STUB], OutOfReach> {
     hook_stub_slot(at, entry, slot, body)
 }
@@ -429,7 +439,7 @@ pub fn span_stub(at: u64, entry: u64, slot: u32, body: u64) -> Result<[u8; SPAN_
 /// a veneer. Wraps `__rust_alloc`, `__rust_dealloc`, `__rust_realloc`, or `__rust_alloc_zeroed`
 /// (and their `__rdl_*` defaults) so every Rust allocator — `System`, `jemalloc`, `mimalloc`, or
 /// custom `#[global_allocator]` — emits live telemetry with zero code changes.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64"))]
 pub fn alloc_stub(
     at: u64,
     entry: u64,
@@ -446,7 +456,7 @@ pub fn alloc_stub(
 /// # Safety
 ///
 /// Reached only by a branch from [`alloc_stub`] (directly or via [`veneer`]) with `x16 = stub`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64"))]
 #[unsafe(naked)]
 pub unsafe extern "C" fn alloc_entry() {
     core::arch::naked_asm!(
@@ -460,7 +470,7 @@ pub unsafe extern "C" fn alloc_entry() {
     );
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64"))]
 extern "C" fn alloc_dispatch(a0: usize, a1: usize, a2: usize, a3: usize, stub: usize) -> usize {
     use blaze_launch::telemetry::{AllocHookKind, AllocOp, Event};
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -535,7 +545,7 @@ extern "C" fn alloc_dispatch(a0: usize, a1: usize, a2: usize, a3: usize, stub: u
 /// A veneer: `ldr x17, .+8; br x17; .quad target`, for a branch whose target is beyond
 /// ±128 MiB. It writes x17 alone, so x16 (a hook stub's own address) passes through it.
 /// The island of veneers per code-area span that the linker places is built on this.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64"))]
 pub fn veneer(target: u64) -> [u8; VENEER] {
     use a64::*;
     let mut bytes = [0u8; VENEER];
@@ -557,7 +567,7 @@ pub fn veneer(target: u64) -> [u8; VENEER] {
 /// Reached only by a branch from a hook stub ([`hook_stub`]), directly or through a
 /// [`veneer`]: x16 is the stub's address and x30 the caller's return address. It does not
 /// follow the C convention on entry or exit.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64"))]
 #[unsafe(naked)]
 pub unsafe extern "C" fn hook_entry() {
     core::arch::naked_asm!(
@@ -602,13 +612,13 @@ pub unsafe extern "C" fn hook_entry() {
 }
 
 /// How many times [`hook_resolve`] ran, for the tests.
-#[cfg(all(test, target_arch = "aarch64"))]
+#[cfg(all(test, unix, target_arch = "aarch64"))]
 static HOOKED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// What a hook stub calls: `stub` is the stub's address, `retaddr` the caller's return address.
 /// Reads the embedded slot id from `[stub + 8]` and pushes a [`crate::telemetry::EventKind::HookHit`]
 /// into the active shared-memory telemetry ring. Stores no slot word.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64"))]
 extern "C" fn hook_resolve(stub: usize, retaddr: usize) {
     // SAFETY: `stub` is a live 24-byte `hook_stub_slot` whose bytes `8..16` hold `u64::from(slot)`.
     let slot = unsafe { ((stub + 8) as *const u64).read() } as u32;
@@ -633,7 +643,7 @@ extern "C" fn hook_resolve(stub: usize, retaddr: usize) {
 /// # Safety
 ///
 /// Reached only from a [`span_stub`] (`x16 = stub`, `x30 = caller's return address`).
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64"))]
 #[unsafe(naked)]
 pub unsafe extern "C" fn span_entry() {
     core::arch::naked_asm!(
@@ -687,7 +697,7 @@ pub unsafe extern "C" fn span_entry() {
 /// # Safety
 ///
 /// Reached only via a callee returning after [`span_entry`] installed `x30 = span_exit`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64"))]
 #[unsafe(naked)]
 pub unsafe extern "C" fn span_exit() {
     core::arch::naked_asm!(
@@ -723,12 +733,12 @@ pub unsafe extern "C" fn span_exit() {
 /// The thread's shadow stack of spans: the language's thread-local (no destructor: a
 /// `ShadowStack` is plain words, so it is reachable to the thread's last instruction, as the
 /// `std::thread_local!` with a const initializer it replaces was).
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64"))]
 #[thread_local]
 static SHADOW: core::cell::RefCell<blaze_launch::telemetry::ShadowStack> =
     core::cell::RefCell::new(blaze_launch::telemetry::ShadowStack::new());
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64"))]
 extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize {
     // SAFETY: `stub` is a live 24-byte `span_stub` whose bytes `8..16` hold `u64::from(slot)`.
     let slot = blaze_launch::Slot(unsafe { ((stub + 8) as *const u64).read() } as u32);
@@ -767,7 +777,7 @@ extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64"))]
 extern "C" fn span_leave(current_sp: usize) -> usize {
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
@@ -802,9 +812,17 @@ extern "C" fn span_leave(current_sp: usize) -> usize {
     }
 }
 
-/// Ends this launcher process with `SIGABRT` from one shared site.
+/// Ends this launcher process with `SIGABRT` / Windows abort from one shared site.
+#[cfg_attr(windows, expect(dead_code, reason = "shared abort site used by Unix 2-process run_mode and unwind hooks"))]
 pub(crate) fn abort_process() -> ! {
-    blaze_sys::posix::signal::abort()
+    #[cfg(unix)]
+    {
+        blaze_sys::posix::signal::abort()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        blaze_sys::windows::threading::abort()
+    }
 }
 
 /// Restores every `[fp + 8] == span_exit` saved return address on the current thread's AArch64
@@ -812,7 +830,7 @@ pub(crate) fn abort_process() -> ! {
 /// emits [`crate::telemetry::EventKind::SpanUnwound`] events. Called right before
 /// `_Unwind_RaiseException` so libunwind walks authentic return addresses with zero custom
 /// unwinder hacks.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64"))]
 pub fn restore_unwind_frames() -> usize {
     const MAX_FRAMES: usize = 512;
     let exit_addr = span_exit as *const () as usize as u64;
@@ -888,7 +906,7 @@ pub fn restore_unwind_frames() -> usize {
 /// # Safety
 ///
 /// Called with the standard Itanium ABI `_Unwind_Exception` pointer.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64"))]
 pub unsafe extern "C" fn unwind_raise_exception(exception: *mut core::ffi::c_void) -> core::ffi::c_int {
     let _ = restore_unwind_frames();
     // SAFETY: `RTLD_DEFAULT` searches loaded images for the system's `_Unwind_RaiseException`.
@@ -915,6 +933,7 @@ pub unsafe extern "C" fn unwind_raise_exception(exception: *mut core::ffi::c_voi
 /// [`blaze_run::oscall::resolve_path`] and classified by [`blaze_run::oscall::classify_checkout_op`]
 /// so **no host absolute path ever leaks into a [`blaze_run::postings::ReadName`]**.
 /// `CLOCK_MONOTONIC` / CPU clocks are `Rule::Own`; `CLOCK_REALTIME` marks `NotKept::Clock`.
+#[cfg(unix)]
 pub mod test_reads {
     use core::ffi::{CStr, c_char, c_int, c_uint};
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -1483,7 +1502,7 @@ pub mod test_reads {
     }
 }
 
-#[cfg(all(test, target_arch = "aarch64"))]
+#[cfg(all(test, unix, target_arch = "aarch64"))]
 mod tests {
     #[cfg(target_os = "macos")]
     use blaze_sys::posix::thread;

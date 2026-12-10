@@ -164,7 +164,12 @@ pub fn current_thread_stack_bytes() -> Option<usize> {
             .ok()
             .map(|range| range.high.saturating_sub(range.low))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        let (low, high) = blaze_sys::windows::threading::current_thread_stack_limits();
+        Some(high.saturating_sub(low))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         None
     }
@@ -189,6 +194,7 @@ pub(crate) fn should_use_large_entry_thread(
 
 /// Reads an optional `"1"` opt-out flag (`BLAZE_JIT_MAIN_THREAD`) on the single initial thread
 /// before launcher worker threads start.
+#[cfg(unix)]
 fn jit_main_thread_forced() -> bool {
     // SAFETY: static NUL-terminated C string read while single-threaded before worker spawn.
     let ptr = unsafe { blaze_sys::posix::proc::getenv(c"BLAZE_JIT_MAIN_THREAD".as_ptr()) };
@@ -689,6 +695,7 @@ pub enum RunModeError {
     /// The self-contained bundle archive (`BZBA01`) failed structural decoding or integrity verification.
     BundleArchive(blaze_launch::bundle_archive::BundleArchiveError),
     /// An embedded native library inside a self-contained bundle could not be verified, materialized, or opened.
+    #[cfg(unix)]
     BundleNative(crate::bundle_native::BundleNativeError),
 }
 
@@ -836,6 +843,7 @@ impl fmt::Display for RunModeError {
             RunModeError::BundleArchive(why) => {
                 write!(f, "bundle archive (BZBA01) failed: {why}")
             }
+            #[cfg(unix)]
             RunModeError::BundleNative(why) => {
                 write!(f, "bundle native library failed: {why}")
             }
@@ -3156,79 +3164,133 @@ impl RecordFiles for Folder<'_> {
 
 impl RecordSource for Folder<'_> {
     fn bytes(&self, id: RecordId) -> Result<&[u8], RunModeError> {
-        use blaze_sys::posix::{io, proc};
-        use blaze_sys::{Errno, Path};
+        #[cfg(unix)]
+        {
+            use blaze_sys::posix::{io, proc};
+            use blaze_sys::{Errno, Path};
 
-        let mut path = [0u8; PATH_MOST];
-        crate::native_lib::record_path(self.path, id, &mut path)?;
-        let missing = |errno| RunModeError::Missing { record: id, errno };
-        let cpath = core::ffi::CStr::from_bytes_until_nul(&path).map_err(|_| missing(i32::from(Errno::Inval.raw())))?;
-        let fd = io::open(Path::new(cpath), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0)
-            .map_err(|err| missing(i32::from(err.raw())))?;
-        let stat = proc::stat_fd(fd.fd()).map_err(|err| missing(i32::from(err.raw())))?;
-        let size = usize::try_from(stat.st_size).unwrap_or(0);
-        if size == 0 {
-            return Err(missing(i32::from(Errno::Inval.raw())));
+            let mut path = [0u8; PATH_MOST];
+            crate::native_lib::record_path(self.path, id, &mut path)?;
+            let missing = |errno| RunModeError::Missing { record: id, errno };
+            let cpath = core::ffi::CStr::from_bytes_until_nul(&path).map_err(|_| missing(i32::from(Errno::Inval.raw())))?;
+            let fd = io::open(Path::new(cpath), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0)
+                .map_err(|err| missing(i32::from(err.raw())))?;
+            let stat = proc::stat_fd(fd.fd()).map_err(|err| missing(i32::from(err.raw())))?;
+            let size = usize::try_from(stat.st_size).unwrap_or(0);
+            if size == 0 {
+                return Err(missing(i32::from(Errno::Inval.raw())));
+            }
+            // SAFETY: a fresh read-only private mapping of a file this process opened;
+            // nothing else is at the address the kernel picks.
+            let at = unsafe { io::mmap(None, size, io::Prot::READ, io::MapFlags::PRIVATE, Some(fd.fd()), 0) }
+                .map_err(|err| missing(i32::from(err.raw())))?;
+            // Closes the descriptor opened above; a mapping outlives it.
+            drop(fd);
+            // SAFETY: `size` readable bytes at `at`, a mapping never unmapped and never written
+            // (private, read-only): valid for any lifetime.
+            let bytes: &[u8] = unsafe { core::slice::from_raw_parts(at.as_ptr(), size) };
+            let got = blaze_blake3::hash(bytes);
+            if got != id.0 {
+                return Err(RunModeError::Hash { record: id, got });
+            }
+            Ok(bytes)
         }
-        // SAFETY: a fresh read-only private mapping of a file this process opened;
-        // nothing else is at the address the kernel picks.
-        let at = unsafe { io::mmap(None, size, io::Prot::READ, io::MapFlags::PRIVATE, Some(fd.fd()), 0) }
-            .map_err(|err| missing(i32::from(err.raw())))?;
-        // Closes the descriptor opened above; a mapping outlives it.
-        drop(fd);
-        // SAFETY: `size` readable bytes at `at`, a mapping never unmapped and never written
-        // (private, read-only): valid for any lifetime.
-        let bytes: &[u8] = unsafe { core::slice::from_raw_parts(at.as_ptr(), size) };
-        let got = blaze_blake3::hash(bytes);
-        if got != id.0 {
-            return Err(RunModeError::Hash { record: id, got });
+        #[cfg(target_os = "windows")]
+        {
+            let mut path = [0u8; PATH_MOST];
+            let len = crate::native_lib::record_path(self.path, id, &mut path)?;
+            let missing = |errno| RunModeError::Missing { record: id, errno };
+            let path_str = core::str::from_utf8(&path[..len]).map_err(|_| missing(87))?;
+            let bytes = std::fs::read(path_str)
+                .map_err(|err| missing(err.raw_os_error().unwrap_or(2)))?;
+            if bytes.is_empty() {
+                return Err(missing(87));
+            }
+            let got = blaze_blake3::hash(bytes.as_slice());
+            if got != id.0 {
+                return Err(RunModeError::Hash { record: id, got });
+            }
+            Ok(std::boxed::Box::leak(bytes.into_boxed_slice()))
         }
-        Ok(bytes)
     }
 
-    /// Reads record `id` into `scratch` via `read(2)` and closes the descriptor immediately —
+    /// Reads record `id` into `scratch` and closes the file handle immediately —
     /// avoiding leaking a permanent `mmap` VMA and 16 KiB macOS page entry per loaded function.
     fn read_into<'a>(&'a self, id: RecordId, scratch: &'a mut std::vec::Vec<u8>) -> Result<&'a [u8], RunModeError> {
-        use blaze_sys::posix::{io, proc};
-        use blaze_sys::{Errno, Path};
+        #[cfg(unix)]
+        {
+            use blaze_sys::posix::{io, proc};
+            use blaze_sys::{Errno, Path};
 
-        let mut path = [0u8; PATH_MOST];
-        crate::native_lib::record_path(self.path, id, &mut path)?;
-        let missing = |errno| RunModeError::Missing { record: id, errno };
-        let cpath = core::ffi::CStr::from_bytes_until_nul(&path).map_err(|_| missing(i32::from(Errno::Inval.raw())))?;
-        let fd = io::open(Path::new(cpath), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0)
-            .map_err(|err| missing(i32::from(err.raw())))?;
-        let stat = proc::stat_fd(fd.fd()).map_err(|err| missing(i32::from(err.raw())))?;
-        let size = usize::try_from(stat.st_size).unwrap_or(0);
-        if size == 0 {
-            return Err(missing(i32::from(Errno::Inval.raw())));
-        }
-        scratch.resize(size, 0);
-        let mut filled = 0usize;
-        let mut read_err = 0i32;
-        while filled < size {
-            match io::read(fd.fd(), &mut scratch[filled..size]) {
-                Ok(0) => {
-                    read_err = i32::from(Errno::Io.raw());
-                    break;
-                }
-                Ok(n) => filled += n,
-                Err(Errno::Intr) => continue,
-                Err(err) => {
-                    read_err = i32::from(err.raw());
-                    break;
+            let mut path = [0u8; PATH_MOST];
+            crate::native_lib::record_path(self.path, id, &mut path)?;
+            let missing = |errno| RunModeError::Missing { record: id, errno };
+            let cpath = core::ffi::CStr::from_bytes_until_nul(&path).map_err(|_| missing(i32::from(Errno::Inval.raw())))?;
+            let fd = io::open(Path::new(cpath), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0)
+                .map_err(|err| missing(i32::from(err.raw())))?;
+            let stat = proc::stat_fd(fd.fd()).map_err(|err| missing(i32::from(err.raw())))?;
+            let size = usize::try_from(stat.st_size).unwrap_or(0);
+            if size == 0 {
+                return Err(missing(i32::from(Errno::Inval.raw())));
+            }
+            scratch.resize(size, 0);
+            let mut filled = 0usize;
+            let mut read_err = 0i32;
+            while filled < size {
+                match io::read(fd.fd(), &mut scratch[filled..size]) {
+                    Ok(0) => {
+                        read_err = i32::from(Errno::Io.raw());
+                        break;
+                    }
+                    Ok(n) => filled += n,
+                    Err(Errno::Intr) => continue,
+                    Err(err) => {
+                        read_err = i32::from(err.raw());
+                        break;
+                    }
                 }
             }
+            drop(fd);
+            if filled != size {
+                return Err(missing(read_err));
+            }
+            let got = blaze_blake3::hash(scratch.as_slice());
+            if got != id.0 {
+                return Err(RunModeError::Hash { record: id, got });
+            }
+            Ok(scratch.as_slice())
         }
-        drop(fd);
-        if filled != size {
-            return Err(missing(read_err));
+        #[cfg(target_os = "windows")]
+        {
+            use std::io::Read as _;
+
+            let mut path = [0u8; PATH_MOST];
+            let len = crate::native_lib::record_path(self.path, id, &mut path)?;
+            let missing = |errno| RunModeError::Missing { record: id, errno };
+            let path_str = core::str::from_utf8(&path[..len]).map_err(|_| missing(87))?;
+            let mut file = std::fs::File::open(path_str)
+                .map_err(|err| missing(err.raw_os_error().unwrap_or(2)))?;
+            let size = file
+                .metadata()
+                .ok()
+                .and_then(|meta| usize::try_from(meta.len()).ok())
+                .unwrap_or(0);
+            if size == 0 {
+                return Err(missing(87));
+            }
+            scratch.clear();
+            scratch.reserve(size);
+            file.read_to_end(scratch)
+                .map_err(|err| missing(err.raw_os_error().unwrap_or(2)))?;
+            if scratch.len() != size {
+                return Err(missing(29));
+            }
+            let got = blaze_blake3::hash(scratch.as_slice());
+            if got != id.0 {
+                return Err(RunModeError::Hash { record: id, got });
+            }
+            Ok(scratch.as_slice())
         }
-        let got = blaze_blake3::hash(scratch.as_slice());
-        if got != id.0 {
-            return Err(RunModeError::Hash { record: id, got });
-        }
-        Ok(scratch.as_slice())
     }
 }
 
@@ -3433,6 +3495,13 @@ pub struct NativeMemory<'a, B: Bind> {
     data_base: u64,
     /// The next free byte of the data area, from its base.
     data_next: usize,
+    /// Committed byte prefix of `data_base..data_base + DATA_BYTES` on Windows (reserved upfront
+    /// with `MEM_RESERVE`, committed on demand via `VirtualAlloc(MEM_COMMIT, PAGE_READWRITE)`).
+    #[cfg(windows)]
+    data_committed: usize,
+    /// Host page granularity for on-demand `VirtualAlloc(MEM_COMMIT)` in `data_base`.
+    #[cfg(windows)]
+    page_size: usize,
     /// The program's native library once loaded (`Act::Native`): from then on every C name not
     /// claimed by [`Bind::intercept`] is bound through its handle (`native_lib::bind`).
     natives: Option<crate::native_lib::DlNatives>,
@@ -3443,8 +3512,11 @@ pub struct NativeMemory<'a, B: Bind> {
     lazy_native_pending: bool,
     /// Shared veneers for `observe::hook_entry`, `observe::span_entry`, and `observe::alloc_entry`
     /// (reachable within ±128 MiB from every observe stub placed in the code area).
+    #[cfg(all(unix, target_arch = "aarch64"))]
     hook_veneer: u64,
+    #[cfg(all(unix, target_arch = "aarch64"))]
     span_veneer: u64,
+    #[cfg(all(unix, target_arch = "aarch64"))]
     alloc_veneer: u64,
     /// Emitted non-Count observe stubs per `(slot, kind)` with their run-view address (each emitted
     /// once; its trailing `.quad body` is updated atomically by `store_body_word`).
@@ -3464,14 +3536,28 @@ const DATA_BYTES: usize = 1 << 30;
 /// Maps the writable data area: read-write, zero, never executable, never unmapped (a static
 /// lives as long as the process).
 fn map_data() -> Result<u64, RunModeError> {
-    use blaze_sys::posix::io;
-    // SAFETY: a fresh anonymous private mapping at an address the kernel picks: nothing else
-    // is there, and no Rust object is aliased by it.
-    unsafe {
-        io::mmap(None, DATA_BYTES, io::Prot::READ | io::Prot::WRITE, io::MapFlags::PRIVATE | io::MapFlags::ANONYMOUS, None, 0)
+    #[cfg(unix)]
+    {
+        use blaze_sys::posix::io;
+        // SAFETY: a fresh anonymous private mapping at an address the kernel picks: nothing else
+        // is there, and no Rust object is aliased by it.
+        unsafe {
+            io::mmap(None, DATA_BYTES, io::Prot::READ | io::Prot::WRITE, io::MapFlags::PRIVATE | io::MapFlags::ANONYMOUS, None, 0)
+        }
+        .map(|at| at.as_ptr() as u64)
+        .map_err(|err| RunModeError::DataMap { errno: i32::from(err.raw()) })
     }
-    .map(|at| at.as_ptr() as u64)
-    .map_err(|err| RunModeError::DataMap { errno: i32::from(err.raw()) })
+    #[cfg(target_os = "windows")]
+    {
+        use blaze_sys::windows::memory::{Allocation, Protect, virtual_alloc};
+        // SAFETY: reserves fresh private address space chosen by Windows without committing
+        // physical pages upfront; `NativeMemory::ensure_data_committed` commits pages on demand.
+        unsafe {
+            virtual_alloc(core::ptr::null_mut(), DATA_BYTES, Allocation::RESERVE, Protect::NoAccess)
+        }
+        .map(|at| at.as_ptr() as u64)
+        .map_err(|err| RunModeError::DataMap { errno: err.code().cast_signed() })
+    }
 }
 
 impl<'a, B: Bind> NativeMemory<'a, B> {
@@ -3507,7 +3593,7 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
         init_batch
             .write_exec(layout.stubs, &crate::arch::stub_head(context, entry))
             .map_err(RunModeError::Sys)?;
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(unix, target_arch = "aarch64"))]
         let (hook_veneer, span_veneer, alloc_veneer) = {
             let hv_off = next;
             init_batch
@@ -3526,8 +3612,6 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
             next += crate::observe::VENEER;
             ((base + hv_off) as u64, (base + sv_off) as u64, (base + av_off) as u64)
         };
-        #[cfg(not(target_arch = "aarch64"))]
-        let (hook_veneer, span_veneer, alloc_veneer) = (0u64, 0u64, 0u64);
         let _ = init_batch.finish().map_err(RunModeError::Sys)?;
         let hot_next = layout.hot;
         let at = |offset: usize| (base + offset) as u64;
@@ -3561,16 +3645,61 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
             unwind,
             data_base,
             data_next: 0,
+            #[cfg(windows)]
+            data_committed: 0,
+            #[cfg(windows)]
+            page_size: page,
             natives: None,
             lazy_native_pending: false,
+            #[cfg(all(unix, target_arch = "aarch64"))]
             hook_veneer,
+            #[cfg(all(unix, target_arch = "aarch64"))]
             span_veneer,
+            #[cfg(all(unix, target_arch = "aarch64"))]
             alloc_veneer,
             observe_stubs: guard(cap::Vec::new(), alloc),
             count_stub_at: guard(cap::Vec::new(), alloc),
             count_counters: guard(cap::Vec::new(), alloc),
             tier_up_threshold: TIER_UP_CALL_THRESHOLD,
         })
+    }
+
+    /// Ensures `data_base..data_base + end` is backed by committed read-write pages.
+    fn ensure_data_committed(&mut self, end: usize) -> Result<(), RunModeError> {
+        #[cfg(not(windows))]
+        {
+            let _ = end;
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            if end <= self.data_committed {
+                return Ok(());
+            }
+            if end > DATA_BYTES {
+                return Err(RunModeError::DataFull {
+                    want: (end - self.data_next) as u64,
+                    left: DATA_BYTES.saturating_sub(self.data_next) as u64,
+                });
+            }
+            let commit_end = end.next_multiple_of(self.page_size).min(DATA_BYTES);
+            let delta = commit_end - self.data_committed;
+            let ptr = (self.data_base + self.data_committed as u64) as *mut core::ffi::c_void;
+            // SAFETY: `ptr..ptr + delta` lies inside this `NativeMemory`'s reserved `DATA_BYTES`
+            // region (`map_data`), has never been committed before, and no guest thread can read
+            // or write it before `reserve_data` / `load_image_bytes` publishes it.
+            unsafe {
+                blaze_sys::windows::memory::virtual_alloc(
+                    ptr,
+                    delta,
+                    blaze_sys::windows::memory::Allocation::COMMIT,
+                    blaze_sys::windows::memory::Protect::ReadWrite,
+                )
+            }
+            .map_err(|err| RunModeError::DataMap { errno: err.code().cast_signed() })?;
+            self.data_committed = commit_end;
+            Ok(())
+        }
     }
 
     fn at(&self, offset: usize) -> u64 {
@@ -3768,6 +3897,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
         if end > DATA_BYTES {
             return Err(RunModeError::DataFull { want: len as u64, left: (DATA_BYTES - self.data_next) as u64 });
         }
+        self.ensure_data_committed(end)?;
         self.data_next = end;
         Ok(self.data_base + at as u64)
     }
@@ -3847,11 +3977,11 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     stub_at[slot.index()] = at;
                     Ok(at)
                 }
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(not(all(unix, target_arch = "aarch64")))]
                 ObserveKind::Hook | ObserveKind::Span | ObserveKind::Alloc(_) | ObserveKind::Mark => {
-                    Err(RunModeError::NotBuilt { what: "hook, span, alloc and mark observe stubs on x86-64" })
+                    Err(RunModeError::NotBuilt { what: "hook, span, alloc and mark observe stubs on this platform" })
                 }
-                #[cfg(target_arch = "aarch64")]
+                #[cfg(all(unix, target_arch = "aarch64"))]
                 ObserveKind::Hook => {
                     let at = self.reserve(crate::observe::HOOK_STUB, 8)?;
                     let bytes = crate::observe::hook_stub_slot(at, self.hook_veneer, slot.0, 0)
@@ -3862,7 +3992,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     with alloc = *alloc { stubs.push((slot, kind, at)); }
                     Ok(at)
                 }
-                #[cfg(target_arch = "aarch64")]
+                #[cfg(all(unix, target_arch = "aarch64"))]
                 ObserveKind::Span => {
                     let at = self.reserve(crate::observe::SPAN_STUB, 8)?;
                     let bytes = crate::observe::span_stub(at, self.span_veneer, slot.0, 0)
@@ -3873,7 +4003,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     with alloc = *alloc { stubs.push((slot, kind, at)); }
                     Ok(at)
                 }
-                #[cfg(target_arch = "aarch64")]
+                #[cfg(all(unix, target_arch = "aarch64"))]
                 ObserveKind::Alloc(ak) => {
                     let at = self.reserve(crate::observe::ALLOC_STUB, 8)?;
                     let bytes = crate::observe::alloc_stub(at, self.alloc_veneer, ak, 0)
@@ -3884,7 +4014,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     with alloc = *alloc { stubs.push((slot, kind, at)); }
                     Ok(at)
                 }
-                #[cfg(target_arch = "aarch64")]
+                #[cfg(all(unix, target_arch = "aarch64"))]
                 ObserveKind::Mark => Err(RunModeError::NotBuilt {
                     what: "mark observe stubs in run_mode (use Count, Hook, Span, or Alloc)",
                 }),
@@ -4091,27 +4221,37 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     }
 }
 
-/// The driver's clock: `CLOCK_MONOTONIC`, read at its edge.
+/// The driver's clock: monotonic nanoseconds, read at its edge.
 fn now() -> Nanos {
-    match blaze_sys::posix::io::clock_gettime(blaze_sys::posix::io::ClockId::Monotonic) {
-        Ok(at) => Nanos(at.sec as u64 * 1_000_000_000 + at.nsec as u64),
-        Err(_) => Nanos(0),
+    #[cfg(unix)]
+    {
+        match blaze_sys::posix::io::clock_gettime(blaze_sys::posix::io::ClockId::Monotonic) {
+            Ok(at) => Nanos(at.sec as u64 * 1_000_000_000 + at.nsec as u64),
+            Err(_) => Nanos(0),
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Nanos(blaze_sys::windows::system::monotonic_nanos().unwrap_or(0))
     }
 }
 
 /// Writes `line` to standard error and ends the process with [`STOPPED`], without running the
 /// program's `atexit` functions (they are its code, and no code can come any more).
+#[cfg(unix)]
 fn stop_process(line: &[u8]) -> ! {
     let _ = blaze_sys::posix::io::write(blaze_sys::Fd::STDERR, line);
     blaze_sys::posix::signal::exit_now(STOPPED)
 }
 
 /// A line in a fixed buffer: the stop's words, made without allocating.
+#[cfg(unix)]
 struct Line {
     bytes: [u8; 1024],
     len: usize,
 }
 
+#[cfg(unix)]
 impl fmt::Write for Line {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         let room = self.bytes.len() - self.len;
@@ -4122,6 +4262,7 @@ impl fmt::Write for Line {
     }
 }
 
+#[cfg(unix)]
 fn stop_with(args: fmt::Arguments<'_>) -> ! {
     let mut line = Line { bytes: [0; 1024], len: 0 };
     let _ = fmt::Write::write_fmt(&mut line, args);
@@ -4131,6 +4272,7 @@ fn stop_with(args: fmt::Arguments<'_>) -> ! {
 }
 
 /// Writes all of `bytes` to the parent's socket, each part after a bounded wait for room.
+#[cfg(unix)]
 fn send(fd: i32, mut bytes: &[u8]) -> Result<(), RunModeError> {
     use blaze_sys::posix::io;
     use blaze_sys::{Errno, Fd, Timespec};
@@ -4182,6 +4324,7 @@ fn send(fd: i32, mut bytes: &[u8]) -> Result<(), RunModeError> {
 /// The socket's reader: each read's bytes, and a tick each time [`TICK_MS`] passes with none,
 /// onto the control thread's queue. A tick is an empty `Event::Frame` (a read never gives one:
 /// zero bytes is the end, sent as `Event::Closed`).
+#[cfg(unix)]
 fn read_socket(fd: i32, shared: std::sync::Arc<crate::table::Shared>) {
     use blaze_sys::posix::io;
     use blaze_sys::{Errno, Fd, Timespec};
@@ -4244,6 +4387,7 @@ fn read_socket(fd: i32, shared: std::sync::Arc<crate::table::Shared>) {
 }
 
 /// The text `Event::Closed` carries (table.rs's form is a `String`).
+#[cfg(unix)]
 fn format_errno(call: &str, errno: i32) -> String {
     let mut text = String::new();
     let _ = fmt::Write::write_fmt(&mut text, format_args!("{call} on the parent's socket ended (errno {errno})"));
@@ -4294,6 +4438,7 @@ pub fn parse_native_start(raw: &[u8]) -> Result<NativeStart, EntryRefused> {
 /// [`NativeStart::Lazy`], the entry starts immediately and the library loads on demand if the
 /// parent sends `Down::Native` for that exact record mid-run. `None`: nothing waits and nothing
 /// is opened.
+#[cfg(unix)]
 #[expect(clippy::too_many_arguments, reason = "the run's edge: each argument one handle or fact of it")]
 pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
     fd: std::os::fd::OwnedFd,
@@ -4518,6 +4663,7 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
 
 /// The process's own `argc` and `argv`, built in `blaze_launch::KEPT` for the process's life
 /// and shared by `Handed::CMain` and Linux native-library initializers (`native_lib::run_inits`).
+#[cfg(unix)]
 pub(crate) fn process_args() -> (core::ffi::c_int, *const *const core::ffi::c_char) {
     use core::ffi::{c_char, c_int};
     use std::os::unix::ffi::OsStringExt;
@@ -4560,7 +4706,7 @@ enum EntryExit {
 /// without invoking host `panic_unwind::__rust_panic_cleanup` (which would reject the guest's
 /// `CANARY` with `"fatal runtime error: Rust cannot catch foreign exceptions, aborting"`) or
 /// `_Unwind_DeleteException` (which would invoke guest `__rust_drop_panic`).
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn call_entry(thunk: u64, handed: Handed) -> EntryExit {
     let (argc, argv) = match handed {
         Handed::CMain => process_args(),
@@ -4645,6 +4791,7 @@ fn call_entry_with(thunk: u64, handed: Handed, argc: core::ffi::c_int, argv: *co
 /// nothing before tiers, piece 14), so a hang's report can say how many there were.
 static THREAD_EVENTS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(unix)]
 pub use crate::bundle_mmap::{
     BundleStamp, BundleVerifyOutcome, MmapBundleSlice, VerifiedBundleProof,
 };
@@ -4653,6 +4800,7 @@ pub use crate::bundle_mmap::{
 ///
 /// Requires `&MmapBundleSlice` and `&VerifiedBundleProof` by construction so standalone bundle
 /// launch cannot heap-copy or skip boot-scoped verification (Rule 51, Rule 54, Rule 74).
+#[cfg(unix)]
 pub fn bundle_start(bundle: &MmapBundleSlice, _proof: &VerifiedBundleProof) -> Result<Start, RunModeError> {
     let archive = blaze_launch::bundle_archive::BundleArchiveView::decode(bundle.as_bytes())
         .map_err(RunModeError::BundleArchive)?;
@@ -4673,6 +4821,7 @@ pub fn bundle_start(bundle: &MmapBundleSlice, _proof: &VerifiedBundleProof) -> R
 /// at least once per boot). Any embedded native libraries are verified by full 32-byte BLAKE3
 /// digest, materialized into a user-private cache slot (or sealed Linux memfd), and opened before
 /// `BZBI01` rebasing so symbol resolution order matches `blaze run`.
+#[cfg(unix)]
 pub fn run_bundle(
     bundle: MmapBundleSlice,
     _proof: VerifiedBundleProof,
@@ -4771,6 +4920,7 @@ pub fn run_bundle(
     }
 }
 
+#[cfg(unix)]
 fn exit_guest(status: i32) -> ! {
     // Keep every code mapping live while C exit runs the guest's atexit handlers.
     #[cfg(target_os = "macos")]
@@ -4834,16 +4984,14 @@ impl Drop for EagerOpenGate<'_> {
 /// The control thread: maps the run's memory (its tables are in the run's allocator, which
 /// stays on this thread), starts the socket's reader, writes the entry's stub, then is the one
 /// writer of code and words for the life of the process.
-#[expect(clippy::too_many_arguments, reason = "receives the run's handoffs, optional boot image path, and eager native open bridge")]
-/// Ensures the socket reader thread is woken and joined whenever `control` returns (both on
-/// normal `Queued::Stop` / exit quiesce and on early startup error), BEFORE `NativeMemory`
-/// and `_exit_guard` drop.
+#[cfg(unix)]
 struct ReaderGuard<'a, F: FnOnce()> {
     fd: i32,
     shared: &'a crate::table::Shared,
     join: Option<F>,
 }
 
+#[cfg(unix)]
 impl<F: FnOnce()> Drop for ReaderGuard<'_, F> {
     fn drop(&mut self) {
         self.shared.stop();
@@ -4863,9 +5011,13 @@ impl<F: FnOnce()> Drop for ReaderGuard<'_, F> {
     }
 }
 
+#[cfg(unix)]
 use crate::stub_wait::Answer;
+#[cfg(unix)]
 use crate::table::Event as Queued;
 
+#[cfg(unix)]
+#[expect(clippy::too_many_arguments, reason = "receives the run's handoffs, optional boot image path, and eager native open bridge")]
 fn control<S: RecordSource + RecordFiles, B: Bind>(
     fd: i32,
     source: &S,
@@ -5126,6 +5278,7 @@ impl fmt::Display for WhyText {
     }
 }
 
+#[cfg(unix)]
 pub mod bin_remap;
 pub mod bind;
 pub mod fault_report;
@@ -5134,7 +5287,7 @@ mod native;
 mod personality;
 mod received;
 mod thread_locals;
-#[cfg(all(test, target_arch = "aarch64"))]
+#[cfg(all(test, unix, target_arch = "aarch64"))]
 mod hot_patch_tests;
 
 pub use in_process::{
@@ -5235,7 +5388,7 @@ fn open_native_for_boot_image<S: RecordFiles, B: Bind>(
     open_gate: &mut EagerOpenGate<'_>,
     memory: &mut NativeMemory<'_, B>,
 ) -> Result<(), RunModeError> {
-    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+    if cfg!(not(any(target_os = "macos", target_os = "linux", target_os = "windows"))) {
         return Err(RunModeError::NotBuilt {
             what: "a program's native library on this platform (NATIVE.md W5)",
         });
@@ -5286,7 +5439,7 @@ fn load_lazy_native<S: RecordFiles, B: Bind>(
     source: &S,
     memory: &mut NativeMemory<'_, B>,
 ) -> Result<crate::native_lib::Loaded, RunModeError> {
-    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+    if cfg!(not(any(target_os = "macos", target_os = "linux", target_os = "windows"))) {
         return Err(RunModeError::NotBuilt {
             what: "a program's native library on this platform (NATIVE.md W5)",
         });
@@ -5304,7 +5457,9 @@ fn load_lazy_native<S: RecordFiles, B: Bind>(
     }
 }
 
-pub use bind::{Bind, BindError, Dlsym, LauncherOwn, ObservedBind, Table, TableError};
+#[cfg(unix)]
+pub use bind::ObservedBind;
+pub use bind::{Bind, BindError, Dlsym, LauncherOwn, Table, TableError};
 pub use received::SentRefused;
 pub use thread_locals::{ThreadKey, x86_64_hosted_root_offset_from_pt_tls};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5312,21 +5467,21 @@ pub use thread_locals::linux_aarch64_hosted_tls_root;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use thread_locals::linux_x86_64_hosted_tls_root;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod bind_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod entry_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod fault_code_window_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod fault_walk_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod fault_wire_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod personality_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod statics_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 #[cfg(test)]
@@ -5949,17 +6104,40 @@ mod boot_image_rt {
     const UNWIND_ROW_LEN: usize = 24;
     const OBSERVE_VENEERS_BYTES: usize = 3 * 16;
 
-    /// RAII guard for the read-only `mmap` of a `.bzbi` file.
+    /// RAII guard for the read-only `mmap` (Unix) or buffered read (Windows) of a `.bzbi` file.
+    #[cfg(unix)]
     struct MmapGuard {
         ptr: core::ptr::NonNull<u8>,
         len: usize,
     }
 
+    #[cfg(unix)]
+    impl MmapGuard {
+        fn as_bytes(&self) -> &[u8] {
+            // SAFETY: `self.ptr..self.ptr + self.len` is a valid read-only private mapping alive
+            // until `self` drops.
+            unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        }
+    }
+
+    #[cfg(unix)]
     impl Drop for MmapGuard {
         fn drop(&mut self) {
             // SAFETY: `self.ptr` and `self.len` came from a successful `io::mmap` in
             // `map_file` and are unmapped exactly once when `MmapGuard` drops.
             let _ = unsafe { blaze_sys::posix::io::munmap(self.ptr, self.len) };
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    struct MmapGuard {
+        bytes: std::vec::Vec<u8>,
+    }
+
+    #[cfg(target_os = "windows")]
+    impl MmapGuard {
+        fn as_bytes(&self) -> &[u8] {
+            self.bytes.as_slice()
         }
     }
 
@@ -5975,31 +6153,60 @@ mod boot_image_rt {
     }
 
     fn map_file(raw_bytes: &[u8]) -> Result<MmapGuard, RunModeError> {
-        use blaze_sys::Path;
-        use blaze_sys::posix::{io, proc};
+        #[cfg(unix)]
+        {
+            use blaze_sys::Path;
+            use blaze_sys::posix::{io, proc};
 
-        if raw_bytes.is_empty() || raw_bytes.len() >= PATH_MOST || raw_bytes.contains(&0) {
-            return Err(err("image path invalid or too long"));
+            if raw_bytes.is_empty() || raw_bytes.len() >= PATH_MOST || raw_bytes.contains(&0) {
+                return Err(err("image path invalid or too long"));
+            }
+            let mut cpath = [0u8; PATH_MOST];
+            cpath
+                .get_mut(..raw_bytes.len())
+                .ok_or_else(|| err("image path invalid or too long"))?
+                .copy_from_slice(raw_bytes);
+            let cstr = core::ffi::CStr::from_bytes_until_nul(&cpath).map_err(|_| err("image path invalid or too long"))?;
+            let fd = io::open(Path::new(cstr), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0)
+                .map_err(|_| err("open failed for BLAZE_LAUNCH_IMAGE"))?;
+            let stat = proc::stat_fd(fd.fd()).map_err(|_| err("image file size invalid or past cap"))?;
+            let size = usize::try_from(stat.st_size).unwrap_or(0);
+            if size < HEADER_LEN || size > MOST_BOOT_IMAGE_BYTES {
+                return Err(err("image file size invalid or past cap"));
+            }
+            // SAFETY: private read-only mapping of an open regular file descriptor; kernel picks
+            // a fresh unaliased address.
+            let at = unsafe { io::mmap(None, size, io::Prot::READ, io::MapFlags::PRIVATE, Some(fd.fd()), 0) }
+                .map_err(|_| err("mmap failed for BLAZE_LAUNCH_IMAGE"))?;
+            drop(fd);
+            Ok(MmapGuard { ptr: at, len: size })
         }
-        let mut cpath = [0u8; PATH_MOST];
-        cpath
-            .get_mut(..raw_bytes.len())
-            .ok_or_else(|| err("image path invalid or too long"))?
-            .copy_from_slice(raw_bytes);
-        let cstr = core::ffi::CStr::from_bytes_until_nul(&cpath).map_err(|_| err("image path invalid or too long"))?;
-        let fd = io::open(Path::new(cstr), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0)
-            .map_err(|_| err("open failed for BLAZE_LAUNCH_IMAGE"))?;
-        let stat = proc::stat_fd(fd.fd()).map_err(|_| err("image file size invalid or past cap"))?;
-        let size = usize::try_from(stat.st_size).unwrap_or(0);
-        if size < HEADER_LEN || size > MOST_BOOT_IMAGE_BYTES {
-            return Err(err("image file size invalid or past cap"));
+        #[cfg(target_os = "windows")]
+        {
+            use std::io::Read as _;
+
+            if raw_bytes.is_empty() || raw_bytes.len() >= PATH_MOST || raw_bytes.contains(&0) {
+                return Err(err("image path invalid or too long"));
+            }
+            let path_str = core::str::from_utf8(raw_bytes).map_err(|_| err("image path is not UTF-8"))?;
+            let mut file = std::fs::File::open(path_str)
+                .map_err(|_| err("open failed for BLAZE_LAUNCH_IMAGE"))?;
+            let size = file
+                .metadata()
+                .ok()
+                .and_then(|meta| usize::try_from(meta.len()).ok())
+                .unwrap_or(0);
+            if size < HEADER_LEN || size > MOST_BOOT_IMAGE_BYTES {
+                return Err(err("image file size invalid or past cap"));
+            }
+            let mut bytes = std::vec::Vec::with_capacity(size);
+            file.read_to_end(&mut bytes)
+                .map_err(|_| err("read failed for BLAZE_LAUNCH_IMAGE"))?;
+            if bytes.len() != size {
+                return Err(err("image file size changed while reading BLAZE_LAUNCH_IMAGE"));
+            }
+            Ok(MmapGuard { bytes })
         }
-        // SAFETY: private read-only mapping of an open regular file descriptor; kernel picks
-        // a fresh unaliased address.
-        let at = unsafe { io::mmap(None, size, io::Prot::READ, io::MapFlags::PRIVATE, Some(fd.fd()), 0) }
-            .map_err(|_| err("mmap failed for BLAZE_LAUNCH_IMAGE"))?;
-        drop(fd);
-        Ok(MmapGuard { ptr: at, len: size })
     }
 
     pub(super) struct ParsedImage<'b> {
@@ -6215,9 +6422,7 @@ mod boot_image_rt {
         let expected_digest = blaze_hex::decode_array::<32>(digest_hex)
             .map_err(|_| err("BLAZE_LAUNCH_IMAGE_DIGEST must be 64 hex chars"))?;
         let guard = map_file(path)?;
-        // SAFETY: `guard.ptr..guard.ptr + guard.len` is a valid read-only private mapping alive
-        // until `guard` drops at the end of this function.
-        let raw = unsafe { core::slice::from_raw_parts(guard.ptr.as_ptr(), guard.len) };
+        let raw = guard.as_bytes();
         if blaze_blake3::derive_key(RECORD_DOMAIN, raw) != expected_digest {
             return Err(err("mapped bytes do not match BLAZE_LAUNCH_IMAGE_DIGEST"));
         }
@@ -6242,6 +6447,7 @@ mod boot_image_rt {
         memory.code.copy_data(img.area_start, img.area_bytes).map_err(RunModeError::Sys)?;
 
         // 2. Single memcpy for initialized writable data; tail up to `data_reserved_len` is already zero.
+        memory.ensure_data_committed(img.data_reserved_len)?;
         if !img.data_bytes.is_empty() {
             // SAFETY: `memory.data_base..memory.data_base + DATA_BYTES` is a live writable
             // anonymous mapping (`map_data`), and `img.data_bytes.len() <= img.data_reserved_len <= DATA_BYTES`

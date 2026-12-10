@@ -41,22 +41,12 @@
 //! only inside the thread's stack (`stack_bounds`) and strictly above the one before it, at
 //! most 32: the walk never reads a wild address and always ends.
 
-use core::ffi::{c_int, c_void};
-use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_code::record::Symbol as CodeSymbol;
 use blaze_launch::wire::RecordId;
-use blaze_launch::wire::fault::{AROUND, Around, Callers, Fault, MOST_CALLERS, NAMED_CALLERS, Placed, Regs, Signal, Spot, WalkEnd};
-#[cfg(target_arch = "aarch64")]
-use blaze_launch::wire::fault::Arm64;
-use blaze_launch::wire::run::{Symbol as WireSymbol, Up};
-use blaze_sys::posix::{io, signal as os, types::sighandler_t};
-use blaze_sys::{Errno, Fd, Timespec};
 
 use super::RunModeError;
-
-type SignalInfo = os::siginfo_t;
 
 /// What a placement row holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -111,6 +101,123 @@ pub const REGION_NAMES: [&str; 8] = [
     "the hot region, in no placed record",
 ];
 
+/// [`Regions::edges`], stored by [`install`] before any guest code runs.
+static EDGES: [AtomicU64; REGION_NAMES.len() + 1] = [const { AtomicU64::new(0) }; REGION_NAMES.len() + 1];
+
+/// Registers placed code into the signal-safe [`crate::symbolize`] table, optional
+/// `/tmp/perf-<pid>.map` writer ([`crate::perf_map`]), and optional JIT telemetry log
+/// ([`crate::jit_telemetry`]). Zero syscalls/locks when perf-map and JIT trace are disabled.
+fn note_jit_code_metadata(row: &Row) {
+    let Ok(pc_start) = usize::try_from(row.at) else {
+        return;
+    };
+    let Some(pc_end_u64) = row.at.checked_add(row.len) else {
+        return;
+    };
+    let Ok(pc_end) = usize::try_from(pc_end_u64) else {
+        return;
+    };
+    let hot_lo = EDGES[7].load(Ordering::Relaxed);
+    let hot_hi = EDGES[8].load(Ordering::Relaxed);
+    let is_hot = (hot_lo..hot_hi).contains(&row.at);
+    let code_tier = if is_hot {
+        crate::symbolize::JitCodeTier::Tier2
+    } else {
+        crate::symbolize::JitCodeTier::Tier1
+    };
+    let mut item_key = [0u8; 16];
+    item_key.copy_from_slice(&row.symbol[..16]);
+    let sym = crate::symbolize::fallback_symbol_name(&row.symbol);
+
+    let entry = crate::symbolize::JitCodeEntry {
+        pc_start,
+        pc_end,
+        frame_bytes: 0,
+        tier: code_tier.to_u8(),
+        item_key,
+        symbol: sym,
+        file: crate::symbolize::InlineText::EMPTY,
+        line: 0,
+    };
+    _ = crate::symbolize::global_register_code(&entry);
+
+    if crate::perf_map::is_enabled() {
+        let perf_entry = crate::perf_map::PerfMapEntry {
+            pc_start: row.at,
+            size: row.len,
+            tier: code_tier.to_u8(),
+            frame_bytes: 0,
+            symbol: sym,
+        };
+        _ = crate::perf_map::append_global_entry(&perf_entry);
+    }
+
+    if crate::jit_telemetry::is_trace_enabled() {
+        let (tier, bust_reason) = if is_hot {
+            (
+                crate::jit_telemetry::JitTier::Tier2,
+                crate::jit_telemetry::BustReason::PgoTierUp,
+            )
+        } else {
+            (
+                crate::jit_telemetry::JitTier::Tier1,
+                crate::jit_telemetry::BustReason::Cold,
+            )
+        };
+        crate::jit_telemetry::record_if_enabled(crate::jit_telemetry::JitFnRecord {
+            symbol: sym,
+            tier,
+            compile_ns: 0,
+            exec_ns: 0,
+            call_count: 1,
+            frame_bytes: 0,
+            code_record_hit: false,
+            bust_reason,
+        });
+    }
+}
+
+/// Records `regions` for Windows in-process JIT symbolization and tier attribution.
+///
+/// # Safety
+///
+/// Called once on the control thread before any guest code runs.
+#[cfg(windows)]
+pub unsafe fn install(regions: Regions) -> Result<(), RunModeError> {
+    for (i, edge) in regions.edges.iter().enumerate() {
+        EDGES[i].store(*edge, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Records placed code metadata on Windows for symbolization and optional JIT telemetry.
+#[cfg(windows)]
+pub fn note(row: Row) {
+    if row.kind == Kind::Code {
+        note_jit_code_metadata(&row);
+    }
+}
+
+#[cfg(unix)]
+pub use unix_signal::*;
+
+#[cfg(unix)]
+mod unix_signal {
+use core::ffi::{c_int, c_void};
+use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering};
+
+use blaze_launch::wire::fault::{AROUND, Around, Callers, Fault, MOST_CALLERS, NAMED_CALLERS, Placed, Regs, Signal, Spot, WalkEnd};
+#[cfg(target_arch = "aarch64")]
+use blaze_launch::wire::fault::Arm64;
+use blaze_launch::wire::run::{Symbol as WireSymbol, Up};
+use blaze_sys::posix::{io, signal as os, types::sighandler_t};
+use blaze_sys::{Errno, Fd, Timespec};
+
+use super::{EDGES, Kind, MOST_ROWS, REGION_NAMES, Regions, Row, RunModeError, note_jit_code_metadata};
+
+type SignalInfo = os::siginfo_t;
+
 /// The rows' mapping (`MOST_ROWS` rows followed by one [`Scratch`] in the same `mmap`, mapped
 /// once by [`install`], never unmapped).
 static ROWS: AtomicPtr<Row> = AtomicPtr::new(ptr::null_mut());
@@ -150,8 +257,6 @@ impl TellError {
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Placements not kept because the table was full.
 static DROPPED: AtomicUsize = AtomicUsize::new(0);
-/// [`Regions::edges`], stored by [`install`] before the handler is.
-static EDGES: [AtomicU64; REGION_NAMES.len() + 1] = [const { AtomicU64::new(0) }; REGION_NAMES.len() + 1];
 /// The signals reported, and the action each had before [`install`]: its handler word and
 /// flags (stored before the handler is installed, never changed after).
 const SIGNALS: [c_int; 4] = [os::SIGSEGV, os::SIGBUS, os::SIGILL, os::SIGTRAP];
@@ -242,79 +347,6 @@ pub fn note(row: Row) {
     COUNT.store(n + 1, Ordering::Release);
     if row.kind == Kind::Code {
         note_jit_code_metadata(&row);
-    }
-}
-
-/// Registers placed code into the signal-safe [`crate::symbolize`] table, optional
-/// `/tmp/perf-<pid>.map` writer ([`crate::perf_map`]), and optional JIT telemetry log
-/// ([`crate::jit_telemetry`]). Zero syscalls/locks when perf-map and JIT trace are disabled.
-fn note_jit_code_metadata(row: &Row) {
-    let Ok(pc_start) = usize::try_from(row.at) else {
-        return;
-    };
-    let Some(pc_end_u64) = row.at.checked_add(row.len) else {
-        return;
-    };
-    let Ok(pc_end) = usize::try_from(pc_end_u64) else {
-        return;
-    };
-    let hot_lo = EDGES[7].load(Ordering::Relaxed);
-    let hot_hi = EDGES[8].load(Ordering::Relaxed);
-    let is_hot = (hot_lo..hot_hi).contains(&row.at);
-    let code_tier = if is_hot {
-        crate::symbolize::JitCodeTier::Tier2
-    } else {
-        crate::symbolize::JitCodeTier::Tier1
-    };
-    let mut item_key = [0u8; 16];
-    item_key.copy_from_slice(&row.symbol[..16]);
-    let sym = crate::symbolize::fallback_symbol_name(&row.symbol);
-
-    let entry = crate::symbolize::JitCodeEntry {
-        pc_start,
-        pc_end,
-        frame_bytes: 0,
-        tier: code_tier.to_u8(),
-        item_key,
-        symbol: sym,
-        file: crate::symbolize::InlineText::EMPTY,
-        line: 0,
-    };
-    _ = crate::symbolize::global_register_code(&entry);
-
-    if crate::perf_map::is_enabled() {
-        let perf_entry = crate::perf_map::PerfMapEntry {
-            pc_start: row.at,
-            size: row.len,
-            tier: code_tier.to_u8(),
-            frame_bytes: 0,
-            symbol: sym,
-        };
-        _ = crate::perf_map::append_global_entry(&perf_entry);
-    }
-
-    if crate::jit_telemetry::is_trace_enabled() {
-        let (tier, bust_reason) = if is_hot {
-            (
-                crate::jit_telemetry::JitTier::Tier2,
-                crate::jit_telemetry::BustReason::PgoTierUp,
-            )
-        } else {
-            (
-                crate::jit_telemetry::JitTier::Tier1,
-                crate::jit_telemetry::BustReason::Cold,
-            )
-        };
-        crate::jit_telemetry::record_if_enabled(crate::jit_telemetry::JitFnRecord {
-            symbol: sym,
-            tier,
-            compile_ns: 0,
-            exec_ns: 0,
-            call_count: 1,
-            frame_bytes: 0,
-            code_record_hit: false,
-            bust_reason,
-        });
     }
 }
 
@@ -1312,3 +1344,4 @@ mod tests {
         }
     }
 }
+} // mod unix_signal

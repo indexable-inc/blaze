@@ -470,8 +470,14 @@ where
     B: Bind + Send,
     F: FnOnce() -> Result<(O, T), &'static str> + Send,
 {
-    if cfg!(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_os = "linux")))) {
-        return Err(RunModeError::NotBuilt { what: "in-process run mode off arm64 and x86-64 Linux" });
+    if cfg!(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")),
+    ))) {
+        return Err(RunModeError::NotBuilt {
+            what: "in-process run mode on this target (supported: macOS arm64, Linux x86_64/arm64, Windows x86_64/arm64)",
+        });
     }
     let _close_guard = GuestCloseGuard { bridge };
 
@@ -543,7 +549,7 @@ where
                 Ok(adopted) => adopted,
                 Err(_) => {
                     return Err(RunModeError::Thread {
-                        what: "in-process entry (pthread_key_create failed)",
+                        what: "in-process entry (thread adoption failed)",
                     });
                 }
             };
@@ -732,7 +738,9 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
     }
 
     let mut expect = match native {
-        Some(NativeStart::Eager(_)) if cfg!(not(any(target_os = "macos", target_os = "linux"))) => {
+        Some(NativeStart::Eager(_))
+            if cfg!(not(any(target_os = "macos", target_os = "linux", target_os = "windows"))) =>
+        {
             return ready.send(Err(RunModeError::NotBuilt {
                 what: "a program's native library on this platform (NATIVE.md W5)",
             }));
