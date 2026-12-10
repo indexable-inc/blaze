@@ -17,30 +17,44 @@ and CompCert using only the six ISO C99 headers (`<stdint.h>`, `<stddef.h>`, `<s
    (zero timestamps, zero host paths, zero pointer-order dependence). Building `mblaze` with two
    independent C99 compilers (Clang vs GCC/TinyCC) under `SOURCE_DATE_EPOCH=0` yields byte-identical
    C99 and Stage-2 == Stage-3 SHA-256 hashes, verifiable by anyone with `cc` + `git` via
-   `verify_chain`.
+   `tools/mblaze/src/verify_chain.c` (built-in FIPS 180-4 SHA-256, zero external libraries).
 
 ## Build & Verify
 
 ```sh
+# 1. Build mblaze (strict ISO C99 + ASan/UBSan)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -fsanitize=address,undefined \
-  tools/mblaze/src/*.c -o /tmp/mblaze
+  tools/mblaze/src/arena.c tools/mblaze/src/lexer.c tools/mblaze/src/macro.c \
+  tools/mblaze/src/clone.c tools/mblaze/src/parser.c tools/mblaze/src/resolve.c \
+  tools/mblaze/src/emit_c99.c tools/mblaze/src/main.c -o /tmp/mblaze
 
+# 2. Run Rung-0 + Rung-1a verification suite (13/13 tests + 7 real Blaze leaf modules + RFC 8878 harness)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/tests/verify_stage0.c -o /tmp/verify_stage0
-
 /tmp/verify_stage0 --ladder /tmp/mblaze tools/mblaze cc -fsanitize=address,undefined
+
+# 3. Run zero-dep DDC SHA-256 chain verifier (pass --cc1 clang --cc2 gcc-14 for 2-family DDC)
+cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
+  tools/mblaze/src/verify_chain.c -o /tmp/verify_chain
+/tmp/verify_chain
 ```
 
-## Implemented Subset (Stage 0 + Milestone 2)
+## Implemented Subset (Stage 0 + Milestone 2 + Rung 1a)
 
-- **Modules & Attributes:** `mod foo;` (`.rs` / `foo/mod.rs`), inline `mod foo { ... }`,
-  `use a::b::{C, D as E};`, `crate::` / `super::` / `self::`, `#[...]` / `#![...]` attributes
-  (skipping `#[cfg(test)]` / `#[cfg(all(test, ...))]`), `pub(crate)`.
-- **Generics & Traits:** Generic `struct`/`enum`/`fn`/`impl<T>` + `where`, turbofish `f::<u32>(...)`,
-  demand-driven monomorphization, prelude `Option<T>`/`Result<T, E>`, `trait` (required + default
-  methods), `impl Trait for Type`, `impl<T: Trait>`, static dispatch.
-- **Capabilities & Safety:** First-class `using (cap: &mut Ty, ...)` capability threading,
-  capturing & non-capturing closures (`|a, b| ...`), `type` aliases, tuples `(A, B)` + `.0`/`.1` +
-  `let (a, b) = ...;`, `for x in a..b` / `a..=b` / slice / array, `static` / `static mut`,
-  raw pointers `*const T` / `*mut T` + `unsafe { ... }`, `?` on `Option`/`Result`, bounds-checked
-  slices, checked integer arithmetic, exhaustive `match`, and `MbBumpAlloc` (`runtime/mblaze_rt.h`).
+- **Macros & Attributes:** Token-tree `macro_rules!` expander (`:ident`, `:ty`, `:expr`, `:pat`,
+  `:stmt`, `:block`, `:path`, `:literal`, `:tt`, `:vis`, `:meta`, `:item`, `$(...)*`/`+`/`?`),
+  built-in `matches!`, `assert!`, `debug_assert!`, `assert_eq!`, `assert_ne!`, `panic!`,
+  `unreachable!`, `todo!`, `unimplemented!`, `write!`, `writeln!`, `cfg!`, `stringify!`,
+  `thread_local!`, `cfg_if!`, `#![cfg(...)]` and `#[cfg(test)]` filtering.
+- **Modules, Generics & Traits:** `mod foo;` (`.rs` / `foo/mod.rs`), inline `mod foo { ... }`,
+  `use a::b::{C, D as E};`, glob `use a::*;`, `crate::`/`super::`/`self::`, generic
+  `struct`/`enum`/`fn`/`impl<T>` + `where`, turbofish, demand-driven monomorphization, associated
+  types & consts (`Self::Assoc`, `<T as Trait>::Assoc`), `impl Trait` args/returns + `Fn`/`FnMut`/`FnOnce`,
+  and `dyn Trait` fat-pointer vtable dynamic dispatch.
+- **Patterns, Capabilities & `core` Runtime:** `if let` (with `&&` guards), `while let`,
+  `let ... else`, nested enum/tuple/struct patterns, or-patterns (`A | B`), `@` subpatterns,
+  `..` rest, `const { ... }`, `const fn`, first-class `using (cap: &mut Ty, ...)` capability
+  threading, capturing closures, `?` operator, raw pointers, slices, same-block `let` shadowing,
+  and C99 `core` prelude (`runtime/mblaze_core.h` + `runtime/mblaze_rt.h`: `Option`, `Result`,
+  `Range`, `Layout`, `NonNull`, `Cell`, `UnsafeCell`, `MaybeUninit`, `ManuallyDrop`, `PhantomData`,
+  `Atomic*`, `Ordering`, `ptr::read_unaligned`, `MbBumpAlloc`).

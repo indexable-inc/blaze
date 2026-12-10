@@ -170,6 +170,9 @@ static MbTokKind lex_keyword_or_ident(MbStr s) {
     if (mb_str_eq_cstr(s, "unsafe")) { return MB_TOK_KW_UNSAFE; }
     if (mb_str_eq_cstr(s, "where")) { return MB_TOK_KW_WHERE; }
     if (mb_str_eq_cstr(s, "move")) { return MB_TOK_KW_MOVE; }
+    if (mb_str_eq_cstr(s, "dyn")) { return MB_TOK_KW_DYN; }
+    if (mb_str_eq_cstr(s, "ref")) { return MB_TOK_KW_REF; }
+    if (mb_str_eq_cstr(s, "extern")) { return MB_TOK_KW_EXTERN; }
     return MB_TOK_IDENT;
 }
 
@@ -296,7 +299,7 @@ static MbToken lex_number(MbLexer *lx, uint32_t start_line, uint32_t start_col, 
     return tok;
 }
 
-static MbToken lex_string(MbLexer *lx, uint32_t start_line, uint32_t start_col, size_t start_pos) {
+static MbToken lex_string_kind(MbLexer *lx, uint32_t start_line, uint32_t start_col, size_t start_pos, MbTokKind kind) {
     MbToken tok;
     MbStrBuf sb;
 
@@ -312,7 +315,7 @@ static MbToken lex_string(MbLexer *lx, uint32_t start_line, uint32_t start_col, 
         unsigned char c = lex_peek(lx, 0u);
         if (c == (unsigned char)'"') {
             (void)lex_advance(lx);
-            tok.kind = MB_TOK_STRING;
+            tok.kind = kind;
             tok.span.len = lx->pos - start_pos;
             tok.text.ptr = lx->src + start_pos;
             tok.text.len = tok.span.len;
@@ -320,17 +323,21 @@ static MbToken lex_string(MbLexer *lx, uint32_t start_line, uint32_t start_col, 
             mb_strbuf_free(&sb);
             return tok;
         }
-        if (c == (unsigned char)'\n') {
-            mb_strbuf_free(&sb);
-            lex_error(lx, start_line, start_col, "unterminated string literal");
-            tok.kind = MB_TOK_ERROR;
-            return tok;
-        }
         if (c == (unsigned char)'\\') {
             uint8_t b = 0u;
             uint32_t eline = lx->line;
             uint32_t ecol = lx->col;
             (void)lex_advance(lx);
+            if (!lex_eof(lx) && (lex_peek(lx, 0u) == (unsigned char)'\n' ||
+                                 lex_peek(lx, 0u) == (unsigned char)'\r')) {
+                while (!lex_eof(lx) && (lex_peek(lx, 0u) == (unsigned char)'\n' ||
+                                        lex_peek(lx, 0u) == (unsigned char)'\r' ||
+                                        lex_peek(lx, 0u) == (unsigned char)' ' ||
+                                        lex_peek(lx, 0u) == (unsigned char)'\t')) {
+                    (void)lex_advance(lx);
+                }
+                continue;
+            }
             if (!lex_escape(lx, eline, ecol, &b)) {
                 mb_strbuf_free(&sb);
                 tok.kind = MB_TOK_ERROR;
@@ -344,6 +351,61 @@ static MbToken lex_string(MbLexer *lx, uint32_t start_line, uint32_t start_col, 
 
     mb_strbuf_free(&sb);
     lex_error(lx, start_line, start_col, "unterminated string literal at EOF");
+    tok.kind = MB_TOK_ERROR;
+    return tok;
+}
+
+static MbToken lex_raw_string(MbLexer *lx, uint32_t start_line, uint32_t start_col, size_t start_pos, MbTokKind kind) {
+    MbToken tok;
+    MbStrBuf sb;
+    size_t hashes = 0u;
+
+    memset(&tok, 0, sizeof(tok));
+    tok.span.line = start_line;
+    tok.span.col = start_col;
+    tok.span.offset = start_pos;
+
+    while (!lex_eof(lx) && lex_peek(lx, 0u) == (unsigned char)'#') {
+        (void)lex_advance(lx);
+        hashes += 1u;
+    }
+    if (lex_eof(lx) || lex_peek(lx, 0u) != (unsigned char)'"') {
+        lex_error(lx, start_line, start_col, "expected '\"' in raw string literal");
+        tok.kind = MB_TOK_ERROR;
+        return tok;
+    }
+    (void)lex_advance(lx); /* opening '"' */
+    mb_strbuf_init(&sb);
+
+    while (!lex_eof(lx)) {
+        unsigned char c = lex_advance(lx);
+        if (c == (unsigned char)'"') {
+            size_t matched = 0u;
+            while (matched < hashes && !lex_eof(lx) && lex_peek(lx, 0u) == (unsigned char)'#') {
+                (void)lex_advance(lx);
+                matched += 1u;
+            }
+            if (matched == hashes) {
+                tok.kind = kind;
+                tok.span.len = lx->pos - start_pos;
+                tok.text.ptr = lx->src + start_pos;
+                tok.text.len = tok.span.len;
+                tok.str_val = mb_arena_copy_str(lx->arena, mb_strbuf_as_str(&sb));
+                mb_strbuf_free(&sb);
+                return tok;
+            }
+            mb_strbuf_push_char(&sb, '"');
+            while (matched > 0u) {
+                mb_strbuf_push_char(&sb, '#');
+                matched -= 1u;
+            }
+        } else {
+            mb_strbuf_push_char(&sb, (char)c);
+        }
+    }
+
+    mb_strbuf_free(&sb);
+    lex_error(lx, start_line, start_col, "unterminated raw string literal");
     tok.kind = MB_TOK_ERROR;
     return tok;
 }
@@ -435,6 +497,39 @@ static MbToken lex_next(MbLexer *lx) {
 
     c = lex_peek(lx, 0u);
 
+    /* Byte char literal b'x', byte string b"...", raw byte string br"...", raw string r"..." / r#"..."# */
+    if (c == (unsigned char)'b' && lex_peek(lx, 1u) == (unsigned char)'\'') {
+        MbToken ch_tok;
+        (void)lex_advance(lx); /* 'b' */
+        ch_tok = lex_char(lx, start_line, start_col, start_pos);
+        if (ch_tok.kind == MB_TOK_CHAR) {
+            ch_tok.kind = MB_TOK_INT;
+            ch_tok.int_suffix = mb_str_from_cstr("u8");
+        }
+        return ch_tok;
+    }
+    if (c == (unsigned char)'b' && lex_peek(lx, 1u) == (unsigned char)'"') {
+        (void)lex_advance(lx); /* 'b' */
+        return lex_string_kind(lx, start_line, start_col, start_pos, MB_TOK_BYTE_STRING);
+    }
+    if (c == (unsigned char)'b' && lex_peek(lx, 1u) == (unsigned char)'r' &&
+        (lex_peek(lx, 2u) == (unsigned char)'"' || lex_peek(lx, 2u) == (unsigned char)'#')) {
+        (void)lex_advance(lx);
+        (void)lex_advance(lx);
+        return lex_raw_string(lx, start_line, start_col, start_pos, MB_TOK_BYTE_STRING);
+    }
+    if (c == (unsigned char)'r' &&
+        (lex_peek(lx, 1u) == (unsigned char)'"' || lex_peek(lx, 1u) == (unsigned char)'#')) {
+        size_t k = 1u;
+        while (lex_peek(lx, k) == (unsigned char)'#') {
+            k += 1u;
+        }
+        if (lex_peek(lx, k) == (unsigned char)'"') {
+            (void)lex_advance(lx); /* 'r' */
+            return lex_raw_string(lx, start_line, start_col, start_pos, MB_TOK_STRING);
+        }
+    }
+
     if (mb_is_ident_start(c)) {
         while (!lex_eof(lx) && mb_is_ident_cont(lex_peek(lx, 0u))) {
             (void)lex_advance(lx);
@@ -454,7 +549,7 @@ static MbToken lex_next(MbLexer *lx) {
     }
 
     if (c == (unsigned char)'"') {
-        return lex_string(lx, start_line, start_col, start_pos);
+        return lex_string_kind(lx, start_line, start_col, start_pos, MB_TOK_STRING);
     }
 
     if (c == (unsigned char)'\'') {
@@ -490,6 +585,8 @@ static MbToken lex_next(MbLexer *lx) {
             break;
         case (unsigned char)'?': tok.kind = MB_TOK_QUESTION; break;
         case (unsigned char)'#': tok.kind = MB_TOK_HASH; break;
+        case (unsigned char)'$': tok.kind = MB_TOK_DOLLAR; break;
+        case (unsigned char)'@': tok.kind = MB_TOK_AT; break;
         case (unsigned char)':':
             if (lex_peek(lx, 0u) == (unsigned char)':') {
                 (void)lex_advance(lx);
@@ -642,6 +739,7 @@ const char *mb_tok_kind_name(MbTokKind kind) {
         case MB_TOK_INT: return "integer literal";
         case MB_TOK_CHAR: return "char literal";
         case MB_TOK_STRING: return "string literal";
+        case MB_TOK_BYTE_STRING: return "byte string literal";
         case MB_TOK_LIFETIME: return "lifetime";
         case MB_TOK_KW_FN: return "'fn'";
         case MB_TOK_KW_STRUCT: return "'struct'";
@@ -677,6 +775,9 @@ const char *mb_tok_kind_name(MbTokKind kind) {
         case MB_TOK_KW_UNSAFE: return "'unsafe'";
         case MB_TOK_KW_WHERE: return "'where'";
         case MB_TOK_KW_MOVE: return "'move'";
+        case MB_TOK_KW_DYN: return "'dyn'";
+        case MB_TOK_KW_REF: return "'ref'";
+        case MB_TOK_KW_EXTERN: return "'extern'";
         case MB_TOK_LPAREN: return "'('";
         case MB_TOK_RPAREN: return "')'";
         case MB_TOK_LBRACE: return "'{'";
@@ -695,6 +796,8 @@ const char *mb_tok_kind_name(MbTokKind kind) {
         case MB_TOK_BANG: return "'!'";
         case MB_TOK_QUESTION: return "'?'";
         case MB_TOK_HASH: return "'#'";
+        case MB_TOK_DOLLAR: return "'$'";
+        case MB_TOK_AT: return "'@'";
         case MB_TOK_PLUS: return "'+'";
         case MB_TOK_MINUS: return "'-'";
         case MB_TOK_STAR: return "'*'";

@@ -16,13 +16,17 @@ typedef enum MbPrimKind {
     MB_PRIM_U16,
     MB_PRIM_U32,
     MB_PRIM_U64,
+    MB_PRIM_U128,
     MB_PRIM_USIZE,
     MB_PRIM_I8,
     MB_PRIM_I16,
     MB_PRIM_I32,
     MB_PRIM_I64,
+    MB_PRIM_I128,
     MB_PRIM_ISIZE,
-    MB_PRIM_STR
+    MB_PRIM_CHAR,
+    MB_PRIM_STR,
+    MB_PRIM_NEVER
 } MbPrimKind;
 
 typedef enum MbTypeKind {
@@ -33,7 +37,11 @@ typedef enum MbTypeKind {
     MB_TY_RAW_PTR,
     MB_TY_SLICE,
     MB_TY_ARRAY,
-    MB_TY_TUPLE
+    MB_TY_TUPLE,
+    MB_TY_ASSOC_PROJ,
+    MB_TY_IMPL_TRAIT,
+    MB_TY_DYN_TRAIT,
+    MB_TY_FN_PTR
 } MbTypeKind;
 
 typedef struct MbType MbType;
@@ -55,7 +63,9 @@ struct MbType {
     int32_t resolved_sym_idx;
     bool is_enum_ty;
     bool is_builtin_bump;
+    bool is_fn_trait;       /* MB_TY_IMPL_TRAIT / MB_TY_DYN_TRAIT for Fn/FnMut/FnOnce */
     int32_t closure_id;     /* >= 0 if this named struct is a synthesized closure */
+    int32_t dyn_trait_idx;  /* >= 0 for MB_TY_DYN_TRAIT */
 };
 
 typedef struct MbPathRef {
@@ -133,9 +143,12 @@ typedef struct MbVariantDecl {
     size_t field_count;
 } MbVariantDecl;
 
+typedef struct MbPat MbPat;
+
 typedef struct MbFieldPat {
     MbStr field_name;
     MbStr bind_name;
+    MbPat *pat; /* non-NULL for nested field pattern `field: subpat` */
     MbSpan span;
 } MbFieldPat;
 
@@ -147,35 +160,43 @@ typedef enum MbPatKind {
     MB_PAT_IDENT,
     MB_PAT_REF,
     MB_PAT_TUPLE,
-    MB_PAT_VARIANT
+    MB_PAT_ARRAY,
+    MB_PAT_STRUCT,
+    MB_PAT_VARIANT,
+    MB_PAT_OR,
+    MB_PAT_BIND_AT
 } MbPatKind;
-
-typedef struct MbPat MbPat;
 
 struct MbPat {
     MbPatKind kind;
     MbSpan span;
     bool is_neg;
     bool is_mut;
+    bool is_ref;
+    bool is_ref_mut;
+    bool has_rest;          /* `..` rest pattern in struct/tuple/variant */
     uint64_t int_val;
     bool bool_val;
     uint8_t char_val;
-    MbStr name;             /* MB_PAT_IDENT */
-    MbPat *inner;           /* MB_PAT_REF */
-    MbPat **sub_pats;       /* MB_PAT_TUPLE */
+    MbStr name;             /* MB_PAT_IDENT, MB_PAT_BIND_AT */
+    MbPat *inner;           /* MB_PAT_REF, MB_PAT_BIND_AT */
+    MbPat **sub_pats;       /* MB_PAT_TUPLE, MB_PAT_ARRAY, MB_PAT_OR, MB_PAT_VARIANT tuple */
     size_t sub_pat_count;
-    MbStr *path_segs;       /* MB_PAT_VARIANT (e.g. [Enum, Variant] or [Some]) */
+    MbStr *path_segs;       /* MB_PAT_VARIANT, MB_PAT_STRUCT */
     size_t path_seg_count;
     MbVariantKind var_kind; /* MB_PAT_VARIANT */
-    MbStr *tuple_binds;     /* MB_PAT_VARIANT tuple */
+    MbStr *tuple_binds;     /* legacy simple binds (kept synced if ident-only) */
     size_t tuple_bind_count;
-    MbFieldPat *field_pats; /* MB_PAT_VARIANT struct */
+    MbFieldPat *field_pats; /* MB_PAT_VARIANT struct, MB_PAT_STRUCT */
     size_t field_pat_count;
     /* Populated by resolve.c */
     int32_t resolved_enum_idx;
     int32_t resolved_variant_idx;
+    int32_t resolved_struct_idx;
     MbType **resolved_bind_tys;
     MbType *resolved_ident_ty;
+    MbType *resolved_pat_ty;
+    MbStr resolved_c_name;
 };
 
 typedef struct MbExpr MbExpr;
@@ -189,6 +210,7 @@ typedef struct MbFieldInit {
 
 typedef struct MbMatchArm {
     MbPat *pat;
+    MbExpr *guard; /* optional `if cond` match guard */
     MbExpr *body;
     MbSpan span;
 } MbMatchArm;
@@ -219,8 +241,96 @@ typedef enum MbRtMethodKind {
     MB_RT_PTR_SUB,
     MB_RT_PTR_READ,
     MB_RT_PTR_WRITE,
+    MB_RT_PTR_CAST,
+    MB_RT_PTR_READ_UNALIGNED,
+    MB_RT_PTR_WRITE_UNALIGNED,
+    MB_RT_PTR_NULL,
+    MB_RT_PTR_NULL_MUT,
+    MB_RT_PTR_COPY_NONOVERLAPPING,
+    MB_RT_MEM_SIZE_OF,
+    MB_RT_MEM_ALIGN_OF,
+    MB_RT_MEM_SWAP,
+    MB_RT_MEM_REPLACE,
+    MB_RT_MEM_FORGET,
+    MB_RT_MEM_DROP,
     MB_RT_SLICE_AS_PTR,
-    MB_RT_SLICE_AS_MUT_PTR
+    MB_RT_SLICE_AS_MUT_PTR,
+    MB_RT_SLICE_IS_EMPTY,
+    MB_RT_SLICE_FIRST,
+    MB_RT_SLICE_LAST,
+    MB_RT_SLICE_GET,
+    MB_RT_SLICE_GET_RANGE,
+    MB_RT_SLICE_GET_MUT_RANGE,
+    MB_RT_SLICE_ITER,
+    MB_RT_SLICE_SPLIT_AT_CHECKED,
+    MB_RT_SLICE_COPY_FROM_SLICE,
+    MB_RT_SLICE_PARTITION_POINT,
+    MB_RT_ARRAY_TRY_FROM,
+    MB_RT_INT_IS_POW2,
+    MB_RT_INT_CHECKED_ADD,
+    MB_RT_INT_CHECKED_SUB,
+    MB_RT_INT_CHECKED_MUL,
+    MB_RT_INT_WRAPPING_ADD,
+    MB_RT_INT_WRAPPING_SUB,
+    MB_RT_INT_WRAPPING_MUL,
+    MB_RT_INT_WRAPPING_NEG,
+    MB_RT_INT_SATURATING_ADD,
+    MB_RT_INT_SATURATING_SUB,
+    MB_RT_INT_SATURATING_MUL,
+    MB_RT_INT_ROTATE_LEFT,
+    MB_RT_INT_ROTATE_RIGHT,
+    MB_RT_INT_LEADING_ZEROS,
+    MB_RT_INT_TRAILING_ZEROS,
+    MB_RT_INT_COUNT_ONES,
+    MB_RT_INT_FROM_LE,
+    MB_RT_INT_TO_LE,
+    MB_RT_INT_FROM_LE_BYTES,
+    MB_RT_INT_MIN,
+    MB_RT_INT_MAX,
+    MB_RT_INT_CAST_SIGNED,
+    MB_RT_INT_CAST_UNSIGNED,
+    MB_RT_INT_FROM,
+    MB_RT_OPT_IS_SOME,
+    MB_RT_OPT_IS_NONE,
+    MB_RT_OPT_UNWRAP,
+    MB_RT_OPT_UNWRAP_OR,
+    MB_RT_OPT_COPIED,
+    MB_RT_OPT_IS_SOME_AND,
+    MB_RT_OPT_MAP,
+    MB_RT_RES_IS_OK,
+    MB_RT_RES_IS_ERR,
+    MB_RT_RES_UNWRAP,
+    MB_RT_RES_OK,
+    MB_RT_PANIC,
+    MB_RT_FMT_WRITE,
+    MB_RT_FMT_WRITE_STR,
+    MB_RT_DUR_FROM_NANOS,
+    MB_RT_DUR_FROM_SECS,
+    MB_RT_DUR_AS_NANOS,
+    MB_RT_LAYOUT_FROM_SIZE_ALIGN,
+    MB_RT_LAYOUT_SIZE,
+    MB_RT_LAYOUT_ALIGN,
+    MB_RT_LAYOUT_PAD,
+    MB_RT_CELL_NEW,
+    MB_RT_CELL_GET,
+    MB_RT_CELL_SET,
+    MB_RT_CELL_REPLACE,
+    MB_RT_NONNULL_NEW,
+    MB_RT_NONNULL_DANGLING,
+    MB_RT_NONNULL_AS_PTR,
+    MB_RT_MAYBEUNINIT_UNINIT,
+    MB_RT_MAYBEUNINIT_NEW,
+    MB_RT_MAYBEUNINIT_WRITE,
+    MB_RT_MAYBEUNINIT_ASSUME_INIT,
+    MB_RT_MAYBEUNINIT_AS_PTR,
+    MB_RT_MAYBEUNINIT_AS_MUT_PTR,
+    MB_RT_ATOMIC_NEW,
+    MB_RT_ATOMIC_LOAD,
+    MB_RT_ATOMIC_STORE,
+    MB_RT_ATOMIC_FETCH_ADD,
+    MB_RT_ATOMIC_FETCH_SUB,
+    MB_RT_ATOMIC_SWAP,
+    MB_RT_TL_WITH
 } MbRtMethodKind;
 
 typedef enum MbExprKind {
@@ -229,6 +339,7 @@ typedef enum MbExprKind {
     MB_EXPR_BOOL,
     MB_EXPR_CHAR,
     MB_EXPR_STR,
+    MB_EXPR_BYTE_STR,
     MB_EXPR_IDENT,
     MB_EXPR_PATH,
     MB_EXPR_UNARY,
@@ -301,7 +412,11 @@ struct MbExpr {
     MbStmt **stmts;
     size_t stmt_count;
     MbExpr *tail;
+    bool is_const_block;
     MbExpr *cond;
+    MbPat *let_pat;       /* non-NULL for `if let Pat = scrut` and `while let Pat = scrut` */
+    MbExpr *let_scrut;
+    MbExpr *let_guard;    /* optional `&& cond` after `if let Pat = scrut` */
     MbExpr *then_branch;
     MbExpr *else_branch;
     MbMatchArm *arms;
@@ -322,18 +437,26 @@ struct MbExpr {
     int32_t resolved_closure_id;
     int32_t resolved_closure_call_id;
     int32_t resolved_try_ret_enum_idx;
+    int32_t resolved_dyn_trait_idx;
+    int32_t resolved_dyn_method_idx;
+    int32_t resolved_const_item_idx;
+    bool is_prim_const;
+    uint64_t prim_const_u64;
+    int64_t prim_const_i64;
     bool is_try_option;
     bool is_method_self_ref;
     bool is_method_self_mut;
     bool receiver_is_ptr;
     bool is_slice_len;
     bool is_array_index;
+    bool is_slice_range_index;
     bool for_is_range;
     bool for_is_array;
     bool for_bind_by_val;
     uint64_t resolved_array_len;
     MbType *for_elem_ty;
     MbRtMethodKind rt_method;
+    MbType *rt_extra_ty; /* auxiliary resolved type e.g. Option<T> or cast target */
     MbUsingArg *resolved_using_args;
     size_t resolved_using_arg_count;
     MbStr *closure_cap_names;
@@ -350,13 +473,15 @@ struct MbStmt {
     MbSpan span;
     MbStr name;
     bool is_mut;
-    MbPat *pat; /* non-NULL for tuple destructuring `let (a, b) = ...;` */
+    MbPat *pat; /* non-NULL for pattern destructuring / `let Pat = expr else { ... };` */
     MbType *ty;
     MbExpr *init;
+    MbExpr *else_branch; /* non-NULL for `let Pat = expr else { ... };` */
     MbExpr *expr;
     bool has_semi;
     /* Populated by resolve.c */
     MbType *resolved_ty;
+    MbStr resolved_c_name;
 };
 
 typedef enum MbSelfKind {
@@ -376,8 +501,17 @@ typedef struct MbUseEntry {
     MbStr *segs;
     size_t seg_count;
     MbStr alias;
+    bool is_glob;
     MbSpan span;
 } MbUseEntry;
+
+typedef struct MbAssocType {
+    MbStr name;
+    MbType *ty; /* NULL in trait declaration unless defaulted */
+    MbPathRef *bounds;
+    size_t bound_count;
+    MbSpan span;
+} MbAssocType;
 
 typedef enum MbItemKind {
     MB_ITEM_STRUCT = 0,
@@ -412,6 +546,7 @@ struct MbItem {
     MbFieldDecl *fields;
     size_t field_count;
     bool is_tuple_struct;
+    bool is_unit_struct;
 
     /* Enum */
     MbVariantDecl *variants;
@@ -425,6 +560,7 @@ struct MbItem {
     int64_t resolved_const_i64;
     uint64_t resolved_const_u64;
     bool has_resolved_const_int;
+    bool is_anon_const;
 
     /* Type alias */
     MbType *alias_ty;
@@ -447,6 +583,10 @@ struct MbItem {
     MbType *impl_target_ty;
     MbItem **methods;
     size_t method_count;
+    MbAssocType *assoc_types;
+    size_t assoc_type_count;
+    MbItem **assoc_consts;
+    size_t assoc_const_count;
 
     /* Mod */
     MbItem **mod_items;

@@ -23,6 +23,7 @@ typedef enum MbTokKind {
     MB_TOK_INT,
     MB_TOK_CHAR,
     MB_TOK_STRING,
+    MB_TOK_BYTE_STRING,
     MB_TOK_LIFETIME,
 
     /* Keywords */
@@ -60,6 +61,9 @@ typedef enum MbTokKind {
     MB_TOK_KW_UNSAFE,
     MB_TOK_KW_WHERE,
     MB_TOK_KW_MOVE,
+    MB_TOK_KW_DYN,
+    MB_TOK_KW_REF,
+    MB_TOK_KW_EXTERN,
 
     /* Delimiters & punctuation */
     MB_TOK_LPAREN,
@@ -80,6 +84,8 @@ typedef enum MbTokKind {
     MB_TOK_BANG,
     MB_TOK_QUESTION,
     MB_TOK_HASH,
+    MB_TOK_DOLLAR,
+    MB_TOK_AT,
 
     /* Arithmetic, bitwise, logical, comparison */
     MB_TOK_PLUS,

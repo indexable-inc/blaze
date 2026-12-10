@@ -2,6 +2,7 @@
 #include "ast.h"
 #include "emit_c99.h"
 #include "lexer.h"
+#include "macro.h"
 #include "parser.h"
 #include "resolve.h"
 
@@ -20,7 +21,8 @@ static void print_usage(FILE *out) {
                   "  mblaze --check <input.rs>\n"
                   "Options:\n"
                   "  -o <path>            Write generated C99 output to <path> (default: stdout)\n"
-                  "  --check              Lex, parse, and resolve only without emitting C99\n"
+                  "  --check              Lex, expand macros, parse, and resolve only\n"
+                  "  --lib                Emit library C99 without requiring fn main()\n"
                   "  --rt-header <path>   Runtime header include path (default: mblaze_rt.h)\n"
                   "  -h, --help           Show this help message\n");
 }
@@ -102,12 +104,15 @@ int main(int argc, char **argv) {
     const char *output_path = NULL;
     const char *rt_header = "mblaze_rt.h";
     bool check_only = false;
+    bool is_lib = false;
     int i;
 
     char *src = NULL;
     size_t src_len = 0u;
     MbArena arena;
+    MbTokenList raw_tokens;
     MbTokenList tokens;
+    MbMacroEnv macro_env;
     MbModule mod;
     MbResolvedProgram prog;
     MbStrBuf out_c;
@@ -121,6 +126,10 @@ int main(int argc, char **argv) {
         }
         if (strcmp(arg, "--check") == 0) {
             check_only = true;
+            continue;
+        }
+        if (strcmp(arg, "--lib") == 0) {
+            is_lib = true;
             continue;
         }
         if (strcmp(arg, "-o") == 0) {
@@ -165,14 +174,19 @@ int main(int argc, char **argv) {
 
     mb_arena_init(&arena, 65536u);
     mb_strbuf_init(&out_c);
+    mb_macro_env_init(&macro_env);
+    memset(&raw_tokens, 0, sizeof(raw_tokens));
     memset(&tokens, 0, sizeof(tokens));
     memset(&mod, 0, sizeof(mod));
     memset(&prog, 0, sizeof(prog));
 
-    if (!mb_lex_all(&arena, input_path, src, src_len, &tokens, stderr)) {
+    if (!mb_lex_all(&arena, input_path, src, src_len, &raw_tokens, stderr)) {
         goto cleanup;
     }
-    if (!mb_parse_module(&arena, input_path, &tokens, &mod, stderr)) {
+    if (!mb_expand_macros(&arena, input_path, &raw_tokens, &tokens, &macro_env, stderr)) {
+        goto cleanup;
+    }
+    if (!mb_parse_module(&arena, input_path, &tokens, &macro_env, &mod, stderr)) {
         goto cleanup;
     }
     if (!mb_resolve_module(&arena, &mod, &prog, stderr)) {
@@ -182,7 +196,7 @@ int main(int argc, char **argv) {
         exit_code = 0;
         goto cleanup;
     }
-    if (!mb_emit_c99(&arena, &prog, rt_header, &out_c, stderr)) {
+    if (!mb_emit_c99(&arena, &prog, rt_header, is_lib, &out_c, stderr)) {
         goto cleanup;
     }
 
@@ -199,6 +213,7 @@ int main(int argc, char **argv) {
     exit_code = 0;
 
 cleanup:
+    mb_macro_env_free(&macro_env);
     mb_strbuf_free(&out_c);
     mb_arena_free_all(&arena);
     free(src);

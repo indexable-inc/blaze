@@ -23,13 +23,17 @@ static const char *prim_mangle_name(MbPrimKind p) {
         case MB_PRIM_U16:   return "u16";
         case MB_PRIM_U32:   return "u32";
         case MB_PRIM_U64:   return "u64";
+        case MB_PRIM_U128:  return "u128";
         case MB_PRIM_USIZE: return "usize";
         case MB_PRIM_I8:    return "i8";
         case MB_PRIM_I16:   return "i16";
         case MB_PRIM_I32:   return "i32";
         case MB_PRIM_I64:   return "i64";
+        case MB_PRIM_I128:  return "i128";
         case MB_PRIM_ISIZE: return "isize";
+        case MB_PRIM_CHAR:  return "char";
         case MB_PRIM_STR:   return "str";
+        case MB_PRIM_NEVER: return "never";
         case MB_PRIM_NONE:  return "unit";
     }
     return "unit";
@@ -85,6 +89,27 @@ void mb_mangle_type_into(MbStrBuf *sb, const MbType *ty) {
                 mb_mangle_type_into(sb, ty->type_args[i]);
             }
             return;
+        case MB_TY_ASSOC_PROJ:
+            mb_strbuf_push_cstr(sb, "assoc_");
+            mb_mangle_type_into(sb, ty->inner);
+            mb_strbuf_push_cstr(sb, "__");
+            mb_strbuf_push_str(sb, ty->name);
+            return;
+        case MB_TY_IMPL_TRAIT:
+            mb_strbuf_push_cstr(sb, "impl_");
+            mb_strbuf_push_str(sb, ty->name);
+            return;
+        case MB_TY_DYN_TRAIT:
+            mb_strbuf_push_cstr(sb, "dyn_");
+            mb_strbuf_push_str(sb, ty->name);
+            return;
+        case MB_TY_FN_PTR:
+            mb_strbuf_push_cstr(sb, "fnptr");
+            for (i = 0u; i < ty->type_arg_count; i += 1u) {
+                mb_strbuf_push_char(sb, '_');
+                mb_mangle_type_into(sb, ty->type_args[i]);
+            }
+            return;
     }
 }
 
@@ -114,6 +139,7 @@ MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s) 
     }
 
     if ((ty->kind == MB_TY_TYPE_PARAM) ||
+        (ty->kind == MB_TY_IMPL_TRAIT) ||
         (ty->kind == MB_TY_NAMED && ty->path_seg_count <= 1u && ty->type_arg_count == 0u)) {
         const MbType *rep = subst_lookup(s, ty->name);
         if (rep != NULL) {
@@ -177,8 +203,10 @@ MbPat *mb_clone_pat_subst(MbArena *arena, const MbPat *pat, const MbSubst *s) {
     *out = *pat;
     out->resolved_enum_idx = -1;
     out->resolved_variant_idx = -1;
+    out->resolved_struct_idx = -1;
     out->resolved_bind_tys = NULL;
     out->resolved_ident_ty = NULL;
+    out->resolved_pat_ty = NULL;
 
     if (pat->inner != NULL) {
         out->inner = mb_clone_pat_subst(arena, pat->inner, s);
@@ -198,7 +226,12 @@ MbPat *mb_clone_pat_subst(MbArena *arena, const MbPat *pat, const MbSubst *s) {
     }
     if (pat->field_pat_count > 0u) {
         out->field_pats = (MbFieldPat *)mb_arena_alloc_array(arena, pat->field_pat_count, sizeof(MbFieldPat), 8u);
-        memcpy(out->field_pats, pat->field_pats, pat->field_pat_count * sizeof(MbFieldPat));
+        for (i = 0u; i < pat->field_pat_count; i += 1u) {
+            out->field_pats[i] = pat->field_pats[i];
+            if (pat->field_pats[i].pat != NULL) {
+                out->field_pats[i].pat = mb_clone_pat_subst(arena, pat->field_pats[i].pat, s);
+            }
+        }
     }
     return out;
 }
@@ -219,6 +252,9 @@ MbStmt *mb_clone_stmt_subst(MbArena *arena, const MbStmt *st, const MbSubst *s) 
     }
     if (st->init != NULL) {
         out->init = mb_clone_expr_subst(arena, st->init, s);
+    }
+    if (st->else_branch != NULL) {
+        out->else_branch = mb_clone_expr_subst(arena, st->else_branch, s);
     }
     if (st->expr != NULL) {
         out->expr = mb_clone_expr_subst(arena, st->expr, s);
@@ -243,12 +279,16 @@ MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
     out->resolved_closure_id = -1;
     out->resolved_closure_call_id = -1;
     out->resolved_try_ret_enum_idx = -1;
+    out->resolved_dyn_trait_idx = -1;
+    out->resolved_dyn_method_idx = -1;
+    out->resolved_const_item_idx = -1;
     out->resolved_using_args = NULL;
     out->resolved_using_arg_count = 0u;
     out->closure_cap_names = NULL;
     out->closure_cap_count = 0u;
     out->for_elem_ty = NULL;
     out->rt_method = MB_RT_NONE;
+    out->rt_extra_ty = NULL;
 
     if (e->path_seg_count > 0u) {
         out->path_segs = clone_segs_subst(arena, e->path_segs, e->path_seg_count, s);
@@ -290,6 +330,9 @@ MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
     }
     if (e->tail != NULL) { out->tail = mb_clone_expr_subst(arena, e->tail, s); }
     if (e->cond != NULL) { out->cond = mb_clone_expr_subst(arena, e->cond, s); }
+    if (e->let_pat != NULL) { out->let_pat = mb_clone_pat_subst(arena, e->let_pat, s); }
+    if (e->let_scrut != NULL) { out->let_scrut = mb_clone_expr_subst(arena, e->let_scrut, s); }
+    if (e->let_guard != NULL) { out->let_guard = mb_clone_expr_subst(arena, e->let_guard, s); }
     if (e->then_branch != NULL) { out->then_branch = mb_clone_expr_subst(arena, e->then_branch, s); }
     if (e->else_branch != NULL) { out->else_branch = mb_clone_expr_subst(arena, e->else_branch, s); }
     if (e->for_pat != NULL) { out->for_pat = mb_clone_pat_subst(arena, e->for_pat, s); }
@@ -298,6 +341,9 @@ MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
         for (i = 0u; i < e->arm_count; i += 1u) {
             out->arms[i] = e->arms[i];
             out->arms[i].pat = mb_clone_pat_subst(arena, e->arms[i].pat, s);
+            if (e->arms[i].guard != NULL) {
+                out->arms[i].guard = mb_clone_expr_subst(arena, e->arms[i].guard, s);
+            }
             out->arms[i].body = mb_clone_expr_subst(arena, e->arms[i].body, s);
         }
     }
@@ -381,6 +427,27 @@ MbItem *mb_clone_item_subst(MbArena *arena, const MbItem *it, const MbSubst *s) 
     }
     if (it->impl_target_ty != NULL) {
         out->impl_target_ty = mb_clone_type_subst(arena, it->impl_target_ty, s);
+    }
+    if (it->assoc_type_count > 0u) {
+        out->assoc_types = (MbAssocType *)mb_arena_alloc_array(arena, it->assoc_type_count, sizeof(MbAssocType), 8u);
+        for (i = 0u; i < it->assoc_type_count; i += 1u) {
+            out->assoc_types[i] = it->assoc_types[i];
+            if (it->assoc_types[i].ty != NULL) {
+                out->assoc_types[i].ty = mb_clone_type_subst(arena, it->assoc_types[i].ty, s);
+            }
+        }
+    }
+    if (it->assoc_const_count > 0u) {
+        out->assoc_consts = (MbItem **)mb_arena_alloc_array(arena, it->assoc_const_count, sizeof(MbItem *), 8u);
+        for (i = 0u; i < it->assoc_const_count; i += 1u) {
+            out->assoc_consts[i] = mb_clone_item_subst(arena, it->assoc_consts[i], s);
+        }
+    }
+    if (it->const_ty != NULL) {
+        out->const_ty = mb_clone_type_subst(arena, it->const_ty, s);
+    }
+    if (it->const_val != NULL) {
+        out->const_val = mb_clone_expr_subst(arena, it->const_val, s);
     }
     return out;
 }

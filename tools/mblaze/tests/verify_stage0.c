@@ -61,7 +61,32 @@ static const Stage0Case CASES[] = {
         "10_tuples_ptrs_qmark",
         "tests/10_tuples_ptrs_qmark.rs",
         "tup = 140, ptr = (66, true, 1), q = (12, -1, 12, -99)\n"
+    },
+    {
+        "11_rung1_macros_iflet_patterns",
+        "tests/11_rung1_macros_iflet_patterns.rs",
+        "counter=42\nsum=10\nnested=99\nwhile_let=10\nrest_a=5\nlet_else=15 -1\nor_at=1 40\ntls=10\n"
+    },
+    {
+        "12_rung1_assoc_dyn_impl_trait",
+        "tests/12_rung1_assoc_dyn_impl_trait.rs",
+        "dyn=24 75\nassoc=77\nimpl_fn=20\nimpl_ret=24\n"
+    },
+    {
+        "13_rung1_core_frame_vec_soa_cow",
+        "tests/13_rung1_core_frame_vec_soa_cow.rs",
+        "frame_soa_cow=131\ncell_uninit=15 33\natomic=100 123\nunaligned=67305985 used=88\n"
     }
+};
+
+static const char *const RUNG1_REAL_LEAVES[] = {
+    "crates/blaze-mem/src/align.rs",
+    "crates/blaze-own/src/found.rs",
+    "crates/blaze-fixed/src/planted.rs",
+    "crates/blaze-own/src/disjoint_ranges.rs",
+    "crates/blaze-own/src/xxhash.rs",
+    "crates/blaze-own/src/plant.rs",
+    "crates/blaze-own/src/cow.rs"
 };
 
 static bool read_file_bytes(const char *path, char *buf, size_t cap, size_t *out_len) {
@@ -227,18 +252,116 @@ static bool run_case(
     return true;
 }
 
-static void print_ladder_summary(size_t passed, size_t total) {
+static bool run_rung1_real_leaves(
+    const char *mblaze_bin,
+    const char *mblaze_dir,
+    const char *cc_bin,
+    const char *extra_cflags
+) {
+    char cmd[2048];
+    size_t i;
+    size_t leaf_count = sizeof(RUNG1_REAL_LEAVES) / sizeof(RUNG1_REAL_LEAVES[0]);
+    int n;
+
+    for (i = 0u; i < leaf_count; i += 1u) {
+        char c_a[256];
+        char c_b[256];
+        char o_path[256];
+        FILE *probe = fopen(RUNG1_REAL_LEAVES[i], "rb");
+        if (probe == NULL) {
+            (void)fprintf(stderr, "FAIL [rung1]: missing real Blaze leaf %s\n", RUNG1_REAL_LEAVES[i]);
+            return false;
+        }
+        (void)fclose(probe);
+
+        n = snprintf(c_a, sizeof(c_a), "/tmp/mblaze_r1_leaf_%lu.c", (unsigned long)i);
+        if (n < 0 || (size_t)n >= sizeof(c_a)) { return false; }
+        n = snprintf(c_b, sizeof(c_b), "/tmp/mblaze_r1_leaf_%lu_b.c", (unsigned long)i);
+        if (n < 0 || (size_t)n >= sizeof(c_b)) { return false; }
+        n = snprintf(o_path, sizeof(o_path), "/tmp/mblaze_r1_leaf_%lu.o", (unsigned long)i);
+        if (n < 0 || (size_t)n >= sizeof(o_path)) { return false; }
+
+        n = snprintf(cmd, sizeof(cmd), "%s --lib %s -o %s", mblaze_bin, RUNG1_REAL_LEAVES[i], c_a);
+        if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
+            (void)fprintf(stderr, "FAIL [rung1:%s]: transpile run 1 failed\n", RUNG1_REAL_LEAVES[i]);
+            return false;
+        }
+        n = snprintf(cmd, sizeof(cmd), "%s --lib %s -o %s", mblaze_bin, RUNG1_REAL_LEAVES[i], c_b);
+        if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
+            (void)fprintf(stderr, "FAIL [rung1:%s]: transpile run 2 failed\n", RUNG1_REAL_LEAVES[i]);
+            (void)remove(c_a);
+            return false;
+        }
+        if (!files_equal(c_a, c_b)) {
+            (void)fprintf(stderr, "FAIL [rung1:%s]: non-deterministic C99 output\n", RUNG1_REAL_LEAVES[i]);
+            (void)remove(c_a);
+            (void)remove(c_b);
+            return false;
+        }
+        (void)remove(c_b);
+
+        n = snprintf(
+            cmd,
+            sizeof(cmd),
+            "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion %s -I%s/runtime -c %s -o %s",
+            cc_bin,
+            extra_cflags,
+            mblaze_dir,
+            c_a,
+            o_path
+        );
+        if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
+            (void)fprintf(stderr, "FAIL [rung1:%s]: strict C99 compile failed\n", RUNG1_REAL_LEAVES[i]);
+            (void)remove(c_a);
+            return false;
+        }
+        (void)remove(c_a);
+        (void)printf("PASS [rung1:%s] (deterministic C99 .o)\n", RUNG1_REAL_LEAVES[i]);
+    }
+
+    /* Link & run harness_rung1.c against align.o (0), disjoint_ranges.o (3), xxhash.o (4) */
+    n = snprintf(
+        cmd,
+        sizeof(cmd),
+        "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion %s -I%s/runtime "
+        "%s/tests/harness_rung1.c /tmp/mblaze_r1_leaf_0.o /tmp/mblaze_r1_leaf_3.o /tmp/mblaze_r1_leaf_4.o "
+        "-o /tmp/mblaze_r1_harness && /tmp/mblaze_r1_harness",
+        cc_bin,
+        extra_cflags,
+        mblaze_dir,
+        mblaze_dir
+    );
+    if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
+        (void)fprintf(stderr, "FAIL [rung1:harness]: real-crate harness link/run failed\n");
+        return false;
+    }
+
+    for (i = 0u; i < leaf_count; i += 1u) {
+        char o_path[256];
+        n = snprintf(o_path, sizeof(o_path), "/tmp/mblaze_r1_leaf_%lu.o", (unsigned long)i);
+        if (n >= 0 && (size_t)n < sizeof(o_path)) {
+            (void)remove(o_path);
+        }
+    }
+    (void)remove("/tmp/mblaze_r1_harness");
+    (void)printf("PASS [rung1:harness] (align + disjoint_ranges + xxhash64 RFC 8878 + streaming)\n");
+    return true;
+}
+
+static void print_ladder_summary(size_t passed, size_t total, bool rung1_ok) {
     (void)printf("\n--- mblaze 2-Stage Bootstrap Ladder ---\n");
-    (void)printf("  Rung 0  mblaze Stage-0 + M2 (%lu/%lu tests, DDC-deterministic): %s\n",
+    (void)printf("  Rung 0  mblaze Stage-0 + M2 + M3 (%lu/%lu tests, DDC-deterministic): %s\n",
                  (unsigned long)passed, (unsigned long)total,
                  (passed == total) ? "VERIFIED" : "FAILED");
-    (void)printf("  Rung 1  blaze-own + blaze-mem (leaf crates)      : NEXT (see tools/mblaze/LADDER.md)\n");
-    (void)printf("  Rung 2  blaze-format                             : PLANNED\n");
-    (void)printf("  Rung 3  parser + blaze-zir                       : PLANNED\n");
+    (void)printf("  Rung 1a Real Blaze leaf modules (7/7 .o + RFC 8878 XXH64/align/ranges harness): %s\n",
+                 rung1_ok ? "VERIFIED" : "FAILED");
+    (void)printf("  Rung 1b Full crates/blaze-own + crates/blaze-mem : IN PROGRESS (see tools/mblaze/LADDER.md)\n");
+    (void)printf("  Rung 2  blaze-format                             : PROBED\n");
+    (void)printf("  Rung 3  parser + blaze-zir                       : PROBED\n");
     (void)printf("  Rung 4  blaze-ty                                 : PLANNED\n");
     (void)printf("  Rung 5  blaze-air + blaze-emit                   : PLANNED\n");
     (void)printf("  Rung 6  blaze-cas + lean blaze-cli (blaze-min)   : PLANNED (freeze mblaze here)\n");
-    (void)printf("  Rung 7  Stage-2 == Stage-3 DDC + verify_chain    : PLANNED\n");
+    (void)printf("  Rung 7  Stage-2 == Stage-3 DDC + verify_chain    : READY (tools/mblaze/src/verify_chain.c)\n");
 }
 
 int main(int argc, char **argv) {
@@ -247,6 +370,7 @@ int main(int argc, char **argv) {
     const char *cc_bin = "cc";
     const char *extra_cflags = "";
     bool show_ladder = false;
+    bool rung1_ok = false;
     int pos_idx = 0;
     int ai;
     size_t count = sizeof(CASES) / sizeof(CASES[0]);
@@ -271,10 +395,12 @@ int main(int argc, char **argv) {
         }
     }
 
-    (void)printf("Stage-0 mblaze verification: %lu/%lu passed\n",
-                 (unsigned long)passed, (unsigned long)count);
+    rung1_ok = run_rung1_real_leaves(mblaze_bin, mblaze_dir, cc_bin, extra_cflags);
+
+    (void)printf("Stage-0 + Rung-1a mblaze verification: %lu/%lu tests passed, real-crate harness=%s\n",
+                 (unsigned long)passed, (unsigned long)count, rung1_ok ? "PASS" : "FAIL");
     if (show_ladder) {
-        print_ladder_summary(passed, count);
+        print_ladder_summary(passed, count, rung1_ok);
     }
-    return (passed == count) ? 0 : 1;
+    return (passed == count && rung1_ok) ? 0 : 1;
 }

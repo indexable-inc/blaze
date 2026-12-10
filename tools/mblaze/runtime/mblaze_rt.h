@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "mblaze_core.h"
+
 /* -------------------------------------------------------------------------
  * Runtime trap helpers (bounds, overflow, division by zero, unreachable)
  * ------------------------------------------------------------------------- */
