@@ -790,16 +790,18 @@ impl<A: Allocator + Copy> BorrowAirBuilder<A> {
             first_child.push(NO_CHILD);
             next_sibling.push(NO_CHILD);
         }
+        let stmt_cap = cap.saturating_mul(2).max(16);
+        let block_cap = (cap / 2).max(8);
         BorrowAirBuilder {
             flow: BorrowAir {
                 locals,
                 args,
                 places,
-                stmts: Vec::new_in(alloc),
-                blocks: Vec::new_in(alloc),
-                stmt_block: Vec::new_in(alloc),
-                operands: Vec::new_in(alloc),
-                succ: Vec::new_in(alloc),
+                stmts: Vec::with_capacity_in(stmt_cap, alloc),
+                blocks: Vec::with_capacity_in(block_cap, alloc),
+                stmt_block: Vec::with_capacity_in(stmt_cap, alloc),
+                operands: Vec::with_capacity_in(stmt_cap, alloc),
+                succ: Vec::with_capacity_in(block_cap.saturating_mul(2), alloc),
                 loans: Vec::new_in(alloc),
                 subsets: Vec::new_in(alloc),
                 origins: 0,
@@ -811,7 +813,7 @@ impl<A: Allocator + Copy> BorrowAirBuilder<A> {
                 local_places,
                 field_masks: Vec::new_in(alloc),
             },
-            filled: Vec::new_in(alloc),
+            filled: Vec::with_capacity_in(block_cap, alloc),
             first_child,
             next_sibling,
             local_origins_dirty: false,

@@ -155,9 +155,10 @@ pub struct Inputs<'a> {
     /// The entries' read lists, as the solver's read ids (`readlog::ReadLog`).
     pub reads_pool: Vec<u32, Alloc<'a>>,
     pub prov: Vec<Prov, Alloc<'a>>,
-    /// Per input: head index into `prov` (or `NONE`), chained via `prov_next` in FIFO order so
-    /// provisional lookup only inspects entries belonging to `input`.
-    prov_head: Vec<u32, Alloc<'a>>,
+    /// Per input: `(head, tail)` indices into `prov` (or `(NONE, NONE)`), chained via `prov_next`
+    /// in FIFO order so provisional lookup only inspects entries belonging to `input` and
+    /// `push_provisional` appends in strict `O(1)`.
+    prov_ends: Vec<(u32, u32), Alloc<'a>>,
     prov_next: Vec<u32, Alloc<'a>>,
     /// Maximum `p.highest` across all entries currently in `prov` (0 when `prov` is empty),
     /// enabling O(1) skip in `drop_provisional` when no entry depends on `>= head`.
@@ -203,7 +204,7 @@ impl<'a> Inputs<'a> {
             nested_pool: Vec::new_in(alloc),
             reads_pool: Vec::new_in(alloc),
             prov: Vec::new_in(alloc),
-            prov_head: Vec::new_in(alloc),
+            prov_ends: Vec::new_in(alloc),
             prov_next: Vec::new_in(alloc),
             prov_max_highest: 0,
             seed_val: Vec::new_in(alloc),
@@ -244,7 +245,7 @@ impl<'a> Inputs<'a> {
         self.success.push(None);
         self.answer_epoch.push(0);
         self.on_stack.push(NONE);
-        self.prov_head.push(NONE);
+        self.prov_ends.push((NONE, NONE));
         self.seed_val.push(None);
         self.seed_scope.push(NONE);
         Ok(id)
@@ -336,7 +337,7 @@ impl<'a> Inputs<'a> {
     /// First provisional entry index for `input`, or `u32::MAX` when none exist.
     #[inline]
     pub fn prov_head(&self, input: u32) -> u32 {
-        self.prov_head[input as usize]
+        self.prov_ends[input as usize].0
     }
 
     /// Next provisional entry index in the same input's chain, or `u32::MAX`.
@@ -345,8 +346,9 @@ impl<'a> Inputs<'a> {
         self.prov_next[idx as usize]
     }
 
-    /// Appends a provisional entry and links it at the tail of `p.input`'s chain (preserving
-    /// exact FIFO lookup order).
+    /// Appends a provisional entry and links it at the tail of `p.input`'s chain in `O(1)`
+    /// (preserving exact FIFO lookup order).
+    #[blaze::max_complexity(O(1))]
     pub fn push_provisional(&mut self, p: Prov) {
         let idx = self.prov.len() as u32;
         if self.prov.is_empty() || p.highest > self.prov_max_highest {
@@ -355,22 +357,20 @@ impl<'a> Inputs<'a> {
         self.prov.push(p);
         self.prov_next.push(NONE);
         let inp = p.input as usize;
-        let head = self.prov_head[inp];
+        let (head, tail) = self.prov_ends[inp];
         if head == NONE {
-            self.prov_head[inp] = idx;
+            self.prov_ends[inp] = (idx, idx);
         } else {
-            let mut cur = head;
-            while self.prov_next[cur as usize] != NONE {
-                cur = self.prov_next[cur as usize];
-            }
-            self.prov_next[cur as usize] = idx;
+            self.prov_next[tail as usize] = idx;
+            self.prov_ends[inp] = (head, idx);
         }
     }
 
-    /// Clears all provisional entries and unlinks their per-input heads.
+    /// Clears all provisional entries and unlinks their per-input heads/tails.
+    #[blaze::max_complexity(O(N))]
     pub fn clear_provisional(&mut self) {
         for p in self.prov.iter() {
-            self.prov_head[p.input as usize] = NONE;
+            self.prov_ends[p.input as usize] = (NONE, NONE);
         }
         self.prov.clear();
         self.prov_next.clear();
@@ -420,7 +420,7 @@ impl<'a> Inputs<'a> {
             return;
         }
         for p in self.prov.iter() {
-            self.prov_head[p.input as usize] = NONE;
+            self.prov_ends[p.input as usize] = (NONE, NONE);
         }
         let mut write = 0usize;
         let mut max_h = 0u32;
@@ -437,11 +437,18 @@ impl<'a> Inputs<'a> {
         self.prov.truncate(write);
         self.prov_next.truncate(write);
         self.prov_max_highest = max_h;
-        // Relink in reverse so each input's chain stays in exact FIFO order (`0..write`).
-        for idx in (0..write).rev() {
+        // Relink forward so each input's `(head, tail)` chain stays in exact FIFO order (`0..write`).
+        for idx in 0..write {
             let inp = self.prov[idx].input as usize;
-            self.prov_next[idx] = self.prov_head[inp];
-            self.prov_head[inp] = idx as u32;
+            let idx_u32 = idx as u32;
+            self.prov_next[idx] = NONE;
+            let (chain_head, chain_tail) = self.prov_ends[inp];
+            if chain_head == NONE {
+                self.prov_ends[inp] = (idx_u32, idx_u32);
+            } else {
+                self.prov_next[chain_tail as usize] = idx_u32;
+                self.prov_ends[inp] = (chain_head, idx_u32);
+            }
         }
     }
 

@@ -504,35 +504,73 @@ fn drop_implied_projections(
     fields: &mut Vec<(Diag, ExprId, PTy), Alloc<'_>>,
     record: PTys<'_>,
 ) -> Result<(), StalledError> {
-    let mut i = 0;
-    while let Some(&d) = out.get(i) {
-        let mut implied = false;
+    let len = out.len();
+    if len <= 1 {
+        return Ok(());
+    }
+    let alloc = *out.allocator();
+    let mut trait_head: blaze_hash::Map<(crate::ids::Range, ItemKey), usize, blaze_hash::FixedState, Alloc<'_>> =
+        blaze_hash::Map::new(blaze_hash::MapOpts {
+            hasher: blaze_hash::FixedState,
+            alloc,
+            capacity: None,
+        });
+    let mut trait_entries: Vec<(crate::ids::List, usize), Alloc<'_>> = Vec::with_capacity_in(len, alloc);
+    for o in out.iter() {
+        if let (
+            DiagCode::Unsatisfied,
+            Some(Because::Unmet { goal: UnmetGoal::Trait { trait_, args }, .. }),
+        ) = (o.code, o.because)
+        {
+            let idx = trait_entries.len();
+            let prev = trait_head.insert((o.at, trait_), idx).unwrap_or(usize::MAX);
+            trait_entries.push((args, prev));
+        }
+    }
+    if trait_entries.is_empty() {
+        return Ok(());
+    }
+    let is_implied = |d: Diag| -> Result<bool, StalledError> {
         if let (
             DiagCode::Unsatisfied,
             Some(Because::Unmet { goal: UnmetGoal::Projection { trait_, args, .. }, .. }),
         ) = (d.code, d.because)
+            && let Some(&head) = trait_head.get(&(d.at, trait_))
         {
             let proj_args = record.list(args)?;
-            for o in out.iter() {
-                if let (
-                    DiagCode::Unsatisfied,
-                    Some(Because::Unmet { goal: UnmetGoal::Trait { trait_: t2, args: a2 }, .. }),
-                ) = (o.code, o.because)
-                    && o.at == d.at
-                    && t2 == trait_
-                    && record.list(a2)? == proj_args
-                {
-                    implied = true;
-                    break;
+            let mut cur = head;
+            while cur != usize::MAX {
+                let (a2, next) = trait_entries[cur];
+                if record.list(a2)? == proj_args {
+                    return Ok(true);
                 }
+                cur = next;
             }
         }
-        if implied {
-            let _ = out.remove_shift(i);
-            fields.retain(|(f, _, _)| *f != d);
+        Ok(false)
+    };
+    let mut write = 0usize;
+    let mut dropped_any = false;
+    for read in 0..len {
+        let d = out[read];
+        if is_implied(d)? {
+            dropped_any = true;
         } else {
-            i += 1;
+            out[write] = d;
+            write += 1;
         }
+    }
+    out.truncate(write);
+    if dropped_any {
+        let mut f_write = 0usize;
+        for f_read in 0..fields.len() {
+            let entry = fields[f_read];
+            if !is_implied(entry.0)? {
+                fields[f_write] = entry;
+                f_write += 1;
+            }
+        }
+        fields.truncate(f_write);
     }
     Ok(())
 }

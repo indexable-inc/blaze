@@ -303,6 +303,41 @@ fn classify_cold_blocks<C: CalleeProvider>(
         return is_cold;
     }
 
+    // Pre-index PGO block & branch weights in O(n_blocks + |profile|) so neither Phase 1 nor the
+    // monotone fixpoint loop ever performs O(B * |profile|) / O(B * E * |branches|) linear scans.
+    let block_counts = guard_vec(
+        if profile.entry_count >= 10 && !profile.blocks.is_empty() {
+            let mut tbl = with alloc = alloc { Vec::from_elem(None::<u64>, n_blocks) };
+            for w in profile.blocks {
+                if let Some(slot) = tbl.get_mut(w.block as usize)
+                    && slot.is_none()
+                {
+                    *slot = Some(w.count);
+                }
+            }
+            tbl
+        } else {
+            Vec::new()
+        },
+        alloc,
+    );
+    let branch_counts = guard_vec(
+        if !profile.branches.is_empty() {
+            let mut tbl = with alloc = alloc { Vec::from_elem(None::<(u64, u64)>, n_blocks) };
+            for w in profile.branches {
+                if let Some(slot) = tbl.get_mut(w.block as usize)
+                    && slot.is_none()
+                {
+                    *slot = Some((w.taken_count, w.not_taken_count));
+                }
+            }
+            tbl
+        } else {
+            Vec::new()
+        },
+        alloc,
+    );
+
     // 1. Direct cold seeds (never block 0).
     for b in 1..n_blocks {
         let kind = view.block_kind(Block(b as u32));
@@ -331,7 +366,7 @@ fn classify_cold_blocks<C: CalleeProvider>(
             continue;
         }
         if profile.entry_count >= 10
-            && let Some(bc) = profile.block_count(b as u32)
+            && let Some(bc) = block_counts.get(b).copied().flatten()
             && u128::from(bc) * 100
                 < u128::from(profile.entry_count) * u128::from(config.cold_percent_threshold)
         {
@@ -356,7 +391,7 @@ fn classify_cold_blocks<C: CalleeProvider>(
         if then_b == else_b {
             return false;
         }
-        if let Some((taken, not_taken)) = profile.branch_counts(pred) {
+        if let Some((taken, not_taken)) = branch_counts.get(pred as usize).copied().flatten() {
             let total = u128::from(taken) + u128::from(not_taken);
             let edge_c = u128::from(if succ == then_b { taken } else { not_taken });
             if total >= 10
@@ -884,6 +919,38 @@ pub fn inline_hot_calls<'a, C: CalleeProvider>(
             classify_cold_blocks(cur_view, &cfg, active_profile, callees, config, alloc),
             alloc,
         );
+        let site_counts = guard_vec(
+            if !active_profile.call_sites.is_empty() {
+                let mut tbl = with alloc = alloc { Vec::from_elem(None::<u64>, cur_view.len()) };
+                for w in active_profile.call_sites {
+                    if let Some(slot) = tbl.get_mut(w.inst as usize)
+                        && slot.is_none()
+                    {
+                        *slot = Some(w.count);
+                    }
+                }
+                tbl
+            } else {
+                Vec::new()
+            },
+            alloc,
+        );
+        let block_counts = guard_vec(
+            if !active_profile.blocks.is_empty() {
+                let mut tbl = with alloc = alloc { Vec::from_elem(None::<u64>, cur_view.blocks()) };
+                for w in active_profile.blocks {
+                    if let Some(slot) = tbl.get_mut(w.block as usize)
+                        && slot.is_none()
+                    {
+                        *slot = Some(w.count);
+                    }
+                }
+                tbl
+            } else {
+                Vec::new()
+            },
+            alloc,
+        );
 
         let mut best: Option<InlineCandidate<'_>> = None;
         for &b_u32 in &cfg.rpo {
@@ -934,9 +1001,11 @@ pub fn inline_hot_calls<'a, C: CalleeProvider>(
 
                 // Prefer positional observations. Function entry weight also estimates
                 // entry-block hotness when the profile contains body observations only.
-                let explicit_weight = active_profile
-                    .call_site_count(inst as u32)
-                    .or_else(|| active_profile.block_count(b_u32))
+                let explicit_weight = site_counts
+                    .get(inst)
+                    .copied()
+                    .flatten()
+                    .or_else(|| block_counts.get(b_u32 as usize).copied().flatten())
                     .or_else(|| {
                         (b_u32 == 0 && active_profile.entry_count > 0)
                             .then_some(active_profile.entry_count)

@@ -9,6 +9,7 @@
 //! region other than `'static` is written as `ReErased` (regions are not related: solve.md,
 //! "Not ported"), so two goals that differ only in regions share a key.
 
+use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::{Alloc, Vec};
 
 use crate::assembly::{EnvId, Goal, Via};
@@ -232,8 +233,8 @@ fn word_mutbl(w: u32) -> Mutbl {
 
 /// The canonicalizer's state for one form: the variables met so far, in order.
 pub struct Canon<'a> {
-    /// (arena variable index, canonical index), in first-occurrence order.
-    vars: Vec<(u32, u32), Alloc<'a>>,
+    /// Arena variable index -> canonical index (`O(1)` lookup, reused across `clear`).
+    vars: Map<u32, u32, FixedState, Alloc<'a>>,
     /// The variables' terms in the arena, by canonical index: the form's original values.
     pub orig: Vec<Ty, Alloc<'a>>,
     work: Vec<(Ty, bool), Alloc<'a>>,
@@ -241,7 +242,11 @@ pub struct Canon<'a> {
 
 impl<'a> Canon<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Canon<'a> {
-        Canon { vars: Vec::new_in(alloc), orig: Vec::new_in(alloc), work: Vec::new_in(alloc) }
+        Canon {
+            vars: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            orig: Vec::with_capacity_in(8, alloc),
+            work: Vec::with_capacity_in(16, alloc),
+        }
     }
 
     pub fn clear(&mut self) {
@@ -250,14 +255,13 @@ impl<'a> Canon<'a> {
         self.work.clear();
     }
 
+    #[blaze::max_complexity(O(1))]
     fn var(&mut self, v: Var, t: Ty) -> u32 {
-        for &(i, c) in self.vars.iter() {
-            if i == v.index {
-                return c;
-            }
+        if let Some(&c) = self.vars.get(&v.index) {
+            return c;
         }
         let c = self.orig.len() as u32;
-        self.vars.push((v.index, c));
+        let _ = self.vars.insert(v.index, c);
         self.orig.push(t);
         c
     }

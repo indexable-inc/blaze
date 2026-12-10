@@ -1676,29 +1676,51 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// `::Output`. Only findings of this round (`self.diags[first..]`) are compared; a dropped
     /// one carries no why-chain (an unmet projection asks none), so no row is left behind.
     fn drop_projections_of_unmet_traits(&mut self, first: usize) -> Result<(), Stop> {
-        let mut i = first;
-        while i < self.diags.len() {
-            let d = self.diags[i];
+        let len = self.diags.len();
+        if len <= first + 1 {
+            return Ok(());
+        }
+        let mut trait_head: blaze_hash::Map<(At, ItemKey), usize, blaze_hash::FixedState, Alloc<'a>> =
+            blaze_hash::Map::new(blaze_hash::MapOpts {
+                hasher: blaze_hash::FixedState,
+                alloc: self.alloc,
+                capacity: None,
+            });
+        let mut trait_entries: Vec<(TyList, usize), Alloc<'a>> = Vec::with_capacity_in(len - first, self.alloc);
+        for j in first..len {
+            let o = self.diags[j];
+            if let (DiagCode::Unsatisfied, Some((PendingGoal::Trait { trait_, args }, _))) = (o.code, o.unmet) {
+                let idx = trait_entries.len();
+                let prev = trait_head.insert((o.at, trait_), idx).unwrap_or(usize::MAX);
+                trait_entries.push((args, prev));
+            }
+        }
+        if trait_entries.is_empty() {
+            return Ok(());
+        }
+        let mut write = first;
+        for read in first..len {
+            let d = self.diags[read];
             let mut implied = false;
-            if let (DiagCode::Unsatisfied, Some((PendingGoal::Projection { trait_, args, .. }, _))) = (d.code, d.unmet) {
-                for j in first..self.diags.len() {
-                    let o = self.diags[j];
-                    if let (DiagCode::Unsatisfied, Some((PendingGoal::Trait { trait_: t2, args: a2 }, _))) = (o.code, o.unmet)
-                        && o.at == d.at
-                        && t2 == trait_
-                        && self.same_args(args, a2)?
-                    {
+            if let (DiagCode::Unsatisfied, Some((PendingGoal::Projection { trait_, args, .. }, _))) = (d.code, d.unmet)
+                && let Some(&head) = trait_head.get(&(d.at, trait_))
+            {
+                let mut cur = head;
+                while cur != usize::MAX {
+                    let (a2, next) = trait_entries[cur];
+                    if self.same_args(args, a2)? {
                         implied = true;
                         break;
                     }
+                    cur = next;
                 }
             }
-            if implied {
-                self.diags.remove_shift(i);
-            } else {
-                i += 1;
+            if !implied {
+                self.diags[write] = d;
+                write += 1;
             }
         }
+        self.diags.truncate(write);
         Ok(())
     }
 
@@ -2701,8 +2723,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         // without holes pays nothing.
         // A set of the walk's nodes, never a vector by index (as `low.memo`).
         let mut holey: blaze_hash::HashSet<u32, Alloc<'a>> = blaze_hash::HashSet::new_in(self.alloc);
-        let mut stack: Vec<(u32, bool), Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut kids: Vec<PTy, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut stack: Vec<(u32, bool), Alloc<'a>> = Vec::with_capacity_in(16, self.alloc);
+        let mut kids: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(8, self.alloc);
         stack.push((root.0, false));
         // Each node is expanded once and finished once; each list entry is pushed at most once
         // per expansion of its parent.
@@ -2779,8 +2801,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// written type's size; a table whose sharing makes that tree larger than
     /// [`HOLE_STEPS`] is refused ([`Limit::LowerHoleSteps`]).
     fn lower_holes(&mut self, types: PTys<'_>, root: PTy, mode: Lower, cause: Cause, low: &mut Lowered<'a>, holey: &blaze_hash::HashSet<u32, Alloc<'a>>) -> Result<Ty, Stop> {
-        let mut stack: Vec<(u32, bool), Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut kids: Vec<PTy, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut stack: Vec<(u32, bool), Alloc<'a>> = Vec::with_capacity_in(16, self.alloc);
+        let mut kids: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(8, self.alloc);
         stack.push((root.0, false));
         let mut steps = 0usize;
         while let Some((at, expanded)) = stack.pop() {

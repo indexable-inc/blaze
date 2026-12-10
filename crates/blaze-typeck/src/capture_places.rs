@@ -50,6 +50,7 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::mem::DropGuard;
 
+use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_own::{Alloc, Vec};
 
 use crate::asm::AsmKind;
@@ -285,7 +286,7 @@ pub(crate) struct CapturePlaces<'a> {
     fru_ix: Vec<(ExprId, u32, Ty), Alloc<'a>>,
     /// Calls with a selected `Fn*` method, sorted.
     calls: Vec<ExprId, Alloc<'a>>,
-    copy_cache: Vec<(Ty, Copyness), Alloc<'a>>,
+    copy_cache: Map<Ty, Copyness, FixedState, Alloc<'a>>,
     owned_box: Option<ItemKey>,
     copy_trait: Option<ItemKey>,
     drop_trait: Option<ItemKey>,
@@ -321,8 +322,8 @@ pub(crate) struct CapturePlaces<'a> {
     widened: Vec<(ExprId, PatId, CaptureWiden), Alloc<'a>>,
     done_arena: Vec<Proj, Alloc<'a>>,
     done_places: Vec<CapturedPlace, Alloc<'a>>,
-    /// Each analysed owner's result, sorted by owner.
-    done: Vec<(ExprId, Result<Precise, CaptureGap>), Alloc<'a>>,
+    /// Each analysed owner's result, keyed by owner for `O(1)` lookup and insert.
+    done: Map<ExprId, Result<Precise, CaptureGap>, FixedState, Alloc<'a>>,
 }
 
 impl<'a> CapturePlaces<'a> {
@@ -337,8 +338,9 @@ impl<'a> CapturePlaces<'a> {
         &self.widened
     }
 
+    #[blaze::max_complexity(O(1))]
     fn result(&self, owner: ExprId) -> Option<Result<Precise, CaptureGap>> {
-        self.done.binary_search_by_key(&owner, |d| d.0).ok().map(|i| self.done[i].1)
+        self.done.get(&owner).copied()
     }
 
     fn rows(&self, e: ExprId) -> core::ops::Range<usize> {
@@ -476,7 +478,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             pat_defs,
             fru_ix,
             calls,
-            copy_cache: Vec::new_in(alloc),
+            copy_cache: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             owned_box: self.lang(LangItem::OwnedBox)?,
             copy_trait: self.lang(LangItem::Copy)?,
             drop_trait: self.lang(LangItem::Drop)?,
@@ -513,7 +515,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             widened: Vec::new_in(alloc),
             done_arena: Vec::new_in(alloc),
             done_places: Vec::new_in(alloc),
-            done: Vec::new_in(alloc),
+            done: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
         })
     }
 
@@ -531,8 +533,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             Err(Halt::Gap(g)) => Err(g),
             Err(Halt::Stop(s)) => return Err(s),
         };
-        let at = cp.done.partition_point(|d| d.0 < owner);
-        cp.done.insert_shift(at, (owner, got));
+        let _ = cp.done.insert(owner, got);
         Ok(got)
     }
 
@@ -543,19 +544,46 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// refuses a mentioned binding with no row (blaze-build coroutine.rs); [`Self::places_tuple`]
     /// counts it when that row moves it. Answers whether every row is exactly one whole-binding
     /// place in the row's mode.
+    #[blaze::max_complexity(O(N log N))]
     pub(crate) fn rows_from_places(&mut self, cp: &CapturePlaces<'a>, owner: ExprId, first: usize, p: Precise) -> bool {
         let places = cp.places(p);
-        let strongest = |base: PatId| places.iter().filter(|c| c.base == base).map(|c| c.mode.row()).max();
-        let mut whole = places.iter().all(|c| c.len == 0);
+        let mut strongest: Map<PatId, CaptureKind, FixedState, Alloc<'a>> =
+            Map::new(MapOpts { hasher: FixedState, alloc: self.alloc, capacity: Some(places.len()) });
+        let mut whole = true;
+        for c in places {
+            if c.len != 0 {
+                whole = false;
+            }
+            let row_mode = c.mode.row();
+            match strongest.get_mut(&c.base) {
+                Some(prev) => {
+                    if row_mode > *prev {
+                        *prev = row_mode;
+                    }
+                }
+                None => {
+                    let _ = strongest.insert(c.base, row_mode);
+                }
+            }
+        }
+        let existing = self.captures.len().saturating_sub(first);
+        let mut seen: Set<PatId, FixedState, Alloc<'a>> = Set::new(SetOpts {
+            hasher: FixedState,
+            alloc: self.alloc,
+            capacity: Some(existing.saturating_add(strongest.len())),
+        });
         for r in first..self.captures.len() {
-            match strongest(self.captures[r].1) {
+            let pat = self.captures[r].1;
+            let _ = seen.insert(pat);
+            match strongest.get(&pat).copied() {
                 Some(mode) => self.captures[r].2 = mode,
                 None => whole = false,
             }
         }
+        self.captures.reserve(strongest.len());
         for c in places {
-            if !self.captures[first..].iter().any(|r| r.1 == c.base) {
-                let mode = strongest(c.base).unwrap_or(c.mode.row());
+            if seen.insert(c.base) {
+                let mode = strongest.get(&c.base).copied().unwrap_or_else(|| c.mode.row());
                 self.captures.push((owner, c.base, mode));
             }
         }
@@ -1204,10 +1232,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// rules/closure.rs `moved_out` decides); an obligation still ambiguous after selection is
     /// [`Copyness::Undecided`].
     fn copy_of(&mut self, cp: &mut CapturePlaces<'a>, t: Ty) -> Result<Copyness, Stop> {
-        let at = match cp.copy_cache.binary_search_by_key(&t, |c| c.0) {
-            Ok(i) => return Ok(cp.copy_cache[i].1),
-            Err(at) => at,
-        };
+        if let Some(&cached) = cp.copy_cache.get(&t) {
+            return Ok(cached);
+        }
         let answer = match cp.copy_trait {
             None => Copyness::NotCopy,
             Some(copy) => {
@@ -1230,7 +1257,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 }
             }
         };
-        cp.copy_cache.insert_shift(at, (t, answer));
+        let _ = cp.copy_cache.insert(t, answer);
         Ok(answer)
     }
 

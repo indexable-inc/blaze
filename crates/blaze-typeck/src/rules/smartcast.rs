@@ -502,24 +502,46 @@ impl<'a, 's> NarrowMap<'a, 's> {
         self.entries.retain(|e| e.place.root_local() != root);
     }
 
+    #[blaze::max_complexity(O(N))]
     fn refine_with(&mut self, delta: &NarrowMap<'_, 's>) {
-        for entry in delta.entries.iter() {
-            match self.entries.binary_search_by_key(&entry.place, |e| e.place) {
-                Ok(idx) => {
-                    let merged = meet_facts(&self.entries[idx].fact, &entry.fact, self.alloc);
-                    self.entries[idx].fact = merged;
+        if delta.entries.is_empty() {
+            return;
+        }
+        if self.entries.is_empty() {
+            self.entries = delta.clone_in(self.alloc).entries;
+            return;
+        }
+        let old = core::mem::replace(&mut self.entries, Vec::new_in(self.alloc));
+        let mut merged = Vec::with_capacity_in(old.len().saturating_add(delta.entries.len()), self.alloc);
+        let mut old_iter = old.into_iter().peekable();
+        let mut j = 0usize;
+        while let Some(d) = delta.entries.get(j) {
+            match old_iter.peek() {
+                Some(o) if o.place < d.place => {
+                    if let Some(o) = old_iter.next() {
+                        merged.push(o);
+                    }
                 }
-                Err(idx) => {
-                    self.entries.insert_shift(
-                        idx,
-                        NarrowEntry {
-                            place: entry.place,
-                            fact: entry.fact.clone_in(self.alloc),
-                        },
-                    );
+                Some(o) if o.place == d.place => {
+                    if let Some(o) = old_iter.next() {
+                        let fact = meet_facts(&o.fact, &d.fact, self.alloc);
+                        merged.push(NarrowEntry { place: o.place, fact });
+                    }
+                    j += 1;
+                }
+                _ => {
+                    merged.push(NarrowEntry {
+                        place: d.place,
+                        fact: d.fact.clone_in(self.alloc),
+                    });
+                    j += 1;
                 }
             }
         }
+        for o in old_iter {
+            merged.push(o);
+        }
+        self.entries = merged;
     }
 }
 

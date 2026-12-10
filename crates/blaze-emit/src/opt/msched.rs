@@ -1218,9 +1218,12 @@ fn analyze_loop_recurrences<'a>(
     }
 
     // 1. Find all loop backedges `b -> h` (`order_pos[h] <= order_pos[b]`).
-    let mut backedges: Vec<(usize, usize), Alloc<'a>> = Vec::new_in(alloc);
-    let mut is_header = vec_filled(n_blocks, false, alloc);
-    let mut headers: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
+    //    Chain each header's latches in exact FIFO order via `header_backedge_ends[h]` `(head, tail)`
+    //    so loop-body collection is O(|headers| + |backedges|) instead of O(|headers| * |backedges|),
+    //    and pre-size `headers` and `backedges` to avoid interleaved bump-arena doubling.
+    let mut header_backedge_ends = vec_filled(n_blocks, (usize::MAX, usize::MAX), alloc);
+    let mut backedges: Vec<(usize, usize), Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
+    let mut headers: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
 
     for &blk in func.block_order.iter() {
         let b = to_idx(blk.0);
@@ -1234,10 +1237,17 @@ fn analyze_loop_recurrences<'a>(
         for_each_block_succ(func, blk, |succ| {
             let h = to_idx(succ.0);
             if h < n_blocks && at(&order_pos, h, usize::MAX) <= b_pos {
-                backedges.push((b, h));
-                if !at(&is_header, h, false) {
-                    set(&mut is_header, h, true);
+                let (head, tail) = at(&header_backedge_ends, h, (usize::MAX, usize::MAX));
+                let edge_idx = backedges.len();
+                backedges.push((b, usize::MAX));
+                if head == usize::MAX {
+                    set(&mut header_backedge_ends, h, (edge_idx, edge_idx));
                     headers.push(h);
+                } else {
+                    if let Some(prev_slot) = backedges.get_mut(tail) {
+                        prev_slot.1 = edge_idx;
+                    }
+                    set(&mut header_backedge_ends, h, (head, edge_idx));
                 }
             }
         });
@@ -1284,10 +1294,12 @@ fn analyze_loop_recurrences<'a>(
         set(&mut block_to_slot, h, 0usize);
         loop_blocks.push(h);
 
-        for &(b, bh) in backedges.iter() {
-            if bh != h {
-                continue;
-            }
+        let mut edge_cur = at(&header_backedge_ends, h, (usize::MAX, usize::MAX)).0;
+        while edge_cur != usize::MAX {
+            let Some(&(b, next_edge)) = backedges.get(edge_cur) else {
+                break;
+            };
+            edge_cur = next_edge;
             if at(&block_to_slot, b, usize::MAX) == usize::MAX {
                 let slot = loop_blocks.len();
                 set(&mut block_to_slot, b, slot);

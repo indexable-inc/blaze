@@ -1928,6 +1928,7 @@ impl<'a> MFunc<'a> {
     }
 
     /// Rebuilds `block_succs_*` and `block_preds_*` CSR arrays from `block_order` and terminators.
+    #[blaze::max_complexity(O(N))]
     pub fn rebuild_cfg(&mut self, scratch: Alloc<'_>) {
         let num_blocks = self.block_insts.len();
         self.block_succs_off.clear();
@@ -1939,11 +1940,13 @@ impl<'a> MFunc<'a> {
             return;
         }
 
-        // Single-slab per-block scratch: `(fallthrough, pred_count -> pred_cursor)`.
+        // Single-slab per-block scratch: `(fallthrough, pred_count -> pred_cursor, seen_stamp)`.
+        // `seen_stamp` deduplicates each block's successors in O(1) per edge (no O(S^2) `.contains()`
+        // on large jump-table/switch blocks).
         let mut blk_scratch = with alloc = scratch {
-            cap::Soa::<(u32, u32)>::from_elem((u32::MAX, 0), num_blocks)
+            cap::Soa::<(u32, u32, u32)>::from_elem((u32::MAX, 0, u32::MAX), num_blocks)
         };
-        let (fallthrough, pred_cursor) = blk_scratch.columns_mut();
+        let (fallthrough, pred_cursor, seen_stamp) = blk_scratch.columns_mut();
         for pair in self.block_order.windows(2) {
             if let [cur, next] = *pair {
                 let b = to_idx(cur.0);
@@ -1958,21 +1961,23 @@ impl<'a> MFunc<'a> {
         self.block_succs_data.reserve(num_blocks.saturating_mul(2));
         for b in 0..num_blocks {
             self.block_succs_off.push(u32_of(self.block_succs_data.len()).unwrap_or(u32::MAX));
+            let b_stamp = u32_of(b).unwrap_or(u32::MAX);
             let (start, end) = self.block_insts.get(b).copied().unwrap_or((0, 0));
             let s = to_idx(start);
             let e = to_idx(end).min(self.ops.len());
             let mut has_uncond = false;
-            let succ_start = self.block_succs_data.len();
 
             if s < e
                 && let Some(ops_slice) = self.ops.get(s..e)
             {
+                // complexity-proof: CSR per-block instruction slice visits each instruction once total (O(N))
                 for op in ops_slice {
                     if let Some(target) = op.branch_target() {
                         let t_idx = to_idx(target.0);
-                        if t_idx < num_blocks
-                            && !self.block_succs_data.get(succ_start..).unwrap_or(&[]).contains(&target)
+                        if let Some(stamp_slot) = seen_stamp.get_mut(t_idx)
+                            && *stamp_slot != b_stamp
                         {
+                            *stamp_slot = b_stamp;
                             self.block_succs_data.push(target);
                             if let Some(c) = pred_cursor.get_mut(t_idx) {
                                 *c = c.saturating_add(1);
@@ -1989,9 +1994,10 @@ impl<'a> MFunc<'a> {
                 if ft != u32::MAX {
                     let ft_blk = MBlock(ft);
                     let ft_idx = to_idx(ft);
-                    if ft_idx < num_blocks
-                        && !self.block_succs_data.get(succ_start..).unwrap_or(&[]).contains(&ft_blk)
+                    if let Some(stamp_slot) = seen_stamp.get_mut(ft_idx)
+                        && *stamp_slot != b_stamp
                     {
+                        *stamp_slot = b_stamp;
                         self.block_succs_data.push(ft_blk);
                         if let Some(c) = pred_cursor.get_mut(ft_idx) {
                             *c = c.saturating_add(1);
@@ -2022,6 +2028,7 @@ impl<'a> MFunc<'a> {
             let b_id = MBlock(u32_of(b).unwrap_or(u32::MAX));
             let ss = to_idx(self.block_succs_off.get(b).copied().unwrap_or(0));
             let se = to_idx(self.block_succs_off.get(b + 1).copied().unwrap_or(0));
+            // complexity-proof: CSR per-block successor slice visits each CFG edge once total (O(V + E))
             for &succ_blk in self.block_succs_data.get(ss..se).unwrap_or(&[]) {
                 let succ = to_idx(succ_blk.0);
                 if let Some(cur) = pred_cursor.get_mut(succ) {

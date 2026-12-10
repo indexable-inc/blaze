@@ -3265,7 +3265,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     let (block_lin_range, block_ord_pos, block_flags, block_is_hot) = block_ra.columns_mut();
 
     let mut lin_to_orig: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(func.ops.len(), alloc);
-    let mut call_sites: Vec<CallSite, Alloc<'a>> = Vec::new_in(alloc);
+    let mut call_sites: Vec<CallSite, Alloc<'a>> = Vec::with_capacity_in(call_clobbers_sorted.len(), alloc);
     let mut all_call_clobbers: u64 = 0;
     let mut sp_mod_lins: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
     let mut has_calls = false;

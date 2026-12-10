@@ -2241,14 +2241,50 @@ impl Tier for Optimizer {
 
 /// Wires `TrapSource` metadata onto placeholder `TrapRow`s (`site == Some((0, ordinal))`) emitted
 /// by `misel`, preserving any already-resolved trap rows (such as x86-64 div-zero/overflow `ud2`s).
+#[blaze::max_complexity(O(N log N))]
 pub fn apply_trap_sources<'a>(emitted: &mut Emitted<'a>, traps: &[TrapSource], alloc: Alloc<'a>) {
     if emitted.traps.is_empty() {
         return;
     }
-    let old = core::mem::replace(&mut emitted.traps, blaze_own::Vec::new_in(alloc));
+    let traps_sorted = traps.is_sorted_by_key(|s| s.ordinal);
+    let sorted_idx: blaze_own::Vec<(u32, usize), Alloc<'a>> = if traps_sorted {
+        blaze_own::Vec::new_in(alloc)
+    } else {
+        let mut v = blaze_own::Vec::with_capacity_in(traps.len(), alloc);
+        for (idx, s) in traps.iter().enumerate() {
+            v.push((s.ordinal, idx));
+        }
+        v.sort_unstable();
+        v
+    };
+    let trap_cap = emitted.traps.len();
+    let old = core::mem::replace(
+        &mut emitted.traps,
+        blaze_own::Vec::with_capacity_in(trap_cap, alloc),
+    );
+    let sorted_slice = sorted_idx.as_slice();
     for row in old.iter() {
         if let Some((0, ordinal)) = row.site {
-            if let Some(source) = traps.iter().find(|s| s.ordinal == ordinal) {
+            let source = if traps_sorted {
+                let direct_idx = usize::try_from(ordinal).unwrap_or(usize::MAX);
+                if let Some(s) = traps.get(direct_idx)
+                    && s.ordinal == ordinal
+                    && (direct_idx == 0
+                        || traps.get(direct_idx - 1).is_none_or(|p| p.ordinal < ordinal))
+                {
+                    Some(s)
+                } else {
+                    let pos = traps.partition_point(|s| s.ordinal < ordinal);
+                    traps.get(pos).filter(|s| s.ordinal == ordinal)
+                }
+            } else {
+                let pos = sorted_slice.partition_point(|&(ord, _)| ord < ordinal);
+                sorted_slice
+                    .get(pos)
+                    .filter(|&&(ord, _)| ord == ordinal)
+                    .and_then(|&(_, orig_idx)| traps.get(orig_idx))
+            };
+            if let Some(source) = source {
                 emitted.traps.push(TrapRow {
                     at: row.at,
                     kind: source.kind,

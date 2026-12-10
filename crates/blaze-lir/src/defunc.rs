@@ -319,15 +319,36 @@ pub fn discover_closed_callees<A: Allocator + Copy>(
     let fp_val = *view.extra.get(extra_at)?;
     let sig_id = SigId(*view.extra.get(extra_at.checked_add(1)?)?);
 
-    // Map each instruction to its block so we can inspect `Op::Param` incoming edges.
-    let blocks = view.blocks();
-    let mut inst_block = filled(view.len(), NONE, &alloc);
-    for b in 0..blocks {
-        let range = view.block(Block(u32_of(b)));
-        for inst in range {
-            set_at(&mut inst_block, inst, u32_of(b));
-        }
+    // O(1) zero-allocation fast path: most `CallIndirect` sites load a vtable slot or read an
+    // opaque parameter, or point directly at a single `FuncAddr`.
+    let fp_idx = to_idx(fp_val);
+    if fp_idx >= view.len() || max_targets == 0 {
+        return None;
     }
+    match view.op(fp_idx) {
+        Op::FuncAddr => {
+            let r = RefId(at(view.data, fp_idx, NONE));
+            if !is_valid_func_ref(view, r) {
+                return None;
+            }
+            if !out_callees.contains(&r) {
+                if out_callees.len() >= max_targets {
+                    return None;
+                }
+                out_callees.push(r);
+            }
+            out_callees.sort_unstable();
+            return Some(sig_id);
+        }
+        Op::Freeze | Op::Select | Op::Param => {}
+        _ => return None,
+    }
+
+    let blocks = view.blocks();
+    // Lazily populated only if the backward trace actually encounters an `Op::Param`.
+    let mut inst_block: Vec<u32, A> = Vec::new_in(alloc);
+    let mut pred_head: Vec<u32, A> = Vec::new_in(alloc);
+    let mut pred_edges: Vec<(u32, u32), A> = Vec::new_in(alloc);
 
     let mut visited = filled(view.len(), false, &alloc);
     let mut work: Vec<u32, A> = Vec::with_capacity_in(16, alloc);
@@ -374,6 +395,38 @@ pub fn discover_closed_callees<A: Allocator + Copy>(
                 work.push(f_val);
             }
             Op::Param => {
+                if vi < view.params(Block(0)).end {
+                    // Entry block parameters are unknown external inputs; reject before
+                    // allocating `inst_block` or scanning terminators for predecessor edges.
+                    return None;
+                }
+                if inst_block.is_empty() {
+                    inst_block = filled(view.len(), NONE, &alloc);
+                    for blk in 0..blocks {
+                        let range = view.block(Block(u32_of(blk)));
+                        for inst in range {
+                            set_at(&mut inst_block, inst, u32_of(blk));
+                        }
+                    }
+                    pred_head = filled(blocks, NONE, &alloc);
+                    pred_edges.reserve(blocks.saturating_mul(2));
+                    for pb in (0..blocks).rev() {
+                        let pb_u32 = u32_of(pb);
+                        crate::cfg::for_each_succ(view, pb_u32, |succ| {
+                            let si = to_idx(succ);
+                            if si < blocks {
+                                let prev = at(&pred_head, si, NONE);
+                                if prev == NONE
+                                    || pred_edges.get(to_idx(prev)).is_none_or(|&(p, _)| p != pb_u32)
+                                {
+                                    let edge_idx = u32_of(pred_edges.len());
+                                    pred_edges.push((pb_u32, prev));
+                                    set_at(&mut pred_head, si, edge_idx);
+                                }
+                            }
+                        });
+                    }
+                }
                 let b = at(&inst_block, vi, NONE);
                 if b == NONE || b == 0 {
                     // Entry block parameters are unknown external inputs.
@@ -383,8 +436,12 @@ pub fn discover_closed_callees<A: Allocator + Copy>(
                 let param_ordinal = vi.checked_sub(b_range.start)?;
                 let mut found_pred = false;
                 let mut all_targets_ok = true;
-                for pred_b in 0..blocks {
-                    let term = view.terminator(Block(u32_of(pred_b)));
+                let mut edge_cur = at(&pred_head, to_idx(b), NONE);
+                while edge_cur != NONE {
+                    let Some(&(pred_b, next_edge)) = pred_edges.get(to_idx(edge_cur)) else {
+                        break;
+                    };
+                    let term = view.terminator(Block(pred_b));
                     if !collect_incoming_param_args(
                         view,
                         term,
@@ -396,6 +453,7 @@ pub fn discover_closed_callees<A: Allocator + Copy>(
                         all_targets_ok = false;
                         break;
                     }
+                    edge_cur = next_edge;
                 }
                 if !all_targets_ok || !found_pred {
                     return None;
@@ -523,15 +581,25 @@ fn defunc_one<A: Allocator + Copy>(
         return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
     }
 
-    // Deduplicate valid `RefKind::Func` candidates while preserving caller tag order (`0..K`)!
+    // Deduplicate valid `RefKind::Func` candidates in O(K) while preserving caller tag order (`0..K`)!
     // Preserving order is essential when `site.tag = Some(tag_val)` indexes `candidates[tag]`.
     let mut cands: Vec<RefId, A> = Vec::with_capacity_in(site.candidates.len(), alloc);
-    for &r in site.candidates {
-        if !is_valid_func_ref(&view, r) {
+    if let &[only] = site.candidates {
+        if !is_valid_func_ref(&view, only) {
             return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
         }
-        if !cands.contains(&r) {
-            cands.push(r);
+        cands.push(only);
+    } else if !site.candidates.is_empty() {
+        let mut seen_refs = filled(view.refs.len(), false, &alloc);
+        for &r in site.candidates {
+            if !is_valid_func_ref(&view, r) {
+                return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
+            }
+            let ri = to_idx(r.0);
+            if !at(&seen_refs, ri, false) {
+                set_at(&mut seen_refs, ri, true);
+                cands.push(r);
+            }
         }
     }
     if cands.is_empty() {

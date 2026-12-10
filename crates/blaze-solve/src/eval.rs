@@ -22,7 +22,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_own::cap::{Arc, Vec as CapVec};
 use blaze_own::{Alloc, Vec};
 
@@ -874,8 +874,11 @@ impl<'a, E: Emit> Solver<'a, E> {
         reads: &mut Vec<Read, Alloc<'a>>,
     ) -> Result<EnvId, Stop> {
         let ask = Ask::new(facts);
-        let mut all: Vec<Clause, Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut work: Vec<(Ty, u32), Alloc<'a>> = Vec::new_in(self.alloc);
+        let init_cap = clauses.len().saturating_mul(2);
+        let mut all: Vec<Clause, Alloc<'a>> = Vec::with_capacity_in(init_cap, self.alloc);
+        let mut seen: Set<Clause, FixedState, Alloc<'a>> =
+            Set::new(SetOpts { hasher: FixedState, alloc: self.alloc, capacity: Some(init_cap) });
+        let mut work: Vec<(Ty, u32), Alloc<'a>> = Vec::with_capacity_in(16, self.alloc);
         for &c in clauses {
             let mut infer = false;
             let mut chk = |t: Ty| -> Result<(), SolveError> {
@@ -893,7 +896,7 @@ impl<'a, E: Emit> Solver<'a, E> {
                 let goal = Some(bad_pred_of(&*tys, c.pred));
                 return Err(Stop::Error(SolveError::Malformed(crate::error::Malformed::Pred { at: core::panic::Location::caller(), goal, asked_by: None })));
             }
-            if !all.contains(&c) {
+            if seen.insert(c) {
                 all.push(c);
             }
         }
@@ -907,7 +910,7 @@ impl<'a, E: Emit> Solver<'a, E> {
             for &sp in def.supertraits {
                 let p = import_pred(tys, &mut self.scratch, def.portable, sp, &v)?;
                 let nc = Clause { pred: p, bound: c.bound };
-                if !all.contains(&nc) {
+                if seen.insert(nc) {
                     if all.len() >= MAX_ENV {
                         return Err(Stop::Error(SolveError::Limit(Limit::Table)));
                     }
@@ -1474,8 +1477,8 @@ impl<'a, E: Emit> Solver<'a, E> {
         self.share_new.clear();
         self.share_refused_pending = [0; 6];
         self.steps_at = self.steps_now();
-        let mut snaps: Vec<T::Snapshot, Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut probes: Vec<Option<T::Snapshot>, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut snaps: Vec<T::Snapshot, Alloc<'a>> = Vec::with_capacity_in(16, self.alloc);
+        let mut probes: Vec<Option<T::Snapshot>, Alloc<'a>> = Vec::with_capacity_in(16, self.alloc);
         self.push_frame(tys, &mut snaps, &mut probes, input, mode, self.limit, PathKind::Inductive);
         let r = self.drive(tys, src, &mut snaps, &mut probes);
         self.sharing = false;
