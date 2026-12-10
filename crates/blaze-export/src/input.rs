@@ -132,16 +132,20 @@ pub enum Platform {
     LinuxArm64,
     /// ELF `ET_DYN` (PIE / shared library), x86-64 (System V AMD64), glibc's dynamic loader.
     LinuxX86_64,
+    /// PE32+ executable / DLL (`IMAGE_FILE_MACHINE_AMD64`), x86-64 Windows MSVC.
+    WindowsX86_64,
+    /// PE32+ executable / DLL (`IMAGE_FILE_MACHINE_ARM64`), AArch64 Windows MSVC.
+    WindowsArm64,
 }
 
 impl Platform {
     /// The page a layout aligns its regions to: 16 KiB on macOS on arm64; on Linux arm64
-    /// 64 KiB (arm64 max kernel page); on Linux x86-64 4 KiB.
+    /// 64 KiB (arm64 max kernel page); on Linux x86-64 and Windows PE32+ 4 KiB.
     pub fn page(self) -> u64 {
         match self {
             Platform::MacosArm64 => 0x4000,
             Platform::LinuxArm64 => 0x1_0000,
-            Platform::LinuxX86_64 => 0x1000,
+            Platform::LinuxX86_64 | Platform::WindowsX86_64 | Platform::WindowsArm64 => 0x1000,
         }
     }
 
@@ -150,9 +154,14 @@ impl Platform {
         matches!(self, Platform::LinuxArm64 | Platform::LinuxX86_64)
     }
 
-    /// Whether this platform targets System V AMD64 (`x86_64`).
+    /// Whether this platform writes a Windows PE32+ image.
+    pub const fn is_windows(self) -> bool {
+        matches!(self, Platform::WindowsX86_64 | Platform::WindowsArm64)
+    }
+
+    /// Whether this platform targets 64-bit x86 (`x86_64`).
     pub const fn is_x86_64(self) -> bool {
-        matches!(self, Platform::LinuxX86_64)
+        matches!(self, Platform::LinuxX86_64 | Platform::WindowsX86_64)
     }
 }
 
@@ -211,10 +220,10 @@ pub struct TlsRuntime {
 /// timestamps so output bytes stay bit-for-bit deterministic across machines.
 pub const DEFAULT_PRODUCER: &str = "blaze 0.0.0";
 
-/// One export's whole input over unified `bzcode10` ([`RecordView`]) records: supports both
-/// ARM64 (macOS Mach-O / Linux ELF) and x86-64 (Linux ELF), direct `Branch26` / `Pc32` calls,
-/// GOT call-triple and `GOTPCRELX` relaxation, loop poll NOP-ing, native C archive merging,
-/// custom sections, `.init_array`, symbol tables, and parallel linking.
+/// One export's whole input over unified `bzcode10` ([`RecordView`]) records: supports ARM64
+/// (macOS Mach-O / Linux ELF / Windows PE32+) and x86-64 (Linux ELF / Windows PE32+), direct
+/// `Branch26` / `Pc32` calls, GOT call-triple and `GOTPCRELX` relaxation, loop poll NOP-ing,
+/// native C archive merging, custom sections, `.init_array`, symbol tables, and parallel linking.
 #[derive(Clone, Copy)]
 pub struct RecordsProgramIn<'r> {
     pub name: &'r str,

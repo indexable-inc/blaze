@@ -326,6 +326,7 @@ fn validate_image(platform: Platform, image: &[u8]) -> Result<(), Violation> {
         Platform::MacosArm64 => blaze_export::check::macho(image).is_ok(),
         Platform::LinuxArm64 => blaze_export::check::elf(image).is_ok(),
         Platform::LinuxX86_64 => blaze_export::check::elf_x86_64(image).is_ok(),
+        Platform::WindowsX86_64 | Platform::WindowsArm64 => blaze_export::pe::verify_pe32plus(image).is_ok(),
     };
     if valid { Ok(()) } else { Err(Violation::Signature) }
 }

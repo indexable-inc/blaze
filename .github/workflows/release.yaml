@@ -61,7 +61,7 @@ jobs:
       promote_stable: ${{ steps.meta.outputs.promote_stable }}
       blaze_version: ${{ steps.meta.outputs.blaze_version }}
     env:
-      RELEASE_TARGETS: ${{ inputs.targets == 'aarch64-unknown-linux-gnu' && 'aarch64-unknown-linux-gnu' || 'aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin' }}
+      RELEASE_TARGETS: ${{ inputs.targets == 'aarch64-unknown-linux-gnu' && 'aarch64-unknown-linux-gnu' || 'aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -142,6 +142,20 @@ jobs:
             dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.gz*
             dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.sha256
             dist/sysroot-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.bzsb01*
+          if-no-files-found: error
+          compression-level: 0
+      - if: inputs.publish_from_run == '' && inputs.targets != 'aarch64-unknown-linux-gnu'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: blaze-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc
+          path: |
+            dist/blaze-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.exe.gz*
+            dist/blaze-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.exe.sha256
+            dist/blaze-launcher-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.exe.gz*
+            dist/blaze-launcher-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.exe.sha256
+            dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.exe.gz*
+            dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.exe.sha256
+            dist/sysroot-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.bzsb01*
           if-no-files-found: error
           compression-level: 0
       - if: inputs.publish_from_run == ''

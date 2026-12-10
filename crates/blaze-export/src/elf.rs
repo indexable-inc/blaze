@@ -62,8 +62,8 @@ pub enum ElfArch {
 impl ElfArch {
     pub const fn of_platform(platform: Platform) -> Self {
         match platform {
-            Platform::LinuxX86_64 => Self::X86_64,
-            Platform::MacosArm64 | Platform::LinuxArm64 => Self::Aarch64,
+            Platform::LinuxX86_64 | Platform::WindowsX86_64 => Self::X86_64,
+            Platform::MacosArm64 | Platform::LinuxArm64 | Platform::WindowsArm64 => Self::Aarch64,
         }
     }
 

@@ -295,8 +295,8 @@ fn cie(f: &mut Vec<u8>, platform: Platform, personality: Option<u64>, patches: &
         None => f.extend_from_slice(b"zR\0"),
     }
     let (code_align, ra_reg): (u64, u64) = match platform {
-        Platform::LinuxX86_64 => (1, 16), // x86-64: variable-length insns, DWARF reg 16 = RIP
-        Platform::MacosArm64 | Platform::LinuxArm64 => (CODE_ALIGN, u64::from(reg::LR)),
+        Platform::LinuxX86_64 | Platform::WindowsX86_64 => (1, 16), // x86-64: variable-length insns, DWARF reg 16 = RIP
+        Platform::MacosArm64 | Platform::LinuxArm64 | Platform::WindowsArm64 => (CODE_ALIGN, u64::from(reg::LR)),
     };
     uleb(f, code_align);
     sleb(f, DATA_ALIGN);
@@ -317,7 +317,7 @@ fn cie(f: &mut Vec<u8>, platform: Platform, personality: Option<u64>, patches: &
         }
     }
     match platform {
-        Platform::LinuxX86_64 => {
+        Platform::LinuxX86_64 | Platform::WindowsX86_64 => {
             // System V AMD64 entry: RSP points at return address, so CFA = RSP + 8, RIP at CFA - 8.
             f.push(CFA_DEF_CFA);
             uleb(f, 7); // DWARF reg 7 = RSP
@@ -325,7 +325,7 @@ fn cie(f: &mut Vec<u8>, platform: Platform, personality: Option<u64>, patches: &
             f.push(CFA_OFFSET | 16); // DWARF reg 16 = RIP
             uleb(f, 1); // 1 * (-8) = -8
         }
-        Platform::MacosArm64 | Platform::LinuxArm64 => {
+        Platform::MacosArm64 | Platform::LinuxArm64 | Platform::WindowsArm64 => {
             f.push(CFA_DEF_CFA);
             uleb(f, u64::from(reg::SP));
             uleb(f, 0);
@@ -374,7 +374,7 @@ fn measure_tables(
     let mut scratch_patches = LinearGuard::new(Vec::new(), |v: Vec<(usize, PatchTo)>| v.free());
     let mut eh_frame_len = 0u64;
     let plain_cie = match platform {
-        Platform::MacosArm64 => None,
+        Platform::MacosArm64 | Platform::WindowsX86_64 | Platform::WindowsArm64 => None,
         Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             scratch_cie.clear();
             scratch_patches.clear();
@@ -473,6 +473,7 @@ fn measure_tables(
             native_unwind::unwind_info_len(&rows).map_err(|error| ExportError::NativeUnwind { error })? as u64
         }
         Platform::LinuxArm64 | Platform::LinuxX86_64 => 12 + 8 * u64::from(functions),
+        Platform::WindowsX86_64 | Platform::WindowsArm64 => 0,
     };
 
     let end = (eh_frame_at + eh_frame_len)
@@ -657,7 +658,7 @@ fn write_cfa_offset(w: &mut SliceWriter<'_>, reg_num: u16, words: u64) {
 
 /// Exact byte length of the FDE's DWARF frame program for `frame` on `platform`, computed in registers.
 fn frame_program_len(frame: Frame, platform: Platform) -> usize {
-    if platform == Platform::LinuxX86_64 {
+    if platform.is_x86_64() {
         // adv 1, def_cfa_offset 16, offset rbp 2; adv 3, def_cfa_register rbp; per push adv, offset.
         return 8 + 3 * x64_pushes(frame).count();
     }
@@ -678,7 +679,7 @@ fn frame_program_len(frame: Frame, platform: Platform) -> usize {
 ///   (1 byte for `rbx` = DWARF reg 3, 2 bytes for `r12`..`r15` = DWARF regs 12..15) that
 ///   register is at `CFA - 24 - 8k`.
 fn write_frame_program(frame: Frame, platform: Platform, w: &mut SliceWriter<'_>) {
-    if platform == Platform::LinuxX86_64 {
+    if platform.is_x86_64() {
         w.push(CFA_ADVANCE_LOC | 1);
         w.push(CFA_DEF_CFA_OFFSET);
         w.uleb(16);
@@ -819,7 +820,7 @@ fn tables_par<R: ExportRunner>(
     let mut cie_bytes = LinearGuard::new(Vec::with_capacity(96), |v: Vec<u8>| v.free());
     let mut cie_patches = LinearGuard::new(Vec::new(), |v: Vec<(usize, PatchTo)>| v.free());
     let plain_cie = match platform {
-        Platform::MacosArm64 => None,
+        Platform::MacosArm64 | Platform::WindowsX86_64 | Platform::WindowsArm64 => None,
         Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             let offset = cie_bytes.len();
             cie(&mut cie_bytes, platform, None, &mut cie_patches)?;
@@ -995,6 +996,7 @@ fn tables_par<R: ExportRunner>(
     match platform {
         Platform::MacosArm64 => write_unwind_info_par(covered, &given, outside, native_at, &mut unwind_info, runner)?,
         Platform::LinuxArm64 | Platform::LinuxX86_64 => write_eh_frame_hdr(covered, &given, outside, native_at, eh_frame_at, index_at, functions, &mut eh_frame_hdr)?,
+        Platform::WindowsX86_64 | Platform::WindowsArm64 => {}
     }
     Ok(EhSections {
         platform,
@@ -1126,7 +1128,7 @@ fn tables(
     let mut f = LinearGuard::new(Vec::new(), |v: Vec<u8>| v.free());
     let mut patches = LinearGuard::new(Vec::new(), |v: Vec<(usize, PatchTo)>| v.free());
     let plain_cie = match platform {
-        Platform::MacosArm64 => None,
+        Platform::MacosArm64 | Platform::WindowsX86_64 | Platform::WindowsArm64 => None,
         Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             let offset = f.len();
             cie(&mut f, platform, None, &mut patches)?;
@@ -1225,6 +1227,7 @@ fn tables(
     match platform {
         Platform::MacosArm64 => write_unwind_info(covered, &given, outside, native_at, &mut unwind_info)?,
         Platform::LinuxArm64 | Platform::LinuxX86_64 => write_eh_frame_hdr(covered, &given, outside, native_at, eh_frame_at, index_at, functions, &mut eh_frame_hdr)?,
+        Platform::WindowsX86_64 | Platform::WindowsArm64 => {}
     }
     Ok(EhSections {
         platform,
@@ -1379,7 +1382,7 @@ fn member_unwind<'r>(m: &Member<'_>, rows: &'r [UnwindRow], platform: Platform) 
     let code_len = u32::try_from(m.record.code().len())
         .map_err(|_| ExportError::TooLarge { what: "a function's code length", len: u64::MAX })?;
     let frame = m.record.unwind_frame();
-    if platform == Platform::LinuxX86_64 {
+    if platform.is_x86_64() {
         let Some(fr) = frame else {
             if !rows.is_empty() {
                 let pads = u32::try_from(rows.len()).unwrap_or(u32::MAX);
@@ -1469,6 +1472,11 @@ pub fn eh_room_with_par<R: ExportRunner>(
     natives: Option<&Image<'_>>,
     runner: &R,
 ) -> Result<u64, ExportError> using alloc: Alloc<'_> {
+    if platform.is_windows() {
+        // PE32+ places `.pdata` / `.xdata` unwind tables in dedicated sections after `.data`,
+        // not trailing `.text`.
+        return Ok(0);
+    }
     let n = functions.len();
     let (rows_buf, row_offsets) = collect_unwind_rows(functions);
     let rows_buf = LinearGuard::new(rows_buf, |v| v.free());
@@ -1529,7 +1537,7 @@ pub fn eh_room_with_par<R: ExportRunner>(
     let page = match platform {
         Platform::MacosArm64 => NATIVE_PAGE,
         Platform::LinuxArm64 => crate::elf::PAGE,
-        Platform::LinuxX86_64 => crate::elf::PAGE_X86_64,
+        Platform::LinuxX86_64 | Platform::WindowsX86_64 | Platform::WindowsArm64 => crate::elf::PAGE_X86_64,
     };
     let standin = natives.map(|image| Outside { image, shift: up(base, page) + page });
     let outside = standin.as_ref();
@@ -1554,7 +1562,7 @@ pub fn eh_room_with_par<R: ExportRunner>(
     let mut scratch_patches = LinearGuard::new(Vec::new(), |v: Vec<(usize, PatchTo)>| v.free());
     let mut eh_frame_len = 0u64;
     let plain_cie = match platform {
-        Platform::MacosArm64 => None,
+        Platform::MacosArm64 | Platform::WindowsX86_64 | Platform::WindowsArm64 => None,
         Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             scratch_cie.clear();
             scratch_patches.clear();
@@ -1679,6 +1687,7 @@ pub fn eh_room_with_par<R: ExportRunner>(
             native_unwind::unwind_info_len(&rows).map_err(|error| ExportError::NativeUnwind { error })? as u64
         }
         Platform::LinuxArm64 | Platform::LinuxX86_64 => 12 + 8 * u64::from(fn_count),
+        Platform::WindowsX86_64 | Platform::WindowsArm64 => 0,
     };
 
     let measured_end = (eh_frame_at + eh_frame_len)
@@ -1973,6 +1982,7 @@ mod par_tests {
                     Platform::MacosArm64 => macho::plan(),
                     Platform::LinuxArm64 => elf::plan(),
                     Platform::LinuxX86_64 => elf::plan_x86_64(),
+                    Platform::WindowsX86_64 | Platform::WindowsArm64 => crate::pe::plan_for(),
                 };
                 let room = eh_room(&members, Some(personality_sym), platform).unwrap();
                 let laid = LinearGuard::new(lay_out(&members, &[], main_sym, None, plan, room, alloc).unwrap(), |v| v.free());

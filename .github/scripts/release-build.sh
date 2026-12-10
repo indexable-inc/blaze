@@ -73,6 +73,21 @@ verify_binary() {
         die "$bin requires glibc newer than 2.34"
       fi
       ;;
+    *-pc-windows-msvc)
+      local mz pe_off pe_hdr
+      mz=$(od -An -tx1 -N2 "$bin" | tr -d ' \n')
+      [[ "$mz" == 4d5a ]] || die "$bin is missing PE32+ DOS MZ header"
+      pe_off=$(od -An -tu4 -j60 -N4 "$bin" | tr -d ' \n')
+      [[ "$pe_off" =~ ^[0-9]+$ && "$pe_off" -ge 64 ]] || die "$bin has invalid PE e_lfanew offset ($pe_off)"
+      pe_hdr=$(od -An -tx1 -j"$pe_off" -N26 "$bin" | tr -d ' \n')
+      [[ "${pe_hdr:0:8}" == 50450000 ]] || die "$bin is missing PE\\0\\0 signature"
+      if [[ "$target" == x86_64-* ]]; then
+        [[ "${pe_hdr:8:4}" == 6486 ]] || die "$bin is not AMD64 PE32+ (got ${pe_hdr:8:4})"
+      else
+        [[ "${pe_hdr:8:4}" == 64aa ]] || die "$bin is not ARM64 PE32+ (got ${pe_hdr:8:4})"
+      fi
+      [[ "${pe_hdr:48:4}" == 0b02 ]] || die "$bin is not PE32+ optional magic 0x020B (got ${pe_hdr:48:4})"
+      ;;
     *) die "unknown release target $target" ;;
   esac
 }
@@ -124,10 +139,11 @@ package_single_bin() {
 }
 
 package_target() {
-  local TARGET=$1 SRC="target/release/$1"
-  package_single_bin "$SRC/blaze" "blaze-v$BLAZE_RELEASE-$TARGET"
-  package_single_bin "$SRC/blaze-launcher" "blaze-launcher-v$BLAZE_RELEASE-$TARGET"
-  package_single_bin "$SRC/blaze-fact-shim" "blaze-fact-shim-v$BLAZE_RELEASE-$TARGET"
+  local TARGET=$1 SRC="target/release/$1" ext=""
+  if [[ "$TARGET" == *-pc-windows-msvc ]]; then ext=".exe"; fi
+  package_single_bin "$SRC/blaze" "blaze-v$BLAZE_RELEASE-$TARGET$ext"
+  package_single_bin "$SRC/blaze-launcher" "blaze-launcher-v$BLAZE_RELEASE-$TARGET$ext"
+  package_single_bin "$SRC/blaze-fact-shim" "blaze-fact-shim-v$BLAZE_RELEASE-$TARGET$ext"
 }
 
 stage_target() {

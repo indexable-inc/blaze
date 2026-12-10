@@ -150,7 +150,10 @@ pub fn parse_link_section<'r>(platform: Platform, raw: &'r str) -> Result<(&'r s
             }
             Ok((seg, sec))
         }
-        Platform::LinuxArm64 | Platform::LinuxX86_64 => Ok(("", raw)),
+        Platform::LinuxArm64
+        | Platform::LinuxX86_64
+        | Platform::WindowsX86_64
+        | Platform::WindowsArm64 => Ok(("", raw)),
     }
 }
 
@@ -335,6 +338,7 @@ impl Laid<'_, '_> {
             Platform::MacosArm64 => NativePlatform::MacosArm64,
             Platform::LinuxArm64 => NativePlatform::LinuxArm64,
             Platform::LinuxX86_64 => NativePlatform::LinuxX86_64,
+            Platform::WindowsX86_64 | Platform::WindowsArm64 => return None,
         };
         let syn = synthetic::of_unmangled(native_platform, name.as_bytes())?;
         match syn {
@@ -3760,8 +3764,25 @@ impl<'id> TextEmitPlan<'id> {
         self.tls_indices_at
     }
 
+    /// Returns the `.text` RVA of the direct-branch / IAT-jump stub for import `index`, if one was
+    /// allocated.
+    pub(crate) fn import_stub_at(&self, index: usize) -> Option<u64> {
+        self.stub_at.get(index).copied().filter(|&at| at != NO_STUB)
+    }
+
     fn emit_slot(
         &self, members: &[Member<'_>], index: u32, start: usize, dst: &mut [u8],
+    ) -> Result<(), ExportError> {
+        self.emit_slot_with_got(members, index, start, None, dst)
+    }
+
+    fn emit_slot_with_got(
+        &self,
+        members: &[Member<'_>],
+        index: u32,
+        start: usize,
+        got_overrides: Option<&[u64]>,
+        dst: &mut [u8],
     ) -> Result<(), ExportError> {
         let i = to_idx(index);
         let m = members.get(i).ok_or(ExportError::TooLarge {
@@ -3778,7 +3799,13 @@ impl<'id> TextEmitPlan<'id> {
         let indices = self.indices.view();
         let sites = RelocationSites {
             target: &|t| indices.target_home(self.home.as_slice(), self.data_home.as_slice(), self.tls_desc, t),
-            got: &|sym| indices.import_of(sym).map(|i| self.got_at + 8 * usize_to_u64(i)),
+            got: &|sym| {
+                indices.import_of(sym).map(|i| {
+                    got_overrides
+                        .and_then(|ov| ov.get(i).copied())
+                        .unwrap_or(self.got_at + 8 * usize_to_u64(i))
+                })
+            },
             stub: &|sym| indices.import_of(sym)
                 .and_then(|i| self.stub_at.get(i).copied()).filter(|&at| at != NO_STUB),
             tls: &|sym| self.tls_targets.binary_search_by_key(&sym, |&(s, _)| s)
@@ -3905,6 +3932,19 @@ impl<'id> TextEmitPlan<'id> {
         dst: &mut [u8],
         runner: &R,
     ) -> Result<(), ExportError> using alloc: Alloc<'_> {
+        self.emit_into_par_with_got(members, imports, None, dst, runner)
+    }
+
+    /// Like [`Self::emit_into_par`], optionally overriding each import index `k`'s GOT/IAT slot
+    /// RVA via `got_overrides[k]` (used by PE32+ to bind directly to `.idata`'s IAT slots).
+    pub(crate) fn emit_into_par_with_got<R: ExportRunner>(
+        &self,
+        members: &[Member<'_>],
+        imports: &[Import<'_>],
+        got_overrides: Option<&[u64]>,
+        dst: &mut [u8],
+        runner: &R,
+    ) -> Result<(), ExportError> using alloc: Alloc<'_> {
         let Some(text) = dst.get_mut(..self.total_text_len) else {
             return Err(ExportError::TooLarge {
                 what: "direct-write __text output slice",
@@ -3962,7 +4002,7 @@ impl<'id> TextEmitPlan<'id> {
                     return Ok(());
                 };
                 for &(i, rel_off) in part_fns {
-                    self.emit_slot(members, i, rel_off - base_rel, slice)?;
+                    self.emit_slot_with_got(members, i, rel_off - base_rel, got_overrides, slice)?;
                 }
                 Ok(())
             });
@@ -3989,7 +4029,9 @@ impl<'id> TextEmitPlan<'id> {
             if at == NO_STUB {
                 continue;
             }
-            let word = got_at + 8 * usize_to_u64(k);
+            let word = got_overrides
+                .and_then(|ov| ov.get(k).copied())
+                .unwrap_or(got_at + 8 * usize_to_u64(k));
             let x = at - self.text_at;
             emit_got_stub(text, x, at, word, imp.symbol, is_x86_64)?;
             if is_x86_64 {
@@ -4524,6 +4566,48 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
                     && let Some(slot) = stub_at.get_mut(index)
                 {
                     *slot = 0;
+                }
+            }
+        }
+        if init_plan.platform.is_windows() {
+            // PE32+ binds imports exclusively through `.idata` IAT slots; function pointers to
+            // imported DLL symbols stored in `.rdata` / `.data` point to `.text` IAT-jump thunks
+            // relocated with `IMAGE_REL_BASED_DIR64`.
+            for &(i, _) in unique_placed.as_slice() {
+                let Some(m) = members.get(to_idx(i)) else {
+                    continue;
+                };
+                let r = m.record;
+                for w in 0..r.words() {
+                    if let Some(t) = named(&r, r.word(w).target)
+                        && t.space.is_outside()
+                        && let Some(index) = indices_view.import_of(t.symbol)
+                        && let Some(slot) = stub_at.get_mut(index)
+                    {
+                        *slot = 0;
+                    }
+                }
+                for k in 0..r.relocs() {
+                    let reloc = r.reloc(k);
+                    if reloc.kind == RelocKind::Abs64
+                        && let Some(t) = named(&r, reloc.target)
+                        && t.space.is_outside()
+                        && let Some(index) = indices_view.import_of(t.symbol)
+                        && let Some(slot) = stub_at.get_mut(index)
+                    {
+                        *slot = 0;
+                    }
+                }
+            }
+            for datum in data {
+                for word in datum.words {
+                    if let Some(t) = word.target
+                        && t.space.is_outside()
+                        && let Some(index) = indices_view.import_of(t.symbol)
+                        && let Some(slot) = stub_at.get_mut(index)
+                    {
+                        *slot = 0;
+                    }
                 }
             }
         }
@@ -5779,6 +5863,8 @@ impl<'a> SlotTable<'a> {
             Platform::MacosArm64 => 0,
             Platform::LinuxArm64 => 1,
             Platform::LinuxX86_64 => 2,
+            Platform::WindowsX86_64 => 3,
+            Platform::WindowsArm64 => 4,
         };
         let commit: u32 = match state.commit_state {
             PatchCommitState::Clean => 0,
@@ -5931,6 +6017,8 @@ impl<'a> SlotTable<'a> {
             0 => Platform::MacosArm64,
             1 => Platform::LinuxArm64,
             2 => Platform::LinuxX86_64,
+            3 => Platform::WindowsX86_64,
+            4 => Platform::WindowsArm64,
             value => return Err(SlotTableCodecError::InvalidFlags { what: "platform", value }),
         };
         let commit_state = match r.u32()? {
@@ -6314,11 +6402,12 @@ impl<'a> SlotTable<'a> {
     }
 
     /// Unslid virtual base address of the executable image (`0x1_0000_0000` on Mach-O ARM64,
-    /// `0` on Linux ELF PIE).
+    /// `0` on Linux ELF PIE, `0x1_4000_0000` on Windows PE32+).
     pub fn image_base_vaddr(&self) -> u64 {
         match self.incremental.platform {
             Platform::MacosArm64 => crate::macho::BASE,
             Platform::LinuxArm64 | Platform::LinuxX86_64 => 0,
+            Platform::WindowsX86_64 | Platform::WindowsArm64 => crate::pe::DEFAULT_EXE_IMAGE_BASE,
         }
     }
 

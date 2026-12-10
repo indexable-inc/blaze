@@ -93,6 +93,7 @@ fn records_export_embeds_resolvable_debug_lines_for_each_platform() {
             Platform::MacosArm64 => { check::macho(&image).unwrap(); }
             Platform::LinuxArm64 => { check::elf(&image).unwrap(); }
             Platform::LinuxX86_64 => { check::elf_x86_64(&image).unwrap(); }
+            Platform::WindowsX86_64 | Platform::WindowsArm64 => { crate::pe::verify_pe32plus(&image).unwrap(); }
         }
         let line_bytes = extract(&image).unwrap().unwrap();
         assert_eq!(get32(line_bytes, 0) as usize, line_bytes.len() - 4);

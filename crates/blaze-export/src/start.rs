@@ -63,6 +63,7 @@ const LDP_X0_X1_SP_16: u32 = pair_instruction(a64::ldp(X0, X1, Reg::SP, 16));
 const LDP_X1_X2_SP_16: u32 = pair_instruction(a64::ldp(X1, X2, Reg::SP, 16));
 const LDP_X2_X3_SP_32: u32 = pair_instruction(a64::ldp(X2, X3, Reg::SP, 32));
 const MOV_W0_0: u32 = a64::movz_w(X0, 0, 0); // mov w0, #0
+const MOV_X1_0: u32 = a64::movz(X1, 0, 0); // mov x1, #0
 const MOV_W3_0: u32 = a64::movz_w(X3, 0, 0); // mov w3, #0
 const MOV_X2_X1: u32 = a64::mov(X2, X1); // mov x2, x1
 const SXTW_X1_W0: u32 = 0x9340_7C01; // sxtw x1, w0 (sign-extend C `int argc` to `isize`)
@@ -305,6 +306,9 @@ fn tls_init_record(symbol: Symbol, tls: TlsRuntime, platform: Platform) -> Resul
             ];
             made_x64(symbol, &code, &relocs, Some((20, RelocKind::GotPc32, "pthread_key_create", -4)))
         }
+        Platform::WindowsX86_64 | Platform::WindowsArm64 => {
+            Err(ExportError::WindowsTlsUnsupported { platform })
+        }
     }
 }
 
@@ -494,6 +498,92 @@ fn wrapper_x64(symbol: Symbol, entry: Entry, init: Option<Symbol>) -> Result<Opt
     }
 }
 
+/// Microsoft x64 (`x86_64-pc-windows-msvc`) C-main wrapper for `entry` (args in `rcx/rdx/r8/r9`
+/// with 32-byte Win64 shadow space and 16-byte stack alignment).
+fn wrapper_win64(symbol: Symbol, entry: Entry, init: Option<Symbol>) -> Result<Option<Vec<u8>>, ExportError> using alloc: Alloc<'_> {
+    match (entry, init) {
+        (Entry::CMain { .. }, None) => Ok(None),
+        (Entry::CMain { main }, Some(init)) => {
+            let code: [u8; 23] = [
+                0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
+                0xE8, 0, 0, 0, 0, // call init (disp at 5)
+                0x31, 0xC9, // xor ecx, ecx
+                0x31, 0xD2, // xor edx, edx
+                0xE8, 0, 0, 0, 0, // call main (disp at 14)
+                0x48, 0x83, 0xC4, 0x28, // add rsp, 0x28
+                0xC3, // ret
+            ];
+            let relocs = [
+                (5, RelocKind::Pc32, func(init), -4),
+                (14, RelocKind::Pc32, func(main), -4),
+            ];
+            made_x64(symbol, &code, &relocs, None).map(Some)
+        }
+        (Entry::Hosted { start }, _) => Err(ExportError::Hosted { start }),
+        (Entry::RustMain { main }, None) => {
+            let code: [u8; 16] = [
+                0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
+                0xE8, 0, 0, 0, 0, // call main (disp at 5)
+                0x31, 0xC0, // xor eax, eax
+                0x48, 0x83, 0xC4, 0x28, // add rsp, 0x28
+                0xC3, // ret
+            ];
+            made_x64(symbol, &code, &[(5, RelocKind::Pc32, func(main), -4)], None).map(Some)
+        }
+        (Entry::RustMain { main }, Some(init)) => {
+            let code: [u8; 21] = [
+                0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
+                0xE8, 0, 0, 0, 0, // call init (disp at 5)
+                0xE8, 0, 0, 0, 0, // call main (disp at 10)
+                0x31, 0xC0, // xor eax, eax
+                0x48, 0x83, 0xC4, 0x28, // add rsp, 0x28
+                0xC3, // ret
+            ];
+            let relocs = [
+                (5, RelocKind::Pc32, func(init), -4),
+                (10, RelocKind::Pc32, func(main), -4),
+            ];
+            made_x64(symbol, &code, &relocs, None).map(Some)
+        }
+        (Entry::LangStart { lang_start, main }, None) => {
+            let code: [u8; 29] = [
+                0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
+                0x48, 0x8D, 0x0D, 0, 0, 0, 0, // lea rcx, [rip + main] (disp at 7)
+                0x31, 0xD2, // xor edx, edx (argc = 0)
+                0x45, 0x31, 0xC0, // xor r8d, r8d (argv = NULL)
+                0x45, 0x31, 0xC9, // xor r9d, r9d (sigpipe = 0)
+                0xE8, 0, 0, 0, 0, // call lang_start (disp at 20)
+                0x48, 0x83, 0xC4, 0x28, // add rsp, 0x28
+                0xC3, // ret
+            ];
+            let relocs = [
+                (7, RelocKind::Pc32, func(main), -4),
+                (20, RelocKind::Pc32, func(lang_start), -4),
+            ];
+            made_x64(symbol, &code, &relocs, None).map(Some)
+        }
+        (Entry::LangStart { lang_start, main }, Some(init)) => {
+            let code: [u8; 34] = [
+                0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
+                0xE8, 0, 0, 0, 0, // call init (disp at 5)
+                0x48, 0x8D, 0x0D, 0, 0, 0, 0, // lea rcx, [rip + main] (disp at 12)
+                0x31, 0xD2, // xor edx, edx (argc = 0)
+                0x45, 0x31, 0xC0, // xor r8d, r8d (argv = NULL)
+                0x45, 0x31, 0xC9, // xor r9d, r9d (sigpipe = 0)
+                0xE8, 0, 0, 0, 0, // call lang_start (disp at 25)
+                0x48, 0x83, 0xC4, 0x28, // add rsp, 0x28
+                0xC3, // ret
+            ];
+            let relocs = [
+                (5, RelocKind::Pc32, func(init), -4),
+                (12, RelocKind::Pc32, func(main), -4),
+                (25, RelocKind::Pc32, func(lang_start), -4),
+            ];
+            made_x64(symbol, &code, &relocs, None).map(Some)
+        }
+    }
+}
+
 /// The program's `main`, by entry form.
 pub fn main_of(entry: Entry) -> Symbol {
     match entry {
@@ -669,12 +759,18 @@ pub fn start_with_mode(
         match platform {
             Platform::MacosArm64 => tls_init_mod = Some(init_sym),
             Platform::LinuxArm64 | Platform::LinuxX86_64 => wrapper_init = Some(init_sym),
+            Platform::WindowsX86_64 | Platform::WindowsArm64 => {
+                return Err(ExportError::WindowsTlsUnsupported { platform });
+            }
         }
     }
     let wrapper_symbol = start_symbol("wrapper");
     let wrapper_bytes = match platform {
-        Platform::MacosArm64 | Platform::LinuxArm64 => wrapper_a64(wrapper_symbol, entry, wrapper_init)?,
+        Platform::MacosArm64 | Platform::LinuxArm64 | Platform::WindowsArm64 => {
+            wrapper_a64(wrapper_symbol, entry, wrapper_init)?
+        }
         Platform::LinuxX86_64 => wrapper_x64(wrapper_symbol, entry, wrapper_init)?,
+        Platform::WindowsX86_64 => wrapper_win64(wrapper_symbol, entry, wrapper_init)?,
     };
     let c_main = match wrapper_bytes {
         Some(bytes) => {
@@ -729,6 +825,45 @@ pub fn start_with_mode(
         (Platform::LinuxX86_64, ElfLinkMode::StaticPie) => {
             let start_sym = start_symbol("_start_static_pie");
             let bytes = static_pie_start_x64(start_sym, c_main)?;
+            records.push((start_sym, bytes));
+            start_sym
+        }
+        (Platform::WindowsX86_64, _) => {
+            let start_sym = start_symbol("_start_win64");
+            let code: [u8; 23] = [
+                0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28 (16-byte align + 32-byte Win64 shadow space)
+                0x31, 0xC9, // xor ecx, ecx (argc = 0)
+                0x31, 0xD2, // xor edx, edx (argv = NULL)
+                0xE8, 0, 0, 0, 0, // call c_main (disp at 9)
+                0x89, 0xC1, // mov ecx, eax (uExitCode)
+                0xFF, 0x15, 0, 0, 0, 0, // call [rip + ExitProcess@IAT] (disp at 17)
+                0x0F, 0x0B, // ud2
+            ];
+            let bytes = made_x64(
+                start_sym,
+                &code,
+                &[(9, RelocKind::Pc32, func(c_main), -4)],
+                Some((17, RelocKind::GotPc32, "ExitProcess", -4)),
+            )?;
+            records.push((start_sym, bytes));
+            start_sym
+        }
+        (Platform::WindowsArm64, _) => {
+            let start_sym = start_symbol("_start_win_arm64");
+            let code = [
+                STP_FP_LR, // 0
+                MOV_FP_SP, // 4
+                MOV_W0_0,  // 8: argc = 0
+                MOV_X1_0,  // 12: argv = NULL
+                ADRP_X16,  // 16: c_main
+                LDR_X16,   // 20
+                BLR_X16,   // 24: w0 = exit status
+                ADRP_X16,  // 28: ExitProcess@IAT
+                LDR_X16,   // 32
+                BLR_X16,   // 36
+                BRK_0,     // 40: unreachable
+            ];
+            let bytes = made_a64(start_sym, &code, &[(16, func(c_main))], Some((28, "ExitProcess")))?;
             records.push((start_sym, bytes));
             start_sym
         }

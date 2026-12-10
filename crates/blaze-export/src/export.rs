@@ -34,7 +34,7 @@ use crate::par::{
     OffsetSink, OutputImage, SequentialExportRunner, SliceOutputSink, VecImageSink, usize_to_u64,
 };
 use crate::start::{main_of, start_with_mode, tls_init_only};
-use crate::{elf, macho};
+use crate::{elf, macho, pe};
 
 /// What a panic does in the exported file, said in its report. Unwind tables are written under
 /// both strategies (eh_out.rs): std's backtraces walk them under `panic = "abort"` too.
@@ -104,6 +104,8 @@ impl Exported {
             Platform::MacosArm64 => "Mach-O for arm64 macOS, signed ad hoc",
             Platform::LinuxArm64 => "ELF for arm64 Linux",
             Platform::LinuxX86_64 => "ELF for x86_64 Linux",
+            Platform::WindowsX86_64 => "PE32+ for x86_64 Windows",
+            Platform::WindowsArm64 => "PE32+ for arm64 Windows",
         };
         writeln!(
             f,
@@ -578,6 +580,8 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), EmitError<S::Error>> using alloc: Alloc<'a> {
     let mut times = ExportLinkTimes::default();
+    let capture_slots = capture_slots && !platform.is_windows();
+    let incremental = if platform.is_windows() { IncrementalLayoutConfig::COMPACT } else { incremental };
     if link_mode == ElfLinkMode::StaticPie && !platform.is_linux() {
         return Err(ExportError::StaticPieUnsupportedPlatform { platform }.into());
     }
@@ -636,6 +640,9 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
             }
             Some((image, native_merge::libraries(image).map_err(ExportError::Native)?))
         }
+        (Some(_), Platform::WindowsX86_64 | Platform::WindowsArm64) => {
+            return Err(ExportError::Native(MergeError::Platform).into());
+        }
     }, move |natives| {
         if let Some((_, libraries)) = natives {
             libraries.drop_with_alloc_elems(alloc);
@@ -665,6 +672,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
             let root_off = elf::tls_root_offset_for(arch, natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
             (elf::plan_for_arch_with_mode(arch, link_mode, libs, has_inits), root_off | blaze_code::tls::ROOT_OWN, native_tail_len, 0u64)
         }
+        Platform::WindowsX86_64 | Platform::WindowsArm64 => (pe::plan_for(), 0u64, 0u64, 0u64),
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
     let pinned_exports = LinearGuard::new(
@@ -702,7 +710,11 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     let laid = LinearGuard::new(laid, move |laid| with alloc = alloc { laid.free() });
     let text_plan = LinearGuard::new(text_plan, move |p| with alloc = alloc { p.free() });
     let debug_bytes = debug_lines.map(|info| {
-        let image_base = if platform == Platform::MacosArm64 { macho::BASE } else { 0 };
+        let image_base = match platform {
+            Platform::MacosArm64 => macho::BASE,
+            Platform::LinuxArm64 | Platform::LinuxX86_64 => 0,
+            Platform::WindowsX86_64 | Platform::WindowsArm64 => pe::DEFAULT_EXE_IMAGE_BASE,
+        };
         encode_debug_line_for_layout(info, &laid.placed, platform, image_base, alloc)
     }).transpose().map_err(ExportError::DebugLine)?;
     let debug_line_bytes = debug_bytes.as_deref().unwrap_or(&[]);
@@ -842,6 +854,30 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
             ).map_err(EmitError::Storage)??;
             (eh.functions, identity, bound, fn_got_rela_at)
         }
+        Platform::WindowsX86_64 | Platform::WindowsArm64 => {
+            let _ = LinearGuard::dismiss(natives);
+            let arch = match pe::PeArch::of_platform(platform) {
+                Some(arch) => arch,
+                None => return Err(ExportError::Native(MergeError::Platform).into()),
+            };
+            let bound = count_bound_imports(&laid, platform, false, &[], 0);
+            let mut observed = ObservedImageSink {
+                sink,
+                observe: |image: &OutputImage<'_, S::Error>, len| capture(image, len, [0; 32], bound, 0),
+            };
+            let (unwind_fns, identity) = pe::write_laid_par_into_sink(
+                arch,
+                &laid,
+                &members,
+                &text_plan,
+                &seed,
+                &mut observed,
+                runner,
+                &mut times,
+            )
+            .map_err(EmitError::Storage)??;
+            (unwind_fns, identity, bound, 0)
+        }
     };
     if let Some(slots) = slots.as_mut() {
         slots.set_image_metadata(platform, incremental.enabled, usize_to_u64(image_len), identity, fn_got_rela_at)?;
@@ -963,6 +999,9 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
             }
             Some((image, native_merge::libraries(image).map_err(ExportError::Native)?))
         }
+        (Some(_), Platform::WindowsX86_64 | Platform::WindowsArm64) => {
+            return Err(ExportError::Native(MergeError::Platform));
+        }
     }, move |natives| {
         if let Some((_, libraries)) = natives {
             libraries.drop_with_alloc_elems(alloc);
@@ -990,6 +1029,7 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
             let root_off = elf::tls_root_offset_for(arch, natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
             (elf::plan_for_arch(arch, libs, has_inits), root_off | blaze_code::tls::ROOT_OWN, native_tail_len, 0u64)
         }
+        Platform::WindowsX86_64 | Platform::WindowsArm64 => (pe::plan_for(), 0u64, 0u64, 0u64),
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
     let pinned_exports = LinearGuard::new(
@@ -1171,6 +1211,32 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
                 merged.as_ref().map_or(0, |m| m.imports()),
             );
             (eh.functions, identity, bound)
+        }
+        Platform::WindowsX86_64 | Platform::WindowsArm64 => {
+            let _ = LinearGuard::dismiss(natives);
+            let arch = pe::PeArch::of_platform(platform)
+                .ok_or(ExportError::Native(MergeError::Platform))?;
+            let mut pe_exports = LinearGuard::new(
+                Vec::<(&str, u64)>::with_capacity(resolved.len()),
+                move |v| v.drop_with(alloc),
+            );
+            for &(name, at, _) in resolved.iter() {
+                pe_exports.push((name, at));
+            }
+            let (unwind_fns, identity) = pe::write_dylib_laid_par(
+                arch,
+                &laid,
+                &members,
+                &text_plan,
+                install_name,
+                &pe_exports,
+                &seed,
+                out,
+                runner,
+                &mut times,
+            )?;
+            let bound = count_bound_imports(&laid, platform, true, &[], 0);
+            (unwind_fns, identity, bound)
         }
     };
     let exported = summarize_exported(program.panic, program.profile, platform, &laid, text_plan.icf, eh_functions, bound, out.len(), identity)?;

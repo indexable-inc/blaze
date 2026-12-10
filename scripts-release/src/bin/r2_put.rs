@@ -135,12 +135,14 @@ fn split_tagged_asset(name: &str) -> Option<(&'static str, &str, &str)> {
     } else if let Some(s) = rest
         .strip_suffix(".tar.gz")
         .or_else(|| rest.strip_suffix(".tar.xz"))
+        .or_else(|| rest.strip_suffix(".exe.gz"))
         .or_else(|| rest.strip_suffix(".gz"))
     {
         s
     } else if without_sha.is_some() {
-        // Uncompressed binary `.sha256` sidecar (e.g. `blaze-v0.3-aarch64-apple-darwin.sha256`).
-        rest
+        // Uncompressed binary `.sha256` sidecar (e.g. `blaze-v0.3-aarch64-apple-darwin.sha256`
+        // or `blaze-v0.3-x86_64-pc-windows-msvc.exe.sha256`).
+        rest.strip_suffix(".exe").unwrap_or(rest)
     } else {
         return None;
     };
@@ -722,6 +724,9 @@ fn selftest() -> Result<(), String> {
     write("blaze-v0.2-x86_64-unknown-linux.tar.gz.sha256", b"")?;
     write("blaze-v0.2-aarch64-apple-darwin.gz", payload)?;
     write("blaze-v0.2-aarch64-apple-darwin.sha256", b"")?;
+    write("blaze-v0.2-x86_64-pc-windows-msvc.exe.gz", payload)?;
+    write("blaze-v0.2-x86_64-pc-windows-msvc.exe.gz.sha256", b"")?;
+    write("blaze-v0.2-x86_64-pc-windows-msvc.exe.sha256", b"")?;
     let mut fake_bzsb01 = [0u8; 256];
     fake_bzsb01[0..6].copy_from_slice(b"BZSB01");
     fake_bzsb01[6..8].copy_from_slice(&1u16.to_le_bytes());
@@ -739,6 +744,9 @@ fn selftest() -> Result<(), String> {
                 "v0.2/SHA256SUMS",
                 "v0.2/blaze-v0.2-aarch64-apple-darwin.gz",
                 "v0.2/blaze-v0.2-aarch64-apple-darwin.sha256",
+                "v0.2/blaze-v0.2-x86_64-pc-windows-msvc.exe.gz",
+                "v0.2/blaze-v0.2-x86_64-pc-windows-msvc.exe.gz.sha256",
+                "v0.2/blaze-v0.2-x86_64-pc-windows-msvc.exe.sha256",
                 "v0.2/blaze-v0.2-x86_64-unknown-linux.tar.gz",
                 "v0.2/blaze-v0.2-x86_64-unknown-linux.tar.gz.sha256",
                 &format!("v0.2/{library}"),
@@ -748,8 +756,11 @@ fn selftest() -> Result<(), String> {
             && release[2].content_type == "application/gzip"
             && release[3].content_type == "text/plain"
             && release[4].content_type == "application/gzip"
-            && release[6].content_type == "application/x-xz"
-            && release[7].content_type == "application/octet-stream",
+            && release[5].content_type == "text/plain"
+            && release[6].content_type == "text/plain"
+            && release[7].content_type == "application/gzip"
+            && release[9].content_type == "application/x-xz"
+            && release[10].content_type == "application/octet-stream",
         "release keys, cache policy, and media types",
     );
     expect(

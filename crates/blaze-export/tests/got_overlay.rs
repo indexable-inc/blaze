@@ -156,6 +156,9 @@ fn verify_image(platform: Platform, image: &[u8]) {
         Platform::LinuxX86_64 => {
             blaze_export::check::elf_x86_64(image).unwrap();
         }
+        Platform::WindowsX86_64 | Platform::WindowsArm64 => {
+            blaze_export::pe::verify_pe32plus(image).unwrap();
+        }
     }
 }
 
@@ -589,6 +592,7 @@ fn run_overlay_crash_dst(
                         Platform::MacosArm64 => blaze_export::check::macho(&disk_image).is_err(),
                         Platform::LinuxArm64 => blaze_export::check::elf(&disk_image).is_err(),
                         Platform::LinuxX86_64 => blaze_export::check::elf_x86_64(&disk_image).is_err(),
+                        Platform::WindowsX86_64 | Platform::WindowsArm64 => blaze_export::pe::verify_pe32plus(&disk_image).is_err(),
                     } {
                         return Err(DstViolation::ImageInvalidAfterRecovery);
                     }

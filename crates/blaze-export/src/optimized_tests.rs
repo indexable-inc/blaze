@@ -337,6 +337,9 @@ fn optimized_equals_export_with_rust_tls() {
                 let facts = check::elf(&b).unwrap();
                 assert_eq!(facts.tls, Some((0, 16, 16)));
             }
+            Platform::WindowsX86_64 | Platform::WindowsArm64 => {
+                crate::pe::verify_pe32plus(&b).unwrap();
+            }
         }
     }
 }
