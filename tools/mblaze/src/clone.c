@@ -346,6 +346,12 @@ MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
         for (i = 0u; i < e->arm_count; i += 1u) {
             out->arms[i] = e->arms[i];
             out->arms[i].pat = mb_clone_pat_subst(arena, e->arms[i].pat, s);
+            if (e->arms[i].guard_pat != NULL) {
+                out->arms[i].guard_pat = mb_clone_pat_subst(arena, e->arms[i].guard_pat, s);
+            }
+            if (e->arms[i].guard_scrut != NULL) {
+                out->arms[i].guard_scrut = mb_clone_expr_subst(arena, e->arms[i].guard_scrut, s);
+            }
             if (e->arms[i].guard != NULL) {
                 out->arms[i].guard = mb_clone_expr_subst(arena, e->arms[i].guard, s);
             }

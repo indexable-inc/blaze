@@ -86,6 +86,8 @@ typedef enum MbTokKind {
     MB_TOK_HASH,
     MB_TOK_DOLLAR,
     MB_TOK_AT,
+    MB_TOK_TILDE,
+    MB_TOK_DOTDOTDOT,
 
     /* Arithmetic, bitwise, logical, comparison */
     MB_TOK_PLUS,

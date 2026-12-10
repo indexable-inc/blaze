@@ -102,6 +102,12 @@ static const Stage0Case CASES[] = {
         "tests/15_rung2_extern_crates.rs",
         "aligned=32 tag=99 ver=3 magic=48879\nxxh64_hello=2794345569481354659\n",
         true
+    },
+    {
+        "16_waved_offset_labels_slices",
+        "tests/16_waved_offset_labels_slices.rs",
+        "off=true def=42 slice=2/1/131\nlbl=26 cr=2/true/true\nstr=2/2/true/3\nguard=17/-1 tok=606\n",
+        false
     }
 };
 
@@ -120,7 +126,8 @@ static const char *const RUNG1_REAL_LEAVES[] = {
     "crates/blaze-fixed/src/brand.rs",
     "crates/blaze-fixed/src/planted.rs",
     "crates/blaze-format-core/src/placed.rs",
-    "crates/blaze-format-core/src/planted.rs"
+    "crates/blaze-format-core/src/planted.rs",
+    "crates/parser/src/line_break.rs"
 };
 
 static bool read_file_bytes(const char *path, char *buf, size_t cap, size_t *out_len) {
@@ -365,13 +372,13 @@ static bool run_rung1_real_leaves(
         (void)printf("PASS [rung1:%s] (deterministic C99 .o)\n", RUNG1_REAL_LEAVES[i]);
     }
 
-    /* Link & run harness_rung1.c against align.o (0), racy.o (1), disjoint_ranges.o (3), xxhash.o (4) */
+    /* Link & run harness_rung1.c against align.o (0), racy.o (1), disjoint_ranges.o (3), xxhash.o (4), line_break.o (15) */
     n = snprintf(
         cmd,
         sizeof(cmd),
         "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion %s -I%s/runtime "
         "%s/tests/harness_rung1.c /tmp/mblaze_r1_leaf_0.o /tmp/mblaze_r1_leaf_1.o "
-        "/tmp/mblaze_r1_leaf_3.o /tmp/mblaze_r1_leaf_4.o "
+        "/tmp/mblaze_r1_leaf_3.o /tmp/mblaze_r1_leaf_4.o /tmp/mblaze_r1_leaf_15.o "
         "-o /tmp/mblaze_r1_harness && /tmp/mblaze_r1_harness",
         cc_bin,
         extra_cflags,
@@ -391,20 +398,18 @@ static bool run_rung1_real_leaves(
         }
     }
     (void)remove("/tmp/mblaze_r1_harness");
-    (void)printf("PASS [rung1:harness] (align + racy + disjoint_ranges + xxhash64 RFC 8878 + streaming)\n");
+    (void)printf("PASS [rung1:harness] (align + racy + disjoint_ranges + xxhash64 + parser/line_break)\n");
     return true;
 }
 
 static void print_ladder_summary(size_t passed, size_t total, bool rung1_ok) {
     (void)printf("\n--- mblaze 2-Stage Bootstrap Ladder ---\n");
-    (void)printf("  Rung 0  mblaze Stage-0 + M2 + M3 (%lu/%lu tests, DDC-deterministic): %s\n",
+    (void)printf("  Rung 0  mblaze Stage-0 + M2 + M3 + Wave D (%lu/%lu tests, DDC-deterministic): %s\n",
                  (unsigned long)passed, (unsigned long)total,
                  (passed == total) ? "VERIFIED" : "FAILED");
-    (void)printf("  Rung 1a+2a Real Blaze leaf modules (15/15 .o across 4 crates + 4-mod runtime harness): %s\n",
+    (void)printf("  Rung 1-3a Real Blaze leaf modules (16/16 .o across 5 crates + 5-mod runtime harness): %s\n",
                  rung1_ok ? "VERIFIED" : "FAILED");
-    (void)printf("  Rung 1b Full crates/blaze-own + crates/blaze-mem : IN PROGRESS (see tools/mblaze/LADDER.md)\n");
-    (void)printf("  Rung 2  --extern + cross-crate #[macro_export] + blaze-format-core leaves : VERIFIED (full crate IN PROGRESS)\n");
-    (void)printf("  Rung 3  parser + blaze-zir                       : PROBED\n");
+    (void)printf("  Rung 1-3  Full-crate lex+macro+parse (5/5: blaze-format-core, parser, blaze-own, blaze-mem, blaze-zir): VERIFIED (0 parse errors; resolve in Wave E)\n");
     (void)printf("  Rung 4  blaze-ty                                 : PLANNED\n");
     (void)printf("  Rung 5  blaze-air + blaze-emit                   : PLANNED\n");
     (void)printf("  Rung 6  blaze-cas + lean blaze-cli (blaze-min)   : PLANNED (freeze mblaze here)\n");

@@ -218,7 +218,9 @@ typedef struct MbFieldInit {
 
 typedef struct MbMatchArm {
     MbPat *pat;
-    MbExpr *guard; /* optional `if cond` match guard */
+    MbPat *guard_pat;     /* optional `if let Pat = scrut` match guard */
+    MbExpr *guard_scrut;  /* scrutinee for `if let` match guard */
+    MbExpr *guard;        /* optional `if cond` match guard */
     MbExpr *body;
     MbSpan span;
 } MbMatchArm;
@@ -259,6 +261,7 @@ typedef enum MbRtMethodKind {
     MB_RT_PTR_COPY_NONOVERLAPPING,
     MB_RT_MEM_SIZE_OF,
     MB_RT_MEM_ALIGN_OF,
+    MB_RT_MEM_OFFSET_OF,
     MB_RT_MEM_SWAP,
     MB_RT_MEM_REPLACE,
     MB_RT_MEM_FORGET,
@@ -275,6 +278,14 @@ typedef enum MbRtMethodKind {
     MB_RT_SLICE_SPLIT_AT_CHECKED,
     MB_RT_SLICE_COPY_FROM_SLICE,
     MB_RT_SLICE_PARTITION_POINT,
+    MB_RT_SLICE_CONTAINS,
+    MB_RT_ITER_POSITION,
+    MB_RT_ITER_FROM_FN,
+    MB_RT_STR_STARTS_WITH,
+    MB_RT_STR_ENDS_WITH,
+    MB_RT_STR_FIND,
+    MB_RT_STR_STRIP_SUFFIX,
+    MB_RT_STR_GET_RANGE,
     MB_RT_ARRAY_TRY_FROM,
     MB_RT_INT_IS_POW2,
     MB_RT_INT_CHECKED_ADD,
@@ -430,6 +441,7 @@ struct MbExpr {
     MbExpr *tail;
     bool is_const_block;
     MbExpr *cond;
+    MbStr label;          /* optional `'lbl` for labeled loop/while/for/block/break/continue */
     MbPat *let_pat;       /* non-NULL for `if let Pat = scrut` and `while let Pat = scrut` */
     MbExpr *let_scrut;
     MbExpr *let_guard;    /* optional `&& cond` after `if let Pat = scrut` */
@@ -473,6 +485,7 @@ struct MbExpr {
     MbType *for_elem_ty;
     MbRtMethodKind rt_method;
     MbType *rt_extra_ty; /* auxiliary resolved type e.g. Option<T> or cast target */
+    MbStr rt_field_name; /* field name for `offset_of!(Type, field)` */
     MbUsingArg *resolved_using_args;
     size_t resolved_using_arg_count;
     MbStr *closure_cap_names;
