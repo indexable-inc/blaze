@@ -594,7 +594,6 @@ impl Rule {
         Rule::InterleavedBumpVecPush,
         Rule::QuadraticLoopOp,
         Rule::MaxComplexityAttr,
-        Rule::RedundantAutoDerive,
     ];
 
     pub const fn is_blaze_edition_gate(self) -> bool {
@@ -703,7 +702,6 @@ impl Rule {
         Rule::InterleavedBumpVecPush,
         Rule::QuadraticLoopOp,
         Rule::MaxComplexityAttr,
-        Rule::RedundantAutoDerive,
     ];
 
     /// The ten rules ported from blaze's scripts: what [`Step::Strict`] runs. The rules after
