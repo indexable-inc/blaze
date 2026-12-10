@@ -79,6 +79,17 @@ pub(crate) fn is_lint(number: u16) -> bool {
     rule_of(number).is_some()
 }
 
+/// Effective token-lint rule set for `path`, combining workspace `base`, file/crate `marks`,
+/// and the mandatory deny-by-default complexity & bump-arena leak rules on core compiler crates.
+pub(crate) fn effective_rules(marks: RootMarks, base: RuleSet, path: &str) -> RuleSet {
+    let marked = marks.rules(base);
+    if blaze_lint::is_core_compiler_crate_path(path) {
+        marked.with_complexity_deny()
+    } else {
+        marked
+    }
+}
+
 /// The level a lint finding numbered `number` prints at under `step`, in a file whose crate root
 /// and own top say `marks` (rule 81: decided now, from the configuration and the crate's own
 /// words, never stored): the step's level, an error where the crate denies the rule's lint
@@ -541,7 +552,7 @@ pub(crate) fn parts_with_battery_bound<K: UnitKey, A: core::alloc::Allocator + C
     parts: &mut Vec<Part, A>,
 ) -> Result<(), &'static str> {
     let units = Units::plan(outline.items(), text.len(), alloc).map_err(|_| UNPLANNED)?;
-    let marked = marks.rules(*rules);
+    let marked = effective_rules(marks, *rules, path);
     let runs_unused_import = marked.runs(Rule::UnusedImport);
     let runs_battery = marked.runs(Rule::PreferBstdBattery);
     let none = RuleSet::only(&[]);
@@ -1225,7 +1236,7 @@ pub(crate) fn lint_units_in<S: Split>(
     counts: &mut LintCounts,
     did: &mut Vec<Result<(usize, Record<Global>), Why>, Global>,
 ) -> Result<(), &'static str> {
-    let marked = marks.rules(*rules);
+    let marked = effective_rules(marks, *rules, path);
     let rules = &marked;
     let prepared = with alloc = alloc {
         prepare_units(items, chain_of, text, path, file, asked, rules, marks, counts)
@@ -1357,7 +1368,7 @@ pub(crate) fn lint_units_sparse<S: Split, A: core::alloc::Allocator + Copy + Sen
     counts: &mut LintCounts,
     did: &mut AVec<'_, Result<SparseUnit<A>, Why>>,
 ) -> Result<(), SparseLintError> {
-    let marked = marks.rules(*rules);
+    let marked = effective_rules(marks, *rules, path);
     let rules = &marked;
     let prepared = with alloc = alloc {
         prepare_units(items, chain_of, text, path, file, asked, rules, marks, counts)
@@ -1897,6 +1908,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn core_compiler_crates_enforce_complexity_lints_deny_by_default() {
+        let core = effective_rules(RootMarks::NONE, Step::Rust.rules(), "crates/blaze-emit/src/opt/misel.rs");
+        let ext = effective_rules(RootMarks::NONE, Step::Rust.rules(), "examples/hello/src/main.rs");
+        for rule in Rule::COMPLEXITY_DENY {
+            assert!(core.runs(rule), "core compiler crate must run {}", rule.name());
+            assert!(!ext.runs(rule), "non-core crate under Step::Rust stays opt-in for {}", rule.name());
+            assert_eq!(level_in(Step::Rust, RootMarks::NONE, number_of(rule)), Level::Error);
+        }
+    }
+
     /// Outline-time `parts_with` skipping `Variants::gather` when `file_may_have_variant_count` is
     /// false and skipping `lint_own_with` on leaf units must produce 100% byte-identical `Part`
     /// lists (names, source keys, places) compared to unconditionally running full `Variants::gather`
@@ -1913,7 +1935,7 @@ mod tests {
             alloc: Alloc<'a>,
         ) -> AVec<'a, Part> {
             let units = Units::plan(outline.items(), text.len(), alloc).expect("plan");
-            let marked = marks.rules(*rules);
+            let marked = effective_rules(marks, *rules, path);
             let runs_unused_import = marked.runs(Rule::UnusedImport);
             let runs_battery = marked.runs(Rule::PreferBstdBattery);
             let none = RuleSet::only(&[]);

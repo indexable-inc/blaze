@@ -93,8 +93,9 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     // the 6 functional-style lints (`blaze::manual_any_all_find` ..
     // `blaze::manual_option_result_combinator`), plus `blaze::prefer_expect_over_allow`,
     // `blaze::wildcard_in_ir_match`, `blaze::swallowed_error_cause`, and the six Blaze
-    // edition source gates, plus `blaze::duplicate_container` and `blaze::chained_str_match`.
-    assert_eq!(blaze_lints().len(), 320);
+    // edition source gates, plus `blaze::duplicate_container`, `blaze::chained_str_match`,
+    // and the three deny-by-default complexity/bump-arena lints.
+    assert_eq!(blaze_lints().len(), 323);
     assert_eq!(crate::lint("blaze::duplicate_container").expect("blaze::duplicate_container").default_level, Level::Allow);
     assert_eq!(crate::lint("blaze::chained_str_match").expect("blaze::chained_str_match").default_level, Level::Warn);
     assert_eq!(crate::lint("blaze::unused_dependency").expect("blaze::unused_dependency").default_level, Level::Deny);
@@ -179,6 +180,9 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         "blaze::prefer_expect_over_allow",
         "blaze::wildcard_in_ir_match",
         "blaze::swallowed_error_cause",
+        "blaze::interleaved_bump_vec_push",
+        "blaze::quadratic_loop_op",
+        "blaze::max_complexity_attr",
         // A dependency doing what the workspace did not grant it.
         "blaze::dependency_capability",
         "blaze::dependency_unsafe",
@@ -1146,7 +1150,14 @@ fn high_perf_warn_by_default_lints_are_registered_in_general() {
         assert_eq!(store.check(short, Some(BLAZE_TOOL)), Checked::Tool(entry.id().alone(), None));
     }
 
-    for short in ["prefer_expect_over_allow", "wildcard_in_ir_match", "swallowed_error_cause"] {
+    for short in [
+        "prefer_expect_over_allow",
+        "wildcard_in_ir_match",
+        "swallowed_error_cause",
+        "interleaved_bump_vec_push",
+        "quadratic_loop_op",
+        "max_complexity_attr",
+    ] {
         let full = format!("blaze::{short}");
         let entry = lint(&full).unwrap_or_else(|| panic!("missing lint `{full}`"));
         assert_eq!(entry.default_level, Level::Deny, "`{full}` must deny by default");

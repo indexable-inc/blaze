@@ -318,6 +318,26 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
                 out.str("`unsafe` block has no machine-checked proof obligation: add `#[blaze::proof(<invariant>)]` (verified by `blaze prove`), a refinement contract, or `#[blaze::trust(unsafe, reason = \"..\")]` for an irreducible FFI/hardware boundary");
             }
         },
+        Template::InterleavedBumpVecPush => {
+            out.str("loop `").str(range)
+                .str("` pushes into >= 2 un-preallocated collections backed by the same bump arena, causing geometric bump-arena leaks on reallocation: preallocate with `with_capacity` / `with_capacity_in` / `reserve` before the loop, or separate arenas (`#[expect(blaze::interleaved_bump_vec_push, reason = \"...\")]` to justify)");
+        }
+        Template::QuadraticLoopOp => {
+            out.str("`").str(range)
+                .str("` performs an `O(N)` collection shift or linear scan inside a loop (`O(N²)` total): replace with a `Map`/`Set`, dense `Id`-indexed table, `remove_swap`, or `push` + sort (`#[expect(blaze::quadratic_loop_op, reason = \"...\")]` if N is bounded)");
+        }
+        Template::MaxComplexityDepth => {
+            out.str("loop `").str(range)
+                .str("` exceeds the function's `#[blaze::max_complexity(...)]` loop nesting bound: flatten the algorithm, bound the loop to a small constant, or add an explicit `// complexity-proof: <reason>` justification");
+        }
+        Template::MaxComplexityCall => {
+            out.str("call `").str(range)
+                .str("` violates the enclosing function's `#[blaze::max_complexity(...)]` contract by invoking a higher-complexity callee (or an `O(N)` callee inside an unproved loop)");
+        }
+        Template::MaxComplexityMalformed => {
+            out.str("malformed `#[blaze::max_complexity(...)]` attribute `").str(range)
+                .str("`: expected one of `O(1)`, `O(N)`, or `O(N log N)`");
+        }
         Template::VariantCount | Template::VariantCountMany => {
             let names = || {
                 args.iter().filter_map(|arg| match arg {

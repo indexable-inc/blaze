@@ -222,6 +222,9 @@ pub const fn is_perf_rule(rule: Rule) -> bool {
             | Rule::ManualFoldReduce
             | Rule::TempVecBetweenLoops
             | Rule::ImpureCombinatorCapture
+            | Rule::InterleavedBumpVecPush
+            | Rule::QuadraticLoopOp
+            | Rule::MaxComplexityAttr
     )
 }
 
